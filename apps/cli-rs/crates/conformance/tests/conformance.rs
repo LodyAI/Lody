@@ -13,22 +13,34 @@ use std::time::Duration;
 fn scripted_acp_binary() -> PathBuf {
     static BIN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     BIN.get_or_init(|| {
+        if let Some(env_bin) = option_env!("CARGO_BIN_EXE_lody-scripted-acp") {
+            let path = PathBuf::from(env_bin);
+            if path.exists() {
+                return path;
+            }
+        }
         let workspace_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../..")
             .canonicalize()
             .expect("workspace root");
+        let profile_dir = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent()?.parent().map(std::path::Path::to_path_buf))
+            .unwrap_or_else(|| workspace_dir.join("target").join("debug"));
         let bin_name = if cfg!(windows) {
             "lody-scripted-acp.exe"
         } else {
             "lody-scripted-acp"
         };
-        let bin_path = workspace_dir.join("target").join("debug").join(bin_name);
+        let bin_path = profile_dir.join(bin_name);
         if !bin_path.exists() {
-            let status = Command::new(env!("CARGO"))
-                .current_dir(&workspace_dir)
-                .args(["build", "-p", "lody-scripted-acp"])
-                .status()
-                .expect("build lody-scripted-acp");
+            let mut cmd = Command::new(env!("CARGO"));
+            cmd.current_dir(&workspace_dir)
+                .args(["build", "-p", "lody-scripted-acp"]);
+            if profile_dir.file_name().and_then(|n| n.to_str()) == Some("release") {
+                cmd.arg("--release");
+            }
+            let status = cmd.status().expect("build lody-scripted-acp");
             assert!(status.success(), "building lody-scripted-acp failed");
         }
         assert!(bin_path.exists(), "expected binary at {:?}", bin_path);

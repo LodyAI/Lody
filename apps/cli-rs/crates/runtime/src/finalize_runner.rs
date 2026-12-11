@@ -20,6 +20,7 @@ pub(crate) struct FinalizationStageBudgets {
     pub drain_acp: Duration,
     pub diff_capture: Duration,
     pub sync_git: Duration,
+    pub native_work_settlement: Duration,
     pub notification: Duration,
 }
 
@@ -30,6 +31,7 @@ impl Default for FinalizationStageBudgets {
             drain_acp: Duration::from_secs(5),
             diff_capture: Duration::from_secs(15),
             sync_git: Duration::from_secs(15),
+            native_work_settlement: Duration::from_secs(60),
             notification: Duration::from_secs(30),
         }
     }
@@ -41,6 +43,7 @@ impl FinalizationStageBudgets {
             FinalizationStage::DrainAcpTurn => self.drain_acp,
             FinalizationStage::CaptureTurnDiff => self.diff_capture,
             FinalizationStage::SyncGitState => self.sync_git,
+            FinalizationStage::AwaitNativeWorkSettlement => self.native_work_settlement,
             FinalizationStage::PublishCompletionNotification => self.notification,
             _ => self.default_stage,
         }
@@ -356,9 +359,12 @@ pub(crate) async fn run_finalization_pipeline<'a>(
             }
             FinalizationStage::AwaitNativeWorkSettlement => {
                 if let Some(cb) = hooks.await_native_work.as_mut() {
-                    cb().await;
+                    tokio::time::timeout(budget, cb())
+                        .await
+                        .map_err(|_| "stage_timeout")
+                } else {
+                    Ok(())
                 }
-                Ok(())
             }
             FinalizationStage::PublishCompletionNotification => {
                 let term_outcome = terminal_outcome_from_kernel(input.reason);
@@ -420,5 +426,164 @@ pub(crate) async fn run_finalization_pipeline<'a>(
         executed_stages,
         cancelled_mid_flight,
         native_work_interrupted,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session_history_sink::{PermissionPromptInput, ToolCallDetailInput};
+    use async_trait::async_trait;
+    use lody_ports::{PortResult, TurnDiffSummary, VirtualClock};
+    use serde_json::Value;
+    use std::path::Path;
+    use std::sync::atomic::AtomicBool;
+
+    struct NoopHistorySink;
+
+    #[async_trait]
+    impl SessionHistorySink for NoopHistorySink {
+        async fn mark_turn_processing(&self, _: &str, _: &str, _: u64, _: &str, _: Option<Value>) {}
+        async fn append_assistant_text(&self, _: &str, _: &str, _: &str) {}
+        async fn append_assistant_thought(&self, _: &str, _: &str, _: &str) {}
+        async fn upsert_tool_status(&self, _: &str, _: &str, _: &str, _: &str, _: &str, _: u64) {}
+        async fn upsert_tool_detail(&self, _: &str, _: &str, _: ToolCallDetailInput) {}
+        async fn upsert_plan(&self, _: &str, _: &str, _: Vec<Value>) {}
+        async fn publish_permission_prompt(&self, _: &str, _: &str, _: PermissionPromptInput) {}
+        async fn resolve_permission_outcome(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: Option<&str>,
+            _: &[Value],
+            _: Option<&str>,
+            _: bool,
+            _: u64,
+        ) {
+        }
+        async fn persist_user_turn_outcome(&self, _: &str, _: &str, _: bool) {}
+        async fn record_chat_failed_notice(&self, _: &str, _: &str, _: &str, _: &str, _: &str) {}
+        async fn end_assistant_turn(&self, _: &str, _: &str, _: u64, _: Option<String>) {}
+        async fn set_meta_status(
+            &self,
+            _: Value,
+            _: Option<Value>,
+            _: Option<&str>,
+            _: Option<u64>,
+        ) {
+        }
+        async fn set_idle_meta_and_presence(&self, _: u64, _: bool) {}
+        async fn publish_last_message_at(&self, _: u64) {}
+        async fn persist_runtime_config(&self, _: Option<Value>, _: Option<Value>) {}
+        async fn append_interrupted_continuation(
+            &self,
+            _: &str,
+            _: &str,
+            _: Option<&str>,
+            _: &str,
+        ) {
+        }
+        async fn flush(&self) {}
+    }
+
+    struct NoopDiffStore;
+
+    impl DiffStorePort for NoopDiffStore {
+        fn capture_turn_snapshot(
+            &self,
+            _: &WorkspaceId,
+            sid: &SessionId,
+            tid: &TurnId,
+            _: &Path,
+            _: &DiffCaptureScope,
+            _: i64,
+        ) -> PortResult<TurnDiffSummary> {
+            Ok(TurnDiffSummary {
+                session_id: sid.clone(),
+                turn_id: tid.clone(),
+                files: Vec::new(),
+            })
+        }
+
+        fn read_turn_diff(
+            &self,
+            _: &WorkspaceId,
+            _: &SessionId,
+            _: &TurnId,
+            _: i64,
+        ) -> PortResult<Option<TurnDiffSummary>> {
+            Ok(None)
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn await_native_work_settlement_times_out_and_continues_to_notification() {
+        let ws = WorkspaceId("ws-finalize-timeout".to_string());
+        let diff_store: Arc<dyn DiffStorePort> = Arc::new(NoopDiffStore);
+        let clock: Arc<dyn ClockPort> = Arc::new(VirtualClock::new(10_000));
+        let sink = NoopHistorySink;
+        let notified_interrupted = Arc::new(AtomicBool::new(false));
+        let notified_flag = Arc::clone(&notified_interrupted);
+
+        let budgets = FinalizationStageBudgets {
+            native_work_settlement: Duration::from_millis(50),
+            ..Default::default()
+        };
+
+        let report = run_finalization_pipeline(
+            FinalizationRunnerInput {
+                workspace_id: &ws,
+                session_id: "s-1",
+                turn_id: "t-1",
+                assistant_id: "a-1",
+                outcome: TurnOutcome::Completed,
+                reason: &TurnTerminalReason::Completed,
+                finalization_ctx: FinalizationContext {
+                    has_visible_output: true,
+                    prompt_started: true,
+                    has_pending_permissions: false,
+                    has_native_background_work: true,
+                    has_worktree_or_project: false,
+                    is_delegated_child: false,
+                    is_encrypted_workspace: false,
+                    cancel_outcome_already_persisted: false,
+                },
+                error_text: None,
+                workdir: None,
+                diff_scope: DiffCaptureScope::UncommittedOnly,
+                diff_store: &diff_store,
+                clock: &clock,
+                sink: &sink,
+                cancel_signal: None,
+                phase_before: "running",
+                phase_after: "idle",
+                budgets,
+            },
+            FinalizationHooks {
+                await_native_work: Some(Box::new(|| Box::pin(std::future::pending::<()>()))),
+                notify_completion: Some(Box::new(move |interrupted| {
+                    let flag = Arc::clone(&notified_flag);
+                    Box::pin(async move {
+                        flag.store(interrupted, Ordering::SeqCst);
+                    })
+                })),
+                ..Default::default()
+            },
+        )
+        .await;
+
+        assert!(report.native_work_interrupted);
+        assert!(notified_interrupted.load(Ordering::SeqCst));
+        assert!(
+            report
+                .executed_stages
+                .contains(&FinalizationStage::AwaitNativeWorkSettlement)
+        );
+        assert!(
+            report
+                .executed_stages
+                .contains(&FinalizationStage::PublishCompletionNotification)
+        );
     }
 }

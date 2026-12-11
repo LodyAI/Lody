@@ -252,18 +252,25 @@ fn wait_child_until_exited(child: &Mutex<Child>, timeout: Duration) -> bool {
     matches!(child.lock().try_wait(), Ok(Some(_)))
 }
 
+#[cfg(unix)]
+fn send_pgid_signal(pid: u32, signal: &str, event: &'static str) {
+    if pid == 0 {
+        return;
+    }
+    let neg_pgid = format!("-{pid}");
+    // Pass `--` before the negative PGID so procps-ng >= 4 treats `-<pgid>` as a PGID, not flags.
+    Command::new("/bin/kill")
+        .args([signal, "--", &neg_pgid])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .log_trace_if_err(event);
+}
+
 fn terminate_child_tree_locked(child: &Mutex<Child>, pid: u32) {
     #[cfg(unix)]
-    if pid > 0 {
-        let neg_pgid = format!("-{pid}");
-        Command::new("kill")
-            .args(["-TERM", &neg_pgid])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .log_trace_if_err("acp.sigterm_pgid");
-    }
+    send_pgid_signal(pid, "-TERM", "acp.sigterm_pgid");
 
     #[cfg(windows)]
     if pid > 0 {
@@ -282,16 +289,7 @@ fn terminate_child_tree_locked(child: &Mutex<Child>, pid: u32) {
     }
 
     #[cfg(unix)]
-    if pid > 0 {
-        let neg_pgid = format!("-{pid}");
-        Command::new("kill")
-            .args(["-KILL", &neg_pgid])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .log_trace_if_err("acp.sigkill_pgid");
-    }
+    send_pgid_signal(pid, "-KILL", "acp.sigkill_pgid");
 
     #[cfg(windows)]
     if pid > 0 {
@@ -347,5 +345,96 @@ fn run_stderr_reader(stderr: ChildStderr, supervisor: Arc<ProcessSupervisor>) {
                 "acp process stderr"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(unix)]
+    use super::*;
+
+    #[cfg(unix)]
+    fn is_pid_alive(pid: u32) -> bool {
+        Command::new("/bin/kill")
+            .args(["-0", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|st| st.success())
+    }
+
+    #[cfg(unix)]
+    fn wait_pid_dead(pid: u32) -> bool {
+        for _ in 0..100 {
+            if !is_pid_alive(pid) {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        !is_pid_alive(pid)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn graceful_shutdown_terminates_process_group_grandchild_on_unix() {
+        let (supervisor, stdout) = ProcessSupervisor::spawn(
+            Path::new("/bin/sh"),
+            &["-c".to_string(), "sleep 30 & echo $!; wait".to_string()],
+            None,
+            &BTreeMap::new(),
+            "test-pgid-term",
+        )
+        .expect("spawn shell with grandchild");
+
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("read grandchild pid");
+        let grandchild_pid: u32 = line.trim().parse().expect("parse grandchild pid");
+        assert!(
+            is_pid_alive(grandchild_pid),
+            "grandchild must be alive before shutdown"
+        );
+
+        supervisor.graceful_shutdown(None);
+        assert!(
+            wait_pid_dead(grandchild_pid),
+            "grandchild pid {grandchild_pid} survived process-group TERM/KILL"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn send_pgid_signal_kill_terminates_term_ignoring_grandchild_on_unix() {
+        let (supervisor, stdout) = ProcessSupervisor::spawn(
+            Path::new("/bin/sh"),
+            &[
+                "-c".to_string(),
+                "trap '' TERM; (trap '' TERM; exec sleep 30) & echo $!; wait".to_string(),
+            ],
+            None,
+            &BTreeMap::new(),
+            "test-pgid-kill",
+        )
+        .expect("spawn term-ignoring shell with grandchild");
+
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("read grandchild pid");
+        let grandchild_pid: u32 = line.trim().parse().expect("parse grandchild pid");
+        assert!(
+            is_pid_alive(grandchild_pid),
+            "grandchild must be alive before KILL"
+        );
+
+        send_pgid_signal(supervisor.pid, "-KILL", "test.sigkill_pgid");
+        assert!(wait_child_until_exited(
+            &supervisor.child,
+            FORCE_KILL_WAIT_TIMEOUT
+        ));
+        assert!(
+            wait_pid_dead(grandchild_pid),
+            "grandchild pid {grandchild_pid} survived process-group KILL"
+        );
     }
 }

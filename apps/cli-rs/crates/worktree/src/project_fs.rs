@@ -1121,7 +1121,7 @@ enum ScannedGroupOutcome {
 enum ResolvedEntry {
     Inside {
         real_path: PathBuf,
-        meta: fs::Metadata,
+        meta: Box<fs::Metadata>,
         is_symlink: bool,
     },
     ExternalSymlink,
@@ -1158,7 +1158,7 @@ fn resolve_entry_within_root(
     };
     Ok(Some(ResolvedEntry::Inside {
         real_path,
-        meta,
+        meta: Box::new(meta),
         is_symlink,
     }))
 }

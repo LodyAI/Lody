@@ -713,8 +713,7 @@ async fn loop_4_epoch_rotation_crash_recovery_write_grace_and_clock_rollback() {
     );
     admin_rt_direct.unlock().await.expect("direct unlock");
     admin_rt_direct.inject_crash_point(CrashPoint::StageAfterSaveTokenBeforeCommit);
-    let crash_err = admin_rt_direct
-        .rotate_epoch(loro_e2ee::RotationKind::PublishEpoch)
+    let crash_err = Box::pin(admin_rt_direct.rotate_epoch(loro_e2ee::RotationKind::PublishEpoch))
         .await
         .expect_err("injected crash before commit");
     assert_eq!(

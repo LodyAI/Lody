@@ -152,8 +152,9 @@ fn terminate_entry(mut entry: TerminalEntry) {
         && pid > 0
     {
         let neg_pgid = format!("-{pid}");
-        std::process::Command::new("kill")
-            .args(["-HUP", &neg_pgid])
+        // Pass `--` before the negative PGID so procps-ng >= 4 treats `-<pgid>` as a PGID, not flags.
+        std::process::Command::new("/bin/kill")
+            .args(["-HUP", "--", &neg_pgid])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())

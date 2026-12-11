@@ -663,6 +663,9 @@ fn reference_model_50_seeds_x_200_steps_satisfies_all_invariants() {
                             raw_input: None,
                             raw_output: None,
                             content: None,
+                            meta: None,
+                            locations: Vec::new(),
+                            tool_name: None,
                             observed_at_ms: model.now_ms.saturating_add(5),
                         }
                     }

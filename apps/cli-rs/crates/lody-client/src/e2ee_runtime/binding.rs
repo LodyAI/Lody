@@ -304,8 +304,7 @@ impl LoroE2eeRuntimeEngine {
         let user_id = parse_user_id_or_default(payload)?;
         let membership_id = parse_optional_membership_id(payload, "membershipId")?;
         let rt = self.resolve_runtime_for_command(workspace_id, None).await?;
-        let group_id = rt
-            .create_group(user_id, membership_id)
+        let group_id = Box::pin(rt.create_group(user_id, membership_id))
             .await
             .map_err(|e| self.handle_runtime_err(workspace_id, e))?;
         let genesis_hash = hex::encode(group_id);
@@ -429,8 +428,7 @@ impl LoroE2eeRuntimeEngine {
         };
 
         let rt = self.resolve_runtime_for_command(workspace_id, None).await?;
-        let epoch = rt
-            .rotate_epoch(kind)
+        let epoch = Box::pin(rt.rotate_epoch(kind))
             .await
             .map_err(|e| self.handle_runtime_err(workspace_id, e))?;
         let state = self.refresh_and_emit_status(workspace_id).await?;
@@ -477,7 +475,7 @@ impl LoroE2eeRuntimeEngine {
             RotationKind::RevokeDeviceAndPublishEpoch { target_device_id }
         };
         let rt = self.resolve_runtime_for_command(workspace_id, None).await?;
-        match rt.rotate_epoch(kind).await {
+        match Box::pin(rt.rotate_epoch(kind)).await {
             Ok(epoch) => {
                 let state = self.refresh_and_emit_status(workspace_id).await?;
                 Ok(json!({
@@ -500,8 +498,7 @@ impl LoroE2eeRuntimeEngine {
         let raw_mid = require_str(payload, "membershipId")?;
         let membership_id = decode_hex_16(raw_mid, "membershipId")?;
         let rt = self.resolve_runtime_for_command(workspace_id, None).await?;
-        match rt
-            .rotate_epoch(RotationKind::RemoveMemberAndPublishEpoch { membership_id })
+        match Box::pin(rt.rotate_epoch(RotationKind::RemoveMemberAndPublishEpoch { membership_id }))
             .await
         {
             Ok(epoch) => {
@@ -555,7 +552,18 @@ impl LoroE2eeRuntimeEngine {
                     "state": state,
                 }))
             }
-            Err(err) => Err(self.finish_runtime_err(workspace_id, err).await),
+            Err(err) => {
+                if matches!(err, RuntimeError::CorruptCustody(_))
+                    && has_empty_custody_blob(&rt, &self.store).await
+                {
+                    drop(self.refresh_and_emit_status(workspace_id).await);
+                    return Err(PortError::new(
+                        PortErrorKind::NotFound,
+                        "e2ee workspace custody is not initialized",
+                    ));
+                }
+                Err(self.finish_runtime_err(workspace_id, err).await)
+            }
         }
     }
 
@@ -920,6 +928,13 @@ fn compare_security_code(
     Ok(result)
 }
 
+async fn has_empty_custody_blob(rt: &E2eeRuntime, store: &Arc<dyn loro_e2ee::E2eeStore>) -> bool {
+    let Some(scope) = rt.scope().await else {
+        return false;
+    };
+    matches!(store.load(&scope).await, Ok(Some(state)) if state.custody_blob.is_empty())
+}
+
 pub(super) fn map_runtime_err(err: &RuntimeError) -> PortError {
     match err {
         RuntimeError::UpgradeRequired {
@@ -943,9 +958,7 @@ pub(super) fn map_runtime_err(err: &RuntimeError) -> PortError {
         RuntimeError::NotInitialized => {
             PortError::new(PortErrorKind::NotFound, "e2ee workspace is not initialized")
         }
-        RuntimeError::CorruptCustody(msg) if msg.contains("empty custody blob") => {
-            PortError::new(PortErrorKind::NotFound, msg)
-        }
+        RuntimeError::CorruptCustody(msg) => PortError::new(PortErrorKind::Internal, msg),
         RuntimeError::ClockSkewOrUnavailable(msg) => PortError::new(
             PortErrorKind::Forbidden,
             format!("{E2EE_REASON_SEALING_HELD}{msg}"),

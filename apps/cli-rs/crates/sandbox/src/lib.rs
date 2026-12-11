@@ -314,15 +314,16 @@ fn terminate_process_group_sync(pgid: u32) {
         return;
     }
     let neg = format!("-{pgid}");
+    // Pass `--` before the negative PGID so procps-ng >= 4 treats `-<pgid>` as a PGID, not flags.
     Command::new("/bin/kill")
-        .args(["-TERM", &neg])
+        .args(["-TERM", "--", &neg])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
         .log_trace_if_err("sandbox.kill_pgid_term");
     Command::new("/bin/kill")
-        .args(["-KILL", &neg])
+        .args(["-KILL", "--", &neg])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -919,5 +920,58 @@ impl AutomationSandboxPort for QuickJsAutomationSandbox {
             reads: guard.reads.iter().cloned().collect(),
             evidence: guard.evidence.clone(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(unix)]
+    use super::*;
+    #[cfg(unix)]
+    use std::io::{BufRead, BufReader};
+    #[cfg(unix)]
+    use std::os::unix::process::CommandExt;
+
+    #[cfg(unix)]
+    #[test]
+    fn terminate_process_group_sync_kills_process_group_grandchild() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "sleep 30 & echo $!; wait"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        cmd.process_group(0);
+
+        let mut child = cmd.spawn().expect("spawn process_group(0) shell");
+        let pgid = child.id();
+        let stdout = child.stdout.take().expect("stdout pipe");
+        let mut line = String::new();
+        BufReader::new(stdout)
+            .read_line(&mut line)
+            .expect("read grandchild pid");
+        let grandchild_pid: u32 = line.trim().parse().expect("parse grandchild pid");
+
+        terminate_process_group_sync(pgid);
+        drop(child.wait());
+
+        let mut dead = false;
+        for _ in 0..100 {
+            let alive = Command::new("/bin/kill")
+                .args(["-0", &grandchild_pid.to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|st| st.success());
+            if !alive {
+                dead = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            dead,
+            "grandchild pid {grandchild_pid} survived sandbox terminate_process_group_sync"
+        );
     }
 }
