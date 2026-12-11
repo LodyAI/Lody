@@ -1934,3 +1934,59 @@ void test('replacing the recovery vault reserves nothing while a stored workspac
   await assert.rejects(replace())
   assert.equal(reserved.length, 1)
 })
+
+void test('abandoning a recovery vault replacement skips a workspace identity that cannot be read', async (t) => {
+  const { api } = await nativeAccountFixture(t)
+  await createAccountWorkspace(api, 'healthy')
+  const damaged = await createAccountWorkspace(api, 'damaged')
+  await api.closeDesktopE2eeAccount()
+  const db = new DatabaseSync(join(damaged.directory, 'creations.sqlite'))
+  db.prepare('UPDATE workspace_bindings SET genesis=?').run('00'.repeat(32))
+  db.close()
+  let abandoned = null
+  const { E2eeIpc } = await load(
+    '../ipc/services/e2ee-ipc.ts',
+    {
+      ...e2eeIpcDependencies(
+        {
+          ...api,
+          desktopE2eeCloudClient: async () => ({
+            accountId: 'acc1',
+            client: {
+              recoveryVault: () => ({}),
+              hasRecoveryVault: () => Effect.succeed(true),
+              recoveryVaultReplacement: () => ({
+                state: () =>
+                  Effect.succeed({ current: '11'.repeat(16), replacing: '22'.repeat(16) })
+              }),
+              recoveryVaultAccountWorkspaces: () =>
+                Effect.succeed([
+                  { id: 'healthy', name: 'Healthy' },
+                  { id: 'damaged', name: 'Damaged' }
+                ])
+            }
+          })
+        },
+        Object.assign(new EventEmitter(), { id: 1 })
+      ),
+      '../ipc-service-deps': {
+        getIpcServiceDeps: () => ({
+          authService: { getCachedSessionIdentity: () => ({ userId: 'acc1', generation: 1 }) }
+        })
+      },
+      '../../services/e2ee-recovery-vault.mjs': {
+        ...recoveryVault,
+        abandonAccountVaultReplacement: ({ workspaces }) =>
+          Effect.sync(() => {
+            abandoned = workspaces.map((workspace) => workspace.id)
+            return { outcome: 'Committed' }
+          })
+      }
+    },
+    undefined,
+    { VITE_SITE_URL: 'https://lody.example' }
+  )
+  const result = await new E2eeIpc().abandonRecoveryReplacement()
+  assert.equal(result.outcome, 'Committed')
+  assert.deepEqual([...abandoned], ['healthy'])
+})

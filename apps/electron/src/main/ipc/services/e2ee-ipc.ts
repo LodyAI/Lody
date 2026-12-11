@@ -3791,11 +3791,19 @@ export class E2eeIpc extends ProductWindowIpcService {
     accountId: string,
     client: Awaited<ReturnType<typeof desktopE2eeCloudClient>>['client'],
     workspaces: readonly { readonly id: string; readonly name: string }[],
-    skipAccessLoss = false
+    skipAccessLoss = false,
+    skipUnreadable = false
   ) {
     const targets: RecoveryWorkspaceTarget[] = []
     for (const { id, name } of workspaces) {
-      if (!(await desktopE2eeHasWorkspaceIdentity(accountId, id))) continue
+      let held: boolean
+      try {
+        held = await desktopE2eeHasWorkspaceIdentity(accountId, id)
+      } catch (error) {
+        if (skipUnreadable) continue
+        throw error
+      }
+      if (!held) continue
       let opened: { host: Owner['host']; credential: string }
       try {
         opened = await withDesktopE2eeAccount(
@@ -4268,7 +4276,7 @@ export class E2eeIpc extends ProductWindowIpcService {
       ({ accountId, client, store, journalPath, replacement, accountWorkspaces }) =>
         Effect.flatMap(accountWorkspaces, (rows) =>
           Effect.flatMap(
-            Effect.tryPromise(() => this.recoveryTargets(accountId, client, rows, true)),
+            Effect.tryPromise(() => this.recoveryTargets(accountId, client, rows, true, true)),
             (workspaces) =>
               abandonAccountVaultReplacement({ store, journalPath, replacement, workspaces })
           )
