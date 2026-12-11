@@ -12,7 +12,18 @@ vi.mock('@/lib/clipboard', () => ({
 vi.mock('@/hooks/use-convex-error-message', () => ({
   useConvexErrorMessage: () => (_: unknown, fallback: string) => fallback,
 }));
-vi.mock('@/lib/toast', () => ({ toast: { success: () => {}, error: () => {} } }));
+const flow = vi.hoisted(() => ({
+  workspaceId: 'ws-pairing',
+  toasts: [] as string[],
+}));
+vi.mock('@/lib/toast', () => ({
+  toast: {
+    success: (message: string) => {
+      flow.toasts.push(message);
+    },
+    error: () => {},
+  },
+}));
 vi.mock('@/hooks/use-open-settings', () => ({
   useOpenSettings: () => ({ openSettings: () => {} }),
 }));
@@ -22,11 +33,11 @@ vi.mock('@/hooks/useOrganization', () => ({
   }),
 }));
 vi.mock('@/hooks/use-resolved-workspace-scope', () => ({
-  useResolvedWorkspaceScope: () => ({ workspaceId: 'ws-pairing', enabled: true }),
+  useResolvedWorkspaceScope: () => ({ workspaceId: flow.workspaceId, enabled: true }),
 }));
-vi.mock('@/hooks/use-visible-session-metas', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('../src/hooks/use-visible-session-metas')>()),
-  useMySessionScope: () => ({ currentUserId: 'user-1' }),
+vi.mock('@/hooks/use-workspace-feature', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../src/hooks/use-workspace-feature')>()),
+  useLegacyWorkspaceQueryStatus: () => 'allowed',
 }));
 import { Provider, createStore } from 'jotai';
 import type { MachinePairingStatus } from '@lody/shared';
@@ -41,7 +52,10 @@ import {
   MachinePairingDialog,
   type MachinePairingDialogProps,
 } from '../src/components/chat/machine-pairing-dialog';
-import { useMachinePairingFlow } from '../src/components/chat/use-machine-pairing-flow';
+import {
+  MachinePairingHost,
+  useMachinePairingEntry,
+} from '../src/components/chat/use-machine-pairing-flow';
 import { AddMachineButton } from '../src/components/settings/add-machine-button';
 import { authTokenAtom } from '../src/atoms/runtime';
 import { installCloudHttpPort } from '../src/lib/cloud-http-port';
@@ -455,9 +469,9 @@ it('shows Retry creation for failed cloud machines and gates Remove on onRemove 
 describe('Add machine flow shared by Settings and the new-chat machine menu', () => {
   type ServerRequest = { status: MachinePairingStatus; machineId?: string; machineName?: string };
   let server: Map<string, ServerRequest>;
-  let created: string[];
-  let cancelled: string[];
+  let created: Array<{ id: string; workspaceId: string }>;
   let uninstallPort: () => void;
+  let store: ReturnType<typeof createStore>;
 
   const platformWith = (capabilities = CLOUD_PLATFORM_CAPABILITIES): PlatformProvider => ({
     ...TEST_CLOUD_PLATFORM,
@@ -476,7 +490,6 @@ describe('Add machine flow shared by Settings and the new-chat machine menu', ()
       })) as CloudApi['useQueryState'],
       useMutation: ((op: { name: string }) => async (args: { requestId: string }) => {
         if (op.name === 'machinePairing:cancelRequest') {
-          cancelled.push(args.requestId);
           server.set(args.requestId, { status: 'cancelled' });
         }
         return null;
@@ -487,41 +500,68 @@ describe('Add machine flow shared by Settings and the new-chat machine menu', ()
     },
   });
 
-  function SettingsAddMachine() {
-    const flow = useMachinePairingFlow({ showPrivateByDefaultHint: false });
+  /** Settings → Machines' entry: present only while the Settings modal is open. */
+  function SettingsEntry() {
+    const entry = useMachinePairingEntry();
     return (
-      <>
-        <AddMachineButton unavailableReason={flow.unavailableReason} onClick={() => flow.open()} />
-        {flow.dialog}
-      </>
+      <AddMachineButton unavailableReason={entry.unavailableReason} onClick={() => entry.open()} />
     );
   }
 
-  const store = createStore();
-  const render = async (platform = platformWith()) =>
+  /** The new-chat machine menu's entry and the auto-select inputs it reads. */
+  function LandingEntry() {
+    const entry = useMachinePairingEntry();
+    return (
+      <button
+        type="button"
+        data-testid="landing-add-machine"
+        data-request={entry.requestId ?? ''}
+        data-status={entry.status ?? ''}
+        data-paired={entry.pairedMachineId ?? ''}
+        onClick={() => entry.open()}
+      >
+        landing
+      </button>
+    );
+  }
+
+  const render = async ({
+    settingsOpen = true,
+    platform = platformWith(),
+  }: { settingsOpen?: boolean; platform?: PlatformProvider } = {}) =>
     act(async () =>
       root.render(
         <PlatformContext.Provider value={platform}>
           <Provider store={store}>
-            <SettingsAddMachine />
+            <MachinePairingHost />
+            {settingsOpen ? <SettingsEntry /> : null}
+            <LandingEntry />
           </Provider>
         </PlatformContext.Provider>
       )
     );
-  const addMachine = () =>
+  const settingsAddMachine = () =>
     document.querySelector<HTMLButtonElement>('[data-testid="settings-add-machine"]')!;
+  const landing = () =>
+    document.querySelector<HTMLButtonElement>('[data-testid="landing-add-machine"]')!;
+  const dialogOpen = () => document.querySelector('[role="dialog"]') !== null;
   const closeDialog = async () => {
     const close = [...document.querySelectorAll('button')].find(
-      (button) => button.textContent === 'Skip for now' || button.getAttribute('aria-label') === 'Close'
+      (button) =>
+        button.textContent === 'Skip for now' || button.getAttribute('aria-label') === 'Close'
     );
     expect(close).toBeDefined();
     await act(async () => close?.click());
+    expect(dialogOpen()).toBe(false);
   };
+  const createdIds = () => created.map((request) => request.id);
 
   beforeEach(() => {
     server = new Map();
     created = [];
-    cancelled = [];
+    flow.toasts = [];
+    flow.workspaceId = 'ws-pairing';
+    store = createStore();
     store.set(authTokenAtom, 'synthetic-session');
     uninstallPort = installCloudHttpPort({
       authBaseUrl: 'https://auth.invalid',
@@ -529,10 +569,11 @@ describe('Add machine flow shared by Settings and the new-chat machine menu', ()
     });
     vi.stubGlobal(
       'fetch',
-      vi.fn(async (url: string) => {
+      vi.fn(async (url: string, init: { body: string }) => {
         expect(url).toBe('https://auth.invalid/api/cli/machine-pairing/create');
+        const { workspaceId } = JSON.parse(init.body) as { workspaceId: string };
         const id = `req-${created.length + 1}`;
-        created.push(id);
+        created.push({ id, workspaceId });
         server.set(id, { status: 'pending' });
         return new Response(
           JSON.stringify({
@@ -549,66 +590,101 @@ describe('Add machine flow shared by Settings and the new-chat machine menu', ()
     vi.unstubAllGlobals();
   });
 
+  it('keeps a request started in Settings alive after Settings closes and resumes it from new chat', async () => {
+    await render();
+    await act(async () => settingsAddMachine().click());
+    expect(document.body.textContent).toContain('lody_pair_req-1');
+    await closeDialog();
+
+    await render({ settingsOpen: false });
+    expect(landing().dataset.request).toBe('req-1');
+    expect(landing().dataset.status).toBe('pending');
+
+    await act(async () => landing().click());
+    expect(createdIds()).toEqual(['req-1']);
+    expect(document.body.textContent).toContain('lody_pair_req-1');
+  });
+
+  it('announces a machine that registers after every surface closed, once, and offers it for auto-select', async () => {
+    await render();
+    await act(async () => settingsAddMachine().click());
+    await closeDialog();
+    await render({ settingsOpen: false });
+
+    server.set('req-1', { status: 'registered', machineId: 'm-1', machineName: 'build-box' });
+    await render({ settingsOpen: false });
+    expect(flow.toasts).toEqual(['build-box connected successfully.']);
+    expect(landing().dataset.status).toBe('registered');
+    expect(landing().dataset.paired).toBe('m-1');
+
+    await render();
+    await render({ settingsOpen: false });
+    expect(flow.toasts).toHaveLength(1);
+  });
+
   it('gives a fresh one-time command for the next machine once one has connected', async () => {
     await render();
-    await act(async () => addMachine().click());
-    expect(created).toEqual(['req-1']);
-    expect(document.body.textContent).toContain('lody_pair_req-1');
-
-    // The first server registers while the dialog stays open.
+    await act(async () => settingsAddMachine().click());
     server.set('req-1', { status: 'registered', machineId: 'm-1', machineName: 'build-box' });
     await render();
     expect(document.body.textContent).toContain('Machine connected');
     await closeDialog();
+    // The connected view already told the user; no toast follows it.
+    expect(flow.toasts).toEqual([]);
 
-    await act(async () => addMachine().click());
-    expect(created).toEqual(['req-1', 'req-2']);
+    await act(async () => landing().click());
+    expect(createdIds()).toEqual(['req-1', 'req-2']);
     expect(document.body.textContent).toContain('lody_pair_req-2');
     expect(document.body.textContent).not.toContain('Machine connected');
   });
 
-  it('starts a new request when the previous one registered after the dialog was closed', async () => {
+  it('resumes a signing-in request and starts a new one after the command expired', async () => {
     await render();
-    await act(async () => addMachine().click());
-    await closeDialog();
-    server.set('req-1', { status: 'registered', machineId: 'm-1', machineName: 'build-box' });
-    await render();
-
-    await act(async () => addMachine().click());
-    expect(created).toEqual(['req-1', 'req-2']);
-    expect(document.body.textContent).toContain('lody_pair_req-2');
-  });
-
-  it('resumes a pending or signing-in request instead of minting another', async () => {
-    await render();
-    await act(async () => addMachine().click());
-    await closeDialog();
-    await act(async () => addMachine().click());
-    expect(created).toEqual(['req-1']);
-    expect(document.body.textContent).toContain('lody_pair_req-1');
-
+    await act(async () => settingsAddMachine().click());
     server.set('req-1', { status: 'claimed' });
     await render();
     await closeDialog();
-    await act(async () => addMachine().click());
-    expect(created).toEqual(['req-1']);
+    await act(async () => landing().click());
+    expect(createdIds()).toEqual(['req-1']);
     expect(document.body.textContent).toContain('Machine is signing in');
+    await closeDialog();
+
+    server.set('req-1', { status: 'pending' });
+    await render();
+    vi.setSystemTime(30 * 60_000 + 1);
+    await act(async () => settingsAddMachine().click());
+    expect(createdIds()).toEqual(['req-1', 'req-2']);
   });
 
-  it('starts a new request after the previous command expired', async () => {
+  it('keeps each workspace on its own request', async () => {
     await render();
-    await act(async () => addMachine().click());
+    await act(async () => settingsAddMachine().click());
+    expect(created).toEqual([{ id: 'req-1', workspaceId: 'ws-pairing' }]);
+
+    flow.workspaceId = 'ws-other';
+    await render();
+    expect(dialogOpen()).toBe(false);
+    expect(landing().dataset.request).toBe('');
+    await act(async () => landing().click());
+    expect(created[1]).toEqual({ id: 'req-2', workspaceId: 'ws-other' });
+    expect(document.body.textContent).toContain('lody_pair_req-2');
+    expect(document.body.textContent).not.toContain('lody_pair_req-1');
     await closeDialog();
-    vi.setSystemTime(30 * 60_000 + 1);
-    await act(async () => addMachine().click());
-    expect(created).toEqual(['req-1', 'req-2']);
+
+    flow.workspaceId = 'ws-pairing';
+    await render();
+    expect(dialogOpen()).toBe(false);
+    expect(landing().dataset.request).toBe('req-1');
+    await act(async () => landing().click());
+    expect(createdIds()).toEqual(['req-1', 'req-2']);
+    expect(document.body.textContent).toContain('lody_pair_req-1');
   });
 
   it('shows Add machine disabled with the reason on a local-only build', async () => {
-    await render(platformWith(LOCAL_PLATFORM_CAPABILITIES));
-    expect(addMachine().disabled).toBe(true);
-    await act(async () => addMachine().click());
+    await render({ platform: platformWith(LOCAL_PLATFORM_CAPABILITIES) });
+    expect(settingsAddMachine().disabled).toBe(true);
+    await act(async () => settingsAddMachine().click());
     expect(created).toEqual([]);
-    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    expect(dialogOpen()).toBe(false);
   });
 });

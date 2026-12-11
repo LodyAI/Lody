@@ -13,7 +13,6 @@ import { prepareFirstComposerInput } from '../../plugins/composer-before-send';
 import { pluginLandingDraftAtom, pluginAttachmentFile } from '../../plugins/workspace-drafts';
 import { messageSubmitted } from '../../plugins/session-events';
 import { buildDaemonInstallCommands } from '@/lib/daemon-installation';
-import type { CloudMachineSummary } from '@lody/cloud-api';
 import { useMySessionScope } from '@/hooks/use-visible-session-metas';
 import { isSessionInMyScope } from '@/lib/session-visibility';
 import { McpDefaultsRecovery } from './mcp-defaults-recovery';
@@ -122,7 +121,6 @@ import {
   setMobileDrawerOpenAtom,
   mainPageAtWindowEdgeAtom,
   showNavigationSidebarAtom,
-  requestMachinePairingDialogAtom,
   userAtom,
   workspaceReposCacheAtomFamily,
 } from '@/atoms';
@@ -179,7 +177,6 @@ import {
   formatCloudMachineDisplayStateLabel,
   formatCloudMachineShapeCompactLabel,
   isPendingCloudMachineReadyForAutoSelect,
-  isReadyCloudMachineLifecycle,
   resolveCloudMachineDisplayState,
 } from '@/lib/cloud-machines';
 import { useResolvedWorkspaceScope } from '@/hooks/use-resolved-workspace-scope';
@@ -585,7 +582,7 @@ import {
 import { resolvePermissionModeFace } from '@/lib/permission-mode-face';
 import { SessionUsagePopover } from '@/components/sessions/session-usage-popover';
 import { useArchiveSessionWithConfirmation } from '@/components/sessions/session-sub-conversation-confirmation';
-import { useMachinePairingFlow } from './use-machine-pairing-flow';
+import { useMachinePairingEntry } from './use-machine-pairing-flow';
 import {
   DATE_BUCKET_THIS_MONTH,
   DATE_BUCKET_THIS_WEEK,
@@ -1010,9 +1007,6 @@ function WorkspaceChatLanding({
     machinesById: cloudMachinesById,
     wakingMachineIds: wakingCloudMachineIds,
   } = useWorkspaceCloudMachines();
-  const [requestMachinePairingDialog, setRequestMachinePairingDialog] = useAtom(
-    requestMachinePairingDialogAtom
-  );
   const realOnlineMachineIds = useRealOnlineMachineIds();
   const ensureCloudMachineAwake = useEnsureCloudMachineAwake();
   const runtimeInitializing = useAtomValue(runtimeInitializingAtom);
@@ -2634,39 +2628,36 @@ function WorkspaceChatLanding({
     handleMachineChange(projectGroupPinnedMachineId as MachineId);
   }, [handleMachineChange, machines, projectGroupPinnedMachineId, selectedMachineId]);
 
-  const handleCloudMachineProvisioned = useCallback(
-    (machine: CloudMachineSummary) => {
-      const newMachineId = machine.lodyMachineId as MachineId;
-      if (isReadyCloudMachineLifecycle(machine.lifecycleState) && machines.has(newMachineId)) {
-        handleMachineChange(newMachineId);
-      } else {
-        pendingCloudMachineSelectRef.current = newMachineId;
-      }
-    },
-    [handleMachineChange, machines]
-  );
   const {
     unavailableReason: machinePairingUnavailableReason,
     open: openMachinePairing,
-    dialog: machinePairingDialog,
     requestId: machinePairingRequestId,
     status: machinePairingStatus,
     pairedMachineId,
-  } = useMachinePairingFlow({
-    showPrivateByDefaultHint: showProjectSharing,
-    onCloudMachineProvisioned: handleCloudMachineProvisioned,
-  });
+    provisionedCloudMachine,
+  } = useMachinePairingEntry();
   const handleAddMachine = useCallback(() => openMachinePairing(), [openMachinePairing]);
-
+  const handledCloudProvisionSeqRef = useRef(provisionedCloudMachine?.seq ?? 0);
   useEffect(() => {
-    if (!requestMachinePairingDialog) return;
-    const requestedDefaultTab =
-      typeof requestMachinePairingDialog === 'object'
-        ? requestMachinePairingDialog.defaultTab
-        : undefined;
-    setRequestMachinePairingDialog(false);
-    openMachinePairing(requestedDefaultTab);
-  }, [openMachinePairing, requestMachinePairingDialog, setRequestMachinePairingDialog]);
+    if (
+      !provisionedCloudMachine ||
+      provisionedCloudMachine.seq <= handledCloudProvisionSeqRef.current
+    )
+      return;
+    handledCloudProvisionSeqRef.current = provisionedCloudMachine.seq;
+    const newMachineId = provisionedCloudMachine.lodyMachineId as MachineId;
+    if (
+      isPendingCloudMachineReadyForAutoSelect({
+        pendingId: newMachineId,
+        machines,
+        cloudMachinesById,
+      })
+    ) {
+      handleMachineChange(newMachineId);
+    } else {
+      pendingCloudMachineSelectRef.current = newMachineId;
+    }
+  }, [cloudMachinesById, handleMachineChange, machines, provisionedCloudMachine]);
 
   useEffect(() => {
     if (
@@ -2680,7 +2671,13 @@ function WorkspaceChatLanding({
     }
     machinePairingSelectedRef.current = machinePairingRequestId;
     handleMachineChange(pairedMachineId);
-  }, [handleMachineChange, machinePairingRequestId, machinePairingStatus, machines, pairedMachineId]);
+  }, [
+    handleMachineChange,
+    machinePairingRequestId,
+    machinePairingStatus,
+    machines,
+    pairedMachineId,
+  ]);
 
   useEffect(() => {
     const pendingId = pendingCloudMachineSelectRef.current;
@@ -8366,7 +8363,6 @@ function WorkspaceChatLanding({
           onAdded={handleLocalProjectAdded}
           onLocated={handleLocalProjectAdded}
         />
-        {isE2eeWorkspace ? machinePairingDialog : null}
       </>
     );
   }
@@ -8510,7 +8506,6 @@ function WorkspaceChatLanding({
         onAdded={handleLocalProjectAdded}
         onLocated={handleLocalProjectAdded}
       />
-      {machinePairingDialog}
       <AgentRoleEditorDialog
         editor={agentRoleEditor}
         accessibleRoles={workspaceAgentRoles}

@@ -93,8 +93,8 @@ import { useMachineLifecycleCapability } from '@/hooks/use-machine-lifecycle-cap
 import { useOpenSettings } from '@/hooks/use-open-settings';
 import { CloudMachineCreateButton } from './cloud-machine-create-dialog';
 import {
-  useMachinePairingFlow,
-  type MachinePairingFlow,
+  useMachinePairingEntry,
+  type MachinePairingEntry,
 } from '@/components/chat/use-machine-pairing-flow';
 import { AddMachineButton, formatMachinePairingUnavailableReason } from './add-machine-button';
 import { Button } from '@lody/ui/button';
@@ -499,23 +499,10 @@ export function MachineAgentSettings(props: MachineAgentSettingsProps) {
   );
 }
 
-/**
- * Machines owns one Connect machine flow beside its body, so the dialog keeps
- * its place while the page switches from the empty state to the machine list
- * as the new machine arrives.
- */
+/** Machines offers "Add machine"; the request and dialog belong to `MachinePairingHost`. */
 function MachinesSettingsWithPairing(props: MachineAgentSettingsProps) {
-  const teamSharingAvailable = useAppCapability('teamSharing');
-  const { activeOrganization } = useOrganization();
-  const machinePairing = useMachinePairingFlow({
-    showPrivateByDefaultHint: teamSharingAvailable && (activeOrganization?.members.length ?? 0) > 1,
-  });
-  return (
-    <>
-      <MachineAgentSettingsView {...props} machinePairing={machinePairing} />
-      {machinePairing.dialog}
-    </>
-  );
+  const machinePairing = useMachinePairingEntry();
+  return <MachineAgentSettingsView {...props} machinePairing={machinePairing} />;
 }
 
 function MachineAgentSettingsView({
@@ -525,7 +512,7 @@ function MachineAgentSettingsView({
   ownerFilterUserId = null,
   onOwnerFilterClear,
   machinePairing,
-}: MachineAgentSettingsProps & { machinePairing: MachinePairingFlow | null }) {
+}: MachineAgentSettingsProps & { machinePairing: MachinePairingEntry | null }) {
   const { t } = useTranslation();
   const inSettingsPane = useInSettingsPane();
   const { openSettings } = useOpenSettings();

@@ -1,21 +1,23 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
-import { useAtomValue } from 'jotai';
+import { useCallback, useEffect, useRef } from 'react';
+import { atom, useAtom, useAtomValue, useStore } from 'jotai';
 import { useTranslation } from 'react-i18next';
 import { getServerNow, type MachineId, type MachinePairingStatus } from '@lody/shared';
-import type { CloudMachineSummary } from '@lody/cloud-api';
 import { useCloudAction, useCloudMutation, useCloudQuery, usePlatform } from '@lody/platform/react';
 import { activeWorkspaceRuntimeAtom, authTokenAtom } from '@/atoms/runtime';
+import { requestMachinePairingDialogAtom } from '@/atoms/settings';
 import { useResolvedWorkspaceScope } from '@/hooks/use-resolved-workspace-scope';
 import { useOpenSettings } from '@/hooks/use-open-settings';
 import { useOrganization } from '@/hooks/useOrganization';
-import { useMySessionScope } from '@/hooks/use-visible-session-metas';
+import { useLegacyWorkspaceQueryStatus } from '@/hooks/use-workspace-feature';
 import { useWorkspaceCloudMachines } from '@/hooks/use-workspace-cloud-machines';
 import { useAppCapability } from '@/lib/app-platform';
 import { cloudOperations } from '@/lib/cloud-api-operations';
 import { createMachinePairing } from '@/lib/cli-api-key';
 import { buildDaemonInstallCommands } from '@/lib/daemon-installation';
 import { selectWorkspaceCloudMachines } from '@/lib/cloud-machines';
+import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
 import { canManageAllMachines } from '@/lib/machine-deletion';
+import { shouldShowSessionSharing } from '@/lib/session-sharing';
 import { toast } from '@/lib/toast';
 import { useCloudMachineCreateEntry } from '@/components/settings/cloud-machine-create-dialog';
 import {
@@ -30,6 +32,68 @@ type MachinePairingRequest = {
   windowsCommand: string;
   expiresAt: number;
 };
+
+type ObservedMachinePairing = {
+  requestId: string;
+  status: MachinePairingStatus;
+  machineId?: string;
+  machineName?: string;
+};
+
+/** One account's pairing in one workspace, shared by every "Add machine" entry. */
+type MachinePairingScopeState = {
+  request: MachinePairingRequest | null;
+  observed: ObservedMachinePairing | null;
+  creating: boolean;
+  createError: string | null;
+  createAttempt: number;
+  dialogOpen: boolean;
+  defaultTab: PairingMethod | undefined;
+  e2eeDialogOpen: boolean;
+  /** The registered request whose success the user has already seen. */
+  acknowledgedRequestId: string | null;
+  /** Bumped per cloud machine created from the dialog's Cloud tab. */
+  provisionedCloudMachine: { seq: number; lodyMachineId: string } | null;
+};
+
+const EMPTY_SCOPE_STATE: MachinePairingScopeState = {
+  request: null,
+  observed: null,
+  creating: false,
+  createError: null,
+  createAttempt: 0,
+  dialogOpen: false,
+  defaultTab: undefined,
+  e2eeDialogOpen: false,
+  acknowledgedRequestId: null,
+  provisionedCloudMachine: null,
+};
+
+/**
+ * Pairing requests by `account:workspace`. Owned above chat landing and the
+ * Settings modal so either surface can open, resume or close the same request;
+ * a key never reads another workspace's request.
+ */
+export const machinePairingStatesAtom = atom<Record<string, MachinePairingScopeState>>({});
+
+const updateScopeAtom = atom(
+  null,
+  (
+    get,
+    set,
+    key: string,
+    update: (state: MachinePairingScopeState) => Partial<MachinePairingScopeState>
+  ) => {
+    const states = get(machinePairingStatesAtom);
+    const current = states[key] ?? EMPTY_SCOPE_STATE;
+    set(machinePairingStatesAtom, { ...states, [key]: { ...current, ...update(current) } });
+  }
+);
+
+function resolveStatus(state: MachinePairingScopeState | undefined): MachinePairingStatus | null {
+  if (!state?.request) return null;
+  return state.observed?.requestId === state.request.requestId ? state.observed.status : 'pending';
+}
 
 /** Why this surface cannot start a machine connection; `null` when it can. */
 export type MachinePairingUnavailableReason = 'local_only' | 'e2ee_unsupported';
@@ -49,65 +113,14 @@ export function canResumeMachinePairing(
   return status === 'pending' && (expiresAt === null || expiresAt > now);
 }
 
-export type MachinePairingFlow = {
-  /** `null` when "Add machine" can open the connection dialog here. */
-  unavailableReason: MachinePairingUnavailableReason | null;
-  open: (defaultTab?: PairingMethod) => void;
-  /** Render once; it is the Connect machine dialog for this workspace mode. */
-  dialog: ReactNode;
-  requestId: string | null;
-  status: MachinePairingStatus | null;
-  pairedMachineId: MachineId | undefined;
-};
-
-/**
- * The one "Connect a machine" flow shared by the new-chat machine menu and
- * Settings → Machines: one-time pairing request, live status, cancel, the
- * connected toast, and the encrypted-workspace pairing dialog.
- */
-export function useMachinePairingFlow({
-  showPrivateByDefaultHint,
-  onCloudMachineProvisioned,
-}: {
-  showPrivateByDefaultHint: boolean;
-  /** Called after a cloud machine is created from the Cloud tab. */
-  onCloudMachineProvisioned?: (machine: CloudMachineSummary) => void;
-}): MachinePairingFlow {
-  const { t } = useTranslation();
-  const { openSettings } = useOpenSettings();
+function useMachinePairingScope() {
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const isE2eeWorkspace = runtime?.contentMode === 'e2ee';
   const nativeE2ee = usePlatform().e2eeWorkspaces?.runtime;
   const remoteMachinesAvailable = useAppCapability('remoteMachines');
-  const authToken = useAtomValue(authTokenAtom);
   const { workspaceId } = useResolvedWorkspaceScope();
-  const { activeOrganization } = useOrganization();
-  const { currentUserId: myAccountId } = useMySessionScope();
-
-  const [dialogOpen, setDialogOpen] = useState(false);
-  const [defaultTab, setDefaultTab] = useState<PairingMethod | undefined>(undefined);
-  const [e2eeDialogOpen, setE2eeDialogOpen] = useState(false);
-  const [creating, setCreating] = useState(false);
-  const [createError, setCreateError] = useState<string | null>(null);
-  const [pairing, setPairing] = useState<MachinePairingRequest | null>(null);
-  const successNotifiedRef = useRef<string | null>(null);
-  const createAttemptRef = useRef(0);
-
-  const { machines: cloudMachines } = useWorkspaceCloudMachines();
-  const { access: cloudMachineWorkspaceAccess } = useCloudMachineCreateEntry({
-    enabled: dialogOpen,
-  });
-  const startProvisionCloudMachine = useCloudAction(cloudOperations.cloudMachines.startProvision);
-  const removeCloudMachine = useCloudAction(cloudOperations.cloudMachines.remove);
-  const observed = useCloudQuery(
-    cloudOperations.machinePairing.getRequest,
-    !isE2eeWorkspace && pairing ? { requestId: pairing.requestId } : 'skip'
-  );
-  const cancelRequest = useCloudMutation(cloudOperations.machinePairing.cancelRequest);
-  const status: MachinePairingStatus | null =
-    observed === null ? 'expired' : (observed?.status ?? (pairing ? 'pending' : null));
-  const pairedMachineId = observed?.machineId as MachineId | undefined;
-
+  const accountId = useWorkspaceLocalAccountId();
+  const key = workspaceId ? `${accountId ?? ''}:${workspaceId}` : null;
   const e2eeRuntime =
     isE2eeWorkspace && workspaceId && hasE2eeRemoteMachinePairing(nativeE2ee) ? nativeE2ee : null;
   const unavailableReason: MachinePairingUnavailableReason | null = isE2eeWorkspace
@@ -117,66 +130,213 @@ export function useMachinePairingFlow({
     : remoteMachinesAvailable
       ? null
       : 'local_only';
+  return { key, workspaceId, accountId, isE2eeWorkspace, e2eeRuntime, unavailableReason };
+}
 
-  useEffect(() => {
-    setE2eeDialogOpen(false);
-  }, [workspaceId, isE2eeWorkspace]);
+function useStartMachinePairingRequest() {
+  const store = useStore();
+  const authToken = useAtomValue(authTokenAtom);
+  return useCallback(
+    async (key: string, workspaceId: string, defaultTab?: PairingMethod) => {
+      const update = (
+        patch: (state: MachinePairingScopeState) => Partial<MachinePairingScopeState>
+      ) => store.set(updateScopeAtom, key, patch);
+      const attempt = (store.get(machinePairingStatesAtom)[key]?.createAttempt ?? 0) + 1;
+      update(() => ({
+        dialogOpen: true,
+        defaultTab,
+        creating: true,
+        createError: null,
+        createAttempt: attempt,
+        request: null,
+        observed: null,
+      }));
+      if (!authToken) {
+        update(() => ({ creating: false, createError: 'missing_context' }));
+        return;
+      }
+      let result: Awaited<ReturnType<typeof createMachinePairing>>;
+      try {
+        result = await createMachinePairing({ sessionToken: authToken, workspaceId });
+      } catch (error) {
+        result = { ok: false, error: error instanceof Error ? error.message : String(error) };
+      }
+      if (store.get(machinePairingStatesAtom)[key]?.createAttempt !== attempt) return;
+      if (!result.ok) {
+        const error = result.error;
+        update(() => ({ creating: false, createError: error }));
+        return;
+      }
+      const { request, token } = result.value;
+      update(() => ({
+        creating: false,
+        request: {
+          requestId: request.id,
+          ...buildDaemonInstallCommands({ auth: token }),
+          expiresAt: request.expiresAt,
+        },
+      }));
+    },
+    [authToken, store]
+  );
+}
 
-  const createNew = useCallback(async () => {
-    if (isE2eeWorkspace) return;
-    const attempt = ++createAttemptRef.current;
-    setDialogOpen(true);
-    setCreating(true);
-    setCreateError(null);
-    setPairing(null);
-    successNotifiedRef.current = null;
-    if (!authToken || !workspaceId) {
-      setCreating(false);
-      setCreateError('missing_context');
-      return;
-    }
-    let result: Awaited<ReturnType<typeof createMachinePairing>>;
-    try {
-      result = await createMachinePairing({ sessionToken: authToken, workspaceId });
-    } catch (error) {
-      result = { ok: false, error: error instanceof Error ? error.message : String(error) };
-    }
-    if (attempt !== createAttemptRef.current) return;
-    setCreating(false);
-    if (!result.ok) {
-      setCreateError(result.error);
-      return;
-    }
-    setPairing({
-      requestId: result.value.request.id,
-      ...buildDaemonInstallCommands({ auth: result.value.token }),
-      expiresAt: result.value.request.expiresAt,
-    });
-  }, [authToken, isE2eeWorkspace, workspaceId]);
+export type MachinePairingEntry = {
+  /** `null` when "Add machine" can open the connection dialog here. */
+  unavailableReason: MachinePairingUnavailableReason | null;
+  open: (defaultTab?: PairingMethod) => void;
+  requestId: string | null;
+  status: MachinePairingStatus | null;
+  pairedMachineId: MachineId | undefined;
+  provisionedCloudMachine: { seq: number; lodyMachineId: string } | null;
+};
+
+/**
+ * An "Add machine" entry point (new-chat machine menu, Settings → Machines).
+ * The request and its dialog belong to `MachinePairingHost`.
+ */
+export function useMachinePairingEntry(): MachinePairingEntry {
+  const store = useStore();
+  const { key, workspaceId, isE2eeWorkspace, e2eeRuntime, unavailableReason } =
+    useMachinePairingScope();
+  const states = useAtomValue(machinePairingStatesAtom);
+  const state = key ? states[key] : undefined;
+  const startRequest = useStartMachinePairingRequest();
 
   const open = useCallback(
-    (requestedTab?: PairingMethod) => {
+    (defaultTab?: PairingMethod) => {
+      if (!key || !workspaceId) return;
       if (isE2eeWorkspace) {
-        if (e2eeRuntime) setE2eeDialogOpen(true);
+        if (e2eeRuntime) store.set(updateScopeAtom, key, () => ({ e2eeDialogOpen: true }));
         return;
       }
-      setDefaultTab(requestedTab);
-      if (pairing && canResumeMachinePairing(status, pairing.expiresAt, getServerNow())) {
-        setDialogOpen(true);
+      const current = store.get(machinePairingStatesAtom)[key];
+      if (
+        current?.request &&
+        canResumeMachinePairing(resolveStatus(current), current.request.expiresAt, getServerNow())
+      ) {
+        store.set(updateScopeAtom, key, () => ({ dialogOpen: true, defaultTab }));
         return;
       }
-      void createNew();
+      void startRequest(key, workspaceId, defaultTab);
     },
-    [createNew, e2eeRuntime, isE2eeWorkspace, pairing, status]
+    [e2eeRuntime, isE2eeWorkspace, key, startRequest, store, workspaceId]
   );
 
+  const status = resolveStatus(state);
+  return {
+    unavailableReason,
+    open,
+    requestId: state?.request?.requestId ?? null,
+    status,
+    pairedMachineId:
+      status === 'registered' ? (state?.observed?.machineId as MachineId | undefined) : undefined,
+    provisionedCloudMachine: state?.provisionedCloudMachine ?? null,
+  };
+}
+
+/**
+ * Workspace-singleton owner of the Connect machine flow, mounted once in
+ * `AuthenticatedWorkspaceContent`: it watches the open request, raises the
+ * connected toast after the dialog is closed, and renders the dialog. It is a
+ * leaf, so request changes never re-render layout.
+ */
+export function MachinePairingHost() {
+  const { t } = useTranslation();
+  const { openSettings } = useOpenSettings();
+  const { key, workspaceId, accountId, isE2eeWorkspace, e2eeRuntime } = useMachinePairingScope();
+  const [states, setStates] = useAtom(machinePairingStatesAtom);
+  const state = (key ? states[key] : undefined) ?? EMPTY_SCOPE_STATE;
+  const update = useCallback(
+    (patch: (state: MachinePairingScopeState) => Partial<MachinePairingScopeState>) => {
+      if (!key) return;
+      setStates((all) => {
+        const current = all[key] ?? EMPTY_SCOPE_STATE;
+        return { ...all, [key]: { ...current, ...patch(current) } };
+      });
+    },
+    [key, setStates]
+  );
+  const startRequest = useStartMachinePairingRequest();
+  const entry = useMachinePairingEntry();
+  const { activeOrganization } = useOrganization();
+  const legacyQueriesEnabled = useLegacyWorkspaceQueryStatus(workspaceId) === 'allowed';
+  const showPrivateByDefaultHint =
+    legacyQueriesEnabled &&
+    shouldShowSessionSharing({
+      workspaceId,
+      activeWorkspaceId: activeOrganization?.id ?? null,
+      memberCount: activeOrganization?.members.length ?? null,
+    });
+
+  const request = state.request;
+  const observed = useCloudQuery(
+    cloudOperations.machinePairing.getRequest,
+    !isE2eeWorkspace && request ? { requestId: request.requestId } : 'skip'
+  );
+  const cancelRequest = useCloudMutation(cloudOperations.machinePairing.cancelRequest);
+  const status = resolveStatus(state);
+  const pairedMachineId =
+    state.observed?.requestId === request?.requestId ? state.observed?.machineId : undefined;
+
   useEffect(() => {
-    if (observed?.status !== 'registered' || dialogOpen || successNotifiedRef.current === observed.id)
+    if (!request || observed === undefined) return;
+    const next: ObservedMachinePairing =
+      observed === null
+        ? { requestId: request.requestId, status: 'expired' }
+        : {
+            requestId: request.requestId,
+            status: observed.status,
+            machineId: observed.machineId,
+            machineName: observed.machineName,
+          };
+    const previous = state.observed;
+    if (
+      previous?.requestId === next.requestId &&
+      previous.status === next.status &&
+      previous.machineId === next.machineId &&
+      previous.machineName === next.machineName
+    )
       return;
-    successNotifiedRef.current = observed.id;
+    update(() => ({ observed: next }));
+  }, [observed, request, state.observed, update]);
+
+  // A dialog left open in one workspace stays closed when that workspace returns.
+  const previousKeyRef = useRef(key);
+  useEffect(() => {
+    const previousKey = previousKeyRef.current;
+    previousKeyRef.current = key;
+    if (!previousKey || previousKey === key) return;
+    setStates((all) =>
+      all[previousKey]
+        ? {
+            ...all,
+            [previousKey]: { ...all[previousKey], dialogOpen: false, e2eeDialogOpen: false },
+          }
+        : all
+    );
+  }, [key, setStates]);
+
+  const [requestDialog, setRequestDialog] = useAtom(requestMachinePairingDialogAtom);
+  const openEntry = entry.open;
+  useEffect(() => {
+    if (!requestDialog) return;
+    setRequestDialog(false);
+    openEntry(typeof requestDialog === 'object' ? requestDialog.defaultTab : undefined);
+  }, [openEntry, requestDialog, setRequestDialog]);
+
+  const registeredRequestId = status === 'registered' ? (request?.requestId ?? null) : null;
+  useEffect(() => {
+    if (
+      !registeredRequestId ||
+      state.dialogOpen ||
+      state.acknowledgedRequestId === registeredRequestId
+    )
+      return;
+    update(() => ({ acknowledgedRequestId: registeredRequestId }));
     toast.success(
       t('machinePairing.connectedToast', '{{machine}} connected successfully.', {
-        machine: observed.machineName ?? t('chat.machineSelector.placeholder', 'Machine'),
+        machine: state.observed?.machineName ?? t('chat.machineSelector.placeholder', 'Machine'),
       }),
       {
         description: showPrivateByDefaultHint
@@ -188,57 +348,83 @@ export function useMachinePairingFlow({
         action: showPrivateByDefaultHint
           ? {
               label: t('machinePairing.openDeviceSettings', 'Open device settings'),
-              onClick: () => openSettings('machines', { machineId: pairedMachineId }),
+              onClick: () =>
+                openSettings('machines', { machineId: pairedMachineId as MachineId | undefined }),
             }
           : undefined,
       }
     );
-  }, [dialogOpen, observed, openSettings, pairedMachineId, showPrivateByDefaultHint, t]);
+  }, [
+    openSettings,
+    pairedMachineId,
+    registeredRequestId,
+    showPrivateByDefaultHint,
+    state.acknowledgedRequestId,
+    state.dialogOpen,
+    state.observed?.machineName,
+    t,
+    update,
+  ]);
 
-  const handleOpenChange = useCallback(
-    (nextOpen: boolean) => {
-      setDialogOpen(nextOpen);
-      if (nextOpen) return;
-      setDefaultTab(undefined);
-      if (pairing && (status === 'registered' || status === 'cancelled' || status === 'expired')) {
-        setPairing(null);
-      }
-    },
-    [pairing, status]
-  );
+  const { machines: cloudMachines } = useWorkspaceCloudMachines();
+  const { access: cloudMachineWorkspaceAccess } = useCloudMachineCreateEntry({
+    enabled: state.dialogOpen,
+  });
+  const startProvisionCloudMachine = useCloudAction(cloudOperations.cloudMachines.startProvision);
+  const removeCloudMachine = useCloudAction(cloudOperations.cloudMachines.remove);
 
-  const dialog = isE2eeWorkspace ? (
-    e2eeRuntime && workspaceId ? (
+  if (!key || !workspaceId) return null;
+  if (isE2eeWorkspace) {
+    return e2eeRuntime ? (
       <E2eeRemoteMachinePairingDialog
         key={workspaceId}
-        open={e2eeDialogOpen}
-        onOpenChange={setE2eeDialogOpen}
+        open={state.e2eeDialogOpen}
+        onOpenChange={(open) => update(() => ({ e2eeDialogOpen: open }))}
         workspaceId={workspaceId}
         runtime={e2eeRuntime}
       />
-    ) : null
-  ) : (
+    ) : null;
+  }
+  // Mounted only while open: the dialog ticks its expiry clock every second.
+  if (!state.dialogOpen) return null;
+  return (
     <MachinePairingDialog
-      open={dialogOpen}
-      onOpenChange={handleOpenChange}
-      defaultTab={defaultTab}
-      requestId={pairing?.requestId ?? null}
+      open
+      onOpenChange={(open) =>
+        update((current) => ({
+          dialogOpen: open,
+          ...(open
+            ? {}
+            : {
+                defaultTab: undefined,
+                // Closing the connected view is the user having seen it.
+                acknowledgedRequestId:
+                  resolveStatus(current) === 'registered'
+                    ? (current.request?.requestId ?? null)
+                    : current.acknowledgedRequestId,
+              }),
+        }))
+      }
+      defaultTab={state.defaultTab}
+      requestId={request?.requestId ?? null}
       status={status}
       machineId={pairedMachineId}
-      machineName={observed?.machineName}
-      command={status === 'pending' ? (pairing?.command ?? null) : null}
-      windowsCommand={status === 'pending' ? (pairing?.windowsCommand ?? null) : null}
-      expiresAt={pairing?.expiresAt ?? null}
-      creating={creating}
-      createError={createError}
-      onRetry={() => void createNew()}
+      machineName={state.observed?.machineName}
+      command={status === 'pending' ? (request?.command ?? null) : null}
+      windowsCommand={status === 'pending' ? (request?.windowsCommand ?? null) : null}
+      expiresAt={request?.expiresAt ?? null}
+      creating={state.creating}
+      createError={state.createError}
+      onRetry={() => void startRequest(key, workspaceId, state.defaultTab)}
       onCancelRequest={async () => {
-        if (!pairing) return;
-        await cancelRequest({ requestId: pairing.requestId });
+        if (!request) return;
+        await cancelRequest({ requestId: request.requestId });
       }}
-      onConfigureAgents={() => openSettings('agents', { machineId: pairedMachineId })}
+      onConfigureAgents={() =>
+        openSettings('agents', { machineId: pairedMachineId as MachineId | undefined })
+      }
       cloudMachineProvision={
-        workspaceId && cloudMachineWorkspaceAccess
+        cloudMachineWorkspaceAccess
           ? {
               access: cloudMachineWorkspaceAccess,
               cloudMachines,
@@ -248,13 +434,18 @@ export function useMachinePairingFlow({
                   displayName,
                   shape,
                 });
-                onCloudMachineProvisioned?.(result.machine);
-                if (pairing) {
-                  void cancelRequest({ requestId: pairing.requestId }).catch(() => {});
+                update((current) => ({
+                  provisionedCloudMachine: {
+                    seq: (current.provisionedCloudMachine?.seq ?? 0) + 1,
+                    lodyMachineId: result.machine.lodyMachineId,
+                  },
+                }));
+                if (request) {
+                  void cancelRequest({ requestId: request.requestId }).catch(() => {});
                 }
                 return result.machine;
               },
-              onRemove: canManageAllMachines(myAccountId, activeOrganization?.members ?? [])
+              onRemove: canManageAllMachines(accountId, activeOrganization?.members ?? [])
                 ? async (lodyMachineId) => {
                     await removeCloudMachine({ workspaceId, lodyMachineId });
                   }
@@ -279,13 +470,4 @@ export function useMachinePairingFlow({
       }
     />
   );
-
-  return {
-    unavailableReason,
-    open,
-    dialog,
-    requestId: pairing?.requestId ?? null,
-    status: pairing ? status : null,
-    pairedMachineId,
-  };
 }
