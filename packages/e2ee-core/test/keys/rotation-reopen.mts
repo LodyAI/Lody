@@ -68,7 +68,7 @@ await Effect.runPromise(
         path: config.files.keys,
         mode: 'open',
         genesis: anchor,
-        recipient: publisher,
+        recipient: ok(Bytes.deviceId(ledgerIdentity.deviceId)),
         ledger,
         protector: native.protector,
       });

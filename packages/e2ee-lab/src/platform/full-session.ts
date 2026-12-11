@@ -213,7 +213,7 @@ export const makeLabWorkspacePlatform = Effect.fn('Lab.makeWorkspacePlatform')(f
             ...keys.keyStore,
             mode: 'open',
             genesis,
-            recipient: signer.publicKey,
+            recipient: deviceId,
             ledger: () => Effect.succeed(view),
           });
           yield* verifyRetainedWorkspaceGenesis({

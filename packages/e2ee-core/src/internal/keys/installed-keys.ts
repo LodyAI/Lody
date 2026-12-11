@@ -1,9 +1,10 @@
-import { Context, Effect, Exit, HashMap, Layer, Option, Result, Schema, Semaphore } from 'effect';
+import { Context, Effect, Exit, HashMap, Layer, Result, Schema, Semaphore } from 'effect';
 import * as Bytes from '../foundation/bytes';
 import { bytesEqual } from '../foundation/cbor';
 import { copyEpochKeyBytes, disposeEpochKey } from '../foundation/epoch-key';
 import { keyId } from '../foundation/identifiers';
 import { epochHistoryPacket, type LedgerView } from '../ledger';
+import { activeDevice } from '../ledger/policy';
 import { internalViewState } from '../ledger/replay';
 import { VerifiedLedger, type VerifiedLedgerError } from '../ledger/verified-ledger';
 import { makeAdmissionGate, own, ownIdentity } from '../lifecycle';
@@ -64,7 +65,7 @@ const validBlob = (blob: unknown): blob is Uint8Array =>
 
 /**
  * Seal and open installed-key blobs for this workspace and device. The body is
- * `purpose ‖ genesis ‖ device ‖ epoch ‖ commitment ‖ key`, protected as a whole
+ * `purpose ‖ genesis ‖ deviceId ‖ epoch ‖ commitment ‖ key`, protected as a whole
  * by {@link KeyProtector}; both directions check the commitment against the
  * newest verified ledger view before and after the native call, and wipe every
  * plaintext buffer once the native call settled. `guard` fails when the owner
@@ -76,7 +77,10 @@ export const makeInstalledKeySealer = Effect.fnUntraced(function* (
   guard: Effect.Effect<void, InstalledKeyError> = Effect.void
 ) {
   const anchor = (yield* WorkspaceScope).genesis;
-  const recipient = ownIdentity(yield* DeviceIdentity).signer.publicKey;
+  const identity = ownIdentity(yield* DeviceIdentity);
+  const recipient = yield* Effect.fromResult(
+    Result.mapError(Bytes.deviceId(identity.ledgerSigner?.deviceId), () => fail('invalid-input'))
+  );
   const ledger = yield* VerifiedLedger;
   const protector = own(yield* KeyProtector);
   const expected = Effect.fnUntraced(function* (epoch: number) {
@@ -274,14 +278,14 @@ export class InstalledEpochKeys extends Context.Service<
 }
 
 /** Commitment for `epoch` if `recipient` is an active member device at `view`. */
-function eligibleCommitment(view: LedgerView, recipient: Bytes.SigningPublicKey, epoch: number) {
+function eligibleCommitment(view: LedgerView, recipient: Bytes.DeviceId, epoch: number) {
   return Result.gen(function* () {
     const packet = yield* Result.mapError(epochHistoryPacket(view, epoch), () =>
       fail('unauthorized')
     );
     const state = internalViewState(view);
     if (!state) return yield* Result.fail(fail('unauthorized'));
-    const device = Option.getOrUndefined(HashMap.get(state.devices, keyId(recipient.toBytes())));
+    const device = activeDevice(state, keyId(recipient.toBytes()));
     if (!device || !HashMap.has(state.members, keyId(device.membershipId.toBytes())))
       return yield* Result.fail(fail('unauthorized'));
     return packet.commitment;
