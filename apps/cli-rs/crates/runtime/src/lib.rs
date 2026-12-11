@@ -58,7 +58,7 @@ use lody_app::{
     VerifiedPrincipal, WorkspaceId, WorkspaceSecurityMode, enforce_command_policy,
     enforce_query_policy,
 };
-use lody_kernel::{ChildRejectReason, FrozenTurnInvocation, SessionPhase, TurnSourceKind};
+use lody_kernel::{ChildRejectReason, SessionPhase};
 use lody_ports::{
     AcpAuthenticateAction, AcpAuthenticateOutcome, AcpAuthenticateRequest,
     AcpAuthenticationProgress, AcpBinaryProgress, AcpCapabilityRefreshOutcome,
@@ -1385,31 +1385,8 @@ impl DaemonRuntime {
                 turn_id,
                 prompt,
             } => {
-                let requester = self.resolve_session_dispatch_requester(caller).await?;
-                let handle = self
-                    .session_handle(&workspace_id, &session_id)
-                    .ok_or_else(|| PortError::new(PortErrorKind::NotFound, "session not active"))?;
-                let signed_intent_verified = matches!(
-                    caller,
-                    VerifiedPrincipal::LocalHost { .. }
-                        | VerifiedPrincipal::AgentSession { .. }
-                        | VerifiedPrincipal::EncryptedMember { .. }
-                );
-                let invocation = FrozenTurnInvocation {
-                    turn_id: turn_id.0,
-                    requester_user_id: requester.0,
-                    prompt_text: prompt,
-                    source: TurnSourceKind::Human,
-                    adapter_id: "default".to_string(),
-                    mcp_selection_digest: "default".to_string(),
-                    signed_intent_verified,
-                    from_inbox: false,
-                };
-                let verdict = handle.steer(invocation).await?;
-                Ok(AppResponse::TurnSteered {
-                    session_id,
-                    verdict,
-                })
+                self.handle_steer_turn_command(caller, workspace_id, session_id, turn_id, prompt)
+                    .await
             }
             AppCommand::CancelSession {
                 workspace_id,

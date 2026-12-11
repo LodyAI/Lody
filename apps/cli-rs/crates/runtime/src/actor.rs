@@ -397,6 +397,18 @@ impl AcpEventSink for ActorAcpSink {
                     activity: mapped_act,
                 })
             }
+            AcpInboundEvent::AvailableCommandsUpdated { commands } => {
+                Some(KernelEvent::AgentAvailableCommandsUpdated {
+                    generation,
+                    commands: Value::Array(commands),
+                })
+            }
+            AcpInboundEvent::ConfigOptionsUpdated { config_options } => {
+                Some(KernelEvent::AgentConfigOptionsUpdated {
+                    generation,
+                    config_options: Value::Array(config_options),
+                })
+            }
             AcpInboundEvent::PromptFinished { .. } => {
                 self.prompt_in_flight.store(false, Ordering::SeqCst);
                 Some(KernelEvent::AgentPromptFinished { generation })

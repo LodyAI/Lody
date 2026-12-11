@@ -210,6 +210,7 @@ async fn main() -> ExitCode {
                 trace_enabled: host_env.log_trace,
                 log_dir: Some(daemon_log_dir.clone()),
                 stderr_enabled: true,
+                text_log_enabled: true,
                 trace_events_path: host_env.trace_events_path.clone(),
                 now_epoch_ms: Some(Arc::new(move || telemetry_clock.now_epoch_ms().as_i64())),
                 ..TelemetryConfig::default()

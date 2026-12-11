@@ -91,6 +91,10 @@ pub enum PromptDirective {
         child_prompt: String,
     },
     Crash,
+    OutOfTurn,
+    ToolMeta {
+        label: String,
+    },
 }
 
 pub fn parse_prompt_directive(prompt_text: &str) -> PromptDirective {
@@ -156,6 +160,14 @@ pub fn parse_prompt_directive(prompt_text: &str) -> PromptDirective {
     if directive == "CRASH" {
         return PromptDirective::Crash;
     }
+    if directive == "OUT_OF_TURN" {
+        return PromptDirective::OutOfTurn;
+    }
+    if let Some(rest) = directive.strip_prefix("TOOL_META:") {
+        return PromptDirective::ToolMeta {
+            label: rest.to_string(),
+        };
+    }
     PromptDirective::Reply {
         text: format!("Handled directive: {directive}"),
     }
@@ -210,18 +222,21 @@ fn extract_prompt_text(params: &Value) -> String {
 
 struct EventRecorder {
     path: Option<PathBuf>,
+    lock: Mutex<()>,
 }
 
 impl EventRecorder {
     fn record(&self, event: RecordedAcpEvent) {
         let Some(path) = &self.path else { return };
+        let _guard = self.lock.lock().unwrap();
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
         }
         if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path)
-            && let Ok(line) = serde_json::to_string(&event)
+            && let Ok(mut line) = serde_json::to_string(&event)
         {
-            let _ = writeln!(file, "{line}");
+            line.push('\n');
+            let _ = file.write_all(line.as_bytes());
         }
     }
 }
@@ -279,6 +294,7 @@ where
     let pid = std::process::id();
     let recorder = Arc::new(EventRecorder {
         path: event_log_path,
+        lock: Mutex::new(()),
     });
     recorder.record(RecordedAcpEvent {
         pid,
@@ -387,7 +403,7 @@ fn wire_reply_id(id: &Value, behave: BehaveMode) -> Value {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn process_requests<W: Write>(
+fn process_requests<W: Write + Send + 'static>(
     req_rx: Receiver<Value>,
     steer_rx: &Receiver<Value>,
     writer: &Arc<Mutex<W>>,
@@ -762,6 +778,8 @@ fn process_requests<W: Write>(
                     PromptDirective::McpInfo => "mcp-info",
                     PromptDirective::McpDelegate { .. } => "mcp-delegate",
                     PromptDirective::Crash => "crash",
+                    PromptDirective::OutOfTurn => "out-of-turn",
+                    PromptDirective::ToolMeta { .. } => "tool-meta",
                 };
                 recorder.record(RecordedAcpEvent {
                     pid,
@@ -1218,6 +1236,34 @@ fn process_requests<W: Write>(
                             "cancelled" => ("failed", "cancelled"),
                             _ => ("failed", "end_turn"),
                         };
+                        let update_payload = if tool_status == "completed" {
+                            json!({
+                                "sessionUpdate": "tool_call_update",
+                                "toolCallId": tool_call_id,
+                                "status": tool_status,
+                                "rawOutput": {
+                                    "ok": true,
+                                    "title": title,
+                                    "outcome": outcome
+                                },
+                                "_meta": {
+                                    "claudeCode": {
+                                        "toolResponse": {
+                                            "toolName": "Edit",
+                                            "filePath": "scripted.txt",
+                                            "numLines": 7,
+                                            "success": true
+                                        }
+                                    }
+                                }
+                            })
+                        } else {
+                            json!({
+                                "sessionUpdate": "tool_call_update",
+                                "toolCallId": tool_call_id,
+                                "status": tool_status
+                            })
+                        };
                         send_json(
                             writer,
                             &json!({
@@ -1225,11 +1271,7 @@ fn process_requests<W: Write>(
                                 "method": "session/update",
                                 "params": {
                                     "sessionId": session_id,
-                                    "update": {
-                                        "sessionUpdate": "tool_call_update",
-                                        "toolCallId": tool_call_id,
-                                        "status": tool_status
-                                    }
+                                    "update": update_payload
                                 }
                             }),
                         )?;
@@ -1285,6 +1327,143 @@ fn process_requests<W: Write>(
                             marker,
                             stop_reason,
                         )?;
+                    }
+                    PromptDirective::ToolMeta { label } => {
+                        *outbound_req_seq += 1;
+                        let tool_call_id = format!("tool-meta-{}", *outbound_req_seq);
+                        send_json(
+                            writer,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "method": "session/update",
+                                "params": {
+                                    "sessionId": session_id,
+                                    "update": {
+                                        "sessionUpdate": "tool_call",
+                                        "toolCallId": tool_call_id,
+                                        "title": format!("ToolMeta {label}"),
+                                        "kind": "read",
+                                        "status": "in_progress",
+                                        "rawInput": { "file_path": "src/lib.rs" }
+                                    }
+                                }
+                            }),
+                        )?;
+                        send_json(
+                            writer,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "method": "session/update",
+                                "params": {
+                                    "sessionId": session_id,
+                                    "update": {
+                                        "sessionUpdate": "tool_call_update",
+                                        "toolCallId": tool_call_id,
+                                        "status": "completed",
+                                        "rawOutput": { "ok": true, "label": label, "exitCode": 0 },
+                                        "_meta": {
+                                            "claudeCode": {
+                                                "toolResponse": {
+                                                    "file": { "filePath": "src/lib.rs", "numLines": 42 },
+                                                    "label": label
+                                                }
+                                            },
+                                            "lody": { "toolName": "Read" }
+                                        }
+                                    }
+                                }
+                            }),
+                        )?;
+                        emit_text_chunk(writer, &session_id, &format!("ToolMeta done: {label}"))?;
+                        finish_prompt(
+                            writer,
+                            recorder,
+                            pid,
+                            &id,
+                            &session_id,
+                            "tool-meta",
+                            marker,
+                            "end_turn",
+                        )?;
+                    }
+                    PromptDirective::OutOfTurn => {
+                        send_json(
+                            writer,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "method": "_lody/session/activity_update",
+                                "params": {
+                                    "version": 1,
+                                    "sessionId": session_id,
+                                    "state": "working",
+                                    "backgroundTaskCount": 1
+                                }
+                            }),
+                        )?;
+                        emit_text_chunk(writer, &session_id, "Out-of-turn pending.")?;
+                        finish_prompt(
+                            writer,
+                            recorder,
+                            pid,
+                            &id,
+                            &session_id,
+                            "out-of-turn",
+                            marker,
+                            "end_turn",
+                        )?;
+                        let bg_writer = Arc::clone(writer);
+                        let bg_sid = session_id.clone();
+                        thread::spawn(move || {
+                            thread::sleep(Duration::from_millis(120));
+                            let _ = send_json(
+                                &bg_writer,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": {
+                                        "sessionId": bg_sid,
+                                        "update": {
+                                            "sessionUpdate": "available_commands_update",
+                                            "availableCommands": [{ "name": "review-oot", "description": "Out-of-turn command" }]
+                                        }
+                                    }
+                                }),
+                            );
+                            let _ = send_json(
+                                &bg_writer,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": {
+                                        "sessionId": bg_sid,
+                                        "update": {
+                                            "sessionUpdate": "config_option_update",
+                                            "configOptions": [{
+                                                "id": "mode",
+                                                "name": "Mode",
+                                                "category": "mode",
+                                                "type": "select",
+                                                "currentValue": "oot-plan",
+                                                "options": [{ "value": "oot-plan", "name": "OOT Plan" }]
+                                            }]
+                                        }
+                                    }
+                                }),
+                            );
+                            let _ = send_json(
+                                &bg_writer,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "_lody/session/activity_update",
+                                    "params": {
+                                        "version": 1,
+                                        "sessionId": bg_sid,
+                                        "state": "idle",
+                                        "backgroundTaskCount": 0
+                                    }
+                                }),
+                            );
+                        });
                     }
                 }
             }

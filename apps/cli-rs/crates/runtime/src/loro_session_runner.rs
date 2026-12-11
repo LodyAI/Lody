@@ -5,23 +5,27 @@ use crate::finalize_runner::{
     run_finalization_pipeline, trace_kernel_step,
 };
 use crate::session_history_sink::{
-    LoroHistorySink, PermissionPromptInput, RoostMutatedCallback, STREAM_FLUSH_BYTES,
-    SessionHistorySink, ToolCallDetailInput, build_loro_mcp_mounts, build_loro_prompt_blocks,
-    extract_roost_resolved_permissions, reconcile_loro_session_startup_processing,
-    resolve_loro_session_cwd, resolve_loro_turn_config,
+    DiffCaptureScopeFallback, DrainAllPermMeta as _, LoroHistorySink, PendingPermMeta,
+    PermissionPromptInput, RoostMutatedCallback, STREAM_FLUSH_BYTES, SessionHistorySink,
+    ToolCallDetailInput, active_turn_id, apply_turn_config_options, build_loro_mcp_mounts,
+    build_loro_prompt_blocks, cancel_pending_permission_sink, execute_native_completion_sink,
+    extract_roost_resolved_permissions, finish_loro_simple_failure, flush_text_thought_buffers,
+    map_native_activity, publish_running_presence_sink, reconcile_loro_session_startup_processing,
+    resolve_loro_session_cwd, resolve_loro_turn_config, settle_gen_or,
 };
 use crate::{DaemonDependencies, McpStdioMountBuilder};
 use lody_app::McpHttpEndpointConfig;
 use lody_kernel::{
     FinalizationContext, FrozenTurnInvocation, Generation, KernelAction, KernelEvent,
-    NativeSessionActivity, PresencePublishReason, SessionPhase, SessionState, TurnOutcome,
-    TurnSourceKind, TurnTerminalReason, WarmAgentHandle, step,
+    NativeSessionActivity, PresencePublishReason, SessionPhase, SessionState, SteerOutcome,
+    TurnOutcome, TurnSourceKind, TurnTerminalReason, WarmAgentHandle, step,
 };
 use lody_ports::{
-    AcpEventSink, AcpInboundEvent, AcpNativeActivity, AcpSessionPort, AgentConfigRecord,
-    DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort, LoroMetaSessionInfo, LoroPendingUserTurn,
-    LoroSessionDocMutation, MachineFlockSessionCommand, PermissionDecision, SessionAttachmentPort,
-    SessionLiveActivity, SessionLiveStatus, WorkspaceId, WorkspaceSecurityMode,
+    AcpEventSink, AcpInboundEvent, AcpSessionPort, AgentConfigRecord, DataPlanePushSink,
+    DataPlaneRoom, DataPlaneSyncPort, LoroMetaSessionInfo, LoroPendingUserTurn,
+    LoroSessionDocMutation, MachineFlockSessionCommand, PermissionDecision, PortError,
+    PortErrorKind, PortResult, SessionAttachmentPort, SessionLiveActivity, SessionLiveStatus,
+    SteerVerdict, WorkspaceId, WorkspaceSecurityMode,
 };
 use lody_telemetry::{
     ParityTraceEvent, ResultObserveExt as _, emit_parity_event, session_turn_span,
@@ -62,12 +66,6 @@ struct WarmLoroAgent {
     port: Arc<dyn AcpSessionPort>,
     events_rx: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<AcpInboundEvent>>>,
     exited: Arc<AtomicBool>,
-}
-
-#[derive(Debug, Clone)]
-struct PendingPermMeta {
-    tool_call_id: String,
-    options: Vec<Value>,
 }
 
 struct IdlePumpHandle {
@@ -432,6 +430,90 @@ impl LoroSessionRunner {
     ) -> bool {
         self.apply_cancel_event(workspace_id, session_id, pause_inbox, None, true)
             .await
+    }
+
+    pub(crate) async fn steer_session(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        invocation: FrozenTurnInvocation,
+    ) -> PortResult<SteerVerdict> {
+        let targets = self.existing_targets(workspace_id, session_id);
+        let Some((_, slot)) = targets.into_iter().next() else {
+            return Err(PortError::new(
+                PortErrorKind::NotFound,
+                "session not active",
+            ));
+        };
+        let (actions, port) = {
+            let guard = slot.lock();
+            let port = guard.warm.as_ref().map(|w| Arc::clone(&w.port));
+            drop(guard);
+            let actions = self.step_slot(
+                &slot,
+                session_id,
+                KernelEvent::RequestSteer { invocation },
+                "request_steer",
+            );
+            (actions, port)
+        };
+        let mut verdict = SteerVerdict::NotApplied;
+        for action in actions {
+            match action {
+                KernelAction::SteerRejected { reason, .. } => {
+                    return Err(PortError::new(PortErrorKind::Conflict, reason));
+                }
+                KernelAction::SendAgentSteer {
+                    generation,
+                    steer_turn_id,
+                    prompt_text,
+                } => {
+                    let res = match &port {
+                        Some(p) => {
+                            let p_clone = Arc::clone(p);
+                            let prompt = prompt_text.clone();
+                            tokio::task::spawn_blocking(move || p_clone.steer(&prompt))
+                                .await
+                                .map_err(|e| {
+                                    PortError::new(PortErrorKind::Internal, e.to_string())
+                                })?
+                        }
+                        None => Ok(SteerVerdict::NotApplied),
+                    };
+                    let (v, outcome) = match res {
+                        Ok(SteerVerdict::Applied) => (SteerVerdict::Applied, SteerOutcome::Applied),
+                        Ok(SteerVerdict::NotApplied) => {
+                            (SteerVerdict::NotApplied, SteerOutcome::NotApplied)
+                        }
+                        Ok(SteerVerdict::Unknown) | Err(_) => {
+                            (SteerVerdict::Unknown, SteerOutcome::Unknown)
+                        }
+                    };
+                    verdict = v;
+                    if outcome == SteerOutcome::Applied {
+                        drop(self.step_slot(
+                            &slot,
+                            session_id,
+                            KernelEvent::UserTurnBecameDurable {
+                                turn_id: steer_turn_id,
+                            },
+                            "steer_turn_durable",
+                        ));
+                    }
+                    drop(self.step_slot(
+                        &slot,
+                        session_id,
+                        KernelEvent::SteerVerdictReceived {
+                            generation,
+                            outcome,
+                        },
+                        "steer_verdict",
+                    ));
+                }
+                _ => {}
+            }
+        }
+        Ok(verdict)
     }
 
     async fn apply_cancel_event(
@@ -1400,7 +1482,7 @@ impl LoroSessionRunner {
                     warm_agent: Some(WarmAgentHandle {
                         agent_instance_id: warm.instance_id.clone(),
                         adapter_id: warm.fingerprint.clone(),
-                        mcp_selection_digest: String::new(),
+                        mcp_selection_digest: "default".to_string(),
                         owner_user_id: if owner_uid.is_empty() {
                             turn.user_id
                                 .clone()
@@ -1423,7 +1505,7 @@ impl LoroSessionRunner {
             source: TurnSourceKind::Human,
             from_inbox: turn_id.starts_with("queued-") || turn_id.starts_with("inbox-"),
             adapter_id: fingerprint.clone(),
-            mcp_selection_digest: String::new(),
+            mcp_selection_digest: "default".to_string(),
             prompt_text: turn.prompt.clone(),
             signed_intent_verified: true,
         };
@@ -1455,6 +1537,15 @@ impl LoroSessionRunner {
         )
         .await;
 
+        drop(self.step_slot(
+            slot,
+            session_id,
+            KernelEvent::UserTurnBecameDurable {
+                turn_id: turn_id.clone(),
+            },
+            "user_turn_durable",
+        ));
+
         let mut actions = VecDeque::from(self.step_slot(
             slot,
             session_id,
@@ -1462,188 +1553,696 @@ impl LoroSessionRunner {
             "submit_input",
         ));
 
-        let mut active_gen: Option<Generation> = None;
-        let mut active_events_rx: Option<
-            Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<AcpInboundEvent>>>,
-        > = None;
-        let mut prepared_ready = false;
+        'turn_exec: loop {
+            let mut active_gen: Option<Generation> = None;
+            let mut active_events_rx: Option<
+                Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<AcpInboundEvent>>>,
+            > = None;
+            let mut prepared_ready = false;
 
-        while let Some(action) = actions.pop_front() {
-            match action {
-                KernelAction::PrepareNewAgent { generation, .. } => {
-                    active_gen = Some(generation);
-                    self.drop_warm_agent(slot).await;
-                    match self
-                        .spawn_warm_agent(
-                            workspace_id,
-                            session_id,
-                            &cfg,
-                            &cwd,
-                            &fingerprint,
-                            meta.acp_session_id.as_deref(),
-                            slot,
-                        )
-                        .await
-                    {
-                        Ok(handle) => {
-                            let still_preparing = matches!(
-                                &slot.lock().state.phase,
-                                SessionPhase::Preparing { generation: g, .. } if *g == generation
-                            );
-                            if !still_preparing {
-                                self.drop_warm_agent(slot).await;
-                            } else {
-                                active_events_rx =
-                                    slot.lock().warm.as_ref().map(|w| Arc::clone(&w.events_rx));
+            while let Some(action) = actions.pop_front() {
+                match action {
+                    KernelAction::PrepareNewAgent { generation, .. } => {
+                        active_gen = Some(generation);
+                        self.drop_warm_agent(slot).await;
+                        match self
+                            .spawn_warm_agent(
+                                workspace_id,
+                                session_id,
+                                &cfg,
+                                &cwd,
+                                &fingerprint,
+                                meta.acp_session_id.as_deref(),
+                                slot,
+                            )
+                            .await
+                        {
+                            Ok(handle) => {
+                                let still_preparing = matches!(
+                                    &slot.lock().state.phase,
+                                    SessionPhase::Preparing { generation: g, .. } if *g == generation
+                                );
+                                if !still_preparing {
+                                    self.drop_warm_agent(slot).await;
+                                } else {
+                                    active_events_rx =
+                                        slot.lock().warm.as_ref().map(|w| Arc::clone(&w.events_rx));
+                                    actions.extend(self.step_slot(
+                                        slot,
+                                        session_id,
+                                        KernelEvent::AgentPrepared {
+                                            generation,
+                                            agent: handle,
+                                        },
+                                        "agent_prepared",
+                                    ));
+                                }
+                            }
+                            Err(err) => {
                                 actions.extend(self.step_slot(
                                     slot,
                                     session_id,
-                                    KernelEvent::AgentPrepared {
+                                    KernelEvent::AgentPrepareFailed {
                                         generation,
-                                        agent: handle,
+                                        code: format!("Failed to start ACP agent: {err}"),
                                     },
-                                    "agent_prepared",
+                                    "agent_prepare_failed",
                                 ));
                             }
                         }
-                        Err(err) => {
+                    }
+                    KernelAction::ReuseWarmAgent { generation, .. } => {
+                        active_gen = Some(generation);
+                        let warm_info = {
+                            let guard = slot.lock();
+                            let owner_uid = if guard.state.default_requester_user_id.is_empty() {
+                                turn.user_id
+                                    .clone()
+                                    .unwrap_or_else(|| "local-host".to_string())
+                            } else {
+                                guard.state.default_requester_user_id.clone()
+                            };
+                            guard.warm.as_ref().map(|w| {
+                                (
+                                    WarmAgentHandle {
+                                        agent_instance_id: w.instance_id.clone(),
+                                        adapter_id: w.fingerprint.clone(),
+                                        mcp_selection_digest: "default".to_string(),
+                                        owner_user_id: owner_uid,
+                                        advertises_session_activity: true,
+                                    },
+                                    Arc::clone(&w.events_rx),
+                                )
+                            })
+                        };
+                        if let Some((handle, rx)) = warm_info {
+                            active_events_rx = Some(rx);
                             actions.extend(self.step_slot(
                                 slot,
                                 session_id,
-                                KernelEvent::AgentPrepareFailed {
+                                KernelEvent::AgentPrepared {
                                     generation,
-                                    code: format!("Failed to start ACP agent: {err}"),
+                                    agent: handle,
                                 },
-                                "agent_prepare_failed",
+                                "agent_reused",
+                            ));
+                        } else {
+                            actions.extend(self.step_slot(
+                                slot,
+                                session_id,
+                                KernelEvent::AgentDisconnectedBeforeEvents { generation },
+                                "missing_warm_agent",
                             ));
                         }
                     }
-                }
-                KernelAction::ReuseWarmAgent { generation, .. } => {
-                    active_gen = Some(generation);
-                    let warm_info = {
-                        let guard = slot.lock();
-                        let owner_uid = if guard.state.default_requester_user_id.is_empty() {
-                            turn.user_id
-                                .clone()
-                                .unwrap_or_else(|| "local-host".to_string())
-                        } else {
-                            guard.state.default_requester_user_id.clone()
-                        };
-                        guard.warm.as_ref().map(|w| {
-                            (
-                                WarmAgentHandle {
-                                    agent_instance_id: w.instance_id.clone(),
-                                    adapter_id: w.fingerprint.clone(),
-                                    mcp_selection_digest: String::new(),
-                                    owner_user_id: owner_uid,
-                                    advertises_session_activity: true,
+                    KernelAction::RetireAgent { .. } => {
+                        self.drop_warm_agent(slot).await;
+                    }
+                    KernelAction::PublishRunningPresence { reason } => {
+                        self.publish_presence_for_reason(&sink, slot, reason).await;
+                    }
+                    KernelAction::StartAgentPrompt { generation, .. } => {
+                        let port_opt = slot.lock().warm.as_ref().map(|w| Arc::clone(&w.port));
+                        let Some(port) = port_opt else {
+                            actions.extend(self.step_slot(
+                                slot,
+                                session_id,
+                                KernelEvent::AgentCrashed {
+                                    generation,
+                                    code: "warm ACP port missing before prompt".to_string(),
                                 },
-                                Arc::clone(&w.events_rx),
-                            )
+                                "missing_port",
+                            ));
+                            continue;
+                        };
+                        apply_turn_config_options(&port, &turn).await;
+                        let prompt_blocks = build_loro_prompt_blocks(
+                            &self.attachments,
+                            workspace_id,
+                            session_id,
+                            &turn,
+                        )
+                        .await;
+                        let port_send = Arc::clone(&port);
+                        let send_res = tokio::task::spawn_blocking(move || {
+                            port_send.send_prompt_blocks(&prompt_blocks)
                         })
-                    };
-                    if let Some((handle, rx)) = warm_info {
-                        active_events_rx = Some(rx);
-                        actions.extend(self.step_slot(
-                            slot,
-                            session_id,
-                            KernelEvent::AgentPrepared {
+                        .await
+                        .unwrap_or_else(|e| {
+                            Err(lody_ports::PortError::new(
+                                lody_ports::PortErrorKind::Internal,
+                                e.to_string(),
+                            ))
+                        });
+                        if let Err(err) = send_res {
+                            let (can_retry, already_cancelling) = {
+                                let guard = slot.lock();
+                                let retry = matches!(
+                                    &guard.state.phase,
+                                    SessionPhase::Running(r) if r.can_retry_stale_acp_before_events(workspace_encrypted)
+                                );
+                                (retry, guard.state.is_cancelling())
+                            };
+                            let (disp, events) = prompt_failure_kernel_events(
+                                err.acp_failure(),
+                                &format!("ACP prompt dispatch failed: {}", err.message),
+                                can_retry,
+                                already_cancelling,
                                 generation,
-                                agent: handle,
-                            },
-                            "agent_reused",
-                        ));
-                    } else {
-                        actions.extend(self.step_slot(
-                            slot,
-                            session_id,
-                            KernelEvent::AgentDisconnectedBeforeEvents { generation },
-                            "missing_warm_agent",
-                        ));
-                    }
-                }
-                KernelAction::RetireAgent { .. } => {
-                    self.drop_warm_agent(slot).await;
-                }
-                KernelAction::PublishRunningPresence { reason } => {
-                    self.publish_presence_for_reason(&sink, slot, reason).await;
-                }
-                KernelAction::StartAgentPrompt { generation, .. } => {
-                    let port_opt = slot.lock().warm.as_ref().map(|w| Arc::clone(&w.port));
-                    let Some(port) = port_opt else {
-                        actions.extend(self.step_slot(
-                            slot,
-                            session_id,
-                            KernelEvent::AgentCrashed {
-                                generation,
-                                code: "warm ACP port missing before prompt".to_string(),
-                            },
-                            "missing_port",
-                        ));
-                        continue;
-                    };
-                    self.apply_turn_config_options(&port, &turn).await;
-                    let prompt_blocks = build_loro_prompt_blocks(
-                        &self.attachments,
-                        workspace_id,
-                        session_id,
-                        &turn,
-                    )
-                    .await;
-                    let port_send = Arc::clone(&port);
-                    let send_res = tokio::task::spawn_blocking(move || {
-                        port_send.send_prompt_blocks(&prompt_blocks)
-                    })
-                    .await
-                    .unwrap_or_else(|e| {
-                        Err(lody_ports::PortError::new(
-                            lody_ports::PortErrorKind::Internal,
-                            e.to_string(),
-                        ))
-                    });
-                    if let Err(err) = send_res {
-                        let (can_retry, already_cancelling) = {
-                            let guard = slot.lock();
-                            let retry = matches!(
-                                &guard.state.phase,
-                                SessionPhase::Running(r) if r.can_retry_stale_acp_before_events(workspace_encrypted)
+                                &workspace_id.0,
+                                session_id,
+                                "loro_runner.send_prompt_failed",
                             );
-                            (retry, guard.state.is_cancelling())
-                        };
-                        let (disp, events) = prompt_failure_kernel_events(
-                            err.acp_failure(),
-                            &format!("ACP prompt dispatch failed: {}", err.message),
-                            can_retry,
-                            already_cancelling,
-                            generation,
-                            &workspace_id.0,
-                            session_id,
-                            "loro_runner.send_prompt_failed",
-                        );
-                        let stage = match disp {
-                            PromptFailureDisposition::Cancelled => "prompt_send_cancelled",
-                            PromptFailureDisposition::RetryPreEvent => "stale_acp_pre_event_retry",
-                            PromptFailureDisposition::Failed { .. } => {
-                                self.drop_warm_agent(slot).await;
-                                "prompt_send_failed"
+                            let stage = match disp {
+                                PromptFailureDisposition::Cancelled => "prompt_send_cancelled",
+                                PromptFailureDisposition::RetryPreEvent => {
+                                    "stale_acp_pre_event_retry"
+                                }
+                                PromptFailureDisposition::Failed { .. } => {
+                                    self.drop_warm_agent(slot).await;
+                                    "prompt_send_failed"
+                                }
+                            };
+                            for ke in events {
+                                actions.extend(self.step_slot(slot, session_id, ke, stage));
                             }
-                        };
-                        for ke in events {
-                            actions.extend(self.step_slot(slot, session_id, ke, stage));
+                        } else {
+                            slot.lock().turn_generation_active = Some(generation);
+                            prepared_ready = true;
                         }
-                    } else {
-                        slot.lock().turn_generation_active = Some(generation);
-                        prepared_ready = true;
                     }
+                    KernelAction::BeginSettling {
+                        turn_id: settle_tid,
+                        generation,
+                        reason,
+                        outcome,
+                        finalization_ctx,
+                    } => {
+                        let err_text = match &reason {
+                            TurnTerminalReason::AgentFailed { code } => Some(code.clone()),
+                            _ => None,
+                        };
+                        self.run_settling(
+                            workspace_id,
+                            session_id,
+                            &settle_tid,
+                            &assistant_id,
+                            generation,
+                            reason,
+                            outcome,
+                            finalization_ctx,
+                            err_text,
+                            Some(cwd.clone()),
+                            slot,
+                            &sink,
+                            true,
+                        )
+                        .await;
+                        return;
+                    }
+                    KernelAction::PersistEarlyCancelOutcome { turn_id: tid, .. } => {
+                        sink.persist_user_turn_outcome(&tid, "canceled", false)
+                            .await;
+                    }
+                    KernelAction::FinalizeTurn {
+                        turn_id: tid,
+                        reason,
+                        outcome,
+                    } => {
+                        let now_ms = self.deps.clock.now_epoch_ms().as_u64();
+                        if outcome == TurnOutcome::Canceled {
+                            sink.persist_user_turn_outcome(&tid, "canceled", true).await;
+                            sink.end_assistant_turn(&tid, &assistant_id, now_ms, None)
+                                .await;
+                            sink.set_idle_meta_and_presence(now_ms, true).await;
+                            slot.lock().resolve_cancel_waiters();
+                        } else {
+                            let msg = match &reason {
+                                TurnTerminalReason::AgentFailed { code } => code.as_str(),
+                                _ => "Turn failed before start",
+                            };
+                            self.finish_simple_failure(&tid, &assistant_id, msg, slot, &sink)
+                                .await;
+                        }
+                        emit_parity_event(&ParityTraceEvent::TurnFinished {
+                            workspace_id: workspace_id.0.clone(),
+                            session_id: session_id.to_string(),
+                            turn_id: tid,
+                            outcome: format!("{outcome:?}").to_lowercase(),
+                        });
+                        return;
+                    }
+                    _ => {}
                 }
-                KernelAction::BeginSettling {
-                    turn_id: settle_tid,
-                    generation,
+            }
+
+            if !prepared_ready {
+                return;
+            }
+            let Some(generation) = active_gen else {
+                return;
+            };
+            let Some(events_rx_arc) = active_events_rx else {
+                return;
+            };
+
+            let mut text_buf = String::new();
+            let mut thought_buf = String::new();
+            let mut flush_ticker = tokio::time::interval(STREAM_FLUSH_INTERVAL);
+            flush_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+            let cancel_wake = slot.lock().drain_wake.clone();
+            let mut cancel_drain_deadline_ms: Option<u64> = None;
+
+            enum LoopExit {
+                Settling {
+                    turn_id: String,
+                    generation: Generation,
+                    reason: TurnTerminalReason,
+                    outcome: TurnOutcome,
+                    finalization_ctx: FinalizationContext,
+                    acp_already_ended: bool,
+                },
+                RetryPrepare(Vec<KernelAction>),
+                FailedNoRetry,
+            }
+
+            let mut ev_rx = events_rx_arc.lock().await;
+            let loop_exit = loop {
+                if let SessionPhase::Settling {
+                    invocation,
+                    generation: s_gen,
                     reason,
                     outcome,
                     finalization_ctx,
+                    ..
+                } = &slot.lock().state.phase
+                {
+                    break LoopExit::Settling {
+                        turn_id: invocation.turn_id.clone(),
+                        generation: *s_gen,
+                        reason: reason.clone(),
+                        outcome: *outcome,
+                        finalization_ctx: finalization_ctx.clone(),
+                        acp_already_ended: false,
+                    };
+                }
+
+                {
+                    let guard = slot.lock();
+                    if guard.state.is_cancelling() && cancel_drain_deadline_ms.is_none() {
+                        let now_mono = self.deps.clock.now_monotonic_ms().as_u64();
+                        let drain_ms =
+                            u64::try_from(self.cancel_drain_timeout.as_millis()).unwrap_or(5_000);
+                        cancel_drain_deadline_ms = Some(now_mono.saturating_add(drain_ms));
+                    }
+                }
+
+                let next_perm_wait = {
+                    let guard = slot.lock();
+                    guard.state.earliest_permission_deadline_ms().map(|dl| {
+                        let now = self.deps.clock.now_epoch_ms().as_u64();
+                        Duration::from_millis(dl.saturating_sub(now))
+                    })
+                };
+                let next_cancel_wait = cancel_drain_deadline_ms.map(|dl| {
+                    let now_mono = self.deps.clock.now_monotonic_ms().as_u64();
+                    Duration::from_millis(dl.saturating_sub(now_mono))
+                });
+                let next_wait = match (next_perm_wait, next_cancel_wait) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                };
+
+                let sleep_fut = async {
+                    match next_wait {
+                        Some(d) => tokio::time::sleep(d).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                };
+                tokio::pin!(sleep_fut);
+
+                tokio::select! {
+                    _ = flush_ticker.tick() => {
+                        self.flush_text_thought(&sink, &turn_id, &assistant_id, &mut thought_buf, &mut text_buf).await;
+                    }
+                    _ = cancel_wake.notified() => {
+                        // Re-evaluates phase / cancel_drain_deadline_ms at top of loop.
+                    }
+                    _ = &mut sleep_fut => {
+                        let now_mono = self.deps.clock.now_monotonic_ms().as_u64();
+                        if let Some(dl) = cancel_drain_deadline_ms
+                            && now_mono >= dl
+                        {
+                            self.flush_text_thought(&sink, &turn_id, &assistant_id, &mut thought_buf, &mut text_buf).await;
+                            let actions = self.step_slot(
+                                slot,
+                                session_id,
+                                KernelEvent::CancelDrainTimedOut { generation },
+                                "cancel_drain_timeout",
+                            );
+                            if let Some(KernelAction::BeginSettling { turn_id: tid, generation: g, reason, outcome, finalization_ctx }) =
+                                actions.into_iter().find(|a| matches!(a, KernelAction::BeginSettling { .. }))
+                            {
+                                break LoopExit::Settling {
+                                    turn_id: tid,
+                                    generation: g,
+                                    reason,
+                                    outcome,
+                                    finalization_ctx,
+                                    acp_already_ended: true,
+                                };
+                            }
+                            continue;
+                        }
+                        let now_ms = self.deps.clock.now_epoch_ms().as_u64();
+                        let actions = self.step_slot(
+                            slot,
+                            session_id,
+                            KernelEvent::AdvanceClock { now_ms },
+                            "permission_timeout_tick",
+                        );
+                        if !actions.is_empty() {
+                            self.flush_text_thought(&sink, &turn_id, &assistant_id, &mut thought_buf, &mut text_buf).await;
+                            let port_opt = slot.lock().warm.as_ref().map(|w| Arc::clone(&w.port));
+                            for action in actions {
+                                self.execute_running_action(
+                                    workspace_id,
+                                    session_id,
+                                    &assistant_id,
+                                    slot,
+                                    &sink,
+                                    port_opt.as_ref(),
+                                    action,
+                                    &mut text_buf,
+                                    &mut thought_buf,
+                                ).await;
+                            }
+                        }
+                    }
+                    maybe_ev = ev_rx.recv() => {
+                        let Some(ev) = maybe_ev else {
+                            self.flush_text_thought(&sink, &turn_id, &assistant_id, &mut thought_buf, &mut text_buf).await;
+                            self.drop_warm_agent(slot).await;
+                            let actions = self.step_slot(
+                                slot,
+                                session_id,
+                                KernelEvent::AgentCrashed {
+                                    generation,
+                                    code: "ACP event channel closed unexpectedly".to_string(),
+                                },
+                                "acp_channel_closed",
+                            );
+                            if let Some(KernelAction::BeginSettling { turn_id: tid, generation: g, reason, outcome, finalization_ctx }) =
+                                actions.into_iter().find(|a| matches!(a, KernelAction::BeginSettling { .. }))
+                            {
+                                break LoopExit::Settling {
+                                    turn_id: tid,
+                                    generation: g,
+                                    reason,
+                                    outcome,
+                                    finalization_ctx,
+                                    acp_already_ended: true,
+                                };
+                            }
+                            break LoopExit::FailedNoRetry;
+                        };
+
+                        let now_ms = self.deps.clock.now_epoch_ms().as_u64();
+                        let mut exit_decision: Option<LoopExit> = None;
+                        let mut pending_events = VecDeque::new();
+                        match ev {
+                            AcpInboundEvent::MessageChunk { text } => {
+                                if !thought_buf.is_empty() {
+                                    self.flush_text_thought(&sink, &turn_id, &assistant_id, &mut thought_buf, &mut text_buf).await;
+                                }
+                                pending_events.push_back(KernelEvent::AgentOutputChunk {
+                                    generation,
+                                    text,
+                                    observed_at_ms: now_ms,
+                                });
+                            }
+                            AcpInboundEvent::ThoughtChunk { text } => {
+                                if !text_buf.is_empty() {
+                                    self.flush_text_thought(&sink, &turn_id, &assistant_id, &mut thought_buf, &mut text_buf).await;
+                                }
+                                pending_events.push_back(KernelEvent::AgentThoughtChunk {
+                                    generation,
+                                    text,
+                                    observed_at_ms: now_ms,
+                                });
+                            }
+                            AcpInboundEvent::ToolStatus { tool_call_id, title, status } => {
+                                self.flush_text_thought(&sink, &turn_id, &assistant_id, &mut thought_buf, &mut text_buf).await;
+                                pending_events.push_back(KernelEvent::AgentToolStatus {
+                                    generation,
+                                    tool_call_id,
+                                    title,
+                                    status,
+                                });
+                            }
+                            AcpInboundEvent::ToolCallDetail { tool_call_id, title, status, kind, raw_input, raw_output, content, meta, locations, tool_name } => {
+                                self.flush_text_thought(&sink, &turn_id, &assistant_id, &mut thought_buf, &mut text_buf).await;
+                                pending_events.push_back(KernelEvent::AgentToolCallDetail {
+                                    generation,
+                                    tool_call_id,
+                                    title,
+                                    status,
+                                    kind,
+                                    raw_input,
+                                    raw_output,
+                                    content,
+                                    meta,
+                                    locations,
+                                    tool_name,
+                                    observed_at_ms: now_ms,
+                                });
+                            }
+                            AcpInboundEvent::PlanUpdated { entries } => {
+                                self.flush_text_thought(&sink, &turn_id, &assistant_id, &mut thought_buf, &mut text_buf).await;
+                                pending_events.push_back(KernelEvent::AgentPlanUpdated {
+                                    generation,
+                                    entries,
+                                    observed_at_ms: now_ms,
+                                });
+                            }
+                            AcpInboundEvent::PermissionRequest { request_id, tool_call_id, title } => {
+                                self.handle_inbound_permission(
+                                    workspace_id,
+                                    session_id,
+                                    generation,
+                                    &turn_id,
+                                    &assistant_id,
+                                    request_id,
+                                    tool_call_id,
+                                    title,
+                                    Vec::new(),
+                                    slot,
+                                    &sink,
+                                    &mut text_buf,
+                                    &mut thought_buf,
+                                )
+                                .await;
+                                continue;
+                            }
+                            AcpInboundEvent::PermissionOptions { request_id, tool_call_id, title, options } => {
+                                self.handle_inbound_permission(
+                                    workspace_id,
+                                    session_id,
+                                    generation,
+                                    &turn_id,
+                                    &assistant_id,
+                                    request_id,
+                                    tool_call_id,
+                                    title,
+                                    options,
+                                    slot,
+                                    &sink,
+                                    &mut text_buf,
+                                    &mut thought_buf,
+                                )
+                                .await;
+                                continue;
+                            }
+                            AcpInboundEvent::SessionActivity { activity } => {
+                                let native = map_native_activity(activity);
+                                pending_events.push_back(KernelEvent::AgentNativeActivityUpdated {
+                                    generation,
+                                    activity: native,
+                                });
+                            }
+                            AcpInboundEvent::AvailableCommandsUpdated { commands } => {
+                                pending_events.push_back(KernelEvent::AgentAvailableCommandsUpdated {
+                                    generation,
+                                    commands: Value::Array(commands),
+                                });
+                            }
+                            AcpInboundEvent::ConfigOptionsUpdated { config_options } => {
+                                pending_events.push_back(KernelEvent::AgentConfigOptionsUpdated {
+                                    generation,
+                                    config_options: Value::Array(config_options),
+                                });
+                            }
+                            AcpInboundEvent::PromptFinished { stop_reason } => {
+                                self.flush_text_thought(&sink, &turn_id, &assistant_id, &mut thought_buf, &mut text_buf).await;
+                                let already_cancelling = slot.lock().state.is_cancelling();
+                                if stop_reason == "cancelled" && !already_cancelling {
+                                    pending_events.push_back(KernelEvent::CancelRequested {
+                                        pause_inbox: false,
+                                        marker: None,
+                                    });
+                                }
+                                pending_events.push_back(KernelEvent::AgentPromptFinished { generation });
+                            }
+                            AcpInboundEvent::PromptFailed { message, failure } => {
+                                self.flush_text_thought(&sink, &turn_id, &assistant_id, &mut thought_buf, &mut text_buf).await;
+                                let (can_retry, already_cancelling) = {
+                                    let guard = slot.lock();
+                                    let retry = matches!(
+                                        &guard.state.phase,
+                                        SessionPhase::Running(r) if r.can_retry_stale_acp_before_events(workspace_encrypted)
+                                    );
+                                    (retry, guard.state.is_cancelling())
+                                };
+                                let (_, events) = prompt_failure_kernel_events(
+                                    failure.as_ref(),
+                                    &message,
+                                    can_retry,
+                                    already_cancelling,
+                                    generation,
+                                    &workspace_id.0,
+                                    session_id,
+                                    "loro_runner.acp_prompt_failed",
+                                );
+                                pending_events.extend(events);
+                            }
+                            AcpInboundEvent::ProcessExited { exit_code, prompt_was_in_flight } => {
+                                self.flush_text_thought(&sink, &turn_id, &assistant_id, &mut thought_buf, &mut text_buf).await;
+                                if let Some(w) = slot.lock().warm.as_ref() {
+                                    w.exited.store(true, Ordering::SeqCst);
+                                }
+                                let (can_retry, is_cancelling) = {
+                                    let guard = slot.lock();
+                                    let retry = matches!(
+                                        &guard.state.phase,
+                                        SessionPhase::Running(r) if r.can_retry_stale_acp_before_events(workspace_encrypted)
+                                    );
+                                    (retry, guard.state.is_cancelling())
+                                };
+                                if prompt_was_in_flight && can_retry {
+                                    pending_events.push_back(KernelEvent::AgentDisconnectedBeforeEvents { generation });
+                                } else if is_cancelling || !prompt_was_in_flight {
+                                    pending_events.push_back(KernelEvent::AgentPromptFinished { generation });
+                                } else {
+                                    pending_events.push_back(KernelEvent::AgentCrashed {
+                                        generation,
+                                        code: format!("ACP process exited unexpectedly (code: {exit_code:?})"),
+                                    });
+                                }
+                            }
+                        }
+
+                        let port_opt = slot.lock().warm.as_ref().map(|w| Arc::clone(&w.port));
+                        while let Some(ke) = pending_events.pop_front() {
+                            let stage = match &ke {
+                                KernelEvent::AgentPromptFinished { .. } => "prompt_finished",
+                                KernelEvent::AgentCrashed { .. } => "agent_crashed",
+                                KernelEvent::AgentDisconnectedBeforeEvents { .. } => "disconnected_pre_event",
+                                KernelEvent::AgentNativeActivityUpdated { .. } => "native_activity",
+                                _ => "acp_event",
+                            };
+                            let actions = self.step_slot(slot, session_id, ke, stage);
+                            let mut retry_actions = Vec::new();
+                            for action in actions {
+                                match action {
+                                    KernelAction::BeginSettling {
+                                        turn_id: tid,
+                                        generation: g,
+                                        reason,
+                                        outcome,
+                                        finalization_ctx,
+                                    } => {
+                                        exit_decision = Some(LoopExit::Settling {
+                                            turn_id: tid,
+                                            generation: g,
+                                            reason,
+                                            outcome,
+                                            finalization_ctx,
+                                            acp_already_ended: true,
+                                        });
+                                    }
+                                    act @ KernelAction::PrepareNewAgent { .. } => {
+                                        retry_actions.push(act);
+                                    }
+                                    other => {
+                                        self.execute_running_action(
+                                            workspace_id,
+                                            session_id,
+                                            &assistant_id,
+                                            slot,
+                                            &sink,
+                                            port_opt.as_ref(),
+                                            other,
+                                            &mut text_buf,
+                                            &mut thought_buf,
+                                        ).await;
+                                    }
+                                }
+                            }
+                            if !retry_actions.is_empty() && exit_decision.is_none() {
+                                exit_decision = Some(LoopExit::RetryPrepare(retry_actions));
+                            }
+                        }
+
+                        if let Some(exit) = exit_decision {
+                            break exit;
+                        }
+                    }
+                }
+            };
+
+            drop(ev_rx);
+            self.flush_text_thought(
+                &sink,
+                &turn_id,
+                &assistant_id,
+                &mut thought_buf,
+                &mut text_buf,
+            )
+            .await;
+
+            match loop_exit {
+                LoopExit::RetryPrepare(retry_actions) => {
+                    self.drop_warm_agent(slot).await;
+                    actions.extend(retry_actions);
+                    continue 'turn_exec;
+                }
+                LoopExit::FailedNoRetry => {
+                    self.drop_warm_agent(slot).await;
+                    self.finish_simple_failure(
+                        &turn_id,
+                        &assistant_id,
+                        "ACP disconnected before responding",
+                        slot,
+                        &sink,
+                    )
+                    .await;
+                    break 'turn_exec;
+                }
+                LoopExit::Settling {
+                    turn_id: settle_tid,
+                    generation: settle_gen,
+                    reason,
+                    outcome,
+                    finalization_ctx,
+                    acp_already_ended,
                 } => {
+                    if settle_tid != turn_id && matches!(reason, TurnTerminalReason::Completed) {
+                        sink.persist_user_turn_outcome(&turn_id, "handled", false)
+                            .await;
+                    }
                     let err_text = match &reason {
                         TurnTerminalReason::AgentFailed { code } => Some(code.clone()),
                         _ => None,
@@ -1653,472 +2252,24 @@ impl LoroSessionRunner {
                         session_id,
                         &settle_tid,
                         &assistant_id,
-                        generation,
+                        settle_gen,
                         reason,
                         outcome,
                         finalization_ctx,
                         err_text,
-                        Some(cwd.clone()),
+                        Some(cwd),
                         slot,
                         &sink,
-                        true,
+                        acp_already_ended,
                     )
                     .await;
-                    return;
-                }
-                KernelAction::PersistEarlyCancelOutcome { turn_id: tid, .. } => {
-                    sink.persist_user_turn_outcome(&tid, "canceled", false)
-                        .await;
-                }
-                _ => {}
-            }
-        }
-
-        if !prepared_ready {
-            return;
-        }
-        let Some(generation) = active_gen else {
-            return;
-        };
-        let Some(events_rx_arc) = active_events_rx else {
-            return;
-        };
-
-        let mut text_buf = String::new();
-        let mut thought_buf = String::new();
-        let mut flush_ticker = tokio::time::interval(STREAM_FLUSH_INTERVAL);
-        flush_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
-        let cancel_wake = slot.lock().drain_wake.clone();
-        let mut cancel_drain_deadline_ms: Option<u64> = None;
-
-        enum LoopExit {
-            Settling {
-                turn_id: String,
-                generation: Generation,
-                reason: TurnTerminalReason,
-                outcome: TurnOutcome,
-                finalization_ctx: FinalizationContext,
-                acp_already_ended: bool,
-            },
-            RetryPrepare,
-        }
-
-        let mut ev_rx = events_rx_arc.lock().await;
-        let loop_exit = loop {
-            if let SessionPhase::Settling {
-                invocation,
-                generation: s_gen,
-                reason,
-                outcome,
-                finalization_ctx,
-                ..
-            } = &slot.lock().state.phase
-            {
-                break LoopExit::Settling {
-                    turn_id: invocation.turn_id.clone(),
-                    generation: *s_gen,
-                    reason: reason.clone(),
-                    outcome: *outcome,
-                    finalization_ctx: finalization_ctx.clone(),
-                    acp_already_ended: false,
-                };
-            }
-
-            {
-                let guard = slot.lock();
-                if guard.state.is_cancelling() && cancel_drain_deadline_ms.is_none() {
-                    let now_mono = self.deps.clock.now_monotonic_ms().as_u64();
-                    let drain_ms =
-                        u64::try_from(self.cancel_drain_timeout.as_millis()).unwrap_or(5_000);
-                    cancel_drain_deadline_ms = Some(now_mono.saturating_add(drain_ms));
-                }
-            }
-
-            let next_perm_wait = {
-                let guard = slot.lock();
-                guard.state.earliest_permission_deadline_ms().map(|dl| {
-                    let now = self.deps.clock.now_epoch_ms().as_u64();
-                    Duration::from_millis(dl.saturating_sub(now))
-                })
-            };
-            let next_cancel_wait = cancel_drain_deadline_ms.map(|dl| {
-                let now_mono = self.deps.clock.now_monotonic_ms().as_u64();
-                Duration::from_millis(dl.saturating_sub(now_mono))
-            });
-            let next_wait = match (next_perm_wait, next_cancel_wait) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (Some(a), None) => Some(a),
-                (None, Some(b)) => Some(b),
-                (None, None) => None,
-            };
-
-            let sleep_fut = async {
-                match next_wait {
-                    Some(d) => tokio::time::sleep(d).await,
-                    None => std::future::pending::<()>().await,
-                }
-            };
-            tokio::pin!(sleep_fut);
-
-            tokio::select! {
-                _ = flush_ticker.tick() => {
-                    self.flush_text_thought(&sink, &turn_id, &assistant_id, &mut thought_buf, &mut text_buf).await;
-                }
-                _ = cancel_wake.notified() => {
-                    // Re-evaluates phase / cancel_drain_deadline_ms at top of loop.
-                }
-                _ = &mut sleep_fut => {
-                    let now_mono = self.deps.clock.now_monotonic_ms().as_u64();
-                    if let Some(dl) = cancel_drain_deadline_ms
-                        && now_mono >= dl
-                    {
-                        self.flush_text_thought(&sink, &turn_id, &assistant_id, &mut thought_buf, &mut text_buf).await;
-                        let actions = self.step_slot(
-                            slot,
-                            session_id,
-                            KernelEvent::CancelDrainTimedOut { generation },
-                            "cancel_drain_timeout",
-                        );
-                        if let Some(KernelAction::BeginSettling { turn_id: tid, generation: g, reason, outcome, finalization_ctx }) =
-                            actions.into_iter().find(|a| matches!(a, KernelAction::BeginSettling { .. }))
-                        {
-                            break LoopExit::Settling {
-                                turn_id: tid,
-                                generation: g,
-                                reason,
-                                outcome,
-                                finalization_ctx,
-                                acp_already_ended: true,
-                            };
-                        }
-                        continue;
-                    }
-                    let now_ms = self.deps.clock.now_epoch_ms().as_u64();
-                    let actions = self.step_slot(
-                        slot,
-                        session_id,
-                        KernelEvent::AdvanceClock { now_ms },
-                        "permission_timeout_tick",
+                    self.spawn_idle_pump_if_warm(
+                        workspace_id.clone(),
+                        session_id.to_string(),
+                        Arc::clone(slot),
                     );
-                    if !actions.is_empty() {
-                        self.flush_text_thought(&sink, &turn_id, &assistant_id, &mut thought_buf, &mut text_buf).await;
-                        let port_opt = slot.lock().warm.as_ref().map(|w| Arc::clone(&w.port));
-                        for action in actions {
-                            self.execute_running_action(
-                                workspace_id,
-                                session_id,
-                                &assistant_id,
-                                slot,
-                                &sink,
-                                port_opt.as_ref(),
-                                action,
-                                &mut text_buf,
-                                &mut thought_buf,
-                            ).await;
-                        }
-                    }
+                    break 'turn_exec;
                 }
-                maybe_ev = ev_rx.recv() => {
-                    let Some(ev) = maybe_ev else {
-                        self.flush_text_thought(&sink, &turn_id, &assistant_id, &mut thought_buf, &mut text_buf).await;
-                        self.drop_warm_agent(slot).await;
-                        let actions = self.step_slot(
-                            slot,
-                            session_id,
-                            KernelEvent::AgentCrashed {
-                                generation,
-                                code: "ACP event channel closed unexpectedly".to_string(),
-                            },
-                            "acp_channel_closed",
-                        );
-                        if let Some(KernelAction::BeginSettling { turn_id: tid, generation: g, reason, outcome, finalization_ctx }) =
-                            actions.into_iter().find(|a| matches!(a, KernelAction::BeginSettling { .. }))
-                        {
-                            break LoopExit::Settling {
-                                turn_id: tid,
-                                generation: g,
-                                reason,
-                                outcome,
-                                finalization_ctx,
-                                acp_already_ended: true,
-                            };
-                        }
-                        break LoopExit::RetryPrepare;
-                    };
-
-                    let now_ms = self.deps.clock.now_epoch_ms().as_u64();
-                    let mut exit_decision: Option<LoopExit> = None;
-                    let mut pending_events = VecDeque::new();
-                    match ev {
-                        AcpInboundEvent::MessageChunk { text } => {
-                            if !thought_buf.is_empty() {
-                                self.flush_text_thought(&sink, &turn_id, &assistant_id, &mut thought_buf, &mut text_buf).await;
-                            }
-                            pending_events.push_back(KernelEvent::AgentOutputChunk {
-                                generation,
-                                text,
-                                observed_at_ms: now_ms,
-                            });
-                        }
-                        AcpInboundEvent::ThoughtChunk { text } => {
-                            if !text_buf.is_empty() {
-                                self.flush_text_thought(&sink, &turn_id, &assistant_id, &mut thought_buf, &mut text_buf).await;
-                            }
-                            pending_events.push_back(KernelEvent::AgentThoughtChunk {
-                                generation,
-                                text,
-                                observed_at_ms: now_ms,
-                            });
-                        }
-                        AcpInboundEvent::ToolStatus { tool_call_id, title, status } => {
-                            self.flush_text_thought(&sink, &turn_id, &assistant_id, &mut thought_buf, &mut text_buf).await;
-                            pending_events.push_back(KernelEvent::AgentToolStatus {
-                                generation,
-                                tool_call_id,
-                                title,
-                                status,
-                            });
-                        }
-                        AcpInboundEvent::ToolCallDetail { tool_call_id, title, status, kind, raw_input, raw_output, content, meta, locations, tool_name } => {
-                            self.flush_text_thought(&sink, &turn_id, &assistant_id, &mut thought_buf, &mut text_buf).await;
-                            pending_events.push_back(KernelEvent::AgentToolCallDetail {
-                                generation,
-                                tool_call_id,
-                                title,
-                                status,
-                                kind,
-                                raw_input,
-                                raw_output,
-                                content,
-                                meta,
-                                locations,
-                                tool_name,
-                                observed_at_ms: now_ms,
-                            });
-                        }
-                        AcpInboundEvent::PlanUpdated { entries } => {
-                            self.flush_text_thought(&sink, &turn_id, &assistant_id, &mut thought_buf, &mut text_buf).await;
-                            pending_events.push_back(KernelEvent::AgentPlanUpdated {
-                                generation,
-                                entries,
-                                observed_at_ms: now_ms,
-                            });
-                        }
-                        AcpInboundEvent::PermissionRequest { request_id, tool_call_id, title } => {
-                            self.handle_inbound_permission(
-                                workspace_id,
-                                session_id,
-                                generation,
-                                &turn_id,
-                                &assistant_id,
-                                request_id,
-                                tool_call_id,
-                                title,
-                                Vec::new(),
-                                slot,
-                                &sink,
-                                &mut text_buf,
-                                &mut thought_buf,
-                            )
-                            .await;
-                            continue;
-                        }
-                        AcpInboundEvent::PermissionOptions { request_id, tool_call_id, title, options } => {
-                            self.handle_inbound_permission(
-                                workspace_id,
-                                session_id,
-                                generation,
-                                &turn_id,
-                                &assistant_id,
-                                request_id,
-                                tool_call_id,
-                                title,
-                                options,
-                                slot,
-                                &sink,
-                                &mut text_buf,
-                                &mut thought_buf,
-                            )
-                            .await;
-                            continue;
-                        }
-                        AcpInboundEvent::SessionActivity { activity } => {
-                            let native = map_native_activity(activity);
-                            pending_events.push_back(KernelEvent::AgentNativeActivityUpdated {
-                                generation,
-                                activity: native,
-                            });
-                        }
-                        AcpInboundEvent::PromptFinished { stop_reason } => {
-                            self.flush_text_thought(&sink, &turn_id, &assistant_id, &mut thought_buf, &mut text_buf).await;
-                            let already_cancelling = slot.lock().state.is_cancelling();
-                            if stop_reason == "cancelled" && !already_cancelling {
-                                pending_events.push_back(KernelEvent::CancelRequested {
-                                    pause_inbox: false,
-                                    marker: None,
-                                });
-                            }
-                            pending_events.push_back(KernelEvent::AgentPromptFinished { generation });
-                        }
-                        AcpInboundEvent::PromptFailed { message, failure } => {
-                            self.flush_text_thought(&sink, &turn_id, &assistant_id, &mut thought_buf, &mut text_buf).await;
-                            let (can_retry, already_cancelling) = {
-                                let guard = slot.lock();
-                                let retry = matches!(
-                                    &guard.state.phase,
-                                    SessionPhase::Running(r) if r.can_retry_stale_acp_before_events(workspace_encrypted)
-                                );
-                                (retry, guard.state.is_cancelling())
-                            };
-                            let (_, events) = prompt_failure_kernel_events(
-                                failure.as_ref(),
-                                &message,
-                                can_retry,
-                                already_cancelling,
-                                generation,
-                                &workspace_id.0,
-                                session_id,
-                                "loro_runner.acp_prompt_failed",
-                            );
-                            pending_events.extend(events);
-                        }
-                        AcpInboundEvent::ProcessExited { exit_code, prompt_was_in_flight } => {
-                            self.flush_text_thought(&sink, &turn_id, &assistant_id, &mut thought_buf, &mut text_buf).await;
-                            if let Some(w) = slot.lock().warm.as_ref() {
-                                w.exited.store(true, Ordering::SeqCst);
-                            }
-                            let (can_retry, is_cancelling) = {
-                                let guard = slot.lock();
-                                let retry = matches!(
-                                    &guard.state.phase,
-                                    SessionPhase::Running(r) if r.can_retry_stale_acp_before_events(workspace_encrypted)
-                                );
-                                (retry, guard.state.is_cancelling())
-                            };
-                            if prompt_was_in_flight && can_retry {
-                                pending_events.push_back(KernelEvent::AgentDisconnectedBeforeEvents { generation });
-                            } else if is_cancelling || !prompt_was_in_flight {
-                                pending_events.push_back(KernelEvent::AgentPromptFinished { generation });
-                            } else {
-                                pending_events.push_back(KernelEvent::AgentCrashed {
-                                    generation,
-                                    code: format!("ACP process exited unexpectedly (code: {exit_code:?})"),
-                                });
-                            }
-                        }
-                    }
-
-                    let port_opt = slot.lock().warm.as_ref().map(|w| Arc::clone(&w.port));
-                    while let Some(ke) = pending_events.pop_front() {
-                        let stage = match &ke {
-                            KernelEvent::AgentPromptFinished { .. } => "prompt_finished",
-                            KernelEvent::AgentCrashed { .. } => "agent_crashed",
-                            KernelEvent::AgentDisconnectedBeforeEvents { .. } => "disconnected_pre_event",
-                            KernelEvent::AgentNativeActivityUpdated { .. } => "native_activity",
-                            _ => "acp_event",
-                        };
-                        let actions = self.step_slot(slot, session_id, ke, stage);
-                        for action in actions {
-                            match action {
-                                KernelAction::BeginSettling {
-                                    turn_id: tid,
-                                    generation: g,
-                                    reason,
-                                    outcome,
-                                    finalization_ctx,
-                                } => {
-                                    exit_decision = Some(LoopExit::Settling {
-                                        turn_id: tid,
-                                        generation: g,
-                                        reason,
-                                        outcome,
-                                        finalization_ctx,
-                                        acp_already_ended: true,
-                                    });
-                                }
-                                KernelAction::PrepareNewAgent { .. } => {
-                                    exit_decision = Some(LoopExit::RetryPrepare);
-                                }
-                                other => {
-                                    self.execute_running_action(
-                                        workspace_id,
-                                        session_id,
-                                        &assistant_id,
-                                        slot,
-                                        &sink,
-                                        port_opt.as_ref(),
-                                        other,
-                                        &mut text_buf,
-                                        &mut thought_buf,
-                                    ).await;
-                                }
-                            }
-                        }
-                    }
-
-                    if let Some(exit) = exit_decision {
-                        break exit;
-                    }
-                }
-            }
-        };
-
-        drop(ev_rx);
-        self.flush_text_thought(
-            &sink,
-            &turn_id,
-            &assistant_id,
-            &mut thought_buf,
-            &mut text_buf,
-        )
-        .await;
-
-        match loop_exit {
-            LoopExit::RetryPrepare => {
-                self.drop_warm_agent(slot).await;
-                self.finish_simple_failure(
-                    &turn_id,
-                    &assistant_id,
-                    "ACP disconnected before responding",
-                    slot,
-                    &sink,
-                )
-                .await;
-            }
-            LoopExit::Settling {
-                turn_id: settle_tid,
-                generation: settle_gen,
-                reason,
-                outcome,
-                finalization_ctx,
-                acp_already_ended,
-            } => {
-                let err_text = match &reason {
-                    TurnTerminalReason::AgentFailed { code } => Some(code.clone()),
-                    _ => None,
-                };
-                self.run_settling(
-                    workspace_id,
-                    session_id,
-                    &settle_tid,
-                    &assistant_id,
-                    settle_gen,
-                    reason,
-                    outcome,
-                    finalization_ctx,
-                    err_text,
-                    Some(cwd),
-                    slot,
-                    &sink,
-                    acp_already_ended,
-                )
-                .await;
-                self.spawn_idle_pump_if_warm(
-                    workspace_id.clone(),
-                    session_id.to_string(),
-                    Arc::clone(slot),
-                );
             }
         }
     }
@@ -2211,38 +2362,18 @@ impl LoroSessionRunner {
                 ..
             } => {
                 let perm_meta = slot.lock().pending_perm_meta.remove(&request_id);
-                sink.resolve_permission_outcome(
+                cancel_pending_permission_sink(
+                    sink,
+                    workspace_id,
+                    session_id,
                     &turn_id,
                     assistant_id,
-                    &request_id,
-                    perm_meta.as_ref().map(|m| m.tool_call_id.as_str()),
-                    perm_meta.as_ref().map_or(&[][..], |m| m.options.as_slice()),
-                    None,
-                    true,
+                    request_id,
+                    perm_meta,
+                    port,
                     now_ms,
                 )
                 .await;
-                emit_parity_event(&ParityTraceEvent::PermissionResolved {
-                    workspace_id: workspace_id.0.clone(),
-                    session_id: session_id.to_string(),
-                    request_id: request_id.clone(),
-                    option_id: "cancelled".to_string(),
-                });
-                if let Some(p) = port {
-                    let p_owned = Arc::clone(p);
-                    if let Ok(res) = tokio::task::spawn_blocking(move || {
-                        p_owned.reply_permission(&PermissionDecision {
-                            request_id,
-                            selected_option_id: None,
-                            cancelled: true,
-                            notes: None,
-                        })
-                    })
-                    .await
-                    {
-                        res.log_warn_if_err("loro_runner.timeout_cancel_permission");
-                    }
-                }
             }
             KernelAction::PublishRunningPresence { reason } => {
                 self.publish_presence_for_reason(sink, slot, reason).await;
@@ -2320,19 +2451,7 @@ impl LoroSessionRunner {
         turn_id: &str,
         interrupted: bool,
     ) {
-        if interrupted {
-            sink.record_chat_failed_notice(
-                turn_id,
-                &format!("assistant-{turn_id}"),
-                &format!("native-work-interrupted-{turn_id}"),
-                "native_work_interrupted",
-                "Background agent work ended before returning to idle; result is unknown.",
-            )
-            .await;
-        } else {
-            let now_ms = self.deps.clock.now_epoch_ms().as_u64();
-            sink.publish_last_message_at(now_ms).await;
-        }
+        execute_native_completion_sink(sink, &self.deps.clock, turn_id, interrupted).await;
     }
 
     async fn publish_presence_for_reason(
@@ -2341,26 +2460,12 @@ impl LoroSessionRunner {
         slot: &Arc<Mutex<SessionSlot>>,
         reason: PresencePublishReason,
     ) {
-        let now_ms = self.deps.clock.now_epoch_ms().as_u64();
         let acp_sid = slot
             .lock()
             .warm
             .as_ref()
             .map(|w| w.port.acp_session_id().to_string());
-        let status = match reason {
-            PresencePublishReason::WaitingPermission => json!({ "type": "requestPermission" }),
-            PresencePublishReason::TurnStarted
-            | PresencePublishReason::StaleAcpRecovery
-            | PresencePublishReason::LateStreamActivity
-            | PresencePublishReason::NativeWorkRunning => json!({ "type": "running" }),
-        };
-        sink.set_meta_status(
-            status.clone(),
-            Some(status),
-            acp_sid.as_deref(),
-            Some(now_ms),
-        )
-        .await;
+        publish_running_presence_sink(sink, &self.deps.clock, acp_sid.as_deref(), reason).await;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2545,12 +2650,7 @@ impl LoroSessionRunner {
         slot: &Arc<Mutex<SessionSlot>>,
         sink: &LoroHistorySink,
     ) {
-        let now_ms = self.deps.clock.now_epoch_ms().as_u64();
-        sink.persist_user_turn_outcome(turn_id, "failed", true)
-            .await;
-        sink.end_assistant_turn(turn_id, assistant_id, now_ms, Some(msg.to_string()))
-            .await;
-        sink.set_idle_meta_and_presence(now_ms, true).await;
+        finish_loro_simple_failure(sink, &self.deps.clock, turn_id, assistant_id, msg).await;
         slot.lock().resolve_cancel_waiters();
     }
 
@@ -2562,16 +2662,7 @@ impl LoroSessionRunner {
         thought_buf: &mut String,
         text_buf: &mut String,
     ) {
-        if !thought_buf.is_empty() {
-            let chunk = std::mem::take(thought_buf);
-            sink.append_assistant_thought(turn_id, assistant_id, &chunk)
-                .await;
-        }
-        if !text_buf.is_empty() {
-            let chunk = std::mem::take(text_buf);
-            sink.append_assistant_text(turn_id, assistant_id, &chunk)
-                .await;
-        }
+        flush_text_thought_buffers(sink, turn_id, assistant_id, thought_buf, text_buf).await;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2650,7 +2741,7 @@ impl LoroSessionRunner {
         Ok(WarmAgentHandle {
             agent_instance_id: instance_id,
             adapter_id: fingerprint.to_string(),
-            mcp_selection_digest: String::new(),
+            mcp_selection_digest: "default".to_string(),
             owner_user_id: requester_uid,
             advertises_session_activity: true,
         })
@@ -2726,6 +2817,18 @@ impl LoroSessionRunner {
                                 KernelEvent::AgentNativeActivityUpdated {
                                     generation,
                                     activity: map_native_activity(activity),
+                                }
+                            }
+                            AcpInboundEvent::AvailableCommandsUpdated { commands } => {
+                                KernelEvent::AgentAvailableCommandsUpdated {
+                                    generation,
+                                    commands: Value::Array(commands),
+                                }
+                            }
+                            AcpInboundEvent::ConfigOptionsUpdated { config_options } => {
+                                KernelEvent::AgentConfigOptionsUpdated {
+                                    generation,
+                                    config_options: Value::Array(config_options),
                                 }
                             }
                             AcpInboundEvent::ProcessExited { exit_code, .. } => {
@@ -2867,90 +2970,5 @@ impl LoroSessionRunner {
             p.stop_notify.notify_one();
             drop(p.join.await);
         }
-    }
-
-    async fn apply_turn_config_options(
-        &self,
-        port: &Arc<dyn AcpSessionPort>,
-        turn: &LoroPendingUserTurn,
-    ) {
-        let port_for_cfg = Arc::clone(port);
-        let model_opt = turn.model_id.clone();
-        let mode_opt = turn.mode_id.clone();
-        let extra_opts = turn.config_option_values.clone();
-        tokio::task::spawn_blocking(move || {
-            if let Some(model_id) = model_opt
-                && !model_id.trim().is_empty()
-            {
-                port_for_cfg
-                    .set_config_option("model", &json!(model_id))
-                    .log_debug_if_err("loro_runner.set_model_option");
-            }
-            if let Some(mode_id) = mode_opt
-                && !mode_id.trim().is_empty()
-            {
-                port_for_cfg
-                    .set_config_option("mode", &json!(mode_id))
-                    .log_debug_if_err("loro_runner.set_mode_option");
-            }
-            for (k, v) in extra_opts {
-                if k == "model" || k == "mode" {
-                    continue;
-                }
-                port_for_cfg
-                    .set_config_option(&k, &v)
-                    .log_debug_if_err("loro_runner.set_config_option");
-            }
-        })
-        .await
-        .log_warn_if_err("loro_runner.apply_config_options_join");
-    }
-}
-
-fn map_native_activity(activity: AcpNativeActivity) -> NativeSessionActivity {
-    match activity {
-        AcpNativeActivity::Idle => NativeSessionActivity::Idle,
-        AcpNativeActivity::Running => NativeSessionActivity::Running,
-        AcpNativeActivity::Background => NativeSessionActivity::Background,
-    }
-}
-
-struct DiffCaptureScopeFallback;
-
-impl DiffCaptureScopeFallback {
-    fn default_scope() -> lody_ports::DiffCaptureScope {
-        lody_ports::DiffCaptureScope::UncommittedOnly
-    }
-}
-
-trait DrainAllPermMeta {
-    fn drain_all_keys(&mut self) -> Vec<(String, Option<PendingPermMeta>)>;
-}
-
-impl DrainAllPermMeta for BTreeMap<String, PendingPermMeta> {
-    fn drain_all_keys(&mut self) -> Vec<(String, Option<PendingPermMeta>)> {
-        let keys: Vec<String> = self.keys().cloned().collect();
-        let mut out = Vec::with_capacity(keys.len());
-        for k in keys {
-            let meta = self.remove(&k);
-            out.push((k, meta));
-        }
-        out
-    }
-}
-
-fn settle_gen_or(default: Generation, phase: &SessionPhase) -> Generation {
-    match phase {
-        SessionPhase::Settling { generation, .. } => *generation,
-        _ => default,
-    }
-}
-
-fn active_turn_id(state: &SessionState) -> Option<&str> {
-    match &state.phase {
-        SessionPhase::Preparing { invocation, .. } => Some(&invocation.turn_id),
-        SessionPhase::Running(r) => Some(&r.invocation.turn_id),
-        SessionPhase::Settling { invocation, .. } => Some(&invocation.turn_id),
-        SessionPhase::Idle { .. } | SessionPhase::Archived => None,
     }
 }

@@ -1,0 +1,458 @@
+import assert from 'node:assert/strict';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import test from 'node:test';
+import {
+  Flock,
+  LoroDoc,
+  REPO_ROOT,
+  appendSessionUserTurn,
+  createGitFixtureRepo,
+  getFreePort,
+  getParityTarget,
+  resolveRustBinary,
+  sleep,
+  startDaemon,
+  waitUntil,
+} from './harness.mts';
+import { startFakeCloudServer } from './fake-cloud.mts';
+
+const streamsLoro = await import(
+  path.join(REPO_ROOT, 'apps/cli/node_modules/@loro-dev/streams-crdt/dist/loro.js')
+);
+const streamsFlock = await import(
+  path.join(REPO_ROOT, 'apps/cli/node_modules/@loro-dev/streams-crdt/dist/flock.js')
+);
+const LoroStreamsCrdt = streamsLoro.StreamsCrdt;
+const createLoroDocAdapter = streamsLoro.createLoroDocAdapter;
+const FlockStreamsCrdt = streamsFlock.StreamsCrdt;
+const createFlockAdapter = streamsFlock.createFlockAdapter;
+
+function resolveRrBinary(): { bin: string | null; explicitMissing: string | null } {
+  const explicit = process.env.LODY_RR_BIN?.trim();
+  if (explicit) {
+    return fs.existsSync(explicit)
+      ? { bin: explicit, explicitMissing: null }
+      : { bin: null, explicitMissing: explicit };
+  }
+  const probe = spawnSync('which', ['rr'], { encoding: 'utf8' });
+  const candidate = probe.status === 0 ? probe.stdout.trim() : '';
+  if (candidate && fs.existsSync(candidate)) {
+    return { bin: candidate, explicitMissing: null };
+  }
+  return { bin: null, explicitMissing: null };
+}
+
+function readDaemonDoctorJson(dataDir: string, homeDir: string, platform: 'local' | 'cloud'): any {
+  const rustLody = resolveRustBinary('lody');
+  const out = execFileSync(rustLody, ['doctor', '--daemon', '--json'], {
+    cwd: REPO_ROOT,
+    env: {
+      PATH: process.env.PATH ?? '',
+      HOME: homeDir,
+      LODY_DATA_DIR: dataDir,
+      LODY_PLATFORM: platform,
+    },
+    encoding: 'utf8',
+  });
+  return JSON.parse(out);
+}
+
+test('09.1 Selfhost local Riverrun (rr) + control proxy + scripted ACP + 401 refresh + doctor + clean shutdown', async (t) => {
+  const { bin: rrBin, explicitMissing } = resolveRrBinary();
+  if (explicitMissing) {
+    assert.fail(`LODY_RR_BIN does not exist: ${explicitMissing}`);
+  }
+  if (!rrBin) {
+    t.skip('LODY_RR_BIN is unset and rr is not on PATH; skipping live Riverrun selfhost sub-block');
+    return;
+  }
+
+  const target = getParityTarget();
+  const scriptedAcpBin = resolveRustBinary('lody-scripted-acp');
+  assert.ok(fs.existsSync(scriptedAcpBin), `lody-scripted-acp missing at ${scriptedAcpBin}`);
+
+  const rrPort = await getFreePort();
+  const rrOrigin = `http://127.0.0.1:${rrPort}`;
+  let rrStdout = '';
+  let rrStderr = '';
+  const rrChild = spawn(rrBin, ['serve', '-l', `127.0.0.1:${rrPort}`], {
+    cwd: REPO_ROOT,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  rrChild.stdout?.on('data', (d) => {
+    rrStdout += d.toString('utf8');
+  });
+  rrChild.stderr?.on('data', (d) => {
+    rrStderr += d.toString('utf8');
+  });
+
+  const wsId = `ws-rr-${crypto.randomUUID().slice(0, 8)}`;
+  const userId = 'u-rr-owner';
+  const machineId = crypto.randomUUID();
+  const cliToken = 'rr-cli-tok-1';
+  let armOne401 = false;
+  let rejected401Count = 0;
+
+  let fakeCloud: Awaited<ReturnType<typeof startFakeCloudServer>> | null = null;
+  let daemon: Awaited<ReturnType<typeof startDaemon>> | null = null;
+  let remoteMetaCrdt: any = null;
+  let remoteMfCrdt: any = null;
+  let remoteSessCrdt: any = null;
+  let preservedTmpRoot: string | null = null;
+
+  try {
+    await waitUntil(
+      async () => {
+        try {
+          const res = await fetch(`${rrOrigin}/readyz/node`);
+          return res.status === 200;
+        } catch {
+          return false;
+        }
+      },
+      'rr /readyz/node',
+      15_000,
+      50
+    );
+
+    fakeCloud = await startFakeCloudServer({
+      workspaceId: wsId,
+      userId,
+      cliToken,
+      durableStreamsUpstreamUrl: rrOrigin,
+      onAuthorizeDsRequest: ({ authorization }) => {
+        if (armOne401 && authorization === 'Bearer parity-cloud-streams-token') {
+          armOne401 = false;
+          rejected401Count += 1;
+          return 'unauthorized';
+        }
+        return 'allow';
+      },
+    });
+
+    const remoteAuth = async () => 'remote-test-token';
+    const ensureRrStream = async (streamUrl: string) => {
+      const resp = await fetch(streamUrl, {
+        method: 'PUT',
+        headers: {
+          'content-type': 'application/octet-stream',
+          authorization: 'Bearer remote-test-token',
+        },
+      });
+      assert.ok(
+        resp.status === 200 || resp.status === 201 || resp.status === 409,
+        `PUT ${streamUrl} failed: ${resp.status}`
+      );
+    };
+    const remoteMetaFlock = new Flock('remote-rr-meta');
+    const remoteMetaUrl = `${fakeCloud.baseUrl}/ds/lody/${encodeURIComponent(`${wsId}:meta`)}`;
+    await ensureRrStream(remoteMetaUrl);
+    remoteMetaCrdt = new FlockStreamsCrdt({
+      streamUrl: remoteMetaUrl,
+      adapter: createFlockAdapter(remoteMetaFlock),
+      auth: remoteAuth,
+    });
+    await remoteMetaCrdt.join();
+    const machineRoomId = `machine-${machineId}`;
+    remoteMetaFlock.set(['e', machineRoomId], true);
+    remoteMetaFlock.set(['m', machineRoomId, 'id'], machineId);
+    remoteMetaFlock.set(['m', machineRoomId, 'name'], 'SelfhostRrMachine');
+    remoteMetaFlock.set(['m', machineRoomId, 'userId'], userId);
+    await remoteMetaCrdt.syncBarrier?.();
+
+    daemon = await startDaemon({
+      target,
+      platform: 'cloud',
+      extraEnv: {
+        LODY_AUTH_URL: fakeCloud.baseUrl,
+        LODY_AUTH_SITE_URL: fakeCloud.baseUrl,
+        LODY_SERVER_URL: fakeCloud.baseUrl,
+        LODY_LORO_STREAMS_WS_ENABLED: 'false',
+      },
+      beforeStart: ({ dataDir }) => {
+        fs.writeFileSync(path.join(dataDir, 'machine-id'), `${machineId}\n`);
+        fs.writeFileSync(
+          path.join(dataDir, 'credentials.json'),
+          JSON.stringify({
+            version: 3,
+            token: cliToken,
+            user: { id: userId, email: 'rr@lody.test', name: 'RR User' },
+            machine: { machineId, machineName: 'LocalOverrideIgnored' },
+            createdAt: new Date().toISOString(),
+          })
+        );
+      },
+    });
+    preservedTmpRoot = daemon.tmpRoot;
+
+    await waitUntil(
+      () =>
+        fakeCloud!.requests.some(
+          (r) => r.convexPath && r.convexPath.includes('upsertMachineRegistrationFromCliToken')
+        ),
+      'cloud machine registration',
+      15_000
+    );
+
+    const encodedMetaId = encodeURIComponent(`${wsId}:meta`);
+    await waitUntil(
+      () =>
+        fakeCloud!.requests.some(
+          (r) =>
+            r.proxiedToRr &&
+            r.url.includes(encodedMetaId) &&
+            (r.method === 'POST' || r.method === 'PUT')
+        ) && remoteMetaFlock.get(['m', machineRoomId, 'cliVersion']),
+      'meta synced via real rr',
+      15_000
+    );
+    assert.equal(remoteMetaFlock.get(['m', machineRoomId, 'name']), 'SelfhostRrMachine');
+
+    const repoDir = createGitFixtureRepo(daemon.tmpRoot);
+    const addProjectRes = await daemon.projectControl({
+      type: 'local-project/add',
+      machineId,
+      rootPath: repoDir,
+      workspace: wsId,
+    });
+    assert.equal(addProjectRes.json?.ok, true);
+    const localProjectId = addProjectRes.json.result.localProjectId;
+    assert.ok(localProjectId);
+
+    const acpEventLog = path.join(daemon.tmpRoot, 'scripted-acp.events.jsonl');
+    const remoteMfFlock = new Flock('remote-rr-mf');
+    const remoteMfUrl = `${fakeCloud.baseUrl}/ds/lody/${encodeURIComponent(`${wsId}:mf:${machineId}`)}`;
+    await ensureRrStream(remoteMfUrl);
+    remoteMfCrdt = new FlockStreamsCrdt({
+      streamUrl: remoteMfUrl,
+      adapter: createFlockAdapter(remoteMfFlock),
+      auth: remoteAuth,
+    });
+    await remoteMfCrdt.join();
+    remoteMfFlock.set(['agentConfig', 'cfg-rr-scripted'], {
+      id: 'cfg-rr-scripted',
+      machineId,
+      cliType: 'custom',
+      agentType: 'scripted-acp-rr',
+      name: 'Scripted ACP RR',
+      env: {},
+      customAcp: {
+        command: scriptedAcpBin,
+        args: ['--event-log', acpEventLog],
+      },
+    });
+    await remoteMfCrdt.syncBarrier?.();
+
+    const sid = crypto.randomUUID();
+    const roomId = `session-${sid}`;
+    const remoteSessDoc = new LoroDoc();
+    const remoteSessUrl = `${fakeCloud.baseUrl}/ds/lody/${encodeURIComponent(`${wsId}:s:${sid}`)}`;
+    await ensureRrStream(remoteSessUrl);
+    remoteSessCrdt = new LoroStreamsCrdt({
+      streamUrl: remoteSessUrl,
+      adapter: createLoroDocAdapter(remoteSessDoc),
+      auth: remoteAuth,
+    });
+    await remoteSessCrdt.join();
+
+    const turn1Id = 'rr-turn-perm-1';
+    appendSessionUserTurn(
+      remoteSessDoc,
+      sid,
+      turn1Id,
+      'Approve edit [SCRIPTED:PERMISSION:Edit scripted.txt]',
+      { userId }
+    );
+    await remoteSessCrdt.syncBarrier?.();
+
+    remoteMetaFlock.set(['e', roomId], true);
+    remoteMetaFlock.set(['m', roomId, 'id'], sid);
+    remoteMetaFlock.set(['m', roomId, 'machineId'], machineId);
+    remoteMetaFlock.set(['m', roomId, 'userId'], userId);
+    remoteMetaFlock.set(['m', roomId, 'cliType'], 'custom');
+    remoteMetaFlock.set(['m', roomId, 'agentType'], 'scripted-acp-rr');
+    remoteMetaFlock.set(['m', roomId, 'agentConfigId'], 'cfg-rr-scripted');
+    remoteMetaFlock.set(['m', roomId, 'isArchived'], false);
+    remoteMetaFlock.set(['m', roomId, 'createdAt'], new Date().toISOString());
+    remoteMetaFlock.set(['m', roomId, 'status'], { type: 'initializing' });
+    remoteMetaFlock.set(['m', roomId, 'historyBackend'], 'loro');
+    remoteMetaFlock.set(['m', roomId, 'latestUserMsgId'], turn1Id);
+    remoteMetaFlock.set(['m', roomId, 'project'], {
+      type: 'local',
+      id: localProjectId,
+      name: 'rr-repo',
+      path: repoDir,
+    });
+    await remoteMetaCrdt.syncBarrier?.();
+
+    const permMatch = await waitUntil(
+      () => {
+        const json = remoteSessDoc.toJSON() as any;
+        const hist: any[] = Array.isArray(json.history) ? json.history : [];
+        const asst = hist.find((h) => h.role === 'assistant' && h.userTurnId === turn1Id);
+        const tc = asst?.items?.find(
+          (i: any) => i.type === 'tool_call' && i.permissionRequest && !i.permissionRequest.outcome
+        );
+        return tc ? { asstIdx: hist.indexOf(asst), itemIdx: asst.items.indexOf(tc) } : null;
+      },
+      'pending permissionRequest synced through rr',
+      20_000
+    );
+
+    const histList = remoteSessDoc.getList('history');
+    const asstMap = histList.get(permMatch.asstIdx) as any;
+    const itemsList = asstMap.get('items');
+    const tcMap = itemsList.get(permMatch.itemIdx);
+    const existingPerm = tcMap.get('permissionRequest');
+    const existingObj =
+      typeof existingPerm?.toJSON === 'function' ? existingPerm.toJSON() : existingPerm;
+    tcMap.set('permissionRequest', {
+      ...existingObj,
+      outcome: { outcome: 'selected', optionId: 'allow-once' },
+    });
+    remoteSessDoc.commit();
+    await remoteSessCrdt.syncBarrier?.();
+
+    const turn1Done = await waitUntil(
+      () => {
+        const json = remoteSessDoc.toJSON() as any;
+        const hist: any[] = Array.isArray(json.history) ? json.history : [];
+        return (
+          hist.find(
+            (h) => h.role === 'assistant' && h.userTurnId === turn1Id && h.finished === true
+          ) ?? null
+        );
+      },
+      'turn 1 completes after permission approval via rr',
+      20_000
+    );
+
+    const turn1Text = (turn1Done.items ?? [])
+      .filter((i: any) => i.type === 'text')
+      .map((i: any) => String(i.text ?? ''))
+      .join('');
+    assert.ok(
+      turn1Text.includes('Permission outcome: allow-once'),
+      `unexpected text: ${turn1Text}`
+    );
+    const tcDone = (turn1Done.items ?? []).find((i: any) => i.type === 'tool_call');
+    assert.ok(tcDone, 'expected persisted tool_call item');
+    assert.equal(tcDone.status, 'completed');
+    assert.equal(tcDone.rawOutput?.ok, true);
+    assert.equal(tcDone.rawOutput?.outcome, 'allow-once');
+    assert.equal(tcDone._meta?.claudeCode?.toolResponse?.toolName, 'Edit');
+    assert.equal(tcDone._meta?.claudeCode?.toolResponse?.filePath, 'scripted.txt');
+    assert.equal(tcDone._meta?.claudeCode?.toolResponse?.numLines, 7);
+    assert.equal(tcDone._meta?.claudeCode?.toolResponse?.success, true);
+
+    const liveDoctor = readDaemonDoctorJson(daemon.dataDir, daemon.homeDir, 'cloud');
+    assert.equal(liveDoctor.status, 'online');
+    assert.equal(liveDoctor.process?.daemonLive, true);
+    assert.equal(liveDoctor.endpoint?.reachable, true);
+    assert.deepEqual(liveDoctor.staleLocks, []);
+
+    const genBefore401 = fakeCloud.tokenGeneration();
+    armOne401 = true;
+    const turn2Id = 'rr-turn-401-recovery-2';
+    appendSessionUserTurn(remoteSessDoc, sid, turn2Id, '[SCRIPTED:TOOL_META:post401]', { userId });
+    await remoteSessCrdt.syncBarrier?.();
+    remoteMetaFlock.set(['m', roomId, 'latestUserMsgId'], turn2Id);
+    await remoteMetaCrdt.syncBarrier?.();
+
+    const turn2Done = await waitUntil(
+      () => {
+        const json = remoteSessDoc.toJSON() as any;
+        const hist: any[] = Array.isArray(json.history) ? json.history : [];
+        return (
+          hist.find(
+            (h) => h.role === 'assistant' && h.userTurnId === turn2Id && h.finished === true
+          ) ?? null
+        );
+      },
+      'turn 2 completes after 401 token refresh recovery via rr',
+      20_000
+    );
+    assert.ok(rejected401Count >= 1, 'expected at least one injected 401 rejection');
+    assert.ok(
+      fakeCloud.tokenGeneration() > genBefore401,
+      `expected token refresh generation > ${genBefore401}, got ${fakeCloud.tokenGeneration()}`
+    );
+    const tc2 = (turn2Done.items ?? []).find((i: any) => i.type === 'tool_call');
+    assert.equal(tc2?.rawOutput?.label, 'post401');
+    assert.equal(tc2?._meta?.claudeCode?.toolResponse?.file?.filePath, 'src/lib.rs');
+
+    const encodedSessId = encodeURIComponent(`${wsId}:s:${sid}`);
+    assert.ok(
+      fakeCloud.requests.some(
+        (r) => r.proxiedToRr && r.url.includes(encodedSessId) && r.method === 'POST'
+      ),
+      'expected durable session stream writes proxied to rr'
+    );
+
+    const runJsonPath = path.join(daemon.dataDir, 'run', 'daemon.json');
+    const savedDataDir = daemon.dataDir;
+    const savedHomeDir = daemon.homeDir;
+    const stopRes = await daemon.stop({ preserveTmp: true });
+    daemon = null;
+    assert.equal(stopRes.exitCode, 0, `expected exitCode 0, got ${stopRes.exitCode}`);
+    assert.equal(
+      fs.existsSync(runJsonPath),
+      false,
+      'daemon.json must be removed on clean shutdown'
+    );
+
+    const offlineDoctor = readDaemonDoctorJson(savedDataDir, savedHomeDir, 'cloud');
+    assert.equal(offlineDoctor.status, 'offline');
+    assert.equal(offlineDoctor.process?.daemonLive, false);
+
+    const restarted = await startDaemon({
+      target,
+      platform: 'cloud',
+      tmpRoot: preservedTmpRoot,
+      homeDir: savedHomeDir,
+      dataDir: savedDataDir,
+      extraEnv: {
+        LODY_AUTH_URL: fakeCloud.baseUrl,
+        LODY_AUTH_SITE_URL: fakeCloud.baseUrl,
+        LODY_SERVER_URL: fakeCloud.baseUrl,
+        LODY_LORO_STREAMS_WS_ENABLED: 'false',
+      },
+    });
+    const restartHealth = await restarted.getHealthz(true);
+    assert.equal(restartHealth.status, 200);
+    const restartStop = await restarted.stop({ preserveTmp: true });
+    assert.equal(restartStop.exitCode, 0);
+    assert.equal(
+      fs.existsSync(runJsonPath),
+      false,
+      'daemon.json must be removed after restart stop'
+    );
+  } finally {
+    await remoteSessCrdt?.close().catch(() => {});
+    await remoteMfCrdt?.close().catch(() => {});
+    await remoteMetaCrdt?.close().catch(() => {});
+    if (daemon) {
+      await daemon.stop({ preserveTmp: true }).catch(() => {});
+    }
+    if (fakeCloud) {
+      await fakeCloud.close().catch(() => {});
+    }
+    if (!rrChild.killed && rrChild.exitCode === null) {
+      rrChild.kill('SIGTERM');
+      await Promise.race([
+        new Promise<void>((resolve) => rrChild.once('exit', () => resolve())),
+        sleep(3_000).then(() => {
+          if (rrChild.exitCode === null) rrChild.kill('SIGKILL');
+        }),
+      ]);
+    }
+    if (preservedTmpRoot) {
+      fs.rmSync(preservedTmpRoot, { recursive: true, force: true });
+    }
+    void rrStdout;
+    void rrStderr;
+  }
+});

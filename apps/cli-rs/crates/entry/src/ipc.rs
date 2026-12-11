@@ -499,6 +499,57 @@ async fn handle_session_control(
                 Err(e) => session_control_err(&headers, &e.to_string()),
             }
         }
+        "session/steer" => {
+            let steer_ws = payload
+                .get("workspaceId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| WorkspaceId(s.to_string()))
+                .unwrap_or_else(|| WorkspaceId("*".to_string()));
+            let turn_id_str = payload
+                .get("userTurnId")
+                .and_then(Value::as_str)
+                .unwrap_or("turn-steer")
+                .to_string();
+            let prompt = payload
+                .get("prompt")
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    payload
+                        .pointer("/inputConfig/prompt")
+                        .and_then(Value::as_str)
+                })
+                .unwrap_or("")
+                .to_string();
+            let cmd = AppCommand::SteerTurn {
+                workspace_id: steer_ws,
+                session_id,
+                turn_id: TurnId(turn_id_str.clone()),
+                prompt,
+            };
+            let res = tokio::task::spawn_blocking(move || service.execute(&caller, cmd)).await;
+            match res {
+                Ok(Ok(lody_app::AppResponse::TurnSteered { verdict, .. })) => session_control_ok(
+                    &headers,
+                    &[steer_response_value(
+                        session_id_str,
+                        turn_id_str,
+                        Ok(verdict),
+                    )],
+                ),
+                Ok(Ok(_)) => session_control_err(&headers, "unexpected steer response"),
+                Ok(Err(e)) if e.kind == lody_ports::PortErrorKind::Conflict => session_control_ok(
+                    &headers,
+                    &[steer_response_value(
+                        session_id_str,
+                        turn_id_str,
+                        Err(("rejected", e.message)),
+                    )],
+                ),
+                Ok(Err(e)) => session_control_port_err(&headers, &e),
+                Err(e) => session_control_err(&headers, &e.to_string()),
+            }
+        }
         "session/cancel" => {
             let pause_inbox = payload
                 .get("pauseInbox")
@@ -2292,4 +2343,40 @@ pub fn query_live_daemon_machine_id(meta: &DaemonRunMetadata) -> Option<String> 
         .get("machineId")
         .and_then(Value::as_str)
         .map(ToOwned::to_owned)
+}
+
+#[derive(Serialize)]
+struct SteerResponsePayload {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    #[serde(rename = "sessionId")]
+    session_id: String,
+    #[serde(rename = "userTurnId")]
+    user_turn_id: String,
+    applied: bool,
+    disposition: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+pub(crate) fn steer_response_value(
+    session_id: String,
+    user_turn_id: String,
+    outcome: Result<lody_ports::SteerVerdict, (&'static str, String)>,
+) -> Value {
+    let (applied, disposition, error) = match outcome {
+        Ok(lody_ports::SteerVerdict::Applied) => (true, "applied", None),
+        Ok(lody_ports::SteerVerdict::NotApplied) => (false, "not_applied", None),
+        Ok(lody_ports::SteerVerdict::Unknown) => (false, "unknown", None),
+        Err((disp, msg)) => (false, disp, Some(msg)),
+    };
+    serde_json::to_value(SteerResponsePayload {
+        kind: "session/steer_response",
+        session_id,
+        user_turn_id,
+        applied,
+        disposition,
+        error,
+    })
+    .unwrap_or(Value::Null)
 }

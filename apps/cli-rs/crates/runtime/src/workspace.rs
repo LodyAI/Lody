@@ -6,7 +6,7 @@ use crate::remote_sync_runner::{WorkspaceRemoteSyncState, tick_workspace_remote_
 use crate::schedule_runner::tick_workspace_schedules;
 use crate::task_scope::{TaskScope, TaskSpawner};
 use futures_util::future::join_all;
-use lody_app::AttachedWorkspaceView;
+use lody_app::{ApplicationService, AttachedWorkspaceView};
 use lody_kernel::next_supervisor_wake_deadline_ms;
 use lody_ports::{
     PortError, PortErrorKind, PortResult, SessionId, WorkspaceId, WorkspaceSecurityMode,
@@ -443,9 +443,17 @@ pub(crate) fn spawn_workspace_supervisor(
     spawner
         .spawn_cooperative(move |cancel| async move {
             let mut startup_reconciled = false;
+            let mut startup_loro_notified = false;
             loop {
                 if cancel.is_cancelled() {
                     break;
+                }
+                if !startup_loro_notified {
+                    startup_loro_notified = true;
+                    rt_clone.notify_data_plane_room_changed(
+                        &ws_clone,
+                        &lody_ports::DataPlaneRoom::Meta,
+                    );
                 }
                 let now_ms = rt_clone.deps.clock.now_epoch_ms().as_i64();
                 let remote_next =
@@ -583,6 +591,51 @@ pub(crate) async fn shutdown_drained_workspaces(
         }))
         .await,
     );
+}
+
+impl DaemonRuntime {
+    pub(crate) async fn handle_steer_turn_command(
+        &self,
+        caller: &lody_app::VerifiedPrincipal,
+        workspace_id: WorkspaceId,
+        session_id: SessionId,
+        turn_id: lody_ports::TurnId,
+        prompt: String,
+    ) -> PortResult<lody_app::AppResponse> {
+        let requester = self.resolve_session_dispatch_requester(caller).await?;
+        let signed_intent_verified = matches!(
+            caller,
+            lody_app::VerifiedPrincipal::LocalHost { .. }
+                | lody_app::VerifiedPrincipal::AgentSession { .. }
+                | lody_app::VerifiedPrincipal::EncryptedMember { .. }
+        );
+        let invocation = lody_kernel::FrozenTurnInvocation {
+            turn_id: turn_id.0,
+            requester_user_id: requester.0,
+            prompt_text: prompt,
+            source: lody_kernel::TurnSourceKind::Human,
+            adapter_id: "default".to_string(),
+            mcp_selection_digest: "default".to_string(),
+            signed_intent_verified,
+            from_inbox: false,
+        };
+        let verdict = if let Some(handle) = self.session_handle(&workspace_id, &session_id) {
+            handle.steer(invocation).await?
+        } else if let Some(runner) = &self.loro_runner {
+            runner
+                .steer_session(&workspace_id, &session_id.0, invocation)
+                .await?
+        } else {
+            return Err(PortError::new(
+                PortErrorKind::NotFound,
+                "session not active",
+            ));
+        };
+        Ok(lody_app::AppResponse::TurnSteered {
+            session_id,
+            verdict,
+        })
+    }
 }
 
 #[cfg(test)]

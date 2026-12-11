@@ -680,3 +680,163 @@ fn hex_encode_32(bytes: &[u8; 32]) -> String {
     }
     out
 }
+
+#[test]
+fn merge_imported_delta_versions_excludes_concurrent_unpushed_local_writes() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    use lody_ports::{DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, LoroSessionDocMutation};
+
+    let temp = tempfile::tempdir().unwrap();
+    let hub = LoroEngineHub::open_dir(temp.path().join("data"), MachineId("m_sync".to_string()))
+        .expect("open hub");
+    let ws = WorkspaceId("ws_merge".to_string());
+    let doc_room = DataPlaneRoom::Doc {
+        doc_id: "session-s1".to_string(),
+    };
+
+    hub.mutate_loro_session_doc(
+        &ws,
+        "s1",
+        false,
+        &LoroSessionDocMutation::EnsureAssistantTurn {
+            assistant_id: "a1".to_string(),
+            user_turn_id: "u1".to_string(),
+            timestamp: "2026-01-01T00:00:00.000Z".to_string(),
+            started_at: 1,
+            model_info: None,
+        },
+    )
+    .expect("initial local write");
+    let baseline = hub
+        .export_room_delta(&ws, &doc_room, None)
+        .expect("export baseline");
+    let pushed_ver = baseline.server_version.clone();
+    assert!(baseline.payload.is_some());
+
+    // Local writer commits an unpushed delta concurrently before remote echo is imported.
+    hub.mutate_loro_session_doc(
+        &ws,
+        "s1",
+        false,
+        &LoroSessionDocMutation::AppendAssistantText {
+            assistant_id: "a1".to_string(),
+            text: "unpushed local text".to_string(),
+        },
+    )
+    .expect("concurrent local write");
+
+    let remote_doc = loro::LoroDoc::new();
+    remote_doc.get_map("extra").insert("k", "remote-v").unwrap();
+    let remote_b64 = STANDARD.encode(remote_doc.export(loro::ExportMode::all_updates()).unwrap());
+    let remote_delta = DataPlaneDelta::DocUpdate {
+        data_base64: remote_b64,
+    };
+
+    let _import_ver = hub
+        .import_room_delta(&ws, &doc_room, remote_delta.clone())
+        .expect("import remote");
+    let merged_ver = hub
+        .merge_imported_delta_versions(&doc_room, pushed_ver.as_deref(), &[remote_delta])
+        .expect("merge imported doc versions");
+
+    // Exporting from `merged_ver` must still include the concurrent unpushed local write.
+    let next_export = hub
+        .export_room_delta(&ws, &doc_room, merged_ver.as_deref())
+        .expect("export incremental delta");
+    let Some(DataPlaneDelta::DocUpdate { data_base64 }) = next_export.payload else {
+        panic!("expected concurrent local write to remain unexported relative to merged_ver");
+    };
+    let verify_doc = loro::LoroDoc::new();
+    let Some(DataPlaneDelta::DocUpdate {
+        data_base64: base_b64,
+    }) = baseline.payload
+    else {
+        panic!("expected baseline doc update");
+    };
+    verify_doc
+        .import(&STANDARD.decode(base_b64).unwrap())
+        .unwrap();
+    let delta_bytes = STANDARD.decode(data_base64).unwrap();
+    let st = verify_doc.import(&delta_bytes).unwrap();
+    assert!(
+        st.pending.is_none(),
+        "incremental export must not skip concurrent causal dependencies: {:?}",
+        st.pending
+    );
+    let text_json = serde_json::to_value(verify_doc.get_deep_value()).unwrap();
+    assert!(
+        text_json.to_string().contains("unpushed local text"),
+        "merged incremental export must include concurrent local text: {text_json}"
+    );
+}
+
+#[test]
+fn append_interrupted_continuation_persists_pending_turn_with_cloned_config() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    use lody_ports::{DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, LoroSessionDocMutation};
+
+    let temp = tempfile::tempdir().unwrap();
+    let hub = LoroEngineHub::open_dir(temp.path().join("data"), MachineId("m_cont".to_string()))
+        .expect("open hub");
+    let ws = WorkspaceId("ws_cont".to_string());
+    let doc_room = DataPlaneRoom::Doc {
+        doc_id: "session-s_cont".to_string(),
+    };
+
+    let doc = loro::LoroDoc::new();
+    let history = doc.get_list("history");
+    let u = history.push_container(loro::LoroMap::new()).unwrap();
+    u.insert("id", "u1").unwrap();
+    u.insert("role", "user").unwrap();
+    u.insert("status", "processing").unwrap();
+    let cfg = u
+        .insert_container("inputConfig", loro::LoroMap::new())
+        .unwrap();
+    cfg.insert("cliType", "custom").unwrap();
+    cfg.insert("agentType", "mock-parity-v2").unwrap();
+    cfg.insert("prompt", "original prompt").unwrap();
+    doc.commit();
+    let snapshot_b64 = STANDARD.encode(doc.export(loro::ExportMode::Snapshot).unwrap());
+    hub.import_room_delta(
+        &ws,
+        &doc_room,
+        DataPlaneDelta::DocUpdate {
+            data_base64: snapshot_b64,
+        },
+    )
+    .expect("import seed doc");
+
+    hub.mutate_loro_session_doc(
+        &ws,
+        "s_cont",
+        false,
+        &LoroSessionDocMutation::AppendInterruptedContinuation {
+            interrupted_turn_id: "u1".to_string(),
+            continuation_turn_id: "lody-continue-u1".to_string(),
+            user_id: Some("u_host".to_string()),
+            text: "Continue interrupted turn".to_string(),
+            timestamp: "2026-01-01T00:00:01.000Z".to_string(),
+        },
+    )
+    .expect("append continuation");
+
+    let entries = hub
+        .read_loro_session_history_entries(&ws, "s_cont")
+        .expect("read entries");
+    let cont = entries
+        .iter()
+        .find(|e| e.get("id").and_then(|v| v.as_str()) == Some("lody-continue-u1"))
+        .expect("continuation user turn present in Loro doc");
+    assert_eq!(cont.get("status").and_then(|v| v.as_str()), Some("pending"));
+    assert_eq!(
+        cont.pointer("/inputConfig/agentType")
+            .and_then(|v| v.as_str()),
+        Some("mock-parity-v2")
+    );
+    assert_eq!(
+        cont.pointer("/inputConfig/prompt").and_then(|v| v.as_str()),
+        Some("Continue interrupted turn")
+    );
+}
