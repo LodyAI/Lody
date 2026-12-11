@@ -33,7 +33,11 @@ import { Spinner } from '@lody/ui/spinner';
 import { Input } from '@lody/ui/input';
 import { toast } from '@/lib/toast';
 import { activeWorkspaceRuntimeAtom, authTokenAtom, type WorkspaceRuntime } from '@/atoms/runtime';
-import { settingsActionIntentAtom, settingsDialogOpenAtom } from '@/atoms/settings';
+import {
+  lodyAgentFeatureEnabledAtom,
+  settingsActionIntentAtom,
+  settingsDialogOpenAtom,
+} from '@/atoms/settings';
 import { sessionMetaCacheAtom } from '@/atoms/doc-meta';
 import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom } from '@/atoms/workspace-context';
 import { localMachineIdAtom } from '@/atoms/local-probe';
@@ -500,6 +504,7 @@ export function MachineAgentSettings({
   const isMobile = useIsMobile();
   const settingsFold = useMobileSettingsFold();
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
+  const lodyAgentEnabled = useAtomValue(lodyAgentFeatureEnabledAtom);
   const authToken = useAtomValue(authTokenAtom);
   const setSettingsDialogOpen = useSetAtom(settingsDialogOpenAtom);
   const sessionMetaCache = useAtomValue(sessionMetaCacheAtom);
@@ -1562,13 +1567,18 @@ export function MachineAgentSettings({
   const { openEditor: openAgentEditor, reviewDialog } = useAgentEditor(showEditDialog);
   const openEditDialog = useCallback(
     async (machine: MachineViewMeta, config: AgentConfigMeta) => {
-      if (config.cliType === 'builtin' && config.agentType === 'sorbet' && !config.needsReview) {
+      if (
+        lodyAgentEnabled &&
+        config.cliType === 'builtin' &&
+        config.agentType === 'sorbet' &&
+        !config.needsReview
+      ) {
         openSettings('lody-agent', { machineId: machine.id });
         return;
       }
       await openAgentEditor(machine, config);
     },
-    [openAgentEditor, openSettings]
+    [lodyAgentEnabled, openAgentEditor, openSettings]
   );
 
   const [actionIntent, setActionIntent] = useAtom(settingsActionIntentAtom);

@@ -47,6 +47,7 @@ import {
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { currentWorkspaceIdAtom } from '@/atoms/workspace-context';
 import { localMachineIdAtom, localProbeAttemptedAtom } from '@/atoms/local-probe';
+import { lodyAgentFeatureEnabledAtom } from '@/atoms/settings';
 import type { DesktopOnboardingProviderSelection } from '@/atoms/onboarding';
 import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
 import { useMachineFlockAgentConfigsForMachineIds } from '@/hooks/use-machine-flock-agent-configs';
@@ -264,8 +265,7 @@ function presetShowcase(presetId: string, label: string, brandId: AgentBrandId):
  * {@link REGISTRY_ACP_AGENTS} entry or a preset, so the icon and the quick-add
  * prefill share one source of truth.
  */
-const FEATURED_SHOWCASE_AGENTS: ShowcaseAgent[] = [
-  builtinShowcase('sorbet', 'Lody Agent'),
+const BASE_FEATURED_SHOWCASE_AGENTS: ShowcaseAgent[] = [
   builtinShowcase('antigravity', 'Antigravity'),
   builtinShowcase('kimi', 'Kimi'),
   builtinShowcase('grok', 'Grok'),
@@ -280,8 +280,13 @@ const FEATURED_SHOWCASE_AGENTS: ShowcaseAgent[] = [
   builtinShowcase('deepseek', 'DeepSeek'),
 ];
 
+const FEATURED_SHOWCASE_AGENTS_WITH_LODY_AGENT: ShowcaseAgent[] = [
+  builtinShowcase('sorbet', 'Lody Agent'),
+  ...BASE_FEATURED_SHOWCASE_AGENTS,
+];
+
 const FEATURED_SHOWCASE_REGISTRY_IDS = new Set(
-  FEATURED_SHOWCASE_AGENTS.flatMap((a) => (a.pick.kind === 'registry' ? [a.pick.id] : []))
+  BASE_FEATURED_SHOWCASE_AGENTS.flatMap((a) => (a.pick.kind === 'registry' ? [a.pick.id] : []))
 );
 
 /**
@@ -317,12 +322,13 @@ export interface ProvidersScreenViewProps {
   testActivities?: Record<string, ProviderTestActivity>;
   /** Latest failed probe detail, kept available after its toast disappears. */
   failureReasons?: Record<string, string>;
-  /**
-   * Readiness of the managed built-in runtimes the background prefetch warms.
+  /** Readiness of the managed built-in runtimes the background prefetch warms.
    * Passed in rather than read from a runtime atom so this half stays
    * presentational and story-renderable.
    */
   runtimeReadiness?: Partial<Record<ManagedBuiltinAgentType, AgentRuntimeReadiness>>;
+  /** Whether the Lody Agent beta surface is enabled. */
+  lodyAgentEnabled?: boolean;
   selectedProviderId?: string | null;
   /** True when the local machine record has not yet arrived. */
   noLocalMachine: boolean;
@@ -356,6 +362,7 @@ export function ProvidersScreenView({
   testActivities = {},
   failureReasons = {},
   runtimeReadiness = {},
+  lodyAgentEnabled = false,
   selectedProviderId,
   noLocalMachine,
   localMachineId = null,
@@ -604,7 +611,7 @@ export function ProvidersScreenView({
           </div>
         ) : null}
 
-        {configs.length + setups.length === 0 ? (
+        {lodyAgentEnabled && configs.length + setups.length === 0 ? (
           <Button
             type="button"
             variant="primary"
@@ -623,7 +630,7 @@ export function ProvidersScreenView({
 
         <Button
           type="button"
-          variant="secondary"
+          variant={lodyAgentEnabled && configs.length + setups.length === 0 ? 'secondary' : 'primary'}
           size="large"
           disabled={noLocalMachine}
           onClick={() => onAdd()}
@@ -647,6 +654,7 @@ export function ProvidersScreenView({
           disabled={noLocalMachine}
           onPick={onAdd}
           runtimeReadiness={runtimeReadiness}
+          lodyAgentEnabled={lodyAgentEnabled}
         />
       </div>
     </OnboardingShell>
@@ -709,17 +717,20 @@ function AgentShowcase({
   disabled,
   onPick,
   runtimeReadiness,
+  lodyAgentEnabled = false,
 }: {
   disabled: boolean;
   onPick: (pick: ShowcasePick) => void;
   runtimeReadiness: Partial<Record<ManagedBuiltinAgentType, AgentRuntimeReadiness>>;
+  lodyAgentEnabled?: boolean;
 }) {
   const { t } = useTranslation();
   const [expanded, setExpanded] = useState(false);
   const moreCount = MORE_SHOWCASE_AGENTS.length;
-  const visible = expanded
-    ? [...FEATURED_SHOWCASE_AGENTS, ...MORE_SHOWCASE_AGENTS]
-    : FEATURED_SHOWCASE_AGENTS;
+  const featured = lodyAgentEnabled
+    ? FEATURED_SHOWCASE_AGENTS_WITH_LODY_AGENT
+    : BASE_FEATURED_SHOWCASE_AGENTS;
+  const visible = expanded ? [...featured, ...MORE_SHOWCASE_AGENTS] : featured;
 
   return (
     <div {...stylex.props(styles.showcase)}>
@@ -1346,6 +1357,7 @@ export function ProvidersScreen({
         testActivities={testActivities}
         failureReasons={failureReasons}
         runtimeReadiness={runtimeReadiness}
+        lodyAgentEnabled={useAtomValue(lodyAgentFeatureEnabledAtom)}
         selectedProviderId={selectedProviderId}
         noLocalMachine={!localMachine}
         localMachineId={localMachineId}

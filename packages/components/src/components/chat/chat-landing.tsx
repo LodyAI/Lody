@@ -118,6 +118,7 @@ import {
   cmdPatchAgentConfigAtom,
   getRunnableAgentConfigsAtom,
   inboxFeatureEnabledAtom,
+  lodyAgentFeatureEnabledAtom,
   mobileKeyboardActionAtom,
   runtimeInitializingAtom,
   setMobileDrawerOpenAtom,
@@ -5607,6 +5608,7 @@ function WorkspaceChatLanding({
     const ownMachineId = [...reachableMachines.keys()].find(isOwnVisibleMachine);
     openSettings('lody-agent', { machineId: defaultMcpMachineId ?? ownMachineId });
   };
+  const lodyAgentEnabled = useAtomValue(lodyAgentFeatureEnabledAtom);
 
   const linkedSelectedRepo = useMemo(
     () => resolveLinkedWorkspaceGitHubRepo(selectedRepo, freshRepositories),
@@ -8633,7 +8635,7 @@ function WorkspaceChatLanding({
             hintDiscordLabel={t('chat.cliHint.discordLink', 'Discord')}
             onDownloadClient={handleDownloadClient}
             onReportBug={handleReportBug}
-            onSetupLodyAgent={handleSetupLodyAgent}
+            onSetupLodyAgent={lodyAgentEnabled ? handleSetupLodyAgent : undefined}
             onGoToAgentSettings={handleGoToAgentSettings}
             onOpenMobileDrawer={() => openMobileDrawer(true)}
             leftSidebarExpandSlot={

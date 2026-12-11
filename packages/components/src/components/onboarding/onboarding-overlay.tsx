@@ -16,7 +16,7 @@ import {
   getAllProviderSetupsAtom,
 } from '@/atoms/agents';
 import { localMachineIdAtom } from '@/atoms/local-probe';
-import { lodyAgentSpotlightSeenAtom } from '@/atoms/settings';
+import { lodyAgentFeatureEnabledAtom, lodyAgentSpotlightSeenAtom } from '@/atoms/settings';
 import { useMachineFlockAgentConfigsForMachineIds } from '@/hooks/use-machine-flock-agent-configs';
 import { getDesktopOnboardingSteps, OnboardingStepsProvider } from './onboarding-steps';
 import { OnboardingCeremony } from './ceremony/ceremony';
@@ -180,6 +180,7 @@ export function OnboardingOverlay({
   const providerSetups = useAtomValue(getAllProviderSetupsAtom);
   const agentConfigs = useAtomValue(getAllAgentConfigAtom);
   const retryProviderSetup = useSetAtom(cmdRetryProviderSetupAtom);
+  const lodyAgentEnabled = useAtomValue(lodyAgentFeatureEnabledAtom);
   const setLodyAgentSpotlightSeen = useSetAtom(lodyAgentSpotlightSeenAtom);
   const selectedSetupId =
     draft.provider?.kind === 'providerSetup' ? draft.provider.providerSetupId : null;
@@ -286,14 +287,16 @@ export function OnboardingOverlay({
 
   const completeOnboarding = useCallback(
     async (entryPoint: NonNullable<DesktopOnboardingCompletion['entryPoint']>) => {
-      setLodyAgentSpotlightSeen(true);
+      if (lodyAgentEnabled) {
+        setLodyAgentSpotlightSeen(true);
+      }
       return onCompleted({
         entryPoint,
         sourceStep: phase,
         sourceStepDurationMs: analytics.durationSince(stepStartedAtRef.current),
       });
     },
-    [analytics, onCompleted, phase, setLodyAgentSpotlightSeen]
+    [analytics, lodyAgentEnabled, onCompleted, phase, setLodyAgentSpotlightSeen]
   );
 
   useEffect(() => {
