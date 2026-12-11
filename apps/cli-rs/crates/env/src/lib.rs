@@ -50,13 +50,18 @@ pub mod keys {
     pub const LODY_CONFORMANCE_BIN: &str = "LODY_CONFORMANCE_BIN";
     pub const LODY_CONFORMANCE_BASELINE_BIN: &str = "LODY_CONFORMANCE_BASELINE_BIN";
     pub const LODY_CONFORMANCE_CANDIDATE_BIN: &str = "LODY_CONFORMANCE_CANDIDATE_BIN";
+    pub const LODY_APP_SERVER_HOST_SECRET: &str = "LODY_APP_SERVER_HOST_SECRET";
+    pub const LODY_APP_SERVER_RUNNER_TOKEN: &str = "LODY_APP_SERVER_RUNNER_TOKEN";
+    pub const LODY_APP_SERVER_SOCKET: &str = "LODY_APP_SERVER_SOCKET";
 }
 
 pub const LOOPBACK_NO_PROXY_HOSTS: [&str; 3] = ["localhost", "127.0.0.1", "::1"];
 pub const DEFAULT_MAX_CONCURRENT_ACP_SESSION_STARTS: usize = 2;
 
-const CHILD_CREDENTIAL_AND_BOOTSTRAP_BLOCKLIST: [&str; 12] = [
+const CHILD_CREDENTIAL_AND_BOOTSTRAP_BLOCKLIST: [&str; 14] = [
     keys::ELECTRON_RUN_AS_NODE,
+    keys::LODY_APP_SERVER_HOST_SECRET,
+    keys::LODY_APP_SERVER_RUNNER_TOKEN,
     "LODY_CLI_TOKEN",
     "LODY_AGENT_SESSION_ID",
     "LODY_ELECTRON_BOOTSTRAP",
@@ -536,6 +541,35 @@ impl McpStdioEnv {
             workdir,
             socket_path_override,
         })
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AppServerEnv {
+    pub host_secret: Option<String>,
+    pub runner_token: Option<String>,
+    pub listen_endpoint: Option<String>,
+}
+
+impl AppServerEnv {
+    pub fn from_process() -> Self {
+        Self::from_lookup(|key| std::env::var(key).ok())
+    }
+
+    pub fn from_lookup<F>(lookup: F) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let trimmed = |key: &str| {
+            lookup(key)
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty() && !v.contains('\0'))
+        };
+        Self {
+            host_secret: trimmed(keys::LODY_APP_SERVER_HOST_SECRET),
+            runner_token: trimmed(keys::LODY_APP_SERVER_RUNNER_TOKEN),
+            listen_endpoint: trimmed(keys::LODY_APP_SERVER_SOCKET),
+        }
     }
 }
 
