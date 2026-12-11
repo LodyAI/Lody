@@ -398,6 +398,39 @@ describe('cleanupExpiredLogs', () => {
     expect(fs.existsSync(oldText)).toBe(true);
     expect(fs.existsSync(path.join(logDir, 'acp', '20260320'))).toBe(false);
   });
+
+  it('retains recent and removes expired sync-logs .jsonl and .jsonl.zst files without parse errors', () => {
+    const now = Date.UTC(2026, 3, 5, 12, 0, 0);
+    const syncLogsDir = path.join(createTempLogDir(), 'sync-logs');
+    fs.mkdirSync(syncLogsDir, { recursive: true });
+
+    const oldSyncJsonl = path.join(syncLogsDir, '2026-03-20.jsonl');
+    const oldSyncZst = path.join(syncLogsDir, '2026-03-21.jsonl.zst');
+    const recentSyncZst = path.join(syncLogsDir, '2026-04-04.jsonl.zst');
+    const todaySyncJsonl = path.join(syncLogsDir, '2026-04-05.jsonl');
+    const unrelatedFile = path.join(syncLogsDir, 'state.json');
+
+    touchWithMtime(oldSyncJsonl, now - LODY_LOG_RETENTION_MS - 1);
+    fs.writeFileSync(oldSyncZst, zlib.zstdCompressSync(Buffer.from('{"v":1}\n', 'utf8')));
+    fs.utimesSync(
+      oldSyncZst,
+      new Date(now - LODY_LOG_RETENTION_MS - 1),
+      new Date(now - LODY_LOG_RETENTION_MS - 1)
+    );
+    fs.writeFileSync(recentSyncZst, zlib.zstdCompressSync(Buffer.from('{"v":1}\n', 'utf8')));
+    fs.utimesSync(recentSyncZst, new Date(now - 60_000), new Date(now - 60_000));
+    touchWithMtime(todaySyncJsonl, now - 60_000);
+    touchWithMtime(unrelatedFile, now - LODY_LOG_RETENTION_MS - 1);
+
+    const removed = cleanupExpiredLogs(syncLogsDir, { now });
+
+    expect(removed).toBe(2);
+    expect(fs.existsSync(oldSyncJsonl)).toBe(false);
+    expect(fs.existsSync(oldSyncZst)).toBe(false);
+    expect(fs.existsSync(recentSyncZst)).toBe(true);
+    expect(fs.existsSync(todaySyncJsonl)).toBe(true);
+    expect(fs.existsSync(unrelatedFile)).toBe(true);
+  });
 });
 
 describe('sanitizeUrlForLogging and redactProxyUrl', () => {
