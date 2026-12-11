@@ -1,9 +1,10 @@
+use crate::cloud_link::{StreamBackoff, WorkspaceCloudLink, WorkspaceTokenRefresher};
 use crate::loro_streams::{StreamsHttpClient, machine_monitor_stream_url};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use lody_ports::{
     ClockPort, ErrorDisposition, LODY_MACHINE_MONITOR_STATE_TTL_MS, MachineMonitorObserverState,
-    MachineMonitorSampler, MonitorLeaseEffect, MonitorLeaseMachine,
+    MachineMonitorSampler, MonitorLeaseEffect, MonitorLeaseMachine, PortErrorKind,
     get_machine_monitor_snapshot_key, platform_machine_monitor_sample_ms,
 };
 use lody_telemetry::{ResultObserveExt as _, monitor_span};
@@ -14,9 +15,8 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::Notify;
+use tokio::sync::watch;
 
-const SSE_RECONNECT_DELAY: Duration = Duration::from_millis(500);
 const MONITOR_LEASE_RECHECK_MS: u64 = 1_000;
 
 fn json_to_loro_value(val: &Value) -> LoroValue {
@@ -81,15 +81,16 @@ fn decode_observers(store: &EphemeralStore) -> Vec<MachineMonitorObserverState> 
 struct WorkspaceMonitorState {
     store: EphemeralStore,
     lease: MonitorLeaseMachine,
-    force_notify: Arc<Notify>,
+    force_tx: watch::Sender<u64>,
 }
 
 impl WorkspaceMonitorState {
     fn new(machine_id: &str, sample_interval_ms: u64) -> Self {
+        let (force_tx, _) = watch::channel(0u64);
         Self {
             store: EphemeralStore::new(LODY_MACHINE_MONITOR_STATE_TTL_MS),
             lease: MonitorLeaseMachine::new(machine_id, sample_interval_ms),
-            force_notify: Arc::new(Notify::new()),
+            force_tx,
         }
     }
 }
@@ -99,7 +100,6 @@ pub(crate) struct CloudMachineMonitor {
     sampler: Option<Arc<dyn MachineMonitorSampler>>,
     clock: Arc<dyn ClockPort>,
     streams: StreamsHttpClient,
-    shutdown: Arc<Notify>,
     states: Mutex<BTreeMap<String, WorkspaceMonitorState>>,
 }
 
@@ -109,62 +109,135 @@ impl CloudMachineMonitor {
         sampler: Option<Arc<dyn MachineMonitorSampler>>,
         clock: Arc<dyn ClockPort>,
         streams: StreamsHttpClient,
-        shutdown: Arc<Notify>,
     ) -> Arc<Self> {
         Arc::new(Self {
             machine_id,
             sampler,
             clock,
             streams,
-            shutdown,
             states: Mutex::new(BTreeMap::new()),
         })
     }
 
     pub(crate) fn spawn_workspace_sse(
         self: &Arc<Self>,
-        workspace_id: String,
-        token: String,
-        gateway: String,
+        link: Arc<WorkspaceCloudLink>,
+        refresher: Arc<dyn WorkspaceTokenRefresher>,
     ) {
         let monitor = Arc::clone(self);
-        tokio::spawn(async move {
-            let sse_url = format!(
-                "{}&live=sse",
-                machine_monitor_stream_url(&gateway, &workspace_id)
-            );
+        let ws = link.workspace_id.clone();
+        let spawn_link = Arc::clone(&link);
+        spawn_link.spawn(async move {
+            let mut backoff = StreamBackoff::new(0x4D4F_4E5F_5353_4531);
             loop {
-                let m = Arc::clone(&monitor);
-                let ws = workspace_id.clone();
-                let tok = token.clone();
-                let gw = gateway.clone();
-                let delay = match monitor
-                    .streams
-                    .open_sse_once(&sse_url, &token, &monitor.shutdown, move |ev| {
-                        let m = Arc::clone(&m);
-                        let ws = ws.clone();
-                        let tok = tok.clone();
-                        let gw = gw.clone();
-                        async move {
-                            if (ev.event_type == "bootstrap" || ev.event_type == "data")
-                                && let Some(bytes) = ev.decode_base64()
-                                && !bytes.is_empty()
-                            {
-                                m.handle_incoming_bytes(&ws, &bytes, &tok, &gw);
-                            }
-                        }
-                    })
+                if link.cancel.is_cancelled() || link.auth.is_revoked() {
+                    return;
+                }
+                let snap = match link
+                    .auth
+                    .current_or_proactive_refresh(refresher.as_ref())
                     .await
                 {
-                    Ok(()) => SSE_RECONNECT_DELAY,
+                    Ok(s) => s,
                     Err(err) if err.disposition.is_auth_revoked() => {
                         lody_telemetry::tracing::warn!(
-                            workspace_id = %workspace_id,
+                            workspace_id = %ws,
                             error_code = err.code.as_str(),
                             error = %err,
                             "cloud monitor sse auth revoked; stopping loop"
                         );
                         return;
+                    }
+                    Err(err) => {
+                        let retry_after = match err.disposition {
+                            ErrorDisposition::Retryable { retry_after_ms } => retry_after_ms,
+                            _ => None,
+                        };
+                        let now_mono = monitor.clock.now_monotonic_ms().as_u64();
+                        let delay = backoff.on_connection_closed(None, now_mono, retry_after);
+                        tokio::select! {
+                            _ = link.cancel.cancelled() => return,
+                            _ = tokio::time::sleep(delay) => {}
+                        }
+                        continue;
+                    }
+                };
+
+                let sse_url = format!(
+                    "{}&live=sse",
+                    machine_monitor_stream_url(&snap.gateway_base_url, &ws)
+                );
+                let established_at = Mutex::new(None::<u64>);
+                let est_ref = &established_at;
+                let clock_open = Arc::clone(&monitor.clock);
+                let auth_open = Arc::clone(&link.auth);
+                let used_gen = snap.generation;
+
+                let m = Arc::clone(&monitor);
+                let ws_ev = ws.clone();
+                let link_ev = Arc::clone(&link);
+                let ref_ev = Arc::clone(&refresher);
+                let res = monitor
+                    .streams
+                    .open_sse_once(
+                        &sse_url,
+                        snap.token.expose_secret(),
+                        &link.cancel,
+                        move || {
+                            auth_open.mark_auth_healthy(used_gen);
+                            *est_ref.lock() = Some(clock_open.now_monotonic_ms().as_u64());
+                        },
+                        move |ev| {
+                            let m = Arc::clone(&m);
+                            let ws_ev = ws_ev.clone();
+                            let link_ev = Arc::clone(&link_ev);
+                            let ref_ev = Arc::clone(&ref_ev);
+                            async move {
+                                if (ev.event_type == "bootstrap" || ev.event_type == "data")
+                                    && let Some(bytes) = ev.decode_base64()
+                                    && !bytes.is_empty()
+                                {
+                                    m.handle_incoming_bytes(&ws_ev, &bytes, link_ev, ref_ev);
+                                }
+                            }
+                        },
+                    )
+                    .await;
+
+                if link.cancel.is_cancelled() {
+                    return;
+                }
+
+                let est = *established_at.lock();
+                let now_mono = monitor.clock.now_monotonic_ms().as_u64();
+                let delay = match res {
+                    Ok(()) => backoff.on_connection_closed(est, now_mono, None),
+                    Err(err) if err.kind == PortErrorKind::Forbidden => {
+                        lody_telemetry::tracing::warn!(
+                            workspace_id = %ws,
+                            error_code = err.code.as_str(),
+                            error = %err,
+                            "cloud monitor sse forbidden; stopping single stream"
+                        );
+                        return;
+                    }
+                    Err(err) if err.kind == PortErrorKind::Unauthorized => {
+                        match link
+                            .auth
+                            .on_unauthorized(snap.generation, &err.message, refresher.as_ref())
+                            .await
+                        {
+                            Ok(_) => Duration::ZERO,
+                            Err(auth_err) if auth_err.disposition.is_auth_revoked() => {
+                                lody_telemetry::tracing::warn!(
+                                    workspace_id = %ws,
+                                    error = %auth_err,
+                                    "cloud monitor sse auth revoked; stopping workspace streams"
+                                );
+                                return;
+                            }
+                            Err(_) => backoff.on_connection_closed(est, now_mono, None),
+                        }
                     }
                     Err(err) => {
                         lody_telemetry::tracing::debug!(
@@ -173,17 +246,18 @@ impl CloudMachineMonitor {
                             error = %err,
                             "cloud monitor sse ended"
                         );
-                        match err.disposition {
-                            ErrorDisposition::Retryable {
-                                retry_after_ms: Some(ms),
-                            } => Duration::from_millis(ms.max(100)),
-                            _ => SSE_RECONNECT_DELAY,
-                        }
+                        let retry_after = match err.disposition {
+                            ErrorDisposition::Retryable { retry_after_ms } => retry_after_ms,
+                            _ => None,
+                        };
+                        backoff.on_connection_closed(est, now_mono, retry_after)
                     }
                 };
-                tokio::select! {
-                    _ = monitor.shutdown.notified() => return,
-                    _ = tokio::time::sleep(delay) => {}
+                if !delay.is_zero() {
+                    tokio::select! {
+                        _ = link.cancel.cancelled() => return,
+                        _ = tokio::time::sleep(delay) => {}
+                    }
                 }
             }
         });
@@ -193,15 +267,15 @@ impl CloudMachineMonitor {
         self: &Arc<Self>,
         workspace_id: &str,
         bytes: &[u8],
-        token: &str,
-        gateway: &str,
+        link: Arc<WorkspaceCloudLink>,
+        refresher: Arc<dyn WorkspaceTokenRefresher>,
     ) {
         if bytes.is_empty() || self.sampler.is_none() {
             return;
         }
         let now = self.clock.now_epoch_ms();
         let sample_interval_ms = platform_machine_monitor_sample_ms();
-        let (should_spawn, force_notify) = {
+        let (should_spawn, force_rx) = {
             let mut map = self.states.lock();
             let state = map.entry(workspace_id.to_string()).or_insert_with(|| {
                 WorkspaceMonitorState::new(&self.machine_id, sample_interval_ms)
@@ -214,18 +288,21 @@ impl CloudMachineMonitor {
             let start = effects.contains(&MonitorLeaseEffect::StartSampling);
             let sample_now = effects.contains(&MonitorLeaseEffect::SampleNow);
             if !start && sample_now {
-                state.force_notify.notify_one();
+                let next = state.force_tx.borrow().wrapping_add(1);
+                state
+                    .force_tx
+                    .send(next)
+                    .log_debug_if_err("cloud_monitor.force_send");
             }
-            (start, Arc::clone(&state.force_notify))
+            (start, state.force_tx.subscribe())
         };
         if should_spawn {
             let monitor = Arc::clone(self);
             let ws_owned = workspace_id.to_string();
-            let tok_owned = token.to_string();
-            let gw_owned = gateway.to_string();
-            tokio::spawn(async move {
+            let spawn_link = Arc::clone(&link);
+            spawn_link.spawn(async move {
                 monitor
-                    .run_sampling_loop(ws_owned, tok_owned, gw_owned, force_notify)
+                    .run_sampling_loop(ws_owned, link, refresher, force_rx)
                     .await;
             });
         }
@@ -262,22 +339,31 @@ impl CloudMachineMonitor {
         &self,
         sampler: &Arc<dyn MachineMonitorSampler>,
         workspace_id: &str,
-        post_url: &str,
-        token: &str,
-    ) {
+        link: &WorkspaceCloudLink,
+        refresher: &dyn WorkspaceTokenRefresher,
+    ) -> bool {
         let s = Arc::clone(sampler);
-        if let Ok(Ok(snapshot)) = tokio::task::spawn_blocking(move || s.sample()).await
-            && let Ok(val) = serde_json::to_value(&snapshot)
+        let Ok(Ok(snapshot)) = tokio::task::spawn_blocking(move || s.sample()).await else {
+            return true;
+        };
+        let Ok(val) = serde_json::to_value(&snapshot) else {
+            return true;
+        };
+        let key = get_machine_monitor_snapshot_key(&snapshot.machine_id, &snapshot.instance_id);
+        let Some(bytes) = self.encode_snapshot(workspace_id, &key, &val) else {
+            return true;
+        };
+        let Ok(snap) = link.auth.current_or_proactive_refresh(refresher).await else {
+            return !link.auth.is_revoked();
+        };
+        let post_url = machine_monitor_stream_url(&snap.gateway_base_url, workspace_id);
+        match self
+            .streams
+            .post_raw(&post_url, snap.token.expose_secret(), bytes.clone())
+            .await
         {
-            let key = get_machine_monitor_snapshot_key(&snapshot.machine_id, &snapshot.instance_id);
-            if let Some(bytes) = self.encode_snapshot(workspace_id, &key, &val)
-                && self
-                    .streams
-                    .post_raw(post_url, token, bytes)
-                    .await
-                    .warn_on_err("cloud_monitor.post_snapshot")
-                    .is_some()
-            {
+            Ok(()) => {
+                link.auth.mark_auth_healthy(snap.generation);
                 lody_telemetry::emit_parity_event(
                     &lody_telemetry::ParityTraceEvent::MonitorSnapshotPublished {
                         workspace_id: workspace_id.to_string(),
@@ -285,6 +371,43 @@ impl CloudMachineMonitor {
                         source: "cloud".to_string(),
                     },
                 );
+                true
+            }
+            Err(err) if err.kind == PortErrorKind::Forbidden => {
+                lody_telemetry::tracing::warn!(
+                    workspace_id = %workspace_id,
+                    error = %err,
+                    "cloud monitor post forbidden; stopping sampler"
+                );
+                false
+            }
+            Err(err) if err.kind == PortErrorKind::Unauthorized => {
+                match link
+                    .auth
+                    .on_unauthorized(snap.generation, &err.message, refresher)
+                    .await
+                {
+                    Ok(fresh) => {
+                        let retry_url =
+                            machine_monitor_stream_url(&fresh.gateway_base_url, workspace_id);
+                        if self
+                            .streams
+                            .post_raw(&retry_url, fresh.token.expose_secret(), bytes)
+                            .await
+                            .warn_on_err("cloud_monitor.post_snapshot_retry")
+                            .is_some()
+                        {
+                            link.auth.mark_auth_healthy(fresh.generation);
+                        }
+                        true
+                    }
+                    Err(auth_err) if auth_err.disposition.is_auth_revoked() => false,
+                    Err(_) => true,
+                }
+            }
+            Err(err) => {
+                Err::<(), _>(err).warn_on_err("cloud_monitor.post_snapshot");
+                true
             }
         }
     }
@@ -292,9 +415,9 @@ impl CloudMachineMonitor {
     async fn run_sampling_loop(
         self: Arc<Self>,
         workspace_id: String,
-        token: String,
-        gateway: String,
-        force_notify: Arc<Notify>,
+        link: Arc<WorkspaceCloudLink>,
+        refresher: Arc<dyn WorkspaceTokenRefresher>,
+        mut force_rx: watch::Receiver<u64>,
     ) {
         let Some(sampler) = self.sampler.clone() else {
             self.mark_stopped(&workspace_id);
@@ -304,27 +427,39 @@ impl CloudMachineMonitor {
         span.in_scope(|| {
             lody_telemetry::tracing::debug!(workspace_id = %workspace_id, "starting cloud monitor sampling loop");
         });
-        let post_url = machine_monitor_stream_url(&gateway, &workspace_id);
-        self.sample_and_post(&sampler, &workspace_id, &post_url, &token)
-            .await;
+        if !self
+            .sample_and_post(&sampler, &workspace_id, &link, refresher.as_ref())
+            .await
+        {
+            self.mark_stopped(&workspace_id);
+            return;
+        }
         loop {
             tokio::select! {
-                _ = self.shutdown.notified() => {
+                _ = link.cancel.cancelled() => {
                     self.mark_stopped(&workspace_id);
                     return;
                 }
-                _ = force_notify.notified() => {
-                    self.sample_and_post(&sampler, &workspace_id, &post_url, &token)
-                        .await;
+                changed = force_rx.changed() => {
+                    if changed.is_err() {
+                        self.mark_stopped(&workspace_id);
+                        return;
+                    }
+                    if !self.sample_and_post(&sampler, &workspace_id, &link, refresher.as_ref()).await {
+                        self.mark_stopped(&workspace_id);
+                        return;
+                    }
                 }
                 _ = tokio::time::sleep(Duration::from_millis(MONITOR_LEASE_RECHECK_MS)) => {
                     let effects = self.tick_lease(&workspace_id);
                     if effects.contains(&MonitorLeaseEffect::StopSampling) {
                         return;
                     }
-                    if effects.contains(&MonitorLeaseEffect::SampleNow) {
-                        self.sample_and_post(&sampler, &workspace_id, &post_url, &token)
-                            .await;
+                    if effects.contains(&MonitorLeaseEffect::SampleNow)
+                        && !self.sample_and_post(&sampler, &workspace_id, &link, refresher.as_ref()).await
+                    {
+                        self.mark_stopped(&workspace_id);
+                        return;
                     }
                 }
             }

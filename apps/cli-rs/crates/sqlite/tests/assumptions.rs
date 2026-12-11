@@ -828,3 +828,35 @@ fn inbox_queue_withdrawal_and_delegated_operation_queries_persist_across_reopen(
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].operation_id, "op_101");
 }
+
+#[test]
+fn i12_operations_sqlite_preserves_all_six_node_shared_tables() {
+    let dir = tempfile::tempdir().unwrap();
+    let layout = SqliteDataLayout::new(dir.path());
+    let store = SqliteStore::open(layout.clone()).unwrap();
+    drop(store);
+
+    let conn = Connection::open(layout.operations_db()).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+        .unwrap();
+    let tables: std::collections::BTreeSet<String> = stmt
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+
+    for shared_table in [
+        "inbox_modes",
+        "inbox_intents",
+        "inbox_releases",
+        "inbox_resources",
+        "inbox_stops",
+        "inbox_recoveries",
+    ] {
+        assert!(
+            tables.contains(shared_table),
+            "I-12 regression: missing Node-shared table '{shared_table}' in operations.sqlite3"
+        );
+    }
+}

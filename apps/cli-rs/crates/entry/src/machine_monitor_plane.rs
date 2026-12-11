@@ -12,7 +12,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 
 const LEASE_RECHECK_INTERVAL_MS: u64 = 1_000;
 
@@ -78,15 +78,16 @@ fn decode_observers(store: &EphemeralStore) -> Vec<MachineMonitorObserverState> 
 struct WorkspaceMonitorState {
     store: EphemeralStore,
     lease: MonitorLeaseMachine,
-    force_notify: Arc<Notify>,
+    force_tx: watch::Sender<u64>,
 }
 
 impl WorkspaceMonitorState {
     fn new(machine_id: &str, sample_interval_ms: u64) -> Self {
+        let (force_tx, _) = watch::channel(0u64);
         Self {
             store: EphemeralStore::new(LODY_MACHINE_MONITOR_STATE_TTL_MS),
             lease: MonitorLeaseMachine::new(machine_id, sample_interval_ms),
-            force_notify: Arc::new(Notify::new()),
+            force_tx,
         }
     }
 }
@@ -126,7 +127,7 @@ impl MachineMonitorPlane {
         };
         let now = self.clock.now_epoch_ms();
         let sample_interval_ms = platform_machine_monitor_sample_ms();
-        let (should_spawn, force_notify) = {
+        let (should_spawn, force_rx) = {
             let mut map = self.workspaces.lock();
             let state = map.entry(workspace_id.to_string()).or_insert_with(|| {
                 WorkspaceMonitorState::new(&self.machine_id, sample_interval_ms)
@@ -139,16 +140,19 @@ impl MachineMonitorPlane {
             let start = effects.contains(&MonitorLeaseEffect::StartSampling);
             let sample_now = effects.contains(&MonitorLeaseEffect::SampleNow);
             if !start && sample_now {
-                state.force_notify.notify_one();
+                let next = state.force_tx.borrow().wrapping_add(1);
+                if let Err(err) = state.force_tx.send(next) {
+                    lody_telemetry::tracing::debug!(error = %err, "machine_monitor.force_send");
+                }
             }
-            (start, Arc::clone(&state.force_notify))
+            (start, state.force_tx.subscribe())
         };
 
         if should_spawn {
             let plane = Arc::clone(self);
             let ws_id = workspace_id.to_string();
             tokio::spawn(async move {
-                plane.run_workspace_sampling_loop(ws_id, force_notify).await;
+                plane.run_workspace_sampling_loop(ws_id, force_rx).await;
             });
         }
     }
@@ -207,7 +211,7 @@ impl MachineMonitorPlane {
     async fn run_workspace_sampling_loop(
         self: Arc<Self>,
         workspace_id: String,
-        force_notify: Arc<Notify>,
+        mut force_rx: watch::Receiver<u64>,
     ) {
         let span = lody_telemetry::monitor_span("local_sampling_loop", &self.machine_id);
         span.in_scope(|| {
@@ -220,7 +224,11 @@ impl MachineMonitorPlane {
                     self.mark_sampler_stopped(&workspace_id);
                     return;
                 }
-                _ = force_notify.notified() => {
+                changed = force_rx.changed() => {
+                    if changed.is_err() {
+                        self.mark_sampler_stopped(&workspace_id);
+                        return;
+                    }
                     self.sample_and_publish(&workspace_id).await;
                 }
                 _ = tokio::time::sleep(Duration::from_millis(LEASE_RECHECK_INTERVAL_MS)) => {

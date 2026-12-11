@@ -582,7 +582,10 @@ impl MobileLodyClient {
         };
 
         let mut rx = self.tokio_runtime.block_on(port.subscribe_events())?;
+        let port_for_lag = Arc::clone(port);
+        let clock_for_lag = Arc::clone(&self.clock);
         let task = self.tokio_runtime.spawn(async move {
+            let mut active_workspace: Option<WorkspaceId> = None;
             loop {
                 match rx.recv().await {
                     Ok(event) => {
@@ -591,6 +594,28 @@ impl MobileLodyClient {
                             timestamp_ms,
                             kind,
                         } = event;
+                        match &kind {
+                            lody_client::ClientEventKind::Catalog(
+                                lody_client::CatalogEvent::WorkspaceAttached { workspace_id, .. },
+                            ) => {
+                                active_workspace = Some(workspace_id.clone());
+                            }
+                            lody_client::ClientEventKind::Catalog(
+                                lody_client::CatalogEvent::WorkspaceDetached { workspace_id },
+                            ) => {
+                                if active_workspace.as_ref() == Some(workspace_id) {
+                                    active_workspace = None;
+                                }
+                            }
+                            lody_client::ClientEventKind::Status(
+                                lody_client::ClientStatus::Ready {
+                                    active_workspace: ws,
+                                },
+                            ) => {
+                                active_workspace = ws.clone();
+                            }
+                            _ => {}
+                        }
                         if let Some(ref l1) = listener_v1 {
                             l1.on_client_event(MobileClientEvent {
                                 seq: seq_counter.fetch_add(1, Ordering::Relaxed),
@@ -611,8 +636,44 @@ impl MobileLodyClient {
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                         tracing::warn!(
                             skipped,
-                            "mobile client event listener lagged behind broadcast stream"
+                            "mobile client event listener lagged; re-emitting status snapshot to self-heal"
                         );
+                        let now_ms = clock_for_lag.now_epoch_ms().as_u64();
+                        let status_kind = lody_client::ClientEventKind::Status(
+                            lody_client::ClientStatus::Ready {
+                                active_workspace: active_workspace.clone(),
+                            },
+                        );
+                        if let Some(ref l1) = listener_v1 {
+                            l1.on_client_event(MobileClientEvent {
+                                seq: seq_counter.fetch_add(1, Ordering::Relaxed),
+                                timestamp_ms: now_ms,
+                                kind: status_kind.clone().into(),
+                            });
+                        }
+                        if let Some(ref l2) = listener_v2 {
+                            if let Some(kind_v2) =
+                                client_event_kind_to_v2(status_kind, !has_e2ee_v2_sink)
+                            {
+                                l2.on_client_event_v2(MobileClientEventV2 {
+                                    seq: seq_counter.fetch_add(1, Ordering::Relaxed),
+                                    timestamp_ms: now_ms,
+                                    kind: kind_v2,
+                                });
+                            }
+                            if let Some(ref ws) = active_workspace
+                                && let Some(e2ee) = port_for_lag.e2ee_engine()
+                                && let Ok(Some(state_v2)) = e2ee.state_v2(ws).await
+                            {
+                                l2.on_client_event_v2(MobileClientEventV2 {
+                                    seq: seq_counter.fetch_add(1, Ordering::Relaxed),
+                                    timestamp_ms: now_ms,
+                                    kind: MobileClientEventKindV2::E2ee {
+                                        state: state_v2.into(),
+                                    },
+                                });
+                            }
+                        }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                         break;
@@ -701,22 +762,6 @@ impl MobileLodyClient {
         };
         self.tokio_runtime
             .block_on(engine.open_inbound_bytes(ws_id, bytes))
-            .map_err(Into::into)
-    }
-
-    pub(crate) fn seal_outbound_gate(
-        &self,
-        ws_id: &WorkspaceId,
-        bytes: &[u8],
-    ) -> Result<Vec<u8>, MobileClientError> {
-        let port = self.require_client_port()?;
-        let Some(engine) = port.e2ee_engine() else {
-            return Err(MobileClientError::unavailable(
-                "e2ee_engine is not available on attached client_port",
-            ));
-        };
-        self.tokio_runtime
-            .block_on(engine.seal_outbound_bytes(ws_id, bytes))
             .map_err(Into::into)
     }
 
@@ -1506,10 +1551,10 @@ impl MobileLodyClient {
             (handle_id, l1, l2)
         };
 
-        let raw_snapshot = self
+        let port_for_doc = Arc::clone(&port);
+        let snapshot_bytes = self
             .tokio_runtime
             .block_on(port.doc_bridge().open_doc(&doc_id))?;
-        let snapshot_bytes = self.check_inbound_gate(&ws_id, &raw_snapshot)?;
         let mut rx = self
             .tokio_runtime
             .block_on(port.doc_bridge().subscribe_updates(&doc_id))?;
@@ -1542,8 +1587,33 @@ impl MobileLodyClient {
                             tracing::warn!(
                                 skipped,
                                 doc_id = %doc_clone,
-                                "mobile external doc listener lagged"
+                                "mobile external doc listener lagged; re-exporting full snapshot"
                             );
+                            match port_for_doc.doc_bridge().open_doc(&doc_clone).await {
+                                Ok(full_snapshot) => {
+                                    let update = MobileExternalDocUpdate {
+                                        handle_id: handle_clone.clone(),
+                                        workspace_id: ws_clone.clone(),
+                                        doc_id: doc_clone.clone(),
+                                        seq,
+                                        update_bytes: full_snapshot,
+                                    };
+                                    if let Some(ref l1) = listener_v1 {
+                                        l1.on_external_doc_update(update.clone());
+                                    }
+                                    if let Some(ref l2) = listener_v2 {
+                                        l2.on_external_doc_update(update);
+                                    }
+                                    seq = seq.saturating_add(1);
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        doc_id = %doc_clone,
+                                        error = %err,
+                                        "failed to re-export external doc snapshot after lag"
+                                    );
+                                }
+                            }
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                             break;
@@ -1584,7 +1654,7 @@ impl MobileLodyClient {
     ) -> Result<(), MobileClientError> {
         self.ensure_ready()?;
         let port = self.require_client_port()?;
-        let (ws_id, doc_id) = {
+        let (_ws_id, doc_id) = {
             let state = self
                 .state
                 .lock()
@@ -1595,9 +1665,8 @@ impl MobileLodyClient {
             (entry.workspace_id.clone(), entry.doc_id.clone())
         };
 
-        let sealed_bytes = self.seal_outbound_gate(&ws_id, &update_bytes)?;
         self.tokio_runtime
-            .block_on(port.doc_bridge().apply_local_update(&doc_id, sealed_bytes))?;
+            .block_on(port.doc_bridge().apply_local_update(&doc_id, update_bytes))?;
         Ok(())
     }
 

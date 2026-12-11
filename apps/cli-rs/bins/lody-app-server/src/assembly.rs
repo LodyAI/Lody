@@ -33,9 +33,10 @@ use lody_core::{
 use lody_engine::LoroEngineHub;
 use lody_env::HostEnv;
 use lody_ports::{
-    ClockPort, IdGeneratorPort, MachineAccessCheck, MachineAccessDecision, MachineId,
-    MachineIdentityPort, PortError, PortErrorKind, PortResult, PreviewCandidateRecord, SessionId,
-    StorageLeaseMode, StreamsSyncToken, UserId, WorkspaceId, WorkspaceSecurityMode,
+    BackendPort, BackendProfile, ClockPort, ControlPlanePort, EntitlementPort, EntitlementStatus,
+    IdGeneratorPort, MachineAccessCheck, MachineAccessDecision, MachineId, MachineIdentityPort,
+    PortError, PortErrorKind, PortResult, PreviewCandidateRecord, SessionId, StorageLeaseMode,
+    StreamsSyncToken, UserId, WorkspaceId, WorkspaceSecurityMode,
 };
 use lody_runtime::{DaemonRuntime, E2eeWorkspaceTrustPort};
 use lody_sqlite::{LocalMachineIdentityStore, MachineIdentityConfig};
@@ -138,6 +139,7 @@ pub struct DaemonSubsystemConfig {
     pub e2ee_trust: Option<Arc<dyn E2eeWorkspaceTrustPort>>,
     pub e2ee_remote_control_enabled: bool,
     pub mirror_workspaces: Vec<WorkspaceId>,
+    pub backend: Option<Arc<dyn BackendPort>>,
 }
 
 impl DaemonSubsystemConfig {
@@ -160,6 +162,7 @@ impl DaemonSubsystemConfig {
             e2ee_trust: None,
             e2ee_remote_control_enabled: true,
             mirror_workspaces: Vec::new(),
+            backend: None,
         }
     }
 }
@@ -187,6 +190,7 @@ impl DaemonSubsystemFactory for LocalDaemonSubsystemFactory {
         );
         cfg.host_env = self.config.host_env.clone();
         cfg.has_isolated_backend_profile = self.config.has_isolated_backend_profile;
+        cfg.backend = self.config.backend.clone();
         cfg.storage_lease_mode = self.config.storage_lease_mode;
         cfg.use_storage_lease = self.config.use_storage_lease;
         cfg.default_cwd = Some(self.config.data_dir.clone());
@@ -930,6 +934,132 @@ impl LodyControlBackend for LocalAppServerControlBackend {
     }
 }
 
+struct AppServerControlBackendPortAdapter {
+    control: Arc<dyn LodyControlBackend>,
+    port_profile: BackendProfile,
+}
+
+impl AppServerControlBackendPortAdapter {
+    fn new(control: Arc<dyn LodyControlBackend>) -> Self {
+        let port_profile = control.profile().to_port_backend_profile();
+        Self {
+            control,
+            port_profile,
+        }
+    }
+
+    fn run_sync<F, T>(fut: F) -> PortResult<T>
+    where
+        F: std::future::Future<Output = PortResult<T>> + Send,
+        T: Send,
+    {
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                tokio::task::block_in_place(|| handle.block_on(fut))
+            }
+            Ok(_) | Err(_) => std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        let rt = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                            .map_err(|e| {
+                                PortError::new(
+                                    PortErrorKind::Internal,
+                                    format!("app-server backend adapter runtime init failed: {e}"),
+                                )
+                            })?;
+                        rt.block_on(fut)
+                    })
+                    .join()
+                    .map_err(|_| {
+                        PortError::new(
+                            PortErrorKind::Internal,
+                            "app-server backend adapter thread panicked",
+                        )
+                    })?
+            }),
+        }
+    }
+}
+
+impl ControlPlanePort for AppServerControlBackendPortAdapter {
+    fn verify_machine_access(
+        &self,
+        check: &MachineAccessCheck,
+    ) -> PortResult<MachineAccessDecision> {
+        Self::run_sync(self.control.auth_and_access().verify_machine_access(check))
+    }
+
+    fn register_machine(
+        &self,
+        workspace_id: &WorkspaceId,
+        machine_id: &MachineId,
+    ) -> PortResult<()> {
+        Self::run_sync(
+            self.control
+                .auth_and_access()
+                .register_machine(workspace_id, machine_id),
+        )
+    }
+
+    fn mint_streams_sync_token(&self, workspace_id: &WorkspaceId) -> PortResult<StreamsSyncToken> {
+        Self::run_sync(
+            self.control
+                .streams_tokens()
+                .mint_streams_sync_token(workspace_id),
+        )
+    }
+
+    fn verify_session_history_read(
+        &self,
+        workspace_id: &WorkspaceId,
+        machine_id: &MachineId,
+        _session_id: &SessionId,
+        request_token: &str,
+    ) -> PortResult<bool> {
+        if request_token.trim().is_empty() {
+            return Ok(false);
+        }
+        let requester = Self::run_sync(self.control.auth_and_access().current_user_id())?;
+        let Some(requester_user_id) = requester else {
+            return Ok(false);
+        };
+        let decision = self.verify_machine_access(&MachineAccessCheck {
+            workspace_id: workspace_id.clone(),
+            requester_user_id,
+            machine_id: Some(machine_id.clone()),
+            local_project_id: None,
+        })?;
+        Ok(matches!(decision, MachineAccessDecision::Allowed))
+    }
+}
+
+impl EntitlementPort for AppServerControlBackendPortAdapter {
+    fn workspace_entitlement(&self, workspace_id: &WorkspaceId) -> PortResult<EntitlementStatus> {
+        let Some(entitlement) = self.control.entitlement() else {
+            return Err(PortError::capability_unavailable("billing"));
+        };
+        Self::run_sync(entitlement.workspace_entitlement(workspace_id))
+    }
+}
+
+impl BackendPort for AppServerControlBackendPortAdapter {
+    fn profile(&self) -> &BackendProfile {
+        &self.port_profile
+    }
+
+    fn control_plane(&self) -> &dyn ControlPlanePort {
+        self
+    }
+
+    fn entitlement(&self) -> Option<&dyn EntitlementPort> {
+        self.control
+            .entitlement()
+            .map(|_| self as &dyn EntitlementPort)
+    }
+}
+
 #[cfg(test)]
 struct DisconnectedRepoTransport;
 
@@ -1347,13 +1477,30 @@ pub async fn build_assembled_server_state(
                 .connect_in_process(ClientOptions::default())
         }
     };
+    let saved_profile = if config.server_profile.is_none() {
+        lody_core::profile::load_server_profile(&config.data_dir)
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    let resolved_profile = config.server_profile.clone().or(saved_profile);
+    let has_backend_profile = config.control_backend.is_some() || resolved_profile.is_some();
+    if let Some(ref profile) = resolved_profile {
+        daemon_config.has_isolated_backend_profile = !profile.server_id.is_official_cloud();
+    }
     let control_backend: Arc<dyn LodyControlBackend> =
         config
             .control_backend
-            .unwrap_or_else(|| match config.server_profile {
+            .unwrap_or_else(|| match resolved_profile {
                 Some(profile) => Arc::new(LocalAppServerControlBackend::new(profile)),
                 None => Arc::new(LocalAppServerControlBackend::default_local()),
             });
+    if daemon_config.backend.is_none() && has_backend_profile {
+        daemon_config.backend = Some(Arc::new(AppServerControlBackendPortAdapter::new(
+            Arc::clone(&control_backend),
+        )));
+    }
     let e2ee_store: Arc<dyn E2eeStore> = match config.e2ee_store {
         Some(store) => store,
         None => {

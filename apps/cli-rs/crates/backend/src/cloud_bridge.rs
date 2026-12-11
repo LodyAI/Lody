@@ -1,4 +1,7 @@
 use crate::cloud_config::{CloudEnvConfig, CloudSessionConfig};
+use crate::cloud_link::{
+    SecretString, StreamBackoff, TokenSnapshot, WorkspaceCloudLink, WorkspaceTokenRefresher,
+};
 use crate::cloud_monitor::CloudMachineMonitor;
 use crate::convex_client::{
     ConvexAsyncClient, LoroStreamsAuthToken, discover_cloud_catalog_blocking,
@@ -11,9 +14,9 @@ use crate::sync_fsm::{CloudSyncEffect, CloudSyncMachine};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use lody_ports::{
-    DataPlaneDelta, DataPlanePushSink, DataPlaneRoom, LocalMachineRegistration, PortError,
-    PortErrorKind, PortResult, RemoteCatalogBootstrap, RemoteSyncBridge, RemoteSyncContext,
-    RemoteSyncHandle, WorkspaceId,
+    DataPlaneDelta, DataPlanePushSink, DataPlaneRoom, ErrorDisposition, LocalMachineRegistration,
+    PortError, PortErrorKind, PortResult, RemoteCatalogBootstrap, RemoteSyncBridge,
+    RemoteSyncContext, RemoteSyncHandle, WorkspaceId,
 };
 use lody_telemetry::{ParityTraceEvent, ResultObserveExt as _, cloud_sync_span, emit_parity_event};
 use parking_lot::Mutex;
@@ -22,10 +25,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
 
 const PRESENCE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
-const SSE_RECONNECT_DELAY: Duration = Duration::from_millis(500);
 
 struct RoomSyncEntry {
     stream_url: String,
@@ -34,30 +36,51 @@ struct RoomSyncEntry {
     lock: Arc<tokio::sync::Mutex<()>>,
 }
 
-struct WorkspaceRemoteAuth {
-    token: String,
-    gateway_base_url: String,
-}
-
 struct CloudCoordinator {
     ctx: RemoteSyncContext,
     convex: Arc<ConvexAsyncClient>,
     streams: StreamsHttpClient,
     monitor: Arc<CloudMachineMonitor>,
     presence_instance_id: String,
-    shutdown: Arc<Notify>,
-    workspace_auth: Mutex<BTreeMap<String, WorkspaceRemoteAuth>>,
+    root_cancel: CancellationToken,
+    workspace_links: Mutex<BTreeMap<String, Arc<WorkspaceCloudLink>>>,
     sync_machines: Mutex<BTreeMap<String, CloudSyncMachine>>,
     rooms: Mutex<BTreeMap<(String, DataPlaneRoom), Arc<RoomSyncEntry>>>,
     synced_sessions: Mutex<BTreeSet<(String, String)>>,
     active_session_presence: Mutex<BTreeMap<(String, String), Value>>,
 }
 
+#[async_trait::async_trait]
+impl WorkspaceTokenRefresher for CloudCoordinator {
+    async fn fetch_workspace_token(&self, workspace_id: &str) -> PortResult<LoroStreamsAuthToken> {
+        self.convex
+            .fetch_loro_streams_token(workspace_id, &self.ctx.machine_id)
+            .await
+    }
+}
+
 impl CloudCoordinator {
-    fn workspace_auth_for(&self, workspace_id: &str) -> Option<(String, String)> {
-        let map = self.workspace_auth.lock();
-        map.get(workspace_id)
-            .map(|a| (a.token.clone(), a.gateway_base_url.clone()))
+    fn workspace_link_for(&self, workspace_id: &str) -> Option<Arc<WorkspaceCloudLink>> {
+        self.workspace_links.lock().get(workspace_id).cloned()
+    }
+
+    fn get_or_create_workspace_link(
+        &self,
+        workspace_id: &str,
+        initial: TokenSnapshot,
+    ) -> Arc<WorkspaceCloudLink> {
+        let mut map = self.workspace_links.lock();
+        if let Some(existing) = map.get(workspace_id) {
+            return Arc::clone(existing);
+        }
+        let link = WorkspaceCloudLink::new(
+            workspace_id,
+            initial,
+            Arc::clone(&self.ctx.clock),
+            &self.root_cancel,
+        );
+        map.insert(workspace_id.to_string(), Arc::clone(&link));
+        link
     }
 
     fn register_room_entry(
@@ -148,7 +171,7 @@ impl CloudCoordinator {
         workspace_id: &str,
         room: &DataPlaneRoom,
         entry: &RoomSyncEntry,
-        token: &str,
+        link: &WorkspaceCloudLink,
     ) {
         let have_ver = entry.last_pushed_version.lock().clone();
         let sync_port = Arc::clone(&self.ctx.sync_port);
@@ -177,18 +200,48 @@ impl CloudCoordinator {
         if raw.is_empty() {
             return;
         }
-        if self
+        let Ok(snap) = link.auth.current_or_proactive_refresh(self).await else {
+            return;
+        };
+        match self
             .streams
-            .append_items(&entry.stream_url, token, &[raw])
+            .append_items(
+                &entry.stream_url,
+                snap.token.expose_secret(),
+                std::slice::from_ref(&raw),
+            )
             .await
-            .is_ok()
         {
-            *entry.last_pushed_version.lock() = res.server_version;
+            Ok(()) => {
+                link.auth.mark_auth_healthy(snap.generation);
+                *entry.last_pushed_version.lock() = res.server_version;
+            }
+            Err(err) if err.kind == PortErrorKind::Unauthorized => {
+                if let Ok(fresh) = link
+                    .auth
+                    .on_unauthorized(snap.generation, &err.message, self)
+                    .await
+                    && self
+                        .streams
+                        .append_items(&entry.stream_url, fresh.token.expose_secret(), &[raw])
+                        .await
+                        .is_ok()
+                {
+                    link.auth.mark_auth_healthy(fresh.generation);
+                    *entry.last_pushed_version.lock() = res.server_version;
+                }
+            }
+            Err(err) => {
+                Err::<(), _>(err).log_warn_if_err("cloud_bridge.push_room_delta");
+            }
         }
     }
 
     async fn push_room_delta(self: &Arc<Self>, workspace_id: &str, room: DataPlaneRoom) {
-        let Some((token, gateway)) = self.workspace_auth_for(workspace_id) else {
+        let Some(link) = self.workspace_link_for(workspace_id) else {
+            return;
+        };
+        let Ok(snap) = link.auth.current() else {
             return;
         };
         let entry = match self.get_room_entry(workspace_id, &room) {
@@ -198,14 +251,14 @@ impl CloudCoordinator {
                     let Some(sid) = doc_id.strip_prefix("session-") else {
                         return;
                     };
-                    let url = session_doc_stream_url(&gateway, workspace_id, sid);
+                    let url = session_doc_stream_url(&snap.gateway_base_url, workspace_id, sid);
                     self.register_room_entry(workspace_id, room.clone(), url, false)
                 }
                 _ => return,
             },
         };
         let _guard = entry.lock.lock().await;
-        self.push_room_delta_locked(workspace_id, &room, &entry, &token)
+        self.push_room_delta_locked(workspace_id, &room, &entry, &link)
             .await;
     }
 
@@ -214,30 +267,38 @@ impl CloudCoordinator {
         workspace_id: &str,
         room: &DataPlaneRoom,
         entry: &RoomSyncEntry,
-        token: &str,
-    ) -> String {
+        link: &WorkspaceCloudLink,
+    ) -> PortResult<String> {
         let _guard = entry.lock.lock().await;
-        match self
+        let snap = link.auth.current_or_proactive_refresh(self).await?;
+        let mut used_gen = snap.generation;
+        let boot = match self
             .streams
-            .bootstrap_stream(&entry.stream_url, token)
+            .bootstrap_stream(&entry.stream_url, snap.token.expose_secret())
             .await
         {
-            Ok(boot) => {
-                let mut ver = self
-                    .import_items_into_local(workspace_id, room, entry.is_flock, &boot.items)
-                    .await;
-                if ver.is_none() {
-                    ver = self.export_local_version(workspace_id, room).await;
-                }
-                *entry.last_pushed_version.lock() = ver;
-                boot.next_offset
+            Ok(boot) => boot,
+            Err(err) if err.kind == PortErrorKind::Unauthorized => {
+                let fresh = link
+                    .auth
+                    .on_unauthorized(snap.generation, &err.message, self)
+                    .await?;
+                used_gen = fresh.generation;
+                self.streams
+                    .bootstrap_stream(&entry.stream_url, fresh.token.expose_secret())
+                    .await?
             }
-            Err(_) => {
-                let ver = self.export_local_version(workspace_id, room).await;
-                *entry.last_pushed_version.lock() = ver;
-                "00000000000000000000".to_string()
-            }
+            Err(err) => return Err(err),
+        };
+        link.auth.mark_auth_healthy(used_gen);
+        let mut ver = self
+            .import_items_into_local(workspace_id, room, entry.is_flock, &boot.items)
+            .await;
+        if ver.is_none() {
+            ver = self.export_local_version(workspace_id, room).await;
         }
+        *entry.last_pushed_version.lock() = ver;
+        Ok(boot.next_offset)
     }
 
     async fn handle_remote_crdt_items(
@@ -245,7 +306,7 @@ impl CloudCoordinator {
         workspace_id: &str,
         room: &DataPlaneRoom,
         entry: &RoomSyncEntry,
-        token: &str,
+        link: &WorkspaceCloudLink,
         items: &[Vec<u8>],
     ) {
         if items.is_empty() {
@@ -253,7 +314,7 @@ impl CloudCoordinator {
         }
         {
             let _guard = entry.lock.lock().await;
-            self.push_room_delta_locked(workspace_id, room, entry, token)
+            self.push_room_delta_locked(workspace_id, room, entry, link)
                 .await;
             if let Some(new_ver) = self
                 .import_items_into_local(workspace_id, room, entry.is_flock, items)
@@ -276,138 +337,169 @@ impl CloudCoordinator {
 
     fn spawn_crdt_sse_loop(
         self: &Arc<Self>,
-        workspace_id: String,
+        link: Arc<WorkspaceCloudLink>,
         room: DataPlaneRoom,
         entry: Arc<RoomSyncEntry>,
-        token: String,
         initial_offset: String,
     ) {
         let coord = Arc::clone(self);
-        tokio::spawn(async move {
+        let ws = link.workspace_id.clone();
+        let spawn_link = Arc::clone(&link);
+        spawn_link.spawn(async move {
             let mut offset = initial_offset;
-            let mut active_token = token;
+            let mut backoff = StreamBackoff::new(0x4352_4454_5353_4531);
             loop {
-                let sse_url = format!("{}?live=sse&offset={offset}", entry.stream_url);
-                let next_offset_holder = Arc::new(Mutex::new(offset.clone()));
-                let offset_cb = Arc::clone(&next_offset_holder);
-                let coord_cb = Arc::clone(&coord);
-                let ws_cb = workspace_id.clone();
-                let room_cb = room.clone();
-                let entry_cb = Arc::clone(&entry);
-                let token_cb = active_token.clone();
-                let res = coord
-                    .streams
-                    .open_sse_once(&sse_url, &active_token, &coord.shutdown, move |ev| {
-                        let offset_cb = Arc::clone(&offset_cb);
-                        let coord_cb = Arc::clone(&coord_cb);
-                        let ws_cb = ws_cb.clone();
-                        let room_cb = room_cb.clone();
-                        let entry_cb = Arc::clone(&entry_cb);
-                        let token_cb = token_cb.clone();
-                        async move {
-                            if ev.event_type == "control" {
-                                if let Ok(val) = serde_json::from_str::<Value>(&ev.data)
-                                    && let Some(next) =
-                                        val.get("streamNextOffset").and_then(Value::as_str)
-                                {
-                                    *offset_cb.lock() = next.to_string();
-                                }
-                            } else if ev.event_type == "data"
-                                && let Some(bytes) = ev.decode_base64()
-                                && !bytes.is_empty()
-                            {
-                                let items = decode_items(&bytes);
-                                coord_cb
-                                    .handle_remote_crdt_items(
-                                        &ws_cb, &room_cb, &entry_cb, &token_cb, &items,
-                                    )
-                                    .await;
-                            }
-                        }
-                    })
-                    .await;
-                offset = next_offset_holder.lock().clone();
-                let reconnect_delay = match res {
-                    Ok(()) => {
-                        if let Some(fsm) = coord.sync_machines.lock().get_mut(&workspace_id) {
-                            fsm.on_stream_connected();
-                        }
-                        SSE_RECONNECT_DELAY
+                if link.cancel.is_cancelled() || link.auth.is_revoked() {
+                    return;
+                }
+                let snap = match link.auth.current_or_proactive_refresh(coord.as_ref()).await {
+                    Ok(s) => s,
+                    Err(err) if err.disposition.is_auth_revoked() => {
+                        lody_telemetry::tracing::warn!(
+                            workspace_id = %ws,
+                            error_code = err.code.as_str(),
+                            error = %err,
+                            "cloud crdt sse auth revoked; stopping loop"
+                        );
+                        return;
                     }
                     Err(err) => {
-                        let now = coord.ctx.clock.now_epoch_ms();
-                        let effects = coord
-                            .sync_machines
-                            .lock()
-                            .entry(workspace_id.clone())
-                            .or_default()
-                            .on_stream_error(&err, now);
-                        let mut delay = SSE_RECONNECT_DELAY;
-                        for fx in effects {
-                            match fx {
-                                CloudSyncEffect::StopSync { reason } => {
-                                    lody_telemetry::tracing::warn!(
-                                        workspace_id = %workspace_id,
-                                        error_code = err.code.as_str(),
-                                        reason = %reason,
-                                        "cloud crdt sse auth revoked; stopping loop"
-                                    );
-                                    return;
-                                }
-                                CloudSyncEffect::RefreshAuthToken => {
-                                    if let Ok(refreshed) = coord
-                                        .convex
-                                        .fetch_loro_streams_token(
-                                            &workspace_id,
-                                            &coord.ctx.machine_id,
-                                        )
-                                        .await
-                                    {
-                                        let new_exp =
-                                            coord.ctx.clock.now_epoch_ms().as_u64().saturating_add(
-                                                refreshed.expires_in_secs.saturating_mul(1_000),
-                                            );
-                                        active_token = refreshed.token.clone();
-                                        coord.workspace_auth.lock().insert(
-                                            workspace_id.clone(),
-                                            WorkspaceRemoteAuth {
-                                                token: refreshed.token,
-                                                gateway_base_url: refreshed.gateway_base_url,
-                                            },
-                                        );
-                                        if let Some(fsm) =
-                                            coord.sync_machines.lock().get_mut(&workspace_id)
-                                        {
-                                            fsm.on_token_refreshed(new_exp);
-                                        }
-                                    }
-                                }
-                                CloudSyncEffect::ScheduleReconnect { delay_ms } => {
-                                    lody_telemetry::tracing::debug!(
-                                        op = "cloud_bridge.crdt_sse_stream",
-                                        error_code = err.code.as_str(),
-                                        delay_ms,
-                                        error = %err,
-                                        "cloud crdt sse ended"
-                                    );
-                                    delay = Duration::from_millis(delay_ms);
-                                }
-                                _ => {}
-                            }
+                        let retry_after = match err.disposition {
+                            ErrorDisposition::Retryable { retry_after_ms } => retry_after_ms,
+                            _ => None,
+                        };
+                        let now_mono = coord.ctx.clock.now_monotonic_ms().as_u64();
+                        let delay = backoff.on_connection_closed(None, now_mono, retry_after);
+                        tokio::select! {
+                            _ = link.cancel.cancelled() => return,
+                            _ = tokio::time::sleep(delay) => {}
                         }
-                        delay
+                        continue;
                     }
                 };
-                tokio::select! {
-                    _ = coord.shutdown.notified() => return,
-                    _ = tokio::time::sleep(reconnect_delay) => {}
+
+                let sse_url = format!("{}?live=sse&offset={offset}", entry.stream_url);
+                let next_offset_holder = Arc::new(Mutex::new(offset.clone()));
+                let established_at = Mutex::new(None::<u64>);
+                let est_ref = &established_at;
+                let clock_open = Arc::clone(&coord.ctx.clock);
+                let auth_open = Arc::clone(&link.auth);
+                let used_gen = snap.generation;
+
+                let offset_cb = Arc::clone(&next_offset_holder);
+                let coord_cb = Arc::clone(&coord);
+                let ws_cb = ws.clone();
+                let room_cb = room.clone();
+                let entry_cb = Arc::clone(&entry);
+                let link_cb = Arc::clone(&link);
+
+                let res = coord
+                    .streams
+                    .open_sse_once(
+                        &sse_url,
+                        snap.token.expose_secret(),
+                        &link.cancel,
+                        move || {
+                            auth_open.mark_auth_healthy(used_gen);
+                            *est_ref.lock() = Some(clock_open.now_monotonic_ms().as_u64());
+                        },
+                        move |ev| {
+                            let offset_cb = Arc::clone(&offset_cb);
+                            let coord_cb = Arc::clone(&coord_cb);
+                            let ws_cb = ws_cb.clone();
+                            let room_cb = room_cb.clone();
+                            let entry_cb = Arc::clone(&entry_cb);
+                            let link_cb = Arc::clone(&link_cb);
+                            async move {
+                                if ev.event_type == "control" {
+                                    if let Ok(val) = serde_json::from_str::<Value>(&ev.data)
+                                        && let Some(next) =
+                                            val.get("streamNextOffset").and_then(Value::as_str)
+                                    {
+                                        *offset_cb.lock() = next.to_string();
+                                    }
+                                } else if ev.event_type == "data"
+                                    && let Some(bytes) = ev.decode_base64()
+                                    && !bytes.is_empty()
+                                {
+                                    let items = decode_items(&bytes);
+                                    coord_cb
+                                        .handle_remote_crdt_items(
+                                            &ws_cb, &room_cb, &entry_cb, &link_cb, &items,
+                                        )
+                                        .await;
+                                }
+                            }
+                        },
+                    )
+                    .await;
+                offset = next_offset_holder.lock().clone();
+
+                if link.cancel.is_cancelled() {
+                    return;
+                }
+
+                let est = *established_at.lock();
+                let now_mono = coord.ctx.clock.now_monotonic_ms().as_u64();
+                let reconnect_delay = match res {
+                    Ok(()) => backoff.on_connection_closed(est, now_mono, None),
+                    Err(err) if err.kind == PortErrorKind::Forbidden => {
+                        lody_telemetry::tracing::warn!(
+                            workspace_id = %ws,
+                            error_code = err.code.as_str(),
+                            error = %err,
+                            "cloud crdt sse forbidden; stopping single stream"
+                        );
+                        return;
+                    }
+                    Err(err) if err.kind == PortErrorKind::Unauthorized => {
+                        match link
+                            .auth
+                            .on_unauthorized(snap.generation, &err.message, coord.as_ref())
+                            .await
+                        {
+                            Ok(_) => Duration::ZERO,
+                            Err(auth_err) if auth_err.disposition.is_auth_revoked() => {
+                                lody_telemetry::tracing::warn!(
+                                    workspace_id = %ws,
+                                    error_code = auth_err.code.as_str(),
+                                    error = %auth_err,
+                                    "cloud crdt sse auth revoked; stopping workspace streams"
+                                );
+                                return;
+                            }
+                            Err(_) => backoff.on_connection_closed(est, now_mono, None),
+                        }
+                    }
+                    Err(err) => {
+                        lody_telemetry::tracing::debug!(
+                            op = "cloud_bridge.crdt_sse_stream",
+                            error_code = err.code.as_str(),
+                            error = %err,
+                            "cloud crdt sse ended"
+                        );
+                        let retry_after = match err.disposition {
+                            ErrorDisposition::Retryable { retry_after_ms } => retry_after_ms,
+                            _ => None,
+                        };
+                        backoff.on_connection_closed(est, now_mono, retry_after)
+                    }
+                };
+                if !reconnect_delay.is_zero() {
+                    tokio::select! {
+                        _ = link.cancel.cancelled() => return,
+                        _ = tokio::time::sleep(reconnect_delay) => {}
+                    }
                 }
             }
         });
     }
 
     async fn ensure_machine_sessions_synced(self: &Arc<Self>, workspace_id: &str) {
-        let Some((token, gateway)) = self.workspace_auth_for(workspace_id) else {
+        let Some(link) = self.workspace_link_for(workspace_id) else {
+            return;
+        };
+        let Ok(snap) = link.auth.current() else {
             return;
         };
         let sync_port = Arc::clone(&self.ctx.sync_port);
@@ -432,40 +524,83 @@ impl CloudCoordinator {
                 continue;
             }
             let key = (workspace_id.to_string(), info.session_id.clone());
-            let inserted = self.synced_sessions.lock().insert(key);
+            let inserted = self.synced_sessions.lock().insert(key.clone());
             if !inserted {
                 continue;
             }
             let room = DataPlaneRoom::Doc {
                 doc_id: format!("session-{}", info.session_id),
             };
-            let url = session_doc_stream_url(&gateway, workspace_id, &info.session_id);
+            let url =
+                session_doc_stream_url(&snap.gateway_base_url, workspace_id, &info.session_id);
             let entry = self.register_room_entry(workspace_id, room.clone(), url, false);
             let coord = Arc::clone(self);
             let ws_owned = workspace_id.to_string();
-            let tok_owned = token.clone();
-            tokio::spawn(async move {
-                let next_offset = coord
-                    .bootstrap_room_from_remote(&ws_owned, &room, &entry, &tok_owned)
-                    .await;
+            let link_spawn = Arc::clone(&link);
+            let link_task = Arc::clone(&link);
+            link_spawn.spawn(async move {
+                let next_offset = match coord
+                    .bootstrap_room_from_remote(&ws_owned, &room, &entry, &link_task)
+                    .await
+                {
+                    Ok(off) => off,
+                    Err(err) => {
+                        coord.synced_sessions.lock().remove(&key);
+                        Err::<(), _>(err)
+                            .log_warn_if_err("cloud_bridge.session_bootstrap_from_remote");
+                        return;
+                    }
+                };
                 coord
                     .ctx
                     .local_push_sink
                     .notify_room_updated(&ws_owned, room.clone());
-                coord.spawn_crdt_sse_loop(
-                    ws_owned.clone(),
-                    room.clone(),
-                    entry,
-                    tok_owned,
-                    next_offset,
-                );
+                coord.spawn_crdt_sse_loop(Arc::clone(&link_task), room.clone(), entry, next_offset);
                 (coord.ctx.room_changed_notifier)(&WorkspaceId(ws_owned), &room);
             });
         }
     }
 
-    async fn post_machine_presence(&self, workspace_id: &str, token: &str, gateway: &str) {
-        let presence_url = presence_stream_url(gateway, workspace_id);
+    async fn post_with_auth_retry(
+        &self,
+        link: &WorkspaceCloudLink,
+        url: &str,
+        bytes: Vec<u8>,
+    ) -> PortResult<()> {
+        let snap = link.auth.current_or_proactive_refresh(self).await?;
+        match self
+            .streams
+            .post_raw(url, snap.token.expose_secret(), bytes.clone())
+            .await
+        {
+            Ok(()) => {
+                link.auth.mark_auth_healthy(snap.generation);
+                Ok(())
+            }
+            Err(err) if err.kind == PortErrorKind::Unauthorized => {
+                let fresh = link
+                    .auth
+                    .on_unauthorized(snap.generation, &err.message, self)
+                    .await?;
+                let res = self
+                    .streams
+                    .post_raw(url, fresh.token.expose_secret(), bytes)
+                    .await;
+                if res.is_ok() {
+                    link.auth.mark_auth_healthy(fresh.generation);
+                }
+                res
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn post_machine_presence(&self, link: &WorkspaceCloudLink) {
+        let Ok(snap) = link.auth.current_or_proactive_refresh(self).await else {
+            return;
+        };
+        let workspace_id = link.workspace_id.as_str();
+        let presence_url = presence_stream_url(&snap.gateway_base_url, workspace_id);
         let now_ms = self.ctx.clock.now_epoch_ms().as_u64();
         if let Ok(Some(b64)) = self.ctx.sync_port.encode_local_machine_presence(
             &self.ctx.machine_id,
@@ -473,8 +608,7 @@ impl CloudCoordinator {
             now_ms,
         ) && let Ok(raw) = STANDARD.decode(&b64)
             && self
-                .streams
-                .post_raw(&presence_url, token, raw)
+                .post_with_auth_retry(link, &presence_url, raw)
                 .await
                 .warn_on_err("cloud_bridge.post_machine_presence")
                 .is_some()
@@ -501,85 +635,149 @@ impl CloudCoordinator {
                 now_ms,
             ) && let Ok(raw) = STANDARD.decode(&b64)
             {
-                self.streams
-                    .post_raw(&presence_url, token, raw)
+                self.post_with_auth_retry(link, &presence_url, raw)
                     .await
                     .log_warn_if_err("cloud_bridge.post_session_presence");
             }
         }
     }
 
-    fn spawn_presence_tasks(
-        self: &Arc<Self>,
-        workspace_id: String,
-        token: String,
-        gateway: String,
-    ) {
+    fn spawn_presence_tasks(self: &Arc<Self>, link: Arc<WorkspaceCloudLink>) {
         let sse_coord = Arc::clone(self);
-        let sse_ws = workspace_id.clone();
-        let sse_tok = token.clone();
-        let sse_gw = gateway.clone();
-        tokio::spawn(async move {
-            let sse_url = format!("{}&live=sse", presence_stream_url(&sse_gw, &sse_ws));
+        let sse_link = Arc::clone(&link);
+        let sse_spawn = Arc::clone(&link);
+        sse_spawn.spawn(async move {
+            let mut backoff = StreamBackoff::new(0x5052_4553_5353_4531);
             loop {
-                let delay = match sse_coord
-                    .streams
-                    .open_sse_once(&sse_url, &sse_tok, &sse_coord.shutdown, |_| async {})
+                if sse_link.cancel.is_cancelled() || sse_link.auth.is_revoked() {
+                    return;
+                }
+                let snap = match sse_link
+                    .auth
+                    .current_or_proactive_refresh(sse_coord.as_ref())
                     .await
                 {
-                    Ok(()) => SSE_RECONNECT_DELAY,
+                    Ok(s) => s,
+                    Err(err) if err.disposition.is_auth_revoked() => {
+                        lody_telemetry::tracing::warn!(
+                            workspace_id = %sse_link.workspace_id,
+                            error_code = err.code.as_str(),
+                            error = %err,
+                            "cloud presence sse auth revoked; stopping loop"
+                        );
+                        return;
+                    }
                     Err(err) => {
-                        let now = sse_coord.ctx.clock.now_epoch_ms();
-                        let effects = sse_coord
-                            .sync_machines
-                            .lock()
-                            .entry(sse_ws.clone())
-                            .or_default()
-                            .on_stream_error(&err, now);
-                        let mut chosen = SSE_RECONNECT_DELAY;
-                        for fx in effects {
-                            match fx {
-                                CloudSyncEffect::StopSync { reason } => {
-                                    lody_telemetry::tracing::warn!(
-                                        workspace_id = %sse_ws,
-                                        error_code = err.code.as_str(),
-                                        reason = %reason,
-                                        "cloud presence sse auth revoked; stopping loop"
-                                    );
-                                    return;
-                                }
-                                CloudSyncEffect::ScheduleReconnect { delay_ms } => {
-                                    lody_telemetry::tracing::debug!(
-                                        op = "cloud_bridge.presence_sse_stream",
-                                        error_code = err.code.as_str(),
-                                        delay_ms,
-                                        error = %err,
-                                        "cloud presence sse ended"
-                                    );
-                                    chosen = Duration::from_millis(delay_ms);
-                                }
-                                _ => {}
-                            }
+                        let retry_after = match err.disposition {
+                            ErrorDisposition::Retryable { retry_after_ms } => retry_after_ms,
+                            _ => None,
+                        };
+                        let now_mono = sse_coord.ctx.clock.now_monotonic_ms().as_u64();
+                        let delay = backoff.on_connection_closed(None, now_mono, retry_after);
+                        tokio::select! {
+                            _ = sse_link.cancel.cancelled() => return,
+                            _ = tokio::time::sleep(delay) => {}
                         }
-                        chosen
+                        continue;
                     }
                 };
-                tokio::select! {
-                    _ = sse_coord.shutdown.notified() => return,
-                    _ = tokio::time::sleep(delay) => {}
+
+                let sse_url = format!(
+                    "{}&live=sse",
+                    presence_stream_url(&snap.gateway_base_url, &sse_link.workspace_id)
+                );
+                let established_at = Mutex::new(None::<u64>);
+                let est_ref = &established_at;
+                let clock_open = Arc::clone(&sse_coord.ctx.clock);
+                let auth_open = Arc::clone(&sse_link.auth);
+                let used_gen = snap.generation;
+
+                let res = sse_coord
+                    .streams
+                    .open_sse_once(
+                        &sse_url,
+                        snap.token.expose_secret(),
+                        &sse_link.cancel,
+                        move || {
+                            auth_open.mark_auth_healthy(used_gen);
+                            *est_ref.lock() = Some(clock_open.now_monotonic_ms().as_u64());
+                        },
+                        |_| async {},
+                    )
+                    .await;
+
+                if sse_link.cancel.is_cancelled() {
+                    return;
+                }
+
+                let est = *established_at.lock();
+                let now_mono = sse_coord.ctx.clock.now_monotonic_ms().as_u64();
+                let delay = match res {
+                    Ok(()) => backoff.on_connection_closed(est, now_mono, None),
+                    Err(err) if err.kind == PortErrorKind::Forbidden => {
+                        lody_telemetry::tracing::warn!(
+                            workspace_id = %sse_link.workspace_id,
+                            error_code = err.code.as_str(),
+                            error = %err,
+                            "cloud presence sse forbidden; stopping single stream"
+                        );
+                        return;
+                    }
+                    Err(err) if err.kind == PortErrorKind::Unauthorized => {
+                        match sse_link
+                            .auth
+                            .on_unauthorized(snap.generation, &err.message, sse_coord.as_ref())
+                            .await
+                        {
+                            Ok(_) => Duration::ZERO,
+                            Err(auth_err) if auth_err.disposition.is_auth_revoked() => {
+                                lody_telemetry::tracing::warn!(
+                                    workspace_id = %sse_link.workspace_id,
+                                    error_code = auth_err.code.as_str(),
+                                    error = %auth_err,
+                                    "cloud presence sse auth revoked; stopping workspace streams"
+                                );
+                                return;
+                            }
+                            Err(_) => backoff.on_connection_closed(est, now_mono, None),
+                        }
+                    }
+                    Err(err) => {
+                        lody_telemetry::tracing::debug!(
+                            op = "cloud_bridge.presence_sse_stream",
+                            error_code = err.code.as_str(),
+                            error = %err,
+                            "cloud presence sse ended"
+                        );
+                        let retry_after = match err.disposition {
+                            ErrorDisposition::Retryable { retry_after_ms } => retry_after_ms,
+                            _ => None,
+                        };
+                        backoff.on_connection_closed(est, now_mono, retry_after)
+                    }
+                };
+                if !delay.is_zero() {
+                    tokio::select! {
+                        _ = sse_link.cancel.cancelled() => return,
+                        _ = tokio::time::sleep(delay) => {}
+                    }
                 }
             }
         });
 
         let hb_coord = Arc::clone(self);
-        tokio::spawn(async move {
+        let hb_link = Arc::clone(&link);
+        link.spawn(async move {
             let mut ticker = tokio::time::interval(PRESENCE_HEARTBEAT_INTERVAL);
             ticker.tick().await;
             loop {
                 tokio::select! {
-                    _ = hb_coord.shutdown.notified() => return,
+                    _ = hb_link.cancel.cancelled() => return,
                     _ = ticker.tick() => {
-                        hb_coord.post_machine_presence(&workspace_id, &token, &gateway).await;
+                        if hb_link.auth.is_revoked() {
+                            return;
+                        }
+                        hb_coord.post_machine_presence(&hb_link).await;
                     }
                 }
             }
@@ -636,11 +834,14 @@ impl CloudCoordinator {
             )
             .await
             .log_warn_if_err("cloud_bridge.upsert_machine_registration");
-        self.workspace_auth.lock().insert(
-            workspace_id.to_string(),
-            WorkspaceRemoteAuth {
-                token: token.clone(),
+
+        let link = self.get_or_create_workspace_link(
+            workspace_id,
+            TokenSnapshot {
+                token: SecretString::new(token),
                 gateway_base_url: gateway_base_url.clone(),
+                generation: 1,
+                exp_ms: token_expires_at_ms,
             },
         );
 
@@ -658,9 +859,21 @@ impl CloudCoordinator {
         let meta_url = meta_stream_url(&gateway_base_url, workspace_id);
         let meta_entry =
             self.register_room_entry(workspace_id, DataPlaneRoom::Meta, meta_url, true);
-        let meta_offset = self
-            .bootstrap_room_from_remote(workspace_id, &DataPlaneRoom::Meta, &meta_entry, &token)
-            .await;
+        let meta_offset = match self
+            .bootstrap_room_from_remote(workspace_id, &DataPlaneRoom::Meta, &meta_entry, &link)
+            .await
+        {
+            Ok(offset) => offset,
+            Err(err) => {
+                self.sync_machines
+                    .lock()
+                    .entry(workspace_id.to_string())
+                    .or_default()
+                    .on_bootstrap_failed(&err);
+                Err::<(), _>(err).log_warn_if_err("cloud_bridge.bootstrap_meta_room");
+                return;
+            }
+        };
 
         let post_meta_effects = self
             .sync_machines
@@ -708,7 +921,7 @@ impl CloudCoordinator {
             .lock()
             .entry(workspace_id.to_string())
             .or_default()
-            .on_local_machine_registered(token_expires_at_ms)
+            .on_local_machine_registered()
             .unwrap_or_default();
         let Some(meta_offset) = live_effects.into_iter().find_map(|fx| match fx {
             CloudSyncEffect::StartLiveStreams { meta_offset } => Some(meta_offset),
@@ -719,7 +932,7 @@ impl CloudCoordinator {
 
         {
             let _guard = meta_entry.lock.lock().await;
-            self.push_room_delta_locked(workspace_id, &DataPlaneRoom::Meta, &meta_entry, &token)
+            self.push_room_delta_locked(workspace_id, &DataPlaneRoom::Meta, &meta_entry, &link)
                 .await;
         }
         self.ctx
@@ -732,32 +945,30 @@ impl CloudCoordinator {
         let mf_url =
             machine_flock_stream_url(&gateway_base_url, workspace_id, &self.ctx.machine_id);
         let mf_entry = self.register_room_entry(workspace_id, mf_room.clone(), mf_url, true);
-        let mf_offset = self
-            .bootstrap_room_from_remote(workspace_id, &mf_room, &mf_entry, &token)
-            .await;
+        let mf_offset = match self
+            .bootstrap_room_from_remote(workspace_id, &mf_room, &mf_entry, &link)
+            .await
+        {
+            Ok(offset) => offset,
+            Err(err) => {
+                Err::<(), _>(err).log_warn_if_err("cloud_bridge.bootstrap_machine_flock_room");
+                return;
+            }
+        };
 
         self.spawn_crdt_sse_loop(
-            workspace_id.to_string(),
+            Arc::clone(&link),
             DataPlaneRoom::Meta,
             meta_entry,
-            token.clone(),
             meta_offset,
         );
-        self.spawn_crdt_sse_loop(
-            workspace_id.to_string(),
-            mf_room,
-            mf_entry,
-            token.clone(),
-            mf_offset,
-        );
-        self.monitor.spawn_workspace_sse(
-            workspace_id.to_string(),
-            token.clone(),
-            gateway_base_url.clone(),
-        );
-        self.post_machine_presence(workspace_id, &token, &gateway_base_url)
-            .await;
-        self.spawn_presence_tasks(workspace_id.to_string(), token, gateway_base_url);
+        self.spawn_crdt_sse_loop(Arc::clone(&link), mf_room, mf_entry, mf_offset);
+        let refresher: Arc<dyn WorkspaceTokenRefresher> =
+            Arc::clone(self) as Arc<dyn WorkspaceTokenRefresher>;
+        self.monitor
+            .spawn_workspace_sse(Arc::clone(&link), refresher);
+        self.post_machine_presence(&link).await;
+        self.spawn_presence_tasks(Arc::clone(&link));
         self.ensure_machine_sessions_synced(workspace_id).await;
     }
 
@@ -787,9 +998,9 @@ impl CloudCoordinator {
     }
 }
 
-pub struct CloudSyncHandle {
+struct CloudSyncHandle {
     coordinator: Arc<CloudCoordinator>,
-    shutdown: Arc<Notify>,
+    root_cancel: CancellationToken,
     rt: tokio::runtime::Handle,
 }
 
@@ -815,26 +1026,30 @@ impl DataPlanePushSink for CloudSyncHandle {
                 }
             }
         }
-        let Some((token, gateway)) = self.coordinator.workspace_auth_for(workspace_id) else {
+        let Some(link) = self.coordinator.workspace_link_for(workspace_id) else {
             return;
         };
+        let Ok(snap) = link.auth.current() else {
+            return;
+        };
+        let now_ms = self.coordinator.ctx.clock.now_epoch_ms().as_u64();
         let Ok(Some(b64)) = self.coordinator.ctx.sync_port.encode_session_presence(
             &self.coordinator.ctx.machine_id,
             &self.coordinator.presence_instance_id,
             session_id,
             status.as_ref(),
-            self.coordinator.ctx.clock.now_epoch_ms().as_u64(),
+            now_ms,
         ) else {
             return;
         };
         let Ok(raw) = STANDARD.decode(&b64) else {
             return;
         };
-        let url = presence_stream_url(&gateway, workspace_id);
-        let streams = self.coordinator.streams.clone();
+        let url = presence_stream_url(&snap.gateway_base_url, workspace_id);
+        let coord = Arc::clone(&self.coordinator);
         self.rt.spawn(async move {
-            streams
-                .post_raw(&url, &token, raw)
+            coord
+                .post_with_auth_retry(&link, &url, raw)
                 .await
                 .log_warn_if_err("cloud_bridge.push_session_presence");
         });
@@ -843,7 +1058,17 @@ impl DataPlanePushSink for CloudSyncHandle {
 
 impl RemoteSyncHandle for CloudSyncHandle {
     fn shutdown(&self) {
-        self.shutdown.notify_waiters();
+        self.root_cancel.cancel();
+        let links: Vec<Arc<WorkspaceCloudLink>> = self
+            .coordinator
+            .workspace_links
+            .lock()
+            .values()
+            .cloned()
+            .collect();
+        for link in links {
+            link.shutdown();
+        }
     }
 }
 
@@ -890,13 +1115,12 @@ impl RemoteSyncBridge for CloudSyncBridge {
         })?;
         let convex = Arc::new(ConvexAsyncClient::new(cfg.clone())?);
         let streams = StreamsHttpClient::new(&cfg.network)?;
-        let shutdown = Arc::new(Notify::new());
+        let root_cancel = CancellationToken::new();
         let monitor = CloudMachineMonitor::new(
             ctx.machine_id.clone(),
             ctx.machine_monitor_sampler.clone(),
             Arc::clone(&ctx.clock),
             streams.clone(),
-            Arc::clone(&shutdown),
         );
         let presence_instance_id = ctx.ids.next_uuid();
         let coordinator = Arc::new(CloudCoordinator {
@@ -905,8 +1129,8 @@ impl RemoteSyncBridge for CloudSyncBridge {
             streams,
             monitor,
             presence_instance_id,
-            shutdown: Arc::clone(&shutdown),
-            workspace_auth: Mutex::new(BTreeMap::new()),
+            root_cancel: root_cancel.clone(),
+            workspace_links: Mutex::new(BTreeMap::new()),
             sync_machines: Mutex::new(BTreeMap::new()),
             rooms: Mutex::new(BTreeMap::new()),
             synced_sessions: Mutex::new(BTreeSet::new()),
@@ -918,7 +1142,7 @@ impl RemoteSyncBridge for CloudSyncBridge {
         });
         Ok(Arc::new(CloudSyncHandle {
             coordinator,
-            shutdown,
+            root_cancel,
             rt,
         }))
     }

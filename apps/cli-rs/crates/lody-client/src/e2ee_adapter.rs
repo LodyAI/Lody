@@ -11,8 +11,8 @@ use loro_e2ee::{
     AccountPairingSummary, AccountPairingWithdrawReply, AppendLedgerReceipt, BackendError,
     ClockSample, E2eeBackend, E2eeClock, EnvelopePage, EpochStagedGroupDto, KekCustody, KekError,
     LedgerPage, PairingWireMsg, RecoveryVaultCasOutcome, RecoveryVaultCiphertextDto,
-    RecoveryVaultIndexVersionDto, RecoveryVaultRecord, RuntimeError, SignedSnapshotRecord,
-    StageToken, StagedEpochBundle, WrappedKekBlob,
+    RecoveryVaultIndexVersionDto, RuntimeError, SignedSnapshotRecord, StageToken,
+    StagedEpochBundle, WrappedKekBlob,
 };
 use std::sync::Arc;
 use zeroize::Zeroizing;
@@ -313,23 +313,6 @@ impl E2eeBackend for ControlBackendE2eeAdapter {
     ) -> Result<Option<AccountPairingClaimReply>, BackendError> {
         self.require_blind("account_pairing")?
             .pairing_claim(lookup_id)
-            .await
-    }
-
-    async fn vault_get(&self, vault_id: &str) -> Result<Option<RecoveryVaultRecord>, BackendError> {
-        self.require_blind("recovery_vault")?
-            .vault_get(vault_id)
-            .await
-    }
-
-    async fn vault_put(
-        &self,
-        vault_id: &str,
-        expected_etag: Option<&str>,
-        record: RecoveryVaultRecord,
-    ) -> Result<String, BackendError> {
-        self.require_blind("recovery_vault")?
-            .vault_put(vault_id, expected_etag, record)
             .await
     }
 

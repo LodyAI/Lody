@@ -1,5 +1,4 @@
 use crate::hub::LoroEngineHub;
-use crate::intent::hex_encode;
 use lody_ports::{
     LocalProjectId, LocalProjectRecord, PortError, PortErrorKind, PortResult, ProjectStorePort,
     WorkspaceId,
@@ -53,7 +52,7 @@ fn derive_project_id(canonical_path: &Path) -> LocalProjectId {
     let mut hasher = Sha256::new();
     hasher.update(normalized.as_bytes());
     let digest = hasher.finalize();
-    LocalProjectId(format!("local-project-{}", &hex_encode(&digest)[..24]))
+    LocalProjectId(format!("local-project-{}", &hex::encode(digest)[..24]))
 }
 
 impl ProjectStorePort for FlockProjectStore {

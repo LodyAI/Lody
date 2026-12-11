@@ -4,9 +4,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use lody_ports::{BackendNetworkPolicy, PortResult, encode_uri_component};
 use reqwest::StatusCode;
-use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
 
 pub const BINARY_CONTENT_TYPE: &str = "application/octet-stream";
 
@@ -358,14 +357,16 @@ impl StreamsHttpClient {
         ))
     }
 
-    pub async fn open_sse_once<F, Fut>(
+    pub async fn open_sse_once<O, F, Fut>(
         &self,
         sse_url: &str,
         token: &str,
-        shutdown: &Arc<Notify>,
+        cancel: &CancellationToken,
+        on_open: O,
         mut on_event: F,
     ) -> PortResult<()>
     where
+        O: FnOnce(),
         F: FnMut(SseEvent) -> Fut,
         Fut: std::future::Future<Output = ()>,
     {
@@ -375,7 +376,7 @@ impl StreamsHttpClient {
             .bearer_auth(token)
             .header(reqwest::header::ACCEPT, "text/event-stream");
         let mut resp = tokio::select! {
-            _ = shutdown.notified() => return Ok(()),
+            _ = cancel.cancelled() => return Ok(()),
             res = req.send() => res.map_err(|e| classify_transport_error("sse connect failed", e))?,
         };
         if !resp.status().is_success() {
@@ -387,6 +388,7 @@ impl StreamsHttpClient {
                 retry_after,
             ));
         }
+        on_open();
 
         let mut buf: Vec<u8> = Vec::new();
         let mut current_event: Option<String> = None;
@@ -394,7 +396,7 @@ impl StreamsHttpClient {
 
         loop {
             let chunk = tokio::select! {
-                _ = shutdown.notified() => return Ok(()),
+                _ = cancel.cancelled() => return Ok(()),
                 next = resp.chunk() => match next {
                     Ok(Some(c)) => c,
                     Ok(None) => return Ok(()),

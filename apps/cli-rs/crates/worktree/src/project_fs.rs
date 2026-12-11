@@ -1917,25 +1917,47 @@ pub fn list_global_skills(
     ))
 }
 
-pub fn resolve_session_worktree_path(
-    repos_root: &Path,
-    repo_key: &str,
-    session_id: &SessionId,
-) -> PortResult<PathBuf> {
-    let trimmed_repo = repo_key.trim();
-    let trimmed_sid = session_id.0.trim();
-    if trimmed_repo.is_empty()
-        || trimmed_sid.is_empty()
-        || trimmed_sid == "."
-        || trimmed_sid == ".."
-        || trimmed_sid.contains(['/', '\\', '\0'])
-        || trimmed_sid.contains("..")
+/// Normalizes and validates a session ID for worktree path and branch derivation,
+/// keeping ASCII alphanumerics, `-`, and `_` identically on creation and lookup.
+pub fn sanitize_worktree_session_id(session_id: &SessionId) -> PortResult<String> {
+    let trimmed = session_id.0.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains(['/', '\\', '\0'])
+        || trimmed.contains("..")
     {
         return Err(PortError::new(
             PortErrorKind::InvalidInput,
             "Session worktree path not found.",
         ));
     }
+    let sanitized: String = trimmed
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    if sanitized.is_empty() || sanitized == "." || sanitized == ".." {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "Session worktree path not found.",
+        ));
+    }
+    Ok(sanitized)
+}
+
+pub fn resolve_session_worktree_path(
+    repos_root: &Path,
+    repo_key: &str,
+    session_id: &SessionId,
+) -> PortResult<PathBuf> {
+    let trimmed_repo = repo_key.trim();
+    if trimmed_repo.is_empty() {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "Session worktree path not found.",
+        ));
+    }
+    let sanitized_sid = sanitize_worktree_session_id(session_id)?;
 
     let is_direct_repo_id = (trimmed_repo.starts_with("local---")
         || trimmed_repo.starts_with("local-project-")
@@ -1964,5 +1986,8 @@ pub fn resolve_session_worktree_path(
         ));
     };
 
-    Ok(repos_root.join(repo_id).join("worktrees").join(trimmed_sid))
+    Ok(repos_root
+        .join(repo_id)
+        .join("worktrees")
+        .join(sanitized_sid))
 }

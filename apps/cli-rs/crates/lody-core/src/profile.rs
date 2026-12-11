@@ -1,6 +1,6 @@
 use lody_ports::{
     AuthMethodDescriptor, CapabilitySet, IrohRelaySet, PlatformCapability, PortError,
-    PortErrorKind, PortResult, derive_recovery_service_locator,
+    PortErrorKind, PortResult,
 };
 use serde::de::Deserializer;
 use serde::{Deserialize, Serialize};
@@ -497,9 +497,33 @@ impl ServerProfile {
         }
     }
 
-    /// Derives the canonical E2EE recovery vault locator (`*.lody.ai` -> `https://lody.ai`).
+    /// Derives the canonical E2EE recovery vault locator (`*.lody.ai` -> `https://lody.ai`),
+    /// stripping default `:443`/`:80` ports and handling IPv6 literals via [`Url`].
     pub fn recovery_service_locator(&self) -> String {
         derive_recovery_service_locator(&self.server_origin, self.discovery.site_origin.as_deref())
+    }
+
+    /// Converts this resolved [`ServerProfile`] into a [`lody_ports::BackendProfile`].
+    pub fn to_port_backend_profile(&self) -> lody_ports::BackendProfile {
+        lody_ports::BackendProfile {
+            profile_id: lody_ports::ProfileId(self.server_id.0.clone()),
+            server_origin: self.server_origin.clone(),
+            discovery: lody_ports::WellKnownDiscoveryDocument {
+                schema_version: self.discovery.schema_version,
+                instance_id: self.discovery.instance_id.clone(),
+                control_api_url: self.discovery.control_api_url.clone(),
+                auth_issuer_url: self.discovery.auth_issuer_url.clone(),
+                site_origin: self.discovery.site_origin.clone(),
+                auth_methods: self.discovery.auth_methods.clone(),
+                streams_sync_url: self.discovery.streams_sync_url.clone(),
+                blob_service_url: self.discovery.blob_service_url.clone(),
+                artifact_mirror_url: self.discovery.artifact_mirror_url.clone(),
+                preview_tunnel_url: self.discovery.preview_tunnel_url.clone(),
+                iroh_relays: self.discovery.iroh_relays.clone(),
+                capabilities: self.discovery.capabilities.features.clone(),
+            },
+            network: self.network.clone(),
+        }
     }
 
     /// Verifies that `vault_locator` matches this profile's canonical recovery locator.
@@ -553,6 +577,101 @@ impl ServerProfile {
     pub fn iroh_relays(&self) -> Option<&IrohRelaySet> {
         self.discovery.iroh_relays.as_ref()
     }
+}
+
+/// Derives the canonical E2EE recovery vault locator (`*.lody.ai` -> `https://lody.ai`),
+/// normalizing default `:443`/`:80` ports and IPv6 literals via [`Url`].
+pub fn derive_recovery_service_locator(server_origin: &str, site_origin: Option<&str>) -> String {
+    let candidate = site_origin
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(server_origin)
+        .trim();
+    if let Ok(parsed) = Url::parse(candidate)
+        && matches!(parsed.scheme(), "http" | "https")
+        && parsed.host_str().is_some_and(|h| !h.is_empty())
+    {
+        if parsed.scheme() == "https"
+            && parsed.port().is_none()
+            && parsed.host_str().is_some_and(is_official_cloud_host)
+        {
+            return lody_ports::CANONICAL_LODY_CLOUD_ORIGIN.to_string();
+        }
+        return parsed.origin().ascii_serialization();
+    }
+    lody_ports::derive_recovery_service_locator(server_origin, site_origin)
+}
+
+/// Canonical persistence path for the active [`ServerProfile`] under `base_data_dir`.
+pub fn server_profile_path(base_data_dir: &Path) -> PathBuf {
+    base_data_dir.join("server-profile.json")
+}
+
+/// Atomically writes and validates `profile` under [`server_profile_path`].
+pub fn save_server_profile(base_data_dir: &Path, profile: &ServerProfile) -> PortResult<PathBuf> {
+    profile.validate()?;
+    std::fs::create_dir_all(base_data_dir)
+        .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
+    let target = server_profile_path(base_data_dir);
+    let tmp = base_data_dir.join(format!("server-profile.json.tmp.{}", std::process::id()));
+    let encoded = serde_json::to_string_pretty(profile)
+        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+    std::fs::write(&tmp, encoded)
+        .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        lody_telemetry::ResultObserveExt::log_debug_if_err(
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)),
+            "core.chmod_server_profile_tmp",
+        );
+    }
+    std::fs::rename(&tmp, &target)
+        .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
+    Ok(target)
+}
+
+/// Loads and validates the persisted [`ServerProfile`] under `base_data_dir`, if present.
+pub fn load_server_profile(base_data_dir: &Path) -> PortResult<Option<ServerProfile>> {
+    let target = server_profile_path(base_data_dir);
+    if !target.exists() {
+        return Ok(None);
+    }
+    let raw = std::fs::read_to_string(&target)
+        .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
+    let profile: ServerProfile = serde_json::from_str(&raw).map_err(|e| {
+        PortError::new(
+            PortErrorKind::InvalidInput,
+            format!("invalid server profile: {e}"),
+        )
+    })?;
+    profile.validate()?;
+    Ok(Some(profile))
+}
+
+/// Deletes the persisted [`ServerProfile`] under `base_data_dir`, returning `true` if removed.
+pub fn clear_server_profile(base_data_dir: &Path) -> PortResult<bool> {
+    let target = server_profile_path(base_data_dir);
+    if !target.exists() {
+        return Ok(false);
+    }
+    std::fs::remove_file(&target)
+        .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
+    Ok(true)
+}
+
+/// Loads the bearer token for `profile` from its [`ServerProfile::scoped_data_dir`] `credentials.json`.
+pub fn load_server_bearer_token(base_data_dir: &Path, profile: &ServerProfile) -> Option<String> {
+    let cred_path = profile
+        .scoped_data_dir(base_data_dir)
+        .join("credentials.json");
+    let raw = std::fs::read_to_string(cred_path).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    val.get("token")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
 }
 
 #[cfg(test)]
@@ -844,6 +963,34 @@ mod tests {
             .unwrap_err()
             .kind,
             PortErrorKind::InvalidInput
+        );
+    }
+
+    #[test]
+    fn recovery_service_locator_handles_default_ports_and_ipv6() {
+        assert_eq!(
+            derive_recovery_service_locator("https://api.lody.ai:443", None),
+            "https://lody.ai"
+        );
+        assert_eq!(
+            derive_recovery_service_locator("https://lody.ai:443", Some("https://app.lody.ai:443")),
+            "https://lody.ai"
+        );
+        assert_eq!(
+            derive_recovery_service_locator("https://self.example:443", None),
+            "https://self.example"
+        );
+        assert_eq!(
+            derive_recovery_service_locator("http://self.example:80", None),
+            "http://self.example"
+        );
+        assert_eq!(
+            derive_recovery_service_locator("https://[::1]:443", None),
+            "https://[::1]"
+        );
+        assert_eq!(
+            derive_recovery_service_locator("https://[2001:db8::1]:8443", None),
+            "https://[2001:db8::1]:8443"
         );
     }
 }

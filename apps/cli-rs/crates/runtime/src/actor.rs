@@ -815,14 +815,13 @@ impl SessionActor {
         if !matches!(self.state.phase, SessionPhase::Idle { .. }) || self.has_dirty_turn() {
             return;
         }
-        if self.deps.engine.is_connected()
-            && self
-                .deps
-                .engine
-                .read_session_meta(&self.opts.workspace_id, &self.opts.session_id)
-                .ok()
-                .flatten()
-                .is_some_and(|m| m.deleted || m.status == lody_ports::SessionRunStatus::Archived)
+        if self
+            .deps
+            .engine
+            .read_session_meta(&self.opts.workspace_id, &self.opts.session_id)
+            .ok()
+            .flatten()
+            .is_some_and(|m| m.deleted || m.status == lody_ports::SessionRunStatus::Archived)
         {
             self.process_event_loop(KernelEvent::ArchiveRequested).await;
             return;

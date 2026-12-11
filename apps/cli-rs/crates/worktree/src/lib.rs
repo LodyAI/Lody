@@ -22,7 +22,7 @@ pub use project_fs::{
     HARD_PROJECT_MAX_FILES, HARD_READ_FILE_MAX_BYTES, browse_directory, checkout_branch,
     create_directory, list_browse_roots, list_global_skills, list_project_directory,
     list_project_files, list_project_skills, prepare_project_root, read_project_file,
-    resolve_session_worktree_path, validate_directory_name,
+    resolve_session_worktree_path, sanitize_worktree_session_id, validate_directory_name,
 };
 pub use scan::{
     CODE_COLLAB_IGNORED_DIRECTORY_NAMES, CODE_COLLAB_MAX_INDEX_BYTES,
@@ -135,11 +135,7 @@ impl WorktreePort for GitWorktreeManager {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
-        let sanitized_sid: String = session_id
-            .0
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
-            .collect();
+        let sanitized_sid = sanitize_worktree_session_id(session_id)?;
         let branch_name = format!("session/{sanitized_sid}");
         let worktree_path = self
             .repos_root

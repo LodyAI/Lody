@@ -1,27 +1,17 @@
 use lody_engine::{
-    E2EE_INTENT_KIND_MACHINE_INPUT, EngineScheduleRepo, ExecutionIntentInput, FlockProjectStore,
-    LoroEngineHub, RepoEngineClient, RoostHistoryStore, canonical_turn_content_digest,
-    verify_execution_intent,
+    EngineScheduleRepo, ExecutionIntentAuthority, FlockProjectStore, LoroEngineHub,
+    RepoEngineClient, RoostHistoryStore,
 };
 use lody_ports::{
     EnginePort, EpochKeyMaterial, HistoryBlock, HistoryPort, HistoryTurnRecord, MachineId,
-    MachineSignTurnRequest, PortErrorKind, ProjectStorePort, QueuedDraftItem, ScheduleDestination,
-    ScheduleEditPatch, ScheduleMisfirePolicy, ScheduleOverlapPolicy, ScheduleProposalInput,
-    ScheduleRecord, ScheduleRepoPort, ScheduleRetryPolicy, SessionId, SessionMetaSnapshot,
-    SessionPullRequestLink, SessionRunStatus, TurnId, TurnTerminalOutcome, UserId, WorkspaceId,
-    WorkspaceSecurityMode,
+    MachineSignTurnRequest, MachineSignedTurnIntent, PortErrorKind, PortResult, ProjectStorePort,
+    QueuedDraftItem, ScheduleDestination, ScheduleEditPatch, ScheduleMisfirePolicy,
+    ScheduleOverlapPolicy, ScheduleProposalInput, ScheduleRecord, ScheduleRepoPort,
+    ScheduleRetryPolicy, SessionId, SessionMetaSnapshot, SessionPullRequestLink, SessionRunStatus,
+    TurnId, TurnTerminalOutcome, UserId, WorkspaceId, WorkspaceSecurityMode,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use std::sync::Arc;
-
-fn decode_hex_64(raw: &str) -> [u8; 64] {
-    let mut out = [0u8; 64];
-    let (chunks, _) = raw.as_bytes().as_chunks::<2>();
-    for (i, chunk) in chunks.iter().enumerate() {
-        out[i] = u8::from_str_radix(std::str::from_utf8(chunk).unwrap(), 16).unwrap();
-    }
-    out
-}
 
 #[test]
 fn persistent_loro_engine_adapters_survive_reopen_for_meta_projects_roost_and_schedules() {
@@ -197,18 +187,28 @@ fn persistent_loro_engine_adapters_survive_reopen_for_meta_projects_roost_and_sc
     assert!(restored_meta.queue_paused);
     assert_eq!(restored_meta.linked_pull_requests.len(), 1);
     assert_eq!(engine2.list_session_metas(&ws).unwrap().len(), 1);
-
-    let promoted = engine2
-        .promote_next_queued_draft(&ws, &sid)
-        .unwrap()
-        .expect("draft persisted in session doc");
-    assert_eq!(promoted.turn_id, TurnId("draft_1".to_string()));
     assert!(
-        engine2
-            .promote_next_queued_draft(&ws, &sid)
-            .unwrap()
-            .is_none()
+        hub2.flock_get_optional(
+            &ws,
+            &loro_repo_engine::RoomKey::meta(),
+            &["session", &sid.0]
+        )
+        .unwrap()
+        .is_none(),
+        "shadow [\"session\", id] key must not be written"
     );
+    assert_eq!(
+        hub2.flock_get_optional(
+            &ws,
+            &loro_repo_engine::RoomKey::meta(),
+            &["e", &format!("session-{}", sid.0)],
+        )
+        .unwrap(),
+        Some(json!(true))
+    );
+
+    let promote_err = engine2.promote_next_queued_draft(&ws, &sid).unwrap_err();
+    assert_eq!(promote_err.kind, PortErrorKind::CapabilityUnavailable);
 
     assert!(history2.is_user_turn_durable(&ws, &sid, &tid).unwrap());
     let turns = history2.read_turns_by_session_id(&sid).unwrap();
@@ -274,6 +274,61 @@ fn persistent_loro_engine_adapters_survive_reopen_for_meta_projects_roost_and_sc
     assert_eq!(paused.content_revision, 2);
 }
 
+struct TestV2IntentAuthority {
+    signer_device_id: String,
+}
+
+impl ExecutionIntentAuthority for TestV2IntentAuthority {
+    fn sign_machine_turn_intent(
+        &self,
+        request: &MachineSignTurnRequest,
+    ) -> PortResult<MachineSignedTurnIntent> {
+        Ok(MachineSignedTurnIntent {
+            signature_hex: format!("v2_sig:{}:{}", request.session_id.0, request.turn_id.0),
+            signer_device_id: self.signer_device_id.clone(),
+        })
+    }
+
+    fn sign_schedule_authorization(
+        &self,
+        workspace_id: &WorkspaceId,
+        schedule_id: &str,
+        definition_fingerprint: &str,
+        target_machine_id: &str,
+        message_id: &str,
+    ) -> PortResult<String> {
+        Ok(format!(
+            "v2:{}:{schedule_id}:{definition_fingerprint}:{target_machine_id}:{message_id}",
+            workspace_id.0
+        ))
+    }
+
+    fn verify_schedule_authorization(
+        &self,
+        workspace_id: &WorkspaceId,
+        schedule_id: &str,
+        definition_fingerprint: &str,
+        stored_record: &Value,
+    ) -> PortResult<bool> {
+        let Some(intent) = stored_record.get("e2eeIntent").and_then(Value::as_str) else {
+            return Ok(false);
+        };
+        let target_machine_id = stored_record
+            .get("targetMachineId")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let message_id = stored_record
+            .get("messageId")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        Ok(intent
+            == format!(
+                "v2:{}:{schedule_id}:{definition_fingerprint}:{target_machine_id}:{message_id}",
+                workspace_id.0
+            ))
+    }
+}
+
 #[test]
 fn encrypted_workspace_signs_machine_intents_and_enforces_schedule_authorization() {
     let mid = MachineId("m_e2ee_1".to_string());
@@ -282,9 +337,23 @@ fn encrypted_workspace_signs_machine_intents_and_enforces_schedule_authorization
     let tid = TurnId("turn_e2ee_1".to_string());
 
     let hub = LoroEngineHub::in_memory(mid.clone());
-    let engine = RepoEngineClient::new(Arc::clone(&hub));
+    let unconfigured_engine = RepoEngineClient::new(Arc::clone(&hub));
 
-    let unconfigured_err = engine
+    let missing_genesis_err = unconfigured_engine
+        .install_workspace_epoch_keys(
+            &ws,
+            &[EpochKeyMaterial {
+                epoch: 1,
+                key_bytes: vec![0x99u8; 32],
+            }],
+        )
+        .unwrap_err();
+    assert_eq!(
+        missing_genesis_err.kind,
+        PortErrorKind::CapabilityUnavailable
+    );
+
+    let unconfigured_err = unconfigured_engine
         .sign_machine_turn_intent(&MachineSignTurnRequest {
             workspace_id: ws.clone(),
             session_id: sid.clone(),
@@ -298,9 +367,14 @@ fn encrypted_workspace_signs_machine_intents_and_enforces_schedule_authorization
 
     let genesis = [0x42u8; 32];
     let seed = [0x17u8; 32];
-    let pubkey = hub
+    let _pubkey = hub
         .configure_workspace_e2ee(&ws, genesis, seed, &[])
         .unwrap();
+    let engine = RepoEngineClient::new(Arc::clone(&hub)).with_intent_authority(Arc::new(
+        TestV2IntentAuthority {
+            signer_device_id: "dev_p384_1".to_string(),
+        },
+    ));
     engine
         .install_workspace_epoch_keys(
             &ws,
@@ -325,24 +399,8 @@ fn encrypted_workspace_signs_machine_intents_and_enforces_schedule_authorization
         adapter_id: "codex".to_string(),
     };
     let signed = engine.sign_machine_turn_intent(&req).unwrap();
-    let sig_bytes = decode_hex_64(&signed.signature_hex);
-    let digest = canonical_turn_content_digest(&req);
-    assert!(
-        verify_execution_intent(
-            &pubkey,
-            &sig_bytes,
-            &ExecutionIntentInput {
-                kind: E2EE_INTENT_KIND_MACHINE_INPUT,
-                genesis: &genesis,
-                workspace_id: &ws.0,
-                target_machine_id: &mid.0,
-                scope: &sid.0,
-                message_id: &tid.0,
-                content_digest: &digest,
-            },
-        )
-        .unwrap()
-    );
+    assert_eq!(signed.signer_device_id, "dev_p384_1");
+    assert_eq!(signed.signature_hex, "v2_sig:sess_e2ee_1:turn_e2ee_1");
 
     assert!(
         !engine
@@ -361,6 +419,47 @@ fn encrypted_workspace_signs_machine_intents_and_enforces_schedule_authorization
         !engine
             .verify_schedule_authorization(&ws, "sched_e2ee", "fp_tampered")
             .unwrap()
+    );
+
+    // Legacy v1 signatureHex/signerPubkeyHex record (without e2eeIntent) must be strictly rejected.
+    let v1_patch = loro_json_patch::JsonPatch::from(vec![loro_json_patch::JsonOp::Set {
+        path: loro_json_patch::JsonPath::from(vec![
+            loro_json_patch::PathSeg::Key("scheduleAuthorizations".to_string()),
+            loro_json_patch::PathSeg::Key("fp_legacy_v1".to_string()),
+        ]),
+        value: loro_json_patch::serde_to_json_value(
+            &json!({
+                "scheduleId": "sched_e2ee",
+                "definitionFingerprint": "fp_legacy_v1",
+                "signerPubkeyHex": hex_encode_32(&[0x11u8; 32]),
+                "signatureHex": hex_encode_32(&[0x22u8; 32]),
+                "targetMachineId": mid.0,
+                "messageId": "auth_v1",
+            }),
+            loro_json_patch::codec::JsonCodecOptions::default(),
+        )
+        .unwrap(),
+    }]);
+    drop(
+        hub.execute(loro_repo_engine::ClientRequest::DocApplyPatch {
+            namespace: ws.0.clone(),
+            room: loro_repo_engine::RoomKey::doc("schedule-sched_e2ee"),
+            patch: loro_repo_types::WirePatch(v1_patch),
+            writer: None,
+            precondition: None,
+            root_containers: std::collections::BTreeMap::from([(
+                "scheduleAuthorizations".to_string(),
+                loro_repo_engine::DocRootContainerKind::Map,
+            )]),
+            doc_schema: None,
+        })
+        .unwrap(),
+    );
+    assert!(
+        !engine
+            .verify_schedule_authorization(&ws, "sched_e2ee", "fp_legacy_v1")
+            .unwrap(),
+        "legacy v1 Ed25519 schedule authorization must be rejected"
     );
 
     engine

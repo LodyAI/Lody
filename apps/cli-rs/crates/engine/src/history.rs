@@ -1,20 +1,18 @@
-use crate::hub::{LoroEngineHub, map_v2_err, value_to_wire, wire_to_value};
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD;
+use crate::hub::LoroEngineHub;
+use crate::session_loro::{
+    RoostStoredEntry, roost_read_stored_entries, roost_upsert_raw_entry_with_seal,
+};
 use lody_ports::{
     HistoryPort, HistoryTurnRecord, PortError, PortErrorKind, PortResult, SessionId, TurnId,
     WorkspaceId,
 };
-use loro_repo_engine::{ClientRequest, RepoError, RoomKey, RoomKind, RoostWriteOp, RpcResult};
 use parking_lot::RwLock;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 #[derive(Clone)]
 struct TrackedRoostTurn {
-    roost_turn_id_hex: String,
-    next_seq: u64,
     sealed: bool,
 }
 
@@ -24,16 +22,13 @@ pub struct RoostHistoryStore {
     turn_index: RwLock<HashMap<(WorkspaceId, SessionId, TurnId), TrackedRoostTurn>>,
 }
 
-fn roost_room(session_id: &SessionId) -> RoomKey {
-    RoomKey::new(RoomKind::RoostStream, format!("session-{}", session_id.0))
-}
-
 fn encode_turn_content(record: &HistoryTurnRecord) -> PortResult<Value> {
     let blocks = serde_json::to_value(&record.assistant_blocks)
         .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
     let outcome = serde_json::to_value(record.outcome)
         .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
     Ok(json!({
+        "id": record.turn_id.0,
         "lodyTurnId": record.turn_id.0,
         "authorUserId": record.author_user_id.as_ref().map(|u| u.0.as_str()),
         "userPrompt": record.user_prompt,
@@ -42,12 +37,15 @@ fn encode_turn_content(record: &HistoryTurnRecord) -> PortResult<Value> {
     }))
 }
 
-fn decode_roost_turn(item: &Value) -> Option<(HistoryTurnRecord, TrackedRoostTurn)> {
-    let roost_id = item.get("turn_id")?.as_str()?.to_string();
-    let next_seq = item.get("next_seq")?.as_u64().unwrap_or(1);
-    let sealed = item.get("sealed").and_then(Value::as_bool).unwrap_or(false);
-    let content = item.get("content")?;
-    let turn_id = TurnId(content.get("lodyTurnId")?.as_str()?.to_string());
+fn decode_roost_turn(stored: &RoostStoredEntry) -> Option<(HistoryTurnRecord, TrackedRoostTurn)> {
+    let content = &stored.entry;
+    let turn_id = TurnId(
+        content
+            .get("lodyTurnId")
+            .or_else(|| content.get("id"))
+            .and_then(Value::as_str)?
+            .to_string(),
+    );
     let author_user_id = content
         .get("authorUserId")
         .and_then(Value::as_str)
@@ -76,9 +74,7 @@ fn decode_roost_turn(item: &Value) -> Option<(HistoryTurnRecord, TrackedRoostTur
             outcome,
         },
         TrackedRoostTurn {
-            roost_turn_id_hex: roost_id,
-            next_seq,
-            sealed,
+            sealed: stored.sealed,
         },
     ))
 }
@@ -97,23 +93,10 @@ impl RoostHistoryStore {
         workspace_id: &WorkspaceId,
         session_id: &SessionId,
     ) -> PortResult<Vec<HistoryTurnRecord>> {
-        let room = roost_room(session_id);
-        let raw = match self.hub.engine().execute(ClientRequest::RoostReadTurns {
-            namespace: workspace_id.0.clone(),
-            room,
-            limit: 4096,
-        }) {
-            Ok(RpcResult::RoostTurns { turns, .. }) => wire_to_value(&turns)?,
-            Ok(_) => return Ok(Vec::new()),
-            Err(RepoError::RoomNotFound(_)) => return Ok(Vec::new()),
-            Err(err) => return Err(map_v2_err(err)),
-        };
-        let Some(items) = raw.as_array() else {
-            return Ok(Vec::new());
-        };
+        let items = roost_read_stored_entries(&self.hub, workspace_id, &session_id.0)?;
         let mut records = Vec::with_capacity(items.len());
         let mut idx = self.turn_index.write();
-        for item in items {
+        for item in &items {
             if let Some((rec, tracked)) = decode_roost_turn(item) {
                 idx.insert(
                     (
@@ -191,124 +174,34 @@ impl HistoryPort for RoostHistoryStore {
         self.session_workspaces
             .write()
             .insert(session_id.clone(), workspace_id.clone());
-        let room = roost_room(session_id);
-        self.hub.ensure_room(workspace_id, &room, BTreeMap::new())?;
-
         let key = (
             workspace_id.clone(),
             session_id.clone(),
             record.turn_id.clone(),
         );
-        let mut tracked = self.turn_index.read().get(&key).cloned();
-        if tracked.is_none() {
-            drop(self.read_and_hydrate(workspace_id, session_id)?);
-            tracked = self.turn_index.read().get(&key).cloned();
+        if self
+            .turn_index
+            .read()
+            .get(&key)
+            .is_some_and(|existing| existing.sealed)
+        {
+            return Ok(());
         }
-
-        let seed = self.hub.roost_writer_seed_b64().to_string();
         let content_val = encode_turn_content(record)?;
-
-        match tracked {
-            None => {
-                let create_key = STANDARD.encode(record.turn_id.0.as_bytes());
-                let res = self.hub.execute(ClientRequest::RoostCreateTurn {
-                    namespace: workspace_id.0.clone(),
-                    room: room.clone(),
-                    writer_seed_b64: seed.clone(),
-                    create_key_b64: Some(create_key),
-                    content: value_to_wire(&content_val)?,
-                    writer: None,
-                })?;
-                let RpcResult::RoostTurn {
-                    turn_id_hex,
-                    mut next_seq,
-                    ..
-                } = res
-                else {
-                    return Err(PortError::new(
-                        PortErrorKind::Internal,
-                        "unexpected rpc result for roost_create_turn",
-                    ));
-                };
-                let mut sealed = false;
-                if record.outcome.is_some()
-                    && let Ok(RpcResult::RoostTurn {
-                        next_seq: sealed_seq,
-                        ..
-                    }) = self.hub.execute(ClientRequest::RoostSealTurn {
-                        namespace: workspace_id.0.clone(),
-                        room,
-                        writer_seed_b64: seed,
-                        turn_id_hex: turn_id_hex.clone(),
-                        expected_next_seq: next_seq,
-                        writer: None,
-                    })
-                {
-                    next_seq = sealed_seq;
-                    sealed = true;
-                }
-                self.turn_index.write().insert(
-                    key,
-                    TrackedRoostTurn {
-                        roost_turn_id_hex: turn_id_hex,
-                        next_seq,
-                        sealed,
-                    },
-                );
-                Ok(())
-            }
-            Some(mut existing) => {
-                if existing.sealed {
-                    return Ok(());
-                }
-                let blocks_val = serde_json::to_value(&record.assistant_blocks)
-                    .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-                let outcome_val = serde_json::to_value(record.outcome)
-                    .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-                let ops = vec![
-                    RoostWriteOp::Set {
-                        path: vec!["userPrompt".to_string()],
-                        value: value_to_wire(&Value::String(record.user_prompt.clone()))?,
-                    },
-                    RoostWriteOp::Set {
-                        path: vec!["assistantBlocks".to_string()],
-                        value: value_to_wire(&blocks_val)?,
-                    },
-                    RoostWriteOp::Set {
-                        path: vec!["outcome".to_string()],
-                        value: value_to_wire(&outcome_val)?,
-                    },
-                ];
-                let res = self.hub.execute(ClientRequest::RoostEditTurn {
-                    namespace: workspace_id.0.clone(),
-                    room: room.clone(),
-                    writer_seed_b64: seed.clone(),
-                    turn_id_hex: existing.roost_turn_id_hex.clone(),
-                    expected_next_seq: existing.next_seq,
-                    ops,
-                    writer: None,
-                })?;
-                if let RpcResult::RoostTurn { next_seq, .. } = res {
-                    existing.next_seq = next_seq;
-                }
-                if record.outcome.is_some()
-                    && let Ok(RpcResult::RoostTurn { next_seq, .. }) =
-                        self.hub.execute(ClientRequest::RoostSealTurn {
-                            namespace: workspace_id.0.clone(),
-                            room,
-                            writer_seed_b64: seed,
-                            turn_id_hex: existing.roost_turn_id_hex.clone(),
-                            expected_next_seq: existing.next_seq,
-                            writer: None,
-                        })
-                {
-                    existing.next_seq = next_seq;
-                    existing.sealed = true;
-                }
-                self.turn_index.write().insert(key, existing);
-                Ok(())
-            }
-        }
+        let stored = roost_upsert_raw_entry_with_seal(
+            &self.hub,
+            workspace_id,
+            &session_id.0,
+            &content_val,
+            record.outcome.is_some(),
+        )?;
+        self.turn_index.write().insert(
+            key,
+            TrackedRoostTurn {
+                sealed: stored.sealed,
+            },
+        );
+        Ok(())
     }
 
     fn erase_workspace_turns(&self, workspace_id: &WorkspaceId) -> PortResult<()> {
