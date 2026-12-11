@@ -3387,8 +3387,6 @@ export class LoroStreamsMachineRpcClient {
   private readonly pendingOwnerId = crypto.randomUUID();
   private stopped = false;
   private readonly acpAuthorizationCodePublicKeys = new Map<string, RpcSecretPublicKeyV2>();
-  /** The `rpc-secret` version each started authentication asked the machine for. */
-
   constructor(
     private readonly options: {
       workspaceId: string;
