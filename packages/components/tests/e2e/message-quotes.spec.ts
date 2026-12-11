@@ -119,7 +119,6 @@ test('native selection action does not resize or scroll the conversation, and qu
   const chips = bubble.getByRole('button').filter({ hasText: 'Passage ' });
   await expect(chips).toHaveCount(2);
   await chips.first().click();
-  // Clicking a sent quote scrolls to and highlights the original passage instead of expanding inline.
   await expect(
     page.locator('[data-conversation-turn-id="quote-source-11"] [data-quote-source-highlight]')
   ).toHaveCount(1);

@@ -84,7 +84,6 @@ export interface ConversationMessage {
   role: 'user' | 'assistant';
   text: string;
   images?: SessionImagePayload[];
-  /** Validated display spans rebased onto `text` when multiple text items join. */
   spans?: MessageTextSpan[];
   /** Includes stored working content; excludes binary media and unavailable
    * output. Not provider usage or repeated context costs. Omitted for prose-only inputs. */

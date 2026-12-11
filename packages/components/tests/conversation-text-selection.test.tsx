@@ -841,7 +841,6 @@ it('finds DOM ranges across formatted blocks and clears transient quote highligh
   expect(ranges[0]!.toString()).toContain('const ok = true;');
   expect(ranges[1]!.toString()).toBe('Trailing line');
 
-  // File-link buttons inside Markdown stay indexable, while quote chips inside user bubbles are skipped.
   const mixedRoot = document.createElement('div');
   mixedRoot.innerHTML =
     '<p><button type="button" data-message-quote-chip="">Check src/router.ts</button> Check <button type="button"><span>src/router.ts</span></button> now.</p>';

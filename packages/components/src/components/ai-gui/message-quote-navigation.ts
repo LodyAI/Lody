@@ -26,7 +26,6 @@ export function normalizeQuoteMatchText(value: string): string {
   return value.replace(/\r\n?/g, '\n').replace(/\s+/g, ' ').trim();
 }
 
-// Mask message_quote spans so earlier user turns quoting the same passage never hijack jumps.
 function userSearchableTexts(
   text: string,
   spans: readonly MessageTextSpan[] | undefined

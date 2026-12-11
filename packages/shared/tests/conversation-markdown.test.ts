@@ -290,7 +290,6 @@ describe('share message token estimates', () => {
             kind: 'skill',
             label: '$review-diff',
           },
-          // Corrupt quote span without wire wrapper must be dropped.
           {
             start: 0,
             end: 4,

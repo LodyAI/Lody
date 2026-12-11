@@ -36,7 +36,6 @@ export interface ChatShareCardMessage {
   /** Already-resolved image data URLs, in message order. Unresolved or
    * failed references are absent — the card never renders a placeholder. */
   images?: ChatShareCardImage[];
-  /** Validated display spans for user prompts (quotes and static mention labels). */
   spans?: MessageTextSpan[];
 }
 

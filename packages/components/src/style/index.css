@@ -96,7 +96,6 @@ pre {
     color: HighlightText;
   }
 
-  /* Transient highlight when jumping from a sent quote chip to its original passage. */
   ::highlight(lody-quote-target) {
     background-color: rgba(251, 191, 36, 0.34);
   }
