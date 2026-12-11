@@ -8688,5 +8688,11 @@
   "settings.agent.machineOwned.review.prompt": "Инструкции",
   "settings.agent.machineOwned.review.replaceKeys": "Раньше ключи хранились в рабочем пространстве, и там могли остаться старые копии. Создайте новые ключи у провайдера, введите их здесь после сохранения агента и отзовите старые.",
   "settings.agent.machineOwned.review.keep": "Оставить",
-  "settings.agent.machineOwned.review.remove": "Удалить"
+  "settings.agent.machineOwned.review.remove": "Удалить",
+  "settings.about.syncDiagnostics.label": "Диагностика синхронизации по запросу",
+  "settings.about.syncDiagnostics.helper": "По умолчанию отключено, автоматическая отправка не выполняется. Обезличенные причинно-следственные журналы синхронизации за запрошенную дату отправляются по запросу только при включении этой настройки и расследовании аномального трафика синхронизации рабочего пространства (содержат непрозрачные идентификаторы потоков, но никогда не содержат содержимое документов, заголовки, пути к файлам или секреты).",
+  "settings.about.syncDiagnostics.exportLabel": "Экспорт локальных журналов синхронизации",
+  "settings.about.syncDiagnostics.exportHelper": "Сохранить сжатые локальные журналы трассировки синхронизации (.jsonl.zst) для автономного анализа без отправки.",
+  "settings.about.syncDiagnostics.exportAction": "Экспортировать журналы",
+  "settings.about.syncDiagnostics.exportFailed": "Не удалось экспортировать локальные журналы синхронизации."
 }

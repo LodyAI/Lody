@@ -8548,5 +8548,11 @@
   "settings.agent.machineOwned.review.prompt": "지침",
   "settings.agent.machineOwned.review.replaceKeys": "이 에이전트의 키는 이전에 워크스페이스에 저장되었으며 이전 사본이 남아 있을 수 있습니다. 제공업체에서 새 키를 만들고, 에이전트를 유지한 후 여기에 입력하고, 이전 키를 폐기하세요.",
   "settings.agent.machineOwned.review.keep": "유지",
-  "settings.agent.machineOwned.review.remove": "제거"
+  "settings.agent.machineOwned.review.remove": "제거",
+  "settings.about.syncDiagnostics.label": "요청 시 동기화 진단 로그",
+  "settings.about.syncDiagnostics.helper": "기본적으로 꺼져 있으며 자동 업로드는 전혀 없습니다. 이 옵션을 켜고 워크스페이스 동기화의 비정상적인 트래픽을 조사할 때에만 요청된 날짜의 비식별 동기화 인과 로그가 요청에 따라 업로드됩니다(불투명한 스트림 ID만 포함되며 문서 내용, 제목, 파일 경로 또는 비밀 키는 절대 포함되지 않습니다).",
+  "settings.about.syncDiagnostics.exportLabel": "로컬 동기화 로그 내보내기",
+  "settings.about.syncDiagnostics.exportHelper": "업로드하지 않고 오프라인 점검을 위해 압축된 로컬 동기화 추적 로그(.jsonl.zst)를 저장합니다.",
+  "settings.about.syncDiagnostics.exportAction": "로그 내보내기",
+  "settings.about.syncDiagnostics.exportFailed": "로컬 동기화 로그를 내보내지 못했습니다."
 }

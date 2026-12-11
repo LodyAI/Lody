@@ -8548,5 +8548,11 @@
   "settings.agent.machineOwned.review.prompt": "指示",
   "settings.agent.machineOwned.review.replaceKeys": "它的金鑰以前儲存在工作區中，舊副本可能仍然存在。請在服務商處建立新金鑰，保留此 Agent 後在這裡填入，並撤銷舊金鑰。",
   "settings.agent.machineOwned.review.keep": "保留",
-  "settings.agent.machineOwned.review.remove": "移除"
+  "settings.agent.machineOwned.review.remove": "移除",
+  "settings.about.syncDiagnostics.label": "按需同步診斷日誌",
+  "settings.about.syncDiagnostics.helper": "平時 0 自動上報，僅在開啟且排查到工作區同步異常流量時按需上傳指定日期的脫敏同步因果日誌（含不透明串流 ID，絕不含文件內容、標題、檔案路徑或金鑰）。",
+  "settings.about.syncDiagnostics.exportLabel": "匯出本機同步診斷日誌",
+  "settings.about.syncDiagnostics.exportHelper": "將本機壓縮的同步因果日誌（.jsonl.zst）匯出至本機供離線排查，不會上傳至雲端。",
+  "settings.about.syncDiagnostics.exportAction": "匯出日誌",
+  "settings.about.syncDiagnostics.exportFailed": "匯出本機同步診斷日誌失敗。"
 }
