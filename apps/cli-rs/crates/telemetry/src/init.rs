@@ -1,13 +1,13 @@
 use crate::config::TelemetryConfig;
-use crate::daily_log::{ClockFn, DailyLogWriter, DailyTextLogLayer, append_daily_log_sync};
+use crate::daily_log::{ClockFn, DailyLogWriter, DailyTextLogLayer};
+use crate::jsonl_log::{DailyJsonlLogLayer, DailyJsonlWriter, append_daily_jsonl_sync};
 use crate::parity_trace::ParityTraceLayer;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Once};
 use tracing::Level;
-use tracing_appender::non_blocking::WorkerGuard;
+use tracing_appender::non_blocking::{NonBlockingBuilder, WorkerGuard};
 use tracing_subscriber::Layer;
-use tracing_subscriber::filter::EnvFilter;
 use tracing_subscriber::fmt;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
@@ -39,7 +39,7 @@ fn install_panic_hook(log_dir: PathBuf, clock: ClockFn) {
                 payload,
                 bt
             );
-            append_daily_log_sync(
+            append_daily_jsonl_sync(
                 &log_dir,
                 (clock)(),
                 &Level::ERROR,
@@ -52,7 +52,8 @@ fn install_panic_hook(log_dir: PathBuf, clock: ClockFn) {
 }
 
 pub struct TelemetryGuard {
-    _file_guard: Option<WorkerGuard>,
+    _jsonl_guard: Option<WorkerGuard>,
+    _text_guard: Option<WorkerGuard>,
 }
 
 pub fn init_telemetry(config: TelemetryConfig) -> TelemetryGuard {
@@ -61,36 +62,59 @@ pub fn init_telemetry(config: TelemetryConfig) -> TelemetryGuard {
         .clone()
         .unwrap_or_else(|| Arc::new(|| 0));
 
-    let file_filter_spec = config.effective_file_filter();
-    let file_filter =
-        EnvFilter::try_new(&file_filter_spec).unwrap_or_else(|_| EnvFilter::new("warn,lody=debug"));
+    let jsonl_filter = config.build_file_env_filter();
+    let text_filter = config.build_file_env_filter();
 
-    let (file_layer, file_guard) = match config.log_dir.as_deref() {
+    let (jsonl_layer, jsonl_guard, text_layer, text_guard) = match config.log_dir.as_deref() {
         Some(dir) if fs::create_dir_all(dir).is_ok() => {
             install_panic_hook(dir.to_path_buf(), Arc::clone(&clock));
-            let writer = DailyLogWriter::new(
-                dir.to_path_buf(),
-                Arc::clone(&clock),
-                config.max_file_bytes,
-                config.retention_ms,
-            );
-            let (non_blocking, guard) = tracing_appender::non_blocking(writer);
-            let layer =
-                DailyTextLogLayer::new(non_blocking, Arc::clone(&clock)).with_filter(file_filter);
-            (Some(layer), Some(guard))
+
+            let (jsonl_layer, jsonl_guard) = if config.jsonl_enabled {
+                let writer = DailyJsonlWriter::new(
+                    dir.to_path_buf(),
+                    Arc::clone(&clock),
+                    config.max_file_bytes,
+                    config.retention_ms,
+                );
+                // Fail-open non-blocking lossy writer prevents log bursts from stalling async RPC paths.
+                let (non_blocking, guard) =
+                    NonBlockingBuilder::default().lossy(true).finish(writer);
+                let layer = DailyJsonlLogLayer::new(non_blocking, Arc::clone(&clock))
+                    .with_filter(jsonl_filter);
+                (Some(layer), Some(guard))
+            } else {
+                (None, None)
+            };
+
+            let (text_layer, text_guard) = if config.text_log_enabled {
+                let writer = DailyLogWriter::new(
+                    dir.to_path_buf(),
+                    Arc::clone(&clock),
+                    config.max_file_bytes,
+                    config.retention_ms,
+                );
+                let (non_blocking, guard) =
+                    NonBlockingBuilder::default().lossy(true).finish(writer);
+                let layer = DailyTextLogLayer::new(non_blocking, Arc::clone(&clock))
+                    .with_filter(text_filter);
+                (Some(layer), Some(guard))
+            } else {
+                (None, None)
+            };
+
+            (jsonl_layer, jsonl_guard, text_layer, text_guard)
         }
-        _ => (None, None),
+        _ => (None, None, None, None),
     };
 
-    let stderr_filter_spec = config.effective_stderr_filter();
-    let stderr_filter = EnvFilter::try_new(&stderr_filter_spec)
-        .unwrap_or_else(|_| EnvFilter::new("warn,lody=info"));
-
+    let stderr_filter = config.build_stderr_env_filter();
     let stderr_layer = if config.stderr_enabled {
         Some(
             fmt::layer()
                 .with_ansi(false)
                 .with_target(true)
+                .with_level(true)
+                .with_thread_ids(false)
                 .with_writer(std::io::stderr)
                 .with_filter(stderr_filter),
         )
@@ -104,18 +128,21 @@ pub fn init_telemetry(config: TelemetryConfig) -> TelemetryGuard {
         .and_then(|path| ParityTraceLayer::open(path).ok());
 
     if tracing_subscriber::registry()
-        .with(file_layer)
+        .with(jsonl_layer)
+        .with(text_layer)
         .with(stderr_layer)
         .with(parity_layer)
         .try_init()
         .is_err()
     {
         return TelemetryGuard {
-            _file_guard: file_guard,
+            _jsonl_guard: jsonl_guard,
+            _text_guard: text_guard,
         };
     }
 
     TelemetryGuard {
-        _file_guard: file_guard,
+        _jsonl_guard: jsonl_guard,
+        _text_guard: text_guard,
     }
 }

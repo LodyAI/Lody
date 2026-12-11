@@ -8,10 +8,12 @@ pub mod assembly;
 pub mod auth;
 pub mod cas;
 pub mod cli;
+pub mod diagnostics;
 pub mod lock;
 pub mod ports;
 pub mod queue;
 pub mod router;
+mod router_agent;
 pub mod transport;
 
 /// Compile-time server version string aligned with `CARGO_PKG_VERSION` or optional build env override.
@@ -25,6 +27,7 @@ pub const APP_SERVER_VERSION: &str = match option_env!("LODY_APP_SERVER_VERSION"
 
 use crate::auth::{DesktopHostCoordinator, TokenRegistry};
 use crate::cas::CasStore;
+use crate::diagnostics::DiagnosticTracker;
 use crate::ports::{
     AppServerPorts, DefaultHostControlPort, StubAgentRunnerPort, StubLodyClientPort,
 };
@@ -155,15 +158,19 @@ pub fn build_server_state_with_data_dir_and_ports(
     let cas = Arc::new(CasStore::new(data_dir.join("cas"))?);
     let replays = Arc::new(ReplayRegistry::default());
     let agent_subsystem = Arc::new(AgentSubsystemController::stub(true));
+    let started_at_ms = ports.clock.now_epoch_ms().as_i64();
+    let diagnostics = Arc::new(DiagnosticTracker::new(started_at_ms));
     Ok(Arc::new(AppServerState {
         server_name: "lody-app-server".to_string(),
         server_version: APP_SERVER_VERSION.to_string(),
+        data_dir,
         tokens,
         coordinator,
         ports,
         agent_subsystem,
         cas,
         replays,
+        diagnostics,
         outbound_config: OutboundQueueConfig::default(),
         cas_bypass_threshold_bytes: CAS_BYPASS_THRESHOLD_BYTES,
         shutdown: ShutdownCoordinator::default(),

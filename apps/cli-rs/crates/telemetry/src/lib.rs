@@ -4,6 +4,7 @@ pub mod config;
 pub mod daily_log;
 pub mod fields;
 pub mod init;
+pub mod jsonl_log;
 pub mod observe;
 pub mod parity_trace;
 pub mod redact;
@@ -16,16 +17,25 @@ pub use daily_log::{
     is_managed_log_file_name, parse_daily_log_name, pick_daily_log_append_name,
 };
 pub use fields::{
-    ACP_SESSION_ID, ELAPSED_MS, ERROR_CODE, MACHINE_ID, OP, PHASE, ROOM, SESSION_ID, TURN_ID,
-    WORKSPACE_ID, acp_span, cloud_sync_span, data_plane_span, ipc_span, monitor_span,
-    session_turn_span,
+    ACP_SESSION_ID, CONN_ID, DURATION_MS, ELAPSED_MS, ERROR_CLASS, ERROR_CODE, ErrorClass,
+    MACHINE_ID, METHOD, OP, PHASE, REQ_ID, ROLE, ROOM, SESSION_ID, TURN_ID, WORKSPACE_ID, acp_span,
+    cloud_sync_span, data_plane_span, ipc_span, monitor_span, session_turn_span,
 };
 pub use init::{TelemetryGuard, init_telemetry};
+pub use jsonl_log::{
+    DEFAULT_JSONL_MAX_FILE_BYTES, DailyJsonlLogLayer, DailyJsonlWriter, append_daily_jsonl_sync,
+    daily_jsonl_file_name,
+};
 pub use observe::{ResultObserveExt, ResultOpaqueObserveExt};
 pub use parity_trace::{
     PARITY_TRACE_TARGET, ParityTraceEvent, ParityTraceLayer, emit_parity_event,
 };
-pub use redact::{Redacted, redact_log_text, redact_url_query};
+pub use redact::{
+    Redacted, assert_redacted_line_safe, is_sensitive_field_key, redact_log_text, redact_url_query,
+    sanitize_log_field,
+};
+pub use serde;
+pub use serde_json;
 pub use tracing;
 
 #[cfg(test)]
@@ -299,5 +309,176 @@ mod tests {
             pick_daily_log_append_name(&empty, "2026-12-05"),
             ("2026-12-05.log".to_string(), 0)
         );
+    }
+
+    #[test]
+    fn daily_jsonl_writes_structured_records_rotates_enforces_0600_and_redacts_secrets() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let log_dir = temp.path().join("logs");
+        let base_ms: i64 = 1_796_467_200_000;
+        let now_ms = Arc::new(AtomicI64::new(base_ms));
+        let clock: ClockFn = {
+            let now = Arc::clone(&now_ms);
+            Arc::new(move || now.load(Ordering::SeqCst))
+        };
+
+        let writer = DailyJsonlWriter::new(
+            log_dir.clone(),
+            Arc::clone(&clock),
+            512,
+            DEFAULT_RETENTION_MS,
+        );
+        let cfg = TelemetryConfig::default();
+        let file_filter = cfg.build_file_env_filter();
+        let layer = DailyJsonlLogLayer::new(writer, Arc::clone(&clock)).with_filter(file_filter);
+        let subscriber = tracing_subscriber::registry().with(layer);
+
+        let date_day1 = format_local_log_date(base_ms);
+        let day2_ms = base_ms + 24 * 60 * 60 * 1000;
+        let date_day2 = format_local_log_date(day2_ms);
+
+        let forbidden = [
+            "host_secret_top_999",
+            "ui_tok_leak_888",
+            "bearer_leak_777",
+            "kek_secret_b64_666",
+            "010203040506_key_bytes",
+            "super_private_doc_plaintext_body",
+        ];
+
+        tracing::subscriber::with_default(subscriber, || {
+            let span = tracing::info_span!(
+                "lody.rpc",
+                conn_id = "pipe-9",
+                role = "ui_client",
+                workspace_id = "ws-jsonl"
+            );
+            let _enter = span.enter();
+            tracing::info!(
+                target: "lody_app_server::router",
+                req_id = "req-1",
+                method = "client/execute",
+                duration_ms = 12_u64,
+                secret = forbidden[0],
+                token = forbidden[1],
+                authorization = format!("Bearer {}", forbidden[2]).as_str(),
+                kek = forbidden[3],
+                key_bytes = forbidden[4],
+                doc_content = forbidden[5],
+                "handled rpc safely with inline secret={} and \"token\":\"{}\"",
+                forbidden[0],
+                forbidden[1]
+            );
+            tracing::warn!(
+                target: "lody_app_server::queue",
+                error_class = ErrorClass::Retryable.as_str(),
+                error_code = -32001_i64,
+                "outbound queue busy"
+            );
+            tracing::debug!(
+                target: "lody_app_server::transport",
+                "padding line one to force rotation past 512 bytes for daily jsonl archive test"
+            );
+            tracing::debug!(
+                target: "lody_app_server::transport",
+                "padding line two to force rotation past 512 bytes for daily jsonl archive test"
+            );
+
+            now_ms.store(day2_ms, Ordering::SeqCst);
+            tracing::info!(
+                target: "lody_app_server::main",
+                "day two jsonl checkpoint"
+            );
+        });
+
+        let day1_live = log_dir.join(daily_jsonl_file_name(&date_day1));
+        let day1_gz = log_dir.join(format!("daemon-{date_day1}.jsonl.1.gz"));
+        let day2_live = log_dir.join(daily_jsonl_file_name(&date_day2));
+
+        assert!(day1_live.exists(), "expected live day1 jsonl");
+        assert!(day1_gz.exists(), "expected rotated day1 gz archive");
+        assert!(day2_live.exists(), "expected live day2 jsonl");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let live_mode = fs::metadata(&day2_live)
+                .expect("stat day2 jsonl")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(live_mode, 0o600, "JSONL log file must enforce 0600 mode");
+            let gz_mode = fs::metadata(&day1_gz)
+                .expect("stat day1 gz")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(gz_mode, 0o600, "rotated .gz must enforce 0600 mode");
+        }
+
+        let mut all_output = String::new();
+        for idx in 1..=10 {
+            let gz = log_dir.join(format!("daemon-{date_day1}.jsonl.{idx}.gz"));
+            if gz.exists() {
+                let mut decoder = GzDecoder::new(File::open(&gz).expect("open day1 gz"));
+                let mut archived = String::new();
+                decoder.read_to_string(&mut archived).expect("gunzip day1");
+                all_output.push_str(&archived);
+            }
+        }
+        let day1_rest = fs::read_to_string(&day1_live).expect("read day1 live");
+        let day2_text = fs::read_to_string(&day2_live).expect("read day2 live");
+        all_output.push_str(&day1_rest);
+        all_output.push_str(&day2_text);
+
+        for line in all_output.lines() {
+            let parsed: serde_json::Value =
+                serde_json::from_str(line).expect("every JSONL line must be valid JSON");
+            assert!(parsed.get("ts").is_some());
+            assert!(parsed.get("level").is_some());
+            assert!(parsed.get("target").is_some());
+            assert_redacted_line_safe(line, &forbidden).expect("no secret literal may leak");
+        }
+
+        assert!(all_output.contains("\"conn_id\":\"pipe-9\""));
+        assert!(all_output.contains("\"role\":\"ui_client\""));
+        assert!(all_output.contains("\"error_class\":\"retryable\""));
+        assert!(all_output.contains("\"error_code\":-32001"));
+        assert!(all_output.contains("[REDACTED]"));
+
+        assert!(append_daily_jsonl_sync(
+            &log_dir,
+            day2_ms,
+            &tracing::Level::ERROR,
+            "lody_daemon::panic",
+            "panic with host_secret=top_secret_abc and bearer Bearer raw_tok_999999",
+        ));
+        let day2_after_sync = fs::read_to_string(&day2_live).expect("read day2 sync");
+        assert!(!day2_after_sync.contains("top_secret_abc"));
+        assert!(!day2_after_sync.contains("raw_tok_999999"));
+        assert!(day2_after_sync.contains("[REDACTED]"));
+
+        assert!(is_managed_log_file_name("daemon-2026-12-05.jsonl"));
+        assert!(is_managed_log_file_name("daemon-2026-12-05.jsonl.1.gz"));
+    }
+
+    #[test]
+    fn daily_jsonl_writer_is_fail_open_when_log_dir_is_unwritable() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let file_blocking_dir = temp.path().join("not-a-dir");
+        fs::write(&file_blocking_dir, b"occupied").expect("write blocker file");
+
+        let clock: ClockFn = Arc::new(|| 1_796_467_200_000);
+        let mut writer = DailyJsonlWriter::new(
+            file_blocking_dir,
+            clock,
+            DEFAULT_JSONL_MAX_FILE_BYTES,
+            DEFAULT_RETENTION_MS,
+        );
+        let n = writer
+            .write(b"{\"level\":\"INFO\"}\n")
+            .expect("fail-open write must not return Err");
+        assert_eq!(n, 17);
+        writer.flush().expect("fail-open flush must succeed");
     }
 }

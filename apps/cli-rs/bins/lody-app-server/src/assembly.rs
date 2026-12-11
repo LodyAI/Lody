@@ -1,5 +1,6 @@
 use crate::auth::{DesktopHostCoordinator, TokenRegistry};
 use crate::cas::CasStore;
+use crate::diagnostics::DiagnosticTracker;
 use crate::ports::{
     AgentRunnerPort, AppServerPorts, DefaultHostControlPort, RemoteDesktopHostBridge,
     is_loopback_host,
@@ -1441,8 +1442,11 @@ pub async fn build_assembled_server_state(
     }
     let agent_port: Arc<dyn AgentRunnerPort> = Arc::new(DaemonAgentRunnerPort::new(
         Arc::clone(&agent_subsystem),
-        config.data_dir,
+        config.data_dir.clone(),
     ));
+
+    let started_at_ms = config.clock.now_epoch_ms().as_i64();
+    let diagnostics = Arc::new(DiagnosticTracker::new(started_at_ms));
 
     let ports = Arc::new(AppServerPorts {
         client_port,
@@ -1455,12 +1459,14 @@ pub async fn build_assembled_server_state(
     Ok(Arc::new(AppServerState {
         server_name: "lody-app-server".to_string(),
         server_version: crate::APP_SERVER_VERSION.to_string(),
+        data_dir: config.data_dir,
         tokens,
         coordinator,
         ports,
         agent_subsystem,
         cas,
         replays,
+        diagnostics,
         outbound_config: OutboundQueueConfig::default(),
         cas_bypass_threshold_bytes: CAS_BYPASS_THRESHOLD_BYTES,
         shutdown: ShutdownCoordinator::default(),

@@ -563,6 +563,11 @@ impl OutboundQueue {
         self.state.lock().inbound_ack_tracker.contiguous_seq()
     }
 
+    /// Returns the highest contiguous outbound `seq_id` acknowledged by the peer.
+    pub fn last_ack_seq(&self) -> u32 {
+        self.state.lock().replay.acked_tracker.contiguous_seq()
+    }
+
     /// Enqueues a logical message, automatically splitting payloads `> 64 KiB` into `WireFrame`
     /// chunks under `stream_id` and enforcing the single-message 16 MiB ceiling (`-32007`) and
     /// aggregate connection budget (`-32001 Busy`).
@@ -825,6 +830,13 @@ impl OutboundQueue {
             return;
         }
         st.overload_notified = true;
+        lody_telemetry::tracing::warn!(
+            error_class = lody_telemetry::ErrorClass::Retryable.as_str(),
+            error_code = error_codes::BUSY,
+            queued_bytes = busy.queued_bytes,
+            max_bytes = busy.max_bytes,
+            "outbound queue overload latched; notified peer"
+        );
         let ack_id = st.inbound_ack_tracker.contiguous_seq();
         let frame = WireFrame {
             kind: WireFrameKind::RpcJson,
@@ -876,6 +888,13 @@ impl OutboundQueue {
             return;
         }
         let ack_id = st.inbound_ack_tracker.contiguous_seq();
+        lody_telemetry::tracing::warn!(
+            error_class = lody_telemetry::ErrorClass::Actionable.as_str(),
+            error_code = error_codes::PAYLOAD_TOO_LARGE,
+            payload_bytes = err.payload_bytes,
+            max_bytes = err.max_bytes,
+            "outbound payload exceeded 16 MiB cap; notified peer"
+        );
         let frame = WireFrame {
             kind: WireFrameKind::RpcJson,
             flags: WIRE_FLAG_FIN,

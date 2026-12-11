@@ -335,9 +335,20 @@ impl DesktopHostCoordinator {
         connection_id: String,
         outbound_queue: Arc<OutboundQueue>,
     ) -> Arc<ActiveDesktopHost> {
+        let (handle, _) = self.activate_host_with_report(epoch, connection_id, outbound_queue);
+        handle
+    }
+
+    /// Installs a newly `Ready` `DesktopHost`, returning any preemption notice emitted.
+    pub fn activate_host_with_report(
+        &self,
+        epoch: u64,
+        connection_id: String,
+        outbound_queue: Arc<OutboundQueue>,
+    ) -> (Arc<ActiveDesktopHost>, Option<HostPreemptedNotification>) {
         let handle = Arc::new(ActiveDesktopHost {
             epoch,
-            connection_id,
+            connection_id: connection_id.clone(),
             outbound_queue,
             pending_reverse_rpcs: Arc::new(Mutex::new(HashMap::new())),
             next_reverse_seq: Arc::new(AtomicU64::new(1)),
@@ -348,25 +359,37 @@ impl DesktopHostCoordinator {
             if let Some(current) = guard.as_ref()
                 && current.epoch > epoch
             {
+                let notice = HostPreemptedNotification {
+                    old_epoch: epoch,
+                    new_epoch: current.epoch,
+                    reason: "superseded by newer DesktopHost epoch".to_string(),
+                };
+                lody_telemetry::tracing::warn!(
+                    conn_id = %connection_id,
+                    role = ClientRole::DesktopHost.as_str(),
+                    error_class = lody_telemetry::ErrorClass::Actionable.as_str(),
+                    error_code = lody_app_protocol::error_codes::CONFLICT,
+                    old_epoch = epoch,
+                    new_epoch = current.epoch,
+                    "stale DesktopHost preempted on activate"
+                );
                 // A newer epoch already took ownership; preempt this stale slot immediately.
                 if !handle
                     .outbound_queue
-                    .enqueue_graceful_preempt(HostPreemptedNotification {
-                        old_epoch: epoch,
-                        new_epoch: current.epoch,
-                        reason: "superseded by newer DesktopHost epoch".to_string(),
-                    })
+                    .enqueue_graceful_preempt(notice.clone())
                 {
                     lody_telemetry::tracing::debug!(
+                        conn_id = %connection_id,
                         epoch,
                         "stale DesktopHost disconnected before receiving preemption notice"
                     );
                 }
-                return handle;
+                return (handle, Some(notice));
             }
             guard.replace(Arc::clone(&handle))
         };
 
+        let mut emitted_notice = None;
         if let Some(old) = previous {
             let mut pending = old.pending_reverse_rpcs.lock();
             pending.clear();
@@ -375,6 +398,17 @@ impl DesktopHostCoordinator {
                 new_epoch: epoch,
                 reason: "preempted by newer DesktopHost connection".to_string(),
             };
+            lody_telemetry::tracing::warn!(
+                conn_id = %old.connection_id,
+                role = ClientRole::DesktopHost.as_str(),
+                error_class = lody_telemetry::ErrorClass::Actionable.as_str(),
+                error_code = lody_app_protocol::error_codes::CONFLICT,
+                old_epoch = old.epoch,
+                new_epoch = epoch,
+                new_conn_id = %connection_id,
+                "previous DesktopHost preempted by newer epoch"
+            );
+            emitted_notice = Some(notice.clone());
             if !old.outbound_queue.enqueue_graceful_preempt(notice) {
                 lody_telemetry::tracing::debug!(
                     old_epoch = old.epoch,
@@ -384,7 +418,7 @@ impl DesktopHostCoordinator {
             }
         }
 
-        handle
+        (handle, emitted_notice)
     }
 
     /// Clears the active host slot only if it still matches `epoch`.

@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+mod doctor;
+
 use lody_app::ApplicationService;
 use lody_entry::{
     DaemonHostConfig, DispatchPlan, McpRequestContext, OneShotAction, execute_offline_oneshot,
@@ -129,18 +131,42 @@ fn compose_runtime(
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let plan = match parse_cli_args(&args) {
-        Ok(p) => p,
+    let (cli_log_level, cli_args) = match doctor::extract_global_log_level(&args) {
+        Ok(parsed) => parsed,
         Err(err) => {
             eprintln!("{err}");
             return ExitCode::from(2);
         }
     };
+    let doctor_action = match doctor::parse_doctor_args(&cli_args) {
+        Some(Ok(doctor::DoctorAction::Help)) => {
+            doctor::print_doctor_help();
+            return ExitCode::SUCCESS;
+        }
+        Some(Ok(doctor::DoctorAction::RunDaemon { json })) => Some(json),
+        Some(Err(err)) => {
+            eprintln!("{err}");
+            return ExitCode::from(2);
+        }
+        None => None,
+    };
 
-    if plan == DispatchPlan::PrintVersion {
-        println!("lody {}", env!("CARGO_PKG_VERSION"));
-        return ExitCode::SUCCESS;
-    }
+    let plan = if doctor_action.is_some() {
+        None
+    } else {
+        let p = match parse_cli_args(&cli_args) {
+            Ok(p) => p,
+            Err(err) => {
+                eprintln!("{err}");
+                return ExitCode::from(2);
+            }
+        };
+        if p == DispatchPlan::PrintVersion {
+            println!("lody {}", env!("CARGO_PKG_VERSION"));
+            return ExitCode::SUCCESS;
+        }
+        Some(p)
+    };
 
     let host_env = match HostEnv::from_process() {
         Ok(env) => env,
@@ -152,27 +178,33 @@ fn main() -> ExitCode {
     let (effective_data_dir, backend) = resolve_effective_data_dir(&host_env);
     let is_foreground_daemon = matches!(
         plan,
-        DispatchPlan::RunDaemonForeground | DispatchPlan::RunDaemonRunner
+        Some(DispatchPlan::RunDaemonForeground | DispatchPlan::RunDaemonRunner)
     );
     let process_scope = match plan {
-        DispatchPlan::RunDaemonRunner => "lody_daemon::runner",
+        Some(DispatchPlan::RunDaemonRunner) => "lody_daemon::runner",
         _ => "lody_daemon::process",
     };
     let clock: Arc<dyn ClockPort> = Arc::new(SystemClock::new());
     let ids: Arc<dyn IdGeneratorPort> = Arc::new(SystemIdGenerator::new());
     let started_at_ms = clock.now_epoch_ms().as_i64();
     let daemon_log_dir = is_foreground_daemon.then(|| effective_data_dir.join("logs"));
+    let effective_log_level = cli_log_level.or_else(|| host_env.log_level.clone());
     let telemetry_clock = Arc::clone(&clock);
     let _telemetry_guard = lody_telemetry::init_telemetry(lody_telemetry::TelemetryConfig {
-        level: host_env.log_level.clone(),
+        level: effective_log_level.clone(),
         trace_enabled: host_env.log_trace,
         log_dir: daemon_log_dir.clone(),
-        stderr_enabled: is_foreground_daemon
-            && (host_env.log_level.is_some() || host_env.log_trace),
+        stderr_enabled: is_foreground_daemon || effective_log_level.is_some() || host_env.log_trace,
         trace_events_path: host_env.trace_events_path.clone(),
         now_epoch_ms: Some(Arc::new(move || telemetry_clock.now_epoch_ms().as_i64())),
         ..lody_telemetry::TelemetryConfig::default()
     });
+    if let Some(json) = doctor_action {
+        return doctor::run_doctor_daemon(&effective_data_dir, clock.as_ref(), json);
+    }
+    let Some(plan) = plan else {
+        return ExitCode::FAILURE;
+    };
     let record_daemon_exit = |code: i32, reason: Option<&str>| {
         if let Some(log_dir) = &daemon_log_dir {
             let now_ms = clock.now_epoch_ms().as_i64();
@@ -193,6 +225,7 @@ fn main() -> ExitCode {
                 ),
             };
             lody_telemetry::append_daily_log_sync(log_dir, now_ms, &level, process_scope, &msg);
+            lody_telemetry::append_daily_jsonl_sync(log_dir, now_ms, &level, process_scope, &msg);
         }
     };
 

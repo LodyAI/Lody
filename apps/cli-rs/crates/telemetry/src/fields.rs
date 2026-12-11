@@ -7,7 +7,30 @@ pub const ROOM: &str = "room";
 pub const OP: &str = "op";
 pub const PHASE: &str = "phase";
 pub const ERROR_CODE: &str = "error_code";
+pub const ERROR_CLASS: &str = "error_class";
 pub const ELAPSED_MS: &str = "elapsed_ms";
+pub const DURATION_MS: &str = "duration_ms";
+pub const CONN_ID: &str = "conn_id";
+pub const ROLE: &str = "role";
+pub const REQ_ID: &str = "req_id";
+pub const METHOD: &str = "method";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorClass {
+    Retryable,
+    Actionable,
+    Invariant,
+}
+
+impl ErrorClass {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Retryable => "retryable",
+            Self::Actionable => "actionable",
+            Self::Invariant => "invariant",
+        }
+    }
+}
 
 pub fn ipc_span(op: &str, machine_id: &str) -> tracing::Span {
     tracing::info_span!("lody.ipc", op = op, machine_id = machine_id,)
