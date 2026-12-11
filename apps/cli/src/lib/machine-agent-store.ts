@@ -10,7 +10,10 @@ import {
   getMachineFlockAgentConfigs,
   getMachineFlockBuiltinAgentOptOuts,
   getMachineFlockProviderSetups,
+  EXECUTION_APPROVAL_KINDS,
+  ExecutionApprovalItemSchema,
   hasBuiltinRuntimeOverrideValues,
+  type ExecutionApprovalItem,
   MACHINE_AGENT_ROW_FAMILIES,
   machineFlockKeys,
   parseMachineFlockRow,
@@ -46,6 +49,12 @@ export const isMachineOwnedSharedFamily = (family: unknown): boolean =>
   (OWNED_SHARED_FAMILIES as readonly unknown[]).includes(family);
 
 const StoredRowSchema = z.object({ key: z.array(z.unknown()), value: z.unknown() });
+const ApprovedSchema = z.object({
+  kind: z.enum(EXECUTION_APPROVAL_KINDS),
+  id: z.string(),
+  approvedAt: z.number(),
+});
+const MAX_AWAITING = 64;
 const StateSchema = z.object({
   version: z.literal(1),
   migrated: z.boolean(),
@@ -57,6 +66,9 @@ const StateSchema = z.object({
   /** The revision a finished setup gave its Agent, until that Agent changes again. */
   setupRevisions: z.record(z.string(), z.number().int().positive()).default({}),
   deleted: z.array(z.string()),
+  /** Commands and scripts the owner approved, and those waiting for that, by content hash. */
+  approved: z.record(z.string(), ApprovedSchema).default({}),
+  awaiting: z.record(z.string(), ExecutionApprovalItemSchema).default({}),
   operations: z.array(z.object({ id: z.string(), result: z.unknown() })),
 });
 type State = z.infer<typeof StateSchema>;
@@ -69,6 +81,8 @@ const EMPTY_STATE: State = {
   revisions: {},
   setupRevisions: {},
   deleted: [],
+  approved: {},
+  awaiting: {},
   operations: [],
 };
 
@@ -162,6 +176,41 @@ export class MachineAgentStore {
     return this.reviewConfigs().some((config) => config.id === id);
   }
 
+  /** True when the owner approved exactly this content; otherwise it is kept for the owner to read. */
+  isExecutionApproved(item: ExecutionApprovalItem): boolean {
+    if (this.state.approved[item.hash]) return true;
+    if (this.damaged || this.state.awaiting[item.hash]) return false;
+    const awaiting = Object.entries(this.state.awaiting).slice(1 - MAX_AWAITING);
+    try {
+      this.commit({ awaiting: { ...Object.fromEntries(awaiting), [item.hash]: item } });
+    } catch {
+      this.staged.clear();
+    }
+    return false;
+  }
+
+  private decide(
+    operation: Extract<AgentConfigControlOperation, { action: 'approve' | 'revoke' }>
+  ): AgentConfigControlResult {
+    const { hash } = operation;
+    const { [hash]: item, ...awaiting } = this.state.awaiting;
+    const { [hash]: approved, ...rest } = this.state.approved;
+    if (operation.action === 'revoke') {
+      if (!approved) return failure('not-found', 'This approval no longer exists.');
+      this.commit({ approved: rest });
+      return { ok: true };
+    }
+    if (!item) return failure('not-found', 'This content changed. Read it again before approving.');
+    this.commit({
+      awaiting,
+      approved: {
+        ...rest,
+        [hash]: { kind: item.kind, id: item.id, approvedAt: this.options.now() },
+      },
+    });
+    return { ok: true };
+  }
+
   control(operation: AgentConfigControlOperation): AgentConfigControlResult {
     if (this.damaged)
       return failure(
@@ -178,10 +227,24 @@ export class MachineAgentStore {
           config: this.view(config),
         })),
       };
+    if (operation.action === 'approvals')
+      return {
+        ok: true,
+        approvals: {
+          awaiting: Object.values(this.state.awaiting),
+          approved: Object.entries(this.state.approved).map(([hash, entry]) => ({
+            hash,
+            ...entry,
+          })),
+        },
+      };
     const earlier = this.state.operations.find((entry) => entry.id === operation.operationId);
     if (earlier) return earlier.result as AgentConfigControlResult;
     try {
-      const result = this.apply(operation);
+      const result =
+        operation.action === 'approve' || operation.action === 'revoke'
+          ? this.decide(operation)
+          : this.apply(operation);
       if (result.ok)
         this.commit({
           operations: [
@@ -279,7 +342,10 @@ export class MachineAgentStore {
   }
 
   private apply(
-    operation: Exclude<AgentConfigControlOperation, { action: 'list' }>
+    operation: Exclude<
+      AgentConfigControlOperation,
+      { action: 'list' | 'approvals' | 'approve' | 'revoke' }
+    >
   ): AgentConfigControlResult {
     const now = this.options.now();
     if (operation.action === 'save') {

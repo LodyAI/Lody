@@ -1018,6 +1018,65 @@ const agentConfigImportMagpieCommand = new Command('import-magpie')
     }
   );
 
+const approvalsCommand = (name: 'approvals' | 'approve' | 'revoke') =>
+  new Command(name)
+    .description(
+      name === 'approvals'
+        ? 'List commands and scripts waiting for approval on an encrypted workspace machine'
+        : `${name === 'approve' ? 'Approve' : 'Revoke approval of'} a command or script by its hash`
+    )
+    .option('--workspace <selector>', 'Target workspace id, slug, or name')
+    .option('--machine <selector>', 'Machine id or name; defaults to this machine')
+    .option('--json', 'Print JSON output')
+    .option('--debug', 'Enable debug output')
+    .argument(name === 'approvals' ? '[hash]' : '<hash>')
+    .action(
+      async (
+        hash: string | undefined,
+        options: AgentConfigCommandOptions & { machine?: string }
+      ) => {
+        await runOneShotCommand('agent-config', options, async () => {
+          const auth = getAuthContextOrThrow('agent-config');
+          const workspace = await resolveWorkspaceOrThrow(auth, options.workspace);
+          await withWorkspaceManager(auth, workspace, 'agent-config', async (manager) => {
+            const machine = resolveMachineOrThrow(await listMachineMetasForWorkspace(manager), {
+              selector: options.machine,
+              envSelector: process.env.LODY_MACHINE_ID,
+              authMachineId: auth.machineId,
+            });
+            const control = openMachineAgentControl({ auth, workspace, manager, machine });
+            if (!control) throw new Error('Approvals apply to encrypted workspaces only.');
+            const result =
+              name === 'approvals'
+                ? await control({ action: 'approvals' })
+                : await control({ action: name, operationId: uuidV4(), hash: hash! });
+            if (name !== 'approvals') {
+              if (options.json) printJson({ ok: true, hash });
+              else console.log(`${name === 'approve' ? 'Approved' : 'Revoked'} ${hash}`);
+              return;
+            }
+            const { awaiting = [], approved = [] } = result.approvals ?? {};
+            if (options.json) {
+              printJson({ ok: true, awaiting, approved });
+              return;
+            }
+            for (const item of awaiting) {
+              console.log(`${item.hash}  waiting  ${item.kind}  ${item.id}`);
+              if (item.command)
+                console.log(`  command: ${[item.command, ...(item.args ?? [])].join(' ')}`);
+              if (item.envNames?.length) console.log(`  environment: ${item.envNames.join(', ')}`);
+              for (const [shell, text] of Object.entries(item.scripts ?? {}))
+                console.log(`  ${shell} script:\n${text.replace(/^/gm, '    ')}`);
+            }
+            for (const item of approved)
+              console.log(`${item.hash}  approved  ${item.kind}  ${item.id}`);
+            if (!awaiting.length && !approved.length)
+              console.log('Nothing is waiting for approval.');
+          });
+        });
+      }
+    );
+
 export const agentConfigCommand = new Command('agent-config')
   .description('Manage agent configs')
   .addCommand(agentConfigListCommand)
@@ -1027,4 +1086,7 @@ export const agentConfigCommand = new Command('agent-config')
   .addCommand(agentConfigCreateCommand)
   .addCommand(agentConfigImportMagpieCommand)
   .addCommand(agentConfigUpdateCommand)
-  .addCommand(agentConfigDeleteCommand);
+  .addCommand(agentConfigDeleteCommand)
+  .addCommand(approvalsCommand('approvals'))
+  .addCommand(approvalsCommand('approve'))
+  .addCommand(approvalsCommand('revoke'));

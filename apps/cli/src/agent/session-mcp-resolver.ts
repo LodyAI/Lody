@@ -15,6 +15,7 @@ import {
   normalizeMcpServerIdSelection,
 } from '@lody/shared';
 import { formatErrorMessage } from '@/utils/format-error';
+import { needsOwnerApproval, stdioApprovalItem } from '@/lib/execution-approval';
 import { WorkspaceSyncUnavailableError } from '@/lib/command-runtime';
 
 /**
@@ -60,6 +61,8 @@ export type LoadSessionMcpCatalogInput = {
     resolved: ResolvedMcpServer
   ) => Promise<ResolvedMcpServer>;
   getAuthRevision?: (serverId: string) => number;
+  /** Decides whether a machine may start a shared stdio server; unset when nothing is gated. */
+  mayRunStdio?: (entry: WorkspaceMcpServerMeta) => boolean;
 };
 
 export const EMPTY_MCP_CONFIG_FINGERPRINT = 'mcp-config:empty';
@@ -151,7 +154,8 @@ export const readSessionMcpConfigFingerprint = async (input: {
 export const loadSessionMcpCatalog = async (
   input: LoadSessionMcpCatalogInput
 ): Promise<SessionMcpCatalogSelector> => {
-  const { logger, selectedIds, sessionId } = input;
+  const { logger, sessionId } = input;
+  let selectedIds = input.selectedIds;
   if (selectedIds.length === 0) {
     return EMPTY_SELECTION;
   }
@@ -168,22 +172,44 @@ export const loadSessionMcpCatalog = async (
   try {
     const handle = await input.repo.openFlockDoc(docId);
     const catalog = getWorkspaceMcpCatalog(readWorkspaceFlockRowsFromFlock(handle.flock));
-    const ids = normalizeMcpServerIdSelection(selectedIds) ?? [];
     // Check every selected row before authentication preparation: a cold retry
     // must neither silently omit tools nor prepare credentials twice.
-    if (baselineError && ids.some((id) => !catalog[id])) throw baselineError;
+    if (
+      baselineError &&
+      (normalizeMcpServerIdSelection(selectedIds) ?? []).some((id) => !catalog[id])
+    )
+      throw baselineError;
     const warnings = baselineError
       ? [
           'Workspace MCP catalog has not been confirmed with the remote. Using the locally stored configuration for the selected MCP servers.',
         ]
       : undefined;
+    const withheld: ResolveSessionMcpServersResult['problems'] = [];
+    if (input.mayRunStdio) {
+      const allowed = selectedIds.filter((id) => {
+        const entry = catalog[id];
+        if (entry?.connection?.transport !== 'stdio' || input.mayRunStdio!(entry)) return true;
+        withheld.push({
+          kind: 'invalid_connection',
+          mcpServerId: id,
+          name: entry.name,
+          reason: needsOwnerApproval(stdioApprovalItem(entry)!),
+        });
+        return false;
+      });
+      selectedIds = allowed;
+    }
+    const ids = normalizeMcpServerIdSelection(selectedIds) ?? [];
     const env = input.env ?? process.env;
     const mount: SessionMcpMount = {
       fingerprint: computeSessionMcpConfigFingerprint({ catalog, selectedIds, env }),
       authRevisions,
     };
     const withWarnings: SessionMcpCatalogSelector = (agentCapabilities) => ({
-      ...resolveSessionMcpServers({ catalog, selectedIds, agentCapabilities, env }),
+      ...(() => {
+        const resolved = resolveSessionMcpServers({ catalog, selectedIds, agentCapabilities, env });
+        return { ...resolved, problems: [...resolved.problems, ...withheld] };
+      })(),
       ...(warnings ? { warnings } : {}),
       mount,
     });
@@ -206,7 +232,7 @@ export const loadSessionMcpCatalog = async (
       }
     }
     return (agentCapabilities) => {
-      const result: ResolveSessionMcpServersResult = { servers: [], problems: [] };
+      const result: ResolveSessionMcpServersResult = { servers: [], problems: [...withheld] };
       for (const id of ids) {
         const selected = resolveSessionMcpServers({
           catalog,
