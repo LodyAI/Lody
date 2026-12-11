@@ -43,7 +43,11 @@ async function loadRuntimeModules() {
     readFile(new URL('./app-server-bridge-manager.ts', import.meta.url), 'utf8'),
     readFile(new URL('./app-server-host-control.ts', import.meta.url), 'utf8')
   ])
-  const wire = await import('../../shared/app-server-wire.ts')
+  const [wire, sharedDiscovery, sharedPipe] = await Promise.all([
+    import('../../shared/app-server-wire.ts'),
+    import('@lody/shared/node/app-server-discovery'),
+    import('@lody/shared/node/app-server-pipe')
+  ])
   const electronMock = {
     app: new EventEmitter(),
     ipcMain: new EventEmitter(),
@@ -72,13 +76,13 @@ async function loadRuntimeModules() {
     }
   )
   const hostExports = transpileIntoRealm(hostSource, {
-    '../../shared/app-server-wire': wire,
-    '../app-server-bridge': bridgeExports
+    '@lody/shared/node/app-server-discovery': sharedDiscovery,
+    '@lody/shared/node/app-server-pipe': sharedPipe,
+    '../../shared/app-server-wire': wire
   })
   const discoveryExports = transpileIntoRealm(discoverySource, {
-    '@lody/shared/node/installation-profile': { getLodyDataDir: () => '/tmp/unused' },
-    '../../shared/app-server-wire': wire,
-    '../app-server-bridge': bridgeExports,
+    '@lody/shared/app-server-wire': wire,
+    '@lody/shared/node/app-server-discovery': sharedDiscovery,
     '../platform': { mainPlatformKind: 'cloud' }
   })
   const runtimeExports = transpileIntoRealm(runtimeSource, {
@@ -92,10 +96,8 @@ async function loadRuntimeModules() {
           roostSessions: false,
           todayBridge: false,
           e2eeRuntime: false
-        },
-        killSwitchActive: false
-      }),
-      onAppServerCloudKillSwitch: () => () => {}
+        }
+      })
     },
     '../platform': {
       desktopInstallationProfile: { releaseChannel: 'nightly' },
@@ -222,8 +224,7 @@ void test('AppServerRuntime is a zero-cost no-op when cutover switch is disabled
         roostSessions: false,
         todayBridge: false,
         e2eeRuntime: false
-      },
-      killSwitchActive: false
+      }
     }),
     discoverEndpoint: () => {
       discoverCalls += 1
@@ -254,7 +255,7 @@ void test('AppServerRuntime is a zero-cost no-op when cutover switch is disabled
   await rt.createShutdownResource().close()
 })
 
-void test('AppServerRuntime wires bridge manager, host control, monotonic access fences, kill-switch, and quit shutdown', async () => {
+void test('AppServerRuntime wires bridge manager, host control, monotonic access fences, and quit shutdown', async () => {
   const { runtime } = await loadRuntimeModules()
   const fenceUpdates = []
   const hostCalls = []
@@ -268,7 +269,6 @@ void test('AppServerRuntime wires bridge manager, host control, monotonic access
   let authIdentity = { userId: 'user-1', generation: 1 }
   const authListeners = new Set()
   const nativeEpochListeners = new Set()
-  const killSwitchListeners = new Set()
 
   const rt = new runtime.AppServerRuntime({
     getCutoverSwitch: () => ({
@@ -279,8 +279,7 @@ void test('AppServerRuntime wires bridge manager, host control, monotonic access
         roostSessions: true,
         todayBridge: true,
         e2eeRuntime: true
-      },
-      killSwitchActive: false
+      }
     }),
     discoverEndpoint: () => ({
       status: 'ready',
@@ -347,10 +346,6 @@ void test('AppServerRuntime wires bridge manager, host control, monotonic access
     subscribeNativeEpoch: (fn) => {
       nativeEpochListeners.add(fn)
       return () => nativeEpochListeners.delete(fn)
-    },
-    subscribeKillSwitch: (fn) => {
-      killSwitchListeners.add(fn)
-      return () => killSwitchListeners.delete(fn)
     }
   })
 
@@ -413,8 +408,7 @@ void test('AppServerRuntime wires bridge manager, host control, monotonic access
     reason: 'device_revoked'
   })
 
-  for (const fn of killSwitchListeners) fn()
-  await new Promise((r) => setImmediate(r))
+  await rt.createShutdownResource().close()
   assert.equal(rt.isActive, false)
   assert.equal(rt.isHostControlActive, false)
   assert.equal(brokerUnregistered, true)

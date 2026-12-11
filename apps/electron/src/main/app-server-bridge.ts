@@ -18,6 +18,8 @@ import {
   METHOD_INITIALIZED,
   WireFrameReassembler,
   WireFrameStreamDecoder,
+  WireSeqAckWindow,
+  assertLocalPipeEndpoint,
   createControlWireFrame,
   decodeWireText,
   encodeWireFrame,
@@ -37,6 +39,8 @@ import {
   type RequestId,
   type WireFrame
 } from '../shared/app-server-wire'
+
+export { assertLocalPipeEndpoint }
 
 export const BRIDGE_PARENT_WATCHDOG_INTERVAL_MS = 5_000
 
@@ -247,19 +251,6 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-export function assertLocalPipeEndpoint(endpoint: string): void {
-  const trimmed = endpoint.trim()
-  if (trimmed.length === 0 || trimmed.includes('\0')) {
-    throw new Error('Bridge endpoint must be a non-empty local UDS or Named Pipe path')
-  }
-  if (
-    /^(?:https?|wss?|tcp):\/\//i.test(trimmed) ||
-    /^(?:127\.0\.0\.1|localhost|\[::1\]):/i.test(trimmed)
-  ) {
-    throw new Error('Bridge refuses TCP/loopback URLs; local UDS or Named Pipe required')
-  }
-}
-
 export function authorizeUiClientRpc(
   method: string,
   params: unknown,
@@ -397,10 +388,8 @@ export function startAppServerBridgeRuntime(
   let socket: BridgeSocket | null = null
   let decoder = new WireFrameStreamDecoder()
   let reassembler = new WireFrameReassembler()
-  let nextWireSeq = 1
-  let nextStreamId = 1
+  let seqAck = new WireSeqAckWindow()
   let nextRpcSeq = 1
-  let lastServerSeq = 0
   let handshakePhase: 'idle' | 'awaiting-initialize' | 'ready' = 'idle'
   let initializeRpcId: string | null = null
   let connectionEpoch = 0
@@ -411,17 +400,8 @@ export function startAppServerBridgeRuntime(
   let shuttingDown = false
   let watchdogTimer: ReturnType<typeof setInterval> | null = null
 
-  const allocateSeq = (): number => {
-    const seq = nextWireSeq
-    nextWireSeq = nextWireSeq >= 0xffffffff ? 1 : nextWireSeq + 1
-    return seq
-  }
-
-  const allocateStreamId = (): number => {
-    const id = nextStreamId
-    nextStreamId = nextStreamId >= 0xffff ? 1 : nextStreamId + 1
-    return id
-  }
+  const allocateSeq = (): number => seqAck.allocateSeqId()
+  const allocateStreamId = (): number => seqAck.allocateStreamId()
 
   const isAnyPortInboundBlocked = (): boolean => {
     for (const entry of windows.values()) {
@@ -492,7 +472,7 @@ export function startAppServerBridgeRuntime(
     const frames = splitIntoWireChunks({
       kind: 'rpc_json',
       streamId: bytes.byteLength > 64 * 1024 ? allocateStreamId() : 0,
-      ackId: lastServerSeq,
+      ackId: seqAck.lastReceivedSeqId,
       payload: bytes,
       nextSeq: allocateSeq
     })
@@ -632,11 +612,9 @@ export function startAppServerBridgeRuntime(
   }
 
   const handleServerMessage = (raw: WireFrame): void => {
-    if (raw.seqId > lastServerSeq) {
-      lastServerSeq = raw.seqId
-    }
+    seqAck.recordIncoming(raw.seqId, raw.ackId)
     if (raw.kind === 'ping') {
-      writeWireFramesToSocket([createControlWireFrame('pong', lastServerSeq)])
+      writeWireFramesToSocket([createControlWireFrame('pong', seqAck.lastReceivedSeqId)])
       return
     }
     if (raw.kind === 'close') {
@@ -1032,7 +1010,7 @@ export function startAppServerBridgeRuntime(
       const frames = splitIntoWireChunks({
         kind: 'rpc_json',
         streamId: reqBytes.byteLength > 64 * 1024 ? allocateStreamId() : 0,
-        ackId: lastServerSeq,
+        ackId: seqAck.lastReceivedSeqId,
         payload: reqBytes,
         nextSeq: allocateSeq
       })
@@ -1059,7 +1037,7 @@ export function startAppServerBridgeRuntime(
       const frames = splitIntoWireChunks({
         kind: 'rpc_json',
         streamId: noteBytes.byteLength > 64 * 1024 ? allocateStreamId() : 0,
-        ackId: lastServerSeq,
+        ackId: seqAck.lastReceivedSeqId,
         payload: noteBytes,
         nextSeq: allocateSeq
       })
@@ -1089,7 +1067,7 @@ export function startAppServerBridgeRuntime(
       const frames = splitIntoWireChunks({
         kind: msg.kind,
         streamId,
-        ackId: lastServerSeq,
+        ackId: seqAck.lastReceivedSeqId,
         header: msg.header,
         payload,
         nextSeq: allocateSeq
@@ -1200,7 +1178,7 @@ export function startAppServerBridgeRuntime(
     if (socket) {
       try {
         const closeFrame = encodeWireFrame(
-          createControlWireFrame('close', lastServerSeq, { closeReason: reason })
+          createControlWireFrame('close', seqAck.lastReceivedSeqId, { closeReason: reason })
         )
         socket.write(closeFrame)
         socket.end()

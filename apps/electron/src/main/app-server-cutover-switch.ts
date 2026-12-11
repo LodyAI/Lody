@@ -7,7 +7,7 @@ import { desktopInstallationProfile, mainPlatformKind } from './platform'
 
 export type AppServerCutoverChannel = 'local' | 'stable' | 'staging' | 'nightly' | 'canary'
 
-export type AppServerCutoverSource = 'environment' | 'cloud_kill_switch' | 'setting' | 'default'
+export type AppServerCutoverSource = 'environment' | 'setting' | 'default'
 
 export type AppServerCutoverModule =
   | 'workspaceMeta'
@@ -29,24 +29,15 @@ export interface AppServerCutoverModuleMap {
   readonly e2eeRuntime: boolean
 }
 
-export interface AppServerCloudKillSwitchState {
-  readonly disabled: boolean
-  readonly disabledModules?: Partial<AppServerCutoverModuleMap>
-  readonly reason?: string
-  readonly updatedAt?: number
-}
-
 export interface AppServerCutoverState {
   readonly setting?: boolean
   readonly modules?: Partial<AppServerCutoverModuleMap>
-  readonly killSwitch?: AppServerCloudKillSwitchState
 }
 
 export interface AppServerCutoverSwitch {
   readonly enabled: boolean
   readonly source: AppServerCutoverSource
   readonly modules: AppServerCutoverModuleMap
-  readonly killSwitchActive: boolean
 }
 
 export interface AppServerCutoverOptions {
@@ -63,7 +54,6 @@ export interface AppServerCutoverView {
   readonly channel: AppServerCutoverChannel
   readonly setting: boolean | null
   readonly settingAvailable: boolean
-  readonly killSwitch: AppServerCloudKillSwitchState
   readonly nextSource: AppServerCutoverSource
   readonly nextEnabled: boolean
   readonly nextModules: AppServerCutoverModuleMap
@@ -99,7 +89,6 @@ const STEP_PRESETS: Record<0 | 1 | 2 | 3, AppServerCutoverModuleMap> = {
 let running: AppServerCutoverSwitch | undefined
 let launchEnv: NodeJS.ProcessEnv = {}
 let channelOverride: AppServerCutoverOptions | undefined
-const killSwitchListeners = new Set<(state: AppServerCloudKillSwitchState) => void>()
 
 export const appServerCutoverSwitchPath = (platform: PlatformKind = mainPlatformKind): string =>
   join(getLodyDataDir(platform), APP_SERVER_CUTOVER_SWITCH_FILE)
@@ -133,26 +122,9 @@ function normalizePartialModules(input: unknown): Partial<AppServerCutoverModule
   return hasAny ? out : undefined
 }
 
-function normalizeKillSwitch(input: unknown): AppServerCloudKillSwitchState | undefined {
-  if (!input || typeof input !== 'object' || Array.isArray(input)) return undefined
-  const record = input as Record<string, unknown>
-  if (typeof record.disabled !== 'boolean') return undefined
-  const disabledModules = normalizePartialModules(record.disabledModules)
-  return {
-    disabled: record.disabled,
-    ...(disabledModules ? { disabledModules } : {}),
-    ...(typeof record.reason === 'string' && record.reason.length > 0
-      ? { reason: record.reason }
-      : {}),
-    ...(typeof record.updatedAt === 'number' && Number.isFinite(record.updatedAt)
-      ? { updatedAt: record.updatedAt }
-      : {})
-  }
-}
-
 /**
- * Reads persisted cutover switch and cloud kill-switch state; missing or
- * malformed files degrade safely to an empty state.
+ * Reads persisted local cutover switch state; missing, malformed, or legacy
+ * fields degrade safely to a clean local state.
  */
 export function readAppServerCutoverState(path: string): AppServerCutoverState {
   let parsed: unknown
@@ -165,11 +137,9 @@ export function readAppServerCutoverState(path: string): AppServerCutoverState {
   const record = parsed as Record<string, unknown>
   const setting = typeof record.setting === 'boolean' ? record.setting : undefined
   const modules = normalizePartialModules(record.modules)
-  const killSwitch = normalizeKillSwitch(record.killSwitch)
   return {
     ...(setting !== undefined ? { setting } : {}),
-    ...(modules ? { modules } : {}),
-    ...(killSwitch ? { killSwitch } : {})
+    ...(modules ? { modules } : {})
   }
 }
 
@@ -221,19 +191,6 @@ function resolveBaseModules(
   }
 }
 
-function applyKillSwitchModuleBlocks(
-  modules: AppServerCutoverModuleMap,
-  killSwitch: AppServerCloudKillSwitchState | undefined
-): AppServerCutoverModuleMap {
-  if (!killSwitch?.disabledModules) return modules
-  return {
-    workspaceMeta: killSwitch.disabledModules.workspaceMeta ? false : modules.workspaceMeta,
-    roostSessions: killSwitch.disabledModules.roostSessions ? false : modules.roostSessions,
-    todayBridge: killSwitch.disabledModules.todayBridge ? false : modules.todayBridge,
-    e2eeRuntime: killSwitch.disabledModules.e2eeRuntime ? false : modules.e2eeRuntime
-  }
-}
-
 function hasAnyEnabledModule(modules: AppServerCutoverModuleMap): boolean {
   return (
     modules.workspaceMeta || modules.roostSessions || modules.todayBridge || modules.e2eeRuntime
@@ -241,11 +198,10 @@ function hasAnyEnabledModule(modules: AppServerCutoverModuleMap): boolean {
 }
 
 /**
- * Resolves the D4-A cutover switch under strict precedence:
+ * Resolves the D4-A cutover switch under strict local precedence:
  * 1. `LODY_DESKTOP_APP_SERVER` (`1`/`0`)
- * 2. Cloud Kill-Switch (`disabled: true` forces immediate fallback)
- * 3. Local setting (honored only on Nightly/Canary channels)
- * 4. Channel default (configurable on Nightly/Canary; always `false` on Stable)
+ * 2. Local setting (honored only on Nightly/Canary channels)
+ * 3. Channel default (configurable on Nightly/Canary; always `false` on Stable)
  */
 export function resolveAppServerCutoverSwitch(
   env: NodeJS.ProcessEnv,
@@ -265,43 +221,24 @@ export function resolveAppServerCutoverSwitch(
     return {
       enabled: enabled && hasAnyEnabledModule(modules),
       source: 'environment',
-      modules,
-      killSwitchActive: state.killSwitch?.disabled === true
-    }
-  }
-
-  if (state.killSwitch?.disabled) {
-    return {
-      enabled: false,
-      source: 'cloud_kill_switch',
-      modules: { ...ALL_MODULES_DISABLED },
-      killSwitchActive: true
+      modules
     }
   }
 
   if (settingEnables && state.setting !== undefined) {
-    const rawModules = resolveBaseModules(state.setting, state.modules, options.defaultModules)
-    const modules = applyKillSwitchModuleBlocks(rawModules, state.killSwitch)
-    const anyModule = hasAnyEnabledModule(modules)
-    const killedByModules =
-      state.setting && !anyModule && Boolean(state.killSwitch?.disabledModules)
+    const modules = resolveBaseModules(state.setting, state.modules, options.defaultModules)
     return {
-      enabled: state.setting && anyModule,
-      source: killedByModules ? 'cloud_kill_switch' : 'setting',
-      modules,
-      killSwitchActive: killedByModules
+      enabled: state.setting && hasAnyEnabledModule(modules),
+      source: 'setting',
+      modules
     }
   }
 
-  const rawModules = resolveBaseModules(defaultEnabled, undefined, options.defaultModules)
-  const modules = applyKillSwitchModuleBlocks(rawModules, state.killSwitch)
-  const anyModule = hasAnyEnabledModule(modules)
-  const killedByModules = defaultEnabled && !anyModule && Boolean(state.killSwitch?.disabledModules)
+  const modules = resolveBaseModules(defaultEnabled, undefined, options.defaultModules)
   return {
-    enabled: defaultEnabled && anyModule,
-    source: killedByModules ? 'cloud_kill_switch' : 'default',
-    modules,
-    killSwitchActive: killedByModules
+    enabled: defaultEnabled && hasAnyEnabledModule(modules),
+    source: 'default',
+    modules
   }
 }
 
@@ -381,7 +318,6 @@ export function resetAppServerCutoverSwitchForTests(): void {
   running = undefined
   launchEnv = {}
   channelOverride = undefined
-  killSwitchListeners.clear()
 }
 
 export function appServerCutoverSwitchView(
@@ -398,7 +334,6 @@ export function appServerCutoverSwitchView(
     channel: options.channel,
     setting: state.setting ?? null,
     settingAvailable: options.settingEnables,
-    killSwitch: state.killSwitch ?? { disabled: false },
     nextSource: next.source,
     nextEnabled: next.enabled,
     nextModules: next.modules,
@@ -422,39 +357,6 @@ export function setAppServerCutoverSetting(
     ...(modules ? { modules: { ...state.modules, ...modules } } : {})
   }))
   return appServerCutoverSwitchView(statePath)
-}
-
-export function setAppServerCloudKillSwitch(
-  killSwitch: AppServerCloudKillSwitchState,
-  statePath = appServerCutoverSwitchPath()
-): AppServerCutoverView {
-  const normalized: AppServerCloudKillSwitchState = {
-    disabled: Boolean(killSwitch.disabled),
-    ...(killSwitch.disabledModules ? { disabledModules: killSwitch.disabledModules } : {}),
-    ...(killSwitch.reason ? { reason: killSwitch.reason } : {}),
-    updatedAt: killSwitch.updatedAt ?? Date.now()
-  }
-  writeAppServerCutoverState(statePath, (state) => ({
-    ...state,
-    killSwitch: normalized
-  }))
-  if (normalized.disabled) {
-    for (const listener of [...killSwitchListeners]) {
-      try {
-        listener(normalized)
-      } catch {}
-    }
-  }
-  return appServerCutoverSwitchView(statePath)
-}
-
-export function onAppServerCloudKillSwitch(
-  listener: (state: AppServerCloudKillSwitchState) => void
-): () => void {
-  killSwitchListeners.add(listener)
-  return () => {
-    killSwitchListeners.delete(listener)
-  }
 }
 
 export interface LegacyWriteBackSafetyOptions {

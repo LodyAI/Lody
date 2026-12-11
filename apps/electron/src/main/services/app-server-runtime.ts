@@ -2,7 +2,6 @@ import type { IpcMainEvent } from 'electron'
 import type { AppServerWindowScope } from '../../shared/app-server-wire'
 import {
   initAppServerCutoverSwitch,
-  onAppServerCloudKillSwitch,
   type AppServerCutoverSwitch
 } from '../app-server-cutover-switch'
 import { desktopInstallationProfile, isLocalPlatform, readLocalPlatformSnapshot } from '../platform'
@@ -85,7 +84,6 @@ export interface AppServerRuntimeOptions {
       reason: string
     }) => void
   ) => () => void
-  readonly subscribeKillSwitch?: (listener: () => void) => () => void
   readonly devRendererUrl?: string
   readonly onRecoveryRequired?: (event: BridgeRecoveryEvent) => void
   readonly logWarn?: (message: string, detail?: unknown) => void
@@ -117,7 +115,6 @@ export class AppServerRuntime {
       reason: string
     }) => void
   ) => () => void
-  private readonly subscribeKillSwitch: (listener: () => void) => () => void
   private readonly devRendererUrl?: string
   private readonly onRecoveryRequired?: (event: BridgeRecoveryEvent) => void
   private readonly logWarn: (message: string, detail?: unknown) => void
@@ -131,7 +128,6 @@ export class AppServerRuntime {
   private workspaceEpoch = 1
   private active = false
   private started = false
-  private killed = false
 
   constructor(options: AppServerRuntimeOptions = {}) {
     this.getCutoverSwitch = options.getCutoverSwitch ?? (() => initAppServerCutoverSwitch())
@@ -155,12 +151,6 @@ export class AppServerRuntime {
       options.registerPortBroker ??
       ((mgr, resolveScope) => registerBridgePortBroker(mgr as AppServerBridgeManager, resolveScope))
     this.subscribeNativeEpoch = options.subscribeNativeEpoch ?? onNativeBridgeEpochEvent
-    this.subscribeKillSwitch =
-      options.subscribeKillSwitch ??
-      ((listener) =>
-        onAppServerCloudKillSwitch((state) => {
-          if (state.disabled) listener()
-        }))
     this.devRendererUrl = options.devRendererUrl ?? process.env['ELECTRON_RENDERER_URL']
     this.onRecoveryRequired = options.onRecoveryRequired
     this.logWarn = options.logWarn ?? ((msg, detail) => console.warn(msg, detail ?? ''))
@@ -176,27 +166,20 @@ export class AppServerRuntime {
   }
 
   get isHostControlActive(): boolean {
-    return Boolean(this.active && this.hostControl && !this.killed)
+    return Boolean(this.active && this.hostControl)
   }
 
   getStatus(): AppServerBridgeStatus {
     const cutover = this.getCutoverSwitch()
     return {
-      cutoverEnabled: cutover.enabled && !this.killed,
+      cutoverEnabled: cutover.enabled,
       active: this.active,
       bridgeReady: this.isBridgeReady,
       hostControlActive: this.isHostControlActive,
       accountEpoch: this.accountEpoch,
       workspaceEpoch: this.workspaceEpoch,
-      source: this.killed ? 'cloud_kill_switch' : cutover.source,
-      modules: this.killed
-        ? {
-            workspaceMeta: false,
-            roostSessions: false,
-            todayBridge: false,
-            e2eeRuntime: false
-          }
-        : cutover.modules
+      source: cutover.source,
+      modules: cutover.modules
     }
   }
 
@@ -208,7 +191,7 @@ export class AppServerRuntime {
   async start(): Promise<boolean> {
     if (this.started) return this.active
     const cutover = this.getCutoverSwitch()
-    if (!cutover.enabled || this.killed) {
+    if (!cutover.enabled) {
       return false
     }
 
@@ -411,12 +394,5 @@ export class AppServerRuntime {
       this.bumpAccessFence(event.kind, event.reason)
     })
     this.unsubscribers.push(unsubNative)
-
-    const unsubKill = this.subscribeKillSwitch(() => {
-      this.killed = true
-      this.bumpAccessFence('account', 'cloud_kill_switch')
-      void this.shutdown('cloud_kill_switch')
-    })
-    this.unsubscribers.push(unsubKill)
   }
 }

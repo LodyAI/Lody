@@ -46,7 +46,7 @@ async function loadCutoverModule(options = {}) {
   return { ...exports, dataDir, fakeProcess }
 }
 
-void test('resolveAppServerCutoverSwitch enforces strict D4-A precedence: env > cloud kill-switch > setting > default', async () => {
+void test('resolveAppServerCutoverSwitch enforces strict D4-A precedence: env > setting > default', async () => {
   const mod = await loadCutoverModule({ releaseChannel: 'nightly' })
   try {
     assert.deepEqual(
@@ -59,8 +59,7 @@ void test('resolveAppServerCutoverSwitch enforces strict D4-A precedence: env > 
           roostSessions: false,
           todayBridge: false,
           e2eeRuntime: false
-        },
-        killSwitchActive: false
+        }
       }
     )
 
@@ -87,42 +86,20 @@ void test('resolveAppServerCutoverSwitch enforces strict D4-A precedence: env > 
       e2eeRuntime: true
     })
 
-    const killed = mod.resolveAppServerCutoverSwitch(
-      {},
-      {
-        setting: true,
-        killSwitch: { disabled: true, reason: 'incident-123' }
-      },
-      { channel: 'nightly', settingEnables: true, defaultEnabled: true }
-    )
-    assert.deepEqual(plain(killed), {
-      enabled: false,
-      source: 'cloud_kill_switch',
-      modules: {
-        workspaceMeta: false,
-        roostSessions: false,
-        todayBridge: false,
-        e2eeRuntime: false
-      },
-      killSwitchActive: true
-    })
-
-    const envOverridesKillSwitch = mod.resolveAppServerCutoverSwitch(
+    const envOverridesSetting = mod.resolveAppServerCutoverSwitch(
       {
         LODY_DESKTOP_APP_SERVER: '1',
         LODY_DESKTOP_APP_SERVER_MODULES: 'step2'
       },
       {
-        setting: false,
-        killSwitch: { disabled: true, reason: 'incident-123' }
+        setting: false
       },
       { channel: 'stable', defaultEnabled: false }
     )
-    assert.deepEqual(plain(envOverridesKillSwitch), {
+    assert.deepEqual(plain(envOverridesSetting), {
       enabled: true,
       source: 'environment',
-      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: false },
-      killSwitchActive: true
+      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: false }
     })
 
     const envForceOff = mod.resolveAppServerCutoverSwitch(
@@ -137,9 +114,15 @@ void test('resolveAppServerCutoverSwitch enforces strict D4-A precedence: env > 
   }
 })
 
-void test('channel isolation keeps Stable locked off while Nightly/Canary can persist setting and react to Cloud Kill-Switch', async () => {
+void test('channel isolation keeps Stable locked off while Nightly/Canary persist setting and ignore stale legacy fields', async () => {
   const sharedDir = mkdtempSync(join(tmpdir(), 'lody-cutover-channels-'))
   try {
+    writeFileSync(
+      join(sharedDir, 'app-server-cutover.json'),
+      JSON.stringify({ killSwitch: { disabled: true, reason: 'legacy-stub' } }),
+      'utf8'
+    )
+
     const nightly = await loadCutoverModule({ dataDir: sharedDir, releaseChannel: 'nightly' })
     assert.equal(nightly.appServerCutoverSwitchView().settingAvailable, true)
     assert.equal(nightly.appServerCutoverSwitchView().enabled, false)
@@ -176,27 +159,9 @@ void test('channel isolation keeps Stable locked off while Nightly/Canary can pe
     assert.equal(canary.appServerCutoverSwitchView().settingAvailable, true)
     assert.equal(canary.appServerCutoverSwitchView().enabled, true)
 
-    const killEvents = []
-    canary.onAppServerCloudKillSwitch((ev) => killEvents.push(ev))
-    const killedView = canary.setAppServerCloudKillSwitch({
-      disabled: true,
-      reason: 'emergency-rollback'
-    })
-    assert.equal(killEvents.length, 1)
-    assert.equal(killEvents[0].reason, 'emergency-rollback')
-    assert.equal(killedView.nextEnabled, false)
-    assert.equal(killedView.nextSource, 'cloud_kill_switch')
-    assert.equal(killedView.restartRequired, true)
-
-    const canaryAfterKill = await loadCutoverModule({
-      dataDir: sharedDir,
-      releaseChannel: 'canary'
-    })
-    assert.equal(canaryAfterKill.appServerCutoverSwitchView().enabled, false)
-    assert.equal(canaryAfterKill.appServerCutoverSwitchView().source, 'cloud_kill_switch')
-
     const cutoverFile = JSON.parse(readFileSync(join(sharedDir, 'app-server-cutover.json'), 'utf8'))
-    assert.equal(cutoverFile.killSwitch.disabled, true)
+    assert.equal(cutoverFile.setting, true)
+    assert.equal(cutoverFile.killSwitch, undefined)
   } finally {
     rmSync(sharedDir, { recursive: true, force: true })
   }

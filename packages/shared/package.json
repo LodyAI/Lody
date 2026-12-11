@@ -88,6 +88,10 @@
       "types": "./src/acp-startup-budget.ts",
       "import": "./src/acp-startup-budget.ts"
     },
+    "./app-server-wire": {
+      "types": "./src/app-server-wire.ts",
+      "import": "./src/app-server-wire.ts"
+    },
     "./visual-annotation-inspector": {
       "types": "./src/visual-annotation-inspector.ts",
       "import": "./src/visual-annotation-inspector.ts"

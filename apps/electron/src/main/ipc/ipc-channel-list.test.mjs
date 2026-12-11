@@ -279,8 +279,7 @@ void test('privileged IPC rejects browser views, iframes and unknown windows bef
             roostSessions: false,
             todayBridge: false,
             e2eeRuntime: false
-          },
-          killSwitchActive: false
+          }
         }),
         assertLegacyWorkspaceWriteBackSafe: async ({ directory, nativeMetaEnabled }) => {
           if (nativeMetaEnabled) return
