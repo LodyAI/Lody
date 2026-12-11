@@ -108,12 +108,11 @@ uuid = { version = "=1.29.3", features = ["v4"] }
 zeroize = { version = "=1.9.2", features = ["alloc", "derive"] }
 zstd = "=0.14.5"
 ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
-loro = { git = "https://github.com/loro-dev/loro", rev = "c55cebff9bde3d01d8eaf31541765e1fe8125980" }
+loro = "=1.20.0"
 flock-rs = { git = "https://github.com/loro-dev/flock", rev = "3a158a0f93fd3d783de63d2e28cfd67c4853d02c" }
-loro-e2ee = { git = "https://github.com/loro-dev/loro-repo", rev = "2aaf444071f6c656097529fc6ce8d2fa5ae96e4a", default-features = false }
-loro-e2ee-core = { git = "https://github.com/loro-dev/loro-repo", rev = "2aaf444071f6c656097529fc6ce8d2fa5ae96e4a" }
-loro-repo-client = { git = "https://github.com/loro-dev/loro-repo", rev = "2aaf444071f6c656097529fc6ce8d2fa5ae96e4a", default-features = false }
-loro-json-patch = { git = "https://github.com/loro-dev/loro-repo", rev = "02db081815a43161f419215603159f298f18cd87" }
-loro-repo-crypto = { git = "https://github.com/loro-dev/loro-repo", rev = "02db081815a43161f419215603159f298f18cd87" }
-loro-repo-engine = { git = "https://github.com/loro-dev/loro-repo", rev = "02db081815a43161f419215603159f298f18cd87" }
-loro-repo-types = { git = "https://github.com/loro-dev/loro-repo", rev = "02db081815a43161f419215603159f298f18cd87" }
+loro-e2ee = { git = "https://github.com/loro-dev/loro-repo", rev = "9e550bb3674f6cd88d90e52b6d283d11c0716818", default-features = false }
+loro-e2ee-core = { git = "https://github.com/loro-dev/loro-repo", rev = "9e550bb3674f6cd88d90e52b6d283d11c0716818" }
+loro-repo-client = { git = "https://github.com/loro-dev/loro-repo", rev = "9e550bb3674f6cd88d90e52b6d283d11c0716818", default-features = false }
+loro-json-patch = { git = "https://github.com/loro-dev/loro-repo", rev = "9e550bb3674f6cd88d90e52b6d283d11c0716818" }
+loro-repo-engine = { git = "https://github.com/loro-dev/loro-repo", rev = "9e550bb3674f6cd88d90e52b6d283d11c0716818" }
+loro-repo-types = { git = "https://github.com/loro-dev/loro-repo", rev = "9e550bb3674f6cd88d90e52b6d283d11c0716818" }

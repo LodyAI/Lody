@@ -10,6 +10,7 @@ use lody_ports::{
     SessionId, TurnDiffCompression, TurnDiffEventInput, TurnDiffSummary, TurnId, WorkspaceId,
 };
 use lody_telemetry::ResultObserveExt as _;
+use parking_lot::Mutex;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -17,7 +18,6 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use parking_lot::Mutex;
 use std::sync::Arc;
 
 pub const TURN_DIFF_APPLICATION_ID: i32 = 0x4c54_4431;
@@ -1769,12 +1769,7 @@ impl LocalTurnDiffStore {
         &self,
         workspace_id: &str,
     ) -> PortResult<Arc<SqliteTurnDiffStore>> {
-        if let Some(existing) = self
-            .stores
-            .lock()
-            .get(workspace_id)
-            .cloned()
-        {
+        if let Some(existing) = self.stores.lock().get(workspace_id).cloned() {
             return Ok(existing);
         }
         let db_path = workspace_diff_db_path(&self.data_dir, workspace_id);
@@ -1904,11 +1899,7 @@ impl DiffStorePort for LocalTurnDiffStore {
     }
 
     fn erase_workspace_diffs(&self, workspace_id: &WorkspaceId) -> PortResult<()> {
-        drop(
-            self.stores
-                .lock()
-                .remove(&workspace_id.0),
-        );
+        drop(self.stores.lock().remove(&workspace_id.0));
         let dir = self
             .data_dir
             .join("code-collab-v2")

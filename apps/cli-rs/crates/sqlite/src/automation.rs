@@ -9,12 +9,12 @@ use lody_ports::{
     PortError, PortErrorKind, PortResult, SessionId, TurnId, UserId,
 };
 use lody_telemetry::ResultObserveExt as _;
+use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use parking_lot::Mutex;
 use std::sync::Arc;
 
 pub const AUTOMATION_SCHEMA_VERSION: i32 = 5;
@@ -744,9 +744,7 @@ impl SqliteAutomationStore {
     ) -> PortResult<Arc<Mutex<Connection>>> {
         let storage_key =
             automation_workspace_storage_key(&scope.machine_id.0, &scope.workspace_id.0);
-        let mut map = self
-            .connections
-            .lock();
+        let mut map = self.connections.lock();
         if let Some(existing) = map.get(&storage_key) {
             return Ok(Arc::clone(existing));
         }
@@ -2121,9 +2119,7 @@ impl AutomationStorePort for SqliteAutomationStore {
         let storage_key =
             automation_workspace_storage_key(&scope.machine_id.0, &scope.workspace_id.0);
         {
-            let mut map = self
-                .connections
-                .lock();
+            let mut map = self.connections.lock();
             map.remove(&storage_key);
         }
         let db_path = self.layout.automation_workspace_db(&storage_key);

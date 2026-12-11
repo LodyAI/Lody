@@ -1,6 +1,8 @@
 //! UniFFI 0.32.2 mobile FFI bridge exposing `lody-client` and `lody-core`
 //! primitives to iOS (Swift) and Android (Kotlin) shells under decision 2A.
 
+#![recursion_limit = "256"]
+
 pub mod callbacks;
 pub mod command_json;
 pub mod today;

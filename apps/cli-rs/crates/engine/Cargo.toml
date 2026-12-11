@@ -15,7 +15,6 @@ lody-ports.workspace = true
 lody-telemetry.workspace = true
 loro.workspace = true
 loro-json-patch.workspace = true
-loro-repo-crypto.workspace = true
 loro-repo-engine.workspace = true
 loro-repo-types.workspace = true
 parking_lot.workspace = true

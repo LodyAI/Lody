@@ -270,10 +270,7 @@ pub(crate) async fn handle_preview_status(
     )
 }
 
-pub(crate) async fn handle_preview_revoke(
-    headers: &HeaderMap,
-    session_id: SessionId,
-) -> Response {
+pub(crate) async fn handle_preview_revoke(headers: &HeaderMap, session_id: SessionId) -> Response {
     wire_response(
         headers,
         &SessionPreviewRevokeResponse {

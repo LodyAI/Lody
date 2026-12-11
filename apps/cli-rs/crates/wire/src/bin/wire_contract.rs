@@ -40,10 +40,7 @@ fn main() -> ExitCode {
                     ExitCode::SUCCESS
                 }
                 Err(errors) => {
-                    eprintln!(
-                        "{}",
-                        json!({ "ok": false, "errors": errors })
-                    );
+                    eprintln!("{}", json!({ "ok": false, "errors": errors }));
                     ExitCode::FAILURE
                 }
             }

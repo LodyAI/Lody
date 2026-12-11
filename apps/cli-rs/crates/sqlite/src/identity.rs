@@ -4,6 +4,7 @@ use lody_ports::{
     PortError, PortErrorKind, PortResult, VirtualClock, parse_machine_id,
 };
 use lody_telemetry::ResultObserveExt as _;
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -11,7 +12,6 @@ use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use parking_lot::Mutex;
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -418,11 +418,7 @@ impl LocalMachineIdentityStore {
     }
 
     fn resolve_hardware_id(&self) -> Option<String> {
-        if let Some(cached) = self
-            .cached_probe
-            .lock()
-            .clone()
-        {
+        if let Some(cached) = self.cached_probe.lock().clone() {
             return cached;
         }
         match (self.probe)() {

@@ -8,7 +8,7 @@ use lody_ports::{
 };
 use loro::awareness::EphemeralStore;
 use loro::{ExportMode, LoroDoc, LoroList, LoroMap, LoroText, LoroValue, ValueOrContainer};
-use loro_repo_engine::{ClientRequest, RoomKey, RoomKind, RoostWriteOp, RpcResult, V2Error};
+use loro_repo_engine::{ClientRequest, RepoError, RoomKey, RoomKind, RoostWriteOp, RpcResult};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -455,7 +455,7 @@ fn roost_read_stored_entries(
     }) {
         Ok(RpcResult::RoostTurns { turns, .. }) => wire_to_value(&turns)?,
         Ok(_) => return Ok(Vec::new()),
-        Err(V2Error::RoomNotFound(_)) => return Ok(Vec::new()),
+        Err(RepoError::RoomNotFound(_)) => return Ok(Vec::new()),
         Err(err) => return Err(map_v2_err(err)),
     };
     let Some(items) = raw.as_array() else {
@@ -524,6 +524,7 @@ pub(crate) fn roost_append_raw_entry(
         writer_seed_b64: seed,
         create_key_b64: create_key,
         content: value_to_wire(&content)?,
+        writer: None,
     })?);
     Ok(())
 }
@@ -561,6 +562,7 @@ pub(crate) fn roost_upsert_raw_entry(
                 turn_id_hex: found.roost_turn_id,
                 expected_next_seq: found.next_seq,
                 ops,
+                writer: None,
             })?);
             return Ok(());
         }
@@ -1284,7 +1286,10 @@ pub(crate) fn mutate_loro_session_doc(
                     }
                 };
                 plan_map
-                    .insert("entries", json_to_loro_value(&Value::Array(plan_entries.clone())))
+                    .insert(
+                        "entries",
+                        json_to_loro_value(&Value::Array(plan_entries.clone())),
+                    )
                     .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
             }
         }

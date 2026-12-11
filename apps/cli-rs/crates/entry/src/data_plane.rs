@@ -4,9 +4,8 @@ use lody_app::{
     IdGeneratorPort, LocalMachineRegistration, MachineMonitorSampler, PortError, PortErrorKind,
     PortResult, RemoteCatalogBootstrap, SequentialIdGenerator, VirtualClock, WorkspaceId,
 };
-use lody_telemetry::{
-    ParityTraceEvent, ResultObserveExt as _, data_plane_span, emit_parity_event,
-};
+use lody_telemetry::{ParityTraceEvent, ResultObserveExt as _, data_plane_span, emit_parity_event};
+use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet};
@@ -14,9 +13,8 @@ use std::fs;
 use std::hash::{Hash, Hasher};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use parking_lot::Mutex;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{Notify, mpsc};
@@ -163,9 +161,7 @@ impl DataPlaneHub {
             return;
         };
         {
-            let mut active = self
-                .active_session_presence
-                .lock();
+            let mut active = self.active_session_presence.lock();
             let key = (workspace_id.to_string(), session_id.to_string());
             match &status {
                 Some(s) => {
@@ -215,10 +211,7 @@ impl DataPlaneHub {
     }
 
     async fn ensure_workspace_registered(&self, workspace_id: &str) {
-        let already = self
-            .registered_workspaces
-            .lock()
-            .contains(workspace_id);
+        let already = self.registered_workspaces.lock().contains(workspace_id);
         if already {
             return;
         }
@@ -332,9 +325,7 @@ impl DataPlaneHub {
             );
         }
         let active_sessions: Vec<(String, String, Value)> = {
-            let map = self
-                .active_session_presence
-                .lock();
+            let map = self.active_session_presence.lock();
             map.iter()
                 .map(|((ws, sid), st)| (ws.clone(), sid.clone(), st.clone()))
                 .collect()
@@ -371,15 +362,11 @@ impl DataPlaneHub {
     }
 
     fn register_connection(&self, conn_id: u64, tx: mpsc::UnboundedSender<String>) {
-        self.connections
-            .lock()
-            .insert(conn_id, tx);
+        self.connections.lock().insert(conn_id, tx);
     }
 
     fn unregister_connection(&self, conn_id: u64) {
-        self.connections
-            .lock()
-            .remove(&conn_id);
+        self.connections.lock().remove(&conn_id);
         self.presence_receivers
             .lock()
             .retain(|(id, _), _| *id != conn_id);
@@ -718,8 +705,7 @@ pub(crate) fn ensure_local_identity_and_catalog(
             {
                 fs::set_permissions(&tmp_id, fs::Permissions::from_mode(0o600))
                     .log_debug_if_err("data_plane.chmod_identity_tmp");
-                fs::rename(&tmp_id, &identity_path)
-                    .log_warn_if_err("data_plane.rename_identity");
+                fs::rename(&tmp_id, &identity_path).log_warn_if_err("data_plane.rename_identity");
             }
             derived_user_id.to_string()
         });

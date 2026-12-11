@@ -94,8 +94,14 @@ pub fn export_contract_fixtures() -> Value {
         expires_at_ms: 1_760_000_030_000,
         force_sample_at_ms: Some(1_760_000_000_500),
     };
-    map.insert("machineMonitorSnapshot".to_string(), must_value(&monitor_snapshot));
-    map.insert("machineMonitorObserver".to_string(), must_value(&monitor_observer));
+    map.insert(
+        "machineMonitorSnapshot".to_string(),
+        must_value(&monitor_snapshot),
+    );
+    map.insert(
+        "machineMonitorObserver".to_string(),
+        must_value(&monitor_observer),
+    );
 
     let presence_machine = LodyPresenceStateWire::Machine {
         machine_id: "11111111-1111-4111-8111-111111111111".to_string(),
@@ -177,12 +183,30 @@ pub fn export_contract_fixtures() -> Value {
     let live_status_err =
         SessionLiveStatusErrResponse::new("m-contract", "sess-contract", "session unavailable");
     let rpc_resp_ok = LocalMachineRpcOkResponse::new(must_value(&live_status_ok));
-    map.insert("machineRpcRequestLiveStatus".to_string(), must_value(&rpc_req_live));
-    map.insert("machineRpcRequestPing".to_string(), must_value(&rpc_req_ping));
-    map.insert("machineRpcRequestStatus".to_string(), must_value(&rpc_req_status));
-    map.insert("machineRpcRequestAcpBinaryStatus".to_string(), must_value(&rpc_req_bin));
-    map.insert("sessionLiveStatusOk".to_string(), must_value(&live_status_ok));
-    map.insert("sessionLiveStatusErr".to_string(), must_value(&live_status_err));
+    map.insert(
+        "machineRpcRequestLiveStatus".to_string(),
+        must_value(&rpc_req_live),
+    );
+    map.insert(
+        "machineRpcRequestPing".to_string(),
+        must_value(&rpc_req_ping),
+    );
+    map.insert(
+        "machineRpcRequestStatus".to_string(),
+        must_value(&rpc_req_status),
+    );
+    map.insert(
+        "machineRpcRequestAcpBinaryStatus".to_string(),
+        must_value(&rpc_req_bin),
+    );
+    map.insert(
+        "sessionLiveStatusOk".to_string(),
+        must_value(&live_status_ok),
+    );
+    map.insert(
+        "sessionLiveStatusErr".to_string(),
+        must_value(&live_status_err),
+    );
     map.insert("machineRpcResponseOk".to_string(), must_value(&rpc_resp_ok));
 
     let schedule_req = ScheduleControlRequest {
@@ -197,9 +221,18 @@ pub fn export_contract_fixtures() -> Value {
     };
     let schedule_resp_ok = ControlOkResponse::new(json!({ "schedules": [] }));
     let schedule_resp_err = ControlErrResponse::new("schedule not found", None);
-    map.insert("scheduleControlRequest".to_string(), must_value(&schedule_req));
-    map.insert("scheduleControlResponseOk".to_string(), must_value(&schedule_resp_ok));
-    map.insert("scheduleControlResponseErr".to_string(), must_value(&schedule_resp_err));
+    map.insert(
+        "scheduleControlRequest".to_string(),
+        must_value(&schedule_req),
+    );
+    map.insert(
+        "scheduleControlResponseOk".to_string(),
+        must_value(&schedule_resp_ok),
+    );
+    map.insert(
+        "scheduleControlResponseErr".to_string(),
+        must_value(&schedule_resp_err),
+    );
 
     let bundle_export_req = WorkspaceBundleControlRequest::Export {
         machine_id: "m-contract".to_string(),
@@ -219,9 +252,18 @@ pub fn export_contract_fixtures() -> Value {
         "gaps": [],
         "digest": "sha256:0000"
     }));
-    map.insert("workspaceBundleExportRequest".to_string(), must_value(&bundle_export_req));
-    map.insert("workspaceBundleImportRequest".to_string(), must_value(&bundle_import_req));
-    map.insert("workspaceBundleResponseOk".to_string(), must_value(&bundle_resp_ok));
+    map.insert(
+        "workspaceBundleExportRequest".to_string(),
+        must_value(&bundle_export_req),
+    );
+    map.insert(
+        "workspaceBundleImportRequest".to_string(),
+        must_value(&bundle_import_req),
+    );
+    map.insert(
+        "workspaceBundleResponseOk".to_string(),
+        must_value(&bundle_resp_ok),
+    );
 
     let prepared_img = PreparedSessionImage {
         image_id: "33333333-3333-4333-8333-333333333333".to_string(),
@@ -433,7 +475,10 @@ pub fn export_contract_fixtures() -> Value {
             payload: json!({ "entry": { "id": "u1", "role": "user" } }),
         }),
     );
-    map.insert("sessionControlRequests".to_string(), Value::Object(sc_requests));
+    map.insert(
+        "sessionControlRequests".to_string(),
+        Value::Object(sc_requests),
+    );
 
     let mut sc_responses = Map::new();
     sc_responses.insert(
@@ -743,7 +788,10 @@ pub fn export_contract_fixtures() -> Value {
             error: None,
         }),
     );
-    map.insert("sessionControlResponses".to_string(), Value::Object(sc_responses));
+    map.insert(
+        "sessionControlResponses".to_string(),
+        Value::Object(sc_responses),
+    );
 
     Value::Object(map)
 }
@@ -776,70 +824,378 @@ fn check_entry<T: DeserializeOwned>(
 
 pub fn validate_ts_fixtures(input: &Value) -> Result<usize, Vec<String>> {
     let Some(root) = input.as_object() else {
-        return Err(vec!["top-level fixture payload must be a JSON object".to_string()]);
+        return Err(vec![
+            "top-level fixture payload must be a JSON object".to_string(),
+        ]);
     };
     let mut validated = 0usize;
     let mut errors = Vec::new();
 
-    check_entry::<MachineMonitorSnapshot>(root, "machineMonitorSnapshot", "", &mut validated, &mut errors);
-    check_entry::<MachineMonitorObserverState>(root, "machineMonitorObserver", "", &mut validated, &mut errors);
+    check_entry::<MachineMonitorSnapshot>(
+        root,
+        "machineMonitorSnapshot",
+        "",
+        &mut validated,
+        &mut errors,
+    );
+    check_entry::<MachineMonitorObserverState>(
+        root,
+        "machineMonitorObserver",
+        "",
+        &mut validated,
+        &mut errors,
+    );
     check_entry::<LodyPresenceStateWire>(root, "presenceMachine", "", &mut validated, &mut errors);
     check_entry::<LodyPresenceStateWire>(root, "presenceSession", "", &mut validated, &mut errors);
-    check_entry::<LocalMachineRpcRequest>(root, "machineRpcRequestLiveStatus", "", &mut validated, &mut errors);
-    check_entry::<LocalMachineRpcRequest>(root, "machineRpcRequestPing", "", &mut validated, &mut errors);
-    check_entry::<LocalMachineRpcRequest>(root, "machineRpcRequestStatus", "", &mut validated, &mut errors);
-    check_entry::<LocalMachineRpcRequest>(root, "machineRpcRequestAcpBinaryStatus", "", &mut validated, &mut errors);
-    check_entry::<SessionLiveStatusResponse>(root, "sessionLiveStatusOk", "", &mut validated, &mut errors);
-    check_entry::<SessionLiveStatusResponse>(root, "sessionLiveStatusErr", "", &mut validated, &mut errors);
-    check_entry::<LocalMachineRpcEnvelope>(root, "machineRpcResponseOk", "", &mut validated, &mut errors);
-    check_entry::<ScheduleControlRequest>(root, "scheduleControlRequest", "", &mut validated, &mut errors);
-    check_entry::<ControlResponseEnvelope>(root, "scheduleControlResponseOk", "", &mut validated, &mut errors);
-    check_entry::<ControlResponseEnvelope>(root, "scheduleControlResponseErr", "", &mut validated, &mut errors);
-    check_entry::<WorkspaceBundleControlRequest>(root, "workspaceBundleExportRequest", "", &mut validated, &mut errors);
-    check_entry::<WorkspaceBundleControlRequest>(root, "workspaceBundleImportRequest", "", &mut validated, &mut errors);
-    check_entry::<ControlResponseEnvelope>(root, "workspaceBundleResponseOk", "", &mut validated, &mut errors);
+    check_entry::<LocalMachineRpcRequest>(
+        root,
+        "machineRpcRequestLiveStatus",
+        "",
+        &mut validated,
+        &mut errors,
+    );
+    check_entry::<LocalMachineRpcRequest>(
+        root,
+        "machineRpcRequestPing",
+        "",
+        &mut validated,
+        &mut errors,
+    );
+    check_entry::<LocalMachineRpcRequest>(
+        root,
+        "machineRpcRequestStatus",
+        "",
+        &mut validated,
+        &mut errors,
+    );
+    check_entry::<LocalMachineRpcRequest>(
+        root,
+        "machineRpcRequestAcpBinaryStatus",
+        "",
+        &mut validated,
+        &mut errors,
+    );
+    check_entry::<SessionLiveStatusResponse>(
+        root,
+        "sessionLiveStatusOk",
+        "",
+        &mut validated,
+        &mut errors,
+    );
+    check_entry::<SessionLiveStatusResponse>(
+        root,
+        "sessionLiveStatusErr",
+        "",
+        &mut validated,
+        &mut errors,
+    );
+    check_entry::<LocalMachineRpcEnvelope>(
+        root,
+        "machineRpcResponseOk",
+        "",
+        &mut validated,
+        &mut errors,
+    );
+    check_entry::<ScheduleControlRequest>(
+        root,
+        "scheduleControlRequest",
+        "",
+        &mut validated,
+        &mut errors,
+    );
+    check_entry::<ControlResponseEnvelope>(
+        root,
+        "scheduleControlResponseOk",
+        "",
+        &mut validated,
+        &mut errors,
+    );
+    check_entry::<ControlResponseEnvelope>(
+        root,
+        "scheduleControlResponseErr",
+        "",
+        &mut validated,
+        &mut errors,
+    );
+    check_entry::<WorkspaceBundleControlRequest>(
+        root,
+        "workspaceBundleExportRequest",
+        "",
+        &mut validated,
+        &mut errors,
+    );
+    check_entry::<WorkspaceBundleControlRequest>(
+        root,
+        "workspaceBundleImportRequest",
+        "",
+        &mut validated,
+        &mut errors,
+    );
+    check_entry::<ControlResponseEnvelope>(
+        root,
+        "workspaceBundleResponseOk",
+        "",
+        &mut validated,
+        &mut errors,
+    );
 
-    if let Some(reqs) = root.get("sessionControlRequests").and_then(Value::as_object) {
-        check_entry::<MachinePingRequest>(reqs, "machinePing", "sessionControlRequests", &mut validated, &mut errors);
-        check_entry::<MachineStatusRequest>(reqs, "machineStatus", "sessionControlRequests", &mut validated, &mut errors);
-        check_entry::<MachineDshProvidersRequest>(reqs, "machineDshProviders", "sessionControlRequests", &mut validated, &mut errors);
-        check_entry::<MachineAcpBinaryStatusRequest>(reqs, "machineAcpBinaryStatus", "sessionControlRequests", &mut validated, &mut errors);
-        check_entry::<MachineAcpCapabilitiesRefreshRequest>(reqs, "machineAcpCapabilitiesRefresh", "sessionControlRequests", &mut validated, &mut errors);
-        check_entry::<MachineAcpAuthenticateRequest>(reqs, "machineAcpAuthenticate", "sessionControlRequests", &mut validated, &mut errors);
-        check_entry::<SessionImagePrepareLocalRequest>(reqs, "imagePrepareLocal", "sessionControlRequests", &mut validated, &mut errors);
-        check_entry::<SessionImageResolveLocalRequest>(reqs, "imageResolveLocal", "sessionControlRequests", &mut validated, &mut errors);
-        check_entry::<SessionAttachmentPrepareRequest>(reqs, "attachmentPrepare", "sessionControlRequests", &mut validated, &mut errors);
-        check_entry::<SessionFileSendLocalRequest>(reqs, "fileSendLocal", "sessionControlRequests", &mut validated, &mut errors);
-        check_entry::<SessionPreviewCandidateReportRequest>(reqs, "previewCandidateReport", "sessionControlRequests", &mut validated, &mut errors);
-        check_entry::<SessionPreviewStatusRequest>(reqs, "previewStatus", "sessionControlRequests", &mut validated, &mut errors);
-        check_entry::<SessionPreviewRevokeRequest>(reqs, "previewRevoke", "sessionControlRequests", &mut validated, &mut errors);
-        check_entry::<SessionHistoryReadRequest>(reqs, "historyRead", "sessionControlRequests", &mut validated, &mut errors);
-        check_entry::<SessionHistoryWriteRequest>(reqs, "historyWrite", "sessionControlRequests", &mut validated, &mut errors);
+    if let Some(reqs) = root
+        .get("sessionControlRequests")
+        .and_then(Value::as_object)
+    {
+        check_entry::<MachinePingRequest>(
+            reqs,
+            "machinePing",
+            "sessionControlRequests",
+            &mut validated,
+            &mut errors,
+        );
+        check_entry::<MachineStatusRequest>(
+            reqs,
+            "machineStatus",
+            "sessionControlRequests",
+            &mut validated,
+            &mut errors,
+        );
+        check_entry::<MachineDshProvidersRequest>(
+            reqs,
+            "machineDshProviders",
+            "sessionControlRequests",
+            &mut validated,
+            &mut errors,
+        );
+        check_entry::<MachineAcpBinaryStatusRequest>(
+            reqs,
+            "machineAcpBinaryStatus",
+            "sessionControlRequests",
+            &mut validated,
+            &mut errors,
+        );
+        check_entry::<MachineAcpCapabilitiesRefreshRequest>(
+            reqs,
+            "machineAcpCapabilitiesRefresh",
+            "sessionControlRequests",
+            &mut validated,
+            &mut errors,
+        );
+        check_entry::<MachineAcpAuthenticateRequest>(
+            reqs,
+            "machineAcpAuthenticate",
+            "sessionControlRequests",
+            &mut validated,
+            &mut errors,
+        );
+        check_entry::<SessionImagePrepareLocalRequest>(
+            reqs,
+            "imagePrepareLocal",
+            "sessionControlRequests",
+            &mut validated,
+            &mut errors,
+        );
+        check_entry::<SessionImageResolveLocalRequest>(
+            reqs,
+            "imageResolveLocal",
+            "sessionControlRequests",
+            &mut validated,
+            &mut errors,
+        );
+        check_entry::<SessionAttachmentPrepareRequest>(
+            reqs,
+            "attachmentPrepare",
+            "sessionControlRequests",
+            &mut validated,
+            &mut errors,
+        );
+        check_entry::<SessionFileSendLocalRequest>(
+            reqs,
+            "fileSendLocal",
+            "sessionControlRequests",
+            &mut validated,
+            &mut errors,
+        );
+        check_entry::<SessionPreviewCandidateReportRequest>(
+            reqs,
+            "previewCandidateReport",
+            "sessionControlRequests",
+            &mut validated,
+            &mut errors,
+        );
+        check_entry::<SessionPreviewStatusRequest>(
+            reqs,
+            "previewStatus",
+            "sessionControlRequests",
+            &mut validated,
+            &mut errors,
+        );
+        check_entry::<SessionPreviewRevokeRequest>(
+            reqs,
+            "previewRevoke",
+            "sessionControlRequests",
+            &mut validated,
+            &mut errors,
+        );
+        check_entry::<SessionHistoryReadRequest>(
+            reqs,
+            "historyRead",
+            "sessionControlRequests",
+            &mut validated,
+            &mut errors,
+        );
+        check_entry::<SessionHistoryWriteRequest>(
+            reqs,
+            "historyWrite",
+            "sessionControlRequests",
+            &mut validated,
+            &mut errors,
+        );
     } else {
         errors.push("missing fixture object 'sessionControlRequests'".to_string());
     }
 
-    if let Some(resps) = root.get("sessionControlResponses").and_then(Value::as_object) {
-        check_entry::<MachinePingResponse>(resps, "machinePing", "sessionControlResponses", &mut validated, &mut errors);
-        check_entry::<MachineStatusResponse>(resps, "machineStatus", "sessionControlResponses", &mut validated, &mut errors);
-        check_entry::<MachineDshProvidersResponse>(resps, "machineDshProviders", "sessionControlResponses", &mut validated, &mut errors);
-        check_entry::<MachineAcpBinaryStatusResponse>(resps, "machineAcpBinaryStatus", "sessionControlResponses", &mut validated, &mut errors);
-        check_entry::<MachineAcpBinaryInstallResponse>(resps, "machineAcpBinaryInstall", "sessionControlResponses", &mut validated, &mut errors);
-        check_entry::<MachineAcpBinaryProgressEvent>(resps, "machineAcpBinaryProgress", "sessionControlResponses", &mut validated, &mut errors);
-        check_entry::<MachineAcpCapabilitiesRefreshResponse>(resps, "machineAcpCapabilitiesRefresh", "sessionControlResponses", &mut validated, &mut errors);
-        check_entry::<MachineAcpAuthenticateResponse>(resps, "machineAcpAuthenticate", "sessionControlResponses", &mut validated, &mut errors);
-        check_entry::<MachineAcpAuthenticationProgressEvent>(resps, "machineAcpAuthProgress", "sessionControlResponses", &mut validated, &mut errors);
-        check_entry::<SessionCancelResponse>(resps, "sessionCancel", "sessionControlResponses", &mut validated, &mut errors);
-        check_entry::<SessionImagePrepareLocalResponse>(resps, "imagePrepareLocal", "sessionControlResponses", &mut validated, &mut errors);
-        check_entry::<SessionImageResolveLocalResponse>(resps, "imageResolveLocal", "sessionControlResponses", &mut validated, &mut errors);
-        check_entry::<SessionAttachmentPrepareResponse>(resps, "attachmentPrepare", "sessionControlResponses", &mut validated, &mut errors);
-        check_entry::<SessionFileSendLocalResponse>(resps, "fileSendLocal", "sessionControlResponses", &mut validated, &mut errors);
-        check_entry::<SessionPreviewCandidateReportResponse>(resps, "previewCandidateReport", "sessionControlResponses", &mut validated, &mut errors);
-        check_entry::<SessionPreviewStatusResponse>(resps, "previewStatus", "sessionControlResponses", &mut validated, &mut errors);
-        check_entry::<SessionPreviewRevokeResponse>(resps, "previewRevoke", "sessionControlResponses", &mut validated, &mut errors);
-        check_entry::<SessionHistoryReadResponse>(resps, "historyRead", "sessionControlResponses", &mut validated, &mut errors);
-        check_entry::<SessionHistoryWriteResponse>(resps, "historyWrite", "sessionControlResponses", &mut validated, &mut errors);
-        check_entry::<SessionHistorySubscriptionResponse>(resps, "historySubscription", "sessionControlResponses", &mut validated, &mut errors);
+    if let Some(resps) = root
+        .get("sessionControlResponses")
+        .and_then(Value::as_object)
+    {
+        check_entry::<MachinePingResponse>(
+            resps,
+            "machinePing",
+            "sessionControlResponses",
+            &mut validated,
+            &mut errors,
+        );
+        check_entry::<MachineStatusResponse>(
+            resps,
+            "machineStatus",
+            "sessionControlResponses",
+            &mut validated,
+            &mut errors,
+        );
+        check_entry::<MachineDshProvidersResponse>(
+            resps,
+            "machineDshProviders",
+            "sessionControlResponses",
+            &mut validated,
+            &mut errors,
+        );
+        check_entry::<MachineAcpBinaryStatusResponse>(
+            resps,
+            "machineAcpBinaryStatus",
+            "sessionControlResponses",
+            &mut validated,
+            &mut errors,
+        );
+        check_entry::<MachineAcpBinaryInstallResponse>(
+            resps,
+            "machineAcpBinaryInstall",
+            "sessionControlResponses",
+            &mut validated,
+            &mut errors,
+        );
+        check_entry::<MachineAcpBinaryProgressEvent>(
+            resps,
+            "machineAcpBinaryProgress",
+            "sessionControlResponses",
+            &mut validated,
+            &mut errors,
+        );
+        check_entry::<MachineAcpCapabilitiesRefreshResponse>(
+            resps,
+            "machineAcpCapabilitiesRefresh",
+            "sessionControlResponses",
+            &mut validated,
+            &mut errors,
+        );
+        check_entry::<MachineAcpAuthenticateResponse>(
+            resps,
+            "machineAcpAuthenticate",
+            "sessionControlResponses",
+            &mut validated,
+            &mut errors,
+        );
+        check_entry::<MachineAcpAuthenticationProgressEvent>(
+            resps,
+            "machineAcpAuthProgress",
+            "sessionControlResponses",
+            &mut validated,
+            &mut errors,
+        );
+        check_entry::<SessionCancelResponse>(
+            resps,
+            "sessionCancel",
+            "sessionControlResponses",
+            &mut validated,
+            &mut errors,
+        );
+        check_entry::<SessionImagePrepareLocalResponse>(
+            resps,
+            "imagePrepareLocal",
+            "sessionControlResponses",
+            &mut validated,
+            &mut errors,
+        );
+        check_entry::<SessionImageResolveLocalResponse>(
+            resps,
+            "imageResolveLocal",
+            "sessionControlResponses",
+            &mut validated,
+            &mut errors,
+        );
+        check_entry::<SessionAttachmentPrepareResponse>(
+            resps,
+            "attachmentPrepare",
+            "sessionControlResponses",
+            &mut validated,
+            &mut errors,
+        );
+        check_entry::<SessionFileSendLocalResponse>(
+            resps,
+            "fileSendLocal",
+            "sessionControlResponses",
+            &mut validated,
+            &mut errors,
+        );
+        check_entry::<SessionPreviewCandidateReportResponse>(
+            resps,
+            "previewCandidateReport",
+            "sessionControlResponses",
+            &mut validated,
+            &mut errors,
+        );
+        check_entry::<SessionPreviewStatusResponse>(
+            resps,
+            "previewStatus",
+            "sessionControlResponses",
+            &mut validated,
+            &mut errors,
+        );
+        check_entry::<SessionPreviewRevokeResponse>(
+            resps,
+            "previewRevoke",
+            "sessionControlResponses",
+            &mut validated,
+            &mut errors,
+        );
+        check_entry::<SessionHistoryReadResponse>(
+            resps,
+            "historyRead",
+            "sessionControlResponses",
+            &mut validated,
+            &mut errors,
+        );
+        check_entry::<SessionHistoryWriteResponse>(
+            resps,
+            "historyWrite",
+            "sessionControlResponses",
+            &mut validated,
+            &mut errors,
+        );
+        check_entry::<SessionHistorySubscriptionResponse>(
+            resps,
+            "historySubscription",
+            "sessionControlResponses",
+            &mut validated,
+            &mut errors,
+        );
     } else {
         errors.push("missing fixture object 'sessionControlResponses'".to_string());
     }

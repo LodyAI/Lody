@@ -63,6 +63,7 @@ struct CachedWorkspaceFlags {
     awaiting_keys: bool,
     in_write_grace: bool,
     grace_remaining_ms: Option<u64>,
+    write_grace_deadline_ms: Option<u64>,
     ledger_epoch: Option<u32>,
     seal_epoch: Option<u32>,
     last_monotonic_ms: Option<u64>,
@@ -314,24 +315,16 @@ impl LoroE2eeRuntimeEngine {
                 let is_locked = rt.is_locked().await;
                 let installed = rt.installed_epochs().await;
                 let mut safety = rt.safety_flags().await;
+                let rt_grace_deadline_ms = rt.write_grace_deadline_ms();
 
                 // Also inspect durable store if available (e.g. after pending_wipe or restart).
                 let mut persisted_ckpt: Option<LedgerCheckpointPayload> = None;
+                let mut has_stored_row = false;
                 if let Some(ref sc) = scope
                     && let Ok(Some(stored)) = self.store.load(sc).await
                 {
-                    if stored.safety_flags.pending_wipe.is_some() {
-                        safety.pending_wipe = stored.safety_flags.pending_wipe.clone();
-                    }
-                    for halt in &stored.safety_flags.upgrade_halts {
-                        if !safety
-                            .upgrade_halts
-                            .iter()
-                            .any(|h| h.position == halt.position && h.head == halt.head)
-                        {
-                            safety.upgrade_halts.push(halt.clone());
-                        }
-                    }
+                    has_stored_row = true;
+                    safety.merge_from_persisted(stored.safety_flags);
                     if !stored.ledger_checkpoint_cbor.is_empty() {
                         persisted_ckpt =
                             LedgerCheckpointPayload::decode(&stored.ledger_checkpoint_cbor).ok();
@@ -360,13 +353,9 @@ impl LoroE2eeRuntimeEngine {
                     Err(_) => None,
                 };
 
-                flags.initialized =
-                    scope.is_some() && (!is_locked || dev_id.is_some() || persisted_ckpt.is_some());
-                if let Some(ref sc) = scope
-                    && self.store.load(sc).await.ok().flatten().is_some()
-                {
-                    flags.initialized = true;
-                }
+                flags.initialized = (scope.is_some()
+                    && (!is_locked || dev_id.is_some() || persisted_ckpt.is_some()))
+                    || has_stored_row;
                 flags.locked = is_locked;
                 if let Some(ref wipe) = safety.pending_wipe {
                     flags.pending_wipe = Some(wipe.reason);
@@ -389,10 +378,23 @@ impl LoroE2eeRuntimeEngine {
                         flags.seal_epoch = Some(snap.epoch);
                         flags.sealing_held = false;
                         flags.awaiting_keys = false;
+                        flags.in_write_grace = false;
+                        flags.grace_remaining_ms = None;
+                        flags.write_grace_deadline_ms = None;
                     } else {
                         flags.awaiting_keys = true;
+                        let rt_grace_deadline_ms = if rt_grace_deadline_ms.is_none()
+                            && !is_locked
+                            && safety.pending_wipe.is_none()
+                            && safety.upgrade_halts.is_empty()
+                        {
+                            drop(rt.sync_keyring().await);
+                            rt.write_grace_deadline_ms()
+                        } else {
+                            rt_grace_deadline_ms
+                        };
                         let fallback = installed.iter().copied().filter(|&e| e < snap.epoch).max();
-                        if let Some(fb) = fallback {
+                        if let (Some(deadline_ms), Some(fb)) = (rt_grace_deadline_ms, fallback) {
                             let now_wall = self.clock.now_epoch_ms().as_u64();
                             let now_mono = self.clock.now_monotonic_ms().as_u64();
                             let prev_mono = self
@@ -407,37 +409,41 @@ impl LoroE2eeRuntimeEngine {
                                 .iter()
                                 .map(|o| o.first_observed_wall_ms)
                                 .min()
-                                .unwrap_or(now_wall);
+                                .unwrap_or_else(|| {
+                                    deadline_ms.saturating_sub(EPOCH_WRITE_GRACE_MS)
+                                });
                             let latest_last = safety
                                 .epoch_write_observations
                                 .iter()
                                 .map(|o| o.last_observed_wall_ms)
                                 .max()
-                                .unwrap_or(now_wall);
+                                .unwrap_or(earliest_first);
                             let wall_rollback = now_wall < earliest_first || now_wall < latest_last;
                             if mono_rollback || wall_rollback {
                                 flags.sealing_held = true;
                                 flags.in_write_grace = false;
+                                flags.write_grace_deadline_ms = None;
+                            } else if now_wall >= deadline_ms {
+                                flags.sealing_held = true;
+                                flags.in_write_grace = false;
+                                flags.grace_remaining_ms = Some(0);
+                                flags.write_grace_deadline_ms = None;
                             } else {
-                                let elapsed = now_wall.saturating_sub(earliest_first);
-                                if elapsed >= EPOCH_WRITE_GRACE_MS {
-                                    flags.sealing_held = true;
-                                    flags.in_write_grace = false;
-                                    flags.grace_remaining_ms = Some(0);
-                                } else {
-                                    flags.sealing_held = false;
-                                    flags.in_write_grace = true;
-                                    flags.grace_remaining_ms = Some(EPOCH_WRITE_GRACE_MS - elapsed);
-                                    flags.seal_epoch = Some(fb);
-                                }
+                                flags.sealing_held = false;
+                                flags.in_write_grace = true;
+                                flags.grace_remaining_ms = Some(deadline_ms - now_wall);
+                                flags.write_grace_deadline_ms = Some(deadline_ms);
+                                flags.seal_epoch = Some(fb);
                             }
                         } else {
                             flags.sealing_held = true;
                             flags.in_write_grace = false;
+                            flags.write_grace_deadline_ms = None;
                         }
                     }
                 } else {
                     flags.sealing_held = true;
+                    flags.write_grace_deadline_ms = None;
                 }
                 flags.receiving_held =
                     flags.upgrade_required || flags.pending_wipe.is_some() || flags.locked;
@@ -630,6 +636,7 @@ impl LoroE2eeRuntimeEngine {
             "awaitingKeys": flags.awaiting_keys,
             "inWriteGrace": flags.in_write_grace,
             "graceRemainingMs": flags.grace_remaining_ms,
+            "writeGraceDeadlineMs": flags.write_grace_deadline_ms,
             "genesisHash": genesis_hash,
             "deviceId": device_id,
             "memberId": member_id,
@@ -706,21 +713,7 @@ impl LoroE2eeRuntimeEngine {
                     "state": state,
                 }))
             }
-            Err(err) => {
-                if let RuntimeError::PendingWipe { reason } = err {
-                    let mut guard = self.workspaces.lock().await;
-                    if let Some(entry) = guard.get_mut(workspace_id) {
-                        entry.revoked_reason = Some(reason);
-                    }
-                    drop(guard);
-                    self.emit_state(E2eeState::PinRejected {
-                        workspace_id: workspace_id.clone(),
-                        reason: format!("{E2EE_REASON_PENDING_WIPE}{}", reason.as_str()),
-                    });
-                }
-                drop(self.refresh_and_emit_status(workspace_id).await);
-                Err(map_runtime_err(&err))
-            }
+            Err(err) => Err(self.finish_runtime_err(workspace_id, err).await),
         }
     }
 
@@ -738,10 +731,7 @@ impl LoroE2eeRuntimeEngine {
                     "state": state,
                 }))
             }
-            Err(err) => {
-                drop(self.refresh_and_emit_status(workspace_id).await);
-                Err(map_runtime_err(&err))
-            }
+            Err(err) => Err(self.finish_runtime_err(workspace_id, err).await),
         }
     }
 
@@ -898,14 +888,14 @@ impl LoroE2eeRuntimeEngine {
                 }))
             }
             Err(err) => {
-                // Restore pending session for retry if pairing approval was not posted yet.
-                let mut guard = self.workspaces.lock().await;
-                if let Some(entry) = guard.get_mut(workspace_id) {
-                    entry.pending_pairing = Some(pending);
+                if !matches!(err, RuntimeError::PendingWipe { .. }) {
+                    // Restore pending session for retry if pairing approval was not posted yet.
+                    let mut guard = self.workspaces.lock().await;
+                    if let Some(entry) = guard.get_mut(workspace_id) {
+                        entry.pending_pairing = Some(pending);
+                    }
                 }
-                drop(guard);
-                drop(self.refresh_and_emit_status(workspace_id).await);
-                Err(map_runtime_err(&err))
+                Err(self.finish_runtime_err(workspace_id, err).await)
             }
         }
     }
@@ -1115,17 +1105,7 @@ impl LoroE2eeRuntimeEngine {
                     "state": state,
                 }))
             }
-            Err(err) => {
-                if let RuntimeError::PendingWipe { reason } = err {
-                    let mut guard = self.workspaces.lock().await;
-                    if let Some(entry) = guard.get_mut(workspace_id) {
-                        entry.revoked_reason = Some(reason);
-                    }
-                    drop(guard);
-                }
-                drop(self.refresh_and_emit_status(workspace_id).await);
-                Err(map_runtime_err(&err))
-            }
+            Err(err) => Err(self.finish_runtime_err(workspace_id, err).await),
         }
     }
 
@@ -1150,17 +1130,7 @@ impl LoroE2eeRuntimeEngine {
                     "state": state,
                 }))
             }
-            Err(err) => {
-                if let RuntimeError::PendingWipe { reason } = err {
-                    let mut guard = self.workspaces.lock().await;
-                    if let Some(entry) = guard.get_mut(workspace_id) {
-                        entry.revoked_reason = Some(reason);
-                    }
-                    drop(guard);
-                }
-                drop(self.refresh_and_emit_status(workspace_id).await);
-                Err(map_runtime_err(&err))
-            }
+            Err(err) => Err(self.finish_runtime_err(workspace_id, err).await),
         }
     }
 
@@ -1516,25 +1486,31 @@ impl LoroE2eeRuntimeEngine {
                     "state": state,
                 }))
             }
-            Err(err) => {
-                if let RuntimeError::PendingWipe { reason } = err {
-                    let mut guard = self.workspaces.lock().await;
-                    if let Some(entry) = guard.get_mut(workspace_id) {
-                        entry.revoked_reason = Some(reason);
-                    }
-                    drop(guard);
-                }
-                drop(self.refresh_and_emit_status(workspace_id).await);
-                Err(map_runtime_err(&err))
-            }
+            Err(err) => Err(self.finish_runtime_err(workspace_id, err).await),
         }
     }
 
     async fn handle_complete_pending_wipe(&self, workspace_id: &WorkspaceId) -> PortResult<Value> {
         let rt = self.resolve_runtime_for_command(workspace_id, None).await?;
+        let mut pending_reason = rt.safety_flags().await.pending_wipe.map(|w| w.reason);
+        if pending_reason.is_none()
+            && let Some(scope) = rt.scope().await
+            && let Ok(Some(stored)) = self.store.load(&scope).await
+        {
+            pending_reason = stored.safety_flags.pending_wipe.map(|w| w.reason);
+        }
         rt.complete_pending_wipe()
             .await
             .map_err(|e| self.handle_runtime_err(workspace_id, e))?;
+        if let Some(reason) = pending_reason {
+            let mut guard = self.workspaces.lock().await;
+            if let Some(entry) = guard.get_mut(workspace_id) {
+                if entry.revoked_reason.is_none() {
+                    entry.revoked_reason = Some(reason);
+                }
+                entry.pending_pairing = None;
+            }
+        }
         let state = self.refresh_and_emit_status(workspace_id).await?;
         Ok(json!({
             "workspaceId": workspace_id.0,
@@ -1595,6 +1571,28 @@ impl LoroE2eeRuntimeEngine {
             "groups": groups,
             "comparison": comparison,
         }))
+    }
+
+    async fn mark_pending_wipe(&self, workspace_id: &WorkspaceId, reason: WipeReason) {
+        {
+            let mut guard = self.workspaces.lock().await;
+            if let Some(entry) = guard.get_mut(workspace_id) {
+                entry.revoked_reason = Some(reason);
+                entry.pending_pairing = None;
+            }
+        }
+        self.emit_state(E2eeState::PinRejected {
+            workspace_id: workspace_id.clone(),
+            reason: format!("{E2EE_REASON_PENDING_WIPE}{}", reason.as_str()),
+        });
+    }
+
+    async fn finish_runtime_err(&self, workspace_id: &WorkspaceId, err: RuntimeError) -> PortError {
+        if let RuntimeError::PendingWipe { reason } = err {
+            self.mark_pending_wipe(workspace_id, reason).await;
+        }
+        drop(self.refresh_and_emit_status(workspace_id).await);
+        map_runtime_err(&err)
     }
 
     fn handle_runtime_err(&self, workspace_id: &WorkspaceId, err: RuntimeError) -> PortError {
@@ -1727,6 +1725,10 @@ impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
                         PortErrorKind::Unavailable,
                         "e2ee workspace is locked or uninitialized",
                     )),
+                    Err(RuntimeError::PendingWipe { reason }) => {
+                        self.mark_pending_wipe(workspace_id, reason).await;
+                        Err(map_runtime_err(&RuntimeError::PendingWipe { reason }))
+                    }
                     Err(err) => Err(self.handle_runtime_err(workspace_id, err)),
                 }
             }

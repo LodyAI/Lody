@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![recursion_limit = "256"]
 
 //! Desktop resident app-server transport, three-role isolation, bidirectional
 //! JSON-RPC 2.0 + binary frame router, and schema codegen CLI support.

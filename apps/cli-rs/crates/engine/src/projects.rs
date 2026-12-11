@@ -120,7 +120,10 @@ impl ProjectStorePort for FlockProjectStore {
         Ok(out)
     }
 
-    fn delete_project(&self, project_id: &LocalProjectId) -> PortResult<Option<LocalProjectRecord>> {
+    fn delete_project(
+        &self,
+        project_id: &LocalProjectId,
+    ) -> PortResult<Option<LocalProjectRecord>> {
         let existing = self.get_project(project_id)?;
         let Some(record) = existing else {
             return Ok(None);

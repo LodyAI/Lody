@@ -5,10 +5,10 @@ use lody_ports::{
     HistoryPort, HistoryTurnRecord, PortError, PortErrorKind, PortResult, SessionId, TurnId,
     WorkspaceId,
 };
-use loro_repo_engine::{ClientRequest, RoomKey, RoomKind, RoostWriteOp, RpcResult, V2Error};
+use loro_repo_engine::{ClientRequest, RepoError, RoomKey, RoomKind, RoostWriteOp, RpcResult};
+use parking_lot::RwLock;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
-use parking_lot::RwLock;
 use std::sync::Arc;
 
 #[derive(Clone)]
@@ -105,7 +105,7 @@ impl RoostHistoryStore {
         }) {
             Ok(RpcResult::RoostTurns { turns, .. }) => wire_to_value(&turns)?,
             Ok(_) => return Ok(Vec::new()),
-            Err(V2Error::RoomNotFound(_)) => return Ok(Vec::new()),
+            Err(RepoError::RoomNotFound(_)) => return Ok(Vec::new()),
             Err(err) => return Err(map_v2_err(err)),
         };
         let Some(items) = raw.as_array() else {
@@ -142,11 +142,7 @@ impl HistoryPort for RoostHistoryStore {
         turn_id: &TurnId,
     ) -> PortResult<bool> {
         let key = (workspace_id.clone(), session_id.clone(), turn_id.clone());
-        if self
-            .turn_index
-            .read()
-            .contains_key(&key)
-        {
+        if self.turn_index.read().contains_key(&key) {
             return Ok(true);
         }
         let turns = self.read_and_hydrate(workspace_id, session_id)?;
@@ -165,12 +161,7 @@ impl HistoryPort for RoostHistoryStore {
         &self,
         session_id: &SessionId,
     ) -> PortResult<Vec<HistoryTurnRecord>> {
-        if let Some(ws) = self
-            .session_workspaces
-            .read()
-            .get(session_id)
-            .cloned()
-        {
+        if let Some(ws) = self.session_workspaces.read().get(session_id).cloned() {
             return self.read_and_hydrate(&ws, session_id);
         }
         let local_ws = WorkspaceId("local".to_string());
@@ -208,18 +199,10 @@ impl HistoryPort for RoostHistoryStore {
             session_id.clone(),
             record.turn_id.clone(),
         );
-        let mut tracked = self
-            .turn_index
-            .read()
-            .get(&key)
-            .cloned();
+        let mut tracked = self.turn_index.read().get(&key).cloned();
         if tracked.is_none() {
             drop(self.read_and_hydrate(workspace_id, session_id)?);
-            tracked = self
-                .turn_index
-                .read()
-                .get(&key)
-                .cloned();
+            tracked = self.turn_index.read().get(&key).cloned();
         }
 
         let seed = self.hub.roost_writer_seed_b64().to_string();
@@ -234,6 +217,7 @@ impl HistoryPort for RoostHistoryStore {
                     writer_seed_b64: seed.clone(),
                     create_key_b64: Some(create_key),
                     content: value_to_wire(&content_val)?,
+                    writer: None,
                 })?;
                 let RpcResult::RoostTurn {
                     turn_id_hex,
@@ -257,6 +241,7 @@ impl HistoryPort for RoostHistoryStore {
                         writer_seed_b64: seed,
                         turn_id_hex: turn_id_hex.clone(),
                         expected_next_seq: next_seq,
+                        writer: None,
                     })
                 {
                     next_seq = sealed_seq;
@@ -301,6 +286,7 @@ impl HistoryPort for RoostHistoryStore {
                     turn_id_hex: existing.roost_turn_id_hex.clone(),
                     expected_next_seq: existing.next_seq,
                     ops,
+                    writer: None,
                 })?;
                 if let RpcResult::RoostTurn { next_seq, .. } = res {
                     existing.next_seq = next_seq;
@@ -313,14 +299,13 @@ impl HistoryPort for RoostHistoryStore {
                             writer_seed_b64: seed,
                             turn_id_hex: existing.roost_turn_id_hex.clone(),
                             expected_next_seq: existing.next_seq,
+                            writer: None,
                         })
                 {
                     existing.next_seq = next_seq;
                     existing.sealed = true;
                 }
-                self.turn_index
-                    .write()
-                    .insert(key, existing);
+                self.turn_index.write().insert(key, existing);
                 Ok(())
             }
         }

@@ -17,17 +17,21 @@ use lody_ports::{
     MachineAccessDecision, MachineId, PortError, PortErrorKind, PortResult, StreamsSyncToken,
     UserId, VirtualClock, WorkspaceId,
 };
+use loro_e2ee::clock::OsCryptoRng;
 use loro_e2ee::loro_e2ee_core::ProtocolProfile;
-use loro_e2ee::loro_e2ee_core::cbor::{CborValue, decode_cbor, encode_cbor};
 use loro_e2ee::loro_e2ee_core::protocol::epoch::custody::NodeDeviceSecrets;
 use loro_e2ee::loro_e2ee_core::protocol::ledger::evidence::{
     MemberEvidenceFields, sign_member_evidence_with_rnd,
 };
-use loro_e2ee::loro_e2ee_core::protocol::ledger::records::hash_record_bytes;
+use loro_e2ee::loro_e2ee_core::protocol::ledger::records::{
+    Operation, hash_record_bytes, sign_ordinary_record_with_rng,
+};
 use loro_e2ee::loro_e2ee_core::protocol::ledger::replay::LedgerView;
-use loro_e2ee::loro_e2ee_core::protocol::ledger::state_v7::encode_snapshot_v7;
 use loro_e2ee::loro_e2ee_core::protocol::ledger::types::{KeyBundle, LedgerTip};
-use loro_e2ee::{E2eeBackend, KekCustody, MemE2eeStore, SignedSnapshotRecord, SimControlCloud};
+use loro_e2ee::{
+    CustodyContainer, CustodyScope, E2eeBackend, E2eeStore, EPOCH_WRITE_GRACE_MS, KekCustody,
+    MemE2eeStore, PendingWipe, SimControlCloud, WipeReason,
+};
 use loro_repo_client::loro_repo_types::{
     ClientEnvelope, ClientRequest, KEYRING_SECRET_FRAME_TAG, KeyringSecretRequest, RpcResult,
     ServerMessage, TxId, decode_json_body, decode_keyring_secret_frame, encode_length_prefixed,
@@ -474,28 +478,23 @@ fn make_backend() -> Arc<MockControlBackend> {
     })
 }
 
-fn make_client_with_cloud(
+fn make_client_with_store_and_kek(
     cloud: Arc<SimControlCloud>,
     clock: Arc<VirtualClock>,
-    use_native_wrap: bool,
+    kek: Arc<InMemoryKekCustody>,
+    store: Arc<MemE2eeStore>,
 ) -> (
     Arc<LodyClientRuntime>,
     Arc<Mutex<WireServerLog>>,
-    Arc<InMemoryKekCustody>,
     Arc<LoroE2eeRuntimeEngine>,
 ) {
     let (repo_client, wire_log) = spawn_keyring_repo_server();
     let backend = make_backend();
-    let kek = Arc::new(InMemoryKekCustody {
-        use_native_wrap,
-        ..Default::default()
-    });
     let host_bridge = Arc::new(TestHostBridge {
         token: Some("auth-token-1".to_string()),
-        kek: Arc::clone(&kek),
+        kek,
         passkey: MockPasskeyPort,
     });
-    let store = Arc::new(MemE2eeStore::new());
     let engine = Arc::new(
         LoroE2eeRuntimeEngine::new(
             Arc::clone(&repo_client),
@@ -513,6 +512,26 @@ fn make_client_with_cloud(
         Arc::clone(&engine) as Arc<dyn ClientE2eeEngine>,
         clock,
     ));
+    (runtime, wire_log, engine)
+}
+
+fn make_client_with_cloud(
+    cloud: Arc<SimControlCloud>,
+    clock: Arc<VirtualClock>,
+    use_native_wrap: bool,
+) -> (
+    Arc<LodyClientRuntime>,
+    Arc<Mutex<WireServerLog>>,
+    Arc<InMemoryKekCustody>,
+    Arc<LoroE2eeRuntimeEngine>,
+) {
+    let kek = Arc::new(InMemoryKekCustody {
+        use_native_wrap,
+        ..Default::default()
+    });
+    let store = Arc::new(MemE2eeStore::new());
+    let (runtime, wire_log, engine) =
+        make_client_with_store_and_kek(cloud, clock, Arc::clone(&kek), store);
     (runtime, wire_log, kek, engine)
 }
 
@@ -655,8 +674,17 @@ async fn full_e2ee_lifecycle_genesis_pairing_grace_rotation_upgrade_wipe_lock_un
     let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
     let ws = WorkspaceId("ws-e2ee-e2e".to_string());
 
-    let (admin, admin_wire, admin_kek, _admin_engine) =
-        make_client_with_cloud(Arc::clone(&cloud), Arc::clone(&clock), true);
+    let admin_store = Arc::new(MemE2eeStore::new());
+    let admin_kek = Arc::new(InMemoryKekCustody {
+        use_native_wrap: true,
+        ..Default::default()
+    });
+    let (admin, admin_wire, _admin_engine) = make_client_with_store_and_kek(
+        Arc::clone(&cloud),
+        Arc::clone(&clock),
+        Arc::clone(&admin_kek),
+        Arc::clone(&admin_store),
+    );
     let (peer, peer_wire, peer_kek, _peer_engine) =
         make_client_with_cloud(Arc::clone(&cloud), Arc::clone(&clock), false);
 
@@ -799,12 +827,17 @@ async fn full_e2ee_lifecycle_genesis_pairing_grace_rotation_upgrade_wipe_lock_un
     assert_eq!(rot["epoch"], 1);
 
     // Peer syncs ledger ONLY (misses epoch 1 envelope -> enters awaiting_keys + 15m grace).
+    let grace_deadline_expected = clock.now_epoch_ms().as_u64() + EPOCH_WRITE_GRACE_MS;
     let peer_sync = exec_e2ee(&peer, &ws, "sync_ledger", json!({}))
         .await
         .expect("peer sync_ledger");
     assert_eq!(peer_sync["epoch"], 1);
     assert_eq!(peer_sync["state"]["awaitingKeys"], true);
     assert_eq!(peer_sync["state"]["inWriteGrace"], true);
+    assert_eq!(
+        peer_sync["state"]["writeGraceDeadlineMs"],
+        json!(grace_deadline_expected)
+    );
 
     // Under 15m (899_999 ms): sealing still allowed via fallback epoch 0.
     clock.advance_ms(899_999);
@@ -842,6 +875,8 @@ async fn full_e2ee_lifecycle_genesis_pairing_grace_rotation_upgrade_wipe_lock_un
             .is_some_and(|arr| arr.contains(&json!(1)))
     );
     assert_eq!(env_sync["state"]["phase"], "unlocked");
+    assert_eq!(env_sync["state"]["inWriteGrace"], false);
+    assert!(env_sync["state"]["writeGraceDeadlineMs"].is_null());
     peer.doc_bridge()
         .apply_local_update("today-peer-grace", vec![6, 5, 4])
         .await
@@ -916,7 +951,7 @@ async fn full_e2ee_lifecycle_genesis_pairing_grace_rotation_upgrade_wipe_lock_un
         .expect_err("unlock after wipe fails closed");
     assert_eq!(unlock_after_wipe.kind, PortErrorKind::NotFound);
 
-    // 7. Red Line 3: Inject unsupported capability SnapshotV7 into SimControlCloud -> Admin sync_ledger emits upgrade_required!
+    // 7. Red Line 3: Append signed DeclareCapabilities([1, 2, 99]) record -> Admin sync_ledger emits upgrade_required!
     let gid_bytes: [u8; 32] = hex::decode(&genesis_hash)
         .expect("hex")
         .try_into()
@@ -932,7 +967,7 @@ async fn full_e2ee_lifecycle_genesis_pairing_grace_rotation_upgrade_wipe_lock_un
         .collect();
     let tip_hash =
         hash_record_bytes(refs.last().expect("last"), &ProtocolProfile::LODY_V1).expect("hash");
-    let view = LedgerView::verify_ledger(
+    let _view = LedgerView::verify_ledger(
         gid_bytes,
         &refs,
         LedgerTip {
@@ -942,44 +977,57 @@ async fn full_e2ee_lifecycle_genesis_pairing_grace_rotation_upgrade_wipe_lock_un
         &ProtocolProfile::LODY_V1,
     )
     .expect("verify");
-    let mut tables = view.tables().expect("tables");
     let next_pos = refs.len() as u64;
-    let fake_rec = encode_cbor(&CborValue::Array(vec![
-        CborValue::Bytes(tip_hash.to_vec()),
-        CborValue::Bytes(vec![0u8; 32]),
-        CborValue::Array(vec![
-            CborValue::Unsigned(9),
-            CborValue::Array(vec![
-                CborValue::Unsigned(1),
-                CborValue::Unsigned(2),
-                CborValue::Unsigned(99),
-            ]),
-        ]),
-    ]))
-    .expect("cbor");
-    let next_head = hash_record_bytes(
-        &encode_cbor(&CborValue::Array(vec![
-            decode_cbor(&fake_rec).expect("dec"),
-            CborValue::Bytes(vec![0u8; 3405]),
-        ]))
-        .expect("outer"),
+
+    let scope = CustodyScope {
+        server_id: ServerId::official_cloud().as_str().to_string(),
+        group_id: gid_bytes,
+    };
+    let stored = admin_store
+        .load(&scope)
+        .await
+        .expect("load admin store")
+        .expect("admin custody state");
+    let container = CustodyContainer::decode(&stored.custody_blob).expect("decode custody");
+    let kek_adapter = HostBridgeKekAdapter::new(
+        Arc::new(TestHostBridge {
+            token: Some("auth-token-1".to_string()),
+            kek: Arc::clone(&admin_kek),
+            passkey: MockPasskeyPort,
+        }),
+        ws.0.clone(),
+        "lody-host-kek",
+    );
+    let aad = loro_e2ee::custody_kek_aad(&scope, &container.device_id).expect("aad");
+    let dek = kek_adapter
+        .unwrap_kek(&container.key_id, &aad, &container.wrapped_dek)
+        .await
+        .expect("unwrap admin dek");
+    let (dev_secrets, _) = loro_e2ee::custody::open_device_secrets(
+        &dek,
+        &gid_bytes,
+        loro_e2ee::loro_e2ee_core::protocol::epoch::custody::NodeDeviceKind::Personal,
+        &ProtocolProfile::LODY_V1,
+        &container.encrypted_device_blob,
+    )
+    .expect("open admin device secrets");
+
+    let mut rng = OsCryptoRng;
+    let (cap_rec_cbor, _cap_rec_hash) = sign_ordinary_record_with_rng(
+        &dev_secrets.signature_seed,
+        &container.device_id,
+        &tip_hash,
+        &Operation::DeclareCapabilities {
+            capabilities: vec![1, 2, 99],
+        },
+        &mut rng,
         &ProtocolProfile::LODY_V1,
     )
-    .expect("hash");
-    tables.position = next_pos;
-    tables.head = next_head;
-    tables.capabilities = vec![1, 2, 99];
-    let snap_cbor = encode_snapshot_v7(&tables, None, &ProtocolProfile::LODY_V1).expect("snap");
+    .expect("sign DeclareCapabilities");
     cloud
-        .publish_snapshot(
-            &gid_bytes,
-            SignedSnapshotRecord {
-                seq: next_pos + 1,
-                snapshot_cbor: snap_cbor,
-            },
-        )
+        .append_ledger_event(&gid_bytes, next_pos, cap_rec_cbor)
         .await
-        .expect("publish unsupported snap");
+        .expect("append unsupported capability record");
 
     let upgrade_err = exec_e2ee(&admin, &ws, "sync_ledger", json!({}))
         .await
@@ -1250,4 +1298,174 @@ async fn member_invite_admit_remove_vault_slots_and_resume_rotations() {
     .await
     .expect("vault_unlock file");
     assert_eq!(unlocked_file["unlocked"], true);
+}
+
+#[tokio::test]
+async fn unlock_with_persisted_pending_wipe_completes_wipe_transitions_revoked_and_fails_closed() {
+    let cloud = Arc::new(SimControlCloud::default());
+    let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let ws = WorkspaceId("ws-rt8-pending-wipe".to_string());
+    let store = Arc::new(MemE2eeStore::new());
+    let kek = Arc::new(InMemoryKekCustody {
+        use_native_wrap: true,
+        ..Default::default()
+    });
+
+    let (initial, _, _) = make_client_with_store_and_kek(
+        Arc::clone(&cloud),
+        Arc::clone(&clock),
+        Arc::clone(&kek),
+        Arc::clone(&store),
+    );
+    initial
+        .start(ClientStartConfig {
+            server_profile: test_profile(),
+            base_data_dir: PathBuf::from("/tmp/lody-e2ee-rt8-init"),
+            initial_workspace_id: None,
+            read_only_offline: false,
+        })
+        .await
+        .expect("start initial");
+
+    let created = exec_e2ee(
+        &initial,
+        &ws,
+        "create_group",
+        json!({ "userId": "alice@lody" }),
+    )
+    .await
+    .expect("create_group");
+    let genesis_hash = created["genesisHash"]
+        .as_str()
+        .expect("genesisHash")
+        .to_string();
+    let gid_bytes: [u8; 32] = hex::decode(&genesis_hash)
+        .expect("hex")
+        .try_into()
+        .expect("32B");
+    let scope = CustodyScope {
+        server_id: ServerId::official_cloud().as_str().to_string(),
+        group_id: gid_bytes,
+    };
+
+    // Simulate a crash after `pending_wipe` was durably persisted before `complete_pending_wipe` scrubbed custody.
+    let mut stored = store
+        .load(&scope)
+        .await
+        .expect("load store")
+        .expect("stored state");
+    stored.safety_flags.pending_wipe = Some(PendingWipe {
+        reason: WipeReason::DeviceRevoked,
+        detected_at_ms: clock.now_epoch_ms().as_u64(),
+        ledger_position: 1,
+        ledger_head: [0x11u8; 32],
+    });
+    store
+        .save_atomic(&scope, Some(stored.rev), &stored)
+        .await
+        .expect("persist pending_wipe");
+    initial.stop().await.expect("stop initial");
+
+    // Reopen a fresh client runtime over the same store and invoke `unlock` (RT-8).
+    let (restarted, wire_log, _) = make_client_with_store_and_kek(
+        Arc::clone(&cloud),
+        Arc::clone(&clock),
+        Arc::clone(&kek),
+        Arc::clone(&store),
+    );
+    let mut events = restarted
+        .subscribe_events()
+        .await
+        .expect("subscribe events");
+    restarted
+        .start(ClientStartConfig {
+            server_profile: test_profile(),
+            base_data_dir: PathBuf::from("/tmp/lody-e2ee-rt8-restart"),
+            initial_workspace_id: None,
+            read_only_offline: false,
+        })
+        .await
+        .expect("start restarted");
+    restarted
+        .e2ee_engine()
+        .verify_and_pin_mode(
+            &ws,
+            &lody_ports::WorkspaceSecurityMode::Encrypted {
+                genesis_hash: genesis_hash.clone(),
+            },
+        )
+        .expect("pin encrypted mode");
+
+    let unlock_err = exec_e2ee(
+        &restarted,
+        &ws,
+        "unlock",
+        json!({ "genesisHash": genesis_hash }),
+    )
+    .await
+    .expect_err("RT-8: unlock with pending_wipe must fail closed with PendingWipe");
+    assert_eq!(unlock_err.kind, PortErrorKind::Forbidden);
+    assert!(!unlock_err.disposition.is_retryable());
+    assert!(unlock_err.message.starts_with(E2EE_REASON_PENDING_WIPE));
+
+    // Pending wipe must have completed cleanly: namespace dropped, KEK deleted, custody scrubbed.
+    assert!(wire_log.lock().dropped_namespaces.contains(&ws.0));
+    assert!(kek.deleted.lock().iter().any(|(ns, _)| ns == &ws.0));
+    let post_wipe = store
+        .load(&scope)
+        .await
+        .expect("load post wipe")
+        .expect("tombstone row");
+    assert!(post_wipe.custody_blob.is_empty());
+    assert!(post_wipe.ledger_checkpoint_cbor.is_empty());
+    assert!(post_wipe.safety_flags.pending_wipe.is_none());
+
+    // Client state transitions deterministically to explicit `revoked` and blocks content I/O.
+    let status = exec_e2ee(&restarted, &ws, "get_state", json!({}))
+        .await
+        .expect("get_state after RT-8 unlock");
+    assert_eq!(status["phase"], "revoked");
+    assert_eq!(status["revoked"], true);
+    assert_eq!(status["wipeReason"], "device_revoked");
+    assert_eq!(status["locked"], true);
+    assert_eq!(status["sealingHeld"], true);
+    assert_eq!(status["receivingHeld"], true);
+    assert!(status["writeGraceDeadlineMs"].is_null());
+
+    let gate_err = restarted
+        .set_active(Some(ws.clone()))
+        .await
+        .expect_err("set_active blocked after RT-8 wipe");
+    assert_eq!(gate_err.kind, PortErrorKind::Forbidden);
+    assert!(gate_err.message.starts_with(E2EE_REASON_REVOKED));
+
+    let read_err = restarted
+        .e2ee_engine()
+        .open_inbound_bytes(&ws, &[])
+        .await
+        .expect_err("open_inbound_bytes blocked after RT-8 wipe");
+    assert_eq!(read_err.kind, PortErrorKind::Forbidden);
+    assert!(read_err.message.starts_with(E2EE_REASON_REVOKED));
+
+    let write_err = restarted
+        .e2ee_engine()
+        .seal_outbound_bytes(&ws, b"secret")
+        .await
+        .expect_err("seal_outbound_bytes blocked after RT-8 wipe");
+    assert_eq!(write_err.kind, PortErrorKind::Forbidden);
+    assert!(write_err.message.starts_with(E2EE_REASON_REVOKED));
+
+    let mut saw_pending_wipe_ev = false;
+    let mut saw_revoked_ev = false;
+    while let Ok(ev) = events.try_recv() {
+        if let ClientEventKind::E2ee(E2eeState::PinRejected { reason, .. }) = ev.kind {
+            if reason == format!("{E2EE_REASON_PENDING_WIPE}device_revoked") {
+                saw_pending_wipe_ev = true;
+            } else if reason == format!("{E2EE_REASON_REVOKED}device_revoked") {
+                saw_revoked_ev = true;
+            }
+        }
+    }
+    assert!(saw_pending_wipe_ev, "pending_wipe event missing");
+    assert!(saw_revoked_ev, "revoked event missing");
 }
