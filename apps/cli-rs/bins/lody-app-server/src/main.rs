@@ -13,9 +13,9 @@ use lody_app_server::{
     run_generate_json_schema, run_generate_ts,
 };
 use lody_env::{AppServerEnv, HostEnv};
-use lody_ports::IdGeneratorPort;
+use lody_ports::{ClockPort, IdGeneratorPort};
 use lody_runtime::{SystemClock, SystemIdGenerator};
-use lody_telemetry::{TelemetryConfig, init_telemetry};
+use lody_telemetry::{TelemetryConfig, append_daily_jsonl_sync, init_telemetry};
 use sha2::{Digest, Sha256};
 use std::io::{self, BufRead};
 use std::path::PathBuf;
@@ -162,12 +162,18 @@ async fn main() -> ExitCode {
             let effective_data_dir = data_dir.unwrap_or(host_env.data_dir.clone());
             let locks_dir = host_env.locks_dir(&effective_data_dir);
 
+            let clock = Arc::new(SystemClock::new());
+            let ids = Arc::new(SystemIdGenerator::new());
+            let telemetry_clock = Arc::clone(&clock);
+            let daemon_log_dir = effective_data_dir.join("logs");
+            let effective_log_level = cli.log_level.or(host_env.log_level.clone());
             let telemetry_cfg = TelemetryConfig {
-                level: host_env.log_level.clone(),
+                level: effective_log_level,
                 trace_enabled: host_env.log_trace,
-                log_dir: Some(effective_data_dir.join("logs")),
-                stderr_enabled: false,
+                log_dir: Some(daemon_log_dir.clone()),
+                stderr_enabled: true,
                 trace_events_path: host_env.trace_events_path.clone(),
+                now_epoch_ms: Some(Arc::new(move || telemetry_clock.now_epoch_ms().as_i64())),
                 ..TelemetryConfig::default()
             };
             let _telemetry_guard = init_telemetry(telemetry_cfg);
@@ -202,9 +208,6 @@ async fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-
-            let clock = Arc::new(SystemClock::new());
-            let ids = Arc::new(SystemIdGenerator::new());
 
             let host_secret = if host_secret_stdin {
                 if matches!(target, ListenTarget::Stdio) {
@@ -284,9 +287,21 @@ async fn main() -> ExitCode {
                     }
                     lody_telemetry::tracing::info!(
                         socket = %path.display(),
+                        pid,
+                        version = APP_SERVER_VERSION,
                         "lody-app-server listening over raw Unix Domain Socket"
                     );
-                    run_server_until_exit(server, state, &descriptor_dir, pid, data_dir_lock).await
+                    let exit =
+                        run_server_until_exit(server, state, &descriptor_dir, pid, data_dir_lock)
+                            .await;
+                    append_daily_jsonl_sync(
+                        &daemon_log_dir,
+                        SystemClock::new().now_epoch_ms().as_i64(),
+                        &lody_telemetry::tracing::Level::INFO,
+                        "lody_app_server::lifecycle",
+                        &format!("app-server exited pid={pid}"),
+                    );
+                    exit
                 }
                 ListenTarget::NamedPipe(pipe_name) => {
                     let server = match start_named_pipe_server(&pipe_name, Arc::clone(&state)) {
@@ -316,9 +331,21 @@ async fn main() -> ExitCode {
                     }
                     lody_telemetry::tracing::info!(
                         pipe = %pipe_name,
+                        pid,
+                        version = APP_SERVER_VERSION,
                         "lody-app-server listening over raw Windows Named Pipe"
                     );
-                    run_server_until_exit(server, state, &descriptor_dir, pid, data_dir_lock).await
+                    let exit =
+                        run_server_until_exit(server, state, &descriptor_dir, pid, data_dir_lock)
+                            .await;
+                    append_daily_jsonl_sync(
+                        &daemon_log_dir,
+                        SystemClock::new().now_epoch_ms().as_i64(),
+                        &lody_telemetry::tracing::Level::INFO,
+                        "lody_app_server::lifecycle",
+                        &format!("app-server exited pid={pid}"),
+                    );
+                    exit
                 }
             }
         }

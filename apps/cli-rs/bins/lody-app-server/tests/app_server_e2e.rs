@@ -5581,3 +5581,225 @@ async fn wave_h2a_accept_classification_bounded_shutdown_cas_leases_and_routing_
         .expect("server must exit within bounded drain_budget despite idle clients");
     assert!(!sock_path.exists());
 }
+
+#[tokio::test]
+async fn daemon_debug_snapshot_all_roles_and_redaction_e2e() {
+    use lody_app_protocol::{
+        DaemonDebugSnapshot, METHOD_DAEMON_DEBUG_SNAPSHOT, METHOD_INITIALIZE, METHOD_INITIALIZED,
+    };
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sync_dir = dir.path().join("sync-logs");
+    std::fs::create_dir_all(&sync_dir).expect("mkdir sync-logs");
+    std::fs::write(sync_dir.join("2026-12-12-ws1.jsonl"), b"{\"ev\":1}\n").expect("write jsonl");
+    std::fs::write(sync_dir.join("ws2.jsonl.zst"), b"compressed-zst").expect("write zst");
+    std::fs::write(sync_dir.join("ignored.tmp"), b"skip-me").expect("write tmp");
+
+    let sock_path = dir.path().join("run").join("diag-e2e.sock");
+    let host_secret = "host-sec-diag-secret-123";
+    let runner_token = "runner-tok-diag-secret-456";
+    let (state, _clock) = test_server_state(dir.path(), host_secret, Some(runner_token));
+    let _ = state
+        .agent_subsystem
+        .enable(lody_app_server::AgentSubsystemEnableParams::default(), 1)
+        .await
+        .expect("enable agent subsystem");
+    let server = start_uds_server(&sock_path, Arc::clone(&state)).expect("start server");
+
+    // 1. DesktopHost epoch 1 connects, mints ui_token, and reads daemon/debug-snapshot.
+    let mut host1 = RawPipeClient::connect(&sock_path).await;
+    pipe_handshake(
+        &mut host1,
+        ClientRole::DesktopHost,
+        host_secret,
+        None,
+        "diag-host-1",
+    )
+    .await;
+
+    host1
+        .send_json(&JsonRpcRequest::new(
+            RequestId::Number(1),
+            METHOD_UI_MINT_TOKEN,
+            Some(serde_json::to_value(UiMintTokenParams::default()).expect("ser")),
+        ))
+        .await;
+    let minted_resp: JsonRpcResponse =
+        serde_json::from_value(host1.recv_text_json().await).expect("mint ui");
+    let minted: UiMintTokenResult =
+        serde_json::from_value(minted_resp.result.expect("mint result")).expect("decode mint");
+
+    // 2. doctor-readonly DesktopHost connects WITHOUT preempting host1, and is restricted to daemon/debug-snapshot.
+    let mut doctor_host = RawPipeClient::connect(&sock_path).await;
+    doctor_host
+        .send_json(&JsonRpcRequest::new(
+            RequestId::Number(1),
+            METHOD_INITIALIZE,
+            Some(json!({
+                "protocolVersion": APP_PROTOCOL_VERSION,
+                "role": ClientRole::DesktopHost,
+                "token": host_secret,
+                "clientInstanceId": "lody-doctor-probe",
+                "capabilities": ["raw-pipe-v1", "doctor-readonly"],
+            })),
+        ))
+        .await;
+    let doc_init_resp: JsonRpcResponse =
+        serde_json::from_value(doctor_host.recv_text_json().await).expect("doc init");
+    assert!(doc_init_resp.error.is_none());
+    let doc_init_res: InitializeResult =
+        serde_json::from_value(doc_init_resp.result.expect("doc init result")).expect("decode");
+    assert_eq!(
+        doc_init_res.connection_epoch, 0,
+        "doctor-readonly must not claim a DesktopHost epoch"
+    );
+    assert_eq!(
+        state.coordinator.active_epoch(),
+        Some(1),
+        "doctor-readonly must leave host1 active at epoch 1"
+    );
+    doctor_host
+        .send_json(&JsonRpcNotification::new(
+            METHOD_INITIALIZED,
+            Some(json!({
+                "protocolVersion": APP_PROTOCOL_VERSION,
+                "role": ClientRole::DesktopHost,
+                "clientInstanceId": "lody-doctor-probe"
+            })),
+        ))
+        .await;
+
+    // Mutating DesktopHost RPC on doctor-readonly fails closed with FORBIDDEN and emits diagnostic event.
+    doctor_host
+        .send_json(&JsonRpcRequest::new(
+            RequestId::Number(2),
+            METHOD_UI_MINT_TOKEN,
+            Some(json!({})),
+        ))
+        .await;
+    let doc_forbid: JsonRpcResponse =
+        serde_json::from_value(doctor_host.recv_text_json().await).expect("doc forbid");
+    assert_eq!(
+        doc_forbid.error.as_ref().map(|e| e.code),
+        Some(error_codes::FORBIDDEN)
+    );
+
+    // 3. Connect UiClient and AgentRunner.
+    let mut ui = RawPipeClient::connect(&sock_path).await;
+    pipe_handshake(
+        &mut ui,
+        ClientRole::UiClient,
+        &minted.ui_token,
+        None,
+        "diag-ui-1",
+    )
+    .await;
+
+    let mut runner = RawPipeClient::connect(&sock_path).await;
+    pipe_handshake(
+        &mut runner,
+        ClientRole::AgentRunner,
+        runner_token,
+        None,
+        "diag-runner-1",
+    )
+    .await;
+
+    // 4. Preempt host1 with host2 -> active_host_epoch becomes 2 and records host_preempted event.
+    let mut host2 = RawPipeClient::connect(&sock_path).await;
+    pipe_handshake(
+        &mut host2,
+        ClientRole::DesktopHost,
+        host_secret,
+        None,
+        "diag-host-2",
+    )
+    .await;
+    let _ = host1.recv_message().await;
+
+    // 5. All roles (doctor-readonly DesktopHost, active DesktopHost, UiClient, AgentRunner) can query daemon/debug-snapshot.
+    let mut callers: Vec<(&str, &mut RawPipeClient, RequestId)> = vec![
+        ("doctor_readonly", &mut doctor_host, RequestId::Number(10)),
+        ("desktop_host", &mut host2, RequestId::Number(11)),
+        ("ui_client", &mut ui, RequestId::Number(12)),
+        ("agent_runner", &mut runner, RequestId::Number(13)),
+    ];
+
+    for (label, client, req_id) in &mut callers {
+        client
+            .send_json(&JsonRpcRequest::new(
+                req_id.clone(),
+                METHOD_DAEMON_DEBUG_SNAPSHOT,
+                Some(json!({})),
+            ))
+            .await;
+        let resp_val = client.recv_text_json().await;
+        let raw_json = resp_val.to_string();
+        assert!(
+            !raw_json.contains(host_secret),
+            "{label} snapshot leaked host_secret"
+        );
+        assert!(
+            !raw_json.contains(runner_token),
+            "{label} snapshot leaked runner_token"
+        );
+        assert!(
+            !raw_json.contains(&minted.ui_token),
+            "{label} snapshot leaked ui_token"
+        );
+        let resp: JsonRpcResponse = serde_json::from_value(resp_val).expect("decode snapshot resp");
+        assert!(
+            resp.error.is_none(),
+            "{label} daemon/debug-snapshot failed: {:?}",
+            resp.error
+        );
+        let snap: DaemonDebugSnapshot =
+            serde_json::from_value(resp.result.expect("snapshot result")).expect("decode snapshot");
+        assert_eq!(snap.version, APP_SERVER_VERSION);
+        assert_eq!(snap.pid, std::process::id());
+        assert_eq!(snap.active_host_epoch, state.coordinator.active_epoch());
+        assert_eq!(snap.active_host_epoch, Some(4));
+        assert!(snap.agent_subsystem_enabled);
+        assert_eq!(snap.sync_log_dir, sync_dir.display().to_string());
+        assert_eq!(snap.sync_log_files.len(), 2);
+        assert!(
+            snap.sync_log_files
+                .iter()
+                .any(|f| f.name == "2026-12-12-ws1.jsonl" && f.size_bytes == 9)
+        );
+        assert!(
+            snap.sync_log_files
+                .iter()
+                .any(|f| f.name == "ws2.jsonl.zst" && f.size_bytes == 14)
+        );
+        assert!(snap.active_connections.len() >= 4);
+        assert!(
+            snap.recent_events
+                .iter()
+                .any(|e| e.event == "host_preempted"),
+            "missing host_preempted in recent_events: {:?}",
+            snap.recent_events
+        );
+        assert!(
+            snap.recent_events
+                .iter()
+                .any(|e| e.code == Some(error_codes::FORBIDDEN)),
+            "missing forbidden RPC event in recent_events: {:?}",
+            snap.recent_events
+        );
+    }
+
+    host2
+        .send_json(&JsonRpcRequest::new(
+            RequestId::Number(99),
+            METHOD_SERVER_SHUTDOWN,
+            Some(json!({ "reason": "user_exit", "force": true, "drainTimeoutMs": 150 })),
+        ))
+        .await;
+    let ack: JsonRpcResponse =
+        serde_json::from_value(host2.recv_text_json().await).expect("shutdown ack");
+    assert!(ack.error.is_none());
+    tokio::time::timeout(Duration::from_secs(2), server.wait_for_exit())
+        .await
+        .expect("server exits cleanly");
+}

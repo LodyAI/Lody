@@ -34,10 +34,11 @@ pub use jsonrpc::{
     JsonRpcResponse, RequestId, error_codes,
 };
 pub use methods::{
-    APP_SERVER_UI_FORBIDDEN_METHODS, CatalogEventDto, ClientCommandDto, ClientEventDto,
-    ClientEventKindDto, ClientExecuteParams, ClientExecuteResult, ClientReplyDto, ClientStatusDto,
-    ClientSubscribeEventsParams, ClientSubscribeEventsResult, ClientUnsubscribeEventsParams,
-    ClientUnsubscribeEventsResult, DaemonStartParams, DaemonStatusParams, DaemonStatusResult,
+    APP_SERVER_UI_FORBIDDEN_METHODS, ActiveConnectionSnapshot, CatalogEventDto, ClientCommandDto,
+    ClientEventDto, ClientEventKindDto, ClientExecuteParams, ClientExecuteResult, ClientReplyDto,
+    ClientStatusDto, ClientSubscribeEventsParams, ClientSubscribeEventsResult,
+    ClientUnsubscribeEventsParams, ClientUnsubscribeEventsResult, DaemonDebugSnapshot,
+    DaemonDebugSnapshotParams, DaemonStartParams, DaemonStatusParams, DaemonStatusResult,
     DaemonStopParams, DaemonStopResult, DocBridgeApplyLocalUpdateParams,
     DocBridgeApplyLocalUpdateResult, DocBridgeCloseParams, DocBridgeCloseResult,
     DocBridgeNeedsResyncNotification, DocBridgeOpenParams, DocBridgeOpenResult,
@@ -46,7 +47,7 @@ pub use methods::{
     HostKekUnwrapResult, HostKekWrapParams, HostKekWrapResult, HostPasskeyAssertParams,
     HostPasskeyAssertResult, HostPreemptedNotification, METHOD_CATALOG, METHOD_CLIENT_EVENT,
     METHOD_CLIENT_EXECUTE, METHOD_CLIENT_SUBSCRIBE_EVENTS, METHOD_CLIENT_UNSUBSCRIBE_EVENTS,
-    METHOD_DAEMON_START, METHOD_DAEMON_STATUS, METHOD_DAEMON_STOP,
+    METHOD_DAEMON_DEBUG_SNAPSHOT, METHOD_DAEMON_START, METHOD_DAEMON_STATUS, METHOD_DAEMON_STOP,
     METHOD_DOC_BRIDGE_APPLY_LOCAL_UPDATE, METHOD_DOC_BRIDGE_CLOSE, METHOD_DOC_BRIDGE_NEEDS_RESYNC,
     METHOD_DOC_BRIDGE_OPEN, METHOD_DOC_BRIDGE_SUBSCRIBE_UPDATES, METHOD_FILE_RESOLVE_LOCAL,
     METHOD_HOST_AUTH_TOKEN, METHOD_HOST_KEK_UNWRAP, METHOD_HOST_KEK_WRAP,
@@ -58,12 +59,12 @@ pub use methods::{
     McpListToolsParams, McpListToolsResult, McpToolDescriptor, MethodDescriptor, MethodDirection,
     PreviewEndpointInfo, PreviewEndpointReportParams, PreviewEndpointReportResult,
     PreviewEndpointRevokeParams, PreviewEndpointRevokeResult, PreviewEndpointStatusParams,
-    PreviewEndpointStatusResult, ProfileSwitchParams, ProfileSwitchResult, RunnerMintTokenParams,
-    RunnerMintTokenResult, ServerShutdownDisposition, ServerShutdownParams, ServerShutdownReason,
-    ServerShutdownResult, SessionCallToolParams, SessionCallToolResult, SessionEventDto,
-    UiMintTokenParams, UiMintTokenResult, authorize_agent_runner_machine_rpc,
-    authorize_role_method, authorize_ui_client_command, authorize_wire_frame,
-    is_app_server_ui_forbidden_method, is_handshake_method,
+    PreviewEndpointStatusResult, ProfileSwitchParams, ProfileSwitchResult, RecentDiagnosticEvent,
+    RunnerMintTokenParams, RunnerMintTokenResult, ServerShutdownDisposition, ServerShutdownParams,
+    ServerShutdownReason, ServerShutdownResult, SessionCallToolParams, SessionCallToolResult,
+    SessionEventDto, SyncLogFileEntry, UiMintTokenParams, UiMintTokenResult,
+    authorize_agent_runner_machine_rpc, authorize_role_method, authorize_ui_client_command,
+    authorize_wire_frame, is_app_server_ui_forbidden_method, is_handshake_method,
 };
 
 #[cfg(test)]
@@ -250,6 +251,16 @@ mod tests {
         assert!(authorize_agent_runner_machine_rpc("permission/approve").is_err());
         assert!(authorize_agent_runner_machine_rpc("host/kek-unwrap").is_err());
 
+        // daemon/debug-snapshot is open to all three authenticated roles.
+        assert!(
+            authorize_role_method(ClientRole::DesktopHost, METHOD_DAEMON_DEBUG_SNAPSHOT).is_ok()
+        );
+        assert!(authorize_role_method(ClientRole::UiClient, METHOD_DAEMON_DEBUG_SNAPSHOT).is_ok());
+        assert!(
+            authorize_role_method(ClientRole::AgentRunner, METHOD_DAEMON_DEBUG_SNAPSHOT).is_ok()
+        );
+        assert!(authorize_agent_runner_machine_rpc("daemon/debug-snapshot").is_err());
+
         // 18B wire frame authorization
         assert!(authorize_wire_frame(ClientRole::UiClient, WireFrameKind::DocLocalUpdate).is_ok());
         assert!(
@@ -297,6 +308,11 @@ mod tests {
             "InitializeResult",
             "HostKekWrapParams",
             "DaemonStatusResult",
+            "DaemonDebugSnapshotParams",
+            "ActiveConnectionSnapshot",
+            "SyncLogFileEntry",
+            "RecentDiagnosticEvent",
+            "DaemonDebugSnapshot",
             "ServerShutdownReason",
             "ServerShutdownParams",
             "ServerShutdownDisposition",

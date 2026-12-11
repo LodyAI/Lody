@@ -9,6 +9,9 @@ use std::path::PathBuf;
     about = "Lody desktop app-server transport, role-isolation, and protocol schema generator"
 )]
 pub struct AppServerCli {
+    /// Log verbosity filter (overrides LODY_LOG / RUST_LOG / LODY_LOG_LEVEL, e.g. info, debug, trace).
+    #[arg(long, global = true, value_name = "LEVEL")]
+    pub log_level: Option<String>,
     #[command(subcommand)]
     pub command: AppServerCommand,
 }

@@ -21,6 +21,7 @@ pub const METHOD_PROFILE_SWITCH: &str = "profile/switch";
 pub const METHOD_DAEMON_START: &str = "daemon/start";
 pub const METHOD_DAEMON_STOP: &str = "daemon/stop";
 pub const METHOD_DAEMON_STATUS: &str = "daemon/status";
+pub const METHOD_DAEMON_DEBUG_SNAPSHOT: &str = "daemon/debug-snapshot";
 pub const METHOD_SERVER_SHUTDOWN: &str = "server/shutdown";
 pub const METHOD_UI_MINT_TOKEN: &str = "ui/mint-token";
 pub const METHOD_RUNNER_MINT_TOKEN: &str = "runner/mint-token";
@@ -142,6 +143,18 @@ pub const METHOD_CATALOG: &[MethodDescriptor] = &[
         params_type: "DaemonStatusParams",
         result_type: Some("DaemonStatusResult"),
         summary: "Query current server and daemon runtime status (DesktopHost only).",
+    },
+    MethodDescriptor {
+        method: METHOD_DAEMON_DEBUG_SNAPSHOT,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[
+            ClientRole::DesktopHost,
+            ClientRole::UiClient,
+            ClientRole::AgentRunner,
+        ],
+        params_type: "DaemonDebugSnapshotParams",
+        result_type: Some("DaemonDebugSnapshot"),
+        summary: "Query read-only, zero-secret daemon diagnostic snapshot across all roles.",
     },
     MethodDescriptor {
         method: METHOD_SERVER_SHUTDOWN,
@@ -508,6 +521,68 @@ pub struct DaemonStatusResult {
     pub server_version: String,
     #[serde(default)]
     pub protocol_version: u32,
+}
+
+/// `daemon/debug-snapshot` request parameters (empty object).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonDebugSnapshotParams {}
+
+/// Snapshot of one active transport connection in `lody-app-server`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveConnectionSnapshot {
+    pub conn_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<ClientRole>,
+    pub connected_ms: u64,
+    pub outbound_queued_bytes: usize,
+    pub last_ack_seq: u32,
+}
+
+/// Metadata entry for a recent sync-log file under `<data_dir>/sync-logs`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncLogFileEntry {
+    pub name: String,
+    pub size_bytes: u64,
+    pub modified_ms: i64,
+}
+
+/// Non-sensitive diagnostic event retained in the server's bounded ring buffer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecentDiagnosticEvent {
+    pub ts_ms: i64,
+    pub component: String,
+    pub event: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_class: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<i64>,
+    pub summary: String,
+}
+
+/// Read-only, zero-secret diagnostic snapshot returned by `daemon/debug-snapshot`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonDebugSnapshot {
+    pub version: String,
+    pub pid: u32,
+    pub uptime_ms: u64,
+    pub data_dir: String,
+    pub active_connections: Vec<ActiveConnectionSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_host_epoch: Option<u64>,
+    pub agent_subsystem_enabled: bool,
+    pub active_agent_turns: u32,
+    pub sync_log_dir: String,
+    pub sync_log_files: Vec<SyncLogFileEntry>,
+    pub recent_events: Vec<RecentDiagnosticEvent>,
 }
 
 /// Reason for a `server/shutdown` request.
@@ -1145,6 +1220,7 @@ pub fn authorize_role_method(role: ClientRole, raw_method: &str) -> PortResult<(
                 | METHOD_DAEMON_START
                 | METHOD_DAEMON_STOP
                 | METHOD_DAEMON_STATUS
+                | METHOD_DAEMON_DEBUG_SNAPSHOT
                 | METHOD_SERVER_SHUTDOWN
                 | METHOD_UI_MINT_TOKEN
                 | METHOD_RUNNER_MINT_TOKEN
@@ -1158,6 +1234,7 @@ pub fn authorize_role_method(role: ClientRole, raw_method: &str) -> PortResult<(
                 | METHOD_DOC_BRIDGE_APPLY_LOCAL_UPDATE
                 | METHOD_DOC_BRIDGE_SUBSCRIBE_UPDATES
                 | METHOD_DOC_BRIDGE_CLOSE
+                | METHOD_DAEMON_DEBUG_SNAPSHOT
         ),
         ClientRole::AgentRunner => matches!(
             method,
@@ -1170,6 +1247,7 @@ pub fn authorize_role_method(role: ClientRole, raw_method: &str) -> PortResult<(
                 | METHOD_PREVIEW_ENDPOINT_REPORT
                 | METHOD_PREVIEW_ENDPOINT_STATUS
                 | METHOD_PREVIEW_ENDPOINT_REVOKE
+                | METHOD_DAEMON_DEBUG_SNAPSHOT
         ),
     };
 

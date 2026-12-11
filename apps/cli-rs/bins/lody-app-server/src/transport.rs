@@ -666,9 +666,15 @@ where
 {
     let (mut reader, mut writer) = tokio::io::split(stream);
     let outbound = Arc::new(OutboundQueue::new(state.outbound_config));
+    let connected_at_ms = state.ports.clock.now_epoch_ms().as_i64();
+    state.diagnostics.register_connection(
+        connection_id.clone(),
+        connected_at_ms,
+        Arc::clone(&outbound),
+    );
     let mut session = ConnectionSession::new(
         Arc::clone(&state),
-        connection_id,
+        connection_id.clone(),
         true,
         Arc::clone(&outbound),
     );
@@ -783,7 +789,22 @@ where
                     Ok(n) => n,
                 };
                 if buf.len().saturating_add(n) > MAX_RAW_READ_BUFFER_BYTES {
-                    lody_telemetry::tracing::warn!("raw pipe read buffer exceeded frame ceiling");
+                    lody_telemetry::tracing::warn!(
+                        conn_id = %connection_id,
+                        error_class = lody_telemetry::ErrorClass::Actionable.as_str(),
+                        error_code = lody_app_protocol::error_codes::PAYLOAD_TOO_LARGE,
+                        "raw pipe read buffer exceeded frame ceiling"
+                    );
+                    state.diagnostics.record_event(
+                        state.ports.clock.now_epoch_ms().as_i64(),
+                        "transport",
+                        "read_buffer_overflow",
+                        None,
+                        Some(&connection_id),
+                        Some(lody_telemetry::ErrorClass::Actionable),
+                        Some(lody_app_protocol::error_codes::PAYLOAD_TOO_LARGE),
+                        "raw pipe read buffer exceeded frame ceiling",
+                    );
                     outbound.close_now();
                     graceful_or_silent_close = true;
                     break 'read_loop;
@@ -812,7 +833,22 @@ where
                                 }
                                 Ok(None) => {}
                                 Err(err) => {
-                                    lody_telemetry::tracing::debug!(error = %err, "wire reassembly rejected");
+                                    lody_telemetry::tracing::warn!(
+                                        conn_id = %connection_id,
+                                        error_class = lody_telemetry::ErrorClass::Actionable.as_str(),
+                                        error = %err,
+                                        "wire reassembly rejected"
+                                    );
+                                    state.diagnostics.record_event(
+                                        state.ports.clock.now_epoch_ms().as_i64(),
+                                        "transport",
+                                        "wire_reassembly_rejected",
+                                        None,
+                                        Some(&connection_id),
+                                        Some(lody_telemetry::ErrorClass::Actionable),
+                                        Some(lody_app_protocol::error_codes::INVALID_REQUEST),
+                                        &err.to_string(),
+                                    );
                                     outbound.close_now();
                                     graceful_or_silent_close = true;
                                     break 'read_loop;
@@ -821,7 +857,22 @@ where
                         }
                         Ok(None) => break,
                         Err(err) => {
-                            lody_telemetry::tracing::debug!(error = %err, "wire frame decode rejected");
+                            lody_telemetry::tracing::warn!(
+                                conn_id = %connection_id,
+                                error_class = lody_telemetry::ErrorClass::Actionable.as_str(),
+                                error = %err,
+                                "wire frame decode rejected"
+                            );
+                            state.diagnostics.record_event(
+                                state.ports.clock.now_epoch_ms().as_i64(),
+                                "transport",
+                                "wire_decode_rejected",
+                                None,
+                                Some(&connection_id),
+                                Some(lody_telemetry::ErrorClass::Actionable),
+                                Some(lody_app_protocol::error_codes::PARSE_ERROR),
+                                &err.to_string(),
+                            );
                             outbound.close_now();
                             graceful_or_silent_close = true;
                             break 'read_loop;
@@ -862,6 +913,12 @@ where
 {
     let mut lines = BufReader::new(reader).lines();
     let outbound = Arc::new(OutboundQueue::new(state.outbound_config));
+    let connected_at_ms = state.ports.clock.now_epoch_ms().as_i64();
+    state.diagnostics.register_connection(
+        connection_id.clone(),
+        connected_at_ms,
+        Arc::clone(&outbound),
+    );
     let shutdown_state = Arc::clone(&state);
     let mut session = ConnectionSession::new(state, connection_id, false, Arc::clone(&outbound));
 

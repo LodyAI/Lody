@@ -1,4 +1,4 @@
-use crate::redact::redact_log_text;
+use crate::redact::{redact_log_text, sanitize_log_field};
 use chrono::{DateTime, Local, Utc};
 use flate2::Compression;
 use flate2::write::GzEncoder;
@@ -72,6 +72,13 @@ pub fn is_managed_log_file_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     if lower.ends_with(".jsonl") || lower.ends_with(".jsonl.gz") {
         return true;
+    }
+    if let Some(idx) = lower.rfind(".jsonl.") {
+        let after = &lower[idx + 7..];
+        let digits = after.strip_suffix(".gz").unwrap_or(after);
+        if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+            return true;
+        }
     }
     if let Some(rest) = lower.strip_prefix("lodyd.jsonl.") {
         return rest.len() == 10
@@ -185,7 +192,7 @@ pub fn cleanup_expired_logs(log_dir: &Path, now_epoch_ms: i64, max_age_ms: i64) 
     removed
 }
 
-fn open_append_file(path: &Path) -> io::Result<File> {
+pub(crate) fn open_append_file(path: &Path) -> io::Result<File> {
     let mut opts = OpenOptions::new();
     opts.create(true).append(true);
     #[cfg(unix)]
@@ -193,12 +200,17 @@ fn open_append_file(path: &Path) -> io::Result<File> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    opts.open(path)
+    let file = opts.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        drop(fs::set_permissions(path, fs::Permissions::from_mode(0o600)));
+    }
+    Ok(file)
 }
 
-fn gzip_and_remove(source: &Path) -> io::Result<PathBuf> {
-    let gz_path = PathBuf::from(format!("{}.gz", source.display()));
-    let tmp_path = PathBuf::from(format!("{}.gz.tmp", source.display()));
+pub(crate) fn gzip_and_remove_to(source: &Path, gz_path: &Path) -> io::Result<PathBuf> {
+    let tmp_path = PathBuf::from(format!("{}.tmp", gz_path.display()));
     let mut reader = BufReader::new(File::open(source)?);
     let mut tmp_opts = OpenOptions::new();
     tmp_opts.create(true).write(true).truncate(true);
@@ -214,9 +226,22 @@ fn gzip_and_remove(source: &Path) -> io::Result<PathBuf> {
     inner.flush()?;
     drop(inner);
     drop(reader);
-    fs::rename(&tmp_path, &gz_path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        drop(fs::set_permissions(
+            &tmp_path,
+            fs::Permissions::from_mode(0o600),
+        ));
+    }
+    fs::rename(&tmp_path, gz_path)?;
     fs::remove_file(source)?;
-    Ok(gz_path)
+    Ok(gz_path.to_path_buf())
+}
+
+fn gzip_and_remove(source: &Path) -> io::Result<PathBuf> {
+    let gz_path = PathBuf::from(format!("{}.gz", source.display()));
+    gzip_and_remove_to(source, &gz_path)
 }
 
 struct DailyLogState {
@@ -608,9 +633,10 @@ where
             if !body.is_empty() {
                 body.push(' ');
             }
+            let safe_value = sanitize_log_field(&key, &value);
             body.push_str(&key);
             body.push('=');
-            body.push_str(&value);
+            body.push_str(&safe_value);
         }
 
         let now_ms = (self.clock)();
