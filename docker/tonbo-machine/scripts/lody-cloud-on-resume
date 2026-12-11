@@ -4,6 +4,7 @@
 set -eu
 [ -r "${TONBO_RESUMED:-/run/tonbo/resumed}" ] || exit 0
 data_dir=${LODY_DATA_DIR:-/home/lody/.lody}
-stamp=$(mktemp "$data_dir/.tonbo-resume.XXXXXX")
+[ -d "$data_dir" ] || exit 0
+stamp=$(mktemp "$data_dir/.tonbo-resume.XXXXXX") || exit 0
 trap 'rm -f -- "$stamp"' EXIT
-mv -f -- "$stamp" "$data_dir/tonbo-resume.notify"
+mv -f -- "$stamp" "$data_dir/tonbo-resume.notify" || exit 0

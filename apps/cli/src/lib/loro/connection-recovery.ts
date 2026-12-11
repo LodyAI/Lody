@@ -330,6 +330,7 @@ export class LoroConnectionRecoveryController {
     if (!meta || meta.status === 'detached') return false;
     try {
       void meta.rejoin({ verifyLive: true, livenessTimeoutMs: 1_500 }).catch(() => {});
+      this.logger.debug('resumeTonboStreams: probing the attached Streams Meta connection');
       return true;
     } catch {
       return false;
