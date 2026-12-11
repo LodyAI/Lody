@@ -181,10 +181,11 @@ credential and activation marker, so the crypto side is per workspace.
 - `daemon-service.json` lists `account/workspace` references, as
   [#4191](https://github.com/LodyAI/Lody/pull/4191) already records. Pairing appends
   to the list; erasing a removed workspace deletes its entry.
-- The daemon accepts one `--paired-workspace` per listed reference. All must share one
-  account, the human who owns the machine. Pairing a workspace of another account
-  into the same OS user is refused with an explanation. That case runs as a separate
-  OS user or data profile.
+- The daemon accepts one `--paired-workspace` per listed reference. Lody under one OS
+  user has exactly one owner, so all references share that owner's account. Pairing a
+  workspace of another account into the same OS user is refused with an explanation.
+  Different OS users on the same machine are supported: each runs its own Lody, with
+  its own managed daemon and owner.
 - A composite machine port holds one binding per workspace, each with its own
   credential, access subscription, entitlement and encrypted calls, routed by
   workspace ID. Its machine scope becomes a set.
@@ -195,13 +196,9 @@ credential and activation marker, so the crypto side is per workspace.
 - Pairing another workspace while the daemon runs adds it without stopping running
   work. The pairing command asks the daemon over the same-user local control socket.
   Until that exists, it says to run `lody daemon restart`.
-- **Account workspaces alongside.** A daemon signed in to an account already serves
-  that account's ordinary and encrypted workspaces from its catalog. The intended end
-  state is one daemon for both. When the machine is signed in to the same account, its
-  paired bindings join that account daemon. This needs the account-mode Fleet to open a
-  binding that authenticates with its own device credential. That has to be verified
-  before it is promised. Until then, a machine runs either the account daemon or the
-  paired set.
+- An OS user's daemon runs either signed in to an account or as the paired set,
+  never both. An account-signed-in daemon does not take over paired workspaces, even
+  of the same account.
 
 ## Threat model
 
@@ -241,6 +238,10 @@ credential and activation marker, so the crypto side is per workspace.
 - **Show or store the raw IP.** The approximate location is enough to recognize a machine.
 - **Non-goal: detecting cloned identities**, such as warning when one device credential
   is used from two places at once.
+- **Non-goal: one daemon for several owners.** A daemon never serves paired workspaces
+  of different accounts; another owner uses another OS user.
+- **Non-goal: merging paired workspaces into an account-signed-in daemon**, even when
+  both belong to the same account.
 
 Prior art:
 
@@ -264,12 +265,13 @@ Answers given on 2026-12-11 to this draft's review questions:
    never stored or shown.
 5. One machine serves several encrypted workspaces at once.
 6. Detecting cloned identities is a non-goal.
+7. Lody under one OS user has exactly one owner: its managed daemon never serves paired
+   workspaces of different accounts. Different OS users on the same machine may each
+   run their own Lody with a different owner, and that is supported.
+8. An account-signed-in daemon never merges or takes over paired encrypted workspaces,
+   even of the same account.
 
-Still open:
-
-- whether a later version should serve paired workspaces of different accounts in one
-  daemon;
-- whether an account-signed-in daemon should absorb same-account paired bindings.
+No questions remain open.
 
 ## Delivery
 
