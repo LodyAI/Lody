@@ -236,6 +236,44 @@ jobs:
             apps/mobile/android/gradle/libs.versions.toml
             apps/mobile/android/gradle/wrapper/gradle-wrapper.properties
 
+      - name: Cache Robolectric runtime SDKs
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.m2/repository/org/robolectric
+          key: robolectric-m2-${{ runner.os }}-${{ hashFiles('apps/mobile/android/gradle/libs.versions.toml') }}
+          restore-keys: |
+            robolectric-m2-${{ runner.os }}-
+
+      - name: Pre-fetch Robolectric SDK with retry on cache miss
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! grep -q 'module = "org.robolectric:robolectric", version = "4.15.1"' apps/mobile/android/gradle/libs.versions.toml; then
+            exit 0
+          fi
+          ver="14-robolectric-10818077-i7"
+          dest="${HOME}/.m2/repository/org/robolectric/android-all-instrumented/${ver}"
+          base="https://repo1.maven.org/maven2/org/robolectric/android-all-instrumented/${ver}"
+          if [[ -f "${dest}/android-all-instrumented-${ver}.jar" && -f "${dest}/android-all-instrumented-${ver}.pom" ]]; then
+            echo "Robolectric SDK ${ver} present in cache."
+            exit 0
+          fi
+          staging="$(mktemp -d)"
+          trap 'rm -rf "${staging}"' EXIT
+          for ext in pom pom.sha512 jar jar.sha512; do
+            file="android-all-instrumented-${ver}.${ext}"
+            curl --fail --silent --show-error --location \
+              --retry 5 --retry-delay 5 --retry-all-errors \
+              --connect-timeout 20 --max-time 180 \
+              "${base}/${file}" -o "${staging}/${file}"
+          done
+          for ext in pom jar; do
+            file="android-all-instrumented-${ver}.${ext}"
+            echo "$(cat "${staging}/${file}.sha512")  ${staging}/${file}" | sha512sum -c -
+          done
+          mkdir -p "${dest}"
+          mv "${staging}"/* "${dest}/"
+
       - name: Install and test native Android runtime
         working-directory: apps/mobile/android/runtime
         run: |
