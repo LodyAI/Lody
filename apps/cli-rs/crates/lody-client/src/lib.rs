@@ -15,6 +15,7 @@ pub mod port;
 pub mod projection;
 mod rooms;
 pub mod runtime;
+pub mod today;
 
 pub use auth::LodyAuthTokenProvider;
 pub use doc_bridge::{ExternalDocBridgePort, LodyExternalDocBridge};

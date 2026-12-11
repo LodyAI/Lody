@@ -9,11 +9,14 @@ license.workspace = true
 [dependencies]
 async-trait.workspace = true
 base64.workspace = true
+chrono.workspace = true
 lody-core.workspace = true
 lody-ports.workspace = true
 lody-telemetry.workspace = true
+loro.workspace = true
 loro-repo-client.workspace = true
 parking_lot.workspace = true
+percent-encoding.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
