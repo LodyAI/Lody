@@ -396,7 +396,7 @@ async function faults() {
         await run(`landing product screenshot loads ${urlPath}`, async () => {
           const page = await context.newPage();
           await page.goto(origin + urlPath);
-          await page.locator('section.home-stage').scrollIntoViewIfNeeded();
+          await page.locator('.home-stage').scrollIntoViewIfNeeded();
           const shot = page.locator('.home-stage__shot img:visible');
           await shot.waitFor({ state: 'visible' });
           await page.waitForFunction(

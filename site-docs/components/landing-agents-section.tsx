@@ -14,7 +14,6 @@ import { LANDING_AGENTS } from './landing-agents.generated';
 import { LandingSectionHead } from './landing-section-head';
 
 export type AgentsSectionCopy = {
-  eyebrow: string;
   title: string;
   body: string;
   footnote: string;
@@ -48,7 +47,6 @@ function BuiltinHarnessInspector({ locale }: { locale: ShowcaseLocale }) {
   return (
     <figure className="home-panel" data-inview="">
       <div className="home-panel__bar">
-        <span className="ui-traffic" aria-hidden="true" />
         <span className="home-panel__title">{data.chromeTitle}</span>
         <span className="ui-pill ui-pill--subtle ui-panel__status">{data.countBadge}</span>
       </div>
@@ -157,7 +155,6 @@ export function LandingAgentsSection({
         <div className="home-split">
           <div>
             <LandingSectionHead
-              eyebrow={copy.eyebrow}
               title={copy.title}
               titleId="home-agents-title"
               body={copy.body}

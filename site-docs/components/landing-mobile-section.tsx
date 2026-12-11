@@ -22,7 +22,6 @@ export type MobileShowcaseSlideCopy = {
 };
 
 export type MobileSectionCopy = {
-  eyebrow: string;
   title: string;
   body: string;
   docsLink: { href: string; label: string };
@@ -49,11 +48,6 @@ export type MobileSectionCopy = {
     appStoreLabel: string;
     googlePlayLabel: string;
   };
-  pillars: readonly [
-    { title: string; body: string },
-    { title: string; body: string },
-    { title: string; body: string },
-  ];
 };
 
 function AppleGlyph() {
@@ -344,21 +338,12 @@ export function LandingMobileSection({
         <div className="home-split">
           <div className="home-mobile__copy">
             <LandingSectionHead
-              eyebrow={copy.eyebrow}
               title={copy.title}
               titleId="home-mobile-title"
               body={copy.body}
               docsLink={copy.docsLink}
             />
             <MobileQrDock qr={copy.qr} downloadLink={copy.downloadLink} />
-            <ul className="home-list">
-              {copy.pillars.map((pillar) => (
-                <li className="home-list__item" key={pillar.title}>
-                  <span className="home-list__title">{pillar.title}</span>
-                  <span className="home-list__body">{pillar.body}</span>
-                </li>
-              ))}
-            </ul>
           </div>
 
           <MobileShowcaseBanner locale={locale} copy={copy} />

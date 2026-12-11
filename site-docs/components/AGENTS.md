@@ -25,8 +25,9 @@ and the product replica's recorded shape are in
   React may enhance dismissal and scroll locking, not own basic disclosure.
 - The landing (`/`, `/home`, `/<locale>/`, `/<locale>/home`) is `landing.tsx` (copy,
   nav, promo strip, 4-column sitemap footer) around `home-experience.tsx`. Page order:
-  hero (individual-first value prop + download & GitHub actions) → product stage (the
-  only desktop screenshot, with a 3-item legend) → native iOS & Android
+  hero (centred two-line title + download & GitHub actions, no badge or lead, over
+  the product stage: the only desktop screenshot in a tonal sea panel with three
+  short labels) → native iOS & Android
   (interactive iOS App Store / Android Google Play QR dock + pauseable scrolling
   banner of localized light/dark native Simulator captures for Dynamic Island,
   Live Activity, Chats, Conversation, and Daily Notes framed in
@@ -52,12 +53,16 @@ and the product replica's recorded shape are in
   Today `@teammate` mentions, synced with 3 clickable tiers) → End-to-End
   Encryption (Keychain & signed ledger UI slice) → closing CTA with the real
   macOS app icon (`/icon-mac.png`). Sections share
-  `landing-section-head.tsx`; styles live in `app/home.css`. The page is ordinary
-  document flow with free scroll: no hero spring, scroll-snap, or scroll-driven
-  scrubbing.
-- The hero art is `ascii-jellyfish.tsx` inside `OptionalEnhancement`. It starts
-  after load + idle, so the hero H1 stays the LCP element, and its static fallback
-  is the CSS dot silhouette `.ascii-jellyfish__dots`. Both draw the logo's shape
+  `landing-section-head.tsx` (title, one-sentence body, docs link; no eyebrow) and
+  carry no feature lists beside their product slice: the slice shows the concept.
+  Styles live in `app/home.css`. The page is ordinary document flow with free
+  scroll: no hero spring or scroll-snap; the only scroll-linked motion is the CSS
+  scroll-timeline set described in `site-docs/AGENTS.md`.
+- The hero art is three `ascii-jellyfish.tsx` instances, each inside
+  `OptionalEnhancement`, layered under the stage window: the centre bell rises above
+  the window's top edge and two tilted, non-interactive marks trail tentacles out of
+  its sides. They start after load + idle, so the hero H1 stays the LCP element,
+  and their static fallback is the CSS dot silhouette `.ascii-jellyfish__dots`. Both draw the logo's shape
   from `public/landing/lody-mark-mask.png`, the transparent colour logo (alpha =
   shape, luminance = glyph density). The mark rests dimmed and the pointer
   brightens nearby glyphs into the baked glow row; it stays monochrome, never the
@@ -73,7 +78,8 @@ and the product replica's recorded shape are in
 
 ## Product stage
 
-- The stage is a screenshot, not a replica: `home-experience.tsx` renders one
+- The stage is a screenshot, not a replica: `home-experience.tsx` renders, inside the
+  hero, one
   `<picture>` per theme from `lib/landing-showcase.ts` (AVIF with WebP fallback,
   1200 and 2400 px wide) for the page locale only. Both images are
   `loading="lazy"`, and CSS hides the other theme's picture, so a visitor fetches

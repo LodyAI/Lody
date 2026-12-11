@@ -13,7 +13,6 @@ export type TeamPermissionTier = {
 };
 
 export type TeamSectionCopy = {
-  eyebrow: string;
   title: string;
   body: string;
   docsLink: { href: string; label: string };
@@ -36,7 +35,6 @@ export function LandingTeamSection({
         <div className="home-split home-split--reverse">
           <div className="home-team__copy">
             <LandingSectionHead
-              eyebrow={copy.eyebrow}
               title={copy.title}
               titleId="home-team-title"
               body={copy.body}

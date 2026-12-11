@@ -222,7 +222,6 @@ export function LandingTeamReplica({
       {/* Window chrome bar */}
       <div className="team-rep__bar">
         <div className="team-rep__bar-left">
-          <span className="ui-traffic" aria-hidden="true" />
           <span className="team-rep__title">{data.chromeTitle}</span>
         </div>
 

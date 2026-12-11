@@ -13,7 +13,6 @@ const X_HREF = 'https://x.com/lody_ai';
 const DISCORD_HREF = 'https://discord.gg/E8mZtMu38s';
 
 export type CommunitySectionCopy = {
-  eyebrow: string;
   title: string;
   body: string;
   wallAriaLabel: string;
@@ -126,12 +125,7 @@ export function LandingCommunitySection({
     <section className="home-section home-community" aria-labelledby="home-community-title">
       <div className="home-shell">
         <div className="home-community__head">
-          <LandingSectionHead
-            eyebrow={copy.eyebrow}
-            title={copy.title}
-            titleId="home-community-title"
-            body={copy.body}
-          />
+          <LandingSectionHead title={copy.title} titleId="home-community-title" body={copy.body} />
 
           <div className="home-community__controls">
             <a

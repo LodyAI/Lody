@@ -199,8 +199,17 @@ function buildAtlas(color: string, dpr: number, glowAlpha: number) {
   return { canvas: atlas, cw, ch };
 }
 
-
-export function AsciiJellyfish({ className }: { className?: string }) {
+/**
+ * `interactive={false}` skips pointer tracking: the stage's tilted side marks are
+ * rotated by CSS, so their layout box no longer matches pointer coordinates.
+ */
+export function AsciiJellyfish({
+  className,
+  interactive = true,
+}: {
+  className?: string;
+  interactive?: boolean;
+}) {
   const hostRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
 
@@ -235,7 +244,8 @@ export function AsciiJellyfish({ className }: { className?: string }) {
       };
 
       const layout = () => {
-        const rect = host.getBoundingClientRect();
+        // Untransformed size: ancestors may rotate or scale this host.
+        const rect = { width: host.clientWidth, height: host.clientHeight };
         if (rect.width < 40 || rect.height < 40) return;
         dpr = Math.min(2, window.devicePixelRatio || 1);
         canvas.width = Math.round(rect.width * dpr);
@@ -393,8 +403,10 @@ export function AsciiJellyfish({ className }: { className?: string }) {
       });
       document.addEventListener('visibilitychange', sync);
       reducedMotion.addEventListener('change', sync);
-      host.addEventListener('pointermove', onPointerMove, { passive: true });
-      host.addEventListener('pointerleave', onPointerLeave);
+      if (interactive) {
+        host.addEventListener('pointermove', onPointerMove, { passive: true });
+        host.addEventListener('pointerleave', onPointerLeave);
+      }
 
       layout();
       host.dataset.ready = 'true';
@@ -425,7 +437,7 @@ export function AsciiJellyfish({ className }: { className?: string }) {
       cancelStart();
       teardown?.();
     };
-  }, []);
+  }, [interactive]);
 
   return (
     <div ref={hostRef} className={cn('ascii-jellyfish', className)} aria-hidden="true">

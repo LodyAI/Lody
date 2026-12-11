@@ -2,7 +2,6 @@ import { SiteAnchor } from '@site/components/site-anchor';
 import { LandingSectionHead } from './landing-section-head';
 
 export type SecuritySectionCopy = {
-  eyebrow: string;
   badge: string;
   title: string;
   body: string;
@@ -17,11 +16,6 @@ export type SecuritySectionCopy = {
     ledgerTitle: string;
     verified: string;
   };
-  pillars: readonly [
-    { title: string; body: string },
-    { title: string; body: string },
-    { title: string; body: string },
-  ];
 };
 
 function E2eeInspectorSlice({ labels }: { labels: SecuritySectionCopy['diagramLabels'] }) {
@@ -109,7 +103,6 @@ export function LandingSecuritySection({ copy }: { copy: SecuritySectionCopy }) 
           <div className="home-security__copy">
             <span className="home-status-pill">{copy.badge}</span>
             <LandingSectionHead
-              eyebrow={copy.eyebrow}
               title={copy.title}
               titleId="home-security-title"
               body={copy.body}
@@ -119,19 +112,10 @@ export function LandingSecuritySection({ copy }: { copy: SecuritySectionCopy }) 
               <SiteAnchor href={copy.ledgerLink.href}>{copy.ledgerLink.label}</SiteAnchor>
               <span aria-hidden="true">→</span>
             </p>
-            <ul className="home-list">
-              {copy.pillars.map((pillar) => (
-                <li className="home-list__item" key={pillar.title}>
-                  <span className="home-list__title">{pillar.title}</span>
-                  <span className="home-list__body">{pillar.body}</span>
-                </li>
-              ))}
-            </ul>
           </div>
 
           <figure className="home-panel" data-inview="">
             <div className="home-panel__bar" aria-hidden="true">
-              <span className="ui-traffic" />
               <span className="home-panel__title">{copy.diagramTitle}</span>
             </div>
             <E2eeInspectorSlice labels={copy.diagramLabels} />

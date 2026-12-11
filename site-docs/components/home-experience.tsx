@@ -1,13 +1,13 @@
 'use client';
 
 /**
- * The landing body: hero → single product screenshot → bespoke SVG/ASCII
- * capability sections → closing CTA.
+ * The landing body: hero (title, actions, and the workspace screenshot over
+ * layered ASCII jellyfish) → bespoke SVG/ASCII capability sections → closing CTA.
  *
  * Ordinary document flow with free scroll. Visual effects are CSS (dot grids,
- * seamless radial washes, in-view CSS-animated SVGs) plus one small Canvas2D
- * ASCII mark in the hero; there is no WebGL, no backdrop blur and no scripted
- * demo. Only the opening product stage uses a localized Storybook screenshot.
+ * in-view CSS-animated SVGs, motion-gated scroll timelines) plus three small
+ * Canvas2D ASCII marks in the hero; there is no WebGL, no backdrop blur and no
+ * scripted demo. Only the hero stage uses a localized Storybook screenshot.
  */
 
 import { useEffect, useRef } from 'react';
@@ -35,8 +35,8 @@ import { LandingSecuritySection, type SecuritySectionCopy } from './landing-secu
 import { LandingTeamSection, type TeamSectionCopy } from './landing-team-section';
 import { OptionalEnhancement } from './optional-enhancement';
 
-/** The stage spans the content column, at most 1200 CSS px. */
-const SHOWCASE_SIZES = '(min-width: 1305px) 1200px, 92vw';
+/** The hero window is at most 1120 CSS px wide. */
+const SHOWCASE_SIZES = '(min-width: 1273px) 1120px, 88vw';
 
 export type HeroCopy = LandingCopy['hero'];
 
@@ -55,8 +55,14 @@ function useInViewMarks(rootRef: React.RefObject<HTMLElement | null>) {
   }, [rootRef]);
 }
 
-/** The current locale's screenshot only; the other theme's copy stays hidden and unfetched. */
-function ProductStage({
+/**
+ * The opening stage: the workspace screenshot as the hero's centre, floating in
+ * a tonal "sea" panel. Three layered ASCII jellyfish sit under the window: the
+ * centre bell rises above its top edge and two tilted marks trail tentacles out
+ * of its left and right sides. Scrolling widens the panel to full bleed (CSS
+ * scroll timeline, motion-gated); the static state is the panel inset.
+ */
+function HeroStage({
   locale,
   copy,
 }: {
@@ -68,12 +74,24 @@ function ProductStage({
   };
 }) {
   return (
-    <section className="home-stage" aria-labelledby="home-stage-title">
-      <div className="home-shell">
-        <div className="home-stage__bar">
-          <p className="home-label" id="home-stage-title">
-            {copy.productDemo}
-          </p>
+    <div className="home-stage" aria-label={copy.productDemo} role="group">
+      <div className="home-stage__sea">
+        <div className="home-stage__jellies" data-inview="">
+          <span className="home-stage__jelly home-stage__jelly--left">
+            <OptionalEnhancement fallback={<span className="ascii-jellyfish__dots" />}>
+              <AsciiJellyfish interactive={false} />
+            </OptionalEnhancement>
+          </span>
+          <span className="home-stage__jelly home-stage__jelly--right">
+            <OptionalEnhancement fallback={<span className="ascii-jellyfish__dots" />}>
+              <AsciiJellyfish interactive={false} />
+            </OptionalEnhancement>
+          </span>
+          <span className="home-stage__jelly home-stage__jelly--center">
+            <OptionalEnhancement fallback={<span className="ascii-jellyfish__dots" />}>
+              <AsciiJellyfish />
+            </OptionalEnhancement>
+          </span>
         </div>
         <div className="home-stage__frame">
           <div className="home-stage__viewport">
@@ -98,18 +116,15 @@ function ProductStage({
             ))}
           </div>
         </div>
-        <ol className="home-stage__legend">
+        <ul className="home-stage__legend">
           {copy.legend.map((item) => (
             <li className="home-stage__legend-item" key={item.code}>
-              <span className="home-stage__legend-copy">
-                <span className="home-stage__legend-label">{item.label}</span>
-                <span className="home-stage__legend-detail">{item.detail}</span>
-              </span>
+              {item.label}
             </li>
           ))}
-        </ol>
+        </ul>
       </div>
-    </section>
+    </div>
   );
 }
 
@@ -147,39 +162,29 @@ export function HomeExperience({
     <main id="main-content" ref={mainRef} className="home-main">
       <section className="home-hero" aria-labelledby="home-hero-title">
         <div className="home-hero__field" aria-hidden="true" />
-        <div className="home-shell home-hero__inner">
-          <div className="home-hero__copy">
-            <p className="home-hero__eyebrow">{hero.eyebrow}</p>
-            <h1 className="home-hero__title" id="home-hero-title">
-              {hero.prefix}
-              {hero.suffix ? (
-                <>
-                  <br />
-                  <span className="home-hero__title-muted">{hero.suffix}</span>
-                </>
-              ) : null}
-            </h1>
-            <p className="home-hero__lead">{hero.lead}</p>
-            <LandingHeroDownload
-              copy={{
-                secondary: hero.secondary,
-                secondaryHref: hero.secondaryHref,
-                secondaryExternal: hero.secondaryExternal,
-                labels: hero.labels,
-                otherDownloads: hero.otherDownloads,
-                otherDownloadsHref: hero.otherDownloadsHref,
-              }}
-            />
-          </div>
-          <div className="home-hero__art" data-inview="">
-            <OptionalEnhancement fallback={<span className="ascii-jellyfish__dots" />}>
-              <AsciiJellyfish />
-            </OptionalEnhancement>
-          </div>
+        <div className="home-shell home-hero__copy">
+          <h1 className="home-hero__title" id="home-hero-title">
+            {hero.prefix}
+            {hero.suffix ? (
+              <>
+                <br />
+                <span className="home-hero__title-muted">{hero.suffix}</span>
+              </>
+            ) : null}
+          </h1>
+          <LandingHeroDownload
+            copy={{
+              secondary: hero.secondary,
+              secondaryHref: hero.secondaryHref,
+              secondaryExternal: hero.secondaryExternal,
+              labels: hero.labels,
+              otherDownloads: hero.otherDownloads,
+              otherDownloadsHref: hero.otherDownloadsHref,
+            }}
+          />
         </div>
+        <HeroStage locale={locale} copy={stage} />
       </section>
-
-      <ProductStage locale={locale} copy={stage} />
 
       <LandingMobileSection locale={locale} copy={mobile} />
       <LandingCommunitySection locale={locale} copy={community} />

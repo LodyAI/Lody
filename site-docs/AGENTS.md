@@ -29,13 +29,19 @@ tuning shortcut are in [`README.md`](README.md).
   tactile product UI slices, and clean border-color hover feedback without
   pointer-tracked radial glow (`app/site-theme.css`). History: [monochrome landing note](../.agents/notes/implemented/feature/2026-11-30-monochrome-ascii-landing.md).
 - Marketing pages must not use WebGL, `backdrop-filter` or `filter: blur`. The
-  only animated canvas is the hero's Canvas2D ASCII mark, which runs only while
-  on screen in a visible tab and draws one still frame under reduced motion.
+  only animated canvases are the hero's three layered Canvas2D ASCII marks, which
+  run only while on screen in a visible tab and draw one still frame under
+  reduced motion.
   Decorative CSS motion runs only under `[data-inview='true']` and
   `prefers-reduced-motion: no-preference`. The mobile showcase banner and the
   community voices wall may glide under those gates when hover/focus pause and
-  manual pause/control buttons are present; avoid unpausable marquees or
-  scroll-scrubbed content.
+  manual pause/control buttons are present; avoid unpausable marquees. Scroll-linked
+  motion is limited to CSS scroll timelines on transform, opacity and `clip-path`
+  (the hero stage opening and section product surfaces scaling in), gated by
+  `@supports (animation-timeline: scroll())` and `prefers-reduced-motion:
+no-preference`; each animation must start at the element's static geometry.
+- Product UI slices on marketing pages carry no macOS-style window controls
+  (traffic-light dots); a panel bar holds only its title and real controls.
 - Pricing / download / changelog use `marketing-shell` (`app/marketing-shell.css`):
   solid `--mkt-panel-*` surfaces on `--landing-bg` with a static dot field under
   the header. Nightly tints the same tokens slate-lavender in `app/download.css`.

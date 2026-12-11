@@ -36,7 +36,10 @@ function getEndpoint(): string | null {
   );
 }
 
-async function fetchPublicPromo(endpoint: string, bypassCache = false): Promise<CachedState | null> {
+async function fetchPublicPromo(
+  endpoint: string,
+  bypassCache = false
+): Promise<CachedState | null> {
   if (inflight && (!bypassCache || inflightBypassCache)) return inflight;
   lastAttemptAtMs = Date.now();
   inflightBypassCache = bypassCache;

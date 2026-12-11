@@ -52,17 +52,6 @@
 
 /* ---- Shared editorial typography ---------------------------------------------- */
 
-.home-label {
-  display: inline-flex;
-  align-items: center;
-  margin: 0;
-  color: hsl(var(--landing-ink-muted));
-  font-family: var(--site-sans);
-  font-size: 0.82rem;
-  font-weight: 560;
-  letter-spacing: -0.005em;
-}
-
 .home-head {
   display: flex;
   flex-direction: column;
@@ -288,82 +277,53 @@
 
 /* ---- Hero --------------------------------------------------------------------- */
 
+/* Title and actions sit centred above the workspace; the screenshot is the hero's
+   core. Three layered ASCII jellyfish live under the window inside a tonal
+   "sea" panel. Static geometry here is the scroll-start state of the motion in
+   home.css, so first paint and the deferred sheet agree. */
+
 .home-hero {
   position: relative;
-  padding: calc(64px + clamp(3.5rem, 9vh, 6.5rem)) 0 clamp(3rem, 8vh, 5.5rem);
+  padding: calc(64px + clamp(3rem, 8vh, 5.5rem)) 0 clamp(1.5rem, 4vh, 3rem);
 }
 
 .home:has(.landing-promo-banner) .home-hero {
-  padding-top: calc(98px + clamp(3.5rem, 9vh, 6.5rem));
+  padding-top: calc(98px + clamp(3rem, 8vh, 5.5rem));
 }
 
 .home-hero__field {
   position: absolute;
-  inset: 0;
+  inset: 0 0 auto;
+  height: min(90vh, 760px);
   z-index: 0;
   pointer-events: none;
-  background-image:
-    radial-gradient(
-      closest-side,
-      hsl(var(--landing-glow) / calc(var(--landing-glow-strength) * 0.8)),
-      transparent
-    ),
-    radial-gradient(
-      circle,
-      hsl(var(--landing-dot) / var(--landing-dot-alpha)) 0.9px,
-      transparent 1.25px
-    );
-  background-position:
-    right 4% top 42%,
-    0 0;
-  background-repeat: no-repeat, repeat;
-  background-size:
-    min(70vw, 820px) min(70vw, 820px),
-    18px 18px;
-  mask-image: radial-gradient(ellipse 70% 75% at 70% 42%, black 10%, transparent 72%);
-}
-
-.home-hero__inner {
-  position: relative;
-  z-index: 1;
-  display: grid;
-  grid-template-columns: minmax(0, 1.12fr) minmax(0, 0.88fr);
-  align-items: center;
-  gap: clamp(2rem, 5vw, 4.5rem);
+  background-image: radial-gradient(
+    circle,
+    hsl(var(--landing-dot) / var(--landing-dot-alpha)) 0.9px,
+    transparent 1.25px
+  );
+  background-size: 18px 18px;
+  mask-image: radial-gradient(ellipse 60% 70% at 50% 20%, black 10%, transparent 72%);
 }
 
 .home-hero__copy {
+  position: relative;
+  z-index: 2;
   display: flex;
   flex-direction: column;
-  align-items: flex-start;
-}
-
-.home-hero__eyebrow {
-  display: inline-flex;
   align-items: center;
-  gap: 0.5rem;
-  margin: 0 0 1.5rem;
-  padding: 0.32rem 0.78rem;
-  border: 1px solid hsl(var(--landing-border));
-  border-radius: 999px;
-  background: hsl(var(--landing-surface-1));
-  color: hsl(var(--landing-ink-muted));
-  font-family: var(--site-sans);
-  font-size: 0.8rem;
-  font-weight: 500;
-  letter-spacing: -0.01em;
-  box-shadow: var(--landing-shadow-button);
+  text-align: center;
 }
 
 .home-hero__title {
-  max-width: 17ch;
-  margin: 0;
+  max-width: 20ch;
+  margin: 0 0 2.25rem;
   color: hsl(var(--landing-ink));
   font-family: var(--site-sans);
-  font-size: clamp(2.5rem, 5vw, 4.15rem);
-  font-weight: 620;
-  letter-spacing: -0.038em;
-  line-height: 1.05;
+  font-size: clamp(2.15rem, 5.6vw, 4.6rem);
+  font-weight: 640;
+  letter-spacing: -0.042em;
+  line-height: 1.02;
   text-wrap: balance;
 }
 
@@ -371,21 +331,134 @@
   color: hsl(var(--landing-ink-muted));
 }
 
-.home-hero__lead {
-  max-width: 34rem;
-  margin: 1.4rem 0 2.1rem;
-  color: hsl(var(--landing-ink-muted));
-  font-size: clamp(1rem, 1.35vw, 1.15rem);
-  line-height: 1.64;
-  text-wrap: pretty;
+.home-hero__copy .home-actions,
+.home-hero__copy .home-links {
+  justify-content: center;
 }
 
-.home-hero__art {
+/* ---- Hero stage: sea panel, jellyfish, window --------------------------------- */
+
+.home-stage {
+  --stage-window: min(1120px, 88vw);
+  --stage-inset: max(12px, calc((100vw - var(--stage-window)) / 2 - clamp(16px, 4vw, 72px)));
+  --stage-bell: clamp(96px, 13vw, 176px);
   position: relative;
-  justify-self: end;
-  width: 100%;
-  max-width: 500px;
+  z-index: 1;
+  margin-top: clamp(1.25rem, 3vh, 2.5rem);
+}
+
+.home-stage__sea {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  padding: var(--stage-bell) 0 clamp(2rem, 4vw, 3.25rem);
+  background-color: hsl(var(--landing-surface-2));
+  background-image: radial-gradient(
+    circle,
+    hsl(var(--landing-dot) / calc(var(--landing-dot-alpha) * 1.4)) 0.9px,
+    transparent 1.25px
+  );
+  background-size: 14px 14px;
+  clip-path: inset(0 var(--stage-inset) round 32px);
+}
+
+html.dark .home-stage__sea {
+  background-color: hsl(var(--landing-surface-1));
+}
+
+.home-stage__jellies {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+}
+
+.home-stage__jelly {
+  position: absolute;
+  display: block;
   aspect-ratio: 1 / 1.04;
+  color: hsl(var(--landing-ink));
+}
+
+/* Bell rises above the window's top centre; the body hides behind it. */
+.home-stage__jelly--center {
+  top: calc(var(--stage-bell) * 0.12);
+  left: 50%;
+  width: calc(var(--stage-window) * 0.42);
+  translate: -50% 0;
+}
+
+/* Tilted marks whose bells hide behind the window's lower corners so only the
+   tentacles trail out of its left and right edges. */
+.home-stage__jelly--left,
+.home-stage__jelly--right {
+  top: calc(var(--stage-bell) + var(--stage-window) * 0.24);
+  width: calc(var(--stage-window) * 0.34);
+  opacity: 0.8;
+}
+
+.home-stage__jelly--left {
+  left: calc(50% - var(--stage-window) / 2 - var(--stage-window) * 0.19);
+  rotate: 74deg;
+}
+
+.home-stage__jelly--right {
+  right: calc(50% - var(--stage-window) / 2 - var(--stage-window) * 0.19);
+  rotate: -74deg;
+}
+
+.home-stage__frame {
+  position: relative;
+  z-index: 1;
+  width: var(--stage-window);
+  margin: 0 auto;
+  padding: 6px;
+  border: 1px solid hsl(var(--landing-border));
+  border-radius: 22px;
+  background: hsl(var(--landing-surface-1));
+  box-shadow: var(--landing-shadow);
+  transform-origin: 50% 0;
+}
+
+html.dark .home-stage__frame {
+  box-shadow:
+    inset 0 1px 0 hsl(0 0% 100% / 0.06),
+    var(--landing-shadow);
+}
+
+.home-stage__viewport {
+  position: relative;
+  aspect-ratio: 1440 / 900;
+  overflow: hidden;
+  border: 1px solid hsl(var(--landing-border));
+  border-radius: 16px;
+  background: hsl(var(--landing-surface-1));
+}
+
+.home-stage__shot img {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.dark .home-stage__shot--light,
+html:not(.dark) .home-stage__shot--dark {
+  display: none;
+}
+
+.home-stage__legend {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 0.6rem 2.75rem;
+  margin: clamp(1.5rem, 3vw, 2.25rem) 0 0;
+  padding: 0 1rem;
+  list-style: none;
+  color: hsl(var(--landing-ink-muted));
+  font-size: 0.92rem;
+  font-weight: 500;
+  letter-spacing: -0.012em;
 }
 
 /* ASCII mark: CSS dot silhouette first, canvas fades in over it. */
@@ -423,111 +496,122 @@
   opacity: 0;
 }
 
-@media (max-width: 900px) {
-  .home-hero__inner {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
-  .home-hero__art {
-    order: -1;
-    justify-self: center;
-    max-width: min(240px, 60vw);
-  }
-
-  .home-hero__field {
-    mask-image: radial-gradient(ellipse 80% 45% at 50% 22%, black 10%, transparent 72%);
-    background-position:
-      center top 5%,
-      0 0;
-  }
-}
-
-/* ---- Product stage (the single screenshot on the page) ------------------------ */
-
-.home-stage {
-  position: relative;
-  padding: clamp(1rem, 3vh, 2rem) 0 clamp(6.75rem, 15vh, 10.5rem);
-}
-
-.home-stage__bar {
-  display: flex;
-  align-items: center;
-  margin-bottom: 1rem;
-}
-
-.home-stage__frame {
-  position: relative;
-  padding: 6px;
-  border: 1px solid hsl(var(--landing-border));
-  border-radius: 22px;
-  background: hsl(var(--landing-surface-1));
-  box-shadow: var(--landing-shadow);
-}
-
-html.dark .home-stage__frame {
-  box-shadow:
-    inset 0 1px 0 hsl(0 0% 100% / 0.06),
-    var(--landing-shadow);
-}
-
-.home-stage__viewport {
-  position: relative;
-  aspect-ratio: 1440 / 900;
-  overflow: hidden;
-  border: 1px solid hsl(var(--landing-border));
-  border-radius: 16px;
-}
-
-.home-stage__shot img {
-  display: block;
-  width: 100%;
-  height: 100%;
-}
-
-.dark .home-stage__shot--light,
-html:not(.dark) .home-stage__shot--dark {
-  display: none;
-}
-
-.home-stage__legend {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 1.25rem 2.5rem;
-  margin: 1.75rem 0 0;
-  padding: 0 0.35rem;
-  list-style: none;
-}
-
-.home-stage__legend-copy {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 0.28rem;
-  text-align: center;
-}
-
-.home-stage__legend-label {
-  color: hsl(var(--landing-ink));
-  font-size: 0.92rem;
-  font-weight: 600;
-  letter-spacing: -0.012em;
-  line-height: 1.35;
-}
-
-.home-stage__legend-detail {
-  color: hsl(var(--landing-ink-muted));
-  font-size: 0.85rem;
-  line-height: 1.55;
-}
-
 @media (max-width: 760px) {
-  .home-stage__legend {
-    grid-template-columns: minmax(0, 1fr);
+  .home-stage {
+    --stage-inset: 0px;
+    --stage-bell: 92px;
   }
 
-  .home-stage__legend-copy {
-    align-items: flex-start;
-    text-align: left;
+  .home-stage__sea {
+    clip-path: none;
+  }
+
+  .home-stage__jelly--center {
+    width: min(260px, 60vw);
+  }
+
+  .home-stage__jelly--left,
+  .home-stage__jelly--right {
+    display: none;
+  }
+
+  .home-stage__frame {
+    padding: 4px;
+    border-radius: 14px;
+  }
+
+  .home-stage__viewport {
+    border-radius: 10px;
+  }
+}
+
+/* Scroll immersion: over the first screen of scrolling the sea panel opens to
+   full bleed, the window grows slightly, and the jellyfish drift slower than
+   the page; later product surfaces scale up as they enter. Each animation starts at the static geometry above, so browsers
+   without scroll timelines and reduced-motion visitors see the inset panel. */
+@supports (animation-timeline: scroll()) {
+  @media (prefers-reduced-motion: no-preference) and (min-width: 761px) {
+    .home-stage__sea {
+      animation: home-sea-open linear both;
+      animation-timeline: scroll(root);
+      animation-range: 0 70vh;
+    }
+
+    .home-stage__frame {
+      animation: home-window-rise linear both;
+      animation-timeline: scroll(root);
+      animation-range: 0 70vh;
+    }
+
+    .home-stage__jellies {
+      animation: home-jellies-drift linear both;
+      animation-timeline: scroll(root);
+      animation-range: 0 110vh;
+    }
+
+    .home-hero__copy {
+      animation: home-copy-recede linear both;
+      animation-timeline: scroll(root);
+      animation-range: 0 50vh;
+    }
+
+    /* Each section's product surface grows into place as it scrolls in. */
+    .home-section .home-panel,
+    .home-sync__stage,
+    .home-mobile__banner {
+      animation: home-surface-arrive linear both;
+      animation-timeline: view();
+      animation-range: entry 0% entry 85%;
+    }
+  }
+}
+
+@keyframes home-surface-arrive {
+  from {
+    opacity: 0.35;
+    transform: translateY(6vh) scale(0.9);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes home-sea-open {
+  from {
+    clip-path: inset(0 var(--stage-inset) round 32px);
+  }
+  to {
+    clip-path: inset(0 0 round 0);
+  }
+}
+
+@keyframes home-window-rise {
+  from {
+    transform: scale(1);
+  }
+  to {
+    transform: scale(1.045);
+  }
+}
+
+@keyframes home-jellies-drift {
+  from {
+    transform: translateY(0);
+  }
+  to {
+    transform: translateY(18vh);
+  }
+}
+
+@keyframes home-copy-recede {
+  from {
+    opacity: 1;
+    transform: translateY(0);
+  }
+  to {
+    opacity: 0.25;
+    transform: translateY(-6vh);
   }
 }
 
@@ -560,10 +644,6 @@ html:not(.dark) .home-stage__shot--dark {
 }
 
 @media (max-width: 760px) {
-  .home-stage {
-    padding-bottom: 4.25rem;
-  }
-
   .home-section {
     padding: 4.5rem 0;
   }
@@ -682,47 +762,7 @@ html.dark .home-showcase-surface {
   padding-inline: 0.04rem;
 }
 
-/* ---- Clean typographic lists (zero serial numbers) ---------------------------- */
-
-.home-list {
-  display: flex;
-  flex-direction: column;
-  gap: 1.45rem;
-  margin: 2.35rem 0 0;
-  padding: 0;
-  list-style: none;
-}
-
-.home-list__item {
-  display: flex;
-  flex-direction: column;
-  gap: 0.3rem;
-  padding: 0;
-}
-
-.home-list__title {
-  color: hsl(var(--landing-ink));
-  font-size: 0.94rem;
-  font-weight: 600;
-  letter-spacing: -0.012em;
-  line-height: 1.45;
-}
-
-.home-list__body {
-  color: hsl(var(--landing-ink-muted));
-  font-size: 0.89rem;
-  line-height: 1.58;
-}
-
 /* ---- Shared Tactile Product UI Slice Primitives ------------------------------- */
-
-.ui-traffic {
-  width: 40px;
-  height: 10px;
-  flex-shrink: 0;
-  background: radial-gradient(circle, hsl(var(--landing-ink-faint) / 0.45) 4px, transparent 4.5px) 0
-    50% / 14px 10px repeat-x;
-}
 
 .ui-mono-label {
   font-family: var(--site-mono);
@@ -862,11 +902,6 @@ html.dark .home-showcase-surface {
 }
 
 /* ---- Native iOS & Android QR Dock & Real-Device Showcase --------------------- */
-
-.home-mobile .home-list {
-  gap: 1.25rem;
-  margin-top: 1.85rem;
-}
 
 .home-mobile__qr {
   display: flex;
@@ -1995,48 +2030,6 @@ html.dark .home-sync__panel {
 .home-sync__cmd-prompt {
   color: hsl(var(--landing-ink-faint));
   user-select: none;
-}
-
-.home-sync__pillars {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 1.5rem clamp(1.5rem, 3vw, 2.25rem);
-  width: 100%;
-  max-width: 46rem;
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
-
-.home-sync__pillar {
-  display: flex;
-  flex-direction: column;
-  gap: 0.4rem;
-  min-width: 0;
-}
-
-.home-sync__pillar-title {
-  margin: 0;
-  color: hsl(var(--landing-ink));
-  font-size: 0.95rem;
-  font-weight: 600;
-  letter-spacing: -0.014em;
-  line-height: 1.4;
-}
-
-.home-sync__pillar-body {
-  margin: 0;
-  color: hsl(var(--landing-ink-muted));
-  font-size: 0.885rem;
-  line-height: 1.62;
-  text-wrap: pretty;
-}
-
-@media (max-width: 760px) {
-  .home-sync__pillars {
-    grid-template-columns: minmax(0, 1fr);
-    gap: 1.35rem;
-  }
 }
 
 /* ---- Daily Notes Interactive Today Replica ------------------------------------ */

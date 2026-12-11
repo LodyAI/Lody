@@ -409,7 +409,6 @@ export function LandingRolesReplica({ locale }: { locale: ShowcaseLocale }) {
       {/* Minimal Lody chrome bar */}
       <div className="roles-chat__bar">
         <div className="roles-chat__bar-left">
-          <span className="ui-traffic" aria-hidden="true" />
           <span className="roles-chat__title">{data.chromeTitle}</span>
         </div>
 

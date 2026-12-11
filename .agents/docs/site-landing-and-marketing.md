@@ -42,6 +42,13 @@ hidden tabs and under reduced motion (one still frame), and the atlas is rebuilt
 when the theme class changes. The CSS dot fallback and the CTA mark use the same
 file as a mask.
 
+The hero stacks three instances under the stage window. The centre one is sized so
+its bell clears the window's top edge; the side two are rotated by CSS and skip
+pointer tracking, and every instance sizes its grid from `clientWidth` /
+`clientHeight` so ancestor rotation or the scroll-timeline scale does not distort
+it. Three loops at 14 fps blit only their masks' bounding boxes, and all stop off
+screen.
+
 The whole page, the mark included, stays monochrome. Three colour treatments
 were tried and rejected by the owner: a site-wide teal accent (section numbers,
 card hover glow), hover glyphs tinted with the logo's colour at each spot, and a
@@ -60,8 +67,9 @@ locale. `pnpm --filter @lody/site-docs capture:showcase` writes AVIF and WebP at
 1200 and 2400 px; each is roughly 40–140 KB. The page references only its own
 locale's files, both themes are `loading="lazy"` and CSS (inlined in the
 first-paint sheet) hides the inactive one, so a visitor downloads one image.
-Because the stage sits right under the hero, Chromium's lazy-load distance
-usually fetches it soon after load rather than on scroll. See the
+Because the stage is part of the first screen, Chromium fetches it right after
+load even though it stays `loading="lazy"` (the attribute is what keeps the
+inactive theme unfetched). See the
 [monochrome landing note](../notes/implemented/feature/2026-11-30-monochrome-ascii-landing.md).
 
 ## Why pricing carries no clock

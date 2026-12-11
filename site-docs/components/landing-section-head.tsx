@@ -1,9 +1,8 @@
 import type { ReactNode } from 'react';
 import { SiteAnchor } from '@site/components/site-anchor';
 
-/** Shared landing section heading: quiet sans eyebrow, display title, body, optional docs link. */
+/** Shared landing section heading: display title, one-line body, optional docs link. */
 export function LandingSectionHead({
-  eyebrow,
   title,
   titleId,
   body,
@@ -12,7 +11,6 @@ export function LandingSectionHead({
   children,
 }: {
   index?: string;
-  eyebrow?: string;
   title: string;
   titleId: string;
   body: string;
@@ -22,7 +20,6 @@ export function LandingSectionHead({
 }) {
   return (
     <header className={align === 'center' ? 'home-head home-head--center' : 'home-head'}>
-      {eyebrow ? <p className="home-label">{eyebrow}</p> : null}
       <h2 className="home-h2" id={titleId}>
         {title}
       </h2>
