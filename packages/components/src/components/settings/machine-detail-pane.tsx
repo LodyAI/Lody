@@ -16,8 +16,11 @@ import {
 import { MachineIdentityRestore } from './machine-identity-restore';
 import { workspaceContentModeAtom } from '@/atoms/workspace-content-mode';
 import { useWorkspaceFeature } from '@/hooks/use-workspace-feature';
-import { WorkspaceFeatureNotice } from '@/components/workspace-feature-notice';
-import { localMachineIdAtom } from '@/atoms/local-probe';
+import { useAgentManagementReason } from '@/hooks/use-agent-management-reason';
+import {
+  WorkspaceFeatureNotice,
+  WorkspaceFeatureReasonNotice,
+} from '@/components/workspace-feature-notice';
 import { text as uiText } from '@lody/ui/tokens/scales.stylex';
 import { useMemo, useRef, useState, type ReactNode } from 'react';
 import { useAtomValue } from 'jotai';
@@ -130,6 +133,15 @@ const styles = stylex.create({
     color: colors.secondaryLabel,
   },
   wallGlyph: { width: '14px', height: '14px' },
+  readOnlyAgents: { margin: 0, padding: 0, paddingInline: space[3], listStyle: 'none' },
+  readOnlyAgent: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: space[2],
+    minWidth: 0,
+    paddingBlock: space[2],
+    overflowWrap: 'anywhere',
+  },
   icon12: { width: '12px', height: '12px', flexShrink: 0 },
   icon14: { width: '14px', height: '14px', flexShrink: 0 },
   /** A glyph in a box that sizes it — a menu row's leading box, a badge's. */
@@ -329,10 +341,12 @@ const styles = stylex.create({
 
 export type MachineProvidersSectionProps = {
   machine: MachineViewMeta;
+  /** Names who can manage the machine's Agents when this account cannot. */
+  ownerName?: string | null;
   configs: AgentConfigMeta[];
   setups?: ProviderSetupTask[];
   onAddConfig: () => void;
-  onEditConfig: (config: AgentConfigMeta) => void;
+  onEditConfig: (config: AgentConfigMeta) => void | Promise<void>;
   onDeleteConfig?: (config: AgentConfigMeta) => Promise<void>;
   onRefreshConfig?: ProviderRefreshHandler;
   onRetrySetup?: (setup: ProviderSetupTask) => Promise<void>;
@@ -496,7 +510,7 @@ export type MachineDetailPaneProps = {
   onDelete: (machine: MachineViewMeta) => Promise<void>;
   onSharedWithTeamChange?: (machineId: MachineId, sharedWithTeam: boolean) => Promise<void>;
   onAddConfig: () => void;
-  onEditConfig: (config: AgentConfigMeta) => void;
+  onEditConfig: (config: AgentConfigMeta) => void | Promise<void>;
   onDeleteConfig?: (config: AgentConfigMeta) => Promise<void>;
   onRefreshConfig?: ProviderRefreshHandler;
   onRetrySetup?: (setup: ProviderSetupTask) => Promise<void>;
@@ -1952,12 +1966,29 @@ function AvailableProviders({
 }
 
 export function MachineProvidersSection(props: MachineProvidersSectionProps) {
-  const allowed = useWorkspaceFeature('rpc');
-  const localMachineId = useAtomValue(localMachineIdAtom);
-  return allowed || props.machine.id === localMachineId ? (
-    <SupportedMachineProvidersSection {...props} />
-  ) : (
-    <WorkspaceFeatureNotice feature="rpc" />
+  const reason = useAgentManagementReason(props.machine, props.ownerName);
+  if (!reason) return <SupportedMachineProvidersSection {...props} />;
+  return (
+    <>
+      <WorkspaceFeatureReasonNotice reason={reason} />
+      {props.configs.length > 0 ? (
+        <ul {...stylex.props(styles.readOnlyAgents)}>
+          {props.configs.map((config) => (
+            <li key={config.id} {...stylex.props(styles.readOnlyAgent)}>
+              <span {...stylex.props(styles.wallMark)}>
+                <AgentIcon
+                  cliType={config.cliType}
+                  agentType={config.agentType}
+                  brandId={config.brandId}
+                  className={stylex.props(styles.wallGlyph).className}
+                />
+              </span>
+              {config.name}
+            </li>
+          ))}
+        </ul>
+      ) : null}
+    </>
   );
 }
 

@@ -229,7 +229,7 @@ it('keeps encrypted Code Collab available while its runtime is starting', async 
 });
 
 it.each([false, true])(
-  'keeps unsupported remote provider controls fenced despite signed RPC support (%s)',
+  "keeps another owner's remote provider controls fenced despite signed RPC support (%s)",
   async (protectedRpcAvailable) => {
     const store = encryptedStore();
     store.set(runtimeAtom, {
@@ -241,18 +241,21 @@ it.each([false, true])(
     } as unknown as WorkspaceRuntime);
     store.set(localProbeResultAtom, { ok: true, machineId: 'local' });
     const machine = { id: 'remote', name: 'Remote machine' };
+    const config = { id: 'agent', machineId: 'remote', name: 'Release helper', env: {} };
     await act(async () =>
       root.render(
         <Provider store={store}>
           <MachineDetailPane {...({ machine, isLocal: false } as never)} />
-          <MachineProvidersSection {...({ machine } as never)} />
+          <MachineProvidersSection {...({ machine, configs: [config] } as never)} />
         </Provider>
       )
     );
     const notices = [...container.querySelectorAll('[role="status"]')];
-    expect(notices.map((item) => item.textContent)).toEqual(
-      Array(2).fill('Encrypted workspaces do not yet support remote machine operations.')
-    );
+    expect(notices.map((item) => item.textContent)).toEqual([
+      'Encrypted workspaces do not yet support remote machine operations.',
+      'Only the owner of Remote machine can add or change its Agents. Ask them, or use a machine of your own.',
+    ]);
+    expect(container.querySelector('li')?.textContent).toBe('Release helper');
     expect(container.querySelector('button')).toBeNull();
   }
 );

@@ -105,6 +105,7 @@ export const E2EE_RPC_POLICIES = {
   'session/preview-revoke': { lane: 'write', scope: 'session' },
   'session/preview-status': { lane: 'write', scope: 'session' },
   'machine/acp-interaction': machineWrite,
+  'machine/agent-config': machineWrite,
   'sorbet/credentials-list': machineWrite,
   'sorbet/credentials-logout': machineWrite,
   'sorbet/providers-list': machineWrite,

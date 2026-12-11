@@ -16,12 +16,14 @@ import { workspaceSupports } from '@lody/shared/workspace-streams-content';
 import type { CliE2eeWorkspaceLegacy } from './e2ee/workspace-legacy';
 import type { AuthorityStamp } from './e2ee/authority-clock';
 import { LoroDocumentManager } from '@/lib/loro/doc';
+import { MachineAgentStore } from '@/lib/machine-agent-store';
 import { MachineRuntime } from '@/lib/machine-runtime';
 import { createSorbetCredentialsHandler } from '@/lib/sorbet-credentials';
 import { startSorbetStoreMirrorLoop, type SorbetStoreMirrorLoop } from '@/lib/sorbet-store-mirror';
 import { Logger } from '@/utils/logger';
 import {
   getServerNow,
+  type AgentConfigId,
   CliType,
   getScheduleRoomId,
   getSessionRoomId,
@@ -412,6 +414,17 @@ export class Lody {
       await e2ee?.close();
       throw error;
     });
+    if (e2ee) {
+      const { join } = await import('node:path');
+      const agentStore = new MachineAgentStore({
+        file: join(e2ee.repositoryDirectory, 'agent-configs.json'),
+        machineId: options.machineId,
+        now: getServerNow,
+      });
+      if (agentStore.damaged)
+        options.logger.error('[agent-config] The Agent file is damaged; no Agent can run here');
+      manager.attachMachineAgentStore(agentStore);
+    }
     const lody = new Lody(options, manager, encryptedExecution);
     if (e2ee?.tokens ?? options.cloudPort.streamsTokens) {
       manager.enableRoostCloudHistory(options.machineId);
@@ -801,7 +814,9 @@ export class Lody {
   }
 
   private async ensureBuiltinAgentConfigs(cliTypes: CliType[]): Promise<boolean> {
-    if (cliTypes.length === 0) {
+    const agentStore = this.documentManager.getMachineAgentStore();
+    if (agentStore?.migrated) await this.documentManager.removeImportedAgentRecords();
+    if (agentStore?.damaged || (cliTypes.length === 0 && agentStore?.migrated !== false)) {
       return true;
     }
     const syncedMachineFlock = await this.documentManager.syncMachineFlockDoc(this.machineId, {
@@ -812,6 +827,11 @@ export class Lody {
         `[agent-config] Machine Flock sync is not complete for workspace ${this.workspaceId} machine ${this.machineId}; skipping builtin agent registration for this attempt`
       );
       return false;
+    }
+
+    if (agentStore && !agentStore.migrated) {
+      const kept = await this.documentManager.migrateMachineAgents(cliTypes);
+      void this.refreshMigratedAgents(kept);
     }
 
     // "Not in the list" cannot tell "never created" from "just removed by the user".
@@ -860,8 +880,16 @@ export class Lody {
     return completed;
   }
 
+  private async refreshMigratedAgents(configIds: readonly AgentConfigId[]): Promise<void> {
+    for (const configId of configIds) {
+      if (this.cleanedUp) return;
+      await this.runtime.getMessageHandler()?.refreshMachineAgentCapabilities(configId);
+    }
+  }
+
   private scheduleBuiltinAgentConfigRetry(cliTypes: CliType[]): void {
-    if (cliTypes.length === 0 || this.cleanedUp) {
+    const agentStore = this.documentManager.getMachineAgentStore();
+    if ((cliTypes.length === 0 && agentStore?.migrated !== false) || this.cleanedUp) {
       return;
     }
 

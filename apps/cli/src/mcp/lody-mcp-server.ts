@@ -151,6 +151,7 @@ import {
 } from '@/lib/command-runtime';
 import { FlockSyncUnavailableError } from '@/lib/loro/flock-sync-errors';
 import { listMergedAgentConfigs } from '@/lib/agent-config-machine-flock';
+import { openMachineAgentRows } from '@/lib/machine-agent-rows';
 import {
   bindAgentRoleCreateOptions,
   composeAgentRolePrompt,
@@ -3788,7 +3789,7 @@ const readMachineAcpCapabilities = async (
   workspaceId: WorkspaceId,
   machineId: MachineId
 ): Promise<Record<string, AcpCapabilityCacheEntry>> => {
-  const handle = await manager.repo.openFlockDoc(getMachineFlockDocId(workspaceId, machineId));
+  const handle = await openMachineAgentRows(manager.repo, workspaceId, machineId);
   return getMachineFlockAcpCapabilities(
     readMachineFlockRowsFromFlock(handle.flock, {
       families: ACP_CAPABILITY_ROW_FAMILIES,

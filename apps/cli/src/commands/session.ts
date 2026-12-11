@@ -204,6 +204,7 @@ import {
 import { readMachineLocalProjects } from '@/lib/local-project-meta';
 import { getSessionCommandEnvironment } from '@/lib/session-command-environment';
 import { listMergedAgentConfigs } from '@/lib/agent-config-machine-flock';
+import { openMachineAgentRows } from '@/lib/machine-agent-rows';
 import {
   applyAgentRoleCreateTarget,
   composeAgentRolePrompt,
@@ -2583,9 +2584,7 @@ async function readAgentAcpCapabilityFromRepo(
   if (!args.agentConfigId) {
     return undefined;
   }
-  const handle = await args.manager.repo.openFlockDoc(
-    getMachineFlockDocId(args.workspaceId, args.machineId)
-  );
+  const handle = await openMachineAgentRows(args.manager.repo, args.workspaceId, args.machineId);
   const capabilities = getMachineFlockAcpCapabilities(
     readMachineFlockRowsFromFlock(handle.flock, {
       families: ACP_CAPABILITY_ROW_FAMILIES,

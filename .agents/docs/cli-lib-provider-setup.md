@@ -34,6 +34,15 @@ merge the owning CLI causally deletes any concurrently published setup or config
 cancellation that raced a publish still wins. Restart resumes only non-interactive
 states.
 
+## Encrypted workspaces
+
+In an encrypted workspace the same rows live in the machine's `MachineAgentStore`, not in
+the Machine Flock. Only the machine's owner can queue, retry or cancel a setup, through
+`machine/agent-config`; the shared document shows its status and cannot start one. Saving the same draft again
+replaces an unfinished setup as a new attempt, or changes the Agent if its setup has
+finished and no other device changed it since. See
+[machine-owned Agent configuration](../../specs/machine-owned-agent-config.md).
+
 ## When the queue may start
 
 In cloud or dual mode, queue processing starts only after the machine Flock's first

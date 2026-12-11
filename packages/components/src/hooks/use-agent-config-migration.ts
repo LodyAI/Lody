@@ -6,6 +6,7 @@ import { currentWorkspaceIdAtom } from '@/atoms/workspace-context';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { getLegacyAgentConfigsAtom, writeAgentConfigToMachineFlock } from '@/atoms/agents';
 import { useVisibleMachineMetas } from './use-visible-machine-metas';
+import { agentsLiveOnMachine } from '@/lib/machine-agent-control';
 import { withoutEncryptedSharedMachines } from '@/lib/visible-machine-index';
 
 const MUTEX_KEY_PREFIX = 'lody-agent-config-migration:';
@@ -42,6 +43,7 @@ export function useAgentConfigMigration(): {
 
   useEffect(() => {
     if (!runtime || !workspaceId) return;
+    if (agentsLiveOnMachine(runtime)) return;
     if (isLoading) return;
     if (inFlightRef.current) return;
     if (legacyConfigs.length === 0) {

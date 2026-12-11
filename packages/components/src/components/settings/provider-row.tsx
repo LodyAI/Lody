@@ -7,7 +7,7 @@ import { useAtomValue } from 'jotai';
 import { MoreHorizontal, RefreshCw, Trash2 } from 'lucide-react';
 import { Spinner } from '@lody/ui/spinner';
 import {
-  hasManagedAccountProfile,
+  resolveAgentAccountKind,
   isManagedAccountProfileAgentType,
   REGISTRY_ACP_AGENTS,
   type AgentConfigCliType,
@@ -110,7 +110,8 @@ const styles = stylex.create({
 export type ProviderRowProps = {
   config: AgentConfigMeta;
   machine: MachineViewMeta | undefined;
-  onEdit: (config: AgentConfigMeta) => void;
+  /** The row shows progress while a returned promise is pending. */
+  onEdit: (config: AgentConfigMeta) => void | Promise<void>;
   onDelete?: (config: AgentConfigMeta) => Promise<void>;
   onRefresh?: ProviderRefreshHandler;
   /**
@@ -201,16 +202,21 @@ export function ProviderRow({
       : cliType === 'custom'
         ? t('settings.agent.dialog.group.custom', 'Custom')
         : t('settings.agent.dialog.group.registry', 'ACP Provider');
+  const accountKind = resolveAgentAccountKind(config);
+  const isolatedAccount = accountKind !== undefined && accountKind !== 'gateway';
   const accountModeFact =
     cliType === 'builtin' &&
     !config.brandId &&
-    !config.magpieGatewayUrl &&
+    accountKind !== 'gateway' &&
     (agentType === 'codex' || isManagedAccountProfileAgentType(agentType))
-      ? config.codexAuth?.mode === 'api-key'
+      ? accountKind === 'custom-api'
         ? t('settings.agent.codex.customApi', 'Custom API')
-        : hasManagedAccountProfile(config)
-          ? config.profileSharedAssets
-            ? t('settings.agent.provider.isolatedSharedAssets', 'Isolated account · Shared host assets')
+        : isolatedAccount
+          ? accountKind === 'isolated-shared'
+            ? t(
+                'settings.agent.provider.isolatedSharedAssets',
+                'Isolated account · Shared host assets'
+              )
             : t('settings.agent.provider.isolatedAccount', 'Isolated account')
           : t('settings.agent.provider.machineDefaultAccount', 'Machine default')
       : null;
@@ -218,6 +224,7 @@ export function ProviderRow({
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  const [opening, setOpening] = useState(false);
   const [modelProgress, setModelProgress] = useState<AcpModelOptionsRefreshProgress | null>(null);
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const binaryProgress = useMachineAcpBinaryProgress(
@@ -239,6 +246,18 @@ export function ProviderRow({
       });
     } finally {
       setDeleting(false);
+    }
+  };
+
+  const handleEdit = async () => {
+    if (opening) return;
+    const opened = onEdit(config);
+    if (!opened) return;
+    setOpening(true);
+    try {
+      await opened;
+    } finally {
+      setOpening(false);
     }
   };
 
@@ -265,8 +284,12 @@ export function ProviderRow({
 
   const compact = variant === 'card';
   const hasUsageSummary = rateLimitWindows.length > 0;
+  const review = config.needsReview
+    ? t('settings.agent.machineOwned.needsReview', 'Needs your review before it can run')
+    : null;
   const facts = compact
     ? [
+        review,
         kind,
         accountModeFact,
         defaultModel,
@@ -282,7 +305,7 @@ export function ProviderRow({
           : null,
         envCount > 0 ? t('settings.agent.provider.envCount', { count: envCount }) : null,
       ].filter((fact): fact is string => fact != null)
-    : [kind, accountModeFact].filter((fact): fact is string => fact != null);
+    : [review, kind, accountModeFact].filter((fact): fact is string => fact != null);
   return (
     <div
       data-testid="agent-provider"
@@ -293,7 +316,8 @@ export function ProviderRow({
       <div {...stylex.props(styles.row, surface.pressableLine)}>
         <button
           type="button"
-          onClick={() => onEdit(config)}
+          onClick={() => void handleEdit()}
+          aria-busy={opening || undefined}
           {...stylex.props(
             catalog.rowMain,
             compact ? styles.main : styles.mainList,
@@ -332,7 +356,7 @@ export function ProviderRow({
           {envCount > 0 && !compact ? (
             <span>{t('settings.agent.provider.envCount', { count: envCount })}</span>
           ) : null}
-          {onRefresh || onDelete ? (
+          {(onRefresh && !review) || onDelete ? (
             <Menu.Root>
               <Menu.Trigger
                 render={
@@ -340,12 +364,12 @@ export function ProviderRow({
                     variant="ghost"
                     size="small"
                     icon
-                    disabled={refreshing}
+                    disabled={refreshing || opening}
                     aria-label={t('settings.agent.provider.manage', 'Manage {{name}}', {
                       name: config.name,
                     })}
                   >
-                    {refreshing ? (
+                    {refreshing || opening ? (
                       <Spinner size="small" />
                     ) : (
                       <MoreHorizontal {...stylex.props(catalog.icon)} />
@@ -354,7 +378,7 @@ export function ProviderRow({
                 }
               />
               <Menu.Content align="end" width="compact">
-                {onRefresh ? (
+                {onRefresh && !review ? (
                   <Menu.Item
                     icon={RefreshCw}
                     onClick={() => {
@@ -364,7 +388,7 @@ export function ProviderRow({
                     {t('agents.acpCapabilities.refreshModelsAndModes', 'Refresh models and modes')}
                   </Menu.Item>
                 ) : null}
-                {onRefresh && onDelete ? <Menu.Separator /> : null}
+                {onRefresh && !review && onDelete ? <Menu.Separator /> : null}
                 {onDelete ? (
                   <Menu.Item icon={Trash2} tone="destructive" onClick={() => setDeleteOpen(true)}>
                     {t('common.delete', 'Delete')}
@@ -387,7 +411,7 @@ export function ProviderRow({
               {t('agents.deleteConfigConfirm', 'Delete Configuration')}
             </AlertDialog.Title>
             <AlertDialog.Description>
-              {hasManagedAccountProfile(config)
+              {isolatedAccount
                 ? t('settings.agent.provider.deleteIsolatedDescription', {
                     name: config.name,
                     defaultValue:

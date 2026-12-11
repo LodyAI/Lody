@@ -813,6 +813,8 @@ LODY_AGENT_CONFIG_ID=<id> lody agent-config show
 
 Shows the config fields in a human-readable form or JSON.
 
+In an [end-to-end encrypted workspace](/docs/encrypted-workspaces), configs are stored on their machine. `create`, `update` and `delete` work only for the machine's owner and need the machine to be online. `show` lists which environment variables are set but cannot print their values.
+
 ### agent-config create
 
 Create a config for a built-in or registry agent runtime.

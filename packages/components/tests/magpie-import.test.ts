@@ -2,6 +2,9 @@ import { createStore } from 'jotai';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   getMachineRoomId,
+  type AgentConfigControlOperation,
+  type AgentConfigControlResult,
+  type AgentConfigDraft,
   type MachineId,
   type MachineMeta,
   type MachineFlockScanRow,
@@ -189,5 +192,41 @@ describe('confirmed local Magpie import', () => {
       })
     ).rejects.toThrow('does not support Pi');
     expect(f.rows.size).toBe(0);
+  });
+
+  it('adds providers through the machine in an encrypted workspace, and only once', async () => {
+    const { store, rows } = fixture();
+    const saved: AgentConfigDraft[] = [];
+    const runtime = store.get(runtimeAtom)!;
+    store.set(runtimeAtom, {
+      ...runtime,
+      contentMode: 'e2ee',
+      requestMachineAgentConfig: async (
+        _machineId: MachineId,
+        operation: AgentConfigControlOperation
+      ): Promise<AgentConfigControlResult> => {
+        if (operation.action === 'save') saved.push(operation.config);
+        return operation.action === 'list'
+          ? {
+              ok: true,
+              configs: saved.map(({ env, ...config }) => ({
+                ...config,
+                revision: 1,
+                env: Object.fromEntries(Object.keys(env).map((name) => [name, { set: true }])),
+              })),
+            }
+          : { ok: true };
+      },
+    });
+    for (let round = 0; round < 2; round += 1) {
+      store.set(receiveMagpieImportAtom, link);
+      await store.set(importMagpieProvidersAtom, {
+        requestId: store.get(pendingMagpieImportAtom)!.id,
+        targets: ['codex', 'dsh'],
+      });
+    }
+    expect(saved.map((config) => config.name)).toEqual(['Codex-magpie', 'DSH-magpie']);
+    expect(rows.size).toBe(0);
+    expect(store.get(pendingMagpieImportAtom)).toBeNull();
   });
 });

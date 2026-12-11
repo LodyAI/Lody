@@ -111,10 +111,12 @@ import {
   type WorkdirMode,
 } from '@/components/shared';
 import { getIpcServices, onIpcEvent, sendIpc } from '@/lib/electron-ipc-client';
+import { agentsLiveOnMachine } from '@/lib/machine-agent-control';
 import {
   bugReportDialogOpenAtom,
   chatLandingSessionStateAtomFamily,
-  getAllAgentConfigAtom,
+  cmdPatchAgentConfigAtom,
+  getRunnableAgentConfigsAtom,
   inboxFeatureEnabledAtom,
   mobileKeyboardActionAtom,
   runtimeInitializingAtom,
@@ -1061,7 +1063,7 @@ function WorkspaceChatLanding({
     controlConnectionState === 'idle' ||
     controlConnectionState === 'connecting' ||
     controlConnectionState === 'syncing';
-  const executorConfigs = useAtomValue(getAllAgentConfigAtom);
+  const executorConfigs = useAtomValue(getRunnableAgentConfigsAtom);
   const { workspaceId } = useResolvedWorkspaceScope();
   const { access: cloudMachineWorkspaceAccess } = useCloudMachineCreateEntry({
     enabled: machinePairingDialogOpen,
@@ -5597,7 +5599,8 @@ function WorkspaceChatLanding({
   };
 
   const handleGoToAgentSettings = () => {
-    openSettings('agents', { machineId: defaultMcpMachineId ?? undefined });
+    const ownMachineId = [...reachableMachines.keys()].find(isOwnVisibleMachine);
+    openSettings('agents', { machineId: defaultMcpMachineId ?? ownMachineId });
   };
 
   const linkedSelectedRepo = useMemo(
@@ -7569,6 +7572,7 @@ function WorkspaceChatLanding({
   const legacyPiProviders = executorConfigs.filter(
     (config) => isLegacyPiProvider(config) && isOwnVisibleMachine(config.machineId)
   );
+  const patchAgentConfig = useSetAtom(cmdPatchAgentConfigAtom);
   const [piMigrationBusy, setPiMigrationBusy] = useState(false);
   const [piMigrationError, setPiMigrationError] = useState(false);
   const migratablePiProviders = legacyPiProviders.filter((config) =>
@@ -7584,6 +7588,13 @@ function WorkspaceChatLanding({
     setPiMigrationError(false);
     try {
       for (const config of migratablePiProviders) {
+        if (agentsLiveOnMachine(runtime)) {
+          await patchAgentConfig({
+            config,
+            patch: () => ({ cliType: 'builtin', agentType: 'pi' }),
+          });
+          continue;
+        }
         await runtime.writer.flockRowUpdate(
           getMachineFlockDocId(runtime.workspaceId, config.machineId),
           machineFlockKeys.agentConfig(config.id),

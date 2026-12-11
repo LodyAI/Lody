@@ -1,4 +1,5 @@
 import { Effect } from 'effect';
+import { applyMachineAgentLaunch } from '@/lib/machine-agent-rows';
 import { WorkspaceGitService } from './workspace-git-service';
 import {
   reconcileProjectMemberLink,
@@ -826,7 +827,11 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       capabilitySourceVersion: launch.capabilitySourceVersion,
       revalidateManagedCodexProfile:
         config.managedProfile?.kind === 'codex-chatgpt'
-          ? async () => await this.freezeProfile(config)
+          ? async () => {
+              const current = { ...config };
+              await this.freezeProfile(current);
+              config.managedProfile = current.managedProfile;
+            }
           : undefined,
       resumeSessionId: options?.resumeSessionId,
       forkSessionId: options?.forkSessionId,
@@ -1380,6 +1385,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
   }
 
   private async freezeProfile(config: SessionConfig): Promise<void> {
+    applyMachineAgentLaunch(this.workspaceDocument.repo, this.machineId, config);
     await freezeSessionProfile(
       { workspaceId: this.workspaceId, machineId: this.machineId },
       config,

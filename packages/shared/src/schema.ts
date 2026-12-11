@@ -236,6 +236,10 @@ export type AgentConfigMeta = {
    * (see resolveAgentBrandId).
    */
   brandId?: AgentBrandId;
+  /** Published by the machine in place of the account fields; see `resolveAgentAccountKind`. */
+  accountKind?: import('./agent-account-profile').AgentAccountKind;
+  /** Published by the machine: the Agent cannot run until the machine's owner reviews it. */
+  needsReview?: true;
 };
 
 /**

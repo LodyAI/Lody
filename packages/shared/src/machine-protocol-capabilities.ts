@@ -96,6 +96,7 @@ export const MACHINE_PROTOCOL_CAPABILITIES = {
   sessionTitleRegeneration: 'sessionTitleRegeneration',
   gitHostControl: 'gitHostControl',
   sessionAgentSwitch: 'sessionAgentSwitch',
+  machineAgentConfig: 'machineAgentConfig',
 } as const;
 
 export const AGENT_ACCOUNT_PROFILES_PROTOCOL_VERSION = 1;
@@ -109,6 +110,12 @@ export const E2EE_SESSION_EDIT_AND_RESEND_PROTOCOL_VERSION = 1;
 export const E2EE_REMOTE_CONTROL_PROTOCOL_VERSION = 1;
 /** Encrypted workspace Roost history syncs directly over `lody-ec` Streams (`LSCE v2` `roost-update`). */
 export const E2EE_ROOST_STREAMS_PROTOCOL_VERSION = 1;
+/**
+ * This machine keeps its Agent configurations itself and changes them only through
+ * `machine/agent-config`; rows written to its shared document have no effect. Advertised per
+ * workspace, so it is not in `CURRENT_MACHINE_PROTOCOL_CAPABILITIES`.
+ */
+export const MACHINE_AGENT_CONFIG_PROTOCOL_VERSION = 1;
 export const SESSION_DIRECTORY_LISTING_PROTOCOL_VERSION = 1;
 
 export const OPERATION_INBOX_PROTOCOL_VERSION = 2;
@@ -234,6 +241,16 @@ export function machineSupportsProtocolCapability(
   minimumVersion = 1
 ): boolean {
   return getMachineProtocolCapabilityVersion(machine, capability) >= minimumVersion;
+}
+
+export function machineOwnsAgentConfig(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return machineSupportsProtocolCapability(
+    machine,
+    MACHINE_PROTOCOL_CAPABILITIES.machineAgentConfig,
+    MACHINE_AGENT_CONFIG_PROTOCOL_VERSION
+  );
 }
 
 export function machineSupportsMemoryProviders(

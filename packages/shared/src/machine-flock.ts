@@ -11,6 +11,7 @@ import {
   encodeAgentAccountProfileConfig,
   hasManagedAccountProfile,
   stripManagedProfileLegacyGuards,
+  isAgentAccountKind,
 } from './agent-account-profile';
 import {
   getAcpCapabilityCacheKey,
@@ -139,12 +140,14 @@ export type AgentConfigListSummary = Pick<
   'id' | 'machineId' | 'name' | 'description' | 'cliType' | 'agentType' | 'brandId'
 >;
 
-export type ProviderSetupStatus =
-  | 'queued'
-  | 'preparing-runtime'
-  | 'verifying'
-  | 'awaiting-auth'
-  | 'failed';
+export const PROVIDER_SETUP_STATUSES = [
+  'queued',
+  'preparing-runtime',
+  'verifying',
+  'awaiting-auth',
+  'failed',
+] as const;
+export type ProviderSetupStatus = (typeof PROVIDER_SETUP_STATUSES)[number];
 
 export type ProviderSetupFailureCode =
   | 'runtime-unavailable'
@@ -1543,8 +1546,6 @@ export function writeAcpModelConfigOptionsToFlock(
     ) {
       continue;
     }
-    // Current selections are session state, not a distinct static shape.
-    // Reuse an already observed same-runtime shape even on a model's first answer.
     const content = JSON.stringify(stored);
     const baseId = sharedShape ?? getAcpConfigOptionsShapeId(stored);
     let shapeId = baseId;
@@ -2045,7 +2046,6 @@ const normalizeLocalProjectMeta = (value: unknown): LocalProjectMeta | undefined
   if (typeof value.standaloneVisible === 'boolean') {
     project.standaloneVisible = value.standaloneVisible;
   }
-  // A malformed remote is dropped rather than rejecting the project.
   if (
     typeof value.githubRepoFullName === 'string' &&
     /^[\w.-]+\/[\w.-]+$/.test(value.githubRepoFullName)
@@ -2182,6 +2182,8 @@ const normalizeAgentConfigMeta = (value: unknown): AgentConfigMeta | undefined =
     if (typeof value.brandId !== 'string') return undefined;
     config.brandId = value.brandId as AgentConfigMeta['brandId'];
   }
+  if (value.needsReview === true) config.needsReview = true;
+  if (isAgentAccountKind(value.accountKind)) config.accountKind = value.accountKind;
   if (!isMissing(value.sessionDefaults)) {
     const sessionDefaults = normalizeAgentSessionDefaults(value.sessionDefaults);
     if (sessionDefaults) config.sessionDefaults = sessionDefaults;
@@ -2220,11 +2222,7 @@ const normalizeAgentConfigMeta = (value: unknown): AgentConfigMeta | undefined =
 };
 
 const isProviderSetupStatus = (value: unknown): value is ProviderSetupStatus =>
-  value === 'queued' ||
-  value === 'preparing-runtime' ||
-  value === 'verifying' ||
-  value === 'awaiting-auth' ||
-  value === 'failed';
+  (PROVIDER_SETUP_STATUSES as readonly unknown[]).includes(value);
 
 const isProviderSetupFailureCode = (value: unknown): value is ProviderSetupFailureCode =>
   value === 'runtime-unavailable' ||

@@ -162,6 +162,11 @@ export class MachineRuntime {
         throw new Error('e2ee_feature_unavailable');
       return this.requireHandler().handleEncryptedAcpInteraction(request, context);
     }
+    if (request.method === 'machine/agent-config') {
+      if (!context?.authority || context.authority.signal.aborted || !context.authority.isCurrent())
+        throw new Error('e2ee_feature_unavailable');
+      return this.requireHandler().handleEncryptedAgentConfig(request, context);
+    }
     // This ingress ends in the local dispatcher but arrives from another
     // device, so account memory providers stay with the local channel.
     if (request.method === 'machine/memory' && isLocalOnlyMemoryProvider(request.params.providerId))

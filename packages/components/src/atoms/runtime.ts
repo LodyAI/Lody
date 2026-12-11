@@ -806,6 +806,10 @@ export type WorkspaceRuntime = {
     machineId: MachineId,
     request: MemoryProviderRequest
   ) => Promise<MemoryProviderResponse>;
+  requestMachineAgentConfig: (
+    machineId: MachineId,
+    operation: import('@lody/shared').AgentConfigControlOperation
+  ) => Promise<import('@lody/shared').AgentConfigControlResult>;
   requestMachineGitHostControl: (
     machineId: MachineId,
     operation: import('@lody/shared').MachineGitHostControlOperation

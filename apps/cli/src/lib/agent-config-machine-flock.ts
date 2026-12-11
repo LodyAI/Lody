@@ -5,7 +5,6 @@ import {
   getMachineFlockAcpCapabilities,
   getMachineFlockAgentConfigs,
   getMachineFlockBuiltinAgentOptOuts,
-  getMachineFlockDocId,
   getServerNow,
   isAgentConfigDocRoomId,
   isLoroRepoDocDeleted,
@@ -24,6 +23,7 @@ import {
 } from '@lody/shared';
 import type { LoroRepo } from 'loro-repo';
 import { listExternalActiveDocIds } from '@/lib/loro/repo-existence';
+import { getMachineAgentStore, openMachineAgentRows } from '@/lib/machine-agent-rows';
 
 export type MachineFlockSyncScheduler = {
   markMachineFlockDocDirty: (machineId: MachineId, options?: { reason?: string }) => void;
@@ -35,7 +35,7 @@ export async function readMachineBuiltinAgentOptOuts(
   workspaceId: WorkspaceId,
   machineId: MachineId
 ): Promise<Set<ManagedBuiltinAgentType>> {
-  const handle = await repo.openFlockDoc(getMachineFlockDocId(workspaceId, machineId));
+  const handle = await openMachineAgentRows(repo, workspaceId, machineId);
   return getMachineFlockBuiltinAgentOptOuts(
     readMachineFlockRowsFromFlock(handle.flock, { families: ['builtinAgentOptOut'] })
   );
@@ -47,7 +47,7 @@ export async function readMachineAcpCapabilityById(
   machineId: MachineId,
   agentConfigId: AgentConfigId
 ): Promise<AcpCapabilityCacheEntry | undefined> {
-  const handle = await repo.openFlockDoc(getMachineFlockDocId(workspaceId, machineId));
+  const handle = await openMachineAgentRows(repo, workspaceId, machineId);
   return getMachineFlockAcpCapabilities(
     readMachineFlockRowsFromFlock(handle.flock, {
       prefixes: [machineFlockKeys.acpCapability(agentConfigId)],
@@ -60,7 +60,7 @@ export async function readMachineAgentConfigs(
   workspaceId: WorkspaceId,
   machineId: MachineId
 ): Promise<Record<AgentConfigId, AgentConfigMeta>> {
-  const handle = await repo.openFlockDoc(getMachineFlockDocId(workspaceId, machineId));
+  const handle = await openMachineAgentRows(repo, workspaceId, machineId);
   return getMachineFlockAgentConfigs(
     readMachineFlockRowsFromFlock(handle.flock, { families: ['agentConfig'] })
   );
@@ -82,7 +82,7 @@ export async function readMergedAgentConfigById(
   machineId: MachineId,
   agentConfigId: AgentConfigId
 ): Promise<AgentConfigPointLookup> {
-  const handle = await repo.openFlockDoc(getMachineFlockDocId(workspaceId, machineId));
+  const handle = await openMachineAgentRows(repo, workspaceId, machineId);
   const machineConfig = getMachineFlockAgentConfigs(
     readMachineFlockRowsFromFlock(handle.flock, {
       prefixes: [machineFlockKeys.agentConfig(agentConfigId)],
@@ -91,6 +91,7 @@ export async function readMergedAgentConfigById(
   if (machineConfig) {
     return { config: machineConfig, source: 'machine-flock' };
   }
+  if (getMachineAgentStore(repo, machineId)) return { config: null, source: 'none' };
 
   const legacyRecord = await repo.getDocMeta(getAgentConfigRoomId(agentConfigId));
   if (!legacyRecord?.meta || isLoroRepoDocDeleted(legacyRecord)) {
@@ -126,7 +127,17 @@ export async function listMergedAgentConfigs(
     listLoroRepoMetaAgentConfigs(repo),
     listMachineAgentConfigs(repo, workspaceId, resolvedMachineIds),
   ]);
-  return mergeAgentConfigs(loroRepoMetaConfigs, machineFlockConfigs);
+  const store = getMachineAgentStore(repo);
+  if (!store) return mergeAgentConfigs(loroRepoMetaConfigs, machineFlockConfigs);
+  const own = resolvedMachineIds.includes(store.machineId)
+    ? Object.values(await readMachineAgentConfigs(repo, workspaceId, store.machineId))
+    : [];
+  return mergeAgentConfigs(
+    mergeAgentConfigs(loroRepoMetaConfigs, machineFlockConfigs).filter(
+      (config) => config.machineId !== store.machineId
+    ),
+    own
+  );
 }
 
 /** The machine's only provider of this type; none when absent or ambiguous. */
@@ -150,7 +161,7 @@ export async function upsertMachineAgentConfig(
   config: AgentConfigMeta,
   options: { sync?: MachineFlockSyncScheduler; reason?: string } = {}
 ): Promise<void> {
-  const handle = await repo.openFlockDoc(getMachineFlockDocId(workspaceId, config.machineId));
+  const handle = await openMachineAgentRows(repo, workspaceId, config.machineId);
   // Writing the row also retracts the same-type opt-out, both in one commit (see writeAgentConfigToFlock).
   const changed = writeAgentConfigToFlock(handle.flock, config);
   if (!changed) {
@@ -174,7 +185,7 @@ export async function deleteMachineAgentConfig(
   config: AgentConfigMeta,
   options: { sync?: MachineFlockSyncScheduler; reason?: string } = {}
 ): Promise<void> {
-  const handle = await repo.openFlockDoc(getMachineFlockDocId(workspaceId, config.machineId));
+  const handle = await openMachineAgentRows(repo, workspaceId, config.machineId);
   // Deleting the row also records an opt-out when needed, both in one commit (see deleteAgentConfigFromFlock).
   const changed = deleteAgentConfigFromFlock(handle.flock, config, getServerNow());
   if (!changed) {
@@ -209,7 +220,7 @@ export async function listMachineAgentConfigs(
   return [...byId.values()];
 }
 
-async function deleteLoroRepoMetaAgentConfigIfPresent(
+export async function deleteLoroRepoMetaAgentConfigIfPresent(
   repo: LoroRepo,
   agentConfigId: AgentConfigId
 ): Promise<void> {
@@ -222,7 +233,7 @@ async function deleteLoroRepoMetaAgentConfigIfPresent(
   await repo.flush();
 }
 
-async function listLoroRepoMetaAgentConfigs(repo: LoroRepo): Promise<AgentConfigMeta[]> {
+export async function listLoroRepoMetaAgentConfigs(repo: LoroRepo): Promise<AgentConfigMeta[]> {
   const roomIds = await listAliveDocIds(repo, isAgentConfigDocRoomId);
   const configs = await Promise.all(
     roomIds.map(async (roomId) => {

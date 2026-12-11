@@ -1,7 +1,12 @@
 import { createHash } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createRpcSecretRecipient, encryptRpcSecret } from '@lody/loro-streams-rpc';
 import {
+  agentConfigExchangeContext,
+  AgentConfigExchangeParamsSchema,
+  AgentConfigSecretEnvelopeSchema,
   CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+  RpcSecretPublicKeyV2Schema,
   type MachineId,
   type MachineProtocolCapabilities,
   type McpServerId,
@@ -3086,5 +3091,152 @@ describe('requestSessionLiveStatus', () => {
     await expect(
       facade.requestSessionAutomationControl(remoteMachineId, sessionId, 'user-1', { type: 'list' })
     ).rejects.toThrow('encrypted workspaces');
+  });
+});
+
+describe('Agent configuration control', () => {
+  const secret = 'SYNTHETIC_AGENT_KEY';
+  const operation = {
+    action: 'save' as const,
+    operationId: '00000000-0000-4000-8000-000000000001',
+    expectedRevision: null,
+    config: {
+      id: 'agent',
+      machineId: remoteMachineId,
+      name: 'Agent',
+      cliType: 'builtin' as const,
+      agentType: 'claude',
+      env: { ANTHROPIC_API_KEY: secret },
+    },
+  };
+  const outcome = { ok: true as const, id: 'agent', revision: 1 };
+  const owningMachine = { machineAgentConfig: 1 } as MachineProtocolCapabilities;
+  const noPlaintextClient = async () => {
+    throw new Error('plaintext route');
+  };
+
+  it('seals the operation to the remote machine and pins both requests to one device', async () => {
+    const machineKey = await createRpcSecretRecipient(2);
+    const frames: string[] = [];
+    const devices: Array<string | undefined> = [];
+    let received: unknown;
+    const facade = createWorkspaceMachineRpcFacade({
+      workspaceId,
+      protectedContent: true,
+      targetRouter: cloudTargetRouter,
+      getMachineProtocolCapabilities: async () => owningMachine,
+      getMachineRpcClient: noPlaintextClient,
+      requestEncryptedFeature: async (request, options) => {
+        frames.push(JSON.stringify(request));
+        devices.push(options?.expectedDevice);
+        options?.onPrepared?.('device-1');
+        const type = 'machine/agent-config' as const;
+        const params = AgentConfigExchangeParamsSchema.parse(request.params);
+        const { exchangeId } = params;
+        if (params.action === 'prepare')
+          return {
+            ok: true,
+            result: {
+              type,
+              action: 'prepare',
+              exchangeId,
+              operationKey: RpcSecretPublicKeyV2Schema.parse(machineKey.publicKey),
+            },
+          };
+        const scope = {
+          workspaceId,
+          machineId: remoteMachineId,
+          requesterDevice: 'device-1',
+          exchangeId,
+        };
+        received = JSON.parse(
+          await machineKey.decrypt(
+            params.operationEnvelope,
+            agentConfigExchangeContext('operation', scope),
+            AgentConfigSecretEnvelopeSchema
+          )
+        );
+        return {
+          ok: true,
+          result: {
+            type,
+            action: 'execute',
+            exchangeId,
+            outcomeEnvelope: AgentConfigSecretEnvelopeSchema.parse(
+              await encryptRpcSecret(
+                params.responseKey,
+                JSON.stringify(outcome),
+                agentConfigExchangeContext('outcome', scope),
+                AgentConfigSecretEnvelopeSchema
+              )
+            ),
+          },
+        };
+      },
+    });
+
+    expect(await facade.requestMachineAgentConfig(remoteMachineId, operation)).toEqual(outcome);
+    expect(received).toEqual(operation);
+    expect(devices).toEqual([undefined, 'device-1']);
+    expect(frames.join()).not.toContain(secret);
+  });
+
+  it('hands the operation to this computer without the network', async () => {
+    const sent: unknown[] = [];
+    vi.stubGlobal('window', {
+      __LODY_ELECTRON__: true,
+      ipc: {
+        invoke: async (_channel: string, request: LocalMachineRpcRequest) => {
+          sent.push(request.params);
+          return {
+            ok: true,
+            result: { type: 'machine/agent-config', action: 'operation', outcome },
+          };
+        },
+      },
+    });
+    const facade = createWorkspaceMachineRpcFacade({
+      workspaceId,
+      protectedContent: true,
+      isLocalControlMachine: (id) => id === localMachineId,
+      targetRouter: cloudTargetRouter,
+      getMachineProtocolCapabilities: async () => owningMachine,
+      getMachineRpcClient: noPlaintextClient,
+      requestEncryptedFeature: async () => {
+        throw new Error('network route');
+      },
+    });
+    expect(await facade.requestMachineAgentConfig(localMachineId, operation)).toEqual(outcome);
+    expect(sent).toEqual([operation]);
+  });
+
+  it.each([
+    ['an older machine', {} as MachineProtocolCapabilities, true],
+    ['a host without the encrypted channel', owningMachine, false],
+  ])('sends nothing for %s', async (_name, capabilities, encrypted) => {
+    const sent: unknown[] = [];
+    const facade = createWorkspaceMachineRpcFacade({
+      workspaceId,
+      protectedContent: true,
+      targetRouter: cloudTargetRouter,
+      getMachineProtocolCapabilities: async () => capabilities,
+      getMachineRpcClient: async () => {
+        sent.push('plaintext');
+        throw new Error('plaintext route');
+      },
+      ...(encrypted
+        ? {
+            requestEncryptedFeature: async (request: LocalMachineRpcRequest) => {
+              sent.push(request);
+              return { ok: false as const, error: 'unexpected' };
+            },
+          }
+        : {}),
+    });
+    expect(await facade.requestMachineAgentConfig(remoteMachineId, operation)).toMatchObject({
+      ok: false,
+      code: 'unavailable',
+    });
+    expect(sent).toEqual([]);
   });
 });

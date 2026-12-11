@@ -239,6 +239,8 @@ export * from './session-pull-requests';
 export * from './session-pull-request-links';
 export * from './pull-request-url';
 export * from './git-host';
+export * from './agent-config-control';
+export * from './magpie-machine-import';
 
 export type * from './prompt-suggestions';
 

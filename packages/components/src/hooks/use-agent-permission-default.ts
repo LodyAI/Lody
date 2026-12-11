@@ -2,7 +2,7 @@ import { useAtomValue, useSetAtom } from 'jotai';
 import { useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 
-import { cmdUpdateAgentConfigAtom, getAllAgentConfigAtom } from '@/atoms/agents';
+import { cmdPatchAgentConfigAtom, getAllAgentConfigAtom } from '@/atoms/agents';
 import {
   readAgentPermissionDefault,
   writeAgentPermissionDefault,
@@ -18,7 +18,7 @@ import { toast } from '@/lib/toast';
 export function useAgentPermissionDefault(agentConfigId: string | null | undefined) {
   const { t } = useTranslation();
   const configs = useAtomValue(getAllAgentConfigAtom);
-  const updateConfig = useSetAtom(cmdUpdateAgentConfigAtom);
+  const patchConfig = useSetAtom(cmdPatchAgentConfigAtom);
   const config = agentConfigId ? configs.find((entry) => entry.id === agentConfigId) : undefined;
 
   return useMemo(() => {
@@ -27,9 +27,11 @@ export function useAgentPermissionDefault(agentConfigId: string | null | undefin
       value: (source: PermissionDefaultSource) =>
         readAgentPermissionDefault(config.sessionDefaults, source),
       onChange: (source: PermissionDefaultSource, value: string | null) => {
-        updateConfig({
-          ...config,
-          sessionDefaults: writeAgentPermissionDefault(config.sessionDefaults, source, value),
+        patchConfig({
+          config,
+          patch: (current) => ({
+            sessionDefaults: writeAgentPermissionDefault(current.sessionDefaults, source, value),
+          }),
         }).then(
           () =>
             toast.success(
@@ -50,5 +52,5 @@ export function useAgentPermissionDefault(agentConfigId: string | null | undefin
         );
       },
     };
-  }, [config, t, updateConfig]);
+  }, [config, patchConfig, t]);
 }
