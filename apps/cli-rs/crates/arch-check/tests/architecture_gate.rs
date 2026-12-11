@@ -393,6 +393,7 @@ fn validate_architecture_dag(model: &DagModel) -> Vec<String> {
                             | "rquickjs"
                             | "axum"
                             | "native-tls"
+                            | "openssl-sys"
                     );
                 if forbidden {
                     violations.push(format!(
@@ -695,6 +696,7 @@ fn negative_rule_2_rejects_client_and_mobile_uniffi_forbidden_transitive_deps() 
             "rquickjs",
             "axum",
             "native-tls",
+            "openssl-sys",
         ] {
             let mut model = DagModel::default();
             model.workspace_names.insert(client_pkg.to_string());

@@ -2273,10 +2273,15 @@ dependencies = [
 name = "lody-mobile-uniffi"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "lody-client",
  "lody-core",
  "lody-ports",
  "lody-telemetry",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
  "uniffi",
 ]
 
@@ -4761,7 +4766,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "76407f5f396a2c949a069eff4a9fca9ce462410eb872bffef4c2b7b89804a77a"
 dependencies = [
  "anyhow",
+ "camino",
  "cargo_metadata 0.23.1",
+ "clap",
  "uniffi_bindgen",
  "uniffi_core",
  "uniffi_macros",
