@@ -95,3 +95,13 @@ test('Cloud gives main and renderer the same Streams WebSocket setting', async (
     assert.equal(built.renderer.define[`import.meta.env.${key}`], JSON.stringify(expected))
   }
 })
+
+test('local main and preload bundle every workspace dependency', async () => {
+  const built = await config()
+  for (const section of [built.main, built.preload]) {
+    const { exclude } = section.build.externalizeDeps
+    for (const name of ['@lody/cloud-api', '@lody/loro-streams-rpc', '@lody/shared']) {
+      assert.ok(exclude.includes(name), `${name} must be bundled, not required at runtime`)
+    }
+  }
+})
