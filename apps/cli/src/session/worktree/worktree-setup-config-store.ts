@@ -32,7 +32,6 @@ function getLocalProjectWorktreeScriptPath(
   localProjectId: LocalProjectId,
   phase: WorktreeScriptPhase
 ): string {
-  // The id can come from synced session data, so it may only name a folder right here.
   if (!/^[\w-]+$/.test(localProjectId)) throw new Error('Invalid local project id');
   return path.join(getLodyDataDir(), 'local-project-setup', localProjectId, `${phase}.json`);
 }

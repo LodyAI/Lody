@@ -127,7 +127,6 @@ export async function listMergedAgentConfigs(
   ]);
   const store = getMachineAgentStore(repo);
   if (!store) return mergeAgentConfigs(loroRepoMetaConfigs, machineFlockConfigs);
-  // Another machine's document, or old metadata, can name this machine or reuse its ids.
   const own = resolvedMachineIds.includes(store.machineId)
     ? Object.values(await readMachineAgentConfigs(repo, workspaceId, store.machineId))
     : [];

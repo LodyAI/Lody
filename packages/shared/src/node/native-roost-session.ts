@@ -699,7 +699,7 @@ export function createNativeRoostSessionHandle(
     const physicalIds = uniqueTurnIds
       .map((id) => canonicalIds.get(id))
       .filter((id): id is Uint8Array => id !== undefined);
-    const primaries = [];
+    const primaries: VisibleMessageEntry['primary'][] = [];
     for (let offset = 0; offset < physicalIds.length; offset += 256) {
       const loaded = await history.readVisibleMessagesByTurnIds(
         physicalIds.slice(offset, offset + 256)

@@ -32,7 +32,7 @@ const meta = {
     state,
     onUpdate: () => {},
     onRetry: () => {},
-    onOpenConsole: () => {},
+    onOpen: () => {},
   },
   parameters: { layout: 'padded' },
 } satisfies Meta<typeof E2eeSecurityPanel>;
@@ -48,9 +48,9 @@ export const StagingRetry: Story = {
 };
 export const NoAdministrator: Story = { args: { state: { ...state, mayRotate: false } } };
 export const IdentityLost: Story = { args: { state: undefined } };
-/** The entry card's failure in the console's card format: one step that helps. */
+/** The entry card's failure: one step that helps. */
 export const IdentityLostError: Story = {
-  args: { state: undefined, error: 'e2ee_missing-binding', onOpenConsole: () => {} },
+  args: { state: undefined, error: 'e2ee_missing-binding' },
 };
 export const RestartRequired: Story = {
   args: { state: { ...state, updatePending: true }, error: 'e2ee_restart-required' },
@@ -71,16 +71,9 @@ export const CandidateRecovery: Story = {
   },
 };
 
-/** The console's Devices tab: every device with revoke, and the key update it leaves. */
-export const ConsoleDevices: Story = {
-  render: (args) => (
-    <E2eeDevicesPanel
-      state={args.state}
-      onUpdate={() => {}}
-      onRetry={() => {}}
-      onRevoke={() => {}}
-    />
-  ),
+/** Settings > Encryption, devices: every device with revoke. */
+export const Devices: Story = {
+  render: (args) => <E2eeDevicesPanel state={args.state} onRetry={() => {}} onRevoke={() => {}} />,
 };
 
 export const SettingsEntryAttention: Story = {
@@ -93,7 +86,7 @@ export const SettingsEntryAttention: Story = {
 
 /** Clicking remove opens the same explicit recovery-credential warning as production. */
 export const LastPersonalDevice: Story = {
-  ...ConsoleDevices,
+  ...Devices,
   args: {
     state: {
       ...state,
@@ -134,6 +127,7 @@ export const ReadableDeviceIdentities: Story = {
         devices: [
           {
             key: 'a1'.repeat(32),
+            deviceId: '3f9a1c07'.repeat(8),
             cryptoUserId: 'alice',
             kind: 'personal',
             machineId: null,
@@ -142,6 +136,7 @@ export const ReadableDeviceIdentities: Story = {
           },
           {
             key: 'b2'.repeat(32),
+            deviceId: 'b27e40d1'.repeat(8),
             cryptoUserId: 'alice',
             kind: 'personal',
             machineId: null,
@@ -150,6 +145,7 @@ export const ReadableDeviceIdentities: Story = {
           },
           {
             key: 'c3'.repeat(32),
+            deviceId: 'c08d55e2'.repeat(8),
             cryptoUserId: 'bob',
             kind: 'machine',
             machineId: 'a504d5a8-2fcc-44a3-b1a3-0b9705831dae',
@@ -158,13 +154,21 @@ export const ReadableDeviceIdentities: Story = {
           },
           {
             key: 'd4'.repeat(32),
+            deviceId: 'd4416b9a'.repeat(8),
             cryptoUserId: 'bob',
             kind: 'personal',
             machineId: null,
             self: false,
             mayRevoke: true,
           },
-          { key: 'e5'.repeat(32), kind: 'personal', machineId: null, self: false, mayRevoke: true },
+          {
+            key: 'e5'.repeat(32),
+            deviceId: 'e59c0f73'.repeat(8),
+            kind: 'personal',
+            machineId: null,
+            self: false,
+            mayRevoke: true,
+          },
         ],
       }}
       directory={{
@@ -173,52 +177,32 @@ export const ReadableDeviceIdentities: Story = {
           { cryptoUserId: 'alice', name: 'Alice Chen', image: ownerAvatar },
           { cryptoUserId: 'bob', name: 'Bob Wang', image: null },
         ],
-        devices: [
-          {
-            signingPublicKey: 'a1'.repeat(32),
-            profile: {
-              client: 'mobile',
-              model: 'iPhone 17 Pro',
-              os: 'iOS',
-              osVersion: '26.0',
-              appVersion: '1.2.3',
-            },
-          },
-          {
-            signingPublicKey: 'b2'.repeat(32),
-            profile: {
-              client: 'desktop',
-              name: 'Alice’s MacBook Pro',
-              os: 'macOS',
-              osVersion: '26.1',
-              appVersion: '1.2.3',
-            },
-          },
-          {
-            signingPublicKey: 'c3'.repeat(32),
-            profile: {
-              client: 'daemon',
-              name: 'Build server',
-              os: 'Linux',
-              osVersion: '6.8.0',
-              appVersion: '1.2.3',
-            },
-          },
-          {
-            signingPublicKey: 'd4'.repeat(32),
-            profile: { client: 'web', os: 'Windows', appVersion: '1.2.3' },
-          },
-        ],
       }}
+      notes={
+        new Map([
+          [
+            '3f9a1c07'.repeat(8),
+            { label: 'iPhone 17 Pro · iOS 26.0', approvedAt: Date.UTC(2026, 11, 10, 11, 47) },
+          ],
+          ['b27e40d1'.repeat(8), { label: 'Alice’s MacBook Pro · macOS 26.1' }],
+          [
+            'c08d55e2'.repeat(8),
+            { label: 'build-01 · Ubuntu 24.04.1 LTS', approvedAt: Date.UTC(2026, 11, 8, 3, 5) },
+          ],
+          [
+            'd4416b9a'.repeat(8),
+            { label: 'Chrome · Windows', approvedAt: Date.UTC(2026, 10, 2, 8, 20) },
+          ],
+        ])
+      }
       onRetry={() => {}}
-      onUpdate={() => {}}
       onRevoke={() => {}}
     />
   ),
 };
 
-/** No stored device profiles yet: this device uses local facts, machines their
- * directory name, and other devices fall back to owner and device kind. */
+/** No device notes: this device uses local facts, machines their workspace machine name,
+ * and other devices show only their type and ID. */
 export const DeviceIdentitiesBeforeReports: Story = {
   render: () => (
     <E2eeDevicesPanel
@@ -230,6 +214,7 @@ export const DeviceIdentitiesBeforeReports: Story = {
         devices: [
           {
             key: 'a1'.repeat(32),
+            deviceId: '3f9a1c07'.repeat(8),
             cryptoUserId: 'alice',
             kind: 'personal',
             machineId: null,
@@ -238,6 +223,7 @@ export const DeviceIdentitiesBeforeReports: Story = {
           },
           {
             key: 'b2'.repeat(32),
+            deviceId: 'b27e40d1'.repeat(8),
             cryptoUserId: 'alice',
             kind: 'personal',
             machineId: null,
@@ -246,6 +232,7 @@ export const DeviceIdentitiesBeforeReports: Story = {
           },
           {
             key: 'c3'.repeat(32),
+            deviceId: 'c08d55e2'.repeat(8),
             cryptoUserId: 'bob',
             kind: 'machine',
             machineId: 'a504d5a8-2fcc-44a3-b1a3-0b9705831dae',
@@ -261,7 +248,7 @@ export const DeviceIdentitiesBeforeReports: Story = {
           { cryptoUserId: 'bob', name: 'Bob Wang', image: null },
         ],
       }}
-      localProfile={{ client: 'web', os: 'macOS', appVersion: '1.2.3' }}
+      localLabel="Chrome · macOS"
       machines={
         new Map([
           [
@@ -271,8 +258,18 @@ export const DeviceIdentitiesBeforeReports: Story = {
         ])
       }
       onRetry={() => {}}
-      onUpdate={() => {}}
       onRevoke={() => {}}
     />
   ),
+};
+
+/** The confirmation names the device and repeats its ID before anything is revoked. */
+export const RevokeNamedDevice: Story = {
+  ...ReadableDeviceIdentities,
+  play: async ({ canvasElement }) => {
+    const buttons = await within(canvasElement).findAllByTestId('e2ee-device-revoke');
+    await userEvent.click(buttons[1]!);
+    const body = within(document.body);
+    await expect(await body.findByTestId('e2ee-device-revoke-confirm')).toBeVisible();
+  },
 };

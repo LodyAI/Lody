@@ -1,3 +1,5 @@
+import { E2eeRequestedAt, useRequestedDeviceName } from '@/components/e2ee/e2ee-device-note';
+import { rememberE2eeDeviceApproval } from '@/lib/e2ee-device-notes';
 import { isRequestUnavailable, requestFailureCode } from '@/lib/e2ee-actionable-failure';
 import { classifyE2eeControlFailure, custodyFailureMessage } from '@/lib/e2ee-control-failure';
 import { colors as uiColors, shadow as uiShadow } from '@lody/ui/tokens/colors.stylex';
@@ -716,12 +718,18 @@ export function E2eeDeviceRequestsButton({ className }: { className?: string }) 
   );
 }
 /** The requester's own label, so it only chooses which screen comes first. */
-const namesPhone = (deviceName: string) => /phone|\bios\b|android|\bmobile\b/i.test(deviceName);
+const namesPhone = (deviceName: string) =>
+  /phone|\bi(pad)?os\b|android|\bmobile\b/i.test(deviceName);
 /** One account's application-level inbox, shared by desktop and mobile chrome. */
 const hasVisiblePairingSurface = () =>
   Array.from(document.querySelectorAll('[data-e2ee-pairing-surface], [role="alertdialog"]')).some(
     (node) => !node.closest('[hidden], [inert], [data-closed], [data-ending-style]')
   );
+
+/** Only a request verified under the entered code carries its workspaces; before that the
+ * name is whatever the relay announced. */
+const nameSource = (request: E2eeAutomaticPairingReview) =>
+  request.workspaces?.length ? 'e2ee.auto.deviceNameProvided' : 'e2ee.auto.deviceNameUnverified';
 
 export function E2eeAutomaticPairingInbox({
   runtime,
@@ -731,6 +739,7 @@ export function E2eeAutomaticPairingInbox({
   children: ReactNode;
 }) {
   const { t } = useTranslation();
+  const requestedName = useRequestedDeviceName();
   const [requests, setRequests] = useState<E2eeAutomaticPairingReview[]>([]);
   const [selected, setSelected] = useState<string | null>(null);
   const [inbox, setInbox] = useState(false);
@@ -823,7 +832,7 @@ export function E2eeAutomaticPairingInbox({
           }
           // A visible window presents even without keyboard focus (another app or a
           // second screen); a hidden one leaves the request to the system notification.
-          // It opens over Settings or the encryption console, but never over another
+          // It opens over Settings, but never over another
           // pairing surface.
           if (
             !selectedRef.current &&
@@ -944,8 +953,13 @@ export function E2eeAutomaticPairingInbox({
     setError(null);
     try {
       // Exactly what the window shows, so a list that changed meanwhile signs nothing unseen.
-      if (approve) await runtime.approveAutomaticPairing!(target.id, chosenIds);
-      else await runtime.declineAutomaticPairing!(target.id);
+      if (approve) {
+        rememberE2eeDeviceApproval(
+          target.workspaces!.filter((item) => chosenIds.includes(item.workspaceId)),
+          target.deviceName
+        );
+        await runtime.approveAutomaticPairing!(target.id, chosenIds);
+      } else await runtime.declineAutomaticPairing!(target.id);
       if (owner !== actionOwner.current) return;
       deferred.current.add(target.id);
       setSelected(null);
@@ -995,7 +1009,8 @@ export function E2eeAutomaticPairingInbox({
             <div {...stylex.props(themeStyles.spaced4)}>
               {requests.map((row) => (
                 <div key={row.id} {...stylex.props(themeStyles.panel4)}>
-                  <p {...stylex.props(themeStyles.layout)}>{row.deviceName}</p>
+                  <p {...stylex.props(themeStyles.layout)}>{requestedName(row.deviceName)}</p>
+                  <p {...stylex.props(themeStyles.hint17)}>{t(nameSource(row))}</p>
                   <p {...stylex.props(themeStyles.hint17)}>{row.workspaceName}</p>
                   <Button
                     xstyle={themeStyles.glyph4}
@@ -1028,7 +1043,7 @@ export function E2eeAutomaticPairingInbox({
               <div {...stylex.props(themeStyles.codeAlternatives)}>
                 <p {...stylex.props(themeStyles.infoSecondary)}>
                   {t('e2ee.auto.phoneAsks', {
-                    device: current.deviceName,
+                    device: requestedName(current.deviceName),
                     workspace: current.workspaceName,
                   })}
                 </p>
@@ -1103,10 +1118,20 @@ export function E2eeAutomaticPairingInbox({
                         {...stylex.props(themeStyles.infoIcon)}
                       />
                       <div {...stylex.props(themeStyles.infoMeta)}>
-                        <span {...stylex.props(themeStyles.infoPrimary)}>{current.deviceName}</span>
-                        <span {...stylex.props(themeStyles.infoSecondary)}>
-                          {t('e2ee.auto.deviceNameUnverified')}
+                        <span {...stylex.props(themeStyles.infoPrimary)}>
+                          {requestedName(current.deviceName)}
                         </span>
+                        <span {...stylex.props(themeStyles.infoSecondary)}>
+                          {t(nameSource(current))}
+                        </span>
+                        {current.requestedAt !== undefined && (
+                          <span
+                            data-testid="e2ee-approval-requested"
+                            {...stylex.props(themeStyles.infoSecondary)}
+                          >
+                            <E2eeRequestedAt at={current.requestedAt} />
+                          </span>
+                        )}
                       </div>
                     </div>
                     <div {...stylex.props(themeStyles.infoDivider)} />

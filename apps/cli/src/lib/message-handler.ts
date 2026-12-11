@@ -9146,7 +9146,6 @@ export class MessageHandler {
       async () => {
         const { params } = request;
         const { authority } = context;
-        // A plain operation here would be readable by every holder of the workspace key.
         if (
           !this.encryptedAttachments ||
           this.acpInteractionStopping ||

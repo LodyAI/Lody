@@ -828,7 +828,6 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       revalidateManagedCodexProfile:
         config.managedProfile?.kind === 'codex-chatgpt'
           ? async () => {
-              // `config.env` already carries this session's Git credentials; keep it.
               const current = { ...config };
               await this.freezeProfile(current);
               config.managedProfile = current.managedProfile;

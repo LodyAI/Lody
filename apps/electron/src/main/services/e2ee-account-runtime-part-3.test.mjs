@@ -643,9 +643,12 @@ void test('account-wide pairing runs from the new device request to an installed
   await assert.rejects(Effect.runPromise(newDevice.host.open(f.workspaceId)))
 
   const preview = await Effect.runPromise(approving.inspectAccountPairing(request.pairingString))
-  assert.deepEqual(preview.workspaces, [
-    { workspaceId: f.workspaceId, name: 'Synthetic encrypted workspace' }
-  ])
+  const [{ deviceId: previewedDeviceId, ...previewed }] = preview.workspaces
+  assert.equal(preview.workspaces.length, 1)
+  assert.deepEqual(previewed, {
+    workspaceId: f.workspaceId,
+    name: 'Synthetic encrypted workspace'
+  })
   assert.equal(preview.deviceName, 'Synthetic second desktop')
   const result = await Effect.runPromise(
     approving.approveAccountPairing({
@@ -662,6 +665,7 @@ void test('account-wide pairing runs from the new device request to an installed
   // The installed invitation opens the workspace with the new device's own identity.
   const opened = await Effect.runPromise(newDevice.host.open(f.workspaceId))
   assert.equal(opened.deviceKind, 'personal')
+  assert.equal(opened.deviceId, previewedDeviceId)
   const approverStatus = await Effect.runPromise(approver.host.status(f.workspaceId))
   assert.notEqual(opened.signingPublicKey, approverStatus.signingPublicKey)
   assert.equal(opened.genesisHash, genesisHash)
@@ -920,8 +924,10 @@ void test('after a failed first delivery, main retries the account-pairing key o
 
 void test('a newer request for keys already admitted receives the admission still in force', async (t) => {
   const { f, newDevice, requester, approving, appended } = await accountPairingFixture(t)
+  const alreadyAdmitted = []
   const approve = async (request) => {
     const preview = await Effect.runPromise(approving.inspectAccountPairing(request.pairingString))
+    alreadyAdmitted.push(preview.workspaces[0].admitted === true)
     return Effect.runPromise(
       approving.approveAccountPairing({
         pairingString: request.pairingString,
@@ -941,6 +947,7 @@ void test('a newer request for keys already admitted receives the admission stil
     { workspaceId: f.workspaceId, outcome: 'admitted' }
   ])
   assert.equal(appended.length, 1)
+  assert.deepEqual(alreadyAdmitted, [false, true])
   const joined = await Effect.runPromise(requester.accountPairingRequest())
   assert.equal(joined.status, 'joined')
   const opened = await Effect.runPromise(newDevice.host.open(f.workspaceId))

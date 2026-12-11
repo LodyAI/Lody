@@ -237,8 +237,8 @@ function CreateWorkspaceAuthed({
       if (!result || !active || accountRef.current !== accountId || submitInFlight.current) return;
       setError(null);
       void navigateRef.current({
-        to: '/workspace/e2ee/$workspaceId',
-        params: { workspaceId: result.workspaceId },
+        to: '/$workspaceName/chat',
+        params: { workspaceName: result.slug },
         replace: true,
       });
     });
@@ -457,8 +457,8 @@ function CreateWorkspaceAuthed({
         const result = await createPreparedE2eeWorkspace(port, localStorage, intent);
         if (accountRef.current !== accountId) return;
         await navigate({
-          to: '/workspace/e2ee/$workspaceId',
-          params: { workspaceId: result.workspaceId },
+          to: '/$workspaceName/chat',
+          params: { workspaceName: result.slug },
           replace: true,
         });
         return;

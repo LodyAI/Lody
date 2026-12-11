@@ -56,7 +56,7 @@ type AddDeviceRuntime = Pick<
 >;
 
 /**
- * The console's Add device card. A computer adds a phone by showing it a QR code.
+ * The Add device card in the encryption settings. A computer adds a phone by showing it a QR code.
  * Any new device can instead sign in and open an encrypted workspace; this device
  * then asks for the pairing code it shows. A request that did not reach this device
  * can still be approved with that code, entered below.

@@ -58,6 +58,7 @@ import { formatExplicitSessionTabSearch } from '@/lib/session-tab-url';
 import { usePlatformWorkspaces } from '@lody/platform/react';
 import { currentWorkspaceIdAtom } from '@/atoms/workspace-context';
 import { onIpcEvent, getIpcServices } from '@/lib/electron-ipc-client';
+import { useLeaveReplacedLogin } from '@/hooks/use-leave-replaced-login';
 import { useStableSession } from '@/hooks/useStableSession';
 import { safeNormalizeCurrentUserFromSessionUser } from '@/lib/current-user';
 import { writeAuthBootstrapSnapshot } from '@/lib/auth-bootstrap';
@@ -187,6 +188,7 @@ function RootApp() {
     isPending,
     isRetrying,
     error,
+    loginReplaced,
   } = useStableSession();
   const isElectron = typeof window !== 'undefined' && window.__LODY_ELECTRON__ === true;
   const isNativeApp = isNativeAppShell();
@@ -229,10 +231,10 @@ function RootApp() {
       writeAuthBootstrapSnapshot(currentUser);
       return;
     }
-    if (!hasLocalToken) {
+    if (!hasLocalToken || loginReplaced) {
       setUser(null);
     }
-  }, [currentUser, hasLocalToken, setUser]);
+  }, [currentUser, hasLocalToken, loginReplaced, setUser]);
 
   useEffect(() => {
     const token = session?.session?.token ?? null;
@@ -241,10 +243,10 @@ function RootApp() {
       persistAuthToken(token);
       return;
     }
-    if (!hasLocalToken) {
+    if (!hasLocalToken || loginReplaced) {
       setAuthToken(null);
     }
-  }, [hasLocalToken, session?.session?.token, setAuthToken]);
+  }, [hasLocalToken, loginReplaced, session?.session?.token, setAuthToken]);
 
   return (
     <LodyPostHogProvider>
@@ -314,6 +316,7 @@ function RootLocationEffects() {
     isRetrying,
     error,
     confirmedUnauthenticated,
+    loginReplaced,
   } = useStableSession();
   const userEmail = session?.user?.email;
   const electronSignInInProgress = useAtomValue(electronDeepLinkSignInInProgressAtom);
@@ -371,6 +374,8 @@ function RootLocationEffects() {
       authInvalidationRef.current = false;
     }
   }, [confirmedUnauthenticated, hasRawUser]);
+
+  useLeaveReplacedLogin(Boolean(loginReplaced), electronSignInInProgress || nativeSignInInProgress);
 
   useEffect(() => {
     if (!confirmedUnauthenticated || authInvalidationRef.current) {

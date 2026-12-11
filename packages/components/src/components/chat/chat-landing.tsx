@@ -5596,7 +5596,6 @@ function WorkspaceChatLanding({
   };
 
   const handleGoToAgentSettings = () => {
-    // A machine that was just paired has no Agent to select, so name one the reader can set up.
     const ownMachineId = [...reachableMachines.keys()].find(isOwnVisibleMachine);
     openSettings('agents', { machineId: defaultMcpMachineId ?? ownMachineId });
   };
@@ -7614,23 +7613,16 @@ function WorkspaceChatLanding({
         key={`recovery:${runtime.accountId}:${runtime.workspaceId}`}
         workspaceId={runtime.workspaceId}
         accountId={runtime.accountId}
-        onSetup={() =>
-          void navigate({
-            to: '/workspace/e2ee/$workspaceId',
-            params: { workspaceId: runtime.workspaceId },
-            search: { tab: 'recovery' },
-          })
-        }
-      />
-    ) : null;
-  const e2eeAddPhoneNoticeNode =
-    !isEmbedded && runtime?.contentMode === 'e2ee' && runtime.accountId ? (
-      <E2eeAddPhoneNotice
-        key={`add-phone:${runtime.accountId}:${runtime.workspaceId}`}
-        workspaceId={runtime.workspaceId}
-        accountId={runtime.accountId}
-        runtime={nativeE2ee}
-      />
+        onSetup={() => openSettings('encryption', { encryptionSection: 'recovery' })}
+      >
+        {runtime.accountId ? (
+          <E2eeAddPhoneNotice
+            workspaceId={runtime.workspaceId}
+            accountId={runtime.accountId}
+            runtime={nativeE2ee}
+          />
+        ) : null}
+      </E2eeRecoveryNotice>
     ) : null;
   // Pi migration and the sharing review are page guidance; an embedded
   // landing keeps only the notices that concern the send itself.
@@ -7639,7 +7631,6 @@ function WorkspaceChatLanding({
     mcpSelection.defaultsFailed ||
     e2eeLocalAgentNode ||
     e2eeRecoveryNoticeNode ||
-    e2eeAddPhoneNoticeNode ||
     landingSharingReviewNoticeNode ||
     sessionLimitNoticeNode ||
     (!isEmbedded && canMigratePi) ? (
@@ -7662,7 +7653,6 @@ function WorkspaceChatLanding({
         ) : null}
         {e2eeLocalAgentNode}
         {e2eeRecoveryNoticeNode}
-        {e2eeAddPhoneNoticeNode}
         {landingSharingReviewNoticeNode}
         {sessionLimitNoticeNode}
       </>
@@ -8491,18 +8481,11 @@ function WorkspaceChatLanding({
             <MobileCreateWorkspaceSheet
               open={mobileCreateWorkspaceOpen}
               onOpenChange={setMobileCreateWorkspaceOpen}
-              onCreated={(createdSlug, createdWorkspaceId) => {
-                void navigate(
-                  createdWorkspaceId
-                    ? {
-                        to: '/workspace/e2ee/$workspaceId',
-                        params: { workspaceId: createdWorkspaceId },
-                      }
-                    : {
-                        to: '/$workspaceName/chat',
-                        params: { workspaceName: createdSlug },
-                      }
-                );
+              onCreated={(createdSlug) => {
+                void navigate({
+                  to: '/$workspaceName/chat',
+                  params: { workspaceName: createdSlug },
+                });
               }}
             />
           </>

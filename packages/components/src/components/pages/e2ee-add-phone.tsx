@@ -15,7 +15,9 @@ import { colors } from '@lody/ui/tokens/colors.stylex';
 import { corner, radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { usePoll } from '@/hooks/use-poll';
 import { requestFailureCode } from '@/lib/e2ee-actionable-failure';
+import { rememberE2eeDeviceApproval } from '@/lib/e2ee-device-notes';
 import { Dialog } from '@/ui/dialog';
+import { E2eeRequestedAt, useRequestedDeviceName } from '../e2ee/e2ee-device-note';
 import { CopyCodeButton, failureKey, qrPayload } from './e2ee-account-pairing';
 import { LedgerQrCode } from './e2ee-ledger-verification';
 import { clock, PrivatePairingSurface, useSecondsLeft } from './e2ee-pairing-shared';
@@ -231,12 +233,23 @@ function useAddPhone({
     answer(async (session) => {
       if (phase.kind !== 'confirm' && phase.kind !== 'done') return;
       const { offer, preview } = phase;
+      const chosen = preview.workspaces.filter((item) => !excluded.has(item.workspaceId));
+      // A retry is the approval only where nothing was signed before.
+      const signed = new Set(
+        phase.kind === 'done'
+          ? phase.result.workspaces
+              .filter((item) => item.outcome !== 'not-admitted')
+              .map((item) => item.workspaceId)
+          : []
+      );
+      rememberE2eeDeviceApproval(
+        chosen.filter((item) => !signed.has(item.workspaceId)),
+        preview.deviceName
+      );
       const result = await runtime.approveAccountPairing!({
         pairingString: offer.pairingString,
         requestId: preview.requestId,
-        workspaceIds: preview.workspaces
-          .map((workspace) => workspace.workspaceId)
-          .filter((id) => !excluded.has(id)),
+        workspaceIds: chosen.map((workspace) => workspace.workspaceId),
       });
       // Nothing signed yet: closing still refuses the phone instead of leaving it waiting.
       session.answered = result.workspaces.some((item) => item.outcome !== 'not-admitted');
@@ -290,6 +303,7 @@ export function E2eeAddPhoneDialog(props: {
 function AddPhoneContent(props: Parameters<typeof E2eeAddPhoneDialog>[0]) {
   const { onOpenChange, alternatives } = props;
   const { t } = useTranslation();
+  const requestedName = useRequestedDeviceName();
   const { phase, busy, error, excluded, refused, secondsLeft, begin, allow, refuse, toggle } =
     useAddPhone(props);
   const panel = useRef<HTMLDivElement>(null);
@@ -386,7 +400,7 @@ function AddPhoneContent(props: Parameters<typeof E2eeAddPhoneDialog>[0]) {
               <Smartphone size={18} aria-hidden="true" {...stylex.props(styles.icon)} />
               <div {...stylex.props(styles.deviceText)}>
                 <span data-testid="e2ee-add-phone-device" {...stylex.props(styles.deviceName)}>
-                  {phase.preview.deviceName}
+                  {requestedName(phase.preview.deviceName)}
                 </span>
                 <span {...stylex.props(styles.note)}>
                   {phase.preview.approximateLocation
@@ -394,6 +408,9 @@ function AddPhoneContent(props: Parameters<typeof E2eeAddPhoneDialog>[0]) {
                         location: phase.preview.approximateLocation,
                       })
                     : t('e2ee.addPhone.confirm.device')}
+                </span>
+                <span data-testid="e2ee-add-phone-requested" {...stylex.props(styles.note)}>
+                  <E2eeRequestedAt at={phase.preview.requestedAt} />
                 </span>
               </div>
             </div>

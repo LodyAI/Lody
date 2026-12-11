@@ -1160,6 +1160,7 @@ export const openPersonalSession = Effect.fnUntraced(function* (
           ...(Result.isFailure(pending) ? { recoveryIssue: 'candidate-unavailable' as const } : {}),
           devices: [...state.devices.values()].map((entry) => ({
             key: transportKeyHex(entry),
+            deviceId: toHex(entry.deviceId.toBytes()),
             kind: entry.kind,
             cryptoUserId: toHex(
               state.members.get(toHex(entry.membershipId.toBytes()))!.userId.toBytes()

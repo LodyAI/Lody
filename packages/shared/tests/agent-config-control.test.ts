@@ -38,7 +38,6 @@ describe('published Agent rows', () => {
     const text = JSON.stringify(published);
     for (const hidden of [SECRET, '/opt/agent', 'models.example.test', 'API_KEY'])
       expect(text).not.toContain(hidden);
-    // An older client must still be able to read the row.
     expect(published && parseMachineFlockRow(published.key, published.value)).toBeDefined();
   });
 
@@ -96,7 +95,6 @@ describe('published Agent rows', () => {
       const entry = published?.value as Parameters<
         typeof getReadableAcpCapabilityCacheEntryForRuntimeOverrides
       >[0];
-      // The published config carries no overrides, so its models must stay readable.
       expect(
         getReadableAcpCapabilityCacheEntryForRuntimeOverrides(entry, undefined)?.models
       ).toHaveLength(1);
