@@ -103,7 +103,8 @@ export default defineConfig((context) => {
         lib: {
           entry: {
             index: resolve(__dirname, 'src/main/index.ts'),
-            'native-storage-smoke': resolve(__dirname, 'src/main/native-storage-smoke.mts')
+            'native-storage-smoke': resolve(__dirname, 'src/main/native-storage-smoke.mts'),
+            'app-server-bridge': resolve(__dirname, 'src/main/app-server-bridge.ts')
           }
         },
         externalizeDeps: {
