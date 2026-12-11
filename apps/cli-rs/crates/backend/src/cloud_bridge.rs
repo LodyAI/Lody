@@ -15,9 +15,7 @@ use lody_ports::{
     PortErrorKind, PortResult, RemoteCatalogBootstrap, RemoteSyncBridge, RemoteSyncContext,
     RemoteSyncHandle, WorkspaceId,
 };
-use lody_telemetry::{
-    ParityTraceEvent, ResultObserveExt as _, cloud_sync_span, emit_parity_event,
-};
+use lody_telemetry::{ParityTraceEvent, ResultObserveExt as _, cloud_sync_span, emit_parity_event};
 use parking_lot::Mutex;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -89,8 +87,7 @@ impl CloudCoordinator {
         room: &DataPlaneRoom,
     ) -> Option<Arc<RoomSyncEntry>> {
         let map = self.rooms.lock();
-        map.get(&(workspace_id.to_string(), room.clone()))
-            .cloned()
+        map.get(&(workspace_id.to_string(), room.clone())).cloned()
     }
 
     async fn import_items_into_local(
@@ -366,12 +363,8 @@ impl CloudCoordinator {
                                         )
                                         .await
                                     {
-                                        let new_exp = coord
-                                            .ctx
-                                            .clock
-                                            .now_epoch_ms()
-                                            .as_u64()
-                                            .saturating_add(
+                                        let new_exp =
+                                            coord.ctx.clock.now_epoch_ms().as_u64().saturating_add(
                                                 refreshed.expires_in_secs.saturating_mul(1_000),
                                             );
                                         active_token = refreshed.token.clone();
@@ -596,7 +589,10 @@ impl CloudCoordinator {
     async fn bootstrap_workspace(self: &Arc<Self>, workspace_id: &str) {
         let span = cloud_sync_span("bootstrap_workspace", &self.ctx.machine_id);
         span.in_scope(|| {
-            lody_telemetry::tracing::info!(workspace_id = workspace_id, "bootstrapping cloud workspace");
+            lody_telemetry::tracing::info!(
+                workspace_id = workspace_id,
+                "bootstrapping cloud workspace"
+            );
         });
         let (server_time_ms, token_result) = tokio::join!(
             self.convex.fetch_server_time_ms(),
@@ -733,7 +729,8 @@ impl CloudCoordinator {
         let mf_room = DataPlaneRoom::FlockDoc {
             flock_doc_id: format!("{workspace_id}:mf:{}", self.ctx.machine_id),
         };
-        let mf_url = machine_flock_stream_url(&gateway_base_url, workspace_id, &self.ctx.machine_id);
+        let mf_url =
+            machine_flock_stream_url(&gateway_base_url, workspace_id, &self.ctx.machine_id);
         let mf_entry = self.register_room_entry(workspace_id, mf_room.clone(), mf_url, true);
         let mf_offset = self
             .bootstrap_room_from_remote(workspace_id, &mf_room, &mf_entry, &token)

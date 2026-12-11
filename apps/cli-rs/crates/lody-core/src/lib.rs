@@ -21,6 +21,7 @@ pub use e2ee::{
     RpcSecretEnvelopeV2, RpcSecretPublicKeyV2, RpcSecretV2,
 };
 pub use profile::{
-    BackendCapabilities, BackendNetworkPolicy, OFFICIAL_CLOUD_SERVER_ID, ServerId, ServerProfile,
-    WellKnownDiscoveryDoc,
+    BackendCapabilities, BackendNetworkPolicy, MAX_SERVER_ID_LENGTH, OFFICIAL_CLOUD_SERVER_ID,
+    ServerId, ServerProfile, WELL_KNOWN_CONFIGURATION_PATH, WellKnownDiscoveryDoc,
+    normalize_server_origin,
 };

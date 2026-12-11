@@ -3,12 +3,14 @@
 pub mod cloud_bridge;
 pub mod cloud_config;
 mod cloud_monitor;
+pub mod control_backend;
 pub mod convex_client;
 pub mod loro_streams;
 pub mod sync_fsm;
 
 pub use cloud_bridge::CloudSyncBridge;
 pub use cloud_config::CloudEnvConfig;
+pub use control_backend::{ConvexControlBackend, discover_server_profile};
 pub use sync_fsm::{CloudSyncEffect, CloudSyncMachine, CloudSyncPhase};
 
 use lody_ports::{
@@ -105,7 +107,9 @@ pub(crate) fn parse_retry_after_ms(headers: &reqwest::header::HeaderMap) -> Opti
         .get(reqwest::header::RETRY_AFTER)
         .and_then(|v| v.to_str().ok())
         .map(str::trim)?;
-    raw.parse::<u64>().ok().map(|secs| secs.saturating_mul(1000))
+    raw.parse::<u64>()
+        .ok()
+        .map(|secs| secs.saturating_mul(1000))
 }
 
 pub(crate) fn classify_http_status_error(

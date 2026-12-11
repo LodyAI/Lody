@@ -8,11 +8,14 @@ license.workspace = true
 
 [dependencies]
 async-trait.workspace = true
+hex.workspace = true
 lody-ports.workspace = true
 lody-telemetry.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
+url.workspace = true
 
 [lints]
 workspace = true

@@ -266,10 +266,13 @@ fn allowed_internal_map() -> BTreeMap<&'static str, BTreeSet<&'static str>> {
         "lody-sandbox",
         "lody-worktree",
         "lody-engine",
-        "lody-backend",
     ] {
         allowed_internal.insert(leaf, BTreeSet::from(["lody-ports", "lody-telemetry"]));
     }
+    allowed_internal.insert(
+        "lody-backend",
+        BTreeSet::from(["lody-core", "lody-ports", "lody-telemetry"]),
+    );
     allowed_internal
 }
 

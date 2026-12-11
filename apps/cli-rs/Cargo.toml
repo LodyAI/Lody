@@ -96,6 +96,7 @@ tracing = "=0.1.44"
 tracing-appender = "0.2"
 tracing-subscriber = { version = "=0.3.23", features = ["env-filter", "json", "fmt", "registry"] }
 uniffi = "=0.32.2"
+url = "=2.5.9"
 uuid = { version = "=1.29.3", features = ["v4"] }
 zstd = "=0.14.5"
 ed25519-dalek = { version = "2", default-features = false, features = ["std"] }

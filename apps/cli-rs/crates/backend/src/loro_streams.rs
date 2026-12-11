@@ -38,10 +38,7 @@ pub fn machine_flock_stream_url(
     workspace_id: &str,
     machine_id: &str,
 ) -> String {
-    durable_stream_url(
-        gateway_base_url,
-        &format!("{workspace_id}:mf:{machine_id}"),
-    )
+    durable_stream_url(gateway_base_url, &format!("{workspace_id}:mf:{machine_id}"))
 }
 
 pub fn session_doc_stream_url(

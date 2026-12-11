@@ -2149,9 +2149,11 @@ dependencies = [
 name = "lody-backend"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "axum",
  "base64 0.23.1",
  "hex",
+ "lody-core",
  "lody-ports",
  "lody-telemetry",
  "loro",
@@ -2194,11 +2196,14 @@ name = "lody-core"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "hex",
  "lody-ports",
  "lody-telemetry",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
  "thiserror 2.0.21",
+ "url",
 ]
 
 [[package]]

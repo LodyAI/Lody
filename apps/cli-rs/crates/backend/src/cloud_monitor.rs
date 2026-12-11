@@ -72,7 +72,9 @@ fn decode_observers(store: &EphemeralStore) -> Vec<MachineMonitorObserverState> 
     store
         .get_all_states()
         .values()
-        .filter_map(|val| serde_json::from_value::<MachineMonitorObserverState>(loro_to_json(val)).ok())
+        .filter_map(|val| {
+            serde_json::from_value::<MachineMonitorObserverState>(loro_to_json(val)).ok()
+        })
         .collect()
 }
 
@@ -201,9 +203,9 @@ impl CloudMachineMonitor {
         let sample_interval_ms = platform_machine_monitor_sample_ms();
         let (should_spawn, force_notify) = {
             let mut map = self.states.lock();
-            let state = map
-                .entry(workspace_id.to_string())
-                .or_insert_with(|| WorkspaceMonitorState::new(&self.machine_id, sample_interval_ms));
+            let state = map.entry(workspace_id.to_string()).or_insert_with(|| {
+                WorkspaceMonitorState::new(&self.machine_id, sample_interval_ms)
+            });
             if state.store.apply(bytes).is_err() {
                 return;
             }
