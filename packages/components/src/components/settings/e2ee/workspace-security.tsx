@@ -9,7 +9,8 @@ import { useOpenSettings } from '@/hooks/use-open-settings';
 import { getIpcServices } from '@/lib/electron-ipc-client';
 import { E2eeDevicesPanel, E2eeEncryptionStatus, E2eeSecurityPanel } from './security-panel';
 import { useKeyReplacement } from './key-replacement';
-import { useMemberJoinAttention, useSecurityState } from './security-state';
+import { useE2eeDeviceNotes } from '@/hooks/use-e2ee-device-notes';
+import { useLocalDeviceLabel, useMemberJoinAttention, useSecurityState } from './security-state';
 import { AccountSettingsComponent, type EncryptedMembersContext } from '../account-setting';
 import { E2eeWorkspaceConsole } from '@/components/pages/e2ee-workspace-console';
 import { E2eeConsoleSection, type E2eeConsoleTab } from '@/components/pages/e2ee-console-section';
@@ -184,6 +185,8 @@ function EncryptionSettings({
   const host = useConsoleHost(workspaceId);
   // Display names only; the verified ledger still decides which machine rows exist.
   const machines = useAtomValue(getMachineMetaMapAtom);
+  const notes = useE2eeDeviceNotes(workspaceId);
+  const localLabel = useLocalDeviceLabel();
   const { native } = scope;
   return (
     <E2eeWorkspaceConsole
@@ -222,7 +225,8 @@ function EncryptionSettings({
             <E2eeDevicesPanel
               {...devicesPanel}
               directory={scope.directory}
-              localProfile={scope.localProfile}
+              notes={notes}
+              localLabel={localLabel}
               machines={machines}
               onAuthorize={host.authorizeDevice}
               onRevoke={(key, confirmation) =>

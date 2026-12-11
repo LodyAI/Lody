@@ -2300,24 +2300,32 @@ it.each([true, false])(
 );
 
 describe('authorized device identities', () => {
-  it('binds owner and model to their verified device and still revokes the original key', async () => {
+  it('names devices from workspace notes, never server labels, and revokes the chosen one', async () => {
     const container = document.createElement('div');
     const root = createRoot(container);
     const revoked: string[] = [];
     const device = {
       key: 'aa'.repeat(32),
+      deviceId: '1a'.repeat(32),
       cryptoUserId: 'owner-a',
       kind: 'personal' as const,
       machineId: null,
       self: true,
       mayRevoke: true,
     };
+    const unnamed = {
+      ...device,
+      key: 'bb'.repeat(32),
+      deviceId: '2b'.repeat(32),
+      self: false,
+      cryptoUserId: 'owner-b',
+    };
     const state = {
       epoch: 1,
       rotationRequired: false,
       updatePending: false,
       mayRotate: true,
-      devices: [device, { ...device, key: 'bb'.repeat(32), self: false, cryptoUserId: 'owner-b' }],
+      devices: [device, unnamed],
     };
     try {
       await act(async () =>
@@ -2326,32 +2334,33 @@ describe('authorized device identities', () => {
             state={state}
             directory={{
               workspaceId: 'w',
-              profiles: [{ cryptoUserId: 'owner-a', name: 'Alice', image: null }],
+              profiles: [{ cryptoUserId: 'owner-a', name: 'Alice\u2069\u202e', image: null }],
               devices: [
-                {
-                  signingPublicKey: device.key,
-                  profile: {
-                    client: 'mobile',
-                    model: 'Synthetic phone',
-                    os: 'iOS',
-                    osVersion: '26.0',
-                    appVersion: '1.2.3',
-                  },
-                },
-                { signingPublicKey: 'unadmitted', profile: { client: 'desktop', name: 'Spoof' } },
+                { signingPublicKey: device.key, profile: { client: 'mobile', model: 'Spoof' } },
+                { signingPublicKey: unnamed.key, profile: { client: 'desktop', name: 'Spoof' } },
               ],
             }}
+            notes={
+              new Map([
+                [
+                  device.deviceId,
+                  { label: 'Synthetic phone · iOS 26.0', approvedAt: 1765366020000 },
+                ],
+              ])
+            }
             onRevoke={(key) => revoked.push(key)}
             onRetry={() => {}}
           />
         )
       );
       expect(container.textContent).toContain('Alice · Synthetic phone');
+      expect(container.textContent).not.toMatch(/\p{Cf}/u);
       const avatars = container.querySelectorAll('[data-testid="e2ee-device-owner-avatar"]');
       expect(avatars[0]?.textContent).toBe('A');
       expect(avatars[1]?.querySelector('svg')).not.toBeNull();
       expect(avatars[1]?.textContent).not.toContain('A');
-      expect(container.textContent).toContain('iOS 26.0 · Lody 1.2.3');
+      expect(container.textContent).toContain('iOS 26.0');
+      expect(container.textContent?.match(/e2ee\.deviceIdentity\.approvedAt/g)).toHaveLength(1);
       expect(container.textContent).toContain('e2ee.security.thisDevice');
       expect(container.textContent).toContain(
         'e2ee.deviceIdentity.ownerUnknown · e2ee.deviceIdentity.personal'
@@ -2364,6 +2373,9 @@ describe('authorized device identities', () => {
       );
       expect(revoked).toEqual([]);
       expect(document.querySelector('[data-testid="e2ee-revoke-self-warning"]')).not.toBeNull();
+      const confirmed = document.querySelector('[data-testid="e2ee-device-note-identity"]');
+      expect(confirmed?.textContent).toContain('Synthetic phone · iOS 26.0');
+      expect(confirmed?.textContent).toContain('1a1a1a1a');
       await act(async () =>
         (
           document.querySelector(
@@ -2375,12 +2387,10 @@ describe('authorized device identities', () => {
       const detail = container.querySelector(
         '[data-testid="e2ee-device-details"]'
       ) as HTMLButtonElement;
-      expect(detail.textContent).toBe(
-        `e2ee.deviceIdentity.identifier · ${device.key.slice(0, 12)}`
-      );
+      expect(detail.textContent).toBe('e2ee.deviceIdentity.identifier · 1a1a1a1a');
       expect(detail.querySelector('span > span')).toBeNull();
       await act(async () => detail.click());
-      expect(container.textContent).toContain(device.key);
+      expect(container.textContent).toContain(device.deviceId);
     } finally {
       await act(async () => root.unmount());
     }
@@ -2488,13 +2498,7 @@ describe('authorized device identities', () => {
               workspaceId: 'w',
               profiles: [{ cryptoUserId: 'owner-a', name: 'Alice', image: null }],
             }}
-            localProfile={{
-              client: 'desktop',
-              name: 'Synthetic laptop',
-              os: 'macOS',
-              osVersion: '26.1',
-              appVersion: '1.2.3',
-            }}
+            localLabel="Synthetic laptop · macOS 26.1"
             machines={new Map([['m-1', { name: 'Build box', os: 'linux', cliVersion: '0.104.0' }]])}
             onRevoke={() => {}}
             onRetry={() => {}}
@@ -2502,11 +2506,7 @@ describe('authorized device identities', () => {
         )
       );
       expect(container.textContent).toContain('Alice · Synthetic laptop');
-      expect(container.textContent).toContain(
-        'e2ee.deviceIdentity.desktop · macOS 26.1 · Lody 1.2.3'
-      );
-      expect(container.textContent).toContain('Alice · Build box');
-      expect(container.textContent).toContain('e2ee.deviceIdentity.daemon · Linux · Lody 0.104.0');
+      expect(container.textContent).toContain('Alice · Build box · Linux');
       // Neither local nor machine facts are borrowed by rows they do not describe.
       expect(container.textContent).toContain('Alice · e2ee.deviceIdentity.personal');
       expect(container.textContent).toContain('Alice · e2ee.deviceIdentity.machine');
@@ -2518,28 +2518,6 @@ describe('authorized device identities', () => {
       ) as HTMLButtonElement;
       await act(async () => otherDetails.click());
       expect(container.textContent).toContain('e2ee.deviceIdentity.detailsUnavailable');
-      // A browser has no device name: the title carries the client kind once.
-      await act(async () =>
-        root.render(
-          <E2eeDevicesPanel
-            state={{
-              epoch: 1,
-              rotationRequired: false,
-              updatePending: false,
-              mayRotate: true,
-              devices: [self],
-            }}
-            localProfile={{ client: 'web', os: 'macOS', appVersion: '1.2.3' }}
-            onRevoke={() => {}}
-            onRetry={() => {}}
-          />
-        )
-      );
-      expect(container.textContent).toContain(
-        'e2ee.deviceIdentity.ownerUnknown · e2ee.deviceIdentity.web'
-      );
-      expect(container.textContent).toContain('macOS · Lody 1.2.3');
-      expect(container.textContent?.match(/e2ee\.deviceIdentity\.web/g)).toHaveLength(1);
     } finally {
       await act(async () => root.unmount());
     }

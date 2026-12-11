@@ -31,6 +31,8 @@ export const getIpcServices = () => undefined;
 // Matches the recovery switch above: no passkey recovery port.
 export const useRecoveryPort = () => null;
 export const useE2eeRecoverySection = () => undefined;
+export const useE2eeDeviceNotes = () => new Map();
+export const useLocalDeviceLabel = () => undefined;
 export const isElectronRenderer = () => false;
 export const isNativeAppShell = () => false;
 export const setWorkspaceContextAtom = {};

@@ -5,6 +5,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { E2eeAccountPairingRequestState, E2eeWorkspaceRuntime } from '@lody/platform';
 import { e2eeRecoveryVaultEnabledAtom } from '../src/atoms/settings';
+import { formatE2eeApprovalTime } from '../src/components/e2ee/e2ee-device-note';
 import { E2eeAddPhoneNotice } from '../src/components/e2ee-add-phone-notice';
 import { E2eeRecoveryNotice } from '../src/components/e2ee-recovery-notice';
 import {
@@ -124,6 +125,75 @@ describe('computer: add a phone', () => {
     await show(host, false);
     await tick();
     expect(host.declined).toEqual([]);
+  });
+
+  it('shows what the phone says it is and when it asked, and notes exactly that on Allow', async () => {
+    const host = approverHost();
+    const [alpha, beta] = preview.workspaces;
+    host.request = {
+      ...preview,
+      deviceName: 'iPhone 16 Pro\u202e · iOS 26.1\n',
+      workspaces: [
+        { ...alpha!, deviceId: 'a1'.repeat(32) },
+        { ...beta!, deviceId: 'b2'.repeat(32), admitted: true },
+      ],
+    };
+    await show(host);
+    await tick();
+    expect(find('e2ee-add-phone-device')!.textContent).toBe('iPhone 16 Pro · iOS 26.1');
+    expect(document.body.textContent).toContain('e2ee.addPhone.confirm.device');
+    expect(find('e2ee-add-phone-requested')!.textContent).toContain(
+      formatE2eeApprovalTime(NOW, undefined)
+    );
+    expect(localStorage).toHaveLength(0);
+    const allowedAt = Date.now();
+    await click('e2ee-add-phone-allow');
+    const notes = () =>
+      Object.entries({ ...localStorage }).map(([key, value]) => [key, JSON.parse(String(value))]);
+    expect(notes()).toEqual([
+      [
+        expect.stringContaining('a1'.repeat(32)),
+        { label: 'iPhone 16 Pro · iOS 26.1', at: allowedAt },
+      ],
+    ]);
+  });
+
+  it('keeps the first approval time when only delivery is retried', async () => {
+    const host = approverHost();
+    host.request = {
+      ...preview,
+      workspaces: preview.workspaces.map((item, index) => ({
+        ...item,
+        deviceId: ['a1', 'b2', 'c3'][index]!.repeat(32),
+      })),
+    };
+    const approve = host.runtime.approveAccountPairing!;
+    let outcome = 'not-admitted' as 'not-admitted' | 'awaiting-delivery';
+    host.runtime.approveAccountPairing = async (input) => {
+      const result = await approve(input);
+      return {
+        workspaces: result.workspaces.map((item, index) =>
+          index === 1 ? { ...item, outcome } : { ...item, outcome: 'awaiting-delivery' as const }
+        ),
+      };
+    };
+    const times = () =>
+      Object.keys({ ...localStorage })
+        .sort()
+        .map((key) => JSON.parse(localStorage.getItem(key)!).at);
+    await show(host);
+    await tick();
+    const first = Date.now();
+    await click('e2ee-add-phone-allow');
+    expect(times()).toEqual([first, first]);
+    await tick(60_000);
+    outcome = 'awaiting-delivery';
+    const second = Date.now();
+    await click('e2ee-add-phone-retry');
+    expect(times()).toEqual([first, second]);
+    await tick(60_000);
+    await click('e2ee-add-phone-retry');
+    expect(times()).toEqual([first, second]);
   });
 
   it('refuses the phone on request and signs nothing', async () => {
@@ -684,6 +754,15 @@ describe("computer: a phone's own request arrives first", () => {
     await click('e2ee-add-phone-allow');
     expect(host.approved).toEqual([['w1', 'w2']]);
   });
+
+  it.each(['iPhone 16 Pro · iOS 26.1', 'Pixel 9 · Android 16', 'Safari · iPadOS'])(
+    'recognises %s as a device that scans, and shows its name cleaned',
+    async (name) => {
+      await show(inboxHost(`${name}\u202e`));
+      expect(dialog()!.dataset.phase).toBe('showing');
+      expect(dialog()!.textContent).toContain(JSON.stringify({ device: name, workspace: 'Alpha' }));
+    }
+  );
 
   it('takes a late request while the phone is still announced, in one window', async () => {
     const host = inboxHost('Lody iOS');

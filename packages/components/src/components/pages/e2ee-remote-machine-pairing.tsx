@@ -1,3 +1,4 @@
+import { rememberE2eeFirstApproval } from '@/lib/e2ee-device-notes';
 import {
   isLocalStorageFailure,
   isRequestUnavailable,
@@ -25,7 +26,7 @@ type Runtime = Pick<
 >;
 export type CompleteE2eeRemoteMachinePairingRuntime = {
   [K in keyof Runtime]-?: NonNullable<Runtime[K]>;
-};
+} & Pick<E2eeWorkspaceRuntime, 'managementState'>;
 type Preview = Awaited<ReturnType<NonNullable<Runtime['inspectRemoteMachinePairing']>>>;
 export function hasE2eeRemoteMachinePairing(
   runtime: Runtime | null | undefined
@@ -224,6 +225,8 @@ function useE2eeRemoteMachinePairing(workspaceId: string, runtime: Runtime, visi
     if (!session) return;
     const summary = preview?.summary ?? '';
     void run(async (currentGen) => {
+      // The command carries no machine name; the machine adds its own after it joins.
+      void rememberE2eeFirstApproval(runtime, workspaceId, preview?.material?.deviceId);
       try {
         await approve(workspaceId, session.pairingSessionId, summary);
       } catch (cause) {

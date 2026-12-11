@@ -1,6 +1,13 @@
+import { shortE2eeDeviceId } from '@lody/shared/e2ee-device-notes';
+import { rememberE2eeFirstApproval } from '@/lib/e2ee-device-notes';
+import { deviceIdOf } from '@lody/e2ee-core/protocol';
 import { managementFailureKind } from '@/lib/e2ee-actionable-failure';
 import { seatBillingErrorKey } from './billing-errors';
-import { hostLedgerHistory, type VerifiedLedgerHistory } from '@/lib/e2ee-ledger-history';
+import {
+  bytesToHex,
+  hostLedgerHistory,
+  type VerifiedLedgerHistory,
+} from '@/lib/e2ee-ledger-history';
 import { e2eeErrorCode } from '@/lib/e2ee-admission-refusals';
 import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -18,7 +25,11 @@ import { colors } from '@lody/ui/tokens/colors.stylex';
 import { useReferralPolicyRefresh } from '@/hooks/use-referral-policy-refresh';
 import { getAppShareUrl } from '@/lib/app-location';
 import { copyTextToClipboard } from '@/lib/clipboard';
-import { generateMemberLinkSecret, verifyMemberJoinRequestMac } from '@lody/e2ee-client/member';
+import {
+  decodeMemberKeyPackage,
+  generateMemberLinkSecret,
+  verifyMemberJoinRequestMac,
+} from '@lody/e2ee-client/member';
 import {
   deleteMemberInviteLinkSecret,
   memberJoinPath,
@@ -40,7 +51,10 @@ type Runtime = Pick<
   Partial<
     Pick<
       E2eeWorkspaceRuntime,
-      'memberKeyDeliveries' | 'retryMemberKeyDelivery' | 'subscribePendingMemberRequests'
+      | 'managementState'
+      | 'memberKeyDeliveries'
+      | 'retryMemberKeyDelivery'
+      | 'subscribePendingMemberRequests'
     >
   >;
 /** Approval refused because the free workspace is full, as the refreshed list reports. */
@@ -188,12 +202,14 @@ const styles = stylex.create({
     color: colors.label,
   },
 });
-/** First 16 hex digits in groups of four: what an applicant reads aloud to compare. */
-const deviceFingerprint = (key: string) =>
-  key
-    .slice(0, 16)
-    .toUpperCase()
-    .replace(/(.{4})(?=.)/g, '$1 ');
+/** Display and device note only: admission decodes and verifies the package again in the host. */
+const joiningDeviceId = (keyPackageHex: string): string | undefined => {
+  try {
+    return bytesToHex(deviceIdOf(decodeMemberKeyPackage(keyPackageHex).request.keyBundle));
+  } catch {
+    return undefined;
+  }
+};
 
 export const memberInvitationUrl = (offer: E2eeMemberOffer, linkSecret?: string) =>
   getAppShareUrl(memberJoinPath(offer, linkSecret));
@@ -553,6 +569,7 @@ function TeamSession({
               ? readMemberInviteLinkSecret(workspaceId, request.offer.token)
               : null;
             const trust = classifyMemberJoinTrust(request, localSecret);
+            const deviceId = joiningDeviceId(request.keyPackageHex);
             return (
               <div
                 data-testid="e2ee-join-request"
@@ -592,12 +609,18 @@ function TeamSession({
                     <span {...stylex.props(styles.label)}>{request.applicantEmail}</span>
                   )}
                 </div>
-                <div {...stylex.props(styles.fingerprintRow)}>
-                  <span>{t('e2ee.team.deviceKey')}</span>
-                  <code title={request.signingPublicKey} {...stylex.props(styles.code)}>
-                    {deviceFingerprint(request.signingPublicKey)}
-                  </code>
-                </div>
+                {deviceId && (
+                  <div {...stylex.props(styles.fingerprintRow)}>
+                    <span>{t('e2ee.deviceIdentity.identifier')}</span>
+                    <code
+                      title={deviceId}
+                      data-testid="e2ee-join-device-id"
+                      {...stylex.props(styles.code)}
+                    >
+                      {shortE2eeDeviceId(deviceId)}
+                    </code>
+                  </div>
+                )}
                 {trust === 'tampered' && (
                   <span
                     role="alert"
@@ -654,6 +677,8 @@ function TeamSession({
                           return;
                         setApproving(request.requestId);
                         let admitted = false;
+                        // A join request names no device; the new device adds its own name.
+                        void rememberE2eeFirstApproval(runtime, workspaceId, deviceId);
                         try {
                           const result = await runtime.approveMemberJoin!(
                             workspaceId,

@@ -4,6 +4,8 @@ import { expect, fn, userEvent, within } from 'storybook/test';
 import { useState } from 'react';
 import { E2eeLedgerAudit } from '@/components/pages/e2ee-ledger-audit';
 import { E2eeWorkspaceControlPage } from '@/components/pages/e2ee-workspace-control-page';
+import type { E2eeDeviceNote } from '@lody/shared/e2ee-device-notes';
+import { ledgerOverview } from '@/lib/e2ee-ledger-overview';
 import { appendLedgerHistory, type VerifiedLedgerHistory } from '@/lib/e2ee-ledger-history';
 
 // Synthetic ledger v2 vector signed by fixed test keys. No user history or private device key.
@@ -103,6 +105,30 @@ export const TeamHistory: Story = {
     genesisHash: vectorGenesis,
     ...teamProfiles,
     history: vectorHistory(15),
+  },
+};
+export const TeamHistoryWithDeviceNotes: Story = {
+  args: {
+    ...TeamHistory.args,
+    workspaceName: 'Cipher Lab',
+    deviceNotes: new Map(
+      ledgerOverview(vectorHistory(15)).events.flatMap(
+        (event, index): [string, E2eeDeviceNote][] => {
+          if (event.type !== 'admitDevice' && event.type !== 'admitMember') return [];
+          const at = Date.UTC(2026, 11, 10, 11, 47 + index);
+          if (event.type === 'admitMember')
+            return [[event.device, { label: 'Chrome · Windows', approvedAt: at }]];
+          return event.kind === 'machine'
+            ? [[event.device, { label: 'build-01 · Ubuntu 24.04.1 LTS' }]]
+            : event.kind === 'personal'
+              ? [[event.device, { label: 'iPhone 16 Pro · iOS 26.1', approvedAt: at }]]
+              : [];
+        }
+      )
+    ),
+  },
+  play: async ({ canvasElement }) => {
+    await userEvent.click(await within(canvasElement).findByTestId('e2ee-history-toggle'));
   },
 };
 // A phone that just received its keys: the full team history, ready to open.

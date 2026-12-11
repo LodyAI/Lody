@@ -27,6 +27,8 @@ const SYNC_ONCE_ALLOWLIST = new Set([
   'packages/components/src/providers/create-workspace-runtime.ts',
   'packages/components/src/lib/memory-association-write.ts',
   'packages/components/src/lib/workspace-catalog-write.ts',
+  // At most two row writes per device; the notes document is not a live room.
+  'packages/shared/src/e2ee-device-notes.ts',
   'apps/cli/src/lib/agent-config-machine-flock.ts',
   'apps/cli/src/lib/code-collab/code-collab-flock-publish.ts',
   'apps/cli/src/lib/local-project-meta.ts',

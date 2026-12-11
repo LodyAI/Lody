@@ -60,18 +60,23 @@ const security = {
     { key: 'a1', kind: 'personal' as const, machineId: null, self: true, mayRevoke: true },
     { key: 'b2', kind: 'personal' as const, machineId: null, self: false, mayRevoke: true },
     { key: 'c3', kind: 'machine' as const, machineId: 'build', self: false, mayRevoke: true },
-  ].map((device) => ({ ...device, key: device.key.repeat(32), cryptoUserId: 'alex' })),
+  ].map((device) => ({
+    ...device,
+    deviceId: device.key.repeat(32),
+    key: device.key.repeat(32),
+    cryptoUserId: 'alex',
+  })),
 };
 const directory = {
   workspaceId,
   profiles: [{ cryptoUserId: 'alex', name: 'Alex Chen', image: null }],
-  devices: [
-    {
-      signingPublicKey: 'b2'.repeat(32),
-      profile: { client: 'mobile' as const, model: 'iPhone 17 Pro', os: 'iOS', osVersion: '26.0' },
-    },
-  ],
 };
+const notes = new Map([
+  [
+    'b2'.repeat(32),
+    { label: 'iPhone 17 Pro · iOS 26.0', approvedAt: Date.UTC(2026, 11, 10, 11, 47) },
+  ],
+]);
 
 const here = (kind: 'notSet' | 'saved' | 'verified' | 'revoked' | 'unknown') => ({
   id: workspaceId,
@@ -221,12 +226,8 @@ function Harness(props: HarnessProps) {
         <E2eeDevicesPanel
           state={state}
           directory={directory}
-          localProfile={{
-            client: 'desktop',
-            name: 'MacBook Pro',
-            os: 'macOS',
-            osVersion: '26.1',
-          }}
+          notes={notes}
+          localLabel="MacBook Pro · macOS 26.1"
           machines={new Map([['build', { name: 'Build server', os: 'linux' }]])}
           onRetry={fn()}
           onRevoke={fn()}

@@ -65,7 +65,7 @@ function Preview({ view }: { view: View }) {
           ? null
           : {
               requestId: 'synthetic',
-              deviceName: 'iPhone 17',
+              deviceName: 'iPhone 17 · iOS 26.1',
               approximateLocation: null,
               requestedAt: Date.now(),
               expiresAt,
@@ -84,7 +84,7 @@ function Preview({ view }: { view: View }) {
           id: 'synthetic',
           workspaceId: 'design',
           workspaceName: 'Lody Design',
-          deviceName: 'Lody iOS',
+          deviceName: 'iPhone 17 · iOS 26.1',
           expiresAt,
           phase: 'waiting' as const,
         },

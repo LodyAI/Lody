@@ -1,3 +1,5 @@
+import { useRequestedDeviceName } from '@/components/e2ee/e2ee-device-note';
+import { rememberE2eeDeviceApproval } from '@/lib/e2ee-device-notes';
 import { isRequestUnavailable, requestFailureCode } from '@/lib/e2ee-actionable-failure';
 import * as stylex from '@stylexjs/stylex';
 import { Result } from 'effect';
@@ -559,6 +561,7 @@ export function E2eeAccountPairingApprove(props: {
 }) {
   const { runtime } = props;
   const { t } = useTranslation();
+  const requestedName = useRequestedDeviceName();
   const live = useLive();
   const [phase, setPhase] = useState<ApprovePhase>({ kind: 'enter' });
   const [busy, setBusy] = useState(false);
@@ -668,7 +671,7 @@ export function E2eeAccountPairingApprove(props: {
           <dl {...stylex.props(styles.facts)}>
             <dt {...stylex.props(styles.term)}>{t('e2ee.accountPair.approve.device')}</dt>
             <dd data-testid="e2ee-account-pairing-device" {...stylex.props(styles.detail)}>
-              {phase.preview.deviceName}
+              {requestedName(phase.preview.deviceName)}
             </dd>
             <dt {...stylex.props(styles.term)}>{t('e2ee.accountPair.approve.location')}</dt>
             <dd {...stylex.props(styles.detail)}>
@@ -715,6 +718,10 @@ export function E2eeAccountPairingApprove(props: {
               disabled={busy || selected.size === 0}
               onClick={() =>
                 void run(async () => {
+                  rememberE2eeDeviceApproval(
+                    phase.preview.workspaces.filter((item) => selected.has(item.workspaceId)),
+                    phase.preview.deviceName
+                  );
                   const result = await runtime.approveAccountPairing!({
                     pairingString: phase.pairingString,
                     requestId: phase.preview.requestId,
@@ -727,7 +734,9 @@ export function E2eeAccountPairingApprove(props: {
                 })
               }
             >
-              {t('e2ee.accountPair.approve.approve', { device: phase.preview.deviceName })}
+              {t('e2ee.accountPair.approve.approve', {
+                device: requestedName(phase.preview.deviceName),
+              })}
             </Button>
             {runtime.declineAccountPairing && (
               <Button

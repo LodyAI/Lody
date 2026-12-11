@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+import { shortE2eeDeviceId } from '@lody/shared/e2ee-device-notes';
+import rawLedgerVector from '../../e2ee-core/test/ledger-v2-vector.json';
 import { addPhonePromptOffered } from '../src/lib/e2ee-add-phone-prompt';
 import React, { act } from 'react';
 import { ledgerVector } from './e2ee-ledger-vector';
@@ -42,6 +44,7 @@ vi.mock('../src/components/settings/invite-member-dialog', async (importOriginal
     <p>{preview ? 'seat quote' : 'quote loading'}</p>
   ),
 }));
+const joining = rawLedgerVector.possessions.find((item) => item.kind === 'member-join')!;
 const offer: E2eeMemberOffer = {
   version: 2,
   workspaceId: 'team',
@@ -1565,7 +1568,7 @@ describe('encrypted team joining', () => {
     };
     const keyPackageHex = JSON.stringify({
       version: 2,
-      evidenceHex: 'aa'.repeat(32),
+      evidenceHex: joining.evidenceHex,
       credentialHash: 'cc'.repeat(32),
       bindingSignature: 'dd'.repeat(96),
     });
@@ -1670,6 +1673,9 @@ describe('encrypted team joining', () => {
     const trustBadge = container.querySelector('[data-testid="e2ee-join-trust-status"]');
     expect(trustBadge?.getAttribute('data-trust')).toBe('verified');
     expect(trustBadge?.textContent).toBe('e2ee.team.requestTrustVerified');
+    const shownId = container.querySelector('[data-testid="e2ee-join-device-id"]');
+    expect(shownId?.textContent).toBe(shortE2eeDeviceId(joining.subjectDeviceId));
+    expect(shownId?.getAttribute('title')).toBe(joining.subjectDeviceId);
     const approveBtn = container.querySelector(
       '[data-testid="e2ee-join-approve"]'
     ) as HTMLButtonElement;
