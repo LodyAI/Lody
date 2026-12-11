@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const clipboard = vi.hoisted(() => ({ text: '' }));
 vi.mock('@/lib/clipboard', () => ({
   writeTextToClipboard: async (text: string) => {
@@ -13,11 +13,40 @@ vi.mock('@/hooks/use-convex-error-message', () => ({
   useConvexErrorMessage: () => (_: unknown, fallback: string) => fallback,
 }));
 vi.mock('@/lib/toast', () => ({ toast: { success: () => {}, error: () => {} } }));
+vi.mock('@/hooks/use-open-settings', () => ({
+  useOpenSettings: () => ({ openSettings: () => {} }),
+}));
+vi.mock('@/hooks/useOrganization', () => ({
+  useOrganization: () => ({
+    activeOrganization: { id: 'ws-pairing', members: [{ userId: 'user-1', role: 'owner' }] },
+  }),
+}));
+vi.mock('@/hooks/use-resolved-workspace-scope', () => ({
+  useResolvedWorkspaceScope: () => ({ workspaceId: 'ws-pairing', enabled: true }),
+}));
+vi.mock('@/hooks/use-visible-session-metas', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../src/hooks/use-visible-session-metas')>()),
+  useMySessionScope: () => ({ currentUserId: 'user-1' }),
+}));
+import { Provider, createStore } from 'jotai';
+import type { MachinePairingStatus } from '@lody/shared';
+import {
+  CLOUD_PLATFORM_CAPABILITIES,
+  LOCAL_PLATFORM_CAPABILITIES,
+  type CloudApi,
+  type PlatformProvider,
+} from '@lody/platform';
+import { PlatformContext } from '@lody/platform/react';
 import {
   MachinePairingDialog,
   type MachinePairingDialogProps,
 } from '../src/components/chat/machine-pairing-dialog';
+import { useMachinePairingFlow } from '../src/components/chat/use-machine-pairing-flow';
+import { AddMachineButton } from '../src/components/settings/add-machine-button';
+import { authTokenAtom } from '../src/atoms/runtime';
+import { installCloudHttpPort } from '../src/lib/cloud-http-port';
 import { initI18n } from '../src/i18n';
+import { TEST_CLOUD_PLATFORM } from './test-platform';
 (
   globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }
 ).IS_REACT_ACT_ENVIRONMENT = true;
@@ -54,6 +83,10 @@ it('copies the explicitly selected target-shell command and removes both credent
   await act(async () => root.render(<MachinePairingDialog {...props} />));
   expect(document.body.textContent).toContain('unix-secret');
   expect(document.body.textContent).not.toContain('windows-secret');
+  const installNotes = () =>
+    document.querySelector('[data-testid="machine-pairing-install-notes"]')?.textContent ?? '';
+  expect(installNotes()).toContain('Node is bundled');
+  expect(installNotes()).toContain('~/.lody');
   const windows = [...document.querySelectorAll('button')].find(
     (button) => button.textContent === 'Windows (PowerShell)'
   );
@@ -61,6 +94,8 @@ it('copies the explicitly selected target-shell command and removes both credent
   await act(async () => windows?.click());
   expect(document.body.textContent).toContain('windows-secret');
   expect(document.body.textContent).not.toContain('unix-secret');
+  expect(installNotes()).toContain('%USERPROFILE%\\.lody');
+  expect(document.body.textContent?.toLowerCase()).not.toContain('uninstall');
   const copy = document.querySelector<HTMLButtonElement>('[aria-label="Copy command"]');
   await act(async () => copy?.click());
   expect(clipboard.text).toBe(props.windowsCommand);
@@ -415,4 +450,165 @@ it('shows Retry creation for failed cloud machines and gates Remove on onRemove 
   expect(removeBtn).toBeDefined();
   await act(async () => removeBtn?.click());
   expect(onRemove).toHaveBeenCalledWith('cloud-err-1');
+});
+
+describe('Add machine flow shared by Settings and the new-chat machine menu', () => {
+  type ServerRequest = { status: MachinePairingStatus; machineId?: string; machineName?: string };
+  let server: Map<string, ServerRequest>;
+  let created: string[];
+  let cancelled: string[];
+  let uninstallPort: () => void;
+
+  const platformWith = (capabilities = CLOUD_PLATFORM_CAPABILITIES): PlatformProvider => ({
+    ...TEST_CLOUD_PLATFORM,
+    capabilities,
+    cloudApi: {
+      ...TEST_CLOUD_PLATFORM.cloudApi!,
+      useQuery: ((op: { name: string }, args: { requestId?: string } | 'skip') => {
+        if (op.name !== 'machinePairing:getRequest' || args === 'skip') return undefined;
+        const request = server.get(args.requestId ?? '');
+        return request ? { id: args.requestId, ...request } : null;
+      }) as CloudApi['useQuery'],
+      useQueryState: (() => ({
+        data: undefined,
+        error: null,
+        retry: () => {},
+      })) as CloudApi['useQueryState'],
+      useMutation: ((op: { name: string }) => async (args: { requestId: string }) => {
+        if (op.name === 'machinePairing:cancelRequest') {
+          cancelled.push(args.requestId);
+          server.set(args.requestId, { status: 'cancelled' });
+        }
+        return null;
+      }) as CloudApi['useMutation'],
+      useAction: (() => async () => {
+        throw new Error('cloud machine actions are not part of these cases');
+      }) as CloudApi['useAction'],
+    },
+  });
+
+  function SettingsAddMachine() {
+    const flow = useMachinePairingFlow({ showPrivateByDefaultHint: false });
+    return (
+      <>
+        <AddMachineButton unavailableReason={flow.unavailableReason} onClick={() => flow.open()} />
+        {flow.dialog}
+      </>
+    );
+  }
+
+  const store = createStore();
+  const render = async (platform = platformWith()) =>
+    act(async () =>
+      root.render(
+        <PlatformContext.Provider value={platform}>
+          <Provider store={store}>
+            <SettingsAddMachine />
+          </Provider>
+        </PlatformContext.Provider>
+      )
+    );
+  const addMachine = () =>
+    document.querySelector<HTMLButtonElement>('[data-testid="settings-add-machine"]')!;
+  const closeDialog = async () => {
+    const close = [...document.querySelectorAll('button')].find(
+      (button) => button.textContent === 'Skip for now' || button.getAttribute('aria-label') === 'Close'
+    );
+    expect(close).toBeDefined();
+    await act(async () => close?.click());
+  };
+
+  beforeEach(() => {
+    server = new Map();
+    created = [];
+    cancelled = [];
+    store.set(authTokenAtom, 'synthetic-session');
+    uninstallPort = installCloudHttpPort({
+      authBaseUrl: 'https://auth.invalid',
+      serverBaseUrl: null,
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        expect(url).toBe('https://auth.invalid/api/cli/machine-pairing/create');
+        const id = `req-${created.length + 1}`;
+        created.push(id);
+        server.set(id, { status: 'pending' });
+        return new Response(
+          JSON.stringify({
+            request: { id, status: 'pending', expiresAt: 30 * 60_000 },
+            token: `lody_pair_${id}`,
+          }),
+          { status: 200 }
+        );
+      })
+    );
+  });
+  afterEach(() => {
+    uninstallPort();
+    vi.unstubAllGlobals();
+  });
+
+  it('gives a fresh one-time command for the next machine once one has connected', async () => {
+    await render();
+    await act(async () => addMachine().click());
+    expect(created).toEqual(['req-1']);
+    expect(document.body.textContent).toContain('lody_pair_req-1');
+
+    // The first server registers while the dialog stays open.
+    server.set('req-1', { status: 'registered', machineId: 'm-1', machineName: 'build-box' });
+    await render();
+    expect(document.body.textContent).toContain('Machine connected');
+    await closeDialog();
+
+    await act(async () => addMachine().click());
+    expect(created).toEqual(['req-1', 'req-2']);
+    expect(document.body.textContent).toContain('lody_pair_req-2');
+    expect(document.body.textContent).not.toContain('Machine connected');
+  });
+
+  it('starts a new request when the previous one registered after the dialog was closed', async () => {
+    await render();
+    await act(async () => addMachine().click());
+    await closeDialog();
+    server.set('req-1', { status: 'registered', machineId: 'm-1', machineName: 'build-box' });
+    await render();
+
+    await act(async () => addMachine().click());
+    expect(created).toEqual(['req-1', 'req-2']);
+    expect(document.body.textContent).toContain('lody_pair_req-2');
+  });
+
+  it('resumes a pending or signing-in request instead of minting another', async () => {
+    await render();
+    await act(async () => addMachine().click());
+    await closeDialog();
+    await act(async () => addMachine().click());
+    expect(created).toEqual(['req-1']);
+    expect(document.body.textContent).toContain('lody_pair_req-1');
+
+    server.set('req-1', { status: 'claimed' });
+    await render();
+    await closeDialog();
+    await act(async () => addMachine().click());
+    expect(created).toEqual(['req-1']);
+    expect(document.body.textContent).toContain('Machine is signing in');
+  });
+
+  it('starts a new request after the previous command expired', async () => {
+    await render();
+    await act(async () => addMachine().click());
+    await closeDialog();
+    vi.setSystemTime(30 * 60_000 + 1);
+    await act(async () => addMachine().click());
+    expect(created).toEqual(['req-1', 'req-2']);
+  });
+
+  it('shows Add machine disabled with the reason on a local-only build', async () => {
+    await render(platformWith(LOCAL_PLATFORM_CAPABILITIES));
+    expect(addMachine().disabled).toBe(true);
+    await act(async () => addMachine().click());
+    expect(created).toEqual([]);
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+  });
 });
