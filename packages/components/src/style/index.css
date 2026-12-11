@@ -96,6 +96,40 @@ pre {
     color: HighlightText;
   }
 
+  ::highlight(lody-quote-target) {
+    background-color: rgba(251, 191, 36, 0.34);
+  }
+  ::highlight(lody-quote-target-fade) {
+    background-color: rgba(251, 191, 36, 0.08);
+  }
+  .dark ::highlight(lody-quote-target) {
+    background-color: rgba(251, 191, 36, 0.28);
+  }
+  .dark ::highlight(lody-quote-target-fade) {
+    background-color: rgba(251, 191, 36, 0.06);
+  }
+  [data-quote-source-highlight='block'] {
+    border-radius: 6px;
+    background-color: rgba(251, 191, 36, 0.22);
+    transition: background-color 600ms ease-out;
+  }
+  [data-quote-source-highlight='block-fade'] {
+    border-radius: 6px;
+    background-color: transparent;
+    transition: background-color 600ms ease-out;
+  }
+  .dark [data-quote-source-highlight='block'] {
+    background-color: rgba(251, 191, 36, 0.18);
+  }
+  [data-share-quote-block] .markdown-renderer > :first-child,
+  [data-quote-fallback-snapshot] .markdown-renderer > :first-child {
+    margin-block-start: 0;
+  }
+  [data-share-quote-block] .markdown-renderer > :last-child,
+  [data-quote-fallback-snapshot] .markdown-renderer > :last-child {
+    margin-block-end: 0;
+  }
+
   /* A link rendered as a reference label (GitHub PR / issue): a link-blue
      tinted chip (no border) instead of the prose underline, so it reads as
      clickable at a glance. The hue is the prose link's (`.text-markdown-link`). Outranks the
