@@ -3118,6 +3118,14 @@ export class LoroDocumentManager {
     }
   }
 
+  resumeTonboStreams(): void {
+    if (this.cleaningUp || !this.remoteStreamsAttached) return;
+    if (!this.connectionRecovery.resumeMetaStream()) return;
+    // Reuse the same provider as the WS. A cache hit is local; an expired
+    // token can begin refreshing while the old socket is still being probed.
+    void this.remoteStreamsTokens?.legacy.getToken().catch(() => {});
+  }
+
   /**
    * Trigger transport reconnect to recover rooms that may have entered "disconnected"
    * state (e.g. after network interruption or system sleep).

@@ -1,3 +1,4 @@
+import { v4 as uuidv4 } from 'uuid';
 import {
   useWorkspaceNotificationQuery,
   useWorkspaceNotificationMutation,
@@ -4048,7 +4049,11 @@ function WorkspaceChatLanding({
         throw new Error('Initial session history missing effective items');
       }
       startFailureReason = 'session_create_failed';
-      void ensureCloudMachineAwake(selectedAgent.machineId, { reason: 'send' });
+      const userTurnId = uuidv4();
+      void ensureCloudMachineAwake(selectedAgent.machineId, {
+        reason: 'send',
+        telemetryTurn: { sessionId: sessionIdForStart, userTurnId },
+      });
       const { sessionId, historyEntry } = await startSession(
         {
           sessionId: sessionIdForStart,
@@ -4085,7 +4090,7 @@ function WorkspaceChatLanding({
             : {}),
           ...(pinSectionId ? { isPinned: true, pinSectionId } : {}),
         },
-        pendingHistoryEntry,
+        { ...pendingHistoryEntry, id: userTurnId },
         attachments
       );
       messageSubmitted(workspaceId, { id: sessionId, machineId: selectedAgent.machineId, project });

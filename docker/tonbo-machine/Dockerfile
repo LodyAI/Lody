@@ -51,6 +51,7 @@ RUN groupadd --gid "${LODY_GID}" "${LODY_USER}" \
 COPY --chmod=0755 scripts/lody-cloud-entrypoint /usr/local/bin/lody-cloud-entrypoint
 COPY --chmod=0755 scripts/lody-cloud-ensure-running /usr/local/bin/lody-cloud-ensure-running
 COPY --chmod=0755 scripts/10-lody-daemon /etc/tonbo/boot.d/10-lody-daemon
+COPY --chmod=0755 scripts/lody-cloud-on-resume /etc/tonbo/on-resume
 
 USER ${LODY_USER}
 WORKDIR /workspace

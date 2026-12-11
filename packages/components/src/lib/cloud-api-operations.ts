@@ -286,6 +286,8 @@ const CloudMachineEnsureAwakeReplySchema = z
     status: z.enum(['awake', 'waking']),
     powerState: z.enum(['asleep', 'waking', 'awake', 'stopping', 'unknown']),
     machine: CloudMachineSummarySchema,
+    wakeOperationId: z.string().optional(),
+    wakeTelemetryReceipt: z.string().optional(),
   })
   .passthrough();
 
@@ -797,6 +799,9 @@ export const cloudOperations = {
     ensureAwake: action<ConvexApi['cloudMachines']['ensureAwake']>(
       'cloudMachines:ensureAwake',
       objectDecoder('convex.cloudMachines.ensureAwake', CloudMachineEnsureAwakeReplySchema)
+    ),
+    reportWakeClientMilestone: mutation<ConvexApi['cloudMachines']['reportWakeClientMilestone']>(
+      'cloudMachines:reportWakeClientMilestone'
     ),
     updateSpec: action<ConvexApi['cloudMachines']['updateSpec']>(
       'cloudMachines:updateSpec',

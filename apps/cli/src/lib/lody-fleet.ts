@@ -26,6 +26,7 @@ import { WorkspaceWatchCoordinator } from '@/lib/code-collab/workspace-watch-coo
 import { listAliveSessionMetas } from '@/lib/command-runtime';
 import type { DaemonWorkspaceAccess } from '@/lib/session-command-environment';
 import { TonboHoldManager } from '@/lib/tonbo-hold';
+import { watchTonboResume } from '@/lib/tonbo-resume';
 import type { CliE2eeWorkspaceLegacy } from '@/lib/e2ee/workspace-legacy';
 import {
   startLocalIpcSocketServers,
@@ -266,6 +267,7 @@ export class LodyFleet {
   private lastConnectivity: CliRuntimeConnectivity | null = null;
   private static readonly REJECTED_MACHINE_ACCESS_TIMEOUT_MS = 15_000;
   private invalidTokenReported = false;
+  private stopTonboResumeWatch?: () => void;
   private pairedMachineRemoval?: Promise<void>;
   private rejectedMachineAccessSettlement?: Promise<void>;
   private rejectedMachineAccessAbort?: AbortController;
@@ -374,6 +376,14 @@ export class LodyFleet {
 
   async start(): Promise<void> {
     this.tonboHold.markActivity('daemon-start');
+    if (process.platform === 'linux' && process.env.LODY_MACHINE_HOST_TYPE === 'cloud') {
+      this.stopTonboResumeWatch ??= watchTonboResume(getLodyDataDir(), () => {
+        if (this.stopped || this.invalidTokenReported) return;
+        for (const { lody } of this.runtimes.values()) {
+          lody.documentManager.resumeTonboStreams();
+        }
+      });
+    }
     if (this.cloudPort.usage) {
       // Start the analytics poster before any events fire (idempotent; no-op
       // without a key). Local platform: telemetry is off by contract (D-O12).
@@ -1028,6 +1038,7 @@ export class LodyFleet {
 
   private async shutdownOnce(): Promise<void> {
     this.stopped = true;
+    this.stopTonboResumeWatch?.();
     this.rejectedMachineAccessAbort?.abort();
     this.settleFirstRemoteWorkspaceList();
     this.stopRuntimeStateLoop();

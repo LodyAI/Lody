@@ -172,3 +172,8 @@ means a doc/Flock failure: report `rooms-degraded`, retry that room with 1s to 3
 backoff, and keep cloud side effects running. While a room stays `error`, the 30s
 watchdog backs off that room alone, up to 5 minutes; other rooms are not delayed. Never
 reconnect the whole transport for one failed room ([rationale](../../../../../.agents/notes/implemented/bug-fix/2026-11-02-cross-machine-read-room-lifetime.md)).
+
+Tonbo snapshot resume nudges only the attached Streams Meta binding. Its shared
+live socket and existing workspace token provider own reconnect and refresh;
+the hook cannot attach a detached workspace, emit readiness, or restart the
+room sweep.

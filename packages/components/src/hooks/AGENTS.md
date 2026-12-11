@@ -12,6 +12,14 @@ Parent AGENTS apply. Edit `AGENTS.md`, not its `CLAUDE.md` symlink. Background: 
 - A cached session renders in the frame after its click: no promise tick,
   effect-only state or deferred setState before its first cycle.
 
+## Cloud Machine wake observations
+
+- The authenticated workspace host owns the reporter and all observations. Dispose both together;
+  a late reply or queued report cannot cross a host replacement, even for the same account.
+- A wake receipt does not prove the daemon is online. Count only a new, fresh machine heartbeat.
+  Turn timings belong to the exact session/user-turn pair assigned before dispatch; never guess
+  from the latest assistant response. Reporting must not delay wake or send.
+
 ## GitHub PR access
 
 - Public PR reads grant no hosted write access and never reuse authenticated
