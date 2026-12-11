@@ -16,9 +16,12 @@ import {
   discardSessionRunConfigDraftAtom,
   type SessionRunConfigDraftScope,
 } from '@/atoms/session-run-config-drafts';
+import { currentWorkspaceIdAtom } from '@/atoms';
+import type { PersistedMentionRange } from '@/components/mentions/mention-persistence';
 import type { SessionAttachmentDraft } from '@/lib/session-attachment-draft';
 import { toast } from '@/lib/toast';
 import type { UseSessionDocResult } from '@/hooks/use-session-doc';
+import { getComposerInlineAttachmentsPolicy } from '../../../plugins/composer-contributions';
 import {
   QUEUED_EDIT_RENEW_INTERVAL_MS,
   beginQueuedMessageEdit,
@@ -32,7 +35,7 @@ import {
 
 /** What the composer exposes for an edit; see `SessionChatInputAreaHandle`. */
 export type QueuedEditComposer = {
-  beginQueueEdit: (text: string) => void;
+  beginQueueEdit: (text: string, mentions?: readonly PersistedMentionRange[]) => void;
   finishQueueEdit: (mode: 'restore' | 'keep') => void;
 };
 
@@ -131,12 +134,16 @@ export function useQueuedMessageComposerEdit({
         toast.error(t('sessions.queueEditError', 'Failed to edit message'));
         return;
       }
-      const next = beginQueuedMessageEdit(item);
+      const next = beginQueuedMessageEdit(item, {
+        restoreInlineAttachments: Boolean(
+          getComposerInlineAttachmentsPolicy(store.get(currentWorkspaceIdAtom))
+        ),
+      });
       setEdit(next);
-      composerRef.current?.beginQueueEdit(next.text);
+      composerRef.current?.beginQueueEdit(next.text, next.attachmentMentions);
       onEvent?.('session/queue_item_edit_started', { queue_item_id: item.$cid });
     },
-    [composerRef, edit, onEvent, setEdit, t, updateMessageQueueItem]
+    [composerRef, edit, onEvent, setEdit, store, t, updateMessageQueueItem]
   );
 
   /** The composer already restored its own draft. */

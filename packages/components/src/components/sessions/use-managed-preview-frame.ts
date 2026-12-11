@@ -20,6 +20,7 @@ export type ManagedPreviewFrameOptions = {
   scriptsOptedIn?: boolean;
   title: string;
   annotationEnabled: boolean;
+  captureEscape?: boolean;
   command?: { id: number; action: VA.ManagedBrowserCommand };
   invalidRuntimeUrlMessage?: string;
   onAnnotationAvailabilityChange?: (available: boolean) => void;
@@ -27,6 +28,8 @@ export type ManagedPreviewFrameOptions = {
   onLoadingChange?: (loading: boolean) => void;
   onBrowserStateChange?: (state: VA.ManagedBrowserStateMessage['payload']) => void;
   onNavigationRequest?: (url: string) => void;
+  onFrameFocus?: () => void;
+  onFrameExitFocus?: () => void;
   onRuntimeMessage?: (data: unknown) => void;
 };
 type StaticPhase = 'pending' | 'reloading' | 'ready' | 'loaded' | 'retired';
@@ -48,7 +51,13 @@ export function useManagedPreviewFrame(o: ManagedPreviewFrameOptions) {
   const h = useRef({
     sendMode: () =>
       iframeRef.current?.contentWindow?.postMessage(
-        { type: VA.SET_ANNOTATION_MODE_MESSAGE_TYPE, enabled: optRef.current.annotationEnabled },
+        {
+          type: VA.SET_ANNOTATION_MODE_MESSAGE_TYPE,
+          enabled: optRef.current.annotationEnabled,
+          ...(optRef.current.captureEscape !== undefined
+            ? { captureEscape: optRef.current.captureEscape }
+            : {}),
+        },
         optRef.current.postOrigin
       ),
     setLoaded: (loaded: boolean) => (
@@ -109,7 +118,10 @@ export function useManagedPreviewFrame(o: ManagedPreviewFrameOptions) {
   }, [o.documentHtml, frameGen, o.hostRef, o.scriptsOptedIn, o.sessionId, o.viewerUrl, h]);
 
   useEffect(() => void (iframeRef.current && (iframeRef.current.title = o.title)), [o.title]);
-  useEffect(() => void (iframeLoaded && h.sendMode()), [o.annotationEnabled, iframeLoaded, h]);
+  useEffect(
+    () => void (iframeLoaded && h.sendMode()),
+    [o.annotationEnabled, o.captureEscape, iframeLoaded, h]
+  );
   useEffect(() => {
     const cmd = o.command;
     if (!cmd || cmd.id === handledCmdRef.current) return;
@@ -169,6 +181,8 @@ export function useManagedPreviewFrame(o: ManagedPreviewFrameOptions) {
         }
         return;
       }
+      if (tp === VA.MANAGED_BROWSER_FOCUS_MESSAGE_TYPE) return c.onFrameFocus?.();
+      if (tp === VA.MANAGED_BROWSER_EXIT_FOCUS_MESSAGE_TYPE) return c.onFrameExitFocus?.();
       if (
         tp === VA.MANAGED_BROWSER_NAVIGATION_REQUEST_MESSAGE_TYPE &&
         isRec(d!.payload) &&

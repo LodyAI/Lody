@@ -1,4 +1,4 @@
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { ledgerSignerFor } from './ledger-signer';
 import { Cause, Effect, Exit, Fiber, ManagedRuntime, Result } from 'effect';
 import { TestClock } from 'effect/testing';
@@ -72,6 +72,31 @@ function fixture(
     },
   };
 }
+it('bounds the wait for a live login without sending the request or reporting access loss', async () => {
+  const sent: string[] = [];
+  const call = async (ref: Parameters<typeof getFunctionName>[0]) => {
+    sent.push(getFunctionName(ref));
+  };
+  const network = makePersonalCloudNetwork({
+    scope,
+    client: {
+      query: call,
+      mutation: call,
+      action: call,
+    } as unknown as PersonalCloudConnection['client'],
+    currentAccount: () => Effect.never,
+  });
+  vi.useFakeTimers();
+  try {
+    const pending = Effect.runPromise(Effect.result(network.remote.exchange(request)));
+    await vi.advanceTimersByTimeAsync(30_000);
+    const outcome = await pending;
+    expect(Result.isFailure(outcome) && outcome.failure).toMatchObject({ reason: 'unavailable' });
+    expect(sent).toEqual([]);
+  } finally {
+    vi.useRealTimers();
+  }
+});
 it.each(['exchange', 'history'] as const)(
   'rejects an account switch while an actual %s response is outstanding',
   async (operation) => {

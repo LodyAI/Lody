@@ -7,7 +7,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { resolvePnpmInvocation } from './pnpm-runner.mjs';
 
-export const ADAPTERS = ['claude', 'codex', 'devin', 'grok', 'dsh'];
+export const ADAPTERS = ['claude', 'codex', 'devin', 'grok', 'dsh', 'minimax-code'];
 const WORKSPACE_ADAPTER_SUBMODULES = ['core', ...ADAPTERS].map(
   (name) => `packages/acp-extension-${name}`
 );

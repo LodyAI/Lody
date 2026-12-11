@@ -1,8 +1,9 @@
 import { z } from 'zod';
+import { RemoteRepoRefSchema, type RemoteRepoRef } from './git-host';
 import type { MachineId } from './ids';
 import type { LocalProjectId } from './project';
 import type { LineChange } from './schema';
-import { parseGitHubPullRequestUrl } from './github-url';
+import { parsePullRequestUrl } from './pull-request-url';
 
 export type ProjectId = string & { __brand: 'ProjectId' };
 export type ProjectMemberId = string & { __brand: 'ProjectMemberId' };
@@ -47,6 +48,8 @@ export type SessionProjectMember = {
   access?: 'worktree' | 'additional' | 'link';
   /** Owner-observed GitHub identity, including local members with a GitHub remote. */
   repoFullName?: string;
+  /** Owner-observed provider-neutral remote repository identity (GitHub or GitLab). */
+  remoteRepo?: RemoteRepoRef;
   o: number;
   src: ProjectMemberSource;
   placement: ProjectMemberPlacement;
@@ -209,6 +212,7 @@ export const SessionProjectMemberSchema = z.object({
     .string()
     .regex(/^[\w.-]+\/[\w.-]+$/)
     .optional(),
+  remoteRepo: RemoteRepoRefSchema.optional(),
   o: z.number().int().nonnegative(),
   src: ProjectMemberSourceSchema,
   placement: ProjectMemberPlacementSchema,
@@ -302,8 +306,9 @@ export function getCurrentPullRequestsByRepository<T extends { url: string }>(
 ): T[] {
   const current = new Map<string, T>();
   for (const pr of prs) {
-    const repo = parseGitHubPullRequestUrl(pr.url)?.repoFullName.toLowerCase();
-    if (!repo) continue;
+    const parsed = parsePullRequestUrl(pr.url);
+    if (!parsed) continue;
+    const repo = `${parsed.baseUrl.toLowerCase()}|${parsed.repoFullName.toLowerCase()}`;
     current.delete(repo);
     current.set(repo, pr);
   }

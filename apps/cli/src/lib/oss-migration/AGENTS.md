@@ -39,3 +39,5 @@
   rooms and Roost rather than routing unsupported encrypted rooms to plaintext.
 - Bind target mode and genesis in the manifest. Keep encrypted attachment manifests in
   receipts and both current and historical references across retries.
+- Never upload Agent rows to an encrypted target. `agents.ts` takes them out of the snapshot
+  and creates them through the target machine's own `machine/agent-config` handler.

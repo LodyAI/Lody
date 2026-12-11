@@ -200,10 +200,17 @@ export const settingsPluginTargetAtom = atom<{ pluginId: string; page?: string }
 export const settingsSelectedMachineIdAtom = atom<MachineId | null>(null);
 export const settingsSelectedProjectKeyAtom = atom<string | null>(null);
 export const settingsMachineOwnerFilterAtom = atom<string | null>(null);
+/** The part of Settings > Encryption to show first. */
+export type EncryptionSettingsSection = 'devices' | 'recovery' | 'security';
+export const parseEncryptionSettingsSection = (
+  value: unknown
+): EncryptionSettingsSection | undefined =>
+  value === 'devices' || value === 'recovery' || value === 'security' ? value : undefined;
+export const settingsEncryptionSectionAtom = atom<EncryptionSettingsSection | null>(null);
 
 /**
- * The ONLY writer for settings navigation context: machine, project key and
- * owner filter are always replaced together (absent means null), so no stale
+ * The ONLY writer for settings navigation context: machine, project key, owner
+ * filter and encryption section are always replaced together (absent means null), so no stale
  * context can leak into the next target. Any new settings context atom must be
  * added here, nowhere else.
  */
@@ -216,11 +223,13 @@ export const settingsContextAtom = atom(
       machineId?: MachineId | null;
       projectKey?: string | null;
       machineOwnerUserId?: string | null;
+      encryptionSection?: EncryptionSettingsSection | null;
     }
   ) => {
     set(settingsSelectedMachineIdAtom, next.machineId ?? null);
     set(settingsSelectedProjectKeyAtom, next.projectKey ?? null);
     set(settingsMachineOwnerFilterAtom, next.machineOwnerUserId ?? null);
+    set(settingsEncryptionSectionAtom, next.encryptionSection ?? null);
   }
 );
 
@@ -421,6 +430,15 @@ export const lodyAgentBetaEnabledAtom = atomWithStorage<boolean>(
 
 export const lodyAgentFeatureEnabledAtom = atom(
   (get) => get(developerModeEnabledAtom) && get(lodyAgentBetaEnabledAtom)
+);
+
+export const LODY_AGENT_SPOTLIGHT_SEEN_STORAGE_KEY = 'lody-agent-spotlight-seen-v1';
+
+export const lodyAgentSpotlightSeenAtom = atomWithStorage<boolean>(
+  LODY_AGENT_SPOTLIGHT_SEEN_STORAGE_KEY,
+  false,
+  undefined,
+  { getOnInit: true }
 );
 
 export const internalExtensionsBetaEnabledAtom = atomWithStorage<boolean>(

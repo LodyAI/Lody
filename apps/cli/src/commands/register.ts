@@ -88,6 +88,12 @@ const commands = [
     load: async () => (await import('./dsh')).dshCommand,
   },
   {
+    name: 'git-host',
+    description: 'Manage Git host instances (gitlab.com and self-hosted GitLab) on this machine',
+    usage: '[options] [command]',
+    load: async () => (await import('./git-host')).gitHostCommand,
+  },
+  {
     name: 'mcp',
     description: 'Manage workspace MCP servers',
     usage: '[options] [command]',

@@ -2,7 +2,9 @@ import type { AgentConfigMeta } from './schema';
 import { CLAUDE_ENV_AUTH_KEYS } from './agent-authentication';
 
 export type SubscriptionQuotaConfig = Pick<AgentConfigMeta, 'cliType' | 'agentType'> &
-  Partial<Pick<AgentConfigMeta, 'env' | 'brandId' | 'codexAuth' | 'magpieGatewayUrl'>>;
+  Partial<
+    Pick<AgentConfigMeta, 'env' | 'brandId' | 'codexAuth' | 'accountProfile' | 'magpieGatewayUrl'>
+  >;
 
 // These change credential/config discovery or execute code before the adapter.
 // Ordinary tool credentials (e.g. OP_TOKEN) and locale/logging settings are unrelated.
@@ -103,6 +105,8 @@ export function isSubscriptionQuotaEligible(config: SubscriptionQuotaConfig): bo
   if (keys.some((key) => COMMON_ACCOUNT_ENV.has(key))) return false;
   switch (config.agentType) {
     case 'claude':
+      // acp-extension-claude usage reader still ignores CLAUDE_CONFIG_DIR.
+      if (config.accountProfile) return false;
       return !keys.some((key) => CLAUDE_ACCOUNT_ENV.has(key));
     case 'codex':
       return !keys.some((key) => CODEX_ACCOUNT_ENV.has(key));

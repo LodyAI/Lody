@@ -20,6 +20,12 @@ import { SessionFileRootIdSchema } from './project-path';
 import { FileDownloadRequestSchema, FileDownloadResponseSchema } from './file-download';
 import { ProjectLocalMemberProbeSchema } from './workspace-project';
 import { MemoryProviderRequestSchema, MemoryProviderResponseSchema } from './memory-provider';
+import { AgentConfigRpcParamsSchema, AgentConfigRpcResultSchema } from './agent-config-control';
+import {
+  MachineGitHostControlOperationSchema,
+  MachineGitHostControlResultSchema,
+  MachineGitHostResultSecretEnvelopeSchema,
+} from './git-host';
 import {
   IosSimulatorCommandSchema,
   IosSimulatorRequestSchema,
@@ -38,8 +44,8 @@ import {
   MachineProviderRateLimitsRefreshResponseSchema,
 } from './message-schemas';
 import {
-  AnyRpcSecretEnvelopeSchema,
   AnyRpcSecretPublicKeySchema,
+  createAnyRpcSecretEnvelopeSchema,
   RpcSecretEnvelopeV2Schema,
   RpcSecretPublicKeyV2Schema,
 } from './rpc-secret';
@@ -303,7 +309,17 @@ export const SorbetHostSettingsSchema = z
   })
   .strict();
 export type SorbetHostSettings = z.infer<typeof SorbetHostSettingsSchema>;
-export type SorbetHostSettingsUpdate = SorbetHostSettings;
+
+/**
+ * Update patches admit `null` on the model references: the machine's merge
+ * turns a null field into a deletion, restoring the built-in fallback (the
+ * child model follows the main model again). Reads never carry null.
+ */
+export const SorbetHostSettingsUpdateSchema = SorbetHostSettingsSchema.extend({
+  approvalReviewer: SorbetHostSettingsModelRefSchema.nullable().optional(),
+  defaultChildModel: SorbetHostSettingsModelRefSchema.nullable().optional(),
+}).strict();
+export type SorbetHostSettingsUpdate = z.infer<typeof SorbetHostSettingsUpdateSchema>;
 const SorbetHostSettingsGetParamsSchema = z
   .object({ includeHarnessFeedback: z.literal(true).optional() })
   .strict();
@@ -399,7 +415,7 @@ export const SorbetRemoteControlOperationSchema = z.discriminatedUnion('method',
   z
     .object({
       method: z.literal('sorbet/host-settings-update'),
-      params: z.object({ patch: SorbetHostSettingsSchema }).strict(),
+      params: z.object({ patch: SorbetHostSettingsUpdateSchema }).strict(),
     })
     .strict(),
 ]);
@@ -411,32 +427,52 @@ export const SorbetRemoteControlResultSchema = z.union([
 ]);
 export type SorbetRemoteControlResult = z.infer<typeof SorbetRemoteControlResultSchema>;
 
-export const SorbetRemoteControlResponseSchema = z.discriminatedUnion('action', [
-  z
-    .object({
-      type: z.literal('machine/sorbet-control_response'),
-      machineId: MachineIdSchema,
-      success: z.literal(true),
-      action: z.literal('prepare'),
-      requestId: z.string().uuid(),
-      runtimeNonce: z.string().uuid(),
-      operationPublicKey: AnyRpcSecretPublicKeySchema,
-      expiresAt: z.number().int().nonnegative(),
-    })
-    .strict(),
-  z
-    .object({
-      type: z.literal('machine/sorbet-control_response'),
-      machineId: MachineIdSchema,
-      success: z.literal(true),
-      action: z.literal('execute'),
-      requestId: z.string().uuid(),
-      runtimeNonce: z.string().uuid(),
-      resultEnvelope: AnyRpcSecretEnvelopeSchema,
-    })
-    .strict(),
-]);
+export const SorbetRemoteResultEnvelopeSchema = createAnyRpcSecretEnvelopeSchema(524_288);
+
+function createSealedControlResponseSchema<TType extends string, TEnvelope extends z.ZodTypeAny>(
+  type: TType,
+  resultEnvelope: TEnvelope
+) {
+  return z.discriminatedUnion('action', [
+    z
+      .object({
+        type: z.literal(type),
+        machineId: MachineIdSchema,
+        success: z.literal(true),
+        action: z.literal('prepare'),
+        requestId: z.string().uuid(),
+        runtimeNonce: z.string().uuid(),
+        operationPublicKey: AnyRpcSecretPublicKeySchema,
+        expiresAt: z.number().int().nonnegative(),
+      })
+      .strict(),
+    z
+      .object({
+        type: z.literal(type),
+        machineId: MachineIdSchema,
+        success: z.literal(true),
+        action: z.literal('execute'),
+        requestId: z.string().uuid(),
+        runtimeNonce: z.string().uuid(),
+        resultEnvelope,
+      })
+      .strict(),
+  ]);
+}
+
+export const SorbetRemoteControlResponseSchema = createSealedControlResponseSchema(
+  'machine/sorbet-control_response',
+  SorbetRemoteResultEnvelopeSchema
+);
 export type SorbetRemoteControlResponse = z.infer<typeof SorbetRemoteControlResponseSchema>;
+
+export const MachineGitHostRemoteControlResponseSchema = createSealedControlResponseSchema(
+  'machine/git-host-control_response',
+  MachineGitHostResultSecretEnvelopeSchema
+);
+export type MachineGitHostRemoteControlResponse = z.infer<
+  typeof MachineGitHostRemoteControlResponseSchema
+>;
 
 /**
  * Encrypted-workspace ACP interaction (`e2eeAcpInteraction` v2). Its secret keys and
@@ -534,6 +570,10 @@ export const LocalMachineRpcRequestSchema = z.discriminatedUnion('method', [
     params: E2eeAcpInteractionParamsSchema,
   }).strict(),
   BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('machine/agent-config'),
+    params: AgentConfigRpcParamsSchema,
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
     method: z.literal('sorbet/credentials-list'),
     params: z.object({ configId: AgentConfigIdSchema.optional() }).strict(),
   }).strict(),
@@ -587,7 +627,7 @@ export const LocalMachineRpcRequestSchema = z.discriminatedUnion('method', [
   }).strict(),
   BaseLocalMachineRpcRequestSchema.extend({
     method: z.literal('sorbet/host-settings-update'),
-    params: z.object({ patch: SorbetHostSettingsSchema }).strict(),
+    params: z.object({ patch: SorbetHostSettingsUpdateSchema }).strict(),
   }).strict(),
   BaseLocalMachineRpcRequestSchema.extend({
     method: z.literal('machine/status'),
@@ -946,6 +986,10 @@ export const LocalMachineRpcRequestSchema = z.discriminatedUnion('method', [
     params: MemoryProviderRequestSchema,
   }).strict(),
   BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('machine/git-host-control'),
+    params: MachineGitHostControlOperationSchema,
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
     method: z.literal('machine/pi-extensions'),
     params: z
       .object({
@@ -1111,6 +1155,7 @@ export const SessionLiveStatusResponseSchema = z.discriminatedUnion('success', [
 export type SessionLiveStatusResponse = z.infer<typeof SessionLiveStatusResponseSchema>;
 
 export const LocalMachineRpcResultSchema = z.union([
+  AgentConfigRpcResultSchema,
   pluginRpcResultSchema,
   E2eeAcpInteractionResultSchema,
   SorbetProvidersResultSchema,
@@ -1123,6 +1168,7 @@ export const LocalMachineRpcResultSchema = z.union([
   ProjectProbeLocalMemberResultSchema,
   LocalProjectListBranchesRpcResponseSchema,
   MemoryProviderResponseSchema,
+  MachineGitHostControlResultSchema,
   IosSimulatorResponseSchema,
   AndroidEmulatorResponseSchema,
   McpToolListResultSchema,

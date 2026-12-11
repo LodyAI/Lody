@@ -31,16 +31,25 @@ export const RpcSecretPublicKeySchema = z
   .strict();
 export type RpcSecretPublicKey = z.infer<typeof RpcSecretPublicKeySchema>;
 
-export const RpcSecretEnvelopeSchema = z
-  .object({
-    type: z.literal(RPC_SECRET_ENVELOPE_TYPE),
-    algorithm: z.literal(RPC_SECRET_ALGORITHM),
-    keyId: Base64UrlSchema.max(128),
-    ephemeralPublicKey: RpcSecretEcPublicJwkSchema,
-    iv: Base64UrlSchema.max(64),
-    ciphertext: Base64UrlSchema,
-  })
-  .strict();
+export function createRpcSecretEnvelopeSchema(maxCiphertextChars: number) {
+  return z
+    .object({
+      type: z.literal(RPC_SECRET_ENVELOPE_TYPE),
+      algorithm: z.literal(RPC_SECRET_ALGORITHM),
+      keyId: Base64UrlSchema.max(128),
+      ephemeralPublicKey: RpcSecretEcPublicJwkSchema,
+      iv: Base64UrlSchema.max(64),
+      ciphertext: z
+        .string()
+        .trim()
+        .min(1)
+        .max(maxCiphertextChars)
+        .regex(/^[A-Za-z0-9_-]+$/),
+    })
+    .strict();
+}
+
+export const RpcSecretEnvelopeSchema = createRpcSecretEnvelopeSchema(16_384);
 export type RpcSecretEnvelope = z.infer<typeof RpcSecretEnvelopeSchema>;
 
 /**
@@ -115,13 +124,26 @@ export const AnyRpcSecretEnvelopeSchema = z.discriminatedUnion('type', [
 ]);
 export type AnyRpcSecretEnvelope = z.infer<typeof AnyRpcSecretEnvelopeSchema>;
 
+export function createAnyRpcSecretEnvelopeSchema(maxCiphertextChars: number) {
+  return z.discriminatedUnion('type', [
+    createRpcSecretEnvelopeSchema(maxCiphertextChars),
+    RpcSecretEnvelopeV2Schema.extend({
+      sealed: z
+        .string()
+        .trim()
+        .min(1579)
+        .max(maxCiphertextChars + (RPC_SECRET_V2_MAX_SEALED_CHARS - 16_384))
+        .regex(/^[A-Za-z0-9_-]+$/),
+    }),
+  ]);
+}
+
 /**
  * Whether the hosted backend accepts v2 in what it validates or signs: an
- * `rpc-secret` v2 `responseKey` in automation and preview-control intents, and
- * `deliveryXWingPublicKey` / share delivery version 2. Enabled by default now
- * that the hosted backend validators (`#4591`) are deployed in production.
- * Machines without `rpcSecretV2` and clients without X-Wing still fall back to
- * v1; direct client-to-machine flows negotiate through `rpcSecretV2` directly.
+ * `rpc-secret` v2 `responseKey` in automation and preview-control intents.
+ * Enabled by default now that the hosted backend validators (`#4591`) are
+ * deployed in production. Machines without `rpcSecretV2` still fall back to v1;
+ * direct client-to-machine flows negotiate through `rpcSecretV2` directly.
  */
 export const HOSTED_BACKEND_ACCEPTS_RPC_SECRET_V2 = true;
 

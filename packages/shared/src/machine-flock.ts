@@ -2,8 +2,17 @@ import { isSensitiveAcpConfigOptionId } from './acp-config-option-sensitivity';
 import { readPluginAnnotations } from './plugins/annotations';
 import { isMagpieGatewayUrl, normalizeMagpieGateway } from './magpie-import';
 import { MemoryAssociationSchema, type MemoryAssociation } from './memory-provider';
+import { normalizeRemoteRepoRef } from './git-host';
 import type { RateLimit } from 'acp-extension-core';
-import { CodexAuthProfileSchema, assertManagedCodexProfileConfig } from './codex-auth-profile';
+import { CodexAuthProfileSchema } from './codex-auth-profile';
+import {
+  AgentAccountProfileSchema,
+  assertManagedAgentAccountProfileConfig,
+  encodeAgentAccountProfileConfig,
+  hasManagedAccountProfile,
+  stripManagedProfileLegacyGuards,
+  isAgentAccountKind,
+} from './agent-account-profile';
 import {
   getAcpCapabilityCacheKey,
   hasBuiltinRuntimeOverrideValues,
@@ -131,12 +140,14 @@ export type AgentConfigListSummary = Pick<
   'id' | 'machineId' | 'name' | 'description' | 'cliType' | 'agentType' | 'brandId'
 >;
 
-export type ProviderSetupStatus =
-  | 'queued'
-  | 'preparing-runtime'
-  | 'verifying'
-  | 'awaiting-auth'
-  | 'failed';
+export const PROVIDER_SETUP_STATUSES = [
+  'queued',
+  'preparing-runtime',
+  'verifying',
+  'awaiting-auth',
+  'failed',
+] as const;
+export type ProviderSetupStatus = (typeof PROVIDER_SETUP_STATUSES)[number];
 
 export type ProviderSetupFailureCode =
   | 'runtime-unavailable'
@@ -1328,6 +1339,25 @@ export function deleteAgentConfigFromFlock(
   return true;
 }
 
+export function clearProviderRateLimitsFromFlock(
+  flock: MachineFlockWritableFlock,
+  agentConfigId: AgentConfigId,
+  nowMs: number
+): boolean {
+  const rows = readMachineFlockRowsFromFlock(flock, {
+    families: ['rateLimit'],
+  });
+  const rateLimitKeys = getProviderRateLimitKeys(rows, agentConfigId);
+  if (rateLimitKeys.length === 0) {
+    return false;
+  }
+  for (const rateLimitKey of rateLimitKeys) {
+    flock.delete(rateLimitKey, nowMs);
+  }
+  flock.commit();
+  return true;
+}
+
 export function getMachineFlockSessionLaunchConfig(
   rows: MachineFlockRowMap,
   sessionId: SessionId
@@ -1349,6 +1379,12 @@ export function buildSessionLaunchConfig(
   if (input.magpieGatewayUrl !== undefined)
     config.magpieGatewayUrl = normalizeMagpieGateway(input.magpieGatewayUrl);
   if (input.codexAuth) config.codexAuth = CodexAuthProfileSchema.parse(input.codexAuth);
+  if (input.accountProfile) {
+    config.accountProfile = AgentAccountProfileSchema.parse(input.accountProfile);
+  }
+  if (input.profileSharedAssets === true && hasManagedAccountProfile(config)) {
+    config.profileSharedAssets = true;
+  }
   if (input.customAcp) {
     config.customAcp = input.customAcp;
   }
@@ -1373,6 +1409,8 @@ export function mergeSessionLaunchConfig(
 ): SessionLaunchConfig | undefined {
   return buildSessionLaunchConfig({
     codexAuth: primary?.codexAuth ?? fallback?.codexAuth,
+    accountProfile: primary?.accountProfile ?? fallback?.accountProfile,
+    profileSharedAssets: primary?.profileSharedAssets ?? fallback?.profileSharedAssets,
     magpieGatewayUrl: primary?.magpieGatewayUrl ?? fallback?.magpieGatewayUrl,
     customAcp: primary?.customAcp ?? fallback?.customAcp,
     runtimeOverrides: primary?.runtimeOverrides ?? fallback?.runtimeOverrides,
@@ -1445,11 +1483,11 @@ export function writeMachineFlockRowToFlock(
   }
   const persisted =
     normalized.key[0] === 'agentConfig'
-      ? encodeCodexProfileConfig(normalized.value as AgentConfigMeta)
+      ? encodeAgentAccountProfileConfig(normalized.value as AgentConfigMeta)
       : normalized.key[0] === 'providerSetup'
         ? {
             ...(normalized.value as ProviderSetupTask),
-            config: encodeCodexProfileConfig((normalized.value as ProviderSetupTask).config),
+            config: encodeAgentAccountProfileConfig((normalized.value as ProviderSetupTask).config),
           }
         : normalized.value;
   flock.set(normalized.key, persisted, nowMs);
@@ -1508,8 +1546,6 @@ export function writeAcpModelConfigOptionsToFlock(
     ) {
       continue;
     }
-    // Current selections are session state, not a distinct static shape.
-    // Reuse an already observed same-runtime shape even on a model's first answer.
     const content = JSON.stringify(stored);
     const baseId = sharedShape ?? getAcpConfigOptionsShapeId(stored);
     let shapeId = baseId;
@@ -1775,6 +1811,18 @@ const normalizeSessionLaunchConfig = (value: unknown): SessionLaunchConfig | und
     if (!profile.success) return undefined;
     config.codexAuth = profile.data;
   }
+  if (!isMissing(value.accountProfile)) {
+    if (config.codexAuth) return undefined;
+    const profile = AgentAccountProfileSchema.safeParse(value.accountProfile);
+    if (!profile.success) return undefined;
+    config.accountProfile = profile.data;
+  }
+  if (!isMissing(value.profileSharedAssets)) {
+    if (typeof value.profileSharedAssets !== 'boolean') return undefined;
+    if (value.profileSharedAssets === true && hasManagedAccountProfile(config)) {
+      config.profileSharedAssets = true;
+    }
+  }
   if (!isMissing(value.magpieGatewayUrl)) {
     if (!isMagpieGatewayUrl(value.magpieGatewayUrl)) return undefined;
     config.magpieGatewayUrl = value.magpieGatewayUrl;
@@ -1998,12 +2046,15 @@ const normalizeLocalProjectMeta = (value: unknown): LocalProjectMeta | undefined
   if (typeof value.standaloneVisible === 'boolean') {
     project.standaloneVisible = value.standaloneVisible;
   }
-  // A malformed remote is dropped rather than rejecting the project.
   if (
     typeof value.githubRepoFullName === 'string' &&
     /^[\w.-]+\/[\w.-]+$/.test(value.githubRepoFullName)
   ) {
     project.githubRepoFullName = value.githubRepoFullName;
+  }
+  const normalizedRemoteRepo = normalizeRemoteRepoRef(value.remoteRepo);
+  if (normalizedRemoteRepo) {
+    project.remoteRepo = normalizedRemoteRepo;
   }
   if (typeof value.git === 'boolean') {
     project.git = value.git;
@@ -2085,7 +2136,7 @@ const normalizeAgentConfigMeta = (value: unknown): AgentConfigMeta | undefined =
     return undefined;
   }
 
-  const config = {
+  let config = {
     id: value.id as AgentConfigId,
     machineId: value.machineId as MachineId,
     name: value.name,
@@ -2131,6 +2182,8 @@ const normalizeAgentConfigMeta = (value: unknown): AgentConfigMeta | undefined =
     if (typeof value.brandId !== 'string') return undefined;
     config.brandId = value.brandId as AgentConfigMeta['brandId'];
   }
+  if (value.needsReview === true) config.needsReview = true;
+  if (isAgentAccountKind(value.accountKind)) config.accountKind = value.accountKind;
   if (!isMissing(value.sessionDefaults)) {
     const sessionDefaults = normalizeAgentSessionDefaults(value.sessionDefaults);
     if (sessionDefaults) config.sessionDefaults = sessionDefaults;
@@ -2140,13 +2193,26 @@ const normalizeAgentConfigMeta = (value: unknown): AgentConfigMeta | undefined =
     const profile = CodexAuthProfileSchema.safeParse(value.codexAuth);
     if (!profile.success) return undefined;
     config.codexAuth = profile.data;
+  }
+
+  if (!isMissing(value.accountProfile)) {
+    if (config.codexAuth) return undefined;
+    const profile = AgentAccountProfileSchema.safeParse(value.accountProfile);
+    if (!profile.success) return undefined;
+    config.accountProfile = profile.data;
+  }
+
+  if (!isMissing(value.profileSharedAssets)) {
+    if (typeof value.profileSharedAssets !== 'boolean') return undefined;
+    if (value.profileSharedAssets === true && hasManagedAccountProfile(config)) {
+      config.profileSharedAssets = true;
+    }
+  }
+
+  if (hasManagedAccountProfile(config)) {
+    config = stripManagedProfileLegacyGuards(config);
     try {
-      if (
-        config.runtimeOverrides?.codexPath === CODEX_PROFILE_LEGACY_LAUNCH_GUARD &&
-        Object.keys(config.runtimeOverrides).length === 1
-      )
-        delete config.runtimeOverrides;
-      assertManagedCodexProfileConfig(config);
+      assertManagedAgentAccountProfileConfig(config);
     } catch {
       return undefined;
     }
@@ -2156,11 +2222,7 @@ const normalizeAgentConfigMeta = (value: unknown): AgentConfigMeta | undefined =
 };
 
 const isProviderSetupStatus = (value: unknown): value is ProviderSetupStatus =>
-  value === 'queued' ||
-  value === 'preparing-runtime' ||
-  value === 'verifying' ||
-  value === 'awaiting-auth' ||
-  value === 'failed';
+  (PROVIDER_SETUP_STATUSES as readonly unknown[]).includes(value);
 
 const isProviderSetupFailureCode = (value: unknown): value is ProviderSetupFailureCode =>
   value === 'runtime-unavailable' ||
@@ -2468,8 +2530,6 @@ export function writeSorbetStoreMirrorToFlock(
   if (changed) flock.commit();
   return changed;
 }
-
-import { encodeCodexProfileConfig, CODEX_PROFILE_LEGACY_LAUNCH_GUARD } from './codex-auth-profile';
 
 export function getMachineFlockMemories(
   rows: MachineFlockRowMap,

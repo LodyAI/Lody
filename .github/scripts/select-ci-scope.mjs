@@ -25,6 +25,7 @@ export const EXCLUDED_PACKAGES = Object.freeze([
   'acp-extension-devin',
   'acp-extension-dsh',
   'acp-extension-grok',
+  'acp-extension-minimax-code',
   'acp-extension-pi',
 ]);
 
@@ -101,6 +102,7 @@ const ACP_PREFIXES = Object.freeze([
   ['packages/acp-extension-devin', 'acp-extension-devin'],
   ['packages/acp-extension-dsh', 'acp-extension-dsh'],
   ['packages/acp-extension-grok', 'acp-extension-grok'],
+  ['packages/acp-extension-minimax-code', 'acp-extension-minimax-code'],
 ]);
 
 // Standalone directories outside pnpm-workspace.yaml that still participate in

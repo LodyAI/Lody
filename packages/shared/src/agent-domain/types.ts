@@ -34,8 +34,11 @@ export type SessionScope =
       readonly parentSessionId: AgentWireSessionId;
     };
 
+/** Root-only `SessionScope` variant used for session-wide events and foreground turns. */
+export type RootSessionScope = Extract<SessionScope, { readonly kind: 'root' }>;
+
 /** Construct a root `SessionScope` for a top-level wire session. */
-export const rootSessionScope = (sessionId: AgentWireSessionId): SessionScope => ({
+export const rootSessionScope = (sessionId: AgentWireSessionId): RootSessionScope => ({
   kind: 'root',
   rootSessionId: sessionId,
   sessionId,

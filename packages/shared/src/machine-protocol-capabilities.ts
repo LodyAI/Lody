@@ -31,6 +31,7 @@ export const MACHINE_PROTOCOL_CAPABILITIES = {
   sorbetRemoteRpc: 'sorbetRemoteRpc',
   localProjectHistoryProvider: 'localProjectHistoryProvider',
   codexAuthProfiles: 'codexAuthProfiles',
+  agentAccountProfiles: 'agentAccountProfiles',
   builtinPi: 'builtinPi',
   subagentCancellation: 'subagentCancellation',
   subagentEvents: 'subagentEvents',
@@ -51,6 +52,7 @@ export const MACHINE_PROTOCOL_CAPABILITIES = {
   remoteAutomationControl: 'remoteAutomationControl',
   preparedSessionInput: 'preparedSessionInput',
   messageQuotes: 'messageQuotes',
+  inlineAttachments: 'inlineAttachments',
   sessionInputAttachments: 'sessionInputAttachments',
   localAttachmentDownload: 'localAttachmentDownload',
   localFileResources: 'localFileResources',
@@ -92,9 +94,12 @@ export const MACHINE_PROTOCOL_CAPABILITIES = {
   localProjectSkillsFingerprint: 'localProjectSkillsFingerprint',
   rpcSecretV2: 'rpcSecretV2',
   sessionTitleRegeneration: 'sessionTitleRegeneration',
+  gitHostControl: 'gitHostControl',
   sessionAgentSwitch: 'sessionAgentSwitch',
+  machineAgentConfig: 'machineAgentConfig',
 } as const;
 
+export const AGENT_ACCOUNT_PROFILES_PROTOCOL_VERSION = 1;
 export const PROJECT_FOLDER_SELECTION_PROTOCOL_VERSION = 1;
 export const RPC_SECRET_V2_PROTOCOL_VERSION = 1;
 /** Encrypted feature RPC accepts `session/fork` from the owner and shared members. */
@@ -105,6 +110,12 @@ export const E2EE_SESSION_EDIT_AND_RESEND_PROTOCOL_VERSION = 1;
 export const E2EE_REMOTE_CONTROL_PROTOCOL_VERSION = 1;
 /** Encrypted workspace Roost history syncs directly over `lody-ec` Streams (`LSCE v2` `roost-update`). */
 export const E2EE_ROOST_STREAMS_PROTOCOL_VERSION = 1;
+/**
+ * This machine keeps its Agent configurations itself and changes them only through
+ * `machine/agent-config`; rows written to its shared document have no effect. Advertised per
+ * workspace, so it is not in `CURRENT_MACHINE_PROTOCOL_CAPABILITIES`.
+ */
+export const MACHINE_AGENT_CONFIG_PROTOCOL_VERSION = 1;
 export const SESSION_DIRECTORY_LISTING_PROTOCOL_VERSION = 1;
 
 export const OPERATION_INBOX_PROTOCOL_VERSION = 2;
@@ -137,6 +148,8 @@ export const SORBET_PROVIDERS_REMOTE_PROTOCOL_VERSION = SORBET_PROVIDERS_PROTOCO
 /** `sorbet/host-settings-get`/`sorbet/host-settings-update` over Local Machine RPC. */
 export const SORBET_HOST_SETTINGS_PROTOCOL_VERSION = 1;
 export const SORBET_HOST_SETTINGS_HARNESS_FEEDBACK_PROTOCOL_VERSION = 2;
+/** Update patches may null `defaultChildModel`/`approvalReviewer` to clear them; older daemons reject null. */
+export const SORBET_HOST_SETTINGS_CLEAR_PROTOCOL_VERSION = 3;
 /** The encrypted feature path forwards the same machine-wide host-settings methods. */
 export const SORBET_HOST_SETTINGS_REMOTE_PROTOCOL_VERSION = SORBET_HOST_SETTINGS_PROTOCOL_VERSION;
 /** Closed Sorbet management operations over encrypted payloads on ordinary workspace RPC. */
@@ -168,6 +181,7 @@ export const SCHEDULES_PROTOCOL_VERSION = SCHEDULE_MCP_PROTOCOL_VERSION;
 export const MANAGED_CLOUD_SCHEDULES_PROTOCOL_VERSION = 1;
 export const PREPARED_SESSION_INPUT_PROTOCOL_VERSION = 1;
 export const MESSAGE_QUOTES_PROTOCOL_VERSION = 1;
+export const INLINE_ATTACHMENTS_PROTOCOL_VERSION = 1;
 export const SESSION_INPUT_ATTACHMENTS_PROTOCOL_VERSION = 1;
 export const LOCAL_FILE_RESOURCES_PROTOCOL_VERSION = 1;
 export const ACP_PROTOCOL_AUTHENTICATION_VERSION = 2;
@@ -206,6 +220,10 @@ export const LOCAL_PROJECT_FILE_SEARCH_PROTOCOL_VERSION = 1;
 export const LOCAL_PROJECT_SKILLS_FINGERPRINT_PROTOCOL_VERSION = 1;
 /** Daemon answers `session/generate-title` to draft a title from recent session history. */
 export const SESSION_TITLE_REGENERATION_PROTOCOL_VERSION = 1;
+/** Base `machine/git-host-control` protocol (list/discover/upsert/remove/test). */
+export const GIT_HOST_CONTROL_BASE_PROTOCOL_VERSION = 1;
+/** Daemon answers `machine/git-host-control` v2 (adds MR details/actions and repo/branch browsing + managed GitLab worktrees). */
+export const GIT_HOST_CONTROL_PROTOCOL_VERSION = 2;
 /** Daemon supports switching to another Agent Config on the same machine for the next turn. */
 export const SESSION_AGENT_SWITCH_PROTOCOL_VERSION = 1;
 
@@ -229,6 +247,16 @@ export function machineSupportsProtocolCapability(
   return getMachineProtocolCapabilityVersion(machine, capability) >= minimumVersion;
 }
 
+export function machineOwnsAgentConfig(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return machineSupportsProtocolCapability(
+    machine,
+    MACHINE_PROTOCOL_CAPABILITIES.machineAgentConfig,
+    MACHINE_AGENT_CONFIG_PROTOCOL_VERSION
+  );
+}
+
 export function machineSupportsMemoryProviders(
   machine: MachineProtocolCapabilityCarrier | null | undefined
 ): boolean {
@@ -236,6 +264,18 @@ export function machineSupportsMemoryProviders(
     machine,
     MACHINE_PROTOCOL_CAPABILITIES.memoryProviders,
     MEMORY_IDENTITY_PROVIDERS_PROTOCOL_VERSION
+  );
+}
+
+/** Whether the daemon supports `machine/git-host-control` (v1: host settings; v2: MR review + managed repos). */
+export function machineSupportsGitHostControl(
+  machine: MachineProtocolCapabilityCarrier | null | undefined,
+  minimumVersion: 1 | 2 = GIT_HOST_CONTROL_BASE_PROTOCOL_VERSION
+): boolean {
+  return machineSupportsProtocolCapability(
+    machine,
+    MACHINE_PROTOCOL_CAPABILITIES.gitHostControl,
+    minimumVersion
   );
 }
 
@@ -329,6 +369,7 @@ export const CURRENT_MACHINE_PROTOCOL_CAPABILITIES: MachineProtocolCapabilities 
   [MACHINE_PROTOCOL_CAPABILITIES.terminalNotifications]: 1,
   [MACHINE_PROTOCOL_CAPABILITIES.sessionCollaborationControl]: 1,
   [MACHINE_PROTOCOL_CAPABILITIES.memoryProviders]: MEMORY_PROVIDERS_PROTOCOL_VERSION,
+  [MACHINE_PROTOCOL_CAPABILITIES.gitHostControl]: GIT_HOST_CONTROL_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.mcpToolDiscovery]: MCP_TOOL_DISCOVERY_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.mcpLocalAuthentication]:
     MCP_AUTHENTICATION_CALLBACK_PASTE_PROTOCOL_VERSION,
@@ -336,6 +377,7 @@ export const CURRENT_MACHINE_PROTOCOL_CAPABILITIES: MachineProtocolCapabilities 
     LOCAL_PROJECT_HISTORY_PROVIDER_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.subagentEvents]: SUBAGENT_EVENTS_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.codexAuthProfiles]: 1,
+  [MACHINE_PROTOCOL_CAPABILITIES.agentAccountProfiles]: AGENT_ACCOUNT_PROFILES_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.subagentCancellation]: SUBAGENT_CANCELLATION_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.acpAuthenticationInteractions]:
     ACP_AUTHENTICATION_INTERACTIONS_PROTOCOL_VERSION,
@@ -353,6 +395,7 @@ export const CURRENT_MACHINE_PROTOCOL_CAPABILITIES: MachineProtocolCapabilities 
   [MACHINE_PROTOCOL_CAPABILITIES.sessionAutomations]: 1,
   [MACHINE_PROTOCOL_CAPABILITIES.preparedSessionInput]: PREPARED_SESSION_INPUT_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.messageQuotes]: MESSAGE_QUOTES_PROTOCOL_VERSION,
+  [MACHINE_PROTOCOL_CAPABILITIES.inlineAttachments]: INLINE_ATTACHMENTS_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.localAttachmentDownload]: 1,
   [MACHINE_PROTOCOL_CAPABILITIES.sessionInputAttachments]:
     SESSION_INPUT_ATTACHMENTS_PROTOCOL_VERSION,
@@ -734,6 +777,16 @@ export function machineSupportsMessageQuotes(
   );
 }
 
+export function machineSupportsInlineAttachments(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return machineSupportsProtocolCapability(
+    machine,
+    MACHINE_PROTOCOL_CAPABILITIES.inlineAttachments,
+    INLINE_ATTACHMENTS_PROTOCOL_VERSION
+  );
+}
+
 /**
  * Whether the target daemon may answer `machine/acp-capabilities-refresh` from
  * its persisted entry, and therefore understands the `force` field that opts out.
@@ -977,6 +1030,16 @@ export function machineSupportsSessionAgentSwitch(
     machine,
     MACHINE_PROTOCOL_CAPABILITIES.sessionAgentSwitch,
     SESSION_AGENT_SWITCH_PROTOCOL_VERSION
+  );
+}
+
+export function machineSupportsAgentAccountProfiles(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return machineSupportsProtocolCapability(
+    machine,
+    MACHINE_PROTOCOL_CAPABILITIES.agentAccountProfiles,
+    AGENT_ACCOUNT_PROFILES_PROTOCOL_VERSION
   );
 }
 

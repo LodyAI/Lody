@@ -16,12 +16,14 @@ import { workspaceSupports } from '@lody/shared/workspace-streams-content';
 import type { CliE2eeWorkspaceLegacy } from './e2ee/workspace-legacy';
 import type { AuthorityStamp } from './e2ee/authority-clock';
 import { LoroDocumentManager } from '@/lib/loro/doc';
+import { MachineAgentStore } from '@/lib/machine-agent-store';
 import { MachineRuntime } from '@/lib/machine-runtime';
 import { createSorbetCredentialsHandler } from '@/lib/sorbet-credentials';
 import { startSorbetStoreMirrorLoop, type SorbetStoreMirrorLoop } from '@/lib/sorbet-store-mirror';
 import { Logger } from '@/utils/logger';
 import {
   getServerNow,
+  type AgentConfigId,
   CliType,
   getScheduleRoomId,
   getSessionRoomId,
@@ -151,6 +153,7 @@ export class Lody {
   private startingEncryptedHost?: PluginRuntime;
   private encryptedPlugin?: Promise<PluginRuntime | undefined>;
   private encryptedWorkspace?: CliE2eeWorkspaceLegacy;
+  private stopDeviceNote?: () => void;
   private encryptedRevocation: 'e2ee_member_removed' | 'e2ee_device_revoked' | undefined;
   private startReceipt?: Promise<void>;
   private clientLossReceipt?: ReturnType<typeof daemonLossObserver.register>;
@@ -402,6 +405,7 @@ export class Lody {
           streamsTokens: e2ee?.tokens ?? options.cloudPort.streamsTokens,
           encryptedWorkspace: e2ee,
           cloudBilling: options.cloudPort.billing,
+          localMachineId: options.machineId,
           ownerHistoryRouter,
           onStorageWriteFailure: options.onStorageWriteFailure,
         })
@@ -410,6 +414,17 @@ export class Lody {
       await e2ee?.close();
       throw error;
     });
+    if (e2ee) {
+      const { join } = await import('node:path');
+      const agentStore = new MachineAgentStore({
+        file: join(e2ee.repositoryDirectory, 'agent-configs.json'),
+        machineId: options.machineId,
+        now: getServerNow,
+      });
+      if (agentStore.damaged)
+        options.logger.error('[agent-config] The Agent file is damaged; no Agent can run here');
+      manager.attachMachineAgentStore(agentStore);
+    }
     const lody = new Lody(options, manager, encryptedExecution);
     if (e2ee?.tokens ?? options.cloudPort.streamsTokens) {
       manager.enableRoostCloudHistory(options.machineId);
@@ -716,6 +731,19 @@ export class Lody {
       (sessionId) => this.runtime.resolveSessionExecutionScope(sessionId)
     );
     this.documentManager.ensureMachineFlockDocJoined(this.machineId, { reason: 'lody-start' });
+    const encrypted = this.encryptedWorkspace;
+    if (encrypted && !this.cleanedUp) {
+      const { startMachineDeviceNote } = await import('./e2ee/machine-device-note');
+      if (!this.cleanedUp)
+        this.stopDeviceNote = startMachineDeviceNote({
+          workspaceId: this.workspaceId,
+          directory: encrypted.repositoryDirectory,
+          repo: this.documentManager.repo,
+          engineOwned: this.documentManager.nativeWorkspaceMeta !== null,
+          deviceId: async () => (await encrypted.status()).deviceId,
+          ready: () => this.documentManager.waitForInitialMetaSync(),
+        });
+    }
     this.sorbetStoreMirror.start();
   }
 
@@ -786,7 +814,9 @@ export class Lody {
   }
 
   private async ensureBuiltinAgentConfigs(cliTypes: CliType[]): Promise<boolean> {
-    if (cliTypes.length === 0) {
+    const agentStore = this.documentManager.getMachineAgentStore();
+    if (agentStore?.migrated) await this.documentManager.removeImportedAgentRecords();
+    if (agentStore?.damaged || (cliTypes.length === 0 && agentStore?.migrated !== false)) {
       return true;
     }
     const syncedMachineFlock = await this.documentManager.syncMachineFlockDoc(this.machineId, {
@@ -797,6 +827,11 @@ export class Lody {
         `[agent-config] Machine Flock sync is not complete for workspace ${this.workspaceId} machine ${this.machineId}; skipping builtin agent registration for this attempt`
       );
       return false;
+    }
+
+    if (agentStore && !agentStore.migrated) {
+      const kept = await this.documentManager.migrateMachineAgents(cliTypes);
+      void this.refreshMigratedAgents(kept);
     }
 
     // "Not in the list" cannot tell "never created" from "just removed by the user".
@@ -845,8 +880,16 @@ export class Lody {
     return completed;
   }
 
+  private async refreshMigratedAgents(configIds: readonly AgentConfigId[]): Promise<void> {
+    for (const configId of configIds) {
+      if (this.cleanedUp) return;
+      await this.runtime.getMessageHandler()?.refreshMachineAgentCapabilities(configId);
+    }
+  }
+
   private scheduleBuiltinAgentConfigRetry(cliTypes: CliType[]): void {
-    if (cliTypes.length === 0 || this.cleanedUp) {
+    const agentStore = this.documentManager.getMachineAgentStore();
+    if ((cliTypes.length === 0 && agentStore?.migrated !== false) || this.cleanedUp) {
       return;
     }
 
@@ -895,6 +938,7 @@ export class Lody {
 
   cleanup = async () => {
     this.cleanedUp = true;
+    this.stopDeviceNote?.();
     this.sorbetStoreMirror.stop();
     if (this.builtinAgentConfigRetryTimer) {
       clearTimeout(this.builtinAgentConfigRetryTimer);

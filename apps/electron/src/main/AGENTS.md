@@ -137,3 +137,12 @@ preparations (`companion-window-policy.ts`) and navigation/redirect/nested-popup
 lockdown. Use `isOwnedCompanionWindow` (independent of live opener state) so
 quit-unload confirmation skips owned companions and reload shortcuts ignore them;
 use `CompanionWindowHandle.reveal()` for single-shot ready + timer cancellation.
+
+`window-shortcuts.ts` owns per-window shortcut passthrough (detached browser
+windows and docked preview focus), `before-input-event` routing, and
+passthrough menu derivation (`toPassthroughMenuTemplate` strips conflicting
+`accelerator` keys and replaces shortcut-bearing roles with role-free click
+items because macOS ignores `registerAccelerator: false`). Keep `Cmd/Ctrl+W`,
+app `Hide`/`Quit`, and `Edit` menu roles registered in passthrough mode, and
+clear docked renderer focus on `closed`, `render-process-gone`, and main-frame
+`did-start-navigation`.

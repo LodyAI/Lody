@@ -61,6 +61,8 @@ export interface CustomProvider {
  * Sorbet on the machine: they arrive over RPC and are written here by
  * `applyRemote`, never persisted — reload re-reads, it does not replay.
  */
+export type HostSettingsStatus = 'idle' | 'loading' | 'ready' | 'error' | 'unsupported';
+
 export interface HarnessState {
   version: 1;
   /**
@@ -103,6 +105,12 @@ export interface HarnessState {
   mirroredAt: number | null;
   /** Whether the machine spoke `sorbet/host-settings-*` on the last probe. */
   hostSettingsSupported: boolean;
+  /** Lifecycle of the machine-wide `sorbet/host-settings-get` read. */
+  hostSettingsStatus: HostSettingsStatus;
+  /** Whether the machine advertises `harnessFeedback` support (Host settings v2+). */
+  harnessFeedbackSupported: boolean;
+  /** Whether the machine's Host-settings updates may null a field to clear it (v3+). */
+  hostSettingsClearSupported: boolean;
   profile: HarnessConfig;
   /**
    * Profile keys someone set through "Profile · all devices". Only these mark
@@ -140,6 +148,9 @@ const initial = (): HarnessState => ({
   models: [],
   hostSettings: null,
   hostSettingsSupported: false,
+  hostSettingsStatus: 'unsupported',
+  harnessFeedbackSupported: false,
+  hostSettingsClearSupported: false,
   mirroredAt: null,
   status: 'loading',
   profile: DEFAULT_PROFILE,
@@ -151,6 +162,16 @@ const initial = (): HarnessState => ({
 let state: HarnessState = initial();
 let hydrated = false;
 const listeners = new Set<() => void>();
+const targetClearListeners = new Set<() => void>();
+
+export function onHarnessTargetClear(listener: () => void): () => void {
+  targetClearListeners.add(listener);
+  return () => targetClearListeners.delete(listener);
+}
+
+function notifyTargetClear() {
+  targetClearListeners.forEach((listener) => listener());
+}
 
 function hydrate() {
   if (hydrated || typeof window === 'undefined') return;
@@ -172,6 +193,9 @@ function hydrate() {
         models: [],
         hostSettings: null,
         hostSettingsSupported: false,
+        hostSettingsStatus: 'unsupported',
+        harnessFeedbackSupported: false,
+        hostSettingsClearSupported: false,
         mirroredAt: null,
         status: 'loading',
       };
@@ -190,6 +214,9 @@ function commit(next: HarnessState) {
       models: _models,
       hostSettings: _hostSettings,
       hostSettingsSupported: _hostSettingsSupported,
+      hostSettingsStatus: _hostSettingsStatus,
+      harnessFeedbackSupported: _harnessFeedbackSupported,
+      hostSettingsClearSupported: _hostSettingsClearSupported,
       mirroredAt: _mirroredAt,
       status: _status,
       ...persisted
@@ -249,6 +276,7 @@ export function availableModels(s: HarnessState) {
     return s.models.map((model) => ({
       id: model.selector,
       provider: model.providerId,
+      modelId: model.modelId,
       name: model.displayName,
       context: model.modelId,
       tier: 'balanced' as const,
@@ -306,12 +334,29 @@ export const harness = {
    * The machine's Host settings, applied separately from the credentials
    * read: it depends on the host-settings capability, not the providers one.
    */
-  applyHostSettings(hostSettings: HarnessState['hostSettings'], supported: boolean) {
-    commit({ ...state, hostSettings, hostSettingsSupported: supported });
+  applyHostSettings(
+    hostSettings: HarnessState['hostSettings'],
+    supported: boolean,
+    options?: {
+      status?: HostSettingsStatus;
+      feedbackSupported?: boolean;
+      clearSupported?: boolean;
+    }
+  ) {
+    commit({
+      ...state,
+      hostSettings,
+      hostSettingsSupported: supported,
+      hostSettingsStatus: options?.status ?? (supported ? 'ready' : 'unsupported'),
+      harnessFeedbackSupported:
+        options?.feedbackSupported ?? (supported && hostSettings?.harnessFeedback !== undefined),
+      hostSettingsClearSupported: options?.clearSupported ?? false,
+    });
   },
 
   select(device: string) {
     if (state.activeDevice === device) return;
+    notifyTargetClear();
     commit({
       ...state,
       activeDevice: device,
@@ -324,6 +369,8 @@ export const harness = {
       mirroredAt: null,
       hostSettings: null,
       hostSettingsSupported: false,
+      hostSettingsStatus: 'loading',
+      harnessFeedbackSupported: false,
     });
   },
 
@@ -381,6 +428,7 @@ export const harness = {
   },
 
   reset() {
+    notifyTargetClear();
     commit(initial());
   },
 };

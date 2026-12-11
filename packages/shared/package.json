@@ -20,6 +20,7 @@
     },
     "./node/e2ee-clock": "./src/node/e2ee-clock.ts",
     "./node/e2ee-identity": "./src/node/e2ee-identity.ts",
+    "./e2ee-device-notes": "./src/e2ee-device-notes.ts",
     "./e2ee-ipc-error": "./src/e2ee-ipc-error.ts",
     "./e2ee-local-pairing": "./src/e2ee-local-pairing.ts",
     "./workspace-streams-persistence": "./src/workspace-streams-persistence.ts",
@@ -168,6 +169,10 @@
       "types": "./src/local-file-preview.ts",
       "import": "./src/local-file-preview.ts"
     },
+    "./plugins/instabox": {
+      "types": "./src/plugins/instabox.ts",
+      "import": "./src/plugins/instabox.ts"
+    },
     "./local-machine-rpc": {
       "types": "./src/local-machine-rpc.ts",
       "import": "./src/local-machine-rpc.ts"
@@ -311,6 +316,7 @@
     "effect": "catalog:",
     "loro-mirror": "catalog:",
     "@loro-dev/loro-repo-client": "catalog:",
+    "@loro-dev/roost": "catalog:",
     "@agentclientprotocol/sdk": "catalog:",
     "acp-extension-core": "workspace:*",
     "zod": "catalog:",

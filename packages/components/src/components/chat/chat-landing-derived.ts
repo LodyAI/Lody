@@ -1,3 +1,4 @@
+import { remoteRepoKey, type GitLabRepoRef } from '@lody/shared';
 import type { ChatLandingHintType } from './chat-landing-view';
 import type { SessionContextType } from './context-switch';
 import type { MachineVisibilityAccess } from '@/lib/visible-machine-index';
@@ -12,6 +13,10 @@ type ChatLandingProjectRefLike =
       repoFullName?: string | null;
     }
   | {
+      kind: 'gitlab';
+      remoteRepo?: GitLabRepoRef | null;
+    }
+  | {
       kind: 'local';
       localProjectId?: string | null;
     }
@@ -19,6 +24,7 @@ type ChatLandingProjectRefLike =
       kind?: string | null;
       repoFullName?: string | null;
       localProjectId?: string | null;
+      remoteRepo?: GitLabRepoRef | null;
     };
 
 export type ChatLandingProjectSession = {
@@ -32,6 +38,7 @@ export type ChatLandingProjectSession = {
 
 export type ChatLandingProjectRecency = {
   byRepo: ReadonlyMap<string, number>;
+  byGitLabRepo: ReadonlyMap<string, number>;
   byProject: ReadonlyMap<string, number>;
   /** Multi-member projects by id, so they rank among recently used projects. */
   byGroup: ReadonlyMap<string, number>;
@@ -339,18 +346,27 @@ function compareNullableTimestampDesc(left: number | undefined, right: number | 
   return 0;
 }
 
+function getSessionGitLabRepoKey(session: ChatLandingProjectSession): string | null {
+  if (session.project?.kind !== 'gitlab' || !session.project.remoteRepo) {
+    return null;
+  }
+  return remoteRepoKey(session.project.remoteRepo);
+}
+
 export function getChatLandingProjectRecency(
   sessions: Iterable<ChatLandingProjectSession>
 ): ChatLandingProjectRecency {
   const byRepo = new Map<string, number>();
+  const byGitLabRepo = new Map<string, number>();
   const byProject = new Map<string, number>();
   const byGroup = new Map<string, number>();
   for (const session of sessions) {
     recordLatestTimestamp(byRepo, getSessionGitHubRepoFullName(session), session.lastMessageAt);
+    recordLatestTimestamp(byGitLabRepo, getSessionGitLabRepoKey(session), session.lastMessageAt);
     recordLatestTimestamp(byProject, getSessionLocalProjectKey(session), session.lastMessageAt);
     recordLatestTimestamp(byGroup, session.projectRun?.id ?? null, session.lastMessageAt);
   }
-  return { byRepo, byProject, byGroup };
+  return { byRepo, byGitLabRepo, byProject, byGroup };
 }
 
 export function compareChatLandingRepositoryByRecency(

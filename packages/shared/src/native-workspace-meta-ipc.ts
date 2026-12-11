@@ -6,10 +6,15 @@ import type {
 } from 'loro-repo';
 import type { FlockRegisterEntry } from '@loro-dev/loro-repo-client';
 import type { WorkspaceId } from './ids';
+import { getE2eeDeviceNotesFlockDocId } from './e2ee-device-notes';
+import { hasUnsafePrototypeOrProtoKey } from './e2ee-execution-intent';
+import { SESSION_HISTORY_READ_MAX_PAGE } from './message-schemas';
+import type { SessionDataChange } from './session-data/types';
 import { getWorkspaceFlockDocId } from './workspace-flock';
 import { getScheduleRegistryFlockDocId } from './schedule-registry';
 import { MACHINE_FLOCK_DOC_STREAM_SEGMENT } from './machine-flock';
-import { parseCodeCollabFileIndexFlockDocId } from './loro-streams-routing';
+import { getSessionRoomId, parseCodeCollabFileIndexFlockDocId } from './loro-streams-routing';
+export { getSessionRoomId };
 import { parseTodayDocId } from './today-types';
 import {
   LOCAL_SHORTCUT_LEDGER_PREFIX,
@@ -69,12 +74,14 @@ export const fileIndexSessionDocId = (workspaceId: string, flockDocId: string) =
   return index?.workspaceId === workspaceId ? `session-${index.sessionId}` : undefined;
 };
 
-/** Every owned named Flock document: the fixed ones, machine Flocks, Shortcut and file index rooms. */
+/** Every owned named Flock document: the fixed ones, machine Flocks, Shortcut, file index
+ * and device note rooms. Device notes are opened on demand and never kept live. */
 export const isNativeFlockDocId = (workspaceId: string, flockDocId: string): boolean => {
   const machinePrefix = `${workspaceId}:${MACHINE_FLOCK_DOC_STREAM_SEGMENT}:`;
   return (
     nativeFlockDocIds(workspaceId).includes(flockDocId) ||
     (flockDocId.startsWith(machinePrefix) && flockDocId.length > machinePrefix.length) ||
+    flockDocId === getE2eeDeviceNotesFlockDocId(workspaceId) ||
     isNativeShortcutFlockDocId(workspaceId, flockDocId) ||
     isNativeFileIndexFlockDocId(workspaceId, flockDocId)
   );
@@ -233,7 +240,10 @@ export const NativeFileIndexObserveSchema = Workspace.extend({
 export type NativeFileIndexEvent = {
   observationId: string;
   event:
-    | { kind: 'snapshot' | 'changes'; entries: { key: unknown[]; value?: unknown; deleted: boolean }[] }
+    | {
+        kind: 'snapshot' | 'changes';
+        entries: { key: unknown[]; value?: unknown; deleted: boolean }[];
+      }
     | { kind: 'invalidated' };
 };
 export const NATIVE_FILE_INDEX_CHANNEL = 'nativeWorkspaceMeta.fileIndex' as const;
@@ -439,6 +449,97 @@ export type NativeDocPathsEvent = {
       };
 };
 export const NATIVE_DOC_PATHS_CHANNEL = 'nativeWorkspaceMeta.docPaths' as const;
+
+const RoostSessionId = z
+  .string()
+  .min(1)
+  .max(256)
+  .refine(
+    (id) => !id.includes(':') && !id.includes('\0') && isNativeSessionDocId(`session-${id}`),
+    'invalid roost session id'
+  );
+const RoostSessionTarget = Workspace.extend({ sessionId: RoostSessionId }).strict();
+
+export const NativeRoostSupportedSchema = Workspace.strict();
+export const NativeRoostSessionSchema = RoostSessionTarget;
+export const NativeRoostObserveSchema = RoostSessionTarget.extend({
+  observationId: Observation,
+}).strict();
+export const NativeRoostReadPageSchema = RoostSessionTarget.extend({
+  direction: z.enum(['latest', 'older', 'oldest', 'newer']),
+  cursor: z.string().min(1).max(256).optional(),
+  limit: z.number().int().positive().max(SESSION_HISTORY_READ_MAX_PAGE),
+}).strict();
+export const NativeRoostReadTurnsSchema = RoostSessionTarget.extend({
+  turnIds: z.array(z.string().min(1).max(256)).max(256),
+}).strict();
+export const NativeRoostCompareTurnOrderSchema = RoostSessionTarget.extend({
+  leftTurnId: z.string().min(1).max(256),
+  rightTurnId: z.string().min(1).max(256),
+}).strict();
+export const NativeRoostReadTurnOutputSchema = RoostSessionTarget.extend({
+  userTurnId: z.string().min(1).max(256),
+}).strict();
+const MAX_ROOST_PAYLOAD_BYTES = 4 * 1024 * 1024;
+const BoundedRoostRecord = z
+  .custom<Record<string, unknown>>(
+    (value): value is Record<string, unknown> =>
+      value !== null && typeof value === 'object' && !Array.isArray(value),
+    'roost payload must be an object'
+  )
+  .superRefine((value, ctx) => {
+    if (value === null || typeof value !== 'object' || Array.isArray(value)) return;
+    let serialized: unknown;
+    try {
+      serialized = JSON.stringify(value);
+    } catch {
+      ctx.addIssue({ code: 'custom', message: 'roost payload not serializable' });
+      return;
+    }
+    if (typeof serialized !== 'string') {
+      ctx.addIssue({ code: 'custom', message: 'roost payload not serializable' });
+      return;
+    }
+    if (new TextEncoder().encode(serialized).byteLength > MAX_ROOST_PAYLOAD_BYTES) {
+      ctx.addIssue({ code: 'custom', message: 'roost payload too large' });
+      return;
+    }
+    if (hasUnsafePrototypeOrProtoKey(value)) {
+      ctx.addIssue({ code: 'custom', message: 'unsafe roost payload' });
+    }
+  });
+
+export const NativeRoostAcceptUserTurnSchema = RoostSessionTarget.extend({
+  entry: BoundedRoostRecord,
+}).strict();
+export const NativeRoostLookupUserTurnSchema = RoostSessionTarget.extend({
+  entry: BoundedRoostRecord,
+}).strict();
+export const NativeRoostReplaceTurnSchema = RoostSessionTarget.extend({
+  turnId: z.string().min(1).max(256),
+  turn: BoundedRoostRecord,
+}).strict();
+export const NativeRoostRespondPermissionSchema = RoostSessionTarget.extend({
+  requestId: z.string().min(1).max(256),
+  outcome: BoundedRoostRecord,
+  turnId: z.string().min(1).max(256).optional(),
+}).strict();
+export const NativeRoostSyncSchema = RoostSessionTarget.extend({
+  pullOnly: z.boolean().optional(),
+  timeoutMs: z.number().int().positive().max(60_000).optional(),
+}).strict();
+
+export type NativeRoostEvent =
+  | {
+      observationId: string;
+      change: SessionDataChange;
+      invalidated?: false;
+    }
+  | {
+      observationId: string;
+      invalidated: true;
+    };
+export const NATIVE_ROOST_CHANNEL = 'nativeWorkspaceMeta.roost' as const;
 
 /** Roots a renderer may write: user input history and the queue/receipt/stop roots. */
 const WRITABLE_ROOTS = new Set(['history', 'mq', 'humanInputReceipts', 'cancelRequest']);

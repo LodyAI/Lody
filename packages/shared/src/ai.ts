@@ -46,6 +46,7 @@ export const BUILTIN_AGENTS = [
   { agentType: 'deepseek', displayName: 'DeepSeek Harness' },
   { agentType: 'bub', displayName: 'Bub' },
   { agentType: 'dimcode', displayName: 'Dimcode' },
+  { agentType: 'minimax', displayName: 'MiniMax Code' },
   { agentType: 'sorbet', displayName: 'Lody Agent' },
 ] as const;
 
@@ -77,6 +78,7 @@ const BUILTIN_ACP_TITLE_OWNERSHIP: Record<BuiltinAgentType, 'none' | 'untagged'>
   // keeps running its isolated title agent.
   bub: 'none',
   dimcode: 'none',
+  minimax: 'none',
   sorbet: 'none',
 };
 
@@ -784,6 +786,7 @@ export const supportsBuiltinProviderSetup = (agentType: string): agentType is Bu
   isManagedBuiltinAgentType(agentType) ||
   agentType === 'bub' ||
   agentType === 'dimcode' ||
+  agentType === 'minimax' ||
   agentType === 'sorbet';
 
 export const getManagedBuiltinRuntimeByAgentType = (
@@ -1588,6 +1591,8 @@ export type ChatFailedMeta = {
 export type AgentWarningMeta = {
   message: string;
   source?: string;
+  /** For local-worktree base notices: the Git ref the worktree started from. */
+  branch?: string;
 };
 
 /** `agent_warning` sources for a fresh local worktree whose base differs from its remote. */
@@ -2054,6 +2059,10 @@ export type MessageContent =
        * `collectPendingScheduledTasksFromHistory`.
        */
       recordedAtMs?: number;
+      /** Epoch ms when live execution entered `in_progress` (or completed directly), excluding pre-approval `pending` wait. */
+      startedAtMs?: number;
+      /** Epoch ms latched once when live execution first reached a terminal status (`completed` | `failed`). */
+      endedAtMs?: number;
       permissionRequest?: {
         requestId: string;
         options: PermissionOption[];

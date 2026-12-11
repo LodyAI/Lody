@@ -213,7 +213,7 @@ const ledgerLag = (code: string, epoch: number, current: number) =>
   epoch <= current + LEDGER_LOOKAHEAD_EPOCHS &&
   (epoch > current || (epoch === current && code === 'unauthorized'))
 const hex = (bytes: Uint8Array) => Buffer.from(bytes).toString('hex')
-type KeyRoundMode = 'full' | 'receive' | 'distribute' | 'receive-preview'
+type KeyRoundMode = 'full' | 'supply' | 'receive' | 'distribute' | 'receive-preview'
 const unhex = (value: string) => {
   if (typeof value !== 'string' || !/^(?:[0-9a-f]{2})+$/.test(value)) throw fail('invalid-input')
   return new Uint8Array(Buffer.from(value, 'hex'))
@@ -346,6 +346,7 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
     readonly onVerifiedChange?: (workspaceId: string) => void
     /** Ledger ingest recorded an upgrade-required halt: hold the native engine keyring. */
     readonly onUpgradeHalt?: (workspaceId: string) => void
+    readonly onBeginCloseWorkspace?: (workspaceId: string) => void
   }) {
     const serial = yield* Semaphore.make(1)
     const verifiedChange =
@@ -1180,8 +1181,8 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
         let repairContext: Context.Context<KeyRepair> | undefined
         let maintainKeys: Effect.Success<ReturnType<typeof makeDesktopKeyMaintenance>> | undefined
         let round: Deferred.Deferred<void, unknown> | undefined
-        // The running round's mode: `receive` installs this device's key only; `distribute`
-        // only reconciles and sends deliveries; `full` is the maintenance round.
+        // `receive` installs this device's key only; `distribute` only reconciles and sends; `full`
+        // is maintenance; `supply` is `full` on a refreshed ledger, sending only where a key is missing.
         let roundMode: KeyRoundMode = 'full'
         let roundRecipients: Set<string> | undefined
         let managing: Deferred.Deferred<void, unknown> | undefined
@@ -1466,6 +1467,10 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
                   yield* currentReceiver.fetchAndInstall(null, 100)
                   return undefined
                 }
+                if (mode === 'supply') {
+                  if (!refreshLedger) return yield* fail('invalid-input')
+                  yield* refreshManagementHistory(refreshLedger(networkAbort.signal))
+                }
                 let passes = 0
                 let refreshedUnknown = false
                 do {
@@ -1483,7 +1488,8 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
                   const needsRefresh = yield* maintainKeys(
                     epoch,
                     beforeReceive,
-                    passes === 0 ? recipients : undefined
+                    passes === 0 ? recipients : undefined,
+                    mode === 'supply'
                   )
                   if (needsRefresh && refreshLedger && !refreshedUnknown) {
                     refreshedUnknown = true
@@ -1963,6 +1969,7 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
             mayRotate,
             devices: [...state.devices.values()].map((entry) => ({
               key: transportKeyHex(entry),
+              deviceId: hex(entry.deviceId.toBytes()),
               kind: entry.kind,
               cryptoUserId: hex(
                 state.members.get(hex(entry.membershipId.toBytes()))!.userId.toBytes()
@@ -2459,9 +2466,13 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
           Effect.suspend(() => (stopping ? Effect.fail(fail('closed')) : boundary(work)))
         )
       )
-    const beginCloseWorkspace = (workspaceId: string) =>
+    const beginCloseWorkspace = (
+      workspaceId: string,
+      closeOptions?: { readonly detachNative?: boolean }
+    ) =>
       run(
         Effect.sync(() => {
+          if (closeOptions?.detachNative !== false) options.onBeginCloseWorkspace?.(workspaceId)
           const entry = entries.get(workspaceId)
           if (!entry) return Effect.void
           entry.stop()

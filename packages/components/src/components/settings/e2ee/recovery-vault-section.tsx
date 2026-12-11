@@ -3,7 +3,7 @@ import { isElectronRenderer } from '@/lib/electron';
 import { isWebAssemblyCryptoAvailable } from '@lody/e2ee-core/protocol';
 import { E2eeWasmUnavailableCard } from '../../e2ee/e2ee-wasm-unavailable-card';
 import { useAtomValue } from 'jotai';
-import { useEffect, useRef, useState } from 'react';
+import { useContext, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   ChevronDown,
@@ -44,10 +44,10 @@ import {
   type RecoveryRestoreResult,
   type RecoveryReplacementPort,
   type RecoveryReplacementStep,
+  RecoverySectionPlacementContext,
   type RecoverySecurityEvent,
   type RecoveryUnlockMethod,
   type RecoveryUnlockOptions,
-  type RecoveryWorkspaceStatus,
 } from './recovery-port';
 import {
   RecoverySwitchAddDialog,
@@ -203,16 +203,6 @@ const styles = stylex.create({
     lineHeight: 1.35,
     color: colors.secondaryLabel,
   },
-  workspaceStatusEnd: {
-    display: 'inline-flex',
-    alignItems: 'center',
-    flexShrink: 0,
-    gap: '6px',
-    fontSize: text.footnoteSize,
-    lineHeight: 1.35,
-    color: colors.tertiaryLabel,
-    whiteSpace: 'nowrap',
-  },
   workspaceStatusSuccess: { color: colors.success },
   workspaceStatusWarning: { color: colors.warning },
   statusDot: {
@@ -224,7 +214,12 @@ const styles = stylex.create({
   },
   statusDotSuccess: { backgroundColor: colors.success },
   statusDotWarning: { backgroundColor: colors.warning },
-  workspaceAction: { flexShrink: 0 },
+  backupAll: {
+    display: 'flex',
+    justifyContent: 'flex-end',
+    paddingInline: space[4],
+    paddingBlock: space[2],
+  },
   stack: { display: 'flex', flexDirection: 'column', gap: space[6], alignSelf: 'stretch' },
   progressTitle: {
     margin: 0,
@@ -276,24 +271,11 @@ const styles = stylex.create({
     paddingBlock: '10px',
     minWidth: 0,
   },
-  drawerTriggerBody: {
-    display: 'flex',
-    flexDirection: 'column',
-    alignItems: 'flex-start',
-    gap: '2px',
-    minWidth: 0,
-    flex: '1 1 0%',
-  },
   drawerTriggerTitle: {
     fontSize: text.bodySize,
     fontWeight: 500,
     lineHeight: 1.35,
     color: colors.label,
-  },
-  drawerTriggerNote: {
-    fontSize: text.footnoteSize,
-    lineHeight: 1.35,
-    color: colors.secondaryLabel,
   },
   chevron: {
     flexShrink: 0,
@@ -371,15 +353,17 @@ type Result =
   | { kind: 'opened'; vaultId: string; count: number }
   | { kind: 'error'; code: string; method?: RecoveryUnlockMethod };
 
-/** This workspace's recovery readiness for the console's getting-started list: true only
- * when recovery is verified, false when it is not yet, undefined when off or unknown. */
+/** `ready` needs a verified backup. `unknown` covers recovery that is off here or cannot be
+ * read; `loading` only the first read of this account and workspace. */
+export type WorkspaceRecoveryReady = 'loading' | 'ready' | 'missing' | 'unknown';
+
 export function useWorkspaceRecoveryReady(
   workspaceId: string | null | undefined,
   accountId?: string | null
-) {
+): WorkspaceRecoveryReady {
   const enabled = useAtomValue(e2eeRecoveryVaultFeatureEnabledAtom);
   const port = useRecoveryPort();
-  const [ready, setReady] = useState<{ scope: string; value: boolean | undefined }>();
+  const [ready, setReady] = useState<{ scope: string; value: WorkspaceRecoveryReady }>();
   const scope = `${accountId ?? ''}:${workspaceId ?? ''}`;
   useEffect(() => {
     if (!enabled || !port || !workspaceId) return;
@@ -391,30 +375,40 @@ export function useWorkspaceRecoveryReady(
         setReady({
           scope,
           value: !plan.hasVault
-            ? false
+            ? 'missing'
             : status === undefined || status.kind === 'unknown'
-              ? undefined
-              : status.kind === 'verified',
+              ? 'unknown'
+              : status.kind === 'verified'
+                ? 'ready'
+                : 'missing',
         });
       },
       () => {
-        if (live) setReady({ scope, value: undefined });
+        if (live) setReady({ scope, value: 'unknown' });
       }
     );
     return () => {
       live = false;
     };
   }, [enabled, port, workspaceId, scope]);
-  return enabled && ready?.scope === scope ? ready.value : undefined;
+  if (!enabled || !port || !workspaceId) return 'unknown';
+  return ready?.scope === scope ? ready.value : 'loading';
 }
 
 type MethodMetaTone = 'neutral' | 'success' | 'warning';
 
-const statusMeta: Record<RecoveryWorkspaceStatus['kind'], { key: string; tone: MethodMetaTone }> = {
-  verified: { key: 'e2ee.recovery.workspace.verified', tone: 'success' },
-  saved: { key: 'e2ee.recovery.workspace.saved', tone: 'neutral' },
-  notSet: { key: 'e2ee.recovery.workspace.notSet', tone: 'warning' },
-  unknown: { key: 'e2ee.recovery.workspace.unknown', tone: 'neutral' },
+/** What a person is told about one workspace. `done` needs the verified status; a receipt
+ * or an unreadable state is never shown as a finished backup. */
+type BackupState = 'done' | 'missing' | 'unconfirmed';
+const BACKUP_STATES: readonly BackupState[] = ['done', 'missing', 'unconfirmed'];
+type WorkspaceBackup = {
+  id: string;
+  name: string;
+  state: BackupState;
+  /** This device can back it up now, or finish a backup it already sent. */
+  ready: boolean;
+  /** Its recovery device was revoked: only a new backup covers it again. */
+  revoked?: boolean;
 };
 
 export function preferredRecoveryUnlock(
@@ -439,17 +433,19 @@ const recoveryErrorKey = (code: string, method?: RecoveryUnlockMethod) =>
         ? 'e2ee.recovery.disabled'
         : code.includes('e2ee_recovery_prf-unavailable')
           ? 'e2ee.recovery.passkeyUnsupported'
-          : code.includes('e2ee_recovery_replacing')
-            ? 'e2ee.recovery.replacingElsewhere'
-            : code.includes('e2ee_recovery_exists')
-              ? 'e2ee.recovery.exists'
-              : /e2ee_recovery_(?:authentication|invalid-input)/.test(code)
-                ? method === 'password'
-                  ? 'e2ee.recovery.wrongPassword'
-                  : method === 'passkey'
-                    ? 'e2ee.recovery.wrongPasskey'
-                    : 'e2ee.recovery.wrongFile'
-                : 'e2ee.recovery.failed'));
+          : code.includes('e2ee_recovery_last-method')
+            ? 'e2ee.recovery.lastMethod'
+            : code.includes('e2ee_recovery_replacing')
+              ? 'e2ee.recovery.replacingElsewhere'
+              : code.includes('e2ee_recovery_exists')
+                ? 'e2ee.recovery.exists'
+                : /e2ee_recovery_(?:authentication|invalid-input)/.test(code)
+                  ? method === 'password'
+                    ? 'e2ee.recovery.wrongPassword'
+                    : method === 'passkey'
+                      ? 'e2ee.recovery.wrongPasskey'
+                      : 'e2ee.recovery.wrongFile'
+                  : 'e2ee.recovery.failed'));
 
 /**
  * Account recovery vault controls, enabled by default; desktop main independently honors
@@ -457,17 +453,15 @@ const recoveryErrorKey = (code: string, method?: RecoveryUnlockMethod) =>
  * owns the unlock, file, passkey ceremony and Argon2id password derivation; this view
  * receives only outcomes, and offers only the actions the port supports.
  */
-export function RecoveryVaultSection({
-  accountId,
-  onRestored,
-  onOpenWorkspace,
-  onBackToWorkspaces,
-}: {
-  accountId?: string | null;
-  onRestored?: () => void;
-  onOpenWorkspace?: () => void;
-  onBackToWorkspaces?: () => void;
-} = {}) {
+export function RecoveryVaultSection({ accountId }: { accountId?: string | null } = {}) {
+  const {
+    workspaceId,
+    onOpenOtherWorkspace,
+    restoreOnly = false,
+    onRestored,
+    onOpenWorkspace,
+    onBackToWorkspaces,
+  } = useContext(RecoverySectionPlacementContext);
   const { t, i18n } = useTranslation();
   const [checkedAt, setCheckedAt] = useState(() => readChecked(accountId));
   const markChecked = (at: number | null) => {
@@ -483,18 +477,17 @@ export function RecoveryVaultSection({
   // with `LODY_E2EE_RECOVERY_VAULT=off`), which no retry changes; `failed`: anything else.
   const [planFailed, setPlanFailed] = useState<false | 'failed' | 'disabled'>(false);
   const [restoreProgress, setRestoreProgress] = useState<readonly RecoveryRestoreResult[]>([]);
-  const [settingUp, setSettingUp] = useState<RecoveryUnlockMethod | null>(null);
+  const [backingUp, setBackingUp] = useState<string | null>(null);
   const operation = useRef(0);
   const observations = useRef<AbortController | null>(null);
   useEffect(() => {
     setRestoreProgress([]);
-    setSettingUp(null);
+    setBackingUp(null);
     setResult(undefined);
     setPlan(undefined);
     setPlanFailed(false);
     setEvents([]);
     setBusy(false);
-    setOtherMethodsOpen(false);
     setSwitchAdd(undefined);
     setCurrentPassword('');
     setNextPassword('');
@@ -508,6 +501,7 @@ export function RecoveryVaultSection({
   const [reload, setReload] = useState(0);
   const [dialog, setDialog] = useState<'begin' | 'continue'>();
   const [passkey, setPasskey] = useState(false);
+  const [passkeyKnown, setPasskeyKnown] = useState(false);
   const [events, setEvents] = useState<readonly RecoverySecurityEvent[]>([]);
   const [naming, setNaming] = useState<{ mode: 'add' | 'create'; label: string }>();
   const [passkeys, setPasskeys] = useState<readonly RecoveryPasskey[]>();
@@ -523,7 +517,7 @@ export function RecoveryVaultSection({
   const [unlockPassword, setUnlockPassword] = useState('');
   const [dialogError, setDialogError] = useState<string | null>(null);
   const [removingPassword, setRemovingPassword] = useState(false);
-  const [otherMethodsOpen, setOtherMethodsOpen] = useState(false);
+  const [othersOpen, setOthersOpen] = useState(workspaceId === undefined);
   const [switchAdd, setSwitchAdd] = useState<{
     method: RecoveryUnlockMethod;
     defaultPasskeyLabel: string;
@@ -608,9 +602,13 @@ export function RecoveryVaultSection({
     );
     void port.passkeyAvailable().then(
       (next) => {
-        if (live) setPasskey(next);
+        if (!live) return;
+        setPasskey(next);
+        setPasskeyKnown(true);
       },
-      () => undefined
+      () => {
+        if (live) setPasskeyKnown(true);
+      }
     );
     return () => {
       live = false;
@@ -767,57 +765,179 @@ export function RecoveryVaultSection({
     void run(() => runContinue(method), method);
   };
   const short = (vaultId: string) => vaultId.slice(0, 12);
-  // Saved but not yet verified still needs its setup finished: a held receipt or an
-  // undelivered envelope continues from the journal's original submission.
-  const unfinished =
-    mode === 'ready'
-      ? (plan?.covered.filter(
-          (row) => row.status.kind === 'notSet' || row.status.kind === 'saved'
-        ) ?? [])
-      : [];
+  const workspaceBackups: WorkspaceBackup[] = [
+    ...(plan?.covered ?? []).map(({ id, name, status }) => ({
+      id,
+      name,
+      state:
+        mode === 'none' ||
+        status.kind === 'revoked' ||
+        (mode === 'ready' && status.kind === 'notSet')
+          ? ('missing' as const)
+          : mode === 'ready' && status.kind === 'verified'
+            ? ('done' as const)
+            : ('unconfirmed' as const),
+      // Saved but not yet verified still needs its setup finished: a held receipt or an
+      // undelivered envelope continues from the journal's original submission.
+      ready: mode === 'ready' && (status.kind === 'notSet' || status.kind === 'saved'),
+      revoked: status.kind === 'revoked',
+    })),
+    ...(plan?.uncovered ?? []).map(({ id, name }) => ({
+      id,
+      name,
+      state: mode === 'none' ? ('missing' as const) : ('unconfirmed' as const),
+      ready: false,
+    })),
+  ];
+  const here: WorkspaceBackup | undefined =
+    workspaceId === undefined
+      ? undefined
+      : (workspaceBackups.find((row) => row.id === workspaceId) ?? {
+          id: workspaceId,
+          name: '',
+          state: mode === 'none' ? 'missing' : 'unconfirmed',
+          ready: false,
+        });
+  const others = workspaceBackups.filter((row) => row.id !== workspaceId);
+  const unfinished = workspaceBackups.filter((row) => row.ready);
+  const unfinishedOthers = others.filter((row) => row.ready);
 
-  const runSetupAll = async (
+  const backUpAll = async (
+    rows: readonly WorkspaceBackup[],
     method: RecoveryUnlockMethod,
     options?: RecoveryUnlockOptions
   ): Promise<Result | undefined> => {
-    const ticket = operation.current;
-    setSettingUp(method);
-    try {
-      const settled = options
-        ? await port.setupWorkspaces(
-            unfinished.map((row) => row.id),
-            method,
-            options
-          )
-        : await port.setupWorkspaces(
-            unfinished.map((row) => row.id),
-            method
-          );
-      if (settled.outcome === 'cancelled') return undefined;
-      // Reconcile against what was asked: only a committed, verified setup is done.
-      // Pending, conflicting, unverified or missing results are listed as not finished.
-      const finished = new Set(
-        settled.results
-          .filter((row) => row.outcome === 'Committed' && row.recoverable)
-          .map((row) => row.workspaceId)
-      );
-      return {
-        kind: 'setupAll',
-        done: unfinished.filter((row) => finished.has(row.id)).length,
-        failed: unfinished.filter((row) => !finished.has(row.id)).map((row) => row.name),
-      };
-    } finally {
-      if (operation.current === ticket) setSettingUp(null);
-    }
+    const ids = rows.map((row) => row.id);
+    const settled = options
+      ? await port.setupWorkspaces(ids, method, options)
+      : await port.setupWorkspaces(ids, method);
+    if (settled.outcome === 'cancelled') return undefined;
+    // Reconcile against what was asked: only a committed, verified setup is done.
+    // Pending, conflicting, unverified or missing results are listed as not finished.
+    const finished = new Set(
+      settled.results
+        .filter((row) => row.outcome === 'Committed' && row.recoverable)
+        .map((row) => row.workspaceId)
+    );
+    return {
+      kind: 'setupAll',
+      done: rows.filter((row) => finished.has(row.id)).length,
+      failed: rows.filter((row) => !finished.has(row.id)).map((row) => row.name),
+    };
   };
-
-  const setupAll = (method: RecoveryUnlockMethod) => {
-    if (method === 'password') {
-      triggerWithUnlock((_m, options) => runSetupAll('password', options), 'password');
-      return;
-    }
-    void run(() => runSetupAll(method), method);
+  const backUpOne = async (
+    id: string,
+    method?: RecoveryUnlockMethod,
+    options?: RecoveryUnlockOptions
+  ): Promise<Result | undefined> => {
+    const done =
+      method === undefined && options === undefined
+        ? await port.setupWorkspace(id)
+        : options === undefined
+          ? await port.setupWorkspace(id, method)
+          : await port.setupWorkspace(id, method, options);
+    if (done.outcome === 'cancelled') return undefined;
+    return {
+      kind: 'notice',
+      key:
+        done.outcome === 'Committed' && done.recoverable
+          ? 'e2ee.recovery.setupDone'
+          : 'e2ee.recovery.replacePending',
+    };
   };
+  const unlockMethods: readonly RecoveryUnlockMethod[] = [
+    ...(passkey && hasPasskey !== false ? (['passkey'] as const) : []),
+    ...(hasFile ? (['file'] as const) : []),
+    ...(hasPassword ? (['password'] as const) : []),
+  ];
+  // Without a method list, a passkey may not exist yet; the file always did.
+  const leadUnlock = preferredUnlock ?? (hasFile ? 'file' : unlockMethods[0]);
+  const backUp = (
+    target: string,
+    rows: readonly WorkspaceBackup[],
+    chosen?: RecoveryUnlockMethod
+  ) =>
+    triggerWithUnlock(async (method, options) => {
+      const ticket = operation.current;
+      setBackingUp(target);
+      try {
+        return rows.length === 1
+          ? await backUpOne(rows[0]!.id, method, options)
+          : await backUpAll(rows, method ?? 'file', options);
+      } finally {
+        if (operation.current === ticket) setBackingUp(null);
+      }
+    }, chosen ?? leadUnlock);
+  /** One button with the method this device prefers; the other methods are one step away. */
+  const backupButtons = (
+    target: string,
+    rows: readonly WorkspaceBackup[],
+    label: string,
+    variant: 'primary' | 'secondary'
+  ) => (
+    <div {...stylex.props(styles.rowActions)}>
+      <Button
+        size="small"
+        variant={variant}
+        disabled={busy}
+        data-testid={`e2ee-recovery-backup-${target}`}
+        onClick={() => backUp(target, rows)}
+      >
+        {backingUp === target && <Spinner size="small" />}
+        {backingUp === target ? t('e2ee.recovery.backingUp') : label}
+      </Button>
+      {unlockMethods.length > 1 && (
+        <Menu.Root>
+          <Menu.Trigger
+            render={
+              <Button
+                size="small"
+                variant="ghost"
+                icon
+                disabled={busy}
+                aria-label={`${label}: ${t('common.more')}`}
+              >
+                <MoreHorizontal size={16} aria-hidden="true" />
+              </Button>
+            }
+          />
+          <Menu.Content align="end" width="compact">
+            {unlockMethods
+              .filter((method) => method !== leadUnlock)
+              .map((method) => (
+                <Menu.Item
+                  key={method}
+                  disabled={busy}
+                  onClick={() => backUp(target, rows, method)}
+                >
+                  {t(`e2ee.recovery.backupWith.${method}`)}
+                </Menu.Item>
+              ))}
+          </Menu.Content>
+        </Menu.Root>
+      )}
+    </div>
+  );
+  const backupStatus = (state: BackupState) => (
+    <span
+      data-recovery-status={state}
+      {...stylex.props(
+        styles.workspaceStatus,
+        state === 'done' && styles.workspaceStatusSuccess,
+        state === 'missing' && styles.workspaceStatusWarning
+      )}
+    >
+      <span
+        aria-hidden="true"
+        {...stylex.props(
+          styles.statusDot,
+          state === 'done' && styles.statusDotSuccess,
+          state === 'missing' && styles.statusDotWarning
+        )}
+      />
+      {t(`e2ee.recovery.state.${state}`)}
+    </span>
+  );
 
   const removePasskey = async (
     entryId: string,
@@ -868,18 +988,17 @@ export function RecoveryVaultSection({
   const canRestorePassword =
     canRestore && passwordSupported && (mode === 'failed' || methods?.hasPassword !== false);
 
-  // Restoring leads when it is this host's only next step: a replacement it cannot
-  // continue, or nothing to set up and no file check/save. Desktop always has a step that
-  // leads instead (continue, set up all, check or save file), so its restore stays secondary.
+  // Restoring leads where no workspace is open: whoever is there came to get back in.
+  // Inside an open workspace it stays in each method's menu.
   const restorePrimaryMethod: RecoveryUnlockMethod = hasFile
     ? 'file'
     : passkey && hasPasskey !== false
       ? 'passkey'
       : 'password';
   const restoreLeads =
+    workspaceId === undefined &&
     canRestore &&
-    ((mode === 'replacing' && !replacement) ||
-      (mode === 'ready' && unfinished.length === 0 && !(hasFile && checkFile)));
+    (restoreOnly || (mode === 'replacing' && !replacement) || mode === 'ready');
 
   const restore = async (
     method: RecoveryUnlockMethod,
@@ -968,6 +1087,7 @@ export function RecoveryVaultSection({
     leadActions,
     secondaryActions,
     restoreAction,
+    active,
   }: {
     id: RecoveryUnlockMethod;
     icon: LucideIcon;
@@ -979,12 +1099,18 @@ export function RecoveryVaultSection({
     leadActions: MethodAction[];
     secondaryActions: MethodAction[];
     restoreAction: MethodAction | null;
+    /** It already opens the backup, so what is left to do with it is rare. */
+    active: boolean;
   }) => {
-    const ordered =
-      restoreLeads && restoreAction
+    if (restoreOnly && !restoreAction) return null;
+    const ordered = restoreOnly
+      ? [restoreAction!]
+      : restoreLeads && restoreAction
         ? [restoreAction, ...leadActions, ...secondaryActions]
         : [...leadActions, ...secondaryActions, ...(restoreAction ? [restoreAction] : [])];
-    const [visibleAction, ...overflowActions] = ordered;
+    const quiet = mode === 'ready' && active && !(restoreLeads && restoreAction);
+    const visibleAction = quiet ? undefined : ordered[0];
+    const overflowActions = quiet ? ordered : ordered.slice(1);
     return (
       <div key={id} data-recovery-method={id} {...stylex.props(styles.methodRow)}>
         <div {...stylex.props(styles.methodIdentity)}>
@@ -1080,15 +1206,6 @@ export function RecoveryVaultSection({
     );
   };
 
-  const showSetupFile = hasFile;
-  const showSetupPasskey = passkey && hasPasskey !== false;
-  const showSetupPassword = hasPassword;
-  const setupLead: RecoveryUnlockMethod = showSetupFile
-    ? 'file'
-    : showSetupPasskey
-      ? 'passkey'
-      : 'password';
-
   const changeNeedsCurrentPassword =
     passwordDialog === 'change' && !(passkey && hasPasskey === true);
   const passwordMismatch = confirmPassword.length > 0 && nextPassword !== confirmPassword;
@@ -1102,7 +1219,7 @@ export function RecoveryVaultSection({
   if (mode === 'loading')
     return (
       <div {...stylex.props(flushHeadingTheme, styles.stack)} data-testid="e2ee-recovery" aria-busy>
-        <CompactSection title={t('e2ee.recovery.methods')} boxed>
+        <CompactSection title={t('e2ee.recovery.ways.title')} boxed>
           <CompactRow label={t('e2ee.recovery.loading')}>
             <Spinner size="small" />
           </CompactRow>
@@ -1119,12 +1236,9 @@ export function RecoveryVaultSection({
       </div>
     );
 
-  const activeFile = hasFile;
   const activePasskey = hasPasskey === true || (!hasFile && !hasPassword && hasPasskey !== false);
-  const activePassword = hasPassword;
   const fileCanRestore = canRestore && (mode === 'failed' || hasFile);
   const passkeyCanRestore = passkey && canRestore && hasPasskey !== false;
-  const passwordCanRestore = canRestorePassword;
   const passwordLabels = {
     show: t('e2ee.recovery.passwordShow'),
     hide: t('e2ee.recovery.passwordHide'),
@@ -1199,7 +1313,7 @@ export function RecoveryVaultSection({
     fileLeadActions.push({
       key: 'check-file',
       label: t('e2ee.recovery.check'),
-      variant: mode === 'ready' && unfinished.length === 0 ? 'primary' : 'secondary',
+      variant: 'secondary',
       onClick: () =>
         void run(async () => {
           const opened = await checkFile();
@@ -1209,19 +1323,23 @@ export function RecoveryVaultSection({
         }, 'file'),
     });
   }
+  const createFile = () =>
+    void run(async () => {
+      const created = await create?.();
+      if (created?.outcome !== 'created') return undefined;
+      markChecked(Date.now());
+      return { kind: 'created', vaultId: created.vaultId, method: 'file' };
+    }, 'file');
+  // The open workspace's own button leads; without one, the recommended method does.
+  const createVariant = (method: RecoveryUnlockMethod) =>
+    !here && mode === 'none' && primaryCreate === method ? 'primary' : 'secondary';
   if (create && (mode === 'none' || mode === 'failed')) {
     fileLeadActions.push({
       key: 'create-file',
       label: t('e2ee.recovery.createShort'),
       ariaLabel: t('e2ee.recovery.create'),
-      variant: mode === 'none' && primaryCreate === 'file' ? 'primary' : 'secondary',
-      onClick: () =>
-        void run(async () => {
-          const created = await create();
-          if (created.outcome !== 'created') return undefined;
-          markChecked(Date.now());
-          return { kind: 'created', vaultId: created.vaultId, method: 'file' };
-        }, 'file'),
+      variant: createVariant('file'),
+      onClick: createFile,
     });
   }
   const fileSecondaryActions: MethodAction[] = [];
@@ -1272,6 +1390,7 @@ export function RecoveryVaultSection({
     leadActions: fileLeadActions,
     secondaryActions: fileSecondaryActions,
     restoreAction: fileCanRestore ? makeRestoreAction('file') : null,
+    active: hasFile,
   });
 
   const passkeyLeadActions: MethodAction[] = [];
@@ -1280,14 +1399,14 @@ export function RecoveryVaultSection({
       key: 'create-passkey',
       label: t('e2ee.recovery.setUpShort'),
       ariaLabel: t('e2ee.recovery.createWithPasskey'),
-      variant: primaryCreate === 'passkey' ? 'primary' : 'secondary',
+      variant: createVariant('passkey'),
       onClick: openPasskeyCreate,
     });
   }
   if (mode === 'ready' && passkey) {
     passkeyLeadActions.push({
       key: 'add-passkey',
-      label: t('e2ee.recovery.passkeyAdd'),
+      label: t(activePasskey ? 'e2ee.recovery.passkeyAddNew' : 'e2ee.recovery.passkeyAdd'),
       variant: 'secondary',
       onClick: () => {
         if (!activePasskey && replacement) {
@@ -1341,6 +1460,7 @@ export function RecoveryVaultSection({
           leadActions: passkeyLeadActions,
           secondaryActions: passkeySecondaryActions,
           restoreAction: passkeyCanRestore ? makeRestoreAction('passkey') : null,
+          active: activePasskey,
         })
       : null;
 
@@ -1350,7 +1470,7 @@ export function RecoveryVaultSection({
       key: 'create-password',
       label: t('e2ee.recovery.setUpShort'),
       ariaLabel: t('e2ee.recovery.createWithPassword'),
-      variant: primaryCreate === 'password' ? 'primary' : 'secondary',
+      variant: createVariant('password'),
       onClick: () => openPasswordDialog('create'),
     });
   }
@@ -1398,50 +1518,25 @@ export function RecoveryVaultSection({
           leadActions: passwordLeadActions,
           secondaryActions: passwordSecondaryActions,
           restoreAction: canRestorePassword ? makeRestoreAction('password') : null,
+          active: hasPassword,
         })
       : null;
 
-  const showFileActive = activeFile || fileCanRestore;
-  const showPasskeyActive = activePasskey || passkeyCanRestore;
-  const showPasswordActive = activePassword || passwordCanRestore;
-
-  const activeReadyRows =
-    mode === 'ready'
-      ? [
-          showFileActive ? fileRow : null,
-          showPasskeyActive ? passkeyRow : null,
-          showPasswordActive ? passwordRow : null,
-        ].filter(Boolean)
-      : [];
-  const inactiveReadyRows =
-    mode === 'ready'
-      ? [
-          !showFileActive && (saveFile || replacement) ? fileRow : null,
-          !showPasskeyActive && passkey ? passkeyRow : null,
-          !showPasswordActive && passwordSupported && (setPassword || replacement)
-            ? passwordRow
-            : null,
-        ].filter(Boolean)
-      : [];
-
-  const methodRows = (
-    mode === 'none'
-      ? [passkeyRow, passwordRow, fileRow]
-      : mode === 'ready'
-        ? activeReadyRows
-        : [fileRow, passkeyRow, passwordRow]
-  ).filter(Boolean);
-
-  const methodsSectionTitle =
-    mode === 'none'
-      ? t('e2ee.recovery.chooseOneTitle')
-      : mode === 'ready'
-        ? activeReadyRows.length > 1
-          ? t('e2ee.recovery.activeMethodsTitle')
-          : t('e2ee.recovery.activeMethodTitle')
-        : t('e2ee.recovery.methods');
-  const methodsSectionDescription =
-    mode === 'none' ? t('e2ee.recovery.chooseOneDescription') : undefined;
+  const methodRows = [
+    passkeyRow,
+    mode === 'ready' && !hasPassword && !canRestorePassword && !setPassword && !replacement
+      ? null
+      : passwordRow,
+    mode === 'ready' && !hasFile && !saveFile && !replacement ? null : fileRow,
+  ].filter(Boolean);
+  const createRecommended =
+    mode !== 'none' || primaryCreate === null
+      ? undefined
+      : primaryCreate === 'passkey'
+        ? openPasskeyCreate
+        : primaryCreate === 'password'
+          ? () => openPasswordDialog('create')
+          : createFile;
 
   const hasRestoredWorkspace = Boolean(restoreRows?.some((row) => row.outcome === 'Committed'));
   const resultBanners = (
@@ -1457,7 +1552,7 @@ export function RecoveryVaultSection({
       {result?.kind === 'created' && (
         <p aria-live="polite">
           {unfinished.length > 0
-            ? t('e2ee.recovery.createdNeedsSetup', { vaultId: short(result.vaultId) })
+            ? t('e2ee.recovery.createdNeedsBackup')
             : result.method === 'passkey'
               ? t('e2ee.recovery.createdPasskey', { vaultId: short(result.vaultId) })
               : result.method === 'password'
@@ -1574,6 +1669,7 @@ export function RecoveryVaultSection({
           <Alert.Description>{t('e2ee.recovery.planFailed')}</Alert.Description>
           <Alert.Actions>
             <Button
+              variant={restoreOnly ? 'secondary' : 'primary'}
               disabled={busy}
               onClick={() => {
                 setPlanFailed(false);
@@ -1586,13 +1682,57 @@ export function RecoveryVaultSection({
         </Alert.Root>
       )}
       {resultBanners}
-      {mode === 'none' && (
+      {here && (
+        <CompactSection title={t('e2ee.recovery.here.title')} boxed>
+          <div data-testid="e2ee-recovery-here" {...stylex.props(styles.workspaceRow)}>
+            <div {...stylex.props(styles.workspaceInfo)}>
+              {backupStatus(here.state)}
+              <p {...stylex.props(styles.methodNote)}>
+                {here.revoked
+                  ? t(
+                      replacement
+                        ? 'e2ee.recovery.here.revoked'
+                        : 'e2ee.recovery.here.revokedElsewhere'
+                    )
+                  : t('e2ee.recovery.here.help')}
+              </p>
+            </div>
+            {here.revoked
+              ? replacement &&
+                mode === 'ready' && (
+                  <Button
+                    size="small"
+                    variant="primary"
+                    disabled={busy}
+                    data-testid="e2ee-recovery-replace-here"
+                    onClick={() => setDialog('begin')}
+                  >
+                    {t('e2ee.recovery.replace')}
+                  </Button>
+                )
+              : here.ready
+                ? backupButtons('here', [here], t('e2ee.recovery.backup'), 'primary')
+                : createRecommended && (
+                    <Button
+                      size="small"
+                      variant="primary"
+                      disabled={busy}
+                      data-testid="e2ee-recovery-backup-here"
+                      onClick={createRecommended}
+                    >
+                      {t('e2ee.recovery.backup')}
+                    </Button>
+                  )}
+          </div>
+        </CompactSection>
+      )}
+      {!here && mode === 'none' && (
         <Alert.Root tone="warning" data-testid="e2ee-recovery-none">
           <Alert.Title>{t('e2ee.recovery.noneTitle')}</Alert.Title>
           <Alert.Description>{t('e2ee.recovery.noneBody')}</Alert.Description>
         </Alert.Root>
       )}
-      {showPasswordNudge && (
+      {showPasswordNudge && !restoreOnly && (
         <Alert.Root data-testid="e2ee-recovery-password-nudge">
           <Alert.Title>{t('e2ee.recovery.passwordNudgeTitle')}</Alert.Title>
           <Alert.Description>{t('e2ee.recovery.passwordNudgeBody')}</Alert.Description>
@@ -1608,93 +1748,25 @@ export function RecoveryVaultSection({
           </Alert.Actions>
         </Alert.Root>
       )}
-      {unfinished.length > 0 && (
-        <Alert.Root tone="warning" data-testid="e2ee-recovery-uncovered">
-          <Alert.Title>
-            {t('e2ee.recovery.uncoveredTitle', { count: unfinished.length })}
-          </Alert.Title>
-          <Alert.Description>{t('e2ee.recovery.uncoveredBody')}</Alert.Description>
-          <Alert.Actions>
-            {showSetupFile && (
-              <Button
-                variant={setupLead === 'file' ? 'primary' : 'secondary'}
-                disabled={busy}
-                onClick={() => setupAll('file')}
-              >
-                {settingUp === 'file'
-                  ? t('e2ee.recovery.settingUpAll')
-                  : t('e2ee.recovery.setupAll')}
-              </Button>
-            )}
-            {showSetupPasskey && (
-              <Button
-                variant={setupLead === 'passkey' ? 'primary' : 'secondary'}
-                disabled={busy}
-                onClick={() => setupAll('passkey')}
-              >
-                {settingUp === 'passkey'
-                  ? t('e2ee.recovery.settingUpAll')
-                  : t('e2ee.recovery.setupAllPasskey')}
-              </Button>
-            )}
-            {showSetupPassword && (
-              <Button
-                variant={setupLead === 'password' ? 'primary' : 'secondary'}
-                disabled={busy}
-                onClick={() => setupAll('password')}
-              >
-                {settingUp === 'password'
-                  ? t('e2ee.recovery.settingUpAll')
-                  : t('e2ee.recovery.setupAllPassword')}
-              </Button>
-            )}
-          </Alert.Actions>
-        </Alert.Root>
+      {restoreOnly && mode !== 'none' && !canRestore && !restoreRows && (
+        <p>{t('e2ee.lostAll.result.none')}</p>
       )}
-      <CompactSection title={methodsSectionTitle} description={methodsSectionDescription} boxed>
-        {methodRows}
-        {mode === 'ready' && inactiveReadyRows.length > 0 && (
-          <Collapsible.Root open={otherMethodsOpen} onOpenChange={setOtherMethodsOpen}>
-            <Collapsible.Trigger
-              render={
-                <button
-                  type="button"
-                  data-testid="e2ee-recovery-other-methods-trigger"
-                  {...stylex.props(
-                    styles.drawerTrigger,
-                    settingsSurface.pressableLine,
-                    settingsSurface.linkRow
-                  )}
-                />
-              }
-            >
-              <span {...stylex.props(styles.drawerTriggerBody)}>
-                <span {...stylex.props(styles.drawerTriggerTitle)}>
-                  {t('e2ee.recovery.otherMethodsTrigger')}
-                </span>
-                <span {...stylex.props(styles.drawerTriggerNote)}>
-                  {t('e2ee.recovery.otherMethodsNote')}
-                </span>
-              </span>
-              <ChevronDown
-                size={14}
-                aria-hidden="true"
-                {...stylex.props(styles.chevron, otherMethodsOpen && styles.chevronOpen)}
-              />
-            </Collapsible.Trigger>
-            <Collapsible.Panel>
-              {inactiveReadyRows.map((row, index) => (
-                <div
-                  key={row?.key ?? index}
-                  {...stylex.props(settingsSurface.line, settingsSurface.lineRuled)}
-                >
-                  {row}
-                </div>
-              ))}
-            </Collapsible.Panel>
-          </Collapsible.Root>
-        )}
-      </CompactSection>
+      {restoreOnly &&
+        canRestore &&
+        !restoreRows &&
+        passkeyKnown &&
+        !passkey &&
+        hasPasskey !== false &&
+        methodRows.length === 0 && <p>{t('e2ee.recovery.passkeyOnlyElsewhere')}</p>}
+      {methodRows.length > 0 && (
+        <CompactSection
+          title={t('e2ee.recovery.ways.title')}
+          description={t('e2ee.recovery.ways.help')}
+          boxed
+        >
+          {methodRows}
+        </CompactSection>
+      )}
       {pending.length > 0 && (
         <Alert.Root tone="warning">
           <Alert.Description>
@@ -1739,89 +1811,79 @@ export function RecoveryVaultSection({
           )}
         </CompactSection>
       )}
-      {mode === 'ready' && !!plan?.covered.length && (
-        <CompactSection title={t('e2ee.recovery.workspaces')} boxed>
-          {plan.covered.map((workspace) => {
-            const meta = statusMeta[workspace.status.kind];
-            const needsSetup =
-              workspace.status.kind === 'notSet' || workspace.status.kind === 'saved';
-            return (
-              <div
-                key={workspace.id}
-                data-recovery-workspace={workspace.id}
-                {...stylex.props(styles.workspaceRow)}
-              >
-                <div {...stylex.props(styles.workspaceInfo)}>
-                  <p {...stylex.props(styles.workspaceName)}>{workspace.name}</p>
-                  {needsSetup && (
-                    <span
-                      data-recovery-status={workspace.status.kind}
-                      {...stylex.props(
-                        styles.workspaceStatus,
-                        meta.tone === 'warning' && styles.workspaceStatusWarning
+      {!restoreOnly && others.length > 0 && (
+        <CompactSection
+          title={t(here ? 'e2ee.recovery.others.title' : 'e2ee.recovery.others.allTitle')}
+          boxed
+        >
+          <Collapsible.Root open={othersOpen} onOpenChange={setOthersOpen}>
+            <Collapsible.Trigger
+              render={
+                <button
+                  type="button"
+                  data-testid="e2ee-recovery-others"
+                  {...stylex.props(
+                    styles.drawerTrigger,
+                    settingsSurface.pressableLine,
+                    settingsSurface.linkRow
+                  )}
+                />
+              }
+            >
+              <span {...stylex.props(styles.drawerTriggerTitle)}>
+                {BACKUP_STATES.map((state) => ({
+                  state,
+                  count: others.filter((row) => row.state === state).length,
+                }))
+                  .filter(({ count }) => count > 0)
+                  .map(({ state, count }) => t(`e2ee.recovery.others.${state}`, { count }))
+                  .join(' · ')}
+              </span>
+              <ChevronDown
+                size={14}
+                aria-hidden="true"
+                {...stylex.props(styles.chevron, othersOpen && styles.chevronOpen)}
+              />
+            </Collapsible.Trigger>
+            <Collapsible.Panel>
+              {others.map((row) => (
+                <div
+                  key={row.id}
+                  data-recovery-workspace={row.id}
+                  {...stylex.props(settingsSurface.lineRuled, styles.workspaceRow)}
+                >
+                  <div {...stylex.props(styles.workspaceInfo)}>
+                    <p {...stylex.props(styles.workspaceName)}>{row.name}</p>
+                    {backupStatus(row.state)}
+                  </div>
+                  {row.ready
+                    ? backupButtons(row.id, [row], t('e2ee.recovery.backup'), 'secondary')
+                    : mode === 'ready' &&
+                      row.state !== 'done' &&
+                      onOpenOtherWorkspace && (
+                        <Button
+                          size="small"
+                          variant="ghost"
+                          aria-label={t('e2ee.recovery.others.openNamed', { name: row.name })}
+                          onClick={() => onOpenOtherWorkspace(row.id)}
+                        >
+                          {t('e2ee.recovery.others.open')}
+                        </Button>
                       )}
-                    >
-                      <span
-                        aria-hidden="true"
-                        {...stylex.props(
-                          styles.statusDot,
-                          meta.tone === 'warning' && styles.statusDotWarning
-                        )}
-                      />
-                      {t(meta.key)}
-                    </span>
+                </div>
+              ))}
+              {unfinishedOthers.length > 1 && (
+                <div {...stylex.props(settingsSurface.lineRuled, styles.backupAll)}>
+                  {backupButtons(
+                    'all',
+                    unfinishedOthers,
+                    t('e2ee.recovery.backupAll'),
+                    here?.ready || here?.revoked || restoreLeads ? 'secondary' : 'primary'
                   )}
                 </div>
-                {needsSetup ? (
-                  <div {...stylex.props(styles.workspaceAction)}>
-                    <Button
-                      size="small"
-                      variant="secondary"
-                      disabled={busy}
-                      onClick={() =>
-                        triggerWithUnlock(async (unlockMethod, options) => {
-                          const done =
-                            unlockMethod === undefined && options === undefined
-                              ? await port.setupWorkspace(workspace.id)
-                              : options === undefined
-                                ? await port.setupWorkspace(workspace.id, unlockMethod)
-                                : await port.setupWorkspace(workspace.id, unlockMethod, options);
-                          if (done.outcome === 'cancelled') return undefined;
-                          return {
-                            kind: 'notice',
-                            key:
-                              done.outcome === 'Committed' && done.recoverable
-                                ? 'e2ee.recovery.setupDone'
-                                : 'e2ee.recovery.replacePending',
-                          };
-                        })
-                      }
-                    >
-                      {workspace.status.kind === 'saved'
-                        ? t('e2ee.recovery.setupContinue')
-                        : t('e2ee.recovery.setup')}
-                    </Button>
-                  </div>
-                ) : (
-                  <span
-                    data-recovery-status={workspace.status.kind}
-                    {...stylex.props(
-                      styles.workspaceStatusEnd,
-                      meta.tone === 'success' && styles.workspaceStatusSuccess
-                    )}
-                  >
-                    {meta.tone === 'success' && (
-                      <span
-                        aria-hidden="true"
-                        {...stylex.props(styles.statusDot, styles.statusDotSuccess)}
-                      />
-                    )}
-                    {t(meta.key)}
-                  </span>
-                )}
-              </div>
-            );
-          })}
+              )}
+            </Collapsible.Panel>
+          </Collapsible.Root>
         </CompactSection>
       )}
       {plan?.replacing &&
@@ -1833,7 +1895,7 @@ export function RecoveryVaultSection({
             </Alert.Description>
           </Alert.Root>
         )}
-      {plan?.replacing && replacement && (
+      {!restoreOnly && plan?.replacing && replacement && (
         <Alert.Root tone="warning">
           <Alert.Description aria-live="polite">
             {isShellReplacing ? t('e2ee.recovery.replacingShell') : t('e2ee.recovery.replacing')}
@@ -1890,7 +1952,7 @@ export function RecoveryVaultSection({
               }
             />
           ))}
-          {replacement && mode === 'ready' && (
+          {!restoreOnly && replacement && mode === 'ready' && (
             <CompactRow label={t('e2ee.recovery.eventNotMeHelp')}>
               <Button
                 size="small"
@@ -1987,11 +2049,23 @@ export function RecoveryVaultSection({
       >
         <AlertDialog.Content>
           <AlertDialog.Header>
-            <AlertDialog.Title>{t('e2ee.recovery.passkeyNameTitle')}</AlertDialog.Title>
-            <AlertDialog.Description>{t('e2ee.recovery.passkeyNameHelp')}</AlertDialog.Description>
+            <AlertDialog.Title>
+              {t(
+                naming?.mode === 'create'
+                  ? 'e2ee.recovery.passkeyNameTitle'
+                  : 'e2ee.recovery.passkeyAddNew'
+              )}
+            </AlertDialog.Title>
+            <AlertDialog.Description>
+              {t(
+                naming?.mode === 'create'
+                  ? 'e2ee.recovery.passkeyNameHelp'
+                  : 'e2ee.recovery.passkeyAddHelp'
+              )}
+            </AlertDialog.Description>
           </AlertDialog.Header>
           <Input
-            aria-label={t('e2ee.recovery.passkeyNameTitle')}
+            aria-label={t('e2ee.recovery.passkeyNameLabel')}
             value={naming?.label ?? ''}
             maxLength={64}
             onChange={(event) =>
@@ -2023,7 +2097,7 @@ export function RecoveryVaultSection({
             >
               {naming?.mode === 'create'
                 ? t('e2ee.recovery.createWithPasskey')
-                : t('e2ee.recovery.passkeyAdd')}
+                : t('e2ee.recovery.passkeyAddNew')}
             </Button>
           </AlertDialog.Footer>
         </AlertDialog.Content>
@@ -2328,14 +2402,14 @@ export function RecoveryVaultSection({
               : true
         }
         defaultChoice={
-          ((plan?.uncovered.length ?? 0) === 0 && activeFile && !activePasskey && !activePassword
+          ((plan?.uncovered.length ?? 0) === 0 && hasFile && !activePasskey && !hasPassword
             ? 'replace'
             : 'add') as SwitchAddChoice
         }
         recommendReplace={
-          (plan?.uncovered.length ?? 0) === 0 && activeFile && !activePasskey && !activePassword
+          (plan?.uncovered.length ?? 0) === 0 && hasFile && !activePasskey && !hasPassword
         }
-        requiresFileToAdd={activeFile && !activePasskey && !activePassword}
+        requiresFileToAdd={hasFile && !activePasskey && !hasPassword}
         uncoveredWorkspaces={plan?.uncovered ?? []}
         defaultPasskeyLabel={switchAdd?.defaultPasskeyLabel ?? ''}
         busy={busy}

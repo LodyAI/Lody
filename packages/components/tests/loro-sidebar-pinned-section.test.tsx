@@ -14,6 +14,7 @@ import { flushSync } from 'react-dom';
 import { createRoot, type Root } from 'react-dom/client';
 
 import { LoroSidebar, type LoroSidebarProps } from '../src/components/loro-sidebar';
+import { ForceMobileLayoutProvider } from '../src/hooks/use-mobile';
 import { initI18n } from '../src/i18n';
 import { moveRowIntoSection } from '../src/components/pinned-rows-dnd';
 import {
@@ -1372,6 +1373,203 @@ describe('LoroSidebar pinned section', () => {
     expect(
       defaultMenuSlot!.compareDocumentPosition(filterButton!) & Node.DOCUMENT_POSITION_FOLLOWING
     ).toBeTruthy();
+  });
+
+  it('keeps hook order stable when toggling desktop collapsed state on a mounted sidebar', () => {
+    renderSidebar({
+      collapsed: false,
+      pinnedItems: [pinnedItem],
+    });
+    expect(container?.querySelector('[data-sidebar-updated-id="pinned-session"]')).not.toBeNull();
+
+    flushSync(() => {
+      root?.render(<LoroSidebar {...baseProps} collapsed={true} pinnedItems={[pinnedItem]} />);
+    });
+    expect(container?.childNodes.length).toBe(0);
+
+    flushSync(() => {
+      root?.render(<LoroSidebar {...baseProps} collapsed={false} pinnedItems={[pinnedItem]} />);
+    });
+    expect(container?.querySelector('[data-sidebar-updated-id="pinned-session"]')).not.toBeNull();
+  });
+
+  describe('custom pin section Settle actions in Status view', () => {
+    const nowMs = Date.UTC(2026, 6, 14, 12, 0);
+    const makeRow = (id: string, extra: Record<string, unknown> = {}) => ({
+      id,
+      kind: 'chat' as const,
+      title: id,
+      sectionLabel: 'Chats',
+      latestMessageAt: new Date(nowMs - 60_000),
+      ...extra,
+    });
+    const rowOf = (id: string) => {
+      const row = container?.querySelector<HTMLElement>(`[data-sidebar-updated-id="${id}"]`);
+      expect(row).not.toBeNull();
+      return row!;
+    };
+    const openRowContextMenu = async (id: string) => {
+      const row = rowOf(id);
+      flushSync(() => {
+        row.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, button: 2 }));
+      });
+      await flushFrame();
+      return Array.from(document.querySelectorAll<HTMLElement>('[role="menuitem"]'));
+    };
+
+    it('replaces hover Archive with one-click Settle and adds menu Settle for custom pin section rows only', async () => {
+      const onSettleUpdatedItem = vi.fn();
+      const onArchiveUpdatedItem = vi.fn();
+      const defaultRow = makeRow('default-pinned', { isPinned: true });
+      const activeCustomRow = makeRow('custom-active', {
+        isPinned: true,
+        snoozedUntil: nowMs + 3_600_000,
+      });
+      const inactiveCustomRow = makeRow('custom-7d', {
+        isPinned: true,
+        latestMessageAt: new Date(nowMs - 10 * 86_400_000),
+      });
+      const settledCustomRow = makeRow('custom-settled', {
+        isPinned: true,
+        settledAt: nowMs - 1_000,
+      });
+      const carriedChildRow = makeRow('carried-child', {
+        isPinned: false,
+        openedByRowSessionId: 'custom-active',
+      });
+      const readOnlyCustomRow = makeRow('custom-readonly', {
+        isPinned: true,
+        sharing: { visibility: 'team', access: 'read', canManage: false },
+      });
+
+      renderSidebar({
+        organizeMode: 'status',
+        statusNow: new Date(nowMs),
+        pinnedItems: [
+          defaultRow,
+          activeCustomRow,
+          inactiveCustomRow,
+          settledCustomRow,
+          carriedChildRow,
+          readOnlyCustomRow,
+        ],
+        pinnedSections: [
+          { id: null, name: 'Pinned', items: [defaultRow] },
+          {
+            id: 'maintenance',
+            name: 'Maintenance',
+            items: [
+              activeCustomRow,
+              inactiveCustomRow,
+              settledCustomRow,
+              carriedChildRow,
+              readOnlyCustomRow,
+            ],
+          },
+        ],
+        onSettleUpdatedItem,
+        onArchiveUpdatedItem,
+      });
+
+      for (const id of ['custom-active', 'custom-7d', 'custom-settled']) {
+        const row = rowOf(id);
+        expect(row.querySelector('button[aria-label="Settle"]')).not.toBeNull();
+        expect(row.querySelector('button[aria-label="Archive session"]')).toBeNull();
+      }
+      expect(rowOf('custom-active').querySelector('[data-snooze-countdown]')).toBeNull();
+
+      for (const id of ['default-pinned', 'carried-child']) {
+        const row = rowOf(id);
+        expect(row.querySelector('button[aria-label="Archive session"]')).not.toBeNull();
+        expect(row.querySelector('button[aria-label="Settle"]')).toBeNull();
+      }
+
+      const readOnlyRow = rowOf('custom-readonly');
+      expect(readOnlyRow.querySelector('button[aria-label="Settle"]')).toBeNull();
+      expect(readOnlyRow.querySelector('button[aria-label="Archive session"]')).toBeNull();
+
+      flushSync(() => {
+        rowOf('custom-active')
+          .querySelector('button[aria-label="Settle"]')
+          ?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+      });
+      expect(onSettleUpdatedItem).toHaveBeenCalledTimes(1);
+      expect(onSettleUpdatedItem).toHaveBeenCalledWith('custom-active');
+      expect(onArchiveUpdatedItem).not.toHaveBeenCalled();
+
+      const customMenuItems = await openRowContextMenu('custom-settled');
+      expect(customMenuItems.map((entry) => entry.textContent)).toContain('Archive Session');
+      const settleMenuItem = customMenuItems.find((entry) => entry.textContent === 'Settle');
+      expect(settleMenuItem).toBeDefined();
+      flushSync(() => settleMenuItem?.click());
+      expect(onSettleUpdatedItem).toHaveBeenCalledTimes(2);
+      expect(onSettleUpdatedItem).toHaveBeenLastCalledWith('custom-settled');
+
+      await flushFrame();
+      const defaultMenuItems = await openRowContextMenu('default-pinned');
+      expect(defaultMenuItems.map((entry) => entry.textContent)).not.toContain('Settle');
+      expect(defaultMenuItems.map((entry) => entry.textContent)).toContain('Archive Session');
+
+      flushSync(() => {
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      });
+      await flushFrame();
+      const carriedMenuItems = await openRowContextMenu('carried-child');
+      expect(carriedMenuItems.map((entry) => entry.textContent)).not.toContain('Settle');
+      expect(carriedMenuItems.map((entry) => entry.textContent)).toContain('Archive Session');
+    });
+
+    it('keeps Archive when settle handler is absent, outside Status view, or on mobile', async () => {
+      const customRow = makeRow('custom-row', { isPinned: true });
+      const sharedProps: Partial<LoroSidebarProps> = {
+        statusNow: new Date(nowMs),
+        pinnedItems: [customRow],
+        pinnedSections: [
+          { id: null, name: 'Pinned', items: [] },
+          { id: 'maintenance', name: 'Maintenance', items: [customRow] },
+        ],
+        onArchiveUpdatedItem: vi.fn(),
+      };
+
+      renderSidebar({ ...sharedProps, organizeMode: 'status', onSettleUpdatedItem: undefined });
+      expect(rowOf('custom-row').querySelector('button[aria-label="Archive session"]')).not.toBeNull();
+      expect(rowOf('custom-row').querySelector('button[aria-label="Settle"]')).toBeNull();
+
+      for (const organizeMode of ['updated', 'workspace'] as const) {
+        flushSync(() => {
+          root?.render(
+            <LoroSidebar
+              {...baseProps}
+              {...sharedProps}
+              organizeMode={organizeMode}
+              onSettleUpdatedItem={vi.fn()}
+            />
+          );
+        });
+        expect(rowOf('custom-row').querySelector('button[aria-label="Archive session"]')).not.toBeNull();
+        expect(rowOf('custom-row').querySelector('button[aria-label="Settle"]')).toBeNull();
+        const menuItems = await openRowContextMenu('custom-row');
+        expect(menuItems.map((entry) => entry.textContent)).not.toContain('Settle');
+        flushSync(() => {
+          document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        });
+        await flushFrame();
+      }
+
+      flushSync(() => {
+        root?.render(
+          <ForceMobileLayoutProvider force>
+            <LoroSidebar
+              {...baseProps}
+              {...sharedProps}
+              organizeMode="status"
+              onSettleUpdatedItem={vi.fn()}
+            />
+          </ForceMobileLayoutProvider>
+        );
+      });
+      expect(rowOf('custom-row').querySelector('button[aria-label="Settle"]')).toBeNull();
+    });
   });
 });
 

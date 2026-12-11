@@ -44,11 +44,12 @@ export const isLegacyConfirmationUnavailable = (error: unknown) =>
 
 /**
  * A replica that cannot be imported on this start: its writer's keys are not
- * installed yet, and the engine refuses a local write until they are.
+ * installed yet or the writer is not bound for sealing (`read-only` / `retired`),
+ * and the engine refuses an unbound local write.
  */
 export class NativeMigrationDeferredError extends Error {
   override readonly name = 'NativeMigrationDeferredError';
-  constructor(readonly reason: 'keys_not_installed') {
+  constructor(readonly reason: 'keys_not_installed' | 'writer_not_bound') {
     super(`native_migration_deferred: ${reason}`);
   }
 }
@@ -196,6 +197,8 @@ export interface LegacyBacklogPorts {
     /** Workspace Meta marks the Session deleted. */
     deleted?: boolean;
   }>;
+  /** Checks whether an external session history backend (such as native Roost) holds `turnId`. */
+  hasTurn?(docId: string, turnId: string): Promise<boolean | undefined>;
 }
 
 /** Items already replayed or refused for good, keyed per item; kept by the engine. */
@@ -224,7 +227,12 @@ export const isPermanentReplayRefusal = (error: unknown) => {
   const name = (error as { name?: unknown } | null)?.name;
   if (name === 'HistoryWriteError') return true;
   const message = String((error as { message?: unknown } | null)?.message ?? error);
-  if (/ENGINE_STARTING|ENGINE_STOPPING/.test(message)) return false;
+  if (
+    /ENGINE_STARTING|ENGINE_STOPPING|native_roost_pull_incomplete|native_roost_meta_unpulled|e2ee_upgrade_required|native_access_lost/.test(
+      message
+    )
+  )
+    return false;
   if (name === 'ExternalMetadataNotCommittedError')
     return !/disconnected|conflict|handoff|busy|timed? ?out/i.test(message);
   return /native_doc_patch_denied|native_doc_write_denied|native_doc_read_denied|native_meta_scope_denied|native_doc_deleted|session_deleted|room_deleted/.test(
@@ -276,23 +284,51 @@ export interface LegacyBacklogScope {
   readonly meta: boolean;
   readonly flocks: ReadonlySet<string>;
   readonly docs: ReadonlySet<string>;
+  readonly roostAll?: boolean;
+  readonly roostSessions?: ReadonlySet<string>;
 }
+
+/** Which slice of the Loro replica a `replayLegacyBacklog` call executes. */
+export type LegacyBacklogPhase = 'all' | 'non-session' | 'sessions';
 
 /** The scope of a retry: the rooms behind `deferred` keys (`kind:id[:item]`). */
 export function deferredScope(deferred: readonly string[]): LegacyBacklogScope {
   const flocks = new Set<string>();
   const docs = new Set<string>();
+  const roostSessions = new Set<string>();
   let meta = false;
+  let roostAll = false;
   for (const key of deferred) {
+    if (key === 'roost-lock' || key === 'roost-restart') {
+      roostAll = true;
+      continue;
+    }
     const at = key.indexOf(':');
+    if (at < 0) continue;
     const kind = key.slice(0, at);
     const rest = key.slice(at + 1);
     if (kind === 'meta' || kind === 'meta-flock') meta = true;
     else if (kind === 'flock') flocks.add(rest);
     else if (kind === 'doc' || kind === 'session') docs.add(rest);
+    else if (
+      kind === 'roost-lock' ||
+      kind === 'roost-restart' ||
+      kind === 'roost-bucket' ||
+      kind === 'roost-unsupported'
+    )
+      roostAll = true;
+    else if (kind === 'roost-session') roostSessions.add(rest);
+    else if (kind === 'roost-turn')
+      roostSessions.add(rest.includes(':') ? rest.slice(0, rest.indexOf(':')) : rest);
     else docs.add(rest.includes(':') ? rest.slice(0, rest.indexOf(':')) : rest);
   }
-  return { meta, flocks, docs };
+  return {
+    meta,
+    flocks,
+    docs,
+    ...(roostAll ? { roostAll: true } : {}),
+    ...(roostSessions.size ? { roostSessions } : {}),
+  };
 }
 
 /**
@@ -319,18 +355,34 @@ export async function replayLegacyBacklog(input: {
   isReplicaDoc(docId: string): boolean;
   /** Absent: the whole replica. */
   scope?: LegacyBacklogScope;
+  /** Absent or `'all'`: replays Meta, Flocks, non-Session docs, and Session docs. */
+  phase?: LegacyBacklogPhase;
+  /** Whether to settle `LEGACY_BACKLOG_DONE` when nothing deferred. Defaults to `phase === 'all'`. */
+  settleDone?: boolean;
+  /** Session document ids to defer immediately without querying version or writing. */
+  deferSessionDocIds?: ReadonlySet<string>;
+  /** Defers every unconfirmed Session document in this pass. */
+  deferAllSessions?: boolean;
+  /** Stops remaining work without settling `LEGACY_BACKLOG_DONE` once aborted. */
+  signal?: AbortSignal;
 }): Promise<LegacyBacklogReplay> {
-  const { storage, confirmed, ports, progress, scope } = input;
+  const { storage, confirmed, ports, progress, scope, signal } = input;
+  const phase = input.phase ?? 'all';
+  const runNonSession = phase === 'all' || phase === 'non-session';
+  const runSessions = phase === 'all' || phase === 'sessions';
+  const settleDone = input.settleDone ?? phase === 'all';
   const result: LegacyBacklogReplay = { written: 0, refused: [], deferred: [], unrecognized: [] };
-  if (progress.settled.has(LEGACY_BACKLOG_DONE)) return result;
+  if (signal?.aborted || progress.settled.has(LEGACY_BACKLOG_DONE)) return result;
   /** Runs one item unless settled; a transient failure defers it, any other refuses it. */
   const item = async (key: string, write: () => Promise<'written' | 'skipped'>) => {
-    if (progress.settled.has(key)) return;
+    if (signal?.aborted || progress.settled.has(key)) return;
     try {
       const outcome = await write();
+      if (signal?.aborted) return;
       if (outcome === 'written') result.written += 1;
       await progress.settle(key, outcome);
     } catch (error) {
+      if (signal?.aborted) return;
       if (!isPermanentReplayRefusal(error)) {
         result.deferred.push(key);
         return;
@@ -343,7 +395,8 @@ export async function replayLegacyBacklog(input: {
     }
   };
 
-  const meta = !scope || scope.meta ? await confirmed.meta() : undefined;
+  const meta = runNonSession && (!scope || scope.meta) ? await confirmed.meta() : undefined;
+  if (signal?.aborted) return result;
   if (meta) {
     const delta = new FlockClass();
     delta.importJson(unconfirmedFlock(meta.flock, meta.confirmed));
@@ -369,6 +422,7 @@ export async function replayLegacyBacklog(input: {
         if (doc.exists === false) await ports.commitMeta({ kind: 'delete-doc', docId });
         else {
           if (doc.exists) await ports.commitMeta({ kind: 'ensure-doc', docId });
+          if (signal?.aborted) return 'skipped';
           if (Object.keys(doc.patch).length)
             await ports.commitMeta({ kind: 'upsert-doc', docId, patch: doc.patch });
         }
@@ -381,26 +435,35 @@ export async function replayLegacyBacklog(input: {
       });
   }
 
+  if (signal?.aborted) return result;
   const inventory = await storage.inventory?.();
-  for (const flockDocId of inventory?.flockDocIds ?? []) {
-    if (!input.ownsFlock(flockDocId) || (scope && !scope.flocks.has(flockDocId))) continue;
-    await item(`flock:${flockDocId}`, async () => {
-      const replica = await confirmed.flock(flockDocId);
-      if (!replica) return 'skipped';
-      const bundle = unconfirmedFlock(replica.flock, replica.confirmed);
-      if (Object.keys(bundle.entries).length === 0) return 'skipped';
-      await ports.commitFlock(flockDocId, new TextEncoder().encode(JSON.stringify(bundle)));
-      return 'written';
-    });
+  if (signal?.aborted) return result;
+  if (runNonSession) {
+    for (const flockDocId of inventory?.flockDocIds ?? []) {
+      if (signal?.aborted) return result;
+      if (!input.ownsFlock(flockDocId) || (scope && !scope.flocks.has(flockDocId))) continue;
+      await item(`flock:${flockDocId}`, async () => {
+        const replica = await confirmed.flock(flockDocId);
+        if (signal?.aborted || !replica) return 'skipped';
+        const bundle = unconfirmedFlock(replica.flock, replica.confirmed);
+        if (Object.keys(bundle.entries).length === 0) return 'skipped';
+        await ports.commitFlock(flockDocId, new TextEncoder().encode(JSON.stringify(bundle)));
+        return 'written';
+      });
+    }
   }
 
   for (const docId of inventory?.docIds ?? []) {
+    if (signal?.aborted) return result;
     const session = input.isSessionDoc(docId);
-    if (!session && !input.isReplicaDoc(docId)) continue;
+    if (session && !runSessions) continue;
+    if (!session && (!runNonSession || !input.isReplicaDoc(docId))) continue;
     if ((scope && !scope.docs.has(docId)) || progress.settled.has(`session:${docId}`)) continue;
     const doc = await storage.loadDoc(docId);
+    if (signal?.aborted) return result;
     if (!doc) continue;
     const known = await confirmed.doc(docId);
+    if (signal?.aborted) return result;
     if (covers(new Map(doc.oplogVersion().toJSON()), known)) continue;
     if (!session) {
       await item(`doc:${docId}`, async () => {
@@ -409,10 +472,15 @@ export async function replayLegacyBacklog(input: {
       });
       continue;
     }
+    if (input.deferAllSessions || input.deferSessionDocIds?.has(docId)) {
+      result.deferred.push(`session:${docId}`);
+      continue;
+    }
     let engine: Awaited<ReturnType<LegacyBacklogPorts['sessionVersion']>> | undefined;
     try {
       engine = await ports.sessionVersion(docId);
     } catch {}
+    if (signal?.aborted) return result;
     const confirmedPeers = new Map(
       Object.entries(known ?? {}).filter(
         (entry): entry is [string, number] => typeof entry[1] === 'number'
@@ -433,26 +501,35 @@ export async function replayLegacyBacklog(input: {
     const commands = createRemoteHistoryCommands(port);
     const baseTurns = new Map(list(base.history).map((turn) => [idOf(turn), turn]));
     let present: Set<string> | undefined;
-    const engineHas = async (turnId: string) => (present ??= await engineTurnIds(port)).has(turnId);
+    const engineHas = async (turnId: string) => {
+      if (ports.hasTurn) {
+        const found = await ports.hasTurn(docId, turnId);
+        if (found || signal?.aborted) return true;
+      }
+      return (present ??= await engineTurnIds(port)).has(turnId);
+    };
     for (const turn of list(local.history)) {
+      if (signal?.aborted) return result;
       const turnId = idOf(turn);
       if (!turnId) continue;
       const before = baseTurns.get(turnId);
       if (!before) {
         await item(`turn:${docId}:${turnId}`, async () => {
-          if (await engineHas(turnId)) return 'skipped';
+          if ((await engineHas(turnId)) || signal?.aborted) return 'skipped';
           await commands.appendTurn(turn as never);
           return 'written';
         });
         continue;
       }
       const answers = newPermissionAnswers(before, turn);
-      for (const [requestId, outcome] of answers)
+      for (const [requestId, outcome] of answers) {
+        if (signal?.aborted) return result;
         await item(`permission:${docId}:${requestId}`, async () =>
           (await commands.respondPermission(requestId, outcome as never, { turnId }))
             ? 'written'
             : 'skipped'
         );
+      }
       if (!answers.length && JSON.stringify(before) !== JSON.stringify(turn))
         result.unrecognized.push(`turn:${docId}:${turnId}`);
     }
@@ -460,9 +537,11 @@ export async function replayLegacyBacklog(input: {
     for (const [key, value] of Object.entries(
       (local.humanInputReceipts ?? {}) as Record<string, unknown>
     )) {
+      if (signal?.aborted) return result;
       if (JSON.stringify(baseReceipts[key]) === JSON.stringify(value)) continue;
       await item(`receipt:${docId}:${key}`, async () => {
         const { roomTxId } = await port.readPathAt(['humanInputReceipts']);
+        if (signal?.aborted) return 'skipped';
         await port.applyPatch([{ op: 'set', path: ['humanInputReceipts', key], value }], {
           mode: 'rebase',
           base_room_tx_id: roomTxId,
@@ -472,12 +551,16 @@ export async function replayLegacyBacklog(input: {
     }
     const baseQueue = new Set(list(base.mq).map(idOf));
     for (const queued of list(local.mq)) {
+      if (signal?.aborted) return result;
       const queuedId = idOf(queued);
       if (!queuedId || baseQueue.has(queuedId)) continue;
       await item(`queued:${docId}:${queuedId}`, async () => {
         const turnId = typeof queued.userTurnId === 'string' ? queued.userTurnId : queuedId;
-        if ((await engineHas(turnId)) || (await engineHas(queuedId))) return 'skipped';
+        if ((await engineHas(turnId)) || (queuedId !== turnId && (await engineHas(queuedId))))
+          return 'skipped';
+        if (signal?.aborted) return 'skipped';
         const current = await port.readPathAt(['mq']);
+        if (signal?.aborted) return 'skipped';
         if (list(current.value).some((entry) => idOf(entry) === queuedId)) return 'skipped';
         await port.applyPatch(
           [
@@ -495,7 +578,8 @@ export async function replayLegacyBacklog(input: {
       });
     }
   }
-  if (!result.deferred.length) await progress.settle(LEGACY_BACKLOG_DONE, 'written');
+  if (settleDone && !signal?.aborted && !result.deferred.length)
+    await progress.settle(LEGACY_BACKLOG_DONE, 'written');
   return result;
 }
 

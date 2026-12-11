@@ -2074,6 +2074,7 @@ async function openWorkspaceOwned(
         writer: string;
       }
     | undefined;
+  let detachedNativeEngine: typeof nativeEngine = undefined;
   const enforceNativeHalt = () => {
     if (closed || !nativeEngine) return;
     void nativeEngine.handle.setHalted(true).catch((cause) => {
@@ -2086,7 +2087,11 @@ async function openWorkspaceOwned(
    * seals and opens this workspace's rooms with keys this verified runtime installs.
    * Called once by the document owner after this workspace opened (admission done).
    */
-  const attachNativeEngine = async (client: RepoClient, dataDir: string) => {
+  const attachNativeEngine = async (
+    client: RepoClient,
+    dataDir: string,
+    attachOptions?: { readonly offline?: boolean }
+  ) => {
     if (closed) throw new Error('e2ee_closed');
     if (opened.runtime.hasExternalUpgradeHalt()) throw new Error('e2ee_upgrade_required');
     if (nativeEngine) throw new Error('e2ee_native_engine_attached');
@@ -2127,6 +2132,7 @@ async function openWorkspaceOwned(
       workspaceId: ws,
       genesisHash: binding.genesisHash,
       writer: nativeWriter,
+      ...(attachOptions?.offline ? { offline: true } : {}),
       contentToken: async (rejectedToken) => {
         try {
           return await options.cloud.getContentToken({
@@ -2159,7 +2165,18 @@ async function openWorkspaceOwned(
       attached.close();
       throw new Error('e2ee_upgrade_required');
     }
+    detachedNativeEngine = undefined;
     nativeEngine = { handle: attached, dataDir, client, workspaceId: ws, writer: nativeWriter };
+  };
+  const detachNativeEngine = (): void => {
+    const current = nativeEngine;
+    nativeEngine = undefined;
+    if (!current) return;
+    detachedNativeEngine = current;
+    if (opened.runtime.hasExternalUpgradeHalt()) {
+      void current.handle.setHalted(true).catch(() => {});
+    }
+    current.handle.close();
   };
   let memberRemoved = false;
   let deviceRevoked = false;
@@ -2298,12 +2315,31 @@ async function openWorkspaceOwned(
       const failures: unknown[] = [];
       /** The engine failed (host down, drop busy): the marker finishes it later. */
       const nativeFailures: unknown[] = [];
-      const native = nativeEngine;
-      const retired = deviceRevoked
-        ? native?.handle.retireWriter().catch((cause: unknown) => {
-            nativeFailures.push(cause);
-          })
-        : undefined;
+      const activeNative = nativeEngine;
+      const native = activeNative ?? detachedNativeEngine;
+      const isDetachedNative = !activeNative && native !== undefined;
+      const wipeNative = async () => {
+        if (!native) return;
+        if (native.client.connectionState === 'closed') {
+          await finishPendingNativeWipe(options.workspaceId, native.dataDir, { force: true });
+        } else {
+          await native.handle.wipe();
+        }
+        if (detachedNativeEngine === native) detachedNativeEngine = undefined;
+      };
+      const retired =
+        deviceRevoked && native && native.client.connectionState !== 'closed'
+          ? native.handle.retireWriter().catch((cause: unknown) => {
+              const rpcCode =
+                cause &&
+                typeof cause === 'object' &&
+                (cause as { name?: unknown }).name === 'RepoRpcError'
+                  ? (cause as { code?: unknown }).code
+                  : undefined;
+              if (isDetachedNative && rpcCode === 'protection_blocked') return;
+              nativeFailures.push(cause);
+            })
+          : undefined;
       let recorded = false;
       try {
         recorded = await removalRecorded;
@@ -2384,10 +2420,9 @@ async function openWorkspaceOwned(
         }
       }
       if (failures.length === 0 && wipeRevoked)
-        await native?.handle.wipe().catch((cause: unknown) => nativeFailures.push(cause));
+        await wipeNative().catch((cause: unknown) => nativeFailures.push(cause));
       if (failures.length === 0 && memberRemoved) {
-        if (recorded)
-          await native?.handle.wipe().catch((cause: unknown) => nativeFailures.push(cause));
+        if (recorded) await wipeNative().catch((cause: unknown) => nativeFailures.push(cause));
         try {
           await eraseRemovedWorkspace({
             ...options,
@@ -3187,11 +3222,13 @@ async function openWorkspaceOwned(
     stopRpc,
     /** `null`: no verified reply within `timeoutMs`; the signed original stays retained. */
     requestFeature: async (
-      request: LocalMachineRpcRequest
+      request: LocalMachineRpcRequest,
+      onPrepared?: (requesterDevice: string) => void
     ): Promise<LocalMachineRpcResponse | null> => {
       if (closed) throw new Error('e2ee_closed');
       const input: E2eeFeatureInput = { requestId: randomBytes(16).toString('hex'), request };
       const prepared = await run(dispatchNative.prepareFeature(input));
+      onPrepared?.(prepared.requesterDevice);
       const channel = await openFeatureChannel();
       return await run(channel.send(prepared, { input }, request.timeoutMs ?? 30_000));
     },
@@ -3340,6 +3377,7 @@ async function openWorkspaceOwned(
       });
     },
     attachNativeEngine,
+    detachNativeEngine,
     settleRejectedMachineAccess: async () => {
       opened.executionAuthorization.invalidate();
       clearAuthorityCheck();

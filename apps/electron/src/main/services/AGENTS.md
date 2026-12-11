@@ -57,6 +57,10 @@ background agents keep running
   `installNavigationGuard` in `window.ts`: `will-navigate` does not fire for a
   server-side 3xx, so a public page redirecting to loopback would otherwise
   commit here and never reach Managed Preview.
+  Docked `WebContentsView` focus acquires a revocable lease from
+  `window-shortcuts.ts` (never on detached passthrough windows), releases it on
+  blur, hide, reparent, re-home, or destroy, and consumes docked plain `Escape`
+  before forwarding keyboard interaction signals.
 - `PublicBrowserService` is app-owned across windows and keeps `ownerWindow`
   distinct from an explicit `hostWindow` (never falling back silently when
   `targetWindowName` is missing or unknown). Gate interaction events on
@@ -126,6 +130,7 @@ Workspace custody; reset binds account/generation; recheck after lock/drain befo
 No network or proxy lookup under locks; drain before release. Bad keys allow ledger open; core repairs.
 Account turns share the barrier and lock only their directory; switch, close, cleanup, and reset hold it exclusively, draining and fencing turns without re-entry.
 Recovery keeps completed anchors; unfinished rebinding needs verified same-device admission and archived originals.
+`desktopE2eeHasWorkspaceIdentity` answers false only for `missing-binding`; an unreadable identity fails, so a vault replacement stops before reserving instead of leaving it out.
 Isolate verification/storage errors; bad input keeps readers.
 Originals precede feed/pin; compare overlaps, retain checkpoints, await history.
 Compaction failures warn only; retry after 64 records, keeping originals/pins.

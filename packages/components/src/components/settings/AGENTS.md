@@ -71,11 +71,9 @@ follow [Lody Agent setup](README.md#lody-agent-setup).
   `--lody-font-ligatures` for conversation, code, and tool output.
 - Quota UI requires Core `rateLimits`; refresh also requires `query: true`.
   Keep cached values while the shared Provider RPC refreshes.
-- Provider rows show identity, read-only remaining quota, a direct flat forecast
-  action, and a persistent Provider `…` menu. The forecast action opens its dialog
-  in one step; no quota-details interstitial or forecast probability belongs in
-  the overview. Listing rows does not fetch forecasts:
-  [../codex-reset/AGENTS.md](../codex-reset/AGENTS.md).
+- Provider rows show identity, read-only remaining quota, and a persistent
+  Provider `…` menu. No quota-details interstitial belongs in the overview;
+  remaining windows stay visible directly in the row.
 - The usage share card is a fixed-format report, not a second `ChatShareCard`:
   fixed aspects, period = page range, headline = range total.
   Derive numbers through `usage-share-stats.ts` (stamp the metric on stats,
@@ -97,9 +95,12 @@ follow [Lody Agent setup](README.md#lody-agent-setup).
 - Provider automation binds `agent-provider-add` to the actual resolved machine
   and `agent-config-dialog` to its captured machine through `data-machine-id`.
   Preserve these identities when selection falls back or a dialog remains open.
-  Add actions and the dialog itself must honor the provider list's workspace RPC
-  restriction before mounting probes or persisting a draft. Signed file RPC
-  availability does not grant provider management; same-machine IPC remains available.
+  Add actions and the dialog itself must honor `useAgentManagementReason` before
+  mounting probes or persisting a draft. In an encrypted workspace it requires an owned,
+  online machine with `machineAgentConfig` and the encrypted channel or same-machine IPC;
+  never enable the general `rpc` feature there. Edits start from the machine's copy and
+  go through `machine-agent-control.ts`, never the shared document
+  ([Spec](../../../../../specs/machine-owned-agent-config.md)).
 - A settings record that names another configurable entity (machine, project, provider config, MCP server, Role, memory) opens that entity's own settings through `useOpenSettings().openSettings(tab, { machineId, projectKey, machineOwnerUserId, action })`, carrying the machine and item it names. Never land on a generic tab when the target accepts that context, never nest the control inside another interactive row, and leave an editor that holds a draft only through its discard confirmation.
 
 ## Agent Roles

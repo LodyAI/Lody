@@ -45,7 +45,16 @@ import {
   type AgentClientOptions,
   type NativeAgentWork,
 } from '../../agent-client';
-import { getSubmissionOutcomeFromError } from '../../runtime/session-runtime';
+import {
+  AgentPromptRejectedBeforeInsertError,
+  getSubmissionOutcomeFromError,
+} from '../../runtime/session-runtime';
+import {
+  getACPErrorUserMessage,
+  mapACPErrorToFailureReason,
+  parseACPError,
+} from '../../../session/acp-error-classification';
+import { formatErrorMessage } from '../../../utils/format-error';
 import {
   initializeAndQueryAcpRateLimits,
   initializeAndSetStandaloneSessionArchived,
@@ -479,6 +488,80 @@ describe('ACP v2 wire protocol E2E over duplex SDK streams', () => {
     expect(underlyingCancelled || underlyingAborted).toBe(true);
   });
 
+  it('carries clientInfo on the V2 probe and V1 re-initialize so a V1 agent advertises acknowledged steering', async () => {
+    /**
+     * `bub_acp_server` only advertises `agentCapabilities._meta.lody.steering` when the
+     * initialize params carry `clientInfo.name === 'lody'`. Both V1 handshake paths must
+     * deliver it: the downgrade answer to the V2 probe (used without a V1 re-send) and the
+     * `-32022` re-initialize.
+     */
+    const makeSteeringV1Agent = (mode: 'downgrade' | 'reject') =>
+      v1
+        .agent({ name: 'steering-v1', version: '1.3.0' })
+        .onRequest(v1.methods.agent.initialize, async ({ params }) => {
+          if (mode === 'reject' && params.protocolVersion !== 1) {
+            throw new v1.RequestError(
+              -32022,
+              `Unsupported protocol version: ${params.protocolVersion}`
+            );
+          }
+          const isLodyClient = params.clientInfo?.name === 'lody';
+          return {
+            protocolVersion: 1,
+            agentInfo: { name: 'steering-v1', version: '1.3.0' },
+            agentCapabilities: isLodyClient
+              ? {
+                  _meta: {
+                    lody: {
+                      steering: {
+                        version: 1,
+                        transport: 'request',
+                        upstreamTurn: 'same',
+                        configPolicy: 'active',
+                      },
+                    },
+                  },
+                }
+              : {},
+          };
+        })
+        .onRequest(v1.methods.agent.session.new, async () => ({ sessionId: 'steering-v1-sess' }))
+        .onRequest(v1.methods.agent.session.prompt, async () => ({ stopReason: 'end_turn' }))
+        .onNotification(v1.methods.agent.session.cancel, async () => {});
+
+    for (const mode of ['downgrade', 'reject'] as const) {
+      await withTestClient(
+        makeSteeringV1Agent(mode),
+        { sessionId: `lody-steering-${mode}` as SessionId },
+        async ({ client, clientStream, clientSentMessages }) => {
+          const res = await client.startSession(clientStream, '/workspace');
+          expect(client.getProtocolVersion()).toBe(1);
+          expect(res.sessionId).toBe('steering-v1-sess');
+
+          expect(client.supportsAcknowledgedSteer()).toBe(true);
+          expect(client.getAcknowledgedSteerCapability()).toMatchObject({
+            transport: 'request',
+            requestMethod: '_lody/session/steer',
+            upstreamTurn: 'same',
+            configPolicy: 'active',
+          });
+
+          const initMessages = clientSentMessages.filter(
+            (m) => 'method' in m && m.method === 'initialize'
+          ) as Array<{
+            params?: { protocolVersion?: number; clientInfo?: { name?: string } | null };
+          }>;
+          expect(initMessages.map((m) => m.params?.protocolVersion)).toEqual(
+            mode === 'downgrade' ? [2] : [2, 1]
+          );
+          expect(initMessages.map((m) => m.params?.clientInfo?.name)).toEqual(
+            mode === 'downgrade' ? ['lody'] : ['lody', 'lody']
+          );
+        }
+      );
+    }
+  });
+
   it('routes overlapping capabilities to V2 (P2 > P3), retains Lody-only goal, and falls back to P3 archive when V2 archive is omitted', async () => {
     const wireLog: string[] = [];
 
@@ -704,6 +787,7 @@ describe('ACP v2 wire protocol E2E over duplex SDK streams', () => {
       .onNotification(v2.methods.agent.session.cancel, async () => {});
 
     const nativeWorkLog: NativeAgentWork[] = [];
+    const subagentRunningObserved = createDeferred<void>();
     await withTestClient(
       v2StreamingAgent,
       {
@@ -715,7 +799,10 @@ describe('ACP v2 wire protocol E2E over duplex SDK streams', () => {
         },
         onNativeWorkChanged: (w) => {
           nativeWorkLog.push(w);
-          if (w === 'running') runningObserved.resolve();
+          if (w === 'running') {
+            if (nativeWorkLog.length === 1) runningObserved.resolve();
+            else subagentRunningObserved.resolve();
+          }
           if (w === null) idleClearedObserved.resolve();
         },
         onRequestPermission: async () => {
@@ -773,10 +860,24 @@ describe('ACP v2 wire protocol E2E over duplex SDK streams', () => {
         expect(client.getNativeWork()).toBe('background');
         await agentConn.client.notify(v2.methods.client.session.update, {
           sessionId: 'v2-live',
+          update: {
+            sessionUpdate: 'state_update',
+            state: 'idle',
+            background: [
+              { type: 'terminal', terminalId: 'bg-term-1' },
+              { type: 'subagent', sessionId: 'child-sess-1' },
+            ],
+          },
+        });
+        await subagentRunningObserved.promise;
+        expect(client.getNativeWork()).toBe('running');
+
+        await agentConn.client.notify(v2.methods.client.session.update, {
+          sessionId: 'v2-live',
           update: { sessionUpdate: 'state_update', state: 'idle', background: [] },
         });
         await idleClearedObserved.promise;
-        expect(nativeWorkLog).toEqual(['running', 'background', null]);
+        expect(nativeWorkLog).toEqual(['running', 'background', 'running', null]);
 
         /** Pre-insertion auth refusal (`-32000`) raises `AcpAuthenticationRequiredError` with verdict. */
         promptErrorMode = 'require_auth';
@@ -795,6 +896,78 @@ describe('ACP v2 wire protocol E2E over duplex SDK streams', () => {
         expect(authOutcomes).toEqual([
           expect.objectContaining({ status: 'rejected_before_insert', code: -32000 }),
         ]);
+
+        promptErrorMode = 'refuse_steer';
+        const caughtInvalidRequest = await client
+          .prompt('v2-live' as ACPSessionId, [{ type: 'text', text: 'overlapped prompt' }])
+          .catch((e: unknown) => e);
+        expect(caughtInvalidRequest).toBeInstanceOf(AgentPromptRejectedBeforeInsertError);
+        const parsedInvalidRequest = parseACPError(caughtInvalidRequest);
+        expect(parsedInvalidRequest).toMatchObject({
+          code: -32600,
+          message: 'Turn just closed before steer arrived',
+        });
+        expect(getACPErrorUserMessage(parsedInvalidRequest!)).toBe(
+          'Turn just closed before steer arrived'
+        );
+        expect(mapACPErrorToFailureReason(parsedInvalidRequest!)).toBe('acp_invalid_request');
+        expect(formatErrorMessage(caughtInvalidRequest)).toBe(
+          'Turn just closed before steer arrived'
+        );
+      }
+    );
+  });
+
+  it('settles V2 prompt and updates getNativeWork even when onNativeWorkChanged throws on root state_update', async () => {
+    const turnInserted = createDeferred<void>();
+    const agent = v2
+      .agent({ name: 'v2-callback-throw', version: '2.0.0' })
+      .onRequest(v2.methods.agent.initialize, async () => ({
+        protocolVersion: 2,
+        info: { name: 'v2-callback-throw', version: '2.0.0' },
+        capabilities: { session: {} },
+      }))
+      .onRequest(v2.methods.agent.session.new, async () => ({ sessionId: 'v2-throw-sess' }))
+      .onRequest(v2.methods.agent.session.prompt, async () => ({ messageId: 'u-throw-1' }))
+      .onNotification(v2.methods.agent.session.cancel, async () => {});
+
+    await withTestClient(
+      agent,
+      {
+        sessionId: 'lody-v2-callback-throw' as SessionId,
+        onNativeWorkChanged: (work) => {
+          if (work === 'background') {
+            throw new Error('native work listener failure');
+          }
+        },
+      },
+      async ({ client, clientStream, agentConn }) => {
+        await client.startSession(clientStream, '/workspace');
+
+        const promptPromise = client.prompt(
+          'v2-throw-sess' as ACPSessionId,
+          [{ type: 'text', text: 'run' }],
+          {
+            onSubmissionOutcome: (outcome) => {
+              if (outcome.status === 'inserted') turnInserted.resolve();
+            },
+          }
+        );
+        await turnInserted.promise;
+
+        await agentConn.client.notify(v2.methods.client.session.update, {
+          sessionId: 'v2-throw-sess',
+          update: {
+            sessionUpdate: 'state_update',
+            state: 'idle',
+            stopReason: 'end_turn',
+            background: [{ type: 'terminal', terminalId: 'bg-1' }],
+          },
+        });
+
+        const result = await promptPromise;
+        expect(result?.stopReason).toBe('end_turn');
+        expect(client.getNativeWork()).toBe('background');
       }
     );
   });

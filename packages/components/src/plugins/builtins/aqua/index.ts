@@ -6,6 +6,9 @@ export const aquaManifest: PluginManifest = {
   id: 'aqua',
   version: '0.1.0',
   title: 'Aqua',
+  description: 'Classic macOS Aqua light appearance preview adapted for the current window.',
+  author: { name: 'Lody', official: true },
+  stage: 'beta',
   themes: [
     {
       id: 'classic',

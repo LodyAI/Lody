@@ -29,7 +29,11 @@ import type {
 import type { Logger } from '@/utils/logger';
 import { captureMessage } from '@/instrument';
 import type { SessionDocument } from '@/lib/loro/doc';
-import type { SessionBackend } from '@/session/session-backend';
+import type {
+  SessionBackend,
+  SessionHistoryReadPort,
+  SessionHistoryWritePort,
+} from '@/session/session-backend';
 import type { SessionPlanEntry } from '@lody/shared';
 import { deriveLocationsFromToolCallContent } from './tool-call-history';
 import { buildMessageContentFromNotification } from './history-apply';
@@ -42,9 +46,10 @@ export {
 } from './history-apply';
 
 type ACPHistoryCallbacksBackend = Pick<
-  SessionBackend,
-  'readHistoryCount' | 'readHistoryDirectory' | 'readTurn' | 'applyAgentBatch' | 'setPlan'
->;
+  SessionHistoryReadPort,
+  'readHistoryCount' | 'readHistoryDirectory' | 'readTurn'
+> &
+  Pick<SessionHistoryWritePort, 'applyAgentBatch' | 'setPlan'>;
 
 /**
  * Production SessionDocuments are always bound during initialization. Keep a
@@ -1580,7 +1585,7 @@ const createAssistantHistoryEntry = (id: string): SessionHistoryInput => ({
 export type ThreadGoalHistoryOptions = {
   targetEntryId?: string;
   createId?: () => string;
-  backend?: Pick<SessionBackend, 'applyHistoryAction'>;
+  backend?: Pick<SessionHistoryWritePort, 'applyHistoryAction'>;
 };
 
 export const upsertThreadGoalInHistory = async (
@@ -1612,7 +1617,7 @@ export const upsertThreadGoalInHistory = async (
 export const clearThreadGoalFromHistory = async (
   doc: SessionDocument,
   threadId: string,
-  options: { backend?: Pick<SessionBackend, 'applyHistoryAction'> } = {}
+  options: { backend?: Pick<SessionHistoryWritePort, 'applyHistoryAction'> } = {}
 ): Promise<void> => {
   // Mark the goal as cleared in-place so the snapshot remains visible until a new
   // goal arrives. The previous behavior removed the entry entirely, which made
@@ -1635,7 +1640,7 @@ export const ensurePermissionRequestOnToolCall = async (
   requestId: string,
   request: RequestPermissionRequest,
   _model?: ModelInfo,
-  backend?: Pick<SessionBackend, 'applyHistoryAction'>
+  backend?: Pick<SessionHistoryWritePort, 'applyHistoryAction'>
 ): Promise<boolean> => {
   const action = {
     kind: 'permission-request',
@@ -1654,7 +1659,7 @@ export const updatePermissionOutcomeInHistory = async (
   requestId: string,
   outcome: RequestPermissionResponse['outcome'],
   logger: Logger,
-  backend?: Pick<SessionBackend, 'respondPermission'>
+  backend?: Pick<SessionHistoryWritePort, 'respondPermission'>
 ): Promise<boolean> => {
   // Domain command instead of a whole-history callback: the adapter locates the
   // matching tool call by request id and writes only that turn's outcome.

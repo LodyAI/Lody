@@ -20,8 +20,10 @@ import {
   type SessionHistorySubscription,
   type SessionHistorySubscriptionRequest,
   isContainedSession,
+  resolveProjectFromSessionMeta,
   withAgentSessionDefaults,
 } from '@lody/shared';
+import { getDefaultGitHostService, handleMachineGitHostControl } from '@/lib/git-hosts';
 
 export function resolveEffectiveAcpAgentConfigId(args: {
   override: AgentConfigId | null | undefined;
@@ -225,11 +227,14 @@ import {
   E2EE_ACP_INTERACTION_PROTOCOL_VERSION,
   E2EE_SESSION_EDIT_AND_RESEND_PROTOCOL_VERSION,
   E2EE_REMOTE_CONTROL_PROTOCOL_VERSION,
+  MACHINE_AGENT_CONFIG_PROTOCOL_VERSION,
+  type AgentConfigControlOperation,
+  type AgentConfigControlResult,
   E2EE_ROOST_STREAMS_PROTOCOL_VERSION,
   E2EE_SESSION_FORK_PROTOCOL_VERSION,
   SORBET_CREDENTIALS_PROTOCOL_VERSION,
   SORBET_CREDENTIALS_REMOTE_PROTOCOL_VERSION,
-  SORBET_HOST_SETTINGS_HARNESS_FEEDBACK_PROTOCOL_VERSION,
+  SORBET_HOST_SETTINGS_CLEAR_PROTOCOL_VERSION,
   SORBET_PROVIDERS_PROTOCOL_VERSION,
   SORBET_PROVIDERS_REMOTE_PROTOCOL_VERSION,
   SORBET_REMOTE_RPC_PROTOCOL_VERSION,
@@ -332,6 +337,9 @@ import type {
 } from '@lody/platform';
 import { Logger } from '@/utils/logger';
 import { ProviderSetupManager } from './provider-setup-manager';
+import { getMachineAgentStore } from './machine-agent-rows';
+import { mayRunShared, needsOwnerApproval, stdioApprovalItem } from './execution-approval';
+import { isMachineOwnedSharedFamily } from './machine-agent-store';
 import { MachineFlockCommandWatcher } from './loro/machine-flock-command-watcher';
 import {
   EXIT_CODE_REMOTE_RESTART,
@@ -371,9 +379,15 @@ import {
 } from '@/lib/session-file-attachments';
 import { deriveRepoIdFromGitHubRepo } from '@/utils/github';
 import { localProjectsLegacy } from '@lody/shared/node/local-project';
-import { deriveRepoIdFromLocalProjectPath } from '@lody/shared/node/worktree-paths';
+import {
+  deriveRepoIdFromLocalProjectPath,
+  deriveWorktreeRepoId,
+  getWorktreeHostPathFromDotlodyPath,
+} from '@lody/shared/node/worktree-paths';
 import { getLodyDataDir } from '@lody/shared/node/installation-profile';
 import {
+  LiveActivitySyncCoordinator,
+  type LiveActivitySyncRequestOptions,
   type LiveActivitySummarySyncResult,
   type PermissionRequestNotificationInput,
 } from '@/lib/notifications';
@@ -529,7 +543,11 @@ import {
 } from '@/lib/local-workspace-catalog';
 import { resolveSessionLiveStatus } from './session-live-status';
 import type { SessionLiveActivity } from '@lody/shared/local-machine-rpc';
-import { truncateToolTitleForHistory } from '@lody/shared';
+import {
+  parseInlineAttachmentSpanIndex,
+  sanitizeMessageTextSpans,
+  truncateToolTitleForHistory,
+} from '@lody/shared';
 import type { SessionWithdrawInputResponse } from '@lody/shared/local-machine-rpc';
 import {
   combineGCSessionSources,
@@ -674,11 +692,14 @@ function getMachineCommandEventImpact(events: readonly MachineFlockEvent[]): {
   deleteLocalProject: boolean;
   providerSetup: boolean;
   localProject: boolean;
+  machineAgents: boolean;
 } {
   let deleteLocalProject = false;
   let providerSetup = false;
   let localProject = false;
+  let machineAgents = false;
   for (const event of events) {
+    if (isMachineOwnedSharedFamily(event.key[0])) machineAgents = true;
     const parsed = parseMachineFlockKey(event.key);
     if (parsed?.kind === 'deleteLocalProjectCommand') {
       deleteLocalProject = true;
@@ -694,7 +715,7 @@ function getMachineCommandEventImpact(events: readonly MachineFlockEvent[]): {
       providerSetup = true;
     }
   }
-  return { deleteLocalProject, providerSetup, localProject };
+  return { deleteLocalProject, providerSetup, localProject, machineAgents };
 }
 
 function buildMachineCommandSnapshot(
@@ -748,6 +769,13 @@ export interface MessageHandlerConfig {
 
   sorbetCredentials?: {
     catalog: (signal?: AbortSignal) => Promise<{
+      credentials: Array<{ providerId: string; type: string }>;
+      authenticationMethods: import('@lody/shared/local-machine-rpc').SorbetAuthenticationMethod[];
+    }>;
+    listWithCatalog?: (
+      configId: AgentConfigId,
+      signal?: AbortSignal
+    ) => Promise<{
       credentials: Array<{ providerId: string; type: string }>;
       authenticationMethods: import('@lody/shared/local-machine-rpc').SorbetAuthenticationMethod[];
     }>;
@@ -971,6 +999,7 @@ export class MessageHandler {
     ReturnType<typeof import('./e2ee/acp-interaction-owner').createAcpInteractionOwner>
   >;
   private acpInteractionStopping = false;
+  private agentConfigExchanges?: import('./e2ee/agent-config-exchange').AgentConfigExchanges;
 
   private readonly pluginTurnEvents: PluginTurnEvents;
   private machineId: MachineId;
@@ -1026,6 +1055,7 @@ export class MessageHandler {
     SessionId,
     { lastOutputAt: number; actionToolCallId?: string; actionTitle?: string }
   >();
+  private readonly liveActivitySyncCoordinator: LiveActivitySyncCoordinator;
   private readonly worktreeGc: WorktreeGarbageCollector;
   private worktreeGcTimer: NodeJS.Timeout | null = null;
   private detachWorktreeGcSyncListener: (() => void) | null = null;
@@ -1234,64 +1264,7 @@ export class MessageHandler {
     meta: SessionMeta | undefined,
     preferredBranch?: string | null
   ): ProjectRef | undefined {
-    const rawProject = meta?.project as
-      | (
-          | { kind: 'github'; repoFullName?: unknown; branch?: unknown }
-          | {
-              kind: 'local';
-              localProjectId?: unknown;
-              branch?: unknown;
-              githubRepoFullName?: unknown;
-              useWorktree?: unknown;
-            }
-        )
-      | undefined;
-
-    if (rawProject?.kind === 'github') {
-      const repoFullName =
-        typeof rawProject.repoFullName === 'string' ? rawProject.repoFullName.trim() : '';
-      if (!repoFullName) {
-        return undefined;
-      }
-      const branch = this.resolveGitHubProjectBranch(meta, preferredBranch);
-      const projectBranch =
-        typeof rawProject.branch === 'string' && rawProject.branch.trim()
-          ? rawProject.branch.trim()
-          : branch;
-      return { kind: 'github', repoFullName, branch: projectBranch };
-    }
-
-    if (rawProject?.kind === 'local') {
-      if (typeof rawProject.localProjectId !== 'string' || !rawProject.localProjectId.trim()) {
-        return undefined;
-      }
-      const projectBranch =
-        typeof rawProject.branch === 'string' && rawProject.branch.trim()
-          ? rawProject.branch.trim()
-          : typeof preferredBranch === 'string' && preferredBranch.trim()
-            ? preferredBranch.trim()
-            : undefined;
-      const githubRepoFullName =
-        typeof rawProject.githubRepoFullName === 'string' && rawProject.githubRepoFullName.trim()
-          ? rawProject.githubRepoFullName.trim()
-          : (meta?.repoFullName?.trim() ?? undefined);
-      return {
-        kind: 'local',
-        localProjectId: rawProject.localProjectId as LocalProjectId,
-        ...(githubRepoFullName ? { githubRepoFullName } : {}),
-        ...(projectBranch ? { branch: projectBranch } : {}),
-        ...(typeof rawProject.useWorktree === 'boolean'
-          ? { useWorktree: rawProject.useWorktree }
-          : {}),
-      };
-    }
-
-    const repoFullName = meta?.repoFullName?.trim();
-    if (!repoFullName) {
-      return undefined;
-    }
-    const branch = this.resolveGitHubProjectBranch(meta, preferredBranch);
-    return { kind: 'github', repoFullName, branch };
+    return resolveProjectFromSessionMeta(meta, preferredBranch, this.preferredBaseBranch);
   }
 
   /**
@@ -3011,6 +2984,7 @@ export class MessageHandler {
     sessionId: SessionId;
     userTurnId?: string;
     inputBlocks: SessionInputBlock[];
+    authoredInputBlocks?: readonly SessionInputBlock[];
     issuePRMentions?: IssuePRMention[];
     replayPromptText?: string;
   }): Promise<ContentBlock[]> {
@@ -3020,27 +2994,42 @@ export class MessageHandler {
     const fileInputBlocks: Extract<SessionInputBlock, { type: 'file' }>[] = [];
     const commentRefTexts: string[] = [];
     const visualAnnotationRefTexts: string[] = [];
+    const attachmentSlots: Array<
+      | { kind: 'local'; primaryBlocks: ContentBlock[]; repeatBlocks: ContentBlock[] }
+      | { kind: 'image'; orderIndex: number }
+      | { kind: 'file'; orderIndex: number }
+    > = [];
 
     for (const block of args.inputBlocks) {
       if (block.type === 'local_attachment') {
         if (this.encryptedAttachments || args.requesterUserId !== this.userId)
           throw new Error('Local attachment paths require the machine owner');
         const resolved = await resolveLocalAttachment(block, this.machineId);
+        const primary: ContentBlock[] = [];
         if (block.kind === 'image') {
           if (resolved.sizeBytes > 20 * 1024 * 1024)
             throw new Error('Local image exceeds image input limit');
-          localAttachmentBlocks.push({
+          const imageBlock: ContentBlock = {
             type: 'image',
             mimeType: block.mimeType,
             data: (await fs.promises.readFile(resolved.path)).toString('base64'),
-          });
+          };
+          localAttachmentBlocks.push(imageBlock);
+          primary.push(imageBlock);
         }
-        localAttachmentBlocks.push({
+        const linkBlock: ContentBlock = {
           type: 'resource_link',
           uri: pathToFileURL(resolved.path).href,
           name: block.fileName,
           mimeType: block.mimeType,
           size: resolved.sizeBytes,
+        };
+        localAttachmentBlocks.push(linkBlock);
+        primary.push(linkBlock);
+        attachmentSlots.push({
+          kind: 'local',
+          primaryBlocks: primary,
+          repeatBlocks: [linkBlock],
         });
         continue;
       }
@@ -3063,11 +3052,15 @@ export class MessageHandler {
       }
 
       if (block.type === 'file') {
+        const orderIndex = fileInputBlocks.length;
         fileInputBlocks.push(block);
+        attachmentSlots.push({ kind: 'file', orderIndex });
         continue;
       }
 
+      const orderIndex = imageInputBlocks.length;
       imageInputBlocks.push(block);
+      attachmentSlots.push({ kind: 'image', orderIndex });
     }
 
     // Download prompt images in parallel so multi-image turns do not pay per-image RTT serially.
@@ -3118,9 +3111,10 @@ export class MessageHandler {
     // through a baseline ACP resource_link so agents can read/re-upload the file
     // by path when they need to echo or transform it.
     const imageAttachmentBlocks: ContentBlock[] = [];
+    const imageResourceLinksPerSlot: ContentBlock[][] = [];
     for (const attachment of imagePromptAttachments) {
       if (attachment.localPath) {
-        imageAttachmentBlocks.push({
+        const linkBlock: ContentBlock = {
           type: 'resource_link',
           uri: pathToFileURL(attachment.localPath).href,
           name: this.resolveSessionImageAttachmentFileName(
@@ -3129,14 +3123,16 @@ export class MessageHandler {
           ),
           mimeType: attachment.downloaded.mimeType,
           size: attachment.downloaded.sizeBytes,
-        });
+        };
+        imageAttachmentBlocks.push(linkBlock);
+        imageResourceLinksPerSlot.push([linkBlock]);
       } else {
-        imageAttachmentBlocks.push(
-          ...(await this.materializeSessionImageAttachments({
-            sessionId: args.sessionId,
-            imageBlocks: [attachment],
-          }))
-        );
+        const links = await this.materializeSessionImageAttachments({
+          sessionId: args.sessionId,
+          imageBlocks: [attachment],
+        });
+        imageAttachmentBlocks.push(...links);
+        imageResourceLinksPerSlot.push(links);
       }
     }
 
@@ -3150,16 +3146,17 @@ export class MessageHandler {
 
     // Build the full text prompt: comment references first, then user text
     const senderHeader = await this.readSenderHeader(args.sessionId, args.userTurnId);
-    const allTextParts = [
+    const prefixParts = [
       ...(senderHeader ? [senderHeader] : []),
       ...commentRefTexts,
       ...visualAnnotationRefTexts,
-      ...textParts,
     ];
-    const textPrompt = appendIssuePrMentionsToPrompt(
+    const allTextParts = [...prefixParts, ...textParts];
+    const untrimmedTextPrompt = appendIssuePrMentionsToPrompt(
       allTextParts.join('\n\n'),
       args.issuePRMentions
-    ).trim();
+    );
+    const textPrompt = untrimmedTextPrompt.trim();
 
     const hasCurrentRequestContent =
       localAttachmentBlocks.length > 0 ||
@@ -3167,6 +3164,105 @@ export class MessageHandler {
       fileAttachmentBlocks.length > 0 ||
       textPrompt.length > 0;
     const replayText = args.replayPromptText?.trim() ?? '';
+
+    const preparedTurnAttachments = attachmentSlots.map((slot) => {
+      if (slot.kind === 'local') {
+        return { primaryBlocks: slot.primaryBlocks, repeatBlocks: slot.repeatBlocks };
+      }
+      if (slot.kind === 'image') {
+        const image = imagePromptAttachments[slot.orderIndex]!;
+        const links = imageResourceLinksPerSlot[slot.orderIndex] ?? [];
+        return {
+          primaryBlocks: [image.downloaded.block, ...links],
+          repeatBlocks: [...links],
+        };
+      }
+      const fileBlock = fileAttachmentBlocks[slot.orderIndex];
+      return {
+        primaryBlocks: fileBlock ? [fileBlock] : [],
+        repeatBlocks: fileBlock ? [fileBlock] : [],
+      };
+    });
+
+    const authoredSource = args.authoredInputBlocks ?? args.inputBlocks;
+    const authoredTextBlocks = authoredSource.filter(
+      (block): block is Extract<SessionInputBlock, { type: 'text' }> =>
+        block.type === 'text' && block.text.trim().length > 0
+    );
+    if (
+      preparedTurnAttachments.length > 0 &&
+      authoredTextBlocks.length === 1 &&
+      textParts.length > 0 &&
+      textPrompt.length > 0
+    ) {
+      const authoredBlock = authoredTextBlocks[0]!;
+      const authoredText = authoredBlock.text;
+      const sanitizedSpans = sanitizeMessageTextSpans(authoredText, authoredBlock.spans);
+      const attachmentSpans = (sanitizedSpans ?? []).flatMap((span) => {
+        if (span.kind !== 'attachment') return [];
+        const index = parseInlineAttachmentSpanIndex(span.target);
+        return index !== null && index >= 0 && index < preparedTurnAttachments.length
+          ? [{ span, index }]
+          : [];
+      });
+      if (attachmentSpans.length > 0) {
+        const executionBody = textParts.join('\n\n');
+        const offsetInBody = executionBody.startsWith(authoredText)
+          ? 0
+          : executionBody.endsWith(authoredText)
+            ? executionBody.length - authoredText.length
+            : executionBody.indexOf(authoredText);
+        const leadingTrimCount =
+          untrimmedTextPrompt.length - untrimmedTextPrompt.trimStart().length;
+        const prefixLen = prefixParts.length > 0 ? prefixParts.join('\n\n').length + 2 : 0;
+        const authoredOffset = offsetInBody >= 0 ? prefixLen + offsetInBody - leadingTrimCount : -1;
+        if (
+          authoredOffset >= 0 &&
+          textPrompt.slice(authoredOffset, authoredOffset + authoredText.length) === authoredText
+        ) {
+          const promptBlocks: ContentBlock[] = [];
+          if (replayText) {
+            promptBlocks.push({
+              type: 'text',
+              text: hasCurrentRequestContent
+                ? `${replayText}\n\n=== Current Request ===`
+                : replayText,
+            });
+          }
+          const referencedIndices = new Set(attachmentSpans.map((entry) => entry.index));
+          for (let idx = 0; idx < preparedTurnAttachments.length; idx += 1) {
+            if (!referencedIndices.has(idx)) {
+              promptBlocks.push(...preparedTurnAttachments[idx]!.primaryBlocks);
+            }
+          }
+          const emittedPrimary = new Set<number>();
+          let cursor = 0;
+          for (const { span, index } of attachmentSpans) {
+            const sliceEnd = authoredOffset + span.end;
+            const textSlice = textPrompt.slice(cursor, sliceEnd);
+            if (textSlice.trim().length > 0) {
+              promptBlocks.push({ type: 'text', text: textSlice });
+            }
+            const prepared = preparedTurnAttachments[index]!;
+            if (!emittedPrimary.has(index)) {
+              emittedPrimary.add(index);
+              promptBlocks.push(...prepared.primaryBlocks);
+            } else {
+              promptBlocks.push(...prepared.repeatBlocks);
+            }
+            cursor = sliceEnd;
+          }
+          const tailSlice = textPrompt.slice(cursor);
+          if (tailSlice.trim().length > 0) {
+            promptBlocks.push({ type: 'text', text: tailSlice });
+          }
+          if (promptBlocks.length === 0) {
+            throw new Error('Prompt content is empty');
+          }
+          return promptBlocks;
+        }
+      }
+    }
 
     const promptBlocks: ContentBlock[] = [];
     if (replayText) {
@@ -3283,7 +3379,9 @@ export class MessageHandler {
     }
 
     try {
-      const state = await localProjectsLegacy.getLocalProjectGitStateAtRootPath(rootPath);
+      const state = await localProjectsLegacy.getLocalProjectGitStateAtRootPath(rootPath, {
+        gitHostInstances: getDefaultGitHostService().listDescriptors(),
+      });
       if (!this.encryptedQueryServer)
         void updateMachineLocalProjectGitSummaryFields(
           this.workspaceDocument.repo,
@@ -3296,6 +3394,7 @@ export class MessageHandler {
                 defaultBranch: state.defaultBranch,
                 currentBranch: state.currentBranch,
                 githubRepoFullName: state.githubRepoFullName,
+                remoteRepo: state.remoteRepo ?? null,
               }
             : { git: false },
           this.workspaceDocument
@@ -3965,6 +4064,24 @@ export class MessageHandler {
     this.cloudPort = config.cloudPort;
     this.tonboHold = config.tonboHold ?? noopTonboHoldHandle;
     this.notificationService = this.cloudPort.notifications;
+    this.liveActivitySyncCoordinator = new LiveActivitySyncCoordinator({
+      buildSummary: (userId, previousItems) => this.buildLiveActivitySummary(userId, previousItems),
+      sendSummary: async (userId, summary) => {
+        if (!this.notificationService) {
+          return { sent: false, reason: 'notifications_disabled' };
+        }
+        return await this.notificationService.syncLiveActivitySummary({
+          workspaceId: this.workspaceId,
+          userId,
+          ...summary,
+        });
+      },
+      onError: (userId, error) => {
+        this.logger.debug(
+          `[live-activity] Failed to sync summary for user ${userId}: ${formatErrorMessage(error)}`
+        );
+      },
+    });
     this.usageTrackingService = this.cloudPort.usage;
     this.localProjectControlService = new LocalProjectControlService(this.logger);
     this.codeCollabV2DiffStore = new CodeCollabV2DiffStore(this.workspaceId);
@@ -4148,9 +4265,19 @@ export class MessageHandler {
         syncWorkspaceGitState: async (sessionId, session, signal) =>
           await this.turnPostProcessingService.syncWorkspaceGitState(sessionId, session, signal),
         onTurnOutcome: async (fact) => {
-          if (this.deletedSessionIds.has(fact.sessionId)) return;
+          if (this.deletedSessionIds.has(fact.sessionId)) {
+            if (fact.scope.recipientId) {
+              void this.syncLiveActivitySummary(fact.scope.recipientId);
+            }
+            return;
+          }
           const attention = projectTurnAttention(fact);
-          if (!attention) return;
+          if (!attention) {
+            if (fact.scope.recipientId) {
+              void this.syncLiveActivitySummary(fact.scope.recipientId);
+            }
+            return;
+          }
           const { scope, source, outcome } = attention;
           const presentation = await this.buildNotificationPresentation(
             source.sessionId,
@@ -4531,6 +4658,12 @@ export class MessageHandler {
                   if (!response.ok) throw new Error('Sorbet remote operation failed.');
                   return response.result;
                 },
+          controlGitHost: this.encryptedAttachments
+            ? undefined
+            : async (operation) =>
+                await handleMachineGitHostControl(operation, undefined, {
+                  listLocalProjects: () => this.listRegisteredLocalProjectsForGitHostDiscovery(),
+                }),
           getMachineStatus: async (args) =>
             await this.readMachineStatus({
               type: 'machine/status',
@@ -5135,17 +5268,19 @@ export class MessageHandler {
                 e2eeRoostStreams: E2EE_ROOST_STREAMS_PROTOCOL_VERSION,
               }
             : {}),
+          ...(getMachineAgentStore(this.workspaceDocument.repo, this.machineId)
+            ? { machineAgentConfig: MACHINE_AGENT_CONFIG_PROTOCOL_VERSION }
+            : {}),
           ...(this.sorbetCredentials
             ? {
                 sorbetCredentials: SORBET_CREDENTIALS_PROTOCOL_VERSION,
                 sorbetProviders: SORBET_PROVIDERS_PROTOCOL_VERSION,
-                sorbetHostSettings: SORBET_HOST_SETTINGS_HARNESS_FEEDBACK_PROTOCOL_VERSION,
+                sorbetHostSettings: SORBET_HOST_SETTINGS_CLEAR_PROTOCOL_VERSION,
                 ...(this.encryptedAttachments
                   ? {
                       sorbetCredentialsRemote: SORBET_CREDENTIALS_REMOTE_PROTOCOL_VERSION,
                       sorbetProvidersRemote: SORBET_PROVIDERS_REMOTE_PROTOCOL_VERSION,
-                      sorbetHostSettingsRemote:
-                        SORBET_HOST_SETTINGS_HARNESS_FEEDBACK_PROTOCOL_VERSION,
+                      sorbetHostSettingsRemote: SORBET_HOST_SETTINGS_CLEAR_PROTOCOL_VERSION,
                     }
                   : {
                       [MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc]:
@@ -5285,7 +5420,7 @@ export class MessageHandler {
 
     this.sessionManager.on('onNativeWorkChanged', (sessionId, work) => {
       this.sessionActivePresence.native.setNativeWork(sessionId, work);
-      if (work === null) this.automationSessionAuthority?.notifyNativeIdle(sessionId);
+      if (work !== 'running') this.automationSessionAuthority?.notifyNativeIdle(sessionId);
     });
 
     this.sessionManager.on('onSessionTitleUpdate', (sessionId, title) => {
@@ -5385,6 +5520,7 @@ export class MessageHandler {
     impact?: ReturnType<typeof getMachineCommandEventImpact>,
     authoritative = true
   ): void {
+    if (!impact || impact.machineAgents) void this.workspaceDocument.publishMachineAgents();
     if (!impact || impact.deleteLocalProject) void this.processDeleteLocalProjectRequests();
     if (!impact || impact.localProject) {
       void reconcileMissingLocalProjectGitSummaries(
@@ -5642,6 +5778,8 @@ export class MessageHandler {
       sessionMeta: meta,
       workspaceDocument: this.workspaceDocument,
       logger: this.logger,
+      mayRun: (item) =>
+        mayRunShared(getMachineAgentStore(this.workspaceDocument.repo, this.machineId), item),
     });
     if (!config) {
       return;
@@ -8012,17 +8150,19 @@ export class MessageHandler {
                 e2eeRoostStreams: E2EE_ROOST_STREAMS_PROTOCOL_VERSION,
               }
             : {}),
+          ...(getMachineAgentStore(this.workspaceDocument.repo, this.machineId)
+            ? { machineAgentConfig: MACHINE_AGENT_CONFIG_PROTOCOL_VERSION }
+            : {}),
           ...(this.sorbetCredentials
             ? {
                 sorbetCredentials: SORBET_CREDENTIALS_PROTOCOL_VERSION,
                 sorbetProviders: SORBET_PROVIDERS_PROTOCOL_VERSION,
-                sorbetHostSettings: SORBET_HOST_SETTINGS_HARNESS_FEEDBACK_PROTOCOL_VERSION,
+                sorbetHostSettings: SORBET_HOST_SETTINGS_CLEAR_PROTOCOL_VERSION,
                 ...(this.encryptedAttachments
                   ? {
                       sorbetCredentialsRemote: SORBET_CREDENTIALS_REMOTE_PROTOCOL_VERSION,
                       sorbetProvidersRemote: SORBET_PROVIDERS_REMOTE_PROTOCOL_VERSION,
-                      sorbetHostSettingsRemote:
-                        SORBET_HOST_SETTINGS_HARNESS_FEEDBACK_PROTOCOL_VERSION,
+                      sorbetHostSettingsRemote: SORBET_HOST_SETTINGS_CLEAR_PROTOCOL_VERSION,
                     }
                   : {
                       [MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc]:
@@ -8317,11 +8457,13 @@ export class MessageHandler {
       }
     }
 
-    const repoFullName = resolveProjectGitHubRepo(project) ?? meta.repoFullName?.trim();
-    if (repoFullName) {
-      const repoId = deriveRepoIdFromGitHubRepo(repoFullName);
+    const managedRemoteRepoId = deriveWorktreeRepoId({
+      project,
+      repoFullName: resolveProjectGitHubRepo(project) ?? meta.repoFullName?.trim(),
+    });
+    if (managedRemoteRepoId) {
       const worktreeManager = getWorktreeManager({
-        repoId,
+        repoId: managedRemoteRepoId,
         logger: this.logger,
       });
 
@@ -8329,13 +8471,16 @@ export class MessageHandler {
         return {
           ok: true,
           workspaceRoot: worktreeManager.getWorktreeHostPath(ownerSessionId),
-          source: `github-worktree-existing:${ownerSessionId}`,
+          source:
+            project?.kind === 'gitlab'
+              ? `gitlab-worktree-existing:${ownerSessionId}`
+              : `github-worktree-existing:${ownerSessionId}`,
           ...ownerSessionIdField(ownerSessionId),
         };
       }
 
       this.logCodeCollabDebug(
-        `[${sessionId}] Code Collab v2 workspace resolution waiting for session workspace ownerSessionId=${ownerSessionId} repo=${repoFullName}`
+        `[${sessionId}] Code Collab v2 workspace resolution waiting for session workspace ownerSessionId=${ownerSessionId} repo=${managedRemoteRepoId}`
       );
       const waited = await waitForSessionWorkspaceRoot({
         targetSessionId: ownerSessionId,
@@ -8357,7 +8502,10 @@ export class MessageHandler {
         return {
           ok: true,
           workspaceRoot: worktreeManager.getWorktreeHostPath(ownerSessionId),
-          source: `github-worktree-existing-after-wait:${ownerSessionId}`,
+          source:
+            project?.kind === 'gitlab'
+              ? `gitlab-worktree-existing-after-wait:${ownerSessionId}`
+              : `github-worktree-existing-after-wait:${ownerSessionId}`,
           ...ownerSessionIdField(ownerSessionId),
         };
       }
@@ -8466,23 +8614,30 @@ export class MessageHandler {
           this.machineId,
           project.localProjectId
         );
-        if (root)
+        if (root) {
           workspaceRoot =
             owner.isWorktree || project.useWorktree
-              ? new WorktreeManager({
-                  repoId: deriveRepoIdFromLocalProjectPath(root),
-                  logger: this.logger,
-                }).getWorktreeHostPath(ownerSessionId)
+              ? getWorktreeHostPathFromDotlodyPath(
+                  deriveRepoIdFromLocalProjectPath(root),
+                  ownerSessionId,
+                  getLodyDataDir()
+                )
               : root;
+        }
       } else {
-        const repo = resolveProjectGitHubRepo(project) ?? owner.repoFullName?.trim();
-        if (repo)
-          workspaceRoot = new WorktreeManager({
-            repoId: deriveRepoIdFromGitHubRepo(repo),
-            logger: this.logger,
-          }).getWorktreeHostPath(ownerSessionId);
-        else if (!project && !owner.isWorktree)
+        const repoId = deriveWorktreeRepoId({
+          project,
+          repoFullName: owner.repoFullName?.trim(),
+        });
+        if (repoId) {
+          workspaceRoot = getWorktreeHostPathFromDotlodyPath(
+            repoId,
+            ownerSessionId,
+            getLodyDataDir()
+          );
+        } else if (!project && !owner.isWorktree) {
           workspaceRoot = getDefaultSessionWorkdir(ownerSessionId);
+        }
       }
     }
     if (!workspaceRoot || !fs.statSync(workspaceRoot, { throwIfNoEntry: false })?.isDirectory())
@@ -8988,6 +9143,52 @@ export class MessageHandler {
           return { ok: true, result: await owner.handle(request.params, context) };
         } catch {
           return { ok: false, error: 'Encrypted ACP interaction failed.' };
+        }
+      }
+    );
+  }
+
+  /** The one place that changes this machine's Agents, for local and encrypted requests alike. */
+  private controlMachineAgents(operation: AgentConfigControlOperation): AgentConfigControlResult {
+    const store = getMachineAgentStore(this.workspaceDocument.repo, this.machineId);
+    if (!store) throw new Error('This machine does not own its Agents in this workspace');
+    const outcome = store.control(operation);
+    if (outcome.ok && operation.action !== 'list') void this.providerSetupManager.kick();
+    return outcome;
+  }
+
+  async handleEncryptedAgentConfig(
+    request: Extract<LocalMachineRpcRequestValidated, { method: 'machine/agent-config' }>,
+    context: import('./e2ee/feature-rpc').EncryptedFeatureContext
+  ): Promise<LocalMachineRpcResponse> {
+    return await this.getTonboHold().withWork(
+      `e2ee-rpc:${request.method}:${context.requestId}`,
+      async () => {
+        const { params } = request;
+        const { authority } = context;
+        if (
+          !this.encryptedAttachments ||
+          this.acpInteractionStopping ||
+          !authority ||
+          (params.action !== 'prepare' && params.action !== 'execute')
+        )
+          return { ok: false, error: 'Agent configuration request refused.' };
+        const { AgentConfigExchanges } = await import('./e2ee/agent-config-exchange');
+        this.agentConfigExchanges ??= new AgentConfigExchanges({
+          workspaceId: this.workspaceId,
+          machineId: this.machineId,
+          now: getServerNow,
+          control: (operation) => this.controlMachineAgents(operation),
+        });
+        try {
+          const result = await this.agentConfigExchanges.handle(params, {
+            requesterDevice: context.requesterDevice,
+            isCurrent: () =>
+              !context.signal.aborted && !authority.signal.aborted && authority.isCurrent(),
+          });
+          return { ok: true, result };
+        } catch {
+          return { ok: false, error: 'Agent configuration request failed.' };
         }
       }
     );
@@ -9630,6 +9831,14 @@ export class MessageHandler {
     switch (request.method) {
       case 'machine/acp-interaction':
         throw new Error('e2ee_feature_unavailable');
+      case 'machine/agent-config':
+        if (request.params.action === 'prepare' || request.params.action === 'execute')
+          throw new Error('e2ee_feature_unavailable');
+        return {
+          type: 'machine/agent-config',
+          action: 'operation',
+          outcome: this.controlMachineAgents(request.params),
+        };
       case 'machine/status':
         return this.executionService.getMachineStatus({
           type: 'machine/status',
@@ -9735,6 +9944,15 @@ export class MessageHandler {
           try {
             const { SorbetCredentialsResultSchema } =
               await import('@lody/shared/local-machine-rpc');
+            if (request.params.configId && this.sorbetCredentials.listWithCatalog) {
+              return SorbetCredentialsResultSchema.parse({
+                type: 'sorbet/credentials-list',
+                ...(await this.sorbetCredentials.listWithCatalog(
+                  request.params.configId as AgentConfigId,
+                  signal
+                )),
+              });
+            }
             const credentials = request.params.configId
               ? await this.sorbetCredentials.list(request.params.configId as AgentConfigId, signal)
               : [];
@@ -9835,6 +10053,11 @@ export class MessageHandler {
           request.ownerSessionId
         )
           throw new Error('MCP local authentication scope mismatch.');
+        if (request.method === 'mcp/list-tools') {
+          const item = stdioApprovalItem(request.params.server);
+          if (item && !mayRunShared(getMachineAgentStore(this.workspaceDocument.repo), item))
+            throw new Error(needsOwnerApproval(item));
+        }
         return request.method === 'mcp/list-tools'
           ? await this.sessionManager.mcpAuthentication.listTools(
               request.params.server,
@@ -10092,6 +10315,10 @@ export class MessageHandler {
           undefined,
           this.memoryProviderHost()
         );
+      case 'machine/git-host-control':
+        return await handleMachineGitHostControl(request.params, undefined, {
+          listLocalProjects: () => this.listRegisteredLocalProjectsForGitHostDiscovery(),
+        });
       case 'machine/pi-extensions':
         return await this.executionService.listMachinePiExtensions(
           request.params.configId as AgentConfigId | undefined
@@ -12763,6 +12990,15 @@ export class MessageHandler {
     dispatchContext.send(response);
   }
 
+  async refreshMachineAgentCapabilities(configId: AgentConfigId): Promise<void> {
+    await this.executionService.refreshMachineAcpCapabilities({
+      type: 'machine/acp-capabilities-refresh',
+      machineId: this.machineId,
+      workspaceId: this.workspaceId,
+      configId,
+    });
+  }
+
   private async handleMachineAcpAuthenticate(
     message: MachineAcpAuthenticateRequestValidated,
     dispatchContext: MessageDispatchContext = this.createRuntimeDispatchContext()
@@ -13163,7 +13399,7 @@ export class MessageHandler {
             presentation,
           });
       });
-      void this.syncLiveActivitySummary(permissionUserId);
+      void this.syncLiveActivitySummary(permissionUserId, { urgent: true });
     }
 
     // Track when permission was requested for duration calculation
@@ -13355,7 +13591,7 @@ export class MessageHandler {
           ) {
             await doc.setStatus(SessionStatusFactory.running());
             this.setSessionActivePresencePhase(sessionId, 'thinking');
-            void this.syncLiveActivitySummary(permissionUserId);
+            void this.syncLiveActivitySummary(permissionUserId, { urgent: true });
           }
         } catch (error) {
           this.logger.debug(
@@ -13581,6 +13817,11 @@ export class MessageHandler {
       };
     }
 
+    if (getMachineAgentStore(this.workspaceDocument.repo)) {
+      if (!provider) return { ok: false, message: 'The session has no configured agent provider.' };
+      overrides = { titleConfig: overrides?.titleConfig };
+    }
+
     const cliType = overrides?.cliType ?? provider?.cliType ?? meta?.cliType;
     const agentType = overrides?.agentType ?? provider?.agentType ?? meta?.agentType;
     if (!cliType || !agentType) {
@@ -13590,31 +13831,27 @@ export class MessageHandler {
       };
     }
 
-    const profileStore = getCodexProfileStore();
-    if (
-      provider &&
-      !provider.codexAuth &&
-      (await profileStore.isAccountBound({
-        workspaceId: this.workspaceId,
-        machineId: this.machineId,
-        configId: provider.id,
-      }))
-    ) {
-      return {
-        ok: false,
-        message: 'Codex account reference is missing for this provider.',
-      };
+    let managedProfile: ResolvedManagedProfile | undefined;
+    if (provider) {
+      try {
+        managedProfile = await resolveProfileForProvider(
+          { workspaceId: this.workspaceId, machineId: this.machineId },
+          provider
+        );
+      } catch (error) {
+        if (error instanceof MissingBoundAccountProfileError) {
+          return { ok: false, message: error.message };
+        }
+        throw error;
+      }
     }
-    const codexProfile = provider?.codexAuth
-      ? await profileStore.resolve(this.workspaceId, provider)
-      : undefined;
 
     return {
       ok: true,
       launch: {
         agentConfigId: provider?.id,
         magpieGatewayUrl: provider?.magpieGatewayUrl,
-        codexProfile: codexProfile ? { profile: codexProfile } : undefined,
+        managedProfile: managedProfile ? toProfileExecution(managedProfile) : undefined,
         cliType,
         agentType,
         customAcp: overrides?.customAcp ?? provider?.customAcp,
@@ -13680,6 +13917,7 @@ export class MessageHandler {
         meta: {
           message: warning.message,
           ...(warning.source ? { source: warning.source } : {}),
+          ...(warning.branch ? { branch: warning.branch } : {}),
         },
       };
       const systemNotice: SessionHistoryInput = {
@@ -14015,22 +14253,48 @@ export class MessageHandler {
     }
   }
 
-  private async listRegisteredLocalProjectRootPathsForCurrentWorkspace(): Promise<
-    Record<LocalProjectId, string>
+  private async listRegisteredLocalProjectsWithRootPaths(): Promise<
+    Array<{ localProjectId: LocalProjectId; name: string; rootPath: string }>
   > {
     const projects = await readMachineLocalProjects(
       this.workspaceDocument.repo,
       this.workspaceId,
       this.machineId
     );
-    const rootPaths: Record<string, string> = {};
+    const result: Array<{ localProjectId: LocalProjectId; name: string; rootPath: string }> = [];
     for (const [localProjectId, project] of Object.entries(projects)) {
       // Legacy machine meta is not validated on read, so a row can omit rootPath.
       const rootPath = (project as { rootPath?: unknown } | undefined)?.rootPath;
-      if (typeof rootPath !== 'string') continue;
-      const trimmed = rootPath.trim();
-      if (!trimmed) continue;
-      rootPaths[localProjectId] = trimmed;
+      if (typeof rootPath !== 'string' || !rootPath.trim()) continue;
+      const rawName = (project as { name?: unknown } | undefined)?.name;
+      const name = typeof rawName === 'string' && rawName.trim() ? rawName.trim() : localProjectId;
+      result.push({
+        localProjectId: localProjectId as LocalProjectId,
+        name,
+        rootPath: rootPath.trim(),
+      });
+    }
+    return result;
+  }
+
+  private async listRegisteredLocalProjectsForGitHostDiscovery(): Promise<
+    Array<{ name: string; rootPath: string }>
+  > {
+    return (await this.listRegisteredLocalProjectsWithRootPaths()).map(({ name, rootPath }) => ({
+      name,
+      rootPath,
+    }));
+  }
+
+  private async listRegisteredLocalProjectRootPathsForCurrentWorkspace(): Promise<
+    Record<LocalProjectId, string>
+  > {
+    const rootPaths: Record<string, string> = {};
+    for (const {
+      localProjectId,
+      rootPath,
+    } of await this.listRegisteredLocalProjectsWithRootPaths()) {
+      rootPaths[localProjectId] = rootPath;
     }
     return rootPaths as Record<LocalProjectId, string>;
   }
@@ -14468,6 +14732,7 @@ export class MessageHandler {
   /** Flush pending ACP updates and tear down session resources. */
   async prepareForShutdown(): Promise<void> {
     this.acpInteractionStopping = true;
+    this.agentConfigExchanges?.close();
     await (await this.acpInteractionOwner)?.close();
     this.sessionDispatchWatcher.stop();
     this.executionService.stopCompletionPublication();
@@ -14479,6 +14744,7 @@ export class MessageHandler {
 
   async cleanup(): Promise<void> {
     this.acpInteractionStopping = true;
+    this.agentConfigExchanges?.close();
     await (await this.acpInteractionOwner)?.close();
     this.executionService.stopCompletionPublication();
     const inboxShutdown = this.operationCoordinator.recoverStop();
@@ -14494,6 +14760,7 @@ export class MessageHandler {
     ]);
     this.logger.debug('Cleaning up message handler resources');
     this.cleanedUp = true;
+    this.liveActivitySyncCoordinator.dispose();
     this.sessionActivePresence.native.retire();
     this.cancelAllCodeCollabTurnRetryTimers();
     if (this.machineRpcServerRetryTimer) {
@@ -14702,7 +14969,10 @@ export class MessageHandler {
     return liveStatuses;
   }
 
-  private async buildLiveActivitySummary(userId: string): Promise<LiveActivitySummary> {
+  private async buildLiveActivitySummary(
+    userId: string,
+    previousItems: readonly LiveActivityConversationItem[] = []
+  ): Promise<LiveActivitySummary> {
     const sessionMetas = (
       await Promise.all(
         [...this.workspaceDocument.sessions.values()].map(async (sessionDoc) => {
@@ -14729,6 +14999,7 @@ export class MessageHandler {
       formatUpdatedAt: (updatedAt) => formatLiveActivityUpdatedAt(updatedAt, nowMs),
       maxItems: 4,
       liveSessionStatuses,
+      previousItems,
     });
     const statusCounts = countLiveActivityConversationStatuses({
       sessions: sessionMetas,
@@ -14765,24 +15036,14 @@ export class MessageHandler {
     return summary;
   }
 
-  private async syncLiveActivitySummary(userId: string): Promise<LiveActivitySummarySyncResult> {
+  private async syncLiveActivitySummary(
+    userId: string,
+    options?: LiveActivitySyncRequestOptions
+  ): Promise<LiveActivitySummarySyncResult> {
     if (!this.notificationService) {
       return { sent: false, reason: 'notifications_disabled' };
     }
-
-    try {
-      const summary = await this.buildLiveActivitySummary(userId);
-      return await this.notificationService.syncLiveActivitySummary({
-        workspaceId: this.workspaceId,
-        userId,
-        ...summary,
-      });
-    } catch (error) {
-      this.logger.debug(
-        `[live-activity] Failed to sync summary for user ${userId}: ${formatErrorMessage(error)}`
-      );
-      return { sent: false, reason: 'summary_build_failed' };
-    }
+    return await this.liveActivitySyncCoordinator.sync(userId, options);
   }
 
   /**
@@ -15024,7 +15285,8 @@ export class MessageHandler {
         this.hasSessionActivePresence(sessionId) ||
         this.sessionDispatchWatcher.hasPendingDispatch(sessionId),
       hasGoal: (sessionId) => this.hasActiveGoal(sessionId),
-      nativeActivity: (sessionId) => this.getNativeWork(sessionId) ?? 'idle',
+      nativeActivity: (sessionId) =>
+        this.getNativeWork(sessionId) === 'running' ? 'running' : 'idle',
       author: (sessionId) =>
         this.executionService.getActiveInvocationContext(sessionId)?.requesterUserId,
       canEdit: (sessionId, userId) => this.verifyAutomationEditAccess(sessionId, userId),
@@ -15105,4 +15367,9 @@ export class MessageHandler {
     this.logger.debug(`[GC] Session ${sessionId} cleaned`);
   }
 }
-import { getCodexProfileStore } from '@/agent/codex-profile-store';
+import {
+  MissingBoundAccountProfileError,
+  resolveProfileForProvider,
+  toProfileExecution,
+  type ResolvedManagedProfile,
+} from '@/agent/managed-profile';

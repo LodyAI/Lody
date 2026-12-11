@@ -9,6 +9,7 @@ import type {
   ElectronLocalSessionControlResponseEvent,
   ElectronPublicBrowserState,
   ElectronPublicBrowserInteraction,
+  ElectronPublicBrowserFocusEvent,
   ElectronStorageGuardState,
   ElectronUpdaterState,
   ElectronWindowTarget,
@@ -31,15 +32,18 @@ export type IpcPushMap = {
   'nativeWorkspaceMeta.doc': import('./native-workspace-meta-ipc').NativeDocEvent;
   'nativeWorkspaceMeta.docPaths': import('./native-workspace-meta-ipc').NativeDocPathsEvent;
   'nativeWorkspaceMeta.fileIndex': import('./native-workspace-meta-ipc').NativeFileIndexEvent;
+  'nativeWorkspaceMeta.roost': import('./native-workspace-meta-ipc').NativeRoostEvent;
   'cli.state': ElectronCliState;
   'updater.state': ElectronUpdaterState;
   'storageGuard.state': ElectronStorageGuardState;
   'publicBrowser.state': ElectronPublicBrowserState;
   'publicBrowser.interaction': ElectronPublicBrowserInteraction;
+  'publicBrowser.focus': ElectronPublicBrowserFocusEvent;
   'sessionControl.response': ElectronLocalSessionControlResponseEvent;
   'app.deepLink': string;
   'auth.loginState': ElectronLoginState;
   'app.menuAction': string;
+  'app.previewFocusExit': null;
   'app.fullscreen': boolean;
   'app.companionFullscreen': { name: string; fullscreen: boolean };
   'app.nativeTheme': 'light' | 'dark';
@@ -85,15 +89,18 @@ export const IPC_PUSH_CHANNELS = {
   nativeDoc: 'nativeWorkspaceMeta.doc',
   nativeDocPaths: 'nativeWorkspaceMeta.docPaths',
   nativeFileIndex: 'nativeWorkspaceMeta.fileIndex',
+  nativeRoost: 'nativeWorkspaceMeta.roost',
   cliState: 'cli.state',
   updaterState: 'updater.state',
   storageGuardState: 'storageGuard.state',
   publicBrowserState: 'publicBrowser.state',
   publicBrowserInteraction: 'publicBrowser.interaction',
+  publicBrowserFocus: 'publicBrowser.focus',
   sessionControlResponse: 'sessionControl.response',
   appDeepLink: 'app.deepLink',
   authLoginState: 'auth.loginState',
   appMenuAction: 'app.menuAction',
+  appPreviewFocusExit: 'app.previewFocusExit',
   appFullscreen: 'app.fullscreen',
   appCompanionFullscreen: 'app.companionFullscreen',
   appNativeTheme: 'app.nativeTheme',

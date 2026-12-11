@@ -317,7 +317,8 @@ export function makeDesktopLocalPairing(input: {
       return {
         pairingSessionId: row.session,
         protection: checked.value.protection,
-        admitted: checked.admitted
+        admitted: checked.admitted,
+        deviceId: checked.value.deviceId
       }
     })
   })

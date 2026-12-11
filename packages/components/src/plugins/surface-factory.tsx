@@ -211,6 +211,7 @@ export const createProductionSurfaces: SurfaceFactory = (entry, signal, hooks, a
   );
   const transcript = createTranscriptSurfaces(entry, signal, bindings);
   return {
+    mutate: hooks.mutate,
     ...transcript,
     messages: {
       ...transcript.messages,
@@ -271,6 +272,7 @@ export const createProductionSurfaces: SurfaceFactory = (entry, signal, hooks, a
     composer: {
       slashCommands: contributions.slashCommands,
       beforeSend: contributions.beforeSend,
+      inlineAttachments: contributions.inlineAttachments,
       actions: { add: (s) => add('action', s.id, s.Component, s.title) },
       attachments: {
         add: (source, options) =>

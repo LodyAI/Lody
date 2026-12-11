@@ -100,5 +100,7 @@ export function preparedDraftInput(
   const original = normalizeSessionInputBlocks(config.inputBlocks, config.prompt ?? '').filter(
     (block) => !key(block) || !ids.has(key(block))
   );
-  return [...ready, ...original];
+  const originalNonText = original.filter((block) => block.type !== 'text');
+  const originalText = original.filter((block) => block.type === 'text');
+  return [...originalNonText, ...ready, ...originalText];
 }

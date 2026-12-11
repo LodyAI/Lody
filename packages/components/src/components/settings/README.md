@@ -12,9 +12,10 @@ group with no visible entry is not drawn. Settings opens on Preferences.
 
 A tab with `parent` is a sub-page: it keeps its route, tab id and deep-link name,
 is not a nav entry, and is opened from a `SettingsSubpageRow` on its parent page
-(Keyboard shortcuts from Preferences, GitHub connection from Projects, Shared
-links and Import & export from workspace General). While it is open the nav
-highlights the parent, the desktop pane title names the parent as a way back,
+(Keyboard shortcuts from Preferences, Shared links and Import & export from
+workspace General). Git integrations (`github`) is a top-level entry under
+Workspace covering both GitHub and machine-scoped GitLab hosts. While a sub-page
+is open the nav highlights the parent, the desktop pane title names the parent as a way back,
 and mobile Back returns to the parent page. The row is absent wherever the
 sub-page could not open. Appearance is no longer a tab: its rows live in
 Preferences, and `/settings/appearance` and `lody://settings/appearance` open
@@ -96,6 +97,21 @@ browser if the automatic handoff fails. Antigravity signs in with Google and
 waits for the code or final browser URL to be pasted back into the panel.
 **Submitted** confirms receipt of that result, not a completed sign-in.
 
+Authorization panels also expose a **Copy link** action (including
+**Authorize and copy link** when URL consent is pending, accepting consent without
+launching the browser) alongside opening the browser, and suppress automatic browser
+launch for isolated account profiles (`accountProfile` or `codexAuth`) so users can
+sign in with a separate browser profile or private window; both actions perform their
+popup-window preparation or clipboard copy synchronously before awaiting consent RPCs.
+Account-mode defaults, ToS notices, and `runtimeOverrides` clearing on isolated mode live in
+[`agent-account-mode.ts`](agent-account-mode.ts): on creation, the
+first builtin provider for an agent type defaults to the machine default home,
+subsequent providers default to a new isolated account profile (or `ChatGPT` for
+Codex), and all isolated profiles permit in-place re-authentication in edit mode.
+Antigravity and Kimi Code stay on machine-default auth per vendor Terms of Service
+and surface explicit notices in Settings via exhaustive agent matching; supported isolated
+profiles display a lightweight ToS compliance reminder.
+
 ## Lody Agent setup
 
 The Harness keeps its existing onboarding visible before a Sorbet config is
@@ -123,10 +139,13 @@ without creating another endpoint.
 Preparation, failure and retry stay in the current Provider section; they never
 replace the wizard with another setup page. Switching workspace
 or machine resets local action state without discarding durable tasks.
-Skipping the wizard does not mark it complete. Review retains its progressive
-check display, but completion also requires an online device, a published config,
-a readable connected provider and an available selected model. Optional MCP
-synchronization remains visible without blocking completion.
+Skipping the wizard does not mark it complete. Opening a fresh browser session
+against a machine that already has a published Sorbet config and at least one
+saved credential marks local setup complete and enters Settings directly. Review
+retains its progressive check display, but completion also requires an online
+device, a published config, a readable connected provider and an available
+selected model. Optional MCP synchronization remains visible without blocking
+completion.
 
 **Open chat** opens the workspace composer (the new-chat sheet on narrow screens)
 without sending. An empty draft can use the configured machine and Agent once,
@@ -145,16 +164,20 @@ initial setup is awaiting authentication, using the pending config on the target
 machine. Completing authentication lets the daemon resume verification; only a
 successful verification publishes the Agent config. Runtime preparation and
 verification do not mount connection-management probes. Selecting a sign-in method
-opens a dialog for its progress, input and errors. A custom endpoint offers the
+opens a dialog for its progress, input and errors; connected rows retain that
+action for re-authentication or API-key rotation. A custom endpoint offers the
 API key action advertised by the machine; the daemon validates that method
 before requesting credentials.
 
 Connection management uses the target machine’s local capabilities for same-machine
 IPC. Remote access requires the operation's encrypted `Remote` capability or its
 ordinary capability together with `sorbetRemoteRpc`. The existing transport retains
-its workspace, machine and authorization checks. Credentials protocol v2 allows
-catalog discovery without a published config; credential reads for an existing
-config and mutations still validate their target.
+its workspace, machine and authorization checks; `machine/sorbet-control` result
+envelopes allow up to 512 KiB of base64url ciphertext for multi-provider model and
+authentication catalogs while keeping request envelopes bounded at 16 KiB. Credentials
+protocol v2 allows catalog discovery without a published config; credential reads for
+an existing config and mutations still validate their target across a single Sorbet
+Control session.
 A custom endpoint row lists the models Sorbet discovered for it (`sorbet/models-list`),
 refreshes discovery for that endpoint alone, and edits its name, protocol and base URL
 through `sorbet/providers-update` (Providers protocol v3). The daemon applies an edit
@@ -180,7 +203,8 @@ assembling a new Session, so changing it leaves existing tool lists intact.
 
 The Models and Permissions pages write the Sorbet Provider's `sessionDefaults`
 (`AgentConfigMeta`), keyed by Sorbet's own config ids: `model`, `thought_level` and
-`permission_mode` (`ask`, `auto`, `full-access`). They take effect in three places:
+`permission_mode` (`ask`, `auto`, `agent-full-access` — the ACP warning-mode id
+Sorbet #445 advertises for its internal `full-access` mode). They take effect in three places:
 the capability probe sets them on its session, so the advertised `currentValue` is
 the default; `readAgentStartDefaults` lets them win over the device's last-used run
 configuration when a conversation starts; and the daemon fills whatever a turn leaves

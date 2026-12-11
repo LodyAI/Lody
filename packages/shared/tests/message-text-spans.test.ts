@@ -4,6 +4,8 @@ import { Mirror } from 'loro-mirror';
 
 import {
   applyTextRewrites,
+  formatInlineAttachmentPromptReference,
+  parseInlineAttachmentSpanIndex,
   sanitizeMessageTextSpans,
   type MessageTextSpan,
 } from '../src/message-text-spans';
@@ -47,6 +49,44 @@ describe('sanitizeMessageTextSpans', () => {
     expect(sanitizeMessageTextSpans(TEXT, [{ ...FILE_SPAN, mark: 'x'.repeat(17) }])).toEqual([
       FILE_SPAN,
     ]);
+  });
+
+  it('validates 0-based decimal attachment span targets and formats prompt references', () => {
+    const promptText = 'Compare [Image #1: a.png] and [File #2: spec.pdf]';
+    const validAttachmentSpans: MessageTextSpan[] = [
+      { start: 8, end: 25, kind: 'attachment', label: 'a.png', target: '0' },
+      { start: 30, end: 49, kind: 'attachment', label: 'spec.pdf', target: '1' },
+    ];
+    expect(sanitizeMessageTextSpans(promptText, validAttachmentSpans)).toEqual(
+      validAttachmentSpans
+    );
+    expect(
+      SessionInputBlocksSchema.safeParse([
+        { type: 'text', text: promptText, spans: validAttachmentSpans },
+      ]).success
+    ).toBe(true);
+
+    for (const invalidTarget of [undefined, '', '-1', '01', '1.5', 'image-1']) {
+      expect(
+        sanitizeMessageTextSpans(promptText, [
+          { start: 8, end: 25, kind: 'attachment', label: 'a.png', target: invalidTarget },
+        ])
+      ).toBeUndefined();
+      expect(parseInlineAttachmentSpanIndex(invalidTarget)).toBeNull();
+    }
+    expect(parseInlineAttachmentSpanIndex('0')).toBe(0);
+    expect(parseInlineAttachmentSpanIndex('12')).toBe(12);
+    expect(
+      formatInlineAttachmentPromptReference({ kind: 'image', ordinal: 1, fileName: 'a.png' })
+    ).toBe('[Image #1: a.png]');
+    expect(
+      formatInlineAttachmentPromptReference({
+        kind: 'file',
+        ordinal: 2,
+        fileName: 'spec.pdf',
+        sizeLabel: '1.2 MB',
+      })
+    ).toBe('[File #2: spec.pdf (1.2 MB)]');
   });
 });
 

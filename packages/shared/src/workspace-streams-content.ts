@@ -1,4 +1,5 @@
 import { isWorkspaceCodeCollabFlockDocId } from './code-collab-rooms';
+import { getE2eeDeviceNotesFlockDocId } from './e2ee-device-notes';
 import {
   getLoroSessionHistoryStreamId,
   parseLoroSessionHistoryStreamId,
@@ -86,6 +87,7 @@ export function encryptedWorkspaceRoom(
         (machine && machine.workspaceId === workspaceId) ||
         flockDocId === getWorkspaceFlockDocId(workspaceId as WorkspaceId) ||
         flockDocId === getScheduleRegistryFlockDocId(workspaceId as WorkspaceId) ||
+        flockDocId === getE2eeDeviceNotesFlockDocId(workspaceId) ||
         isWorkspaceCodeCollabFlockDocId(workspaceId, flockDocId) ||
         flockDocId === getWorkspaceShortcutIndexStreamId(workspaceId)
       ) {

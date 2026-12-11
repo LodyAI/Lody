@@ -1,78 +1,79 @@
-# Expressions, state, and capabilities
+# Expressions, State, and Host Capabilities
 
-## Where JS can appear
+## 1. Syntactic Positions
 
-- `{@state const [x, setX] = useState(<expr>)}` — state declarations, top of block only.
-- `{expr}` inside markup text — a value hole.
-- `prop={expr}` — a prop value; `prop="literal"` for strings; bare `prop` means `true`.
-- `prop={(args) => expr}` — event callbacks; the arrow body may also be `{ stmt; stmt }`.
+JavaScript expressions appear in four positions inside a ```` ```genui ```` surface:
 
-## Dynamic values in a fixed view
+- **Top-level state directives**: `{@state const [x, setX] = useState(init)}` — declared at the top of the fence before markup. Both `[name, setName]` bindings are required; static read-only arrays or constants belong directly in markup expressions rather than `useState`.
+- **Child expression holes**: `{expr}` inside element children — evaluates to text, numbers, booleans/`null`/`undefined` (rendered as empty), JSX elements/fragments, or arrays of elements.
+- **Attribute values**: `prop={expr}`, string literals `prop="text"`, bare booleans `disabled` (`true`), and object spreads `{...obj}`.
+- **Event callbacks**: `onClick={() => setX(next)}` or block arrows `onChange={(n) => { const clamped = Math.max(0, n); setX(clamped); }}`.
 
-Write tags directly in the markup. Inside `{expr}`, compute text or prop
-values. JSX elements and fragments inside expressions are unsupported, including
-in ternary branches and `map` callbacks.
+## 2. Standard React JSX Composition
+
+GenUI follows standard React/Babel JSX whitespace and composition rules:
+
+- **Inline whitespace preservation**: Spaces on the same line around `{expr}` are preserved naturally (`<Text>Queued: {count} jobs</Text>` renders `"Queued: 3 jobs"`), while newline indentation between sibling tags collapses cleanly.
+- **Conditional rendering**: `false`, `true`, `null`, and `undefined` render nothing in child holes, so `{hasWarning && <Badge tone="warning">Degraded</Badge>}` and `{ready ? <Badge tone="success">Live</Badge> : <Badge>Idle</Badge>}` work identically to React.
+- **List mapping & lexical closures**: `Array.prototype.map` and `filter` can return JSX elements (`key` props are honoured for reconciliation without leaking to DOM), and event callbacks inside `.map(...)` capture each iteration's lexical bindings:
 
 ```genui
-{@state const [ready, setReady] = useState(false)}
-<Switch checked={ready} onCheckedChange={(checked) => setReady(checked)} />
-<Text muted={!ready}>{ready ? 'Ready' : 'Waiting'}</Text>
-<Text>{['alpha', 'beta', 'gamma'].filter((name) => name.includes('m')).map((name) => name.toUpperCase()).join(', ')}</Text>
+{@state const [onlyFailed, setOnlyFailed] = useState(false)}
+<Card>
+  <Column gap={8}>
+    <Row>
+      <Heading level={4}>Check Triage</Heading>
+      <Spacer />
+      <Switch checked={onlyFailed} onCheckedChange={(v) => setOnlyFailed(v)} />
+      <Text muted>Issues only</Text>
+    </Row>
+    {[
+      { id: 'typecheck', label: 'Typecheck', status: 'success' },
+      { id: 'unit', label: 'Vitest Suite', status: 'danger' },
+      { id: 'lint', label: 'Oxlint', status: 'warning' },
+    ]
+      .filter((c) => !onlyFailed || c.status !== 'success')
+      .map((c) => (
+        <Row key={c.id}>
+          <Badge tone={c.status}>{c.status}</Badge>
+          <Text>{c.label}</Text>
+          <Spacer />
+          {c.status !== 'success' && (
+            <Button
+              size="mini"
+              onClick={() => lody.sendPrompt(`Investigate failing ${c.label} check`)}
+            >
+              Investigate
+            </Button>
+          )}
+        </Row>
+      ))}
+  </Column>
+</Card>
 ```
 
-Use a ternary for alternate text or prop values. For a variable-length list,
-map to strings and join them inside a single `<Text>` tag.
+## 3. Confined JavaScript Subset
 
-## The confined JS subset
+Evaluation runs synchronously in a zero-ambient sandbox under a per-render step budget (`20,000` steps) and call-depth cap (`64` frames):
 
-Supported: literals (numbers, strings, booleans, `null`, arrays, object literals),
-arithmetic/comparison/logical operators, ternaries, template strings, arrow
-functions, destructuring in declarations, member access, calls, and the common
-array methods (`map`, `filter`, `forEach`, `find`, `findIndex`, `findLast`,
-`every`, `some`, `flatMap`, `sort`, `reduce`, `reduceRight`) — including with
-arrow callbacks.
+- **Supported expressions**: primitives, arrays, object literals (with computed keys and `{...spread}`), template literals, arithmetic/comparison/logical/bitwise operators, optional chaining (`?.`), nullish coalescing (`??`), ternaries, arrow/function expressions, destructuring parameters, and array callback methods (`map`, `filter`, `forEach`, `find`, `findIndex`, `findLast`, `findLastIndex`, `every`, `some`, `flatMap`, `sort`, `reduce`, `reduceRight`).
+- **Statements in blocks**: `const`/`let`, local assignments (`=`, `+=`, `??=`, `++`), `if`/`else`, `for`, `for..of`, `while`, `break`, `continue`, and `return` are valid inside arrow block bodies `{ ... }` (never directly inside `{expr}` JSX holes).
+- **Safe ambient globals**: `Math`, `JSON`, `Number`, `String`, `Boolean`, `Array`, `Object` (`keys`, `values`, `entries`, `assign`, `fromEntries`, `is`), `isNaN`, `isFinite`, `parseFloat`, `parseInt`, `undefined`, `NaN`, `Infinity`.
+- **Denied surface**: `window`, `document`, `globalThis`, `fetch`, `setTimeout`, `Promise`, `async`/`await`, generators, `import`, `eval`, `Function`, and prototype chain keys (`__proto__`, `prototype`, `constructor`).
 
-Ambient safe values: `Math`, `JSON`, `Number`, `String`, `Boolean`, `Array`,
-`Object.keys/values/entries/assign/fromEntries`, `isNaN`, `isFinite`,
-`parseFloat`, `parseInt`, `undefined`, `NaN`, `Infinity`.
+## 4. State Lifecycle & Persistence
 
-Not available: `window`, `document`, `fetch`, `import`, `require`, `eval`,
-`Function`, `async`/`await`, `setTimeout`, any other global. Member reads of
-`__proto__`, `prototype`, `constructor` are denied. Statements (`const`, `let`,
-loops, `if`) work inside `{@state}` initializer positions and arrow bodies only —
-never inside `{expr}` holes.
+- **Host-owned across remounts**: State is keyed by the message fence's `surfaceId`. Scrolling a virtualized conversation row offscreen and back preserves all user adjustments.
+- **Initializers run once**: `useState(init)` seeds the slot only on initial creation. Keep derived quantities inline in the view (`{price * seats}`) rather than storing redundant derived state.
+- **Functional updates**: `setCount((prev) => prev + 1)` reads the latest committed slot value even across batched clicks.
 
-## State semantics
+## 5. Host Capabilities (`lody.*`)
 
-- `useState(init)` takes the initializer **only on first mount** of that slot.
-  When the surface code changes (a new revision) but the surface key is the same,
-  re-declared names keep the user's committed values — write `useState(65)` as a
-  default, not a reset.
-- `setX(v)` replaces; `setX((prev) => v)` updates from the committed value.
-- All expressions re-evaluate on every state change — no dependency tracking.
-  Keep derived values inline (`{enabled ? 'On' : 'Off'}`) rather than stored.
-- Events call setters directly: `onChange={(n) => setValue(n)}`. Callbacks
-  capture the current scope.
+Capabilities are injected under `lody` from a fixed release manifest:
 
-## Host capabilities (`lody.*`)
+- `lody.sendPrompt(text: string)` — Submits `text` as a user turn on the current conversation through the standard composer dispatch path (queuing safely if the assistant is currently busy). Pair with stateful configuration controls so the reader can tailor options and dispatch a concrete next instruction in one click.
 
-Hosts inject a `lody` object of capability functions. The manifest is fixed per
-release — only call members listed here; an absent function surfaces a
-diagnostic instead of running.
+## 6. Degradation & Diagnostics
 
-- `lody.sendPrompt(text)` — submits `Text` as a user message on the current
-  conversation, on the ordinary send path (queues behind a busy agent like the
-  composer). Use for buttons that hand the reader a ready-made next step:
-  `<Button onClick={() => lody.sendPrompt('Fix the failing checks')}>Fix CI</Button>`.
-
-## Error shapes
-
-- Bad `{@state}` syntax → `state` diagnostic on the surface.
-- Bad markup/attribute → `jsx` diagnostic; the rest of the view still renders.
-- Unknown tag → renders `<tag>` inline + `catalog` diagnostic.
-- Expression that throws or hits the step budget → `eval` diagnostic.
-
-Diagnostics are model-facing, not reader-facing: in chat a surface that cannot
-mount degrades to its own fenced code block, and the truncated tail of a
-still-streaming fence is withheld rather than shown as raw markup. Only a
-direct `GenuiSurface` without a `fallback` shows the error view.
+- **Streaming safety**: While a ```` ```genui ```` fence is still streaming, elements mount progressively as their tags and `{expr}` braces close; incomplete trailing tokens remain withheld in `pending` rather than flashing raw markup.
+- **Graceful fallback**: A committed fence whose root view fails to parse degrades cleanly to its fenced code block in chat. Unknown component tags render an inline `<TagName>` placeholder and record a `catalog` diagnostic without breaking sibling elements.

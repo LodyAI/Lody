@@ -1550,7 +1550,18 @@ it('reports bounded check failures without inventing a ready result', async () =
         }
         expect(ledger.wait(wait.id)).toMatchObject({ state: 'failed', consecutiveErrors: 5 });
         expect(ledger.wait(wait.id)?.lastError).toContain('Synthetic tool error');
-        expect(ledger.activities()).toEqual([]);
+        // A terminal failure is an outcome: exactly one failure continuation is accepted.
+        const failedWait = required(ledger.wait(wait.id));
+        const receipt = required(
+          failedWait.invocationId && ledger.receipt(failedWait.invocationId)
+        );
+        expect(receipt.event.type).toBe('automation.condition.failed');
+        expect(receipt.event.data).toMatchObject({
+          failure: { attempts: 5 },
+        });
+        expect((receipt.event.data as { failure?: { error?: string } }).failure?.error).toContain(
+          'Synthetic tool error'
+        );
       }).pipe(
         Effect.provide(
           Automations.layer(ledger).pipe(
@@ -2602,7 +2613,7 @@ describe('Auto delivery', () => {
         headSha: head3,
         mergeMethod: 'squash',
       });
-      expect(gitlabPrompt).toContain('merge request #7');
+      expect(gitlabPrompt).toContain('merge request !7');
       expect(gitlabPrompt).toContain('using squash merge');
       expect(gitlabPrompt).not.toContain('`gh`');
 
@@ -3447,7 +3458,11 @@ describe('Slot supersession and retirement', () => {
           yield* runtime.pass;
           expect(ledger.wait(wait.id)).toMatchObject({ state: 'failed' });
           expect(ledger.wait(wait.id)?.lastError).toContain('WITHOUT_OBSERVATION');
-          expect(ledger.activities()).toEqual([]);
+          const failedWait = required(ledger.wait(wait.id));
+          const receipt = required(
+            failedWait.invocationId && ledger.receipt(failedWait.invocationId)
+          );
+          expect(receipt.event.type).toBe('automation.condition.failed');
         }).pipe(
           Effect.provide(
             Automations.layer(ledger).pipe(
@@ -3459,6 +3474,48 @@ describe('Slot supersession and retirement', () => {
     );
   });
 
+  it('fails fast on an invalid ctx.exec input instead of burning five retries', async () => {
+    const { ledger } = fixture();
+    const { wait } = ledger.registerWait(
+      {
+        program: 'async ({ ctx }) => { await ctx.exec("gh pr view"); return false; }',
+        intervalMs: 1000,
+      },
+      'session',
+      'user',
+      0
+    );
+    const realEvaluate = (candidate: import('@lody/shared/automations').AutomationWait) =>
+      evaluateProgram(
+        candidate.program ?? '',
+        { sessionId: candidate.sessionId, workspaceId: 'workspace', now: Date.now() },
+        () => Effect.fail(new Error('no reads in this test')),
+        false,
+        () => Effect.succeed({ exitCode: 0, signal: null, stdout: '', stderr: '' })
+      );
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const runtime = yield* Automations;
+          yield* runtime.pass;
+          // One pass suffices: the frozen input shape can never heal under retries.
+          expect(ledger.wait(wait.id)).toMatchObject({ state: 'failed', consecutiveErrors: 1 });
+          expect(ledger.wait(wait.id)?.lastError).toContain('AUTOMATION_CHECK_INPUT_INVALID');
+          const failedWait = required(ledger.wait(wait.id));
+          const receipt = required(
+            failedWait.invocationId && ledger.receipt(failedWait.invocationId)
+          );
+          expect(receipt.event.type).toBe('automation.condition.failed');
+        }).pipe(
+          Effect.provide(
+            Automations.layer(ledger).pipe(
+              Layer.provide(conditionHost((candidate) => realEvaluate(candidate)))
+            )
+          )
+        )
+      )
+    );
+  });
   it('evaluates real JavaScript conditions with host observations through the program runner', async () => {
     const context = { sessionId: 'session', workspaceId: 'workspace', now: 100 };
     const result = await evaluateAutomationProgram(

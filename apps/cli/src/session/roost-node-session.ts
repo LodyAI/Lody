@@ -176,11 +176,18 @@ type RoostNativeOptions = {
   readonly maxQueuedBytes?: number;
 };
 
-type OwnerLease = {
-  readonly client: RoostNativeClient;
+export type RoostNativeClientLike = Pick<RoostNativeClient, 'stream' | 'onChanges'>;
+
+export type RoostOwnerLease = {
+  readonly client: RoostNativeClientLike;
   readonly owner: Uint8Array;
   readonly projectionLanes: Semaphore.Semaphore;
+  readonly isSyncedToCloud?: () => boolean | Promise<boolean>;
   release(): Promise<void>;
+};
+
+type OwnerLease = RoostOwnerLease & {
+  readonly client: RoostNativeClient;
 };
 
 type AgentReceiptSpec = {
@@ -191,9 +198,11 @@ type AgentReceiptSpec = {
 const bytesHex = (bytes: Uint8Array): string => Buffer.from(bytes).toString('hex');
 const HEX_32 = /^[0-9a-f]{32}$/;
 
-const defaultDatabase = (): string =>
+export const defaultRoostDatabasePath = (): string =>
   process.env.LODY_ROOST_DB_PATH?.trim() ||
   join(getLodyDataDir(undefined, homedir()), 'roost-history.sqlite3');
+
+const defaultDatabase = defaultRoostDatabasePath;
 
 type OwnerPool = {
   client: RoostNativeClient;
@@ -342,8 +351,8 @@ const historyCatchup = new RoostHistoryCatchup();
 
 const createNodeServicesForLease = async (
   sessionDoc: SessionDocument,
-  lease: OwnerLease,
-  options?: { readonly remotePeerWrite?: boolean }
+  lease: RoostOwnerLease,
+  options?: { readonly remotePeerWrite?: boolean; readonly disableAutoRead?: boolean }
 ): Promise<RoostSessionBackendServices> => {
   const remotePeerWrite = options?.remotePeerWrite === true;
   const catchupOwner = Symbol();
@@ -352,7 +361,8 @@ const createNodeServicesForLease = async (
     lease.client,
     lease.owner,
     sessionDoc.sessionId,
-    sessionDoc.workspaceId
+    sessionDoc.workspaceId,
+    lease.isSyncedToCloud ? { isSyncedToCloud: lease.isSyncedToCloud } : undefined
   );
   await historyGeneration.resolve();
   let historyHost = historyGeneration.host;
@@ -5280,6 +5290,7 @@ const createNodeServicesForLease = async (
               ...(input.targetAssistantEntryId
                 ? { targetAssistantEntryId: input.targetAssistantEntryId }
                 : {}),
+              stampToolTimings: true,
             });
             const next = planned.history;
             if (
@@ -5870,6 +5881,7 @@ const createNodeServicesForLease = async (
       });
     },
     initialize: async () => undefined,
+    ...(options?.disableAutoRead ? { disableAutoRead: true } : {}),
     flushLocalWrites: flushHistoryWrites,
     waitUntilSynced: async (options) => {
       await flushHistoryWrites();
@@ -5922,6 +5934,9 @@ const createNodeServices = async (
     throw error;
   }
 };
+
+/** Create Roost Node services over an existing `RoostOwnerLease` (e.g. native repo adapter). */
+export const createRoostNodeSessionServicesForLease = createNodeServicesForLease;
 
 /** Create Roost Node services targeting an explicit or default SQLite store. */
 export const createRoostNodeSessionServices = createNodeServices;

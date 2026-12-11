@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -46,10 +47,13 @@ import type { SessionHistory, SessionId } from '../src';
 import {
   connectNativeRepo,
   importLegacyRoom,
+  nativeWriterState,
   pullNativeRooms,
   readLegacyBacklogProgress,
   REQUIRED_NATIVE_ENGINE_CAPABILITIES,
   setNativeNamespaceRemote,
+  setNativeNamespaceWriter,
+  setNativeWriterState,
   settleLegacyBacklogItem,
   syncNativeColdRooms,
   type LegacyFlockBundle,
@@ -600,6 +604,321 @@ describe('native Workspace Meta', () => {
     await settled;
     for (const id of touched) expect((await repo.getDocMeta(id))?.meta).toEqual({ n: 5 });
     expect(repo.listDocSync().length).toBe(6001);
+  });
+
+  it('fails closed with native_meta_closed after close() without resurrecting a dropped namespace or leaking subscriptions', async () => {
+    const { dataDir, connection } = await setup();
+    const droppedNs = 'ws-meta-closed-drop';
+    const nsFile = join(
+      dataDir,
+      'namespaces',
+      `ns_${Buffer.from(droppedNs).toString('hex')}.sqlite3`
+    );
+    const meta = createNativeWorkspaceMeta(connection.client, droppedNs, notCommitted);
+    await meta.commit({
+      kind: 'upsert-doc',
+      docId: 'session-before-drop',
+      patch: { title: 'Before Drop' },
+    });
+    expect(existsSync(nsFile)).toBe(true);
+    expect((await meta.readDoc('session-before-drop'))?.meta).toEqual({ title: 'Before Drop' });
+
+    const origCreateRoom = connection.client.createRoom.bind(connection.client);
+    const origSubscribe = connection.client.beginFlockChangesSubscription.bind(connection.client);
+    let createRoomCalls = 0;
+    let subscribeCalls = 0;
+    try {
+      (
+        connection.client as unknown as {
+          createRoom: typeof connection.client.createRoom;
+        }
+      ).createRoom = (...args) => {
+        if (args[0] === droppedNs) createRoomCalls += 1;
+        return origCreateRoom(...args);
+      };
+      (
+        connection.client as unknown as {
+          beginFlockChangesSubscription: typeof connection.client.beginFlockChangesSubscription;
+        }
+      ).beginFlockChangesSubscription = (...args) => {
+        if (args[0] === droppedNs) subscribeCalls += 1;
+        return origSubscribe(...args);
+      };
+
+      await meta.close();
+      await connection.client.dropNamespace(droppedNs);
+      expect(existsSync(nsFile)).toBe(false);
+
+      await expect(meta.readDoc('session-before-drop')).rejects.toThrow('native_meta_closed');
+      await expect(meta.readDocFresh('session-before-drop')).rejects.toThrow('native_meta_closed');
+      await expect(meta.listDocs()).rejects.toThrow('native_meta_closed');
+      await expect(meta.open(() => {})).rejects.toThrow('native_meta_closed');
+      await expect(
+        meta.commit({ kind: 'ensure-doc', docId: 'session-after-close' })
+      ).rejects.toThrow('native_meta_closed');
+      await expect(meta.exportFile()).rejects.toThrow('native_meta_closed');
+      await expect(meta.importFile(new Uint8Array())).rejects.toThrow('native_meta_closed');
+
+      expect(createRoomCalls).toBe(0);
+      expect(subscribeCalls).toBe(0);
+      expect(existsSync(nsFile)).toBe(false);
+    } finally {
+      (
+        connection.client as unknown as {
+          createRoom: typeof connection.client.createRoom;
+        }
+      ).createRoom = origCreateRoom;
+      (
+        connection.client as unknown as {
+          beginFlockChangesSubscription: typeof connection.client.beginFlockChangesSubscription;
+        }
+      ).beginFlockChangesSubscription = origSubscribe;
+    }
+  });
+
+  it('close() racing an in-flight start() fails closed with native_meta_closed, releases any created observation, and never throws TypeError', async () => {
+    const { connection } = await setup();
+    const raceCreateNs = 'ws-meta-race-create';
+    const origCreateRoom = connection.client.createRoom.bind(connection.client);
+    const origSubscribe = connection.client.beginFlockChangesSubscription.bind(connection.client);
+    const origScanPage = connection.client.flockScanPage.bind(connection.client);
+
+    let enteredCreate!: () => void;
+    const createEntered = new Promise<void>((resolve) => {
+      enteredCreate = resolve;
+    });
+    let releaseCreate!: () => void;
+    const createGate = new Promise<void>((resolve) => {
+      releaseCreate = resolve;
+    });
+    let createRaceSubscribes = 0;
+
+    try {
+      (
+        connection.client as unknown as {
+          createRoom: typeof connection.client.createRoom;
+        }
+      ).createRoom = async (...args) => {
+        if (args[0] === raceCreateNs) {
+          enteredCreate();
+          await createGate;
+        }
+        return origCreateRoom(...args);
+      };
+      (
+        connection.client as unknown as {
+          beginFlockChangesSubscription: typeof connection.client.beginFlockChangesSubscription;
+        }
+      ).beginFlockChangesSubscription = (...args) => {
+        if (args[0] === raceCreateNs) createRaceSubscribes += 1;
+        return origSubscribe(...args);
+      };
+
+      const metaA = createNativeWorkspaceMeta(connection.client, raceCreateNs, notCommitted);
+      const pendingRead = expect(metaA.readDoc('doc-1')).rejects.toThrow('native_meta_closed');
+      const pendingFresh = expect(metaA.readDocFresh('doc-1')).rejects.toThrow(
+        'native_meta_closed'
+      );
+      const pendingOpen = expect(metaA.open(() => {})).rejects.toThrow('native_meta_closed');
+
+      await createEntered;
+      await metaA.close();
+      releaseCreate();
+
+      await Promise.all([pendingRead, pendingFresh, pendingOpen]);
+      expect(createRaceSubscribes).toBe(0);
+    } finally {
+      (
+        connection.client as unknown as {
+          createRoom: typeof connection.client.createRoom;
+        }
+      ).createRoom = origCreateRoom;
+      (
+        connection.client as unknown as {
+          beginFlockChangesSubscription: typeof connection.client.beginFlockChangesSubscription;
+        }
+      ).beginFlockChangesSubscription = origSubscribe;
+    }
+
+    const raceReadyNs = 'ws-meta-race-ready';
+    let enteredScan!: () => void;
+    const scanEntered = new Promise<void>((resolve) => {
+      enteredScan = resolve;
+    });
+    let releaseScan!: () => void;
+    const scanGate = new Promise<void>((resolve) => {
+      releaseScan = resolve;
+    });
+    let releaseCalls = 0;
+
+    try {
+      (
+        connection.client as unknown as {
+          beginFlockChangesSubscription: typeof connection.client.beginFlockChangesSubscription;
+        }
+      ).beginFlockChangesSubscription = (...args) => {
+        const opened = origSubscribe(...args);
+        if (args[0] !== raceReadyNs) return opened;
+        const origRelease = opened.handle.release.bind(opened.handle);
+        return {
+          ...opened,
+          handle: {
+            ...opened.handle,
+            release: () => {
+              releaseCalls += 1;
+              return origRelease();
+            },
+          },
+        };
+      };
+      (
+        connection.client as unknown as {
+          flockScanPage: typeof connection.client.flockScanPage;
+        }
+      ).flockScanPage = async (...args) => {
+        if (args[0] === raceReadyNs) {
+          enteredScan();
+          await scanGate;
+        }
+        return origScanPage(...args);
+      };
+
+      const metaB = createNativeWorkspaceMeta(connection.client, raceReadyNs, notCommitted);
+      const pendingRead = expect(metaB.readDoc('doc-1')).rejects.toThrow('native_meta_closed');
+      const pendingList = expect(metaB.listDocs()).rejects.toThrow('native_meta_closed');
+
+      await scanEntered;
+      await metaB.close();
+      releaseScan();
+
+      await Promise.all([pendingRead, pendingList]);
+      expect(releaseCalls).toBeGreaterThanOrEqual(1);
+    } finally {
+      (
+        connection.client as unknown as {
+          beginFlockChangesSubscription: typeof connection.client.beginFlockChangesSubscription;
+        }
+      ).beginFlockChangesSubscription = origSubscribe;
+      (
+        connection.client as unknown as {
+          flockScanPage: typeof connection.client.flockScanPage;
+        }
+      ).flockScanPage = origScanPage;
+    }
+  });
+
+  it('aborts commit() and importFile() waiting on a pending writer immediately with native_meta_closed when close() is called', async () => {
+    const { connection } = await setup();
+    const pendingNs = 'ws-meta-pending-writer-close';
+    setNativeNamespaceWriter(connection.client, pendingNs, 'pending-writer');
+    expect(nativeWriterState(connection.client, pendingNs)).toBe('pending');
+
+    const origReadMany = connection.client.flockReadMany.bind(connection.client);
+    const origBatch = connection.client.flockBatchConditional.bind(connection.client);
+    const origImport = connection.client.importRoomState.bind(connection.client);
+    let readDone!: () => void;
+    const readFinished = new Promise<void>((resolve) => {
+      readDone = resolve;
+    });
+    let batchCalls = 0;
+    let importCalls = 0;
+
+    try {
+      (
+        connection.client as unknown as {
+          flockReadMany: typeof connection.client.flockReadMany;
+        }
+      ).flockReadMany = async (...args) => {
+        const result = await origReadMany(...args);
+        if (args[0] === pendingNs) readDone();
+        return result;
+      };
+      (
+        connection.client as unknown as {
+          flockBatchConditional: typeof connection.client.flockBatchConditional;
+        }
+      ).flockBatchConditional = async (...args) => {
+        if (args[0] === pendingNs) batchCalls += 1;
+        return origBatch(...args);
+      };
+      (
+        connection.client as unknown as {
+          importRoomState: typeof connection.client.importRoomState;
+        }
+      ).importRoomState = async (...args) => {
+        if (args[0] === pendingNs) importCalls += 1;
+        return origImport(...args);
+      };
+
+      const meta = createNativeWorkspaceMeta(connection.client, pendingNs, notCommitted);
+      await meta.open(() => {});
+      const snapshot = await meta.exportFile();
+
+      let commitSettled = false;
+      let commitError: unknown;
+      const commitPromise = meta
+        .commit({ kind: 'upsert-doc', docId: 'session-pending', patch: { title: 'blocked' } })
+        .catch((error: unknown) => {
+          commitSettled = true;
+          commitError = error;
+        });
+
+      await readFinished;
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
+      expect(commitSettled).toBe(false);
+      expect(batchCalls).toBe(0);
+
+      await meta.close();
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
+      expect(commitSettled).toBe(true);
+      await commitPromise;
+      expect(commitError).toBeInstanceOf(Error);
+      expect(commitError).not.toBeInstanceOf(ExternalMetadataNotCommittedError);
+      expect((commitError as Error).message).toBe('native_meta_closed');
+      expect(batchCalls).toBe(0);
+
+      const metaForImport = createNativeWorkspaceMeta(connection.client, pendingNs, notCommitted);
+      await metaForImport.open(() => {});
+      let importSettled = false;
+      let importError: unknown;
+      const importPromise = metaForImport.importFile(snapshot).catch((error: unknown) => {
+        importSettled = true;
+        importError = error;
+      });
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
+      expect(importSettled).toBe(false);
+      expect(importCalls).toBe(0);
+
+      await metaForImport.close();
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
+      expect(importSettled).toBe(true);
+      await importPromise;
+      expect(importError).toBeInstanceOf(Error);
+      expect(importError).not.toBeInstanceOf(ExternalMetadataNotCommittedError);
+      expect((importError as Error).message).toBe('native_meta_closed');
+      expect(importCalls).toBe(0);
+
+      setNativeWriterState(connection.client, pendingNs, 'bound');
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
+      expect(batchCalls).toBe(0);
+      expect(importCalls).toBe(0);
+    } finally {
+      (
+        connection.client as unknown as {
+          flockReadMany: typeof connection.client.flockReadMany;
+        }
+      ).flockReadMany = origReadMany;
+      (
+        connection.client as unknown as {
+          flockBatchConditional: typeof connection.client.flockBatchConditional;
+        }
+      ).flockBatchConditional = origBatch;
+      (
+        connection.client as unknown as {
+          importRoomState: typeof connection.client.importRoomState;
+        }
+      ).importRoomState = origImport;
+    }
   });
 });
 

@@ -9,8 +9,8 @@ import {
   type SessionMeta,
 } from '@lody/shared';
 import {
-  deriveRepoIdFromGitHubRepo,
   deriveRepoIdFromLocalProjectPath,
+  deriveWorktreeRepoId,
   getWorktreeHostPathFromDotlodyPath,
 } from '@lody/shared/node/worktree-paths';
 import { getLodyDataDir } from '@lody/shared/node/installation-profile';
@@ -110,10 +110,17 @@ async function resolveTerminalWorkdirForSession(
     return requireExistingDirectory(rootPath, isDirectory);
   }
 
-  if (meta.repoFullName) {
-    const repoId = deriveRepoIdFromGitHubRepo(meta.repoFullName);
+  const managedRepoId = deriveWorktreeRepoId({
+    project,
+    repoFullName: meta.repoFullName,
+  });
+  if (managedRepoId) {
     return requireExistingDirectory(
-      getWorktreeHostPathFromDotlodyPath(repoId, sessionId, getLodyDataDir(undefined, homeDir)),
+      getWorktreeHostPathFromDotlodyPath(
+        managedRepoId,
+        sessionId,
+        getLodyDataDir(undefined, homeDir)
+      ),
       isDirectory
     );
   }

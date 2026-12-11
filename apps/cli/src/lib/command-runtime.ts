@@ -13,6 +13,7 @@ import {
   getSessionRoomId,
   isContainedSession,
   resolveNewSessionHistoryBackend,
+  machineSupportsE2eeRoostStreams,
   machineSupportsSessionHistoryInspection,
   machineSupportsProtocolCapability,
   MACHINE_PROTOCOL_CAPABILITIES,
@@ -43,6 +44,7 @@ import {
 } from '@lody/shared/node/local-ipc';
 import { AuthClient } from '@/lib/auth';
 import { LoroDocumentManager } from '@/lib/loro/doc';
+import { guardRemoteEncryptedNativeRoostServices } from '@/session/roost-native-repo-adapter';
 import { createRoostSessionBackendFactory } from '@/session/roost-session-backend';
 import { createRoostNodeSessionServices } from '@/session/roost-node-session';
 import {
@@ -613,6 +615,68 @@ export function createCommandSessionHistoryFactory(
     const meta = await doc.getMetaState();
     if (!meta?.machineId || meta.id !== doc.sessionId)
       throw new Error('Session history owner is unavailable');
+    if (manager.hasNativeRoostHistory?.()) {
+      const isLocalOwner = meta.machineId === auth.machineId;
+      if (manager.isEncryptedWorkspace()) {
+        const readAliveOwnerMachine = async (): Promise<MachineMeta | undefined> => {
+          const record = await manager.repo.getDocMeta(getMachineRoomId(meta.machineId));
+          if (!record || isLoroRepoDocDeleted(record)) return undefined;
+          return record.meta as MachineMeta | undefined;
+        };
+        if (options?.offline === true) {
+          assertStandaloneEncryptedRoostOwner(meta.machineId, auth.machineId);
+        } else if (isLocalOwner) {
+          await manager
+            .pullNativeRoostHistory(doc.sessionId, {
+              timeoutMs: SYNC_CONFIRMATION_TIMEOUT_MS,
+            })
+            .catch(() => false);
+        } else {
+          const ownerMachine = await readAliveOwnerMachine();
+          if (ownerMachine && !machineSupportsE2eeRoostStreams(ownerMachine)) {
+            throw new Error(
+              'Update Lody on the conversation machine to use encrypted Roost history.'
+            );
+          }
+          await manager.pullNativeRoostHistoryOrThrow(doc.sessionId, {
+            timeoutMs: SYNC_CONFIRMATION_TIMEOUT_MS,
+            reason: 'command-read',
+          });
+        }
+        const services = await manager.createNativeRoostSessionServices(doc, {
+          remotePeerWrite: !isLocalOwner,
+          disableAutoRead: true,
+        });
+        if (!isLocalOwner) {
+          return guardRemoteEncryptedNativeRoostServices(services, async () => {
+            const ownerMachine = await readAliveOwnerMachine();
+            if (!machineSupportsE2eeRoostStreams(ownerMachine)) {
+              throw new Error(
+                'Update Lody on the conversation machine to use encrypted Roost history.'
+              );
+            }
+          });
+        }
+        return services;
+      }
+      if (isLocalOwner) {
+        if (options?.offline !== true) {
+          await manager.pullNativeRoostHistoryOrThrow(doc.sessionId, {
+            timeoutMs: SYNC_CONFIRMATION_TIMEOUT_MS,
+            reason: 'command-read',
+          });
+        }
+        return await manager.createNativeRoostSessionServices(doc, {
+          remotePeerWrite: false,
+          disableAutoRead: true,
+        });
+      }
+      if (options?.offline === true) {
+        throw new Error(
+          'Cannot access session history owned by another machine in --offline mode.'
+        );
+      }
+    }
     if (manager.isEncryptedWorkspace()) {
       if (options?.offline === true) {
         assertStandaloneEncryptedRoostOwner(meta.machineId, auth.machineId);
@@ -846,17 +910,21 @@ export async function withWorkspaceManager<T>(
         logger,
         {
           attachRemoteOnCreate: !e2ee && options?.offline !== true,
+          offline: options?.offline === true,
           attachCloudEphemeralSinks: false,
           encryptedWorkspace: e2ee,
           streamsTokens:
-            e2ee?.tokens ??
-            createCloudStreamsTokenPort({
-              token: commandAuth.token,
-              authBaseUrl,
-              authSiteUrl,
-              logger,
-            }),
+            options?.offline === true
+              ? undefined
+              : (e2ee?.tokens ??
+                createCloudStreamsTokenPort({
+                  token: commandAuth.token,
+                  authBaseUrl,
+                  authSiteUrl,
+                  logger,
+                })),
           cloudBilling: createCloudBillingPort({ token: commandAuth.token }),
+          localMachineId: commandAuth.machineId,
           sessionHistoryFactory: createCommandSessionHistoryFactory(
             () => manager,
             commandAuth,

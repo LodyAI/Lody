@@ -1,15 +1,10 @@
-import {
-  getSessionPullRequestLegacyFields,
-  parseGitHubPrNumber,
-  type SessionPullRequestMeta,
-  type PrStatus,
-} from '@lody/shared';
-import { GitMerge, GitPullRequest, GitPullRequestClosed, GitPullRequestDraft } from 'lucide-react';
-import type { LucideIcon } from 'lucide-react';
+import type { SessionPullRequestMeta } from '@lody/shared';
 import type React from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { cn } from '@/lib/utils';
 import { useTranslation } from 'react-i18next';
+import { resolveGitHostPresentationFromUrl } from '@/lib/git-host-presentation';
+import { getPullRequestNumber } from '@/lib/session-github-state';
 import {
   themeDuration,
   themeEasing,
@@ -21,13 +16,6 @@ import {
 } from '../../style/theme-scale.stylex';
 
 type PullRequestBadgeSize = 'sm' | 'md';
-
-type StatusMeta = {
-  icon: LucideIcon;
-  iconXstyle: stylex.StyleXStyles;
-  labelKey: string;
-  labelFallback: string;
-};
 
 const styles = stylex.create({
   badge: {
@@ -65,39 +53,7 @@ const styles = stylex.create({
   },
   iconSm: { width: themeSpace[3], height: themeSpace[3] },
   iconMd: { width: themeSpace[3.5], height: themeSpace[3.5] },
-  open: { color: 'hsl(var(--github-open) / 1)' },
-  merged: { color: 'hsl(var(--github-merged))' },
-  closed: { color: 'hsl(var(--github-closed) / 1)' },
-  draft: { color: 'hsl(var(--github-draft) / 1)' },
 });
-
-/** Shared per-status icon/color/label meta (also used by the info-bar ContextChip). */
-export const PR_STATUS_META: Record<PrStatus, StatusMeta> = {
-  open: {
-    icon: GitPullRequest,
-    iconXstyle: styles.open,
-    labelKey: 'sessions.pr.statusOpen',
-    labelFallback: 'Open',
-  },
-  merged: {
-    icon: GitMerge,
-    iconXstyle: styles.merged,
-    labelKey: 'sessions.pr.statusMerged',
-    labelFallback: 'Merged',
-  },
-  closed: {
-    icon: GitPullRequestClosed,
-    iconXstyle: styles.closed,
-    labelKey: 'sessions.pr.statusClosed',
-    labelFallback: 'Closed',
-  },
-  draft: {
-    icon: GitPullRequestDraft,
-    iconXstyle: styles.draft,
-    labelKey: 'sessions.pr.statusDraft',
-    labelFallback: 'Draft',
-  },
-};
 
 type PullRequestBadgeProps = {
   pr: SessionPullRequestMeta;
@@ -123,14 +79,11 @@ export const PullRequestBadge = ({
   onOpenTab,
 }: PullRequestBadgeProps) => {
   const { t } = useTranslation();
-  const statusMeta = PR_STATUS_META[pr.status ?? 'open'] ?? PR_STATUS_META.open;
+  const presentation = resolveGitHostPresentationFromUrl(pr.url);
+  const statusMeta = presentation.getStatusVisual(pr.status ?? 'open');
   const Icon = statusMeta.icon;
-  const legacy = getSessionPullRequestLegacyFields(pr);
-  const prNumber =
-    typeof legacy.number === 'number' && Number.isFinite(legacy.number)
-      ? legacy.number
-      : parseGitHubPrNumber(pr.url);
-  const prLabel = prNumber ? `#${prNumber}` : 'PR';
+  const prNumber = getPullRequestNumber(pr);
+  const prLabel = prNumber ? presentation.formatNumber(prNumber) : presentation.shortLabel;
   const statusLabel = t(statusMeta.labelKey, statusMeta.labelFallback);
 
   const badgeProps = stylex.props(

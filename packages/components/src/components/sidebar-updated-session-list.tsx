@@ -138,6 +138,7 @@ import {
   buildStatusViewTiers,
   flattenStatusViewRows,
   formatSnoozeCountdown,
+  parsePullRequestUrl,
   STATUS_VIEW_TIERS,
   statusViewTier,
   type StatusViewSession,
@@ -311,18 +312,6 @@ export type SidebarUpdatedContextMenuLabels = {
  */
 function HeaderActionRow({ action }: { action: ReactNode }) {
   return <div {...stylex.props(updatedStyles.headerAction)}>{action}</div>;
-}
-
-function parseGitHubPrNumber(url: string): number | null {
-  try {
-    const parsed = new URL(url);
-    const match = parsed.pathname.match(/\/pull\/(\d+)(?:\/|$)/);
-    if (!match) return null;
-    const value = Number(match[1]);
-    return Number.isFinite(value) ? value : null;
-  } catch {
-    return null;
-  }
 }
 
 function toDate(value: SidebarUpdatedItem['latestMessageAt']): Date | null {
@@ -686,6 +675,7 @@ export const SidebarUpdatedSessionList = memo(function SidebarUpdatedSessionList
 }: SidebarUpdatedSessionListProps) {
   const preserveOrder = grouping === 'manual';
   const effectiveShowStatusActions = showStatusActions ?? grouping === 'status';
+  const isPinSection = pinSectionId !== undefined && pinSectionId !== FOCUS_SECTION_DND_KEY;
   const pinDrag = usePinnedDropGap(items, onDropPinnedSession, pinSectionId ?? null);
   const { t } = useTranslation();
   const showBranchContext = useAtomValue(sidebarShowBranchNamesAtom);
@@ -1042,14 +1032,18 @@ export const SidebarUpdatedSessionList = memo(function SidebarUpdatedSessionList
                             onSetParentConversation={onSetItemParentConversation}
                             onTogglePin={onTogglePinItem}
                             onSnooze={effectiveShowStatusActions ? onSnoozeItem : undefined}
-                            onSettle={effectiveShowStatusActions ? onSettleItem : undefined}
+                            onSettle={
+                              effectiveShowStatusActions && (!isPinSection || node.item.isPinned)
+                                ? onSettleItem
+                                : undefined
+                            }
                             onMoveToFocus={
                               effectiveShowStatusActions ? onMoveItemToFocus : undefined
                             }
                             onBeginCustomSnooze={
                               effectiveShowStatusActions ? beginCustomSnooze : undefined
                             }
-                            showSnoozeCountdown={effectiveShowStatusActions}
+                            showSnoozeCountdown={effectiveShowStatusActions && !isPinSection}
                             showStatusActions={effectiveShowStatusActions}
                             onCopyUrl={onCopyItemUrl}
                             onShareWithTeam={onShareItemWithTeam}
@@ -1304,7 +1298,7 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
     typeof item.prNumber === 'number' && Number.isFinite(item.prNumber)
       ? item.prNumber
       : prUrl
-        ? parseGitHubPrNumber(prUrl)
+        ? (parsePullRequestUrl(prUrl)?.number ?? null)
         : null;
   const prStatus: PrStatus = item.prStatus ?? 'open';
   // Any row carrying a PR shows its status at rest and in the hover info card.
@@ -1361,10 +1355,14 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
       ? formatSnoozeCountdown(item.snoozedUntil, nowMs)
       : null;
   const canSnooze = !readOnly && typeof onSnooze === 'function';
-  const canSettle = !readOnly && typeof onSettle === 'function' && statusGroup !== 'settled';
+  const canSettle =
+    !readOnly &&
+    typeof onSettle === 'function' &&
+    (Boolean(item.isPinned) || statusGroup !== 'settled');
   // The Status view trades Archive's two-step destructive action for a
-  // one-click Settle on rows that are still open; only a Settled row keeps
-  // Archive in the hover slot. Other organize modes always show Archive.
+  // one-click Settle on Focus/Later rows and pinned rows in custom pin
+  // sections; Settled rows and the default Pinned section keep Archive in
+  // the hover slot. Other organize modes always show Archive.
   const showInlineSettle = canSettle && !isMobile && showStatusActions;
   const showInlineArchive = canArchive && !isMobile && !showInlineSettle;
   const canMoveToFocus =
@@ -1637,7 +1635,12 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
                     atEnd={!showPr && !snoozeCountdown}
                   />
                   {showPr ? (
-                    <SessionPrIcon compact prStatus={prStatus} prCiState={item.prCiState} />
+                    <SessionPrIcon
+                      compact
+                      prStatus={prStatus}
+                      prCiState={item.prCiState}
+                      prUrl={item.prUrl}
+                    />
                   ) : null}
                   {/* The wake-up countdown sits at the far right in a neutral
                       chip: it is recurring meta, not an alert, so it keeps the
@@ -1847,7 +1850,14 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
             }
           />
         ) : null}
-        {(openedByOpener || canTogglePin || canMarkUnread || canRename || canSetParent) &&
+        {(openedByOpener ||
+          canTogglePin ||
+          canSnooze ||
+          canSettle ||
+          canMoveToFocus ||
+          canMarkUnread ||
+          canRename ||
+          canSetParent) &&
         (canCopyUrl || branchName || shareMenuState) ? (
           <ContextMenu.Separator />
         ) : null}
@@ -1898,6 +1908,9 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
         ) : null}
         {(openedByOpener ||
           canTogglePin ||
+          canSnooze ||
+          canSettle ||
+          canMoveToFocus ||
           canMarkUnread ||
           canRename ||
           canSetParent ||
@@ -1928,6 +1941,9 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
         <SessionWindowMenuItem sessionId={item.id} />
         {(openedByOpener ||
           canTogglePin ||
+          canSnooze ||
+          canSettle ||
+          canMoveToFocus ||
           canMarkUnread ||
           canRename ||
           canSetParent ||

@@ -282,7 +282,13 @@ void test('a new device is approved per workspace, verifying each approval befor
   const a = approverHosts(['w1'])
   const approverA = device({ relay, approver: a, clock, seed: 50 })
   const preview = await run(approverA.pairing.inspectAccountPairing(state.pairingString))
-  assert.deepEqual(preview.workspaces, [{ workspaceId: 'w1', name: 'Alpha' }])
+  assert.deepEqual(preview.workspaces, [
+    {
+      workspaceId: 'w1',
+      name: 'Alpha',
+      deviceId: hex(deviceIdOf(Result.getOrThrow(evidenceKeyBundle(EVIDENCE[0]))))
+    }
+  ])
   assert.deepEqual(preview.unavailable, [{ workspaceId: 'w2', name: 'w2' }])
   assert.equal(preview.deviceName, 'Synthetic laptop')
   assert.equal(preview.approximateLocation, 'Synthetic city')

@@ -823,6 +823,7 @@ export function ChatShareImageDialog({
           id: message.id,
           role: message.role,
           text: message.text,
+          ...(message.spans ? { spans: message.spans } : {}),
           ...(images.length > 0 ? { images } : {}),
         };
       }),

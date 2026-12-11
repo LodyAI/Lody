@@ -151,6 +151,7 @@ import {
 } from '@/lib/command-runtime';
 import { FlockSyncUnavailableError } from '@/lib/loro/flock-sync-errors';
 import { listMergedAgentConfigs } from '@/lib/agent-config-machine-flock';
+import { openMachineAgentRows } from '@/lib/machine-agent-rows';
 import {
   bindAgentRoleCreateOptions,
   composeAgentRolePrompt,
@@ -2172,6 +2173,7 @@ const buildMcpCreateOptions = (
 type McpExecutionContext =
   | { kind: 'chat' }
   | { kind: 'github'; repo: string; branch?: string }
+  | { kind: 'gitlab'; repo: string; baseUrl: string; branch?: string }
   | { kind: 'local'; projectId: string; branch?: string; worktree?: true };
 
 const summarizeProjectRefForMcp = (project: ProjectRef | undefined): McpExecutionContext => {
@@ -2182,6 +2184,14 @@ const summarizeProjectRefForMcp = (project: ProjectRef | undefined): McpExecutio
     return {
       kind: 'github',
       repo: project.repoFullName,
+      ...(project.branch ? { branch: project.branch } : {}),
+    };
+  }
+  if (project.kind === 'gitlab') {
+    return {
+      kind: 'gitlab',
+      repo: project.remoteRepo.repoPath,
+      baseUrl: project.remoteRepo.baseUrl,
       ...(project.branch ? { branch: project.branch } : {}),
     };
   }
@@ -3779,7 +3789,7 @@ const readMachineAcpCapabilities = async (
   workspaceId: WorkspaceId,
   machineId: MachineId
 ): Promise<Record<string, AcpCapabilityCacheEntry>> => {
-  const handle = await manager.repo.openFlockDoc(getMachineFlockDocId(workspaceId, machineId));
+  const handle = await openMachineAgentRows(manager.repo, workspaceId, machineId);
   return getMachineFlockAcpCapabilities(
     readMachineFlockRowsFromFlock(handle.flock, {
       families: ACP_CAPABILITY_ROW_FAMILIES,
@@ -7156,7 +7166,7 @@ export function buildSessionToolServer(handlers?: SessionToolHandlers): McpServe
   const linkResult = (result: SessionPullRequestLinkResult) =>
     jsonTextResult(result, 'reason' in result);
   const PR_LINK_FACTS =
-    'Acts only on the calling Session (a child Tab resolves to its owner Session). A link is intent: the PR reconciler shows the PR after its provider confirms it. Only github.com pull request URLs are supported today; other URLs return reason unsupported. Other refusals: session_archived, not_this_machine, session_not_found, limit (32 links per Session).';
+    'Acts only on the calling Session (a child Tab resolves to its owner Session). A link is intent: the PR reconciler shows the PR or MR after its provider confirms it. github.com pull request URLs and GitLab merge request URLs (gitlab.com and self-hosted instances using /-/merge_requests/<iid>) are supported; other URLs return reason unsupported. Other refusals: session_archived, not_this_machine, session_not_found, limit (32 links per Session).';
   const prLinkAction = defineToolAction({
     summary: 'Link a pull request (PR) this Session opened to it.',
     description: `Link a pull request URL to the calling Session. Use it for a PR this Session opened that is not linked yet: gh pr create links automatically only in Sessions running Lody's managed GitHub credentials, and a PR opened through a web page, an API or another tool is never linked automatically. ${PR_LINK_FACTS} Linking an already linked URL is a no-op success.`,

@@ -47,10 +47,14 @@ context/acp-agent-edit-evidence.md; adapter repos: [apps/cli/AGENTS.md](../../AG
 - `acp-runner.ts`: spawn + initialize + `newSession`/`loadSession` go through
   `acp-session-start-gate.ts` (default 2, `LODY_MAX_CONCURRENT_ACP_SESSION_STARTS`). Never bypass
   that gate.
-- Builtins use `setting.ts`'s `resolveACPProcessLaunchAsync()`. [Codex profiles](../../../../specs/codex-account-profiles.md)
-  forbid upstream keys in shared/child env. Process records delay deletion, never
-  restrict same-profile concurrency.
-  Catalog scans skip unreadable profiles with one warning per file; selected-account validation stays strict.
+- Builtins use `setting.ts`'s `resolveACPProcessLaunchAsync()`, and isolated profiles use
+  `managed-profile.ts` ([contract](README.md#managed-account-profiles),
+  [Codex](../../../../specs/codex-account-profiles.md),
+  [agents](../../../../specs/agent-account-profiles.md)). Forbid upstream keys, allow
+  in-place re-auth, keep leaf homes real directories, canonicalize `CLAUDE_CONFIG_DIR`,
+  isolate MiniMax (`MINIMAX_DATA_DIR`, NUL guard), exclude Antigravity/Kimi per ToS,
+  keep liveness-guarded two-file leases (never restrict concurrency), and fail closed on
+  logout or missing bound refs. Catalog scans skip unreadable profiles once; selected validation stays strict.
 - `deepseek-harness-runtime.ts` is not managed: no download/prefetch/override/auth.
   Keep npx argv for recovery. Windows uses npm JS without cmd.exe;
   npm, forwarder, DSH and Job children stay windowless, preserving stdio/env/containment.
@@ -104,6 +108,8 @@ context/acp-agent-edit-evidence.md; adapter repos: [apps/cli/AGENTS.md](../../AG
   budget for the form.
 - A protocol agent's `initialize` methods are the sign-in entry point; record them on the
   Provider's capability row and let the reader pick one.
+- INVARIANT: every `@sorbetai/control` consumer evaluates `sorbet-oauth-flows.ts` first; see its
+  header comment ([decision](../../../../.agents/notes/implemented/feature/2026-11-02-sorbet-acp-authentication.md)).
 - Machine RPC may name only a persisted Provider `configId`; the daemon freezes
   machine/CLI/agent/launch/env/runtime fields before spawning, capability refresh included, and
   later replies can never replace that launch target.

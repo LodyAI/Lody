@@ -13,6 +13,8 @@ export function providerBindingFingerprint(config: {
   customAcp?: unknown;
   runtimeOverrides?: unknown;
   codexAuth?: unknown;
+  accountProfile?: unknown;
+  profileSharedAssets?: boolean;
   magpieGatewayUrl?: string;
 }): string {
   const ordered = (value: unknown): unknown =>
@@ -36,6 +38,8 @@ export function providerBindingFingerprint(config: {
           customAcp: config.customAcp,
           runtimeOverrides: config.runtimeOverrides,
           codexAuth: config.codexAuth,
+          accountProfile: config.accountProfile,
+          profileSharedAssets: config.profileSharedAssets === true ? true : undefined,
           magpieGatewayUrl: config.magpieGatewayUrl,
         })
       )

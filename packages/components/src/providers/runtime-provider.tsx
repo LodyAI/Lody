@@ -58,6 +58,7 @@ import {
   workspaceRuntimeInitFailureAtom,
 } from '@/atoms/runtime';
 import { setSessionRunConfigDraftAccountAtom } from '@/atoms/session-run-config-drafts';
+import { updateChatLandingRunConfigDraftAtom } from '@/atoms/chat-landing-draft';
 import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom, userAtom } from '@/atoms';
 import {
   clearDocMetaCacheAtom,
@@ -334,6 +335,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     (isLocalPlatform ? 'local' : offlineEncryptedCandidate ? offlineE2eeAccountId : null);
   const draftAccountId = currentUser?.id ?? null;
   const setRunConfigDraftAccount = useSetAtom(setSessionRunConfigDraftAccountAtom);
+  const updateChatLandingRunConfigDraft = useSetAtom(updateChatLandingRunConfigDraftAtom);
   useEffect(() => {
     // An absent auth snapshot can be hydration. Only confirmed logout below
     // ends ownership; a positive identity also handles direct account changes.
@@ -348,6 +350,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     const unsubscribe = subscribeLocalAuthStateCleared(() => {
       setRunConfigDraftAccount(null);
+      updateChatLandingRunConfigDraft({ type: 'clear-all' });
       clearAllManagedPreviewFrames();
       clearAllSessionBrowserResumeStates();
       clearAllDevicePreviewCaches();
@@ -355,10 +358,11 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     return () => {
       unsubscribe();
       setRunConfigDraftAccount(null);
+      updateChatLandingRunConfigDraft({ type: 'clear-all' });
     };
     // This is the app owner, not the workspace runtime. Route/workspace changes
     // and transport restarts must preserve unsent drafts.
-  }, [setRunConfigDraftAccount]);
+  }, [setRunConfigDraftAccount, updateChatLandingRunConfigDraft]);
   const telemetryEnabled = platform.capabilities.has('telemetry');
   const implicitLocalWorkspace = useImplicitLocalWorkspace();
   // Start the local Repo and metadata sync while the spare still has no route.
@@ -538,11 +542,14 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       !accountId ||
       !workspaceSlug ||
       runtimeInitFailure?.workspaceSlug !== workspaceSlug ||
-      runtimeInitFailure.errorType !== WorkspaceModeAdmissionTimeoutError.name
+      (runtimeInitFailure.errorType !== WorkspaceModeAdmissionTimeoutError.name &&
+        !runtimeInitFailure.awaitingLogin)
     )
       return undefined;
-    let previousStatus = platform.identity.session.get().status;
-    const unsubscribe = platform.identity.session.subscribe(() => {
+    let previousStatus = runtimeInitFailure.awaitingLogin
+      ? 'loading'
+      : platform.identity.session.get().status;
+    const onSession = () => {
       const current = platform.identity.session.get();
       if (
         previousStatus !== 'authenticated' &&
@@ -551,7 +558,9 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       )
         retryAdmission((value) => value + 1);
       previousStatus = current.status;
-    });
+    };
+    const unsubscribe = platform.identity.session.subscribe(onSession);
+    if (runtimeInitFailure.awaitingLogin) onSession();
     const onOnline = () => retryAdmission((value) => value + 1);
     window.addEventListener('online', onOnline);
     return () => {
@@ -898,6 +907,50 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     };
     let nativeLedgerStatus: import('@lody/platform').E2eeRuntimeStatus | undefined;
     let unsubscribeNativeLedger: (() => void) | undefined;
+    let unsubscribeNativeSession: (() => void) | undefined;
+    let nativeRefreshOwed = false;
+    const subscribeNativeLedger = () => {
+      if (unsubscribeNativeLedger || !platform.e2eeWorkspaces?.subscribeLedgerHead) return;
+      try {
+        unsubscribeNativeLedger = platform.e2eeWorkspaces.subscribeLedgerHead(
+          { workspaceId: effectiveWorkspaceId },
+          (head) => {
+            const local = nativeLedgerStatus;
+            if (
+              disposed ||
+              retired ||
+              !nativeLease ||
+              !local ||
+              head.workspaceId !== effectiveWorkspaceId ||
+              head.genesisHash !== local.genesisHash
+            )
+              return;
+            if (
+              head.checkpoint.length > local.length ||
+              (head.checkpoint.length === local.length &&
+                head.checkpoint.headHash !== local.headHash)
+            )
+              refreshNative();
+          },
+          () => {}
+        );
+      } catch {
+        // Hints are optional; ordinary refresh remains available.
+      }
+    };
+    const resumeNativeNetwork = () => {
+      const session = platform.identity.session.get();
+      if (
+        disposed ||
+        retired ||
+        !nativeLease ||
+        session.status !== 'authenticated' ||
+        session.user.id !== accountId
+      )
+        return;
+      subscribeNativeLedger();
+      if (nativeRefreshOwed) refreshNative();
+    };
     const matchesNativeIdentity = (status: import('@lody/platform').E2eeRuntimeStatus) => {
       if (
         localIdentity &&
@@ -951,6 +1004,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       if (!native) return Promise.resolve();
       const leased = nativeLease;
       let refreshError: unknown = null;
+      nativeRefreshOwed = false;
       const pending = native
         .refresh(leased, {
           keyMode: !nativeHasUsableKey && workspaceRuntime === null ? 'full' : 'none',
@@ -964,6 +1018,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
             return;
           }
           refreshError = error;
+          nativeRefreshOwed = true;
           // Reception failure stays retryable. Local edits remain intact; new
           // seals still require the verified current epoch key.
           try {
@@ -1062,6 +1117,8 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
         // Optional hint cleanup cannot prevent the reader and runtime from closing.
       }
       unsubscribeNativeLedger = undefined;
+      unsubscribeNativeSession?.();
+      unsubscribeNativeSession = undefined;
       const pending = (async () => {
         // Fence the native reader while independent renderer cleanup starts.
         // A stuck native call must reach its bounded close; awaiting the content
@@ -1252,6 +1309,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     };
 
     const retryContentAdmission = () => {
+      if (requiresAdmission) return;
       if (!modeCloud || !accountId || disposed || retired || verifiedOrdinary) return;
       void waitForContentAdmission(initializationAbort.signal).catch(() => {});
     };
@@ -1357,34 +1415,8 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
             nativeResource = { ...targetNative, signingPublicKey: status.signingPublicKey };
             if (disposed || retired) return;
             nativeLedgerStatus = status;
-            if (platform.e2eeWorkspaces?.subscribeLedgerHead) {
-              try {
-                unsubscribeNativeLedger = platform.e2eeWorkspaces.subscribeLedgerHead(
-                  { workspaceId: effectiveWorkspaceId },
-                  (head) => {
-                    const local = nativeLedgerStatus;
-                    if (
-                      disposed ||
-                      retired ||
-                      !nativeLease ||
-                      !local ||
-                      head.workspaceId !== effectiveWorkspaceId ||
-                      head.genesisHash !== local.genesisHash
-                    )
-                      return;
-                    if (
-                      head.checkpoint.length > local.length ||
-                      (head.checkpoint.length === local.length &&
-                        head.checkpoint.headHash !== local.headHash)
-                    )
-                      refreshNative();
-                  },
-                  () => {}
-                );
-              } catch {
-                // Hints are optional; ordinary refresh remains available.
-              }
-            }
+            subscribeNativeLedger();
+            unsubscribeNativeSession = platform.identity.session.subscribe(resumeNativeNetwork);
             nativeHasUsableKey = status.hasCurrentKey || status.writeEpoch != null;
             if (status.genesisHash !== descriptor.genesisHash)
               throw new WorkspaceModeMismatchError();
@@ -1619,7 +1651,14 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
           setContentMode(null);
           setRuntimeInitFailure(modeAdmissionFailure(error));
         } else {
-          setRuntimeInitFailure({ workspaceSlug, errorType: describeErrorType(error) });
+          setRuntimeInitFailure({
+            workspaceSlug,
+            errorType: describeErrorType(error),
+            ...(personalHostFailureCode(error) === 'network' &&
+            platform.identity.session.get().status !== 'authenticated'
+              ? { awaitingLogin: true as const }
+              : {}),
+          });
         }
         setControlConnectionState('error');
         setRuntimeInitializing(false);
@@ -1846,10 +1885,11 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
                     void router.navigate({
                       to: '/workspace/e2ee/$workspaceId',
                       params: { workspaceId: effectiveWorkspaceId },
+                      search: { blocked: true },
                     })
                   }
                 >
-                  {t('e2ee.security.openConsole')}
+                  {t('e2ee.content.otherWays')}
                 </Button>
               )}
               {router && (

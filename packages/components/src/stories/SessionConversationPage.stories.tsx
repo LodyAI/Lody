@@ -1945,6 +1945,7 @@ function StoryInfoBar({
   /** The reading review: a merged PR with passing CI and the line totals. */
   reading?: boolean;
 }) {
+  const queueEdit = useContext(StoryQueueEditContext);
   if (machineOnly)
     return (
       <SessionInfoBar
@@ -1977,7 +1978,6 @@ function StoryInfoBar({
     );
   }
   const withoutBar = queued === 'without-info-bar';
-  const queueEdit = useContext(StoryQueueEditContext);
   const queue = queueEdit ? (
     <StoryEditableQueue session={session} mobile={mobile} />
   ) : queued ? (

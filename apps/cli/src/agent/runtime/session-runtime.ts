@@ -31,6 +31,8 @@ import {
   type AgentWireSessionId,
   type DomainAvailableCommand,
   type EntityStoreTransition,
+  type IdleSessionActivitySnapshot,
+  type RootSessionScope,
   type SessionActivitySnapshot,
   type SessionScope,
   type SubmissionOutcome,
@@ -89,7 +91,11 @@ export class AgentPromptRejectedBeforeInsertError extends Data.TaggedError(
   readonly code: number;
   readonly reason: string;
   readonly isAuthRequired: boolean;
-}> {}
+}> {
+  override get message(): string {
+    return this.reason;
+  }
+}
 
 /** Tagged error raised when a prompt submission fails with ambiguous transport state. */
 export class AgentPromptTransportAmbiguousError extends Data.TaggedError(
@@ -337,7 +343,7 @@ type ForegroundTurnState =
       readonly _tag: 'Active';
       readonly turnId: symbol;
       readonly sessionId: AgentWireSessionId;
-      readonly deferred: Deferred.Deferred<SessionActivitySnapshot, ForegroundTurnError>;
+      readonly deferred: Deferred.Deferred<IdleSessionActivitySnapshot, ForegroundTurnError>;
     };
 
 /** Public Effect v4 interface of `AgentSessionRuntime`. */
@@ -373,10 +379,10 @@ export interface AgentSessionRuntimeApi {
   ) => Effect.Effect<string | undefined>;
 
   submitForegroundTurn: (args: {
-    readonly scope: SessionScope;
+    readonly scope: RootSessionScope;
     readonly submitEffect: Effect.Effect<SubmissionOutcome, AgentWireOperationError>;
     readonly onOutcome?: (outcome: SubmissionOutcome) => Effect.Effect<void>;
-  }) => Effect.Effect<SessionActivitySnapshot, ForegroundTurnError>;
+  }) => Effect.Effect<IdleSessionActivitySnapshot, ForegroundTurnError>;
   abortActiveTurns: (cause: unknown) => Effect.Effect<void>;
 
   withSteerBarrier: <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>;
@@ -424,6 +430,8 @@ export class AgentSessionRuntime extends Context.Service<
     );
     const entityStore = createAcpEntityStore();
     const activeWireSessionRef = yield* Ref.make<AgentWireSessionId | null>(null);
+    const activityOwnerWireIdRef = yield* Ref.make<AgentWireSessionId | null>(null);
+    const commandsOwnerWireIdRef = yield* Ref.make<AgentWireSessionId | null>(null);
     const commandsObservedRef = yield* Ref.make<readonly DomainAvailableCommand[] | undefined>(
       undefined
     );
@@ -470,8 +478,16 @@ export class AgentSessionRuntime extends Context.Service<
       }
     });
 
+    const resetActivityIfChanged = Effect.gen(function* () {
+      yield* Ref.set(activityOwnerWireIdRef, null);
+      if (!areActivitySnapshotsEqual(activityRef.value, INITIAL_SESSION_ACTIVITY_SNAPSHOT)) {
+        yield* SubscriptionRef.set(activityRef, INITIAL_SESSION_ACTIVITY_SNAPSHOT);
+      }
+    });
+
     const abortActiveTurns = Effect.fnUntraced(function* (cause: unknown) {
       yield* releaseSteerBarrier;
+      yield* resetActivityIfChanged;
       const previous = yield* Ref.getAndSet(foregroundTurnRef, { _tag: 'Idle' });
       if (previous._tag === 'Active') {
         const failure: ForegroundTurnError =
@@ -485,17 +501,11 @@ export class AgentSessionRuntime extends Context.Service<
       }
     });
 
-    const resetActivityIfChanged = Effect.gen(function* () {
-      if (!areActivitySnapshotsEqual(activityRef.value, INITIAL_SESSION_ACTIVITY_SNAPSHOT)) {
-        yield* SubscriptionRef.set(activityRef, INITIAL_SESSION_ACTIVITY_SNAPSHOT);
-      }
-    });
-
     const resetSessionStartup = Effect.gen(function* () {
       yield* abortActiveTurns(new Error('ACP session startup reset'));
       yield* Ref.set(activeWireSessionRef, null);
+      yield* Ref.set(commandsOwnerWireIdRef, null);
       yield* Ref.set(commandsObservedRef, undefined);
-      yield* resetActivityIfChanged;
       clearAcpEntityStore(entityStore);
     });
 
@@ -504,10 +514,24 @@ export class AgentSessionRuntime extends Context.Service<
       resetReplay = false
     ) {
       const previousWireId = yield* Ref.getAndSet(activeWireSessionRef, wireSessionId);
-      const isExisting = previousWireId === wireSessionId;
+      const isSessionSwitch = previousWireId !== null && previousWireId !== wireSessionId;
+      const commandsOwner = yield* Ref.get(commandsOwnerWireIdRef);
+      const activityOwner = yield* Ref.get(activityOwnerWireIdRef);
 
-      if (resetReplay || !isExisting) {
+      if (
+        resetReplay ||
+        isSessionSwitch ||
+        (commandsOwner !== null && commandsOwner !== wireSessionId)
+      ) {
+        yield* Ref.set(commandsOwnerWireIdRef, null);
         yield* Ref.set(commandsObservedRef, undefined);
+      }
+
+      if (
+        resetReplay ||
+        isSessionSwitch ||
+        (activityOwner !== null && activityOwner !== wireSessionId)
+      ) {
         yield* resetActivityIfChanged;
       }
 
@@ -525,18 +549,20 @@ export class AgentSessionRuntime extends Context.Service<
         event.scope.kind === 'root' &&
         (activeWireId === null || event.scope.sessionId === activeWireId)
       ) {
+        yield* Ref.set(activityOwnerWireIdRef, event.scope.sessionId);
         const prev = activityRef.value;
         if (!areActivitySnapshotsEqual(prev, event.snapshot)) {
           yield* SubscriptionRef.set(activityRef, event.snapshot);
         }
-        if (event.snapshot.state === 'idle') {
+        if (event.authority === 'protocol' && event.snapshot.state === 'idle') {
+          const idleSnapshot: IdleSessionActivitySnapshot = event.snapshot;
           const settled = yield* Ref.modify(foregroundTurnRef, (state) =>
             state._tag === 'Active' && state.sessionId === event.scope.sessionId
               ? ([state.deferred, { _tag: 'Idle' as const }] as const)
               : ([null, state] as const)
           );
           if (settled !== null) {
-            yield* Deferred.succeed(settled, event.snapshot);
+            yield* Deferred.succeed(settled, idleSnapshot);
           }
         }
       }
@@ -546,6 +572,7 @@ export class AgentSessionRuntime extends Context.Service<
         event.scope.kind === 'root' &&
         (activeWireId === null || event.scope.sessionId === activeWireId)
       ) {
+        yield* Ref.set(commandsOwnerWireIdRef, event.scope.sessionId);
         yield* Ref.set(commandsObservedRef, event.commands);
         const waiters = yield* Ref.getAndSet(commandWaitersRef, new Set());
         for (const waiter of waiters) {
@@ -653,12 +680,12 @@ export class AgentSessionRuntime extends Context.Service<
       });
 
     const submitForegroundTurn = Effect.fnUntraced(function* (args: {
-      readonly scope: SessionScope;
+      readonly scope: RootSessionScope;
       readonly submitEffect: Effect.Effect<SubmissionOutcome, AgentWireOperationError>;
       readonly onOutcome?: (outcome: SubmissionOutcome) => Effect.Effect<void>;
-    }): Effect.fn.Return<SessionActivitySnapshot, ForegroundTurnError> {
+    }): Effect.fn.Return<IdleSessionActivitySnapshot, ForegroundTurnError> {
       const turnId = Symbol('foreground-turn');
-      const deferred = yield* Deferred.make<SessionActivitySnapshot, ForegroundTurnError>();
+      const deferred = yield* Deferred.make<IdleSessionActivitySnapshot, ForegroundTurnError>();
       const claimed = yield* Ref.modify(foregroundTurnRef, (state) =>
         state._tag === 'Idle'
           ? ([

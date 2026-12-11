@@ -236,6 +236,23 @@ export interface ComposerActionProps {
   readonly appendToDraft: (item: DraftItem) => void;
 }
 
+export type ComposerInlineAttachmentAutoInsertMode =
+  | 'all'
+  | 'paste-and-drop'
+  | 'non-empty-only'
+  | 'manual';
+
+export type ComposerInlineAttachmentChipDetail = 'smart' | 'full' | 'minimal';
+
+export type ComposerInlineAttachmentAtMenuMode = 'top-flat' | 'category-only';
+
+export interface ComposerInlineAttachmentsPolicy {
+  readonly enabled: boolean;
+  readonly autoInsert: ComposerInlineAttachmentAutoInsertMode;
+  readonly chipDetail: ComposerInlineAttachmentChipDetail;
+  readonly atMenuMode: ComposerInlineAttachmentAtMenuMode;
+}
+
 export interface SessionPanelProps {
   readonly session: SessionRef;
   readonly project?: ProjectRef;
@@ -321,6 +338,15 @@ export interface ClientPluginRegistry {
       handler: (event: ClientHostEventMap[K]) => void | Promise<void>
     ): () => void;
   };
+  /**
+   * Calls one of this extension's machine mutations outside React render. Event
+   * handlers and background work are not render contexts, where `useMutation` runs.
+   */
+  mutate<S extends MachinePluginScope, TInput extends z.ZodType, TOutput extends z.ZodType>(
+    target: ScopeTarget<S>,
+    mutation: MutationDescriptor<S, TInput, TOutput>,
+    input: z.input<TInput>
+  ): Promise<z.infer<TOutput>>;
   readonly config: {
     get<
       TConfig extends Readonly<Record<string, ReadonlyJsonPrimitive>> = Readonly<
@@ -414,6 +440,9 @@ export interface ClientPluginRegistry {
         readonly title: string;
         readonly Component: ComponentType<ComposerActionProps>;
       }): void;
+    };
+    readonly inlineAttachments: {
+      configure(policy: ComposerInlineAttachmentsPolicy | null): void;
     };
   };
   readonly session: {

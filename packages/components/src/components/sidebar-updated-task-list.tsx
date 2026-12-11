@@ -291,11 +291,12 @@ import {
   type SidebarRowKind,
 } from '@/components/sidebar-row-shared';
 import { SessionInfoHoverCard } from '@/components/session-info-hover-card';
-import type {
-  LocalProjectHistoryProvider,
-  PrStatus,
-  SessionPullRequestCiState,
-  SessionPullRequestReadiness,
+import {
+  parsePullRequestUrl,
+  type LocalProjectHistoryProvider,
+  type PrStatus,
+  type SessionPullRequestCiState,
+  type SessionPullRequestReadiness,
 } from '@lody/shared';
 import type { TaskListPullRequestOpen, TaskListTaskOwner } from '@/components/task-list';
 import { SessionSharingIndicator } from '@/components/session-sharing';
@@ -386,18 +387,6 @@ export type SidebarUpdatedContextMenuLabels = {
  */
 function HeaderActionRow({ action }: { action: ReactNode }) {
   return <div {...stylex.props(updatedStyles.headerActionRow)}>{action}</div>;
-}
-
-function parseGitHubPrNumber(url: string): number | null {
-  try {
-    const parsed = new URL(url);
-    const match = parsed.pathname.match(/\/pull\/(\d+)(?:\/|$)/);
-    if (!match) return null;
-    const value = Number(match[1]);
-    return Number.isFinite(value) ? value : null;
-  } catch {
-    return null;
-  }
 }
 
 function toDate(value: SidebarUpdatedItem['latestMessageAt']): Date | null {
@@ -825,7 +814,7 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
     typeof item.prNumber === 'number' && Number.isFinite(item.prNumber)
       ? item.prNumber
       : prUrl
-        ? parseGitHubPrNumber(prUrl)
+        ? (parsePullRequestUrl(prUrl)?.number ?? null)
         : null;
   const prStatus: PrStatus = item.prStatus ?? 'open';
   // Any row carrying a PR shows its status at rest and in the hover info card.
@@ -1035,7 +1024,12 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
                 {isMobile ? <span>{relativeTime}</span> : null}
                 {showMergeablePill ? <SessionMergeablePill /> : null}
                 {showPr ? (
-                  <SessionPrIcon compact prStatus={prStatus} prCiState={item.prCiState} />
+                  <SessionPrIcon
+                    compact
+                    prStatus={prStatus}
+                    prCiState={item.prCiState}
+                    prUrl={item.prUrl}
+                  />
                 ) : null}
                 {item.sharing ? <SessionSharingIndicator state={item.sharing} /> : null}
               </span>

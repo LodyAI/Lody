@@ -3,6 +3,7 @@ import { WorkspaceCodeWarmup } from './workspace-code-warmup';
 import { MagpieImportDialogContainer } from './settings/magpie-import-dialog-container';
 import { useWorkspaceBadge } from '@/hooks/use-workspace-badge';
 import { useAgentRoleSchemaReconciliation } from '@/hooks/use-agent-role-schema-reconciliation';
+import { useE2eeDeviceNotesWriter } from '@/hooks/use-e2ee-device-notes';
 import { currentWorkspaceSlugAtom } from '@/atoms/workspace-context';
 import { useWorkspaceWindowOwner, WorkspaceWindowOwnerContext } from '@/lib/desktop-window';
 import { type ReactNode, lazy, Suspense, useEffect, useState, useLayoutEffect } from 'react';
@@ -21,6 +22,7 @@ const MobileWorkspaceLayout = lazy(() =>
   }))
 );
 import { BugReportDialogContainer } from './bug-report/bug-report-dialog-container';
+import { LodyAgentSpotlightHost } from './feature-spotlight/lody-agent-spotlight-host';
 import { JoinCommunityDialogContainer } from './settings/join-community-dialog-container';
 import { StuckConnectionBannerContainer } from './stuck-connection-banner';
 import { settingsDialogOpenAtom } from '@/atoms';
@@ -75,6 +77,11 @@ function AgentRoleSchemaReconciliation() {
   return null;
 }
 
+function E2eeDeviceNotesWriter() {
+  useE2eeDeviceNotesWriter();
+  return null;
+}
+
 function ScheduleRegistrySync() {
   useScheduleRegistrySync();
   return null;
@@ -119,10 +126,12 @@ export function MainLayout({
           {workspaceReady ? <ScheduleRegistrySync /> : null}
           {owner && workspaceReady ? <WorkspaceBadge /> : null}
           {owner && workspaceReady ? <AgentRoleSchemaReconciliation /> : null}
+          {owner && workspaceReady ? <E2eeDeviceNotesWriter /> : null}
           {workspaceReady ? <BugReportDialogContainer /> : null}
           <JoinCommunityDialogContainer />
           <StuckConnectionBannerContainer />
           {workspaceReady ? <DeferredDesktopSettingsModal /> : null}
+          {workspaceReady ? <LodyAgentSpotlightHost /> : null}
           {workspaceReady ? <MagpieImportDialogContainer /> : null}
           {workspaceReady ? <ProjectEditorHost /> : null}
         </WorkspaceRuntimeShell>

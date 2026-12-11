@@ -85,6 +85,7 @@ describe('PreviewService Quick Tunnel lifecycle', () => {
     metaOverrides?: Partial<S.SessionMeta>;
     verifySessionAccess?: SvcDeps['verifySessionAccess'];
     now?: () => number;
+    logger?: SvcDeps['logger'];
   }) {
     let preview: S.SessionPreviewDocState = {};
     let meta: S.SessionMeta = {
@@ -119,7 +120,7 @@ describe('PreviewService Quick Tunnel lifecycle', () => {
             }),
           };
     const service = new PreviewService({
-      logger,
+      logger: opts?.logger ?? logger,
       machineId,
       workspaceId: opts?.workspace ?? workspaceId,
       userId,
@@ -687,4 +688,48 @@ describe('PreviewService Quick Tunnel lifecycle', () => {
       }
     }
   );
+
+  it('logs warning diagnostics when tunnel creation fails or disconnects unexpectedly', async () => {
+    const warnings: string[] = [];
+    const testLogger = {
+      ...logger,
+      warn: (msg: string) => {
+        warnings.push(msg);
+      },
+    } as SvcDeps['logger'];
+
+    vi.mocked(startCloudflaredProcess).mockRejectedValueOnce(
+      new CloudflaredError(
+        'connection',
+        'cloudflared exited (1): quick tunnel provisioning failed with status 429'
+      )
+    );
+    const failed = setup({ logger: testLogger });
+    const res = await failed.service.createPreview(createReq());
+    expect(res.success).toBe(false);
+    expect(
+      warnings.some((w) => w.includes('status 429') && w.includes(`http://127.0.0.1:${port}`))
+    ).toBe(true);
+
+    const exited = Promise.withResolvers<CloudflaredError | null>();
+    vi.mocked(startCloudflaredProcess).mockImplementationOnce(async (options) => {
+      proxyOrigin = options.proxyOrigin;
+      return {
+        origin: 'https://synthetic-preview.trycloudflare.com',
+        registered: Promise.resolve(),
+        closed: exited.promise,
+        stop: async () => exited.resolve(null),
+      };
+    });
+    const live = setup({ logger: testLogger });
+    expect((await live.service.createPreview(createReq())).success).toBe(true);
+    exited.resolve(new CloudflaredError('connection', 'cloudflared exited (1): edge unavailable'));
+    await vi.waitFor(() => {
+      expect(
+        warnings.some((w) =>
+          w.includes('Preview disconnected: cloudflared exited (1): edge unavailable')
+        )
+      ).toBe(true);
+    });
+  });
 });

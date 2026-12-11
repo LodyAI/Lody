@@ -10,13 +10,19 @@ import {
 import { encryptedWorkspaceNamespace } from '../workspace-streams-content';
 import { forgetDeclaredDocRooms } from './native-docs';
 import {
+  clearNativeColdSynced,
+  clearNativeNamespaceReceiveHalted,
   MIGRATIONS_ROOM,
   nativeRoomEncryption,
+  nativeSupportsRoost,
+  notifyNativeNamespaceWipe,
+  setNativeNamespaceCloudSynced,
   setNativeNamespaceEncryption,
   setNativeNamespaceReceiveHalted,
   setNativeNamespaceRemote,
   setNativeNamespaceWriter,
   setNativeWriterState,
+  withNativeRoostRoute,
 } from './native-repo';
 import { fileLocksLegacy } from './file-lock';
 import {
@@ -83,6 +89,14 @@ export interface NativeEncryptedWorkspaceOptions {
    */
   readonly webSocket?: boolean;
   readonly isHalted?: () => boolean;
+  /**
+   * Offline mode: install local keyring and writer binding so local writes and
+   * migrations work, without registering token providers, configuring the
+   * content remote, holding live rooms, subscribing to remote status, or
+   * scheduling remote retries.
+   */
+  readonly offline?: boolean;
+  readonly signal?: AbortSignal;
 }
 
 export function nativeLiveRooms(workspaceId: string, machineId?: string): RoomKey[] {
@@ -358,33 +372,70 @@ type TokenSource = NativeEncryptedWorkspaceOptions['contentToken'];
  * so each namespace registers once per client and serves the current attachment's
  * tokens. A closed attachment (account switch, wipe) serves none.
  */
-const tokenSlots = new WeakMap<RepoClient, Map<string, { source?: TokenSource }>>();
+const tokenSlots = new WeakMap<
+  RepoClient,
+  Map<string, { readonly slot: { source?: TokenSource }; readonly ready: Promise<void> }>
+>();
 async function serveTokens(
   client: RepoClient,
   workspaceId: string,
   source: TokenSource,
-  mayWrite: boolean
-) {
+  mayWrite: boolean,
+  isAborted: () => boolean,
+  onSlotBound: (slot: { source?: TokenSource }) => void
+): Promise<{ source?: TokenSource } | undefined> {
   let slots = tokenSlots.get(client);
   if (!slots) tokenSlots.set(client, (slots = new Map()));
-  const known = slots.get(workspaceId);
-  if (known) {
-    known.source = source;
-    return known;
+  for (;;) {
+    if (isAborted()) return undefined;
+    const known = slots.get(workspaceId);
+    if (known) {
+      known.slot.source = source;
+      onSlotBound(known.slot);
+      try {
+        await known.ready;
+      } catch {
+        if (known.slot.source === source) known.slot.source = undefined;
+        if (isAborted()) return undefined;
+        continue;
+      }
+      if (isAborted()) {
+        if (known.slot.source === source) known.slot.source = undefined;
+        return undefined;
+      }
+      return known.slot;
+    }
+    const slot: { source?: TokenSource } = { source };
+    onSlotBound(slot);
+    const ready = client
+      .registerAuthProvider({
+        domains: [workspaceId],
+        remoteIds: [NATIVE_CONTENT_REMOTE_ID],
+        priority: mayWrite ? WRITER_TOKEN_PRIORITY : READER_TOKEN_PRIORITY,
+        getToken: async ({ rejectedToken }) => {
+          if (!slot.source) throw new Error('native_content_token_unavailable');
+          const grant = await slot.source(rejectedToken ?? undefined);
+          return { token: grant.token, expiresInMs: grant.expiresIn * 1000 };
+        },
+      })
+      .catch((error) => {
+        if (slots.get(workspaceId)?.slot === slot) slots.delete(workspaceId);
+        throw error;
+      });
+    slots.set(workspaceId, { slot, ready });
+    try {
+      await ready;
+    } catch (error) {
+      if (slot.source === source) slot.source = undefined;
+      if (isAborted()) return undefined;
+      throw error;
+    }
+    if (isAborted()) {
+      if (slot.source === source) slot.source = undefined;
+      return undefined;
+    }
+    return slot;
   }
-  const slot: { source?: TokenSource } = { source };
-  slots.set(workspaceId, slot);
-  await client.registerAuthProvider({
-    domains: [workspaceId],
-    remoteIds: [NATIVE_CONTENT_REMOTE_ID],
-    priority: mayWrite ? WRITER_TOKEN_PRIORITY : READER_TOKEN_PRIORITY,
-    getToken: async ({ rejectedToken }) => {
-      if (!slot.source) throw new Error('native_content_token_unavailable');
-      const grant = await slot.source(rejectedToken ?? undefined);
-      return { token: grant.token, expiresInMs: grant.expiresIn * 1000 };
-    },
-  });
-  return slot;
 }
 
 /**
@@ -403,11 +454,38 @@ export async function finishNativeWipe(
   >
 ) {
   const { client, workspaceId } = options;
+  await notifyNativeNamespaceWipe(client, workspaceId);
+  setNativeNamespaceRemote(client, workspaceId, undefined);
+  setNativeNamespaceCloudSynced(client, workspaceId, false);
   await client.removeRemote(workspaceId, NATIVE_CONTENT_REMOTE_ID).catch(() => {});
   await client.dropNamespace(workspaceId);
+  clearNativeNamespaceReceiveHalted(client, workspaceId);
   forgetDeclaredDocRooms(client, workspaceId);
   await options.identities.clear();
   await options.pendingWipe.clear();
+}
+
+const isProtectionBlockedRpcError = (cause: unknown): boolean =>
+  Boolean(
+    cause &&
+    typeof cause === 'object' &&
+    (cause as { name?: unknown }).name === 'RepoRpcError' &&
+    (cause as { code?: unknown }).code === 'protection_blocked'
+  );
+
+const ignoreProtectionBlockedRpcError = (cause: unknown): void => {
+  if (isProtectionBlockedRpcError(cause)) return;
+  throw cause;
+};
+
+async function retireNativeWriter(
+  client: RepoClient,
+  workspaceId: string,
+  writer: string
+): Promise<void> {
+  setNativeWriterState(client, workspaceId, 'retired');
+  await client.keyringHoldSealing(workspaceId, writer).catch(ignoreProtectionBlockedRpcError);
+  await client.keyringRemoveSigner(workspaceId, writer).catch(ignoreProtectionBlockedRpcError);
 }
 
 /**
@@ -431,24 +509,34 @@ export async function removeNativeLocalIdentity(options: {
 }) {
   const { handle, workspaceId } = options;
   const identities = nativeLocalIdentities(options.dataDir, workspaceId);
-  if (options.reason === 'device_revoked') {
-    const retired = handle?.retireWriter().then(
-      () => undefined,
-      (cause: unknown) => cause ?? new Error('native_retire_failed')
-    );
-    const wipe = await identities.decideRevocation(options.writer, options.stillCurrent);
-    const failure = await retired;
-    if (!wipe) {
-      handle?.close();
-      if (failure) throw failure;
-      return;
+  try {
+    if (options.reason === 'device_revoked') {
+      const retired = (
+        handle
+          ? handle.retireWriter()
+          : (async () => {
+              const { client } = await options.connect();
+              await retireNativeWriter(client, workspaceId, options.writer);
+            })()
+      ).then(
+        () => undefined,
+        (cause: unknown) => cause ?? new Error('native_retire_failed')
+      );
+      const wipe = await identities.decideRevocation(options.writer, options.stillCurrent);
+      const failure = await retired;
+      if (!wipe) {
+        if (failure) throw failure;
+        return;
+      }
     }
+    if (handle) return await handle.wipe();
+    const pendingWipe = nativePendingWipeMarker(options.dataDir, workspaceId);
+    await pendingWipe.write();
+    const { client } = await options.connect();
+    await wipeNativeNamespace({ client, workspaceId, pendingWipe, identities });
+  } finally {
+    handle?.close();
   }
-  if (handle) return handle.wipe();
-  const pendingWipe = nativePendingWipeMarker(options.dataDir, workspaceId);
-  await pendingWipe.write();
-  const { client } = await options.connect();
-  await wipeNativeNamespace({ client, workspaceId, pendingWipe, identities });
 }
 
 /**
@@ -460,17 +548,47 @@ export async function attachNativeEncryptedWorkspace(
   options: NativeEncryptedWorkspaceOptions
 ): Promise<NativeEncryptedWorkspace> {
   const { client, workspaceId } = options;
-  if (await options.pendingWipe.read()) await finishNativeWipe(options);
-  setNativeNamespaceEncryption(client, workspaceId, 'encrypted');
-  setNativeNamespaceWriter(client, workspaceId, options.writer);
-  await options.identities.record(options.writer);
-  setNativeWriterState(client, workspaceId, 'pending');
-  if ((await contentRemoteStatuses(client, workspaceId)).length === 0) {
-    await client.createRoom(workspaceId, MIGRATIONS_ROOM, 'plaintext');
-    await client.flockBatch(workspaceId, MIGRATIONS_ROOM, [
-      { op: 'put', key: REMOTE_UNCONFIGURED_KEY, value: true },
-    ]);
+  const owner = Symbol('native-encrypted-workspace');
+  const abortedHandle = (clearCloudSynced = false): NativeEncryptedWorkspace => {
+    if (clearCloudSynced) setNativeNamespaceCloudSynced(client, workspaceId, false, owner);
+    return {
+      refresh: () => Promise.resolve(),
+      setHalted: () => Promise.resolve(),
+      haltSealing: () => Promise.resolve(),
+      wipe: () => wipeNativeNamespace(options),
+      retireWriter: () => retireNativeWriter(client, workspaceId, options.writer),
+      decideRevocation: (stillCurrent) =>
+        options.identities.decideRevocation(options.writer, stillCurrent),
+      close: () => {},
+    };
+  };
+  if (options.signal?.aborted) return abortedHandle();
+  const hasPendingWipe = await options.pendingWipe.read();
+  if (options.signal?.aborted) return abortedHandle();
+  if (hasPendingWipe) await finishNativeWipe(options);
+  if (options.signal?.aborted) return abortedHandle();
+  try {
+    setNativeNamespaceEncryption(client, workspaceId, 'encrypted');
+    setNativeNamespaceCloudSynced(client, workspaceId, true, owner);
+    await setNativeNamespaceReceiveHalted(client, workspaceId, Boolean(options.isHalted?.()));
+    if (options.signal?.aborted) return abortedHandle(true);
+    setNativeNamespaceWriter(client, workspaceId, options.writer);
+    await options.identities.record(options.writer);
+    if (options.signal?.aborted) return abortedHandle(true);
+    setNativeWriterState(client, workspaceId, 'pending');
+    if ((await contentRemoteStatuses(client, workspaceId)).length === 0) {
+      if (options.signal?.aborted) return abortedHandle(true);
+      await client.createRoom(workspaceId, MIGRATIONS_ROOM, 'plaintext');
+      if (options.signal?.aborted) return abortedHandle(true);
+      await client.flockBatch(workspaceId, MIGRATIONS_ROOM, [
+        { op: 'put', key: REMOTE_UNCONFIGURED_KEY, value: true },
+      ]);
+    }
+  } catch (error) {
+    setNativeNamespaceCloudSynced(client, workspaceId, false, owner);
+    throw error;
   }
+  if (options.signal?.aborted) return abortedHandle(true);
 
   let serial: Promise<unknown> = Promise.resolve();
   let closed = false;
@@ -500,8 +618,10 @@ export async function attachNativeEncryptedWorkspace(
     cancelRetry?.();
     cancelRetry = undefined;
     if (slot?.source === options.contentToken) slot.source = undefined;
-    setNativeNamespaceRemote(client, workspaceId, undefined);
+    setNativeNamespaceRemote(client, workspaceId, undefined, owner);
     remoteConfigured = false;
+    configuredRoostRoute = undefined;
+    roostCapabilityChecked = false;
     keyringInstalled = false;
     if (!preservePending) setNativeWriterState(client, workspaceId, 'read-only');
   };
@@ -572,8 +692,9 @@ export async function attachNativeEncryptedWorkspace(
   };
   const install = async () => {
     const myEpoch = syncEpoch;
-    if (closed || isEffectivelyHalted()) {
-      if (isEffectivelyHalted()) await applyHalt(false, true);
+    if (closed) return;
+    if (isEffectivelyHalted()) {
+      await applyHalt(false, true);
       return;
     }
     keyringInstalled = false;
@@ -581,35 +702,79 @@ export async function attachNativeEncryptedWorkspace(
     try {
       ({ mayWrite } = await options.syncKeyring());
     } catch (error) {
+      if (closed) return;
       const haltedNow = isEffectivelyHalted();
       await applyHalt(!haltedNow && !everInstalled, haltedNow);
       throw error;
     }
-    if (closed || isEffectivelyHalted() || myEpoch !== syncEpoch) {
+    if (closed) return;
+    if (isEffectivelyHalted() || myEpoch !== syncEpoch) {
       await applyHalt(false, isEffectivelyHalted());
       return;
     }
     everInstalled = true;
     keyringInstalled = true;
+    clearNativeColdSynced(client, workspaceId);
     await client.keyringReleaseReceiving(workspaceId, options.writer);
+    if (closed) return;
+    if (isEffectivelyHalted() || myEpoch !== syncEpoch) {
+      await applyHalt(false, isEffectivelyHalted());
+      return;
+    }
     await setNativeNamespaceReceiveHalted(client, workspaceId, false);
+    if (closed) return;
     setNativeWriterState(client, workspaceId, mayWrite ? 'bound' : 'read-only');
     await client.setSnapshotPolicy(workspaceId, {
       ...NATIVE_ENCRYPTED_SNAPSHOT_POLICY,
       enabled: mayWrite,
     });
-    if (options.webSocket === false) await client.setLiveTransport(workspaceId, { mode: 'sse' });
+    if (closed) return;
+    if (options.offline) {
+      recordNativeNamespace(workspaceId, 'none');
+      setNativeNamespaceRemote(client, workspaceId, undefined, owner);
+      return;
+    }
+    if (options.webSocket === false) {
+      await client.setLiveTransport(workspaceId, { mode: 'sse' });
+      if (closed) return;
+    }
     recordNativeNamespace(workspaceId, options.webSocket === false ? 'sse' : 'engine-default');
-    if (closed || isEffectivelyHalted() || myEpoch !== syncEpoch) {
+    if (closed) return;
+    if (isEffectivelyHalted() || myEpoch !== syncEpoch) {
       await applyHalt(false, isEffectivelyHalted());
       return;
     }
-    slot = await serveTokens(client, workspaceId, options.contentToken, mayWrite);
-    if (!closed && !isEffectivelyHalted() && myEpoch === syncEpoch && !remoteConfigured)
-      await configureContentRemote(myEpoch).catch((error: unknown) =>
+    const boundSlot = await serveTokens(
+      client,
+      workspaceId,
+      options.contentToken,
+      mayWrite,
+      () => closed || isEffectivelyHalted() || myEpoch !== syncEpoch,
+      (bound) => {
+        slot = bound;
+      }
+    );
+    if (!boundSlot) {
+      if (!closed && (isEffectivelyHalted() || myEpoch !== syncEpoch)) {
+        await applyHalt(false, isEffectivelyHalted());
+      }
+      return;
+    }
+    slot = boundSlot;
+    const includeRoost = await nativeSupportsRoost(client);
+    if (closed) return;
+    roostCapabilityChecked = true;
+    if (
+      !closed &&
+      !isEffectivelyHalted() &&
+      myEpoch === syncEpoch &&
+      (!remoteConfigured || configuredRoostRoute !== includeRoost)
+    )
+      await configureContentRemote(myEpoch, includeRoost).catch((error: unknown) =>
         options.onRemoteConfigureFailure?.(error)
       );
-    if (closed || isEffectivelyHalted() || myEpoch !== syncEpoch) {
+    if (closed) return;
+    if (isEffectivelyHalted() || myEpoch !== syncEpoch) {
       await applyHalt(false, isEffectivelyHalted());
       return;
     }
@@ -619,16 +784,24 @@ export async function attachNativeEncryptedWorkspace(
     }
   };
   const stopServing = () => {
+    if (closed) return;
     closed = true;
+    options.signal?.removeEventListener('abort', onAbort);
     syncEpoch += 1;
+    roostCapabilityChecked = false;
     cancelRetry?.();
     cancelRetry = undefined;
     offState?.();
+    offState = undefined;
     void pendingWatch?.unsubscribe().catch(() => {});
     if (slot?.source === options.contentToken) slot.source = undefined;
-    setNativeNamespaceRemote(client, workspaceId, undefined);
+    setNativeNamespaceRemote(client, workspaceId, undefined, owner);
+    setNativeNamespaceCloudSynced(client, workspaceId, false, owner);
     void releaseLiveRoomsBestEffort();
   };
+  const onAbort = () => stopServing();
+  options.signal?.addEventListener('abort', onAbort, { once: true });
+  if (options.signal?.aborted) stopServing();
   const run = <A>(work: () => Promise<A>): Promise<A> => {
     const next = serial.then(work, work);
     serial = next.catch(() => {});
@@ -636,6 +809,8 @@ export async function attachNativeEncryptedWorkspace(
   };
 
   let remoteConfigured = false;
+  let configuredRoostRoute: boolean | undefined;
+  let roostCapabilityChecked = false;
   let keyringInstalled = false;
   let retryDelay = REMOTE_RETRY_FIRST_MS;
   let cancelRetry: (() => void) | undefined;
@@ -644,7 +819,10 @@ export async function attachNativeEncryptedWorkspace(
     if (
       closed ||
       isEffectivelyHalted() ||
-      (!force && remoteConfigured && keyringInstalled) ||
+      (!force &&
+        (options.offline
+          ? keyringInstalled
+          : remoteConfigured && keyringInstalled && roostCapabilityChecked)) ||
       cancelRetry
     )
       return;
@@ -656,7 +834,7 @@ export async function attachNativeEncryptedWorkspace(
     }, delay);
   };
   const reinstall = () => run(install).finally(armRetry);
-  const configureContentRemote = async (myEpoch: number) => {
+  const configureContentRemote = async (myEpoch: number, includeRoost: boolean) => {
     const grant = await options.contentToken();
     if (closed || isEffectivelyHalted() || myEpoch !== syncEpoch) return;
     await client.configureRemote(workspaceId, {
@@ -666,35 +844,38 @@ export async function attachNativeEncryptedWorkspace(
       encrypted: true,
       snapshot_zstd: true,
       aadDomain: encryptedWorkspaceNamespace(options.genesisHash),
-      routes: createLodyWorkspaceRoutes(workspaceId, {
-        excludePrefixes: ['session-comment-', ...NATIVE_LOCAL_ONLY_DOC_PREFIXES],
-        excludeFlockPrefixes: ['lody-migrations', ...NATIVE_LOCAL_ONLY_FLOCK_PREFIXES],
-      }),
+      routes: withNativeRoostRoute(
+        workspaceId,
+        createLodyWorkspaceRoutes(workspaceId, {
+          excludePrefixes: ['session-comment-', ...NATIVE_LOCAL_ONLY_DOC_PREFIXES],
+          excludeFlockPrefixes: ['lody-migrations', ...NATIVE_LOCAL_ONLY_FLOCK_PREFIXES],
+        }),
+        includeRoost
+      ),
     });
     if (closed || isEffectivelyHalted() || myEpoch !== syncEpoch) return;
     remoteConfigured = true;
+    configuredRoostRoute = includeRoost;
     await client.flockBatch(workspaceId, MIGRATIONS_ROOM, [
       { op: 'delete', key: REMOTE_UNCONFIGURED_KEY },
     ]);
     if (!closed && !isEffectivelyHalted() && myEpoch === syncEpoch)
-      setNativeNamespaceRemote(client, workspaceId, NATIVE_CONTENT_REMOTE_ID);
+      setNativeNamespaceRemote(client, workspaceId, NATIVE_CONTENT_REMOTE_ID, owner);
   };
 
   const setHalted = (nextHalted: boolean): Promise<void> => {
+    if (closed) return Promise.resolve();
     if (nextHalted) {
       halted = true;
       syncEpoch += 1;
       pauseSync(false);
-      // Dispatch the engine receive hold immediately without waiting behind an
-      // in-flight install() in `serial`, so any active syncRooms / live pull
-      // aborts fail-closed right away.
       const immediateHold = holdReceivingOnEngine();
       return run(async () => {
         await immediateHold;
+        if (closed) return;
         if (isEffectivelyHalted()) await applyHalt(false, true);
       });
     }
-    if (closed) return Promise.resolve();
     halted = false;
     syncEpoch += 1;
     cancelRetry?.();
@@ -707,49 +888,50 @@ export async function attachNativeEncryptedWorkspace(
     refresh: () => setHalted(false),
     setHalted,
     haltSealing: () => setHalted(true),
-    wipe: () =>
-      run(async () => {
-        stopServing();
+    wipe: () => {
+      stopServing();
+      return run(async () => {
+        await releaseLiveRoomsBestEffort();
         await wipeNativeNamespace(options);
-      }),
-    retireWriter: () =>
-      run(async () => {
-        setNativeWriterState(client, workspaceId, 'retired');
-        await client.keyringHoldSealing(workspaceId, options.writer);
-        await client.keyringRemoveSigner(workspaceId, options.writer);
-      }),
+      });
+    },
+    retireWriter: () => run(() => retireNativeWriter(client, workspaceId, options.writer)),
     decideRevocation: (stillCurrent) =>
       options.identities.decideRevocation(options.writer, stillCurrent),
     close: stopServing,
   };
 
   await run(install).catch((error: unknown) => options.onInstallFailure?.(error));
+  if (closed) return handle;
   armRetry();
 
-  pendingWatch = options.onOpenPending
-    ? await client
-        .subscribeRemoteStatus(
-          workspaceId,
-          (statuses) => {
-            if (closed) return;
-            const pending = statuses.some((status) =>
-              status.blockedRooms.some(
-                (room) => room.direction === 'open' && OPEN_PENDING_KINDS.has(room.kind)
-              )
-            );
-            if (pending) options.onOpenPending?.();
-          },
-          NATIVE_CONTENT_REMOTE_ID
-        )
-        .catch(() => undefined)
-    : undefined;
+  pendingWatch =
+    !options.offline && options.onOpenPending
+      ? await client
+          .subscribeRemoteStatus(
+            workspaceId,
+            (statuses) => {
+              if (closed) return;
+              const pending = statuses.some((status) =>
+                status.blockedRooms.some(
+                  (room) => room.direction === 'open' && OPEN_PENDING_KINDS.has(room.kind)
+                )
+              );
+              if (pending) options.onOpenPending?.();
+            },
+            NATIVE_CONTENT_REMOTE_ID
+          )
+          .catch(() => undefined)
+      : undefined;
   if (closed) {
     void pendingWatch?.unsubscribe().catch(() => {});
+    return handle;
   }
 
   offState = client.onConnectionStateChange((state) => {
     if (closed) return;
     if (state !== 'connected') {
+      roostCapabilityChecked = false;
       setNativeWriterState(client, workspaceId, 'pending');
       return;
     }
@@ -757,6 +939,7 @@ export async function attachNativeEncryptedWorkspace(
   });
   if (closed) {
     offState();
+    offState = undefined;
   }
 
   return handle;

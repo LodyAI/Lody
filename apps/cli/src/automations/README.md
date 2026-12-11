@@ -117,8 +117,10 @@ installed source that publishes that fact.
 Each check has a 30-second deadline, at most 32 read, fetch or exec calls, four concurrent calls
 and a 128-KiB bound per operation. Cancellation interrupts the interpreter and
 joins in-flight operations. Five consecutive check errors
-end the wait as `failed`; successful checks reset the error count. `show` retains
-the error, check count, next check time and continuation state.
+end the wait as `failed`; successful checks reset the error count. An input that violates the
+frozen `ctx` shapes — an unknown read resource or parameters, a positional or shell-string
+`ctx.exec` input instead of the options object — cannot be repaired by retrying and fails the
+wait at the first check. `show` retains the error, check count, next check time and continuation state.
 
 A wake is never produced without observation: a check returning a result without
 any `read`, `fetch` or `exec` call fails the wait immediately, because it can only
@@ -161,6 +163,15 @@ limits `run` to work that must continue beyond the current turn and resume the
 Session on exit; ordinary commands stay in the current turn.
 
 ## Completion and cancellation
+
+A terminal failure is an outcome too. When a wait ends as `failed`, the Host commits one
+failure event through the same atomic pipeline as a match and queues one continuation in the
+registering Session: provenance facts, the wait's failure summary and the frozen last error,
+so the owning agent can correct its program or drop the wait. Slot supersession treats that
+failure lineage like a match: a corrected registration into the same slot withdraws the
+not-yet-started failure wake, because the new wait's own outcome replaces it. Failure
+continuations cost the same single causal hop as any continuation, so a repair loop that
+keeps failing terminates at the shared depth cap.
 
 The Host commits the matched result, captured evidence and stable continuation identity atomically.
 The matched result is final: its JS program does not run again. The original result

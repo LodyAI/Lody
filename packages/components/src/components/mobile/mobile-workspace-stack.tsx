@@ -169,6 +169,7 @@ export function MobileWorkspaceStack({ workspaceName }: { workspaceName: string 
     tab?: string;
     pr?: number;
     prRepo?: string;
+    prBaseUrl?: string;
     browser?: boolean;
     simulator?: boolean;
   } | null>(null);
@@ -178,6 +179,7 @@ export function MobileWorkspaceStack({ workspaceName }: { workspaceName: string 
       tab: sessionSearch?.tab,
       pr: sessionSearch?.pr,
       prRepo: sessionSearch?.prRepo,
+      prBaseUrl: sessionSearch?.prBaseUrl,
       browser: sessionSearch?.browser,
       simulator: sessionSearch?.simulator,
     };
@@ -306,6 +308,7 @@ export function MobileWorkspaceStack({ workspaceName }: { workspaceName: string 
                      exit animation and flashes a few frames. */
                   urlPrNumber={open ? rendered.pr : undefined}
                   urlPrRepo={open ? rendered.prRepo : undefined}
+                  urlPrBaseUrl={open ? rendered.prBaseUrl : undefined}
                   urlBrowser={open ? rendered.browser : false}
                   urlSimulator={open ? rendered.simulator : false}
                   onMobileBack={handleClose}

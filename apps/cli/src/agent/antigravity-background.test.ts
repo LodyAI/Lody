@@ -50,6 +50,7 @@ vi.mock('./drivers/v1/v1-driver', async (importOriginal) => ({
 }));
 
 import { AgentClient } from './agent-client';
+import { V1AntigravityPlanTracker } from './drivers/v1/quirks/v1-provider-quirks';
 import type { Logger } from '../utils/logger';
 
 function createSilentLogger(): Logger {
@@ -386,5 +387,209 @@ describe('Antigravity ACP v1 compatibility and sessionActivity boundary', () => 
     } finally {
       fs.rmSync(tempRoot, { recursive: true, force: true });
     }
+  });
+
+  it('translates Antigravity update_steps tool calls into ACP plan notifications and suppresses follow-up tool updates', async () => {
+    const harness = createHarness();
+    await harness.client.startSession({} as never, '/synthetic/project');
+
+    await emitToLiveClient(
+      makeNotification('agy-sess-1', {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'steps-1',
+        name: 'update_steps',
+        title: 'Run update_steps',
+        status: 'in_progress',
+        rawInput: {
+          steps: [
+            { title: 'Inspect code', status: 'done' },
+            { title: 'Implement fix', status: 'in_progress' },
+            { title: 'Run tests', status: 'pending' },
+            { title: 'Optional check', status: 'skipped' },
+            { title: '[skipped] Already tagged', status: 'skipped' },
+            { title: 'Flaky probe', status: 'failed' },
+            { title: '[failed] Already failed', status: 'failed' },
+          ],
+        },
+      })
+    );
+
+    await emitToLiveClient(
+      makeNotification('agy-sess-1', {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'steps-1',
+        status: 'completed',
+      })
+    );
+
+    await emitToLiveClient(
+      makeNotification('agy-sess-1', {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'steps-replay-1',
+        name: 'update_steps',
+        title: 'Run update_steps',
+        status: 'completed',
+        rawInput: {
+          steps: JSON.stringify([{ title: 'Replayed step', status: 'done' }]),
+        },
+      })
+    );
+
+    await emitToLiveClient(
+      makeNotification('agy-sess-1', {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'read-1',
+        name: 'read_file',
+        title: 'Read file',
+        status: 'completed',
+      })
+    );
+
+    expect(harness.updates).toHaveLength(3);
+    expect(harness.updates[0]?.update).toEqual({
+      sessionUpdate: 'plan',
+      entries: [
+        { content: 'Inspect code', priority: 'medium', status: 'completed' },
+        { content: 'Implement fix', priority: 'medium', status: 'in_progress' },
+        { content: 'Run tests', priority: 'medium', status: 'pending' },
+        { content: '[skipped] Optional check', priority: 'low', status: 'completed' },
+        { content: '[skipped] Already tagged', priority: 'low', status: 'completed' },
+        { content: '[failed] Flaky probe', priority: 'high', status: 'pending' },
+        { content: '[failed] Already failed', priority: 'high', status: 'pending' },
+      ],
+    });
+    expect(harness.updates[1]?.update).toEqual({
+      sessionUpdate: 'plan',
+      entries: [{ content: 'Replayed step', priority: 'medium', status: 'completed' }],
+    });
+    expect(harness.updates[2]?.update).toMatchObject({
+      sessionUpdate: 'tool_call',
+      toolCallId: 'read-1',
+      _meta: { lody: { toolName: 'read_file' } },
+    });
+  });
+
+  it('fails open for malformed update_steps payloads and ignores non-Antigravity servers', async () => {
+    const harness = createHarness();
+    await harness.client.startSession({} as never, '/synthetic/project');
+
+    await emitToLiveClient(
+      makeNotification('agy-sess-1', {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'bad-steps-1',
+        name: 'update_steps',
+        title: 'Run update_steps',
+        status: 'in_progress',
+        rawInput: { steps: [{ title: 'Invalid', status: 'unknown_status' }] },
+      })
+    );
+    await emitToLiveClient(
+      makeNotification('agy-sess-1', {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'bad-steps-1',
+        status: 'completed',
+      })
+    );
+
+    expect(harness.updates).toHaveLength(2);
+    expect(harness.updates[0]?.update.sessionUpdate).toBe('tool_call');
+    expect(harness.updates[1]?.update.sessionUpdate).toBe('tool_call_update');
+
+    mockState.initialize.mockResolvedValueOnce(
+      defaultInitResponse({ agentInfo: { name: 'antigravity-acp', version: '1.5.0' } })
+    );
+    const legacy = createHarness({ agentConfig: { cliType: 'custom', agentType: 'legacy-agy' } });
+    await legacy.client.startSession({} as never, '/synthetic/project');
+    await emitToLiveClient(
+      makeNotification('agy-sess-1', {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'legacy-steps-1',
+        name: 'update_steps',
+        title: 'Run update_steps',
+        status: 'in_progress',
+        rawInput: { steps: [{ title: 'Keep raw', status: 'pending' }] },
+      })
+    );
+    expect(legacy.updates).toHaveLength(1);
+    expect(legacy.updates[0]?.update.sessionUpdate).toBe('tool_call');
+  });
+
+  it('deduplicates unchanged tool_call_update steps, emits changed updates, and resets on clear', () => {
+    const tracker = new V1AntigravityPlanTracker();
+    const initial = tracker.translate(
+      makeNotification('agy-sess-1', {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'steps-2',
+        title: 'Run update_steps',
+        status: 'in_progress',
+        args: { steps: [{ title: 'Step A', status: 'pending' }] },
+      }) as unknown as AcpSessionNotification,
+      true
+    );
+    expect(initial.kind).toBe('replace');
+
+    const duplicate = tracker.translate(
+      makeNotification('agy-sess-1', {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'steps-2',
+        status: 'in_progress',
+        rawInput: { steps: [{ title: 'Step A', status: 'pending' }] },
+      }) as unknown as AcpSessionNotification,
+      true
+    );
+    expect(duplicate).toEqual({ kind: 'drop' });
+
+    const updated = tracker.translate(
+      makeNotification('agy-sess-1', {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'steps-2',
+        status: 'completed',
+        rawInput: { steps: [{ title: 'Step A', status: 'done' }] },
+      }) as unknown as AcpSessionNotification,
+      true
+    );
+    expect(updated).toEqual({
+      kind: 'replace',
+      notification: {
+        sessionId: 'agy-sess-1',
+        update: {
+          sessionUpdate: 'plan',
+          entries: [{ content: 'Step A', priority: 'medium', status: 'completed' }],
+        },
+      },
+    });
+
+    const afterTerminal = tracker.translate(
+      makeNotification('agy-sess-1', {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'steps-2',
+        status: 'completed',
+      }) as unknown as AcpSessionNotification,
+      true
+    );
+    expect(afterTerminal).toEqual({ kind: 'pass' });
+
+    tracker.translate(
+      makeNotification('agy-sess-1', {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'steps-3',
+        name: 'update_steps',
+        title: 'Run update_steps',
+        status: 'in_progress',
+        rawInput: { steps: [{ title: 'Step B', status: 'in_progress' }] },
+      }) as unknown as AcpSessionNotification,
+      true
+    );
+    tracker.clear();
+    expect(
+      tracker.translate(
+        makeNotification('agy-sess-1', {
+          sessionUpdate: 'tool_call_update',
+          toolCallId: 'steps-3',
+          status: 'completed',
+        }) as unknown as AcpSessionNotification,
+        true
+      )
+    ).toEqual({ kind: 'pass' });
   });
 });

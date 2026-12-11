@@ -1,5 +1,6 @@
 import { atom } from 'jotai';
 import {
+  importMagpieToMachine,
   isMagpieImportLink,
   parseMagpieImportLink,
   magpieProviderSettings,
@@ -13,6 +14,7 @@ import {
   type MagpieTarget,
   type AgentConfigId,
 } from '@lody/shared';
+import { agentsLiveOnMachine } from '@/lib/machine-agent-control';
 import { localMachineIdAtom, localCliStartingAtom } from './local-probe';
 import { activeWorkspaceRuntimeAtom } from './runtime';
 import { getMachineMetaMapAtom } from './machines';
@@ -80,6 +82,24 @@ export const importMagpieProvidersAtom = atom(
       throw new Error('This machine does not support Pi');
     set(magpieImportRunningAtom, true);
     try {
+      if (agentsLiveOnMachine(runtime)) {
+        await importMagpieToMachine({
+          machineId,
+          request: { ...request, targets },
+          control: async (operation) => {
+            if (
+              get(localMachineIdAtom) !== machineId ||
+              get(activeWorkspaceRuntimeAtom) !== runtime ||
+              get(pendingMagpieImportAtom)?.id !== request.id
+            )
+              throw new Error('Import context changed');
+            return await runtime.requestMachineAgentConfig(machineId, operation);
+          },
+          newId: (target) => request.configIds[target],
+        });
+        if (get(pendingMagpieImportAtom)?.id === request.id) set(pendingMagpieImportAtom, null);
+        return;
+      }
       const handle = await runtime.repo.openFlockDoc(
         getMachineFlockDocId(runtime.workspaceId, machineId)
       );

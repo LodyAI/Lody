@@ -71,3 +71,42 @@ void test('renderer entries frame Today embeds from exactly the YouTube and X pl
     }
   }
 })
+
+void test('cloud CSP allows Quick Tunnel framing and health probes without broadening local HTML', async () => {
+  const { cloudRendererCspHtmlPlugin } = await import('../../renderer-csp.ts')
+  const plugin = cloudRendererCspHtmlPlugin({
+    env: {
+      VITE_CONVEX_SITE_URL: 'https://auth.example.test',
+      VITE_CONVEX_DEPLOY_URL: 'https://deploy.example.test',
+      VITE_SERVER_URL: 'https://server.example.test'
+    }
+  })
+  const transform =
+    typeof plugin.transformIndexHtml === 'function'
+      ? plugin.transformIndexHtml
+      : plugin.transformIndexHtml?.handler
+  assert.equal(typeof transform, 'function')
+
+  for (const [path, html] of [
+    ['/index.html', rendererHtml],
+    ['/devbar.html', devbarHtml]
+  ]) {
+    assert.ok(!getDirectiveSources(html, 'connect-src').includes('https://*.trycloudflare.com'))
+    assert.ok(!getDirectiveSources(html, 'frame-src').includes('https://*.trycloudflare.com'))
+    const transformed = transform(html, { path, filename: path })
+    assert.equal(typeof transformed, 'string')
+    assert.ok(getDirectiveSources(transformed, 'frame-src').includes('https://*.trycloudflare.com'))
+    assert.ok(
+      getDirectiveSources(transformed, 'connect-src').includes('https://*.trycloudflare.com')
+    )
+    assert.ok(
+      !getDirectiveSources(transformed, 'script-src').includes('https://*.trycloudflare.com')
+    )
+  }
+})
+
+void test('renderer entries do not allow the retired codex-resets.com third-party endpoint', () => {
+  for (const html of [rendererHtml, devbarHtml]) {
+    assert.ok(!getDirectiveSources(html, 'connect-src').includes('https://codex-resets.com'))
+  }
+})

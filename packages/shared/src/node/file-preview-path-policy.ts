@@ -195,6 +195,8 @@ const HOME_SENSITIVE_SUBPATHS: readonly PathSegments[] = [
   ['.grok', 'config.toml'],
   ['.pi', 'agent', 'auth.json'],
   ['.pi', 'agent', 'models.json'],
+  ['.minimax', 'auth'],
+  ['.minimax', 'config.yaml'],
   ['Library', 'Application Support', 'Lody'],
   ['Library', 'Application Support', 'Lody OSS'],
   ['Library', 'Application Support', 'Cursor', 'User', 'globalStorage'],
@@ -329,12 +331,14 @@ const LODY_ALLOWED_DATA_SUBDIRS = new Set(['chats', 'repos', 'session-files']);
 
 const LODY_UNCONDITIONAL_SECRET_ENTRIES = new Set([
   'credentials.json',
+  'git-host-credentials.json',
   'local-identity.json',
   'desktop-local-reset.json',
   'broker.json',
   'run',
   'sorbet',
   'codex-profiles',
+  'agent-profiles',
   'magpie',
   'deepseek-harness',
   'share-delivery-keys',
@@ -679,6 +683,7 @@ function createSensitivePathMatcher(args: {
   addEnvDirectory(env.KIMI_CODE_HOME, [['credentials'], ['config.toml']]);
   addEnvDirectory(env.GROK_HOME, [['auth.json'], ['config.toml']]);
   addEnvDirectory(env.PI_CODING_AGENT_DIR, [['auth.json'], ['models.json']]);
+  addEnvDirectory(env.MINIMAX_DATA_DIR, [['auth'], ['config.yaml']]);
 
   const posixEtcRoots = path.sep === '/' ? ['/etc', '/private/etc'] : [];
   const posixSystemRoots = path.sep === '/' ? ['/'] : [];

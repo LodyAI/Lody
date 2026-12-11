@@ -404,6 +404,7 @@ export const makeEncryptedFeatureReceiver = Effect.fnUntraced(function* (options
         ((plugin ||
           devicePreview ||
           opened.input.request.method === 'machine/acp-interaction' ||
+          opened.input.request.method === 'machine/agent-config' ||
           target.kind === 'session-read') &&
           (!authority.isCurrent ||
             !authoritySignal ||

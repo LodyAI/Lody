@@ -1,7 +1,13 @@
 import { atom, type createStore } from 'jotai';
-import { isModelScopedSessionDefaultConfigId, type AcpConfigOptionValue } from '@lody/shared';
+import type { AcpConfigOptionValue } from '@lody/shared';
 import {
+  applyAcpSessionConfigEditTable,
   EMPTY_ACP_SESSION_USER_CONFIG_EDITS,
+  hasAcpSessionConfigEditTableEntries,
+  resolvePreferenceModelId,
+  type AcpSessionConfigEdit,
+  type AcpSessionConfigEditCodec,
+  type AcpSessionConfigEditModelContext,
   type AcpSessionConfigPreferences,
   type AcpSessionUserConfigEdits,
 } from '@/lib/acp-session-config-selection';
@@ -89,191 +95,57 @@ export const releaseSessionRunConfigDraftLeaseAtom = atom(
   }
 );
 
-export type SessionRunConfigDraftEdit =
-  | { type: 'mode'; value: string | null }
-  | {
-      type: 'model';
-      value: string | null;
-      fallbackModelId?: string | null;
-      resolvedModelId?: string | null;
-      perModelConfigIds?: ReadonlySet<string>;
-    }
-  | {
-      type: 'config';
-      configId: string;
-      value: AcpConfigOptionValue;
-      fallbackModelId?: string | null;
-      resolvedModelId?: string | null;
-      modelConfigId?: string | null;
-      perModelConfigIds?: ReadonlySet<string>;
-    }
-  | { type: 'replace-config'; values: Record<string, AcpConfigOptionValue> };
+export type SessionRunConfigDraftEdit = AcpSessionConfigEdit;
 
-const isPerModelFieldId = (configId: string, extra?: ReadonlySet<string>): boolean =>
-  isModelScopedSessionDefaultConfigId(configId) || Boolean(extra?.has(configId));
-
-const resolveCurrentDraftModelId = (
-  draft: SessionRunConfigDraft,
-  fallbackModelId?: string | null,
-  modelConfigId?: string | null
-): string | null => {
-  if (draft.model) return draft.model.value;
-  const key = modelConfigId ?? 'model';
-  const modelField = draft.configOptions[key] ?? draft.configOptions.model;
-  if (typeof modelField?.value === 'string') return modelField.value;
-  return fallbackModelId ?? null;
+const EMPTY_MODEL_CONTEXT: AcpSessionConfigEditModelContext = {
+  fallbackModelId: null,
+  resolvedModelId: null,
+  modelConfigId: null,
+  perModelConfigIds: new Set<string>(),
 };
 
-const migrateFlatPerModelDraftFields = (
-  draft: SessionRunConfigDraft,
-  outgoingModelId: string | null,
-  nextModelId: string | null,
-  perModelConfigIds?: ReadonlySet<string>
-): Pick<SessionRunConfigDraft, 'configOptions' | 'modelConfigOptions'> => {
-  if (!outgoingModelId || outgoingModelId === nextModelId) {
-    return {
-      configOptions: draft.configOptions,
-      ...(draft.modelConfigOptions ? { modelConfigOptions: draft.modelConfigOptions } : {}),
-    };
-  }
-  let moved = false;
-  const remainingCommon: Record<string, Field<AcpConfigOptionValue>> = {};
-  const outgoingEntries: Record<string, Field<AcpConfigOptionValue>> = {
-    ...draft.modelConfigOptions?.[outgoingModelId],
-  };
-  for (const [configId, field] of Object.entries(draft.configOptions)) {
-    if (isPerModelFieldId(configId, perModelConfigIds)) {
-      if (!(configId in outgoingEntries)) {
-        outgoingEntries[configId] = field;
-      }
-      moved = true;
-    } else {
-      remainingCommon[configId] = field;
-    }
-  }
-  if (!moved) {
-    return {
-      configOptions: draft.configOptions,
-      ...(draft.modelConfigOptions ? { modelConfigOptions: draft.modelConfigOptions } : {}),
-    };
-  }
-  const nextModelMap = {
-    ...draft.modelConfigOptions,
-    ...(Object.keys(outgoingEntries).length > 0 ? { [outgoingModelId]: outgoingEntries } : {}),
-  };
-  return {
-    configOptions: remainingCommon,
-    ...(Object.keys(nextModelMap).length > 0 ? { modelConfigOptions: nextModelMap } : {}),
-  };
+// A fresh object is a generation, even when the user picks the same value.
+const GENERATION_FIELD_CODEC: AcpSessionConfigEditCodec<Field<AcpConfigOptionValue>> = {
+  wrap: (value) => ({ value }),
+  unwrap: (field) => field.value,
 };
-
-const isDraftEmpty = (draft: SessionRunConfigDraft): boolean =>
-  !draft.mode &&
-  !draft.model &&
-  Object.keys(draft.configOptions).length === 0 &&
-  Object.keys(draft.modelConfigOptions ?? {}).length === 0;
 
 export const editSessionRunConfigDraftAtom = atom(
   null,
   (
     get,
     set,
-    { lease, edit }: { lease: SessionRunConfigDraftLease; edit: SessionRunConfigDraftEdit }
+    {
+      lease,
+      edit,
+      modelContext = EMPTY_MODEL_CONTEXT,
+    }: {
+      lease: SessionRunConfigDraftLease;
+      edit: SessionRunConfigDraftEdit;
+      modelContext?: AcpSessionConfigEditModelContext;
+    }
   ) => {
     if (!lease.active || get(sessionRunConfigDraftAccountAtom).lifetime !== lease.lifetime) return;
     const key = getSessionRunConfigDraftKey(lease.scope);
     const drafts = get(sessionRunConfigDraftsAtom);
     const current = drafts.get(key) ?? { scope: lease.scope, configOptions: {} };
-    // A fresh object is a generation, even when the user picks the same value.
-    let next: SessionRunConfigDraft;
-    if (edit.type === 'mode') {
-      next = { ...current, mode: { value: edit.value } };
-    } else if (edit.type === 'model') {
-      const outgoingModelId = resolveCurrentDraftModelId(
-        current,
-        edit.fallbackModelId ?? edit.resolvedModelId ?? null
-      );
-      const migrated = migrateFlatPerModelDraftFields(
-        current,
-        outgoingModelId,
-        edit.value,
-        edit.perModelConfigIds
-      );
-      next = {
-        scope: current.scope,
-        ...(current.mode ? { mode: current.mode } : {}),
-        model: { value: edit.value },
-        configOptions: migrated.configOptions,
-        ...(migrated.modelConfigOptions ? { modelConfigOptions: migrated.modelConfigOptions } : {}),
-      };
-    } else if (edit.type === 'config') {
-      const modelOptionId = edit.modelConfigId ?? 'model';
-      if (edit.configId === modelOptionId && typeof edit.value === 'string') {
-        const outgoingModelId = resolveCurrentDraftModelId(
-          current,
-          edit.fallbackModelId ?? edit.resolvedModelId ?? null,
-          modelOptionId
-        );
-        const migrated = migrateFlatPerModelDraftFields(
-          current,
-          outgoingModelId,
-          edit.value,
-          edit.perModelConfigIds
-        );
-        next = {
-          scope: current.scope,
-          ...(current.mode ? { mode: current.mode } : {}),
-          ...(current.model ? { model: current.model } : {}),
-          configOptions: { ...migrated.configOptions, [edit.configId]: { value: edit.value } },
-          ...(migrated.modelConfigOptions
-            ? { modelConfigOptions: migrated.modelConfigOptions }
-            : {}),
-        };
-      } else if (isPerModelFieldId(edit.configId, edit.perModelConfigIds)) {
-        const activeModelId = resolveCurrentDraftModelId(
-          current,
-          edit.fallbackModelId ?? null,
-          modelOptionId
-        );
-        if (activeModelId) {
-          const nextCommon = { ...current.configOptions };
-          delete nextCommon[edit.configId];
-          const nextModelOptions = {
-            ...current.modelConfigOptions,
-            [activeModelId]: {
-              ...current.modelConfigOptions?.[activeModelId],
-              [edit.configId]: { value: edit.value },
-            },
-          };
-          next = {
-            ...current,
-            configOptions: nextCommon,
-            modelConfigOptions: nextModelOptions,
-          };
-        } else {
-          next = {
-            ...current,
-            configOptions: { ...current.configOptions, [edit.configId]: { value: edit.value } },
-          };
-        }
-      } else {
-        next = {
-          ...current,
-          configOptions: { ...current.configOptions, [edit.configId]: { value: edit.value } },
-        };
-      }
-    } else {
-      next = {
-        scope: current.scope,
-        ...(current.mode ? { mode: current.mode } : {}),
-        ...(current.model ? { model: current.model } : {}),
-        configOptions: Object.fromEntries(
-          Object.entries(edit.values).map(([id, value]) => [id, { value }])
-        ),
-      };
-    }
+    const updatedTable = applyAcpSessionConfigEditTable(
+      current,
+      edit,
+      modelContext,
+      GENERATION_FIELD_CODEC
+    );
+    const next: SessionRunConfigDraft = {
+      scope: current.scope,
+      ...(updatedTable.mode ? { mode: updatedTable.mode } : {}),
+      ...(updatedTable.model ? { model: updatedTable.model } : {}),
+      configOptions: updatedTable.configOptions,
+      ...(updatedTable.modelConfigOptions
+        ? { modelConfigOptions: updatedTable.modelConfigOptions }
+        : {}),
+    };
     const updated = new Map(drafts);
-    if (isDraftEmpty(next)) updated.delete(key);
+    if (!hasAcpSessionConfigEditTableEntries(next)) updated.delete(key);
     else updated.set(key, next);
     set(sessionRunConfigDraftsAtom, updated);
   }
@@ -324,11 +196,7 @@ export function captureSessionRunConfigDraftAcceptance(
       ([id, field]) => inputConfig.configOptionValues?.[id] === field.value
     )
   );
-  const sentModelId =
-    inputConfig.modelId ??
-    (typeof inputConfig.configOptionValues?.model === 'string'
-      ? inputConfig.configOptionValues.model
-      : null);
+  const sentModelId = resolvePreferenceModelId(inputConfig);
   const capturedModelFields =
     sentModelId && draft.modelConfigOptions?.[sentModelId]
       ? Object.fromEntries(
@@ -387,7 +255,7 @@ export function captureSessionRunConfigDraftAcceptance(
         configOptions: remainingConfig,
         ...(remainingModelConfig ? { modelConfigOptions: remainingModelConfig } : {}),
       };
-      if (isDraftEmpty(updatedDraft)) next.delete(key);
+      if (!hasAcpSessionConfigEditTableEntries(updatedDraft)) next.delete(key);
       else next.set(key, updatedDraft);
       return next;
     });

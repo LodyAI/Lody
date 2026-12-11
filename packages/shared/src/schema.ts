@@ -192,6 +192,8 @@ export type AgentSessionDefaults = {
 
 export type AgentConfigMeta = {
   codexAuth?: import('./codex-auth-profile').CodexAuthProfile;
+  accountProfile?: import('./agent-account-profile').AgentAccountProfile;
+  profileSharedAssets?: boolean;
   id: AgentConfigId;
   /**
    * Parent machine this config belongs to. Configs are scoped per-machine because
@@ -234,6 +236,10 @@ export type AgentConfigMeta = {
    * (see resolveAgentBrandId).
    */
   brandId?: AgentBrandId;
+  /** Published by the machine in place of the account fields; see `resolveAgentAccountKind`. */
+  accountKind?: import('./agent-account-profile').AgentAccountKind;
+  /** Published by the machine: the Agent cannot run until the machine's owner reviews it. */
+  needsReview?: true;
 };
 
 /**
@@ -511,6 +517,8 @@ export type SessionHistoryChange =
  */
 export type SessionLaunchConfig = {
   codexAuth?: import('./codex-auth-profile').CodexAuthProfile;
+  accountProfile?: import('./agent-account-profile').AgentAccountProfile;
+  profileSharedAssets?: boolean;
   customAcp?: CustomAcpLaunchSpec;
   runtimeOverrides?: BuiltinRuntimeOverrides;
   magpieGatewayUrl?: string;

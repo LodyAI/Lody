@@ -1,3 +1,4 @@
+import { offerAddPhonePrompt } from '@/lib/e2ee-add-phone-prompt';
 import {
   isLocalStorageFailure,
   isRequestUnavailable,
@@ -560,6 +561,10 @@ function JoinSession({
       disposed = true;
     };
   }, [runtime, accountId, offer]);
+  const confirmed = ready && !unconfirmed;
+  useEffect(() => {
+    if (confirmed && accountId) offerAddPhonePrompt(localStorage, accountId, offer.workspaceId);
+  }, [confirmed, accountId, offer.workspaceId]);
   const requestId = request?.requestId;
   const requestTerminal = request ? ['rejected', 'cancelled'].includes(request.state) : false;
   const claimActive = Boolean(

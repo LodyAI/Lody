@@ -686,6 +686,7 @@ describe('project Default MCP tab', () => {
     kind: 'local',
     currentUserId: 'user-1',
     machineOwnerUserId: 'user-1',
+    workspaceMode: 'plaintext',
   };
 
   const renderTab = (
@@ -885,6 +886,7 @@ describe('per-machine default MCP selection', () => {
       kind: 'local',
       currentUserId: 'user-1',
       machineOwnerUserId: 'user-1',
+      workspaceMode: 'plaintext',
     };
     act(() =>
       root.render(

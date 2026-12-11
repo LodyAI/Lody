@@ -365,25 +365,51 @@ this on 2026-11-30.
 
 ### 7. Roost
 
-Roost and native cloud sync **coexist**; neither migrates into the other in
-this design.
+Roost history remains a distinct session history backend alongside native Loro
+rooms; neither format migrates into the other. Native Loro and Flock rooms carry
+Meta, catalogs, and the Session control document, while Roost session history
+stays on `{workspaceId}:sh:{sessionId}`.
 
 Plaintext and encrypted Roost history streams both sync directly over workspace
-Loro Streams (`{workspaceId}:sh:{sessionId}`) via explicit mode. Plaintext uses
-bucket `lody`; encrypted workspaces use bucket `lody-ec` protected with `LSCE v2`
-(`roost-update`, purpose code `10`, update batches only — never snapshots),
-with independent inner Roost author keys and signed `e2eeIntent` execution
-verification for both user turns (`entry.e2eeIntent`) and tool permission
-responses (`outcome.e2eeIntent`, kind `4`, binding the rendered prompt and
-outcome). Under workspace-wide epoch keys, Roost shares the same accepted
-shared-workspace content boundary as Loro ([session access](session-access.md#accepted-trust-boundary-and-later-phases));
+Loro Streams (`{workspaceId}:sh:{sessionId}`) via explicit mode, using the
+`encodeItems` batch framing and encryption contract locked in
+[Roost Streams format](roost-streams-format.md). Plaintext uses bucket `lody`;
+encrypted workspaces use bucket `lody-ec` protected with `LSCE v2`
+(`roost-update`, purpose code `10`, 51-byte `envelope_aad`, update batches
+only — never snapshots), with independent inner Roost author keys and signed
+`e2eeIntent` execution verification for both user turns (`entry.e2eeIntent`,
+kind `1`) and tool permission responses (`outcome.e2eeIntent`, kind `4`,
+binding the rendered prompt and outcome). Under workspace-wide epoch keys,
+Roost shares the same accepted shared-workspace content boundary as Loro
+([session access](session-access.md#accepted-trust-boundary-and-later-phases));
 cryptographic isolation against unshared members is enforced on execution and
 permission verification rather than per-session stream encryption. Encrypted
 Roost history RPC (`session/history-read` and `session/history-write`) is
-removed. Native Streams rooms carry Meta, catalogs, and the Session control
-document; the engine's own `RoostStream` rooms are not used by Lody here
-(encrypted Roost currently runs through the JS Streams bridge and keeps the
-same wire format for future native adoption).
+removed.
+
+Under the native engine switch (`LODY_NATIVE_WORKSPACE_META` /
+`LODY_NATIVE_E2EE`), both the daemon/CLI (`apps/cli`) and Electron desktop
+(`apps/electron` via Main IPC and
+`@lody/shared/node/native-roost-{client,session}`) use the native engine's
+`RoostStream` (`roost_stream`) rooms when the host advertises the `roost_v04` +
+`roost_sync` capabilities, over that identical `{workspaceId}:sh:{sessionId}`
+stream and `encodeItems` + `LSCE v2` wire format:
+
+- **Crypto and author identity.** Encrypted desktop and daemon Roost rooms reuse
+  the host-resident engine keyring (§5). `e2eeIntent` (kind `1` / kind `4`)
+  signing and verification stay in Electron main and the daemon
+  (`@lody/e2ee-core`), and account-scoped desktop Ed25519 Roost author seeds
+  stay in main as atomic `0o600` files — never exposed to renderers.
+- **Switch-on adoption and rollback.** Turning the switch on adopts daemon
+  legacy Roost streams and replays unconfirmed legacy browser Roost IndexedDB
+  (`lody-roost-replica-v2:*`) offline backlog through main before Loro Session
+  `mq` deduplication (§4;
+  [design document](../.agents/docs/native-workspace-meta.md#desktop-native-roost-sessions)).
+  Legacy desktop and CLI Roost JS transition paths (browser
+  `RoostHistoryReplica` and `@loro-dev/roost-node`) remain behind the switch-off
+  rollback path until Phase 3 default-on soak completes.
+- **Web and mobile interop.** Web and mobile webviews keep the JS
+  `RoostHistoryReplica` (§8) and interoperate over the identical wire format.
 
 Session read authority is backend independent. Plaintext and encrypted Roost
 both use the same [session read admission](session-access.md). This design adds
@@ -484,6 +510,9 @@ None.
 - **Inspected.**
   - The native stack: draft PRs #2902–#2942 (top `native-desktop-acceptance-fixes`
     @ `840f6d05`) and its design doc `.agents/docs/native-workspace-meta.md`.
+  - Section 7 native Roost adoption (Milestone 8): PRs #4022, #4024, #4099,
+    #4110, #4079 and #4130, [Roost Streams format](roost-streams-format.md), and
+    [Desktop native Roost sessions](../.agents/docs/native-workspace-meta.md#desktop-native-roost-sessions).
   - loro-dev/loro-repo `main` @ `ad97aa3`:
     - `rust/packages/client`: remote, auth and status types;
     - `rust/npm/engine`: `ContentKeyring`;

@@ -31,7 +31,7 @@ In an end-to-end encrypted workspace, conversations, files and agent output **ca
 </Step>
 <Step>
 
-**Invite a teammate**: send an invitation under Settings › General › Open encryption console › Members & invitations. Once an administrator approves, their device receives the key.
+**Invite a teammate**: send an invitation under Settings › Members. Once an administrator approves, their device receives the key.
 
 </Step>
 <Step>
@@ -41,15 +41,30 @@ In an end-to-end encrypted workspace, conversations, files and agent output **ca
 </Step>
 <Step>
 
-**Compare with teammates**: under Security code & history, compare security codes to confirm everyone sees the same members and devices.
+**Add a phone**: on an authorized computer, open Settings › Encryption › Devices & machines and choose Add a phone. The computer shows a QR code. On the phone, sign in to the same account, tap the scan button on Lody's home screen and scan the code (the system camera won't work). Back on the computer, keep ticked the workspaces it should join and choose Allow. If the phone opened an encrypted workspace first, the computer shows the QR code by itself.
 
 </Step>
 <Step>
 
-**Set up recovery**: under Recovery, save a recovery file or add a passkey so you can still open the workspace if every device is lost.
+**Compare with teammates**: under Settings › Encryption › Security code & history, compare security codes to confirm everyone sees the same members and devices.
+
+</Step>
+<Step>
+
+**Set up recovery**: under Settings › Encryption › Recovery, save a recovery file or add a passkey so you can still open the workspace if every device is lost.
 
 </Step>
 </Steps>
+
+## Agents on your machines
+
+Only a machine's owner can add, change, sign in to or remove its Agents, from any of their authorized devices. Open Settings › AI Providers and choose the machine.
+
+- The machine must be online and run a current version of Lody. If it does not, run `lody upgrade` there or update the desktop app.
+- Commands, environment variables and keys are stored on that machine. A stored key is never shown again; you can replace or remove it.
+- Other members see an Agent's name, type, models, instructions and default session settings.
+
+After the update, an Agent you customized earlier may show **Needs your review**. Open it, check the settings and choose Keep or Remove; it does not run until you do. Its keys used to be saved in the workspace and older copies may remain there, so create new keys at your provider, enter them, and revoke the old ones.
 
 ## Learn more
 
@@ -65,6 +80,10 @@ In an end-to-end encrypted workspace, conversations, files and agent output **ca
     description="How the code is computed and what a match or mismatch means."
   />
 </Cards>
+
+## Commands and scripts from shared configuration
+
+A machine in an encrypted workspace runs a shared MCP server command or a repository setup or cleanup script only after the machine's owner has approved its exact content in Settings > Machines (or with `lody agent-config approvals`). Until then the item is skipped and the conversation says so; any change to the content needs a new approval.
 
 ## Known limits
 

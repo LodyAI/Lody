@@ -9,11 +9,8 @@ import { parseRecoveryFile } from '@lody/e2ee-core/protocol';
 import { LODY_CLOUD_RECOVERY_SERVICE_LOCATOR } from '@lody/e2ee-client/recovery-locator';
 import { E2eePasskeyCancelled, type E2eePasskeyPort } from '@lody/platform/e2ee-passkey';
 import { mobileRecoveryJournal } from '../../src/e2ee/recovery-journal';
-import {
-  makeMobileRecovery,
-  mobileRecoverySite,
-  visibleSecurityEvents,
-} from '../../src/e2ee/recovery';
+import { makeClientRecovery } from '@lody/client-e2ee/recovery';
+import { mobileRecoverySite, visibleSecurityEvents } from '../../src/e2ee/recovery';
 import { mobileRecoveryPort } from '../../src/recovery/recovery-port';
 
 beforeEach(() => {
@@ -208,7 +205,12 @@ async function fixture(locator: string = LODY_CLOUD_RECOVERY_SERVICE_LOCATOR) {
     client,
     passkey,
   };
-  const make = () => makeMobileRecovery(options);
+  const make = () =>
+    makeClientRecovery({
+      ...options,
+      platform: 'mobile',
+      serviceLocator: mobileRecoverySite(),
+    });
   return {
     ...seed,
     empty: () => {

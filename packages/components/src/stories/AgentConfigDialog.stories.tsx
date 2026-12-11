@@ -18,6 +18,7 @@ import {
   MIMO_TOKEN_PLAN_CREDENTIAL_MODE_ID,
   MINIMAX_CLAUDE_PRESET_ID,
 } from '@/components/settings/agent-config-dialog';
+import type { MachineAgentEdit } from '@/lib/machine-agent-control';
 import { Dialog } from '@/ui/dialog';
 const storyLayoutStyles = stylex.create({
   frame: {
@@ -204,13 +205,19 @@ function NestedCreateWrapper() {
   );
 }
 
-function EditWrapper({ config = existingConfig }: { config?: AgentConfigMeta }) {
+function EditWrapper({
+  config = existingConfig,
+  edit,
+}: {
+  config?: AgentConfigMeta;
+  edit?: MachineAgentEdit;
+}) {
   const [open, setOpen] = useState(true);
   return (
     <AgentConfigDialog
       open={open}
       onOpenChange={setOpen}
-      mode={{ kind: 'edit', config }}
+      mode={{ kind: 'edit', config, edit }}
       machine={makeMachineWithClaudeCaps()}
       onSubmit={async () => {}}
       onRefreshCapabilities={refreshCapabilities}
@@ -621,6 +628,16 @@ export const EditLongOptionLists: Story = {
 /** Signing in again lives here, not on the provider list row. */
 export const EditEnvCredentialProvider: Story = {
   render: () => <EditWrapper config={envCredentialConfig} />,
+};
+
+/** Values stored on the machine are listed by name, never shown, and can be removed. */
+export const EditStoredValues: Story = {
+  render: () => (
+    <EditWrapper
+      config={{ ...envCredentialConfig, env: {} }}
+      edit={{ revision: 2, keepEnv: ['ANTHROPIC_AUTH_TOKEN', 'EXAMPLE_TEAM_ID'] }}
+    />
+  ),
 };
 
 export const DeepSeekHarness: Story = {

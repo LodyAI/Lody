@@ -14,6 +14,7 @@ export const sessionDraftsCache = sessionTextDraftsCache;
 export type PendingFile = {
   localId: string;
   file: File;
+  source?: 'paste' | 'drop' | 'picker' | 'restored';
   status: 'draft' | SessionFileTransferPhase | 'uploaded' | 'failed';
   progress: number;
   error?: string;

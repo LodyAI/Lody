@@ -46,8 +46,8 @@ const requiredPublishedRuntimeDependencies = [
 const requiredExactPublishedRuntimeDependencies = ['loro-crdt'];
 const requiredPinnedPublishedRuntimeDependencies = new Map([
   ['@lydell/node-pty', '1.2.0-beta.14'],
-  ['@sorbetai/acp', '0.1.0-alpha.41'],
-  ['@sorbetai/control', '0.1.0-alpha.41'],
+  ['@sorbetai/acp', '0.1.0-alpha.43'],
+  ['@sorbetai/control', '0.1.0-alpha.43'],
   ['@loro-dev/roost-node', '0.4.0'],
 ]);
 
@@ -118,6 +118,7 @@ if (violations.length > 0) {
 }
 
 checkPublishedRuntimeDependencies();
+checkSorbetOAuthFlowRegistration();
 runDeepSeekAdapterBundleSmoke();
 runGrokAdapterBundleSmoke();
 runDevinAdapterBundleSmoke();
@@ -270,6 +271,29 @@ function checkPublishedRuntimeDependencies() {
     '\nMove these packages to dependencies, optionalDependencies, or peerDependencies.'
   );
   process.exit(1);
+}
+
+// pi-ai lazy-loads OAuth flows through a variable specifier bundlers cannot follow.
+// Hosts register literal-import loaders via pi-ai/lazy-oauth; without it the fallback
+// import resolves against the vendor chunk at runtime and fails MODULE_NOT_FOUND on
+// chunks/github-copilot.js and friends. Tree-shaken registration means no login works.
+function checkSorbetOAuthFlowRegistration() {
+  const chunksDir = path.join(distDir, 'chunks');
+  const chunkName = fs
+    .readdirSync(chunksDir)
+    .find((name) => /^vendor-@earendil-works-pi-ai-[^/]+\.js$/u.test(name));
+  if (!chunkName) {
+    console.error('Published CLI bundle is missing the @earendil-works/pi-ai vendor chunk.');
+    process.exit(1);
+  }
+  const source = fs.readFileSync(path.join(chunksDir, chunkName), 'utf8');
+  if (!source.includes('registerBundledOAuthFlowLoaders(')) {
+    console.error(
+      'Published CLI bundle dropped the pi-ai OAuth flow registration. ' +
+        'Keep the @earendil-works/pi-ai/lazy-oauth registration import evaluated by the CLI entry graph.'
+    );
+    process.exit(1);
+  }
 }
 
 function checkExactPublishedRuntimeDependencies(publishedDependencyBlocks) {

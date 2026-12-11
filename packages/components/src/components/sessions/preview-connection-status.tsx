@@ -1,6 +1,6 @@
-import type { ComponentType, ReactElement } from 'react';
+import { useEffect, useState, type ComponentType, type ReactElement } from 'react';
 import type { PreviewConnection } from '@lody/shared';
-import { CloudOff, Link2Off, Monitor, RadioTower } from 'lucide-react';
+import { Check, CloudOff, Copy, Link2Off, Monitor, RadioTower } from 'lucide-react';
 import { RefreshCw, TimerOff, TriangleAlert } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
@@ -10,6 +10,8 @@ import { Button } from '@lody/ui/button';
 import { Popover } from '@lody/ui/popover';
 import { Spinner } from '@lody/ui/spinner';
 import { Tooltip } from '@lody/ui/tooltip';
+import { writeTextToClipboard } from '@/lib/clipboard';
+import { toast } from '@/lib/toast';
 import { PreviewDisconnectButton } from './preview-disconnect-button';
 
 const s = stylex.create({
@@ -28,8 +30,43 @@ const s = stylex.create({
   title: { margin: 0, fontSize: 12, lineHeight: '16px', fontWeight: 500, color: colors.label },
   t11: { fontSize: 11, lineHeight: 1.375 },
   detail: { margin: 0, marginTop: 2, color: colors.secondaryLabel },
-  diag: { marginTop: 8, overflowWrap: 'break-word', borderRadius: 6, textAlign: 'left' },
-  dPad: { paddingInline: 8, paddingBlock: 6 },
+  diag: {
+    boxSizing: 'border-box',
+    display: 'flex',
+    alignItems: 'flex-start',
+    gap: 4,
+    marginTop: 8,
+    paddingInlineStart: 8,
+    paddingInlineEnd: 4,
+    paddingBlock: 4,
+    borderRadius: 6,
+    textAlign: 'left',
+  },
+  diagText: {
+    margin: 0,
+    flex: 1,
+    minWidth: 0,
+    paddingBlock: 4,
+    maxHeight: 160,
+    overflowY: 'auto',
+    whiteSpace: 'pre-wrap',
+    overflowWrap: 'anywhere',
+  },
+  copyIcon: { width: 14, height: 14, flexShrink: 0 },
+  copySuccess: { color: colors.success },
+  copyErr: { margin: 0, marginTop: 4, textAlign: 'left' },
+  srOnly: {
+    position: 'absolute',
+    width: 1,
+    height: 1,
+    padding: 0,
+    margin: -1,
+    overflow: 'hidden',
+    clipPath: 'inset(50%)',
+    whiteSpace: 'nowrap',
+    borderWidth: 0,
+    pointerEvents: 'none',
+  },
   div: { marginTop: 8, paddingTop: 8, borderTopWidth: 1, borderTopStyle: 'solid' },
   divC: { borderTopColor: colors.separator },
   facts: { margin: 0, padding: 0, listStyle: 'none', color: colors.secondaryLabel },
@@ -83,6 +120,7 @@ const CFG = {
 } satisfies Record<string, Entry>;
 type Kind = keyof typeof CFG;
 const IB = { type: 'button', variant: 'ghost', size: 'mini', icon: true } as const;
+const COPIED_RESET_MS = 2000;
 
 export const getPreviewDiagnostic = (
   p?: Pick<PreviewConnectionStatusProps, 'unavailableReason' | 'error' | 'connection'>
@@ -105,10 +143,18 @@ const glyph = (kind: Kind, fill = false) => {
     <Spinner label={null} diameter={fill ? '100%' : 'calc(var(--spacing) * 3.5)'} />
   );
 };
-const Tip = ({ label, render }: { label: string; render: ReactElement }) => (
+const Tip = ({
+  label,
+  render,
+  side = 'bottom',
+}: {
+  label: string;
+  render: ReactElement;
+  side?: 'top' | 'bottom';
+}) => (
   <Tooltip.Root>
     <Tooltip.Trigger render={render} />
-    <Tooltip.Content side="bottom">{label}</Tooltip.Content>
+    <Tooltip.Content side={side}>{label}</Tooltip.Content>
   </Tooltip.Root>
 );
 const isRebuild = (k: Kind) =>
@@ -117,6 +163,10 @@ const isRebuild = (k: Kind) =>
 function StatusBody(p: PreviewConnectionStatusProps & { centered?: boolean; hideFacts?: boolean }) {
   const { centered, hideFacts, hidePopoverActions: hideActions } = p;
   const { t } = useTranslation();
+  const [copyFeedback, setCopyFeedback] = useState<{
+    diag: string;
+    status: 'copied' | 'failed';
+  } | null>(null);
   const kind = resolveKind(p);
   const danger = kind === 'failed' || kind === 'unavailable';
   const [, titleFb, defFb] = CFG[kind] as Entry;
@@ -136,6 +186,24 @@ function StatusBody(p: PreviewConnectionStatusProps & { centered?: boolean; hide
           ? ['localUnavailableDetail', 'Local viewing continues; remote sharing is unavailable.']
           : [defKey, defFb];
   const diag = getPreviewDiagnostic(p);
+  useEffect(() => {
+    if (copyFeedback?.status !== 'copied') return undefined;
+    const timer = setTimeout(() => setCopyFeedback(null), COPIED_RESET_MS);
+    return () => clearTimeout(timer);
+  }, [copyFeedback]);
+  const copyStatus = copyFeedback && copyFeedback.diag === diag ? copyFeedback.status : 'idle';
+  const copiedLabel = t('common.copied', 'Copied');
+  const copyErrorLabel = t('sessions.browser.connection.copyError', 'Copy error');
+  const copyFailedLabel = t('sessions.browser.connection.copyErrorFailed', 'Failed to copy error');
+  const copyLabel = copyStatus === 'copied' ? copiedLabel : copyErrorLabel;
+  const handleCopyDiag = () => {
+    if (!diag) return;
+    const text = diag;
+    void writeTextToClipboard(text).then((ok) => {
+      setCopyFeedback({ diag: text, status: ok ? 'copied' : 'failed' });
+      if (!ok) toast.error(copyFailedLabel);
+    });
+  };
   const facts: string[] = [];
   if (!hideFacts) {
     if (p.remoteMachineName) {
@@ -187,7 +255,47 @@ function StatusBody(p: PreviewConnectionStatusProps & { centered?: boolean; hide
           <p {...stylex.props(s.t11, s.detail)}>{t(`sessions.browser.connection.${dKey}`, dFb)}</p>
         </div>
       </div>
-      {diag && <p {...stylex.props(s.full, s.t11, s.dBg, s.dFg, s.diag, s.dPad)}>{diag}</p>}
+      {diag && (
+        <>
+          <div {...stylex.props(s.full, s.dBg, s.dFg, s.diag)}>
+            <p
+              data-text-selectable
+              data-testid="preview-diagnostic-text"
+              {...stylex.props(s.t11, s.diagText)}
+            >
+              {diag}
+            </p>
+            <Tip
+              label={copyLabel}
+              side="top"
+              render={
+                <Button
+                  {...IB}
+                  tone={copyStatus === 'copied' ? 'neutral' : 'destructive'}
+                  data-testid="preview-diagnostic-copy"
+                  data-copied={copyStatus === 'copied' ? 'true' : undefined}
+                  aria-label={copyLabel}
+                  onClick={handleCopyDiag}
+                >
+                  {copyStatus === 'copied' ? (
+                    <Check {...stylex.props(s.copyIcon, s.copySuccess)} aria-hidden />
+                  ) : (
+                    <Copy {...stylex.props(s.copyIcon)} aria-hidden />
+                  )}
+                </Button>
+              }
+            />
+          </div>
+          <span role="status" aria-live="polite" {...stylex.props(s.srOnly)}>
+            {copyStatus === 'copied' ? copiedLabel : ''}
+          </span>
+          {copyStatus === 'failed' && (
+            <p role="status" {...stylex.props(s.full, s.t11, s.dFg, s.copyErr)}>
+              {copyFailedLabel}
+            </p>
+          )}
+        </>
+      )}
       {facts.length > 0 && (
         <ul {...stylex.props(s.full, s.div, s.divC, s.t11, s.facts)}>
           {facts.map((f, i) => (

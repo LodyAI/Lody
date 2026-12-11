@@ -24,7 +24,9 @@ Translation: current
 
 将卡片放入 `composerNotice` 会挤占运行阻塞提示（额度上限、E2EE 恢复、MCP 异常、Pi 迁移）的专属区域，并压缩 `useLandingRoom` 留给 `HomeDashboard` 的行数；塞入 `NowBoard` 或 `WeekBento` 则会破坏工作区指标面板的列高预算，且在面板默认折叠（`lody:homeBoard`）时不可见；而在中等宽度下动态抬高到 `ChatComposer` 上方的做法在视觉审阅中因下方悬空留白怪异而被否决。
 
-因此，`WebChatLandingScreen` 将 `cornerAccessory` 以固定的 `position: absolute; right: 16px; bottom: 16px` 挂载在 `FocusScope` 之外（确保 `useChatLandingKeyboardNav` 方向键导航始终留在输入区控件内）。`296px` 宽的卡片从内容区宽度 `1420px`（`768 + 2 * (296 + 16 + 14)`）起可留出完整间距停靠在居中 `48rem`（`768px`）输入框右侧的右下角；窄于该宽度（`@container (max-width: 1420px)`）或开启全宽对话模式（`conversationWideModeAtom`）时直接通过 CSS 隐藏，既绝不跳到输入框上方，也绝不遮挡发送按钮。
+因此，`WebChatLandingScreen` 将 `cornerAccessory` 以固定的 `position: absolute; right: 16px; bottom: 16px` 挂载在 `FocusScope` 之外（确保 `useChatLandingKeyboardNav` 方向键导航始终留在输入区控件内）。`296px` 宽的卡片要在居中 `48rem`（`768px`）输入框右侧留出完整间距，需要内容区宽度达到 `1420px`（`768 + 2 * (296 + 16 + 14)`）。最初按这个宽度阈值隐藏卡片，但内容区宽度是扣除侧边栏后的剩余宽度，笔记本上除非关闭侧边栏，卡片几乎永远不会出现——恰恰对星标卡片的目标受众不可见。单纯放宽阈值也不可行：实测真实 composer 几何后发现，任何横向侵入都会落在输入框底栏控件上（发送按钮距输入框右缘仅约 30px），即遮挡输入框不可接受，而遮挡无交互的舞台区可以接受。
+
+因此 `useLandingCornerSlotPlacement`（`packages/components/src/components/chat/use-landing-corner-slot.ts`）用 `ResizeObserver` 测量实际渲染的 composer 盒（`[data-lody-composer-box]`）与卡片槽位。当右下角停靠位置会与 composer 横向重叠时，卡片上浮进入 composer 上方的空白垂直边距（`bottom = 面板高度 - composer 顶边 + 16px`），悬浮在无交互内容的舞台侧；宽面板保持贴底的停靠位置；高度不足以容纳上浮卡片的面板回退为隐藏（`GitHubStarCardHost` 的曝光停留检查已将空 client rects 视为未曝光）。CSS 容器查询仍在面板窄于 `1024px` 时让出槽位（上浮位置也会挤压输入框列），全宽对话模式（`conversationWideModeAtom`）照旧隐藏。
 
 ### 免打扰触发与退场策略
 

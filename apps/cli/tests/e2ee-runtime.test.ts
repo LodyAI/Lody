@@ -3022,6 +3022,9 @@ describe('machine E2EE local runtime', () => {
     const metaJoinOutcome = Promise.withResolvers<{ ok: boolean; token: string | undefined }>();
     const wsAuthTokens: string[] = [];
     const rejectedJoins: Array<{ stream: string; token: string | undefined }> = [];
+    const httpPutStreams: string[] = [];
+    const rpcJoinFrames: Array<Extract<ReturnType<typeof decodeClientFrame>, { type: 'join' }>> =
+      [];
 
     const httpServer = createServer((req, res) => {
       const url = new URL(req.url ?? '/', 'http://127.0.0.1');
@@ -3050,6 +3053,7 @@ describe('machine E2EE local runtime', () => {
         return;
       }
       if (req.method === 'PUT') {
+        httpPutStreams.push(stream);
         res.writeHead(201, {
           'Content-Type': req.headers['content-type'] ?? 'application/octet-stream',
           'Stream-Next-Offset': '00000000000000000000',
@@ -3145,7 +3149,10 @@ describe('machine E2EE local runtime', () => {
               true
             )
           );
-          if (frame.stream.startsWith(rpcPrefix)) rpcJoined.resolve();
+          if (frame.stream.startsWith(rpcPrefix)) {
+            rpcJoinFrames.push(frame);
+            rpcJoined.resolve();
+          }
           if (frame.stream === `${bucketId}/${workspaceId}:meta`)
             metaJoinOutcome.resolve({ ok: true, token: socketToken });
           return;
@@ -3329,6 +3336,13 @@ describe('machine E2EE local runtime', () => {
 
       const outcome = await metaJoinOutcome.promise;
       expect(rejectedJoins).toEqual([]);
+      expect(httpPutStreams.filter((stream) => stream.startsWith(rpcPrefix))).toEqual([]);
+      expect(rpcJoinFrames).toHaveLength(1);
+      expect(rpcJoinFrames[0]).toMatchObject({
+        createIfNotFound: true,
+        contentType: 'application/json',
+        ttlSeconds: 86400n,
+      });
       expect(outcome).toEqual({ ok: true, token: 'full-content-token' });
       expect(wsAuthTokens).toEqual(['rpc-only-token', 'full-content-token']);
     } finally {

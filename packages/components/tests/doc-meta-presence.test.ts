@@ -1,7 +1,9 @@
 import { createStore } from 'jotai';
 import { describe, expect, it } from 'vitest';
 import {
+  getLodyDesktopForegroundPresenceKey,
   getLodyMachinePresenceKey,
+  getLodySessionViewingPresenceKey,
   getLodySessionPresenceKey,
   LODY_PRESENCE_TTL_MS,
   getMachineRoomId,
@@ -39,6 +41,7 @@ import {
   presumedOnlineMachineIdsAtom,
   realOnlineMachineIdsAtom,
   sessionLiveStatusAtomFamily,
+  sessionLiveStatusesAtom,
   setLodyPresenceNowMsAtom,
   setLodyPresenceStatesAtom,
   wakingCloudMachineIdsAtom,
@@ -159,6 +162,79 @@ describe('doc meta presence overlay', () => {
     store.set(setLodyPresenceNowMsAtom, now + LODY_PRESENCE_TTL_MS + 1);
 
     expect(store.get(sessionLiveStatusAtomFamily(sessionId))).toBeNull();
+  });
+});
+
+describe('workspace live session statuses', () => {
+  const machineId = 'statuses-machine' as MachineId;
+  const sessionId = 'statuses-session' as SessionId;
+  const instanceId = 'statuses-instance' as LodyPresenceInstanceId;
+  const snapshot = (
+    updatedAt: number,
+    status: { type: 'running' } | { type: 'requestPermission' }
+  ) => ({
+    [getLodyMachinePresenceKey(machineId, instanceId)]: {
+      kind: 'machine' as const,
+      machineId,
+      instanceId,
+      updatedAt,
+    },
+    [getLodySessionPresenceKey(sessionId, instanceId)]: {
+      kind: 'session' as const,
+      sessionId,
+      machineId,
+      instanceId,
+      status,
+      updatedAt,
+    },
+    [getLodySessionViewingPresenceKey('user-1', instanceId)]: {
+      kind: 'session-viewing' as const,
+      userId: 'user-1',
+      instanceId,
+      sessionId,
+      since: updatedAt,
+      updatedAt,
+    },
+  });
+
+  it('notifies subscribers only when a session status changes, not on heartbeats', () => {
+    const store = createStore();
+    const now = getServerNow();
+    store.set(setLodyPresenceStatesAtom, snapshot(now, { type: 'running' }));
+    const initial = store.get(sessionLiveStatusesAtom);
+    expect(initial.get(sessionId)).toEqual({ type: 'running' });
+
+    let rawNotifications = 0;
+    let statusNotifications = 0;
+    store.sub(lodyPresenceStatesAtom, () => rawNotifications++);
+    store.sub(sessionLiveStatusesAtom, () => statusNotifications++);
+
+    // Heartbeats, a viewer re-assert and a desktop-foreground entry: no status changes.
+    store.set(setLodyPresenceStatesAtom, snapshot(now + 1_000, { type: 'running' }));
+    store.set(setLodyPresenceStatesAtom, {
+      ...snapshot(now + 2_000, { type: 'running' }),
+      [getLodyDesktopForegroundPresenceKey('user-1', instanceId)]: {
+        kind: 'desktop-foreground',
+        userId: 'user-1',
+        instanceId,
+        updatedAt: now + 2_000,
+      },
+    });
+    store.set(setLodyPresenceNowMsAtom, now + 3_000);
+
+    expect(rawNotifications).toBe(2);
+    expect(statusNotifications).toBe(0);
+    expect(store.get(sessionLiveStatusesAtom)).toBe(initial);
+
+    store.set(setLodyPresenceStatesAtom, snapshot(now + 4_000, { type: 'requestPermission' }));
+    expect(statusNotifications).toBe(1);
+    expect(store.get(sessionLiveStatusesAtom).get(sessionId)).toEqual({
+      type: 'requestPermission',
+    });
+
+    store.set(setLodyPresenceNowMsAtom, now + 4_000 + LODY_PRESENCE_TTL_MS + 1);
+    expect(statusNotifications).toBe(2);
+    expect(store.get(sessionLiveStatusesAtom).has(sessionId)).toBe(false);
   });
 });
 

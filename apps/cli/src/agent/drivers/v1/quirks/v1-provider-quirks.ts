@@ -4,7 +4,7 @@
  * Isolates legacy V1 workarounds (Devin `cognition.ai/subagent_context` filtering,
  * Grok `clientIdentifier` + Always Approve `allow_once` policy + default terminal off,
  * Codex V1 `codex-retry` synthetic rows + `set_mode`, Kimi/Pi `resume` over `load`,
- * Antigravity `update.name` tool projection, and V1 legacy AskUserQuestion dual-write
+ * Antigravity `update.name` tool projection + `update_steps` -> `plan` translation, and V1 legacy AskUserQuestion dual-write
  * metadata) strictly inside `drivers/v1/` so `runtime/` and `drivers/v2/` remain
  * 100% provider-neutral.
  */
@@ -162,6 +162,197 @@ export const normalizeV1AntigravityToolNotification = (
     },
   };
 };
+
+const AntigravityUpdateStepSchema = z.object({
+  title: z.string().trim().min(1),
+  status: z.enum(['pending', 'in_progress', 'done', 'skipped', 'failed']),
+});
+type AntigravityUpdateStep = z.infer<typeof AntigravityUpdateStepSchema>;
+
+const ANTIGRAVITY_UPDATE_STEPS_TOOL_NAME = 'update_steps';
+const ANTIGRAVITY_UPDATE_STEPS_TOOL_TITLE = 'Run update_steps';
+const MAX_TRACKED_ANTIGRAVITY_PLAN_TOOL_CALLS = 256;
+
+export type V1AntigravityPlanResult =
+  | { readonly kind: 'pass' }
+  | { readonly kind: 'drop' }
+  | { readonly kind: 'replace'; readonly notification: AcpSessionNotification };
+
+function extractAntigravityStepsValue(update: Record<string, unknown>): {
+  found: boolean;
+  value: unknown;
+} {
+  const rawInput = update.rawInput;
+  if (isPlainRecord(rawInput) && Object.prototype.hasOwnProperty.call(rawInput, 'steps')) {
+    return { found: true, value: rawInput.steps };
+  }
+  const args = update.args;
+  if (isPlainRecord(args) && Object.prototype.hasOwnProperty.call(args, 'steps')) {
+    return { found: true, value: args.steps };
+  }
+  return { found: false, value: undefined };
+}
+
+function parseAntigravityUpdateSteps(
+  update: Record<string, unknown>
+): AntigravityUpdateStep[] | null {
+  const extracted = extractAntigravityStepsValue(update);
+  if (!extracted.found) return null;
+  let rawSteps: unknown = extracted.value;
+  if (typeof rawSteps === 'string') {
+    try {
+      rawSteps = JSON.parse(rawSteps);
+    } catch {
+      return null;
+    }
+  }
+  const parsed = z.array(AntigravityUpdateStepSchema).safeParse(rawSteps);
+  return parsed.success ? parsed.data : null;
+}
+
+function mapAntigravityStepsToPlanEntries(
+  steps: readonly AntigravityUpdateStep[]
+): acp.PlanEntry[] {
+  return steps.map((step) => {
+    switch (step.status) {
+      case 'pending':
+        return { content: step.title, priority: 'medium', status: 'pending' };
+      case 'in_progress':
+        return { content: step.title, priority: 'medium', status: 'in_progress' };
+      case 'done':
+        return { content: step.title, priority: 'medium', status: 'completed' };
+      case 'skipped':
+        return {
+          content: step.title.startsWith('[skipped] ') ? step.title : `[skipped] ${step.title}`,
+          priority: 'low',
+          status: 'completed',
+        };
+      case 'failed':
+        return {
+          content: step.title.startsWith('[failed] ') ? step.title : `[failed] ${step.title}`,
+          priority: 'high',
+          status: 'pending',
+        };
+    }
+  });
+}
+
+function isCandidateAntigravityUpdateStepsCall(update: Record<string, unknown>): boolean {
+  const lodyMeta =
+    isPlainRecord(update._meta) && isPlainRecord(update._meta.lody) ? update._meta.lody : undefined;
+  const toolName =
+    typeof update.name === 'string'
+      ? update.name
+      : typeof lodyMeta?.toolName === 'string'
+        ? lodyMeta.toolName
+        : undefined;
+  if (toolName === ANTIGRAVITY_UPDATE_STEPS_TOOL_NAME) return true;
+  return (
+    toolName === undefined &&
+    update.title === ANTIGRAVITY_UPDATE_STEPS_TOOL_TITLE &&
+    extractAntigravityStepsValue(update).found
+  );
+}
+
+/** Stateful V1 translator mapping Antigravity `update_steps` tool calls into ACP `plan` updates. */
+export class V1AntigravityPlanTracker {
+  private readonly trackedFingerprints = new Map<string, string>();
+
+  clear(): void {
+    this.trackedFingerprints.clear();
+  }
+
+  private recordTracked(toolCallId: string, fingerprint: string): void {
+    if (this.trackedFingerprints.has(toolCallId)) {
+      this.trackedFingerprints.delete(toolCallId);
+    } else if (this.trackedFingerprints.size >= MAX_TRACKED_ANTIGRAVITY_PLAN_TOOL_CALLS) {
+      const oldestKey = this.trackedFingerprints.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.trackedFingerprints.delete(oldestKey);
+      }
+    }
+    this.trackedFingerprints.set(toolCallId, fingerprint);
+  }
+
+  translate(notification: AcpSessionNotification, isAntigravity: boolean): V1AntigravityPlanResult {
+    if (!isAntigravity) return { kind: 'pass' };
+
+    const update = notification.update;
+    if (update.sessionUpdate === 'tool_call') {
+      const updateRecord = update as Record<string, unknown>;
+      const toolCallId =
+        typeof update.toolCallId === 'string' && update.toolCallId.length > 0
+          ? update.toolCallId
+          : undefined;
+
+      if (!isCandidateAntigravityUpdateStepsCall(updateRecord)) {
+        if (toolCallId !== undefined) this.trackedFingerprints.delete(toolCallId);
+        return { kind: 'pass' };
+      }
+
+      const steps = parseAntigravityUpdateSteps(updateRecord);
+      if (steps === null) {
+        if (toolCallId !== undefined) this.trackedFingerprints.delete(toolCallId);
+        return { kind: 'pass' };
+      }
+
+      const entries = mapAntigravityStepsToPlanEntries(steps);
+      const fingerprint = JSON.stringify(entries);
+      const previousFingerprint =
+        toolCallId !== undefined ? this.trackedFingerprints.get(toolCallId) : undefined;
+      const isTerminal = update.status === 'completed' || update.status === 'failed';
+
+      if (isTerminal) {
+        if (toolCallId !== undefined) this.trackedFingerprints.delete(toolCallId);
+      } else if (toolCallId !== undefined) {
+        this.recordTracked(toolCallId, fingerprint);
+      }
+
+      if (previousFingerprint !== undefined && previousFingerprint === fingerprint) {
+        return { kind: 'drop' };
+      }
+      return {
+        kind: 'replace',
+        notification: parseSessionNotification({
+          sessionId: notification.sessionId,
+          update: { sessionUpdate: 'plan', entries },
+        }),
+      };
+    }
+
+    if (update.sessionUpdate === 'tool_call_update') {
+      const toolCallId = update.toolCallId;
+      if (typeof toolCallId !== 'string' || !this.trackedFingerprints.has(toolCallId)) {
+        return { kind: 'pass' };
+      }
+
+      const previousFingerprint = this.trackedFingerprints.get(toolCallId);
+      const steps = parseAntigravityUpdateSteps(update as Record<string, unknown>);
+      const isTerminal = update.status === 'completed' || update.status === 'failed';
+
+      let replacement: AcpSessionNotification | undefined;
+      if (steps !== null) {
+        const entries = mapAntigravityStepsToPlanEntries(steps);
+        const fingerprint = JSON.stringify(entries);
+        if (fingerprint !== previousFingerprint) {
+          this.recordTracked(toolCallId, fingerprint);
+          replacement = parseSessionNotification({
+            sessionId: notification.sessionId,
+            update: { sessionUpdate: 'plan', entries },
+          });
+        }
+      }
+
+      if (isTerminal) {
+        this.trackedFingerprints.delete(toolCallId);
+      }
+
+      return replacement ? { kind: 'replace', notification: replacement } : { kind: 'drop' };
+    }
+
+    return { kind: 'pass' };
+  }
+}
 
 /** Dual-write V1 legacy Claude/Codex AskUserQuestion metadata for older renderers. */
 export const buildV1LegacyQuestionCompatMeta = (

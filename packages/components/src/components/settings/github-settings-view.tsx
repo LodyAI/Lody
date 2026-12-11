@@ -29,6 +29,12 @@ const INSTALLATIONS_URL = 'https://github.com/settings/installations';
 const SEARCH_THRESHOLD = 5;
 
 const styles = stylex.create({
+  embedded: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: material.pageGap,
+    minWidth: 0,
+  },
   /** Private is a standing fact about every such row: a quiet glyph, not a pill per row. */
   private: { flexShrink: 0, width: '12px', height: '12px', color: colors.tertiaryLabel },
   /** Who Lody acts as, said in the helper line: the face and the handle. */
@@ -77,10 +83,12 @@ export interface GitHubSettingsViewProps {
   repos: SettingsWorkspaceRepoWithStatus[];
   reposLoading: boolean;
   onToggleRepo: (repoFullName: string, enabled: boolean) => void;
+  /** True when rendered inside the unified Git integrations container (avoids nested container margins). */
+  embedded?: boolean;
 }
 
 /**
- * Settings > Projects > GitHub connection on desktop. Three questions, each answered by the surface
+ * Settings > Git integrations > GitHub on desktop. Three questions, each answered by the surface
  * that owns it: is the App installed and what can it reach (the App row states
  * it), who does Lody act as (the identity row names the account), and which
  * repositories may it use (one card per owner, each counting its own).
@@ -95,6 +103,7 @@ export function GitHubSettingsView({
   repos,
   reposLoading,
   onToggleRepo,
+  embedded = false,
 }: GitHubSettingsViewProps) {
   const { t } = useTranslation();
   const { openSettings } = useOpenSettings();
@@ -132,7 +141,7 @@ export function GitHubSettingsView({
         );
 
   return (
-    <div {...stylex.props(surface.container)}>
+    <div {...stylex.props(embedded ? styles.embedded : surface.container)}>
       {installationNotice}
       <CompactSection>
         <CompactRow

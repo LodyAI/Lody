@@ -5,6 +5,7 @@ import { useMachineFlockAgentConfigsForMachineIds } from '@/hooks/use-machine-fl
 import {
   getAcpCapabilityCacheKey,
   getAcpCapabilityCacheEntryAuthority,
+  isManagedRemoteProject,
   resolveForkableAcpOrigin,
   type MachineViewMeta,
   type MachineId,
@@ -43,7 +44,7 @@ export function useSessionForkCapabilities(
         !target.agentConfigId ||
         !resolveForkableAcpOrigin(target) ||
         !target.project ||
-        (target.project.kind !== 'local' && target.project.kind !== 'github')
+        (target.project.kind !== 'local' && !isManagedRemoteProject(target.project))
       ) {
         return false;
       }

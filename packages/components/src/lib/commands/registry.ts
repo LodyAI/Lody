@@ -1,5 +1,6 @@
 import { canonicalizeBinding } from './key-matcher';
 import { getPlatform, getRuntime } from './platform';
+import { isPreviewFocusCaptured } from './preview-focus-capture';
 import {
   createShortcutUsagePayload,
   type ShortcutUsageAnalyticsHandler,
@@ -381,7 +382,7 @@ class CommandRegistry {
   }
 
   private handleKeyDown(canonical: string, event: KeyboardEvent): void {
-    if (this.paused) return;
+    if (this.paused || isPreviewFocusCaptured()) return;
     if (this.bindings.length === 0) return;
     if (event.defaultPrevented) return;
     // A focused text-editing surface gets the key first. Checked per event

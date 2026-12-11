@@ -96,6 +96,40 @@ pre {
     color: HighlightText;
   }
 
+  ::highlight(lody-quote-target) {
+    background-color: rgba(251, 191, 36, 0.34);
+  }
+  ::highlight(lody-quote-target-fade) {
+    background-color: rgba(251, 191, 36, 0.08);
+  }
+  .dark ::highlight(lody-quote-target) {
+    background-color: rgba(251, 191, 36, 0.28);
+  }
+  .dark ::highlight(lody-quote-target-fade) {
+    background-color: rgba(251, 191, 36, 0.06);
+  }
+  [data-quote-source-highlight='block'] {
+    border-radius: 6px;
+    background-color: rgba(251, 191, 36, 0.22);
+    transition: background-color 600ms ease-out;
+  }
+  [data-quote-source-highlight='block-fade'] {
+    border-radius: 6px;
+    background-color: transparent;
+    transition: background-color 600ms ease-out;
+  }
+  .dark [data-quote-source-highlight='block'] {
+    background-color: rgba(251, 191, 36, 0.18);
+  }
+  [data-share-quote-block] .markdown-renderer > :first-child,
+  [data-quote-fallback-snapshot] .markdown-renderer > :first-child {
+    margin-block-start: 0;
+  }
+  [data-share-quote-block] .markdown-renderer > :last-child,
+  [data-quote-fallback-snapshot] .markdown-renderer > :last-child {
+    margin-block-end: 0;
+  }
+
   /* A link rendered as a reference label (GitHub PR / issue): a link-blue
      tinted chip (no border) instead of the prose underline, so it reads as
      clickable at a glance. The hue is the prose link's (`.text-markdown-link`). Outranks the
@@ -1788,14 +1822,10 @@ pre {
   overflow: hidden;
 }
 
-/* The new-chat page's typed transition (`components/chat/home/home-dashboard.tsx`). Keep
-   the page still while the board, heading and every part of the switch follow one curve.
-   Named snapshots are siblings in the overlay, regardless of DOM nesting or z-index:
-   the pill must be below the segments, and the persistent labels above both. The pill
-   carries an own snapshot only across a board change, when it glides between the
-   segments; appearing or leaving with the fold, it is unnamed and part of its segment's.
-   Segment snapshots hold the changing summaries; clip them to their animated width without
-   stretching their text. Reduced motion never starts a transition. */
+/* The new-chat page's typed transition (`components/chat/home/morph.ts`); the design lives in
+   the home-week-tiles note. Overlay snapshots are siblings regardless of DOM nesting: the pill
+   must paint below the segments and the persistent labels above both. Segment snapshots hold
+   the changing summaries; clip them to their animated width without stretching their text. */
 html:active-view-transition-type(home-board)::view-transition-old(root),
 html:active-view-transition-type(home-board)::view-transition-new(root) {
   animation: none;
@@ -1866,10 +1896,6 @@ html:active-view-transition-type(home-board)::view-transition-new(home-board) {
   animation-timing-function: linear;
 }
 
-/* Where the board comes from (`morph.ts`). The line holds still while a board is open, so the
-   board carries the direction: switching, it drifts toward the segment left behind as the new
-   one arrives from the side of the one pressed. Short drifts, never scaled, on the switch's
-   curve. */
 @keyframes home-board-out-start {
   to {
     opacity: 0;
@@ -1898,10 +1924,9 @@ html:active-view-transition-type(home-board)::view-transition-new(home-board) {
   }
 }
 
-/* Unfolding and folding, the stage re-centres and the heading and the line travel. The board
-   travels with them as one piece, fixed under the line on the same curve, fading in as it rides
-   into place or out as it rides away (`morph.ts` measures the line's travel). Nothing grows,
-   unrolls or is revealed; its group is not clipped, since the picture moves outside its box. */
+/* Unfolding and folding, the board rides with the re-centring line: `morph.ts` measures the
+   line's travel into `--home-line-travel`. The group is not clipped — the picture moves outside
+   its box. */
 @keyframes home-board-ride-in {
   from {
     opacity: 0;

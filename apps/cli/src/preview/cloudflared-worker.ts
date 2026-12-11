@@ -29,6 +29,18 @@ const FLAGS = '--no-autoupdate --output json --metrics 127.0.0.1:0 --protocol ht
 const STOP_POLICY = { graceMs: 3_000, killWaitMs: 5_000 };
 const mkErr = (stage: Stage, m: string, cause?: unknown): WorkerError =>
   Object.assign(new Error(m, { cause }), { name: 'CloudflaredError', stage });
+const sanitizeDiag = (text: string) =>
+  text
+    .replace(/https?:\/\/\S+/g, '[url]')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 300);
+const formatExitDetail = (detail: string) => {
+  if (!detail) return '';
+  if (/\bstatus 429\b|\b429\b.*rate|too many requests/i.test(detail))
+    return `: ${detail} (Cloudflare Quick Tunnel rate-limited; switch exit IP or retry later)`;
+  return `: ${detail}`;
+};
 
 /** Thin process boundary. One owner calls stop and waits for confirmed process exit. */
 export async function startCloudflaredNative(o: {
@@ -70,6 +82,8 @@ export async function startCloudflaredNative(o: {
   let exited = false;
   let exitErr: WorkerError | null = null;
   let lastErr = '';
+  let lastPlainErr = '';
+  const flushers: Array<() => void> = [];
   const terminate = () => (term ??= native.terminate(STOP_POLICY));
   const defer = <T>() => {
     let resolve!: (v: T) => void;
@@ -105,49 +119,68 @@ export async function startCloudflaredNative(o: {
   child.once('close', (code, sig) => {
     exited = true;
     o.signal.removeEventListener('abort', abort);
-    const tail = lastErr ? `: ${lastErr}` : '';
+    for (const flush of flushers) flush();
+    const tail = formatExitDetail(lastErr || lastPlainErr);
     if (!stopping && !exitErr)
       exitErr = mkErr('connection', `cloudflared exited (${sig ?? code ?? 'unknown'})${tail}`);
     fail(exitErr ?? mkErr('start', 'cloudflared stopped before creating a tunnel'));
     closedD.resolve(exitErr);
   });
-  for (const stream of [child.stdout, child.stderr]) {
+  const handleLine = (line: string, isStderr: boolean) => {
+    if (!line.trim()) return;
+    try {
+      const raw: unknown = JSON.parse(line);
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('Bad JSON');
+      const r = raw as Record<string, unknown>;
+      const str = (v: unknown) => v === undefined || typeof v === 'string';
+      if (!str(r.message) || !str(r.level) || !str(r.error)) throw new Error('Bad field');
+      lastPlainErr = '';
+      const message = typeof r.message === 'string' ? r.message : '';
+      const row = message ? /^\|\s+(https:\/\/\S+)\s+\|$/.exec(message.trim()) : null;
+      if (row) {
+        if (!row[1] || !QUICK_ORIGIN.test(row[1]))
+          throw mkErr('start', 'Invalid Quick Tunnel origin');
+        origD.resolve(row[1]);
+      }
+      if (message === 'Registered tunnel connection') regD.resolve();
+      if (r.level === 'error' || r.level === 'fatal') {
+        const msg = [message, r.error].filter(Boolean).join(': ');
+        if (msg) lastErr = sanitizeDiag(msg);
+      }
+    } catch (err) {
+      if (err instanceof SyntaxError) {
+        if (isStderr) lastPlainErr = sanitizeDiag(line);
+      } else {
+        killFail(mkErr('start', 'Invalid cloudflared JSON output', err));
+      }
+    }
+  };
+  for (const [stream, isStderr] of [
+    [child.stdout, false],
+    [child.stderr, true],
+  ] as const) {
     if (!stream) continue;
     let buf = '';
-    stream.setEncoding('utf8').on('data', (chunk: string) => {
-      buf += chunk;
-      if (Buffer.byteLength(buf) > 64 * 1024)
-        return (
-          (buf = ''), killFail(mkErr('start', 'cloudflared log line exceeded its size limit'))
-        );
-      const lines = buf.split('\n');
-      buf = lines.pop() ?? '';
-      for (const line of lines) {
-        if (!line.trim()) continue;
-        try {
-          const raw: unknown = JSON.parse(line);
-          if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('Bad JSON');
-          const r = raw as Record<string, unknown>;
-          const str = (v: unknown) => v === undefined || typeof v === 'string';
-          if (typeof r.message !== 'string' || !str(r.level) || !str(r.error))
-            throw new Error('Bad field');
-          const row = /^\|\s+(https:\/\/\S+)\s+\|$/.exec(r.message.trim());
-          if (row) {
-            if (!row[1] || !QUICK_ORIGIN.test(row[1]))
-              throw mkErr('start', 'Invalid Quick Tunnel origin');
-            origD.resolve(row[1]);
-          }
-          if (r.message === 'Registered tunnel connection') regD.resolve();
-          if (r.level === 'error' || r.level === 'fatal') {
-            const msg = [r.message, r.error].filter(Boolean).join(': ');
-            lastErr = msg.replace(/https?:\/\/\S+/g, '[url]').slice(0, 300);
-          }
-        } catch (err) {
-          if (!(err instanceof SyntaxError))
-            killFail(mkErr('start', 'Invalid cloudflared JSON output', err));
-        }
-      }
-    });
+    const flush = () => {
+      if (!buf.trim()) return;
+      const tail = buf;
+      buf = '';
+      handleLine(tail, isStderr);
+    };
+    flushers.push(flush);
+    stream
+      .setEncoding('utf8')
+      .on('data', (chunk: string) => {
+        buf += chunk;
+        if (Buffer.byteLength(buf) > 64 * 1024)
+          return (
+            (buf = ''), killFail(mkErr('start', 'cloudflared log line exceeded its size limit'))
+          );
+        const lines = buf.split('\n');
+        buf = lines.pop() ?? '';
+        for (const line of lines) handleLine(line, isStderr);
+      })
+      .once('end', flush);
   }
   const tMsg =
     'Timed out creating a Quick Tunnel; check connectivity to Cloudflare and outbound port 7844';
