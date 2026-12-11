@@ -15,6 +15,7 @@ export const NOTIFICATION_RESOURCE = 'notification';
 /** UTF-8 byte caps. Together with the 175-byte frame overhead they keep a sealed
  * notification (base64url) well below the 4096-byte APNs/FCM payload limits. */
 export const MAX_NOTIFICATION_TITLE_BYTES = 240;
+/** UTF-8 byte cap of the notification body; see `MAX_NOTIFICATION_TITLE_BYTES`. */
 export const MAX_NOTIFICATION_BODY_BYTES = 600;
 
 const encoder = new TextEncoder();
@@ -51,6 +52,7 @@ export function encodeNotificationBody(
   );
 }
 
+/** Strict inverse of `encodeNotificationBody`. */
 export function decodeNotificationBody(
   bytes: Uint8Array
 ): Result.Result<NotificationBody, ContentError> {
@@ -155,6 +157,7 @@ export function openNotificationContentWithKey(input: {
   });
 }
 
+/** Seal/open scope for the signed-frame functions: pass as `scope` with `resource` fixed. */
 export const notificationScope = (
   scope: Pick<DocumentScope, 'genesis' | 'epoch'>
 ): DocumentScope => ({
