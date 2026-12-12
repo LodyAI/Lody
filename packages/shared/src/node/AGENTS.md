@@ -142,9 +142,11 @@ Control, probe and Loro data-plane requests require the private daemon token bef
   hide the Settings toggle, and ignore saved opt-ins. Explicit environment variables remain
   available for development and tests. Preserve the stored choice and rollback markers.
 - Never-enabled installations do not launch a host, create its data directory, or register native
-  IPC. A previous native run can launch the host once to write back if the workspace's durable
-  marker still exists. If write-back fails, retain the marker. Neither the daemon nor the
-  renderer opens the old workspace for use before the write-back completes.
+  IPC. While the rollout is paused, cloud workspaces (including encrypted ones) go straight
+  to legacy sync with the switch off. Never probe the native backlog or wait for write-back
+  at startup. Preserve the native store and markers for recovery. Access-loss wipes still apply.
+- Local-only workspaces have no cloud copy. A durable marker requires write-back before the
+  daemon or renderer opens the legacy replica. Retain the marker on failure.
 - Browser code reaches the engine only through the desktop main IPC adapter.
   Keep runtime engine/client and shared Node imports out of browser sources
   (`scripts/check-native-engine-boundary.mjs`).

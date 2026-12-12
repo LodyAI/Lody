@@ -2386,7 +2386,7 @@ describe('Slice 3 zero-mock integration (real LoroDocumentManager + real Session
     await boundMgr.cleanUp({ fast: true, preserveSessionStatus: true });
     fakeEncWorkspace.detachNativeEngine();
 
-    // 6. Switching native mode off on wsEnc runs writeBackNativeWorkspaceMeta
+    // 6. Switching native mode off on wsEnc preserves native recovery state
     // without closing the shared RepoClient held by siblingMgr.
     const prevSwitch = process.env.LODY_NATIVE_WORKSPACE_META;
     process.env.LODY_NATIVE_WORKSPACE_META = '0';
@@ -2396,6 +2396,8 @@ describe('Slice 3 zero-mock integration (real LoroDocumentManager + real Session
         localMachineId: 'machine-defer' as MachineId,
         encryptedWorkspace: fakeEncWorkspace as never,
       });
+      expect(switchedOffMgr.repo.metadataMode).toBe('legacy');
+      expect(existsSync(join(encRepoDir, 'native-meta-published'))).toBe(true);
       await switchedOffMgr.cleanUp({ fast: true, preserveSessionStatus: true });
     } finally {
       process.env.LODY_NATIVE_WORKSPACE_META = prevSwitch;
