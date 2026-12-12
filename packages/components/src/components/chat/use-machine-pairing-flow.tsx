@@ -236,6 +236,33 @@ export function useMachinePairingEntry(): MachinePairingEntry {
 }
 
 /**
+ * Selects the machine a pairing request registered, once, in a surface that
+ * was open while it connected. A request that had already registered when the
+ * surface mounted belongs to an earlier choice: re-selecting it would override
+ * whatever the user picked since and drop that draft's project.
+ */
+export function usePairedMachineAutoSelect(
+  entry: Pick<MachinePairingEntry, 'requestId' | 'status' | 'pairedMachineId'>,
+  isSelectable: (machineId: MachineId) => boolean,
+  select: (machineId: MachineId) => void
+): void {
+  const { requestId, status, pairedMachineId } = entry;
+  const handledRequestIdRef = useRef(status === 'registered' ? requestId : null);
+  useEffect(() => {
+    if (
+      !requestId ||
+      !pairedMachineId ||
+      status !== 'registered' ||
+      handledRequestIdRef.current === requestId ||
+      !isSelectable(pairedMachineId)
+    )
+      return;
+    handledRequestIdRef.current = requestId;
+    select(pairedMachineId);
+  }, [isSelectable, pairedMachineId, requestId, select, status]);
+}
+
+/**
  * Workspace-singleton owner of the Connect machine flow, mounted once in
  * `AuthenticatedWorkspaceContent`: it watches the open request, raises the
  * connected toast after the dialog is closed, and renders the dialog. It is a

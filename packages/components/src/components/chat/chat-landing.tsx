@@ -582,7 +582,7 @@ import {
 import { resolvePermissionModeFace } from '@/lib/permission-mode-face';
 import { SessionUsagePopover } from '@/components/sessions/session-usage-popover';
 import { useArchiveSessionWithConfirmation } from '@/components/sessions/session-sub-conversation-confirmation';
-import { useMachinePairingEntry } from './use-machine-pairing-flow';
+import { useMachinePairingEntry, usePairedMachineAutoSelect } from './use-machine-pairing-flow';
 import {
   DATE_BUCKET_THIS_MONTH,
   DATE_BUCKET_THIS_WEEK,
@@ -1000,7 +1000,6 @@ function WorkspaceChatLanding({
   );
   const numberFormatter = useMemo(() => new Intl.NumberFormat(intlLocale), [intlLocale]);
   const authToken = useAtomValue(authTokenAtom);
-  const machinePairingSelectedRef = useRef<string | null>(null);
   const pendingCloudMachineSelectRef = useRef<MachineId | null>(null);
   const {
     machines: cloudMachines,
@@ -2628,14 +2627,12 @@ function WorkspaceChatLanding({
     handleMachineChange(projectGroupPinnedMachineId as MachineId);
   }, [handleMachineChange, machines, projectGroupPinnedMachineId, selectedMachineId]);
 
+  const machinePairing = useMachinePairingEntry();
   const {
     unavailableReason: machinePairingUnavailableReason,
     open: openMachinePairing,
-    requestId: machinePairingRequestId,
-    status: machinePairingStatus,
-    pairedMachineId,
     provisionedCloudMachine,
-  } = useMachinePairingEntry();
+  } = machinePairing;
   const handleAddMachine = useCallback(() => openMachinePairing(), [openMachinePairing]);
   const handledCloudProvisionSeqRef = useRef(provisionedCloudMachine?.seq ?? 0);
   useEffect(() => {
@@ -2659,25 +2656,11 @@ function WorkspaceChatLanding({
     }
   }, [cloudMachinesById, handleMachineChange, machines, provisionedCloudMachine]);
 
-  useEffect(() => {
-    if (
-      !machinePairingRequestId ||
-      !pairedMachineId ||
-      machinePairingStatus !== 'registered' ||
-      !machines.has(pairedMachineId) ||
-      machinePairingSelectedRef.current === machinePairingRequestId
-    ) {
-      return;
-    }
-    machinePairingSelectedRef.current = machinePairingRequestId;
-    handleMachineChange(pairedMachineId);
-  }, [
-    handleMachineChange,
-    machinePairingRequestId,
-    machinePairingStatus,
-    machines,
-    pairedMachineId,
-  ]);
+  const isPairedMachineSelectable = useCallback(
+    (machineId: MachineId) => machines.has(machineId),
+    [machines]
+  );
+  usePairedMachineAutoSelect(machinePairing, isPairedMachineSelectable, handleMachineChange);
 
   useEffect(() => {
     const pendingId = pendingCloudMachineSelectRef.current;

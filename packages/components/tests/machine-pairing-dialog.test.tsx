@@ -15,6 +15,7 @@ vi.mock('@/hooks/use-convex-error-message', () => ({
 const flow = vi.hoisted(() => ({
   workspaceId: 'ws-pairing',
   toasts: [] as string[],
+  selected: [] as string[],
 }));
 vi.mock('@/lib/toast', () => ({
   toast: {
@@ -55,6 +56,7 @@ import {
 import {
   MachinePairingHost,
   useMachinePairingEntry,
+  usePairedMachineAutoSelect,
 } from '../src/components/chat/use-machine-pairing-flow';
 import { AddMachineButton } from '../src/components/settings/add-machine-button';
 import { authTokenAtom } from '../src/atoms/runtime';
@@ -508,9 +510,15 @@ describe('Add machine flow shared by Settings and the new-chat machine menu', ()
     );
   }
 
-  /** The new-chat machine menu's entry and the auto-select inputs it reads. */
+  const selectableMachine = () => true;
+  const selectMachine = (machineId: string) => {
+    flow.selected.push(machineId);
+  };
+
+  /** The new-chat machine menu's entry and its auto-select of a paired machine. */
   function LandingEntry() {
     const entry = useMachinePairingEntry();
+    usePairedMachineAutoSelect(entry, selectableMachine, selectMachine);
     return (
       <button
         type="button"
@@ -527,15 +535,16 @@ describe('Add machine flow shared by Settings and the new-chat machine menu', ()
 
   const render = async ({
     settingsOpen = true,
+    landingOpen = true,
     platform = platformWith(),
-  }: { settingsOpen?: boolean; platform?: PlatformProvider } = {}) =>
+  }: { settingsOpen?: boolean; landingOpen?: boolean; platform?: PlatformProvider } = {}) =>
     act(async () =>
       root.render(
         <PlatformContext.Provider value={platform}>
           <Provider store={store}>
             <MachinePairingHost />
             {settingsOpen ? <SettingsEntry /> : null}
-            <LandingEntry />
+            {landingOpen ? <LandingEntry /> : null}
           </Provider>
         </PlatformContext.Provider>
       )
@@ -560,6 +569,7 @@ describe('Add machine flow shared by Settings and the new-chat machine menu', ()
     server = new Map();
     created = [];
     flow.toasts = [];
+    flow.selected = [];
     flow.workspaceId = 'ws-pairing';
     store = createStore();
     store.set(authTokenAtom, 'synthetic-session');
@@ -616,10 +626,41 @@ describe('Add machine flow shared by Settings and the new-chat machine menu', ()
     expect(flow.toasts).toEqual(['build-box connected successfully.']);
     expect(landing().dataset.status).toBe('registered');
     expect(landing().dataset.paired).toBe('m-1');
+    expect(flow.selected).toEqual(['m-1']);
 
     await render();
     await render({ settingsOpen: false });
     expect(flow.toasts).toHaveLength(1);
+    expect(flow.selected).toEqual(['m-1']);
+  });
+
+  it('leaves a later new chat on the machine the user picked after a registration', async () => {
+    await render();
+    await act(async () => settingsAddMachine().click());
+    server.set('req-1', { status: 'registered', machineId: 'm-1', machineName: 'build-box' });
+    await render();
+    expect(flow.selected).toEqual(['m-1']);
+    await closeDialog();
+
+    // The user leaves new chat (picking another machine's project there), then comes back.
+    await render({ landingOpen: false });
+    await render();
+    await render({ landingOpen: false });
+    await render();
+    expect(landing().dataset.status).toBe('registered');
+    expect(flow.selected).toEqual(['m-1']);
+  });
+
+  it('does not select a machine that registered while no new chat was open', async () => {
+    await render({ landingOpen: false });
+    await act(async () => settingsAddMachine().click());
+    await closeDialog();
+    server.set('req-1', { status: 'registered', machineId: 'm-1', machineName: 'build-box' });
+    await render({ landingOpen: false });
+    expect(flow.toasts).toEqual(['build-box connected successfully.']);
+
+    await render();
+    expect(flow.selected).toEqual([]);
   });
 
   it('gives a fresh one-time command for the next machine once one has connected', async () => {
