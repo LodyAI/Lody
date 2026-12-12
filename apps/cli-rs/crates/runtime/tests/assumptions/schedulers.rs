@@ -200,6 +200,7 @@ impl AutomationStorePort for MemoryAutomationStore {
             invocation_id: None,
             reads: None,
             evidence: None,
+            extra: std::collections::BTreeMap::new(),
         };
         g.insert(id, rec.clone());
         Ok(rec)
@@ -248,6 +249,7 @@ impl AutomationStorePort for MemoryAutomationStore {
             invocation_id: None,
             reads: None,
             evidence: None,
+            extra: std::collections::BTreeMap::new(),
         };
         g.insert(id, rec.clone());
         Ok(rec)
@@ -413,6 +415,7 @@ impl AutomationStorePort for MemoryAutomationStore {
             prepared: None,
             created_at: comp.now_ms,
             updated_at: comp.now_ms,
+            extra: std::collections::BTreeMap::new(),
         };
         self.receipts.lock().unwrap().insert(rcpt_id, rcpt.clone());
         Ok(Some(rcpt))
@@ -2261,7 +2264,31 @@ async fn automation_runner_reads_ts_checkpoints_and_prevents_duplicate_dispatch(
 
     // Seed a TS-shaped `external_event` receipt (resumeText in event.data only) +
     // TS `queued` receipt whose turn is ALREADY durable/finished in history +
-    // `cancelling` (`guard:slot_superseded`) receipt + `session.archive` receipt.
+    // `cancelling` (`guard:slot_superseded`) receipt + `session.archive` receipt +
+    // missing-session receipt + archived-session receipt (must transition to `failed`, never `dropped`).
+    let archived_sid = SessionId("00000000-0000-4000-8000-000000000802".to_string());
+    engine
+        .upsert_session_meta(&SessionMetaSnapshot {
+            workspace_id: ws.clone(),
+            session_id: archived_sid.clone(),
+            root_session_id: archived_sid.clone(),
+            owner_user_id: uid.clone(),
+            owner_machine_id: mid.clone(),
+            deleted: false,
+            local_project_id: None,
+            base_branch: None,
+            title: None,
+            status: SessionRunStatus::Archived,
+            queue_paused: false,
+            queued_count: 0,
+            agent_config_id: Some("codex".to_string()),
+            agent_config_fingerprint: None,
+            latest_user_msg_id: None,
+            last_handled_user_msg_id: None,
+            linked_pull_requests: vec![],
+        })
+        .unwrap();
+
     let dup_turn_id = TurnId("turn_ts_already_done".to_string());
     history
         .upsert_turn_record(
@@ -2279,7 +2306,7 @@ async fn automation_runner_reads_ts_checkpoints_and_prevents_duplicate_dispatch(
 
     {
         let mut guard = auto_store.receipts.lock().unwrap();
-        for (id, state, reason, action_kind, resume_text, turn_id) in [
+        for (id, state, reason, action_kind, resume_text, turn_id, target_session_opt) in [
             (
                 "rcpt_ts_external_event",
                 AutomationReceiptState::Accepted,
@@ -2287,6 +2314,7 @@ async fn automation_runner_reads_ts_checkpoints_and_prevents_duplicate_dispatch(
                 "agent.invoke",
                 "resumed from ts event.data",
                 "turn_ts_external_1",
+                Some(sid.clone()),
             ),
             (
                 "rcpt_already_in_history",
@@ -2295,6 +2323,7 @@ async fn automation_runner_reads_ts_checkpoints_and_prevents_duplicate_dispatch(
                 "agent.invoke",
                 "should not duplicate",
                 dup_turn_id.0.as_str(),
+                Some(sid.clone()),
             ),
             (
                 "rcpt_cancelling",
@@ -2303,6 +2332,7 @@ async fn automation_runner_reads_ts_checkpoints_and_prevents_duplicate_dispatch(
                 "agent.invoke",
                 "should not dispatch superseded",
                 "turn_superseded_1",
+                Some(sid.clone()),
             ),
             (
                 "rcpt_non_invoke",
@@ -2311,6 +2341,25 @@ async fn automation_runner_reads_ts_checkpoints_and_prevents_duplicate_dispatch(
                 "session.archive",
                 "unused",
                 "turn_archive_1",
+                Some(sid.clone()),
+            ),
+            (
+                "rcpt_missing_session",
+                AutomationReceiptState::Accepted,
+                None,
+                "agent.invoke",
+                "unused",
+                "turn_missing_1",
+                None,
+            ),
+            (
+                "rcpt_archived_target",
+                AutomationReceiptState::Accepted,
+                None,
+                "agent.invoke",
+                "unused",
+                "turn_archived_1",
+                Some(archived_sid.clone()),
             ),
         ] {
             guard.insert(
@@ -2339,12 +2388,12 @@ async fn automation_runner_reads_ts_checkpoints_and_prevents_duplicate_dispatch(
                         "action": {
                             "kind": action_kind,
                             "parameters": {
-                                "target": { "kind": "existing", "sessionId": sid.0, "onUnavailable": "blocked" },
+                                "target": { "kind": "existing", "sessionId": target_session_opt.as_ref().unwrap_or(&sid).0, "onUnavailable": "blocked" },
                                 "input": { "kind": "external_event", "ref": "w_1" }
                             }
                         }
                     }),
-                    session_id: Some(sid.clone()),
+                    session_id: target_session_opt,
                     turn_id: Some(TurnId(turn_id.to_string())),
                     attempts: 1,
                     retry_at: Some(0),
@@ -2352,6 +2401,7 @@ async fn automation_runner_reads_ts_checkpoints_and_prevents_duplicate_dispatch(
                     prepared: None,
                     created_at: now_ms - 1_000,
                     updated_at: now_ms - 1_000,
+                    extra: std::collections::BTreeMap::new(),
                 },
             );
         }
@@ -2428,11 +2478,90 @@ async fn automation_runner_reads_ts_checkpoints_and_prevents_duplicate_dispatch(
 
     let checked_wait = auto_store.get_wait(&scope, &w_check.id).unwrap().unwrap();
     assert_eq!(checked_wait.state, AutomationWaitState::Matched);
+    let matched_rcpt_id = checked_wait.invocation_id.as_deref().unwrap().to_string();
     let matched_rcpt = auto_store
-        .get_receipt(&scope, checked_wait.invocation_id.as_deref().unwrap())
+        .get_receipt(&scope, &matched_rcpt_id)
         .unwrap()
         .unwrap();
-    assert_eq!(matched_rcpt.state, AutomationReceiptState::Completed);
+    assert_eq!(
+        matched_rcpt.state,
+        AutomationReceiptState::Queued,
+        "enqueued turn must stay `queued` until turn execution settles"
+    );
+    assert_eq!(matched_rcpt.retry_at, Some(now_ms + 5_000));
+
+    let missing_rcpt = auto_store
+        .get_receipt(&scope, "rcpt_missing_session")
+        .unwrap()
+        .unwrap();
+    assert_eq!(missing_rcpt.state, AutomationReceiptState::Failed);
+    assert_eq!(
+        missing_rcpt.reason.as_deref(),
+        Some("missing_target_session")
+    );
+
+    let archived_rcpt = auto_store
+        .get_receipt(&scope, "rcpt_archived_target")
+        .unwrap()
+        .unwrap();
+    assert_eq!(archived_rcpt.state, AutomationReceiptState::Failed);
+    assert_eq!(archived_rcpt.reason.as_deref(), Some("target_archived"));
+
+    // Tick while turn is still active (outcome: None): must stay in-flight (`Running`), never re-admit.
+    runtime
+        .execute_async(
+            &host_caller,
+            AppCommand::TickWorkspaceSchedulers {
+                workspace_id: ws.clone(),
+                now_ms: Some(now_ms + 5_000),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(inbox.admitted_log.lock().unwrap().len(), 2);
+    assert_eq!(
+        auto_store
+            .get_receipt(&scope, &matched_rcpt_id)
+            .unwrap()
+            .unwrap()
+            .state,
+        AutomationReceiptState::Running
+    );
+
+    // Once inbox/history report the turn finished, next reconcile settles the receipt to TS-valid `Settled`.
+    let matched_turn_id = matched_rcpt.turn_id.clone().unwrap();
+    inbox
+        .update_submission_stage(&ws, &sid, &matched_turn_id, SubmissionStage::Settled)
+        .unwrap();
+    history
+        .upsert_turn_record(
+            &ws,
+            &sid,
+            &HistoryTurnRecord {
+                turn_id: matched_turn_id,
+                author_user_id: Some(uid.clone()),
+                user_prompt: "ts checkpoint green".to_string(),
+                assistant_blocks: vec![],
+                outcome: Some(TurnTerminalOutcome::Finished),
+            },
+        )
+        .unwrap();
+    runtime
+        .execute_async(
+            &host_caller,
+            AppCommand::TickWorkspaceSchedulers {
+                workspace_id: ws.clone(),
+                now_ms: Some(now_ms + 10_000),
+            },
+        )
+        .await
+        .unwrap();
+    let settled_rcpt = auto_store
+        .get_receipt(&scope, &matched_rcpt_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(settled_rcpt.state, AutomationReceiptState::Settled);
+    assert_eq!(settled_rcpt.retry_at, None);
 
     assert_eq!(
         auto_store

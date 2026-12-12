@@ -1026,6 +1026,7 @@ impl AutomationStorePort for SqliteAutomationStore {
             invocation_id: None,
             reads: None,
             evidence: None,
+            extra: std::collections::BTreeMap::new(),
         };
         write_wait_tx(&tx, &wait)?;
         tx.commit().map_err(map_sql_err)?;
@@ -1120,6 +1121,7 @@ impl AutomationStorePort for SqliteAutomationStore {
             invocation_id: None,
             reads: None,
             evidence: None,
+            extra: std::collections::BTreeMap::new(),
         };
         write_wait_tx(&tx, &wait)?;
         tx.commit().map_err(map_sql_err)?;
@@ -1630,6 +1632,7 @@ impl AutomationStorePort for SqliteAutomationStore {
             prepared: None,
             created_at: completion.now_ms,
             updated_at: completion.now_ms,
+            extra: std::collections::BTreeMap::new(),
         };
         write_receipt_tx(&tx, &receipt)?;
 

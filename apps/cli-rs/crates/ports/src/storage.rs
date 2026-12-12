@@ -592,6 +592,8 @@ pub struct AutomationWaitRecord {
     pub reads: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub evidence: Option<Vec<AutomationEvidenceEntry>>,
+    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -627,9 +629,11 @@ pub enum AutomationReceiptState {
     Blocked,
     Unknown,
     Cancelling,
+    /// Legacy Rust-only terminal state retained for reading pre-fix rows; new writes use TS-compatible `Settled`/`Failed`.
     Completed,
     Settled,
     Cancelled,
+    /// Legacy Rust-only terminal state retained for reading pre-fix rows; new writes use TS-compatible `Failed`.
     Dropped,
     Failed,
     Superseded,
@@ -726,6 +730,8 @@ pub struct AutomationReceiptRecord {
     pub prepared: Option<Value>,
     pub created_at: i64,
     pub updated_at: i64,
+    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

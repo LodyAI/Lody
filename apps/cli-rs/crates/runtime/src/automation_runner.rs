@@ -40,6 +40,7 @@ const MANAGED_RUN_LOG_RETENTION_MS: i64 = 7 * 24 * 60 * 60_000;
 const POST_EXIT_PIPE_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 const WORKFLOW_OBSERVATION_FRESHNESS_MS: i64 = 120_000;
 const SIGNING_RETRY_DELAY_MS: i64 = 15_000;
+const DISPATCH_RECONCILE_DELAY_MS: i64 = 5_000;
 
 struct ManagedRunEntry {
     gen_id: u64,
@@ -1501,7 +1502,7 @@ async fn dispatch_actionable_receipts(
                 scope,
                 &receipt.id,
                 &AutomationReceiptPatch {
-                    state: AutomationReceiptState::Dropped,
+                    state: AutomationReceiptState::Failed,
                     reason: Some("missing_target_session".to_string()),
                     turn_id: None,
                     attempts: receipt.attempts.saturating_add(1),
@@ -1615,6 +1616,13 @@ async fn dispatch_actionable_receipts(
             continue;
         }
 
+        let in_flight = matches!(
+            receipt.state,
+            AutomationReceiptState::Submitting
+                | AutomationReceiptState::Queued
+                | AutomationReceiptState::Running
+                | AutomationReceiptState::Unknown
+        );
         if let Some(ref existing_tid) = receipt.turn_id {
             let ended_in_inbox = matches!(
                 runtime
@@ -1623,15 +1631,21 @@ async fn dispatch_actionable_receipts(
                     .is_input_ended(&scope.workspace_id, &target_sid, existing_tid),
                 Ok(true)
             );
+            let pending_in_inbox = runtime
+                .deps
+                .inbox
+                .list_pending_inbox_inputs(&scope.workspace_id, &target_sid)
+                .ok()
+                .is_some_and(|items| items.iter().any(|item| &item.turn_id == existing_tid));
             let history_turn = runtime
                 .deps
                 .history
                 .read_session_turns(&scope.workspace_id, &target_sid)
                 .ok()
                 .and_then(|turns| turns.into_iter().find(|t| &t.turn_id == existing_tid));
-            if ended_in_inbox || history_turn.is_some() {
+            if ended_in_inbox || pending_in_inbox || history_turn.is_some() || in_flight {
                 let (next_state, next_reason, next_retry) =
-                    match history_turn.and_then(|t| t.outcome) {
+                    match history_turn.as_ref().and_then(|t| t.outcome) {
                         Some(TurnTerminalOutcome::Canceled) => (
                             AutomationReceiptState::Cancelled,
                             Some("session_input_cancelled".to_string()),
@@ -1646,10 +1660,24 @@ async fn dispatch_actionable_receipts(
                             (AutomationReceiptState::Settled, None, None)
                         }
                         None if ended_in_inbox => (AutomationReceiptState::Settled, None, None),
-                        None => (
-                            AutomationReceiptState::Running,
+                        None if pending_in_inbox => (
+                            AutomationReceiptState::Queued,
                             receipt.reason.clone(),
-                            Some(now_ms.saturating_add(15_000)),
+                            Some(now_ms.saturating_add(DISPATCH_RECONCILE_DELAY_MS)),
+                        ),
+                        None if history_turn.is_some()
+                            || receipt.state == AutomationReceiptState::Running =>
+                        {
+                            (
+                                AutomationReceiptState::Running,
+                                receipt.reason.clone(),
+                                Some(now_ms.saturating_add(DISPATCH_RECONCILE_DELAY_MS)),
+                            )
+                        }
+                        None => (
+                            receipt.state,
+                            receipt.reason.clone(),
+                            Some(now_ms.saturating_add(DISPATCH_RECONCILE_DELAY_MS)),
                         ),
                     };
                 runtime.deps.automation_store.update_receipt(
@@ -1713,7 +1741,7 @@ async fn dispatch_actionable_receipts(
                     scope,
                     &receipt.id,
                     &AutomationReceiptPatch {
-                        state: AutomationReceiptState::Dropped,
+                        state: AutomationReceiptState::Failed,
                         reason: Some(reason.to_string()),
                         turn_id: receipt.turn_id.clone(),
                         attempts: receipt.attempts,
@@ -1835,11 +1863,11 @@ async fn dispatch_actionable_receipts(
                     scope,
                     &receipt.id,
                     &AutomationReceiptPatch {
-                        state: AutomationReceiptState::Completed,
+                        state: AutomationReceiptState::Queued,
                         reason: None,
                         turn_id: Some(turn_id),
                         attempts: receipt.attempts.saturating_add(1),
-                        retry_at: None,
+                        retry_at: Some(now_ms.saturating_add(DISPATCH_RECONCILE_DELAY_MS)),
                         now_ms,
                     },
                 )?;

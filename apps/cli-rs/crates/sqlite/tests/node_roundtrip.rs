@@ -2087,4 +2087,184 @@ fn node_automation_ts_keys_slot_supersession_and_no_reuse_roundtrip() {
         )
         .expect("read correlation_key");
     assert_eq!(corr_key.as_deref(), Some(expected_del_id.as_str()));
+
+    // Inject an unknown TS-only field on matched_rcpt and exercise Queued -> Settled transitions:
+    // both `state` column and `payload.state` must stay TS-valid (`queued` -> `settled`) while
+    // keeping `id` and unknown fields intact.
+    raw_conn
+        .execute(
+            "UPDATE receipts SET payload = json_set(payload, '$.futureTsField', 'preserve-me') WHERE id = ?1",
+            params![&expected_rcpt_id],
+        )
+        .expect("inject unknown TS field");
+    store
+        .update_receipt(
+            &scope,
+            &expected_rcpt_id,
+            &lody_ports::AutomationReceiptPatch {
+                state: AutomationReceiptState::Queued,
+                reason: None,
+                turn_id: Some(TurnId(expected_turn_id.clone())),
+                attempts: 1,
+                retry_at: Some(7_500),
+                now_ms: 2_600,
+            },
+        )
+        .expect("update receipt to queued");
+    let (queued_col, queued_payload): (String, String) = raw_conn
+        .query_row(
+            "SELECT state, payload FROM receipts WHERE id = ?1",
+            params![&expected_rcpt_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .expect("read queued row");
+    assert_eq!(queued_col, "queued");
+    let queued_json: Value = serde_json::from_str(&queued_payload).unwrap();
+    assert_eq!(queued_json["state"], "queued");
+    assert_eq!(queued_json["id"], expected_rcpt_id);
+    assert_eq!(queued_json["futureTsField"], "preserve-me");
+
+    store
+        .update_receipt(
+            &scope,
+            &expected_rcpt_id,
+            &lody_ports::AutomationReceiptPatch {
+                state: AutomationReceiptState::Settled,
+                reason: None,
+                turn_id: Some(TurnId(expected_turn_id)),
+                attempts: 1,
+                retry_at: None,
+                now_ms: 2_700,
+            },
+        )
+        .expect("update receipt to settled");
+    let (settled_col, settled_payload): (String, String) = raw_conn
+        .query_row(
+            "SELECT state, payload FROM receipts WHERE id = ?1",
+            params![&expected_rcpt_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .expect("read settled row");
+    assert_eq!(settled_col, "settled");
+    let settled_json: Value = serde_json::from_str(&settled_payload).unwrap();
+    assert_eq!(settled_json["state"], "settled");
+    assert_eq!(settled_json["id"], expected_rcpt_id);
+    assert_eq!(settled_json["futureTsField"], "preserve-me");
+
+    // Once settled, re-registering with the same `key`/program must NOT reuse `new_ci`.
+    let after_settled_ci = store
+        .register_wait(
+            &scope,
+            &sid_typed,
+            &uid_typed,
+            &AutomationRegistrationInput {
+                program: "async () => true".to_string(),
+                key: Some("ci".to_string()),
+                reason: Some("new ci".to_string()),
+                interval_ms: 10_000,
+                expires_at: None,
+            },
+            2_800,
+        )
+        .expect("re-register after settled");
+    assert_ne!(after_settled_ci.id, new_ci.id);
+    assert_eq!(after_settled_ci.state, AutomationWaitState::Waiting);
+
+    // Legacy Rust `completed` / `dropped` receipts remain readable as terminal and never reused.
+    for (legacy_state_str, expected_enum, slot_name) in [
+        (
+            "completed",
+            AutomationReceiptState::Completed,
+            "legacy-completed",
+        ),
+        ("dropped", AutomationReceiptState::Dropped, "legacy-dropped"),
+    ] {
+        let legacy_wait_id = format!("w_{legacy_state_str}_1");
+        let legacy_rcpt_id = format!("rcpt_{legacy_state_str}_1");
+        let legacy_del_id = format!("del_{legacy_state_str}_1");
+        let wait_payload = json!({
+            "id": legacy_wait_id,
+            "sessionId": &sid_typed.0,
+            "workspaceId": "ws_roundtrip",
+            "ownerUserId": &uid_typed.0,
+            "ownerMachineId": "m_node_1",
+            "key": slot_name,
+            "program": "async () => true",
+            "reason": "legacy check",
+            "intervalMs": 10000,
+            "createdAt": 1000,
+            "updatedAt": 1100,
+            "nextCheckAt": 1000,
+            "checks": 1,
+            "consecutiveErrors": 0,
+            "state": "matched",
+            "invocationId": legacy_rcpt_id
+        });
+        let rcpt_payload = json!({
+            "id": legacy_rcpt_id,
+            "deliveryId": legacy_del_id,
+            "state": legacy_state_str,
+            "rule": {
+                "id": legacy_wait_id,
+                "ownerUserId": &uid_typed.0,
+                "scope": { "workspaceId": "ws_roundtrip", "sessionId": &sid_typed.0 }
+            },
+            "event": { "id": legacy_wait_id, "source": "automation/legacy", "type": "automation.condition.completed", "data": {} },
+            "intent": { "key": "resume", "action": { "kind": "agent.invoke", "parameters": {} } },
+            "sessionId": &sid_typed.0,
+            "turnId": format!("turn_{legacy_state_str}"),
+            "attempts": 1,
+            "createdAt": 1100,
+            "updatedAt": 1200
+        });
+        raw_conn
+            .execute(
+                "INSERT INTO waits
+                 (id, state, next_check_at, session_id, owner_user_id, invocation_id, slot_key, created_at, updated_at, due_at, run_pending, payload)
+                 VALUES (?1, 'matched', 1000, ?2, ?3, ?4, ?5, 1000, 1100, 1000, 0, ?6)",
+                params![&legacy_wait_id, &sid_typed.0, &uid_typed.0, &legacy_rcpt_id, slot_name, wait_payload.to_string()],
+            )
+            .expect("insert legacy wait");
+        raw_conn
+            .execute(
+                "INSERT INTO receipts
+                 (id, delivery_id, state, updated_at, session_id, scope_session_id, owner_user_id, rule_id, action_kind, event_type, event_source, event_id, correlation_key, payload, retry_at)
+                 VALUES (?1, ?2, ?3, 1200, ?4, ?4, ?5, ?6, 'agent.invoke', 'automation.condition.completed', 'automation/legacy', ?6, ?2, ?7, 0)",
+                params![&legacy_rcpt_id, &legacy_del_id, legacy_state_str, &sid_typed.0, &uid_typed.0, &legacy_wait_id, rcpt_payload.to_string()],
+            )
+            .expect("insert legacy receipt");
+
+        let loaded = store.get_receipt(&scope, &legacy_rcpt_id).unwrap().unwrap();
+        assert_eq!(loaded.state, expected_enum);
+        assert!(loaded.state.is_terminal());
+
+        let re_reg = store
+            .register_wait(
+                &scope,
+                &sid_typed,
+                &uid_typed,
+                &AutomationRegistrationInput {
+                    program: "async () => true".to_string(),
+                    key: Some(slot_name.to_string()),
+                    reason: Some("legacy check".to_string()),
+                    interval_ms: 10_000,
+                    expires_at: None,
+                },
+                2_900,
+            )
+            .expect("re-register against legacy terminal");
+        assert_ne!(re_reg.id, legacy_wait_id);
+        assert_eq!(re_reg.state, AutomationWaitState::Waiting);
+    }
+    assert!(
+        store
+            .actionable_receipts(&scope, 10_000, 32)
+            .unwrap()
+            .into_iter()
+            .all(|r| !matches!(
+                r.state,
+                AutomationReceiptState::Completed | AutomationReceiptState::Dropped
+            )),
+        "legacy completed/dropped rows must never enter actionable_receipts"
+    );
 }
