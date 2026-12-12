@@ -64,6 +64,7 @@ import {
   negotiateWireDriverOnStream,
   withStandaloneNegotiatedConnection,
 } from '../negotiate-connection';
+import { connectV1WireDriver } from '../v1/v1-driver';
 import { assembleV2SessionPorts } from './v2-driver';
 import { mapV2NegotiatedCapabilities, mapV2SessionNotification } from './v2-event-mapper';
 import {
@@ -160,6 +161,56 @@ const withTestClient = async <Conn extends { readonly closed: Promise<void>; clo
 };
 
 describe('ACP v2 wire protocol E2E over duplex SDK streams', () => {
+  it('delivers a V1 answer queued behind an in-flight update before prompt completion', async () => {
+    const sessionId = 'v1-tail-output';
+    const answerSent = createDeferred();
+    const releaseUpdate = createDeferred();
+    const output: string[] = [];
+    const { agentStream, clientStream } = createDuplexStreams();
+    const agent = v1
+      .agent({ name: 'v1-tail-output', version: '1.0.0' })
+      .onRequest(v1.methods.agent.session.prompt, async ({ client }) => {
+        await client.notify(v1.methods.client.session.update, {
+          sessionId,
+          update: { sessionUpdate: 'current_mode_update', currentModeId: 'auto' },
+        });
+        await client.notify(v1.methods.client.session.update, {
+          sessionId,
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: 'Answer' },
+          },
+        });
+        answerSent.resolve();
+        return { stopReason: 'end_turn' };
+      })
+      .onRequest(v1.methods.agent.session.list, () => ({ sessions: [] }))
+      .connect(agentStream);
+    const connection = connectV1WireDriver(clientStream, {
+      sessionUpdate: async ({ update }) => {
+        if (update.sessionUpdate === 'current_mode_update') await releaseUpdate.promise;
+        if (update.sessionUpdate === 'agent_message_chunk' && update.content.type === 'text') {
+          output.push(update.content.text);
+        }
+      },
+      requestPermission: async () => ({ outcome: { outcome: 'cancelled' } }),
+    });
+    const prompt = connection
+      .prompt({ sessionId, prompt: [{ type: 'text', text: 'Reply' }] })
+      .then(({ stopReason }) => ({ stopReason, output: [...output] }));
+    try {
+      await answerSent.promise;
+      await connection.listSessions({});
+      releaseUpdate.resolve();
+      expect(await prompt).toEqual({ stopReason: 'end_turn', output: ['Answer'] });
+    } finally {
+      releaseUpdate.resolve();
+      connection.close();
+      agent.close();
+      await Promise.allSettled([prompt, connection.closed, agent.closed]);
+    }
+  });
+
   it('negotiates V2 in 1 RTT, probes session/options without session/new, filters MCP transports, and encodes /skill blocks', async () => {
     const v1Calls: string[] = [];
     const v2Calls: string[] = [];
