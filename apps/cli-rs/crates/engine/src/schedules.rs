@@ -1,10 +1,10 @@
 use crate::hub::{LoroEngineHub, value_to_wire, wire_to_value};
 use lody_ports::{
     MachineId, PortError, PortErrorKind, PortResult, ScheduleDestination, ScheduleEditPatch,
-    ScheduleMisfirePolicy, ScheduleOverlapPolicy, ScheduleProposalInput, ScheduleProposalOutcome,
-    ScheduleRecord, ScheduleRepoPort, ScheduleRetryPolicy, SessionId, UserId, WorkspaceId,
-    validate_schedule_identifier, validate_schedule_prompt, validate_schedule_rule,
-    validate_schedule_title,
+    ScheduleListResult, ScheduleMisfirePolicy, ScheduleOverlapPolicy, ScheduleProposalInput,
+    ScheduleProposalOutcome, ScheduleRecord, ScheduleRepoPort, ScheduleRetryPolicy,
+    ScheduleSummary, SessionId, UserId, WorkspaceId, validate_schedule_identifier,
+    validate_schedule_prompt, validate_schedule_rule, validate_schedule_title,
 };
 use loro_json_patch::{JsonOp, JsonPatch, JsonPath, PathSeg};
 use loro_repo_engine::{ClientRequest, DocRootContainerKind, RepoError, RoomKey, RpcResult};
@@ -89,7 +89,7 @@ impl EngineScheduleRepo {
         &self,
         workspace_id: &WorkspaceId,
         key_id: &str,
-        flock_val: Value,
+        flock_val: &Value,
         scope: ScheduleScope,
     ) -> PortResult<Option<ScheduleRecord>> {
         // Existing Rust-written records serialize the full `ScheduleRecord` directly in Flock.
@@ -103,7 +103,7 @@ impl EngineScheduleRepo {
         if matches!(scope, ScheduleScope::Managed) {
             return Ok(None);
         }
-        let Some(row) = parse_ts_registry_row(key_id, &flock_val) else {
+        let Some(row) = parse_ts_registry_row(key_id, flock_val) else {
             return Ok(None);
         };
         self.read_ts_schedule_doc(workspace_id, key_id, &row)
@@ -435,14 +435,12 @@ enum ScheduleScope {
 }
 
 impl EngineScheduleRepo {
-    fn list_records(
+    fn scan_records<T>(
         &self,
         scope: ScheduleScope,
         workspace_id: &WorkspaceId,
-        query: Option<&str>,
-        limit: usize,
-        offset: usize,
-    ) -> PortResult<Vec<ScheduleRecord>> {
+        mut project: impl FnMut(ScheduleRecord, &Value) -> Option<T>,
+    ) -> PortResult<BTreeMap<String, T>> {
         let registry = schedule_registry_room(workspace_id);
         let tombstoned: BTreeSet<String> = self
             .hub
@@ -453,11 +451,7 @@ impl EngineScheduleRepo {
         let rows = self
             .hub
             .flock_scan_prefix(workspace_id, &registry, &["schedule"])?;
-        let needle = query
-            .map(str::trim)
-            .filter(|q| !q.is_empty())
-            .map(str::to_ascii_lowercase);
-        let mut records: BTreeMap<String, ScheduleRecord> = BTreeMap::new();
+        let mut records = BTreeMap::new();
         for (key, val) in rows {
             if key.len() != 2 || key[0] != "schedule" || key[1].is_empty() {
                 continue;
@@ -466,19 +460,38 @@ impl EngineScheduleRepo {
             if tombstoned.contains(key_id) || records.contains_key(key_id) {
                 continue;
             }
-            let Some(rec) = self.resolve_schedule_record(workspace_id, key_id, val, scope)? else {
-                continue;
-            };
+            if let Some(rec) = self.resolve_schedule_record(workspace_id, key_id, &val, scope)?
+                && let Some(row) = project(rec, &val)
+            {
+                records.insert(key_id.clone(), row);
+            }
+        }
+        Ok(records)
+    }
+
+    fn list_records(
+        &self,
+        scope: ScheduleScope,
+        workspace_id: &WorkspaceId,
+        query: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> PortResult<Vec<ScheduleRecord>> {
+        let needle = query
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+            .map(str::to_ascii_lowercase);
+        let records = self.scan_records(scope, workspace_id, |rec, _| {
             if let Some(ref q) = needle {
                 let matched = rec.schedule_id.to_ascii_lowercase().contains(q)
                     || rec.title.to_ascii_lowercase().contains(q)
                     || rec.prompt_text.to_ascii_lowercase().contains(q);
                 if !matched {
-                    continue;
+                    return None;
                 }
             }
-            records.insert(rec.schedule_id.clone(), rec);
-        }
+            Some(rec)
+        })?;
         let capped_limit = limit.clamp(1, 200);
         Ok(records
             .into_values()
@@ -503,11 +516,63 @@ impl EngineScheduleRepo {
         else {
             return Ok(None);
         };
-        self.resolve_schedule_record(workspace_id, schedule_id, val, scope)
+        self.resolve_schedule_record(workspace_id, schedule_id, &val, scope)
     }
 }
 
 impl ScheduleRepoPort for EngineScheduleRepo {
+    fn list_schedule_page(
+        &self,
+        workspace_id: &WorkspaceId,
+        query: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> PortResult<ScheduleListResult> {
+        let needle = query.map(str::to_lowercase);
+        let rows = self.scan_records(ScheduleScope::Catalog, workspace_id, |rec, index| {
+            if needle
+                .as_ref()
+                .is_some_and(|q| !rec.title.to_lowercase().contains(q))
+            {
+                return None;
+            }
+            // Use validated document fields, retaining TS-only metadata from the index.
+            Some(ScheduleSummary {
+                schedule_id: rec.schedule_id,
+                title: rec.title,
+                owner_id: rec.author_user_id,
+                machine_id: rec.machine_id,
+                enabled: rec.enabled,
+                activation_id: rec.activation_id,
+                active_from: rec.active_from,
+                trigger: rec.rule,
+                destination: rec.destination,
+                agent_config_id: rec.adapter_id,
+                definition_fingerprint: rec.definition_fingerprint,
+                elevated_permissions: index
+                    .get("elevatedPermissions")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                created_at: index.get("createdAt").and_then(json_as_i64),
+                updated_at: index.get("updatedAt").and_then(json_as_i64),
+                scheduled_message: index
+                    .get("scheduledMessage")
+                    .and_then(Value::as_bool)
+                    .filter(|v| *v),
+                project_kind: non_empty_str(index.get("projectKind")).map(str::to_owned),
+                project_key: non_empty_str(index.get("projectKey")).map(str::to_owned),
+            })
+        })?;
+        let matched = rows.len();
+        let limit = limit.clamp(1, 100);
+        let next = offset.saturating_add(limit);
+        Ok(ScheduleListResult {
+            schedules: rows.into_values().skip(offset).take(limit).collect(),
+            matched,
+            next_offset: (next < matched).then_some(next),
+        })
+    }
+
     fn list_schedules(
         &self,
         workspace_id: &WorkspaceId,

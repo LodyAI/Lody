@@ -1169,13 +1169,13 @@ impl LoroHistorySink {
     /// and the post-publish check read the same turn and only fully formed replies.
     pub(crate) async fn permission_replies(
         &self,
-        turn_id: &str,
+        owner: &PermissionOwner,
     ) -> Vec<(String, PermissionDecision)> {
         let dp = Arc::clone(&self.data_plane);
         let ws = self.workspace_id.clone();
         let sid = self.session_id.clone();
         let is_roost = self.is_roost;
-        let assistant_id = format!("assistant-{turn_id}");
+        let assistant_id = owner.assistant_id.clone();
         let read = tokio::task::spawn_blocking(move || {
             if is_roost {
                 Ok(dp
@@ -1194,7 +1194,10 @@ impl LoroHistorySink {
         else {
             return Vec::new();
         };
-        if entry["role"] != "assistant" || entry["userTurnId"] != turn_id {
+        if entry["role"] != "assistant"
+            || entry["id"] != owner.assistant_id
+            || entry["userTurnId"] != owner.user_turn_id
+        {
             return Vec::new();
         }
         entry["items"]
@@ -1672,8 +1675,17 @@ pub(crate) fn active_turn_id(state: &SessionState) -> Option<&str> {
     }
 }
 
+/// Steering changes the active invocation, but ACP continues writing to this history row.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct PermissionOwner {
+    pub generation: Generation,
+    pub user_turn_id: String,
+    pub assistant_id: String,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct PendingPermMeta {
+    pub owner: PermissionOwner,
     pub tool_call_id: String,
     pub options: Vec<Value>,
 }
@@ -1706,6 +1718,12 @@ pub(crate) async fn cancel_pending_permission_sink(
     port: Option<&Arc<dyn AcpSessionPort>>,
     now_ms: u64,
 ) {
+    let (turn_id, assistant_id) = perm_meta.as_ref().map_or((turn_id, assistant_id), |meta| {
+        (
+            meta.owner.user_turn_id.as_str(),
+            meta.owner.assistant_id.as_str(),
+        )
+    });
     sink.resolve_permission_outcome(
         turn_id,
         assistant_id,

@@ -126,11 +126,7 @@ pub enum ControlResponseEnvelope {
     Err(ControlErrResponse),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ScheduleListResult<T> {
-    pub schedules: Vec<T>,
-}
+pub use lody_ports::ScheduleListResult;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

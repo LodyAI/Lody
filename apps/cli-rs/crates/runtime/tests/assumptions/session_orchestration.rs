@@ -1009,7 +1009,7 @@ async fn both_execution_paths_mount_only_the_current_turns_selected_mcp_servers(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn permission_replies_survive_early_writes_and_replays_only_on_the_matching_turn_and_tool() {
+async fn permission_replies_stay_on_the_original_turn_and_tool_across_replay_and_applied_steer() {
     struct DocChanges(WatchSignal);
     impl lody_ports::DataPlanePushSink for DocChanges {
         fn notify_room_updated(&self, _: &str, room: DataPlaneRoom) {
@@ -1187,6 +1187,96 @@ async fn permission_replies_survive_early_writes_and_replays_only_on_the_matchin
         tokio::time::timeout(Duration::from_secs(5), late)
             .await
             .expect("forward late approval");
+
+        let steered = runtime
+            .execute_async(
+                &caller,
+                AppCommand::SteerTurn {
+                    workspace_id: ws.clone(),
+                    session_id: sid.clone(),
+                    turn_id: TurnId("steer".into()),
+                    prompt: "redirect".into(),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            steered,
+            AppResponse::TurnSteered {
+                verdict: SteerVerdict::Applied,
+                ..
+            }
+        ));
+        // A row named after the steer ID must not supply a decision for the original prompt.
+        dp.mutate_loro_session_doc(
+            &ws,
+            &sid.0,
+            is_roost,
+            &LoroSessionDocMutation::EnsureAssistantTurn {
+                assistant_id: "assistant-steer".into(),
+                user_turn_id: "steer".into(),
+                timestamp: "2026-01-01T00:00:01Z".into(),
+                started_at: 2,
+                model_info: None,
+            },
+        )
+        .unwrap();
+        answer("assistant-steer", "doc", "doc", "deny");
+        ask("doc");
+        ask("rpc");
+        sink.on_acp_event(AcpInboundEvent::ToolStatus {
+            tool_call_id: "after-steer".into(),
+            title: "Ready".into(),
+            status: "pending".into(),
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !read_active()["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["toolCallId"] == "after-steer")
+            {
+                rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("both prompts persisted on the original assistant row");
+
+        let by_history = acp.reply_notify.subscribe_next();
+        answer("assistant-active", "doc", "doc", "allow");
+        runtime.notify_data_plane_room_changed(&ws, &room);
+        tokio::time::timeout(Duration::from_secs(5), by_history)
+            .await
+            .expect("post-steer history approval reaches ACP");
+
+        let rpc = || AppCommand::ReplyPermission {
+            workspace_id: ws.clone(),
+            session_id: sid.clone(),
+            decision: PermissionDecision {
+                request_id: "rpc".into(),
+                selected_option_id: Some("deny".into()),
+                cancelled: false,
+                notes: None,
+            },
+        };
+        runtime
+            .execute_async(&caller, rpc())
+            .await
+            .expect("post-steer RPC rejection reaches ACP");
+        let active = read_active();
+        let request = &active["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["toolCallId"] == "rpc")
+            .unwrap()["permissionRequest"];
+        assert_eq!(request["outcome"]["optionId"], "deny");
+        assert_eq!(request["options"], json!(options));
+        let stale = runtime
+            .execute_async(&caller, rpc())
+            .await
+            .expect_err("stale RPC must not acknowledge a second decision");
+        assert_eq!(stale.kind, PortErrorKind::Conflict);
         sink.on_acp_event(AcpInboundEvent::PromptFinished {
             stop_reason: "end_turn".into(),
         });
@@ -1197,7 +1287,12 @@ async fn permission_replies_survive_early_writes_and_replays_only_on_the_matchin
                 .iter()
                 .filter(|a| a.starts_with("reply_permission:"))
                 .collect::<Vec<_>>(),
-            ["reply_permission:early:deny", "reply_permission:late:allow"]
+            [
+                "reply_permission:early:deny",
+                "reply_permission:late:allow",
+                "reply_permission:doc:allow",
+                "reply_permission:rpc:deny"
+            ]
         );
     }
 }
