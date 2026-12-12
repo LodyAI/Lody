@@ -5,23 +5,30 @@ use crate::finalize_runner::{
 };
 use crate::kernel_action_exec::{
     DispatchPromptOutcome, DrainActiveGuard, IdlePumpHandle, LoroActionStep, LoroPendingExit,
-    LoroTurnLoopExit, PersistentAcpSink, RunningAcpEventStep, SessionSlot, TaggedAcpEvent,
-    WarmLoroAgent, build_live_status_from_slot, cancel_pending_permissions_for_settling,
-    compute_pending_exit, dispatch_loro_prompt_to_port, dp_drain_flock_commands,
-    dp_list_machine_sessions, dp_lookup_owned_session_meta, dp_promote_first_queued,
-    dp_read_pending_turns, dp_read_session_control, dp_roost_read_raw_entries, drain_loro_acp_turn,
+    LoroTurnLoopExit, RunningAcpEventStep, SessionSlot, TaggedAcpEvent,
+    build_live_status_from_slot, cancel_pending_permissions_for_settling, compute_pending_exit,
+    dispatch_loro_prompt_to_port, dp_lookup_owned_session_meta, dp_read_pending_turns,
+    dp_read_session_control, dp_roost_read_raw_entries, drain_loro_acp_turn,
     execute_or_classify_loro_action, forward_loro_permission_reply, is_turn_scoped_acp_event,
-    launch_loro_acp_session_port, map_idle_acp_event_to_kernel, terminate_port_blocking,
-    translate_running_acp_event,
+    map_idle_acp_event_to_kernel, translate_running_acp_event,
 };
-use crate::mcp_mounts::{build_session_mcp_mounts, external_mcp_digest, resolve_external_mcp};
+use crate::loro_session_lifecycle::{
+    ArchiveTombstoneMap, RpcPendingTurnMap, SessionSlotMap, WorkspaceMetaLifecycleState,
+    clear_archive_tombstone, dp_discard_legacy_flock_commands, dp_list_machine_sessions_checked,
+    dp_read_session_meta_entry, evict_archived_idle_slot, evict_slot_if_same,
+    evict_unstarted_idle_slot, execute_background_or_config_loro_action,
+    execute_running_loro_action, has_rpc_pending_turn, promote_first_queued_loro,
+    publish_loro_presence_for_reason, remove_all_rpc_pending_turns, remove_rpc_pending_turn,
+    spawn_warm_loro_agent, stop_slot_idle_pump, take_next_rpc_pending_turn,
+    wait_for_slot_drain_finish, workspace_slot_session_ids,
+};
+use crate::mcp_mounts::{external_mcp_digest, resolve_external_mcp};
 use crate::session_history_sink::{
     DiffCaptureScopeFallback, DrainAllPermMeta as _, LoroHistorySink, PendingPermMeta,
-    PermissionPromptInput, RoostMutatedCallback, STREAM_FLUSH_BYTES, SessionHistorySink,
-    active_turn_id, cancel_pending_permission_sink, extract_roost_resolved_permissions,
-    finish_loro_simple_failure, flush_text_thought_buffers, publish_running_presence_sink,
-    reconcile_loro_session_startup_processing, resolve_loro_session_cwd,
-    resolve_loro_turn_config_for_start, settle_gen_or,
+    PermissionPromptInput, RoostMutatedCallback, SessionHistorySink, active_turn_id,
+    cancel_pending_permission_sink, extract_roost_resolved_permissions, finish_loro_simple_failure,
+    flush_text_thought_buffers, reconcile_loro_session_startup_processing,
+    resolve_loro_session_cwd, resolve_loro_turn_config_for_start, settle_gen_or,
 };
 use crate::{DaemonDependencies, McpStdioMountBuilder};
 use futures_util::future::join_all;
@@ -32,10 +39,10 @@ use lody_kernel::{
     TurnTerminalReason, WarmAgentHandle, step,
 };
 use lody_ports::{
-    AcpEventSink, AcpSessionPort, AgentConfigRecord, DataPlanePushSink, DataPlaneRoom,
-    DataPlaneSyncPort, LoroMetaSessionInfo, LoroPendingUserTurn, McpServerMount,
-    PermissionDecision, PortError, PortErrorKind, PortResult, SessionAttachmentPort, SessionId,
-    SessionLiveStatus, SteerVerdict, WorkspaceId, WorkspaceSecurityMode,
+    AcpSessionPort, AgentConfigRecord, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort,
+    LoroMetaSessionInfo, LoroPendingUserTurn, McpServerMount, PermissionDecision, PortError,
+    PortErrorKind, PortResult, SessionAttachmentPort, SessionId, SessionLiveStatus, SteerVerdict,
+    WorkspaceId, WorkspaceSecurityMode,
 };
 use lody_telemetry::{
     ParityTraceEvent, ResultObserveExt as _, emit_parity_event, session_turn_span,
@@ -45,15 +52,12 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 const STREAM_FLUSH_INTERVAL: Duration = Duration::from_millis(45);
-
-type SessionSlotMap = BTreeMap<(String, String), Arc<Mutex<SessionSlot>>>;
-type RpcPendingTurnMap = BTreeMap<(String, String), Vec<LoroPendingUserTurn>>;
 
 #[derive(Clone)]
 pub(crate) struct LoroSessionRunner {
@@ -70,6 +74,8 @@ pub(crate) struct LoroSessionRunner {
     slots: Arc<Mutex<SessionSlotMap>>,
     rpc_pending_turns: Arc<Mutex<RpcPendingTurnMap>>,
     startup_recovered_sessions: Arc<Mutex<BTreeSet<(String, String)>>>,
+    meta_lifecycle: Arc<WorkspaceMetaLifecycleState>,
+    archived_sessions: Arc<RwLock<Option<ArchiveTombstoneMap>>>,
     warm_agent_seq: Arc<AtomicU64>,
     shutdown_token: CancellationToken,
 }
@@ -100,9 +106,15 @@ impl LoroSessionRunner {
             slots: Arc::new(Mutex::new(BTreeMap::new())),
             rpc_pending_turns: Arc::new(Mutex::new(BTreeMap::new())),
             startup_recovered_sessions: Arc::new(Mutex::new(BTreeSet::new())),
+            meta_lifecycle: Arc::new(WorkspaceMetaLifecycleState::default()),
+            archived_sessions: Arc::new(RwLock::new(None)),
             warm_agent_seq: Arc::new(AtomicU64::new(1)),
             shutdown_token: CancellationToken::new(),
         }
+    }
+
+    pub(crate) fn set_archived_sessions(&self, tombstones: ArchiveTombstoneMap) {
+        *self.archived_sessions.write() = Some(tombstones);
     }
 
     pub(crate) fn is_session_archived(&self, workspace_id: &WorkspaceId, session_id: &str) -> bool {
@@ -256,14 +268,7 @@ impl LoroSessionRunner {
     }
 
     fn remove_rpc_pending_turn(&self, workspace_id: &str, session_id: &str, turn_id: &str) {
-        let mut map = self.rpc_pending_turns.lock();
-        let key = (workspace_id.to_string(), session_id.to_string());
-        if let Some(list) = map.get_mut(&key) {
-            list.retain(|t| t.turn_id != turn_id);
-            if list.is_empty() {
-                map.remove(&key);
-            }
-        }
+        remove_rpc_pending_turn(&self.rpc_pending_turns, workspace_id, session_id, turn_id);
     }
 
     fn take_next_rpc_pending_turn(
@@ -272,28 +277,16 @@ impl LoroSessionRunner {
         session_id: &str,
         last_handled: Option<&str>,
     ) -> Option<LoroPendingUserTurn> {
-        let mut map = self.rpc_pending_turns.lock();
-        let key = (workspace_id.to_string(), session_id.to_string());
-        let list = map.get_mut(&key)?;
-        while !list.is_empty() {
-            let next = list.remove(0);
-            if last_handled == Some(next.turn_id.as_str()) {
-                continue;
-            }
-            if list.is_empty() {
-                map.remove(&key);
-            }
-            return Some(next);
-        }
-        map.remove(&key);
-        None
+        take_next_rpc_pending_turn(
+            &self.rpc_pending_turns,
+            workspace_id,
+            session_id,
+            last_handled,
+        )
     }
 
     fn has_rpc_pending_turn(&self, workspace_id: &str, session_id: &str) -> bool {
-        self.rpc_pending_turns
-            .lock()
-            .get(&(workspace_id.to_string(), session_id.to_string()))
-            .is_some_and(|list| !list.is_empty())
+        has_rpc_pending_turn(&self.rpc_pending_turns, workspace_id, session_id)
     }
 
     pub(crate) fn offer_rpc_turn(
@@ -536,6 +529,11 @@ impl LoroSessionRunner {
                 any = true;
                 guard.interrupt_cancel = !pause_inbox;
                 guard.turn_cancel.cancel();
+                guard.arm_cancel_drain_deadline(
+                    self.deps.clock.now_monotonic_ms().as_u64(),
+                    self.cancel_drain_timeout,
+                );
+                guard.drain_wake.notify_one();
                 let waiter = if wait_for_release && guard.state.is_busy() {
                     let (tx, rx) = oneshot::channel();
                     guard.cancel_waiters.push(tx);
@@ -845,34 +843,45 @@ impl LoroSessionRunner {
     }
 
     pub(crate) async fn archive_session(&self, workspace_id: &WorkspaceId, session_id: &str) {
-        let slot = self.slot_for(workspace_id, session_id);
-        let (is_roost, port) = {
-            let mut guard = slot.lock();
-            guard.turn_cancel.cancel();
-            guard.resolve_cancel_waiters();
-            guard.drain_wake.notify_one();
-            (
-                guard.is_roost,
-                guard.warm.as_ref().map(|w| Arc::clone(&w.port)),
+        remove_all_rpc_pending_turns(&self.rpc_pending_turns, &workspace_id.0, session_id);
+        let slot_opt = self
+            .slots
+            .lock()
+            .get(&(workspace_id.0.clone(), session_id.to_string()))
+            .cloned();
+        if let Some(slot) = slot_opt {
+            let (is_roost, port) = {
+                let mut guard = slot.lock();
+                guard.turn_cancel.cancel();
+                guard.resolve_cancel_waiters();
+                guard.drain_wake.notify_one();
+                (
+                    guard.is_roost,
+                    guard.warm.as_ref().map(|w| Arc::clone(&w.port)),
+                )
+            };
+            let actions = self.step_slot(
+                &slot,
+                session_id,
+                KernelEvent::ArchiveRequested,
+                "archive_requested",
+            );
+            self.stop_idle_pump(&slot).await;
+            let sink = self.history_sink_for(workspace_id, session_id, is_roost);
+            self.execute_cancel_action_sequence(
+                workspace_id,
+                session_id,
+                &slot,
+                &sink,
+                port.as_ref(),
+                actions,
             )
-        };
-        let actions = self.step_slot(
-            &slot,
-            session_id,
-            KernelEvent::ArchiveRequested,
-            "archive_requested",
-        );
-        self.stop_idle_pump(&slot).await;
-        let sink = self.history_sink_for(workspace_id, session_id, is_roost);
-        self.execute_cancel_action_sequence(
-            workspace_id,
-            session_id,
-            &slot,
-            &sink,
-            port.as_ref(),
-            actions,
-        )
-        .await;
+            .await;
+            let drain_wait =
+                self.cancel_drain_timeout + self.settling_timeout + Duration::from_secs(2);
+            wait_for_slot_drain_finish(&slot, drain_wait).await;
+            evict_slot_if_same(&self.slots, workspace_id, session_id, &slot);
+        }
         self.push_presence(&workspace_id.0, session_id, None);
     }
 
@@ -1019,23 +1028,13 @@ impl LoroSessionRunner {
                 if flock_doc_id != expected {
                     return;
                 }
-                let cmds = dp_drain_flock_commands(
+                let discarded = dp_discard_legacy_flock_commands(
                     Arc::clone(&self.data_plane),
                     workspace_id.clone(),
-                    mid.clone(),
+                    mid,
                 )
                 .await;
-                if !cmds.is_empty() {
-                    for cmd in cmds {
-                        let sid = match cmd {
-                            lody_ports::MachineFlockSessionCommand::Archive { session_id }
-                            | lody_ports::MachineFlockSessionCommand::Delete { session_id } => {
-                                session_id
-                            }
-                        };
-                        self.archive_session(&workspace_id, &sid).await;
-                    }
-                    self.notify_room(&workspace_id.0, DataPlaneRoom::Meta);
+                if discarded > 0 {
                     self.notify_room(
                         &workspace_id.0,
                         DataPlaneRoom::FlockDoc {
@@ -1045,18 +1044,71 @@ impl LoroSessionRunner {
                 }
             }
             DataPlaneRoom::Meta => {
-                let sessions = dp_list_machine_sessions(
+                let meta_lock = self.meta_lifecycle.lock_for(&workspace_id.0);
+                let _meta_guard = meta_lock.lock().await;
+                if self.shutdown_token.is_cancelled() {
+                    return;
+                }
+                if self
+                    .meta_lifecycle
+                    .take_legacy_discard_token(&workspace_id.0)
+                {
+                    let discarded = dp_discard_legacy_flock_commands(
+                        Arc::clone(&self.data_plane),
+                        workspace_id.clone(),
+                        mid.clone(),
+                    )
+                    .await;
+                    if discarded > 0 {
+                        self.notify_room(
+                            &workspace_id.0,
+                            DataPlaneRoom::FlockDoc {
+                                flock_doc_id: format!("{}:mf:{mid}", workspace_id.0),
+                            },
+                        );
+                    }
+                }
+                let Ok(sessions) = dp_list_machine_sessions_checked(
                     Arc::clone(&self.data_plane),
                     workspace_id.clone(),
                     mid.clone(),
                 )
-                .await;
+                .await
+                else {
+                    return;
+                };
+
+                let owned_ids: BTreeSet<&str> =
+                    sessions.iter().map(|s| s.session_id.as_str()).collect();
+                for sid in workspace_slot_session_ids(&self.slots, &workspace_id) {
+                    if owned_ids.contains(sid.as_str()) {
+                        continue;
+                    }
+                    let meta_res = dp_read_session_meta_entry(
+                        Arc::clone(&self.data_plane),
+                        workspace_id.clone(),
+                        sid.clone(),
+                    )
+                    .await;
+                    let should_release = match meta_res {
+                        Ok(None) => true,
+                        Ok(Some(info)) => info.machine_id != mid || info.is_archived,
+                        Err(_) => false,
+                    };
+                    if should_release {
+                        self.archive_session(&workspace_id, &sid).await;
+                    }
+                }
 
                 for info in sessions {
                     if info.is_archived {
                         self.archive_session(&workspace_id, &info.session_id).await;
                         continue;
                     }
+                    if let Some(tombstones) = self.archived_sessions.read().as_ref() {
+                        clear_archive_tombstone(tombstones, &workspace_id, &info.session_id);
+                    }
+                    evict_archived_idle_slot(&self.slots, &workspace_id, &info.session_id);
                     let is_roost = info.history_backend.as_deref() == Some("roost");
                     self.reconcile_session_startup_processing(
                         &workspace_id,
@@ -1087,6 +1139,21 @@ impl LoroSessionRunner {
                 else {
                     return;
                 };
+                if let Ok(Some(meta)) = dp_read_session_meta_entry(
+                    Arc::clone(&self.data_plane),
+                    workspace_id.clone(),
+                    session_id.clone(),
+                )
+                .await
+                {
+                    if meta.is_archived {
+                        self.archive_session(&workspace_id, &session_id).await;
+                        return;
+                    }
+                    if meta.machine_id != mid {
+                        return;
+                    }
+                }
                 if let Some(ctrl) = dp_read_session_control(
                     Arc::clone(&self.data_plane),
                     workspace_id.clone(),
@@ -1218,6 +1285,41 @@ impl LoroSessionRunner {
         if self.shutdown_token.is_cancelled() {
             return;
         }
+        let existing_archived = self
+            .slots
+            .lock()
+            .get(&(workspace_id.0.clone(), session_id.clone()))
+            .and_then(|slot| {
+                let mut guard = slot.lock();
+                if !guard.state.is_archived() {
+                    return None;
+                }
+                if guard.drain_active {
+                    guard.drain_rescan_requested = true;
+                    Some(true)
+                } else {
+                    Some(false)
+                }
+            });
+        match existing_archived {
+            Some(true) => return,
+            Some(false) => {
+                let restored = self
+                    .data_plane
+                    .read_session_meta_entry(&workspace_id, &session_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|info| {
+                        info.machine_id == self.deps.machine_id.0 && !info.is_archived
+                    });
+                if !restored {
+                    return;
+                }
+                evict_archived_idle_slot(&self.slots, &workspace_id, &session_id);
+            }
+            None => {}
+        }
+
         let slot = self.slot_for(&workspace_id, &session_id);
         let should_spawn = {
             let mut guard = slot.lock();
@@ -1227,7 +1329,7 @@ impl LoroSessionRunner {
                 guard.drain_rescan_requested = true;
                 false
             } else {
-                guard.drain_active = true;
+                guard.set_drain_active(true);
                 guard.drain_rescan_requested = false;
                 true
             }
@@ -1241,6 +1343,30 @@ impl LoroSessionRunner {
                 .drain_session_loop(workspace_id, session_id, slot)
                 .await;
         });
+    }
+
+    async fn finish_archived_drain_and_reschedule(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        slot: &Arc<Mutex<SessionSlot>>,
+        rescan_requested: bool,
+    ) {
+        evict_slot_if_same(&self.slots, workspace_id, session_id, slot);
+        if rescan_requested && !self.shutdown_token.is_cancelled() {
+            let restored = dp_read_session_meta_entry(
+                Arc::clone(&self.data_plane),
+                workspace_id.clone(),
+                session_id.to_string(),
+            )
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|info| info.machine_id == self.deps.machine_id.0 && !info.is_archived);
+            if restored {
+                self.schedule_session_drain(workspace_id.clone(), session_id.to_string());
+            }
+        }
     }
 
     async fn drain_session_loop(
@@ -1331,36 +1457,66 @@ impl LoroSessionRunner {
             }
 
             // Atomically verify no new work landed and clear `drain_active` while holding `slot`.
-            let should_continue = {
+            let (should_continue, exited_archived, rescan_req) = {
                 let mut guard = slot.lock();
                 if self.shutdown_token.is_cancelled() || guard.state.is_archived() {
-                    guard.drain_active = false;
+                    let archived = guard.state.is_archived();
+                    let rescan = std::mem::take(&mut guard.drain_rescan_requested);
+                    guard.set_drain_active(false);
                     drain_guard.armed = false;
-                    return;
-                }
-                let more_pending = guard.drain_rescan_requested
-                    || self
-                        .data_plane
-                        .read_pending_loro_session_turns(&workspace_id, &session_id)
-                        .ok()
-                        .is_some_and(|v| !v.is_empty())
-                    || self.has_rpc_pending_turn(&workspace_id.0, &session_id);
-                if more_pending {
-                    guard.drain_rescan_requested = false;
-                    true
+                    (false, archived, rescan)
                 } else {
-                    guard.drain_active = false;
-                    drain_guard.armed = false;
-                    false
+                    let more_pending = guard.drain_rescan_requested
+                        || self
+                            .data_plane
+                            .read_pending_loro_session_turns(&workspace_id, &session_id)
+                            .ok()
+                            .is_some_and(|v| !v.is_empty())
+                        || self.has_rpc_pending_turn(&workspace_id.0, &session_id);
+                    if more_pending {
+                        guard.drain_rescan_requested = false;
+                        (true, false, false)
+                    } else {
+                        guard.set_drain_active(false);
+                        drain_guard.armed = false;
+                        (false, false, false)
+                    }
                 }
             };
             if should_continue {
                 skip_auto_promote = false;
                 continue;
             }
+            if exited_archived {
+                self.finish_archived_drain_and_reschedule(
+                    &workspace_id,
+                    &session_id,
+                    &slot,
+                    rescan_req,
+                )
+                .await;
+            }
             return;
         }
-        drop(drain_guard);
+        let (exited_archived, rescan_req) = {
+            let mut guard = slot.lock();
+            let archived = guard.state.is_archived();
+            let rescan = std::mem::take(&mut guard.drain_rescan_requested);
+            guard.set_drain_active(false);
+            drain_guard.armed = false;
+            (archived, rescan)
+        };
+        if exited_archived {
+            self.finish_archived_drain_and_reschedule(
+                &workspace_id,
+                &session_id,
+                &slot,
+                rescan_req,
+            )
+            .await;
+        } else {
+            evict_unstarted_idle_slot(&self.slots, &workspace_id, &session_id, &slot);
+        }
     }
 
     async fn promote_first_queued(
@@ -1370,46 +1526,17 @@ impl LoroSessionRunner {
         is_roost: bool,
         slot: &Arc<Mutex<SessionSlot>>,
     ) -> bool {
-        let now_ms = self.deps.clock.now_epoch_ms().as_u64();
-        let new_turn_id = slot.lock().state.promotion_allocator.next_turn_id(now_ms);
-        let promoted = dp_promote_first_queued(
-            Arc::clone(&self.data_plane),
-            workspace_id.clone(),
-            session_id.to_string(),
+        promote_first_queued_loro(
+            &self.deps,
+            &self.data_plane,
+            &self.push_sink,
+            &self.roost_mutated,
+            workspace_id,
+            session_id,
             is_roost,
-            new_turn_id,
-            self.deps.clock.now_iso_utc(),
+            slot,
         )
-        .await;
-        if let Some(promoted_id) = promoted {
-            lody_telemetry::tracing::debug!(
-                workspace_id = %workspace_id.0,
-                session_id = session_id,
-                promoted_id = %promoted_id,
-                "promoted queued inbox message"
-            );
-            {
-                let mut guard = slot.lock();
-                guard.queued_inputs = guard.queued_inputs.saturating_sub(1);
-            }
-            if is_roost && let Some(cb) = self.roost_mutated.read().clone() {
-                cb(workspace_id, session_id);
-            }
-            let mut fields = BTreeMap::new();
-            fields.insert("latestUserMsgId".to_string(), json!(promoted_id));
-            self.data_plane
-                .update_loro_session_meta_fields(workspace_id, session_id, &fields)
-                .log_warn_if_err("loro_runner.promote_mq_update_meta");
-            self.notify_room(
-                &workspace_id.0,
-                DataPlaneRoom::Doc {
-                    doc_id: format!("session-{session_id}"),
-                },
-            );
-            self.notify_room(&workspace_id.0, DataPlaneRoom::Meta);
-            return true;
-        }
-        false
+        .await
     }
 
     async fn lookup_owned_session_meta(
@@ -1435,6 +1562,9 @@ impl LoroSessionRunner {
         slot: &Arc<Mutex<SessionSlot>>,
     ) {
         self.stop_idle_pump(slot).await;
+        if slot.lock().state.is_archived() || self.shutdown_token.is_cancelled() {
+            return;
+        }
 
         let is_roost = meta.history_backend.as_deref() == Some("roost");
         let turn_id = turn.turn_id.clone();
@@ -1473,6 +1603,9 @@ impl LoroSessionRunner {
 
         {
             let mut guard = slot.lock();
+            if guard.state.is_archived() || self.shutdown_token.is_cancelled() {
+                return;
+            }
             guard.turn_cancel = CancellationToken::new();
             guard.interrupt_cancel = false;
             guard.is_roost = is_roost;
@@ -1896,12 +2029,14 @@ impl LoroSessionRunner {
 
             let cancel_wake = slot.lock().drain_wake.clone();
             let shutdown_token = self.shutdown_token.clone();
-            let mut cancel_drain_deadline_ms: Option<u64> = None;
 
             let mut ev_rx = events_rx_arc.lock().await;
             let loop_exit = loop {
                 if shutdown_token.is_cancelled() {
                     break LoroTurnLoopExit::Shutdown;
+                }
+                if slot.lock().state.is_archived() {
+                    break LoroTurnLoopExit::Archived;
                 }
                 if let SessionPhase::Settling {
                     invocation,
@@ -1922,15 +2057,11 @@ impl LoroSessionRunner {
                     };
                 }
 
-                {
-                    let guard = slot.lock();
-                    if guard.state.is_cancelling() && cancel_drain_deadline_ms.is_none() {
-                        let now_mono = self.deps.clock.now_monotonic_ms().as_u64();
-                        let drain_ms =
-                            u64::try_from(self.cancel_drain_timeout.as_millis()).unwrap_or(5_000);
-                        cancel_drain_deadline_ms = Some(now_mono.saturating_add(drain_ms));
-                    }
-                }
+                let cancel_drain_deadline_ms = {
+                    let mut guard = slot.lock();
+                    let now_mono = self.deps.clock.now_monotonic_ms().as_u64();
+                    guard.arm_cancel_drain_deadline(now_mono, self.cancel_drain_timeout)
+                };
 
                 let next_perm_wait = {
                     let guard = slot.lock();
@@ -2027,6 +2158,9 @@ impl LoroSessionRunner {
                         let Some(TaggedAcpEvent { generation: ev_gen, event: ev }) = maybe_ev else {
                             self.flush_text_thought(sink, turn_id, assistant_id, &mut thought_buf, &mut text_buf).await;
                             self.drop_warm_agent(slot).await;
+                            if slot.lock().state.is_archived() {
+                                break LoroTurnLoopExit::Archived;
+                            }
                             let actions = self.step_slot(
                                 slot,
                                 session_id,
@@ -2163,7 +2297,7 @@ impl LoroSessionRunner {
                 .await;
 
             match loop_exit {
-                LoroTurnLoopExit::Shutdown => {
+                LoroTurnLoopExit::Shutdown | LoroTurnLoopExit::Archived => {
                     break 'turn_exec;
                 }
                 LoroTurnLoopExit::RetryPrepare(retry_actions) => {
@@ -2365,71 +2499,19 @@ impl LoroSessionRunner {
         text_buf: &mut String,
         thought_buf: &mut String,
     ) {
-        match execute_or_classify_loro_action(
+        execute_running_loro_action(
+            &self.deps,
+            workspace_id,
+            session_id,
+            assistant_id,
+            slot,
             sink,
-            &self.deps.clock,
-            Some(assistant_id),
-            true,
+            port,
             action,
+            text_buf,
+            thought_buf,
         )
-        .await
-        {
-            LoroActionStep::AppendAssistantOutput { turn_id, text } => {
-                text_buf.push_str(&text);
-                if text_buf.len() >= STREAM_FLUSH_BYTES {
-                    let chunk = std::mem::take(text_buf);
-                    sink.append_assistant_text(&turn_id, assistant_id, &chunk)
-                        .await;
-                }
-            }
-            LoroActionStep::AppendAssistantThought { turn_id, text } => {
-                thought_buf.push_str(&text);
-                if thought_buf.len() >= STREAM_FLUSH_BYTES {
-                    let chunk = std::mem::take(thought_buf);
-                    sink.append_assistant_thought(&turn_id, assistant_id, &chunk)
-                        .await;
-                }
-            }
-            LoroActionStep::CancelPendingPermission {
-                turn_id,
-                request_id,
-            } => {
-                let perm_meta = slot.lock().pending_perm_meta.remove(&request_id);
-                let now_ms = self.deps.clock.now_epoch_ms().as_u64();
-                cancel_pending_permission_sink(
-                    sink,
-                    workspace_id,
-                    session_id,
-                    &turn_id,
-                    assistant_id,
-                    request_id,
-                    perm_meta,
-                    port,
-                    now_ms,
-                )
-                .await;
-            }
-            LoroActionStep::PublishRunningPresence { reason } => {
-                self.publish_presence_for_reason(sink, slot, reason).await;
-            }
-            LoroActionStep::RetireAgent { agent_instance_id } => {
-                self.retire_warm_agent(slot, Some(&agent_instance_id)).await;
-            }
-            LoroActionStep::DetachAgentBackgroundCleanup { agent_instance_id } => {
-                self.detach_warm_agent_background(slot, &agent_instance_id);
-            }
-            LoroActionStep::Done
-            | LoroActionStep::PrepareNewAgent { .. }
-            | LoroActionStep::ReuseWarmAgent { .. }
-            | LoroActionStep::StartAgentPrompt { .. }
-            | LoroActionStep::PublishPermissionPrompt
-            | LoroActionStep::ForwardPermissionReply { .. }
-            | LoroActionStep::SendAgentSteer { .. }
-            | LoroActionStep::SteerRejected { .. }
-            | LoroActionStep::InterruptAgent
-            | LoroActionStep::BeginSettling { .. }
-            | LoroActionStep::FinalizeTurn { .. } => {}
-        }
+        .await;
     }
 
     async fn execute_background_or_config_action(
@@ -2438,33 +2520,7 @@ impl LoroSessionRunner {
         sink: &LoroHistorySink,
         action: &KernelAction,
     ) {
-        match execute_or_classify_loro_action(sink, &self.deps.clock, None, false, action.clone())
-            .await
-        {
-            LoroActionStep::RetireAgent { agent_instance_id } => {
-                self.retire_warm_agent(slot, Some(&agent_instance_id)).await;
-            }
-            LoroActionStep::DetachAgentBackgroundCleanup { agent_instance_id } => {
-                self.detach_warm_agent_background(slot, &agent_instance_id);
-            }
-            LoroActionStep::PublishRunningPresence { reason } => {
-                self.publish_presence_for_reason(sink, slot, reason).await;
-            }
-            LoroActionStep::Done
-            | LoroActionStep::PrepareNewAgent { .. }
-            | LoroActionStep::ReuseWarmAgent { .. }
-            | LoroActionStep::StartAgentPrompt { .. }
-            | LoroActionStep::AppendAssistantOutput { .. }
-            | LoroActionStep::AppendAssistantThought { .. }
-            | LoroActionStep::PublishPermissionPrompt
-            | LoroActionStep::ForwardPermissionReply { .. }
-            | LoroActionStep::CancelPendingPermission { .. }
-            | LoroActionStep::SendAgentSteer { .. }
-            | LoroActionStep::SteerRejected { .. }
-            | LoroActionStep::InterruptAgent
-            | LoroActionStep::BeginSettling { .. }
-            | LoroActionStep::FinalizeTurn { .. } => {}
-        }
+        execute_background_or_config_loro_action(&self.deps, slot, sink, action).await;
     }
 
     async fn publish_presence_for_reason(
@@ -2473,12 +2529,7 @@ impl LoroSessionRunner {
         slot: &Arc<Mutex<SessionSlot>>,
         reason: PresencePublishReason,
     ) {
-        let acp_sid = slot
-            .lock()
-            .warm
-            .as_ref()
-            .map(|w| w.port.acp_session_id().to_string());
-        publish_running_presence_sink(sink, &self.deps.clock, acp_sid.as_deref(), reason).await;
+        publish_loro_presence_for_reason(&self.deps, sink, slot, reason).await;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2705,91 +2756,24 @@ impl LoroSessionRunner {
         generation: Generation,
         slot: &Arc<Mutex<SessionSlot>>,
     ) -> Result<WarmAgentHandle, String> {
-        if self.shutdown_token.is_cancelled() {
-            return Err("runner is shutting down".to_string());
-        }
-        let mcp_mounts = build_session_mcp_mounts(
+        spawn_warm_loro_agent(
+            &self.deps,
             &self.mcp_endpoint,
             self.mcp_stdio_mount_builder.as_ref(),
-            &self.deps.machine_id,
+            &self.warm_agent_seq,
+            &self.shutdown_token,
             workspace_id,
-            &SessionId(session_id.to_owned()),
+            session_id,
+            cfg,
             cwd,
-            &external_mcp_mounts,
-        );
-        let resume_owned = resume_session_id
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned);
-        let (ev_tx, ev_rx) = mpsc::unbounded_channel();
-        let active_generation = Arc::new(AtomicU64::new(generation.0));
-        let sink = PersistentAcpSink::new(ev_tx, Arc::clone(&active_generation));
-        let sink_for_spawn = Arc::clone(&sink) as Arc<dyn AcpEventSink>;
-
-        let port = launch_loro_acp_session_port(
-            Arc::clone(&self.deps),
-            cfg.clone(),
-            cwd.to_path_buf(),
-            mcp_mounts,
-            resume_owned,
-            sink_for_spawn,
-        )
-        .await?;
-        let seq = self.warm_agent_seq.fetch_add(1, Ordering::Relaxed);
-        let instance_id = format!("loro-warm-{seq}");
-        let exited = Arc::new(AtomicBool::new(false));
-        let installed = {
-            let mut guard = slot.lock();
-            let still_preparing = !self.shutdown_token.is_cancelled()
-                && matches!(
-                    &guard.state.phase,
-                    SessionPhase::Preparing { generation: g, .. } if *g == generation
-                );
-            if still_preparing {
-                guard.warm = Some(WarmLoroAgent {
-                    instance_id: instance_id.clone(),
-                    fingerprint: fingerprint.to_string(),
-                    mcp_selection_digest: mcp_selection_digest.clone(),
-                    cwd: cwd.to_path_buf(),
-                    port: Arc::clone(&port),
-                    active_generation: Arc::clone(&active_generation),
-                    events_rx: Arc::new(tokio::sync::Mutex::new(ev_rx)),
-                    exited,
-                });
-                guard
-                    .native_watch_tx
-                    .send_replace((guard.state.native_activity, false));
-                true
-            } else {
-                false
-            }
-        };
-        if !installed {
-            active_generation.store(0, Ordering::SeqCst);
-            terminate_port_blocking(
-                port,
-                "loro_runner.stale_spawn_terminate_join",
-                "loro_runner.stale_spawn_terminate",
-            )
-            .await;
-            return Err("agent preparation cancelled or superseded".to_string());
-        }
-
-        let requester_uid = {
-            let guard = slot.lock();
-            if guard.state.default_requester_user_id.is_empty() {
-                "local-host".to_string()
-            } else {
-                guard.state.default_requester_user_id.clone()
-            }
-        };
-        Ok(WarmAgentHandle {
-            agent_instance_id: instance_id,
-            adapter_id: fingerprint.to_string(),
+            fingerprint,
+            external_mcp_mounts,
             mcp_selection_digest,
-            owner_user_id: requester_uid,
-            advertises_session_activity: true,
-        })
+            resume_session_id,
+            generation,
+            slot,
+        )
+        .await
     }
 
     async fn drop_warm_agent(&self, slot: &Arc<Mutex<SessionSlot>>) {
@@ -2991,10 +2975,6 @@ impl LoroSessionRunner {
     }
 
     async fn stop_idle_pump(&self, slot: &Arc<Mutex<SessionSlot>>) {
-        let pump = slot.lock().idle_pump.take();
-        if let Some(p) = pump {
-            p.stop_notify.notify_one();
-            drop(p.join.await);
-        }
+        stop_slot_idle_pump(slot).await;
     }
 }

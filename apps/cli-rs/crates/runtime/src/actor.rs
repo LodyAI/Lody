@@ -767,6 +767,9 @@ impl SessionActor {
                 }
             }
             self.resolve_cancel_waiters_if_idle();
+            if self.state.is_archived() {
+                break;
+            }
         }
         self.flush_active_turn();
         self.cleanup_resources();

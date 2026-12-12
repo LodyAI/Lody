@@ -13,8 +13,8 @@ use lody_kernel::{
 use lody_ports::{
     AcpEventSink, AcpInboundEvent, AcpSessionPort, AgentConfigRecord, ClockPort, DataPlaneSyncPort,
     LoroMetaSessionInfo, LoroPendingUserTurn, LoroSessionControlSnapshot, LoroSessionDocMutation,
-    MachineFlockSessionCommand, McpServerMount, PermissionDecision, PortError, PortErrorKind,
-    SessionAttachmentPort, SessionLiveActivity, SessionLiveStatus, WorkspaceId,
+    McpServerMount, PermissionDecision, PortError, PortErrorKind, SessionAttachmentPort,
+    SessionLiveActivity, SessionLiveStatus, WorkspaceId,
 };
 use lody_telemetry::{ParityTraceEvent, ResultObserveExt as _, emit_parity_event};
 use parking_lot::Mutex;
@@ -57,7 +57,8 @@ pub(crate) struct DrainActiveGuard {
 impl Drop for DrainActiveGuard {
     fn drop(&mut self) {
         if self.armed {
-            self.slot.lock().drain_active = false;
+            let mut guard = self.slot.lock();
+            guard.set_drain_active(false);
         }
     }
 }
@@ -74,10 +75,12 @@ pub(crate) struct SessionSlot {
     pub turn_cancel: CancellationToken,
     pub settling_mutex: Arc<tokio::sync::Mutex<()>>,
     pub drain_wake: Arc<Notify>,
+    pub drain_active_tx: watch::Sender<bool>,
     pub cancel_waiters: Vec<oneshot::Sender<()>>,
     pub pending_perm_meta: BTreeMap<String, PendingPermMeta>,
     pub native_watch_tx: watch::Sender<(NativeSessionActivity, bool)>,
     pub turn_generation_active: Option<Generation>,
+    pub cancel_drain_deadline_ms: Option<u64>,
 }
 
 impl SessionSlot {
@@ -89,6 +92,7 @@ impl SessionSlot {
         let mut state = SessionState::new(session_id, workspace_encrypted, 0);
         state.permission_timeout_ms = permission_timeout_ms;
         let (native_watch_tx, _) = watch::channel((NativeSessionActivity::Unsupported, false));
+        let (drain_active_tx, _) = watch::channel(false);
         Self {
             state,
             warm: None,
@@ -101,11 +105,34 @@ impl SessionSlot {
             turn_cancel: CancellationToken::new(),
             settling_mutex: Arc::new(tokio::sync::Mutex::new(())),
             drain_wake: Arc::new(Notify::new()),
+            drain_active_tx,
             cancel_waiters: Vec::new(),
             pending_perm_meta: BTreeMap::new(),
             native_watch_tx,
             turn_generation_active: None,
+            cancel_drain_deadline_ms: None,
         }
+    }
+
+    pub(crate) fn arm_cancel_drain_deadline(
+        &mut self,
+        now_mono: u64,
+        cancel_drain_timeout: Duration,
+    ) -> Option<u64> {
+        if self.state.is_cancelling() {
+            if self.cancel_drain_deadline_ms.is_none() {
+                let drain_ms = u64::try_from(cancel_drain_timeout.as_millis()).unwrap_or(5_000);
+                self.cancel_drain_deadline_ms = Some(now_mono.saturating_add(drain_ms));
+            }
+        } else {
+            self.cancel_drain_deadline_ms = None;
+        }
+        self.cancel_drain_deadline_ms
+    }
+
+    pub(crate) fn set_drain_active(&mut self, active: bool) {
+        self.drain_active = active;
+        self.drain_active_tx.send_replace(active);
     }
 
     pub(crate) fn resolve_cancel_waiters(&mut self) {
@@ -467,6 +494,7 @@ pub(crate) enum LoroTurnLoopExit {
     },
     RetryPrepare(Vec<KernelAction>),
     FailedNoRetry,
+    Archived,
     Shutdown,
 }
 
@@ -1188,30 +1216,6 @@ pub(crate) async fn drain_loro_acp_turn(
     })
     .await;
     drop(wait_res);
-}
-
-pub(crate) async fn dp_list_machine_sessions(
-    dp: Arc<dyn DataPlaneSyncPort>,
-    ws: WorkspaceId,
-    mid: String,
-) -> Vec<LoroMetaSessionInfo> {
-    tokio::task::spawn_blocking(move || dp.list_machine_sessions_needing_dispatch(&ws, &mid))
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .unwrap_or_default()
-}
-
-pub(crate) async fn dp_drain_flock_commands(
-    dp: Arc<dyn DataPlaneSyncPort>,
-    ws: WorkspaceId,
-    mid: String,
-) -> Vec<MachineFlockSessionCommand> {
-    tokio::task::spawn_blocking(move || dp.drain_machine_flock_session_commands(&ws, &mid))
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .unwrap_or_default()
 }
 
 pub(crate) async fn dp_read_session_control(

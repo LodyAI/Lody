@@ -12,6 +12,7 @@ mod kernel_action_exec;
 pub mod lock;
 #[cfg(test)]
 mod loro_runner_tests;
+mod loro_session_lifecycle;
 mod loro_session_runner;
 pub mod machine_monitor;
 mod mcp_mounts;
@@ -83,7 +84,7 @@ pub use remote_sync_runner::{
 };
 use schedule_runner::tick_workspace_schedules;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -162,7 +163,7 @@ pub struct DaemonRuntime {
     root_scope: Arc<parking_lot::Mutex<Option<TaskScope>>>,
     root_cancel: CancellationToken,
     workspaces: Arc<RwLock<FleetWorkspaceTable>>,
-    archived_sessions: Arc<RwLock<BTreeSet<(WorkspaceId, SessionId)>>>,
+    archived_sessions: loro_session_lifecycle::ArchiveTombstoneMap,
     preview_candidates: Arc<RwLock<BTreeMap<(WorkspaceId, SessionId), PreviewCandidateRecord>>>,
     settling_timeout: Duration,
     permission_timeout: Duration,
@@ -251,7 +252,7 @@ impl DaemonRuntime {
             root_scope: Arc::new(parking_lot::Mutex::new(Some(root_scope))),
             root_cancel,
             workspaces,
-            archived_sessions: Arc::new(RwLock::new(BTreeSet::new())),
+            archived_sessions: Arc::new(RwLock::new(BTreeMap::new())),
             preview_candidates: Arc::new(RwLock::new(BTreeMap::new())),
             settling_timeout,
             permission_timeout: permission_timeout_from_env(),
@@ -291,6 +292,7 @@ impl DaemonRuntime {
             self.permission_timeout,
             self.cancel_drain_timeout,
         );
+        runner.set_archived_sessions(Arc::clone(&self.archived_sessions));
         let roost_cb = Arc::clone(&self.roost_history);
         runner.set_roost_mutated_callback(Arc::new(move |ws, sid| {
             roost_cb.notify_external_change(ws, &SessionId(sid.to_string()));
@@ -667,7 +669,7 @@ impl DaemonRuntime {
     fn erase_local_workspace_stores(&self, workspace_id: &WorkspaceId) -> PortResult<()> {
         self.archived_sessions
             .write()
-            .retain(|(ws, _)| ws != workspace_id);
+            .retain(|(ws, _), _| ws != workspace_id);
         ignore_unwired(
             self.deps
                 .engine
@@ -766,7 +768,9 @@ impl DaemonRuntime {
         custom_acp: Option<CustomCommandSpec>,
         parent_delegation: Option<ParentDelegationTarget>,
     ) -> PortResult<SessionHandle> {
-        if let Some(existing) = self.session_handle(workspace_id, session_id) {
+        if let Some(existing) = self.session_handle(workspace_id, session_id)
+            && !existing.is_closed()
+        {
             return Ok(existing);
         }
         if self.is_session_archived(workspace_id, session_id) {
@@ -839,13 +843,17 @@ impl DaemonRuntime {
             }
             mount.remove_session(session_id);
         }
-        if self
-            .archived_sessions
-            .read()
-            .contains(&(workspace_id.clone(), session_id.clone()))
-        {
+        drop(guard);
+        if self.is_session_archived(workspace_id, session_id) {
             return Err(PortError::session_archived(&session_id.0));
         }
+        let mut guard = self.workspaces.write();
+        let mount = guard.get_mut(workspace_id).ok_or_else(|| {
+            PortError::new(
+                PortErrorKind::Unavailable,
+                "workspace is currently detaching",
+            )
+        })?;
 
         let spawner = mount.spawner().ok_or_else(|| {
             PortError::new(
@@ -911,9 +919,15 @@ impl DaemonRuntime {
             return Err(PortError::session_archived(&session_id.0));
         }
         if let Some(existing) = self.session_handle(&workspace_id, &session_id)
+            && !existing.is_closed()
             && matches!(existing.inspect_phase().await, Ok(SessionPhase::Archived))
         {
-            return Err(PortError::session_archived(&session_id.0));
+            drop(
+                self.workspaces
+                    .write()
+                    .remove_session(&workspace_id, &session_id),
+            );
+            existing.shutdown().await;
         }
         let requester = self.resolve_session_dispatch_requester(caller).await?;
         let signed_intent_verified = matches!(

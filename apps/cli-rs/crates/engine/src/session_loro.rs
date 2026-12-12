@@ -1806,75 +1806,63 @@ pub(crate) fn mutate_loro_session_doc(
     Ok(returned_id)
 }
 
+pub(crate) fn discard_legacy_machine_flock_session_commands(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    machine_id: &str,
+) -> PortResult<usize> {
+    let machine_flock_id = format!("{}:mf:{machine_id}", workspace_id.0);
+    let machine_flock = RoomKey::flock(machine_flock_id);
+    let meta_room = RoomKey::meta();
+    let mut discarded_flock_rows = 0usize;
+
+    for cmd_kind in ["archiveSession", "deleteSession"] {
+        let rows = hub.flock_scan_prefix(workspace_id, &machine_flock, &["cmd", cmd_kind])?;
+        for (key, _) in rows {
+            if key.len() == 3 && !key[2].trim().is_empty() {
+                let sid = &key[2];
+                let res = hub.flock_delete(workspace_id, &machine_flock, &["cmd", cmd_kind, sid]);
+                if res.is_ok() {
+                    discarded_flock_rows += 1;
+                }
+                lody_telemetry::ResultObserveExt::log_warn_if_err(
+                    res,
+                    "engine.legacy_session_command_clear",
+                );
+            }
+        }
+    }
+
+    let machine_room_id = format!("machine-{machine_id}");
+    for legacy_field in ["needToArchiveSessions", "needToDeleteSessions"] {
+        if let Ok(Some(val)) = hub.flock_get_optional(
+            workspace_id,
+            &meta_room,
+            &["m", &machine_room_id, legacy_field],
+        ) && val.as_object().is_some_and(|obj| !obj.is_empty())
+        {
+            lody_telemetry::ResultObserveExt::log_warn_if_err(
+                hub.flock_put(
+                    workspace_id,
+                    &meta_room,
+                    &["m", &machine_room_id, legacy_field],
+                    &json!({}),
+                ),
+                "engine.legacy_machine_meta_queue_clear",
+            );
+        }
+    }
+
+    Ok(discarded_flock_rows)
+}
+
 pub(crate) fn drain_machine_flock_session_commands(
     hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,
     machine_id: &str,
 ) -> PortResult<Vec<MachineFlockSessionCommand>> {
-    let machine_flock_id = format!("{}:mf:{machine_id}", workspace_id.0);
-    let machine_flock = RoomKey::flock(machine_flock_id);
-    let meta_room = RoomKey::meta();
-    let mut commands = Vec::new();
-
-    let archive_rows =
-        hub.flock_scan_prefix(workspace_id, &machine_flock, &["cmd", "archiveSession"])?;
-    for (key, _) in archive_rows {
-        if key.len() == 3 && !key[2].trim().is_empty() {
-            let sid = key[2].clone();
-            let room_id = format!("session-{sid}");
-            lody_telemetry::ResultObserveExt::log_warn_if_err(
-                hub.flock_put(
-                    workspace_id,
-                    &meta_room,
-                    &["m", &room_id, "isArchived"],
-                    &json!(true),
-                ),
-                "engine.archive_session_mark_archived",
-            );
-            lody_telemetry::ResultObserveExt::log_warn_if_err(
-                hub.flock_put(
-                    workspace_id,
-                    &meta_room,
-                    &["m", &room_id, "status"],
-                    &json!({ "type": "idle" }),
-                ),
-                "engine.archive_session_mark_idle",
-            );
-            lody_telemetry::ResultObserveExt::log_warn_if_err(
-                hub.flock_delete(
-                    workspace_id,
-                    &machine_flock,
-                    &["cmd", "archiveSession", &sid],
-                ),
-                "engine.archive_session_clear_cmd",
-            );
-            commands.push(MachineFlockSessionCommand::Archive { session_id: sid });
-        }
-    }
-
-    let delete_rows =
-        hub.flock_scan_prefix(workspace_id, &machine_flock, &["cmd", "deleteSession"])?;
-    for (key, _) in delete_rows {
-        if key.len() == 3 && !key[2].trim().is_empty() {
-            let sid = key[2].clone();
-            let room_id = format!("session-{sid}");
-            lody_telemetry::ResultObserveExt::log_warn_if_err(
-                hub.flock_delete(workspace_id, &meta_room, &["e", &room_id]),
-                "engine.delete_session_meta",
-            );
-            lody_telemetry::ResultObserveExt::log_warn_if_err(
-                hub.flock_delete(
-                    workspace_id,
-                    &machine_flock,
-                    &["cmd", "deleteSession", &sid],
-                ),
-                "engine.delete_session_clear_cmd",
-            );
-            commands.push(MachineFlockSessionCommand::Delete { session_id: sid });
-        }
-    }
-
-    Ok(commands)
+    discard_legacy_machine_flock_session_commands(hub, workspace_id, machine_id)
+        .map(|_count| Vec::new())
 }
 
 pub(crate) fn encode_session_presence(

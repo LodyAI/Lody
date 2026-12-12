@@ -897,6 +897,16 @@ pub trait DataPlaneSyncPort: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Discards legacy `archiveSession` / `deleteSession` machine commands
+    /// without mutating session state and returns the number of flock rows removed.
+    fn discard_legacy_machine_flock_session_commands(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _machine_id: &str,
+    ) -> PortResult<usize> {
+        Ok(0)
+    }
+
     fn encode_session_presence(
         &self,
         _machine_id: &str,
