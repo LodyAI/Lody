@@ -60,7 +60,7 @@ Check in order:
 | Exact English & Chinese UI labels | `locales/en.json`, `locales/zh_CN.json` |
 | Shared schemas, history, Role/MCP/Schedule contracts | `packages/shared/src/` (`session-data/`, `acp/`, `schedule-control.ts`, `electron-ipc.ts`) |
 | Shared React UI (sessions, composer, diffs, sidebar) | `packages/components/src/components/` (`sessions/`, `ai-gui/`, `commands/`, `mobile/`) |
-| All Settings pages & tab visibility gates | `packages/components/src/components/settings/` (`settings-tabs.tsx` lists every tab and capability gate) |
+| All Settings pages & tab visibility gates | `packages/components/src/components/settings/` (`settings-tabs.tsx` lists every tab and capability gate) and `packages/components/src/components/harness/` (built-in Lody Agent surface) |
 | Command palette & keyboard shortcuts | `packages/components/src/lib/commands/` (`shortcuts.ts`, `registry.ts`, `built-ins.ts`) |
 | CLI subcommands & flags | `apps/cli/src/commands/` and `apps/cli/src/index.ts` |
 | Daemon session lifecycle, Git worktrees & PR poller | `apps/cli/src/session/` (`worktree/`), `apps/cli/src/lib/pr-poller/`, `apps/cli/src/lib/code-collab/` |
