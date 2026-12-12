@@ -1057,6 +1057,15 @@ impl DataPlaneSyncPort for LoroEngineHub {
         crate::session_loro::read_pending_loro_session_turns(self, workspace_id, session_id)
     }
 
+    fn rpc_turn_state(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        turn_id: &str,
+    ) -> PortResult<lody_ports::RpcTurnState> {
+        crate::session_loro::rpc_turn_state(self, workspace_id, session_id, turn_id)
+    }
+
     fn read_loro_session_control(
         &self,
         workspace_id: &WorkspaceId,

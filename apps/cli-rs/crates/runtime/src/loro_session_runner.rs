@@ -53,7 +53,8 @@ use tokio_util::sync::CancellationToken;
 const STREAM_FLUSH_INTERVAL: Duration = Duration::from_millis(45);
 
 type SessionSlotMap = BTreeMap<(String, String), Arc<Mutex<SessionSlot>>>;
-type RpcPendingTurnMap = BTreeMap<(String, String), Vec<LoroPendingUserTurn>>;
+mod rpc_turns;
+use rpc_turns::RpcPendingTurnMap;
 
 #[derive(Clone)]
 pub(crate) struct LoroSessionRunner {
@@ -253,96 +254,6 @@ impl LoroSessionRunner {
             duration_ms,
         );
         actions
-    }
-
-    fn remove_rpc_pending_turn(&self, workspace_id: &str, session_id: &str, turn_id: &str) {
-        let mut map = self.rpc_pending_turns.lock();
-        let key = (workspace_id.to_string(), session_id.to_string());
-        if let Some(list) = map.get_mut(&key) {
-            list.retain(|t| t.turn_id != turn_id);
-            if list.is_empty() {
-                map.remove(&key);
-            }
-        }
-    }
-
-    fn take_next_rpc_pending_turn(
-        &self,
-        workspace_id: &str,
-        session_id: &str,
-        last_handled: Option<&str>,
-    ) -> Option<LoroPendingUserTurn> {
-        let mut map = self.rpc_pending_turns.lock();
-        let key = (workspace_id.to_string(), session_id.to_string());
-        let list = map.get_mut(&key)?;
-        while !list.is_empty() {
-            let next = list.remove(0);
-            if last_handled == Some(next.turn_id.as_str()) {
-                continue;
-            }
-            if list.is_empty() {
-                map.remove(&key);
-            }
-            return Some(next);
-        }
-        map.remove(&key);
-        None
-    }
-
-    fn has_rpc_pending_turn(&self, workspace_id: &str, session_id: &str) -> bool {
-        self.rpc_pending_turns
-            .lock()
-            .get(&(workspace_id.to_string(), session_id.to_string()))
-            .is_some_and(|list| !list.is_empty())
-    }
-
-    pub(crate) fn offer_rpc_turn(
-        &self,
-        workspace_id: &WorkspaceId,
-        session_id: &str,
-        turn: LoroPendingUserTurn,
-    ) -> String {
-        if self.shutdown_token.is_cancelled() {
-            return "not-owned".to_string();
-        }
-        if let Ok(Some(meta)) = self
-            .data_plane
-            .read_session_meta_entry(workspace_id, session_id)
-        {
-            if meta.machine_id != self.deps.machine_id.0 {
-                return "not-owned".to_string();
-            }
-            if meta.is_archived
-                || meta.last_handled_user_msg_id.as_deref() == Some(turn.turn_id.as_str())
-            {
-                return "already-terminal".to_string();
-            }
-        }
-        let already_in_doc = self
-            .data_plane
-            .read_pending_loro_session_turns(workspace_id, session_id)
-            .ok()
-            .is_some_and(|turns| turns.iter().any(|t| t.turn_id == turn.turn_id));
-        let already_in_rpc = {
-            let mut map = self.rpc_pending_turns.lock();
-            let list = map
-                .entry((workspace_id.0.clone(), session_id.to_string()))
-                .or_default();
-            if list.iter().any(|t| t.turn_id == turn.turn_id) {
-                true
-            } else {
-                if !already_in_doc {
-                    list.push(turn);
-                }
-                false
-            }
-        };
-        self.schedule_session_drain(workspace_id.clone(), session_id.to_string());
-        if already_in_doc || already_in_rpc {
-            "duplicate".to_string()
-        } else {
-            "accepted".to_string()
-        }
     }
 
     fn notify_room(&self, workspace_id: &str, room: DataPlaneRoom) {
@@ -958,54 +869,32 @@ impl LoroSessionRunner {
         drop(join_all(terminate_tasks).await);
     }
 
-    #[cfg(test)]
-    pub(crate) async fn reconcile_workspace_startup_processing(&self, workspace_id: &WorkspaceId) {
-        let mid = self.deps.machine_id.0.clone();
-        let dp = Arc::clone(&self.data_plane);
-        let ws_clone = workspace_id.clone();
-        let sessions = tokio::task::spawn_blocking(move || {
-            dp.list_machine_sessions_needing_dispatch(&ws_clone, &mid)
-        })
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .unwrap_or_default();
-
-        for info in sessions {
-            if info.is_archived {
-                continue;
-            }
-            let is_roost = info.history_backend.as_deref() == Some("roost");
-            self.reconcile_session_startup_processing(workspace_id, &info.session_id, is_roost)
-                .await;
-        }
-    }
-
+    /// Run recovery on the same serialized drain that will consume the next input.
+    /// Metadata and history can arrive separately after a restart.
     async fn reconcile_session_startup_processing(
         &self,
         workspace_id: &WorkspaceId,
-        session_id: &str,
-        is_roost: bool,
+        meta: &LoroMetaSessionInfo,
     ) {
-        let key = (workspace_id.0.clone(), session_id.to_string());
-        {
-            let mut seen = self.startup_recovered_sessions.lock();
-            if !seen.insert(key) {
-                return;
-            }
-        }
-        // Never rewrite turns if an active turn is already running on this slot.
-        if let Some(slot) = self
-            .slots
-            .lock()
-            .get(&(workspace_id.0.clone(), session_id.to_string()))
-            && slot.lock().state.is_busy()
-        {
+        let Some(turn_id) = meta.processing_user_msg_id.as_deref() else {
+            return;
+        };
+        let key = (workspace_id.0.clone(), meta.session_id.clone());
+        if self.startup_recovered_sessions.lock().contains(&key) {
             return;
         }
-        let workspace_encrypted = self.is_workspace_encrypted(workspace_id);
-        let sink = self.history_sink_for(workspace_id, session_id, is_roost);
-        reconcile_loro_session_startup_processing(&sink, workspace_encrypted).await;
+        let is_roost = meta.history_backend.as_deref() == Some("roost");
+        let sink = self.history_sink_for(workspace_id, &meta.session_id, is_roost);
+        if reconcile_loro_session_startup_processing(
+            &sink,
+            self.is_workspace_encrypted(workspace_id),
+            meta,
+            turn_id,
+        )
+        .await
+        {
+            self.startup_recovered_sessions.lock().insert(key);
+        }
     }
 
     async fn handle_room_changed(&self, workspace_id: WorkspaceId, room: DataPlaneRoom) {
@@ -1057,13 +946,6 @@ impl LoroSessionRunner {
                         self.archive_session(&workspace_id, &info.session_id).await;
                         continue;
                     }
-                    let is_roost = info.history_backend.as_deref() == Some("roost");
-                    self.reconcile_session_startup_processing(
-                        &workspace_id,
-                        &info.session_id,
-                        is_roost,
-                    )
-                    .await;
                     if let Some(cancel_marker) = &info.last_canceled_turn {
                         self.maybe_apply_cancel_marker(
                             &workspace_id,
@@ -1075,6 +957,7 @@ impl LoroSessionRunner {
                     }
                     let needs_check = (info.latest_user_msg_id.is_some()
                         && info.latest_user_msg_id != info.last_handled_user_msg_id)
+                        || info.processing_user_msg_id.is_some()
                         || info.message_queue_updated_at.is_some()
                         || self.has_rpc_pending_turn(&workspace_id.0, &info.session_id);
                     if needs_check {
@@ -1271,7 +1154,7 @@ impl LoroSessionRunner {
 
             let is_roost = meta.history_backend.as_deref() == Some("roost");
             slot.lock().is_roost = is_roost;
-            self.reconcile_session_startup_processing(&workspace_id, &session_id, is_roost)
+            self.reconcile_session_startup_processing(&workspace_id, &meta)
                 .await;
 
             if self.shutdown_token.is_cancelled() {
@@ -1288,11 +1171,16 @@ impl LoroSessionRunner {
                 self.remove_rpc_pending_turn(&workspace_id.0, &session_id, &turn.turn_id);
                 Some(turn)
             } else {
-                self.take_next_rpc_pending_turn(
-                    &workspace_id.0,
-                    &session_id,
-                    meta.last_handled_user_msg_id.as_deref(),
-                )
+                match self
+                    .take_next_rpc_pending_turn(&workspace_id, &session_id)
+                    .await
+                {
+                    Ok(turn) => turn,
+                    Err(err) => {
+                        lody_telemetry::tracing::warn!(error = %err, "RPC history check failed");
+                        break;
+                    }
+                }
             };
 
             if let Some(turn) = next_turn {

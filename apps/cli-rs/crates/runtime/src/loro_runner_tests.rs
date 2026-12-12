@@ -482,7 +482,4 @@ async fn out_of_turn_commands_config_and_native_activity_persist_in_loro_runner(
         fields_after.contains_key("lastMessageAt"),
         "lastMessageAt must be published once native activity settles to Idle"
     );
-
-    // Also confirm startup reconcile helper runs cleanly on empty store without panicking.
-    runner.reconcile_workspace_startup_processing(&ws).await;
 }

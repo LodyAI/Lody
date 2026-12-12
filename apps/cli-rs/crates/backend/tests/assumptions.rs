@@ -1049,6 +1049,7 @@ impl DataPlaneSyncPort for HarnessSyncPort {
                     message_queue_updated_at: None,
                     latest_user_msg_id: Some("message-1".to_string()),
                     last_handled_user_msg_id: None,
+                    processing_user_msg_id: None,
                     last_canceled_turn: None,
                     is_archived: false,
                 }]

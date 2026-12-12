@@ -2832,7 +2832,7 @@ impl ApplicationService for DaemonRuntime {
         turn: lody_ports::LoroPendingUserTurn,
     ) -> PortResult<String> {
         if let Some(runner) = &self.loro_runner {
-            return Ok(runner.offer_rpc_turn(workspace_id, &session_id.0, turn));
+            return runner.offer_rpc_turn(workspace_id, &session_id.0, turn);
         }
         Ok("not-owned".to_string())
     }

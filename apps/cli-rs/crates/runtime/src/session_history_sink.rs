@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 use session_config_resolution::{
     legacy_meta_agent_configs, machine_flock_agent_configs, resolve_loro_session_config,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -219,6 +219,10 @@ impl LoroHistorySink {
     }
 
     async fn mutate_doc_checked(&self, mutation: LoroSessionDocMutation) -> bool {
+        let expect_append = matches!(
+            mutation,
+            LoroSessionDocMutation::AppendInterruptedContinuation { .. }
+        );
         let dp = Arc::clone(&self.data_plane);
         let ws = self.workspace_id.clone();
         let sid = self.session_id.clone();
@@ -228,7 +232,10 @@ impl LoroHistorySink {
         })
         .await;
         match res {
-            Ok(Ok(_)) => {
+            Ok(Ok(result)) => {
+                if expect_append && result.is_none() {
+                    return false;
+                }
                 if self.is_roost
                     && let Some(cb) = self.roost_mutated.read().clone()
                 {
@@ -659,18 +666,17 @@ impl SessionHistorySink for LoroHistorySink {
         user_id: Option<&str>,
         now_iso: &str,
     ) {
-        self.mutate_doc(LoroSessionDocMutation::AppendInterruptedContinuation {
-            interrupted_turn_id: interrupted_turn_id.to_string(),
-            continuation_turn_id: continuation_turn_id.to_string(),
-            user_id: user_id.map(ToOwned::to_owned),
-            text: INTERRUPTED_TURN_CONTINUATION_TEXT.to_string(),
-            timestamp: now_iso.to_string(),
-        })
-        .await;
-        if self.is_roost
-            && let Some(cb) = self.roost_mutated.read().clone()
+        if !self
+            .mutate_doc_checked(LoroSessionDocMutation::AppendInterruptedContinuation {
+                interrupted_turn_id: interrupted_turn_id.to_string(),
+                continuation_turn_id: continuation_turn_id.to_string(),
+                user_id: user_id.map(ToOwned::to_owned),
+                text: INTERRUPTED_TURN_CONTINUATION_TEXT.to_string(),
+                timestamp: now_iso.to_string(),
+            })
+            .await
         {
-            cb(&self.workspace_id, &self.session_id);
+            return;
         }
         let mut meta = BTreeMap::new();
         meta.insert("processingUserMsgId".to_string(), Value::Null);
@@ -1288,122 +1294,108 @@ pub(crate) fn extract_roost_resolved_permissions(entries: &[Value]) -> Vec<(Stri
 pub(crate) async fn reconcile_loro_session_startup_processing(
     sink: &LoroHistorySink,
     workspace_encrypted: bool,
-) {
+    meta: &LoroMetaSessionInfo,
+    turn_id: &str,
+) -> bool {
     let dp = Arc::clone(&sink.data_plane);
     let ws = sink.workspace_id.clone();
     let sid = sink.session_id.clone();
     let is_roost = sink.is_roost;
-    let entries = tokio::task::spawn_blocking(move || {
-        if is_roost {
-            dp.roost_read_raw_entries(&ws, &sid)
+    let Some((entries, control)) = tokio::task::spawn_blocking(move || {
+        let entries = if is_roost {
+            dp.roost_read_raw_entries(&ws, &sid)?
         } else {
-            dp.read_loro_session_history_entries(&ws, &sid)
-        }
+            dp.read_loro_session_history_entries(&ws, &sid)?
+        };
+        Ok::<_, PortError>((entries, dp.read_loro_session_control(&ws, &sid)?))
     })
     .await
-    .ok()
-    .and_then(Result::ok)
-    .unwrap_or_default();
+    .warn_on_err("loro_history_sink.recovery_read_join")
+    .and_then(|result| result.warn_on_err("loro_history_sink.recovery_read")) else {
+        return false;
+    };
 
-    if entries.is_empty() {
-        return;
+    // Only the last copy of the claimed input is authoritative. A stored
+    // processing row alone may be imported history or a superseded copy.
+    let Some(entry) = entries
+        .iter()
+        .rev()
+        .find(|e| e["id"].as_str() == Some(turn_id))
+    else {
+        return false;
+    };
+    if entry["role"] != "user" || entry["status"] != "processing" {
+        return false;
     }
-
-    let mut existing_ids = BTreeSet::new();
-    let mut has_queued_input = false;
-    let mut residual_processing: Vec<(usize, String, Option<String>)> = Vec::new();
-    for (idx, entry) in entries.iter().enumerate() {
-        let Some(id) = entry.get("id").and_then(Value::as_str) else {
-            continue;
-        };
-        existing_ids.insert(id.to_string());
-        let role = entry.get("role").and_then(Value::as_str);
-        let status = entry.get("status").and_then(Value::as_str);
-        if status == Some("queued") {
-            has_queued_input = true;
-        }
-        if role == Some("user") && status == Some("processing") {
-            let user_id = entry
-                .get("userId")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned);
-            residual_processing.push((idx, id.to_string(), user_id));
-        }
-    }
-    if residual_processing.is_empty() {
-        return;
-    }
-
+    let user_id = entry["userId"].as_str().or(meta.owner_user_id.as_deref());
     let now_ms = sink.clock.now_epoch_ms().as_u64();
     let now_iso = sink.clock.now_iso_utc();
-    let total_entries = entries.len();
-
-    for (entry_idx, turn_id, user_id) in residual_processing {
-        let expected_cont = format!("{INTERRUPTED_TURN_CONTINUATION_ID_PREFIX}{turn_id}");
-        let has_newer_turn = entries[entry_idx + 1..total_entries]
-            .iter()
-            .any(|e| e.get("role").and_then(Value::as_str) == Some("user"));
-        let action = plan_startup_processing_recovery(&StartupProcessingRecoveryInput {
-            turn_id: turn_id.clone(),
-            workspace_encrypted,
-            is_archived: false,
-            has_newer_turn,
-            has_queued_input,
-            continuation_already_exists: existing_ids.contains(&expected_cont),
-        });
-        lody_telemetry::tracing::info!(
-            workspace_id = %sink.workspace_id.0,
-            session_id = %sink.session_id,
-            turn_id = %turn_id,
-            workspace_encrypted = workspace_encrypted,
-            "recovering residual processing turn from crash"
-        );
-        match action {
-            StartupProcessingRecoveryAction::PlaintextSettleStoppedAndClearProcessing {
-                turn_id: tid,
-                continuation_turn_id,
-            } => {
-                sink.persist_user_turn_outcome(&tid, "stopped", false).await;
-                sink.end_assistant_turn(&tid, &format!("assistant-{tid}"), now_ms, None)
+    let expected_cont = format!("{INTERRUPTED_TURN_CONTINUATION_ID_PREFIX}{turn_id}");
+    let superseded = meta
+        .latest_user_msg_id
+        .as_deref()
+        .is_some_and(|id| id != turn_id);
+    let stopped = meta.last_canceled_turn.as_deref() == Some(turn_id)
+        || (control.cancel_request_id.is_some()
+            && control.cancel_turn_id.as_deref() == Some(turn_id));
+    let action = plan_startup_processing_recovery(&StartupProcessingRecoveryInput {
+        turn_id: turn_id.to_owned(),
+        workspace_encrypted,
+        is_archived: meta.is_archived,
+        has_newer_turn: superseded || stopped,
+        has_queued_input: control.has_queued_drafts
+            || control.queued_count > 0
+            || entries.iter().any(|e| e["status"] == "queued"),
+        continuation_already_exists: entries.iter().any(|entry| entry["id"] == expected_cont),
+    });
+    lody_telemetry::tracing::info!(
+        workspace_id = %sink.workspace_id.0,
+        session_id = %sink.session_id,
+        turn_id = %turn_id,
+        workspace_encrypted = workspace_encrypted,
+        "recovering residual processing turn from crash"
+    );
+    match action {
+        StartupProcessingRecoveryAction::PlaintextSettleStoppedAndClearProcessing {
+            turn_id: tid,
+            continuation_turn_id,
+        } => {
+            sink.persist_user_turn_outcome(&tid, "canceled", false)
+                .await;
+            sink.end_assistant_turn(&tid, &format!("assistant-{tid}"), now_ms, None)
+                .await;
+            if let Some(cont_id) = continuation_turn_id {
+                sink.append_interrupted_continuation(&tid, &cont_id, user_id, &now_iso)
                     .await;
-                if let Some(cont_id) = continuation_turn_id {
-                    sink.append_interrupted_continuation(
-                        &tid,
-                        &cont_id,
-                        user_id.as_deref(),
-                        &now_iso,
-                    )
-                    .await;
-                    existing_ids.insert(cont_id);
-                }
-                sink.set_idle_meta_and_presence(now_ms, false).await;
             }
-            StartupProcessingRecoveryAction::EncryptedMarkFailedAndClearProcessing {
-                turn_id: tid,
-                notice_id,
+            sink.set_idle_meta_and_presence(now_ms, false).await;
+        }
+        StartupProcessingRecoveryAction::EncryptedMarkFailedAndClearProcessing {
+            turn_id: tid,
+            notice_id,
+            reason_code,
+            message,
+        } => {
+            sink.persist_user_turn_outcome(&tid, "failed", true).await;
+            sink.end_assistant_turn(
+                &tid,
+                &format!("assistant-{tid}"),
+                now_ms,
+                Some("Session interrupted by daemon restart.".to_string()),
+            )
+            .await;
+            sink.record_chat_failed_notice(
+                &tid,
+                &format!("assistant-{tid}"),
+                &notice_id,
                 reason_code,
-                message,
-            } => {
-                sink.persist_user_turn_outcome(&tid, "failed", true).await;
-                sink.end_assistant_turn(
-                    &tid,
-                    &format!("assistant-{tid}"),
-                    now_ms,
-                    Some("Session interrupted by daemon restart.".to_string()),
-                )
-                .await;
-                sink.record_chat_failed_notice(
-                    &tid,
-                    &format!("assistant-{tid}"),
-                    &notice_id,
-                    reason_code,
-                    &message,
-                )
-                .await;
-                sink.set_idle_meta_and_presence(now_ms, false).await;
-            }
+                &message,
+            )
+            .await;
+            sink.set_idle_meta_and_presence(now_ms, false).await;
         }
     }
+    true
 }
 
 pub(crate) async fn resolve_loro_turn_config(
@@ -1821,6 +1813,55 @@ mod tests {
     };
     use std::sync::mpsc;
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn a_newer_activation_prevents_a_restart_from_overwriting_the_users_choice() {
+        let hub = LoroEngineHub::in_memory(MachineId("machine".to_owned()));
+        let ws = WorkspaceId("workspace".to_owned());
+        let sid = "recover-superseded";
+        let room = format!("session-{sid}");
+        hub.flock_put_batch(
+            &ws,
+            &DataPlaneRoom::Meta,
+            &[
+                (&["e", &room], &json!(true)),
+                (&["m", &room, "machineId"], &json!("machine")),
+                (&["m", &room, "historyBackend"], &json!("roost")),
+                (&["m", &room, "processingUserMsgId"], &json!("started")),
+                (&["m", &room, "latestUserMsgId"], &json!("newer")),
+            ],
+        )
+        .expect("new request is visible before its body");
+        hub.roost_append_raw_entry(
+            &ws,
+            sid,
+            &json!({
+                "id":"started", "role":"user", "status":"processing", "items":[]
+            }),
+        )
+        .expect("save interrupted request");
+        let meta = hub.read_session_meta_entry(&ws, sid).unwrap().unwrap();
+        let sink = LoroHistorySink {
+            data_plane: hub.clone(),
+            push_sink: Arc::new(RwLock::new(None)),
+            roost_mutated: Arc::new(RwLock::new(None)),
+            clock: Arc::new(VirtualClock::new(2_000)),
+            workspace_id: ws.clone(),
+            session_id: sid.to_string(),
+            is_roost: true,
+        };
+        assert!(reconcile_loro_session_startup_processing(&sink, false, &meta, "started").await);
+        let updated = hub.read_session_meta_entry(&ws, sid).unwrap().unwrap();
+        assert_eq!(updated.latest_user_msg_id.as_deref(), Some("newer"));
+        assert!(updated.processing_user_msg_id.is_none());
+        let entries = hub.roost_read_raw_entries(&ws, sid).unwrap();
+        assert_eq!(entries[0]["status"], "canceled");
+        assert!(
+            !entries
+                .iter()
+                .any(|row| row["id"] == "lody-continue-started")
+        );
+    }
 
     fn drive_tool_call_events_through_kernel_and_sink<'a>(
         state: &mut SessionState,

@@ -2,7 +2,7 @@ use crate::hub::{LoroEngineHub, map_v2_err, value_to_wire, wire_to_value};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use lody_ports::{
-    LoroMetaSessionInfo, LoroPendingUserTurn, LoroSessionControlSnapshot, LoroSessionDocMutation,
+    LoroMetaSessionInfo, LoroSessionControlSnapshot, LoroSessionDocMutation,
     MachineFlockSessionCommand, PortError, PortErrorKind, PortResult, WorkspaceId,
     encode_uri_component,
 };
@@ -294,6 +294,10 @@ fn parse_meta_session_info(
         message_queue_updated_at,
         latest_user_msg_id: latest,
         last_handled_user_msg_id: handled,
+        processing_user_msg_id: fields
+            .get("processingUserMsgId")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
         last_canceled_turn: canceled,
         is_archived,
     }
@@ -472,11 +476,11 @@ pub(crate) fn read_loro_session_history_entries(
     session_id: &str,
 ) -> PortResult<Vec<Value>> {
     let (_, doc) = load_session_doc(hub, workspace_id, session_id)?;
-    let root = loro_to_json(&doc.get_deep_value());
+    let mut root = loro_to_json(&doc.get_deep_value());
     Ok(root
-        .get("history")
-        .and_then(Value::as_array)
-        .cloned()
+        .get_mut("history")
+        .and_then(Value::as_array_mut)
+        .map(std::mem::take)
         .unwrap_or_default())
 }
 
@@ -845,134 +849,8 @@ pub(crate) fn roost_replace_raw_entries(
     Ok(())
 }
 
-fn session_uses_roost(hub: &LoroEngineHub, workspace_id: &WorkspaceId, session_id: &str) -> bool {
-    read_session_meta_entry(hub, workspace_id, session_id)
-        .ok()
-        .flatten()
-        .and_then(|m| m.history_backend)
-        .as_deref()
-        == Some("roost")
-}
-
-fn extract_pending_turns_from_entries(history: &[Value]) -> Vec<LoroPendingUserTurn> {
-    let mut out = Vec::new();
-    for entry in history {
-        if entry.get("role").and_then(Value::as_str) != Some("user") {
-            continue;
-        }
-        let Some(turn_id) = entry
-            .get("id")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-        else {
-            continue;
-        };
-        let status = entry
-            .get("status")
-            .and_then(Value::as_str)
-            .unwrap_or_else(|| {
-                if entry.get("read").and_then(Value::as_bool) == Some(true) {
-                    "handled"
-                } else {
-                    "pending"
-                }
-            });
-        if !matches!(status, "pending" | "prepared" | "seen") {
-            continue;
-        }
-        let input_cfg = entry.get("inputConfig");
-        let prompt_from_cfg = input_cfg
-            .and_then(|c| c.get("prompt"))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        let prompt = if !prompt_from_cfg.is_empty() {
-            prompt_from_cfg
-        } else {
-            entry
-                .get("items")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter(|i| i.get("type").and_then(Value::as_str) == Some("text"))
-                        .filter_map(|i| i.get("text").and_then(Value::as_str))
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                })
-                .unwrap_or_default()
-        };
-        let mut config_option_values = BTreeMap::new();
-        if let Some(obj) = input_cfg
-            .and_then(|c| c.get("configOptionValues"))
-            .and_then(Value::as_object)
-        {
-            for (k, v) in obj {
-                if !v.is_null() {
-                    config_option_values.insert(k.clone(), v.clone());
-                }
-            }
-        }
-        let input_blocks = input_cfg
-            .and_then(|c| c.get("inputBlocks"))
-            .and_then(Value::as_array)
-            .filter(|arr| !arr.is_empty())
-            .cloned()
-            .or_else(|| {
-                entry
-                    .get("items")
-                    .and_then(Value::as_array)
-                    .filter(|arr| !arr.is_empty())
-                    .cloned()
-            })
-            .unwrap_or_default();
-        out.push(LoroPendingUserTurn {
-            turn_id: turn_id.to_string(),
-            user_id: entry
-                .get("userId")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned),
-            prompt,
-            input_blocks,
-            mcp_server_ids: lody_ports::read_turn_mcp_server_ids(input_cfg),
-            cli_type: input_cfg
-                .and_then(|c| c.get("cliType"))
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned),
-            agent_type: input_cfg
-                .and_then(|c| c.get("agentType"))
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned),
-            mode_id: input_cfg
-                .and_then(|c| c.get("modeId"))
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned),
-            model_id: input_cfg
-                .and_then(|c| c.get("modelId"))
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned),
-            config_option_values,
-            status: status.to_string(),
-        });
-    }
-    out
-}
-
-pub(crate) fn read_pending_loro_session_turns(
-    hub: &LoroEngineHub,
-    workspace_id: &WorkspaceId,
-    session_id: &str,
-) -> PortResult<Vec<LoroPendingUserTurn>> {
-    if session_uses_roost(hub, workspace_id, session_id) {
-        let entries = roost_read_raw_entries(hub, workspace_id, session_id)?;
-        return Ok(extract_pending_turns_from_entries(&entries));
-    }
-    let (_, doc) = load_session_doc(hub, workspace_id, session_id)?;
-    let root = loro_to_json(&doc.get_deep_value());
-    let Some(history) = root.get("history").and_then(Value::as_array) else {
-        return Ok(Vec::new());
-    };
-    Ok(extract_pending_turns_from_entries(history))
-}
+mod admission;
+pub(crate) use admission::{read_pending_loro_session_turns, rpc_turn_state};
 
 pub(crate) fn read_loro_session_control(
     hub: &LoroEngineHub,
@@ -1025,6 +903,7 @@ pub(crate) fn read_loro_session_control(
         cancel_turn_id,
         cancel_pause_inbox,
         resolved_permissions,
+        has_queued_drafts: root["mq"].as_array().is_some_and(|rows| !rows.is_empty()),
         queued_count,
     })
 }
@@ -1099,6 +978,33 @@ fn append_json_streaming_text(entry: &mut Value, item_type: &str, text: &str) {
         }
     }
     items.push(json!({ "type": item_type, "text": text }));
+}
+
+/// A continuation is a new system input. Only the interrupted agent's
+/// configuration carries over. In particular, old blocks must never win over
+/// the continuation text when assembling the ACP prompt.
+fn continuation_input_config(previous: Option<&Value>, text: &str) -> Value {
+    let mut result = json!({"prompt": text, "inputBlocks": [{"type":"text", "text":text}]});
+    if let Some(config) = previous.and_then(Value::as_object) {
+        for key in [
+            "agentConfigId",
+            "cliType",
+            "agentType",
+            "modeId",
+            "modelId",
+            "configOptionValues",
+            "memory",
+            "mcpServerIds",
+            "agentRoleId",
+            "agentRoleRevision",
+            "agentRoleSnapshot",
+        ] {
+            if let Some(value) = config.get(key) {
+                result[key] = value.clone();
+            }
+        }
+    }
+    result
 }
 
 fn mutate_roost_session_entries(
@@ -1413,19 +1319,17 @@ fn mutate_roost_session_entries(
                 if let Some(uid) = user_id {
                     map.insert("userId".to_string(), json!(uid));
                 }
-                if let Some(mut cfg) = entries
+                let previous = entries
                     .iter()
+                    .rev()
                     .find(|e| {
                         e.get("id").and_then(Value::as_str) == Some(interrupted_turn_id.as_str())
                     })
-                    .and_then(|e| e.get("inputConfig"))
-                    .cloned()
-                {
-                    if let Some(obj) = cfg.as_object_mut() {
-                        obj.insert("prompt".to_string(), json!(text));
-                    }
-                    map.insert("inputConfig".to_string(), cfg);
-                }
+                    .and_then(|e| e.get("inputConfig"));
+                map.insert(
+                    "inputConfig".to_string(),
+                    continuation_input_config(previous, text),
+                );
                 let mut entry = Value::Object(map);
                 append_json_streaming_text(&mut entry, "text", text);
                 roost_upsert_raw_entry(hub, workspace_id, session_id, &entry)?;
@@ -1756,13 +1660,12 @@ pub(crate) fn mutate_loro_session_doc(
             timestamp,
         } => {
             if find_history_entry_map(&history, continuation_turn_id).is_none() {
-                let cloned_cfg =
-                    find_history_entry_map(&history, interrupted_turn_id).and_then(|m| {
-                        loro_to_json(&m.get_deep_value())
-                            .get("inputConfig")
-                            .cloned()
-                            .filter(|v| !v.is_null())
-                    });
+                let previous = find_history_entry_map(&history, interrupted_turn_id)
+                    .map(|m| loro_to_json(&m.get_deep_value()));
+                let cfg = continuation_input_config(
+                    previous.as_ref().and_then(|entry| entry.get("inputConfig")),
+                    text,
+                );
                 let map = history
                     .push_container(LoroMap::new())
                     .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
@@ -1787,13 +1690,8 @@ pub(crate) fn mutate_loro_session_doc(
                     map.insert("userId", uid.as_str())
                         .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
                 }
-                if let Some(mut cfg) = cloned_cfg {
-                    if let Some(obj) = cfg.as_object_mut() {
-                        obj.insert("prompt".to_string(), json!(text));
-                    }
-                    map.insert("inputConfig", json_to_loro_value(&cfg))
-                        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-                }
+                map.insert("inputConfig", json_to_loro_value(&cfg))
+                    .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
                 map.insert_container("fileDiff", LoroList::new())
                     .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
                 append_streaming_text_item(&map, "text", text)?;
@@ -1922,22 +1820,196 @@ pub(crate) fn encode_session_presence(
 
 #[cfg(test)]
 mod tests {
+    use super::admission::dispatchable_history_inputs;
     use super::*;
     use lody_ports::MachineId;
 
     #[test]
-    fn pending_turns_preserve_only_their_own_mcp_selection() {
-        let turns = extract_pending_turns_from_entries(&[
-            json!({ "role": "user", "id": "handled", "status": "handled", "inputConfig": {
-                "mcpServerIds": ["old"],
-            }}),
-            json!({ "role": "user", "id": "selected", "status": "pending", "inputConfig": {
-                "mcpServerIds": ["search", "docs"],
-            }}),
-            json!({ "role": "user", "id": "cleared", "status": "pending", "inputConfig": {
-                "mcpServerIds": [],
-            }}),
+    fn retrying_crash_recovery_sends_one_continuation_without_the_interrupted_text_or_files() {
+        for is_roost in [false, true] {
+            let hub = LoroEngineHub::in_memory(MachineId("m_continue".to_string()));
+            let ws = WorkspaceId("ws_continue".to_string());
+            let sid = "s_continue";
+            let original = json!({
+                "id":"old", "role":"user", "status":"stopped",
+                "inputConfig":{
+                    "agentConfigId":"agent-1","agentType":"custom-a", "cliType":"custom",
+                    "mcpServerIds":["docs"],"modelId":"m","prompt":"original instruction",
+                    "inputBlocks":[{"type":"text","text":"old command"},{"type":"local_attachment","fileName":"before.txt"}],
+                    "_lodyDeliveryKind":"steer","issuePRMentions":[{"id":"issue-1"}]
+                }
+            });
+            if is_roost {
+                roost_append_raw_entry(&hub, &ws, sid, &original)
+                    .expect("append previous user turn");
+            } else {
+                let (room, doc) = load_session_doc(&hub, &ws, sid).expect("open session");
+                let before = doc.oplog_vv();
+                let entry = doc
+                    .get_list("history")
+                    .push_container(LoroMap::new())
+                    .expect("append");
+                for (key, value) in original.as_object().expect("object") {
+                    entry
+                        .insert(key.as_str(), json_to_loro_value(value))
+                        .expect("save previous user turn");
+                }
+                commit_session_doc_delta(&hub, &ws, &room, &doc, &before).expect("commit");
+            }
+            let op = LoroSessionDocMutation::AppendInterruptedContinuation {
+                interrupted_turn_id: "old".to_string(),
+                continuation_turn_id: "lody-continue-old".to_string(),
+                user_id: Some("user-1".to_string()),
+                text: "continue".to_string(),
+                timestamp: "2026-01-01T00:00:00Z".to_string(),
+            };
+            for _ in 0..2 {
+                mutate_loro_session_doc(&hub, &ws, sid, is_roost, &op).expect("recover");
+            }
+            let history = if is_roost {
+                roost_read_raw_entries(&hub, &ws, sid)
+            } else {
+                read_loro_session_history_entries(&hub, &ws, sid)
+            }
+            .expect("read back");
+            assert_eq!(history.len(), 2);
+            assert_eq!(history[0]["inputConfig"], original["inputConfig"]);
+            assert_eq!(history[1]["author"]["kind"], "system");
+            let turns = dispatchable_history_inputs(&history, &json!({}), &ws.0);
+            assert_eq!(turns.len(), 1);
+            assert_eq!(
+                turns[0].input_blocks,
+                vec![json!({"type":"text","text":"continue"})]
+            );
+            assert_eq!(turns[0].prompt, "continue");
+            assert_eq!(turns[0].mcp_server_ids, ["docs"]);
+            assert_eq!(turns[0].model_id.as_deref(), Some("m"));
+            let saved = &history[1]["inputConfig"];
+            assert_eq!(saved["agentConfigId"], "agent-1");
+            assert!(
+                saved.get("issuePRMentions").is_none() && saved.get("_lodyDeliveryKind").is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn importing_or_syncing_history_cannot_submit_a_command_for_a_second_time() {
+        let history = json!([
+           {"role":"user","id":"draft","status":"prepared"},
+           {"role":"user","id":"done","status":"pending"},
+           {"role":"user","id":"done","status":"handled"},
+           {"role":"user","id":"old","status":"pending"},
+           {"role":"user","id":"late","status":"pending"},
+           {"role":"user","id":"guide","status":"pending","inputConfig":{"_lodyDeliveryKind":"steer"}},
+           {"role":"user","id":"builtin:a:old-session:turn:1","status":"pending"},
+           {"role":"user","id":"send","status":"prepared"}
         ]);
+        let mut meta = json!({
+           "latestUserMsgId":"send", "missingHistoryUserMsgIds":{"late":true},
+           "importFence":{"workspaceId":"here","turnIds":["old"]},
+           "externalHistory":{"provider":{"cliType":"builtin","agentType":"a"},"sourceAcpSessionId":"old-session"}
+        });
+        let ids = |view: &Value, ws: &str| {
+            dispatchable_history_inputs(history.as_array().expect("history"), view, ws)
+                .into_iter()
+                .map(|t| t.turn_id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&meta, "here"), ["send"]);
+        assert_eq!(ids(&meta, "other"), ["old", "send"]);
+        meta["lastHandledUserMsgId"] = json!("send");
+        assert!(ids(&meta, "here").is_empty());
+        meta["processingUserMsgId"] = json!("draft");
+        assert_eq!(ids(&meta, "here"), ["draft"]);
+        meta["settledActivationUserMsgId"] = json!("draft");
+        assert!(ids(&meta, "here").is_empty());
+    }
+
+    #[test]
+    fn late_rpc_cannot_replay_a_retired_input_or_replace_a_stored_draft() {
+        use lody_ports::RpcTurnState;
+        let hub = LoroEngineHub::in_memory(MachineId("machine".to_string()));
+        let ws = WorkspaceId("workspace".to_string());
+        let sid = "s-rpc";
+        let state = |id| rpc_turn_state(&hub, &ws, sid, id).expect("classify input");
+        assert_eq!(state("timed-out"), RpcTurnState::AwaitingHistory);
+        write_session_meta_entry(
+            &hub,
+            &ws,
+            sid,
+            true,
+            &BTreeMap::from([
+                ("historyBackend".into(), json!("roost")),
+                ("lastMissingHistoryUserMsgId".into(), json!("legacy")),
+                ("missingHistoryUserMsgIds".into(), json!({"timed-out":true})),
+                (
+                    "importFence".into(),
+                    json!({"workspaceId":ws.0,"turnIds":["imported"]}),
+                ),
+            ]),
+        )
+        .expect("sync receipts after the offer");
+        for (id, status) in [
+            ("draft", "prepared"),
+            ("done", "handled"),
+            ("late", "pending_apply"),
+        ] {
+            roost_append_raw_entry(
+                &hub,
+                &ws,
+                sid,
+                &json!({
+                    "id":id, "role":"user", "status":status,
+                    "inputConfig":{"prompt":"stored text"}
+                }),
+            )
+            .expect("sync stored row");
+        }
+        for id in ["timed-out", "legacy", "imported", "done"] {
+            assert_eq!(state(id), RpcTurnState::Retired);
+        }
+        assert_eq!(state("draft"), RpcTurnState::InHistory);
+        assert_eq!(state("fresh"), RpcTurnState::AwaitingHistory);
+        assert!(
+            read_pending_loro_session_turns(&hub, &ws, sid)
+                .expect("read")
+                .is_empty()
+        );
+        update_loro_session_meta_fields(
+            &hub,
+            &ws,
+            sid,
+            &BTreeMap::from([
+                ("latestUserMsgId".into(), json!("draft")),
+                ("steerTurnStatuses".into(), json!({"late":"pending"})),
+            ]),
+        )
+        .expect("commit draft and refuse steer");
+        let turns = read_pending_loro_session_turns(&hub, &ws, sid).expect("read");
+        assert_eq!(
+            turns.iter().map(|t| t.turn_id.as_str()).collect::<Vec<_>>(),
+            ["draft", "late"]
+        );
+        assert_eq!(turns[0].prompt, "stored text");
+    }
+
+    #[test]
+    fn pending_turns_preserve_only_their_own_mcp_selection() {
+        let turns = dispatchable_history_inputs(
+            &[
+                json!({ "role": "user", "id": "handled", "status": "handled", "inputConfig": {
+                    "mcpServerIds": ["old"],
+                }}),
+                json!({ "role": "user", "id": "selected", "status": "pending", "inputConfig": {
+                    "mcpServerIds": ["search", "docs"],
+                }}),
+                json!({ "role": "user", "id": "cleared", "status": "pending", "inputConfig": {
+                    "mcpServerIds": [],
+                }}),
+            ],
+            &json!({}),
+            "ws",
+        );
         assert_eq!(turns.len(), 2);
         assert_eq!(turns[0].mcp_server_ids, ["search", "docs"]);
         assert!(turns[1].mcp_server_ids.is_empty());

@@ -618,6 +618,9 @@ pub struct LoroMetaSessionInfo {
     pub message_queue_updated_at: Option<u64>,
     pub latest_user_msg_id: Option<String>,
     pub last_handled_user_msg_id: Option<String>,
+    /// The execution claim left behind by an interrupted host process.
+    #[serde(default)]
+    pub processing_user_msg_id: Option<String>,
     pub last_canceled_turn: Option<String>,
     pub is_archived: bool,
 }
@@ -638,6 +641,15 @@ pub struct LoroPendingUserTurn {
     pub model_id: Option<String>,
     pub config_option_values: std::collections::BTreeMap<String, Value>,
     pub status: String,
+}
+
+/// An RPC can precede history replication. Once a row exists, its stored
+/// status and content own dispatch, even when the row is still uncommitted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RpcTurnState {
+    AwaitingHistory,
+    InHistory,
+    Retired,
 }
 
 /// Reads the explicit MCP selection from a turn input configuration.
@@ -661,6 +673,9 @@ pub struct LoroSessionControlSnapshot {
     pub cancel_turn_id: Option<String>,
     pub cancel_pause_inbox: Option<bool>,
     pub resolved_permissions: std::collections::BTreeMap<String, Value>,
+    /// Paused and edited drafts still represent a user's newer intent.
+    #[serde(default)]
+    pub has_queued_drafts: bool,
     pub queued_count: usize,
 }
 
@@ -860,6 +875,21 @@ pub trait DataPlaneSyncPort: Send + Sync {
         _session_id: &str,
     ) -> PortResult<Vec<LoroPendingUserTurn>> {
         Ok(Vec::new())
+    }
+
+    /// Checks whether the fast path can still supply this exact input.
+    fn rpc_turn_state(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        turn_id: &str,
+    ) -> PortResult<RpcTurnState> {
+        let pending = self.read_pending_loro_session_turns(workspace_id, session_id)?;
+        Ok(if pending.iter().any(|turn| turn.turn_id == turn_id) {
+            RpcTurnState::InHistory
+        } else {
+            RpcTurnState::AwaitingHistory
+        })
     }
 
     fn read_loro_session_control(

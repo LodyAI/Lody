@@ -1,0 +1,279 @@
+use super::{
+    LoroEngineHub, PortResult, WorkspaceId, read_loro_session_history_entries,
+    read_session_meta_fields, roost_read_raw_entries,
+};
+use lody_ports::{LoroPendingUserTurn, RpcTurnState};
+use serde_json::Value;
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+/// Admission uses one metadata snapshot, including exact-ID receipts for
+/// timed-out inputs. The current activation must never revive an older receipt.
+pub(super) struct Admission<'a> {
+    meta: &'a Value,
+    imported: HashSet<&'a str>,
+    replay_prefix: Option<String>,
+    activation: Option<&'a str>,
+}
+
+impl<'a> Admission<'a> {
+    pub(super) fn new(meta: &'a Value, workspace_id: &str) -> Self {
+        let fence = &meta["importFence"];
+        let imported = fence["turnIds"]
+            .as_array()
+            .filter(|_| {
+                !workspace_id.is_empty() && fence["workspaceId"].as_str() == Some(workspace_id)
+            })
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        let external = &meta["externalHistory"];
+        let provider = &external["provider"];
+        let replay_prefix = external["sourceAcpSessionId"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .and_then(|id| {
+                Some(format!(
+                    "{}:{}:{id}:turn:",
+                    provider["cliType"].as_str()?,
+                    provider["agentType"].as_str()?
+                ))
+            });
+        let mut gate = Self {
+            meta,
+            imported,
+            replay_prefix,
+            activation: None,
+        };
+        let live = |id: &str| {
+            !id.is_empty()
+                && !gate.missing(id)
+                && meta["settledActivationUserMsgId"].as_str() != Some(id)
+        };
+        gate.activation = meta["processingUserMsgId"]
+            .as_str()
+            .filter(|id| live(id))
+            .or_else(|| {
+                meta["latestUserMsgId"]
+                    .as_str()
+                    .filter(|id| live(id) && gate.is_unhandled_latest(id))
+            })
+            .or_else(|| {
+                meta["steerTurnStatuses"]
+                    .as_object()?
+                    .iter()
+                    .find(|(id, status)| live(id) && status.as_str() == Some("pending"))
+                    .map(|(id, _)| id.as_str())
+            });
+        gate
+    }
+
+    fn missing(&self, id: &str) -> bool {
+        self.meta["lastMissingHistoryUserMsgId"].as_str() == Some(id)
+            || self.meta["missingHistoryUserMsgIds"][id].as_bool() == Some(true)
+    }
+
+    fn is_unhandled_latest(&self, id: &str) -> bool {
+        self.meta["latestUserMsgId"].as_str() == Some(id)
+            && self.meta["lastHandledUserMsgId"].as_str() != Some(id)
+    }
+
+    pub(super) fn retired(&self, id: &str) -> bool {
+        id.trim().is_empty()
+            || self.missing(id)
+            || self.imported.contains(id)
+            || self
+                .replay_prefix
+                .as_ref()
+                .is_some_and(|prefix| id.starts_with(prefix))
+            || self.meta["settledActivationUserMsgId"].as_str() == Some(id)
+            || self.meta["lastHandledUserMsgId"].as_str() == Some(id)
+            || self.meta["lastCanceledTurn"].as_str() == Some(id)
+    }
+
+    fn ready_status<'b>(&self, entry: &'b Value, id: &str) -> Option<&'b str> {
+        if entry["role"].as_str() != Some("user")
+            || self.retired(id)
+            || entry["inputConfig"]["_lodyDeliveryKind"].as_str() == Some("steer")
+        {
+            return None;
+        }
+        match entry["status"].as_str() {
+            Some(status @ ("pending" | "seen")) => Some(status),
+            Some("prepared") if self.activation == Some(id) => Some("prepared"),
+            Some("pending_apply")
+                if self.meta["steerTurnStatuses"][id].as_str() == Some("pending")
+                    || self.is_unhandled_latest(id) =>
+            {
+                Some("pending_apply")
+            }
+            None if entry["read"].as_bool() == Some(false)
+                || self.is_unhandled_latest(id)
+                || self.meta["processingUserMsgId"].as_str() == Some(id) =>
+            {
+                Some("pending")
+            }
+            // Explicit processing rows belong to startup recovery. Replaying their
+            // payload here would send the original command a second time.
+            _ => None,
+        }
+    }
+}
+
+pub(super) fn dispatchable_history_inputs(
+    history: &[Value],
+    meta: &Value,
+    workspace_id: &str,
+) -> Vec<LoroPendingUserTurn> {
+    let gate = Admission::new(meta, workspace_id);
+    let last_positions: HashMap<_, _> = history
+        .iter()
+        .enumerate()
+        .filter_map(|(i, row)| Some((row["id"].as_str()?, i)))
+        .collect();
+    let mut out = Vec::new();
+    for (position, entry) in history.iter().enumerate() {
+        let Some(turn_id) = entry["id"].as_str() else {
+            continue;
+        };
+        if last_positions.get(turn_id) != Some(&position) {
+            continue;
+        }
+        let Some(status) = gate.ready_status(entry, turn_id) else {
+            continue;
+        };
+        let input_cfg = entry.get("inputConfig");
+        let prompt_from_cfg = input_cfg
+            .and_then(|c| c.get("prompt"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let prompt = if !prompt_from_cfg.is_empty() {
+            prompt_from_cfg
+        } else {
+            entry
+                .get("items")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter(|i| i.get("type").and_then(Value::as_str) == Some("text"))
+                        .filter_map(|i| i.get("text").and_then(Value::as_str))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .unwrap_or_default()
+        };
+        let mut config_option_values = BTreeMap::new();
+        if let Some(obj) = input_cfg
+            .and_then(|c| c.get("configOptionValues"))
+            .and_then(Value::as_object)
+        {
+            for (k, v) in obj {
+                if !v.is_null() {
+                    config_option_values.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        let input_blocks = input_cfg
+            .and_then(|c| c.get("inputBlocks"))
+            .and_then(Value::as_array)
+            .filter(|arr| !arr.is_empty())
+            .cloned()
+            .or_else(|| {
+                entry
+                    .get("items")
+                    .and_then(Value::as_array)
+                    .filter(|arr| !arr.is_empty())
+                    .cloned()
+            })
+            .unwrap_or_default();
+        out.push(LoroPendingUserTurn {
+            turn_id: turn_id.to_string(),
+            user_id: entry
+                .get("userId")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+            prompt,
+            input_blocks,
+            mcp_server_ids: lody_ports::read_turn_mcp_server_ids(input_cfg),
+            cli_type: input_cfg
+                .and_then(|c| c.get("cliType"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+            agent_type: input_cfg
+                .and_then(|c| c.get("agentType"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+            mode_id: input_cfg
+                .and_then(|c| c.get("modeId"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+            model_id: input_cfg
+                .and_then(|c| c.get("modelId"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+            config_option_values,
+            status: status.to_string(),
+        });
+    }
+    out
+}
+
+fn read_history(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    session_id: &str,
+    meta: &Value,
+) -> PortResult<Vec<Value>> {
+    if meta["historyBackend"].as_str() == Some("roost") {
+        return roost_read_raw_entries(hub, workspace_id, session_id);
+    }
+    read_loro_session_history_entries(hub, workspace_id, session_id)
+}
+
+pub(crate) fn read_pending_loro_session_turns(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    session_id: &str,
+) -> PortResult<Vec<LoroPendingUserTurn>> {
+    let meta =
+        Value::Object(read_session_meta_fields(hub, workspace_id, session_id)?.unwrap_or_default());
+    let history = read_history(hub, workspace_id, session_id, &meta)?;
+    Ok(dispatchable_history_inputs(
+        &history,
+        &meta,
+        &workspace_id.0,
+    ))
+}
+
+pub(crate) fn rpc_turn_state(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    session_id: &str,
+    id: &str,
+) -> PortResult<RpcTurnState> {
+    let meta =
+        Value::Object(read_session_meta_fields(hub, workspace_id, session_id)?.unwrap_or_default());
+    let gate = Admission::new(&meta, &workspace_id.0);
+    if gate.retired(id) {
+        return Ok(RpcTurnState::Retired);
+    }
+    let history = read_history(hub, workspace_id, session_id, &meta)?;
+    let Some(entry) = history
+        .iter()
+        .rev()
+        .find(|entry| entry["id"].as_str() == Some(id))
+    else {
+        return Ok(RpcTurnState::AwaitingHistory);
+    };
+    if gate.ready_status(entry, id).is_some()
+        || matches!(
+            entry["status"].as_str(),
+            Some("prepared" | "pending_apply" | "processing")
+        )
+    {
+        Ok(RpcTurnState::InHistory)
+    } else {
+        Ok(RpcTurnState::Retired)
+    }
+}
