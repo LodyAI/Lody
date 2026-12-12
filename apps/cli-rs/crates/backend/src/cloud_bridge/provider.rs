@@ -191,10 +191,18 @@ impl CloudCoordinator {
             let work = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
                 check(&workspace, &method, &params, &|event| {
-                    if event["status"] == "downloading" {
-                        let _ = tx.try_send(event);
+                    // Skip intermediate download progress under load. All other
+                    // events, including the result, wait for room in the channel.
+                    let closed = if event["status"] == "downloading" {
+                        matches!(
+                            tx.try_send(event),
+                            Err(mpsc::error::TrySendError::Closed(_))
+                        )
                     } else {
-                        let _ = tx.blocking_send(event);
+                        tx.blocking_send(event).is_err()
+                    };
+                    if closed {
+                        lody_telemetry::tracing::debug!("provider response stream closed");
                     }
                 })
             });
@@ -227,7 +235,9 @@ impl CloudCoordinator {
                         });
                     }
                     if !provider_link.cancel.is_cancelled() {
-                        response.as_object_mut().expect("RPC").remove("result");
+                        if let Some(object) = response.as_object_mut() {
+                            object.remove("result");
+                        }
                         response["error"] = json!({"code":"request_failed","message":"Provider operation timed out"});
                         owner
                             .send_provider_result(&provider_link, &reply, &response)
@@ -236,10 +246,10 @@ impl CloudCoordinator {
                     return;
                 };
                 if auth_start && event["status"] == "authenticated" {
-                    let refresh_limit =
-                        tokio::time::Instant::now() + std::time::Duration::from_secs(60);
-                    let end = deadline.deadline().min(refresh_limit);
-                    deadline.as_mut().reset(end);
+                    let refresh = tokio::time::sleep(std::time::Duration::from_secs(60));
+                    if refresh.deadline() < deadline.deadline() {
+                        deadline.set(refresh);
+                    }
                 }
                 if let Some(active) = &login {
                     event["requestId"] = request_id.clone();
@@ -300,10 +310,9 @@ impl CloudCoordinator {
                     owner.push_room_delta(ws, room).await;
                 }
             } else {
-                response
-                    .as_object_mut()
-                    .expect("RPC response")
-                    .remove("result");
+                if let Some(object) = response.as_object_mut() {
+                    object.remove("result");
+                }
                 response["error"] = json!({"code":"request_failed","message":"Could not run the built-in provider. Check the saved configuration, runtime and sign-in method."});
             }
             owner

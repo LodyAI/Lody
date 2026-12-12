@@ -205,8 +205,14 @@ impl AgentStore {
             drop(f);
             fs::rename(&tmp, path)
         })();
-        if r.is_err() {
-            let _ = fs::remove_file(tmp);
+        if r.is_err()
+            && let Err(error) = fs::remove_file(tmp)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            lody_telemetry::tracing::warn!(
+                kind = ?error.kind(),
+                "failed to remove temporary agent store after a failed write"
+            );
         }
         r.map_err(|_| unavailable())
     }
