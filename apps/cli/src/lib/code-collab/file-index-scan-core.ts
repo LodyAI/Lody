@@ -263,6 +263,7 @@ export async function computeAllChanges(
       const filePath = pathParts.join('\t').trim();
       if (!filePath) continue;
       const normalizedPath = normalizeGitPath(filePath);
+      if (!isValidRelativeGitPath(normalizedPath)) continue;
       if (addRaw === '-' || delRaw === '-') {
         // A confirmed binary contributes no text lines, but remains a changed path.
         changes[normalizedPath] = deletedPaths.has(normalizedPath)
@@ -283,8 +284,8 @@ export async function computeAllChanges(
   }
 
   if (untracked.ok) {
-    // Filter and bound BEFORE reading: each counted file is bounded by stat + prefix sniff,
-    // and the published file index is bounded anyway (CODE_COLLAB_FILE_INDEX_LIMITS).
+    // Bound line reads after filtering ignored paths and embedded repositories
+    // (ls-files reports these as "dir/", which cannot be a session file key).
     let remainingLineCounts = Math.max(
       0,
       options.untrackedLineCountBudget ?? CODE_COLLAB_FILE_INDEX_LIMITS.maxEntries
@@ -294,7 +295,8 @@ export async function computeAllChanges(
       options.signal?.throwIfAborted();
       if (!filePath) continue;
       const normalizedPath = normalizeGitPath(filePath);
-      if (isInCodeCollabIgnoredDirectory(normalizedPath)) continue;
+      if (!isValidRelativeGitPath(normalizedPath) || isInCodeCollabIgnoredDirectory(normalizedPath))
+        continue;
       options.untrackedPathsOut?.push(normalizedPath);
       if (normalizedPath in changes) continue;
       if (remainingLineCounts === 0) {
@@ -859,9 +861,9 @@ export function normalizeGitPath(filePath: string): string {
 function isValidRelativeGitPath(filePath: string): boolean {
   return (
     filePath.length > 0 &&
-    filePath !== '.' &&
+    !/^[A-Za-z]:/u.test(filePath) &&
     !path.isAbsolute(filePath) &&
-    !filePath.split('/').some((segment) => segment.length === 0 || segment === '..')
+    !filePath.split('/').some((segment) => segment === '' || segment === '.' || segment === '..')
   );
 }
 
