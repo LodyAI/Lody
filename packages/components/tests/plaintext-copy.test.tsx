@@ -416,7 +416,7 @@ it('does not save the actual PNG after runtime retirement precedes its UI public
 });
 
 it.each([false, true])(
-  'guards the actual PNG dialog and preserves cancelled selection (mobile: %s)',
+  'guards PNG width and preserves the selection and requested width on cancellation (mobile: %s)',
   async (mobile) => {
     vi.stubGlobal(
       'ResizeObserver',
@@ -466,6 +466,28 @@ it.each([false, true])(
       )
     );
     container.append(outside);
+    vi.spyOn(HTMLElement.prototype, 'offsetWidth', 'get').mockReturnValue(640);
+    vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockReturnValue(900);
+    const width = document.querySelector<HTMLInputElement>('input[aria-label="PNG width"]')!;
+    expect(width).not.toBeNull();
+    const enterWidth = async (value: string) => {
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(
+          width,
+          value
+        );
+        width.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+    };
+    await enterWidth('0');
+    expect(width.getAttribute('aria-invalid')).toBe('true');
+    for (const label of ['Copy image', 'Export PNG']) {
+      expect(
+        [...document.querySelectorAll('button')].find((b) => b.textContent === label)?.disabled
+      ).toBe(true);
+    }
+    await enterWidth('1080');
+    expect(width.getAttribute('aria-invalid')).not.toBe('true');
     await answer('Export PNG');
     expect(png.captured).toEqual([]);
     expect(png.saved).toEqual([]);
@@ -481,6 +503,7 @@ it.each([false, true])(
     expect(completed).toEqual([]);
     expect(document.body.textContent).toContain('selected-copy-sentinel');
     png.cancelSave = false;
+    expect(width.value).toBe('1080');
     await answer('Export PNG');
     await answer('Create decrypted copy');
     expect(completed).toEqual(['saved']);
@@ -617,9 +640,9 @@ it('binds share card image resolution to sourceRuntime, disables actions while p
     pendingBlob.resolve(new Blob(['img:200x100'], { type: 'image/png' }));
   });
   await vi.waitFor(() => {
-    expect(
-      [...document.querySelectorAll('img')].map((img) => img.getAttribute('src'))
-    ).toContain('data:image/png;base64,aW1nOjIwMHgxMDA=');
+    expect([...document.querySelectorAll('img')].map((img) => img.getAttribute('src'))).toContain(
+      'data:image/png;base64,aW1nOjIwMHgxMDA='
+    );
   });
 
   await act(async () => {
