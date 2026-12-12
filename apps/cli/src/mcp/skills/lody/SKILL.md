@@ -54,7 +54,7 @@ Whenever a user asks how to configure, open, or set up something in Lody, make t
 | Scheduled Tasks | `lody://schedules[?create=1 \| ?schedule=<id>]` | Opens Schedules list, new-schedule editor, or a schedule's detail |
 | Specific Session | `lody://session/<sessionId>[?workspace=<workspaceId>]` | Renders as a conversation chip (`[@Title](lody://session/...)`) |
 | Today outline page or node | `lody://today/<encodedUserId>/<YYYY-MM-DD>?workspace=<workspaceId>[&focus=<encodedTreeId>]` | Opens a member's Today page or zooms into one focused node (`workspace` is required; read/edit via `lody_today` / `lody_today_edit` or `lody today`) |
-| Other Settings tabs | `lody://settings/<tab>[?workspace=<id>]` | `<tab>`: `machines` (`&machine=<id>`), `memory` (`&machine=<id>`), `github`, `preferences`, `appearance`, `keyboard-shortcuts`, `workspace` (members & encryption console button), `shares`, `ai-usage`, `billing`, `data`, `account`, `about` |
+| Other Settings tabs | `lody://settings/<tab>[?workspace=<id>]` | `<tab>`: `machines` (`&machine=<id>`), `memory` (`&machine=<id>`), `github`, `preferences`, `appearance`, `keyboard-shortcuts`, `workspace` (General; in encrypted workspaces it links to Encryption and Members), `shares`, `ai-usage`, `billing`, `data`, `account`, `about` |
 
 - **Strict validation boundary**: Every `lody://` link above also accepts optional `workspace=<workspaceId>`. Never add unlisted parameters (`command`, `url`, `env`, `apiKey`, `token`, `prompt`, trailing slashes, or `#fragments`) — Lody's parser rejects non-allowlisted query keys and strips invalid links for security.
 
