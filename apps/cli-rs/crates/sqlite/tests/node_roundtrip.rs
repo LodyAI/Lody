@@ -1,0 +1,1014 @@
+#![forbid(unsafe_code)]
+
+use lody_ports::{
+    AdmissionVerdict, AdmittedTurnInput, DelegatedResultRecord, InboxCategory, InboxStorePort,
+    ScheduleLedgerPort, ScheduleRunState, SessionId, SubmissionStage, TurnId, UserId, WorkspaceId,
+};
+use lody_sqlite::{SqliteDataLayout, SqliteScheduleLedgerStore, SqliteStore};
+use rusqlite::{Connection, params};
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
+use tempfile::TempDir;
+
+const NODE_OPERATIONS_DDL: &str = r#"
+PRAGMA journal_mode = WAL;
+PRAGMA busy_timeout = 5000;
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS inbox_recoveries(
+  workspace_id TEXT NOT NULL, session_id TEXT NOT NULL, snapshot_token TEXT NOT NULL,
+  execution_id TEXT, recovered_at TEXT NOT NULL,
+  PRIMARY KEY(workspace_id,session_id,snapshot_token));
+CREATE TABLE IF NOT EXISTS inbox_stops(
+  workspace_id TEXT NOT NULL, session_id TEXT NOT NULL, cancel_id TEXT NOT NULL,
+  execution_id TEXT NOT NULL, user_id TEXT NOT NULL, revision INTEGER NOT NULL,
+  PRIMARY KEY(workspace_id,session_id,cancel_id));
+CREATE TABLE IF NOT EXISTS inbox_resources(
+  workspace_id TEXT NOT NULL, session_id TEXT NOT NULL, user_id TEXT NOT NULL,
+  execution_id TEXT NOT NULL, identity_json TEXT, state TEXT NOT NULL DEFAULT 'active',
+  cause TEXT, generation INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(workspace_id,session_id,execution_id));
+CREATE TABLE IF NOT EXISTS inbox_modes(
+  workspace_id TEXT PRIMARY KEY, owner TEXT NOT NULL,
+  protocol INTEGER NOT NULL CHECK(protocol=2));
+CREATE TABLE IF NOT EXISTS inbox_sessions(
+  workspace_id TEXT NOT NULL, session_id TEXT NOT NULL, user_id TEXT NOT NULL,
+  revision INTEGER NOT NULL DEFAULT 0, paused INTEGER NOT NULL DEFAULT 0,
+  blocked INTEGER NOT NULL DEFAULT 0, active_execution TEXT, active_input TEXT,
+  last_chain_depth INTEGER NOT NULL DEFAULT 0, config_json TEXT,
+  PRIMARY KEY(workspace_id,session_id,user_id));
+CREATE TABLE IF NOT EXISTS inbox_results(
+  sequence INTEGER PRIMARY KEY, workspace_id TEXT NOT NULL, session_id TEXT NOT NULL,
+  user_id TEXT NOT NULL, operation_id TEXT NOT NULL, operation_kind TEXT NOT NULL,
+  source_turn_id TEXT, created_at TEXT, completed_at TEXT,
+  chain_depth INTEGER NOT NULL, completion_json TEXT NOT NULL,
+  automatic_eligible INTEGER NOT NULL DEFAULT 1, claim TEXT,
+  consumed INTEGER NOT NULL DEFAULT 0, consumed_at TEXT,
+  UNIQUE(session_id,operation_id));
+CREATE TABLE IF NOT EXISTS inbox_inputs(
+  workspace_id TEXT NOT NULL, session_id TEXT NOT NULL, user_id TEXT NOT NULL,
+  input_id TEXT NOT NULL, kind TEXT NOT NULL, revision INTEGER NOT NULL,
+  canceled INTEGER NOT NULL DEFAULT 0, finished INTEGER NOT NULL DEFAULT 0,
+  cancellation_reason TEXT,
+  PRIMARY KEY(workspace_id,session_id,input_id));
+CREATE TABLE IF NOT EXISTS inbox_releases(
+  workspace_id TEXT NOT NULL, session_id TEXT NOT NULL, user_id TEXT NOT NULL,
+  execution_id TEXT NOT NULL, outcome TEXT NOT NULL, watermark INTEGER NOT NULL,
+  PRIMARY KEY(workspace_id,session_id,execution_id));
+CREATE TABLE IF NOT EXISTS inbox_intents(
+  intent_id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, session_id TEXT NOT NULL,
+  user_id TEXT NOT NULL, execution_id TEXT NOT NULL, watermark INTEGER NOT NULL,
+  input_json TEXT NOT NULL, batch_id TEXT, state TEXT NOT NULL DEFAULT 'pending',
+  UNIQUE(workspace_id,session_id,execution_id));
+CREATE TABLE IF NOT EXISTS inbox_batches(
+  batch_id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, session_id TEXT NOT NULL,
+  user_id TEXT NOT NULL, input_id TEXT NOT NULL, kind TEXT NOT NULL,
+  config_json TEXT NOT NULL, revision INTEGER NOT NULL, owner TEXT NOT NULL,
+  watermark INTEGER NOT NULL, member_count INTEGER NOT NULL CHECK(member_count>0),
+  chain_depth INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'prepared', cause TEXT);
+CREATE UNIQUE INDEX IF NOT EXISTS inbox_live_input ON inbox_batches(workspace_id,session_id,input_id)
+  WHERE state IN ('prepared','submitting','submitted','unknown');
+CREATE TABLE IF NOT EXISTS inbox_members(
+  batch_id TEXT NOT NULL REFERENCES inbox_batches(batch_id),
+  sequence INTEGER NOT NULL REFERENCES inbox_results(sequence),
+  PRIMARY KEY(batch_id,sequence));
+CREATE TABLE IF NOT EXISTS inbox_read_turns(
+  workspace_id TEXT NOT NULL, session_id TEXT NOT NULL, user_id TEXT NOT NULL,
+  target_session_id TEXT NOT NULL, assistant_turn_id TEXT NOT NULL,
+  PRIMARY KEY(workspace_id,session_id,user_id,target_session_id,assistant_turn_id));
+
+CREATE TABLE IF NOT EXISTS operations (
+  workspace_id TEXT NOT NULL,
+  owner_machine_id TEXT NOT NULL,
+  requester_session_id TEXT NOT NULL,
+  requester_user_id TEXT NOT NULL,
+  operation_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  fingerprint TEXT NOT NULL,
+  canonical_command_json TEXT NOT NULL,
+  frozen_config_json TEXT NOT NULL,
+  initiator_chain_depth INTEGER NOT NULL,
+  created_at TEXT NOT NULL,
+  deadline_at TEXT NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('active', 'finished')),
+  items_json TEXT NOT NULL,
+  completion_json TEXT,
+  finished_at TEXT,
+  PRIMARY KEY (requester_session_id, operation_id)
+);
+CREATE INDEX IF NOT EXISTS operations_active_owner
+  ON operations (workspace_id, owner_machine_id, state, deadline_at);
+CREATE TABLE IF NOT EXISTS operation_retired_ids (
+  requester_session_id TEXT NOT NULL,
+  operation_id TEXT NOT NULL,
+  PRIMARY KEY (requester_session_id, operation_id)
+);
+CREATE TRIGGER IF NOT EXISTS operations_retire_id
+  BEFORE DELETE ON operations WHEN OLD.state = 'finished'
+  BEGIN
+    INSERT OR IGNORE INTO operation_retired_ids (requester_session_id, operation_id)
+    VALUES (OLD.requester_session_id, OLD.operation_id);
+  END;
+CREATE TRIGGER IF NOT EXISTS operations_reject_retired_id
+  BEFORE INSERT ON operations
+  WHEN EXISTS (
+    SELECT 1 FROM operation_retired_ids
+    WHERE requester_session_id = NEW.requester_session_id AND operation_id = NEW.operation_id
+  )
+  BEGIN
+    SELECT RAISE(ABORT, 'Operation id has already completed and expired.');
+  END;
+CREATE TABLE IF NOT EXISTS operation_item_materializations (
+  requester_session_id TEXT NOT NULL,
+  operation_id TEXT NOT NULL,
+  item_index INTEGER NOT NULL,
+  claim_token TEXT NOT NULL,
+  claimed_at_ms INTEGER NOT NULL,
+  PRIMARY KEY (requester_session_id, operation_id, item_index),
+  FOREIGN KEY (requester_session_id, operation_id)
+    REFERENCES operations (requester_session_id, operation_id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS operation_progress_settlements (
+  requester_session_id TEXT NOT NULL,
+  operation_id TEXT NOT NULL,
+  PRIMARY KEY (requester_session_id, operation_id),
+  FOREIGN KEY (requester_session_id, operation_id)
+    REFERENCES operations (requester_session_id, operation_id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS operation_authors (
+  requester_session_id TEXT NOT NULL,
+  operation_id TEXT NOT NULL,
+  author_json TEXT,
+  target_roles_json TEXT,
+  PRIMARY KEY (requester_session_id, operation_id),
+  FOREIGN KEY (requester_session_id, operation_id)
+    REFERENCES operations(requester_session_id, operation_id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS operation_inputs (
+  requester_session_id TEXT NOT NULL,
+  operation_id TEXT NOT NULL,
+  attachments_json TEXT NOT NULL,
+  PRIMARY KEY (requester_session_id, operation_id),
+  FOREIGN KEY (requester_session_id, operation_id)
+    REFERENCES operations(requester_session_id, operation_id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS orchestration_meta (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+"#;
+
+const NODE_SCHEDULES_DDL: &str = r#"
+PRAGMA busy_timeout = 5000;
+PRAGMA journal_mode = WAL;
+CREATE TABLE IF NOT EXISTS schedule_cursors (
+  workspace_id TEXT NOT NULL, schedule_id TEXT NOT NULL, activation_id TEXT NOT NULL,
+  fingerprint TEXT NOT NULL, last_slot INTEGER, next_slot INTEGER, updated_at INTEGER NOT NULL,
+  PRIMARY KEY (workspace_id, schedule_id, activation_id)
+);
+CREATE TABLE IF NOT EXISTS schedule_runs (
+  run_key TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, schedule_id TEXT NOT NULL,
+  state TEXT NOT NULL, planned_at INTEGER NOT NULL, payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS schedule_runs_workspace_state ON schedule_runs(workspace_id, state);
+CREATE INDEX IF NOT EXISTS schedule_runs_history ON schedule_runs(workspace_id, schedule_id, planned_at DESC);
+PRAGMA user_version = 1;
+"#;
+
+fn seed_node_databases(layout: &SqliteDataLayout, ws: &str, sid: &str, uid: &str, mid: &str) {
+    let ops_db = layout.operations_db();
+    std::fs::create_dir_all(ops_db.parent().expect("ops parent")).expect("mkdir ops");
+    let conn = Connection::open(&ops_db).expect("create node operations.sqlite3");
+    conn.execute_batch(NODE_OPERATIONS_DDL)
+        .expect("exec node operations DDL");
+
+    conn.execute(
+        "INSERT INTO orchestration_meta(key, value) VALUES ('schema_version', '2'), ('chat_progress_settlements_backfilled', '1'), ('inbox_sequence', '2')",
+        [],
+    )
+    .expect("seed orchestration_meta");
+
+    conn.execute(
+        "INSERT INTO inbox_modes(workspace_id, owner, protocol) VALUES (?1, 'node-cli-host', 2)",
+        params![ws],
+    )
+    .expect("seed inbox_modes");
+
+    conn.execute(
+        "INSERT INTO inbox_sessions(workspace_id, session_id, user_id, revision, paused, blocked, active_execution, active_input, last_chain_depth, config_json)
+         VALUES (?1, ?2, ?3, 4, 0, 0, NULL, NULL, 1, '{\"adapterId\":\"codex\"}')",
+        params![ws, sid, uid],
+    )
+    .expect("seed inbox_sessions");
+
+    let node_cfg = json!({
+        "prompt_text": "Historical Node CLI prompt",
+        "adapter_id": "codex",
+        "custom_acp": null,
+        "signed_intent_verified": true,
+    })
+    .to_string();
+
+    // 1) Historical settled Node input + batch + intent + release.
+    conn.execute(
+        "INSERT INTO inbox_inputs(workspace_id, session_id, user_id, input_id, kind, revision, canceled, finished)
+         VALUES (?1, ?2, ?3, 't_node_settled', 'human', 1, 0, 1)",
+        params![ws, sid, uid],
+    )
+    .expect("seed t_node_settled input");
+    conn.execute(
+        "INSERT INTO inbox_batches(batch_id, workspace_id, session_id, user_id, input_id, kind, config_json, revision, owner, watermark, member_count, chain_depth, state, cause)
+         VALUES ('batch:node:settled', ?1, ?2, ?3, 't_node_settled', 'human', ?4, 1, 'node-cli-host', 1, 1, 0, 'settled', NULL)",
+        params![ws, sid, uid, &node_cfg],
+    )
+    .expect("seed t_node_settled batch");
+    conn.execute(
+        "INSERT INTO inbox_intents(intent_id, workspace_id, session_id, user_id, execution_id, watermark, input_json, batch_id, state)
+         VALUES ('intent_node_1', ?1, ?2, ?3, 'exec_node_1', 1, '{\"kind\":\"human\"}', 'batch:node:settled', 'settled')",
+        params![ws, sid, uid],
+    )
+    .expect("seed inbox_intents");
+    conn.execute(
+        "INSERT INTO inbox_releases(workspace_id, session_id, user_id, execution_id, outcome, watermark)
+         VALUES (?1, ?2, ?3, 'exec_node_1', 'finished', 1)",
+        params![ws, sid, uid],
+    )
+    .expect("seed inbox_releases");
+
+    // 2) Historical prepared Node input + batch ready for Rust to claim & settle.
+    conn.execute(
+        "INSERT INTO inbox_inputs(workspace_id, session_id, user_id, input_id, kind, revision, canceled, finished)
+         VALUES (?1, ?2, ?3, 't_node_pending', 'human', 2, 0, 0)",
+        params![ws, sid, uid],
+    )
+    .expect("seed t_node_pending input");
+    conn.execute(
+        "INSERT INTO inbox_batches(batch_id, workspace_id, session_id, user_id, input_id, kind, config_json, revision, owner, watermark, member_count, chain_depth, state, cause)
+         VALUES ('batch:node:pending', ?1, ?2, ?3, 't_node_pending', 'human', ?4, 2, 'node-cli-host', 1, 1, 0, 'prepared', NULL)",
+        params![ws, sid, uid, &node_cfg],
+    )
+    .expect("seed t_node_pending batch");
+
+    // 3) Historical Node crash leftovers: one `submitting` and one `submitted`.
+    conn.execute(
+        "INSERT INTO inbox_inputs(workspace_id, session_id, user_id, input_id, kind, revision, canceled, finished)
+         VALUES (?1, ?2, ?3, 't_node_crash_submitting', 'human', 3, 0, 0)",
+        params![ws, sid, uid],
+    )
+    .expect("seed t_node_crash_submitting input");
+    conn.execute(
+        "INSERT INTO inbox_batches(batch_id, workspace_id, session_id, user_id, input_id, kind, config_json, revision, owner, watermark, member_count, chain_depth, state, cause)
+         VALUES ('batch:node:submitting', ?1, ?2, ?3, 't_node_crash_submitting', 'human', ?4, 3, 'node-cli-host', 1, 1, 0, 'submitting', NULL)",
+        params![ws, sid, uid, &node_cfg],
+    )
+    .expect("seed t_node_crash_submitting batch");
+
+    conn.execute(
+        "INSERT INTO inbox_inputs(workspace_id, session_id, user_id, input_id, kind, revision, canceled, finished)
+         VALUES (?1, ?2, ?3, 't_node_crash_submitted', 'human', 4, 0, 0)",
+        params![ws, sid, uid],
+    )
+    .expect("seed t_node_crash_submitted input");
+    conn.execute(
+        "INSERT INTO inbox_batches(batch_id, workspace_id, session_id, user_id, input_id, kind, config_json, revision, owner, watermark, member_count, chain_depth, state, cause)
+         VALUES ('batch:node:submitted', ?1, ?2, ?3, 't_node_crash_submitted', 'human', ?4, 4, 'node-cli-host', 1, 1, 0, 'submitted', NULL)",
+        params![ws, sid, uid, &node_cfg],
+    )
+    .expect("seed t_node_crash_submitted batch");
+
+    // 4) Historical Node resource, stop, recovery, read-turn, operations, inbox_results, inbox_members.
+    conn.execute(
+        "INSERT INTO inbox_resources(workspace_id, session_id, user_id, execution_id, identity_json, state, cause, generation)
+         VALUES (?1, ?2, ?3, 'exec_node_1', '{\"adapterId\":\"codex\"}', 'released', 'finished', 1)",
+        params![ws, sid, uid],
+    )
+    .expect("seed inbox_resources");
+    conn.execute(
+        "INSERT INTO inbox_stops(workspace_id, session_id, cancel_id, execution_id, user_id, revision)
+         VALUES (?1, ?2, 'cancel_node_1', 'exec_node_0', ?3, 1)",
+        params![ws, sid, uid],
+    )
+    .expect("seed inbox_stops");
+    conn.execute(
+        "INSERT INTO inbox_recoveries(workspace_id, session_id, snapshot_token, execution_id, recovered_at)
+         VALUES (?1, ?2, 'snap_node_1', 'exec_node_0', '2026-10-01T00:00:00.000Z')",
+        params![ws, sid],
+    )
+    .expect("seed inbox_recoveries");
+    conn.execute(
+        "INSERT INTO inbox_read_turns(workspace_id, session_id, user_id, target_session_id, assistant_turn_id)
+         VALUES (?1, ?2, ?3, 'child_node_1', 'asst_node_1')",
+        params![ws, sid, uid],
+    )
+    .expect("seed inbox_read_turns");
+
+    let node_completion_ok = json!({
+        "type": "result",
+        "value": {
+            "items": [{
+                "status": "succeeded",
+                "target": {
+                    "sessionId": "child_node_1",
+                    "userTurnId": "t_node_settled"
+                },
+                "assistantTurnId": "asst_node_1",
+                "output": {
+                    "text": "Node historical delegated completion"
+                }
+            }]
+        }
+    })
+    .to_string();
+
+    conn.execute(
+        "INSERT INTO operations(
+           workspace_id, owner_machine_id, requester_session_id, requester_user_id,
+           operation_id, kind, fingerprint, canonical_command_json, frozen_config_json,
+           initiator_chain_depth, created_at, deadline_at, state, items_json, completion_json, finished_at
+         ) VALUES (
+           ?1, ?2, ?3, ?4, 'op_node_hist_1', 'session_create', 'fp_node_1',
+           '{\"prompt\":\"delegate\"}', '{\"inputConfig\":{},\"sourceTurnId\":\"t_node_settled\"}',
+           0, '2026-10-01T00:00:00.000Z', '2026-10-02T00:00:00.000Z', 'finished',
+           '[{\"status\":\"succeeded\",\"target\":{\"sessionId\":\"child_node_1\",\"userTurnId\":\"t_node_settled\"},\"assistantTurnId\":\"asst_node_1\"}]',
+           ?5, '2026-10-01T00:01:00.000Z'
+         )",
+        params![ws, mid, sid, uid, &node_completion_ok],
+    )
+    .expect("seed operations");
+
+    conn.execute(
+        "INSERT INTO inbox_results(
+           sequence, workspace_id, session_id, user_id, operation_id, operation_kind,
+           source_turn_id, created_at, completed_at, chain_depth, completion_json,
+           automatic_eligible, claim, consumed, consumed_at
+         ) VALUES (
+           1, ?1, ?2, ?3, 'op_node_hist_1', 'session_create',
+           't_node_settled', '2026-10-01T00:00:00.000Z', '2026-10-01T00:01:00.000Z', 0,
+           ?4, 1, 'batch:node:settled', 1, '2026-10-01T00:01:05.000Z'
+         )",
+        params![ws, sid, uid, &node_completion_ok],
+    )
+    .expect("seed inbox_results");
+
+    conn.execute(
+        "INSERT INTO inbox_members(batch_id, sequence) VALUES ('batch:node:settled', 1)",
+        [],
+    )
+    .expect("seed inbox_members");
+
+    // Seed Node schedules.sqlite.
+    let sched_conn = Connection::open(layout.schedules_db()).expect("create node schedules.sqlite");
+    sched_conn
+        .execute_batch(NODE_SCHEDULES_DDL)
+        .expect("exec node schedules DDL");
+    sched_conn
+        .execute(
+            "INSERT INTO schedule_cursors(workspace_id, schedule_id, activation_id, fingerprint, last_slot, next_slot, updated_at)
+             VALUES (?1, 'sched_node_hist', 'act_node_1', 'fp_sched_node_v1', 1000, 2000, 1500)",
+            params![ws],
+        )
+        .expect("seed schedule_cursors");
+    sched_conn
+        .execute(
+            "INSERT INTO schedule_runs(run_key, workspace_id, schedule_id, state, planned_at, payload)
+             VALUES ('sched_node_hist:act_node_1:1000', ?1, 'sched_node_hist', 'claimed', 1000, ?2)",
+            params![
+                ws,
+                json!({
+                    "runKey": "sched_node_hist:act_node_1:1000",
+                    "workspaceId": ws,
+                    "scheduleId": "sched_node_hist",
+                    "activationId": "act_node_1",
+                    "state": "claimed",
+                    "plannedAt": 1000,
+                    "sessionId": sid,
+                    "userTurnId": "t_sched_node_1",
+                    "message": { "version": 1 }
+                })
+                .to_string(),
+            ],
+        )
+        .expect("seed schedule_runs");
+}
+
+fn assert_strict_node_completion_schema(op_id: &str, raw_json: &str) {
+    let val: Value = serde_json::from_str(raw_json)
+        .unwrap_or_else(|e| panic!("invalid completion_json for {op_id}: {e}"));
+    let root = val
+        .as_object()
+        .unwrap_or_else(|| panic!("completion_json root must be object for {op_id}"));
+    let root_keys: BTreeSet<&str> = root.keys().map(String::as_str).collect();
+    assert_eq!(
+        root_keys,
+        BTreeSet::from(["type", "value"]),
+        "LodyOperationCompletionSchema .strict() root keys mismatch for {op_id}: {val}"
+    );
+    assert_eq!(val["type"], "result");
+
+    let value_obj = val["value"]
+        .as_object()
+        .unwrap_or_else(|| panic!("completion.value must be object for {op_id}"));
+    let value_keys: BTreeSet<&str> = value_obj.keys().map(String::as_str).collect();
+    assert_eq!(value_keys, BTreeSet::from(["items"]));
+
+    let items = value_obj["items"]
+        .as_array()
+        .unwrap_or_else(|| panic!("completion.value.items must be array for {op_id}"));
+    assert!(!items.is_empty(), "completion items empty for {op_id}");
+
+    for item in items {
+        let item_obj = item.as_object().expect("item must be object");
+        let item_keys: BTreeSet<&str> = item_obj.keys().map(String::as_str).collect();
+        let status = item_obj
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or_else(|| panic!("missing item.status for {op_id}"));
+
+        let target_obj = item_obj
+            .get("target")
+            .and_then(Value::as_object)
+            .unwrap_or_else(|| panic!("missing item.target for {op_id}"));
+        let target_keys: BTreeSet<&str> = target_obj.keys().map(String::as_str).collect();
+        assert_eq!(target_keys, BTreeSet::from(["sessionId", "userTurnId"]));
+        assert!(target_obj["sessionId"].is_string());
+        assert!(target_obj["userTurnId"].is_string());
+
+        match status {
+            "succeeded" => {
+                assert!(
+                    item_keys.is_subset(&BTreeSet::from([
+                        "status",
+                        "label",
+                        "target",
+                        "assistantTurnId",
+                        "output",
+                    ])),
+                    "unexpected succeeded keys for {op_id}: {item_keys:?}"
+                );
+                assert!(item_keys.contains("assistantTurnId"));
+                assert!(item_obj["assistantTurnId"].is_string());
+                if let Some(output) = item_obj.get("output") {
+                    let out_obj = output.as_object().expect("output object");
+                    assert!(out_obj.get("text").and_then(Value::as_str).is_some());
+                }
+            }
+            "failed" => {
+                assert!(
+                    item_keys.is_subset(&BTreeSet::from(["status", "label", "target", "error"])),
+                    "unexpected failed keys for {op_id}: {item_keys:?}"
+                );
+                let err_obj = item_obj
+                    .get("error")
+                    .and_then(Value::as_object)
+                    .expect("error object");
+                let err_keys: BTreeSet<&str> = err_obj.keys().map(String::as_str).collect();
+                assert_eq!(err_keys, BTreeSet::from(["code", "message", "retryable"]));
+                assert!(
+                    !err_obj["code"].as_str().unwrap_or("").trim().is_empty(),
+                    "error.code must be non-empty"
+                );
+                assert!(err_obj["message"].is_string());
+                assert!(err_obj["retryable"].is_boolean());
+            }
+            other => panic!("unexpected completion item status '{other}' for {op_id}"),
+        }
+    }
+}
+
+#[test]
+fn pebble_node_to_rust_to_node_sqlite_roundtrip_is_lossless_and_schema_strict() {
+    let dir = TempDir::new().expect("tempdir");
+    let mid = "mach_node_rust_pebble";
+    let ws = WorkspaceId("ws_pebble_roundtrip".to_string());
+    let sid = SessionId("00000000-0000-4000-8000-000000004242".to_string());
+    let uid = UserId("u_pebble".to_string());
+
+    let layout = SqliteDataLayout::with_machine_id(dir.path(), mid);
+    seed_node_databases(&layout, &ws.0, &sid.0, &uid.0, mid);
+
+    // Step 1: Node -> Rust upgrade open, recovery, and real writes.
+    {
+        let store = SqliteStore::open(layout.clone()).expect("Rust SqliteStore::open on Node DB");
+        let sched = SqliteScheduleLedgerStore::open(&layout.schedules_db())
+            .expect("Rust SqliteScheduleLedgerStore::open on Node schedules.sqlite");
+
+        // Verify Node historical `submitted` crash batch recovered to `unknown` + ended,
+        // and Node historical `submitting` crash batch recovered to `prepared` (re-runnable).
+        assert!(
+            store
+                .is_input_ended(&ws, &sid, &TurnId("t_node_crash_submitted".to_string()))
+                .expect("ended check")
+        );
+        let pending_after_open: BTreeSet<String> = store
+            .list_pending_inbox_inputs(&ws, &sid)
+            .expect("list pending")
+            .into_iter()
+            .map(|item| item.turn_id.0)
+            .collect();
+        assert_eq!(
+            pending_after_open,
+            BTreeSet::from([
+                "t_node_pending".to_string(),
+                "t_node_crash_submitting".to_string(),
+            ])
+        );
+
+        // Historical Node delegated operation is readable from Rust.
+        let node_op = store
+            .get_delegated_result_by_operation(&ws, "op_node_hist_1")
+            .expect("read historical node op")
+            .expect("op_node_hist_1 present");
+        assert!(node_op.succeeded);
+        assert_eq!(node_op.child_session_id.0, "child_node_1");
+        assert_eq!(
+            node_op.summary_preview,
+            "Node historical delegated completion"
+        );
+
+        // Exercise `inbox_sessions` pause toggle (table created by Node with `last_chain_depth`).
+        store
+            .set_inbox_paused(&ws, &sid, true)
+            .expect("pause Node-created inbox_sessions");
+        assert!(
+            store
+                .claim_next_runnable(&ws, &sid)
+                .expect("claim while paused")
+                .is_none()
+        );
+        store
+            .set_inbox_paused(&ws, &sid, false)
+            .expect("unpause Node-created inbox_sessions");
+
+        // Claim and settle Node's pending and recovered inputs.
+        let c_pending = store
+            .claim_next_runnable(&ws, &sid)
+            .expect("claim t_node_pending")
+            .expect("t_node_pending claimed");
+        assert_eq!(c_pending.turn_id.0, "t_node_pending");
+        store
+            .update_submission_stage(&ws, &sid, &c_pending.turn_id, SubmissionStage::Submitted)
+            .expect("t_node_pending -> Submitted");
+        store
+            .update_submission_stage(&ws, &sid, &c_pending.turn_id, SubmissionStage::Settled)
+            .expect("t_node_pending -> Settled");
+
+        let c_recovered = store
+            .claim_next_runnable(&ws, &sid)
+            .expect("claim recovered t_node_crash_submitting")
+            .expect("t_node_crash_submitting claimed");
+        assert_eq!(c_recovered.turn_id.0, "t_node_crash_submitting");
+        store
+            .update_submission_stage(&ws, &sid, &c_recovered.turn_id, SubmissionStage::Settled)
+            .expect("t_node_crash_submitting -> Settled");
+
+        // Enqueue new Rust turns:
+        //  - t_rust_settle: prepared -> submitting -> submitted -> settled
+        //  - t_rust_withdraw: prepared -> withdrawn ('superseded')
+        //  - t_rust_crash_submitted: left in 'submitted' across reopen
+        //  - t_rust_crash_submitting: left in 'submitting' across reopen
+        let make_input = |id: &str, cat: InboxCategory, prompt: &str| AdmittedTurnInput {
+            workspace_id: ws.clone(),
+            session_id: sid.clone(),
+            turn_id: TurnId(id.to_string()),
+            category: cat,
+            verified_requester: uid.clone(),
+            prompt_text: prompt.to_string(),
+            adapter_id: "claude".to_string(),
+            custom_acp: None,
+            signed_intent_verified: true,
+            signature_hex: Some("sig_rust_v2".to_string()),
+        };
+
+        assert_eq!(
+            store
+                .admit_turn(&make_input(
+                    "t_rust_settle",
+                    InboxCategory::Human,
+                    "Rust 中文输入 -> settled",
+                ))
+                .expect("admit t_rust_settle"),
+            AdmissionVerdict::Admitted
+        );
+        assert_eq!(
+            store
+                .admit_turn(&make_input(
+                    "t_rust_withdraw",
+                    InboxCategory::Automation,
+                    "Withdraw me cleanly",
+                ))
+                .expect("admit t_rust_withdraw"),
+            AdmissionVerdict::Admitted
+        );
+        assert!(
+            store
+                .withdraw_pending_inbox_input(&ws, &sid, &TurnId("t_rust_withdraw".to_string()))
+                .expect("withdraw t_rust_withdraw")
+        );
+
+        let claimed_settle = store
+            .claim_next_runnable(&ws, &sid)
+            .expect("claim t_rust_settle")
+            .expect("t_rust_settle");
+        assert_eq!(claimed_settle.turn_id.0, "t_rust_settle");
+        store
+            .update_submission_stage(
+                &ws,
+                &sid,
+                &claimed_settle.turn_id,
+                SubmissionStage::Submitted,
+            )
+            .expect("t_rust_settle -> Submitted");
+        store
+            .update_submission_stage(&ws, &sid, &claimed_settle.turn_id, SubmissionStage::Settled)
+            .expect("t_rust_settle -> Settled");
+
+        // Record succeeded & failed delegated completions from Rust.
+        assert!(
+            store
+                .record_delegated_result(&DelegatedResultRecord {
+                    workspace_id: ws.clone(),
+                    parent_session_id: sid.clone(),
+                    user_id: uid.clone(),
+                    operation_id: "op_rust_ok".to_string(),
+                    child_session_id: SessionId("child_rust_ok".to_string()),
+                    source_turn_id: Some(TurnId("t_rust_settle".to_string())),
+                    chain_depth: 1,
+                    succeeded: true,
+                    summary_preview: "Rust delegated task succeeded 全部检查通过".to_string(),
+                })
+                .expect("record op_rust_ok")
+        );
+        assert!(
+            store
+                .record_delegated_result(&DelegatedResultRecord {
+                    workspace_id: ws.clone(),
+                    parent_session_id: sid.clone(),
+                    user_id: uid.clone(),
+                    operation_id: "op_rust_fail".to_string(),
+                    child_session_id: SessionId("child_rust_fail".to_string()),
+                    source_turn_id: None,
+                    chain_depth: 2,
+                    succeeded: false,
+                    summary_preview: "cargo test exited with status 101".to_string(),
+                })
+                .expect("record op_rust_fail")
+        );
+
+        // Leave one Rust turn in `submitted` and one in `submitting` to verify reopen self-heal.
+        assert_eq!(
+            store
+                .admit_turn(&make_input(
+                    "t_rust_crash_submitted",
+                    InboxCategory::Human,
+                    "crash while submitted",
+                ))
+                .expect("admit t_rust_crash_submitted"),
+            AdmissionVerdict::Admitted
+        );
+        let c_sub = store
+            .claim_next_runnable(&ws, &sid)
+            .expect("claim t_rust_crash_submitted")
+            .expect("claimed");
+        assert_eq!(c_sub.turn_id.0, "t_rust_crash_submitted");
+        store
+            .update_submission_stage(&ws, &sid, &c_sub.turn_id, SubmissionStage::Submitted)
+            .expect("t_rust_crash_submitted -> Submitted");
+
+        assert_eq!(
+            store
+                .admit_turn(&make_input(
+                    "t_rust_crash_submitting",
+                    InboxCategory::Human,
+                    "crash while submitting",
+                ))
+                .expect("admit t_rust_crash_submitting"),
+            AdmissionVerdict::Admitted
+        );
+        let c_ing = store
+            .claim_next_runnable(&ws, &sid)
+            .expect("claim t_rust_crash_submitting")
+            .expect("claimed");
+        assert_eq!(c_ing.turn_id.0, "t_rust_crash_submitting");
+
+        // Advance Node-seeded schedule run cleanly in schedules.sqlite.
+        let unfinished = sched.unfinished_runs(&ws).expect("unfinished runs");
+        assert_eq!(unfinished.len(), 1);
+        assert_eq!(unfinished[0].state, ScheduleRunState::Claimed);
+        sched
+            .transition_run(
+                "sched_node_hist:act_node_1:1000",
+                &[ScheduleRunState::Claimed],
+                ScheduleRunState::Dispatched,
+                &json!({
+                    "runKey": "sched_node_hist:act_node_1:1000",
+                    "state": "dispatched",
+                    "message": { "version": 1 }
+                })
+                .to_string(),
+            )
+            .expect("transition schedule run to Dispatched");
+        sched
+            .transition_run(
+                "sched_node_hist:act_node_1:1000",
+                &[ScheduleRunState::Dispatched],
+                ScheduleRunState::Finished,
+                &json!({
+                    "runKey": "sched_node_hist:act_node_1:1000",
+                    "state": "finished",
+                    "message": { "version": 1 }
+                })
+                .to_string(),
+            )
+            .expect("transition schedule run to Finished");
+        assert!(
+            sched
+                .has_consumed_complete_message(&ws, "sched_node_hist")
+                .expect("once message consumed")
+        );
+    }
+
+    // Trigger reopen self-healing on Rust crash leftovers before reverse Node decoding.
+    {
+        let reopened =
+            SqliteStore::open(layout.clone()).expect("reopen SqliteStore for self-healing");
+        let pending = reopened
+            .list_pending_inbox_inputs(&ws, &sid)
+            .expect("pending after reopen");
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].turn_id.0, "t_rust_crash_submitting");
+        assert!(
+            reopened
+                .is_input_ended(&ws, &sid, &TurnId("t_rust_crash_submitted".to_string()))
+                .expect("submitted crash input ended")
+        );
+    }
+
+    // Step 2: Rust -> Node reverse decode & strict schema/invariant validation via raw SQLite.
+    let conn = Connection::open(layout.operations_db()).expect("open operations.sqlite3 as Node");
+    let integrity: String = conn
+        .query_row("PRAGMA integrity_check;", [], |r| r.get(0))
+        .expect("PRAGMA integrity_check");
+    assert_eq!(integrity, "ok", "operations.sqlite3 integrity check failed");
+
+    let mut fk_stmt = conn
+        .prepare("PRAGMA foreign_key_check;")
+        .expect("prepare foreign_key_check");
+    let fk_violations: usize = fk_stmt
+        .query_map([], |_| Ok(()))
+        .expect("exec foreign_key_check")
+        .count();
+    assert_eq!(fk_violations, 0, "foreign_key_check must have 0 violations");
+
+    // Verify all Node-shared tables & historical rows survived intact.
+    let mode_owner: String = conn
+        .query_row(
+            "SELECT owner FROM inbox_modes WHERE workspace_id = ?1 AND protocol = 2",
+            params![&ws.0],
+            |r| r.get(0),
+        )
+        .expect("inbox_modes row");
+    assert_eq!(mode_owner, "node-cli-host");
+
+    let release_outcome: String = conn
+        .query_row(
+            "SELECT outcome FROM inbox_releases WHERE workspace_id = ?1 AND session_id = ?2 AND execution_id = 'exec_node_1'",
+            params![&ws.0, &sid.0],
+            |r| r.get(0),
+        )
+        .expect("inbox_releases row");
+    assert_eq!(release_outcome, "finished");
+
+    let intent_state: String = conn
+        .query_row(
+            "SELECT state FROM inbox_intents WHERE intent_id = 'intent_node_1'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("inbox_intents row");
+    assert_eq!(intent_state, "settled");
+
+    let resource_gen: i64 = conn
+        .query_row(
+            "SELECT generation FROM inbox_resources WHERE execution_id = 'exec_node_1'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("inbox_resources row");
+    assert_eq!(resource_gen, 1);
+
+    let stop_exec: String = conn
+        .query_row(
+            "SELECT execution_id FROM inbox_stops WHERE cancel_id = 'cancel_node_1'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("inbox_stops row");
+    assert_eq!(stop_exec, "exec_node_0");
+
+    let recovery_token: String = conn
+        .query_row(
+            "SELECT snapshot_token FROM inbox_recoveries WHERE workspace_id = ?1 AND session_id = ?2",
+            params![&ws.0, &sid.0],
+            |r| r.get(0),
+        )
+        .expect("inbox_recoveries row");
+    assert_eq!(recovery_token, "snap_node_1");
+
+    let op_state: String = conn
+        .query_row(
+            "SELECT state FROM operations WHERE requester_session_id = ?1 AND operation_id = 'op_node_hist_1'",
+            params![&sid.0],
+            |r| r.get(0),
+        )
+        .expect("operations row");
+    assert_eq!(op_state, "finished");
+
+    let (sess_rev, sess_depth, sess_cfg): (i64, i64, Option<String>) = conn
+        .query_row(
+            "SELECT revision, last_chain_depth, config_json
+             FROM inbox_sessions
+             WHERE workspace_id = ?1 AND session_id = ?2 AND user_id = ?3",
+            params![&ws.0, &sid.0, &uid.0],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .expect("node inbox_sessions row preserved");
+    assert_eq!(sess_rev, 4);
+    assert_eq!(sess_depth, 1);
+    assert_eq!(sess_cfg.as_deref(), Some("{\"adapterId\":\"codex\"}"));
+    let max_paused: i64 = conn
+        .query_row(
+            "SELECT COALESCE(MAX(paused), 0) FROM inbox_sessions WHERE workspace_id = ?1 AND session_id = ?2",
+            params![&ws.0, &sid.0],
+            |r| r.get(0),
+        )
+        .expect("max paused");
+    assert_eq!(max_paused, 0);
+
+    // Verify every `inbox_batches` row strictly matches Node's `BatchRow` schema and `inbox_inputs` consistency.
+    const VALID_NODE_BATCH_STATES: [&str; 6] = [
+        "prepared",
+        "submitting",
+        "submitted",
+        "unknown",
+        "settled",
+        "superseded",
+    ];
+    const VALID_NODE_KINDS: [&str; 4] = ["human", "task", "automatic", "automation"];
+
+    let mut batch_stmt = conn
+        .prepare(
+            "SELECT b.batch_id, b.input_id, b.kind, b.config_json, b.member_count, b.state,
+                    i.canceled, i.finished, i.cancellation_reason
+             FROM inbox_batches b
+             JOIN inbox_inputs i
+               ON i.workspace_id = b.workspace_id
+              AND i.session_id = b.session_id
+              AND i.input_id = b.input_id
+             WHERE b.workspace_id = ?1 AND b.session_id = ?2
+             ORDER BY b.rowid ASC",
+        )
+        .expect("prepare batch/input join");
+    let batch_rows = batch_stmt
+        .query_map(params![&ws.0, &sid.0], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, i64>(6)?,
+                r.get::<_, i64>(7)?,
+                r.get::<_, Option<String>>(8)?,
+            ))
+        })
+        .expect("query batches")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("collect batches");
+    assert_eq!(batch_rows.len(), 8, "expected all 8 Node+Rust batches");
+
+    let mut seen_inputs = BTreeSet::new();
+    for (
+        batch_id,
+        input_id,
+        kind,
+        cfg_json,
+        member_count,
+        state,
+        canceled,
+        finished,
+        cancel_reason,
+    ) in batch_rows
+    {
+        seen_inputs.insert(input_id.clone());
+        assert!(
+            VALID_NODE_KINDS.contains(&kind.as_str()),
+            "invalid batch kind '{kind}' on {batch_id}"
+        );
+        assert_ne!(
+            state, "retired",
+            "batch {batch_id} ({input_id}) MUST NEVER use non-Node 'retired' state"
+        );
+        assert!(
+            VALID_NODE_BATCH_STATES.contains(&state.as_str()),
+            "batch {batch_id} ({input_id}) has Node-unknown state '{state}'"
+        );
+        assert!(member_count > 0, "member_count must be > 0 on {batch_id}");
+        let cfg: Value =
+            serde_json::from_str(&cfg_json).expect("config_json must parse as JSON object");
+        assert!(cfg.is_object(), "config_json must be a JSON object");
+
+        if state == "settled" {
+            assert_eq!(
+                finished, 1,
+                "settled batch {batch_id} ({input_id}) MUST have inbox_inputs.finished = 1"
+            );
+        }
+        if state == "unknown" {
+            assert_eq!(
+                finished, 1,
+                "recovered unknown batch {batch_id} ({input_id}) MUST have inbox_inputs.finished = 1"
+            );
+        }
+        if input_id == "t_rust_withdraw" {
+            assert_eq!(state, "superseded");
+            assert_eq!(canceled, 1);
+            assert_eq!(cancel_reason.as_deref(), Some("withdrawn"));
+        }
+        if input_id == "t_rust_crash_submitting" {
+            assert_eq!(state, "prepared");
+            assert_eq!(finished, 0);
+            assert_eq!(canceled, 0);
+        }
+        if input_id == "t_rust_crash_submitted" || input_id == "t_node_crash_submitted" {
+            assert_eq!(state, "unknown");
+            assert_eq!(finished, 1);
+        }
+    }
+    assert!(seen_inputs.contains("t_node_settled"));
+    assert!(seen_inputs.contains("t_node_pending"));
+    assert!(seen_inputs.contains("t_rust_settle"));
+    assert!(seen_inputs.contains("t_rust_withdraw"));
+
+    // Verify every `inbox_results` row strictly matches Node's `MemberRow` + `LodyOperationCompletionSchema`.
+    const VALID_NODE_OP_KINDS: [&str; 4] = [
+        "session_create",
+        "session_create_many",
+        "session_chat",
+        "session_chat_many",
+    ];
+    let mut res_stmt = conn
+        .prepare(
+            "SELECT operation_id, operation_kind, completion_json
+             FROM inbox_results
+             WHERE workspace_id = ?1 AND session_id = ?2
+             ORDER BY sequence ASC",
+        )
+        .expect("prepare inbox_results query");
+    let results = res_stmt
+        .query_map(params![&ws.0, &sid.0], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })
+        .expect("query inbox_results")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("collect inbox_results");
+    assert_eq!(
+        results.len(),
+        3,
+        "expected 1 Node + 2 Rust inbox_results rows"
+    );
+    for (op_id, op_kind, comp_json) in results {
+        assert!(
+            VALID_NODE_OP_KINDS.contains(&op_kind.as_str()),
+            "invalid operation_kind '{op_kind}' on {op_id}"
+        );
+        assert_strict_node_completion_schema(&op_id, &comp_json);
+    }
+
+    // Verify schedules.sqlite integrity and Node schema compatibility.
+    let sched_conn =
+        Connection::open(layout.schedules_db()).expect("open schedules.sqlite as Node");
+    let sched_integrity: String = sched_conn
+        .query_row("PRAGMA integrity_check;", [], |r| r.get(0))
+        .expect("schedule integrity_check");
+    assert_eq!(sched_integrity, "ok");
+    let user_version: i64 = sched_conn
+        .query_row("PRAGMA user_version;", [], |r| r.get(0))
+        .expect("schedule user_version");
+    assert_eq!(user_version, 1);
+
+    let (sched_state, sched_payload): (String, String) = sched_conn
+        .query_row(
+            "SELECT state, payload FROM schedule_runs WHERE run_key = 'sched_node_hist:act_node_1:1000'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .expect("read schedule_runs row");
+    assert_eq!(sched_state, "finished");
+    let sched_json: Value = serde_json::from_str(&sched_payload).expect("schedule payload JSON");
+    assert_eq!(sched_json["state"], "finished");
+}
