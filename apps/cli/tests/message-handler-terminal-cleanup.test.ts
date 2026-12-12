@@ -465,7 +465,8 @@ describe('MessageHandler terminal cleanup', () => {
   });
 
   it('releases the runtime when a session becomes archived, even without an active session', async () => {
-    const { handler, sessionId, closeSessionTerminals, sessionManager } = createHarness();
+    const { handler, sessionId, closeSessionTerminals, sessionManager, workspaceDocument } =
+      createHarness();
 
     await handler.handleSessionArchiveChanged(sessionId);
 
@@ -475,6 +476,19 @@ describe('MessageHandler terminal cleanup', () => {
       sessionId,
       expect.objectContaining({ releaseFailure: undefined })
     );
+    expect(workspaceDocument.getOrCreateSessionDoc).not.toHaveBeenCalled();
+    expect(handler.store.has(sessionId)).toBe(false);
+  });
+
+  it('finalizes ACP state when archiving a session that holds buffered store state', async () => {
+    const { handler, sessionId, sessionDoc, workspaceDocument } = createHarness();
+    handler.store.get(sessionId).logger = createSilentLogger();
+
+    await handler.handleSessionArchiveChanged(sessionId);
+
+    expect(workspaceDocument.getOrCreateSessionDoc).toHaveBeenCalledWith(sessionId);
+    expect(sessionDoc.updateHistory).toHaveBeenCalled();
+    expect(handler.store.get(sessionId).logger).toBeNull();
   });
 
   it('releases archived runtime even when plugin receipt cleanup fails', async () => {

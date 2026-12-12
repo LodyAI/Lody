@@ -7,10 +7,12 @@ import {
   isMachineDocRoomId,
   parseCodeCollabFileIndexFlockDocId,
 } from '@lody/shared';
+import { LORO_WASM_MAX_HEAP_BYTES } from '@lody/shared/loro-wasm-budget';
 import type { Logger } from '@/utils/logger';
 import { formatErrorMessage } from '@/utils/format-error';
 import { readVolumeFreeBytes } from '@/lib/machine-disk';
 import type { SqliteRepoMaintenanceStore } from './sqlite-repo-store';
+import { isLoroGlobalMemoryLimitError } from './wasm-runtime-health';
 
 export type SqliteMaintenancePolicy = {
   readonly initialDelayMs: number;
@@ -19,6 +21,8 @@ export type SqliteMaintenancePolicy = {
   readonly minCompactUpdateBytes: number;
   readonly staleUpdateAgeMs: number;
   readonly maxCompactsPerPass: number;
+  readonly maxCompactDocBytes: number;
+  readonly memoryLimitCooldownMs: number;
   readonly maxDeletedPurgesPerPass: number;
   readonly vacuumMinFreelistBytes: number;
   readonly vacuumMinFreelistRatio: number;
@@ -34,6 +38,8 @@ export const DEFAULT_SQLITE_MAINTENANCE_POLICY: SqliteMaintenancePolicy = {
   minCompactUpdateBytes: 256 * 1024,
   staleUpdateAgeMs: 30 * 24 * 60 * 60 * 1_000,
   maxCompactsPerPass: 50,
+  maxCompactDocBytes: Math.floor(LORO_WASM_MAX_HEAP_BYTES / 2),
+  memoryLimitCooldownMs: 4 * 60 * 60 * 1_000,
   maxDeletedPurgesPerPass: 200,
   vacuumMinFreelistBytes: 64 * 1024 * 1024,
   vacuumMinFreelistRatio: 0.25,
@@ -125,6 +131,7 @@ export const makeSqliteRepoMaintenance = Effect.fnUntraced(function* (
 
   let inFlight: Deferred.Deferred<SqliteRepoMaintenanceReport> | null = null;
   let loopFiber: Fiber.Fiber<void> | undefined;
+  const memoryLimitedUntilMs = new Map<string, number>();
 
   yield* Effect.addFinalizer(() =>
     Effect.gen(function* () {
@@ -209,6 +216,9 @@ export const makeSqliteRepoMaintenance = Effect.fnUntraced(function* (
   const compactDocUpdates = Effect.gen(function* () {
     if (!store.isOpen()) return 0;
     const nowMs = yield* Clock.currentTimeMillis;
+    for (const [docId, retryAfterMs] of memoryLimitedUntilMs) {
+      if (retryAfterMs <= nowMs) memoryLimitedUntilMs.delete(docId);
+    }
     const staleCutoffMs = nowMs - policy.staleUpdateAgeMs;
     const candidates = yield* trySync(
       () =>
@@ -216,13 +226,18 @@ export const makeSqliteRepoMaintenance = Effect.fnUntraced(function* (
           policy.minCompactUpdateCount,
           policy.minCompactUpdateBytes,
           staleCutoffMs,
-          policy.maxCompactsPerPass
+          policy.maxCompactsPerPass + memoryLimitedUntilMs.size,
+          policy.maxCompactDocBytes
         ),
       [],
       (error) => logSkip('Failed to scan doc_updates for compaction', error)
     );
+    const eligible = candidates
+      .filter((docId) => !memoryLimitedUntilMs.has(docId))
+      .slice(0, policy.maxCompactsPerPass);
     let compacted = 0;
-    for (const docId of candidates) {
+    let hitMemoryLimit = false;
+    for (const docId of eligible) {
       if (!store.isOpen()) break;
       const ok = yield* tryPromise(
         async () => {
@@ -230,8 +245,21 @@ export const makeSqliteRepoMaintenance = Effect.fnUntraced(function* (
           return true;
         },
         false,
-        (error) => logSkip(`Failed to compact doc "${docId}"`, error)
+        (error) => {
+          if (isLoroGlobalMemoryLimitError(error)) {
+            hitMemoryLimit = true;
+            if (policy.memoryLimitCooldownMs > 0) {
+              memoryLimitedUntilMs.set(docId, nowMs + policy.memoryLimitCooldownMs);
+            }
+            logger.warn(
+              `[${store.workspaceId}] Skipping compaction of doc "${docId}" after Loro WASM memory limit; deferring remaining compactions this pass: ${formatErrorMessage(error)}`
+            );
+            return;
+          }
+          logSkip(`Failed to compact doc "${docId}"`, error);
+        }
       );
+      if (hitMemoryLimit) break;
       if (ok) compacted += 1;
       yield* Effect.yieldNow;
     }
