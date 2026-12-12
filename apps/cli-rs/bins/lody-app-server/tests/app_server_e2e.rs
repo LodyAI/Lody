@@ -6780,3 +6780,217 @@ async fn c09_stdio_stream_exits_cleanly_on_shutdown_even_with_blocked_handler() 
         .expect("srv join")
         .expect("srv ok");
 }
+
+#[tokio::test]
+async fn a2_2_stdio_ndjson_reassembles_over_64kib_and_150kib_rpc_json_responses() {
+    use async_trait::async_trait;
+    use lody_client::{
+        ClientCommand, ClientEvent, ClientReply, ClientStartConfig, ExternalDocBridgePort,
+    };
+
+    struct LargePayloadExecutePort {
+        inner: StubLodyClientPort,
+        blob_bytes: usize,
+    }
+
+    #[async_trait]
+    impl LodyClientPort for LargePayloadExecutePort {
+        async fn start(&self, config: ClientStartConfig) -> lody_ports::PortResult<()> {
+            self.inner.start(config).await
+        }
+        async fn set_active(
+            &self,
+            workspace_id: Option<WorkspaceId>,
+        ) -> lody_ports::PortResult<()> {
+            self.inner.set_active(workspace_id).await
+        }
+        async fn stop(&self) -> lody_ports::PortResult<()> {
+            self.inner.stop().await
+        }
+        async fn execute(&self, _command: ClientCommand) -> lody_ports::PortResult<ClientReply> {
+            Ok(ClientReply::Json {
+                schema_version: 1,
+                data: json!({
+                    "ok": true,
+                    "blob": "z".repeat(self.blob_bytes),
+                }),
+            })
+        }
+        async fn subscribe_events(
+            &self,
+        ) -> lody_ports::PortResult<tokio::sync::broadcast::Receiver<ClientEvent>> {
+            self.inner.subscribe_events().await
+        }
+        fn doc_bridge(&self) -> &dyn ExternalDocBridgePort {
+            self.inner.doc_bridge()
+        }
+    }
+
+    const BLOB_BYTES: usize = 150 * 1024;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let ids = Arc::new(SequentialIdGenerator::new(1));
+    let client_port: Arc<dyn LodyClientPort> = Arc::new(LargePayloadExecutePort {
+        inner: StubLodyClientPort::new(Arc::clone(&clock) as Arc<dyn lody_ports::ClockPort>),
+        blob_bytes: BLOB_BYTES,
+    });
+    let ports = Arc::new(AppServerPorts {
+        client_port: Arc::clone(&client_port),
+        host_control: Arc::new(DefaultHostControlPort::new(
+            dir.path().to_path_buf(),
+            client_port,
+        )),
+        agent_port: Arc::new(StubAgentRunnerPort::new(dir.path().to_path_buf())),
+        clock,
+        ids,
+    });
+    let state = lody_app_server::build_server_state_with_data_dir_and_ports(
+        dir.path().to_path_buf(),
+        "host-a2-2".to_string(),
+        None,
+        ports,
+        Duration::from_millis(200),
+    )
+    .expect("build state");
+
+    let (ui_token, _) = state.tokens.mint_ui_token(
+        state.ports.ids.as_ref(),
+        state.ports.clock.as_ref(),
+        Some("main".to_string()),
+        Some(60_000),
+    );
+
+    let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+    let (srv_read, srv_write) = tokio::io::split(server_io);
+    let srv_state = Arc::clone(&state);
+    let srv_task = tokio::spawn(async move {
+        serve_ndjson_stream(srv_read, srv_write, srv_state, "stdio-a2-2".to_string()).await
+    });
+
+    let (cli_read, mut cli_write) = tokio::io::split(client_io);
+    let mut lines = TokioBufReader::new(cli_read).lines();
+
+    let init_line = serde_json::to_string(&JsonRpcRequest::new(
+        RequestId::Number(1),
+        METHOD_INITIALIZE,
+        Some(
+            serde_json::to_value(InitializeParams {
+                protocol_version: APP_PROTOCOL_VERSION,
+                role: ClientRole::UiClient,
+                token: ui_token,
+                client_instance_id: "ui-a2-2".to_string(),
+                invocation_token: None,
+                capabilities: Vec::new(),
+                client_name: None,
+                client_version: None,
+                resume_connection_id: None,
+                last_ack_id: None,
+            })
+            .expect("ser init"),
+        ),
+    ))
+    .expect("json");
+    cli_write
+        .write_all(format!("{init_line}\n").as_bytes())
+        .await
+        .expect("write init");
+    cli_write.flush().await.expect("flush init");
+    let _ = lines.next_line().await.expect("init reply").expect("line");
+
+    let initialized_line = serde_json::to_string(&JsonRpcNotification::new(
+        METHOD_INITIALIZED,
+        Some(
+            serde_json::to_value(InitializedNotification::new(
+                APP_PROTOCOL_VERSION,
+                ClientRole::UiClient,
+            ))
+            .expect("ser note"),
+        ),
+    ))
+    .expect("json");
+    cli_write
+        .write_all(format!("{initialized_line}\n").as_bytes())
+        .await
+        .expect("write initialized");
+    cli_write.flush().await.expect("flush initialized");
+
+    let exec_line = serde_json::to_string(&JsonRpcRequest::new(
+        RequestId::Number(2),
+        METHOD_CLIENT_EXECUTE,
+        Some(
+            serde_json::to_value(ClientExecuteParams {
+                command: ClientCommandDto::Session {
+                    action: "list".to_string(),
+                    workspace_id: WorkspaceId("ws-a2-2".to_string()),
+                    session_id: None,
+                    turn_id: None,
+                    payload: json!({}),
+                },
+            })
+            .expect("ser exec"),
+        ),
+    ))
+    .expect("json");
+    cli_write
+        .write_all(format!("{exec_line}\n").as_bytes())
+        .await
+        .expect("write exec");
+    cli_write.flush().await.expect("flush exec");
+
+    let large_reply_line = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+        .await
+        .expect("timeout waiting for >150 KiB NDJSON reply")
+        .expect("read large line")
+        .expect("some large line");
+    assert!(
+        large_reply_line.len() > BLOB_BYTES,
+        "expected single reassembled NDJSON line > {} bytes, got {}",
+        BLOB_BYTES,
+        large_reply_line.len()
+    );
+    let large_reply: JsonRpcResponse =
+        serde_json::from_str(&large_reply_line).expect("parse complete >150 KiB NDJSON line");
+    assert_eq!(large_reply.id, RequestId::Number(2));
+    assert!(large_reply.error.is_none());
+    let result: lody_app_protocol::ClientExecuteResult =
+        serde_json::from_value(large_reply.result.expect("result"))
+            .expect("parse ClientExecuteResult");
+    match result.reply {
+        lody_app_protocol::ClientReplyDto::Json { data, .. } => {
+            assert_eq!(data["blob"].as_str().map(str::len), Some(BLOB_BYTES));
+        }
+        other => panic!("expected ClientReplyDto::Json, got {other:?}"),
+    }
+
+    // Verify a follow-up request arrives cleanly on the very next NDJSON line (no leftover fragments).
+    let sub_line = serde_json::to_string(&JsonRpcRequest::new(
+        RequestId::Number(3),
+        METHOD_CLIENT_SUBSCRIBE_EVENTS,
+        Some(json!({})),
+    ))
+    .expect("json");
+    cli_write
+        .write_all(format!("{sub_line}\n").as_bytes())
+        .await
+        .expect("write subscribe");
+    cli_write.flush().await.expect("flush subscribe");
+
+    let sub_reply_line = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+        .await
+        .expect("timeout waiting for subscribe reply")
+        .expect("read subscribe")
+        .expect("some subscribe");
+    let sub_reply: JsonRpcResponse =
+        serde_json::from_str(&sub_reply_line).expect("parse follow-up subscribe response");
+    assert_eq!(sub_reply.id, RequestId::Number(3));
+    assert!(
+        sub_reply.error.is_none(),
+        "unexpected error: {:?}",
+        sub_reply.error
+    );
+
+    cli_write.shutdown().await.expect("shutdown write");
+    drop(cli_write);
+    drop(lines);
+    srv_task.await.expect("srv join").expect("srv ok");
+}

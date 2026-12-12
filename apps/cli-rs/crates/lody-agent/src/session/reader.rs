@@ -14,7 +14,6 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-const MAX_ACP_STDOUT_LINE_BYTES: usize = 16 * 1024 * 1024;
 const LIVENESS_WATCHDOG_INTERVAL: Duration = Duration::from_millis(25);
 
 pub(crate) enum BoundedLine {
@@ -577,19 +576,11 @@ fn run_stdout_reader(stdout: ChildStdout, rpc: Arc<RpcChannel>, callbacks: Reade
         if matches!(rpc.state.lock().phase, ConnPhase::Closed { .. }) {
             break;
         }
-        let line_bytes = match read_bounded_line(&mut reader, MAX_ACP_STDOUT_LINE_BYTES) {
-            Ok(BoundedLine::Line(bytes)) => bytes,
-            Ok(BoundedLine::Oversized) => {
-                lody_telemetry::tracing::warn!(
-                    adapter_id = %rpc.supervisor.adapter_id(),
-                    pid = rpc.supervisor.pid(),
-                    max_bytes = MAX_ACP_STDOUT_LINE_BYTES,
-                    "discarded oversized acp stdout line"
-                );
-                continue;
-            }
-            Ok(BoundedLine::Eof) | Err(_) => break,
-        };
+        let mut line_bytes = Vec::new();
+        match reader.read_until(b'\n', &mut line_bytes) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
         let line = String::from_utf8_lossy(&line_bytes);
         let trimmed = line.trim();
         if trimmed.is_empty() {

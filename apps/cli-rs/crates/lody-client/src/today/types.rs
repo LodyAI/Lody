@@ -26,8 +26,8 @@ pub const TODAY_DOC_PREFIX: &str = "today-";
 pub const LORO_TODAY_STREAM_SEGMENT: &str = "td";
 /// Default typing idle gap in milliseconds before closing an undo typing group.
 pub const TODAY_TYPING_GROUP_IDLE_MS: u64 = 1000;
-/// Maximum snapshot size (8 MiB) forwarded across IPC/FFI payloads.
-pub const MAX_TODAY_DOC_BYTES: usize = 8 * 1024 * 1024;
+/// Retained for public module export compatibility; local Today snapshots are uncapped.
+pub const MAX_TODAY_DOC_BYTES: usize = usize::MAX;
 
 const TODAY_DATE_LENGTH: usize = 10;
 

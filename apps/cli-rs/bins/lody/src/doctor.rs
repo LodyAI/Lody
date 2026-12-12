@@ -702,16 +702,23 @@ fn extract_recent_jsonl_errors(path: &Path) -> Vec<Value> {
     if len == 0 {
         return Vec::new();
     }
-    if len > MAX_LOG_TAIL_READ_BYTES as u64 {
-        let start = len - MAX_LOG_TAIL_READ_BYTES as u64;
-        if file.seek(SeekFrom::Start(start)).is_err() {
-            return Vec::new();
-        }
-    }
-    let mut raw = String::new();
-    if file.read_to_string(&mut raw).is_err() {
+    let start_offset = len.saturating_sub(MAX_LOG_TAIL_READ_BYTES as u64);
+    if start_offset > 0 && file.seek(SeekFrom::Start(start_offset)).is_err() {
         return Vec::new();
     }
+    let mut raw_bytes = Vec::new();
+    if file.read_to_end(&mut raw_bytes).is_err() {
+        return Vec::new();
+    }
+    let tail_bytes = if start_offset > 0 {
+        let Some(newline_pos) = raw_bytes.iter().position(|&b| b == b'\n') else {
+            return Vec::new();
+        };
+        &raw_bytes[newline_pos + 1..]
+    } else {
+        raw_bytes.as_slice()
+    };
+    let raw = String::from_utf8_lossy(tail_bytes);
 
     let mut excerpts = Vec::new();
     for line in raw.lines() {

@@ -842,9 +842,20 @@ rl.on("line", (line) => {
       result: { sessionId: "sess-utf8" }
     }) + "\n");
   } else if (msg.method === "session/prompt") {
-    // Emit raw 0xFF non-UTF-8 frame, an oversized (>16MiB) line, then valid JSON-RPC chunks.
+    // Emit raw 0xFF non-UTF-8 frame, a >17 MiB valid JSON-RPC session/update, another raw 0xFF frame,
+    // and a >17 MiB valid JSON-RPC session/prompt response.
     process.stdout.write(Buffer.from([0xff, 0xfe, 0x7b, 0x0a]));
-    process.stdout.write("x".repeat(16 * 1024 * 1024 + 64) + "\n");
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "sess-utf8",
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "LARGE_17MIB:" + "x".repeat(17 * 1024 * 1024) + ":END_17MIB;" }
+        }
+      }
+    }) + "\n");
     process.stdout.write(Buffer.concat([
       Buffer.from(JSON.stringify({
         jsonrpc: "2.0",
@@ -863,7 +874,7 @@ rl.on("line", (line) => {
     process.stdout.write(JSON.stringify({
       jsonrpc: "2.0",
       id: msg.id,
-      result: { stopReason: "end_turn" }
+      result: { stopReason: "end_turn", largePayload: "y".repeat(17 * 1024 * 1024) }
     }) + "\n");
   }
 });
@@ -890,7 +901,7 @@ rl.on("line", (line) => {
         AcpSessionPort::send_prompt(&session, "go").expect("send prompt");
         let mut got_text = String::new();
         let mut finished = false;
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
         while std::time::Instant::now() < deadline {
             if let Ok(ev) = rx.recv_timeout(Duration::from_millis(100)) {
                 match ev {
@@ -904,8 +915,13 @@ rl.on("line", (line) => {
             }
         }
         assert!(
-            finished && got_text.contains("SURVIVED_NON_UTF8:"),
-            "A-01: reader exited on 0xFF frame (finished={finished}, text={got_text:?})"
+            finished
+                && got_text.len() > 17 * 1024 * 1024
+                && got_text.contains("LARGE_17MIB:")
+                && got_text.contains(":END_17MIB;")
+                && got_text.contains("SURVIVED_NON_UTF8:"),
+            "A-01/A2-4: reader dropped >17MiB line or exited on 0xFF frame (finished={finished}, text_len={})",
+            got_text.len()
         );
 
         let term_started = std::time::Instant::now();

@@ -4,7 +4,7 @@ use crate::acp_ipc::{
     format_acp_capabilities_refresh_response,
 };
 use axum::body::Body;
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
@@ -2190,35 +2190,7 @@ async fn serve_local_daemon_inner(
         .route("/state", get(handle_probe_state))
         .with_state(Arc::clone(&shared));
 
-    let control_app = Router::new()
-        .route("/daemon-shutdown", post(handle_daemon_shutdown))
-        .route(
-            "/project-control",
-            post(crate::project_ipc::handle_project_control),
-        )
-        .route(
-            "/machine-rpc",
-            post(crate::machine_rpc_ipc::handle_machine_rpc),
-        )
-        .route(
-            "/e2ee-remote-rpc",
-            post(crate::machine_rpc_ipc::handle_e2ee_remote_rpc),
-        )
-        .route("/session-control", post(handle_session_control))
-        .route("/mcp-control", post(handle_mcp_control))
-        .route(
-            "/schedule-control",
-            post(crate::controls_ipc::handle_schedule_control),
-        )
-        .route(
-            "/automation-control",
-            post(crate::controls_ipc::handle_automation_control),
-        )
-        .route(
-            "/workspace-bundle",
-            post(crate::controls_ipc::handle_workspace_bundle),
-        )
-        .with_state(Arc::clone(&shared));
+    let control_app = build_control_router(Arc::clone(&shared));
 
     let probe_shutdown = entry_scope.cancel.clone();
     let control_shutdown = entry_scope.cancel.clone();
@@ -2272,6 +2244,40 @@ async fn serve_local_daemon_inner(
     probe_res.log_warn_if_err("ipc.probe_serve");
     control_res.log_warn_if_err("ipc.control_serve");
     Ok(())
+}
+
+#[cfg(unix)]
+fn build_control_router(shared: Arc<ServerState>) -> Router {
+    Router::new()
+        .route("/daemon-shutdown", post(handle_daemon_shutdown))
+        .route(
+            "/project-control",
+            post(crate::project_ipc::handle_project_control),
+        )
+        .route(
+            "/machine-rpc",
+            post(crate::machine_rpc_ipc::handle_machine_rpc),
+        )
+        .route(
+            "/e2ee-remote-rpc",
+            post(crate::machine_rpc_ipc::handle_e2ee_remote_rpc),
+        )
+        .route("/session-control", post(handle_session_control))
+        .route("/mcp-control", post(handle_mcp_control))
+        .route(
+            "/schedule-control",
+            post(crate::controls_ipc::handle_schedule_control),
+        )
+        .route(
+            "/automation-control",
+            post(crate::controls_ipc::handle_automation_control),
+        )
+        .route(
+            "/workspace-bundle",
+            post(crate::controls_ipc::handle_workspace_bundle),
+        )
+        .layer(DefaultBodyLimit::disable())
+        .with_state(shared)
 }
 
 #[cfg(not(unix))]
@@ -2612,5 +2618,147 @@ mod tests {
             .await
             .expect("client join")
             .expect("client connect");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a2_1_control_router_accepts_over_3mib_json_body() {
+        use lody_app::{ClockPort, IdGeneratorPort, SequentialIdGenerator, VirtualClock};
+        use std::os::unix::fs::MetadataExt;
+
+        struct RecordingControlService {
+            ids: Arc<SequentialIdGenerator>,
+            clock: Arc<VirtualClock>,
+            recorded_prompts: parking_lot::Mutex<Vec<usize>>,
+        }
+
+        impl ApplicationService for RecordingControlService {
+            fn execute(
+                &self,
+                _caller: &VerifiedPrincipal,
+                cmd: AppCommand,
+            ) -> PortResult<AppResponse> {
+                match cmd {
+                    AppCommand::SendChat {
+                        session_id,
+                        turn_id,
+                        prompt,
+                        ..
+                    } => {
+                        self.recorded_prompts.lock().push(prompt.len());
+                        Ok(AppResponse::SessionAccepted {
+                            session_id,
+                            turn_id,
+                        })
+                    }
+                    _ => Err(PortError::new(PortErrorKind::Unavailable, "unused")),
+                }
+            }
+
+            fn query(
+                &self,
+                _caller: &VerifiedPrincipal,
+                _query: AppQuery,
+            ) -> PortResult<AppResponse> {
+                Ok(AppResponse::OperationsListed {
+                    operations: Vec::new(),
+                })
+            }
+
+            fn clock(&self) -> Arc<dyn ClockPort> {
+                Arc::clone(&self.clock) as Arc<dyn ClockPort>
+            }
+
+            fn ids(&self) -> Arc<dyn IdGeneratorPort> {
+                Arc::clone(&self.ids) as Arc<dyn IdGeneratorPort>
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock_path = dir.path().join("run").join("c.sock");
+        ensure_private_dir_entry(sock_path.parent().expect("parent")).expect("0700 dir");
+        let listener = tokio::net::UnixListener::bind(&sock_path).expect("bind uds");
+        fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600)).expect("0600 sock");
+        let owner_uid = fs::metadata(&sock_path).expect("stat sock").uid();
+
+        let svc = Arc::new(RecordingControlService {
+            ids: Arc::new(SequentialIdGenerator::new(1)),
+            clock: Arc::new(VirtualClock::new(1_760_000_000_000)),
+            recorded_prompts: parking_lot::Mutex::new(Vec::new()),
+        });
+        let shutdown = CancellationToken::new();
+        let tracker = TaskTracker::new();
+        let token = "tok-a2-1-control".to_string();
+        let shared = Arc::new(ServerState {
+            service: Arc::clone(&svc) as Arc<dyn ApplicationService>,
+            mcp_dispatcher: Arc::new(crate::mcp_http::McpDispatcher::new(
+                Arc::clone(&svc) as Arc<dyn ApplicationService>,
+                "0.1.0",
+            )),
+            data_plane: None,
+            machine_id: "m-local".to_string(),
+            local_user_id: "u-local".to_string(),
+            data_dir: dir.path().to_path_buf(),
+            home_dir: dir.path().to_string_lossy().into_owned(),
+            version: "0.1.0".to_string(),
+            token: token.clone(),
+            shutdown: shutdown.clone(),
+            task_tracker: tracker.clone(),
+        });
+
+        let server_shutdown = shutdown.clone();
+        let server_task = tokio::spawn(async move {
+            axum::serve(
+                PeerCredUnixListener {
+                    inner: listener,
+                    owner_uid,
+                },
+                build_control_router(shared),
+            )
+            .with_graceful_shutdown(async move {
+                server_shutdown.cancelled().await;
+            })
+            .await
+            .expect("serve control");
+        });
+
+        let large_prompt = "a".repeat(3 * 1024 * 1024 + 64 * 1024);
+        let body = json!({
+            "type": "session/chat",
+            "workspaceId": "ws-a2",
+            "sessionId": "sess-a2",
+            "userTurnId": "turn-a2",
+            "acpSessionConfig": {
+                "prompt": large_prompt,
+            }
+        });
+
+        let sock_for_client = sock_path.clone();
+        let token_for_client = token.clone();
+        let (status, resp_body) = tokio::task::spawn_blocking(move || {
+            send_unix_http(
+                &sock_for_client,
+                "POST",
+                "/session-control",
+                Some(&token_for_client),
+                Some(&body),
+            )
+        })
+        .await
+        .expect("join blocking client")
+        .expect("send unix http");
+
+        assert_eq!(
+            status, 200,
+            "control_app should accept >3 MiB JSON without 413: {resp_body}"
+        );
+        assert_eq!(
+            svc.recorded_prompts.lock().as_slice(),
+            &[3 * 1024 * 1024 + 64 * 1024]
+        );
+
+        shutdown.cancel();
+        tracker.close();
+        server_task.await.expect("server join");
     }
 }

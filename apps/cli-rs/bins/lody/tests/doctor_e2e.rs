@@ -295,3 +295,87 @@ fn doctor_daemon_human_output_renders_offline_summary() {
     assert!(stdout.contains("Lody Daemon Doctor: OFFLINE"), "{stdout}");
     assert!(stdout.contains(&dir.path.display().to_string()), "{stdout}");
 }
+
+#[test]
+fn a2_6_doctor_tail_log_handles_multibyte_utf8_at_512kib_boundary() {
+    const TAIL_BYTES: usize = 512 * 1024;
+    let dir = TempDirGuard::new("utf8-boundary");
+    let logs_dir = dir.path.join("logs");
+    let sync_dir = dir.path.join("sync-logs");
+    std::fs::create_dir_all(&logs_dir).expect("mkdir logs");
+    std::fs::create_dir_all(&sync_dir).expect("mkdir sync-logs");
+
+    // Tail content after the split boundary: must be < 512 KiB and end with an ERROR line.
+    let boundary_suffix = "\"}}\n";
+    let tail_error_line = serde_json::to_string(&json!({
+        "ts_ms": 1700000000999i64,
+        "level": "ERROR",
+        "target": "lody_app_server::router",
+        "fields": {
+            "method": "client/execute",
+            "error_class": "actionable",
+            "error_code": -32000,
+            "message": "tail error after utf8 boundary",
+        }
+    }))
+    .expect("ser tail error");
+    let tail_after_boundary = format!("{boundary_suffix}{tail_error_line}\n");
+    assert!(tail_after_boundary.len() < TAIL_BYTES);
+
+    // Place 3-byte UTF-8 ellipsis '…' (\u{2026} = [0xE2, 0x80, 0xA6]) so `len - 512 KiB`
+    // lands on byte index 1 inside '…' (leaving [0x80, 0xA6] at the start of the tail slice).
+    let ellipsis = "\u{2026}";
+    let tail_padding_len = TAIL_BYTES - 2 - tail_after_boundary.len();
+    let tail_padding = "p".repeat(tail_padding_len);
+    let filler_line = format!(
+        "{{\"ts_ms\":1700000000001,\"level\":\"INFO\",\"fields\":{{\"message\":\"{}\"}}}}\n",
+        "f".repeat(8 * 1024)
+    );
+    let boundary_line_prefix =
+        "{\"ts_ms\":1700000000100,\"level\":\"INFO\",\"fields\":{\"message\":\"";
+    let log_bytes =
+        format!("{filler_line}{boundary_line_prefix}{ellipsis}{tail_padding}{tail_after_boundary}");
+    let len = log_bytes.len();
+    assert!(len > TAIL_BYTES);
+    let seek_pos = len - TAIL_BYTES;
+    assert_eq!(
+        &log_bytes.as_bytes()[seek_pos..seek_pos + 2],
+        &[0x80, 0xA6],
+        "seek boundary must split inside 3-byte UTF-8 ellipsis"
+    );
+
+    let log_file = logs_dir.join("daemon-2026-12-12.jsonl");
+    std::fs::write(&log_file, log_bytes.as_bytes()).expect("write jsonl");
+
+    let bin = env!("CARGO_BIN_EXE_lody");
+    let out = Command::new(bin)
+        .args(["doctor", "--daemon", "--json"])
+        .env("HOME", &dir.path)
+        .env("LODY_DATA_DIR", &dir.path)
+        .env_remove("LODY_APP_SERVER_SOCKET")
+        .env_remove("LODY_APP_SERVER_RUNNER_TOKEN")
+        .env_remove("LODY_APP_SERVER_HOST_SECRET")
+        .output()
+        .expect("run lody doctor --daemon --json");
+
+    assert!(
+        out.status.success(),
+        "doctor exited with {:?}, stderr={}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).expect("utf8 stdout");
+    let parsed: Value = serde_json::from_str(&stdout).expect("json report");
+    let recent_errors = parsed["logs"]["recentErrors"]
+        .as_array()
+        .expect("recentErrors array");
+    assert_eq!(
+        recent_errors.len(),
+        1,
+        "expected tail error despite mid-UTF-8 512 KiB seek, got: {parsed}"
+    );
+    assert_eq!(
+        recent_errors[0]["message"],
+        "tail error after utf8 boundary"
+    );
+}
