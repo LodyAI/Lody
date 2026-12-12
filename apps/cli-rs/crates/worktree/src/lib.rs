@@ -205,6 +205,52 @@ fn resolve_default_worktree_base(project_root: &Path) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
+fn normalize_worktree_base_branch(raw: Option<&str>) -> PortResult<Option<(String, String)>> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if let Some(enc) = trimmed.strip_prefix("lody:branch:local:") {
+        let Some(branch) =
+            project_fs::percent_decode(enc).filter(|s| !s.is_empty() && !s.starts_with('-'))
+        else {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                format!("invalid local base_branch selector: {trimmed}"),
+            ));
+        };
+        let git_ref = format!("refs/heads/{branch}");
+        return Ok(Some((git_ref, branch)));
+    }
+    if let Some(enc) = trimmed.strip_prefix("lody:branch:remote:") {
+        if let Some((rem_enc, br_enc)) = enc.split_once(':')
+            && let (Some(rem), Some(br)) = (
+                project_fs::percent_decode(rem_enc),
+                project_fs::percent_decode(br_enc),
+            )
+            && !rem.is_empty()
+            && !rem.starts_with('-')
+            && !br.is_empty()
+            && !br.starts_with('-')
+        {
+            return Ok(Some((
+                format!("refs/remotes/{rem}/{br}"),
+                format!("{rem}/{br}"),
+            )));
+        }
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            format!("invalid remote base_branch selector: {trimmed}"),
+        ));
+    }
+    if trimmed.starts_with('-') {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "invalid base_branch: must not start with '-'",
+        ));
+    }
+    Ok(Some((trimmed.to_string(), trimmed.to_string())))
+}
+
 impl WorktreePort for GitWorktreeManager {
     fn supports_git_worktree(&self) -> bool {
         true
@@ -224,19 +270,18 @@ impl WorktreePort for GitWorktreeManager {
                 "invalid project_id for worktree path",
             ));
         }
-        let normalized_base = base_branch
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned);
-        if normalized_base
-            .as_deref()
-            .is_some_and(|b| b.starts_with('-'))
-        {
+        if !project_root.is_dir() {
             return Err(PortError::new(
-                PortErrorKind::InvalidInput,
-                "invalid base_branch: must not start with '-'",
+                PortErrorKind::Unavailable,
+                format!(
+                    "project directory does not exist: {}",
+                    project_root.display()
+                ),
             ));
         }
+        let parsed_base = normalize_worktree_base_branch(base_branch)?;
+        let normalized_display_base = parsed_base.as_ref().map(|(_, display)| display.clone());
+        let normalized_start_ref = parsed_base.map(|(git_ref, _)| git_ref);
         let sanitized_sid = sanitize_worktree_session_id(session_id)?;
         let branch_name = format!("session/{sanitized_sid}");
         let worktree_path = self
@@ -259,7 +304,7 @@ impl WorktreePort for GitWorktreeManager {
                     session_id: session_id.clone(),
                     project_id: project_id.clone(),
                     branch_name,
-                    base_branch: normalized_base,
+                    base_branch: normalized_display_base,
                     worktree_path,
                 });
             }
@@ -272,9 +317,13 @@ impl WorktreePort for GitWorktreeManager {
             ));
         }
 
-        let effective_base = normalized_base
-            .or_else(|| resolve_default_worktree_base(project_root))
-            .filter(|b| !b.starts_with('-'));
+        let default_base = if normalized_start_ref.is_none() {
+            resolve_default_worktree_base(project_root).filter(|b| !b.starts_with('-'))
+        } else {
+            None
+        };
+        let start_ref = normalized_start_ref.or_else(|| default_base.clone());
+        let lease_base = normalized_display_base.or(default_base);
 
         if let Some(parent) = worktree_path.parent() {
             fs::create_dir_all(parent)
@@ -293,7 +342,7 @@ impl WorktreePort for GitWorktreeManager {
                 .arg(&branch_name)
                 .arg("--")
                 .arg(wt_str.as_ref());
-            if let Some(ref base) = effective_base {
+            if let Some(ref base) = start_ref {
                 cmd.arg(base);
             }
         }
@@ -317,7 +366,7 @@ impl WorktreePort for GitWorktreeManager {
             session_id: session_id.clone(),
             project_id: project_id.clone(),
             branch_name,
-            base_branch: effective_base,
+            base_branch: lease_base,
             worktree_path,
         })
     }

@@ -633,8 +633,16 @@ mod tests {
                 agent_config_id: None,
                 cli_type: "custom".to_string(),
                 agent_type: "mock".to_string(),
+                project_kind: None,
                 local_project_id: None,
                 local_project_path: None,
+                use_worktree: false,
+                is_worktree: false,
+                project_branch: None,
+                base_branch: None,
+                branch_name: None,
+                parent_session_id: None,
+                repo_full_name: None,
                 acp_session_id: None,
                 history_backend: Some("roost".to_string()),
                 message_queue_updated_at: None,
@@ -642,6 +650,7 @@ mod tests {
                 last_handled_user_msg_id: None,
                 last_canceled_turn: None,
                 is_archived: false,
+                is_deleted: false,
             }))
         }
 

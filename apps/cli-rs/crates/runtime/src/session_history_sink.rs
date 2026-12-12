@@ -25,7 +25,6 @@ use session_config_resolution::{
     legacy_meta_agent_configs, machine_flock_agent_configs, resolve_loro_session_config,
 };
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub(crate) const STREAM_FLUSH_BYTES: usize = 4096;
@@ -1539,35 +1538,6 @@ fn parse_agent_config_for_machine(
     Some(parse_agent_config_record(config_id, raw))
 }
 
-pub(crate) async fn resolve_loro_session_cwd(
-    data_plane: &Arc<dyn DataPlaneSyncPort>,
-    machine_id: &str,
-    default_cwd: &Path,
-    workspace_id: &WorkspaceId,
-    meta: &LoroMetaSessionInfo,
-) -> PathBuf {
-    if let Some(pid) = &meta.local_project_id {
-        let dp = Arc::clone(data_plane);
-        let ws = workspace_id.clone();
-        let mid = machine_id.to_string();
-        let pid_owned = pid.clone();
-        if let Ok(Ok(Some(root))) =
-            tokio::task::spawn_blocking(move || dp.read_local_project_root(&ws, &mid, &pid_owned))
-                .await
-            && root.exists()
-        {
-            return root;
-        }
-    }
-    if let Some(path_str) = &meta.local_project_path {
-        let candidate = PathBuf::from(path_str);
-        if candidate.exists() {
-            return candidate;
-        }
-    }
-    default_cwd.to_path_buf()
-}
-
 pub(crate) async fn flush_text_thought_buffers(
     sink: &LoroHistorySink,
     turn_id: &str,
@@ -1819,6 +1789,7 @@ mod tests {
     use lody_ports::{
         AcpEventSink, AcpInboundEvent, AcpLauncherPort, AcpSpawnSpec, MachineId, VirtualClock,
     };
+    use std::path::PathBuf;
     use std::sync::mpsc;
     use std::time::Duration;
 

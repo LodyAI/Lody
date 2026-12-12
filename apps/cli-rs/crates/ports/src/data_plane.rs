@@ -611,8 +611,24 @@ pub struct LoroMetaSessionInfo {
     pub agent_config_id: Option<String>,
     pub cli_type: String,
     pub agent_type: String,
+    #[serde(default)]
+    pub project_kind: Option<String>,
     pub local_project_id: Option<String>,
     pub local_project_path: Option<String>,
+    #[serde(default)]
+    pub use_worktree: bool,
+    #[serde(default)]
+    pub is_worktree: bool,
+    #[serde(default)]
+    pub project_branch: Option<String>,
+    #[serde(default)]
+    pub base_branch: Option<String>,
+    #[serde(default)]
+    pub branch_name: Option<String>,
+    #[serde(default)]
+    pub parent_session_id: Option<String>,
+    #[serde(default)]
+    pub repo_full_name: Option<String>,
     pub acp_session_id: Option<String>,
     pub history_backend: Option<String>,
     pub message_queue_updated_at: Option<u64>,
@@ -620,6 +636,8 @@ pub struct LoroMetaSessionInfo {
     pub last_handled_user_msg_id: Option<String>,
     pub last_canceled_turn: Option<String>,
     pub is_archived: bool,
+    #[serde(default)]
+    pub is_deleted: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

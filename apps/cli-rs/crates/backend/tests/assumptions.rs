@@ -1042,8 +1042,16 @@ impl DataPlaneSyncPort for HarnessSyncPort {
                     agent_config_id: None,
                     cli_type: "test".to_string(),
                     agent_type: "test".to_string(),
+                    project_kind: None,
                     local_project_id: None,
                     local_project_path: None,
+                    use_worktree: false,
+                    is_worktree: false,
+                    project_branch: None,
+                    base_branch: None,
+                    branch_name: None,
+                    parent_session_id: None,
+                    repo_full_name: None,
                     acp_session_id: None,
                     history_backend: None,
                     message_queue_updated_at: None,
@@ -1051,6 +1059,7 @@ impl DataPlaneSyncPort for HarnessSyncPort {
                     last_handled_user_msg_id: None,
                     last_canceled_turn: None,
                     is_archived: false,
+                    is_deleted: false,
                 }]
             } else {
                 Vec::new()

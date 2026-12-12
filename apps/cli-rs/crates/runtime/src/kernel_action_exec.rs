@@ -14,7 +14,7 @@ use lody_ports::{
     AcpEventSink, AcpInboundEvent, AcpSessionPort, AgentConfigRecord, ClockPort, DataPlaneSyncPort,
     LoroMetaSessionInfo, LoroPendingUserTurn, LoroSessionControlSnapshot, LoroSessionDocMutation,
     MachineFlockSessionCommand, McpServerMount, PermissionDecision, PortError, PortErrorKind,
-    SessionAttachmentPort, SessionLiveActivity, SessionLiveStatus, WorkspaceId,
+    SessionAttachmentPort, SessionLiveActivity, SessionLiveStatus, WorkspaceId, WorktreeLease,
 };
 use lody_telemetry::{ParityTraceEvent, ResultObserveExt as _, emit_parity_event};
 use parking_lot::Mutex;
@@ -78,6 +78,8 @@ pub(crate) struct SessionSlot {
     pub pending_perm_meta: BTreeMap<String, PendingPermMeta>,
     pub native_watch_tx: watch::Sender<(NativeSessionActivity, bool)>,
     pub turn_generation_active: Option<Generation>,
+    pub worktree_lease: Option<WorktreeLease>,
+    pub resolved_workdir: Option<PathBuf>,
 }
 
 impl SessionSlot {
@@ -105,12 +107,22 @@ impl SessionSlot {
             pending_perm_meta: BTreeMap::new(),
             native_watch_tx,
             turn_generation_active: None,
+            worktree_lease: None,
+            resolved_workdir: None,
         }
     }
 
     pub(crate) fn resolve_cancel_waiters(&mut self) {
         for waiter in self.cancel_waiters.drain(..) {
             let _sent = waiter.send(());
+        }
+    }
+
+    pub(crate) async fn stop_idle_pump(slot: &Arc<Mutex<SessionSlot>>) {
+        let pump = slot.lock().idle_pump.take();
+        if let Some(p) = pump {
+            p.stop_notify.notify_one();
+            drop(p.join.await);
         }
     }
 
