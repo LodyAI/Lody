@@ -521,6 +521,17 @@ export function MachinePairingDialog({
           { time: remainingLabel ?? '30:00' }
         )}
       </p>
+      <p {...stylex.props(styles.caption)} data-testid="machine-pairing-install-notes">
+        {commandPlatform === 'windows' && windowsCommand
+          ? t(
+              'machinePairing.installNotesWindows',
+              'No desktop app or Node.js needed on the server: Node is bundled. Lody installs to %USERPROFILE%\\.lody for the current user and starts at sign-in through a scheduled task.'
+            )
+          : t(
+              'machinePairing.installNotesUnix',
+              'No desktop app or Node.js needed on the server: Node is bundled. Lody installs to ~/.lody for the current user and runs as a background service that starts automatically (systemd on Linux, launchd on macOS).'
+            )}
+      </p>
     </>
   ) : (
     <div {...stylex.props(styles.centered)}>

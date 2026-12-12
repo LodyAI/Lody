@@ -258,6 +258,19 @@ calendar cells render together without individual reveal animations. The
 [transition decision](../../../../../.agents/notes/implemented/bug-fix/2026-10-21-usage-range-transition.md)
 records the misplaced-chart reproduction and browser coverage.
 
+## Adding machines
+
+Settings → Machines (header and empty state) and the new-chat machine menu both
+open Add machine through `useMachinePairingEntry`. `MachinePairingHost`, mounted
+once in `AuthenticatedWorkspaceContent`, owns the request for each account and
+workspace: it subscribes to its status, renders the Connect machine dialog, and
+shows the connected toast once when the dialog is closed. A registered, expired
+or cancelled request is never reopened, so Add machine then mints a fresh
+one-time command. A landing selects a paired machine only if it was open when
+that request registered (`usePairedMachineAutoSelect`). Entries stay visible but
+disabled with the reason in local-only builds and in encrypted workspaces whose
+device cannot pair a remote machine.
+
 ## Machine connection marks
 
 `workspace-machine-accordion.tsx` renders the connection mark for collapsed and
