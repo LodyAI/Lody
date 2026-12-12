@@ -1807,6 +1807,8 @@ async fn stuck_workspace_supervisor_shutdown_respects_budget_and_closes_sibling(
 mod e2ee_sorbet;
 #[path = "assumptions/inv_fix_2.rs"]
 mod inv_fix_2;
+#[path = "assumptions/loro_archive_restore.rs"]
+mod loro_archive_restore;
 #[path = "assumptions/loro_worktree_terminal.rs"]
 mod loro_worktree_terminal;
 #[path = "assumptions/schedulers.rs"]

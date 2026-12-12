@@ -764,6 +764,9 @@ impl PortHistorySink {
             .engine
             .read_session_meta(&self.workspace_id, &self.session_id)
         {
+            if meta.deleted || meta.status == lody_ports::SessionRunStatus::Archived {
+                return;
+            }
             meta.status = if running {
                 lody_ports::SessionRunStatus::Running
             } else {
@@ -1042,6 +1045,9 @@ impl SessionHistorySink for PortHistorySink {
                 .engine
                 .read_session_meta(&self.workspace_id, &self.session_id)
         {
+            if meta.deleted || meta.status == lody_ports::SessionRunStatus::Archived {
+                return;
+            }
             meta.status = lody_ports::SessionRunStatus::Idle;
             self.deps
                 .engine
