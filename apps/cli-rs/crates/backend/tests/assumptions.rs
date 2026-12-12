@@ -1,5 +1,6 @@
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine as _;
@@ -287,10 +288,28 @@ fn stream_backoff_only_resets_after_30s_stable_connection() {
     assert!(d3 <= Duration::from_millis(2_000));
     assert_eq!(backoff.current_cap_ms(), 4_000);
 
-    // >= 30_000ms healthy live connection resets backoff to attempt 0.
+    // >= 30_000ms healthy live connection resets backoff to attempt 0 and applies jitter (`Y-05`).
     let reset_delay = backoff.on_connection_closed(Some(100_000), 130_000, None);
     assert_eq!(backoff.attempt(), 0);
-    assert_eq!(reset_delay, Duration::from_millis(500));
+    assert!(reset_delay <= Duration::from_millis(500));
+
+    let mut jitter_samples = std::collections::BTreeSet::new();
+    for seed in 1u64..=16 {
+        let mut b = StreamBackoff::new(seed);
+        let d = b.on_connection_closed(Some(1_000), 35_000, None);
+        assert!(d <= Duration::from_millis(500));
+        jitter_samples.insert(d.as_millis());
+    }
+    assert!(
+        jitter_samples.len() > 1,
+        "stable reconnect backoff must include jitter across seeds"
+    );
+
+    // `Retry-After` is capped at 300_000ms (300s) (`Y-05`).
+    let capped_stable = backoff.on_connection_closed(Some(200_000), 240_000, Some(999_999));
+    assert_eq!(capped_stable, Duration::from_millis(300_000));
+    let capped_unstable = backoff.on_connection_closed(None, 241_000, Some(999_999));
+    assert_eq!(capped_unstable, Duration::from_millis(300_000));
 }
 
 struct CountingRefresher {
@@ -728,6 +747,625 @@ async fn cloud_bridge_presence_stays_online_past_initial_token_ttl_and_revokes_o
         posts_after_revoke,
         "revoked workspace must stop all presence heartbeats"
     );
+
+    handle.shutdown();
+    server.abort();
+}
+
+struct TransientFailRefresher {
+    calls: AtomicU32,
+    fail_with_transient: AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl WorkspaceTokenRefresher for TransientFailRefresher {
+    async fn fetch_workspace_token(&self, _workspace_id: &str) -> PortResult<LoroStreamsAuthToken> {
+        let count = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if self.fail_with_transient.load(Ordering::SeqCst) {
+            return Err(PortError::retryable("control plane 503", None));
+        }
+        Ok(LoroStreamsAuthToken {
+            token: format!("tok_recovered_{count}"),
+            gateway_base_url: "https://streams.test".to_string(),
+            expires_in_secs: 3_600,
+        })
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn auth_cell_rolling_deploy_grace_survives_transient_gateway_401_and_cooldown_coalesces_refresh_failures()
+ {
+    tokio::time::pause();
+    let clock = Arc::new(VirtualClock::new(1_000_000));
+
+    // Part A (Y-03): Rolling deploy gateway propagation delay returns one 401 on newly minted
+    // generation before accepting it; bounded grace retry avoids permanently revoking the workspace.
+    let cancel_grace = CancellationToken::new();
+    let link_grace = WorkspaceCloudLink::new(
+        "ws_rolling",
+        TokenSnapshot {
+            token: SecretString::new("tok_gen_1"),
+            gateway_base_url: "https://streams.test".to_string(),
+            generation: 1,
+            exp_ms: 1_000_000 + 3_600_000,
+        },
+        Arc::clone(&clock) as Arc<dyn ClockPort>,
+        &cancel_grace,
+    );
+    let ok_refresher = Arc::new(CountingRefresher {
+        calls: AtomicU32::new(0),
+        revoked: AtomicBool::new(false),
+    });
+    let gen2 = link_grace
+        .auth
+        .on_gateway_unauthorized(1, "401 old token", ok_refresher.as_ref())
+        .await
+        .expect("initial refresh succeeds");
+    assert_eq!(gen2.generation, 2);
+    assert_eq!(ok_refresher.calls.load(Ordering::SeqCst), 1);
+
+    // Concurrent gateway 401s on newly minted gen=2 during rolling deploy propagation coalesce
+    // into one bounded delayed retry without extra control-plane calls or revocation.
+    let mut grace_handles = Vec::new();
+    for _ in 0..4 {
+        let cell = Arc::clone(&link_grace.auth);
+        let r = Arc::clone(&ok_refresher);
+        grace_handles.push(tokio::spawn(async move {
+            cell.on_gateway_unauthorized(2, "401 key propagating", r.as_ref())
+                .await
+        }));
+    }
+    for h in grace_handles {
+        let snap = h
+            .await
+            .unwrap()
+            .expect("rolling deploy grace retry succeeds");
+        assert_eq!(snap.generation, 3);
+        assert_eq!(snap.token.expose_secret(), "tok_gen_2");
+    }
+    assert_eq!(ok_refresher.calls.load(Ordering::SeqCst), 1);
+    assert!(!link_grace.auth.is_revoked());
+    assert!(!link_grace.cancel.is_cancelled());
+
+    // Once gateway accepts gen=3 and marks it healthy, auth recovers cleanly.
+    link_grace.auth.mark_auth_healthy(3);
+    assert!(!link_grace.auth.is_revoked());
+
+    // Conversely, if gateway STILL rejects after the bounded propagation grace, workspace revokes.
+    let cancel_real_revoke = CancellationToken::new();
+    let link_revoke = WorkspaceCloudLink::new(
+        "ws_bad_tok",
+        TokenSnapshot {
+            token: SecretString::new("tok_gen_1"),
+            gateway_base_url: "https://streams.test".to_string(),
+            generation: 1,
+            exp_ms: 1_000_000 + 3_600_000,
+        },
+        Arc::clone(&clock) as Arc<dyn ClockPort>,
+        &cancel_real_revoke,
+    );
+    let r2 = Arc::new(CountingRefresher {
+        calls: AtomicU32::new(0),
+        revoked: AtomicBool::new(false),
+    });
+    let g2 = link_revoke
+        .auth
+        .on_gateway_unauthorized(1, "401", r2.as_ref())
+        .await
+        .unwrap();
+    let g3 = link_revoke
+        .auth
+        .on_gateway_unauthorized(g2.generation, "401", r2.as_ref())
+        .await
+        .unwrap();
+    let revoke_err = link_revoke
+        .auth
+        .on_gateway_unauthorized(g3.generation, "still invalid", r2.as_ref())
+        .await
+        .unwrap_err();
+    assert!(revoke_err.disposition.is_auth_revoked());
+    assert!(link_revoke.auth.is_revoked());
+    assert!(link_revoke.cancel.is_cancelled());
+    assert_eq!(r2.calls.load(Ordering::SeqCst), 1);
+
+    // Part B (Y-06): Transient refresh failure sets cooldown so N concurrent callers fail fast
+    // without calling `fetch_workspace_token` N times serially.
+    let cancel_cool = CancellationToken::new();
+    let link_cool = WorkspaceCloudLink::new(
+        "ws_cooldown",
+        TokenSnapshot {
+            token: SecretString::new("tok_1"),
+            gateway_base_url: "https://streams.test".to_string(),
+            generation: 1,
+            exp_ms: 1_000_000 + 3_600_000,
+        },
+        Arc::clone(&clock) as Arc<dyn ClockPort>,
+        &cancel_cool,
+    );
+    let fail_refresher = Arc::new(TransientFailRefresher {
+        calls: AtomicU32::new(0),
+        fail_with_transient: AtomicBool::new(true),
+    });
+    let mut cool_handles = Vec::new();
+    for _ in 0..8 {
+        let cell = Arc::clone(&link_cool.auth);
+        let r = Arc::clone(&fail_refresher);
+        cool_handles.push(tokio::spawn(async move {
+            cell.on_unauthorized(1, "401", r.as_ref()).await
+        }));
+    }
+    for h in cool_handles {
+        let err = h.await.unwrap().unwrap_err();
+        assert_eq!(err.kind, PortErrorKind::Unavailable);
+    }
+    assert_eq!(
+        fail_refresher.calls.load(Ordering::SeqCst),
+        1,
+        "N=8 concurrent refresh failures must only call refresher once during cooldown"
+    );
+
+    // Subsequent call within cooldown window also fast-fails without hitting refresher.
+    clock.advance_ms(1_000);
+    let fast_err = link_cool
+        .auth
+        .on_unauthorized(1, "401", fail_refresher.as_ref())
+        .await
+        .unwrap_err();
+    assert_eq!(fast_err.kind, PortErrorKind::Unavailable);
+    assert_eq!(fail_refresher.calls.load(Ordering::SeqCst), 1);
+
+    // Once cooldown expires, refresher is retried and succeeds.
+    fail_refresher
+        .fail_with_transient
+        .store(false, Ordering::SeqCst);
+    clock.advance_ms(5_000);
+    let recovered = link_cool
+        .auth
+        .on_unauthorized(1, "401", fail_refresher.as_ref())
+        .await
+        .expect("refresh succeeds after cooldown expiry");
+    assert_eq!(recovered.generation, 2);
+    assert_eq!(fail_refresher.calls.load(Ordering::SeqCst), 2);
+}
+
+struct HarnessSyncPort {
+    fail_doc_imports_left: AtomicU32,
+    import_calls: AtomicU32,
+    merge_calls: AtomicU32,
+    export_delta_once: AtomicBool,
+    exported_count: AtomicU32,
+}
+
+impl DataPlaneSyncPort for HarnessSyncPort {
+    fn import_room_delta(
+        &self,
+        _workspace_id: &WorkspaceId,
+        room: &DataPlaneRoom,
+        _delta: DataPlaneDelta,
+    ) -> PortResult<Option<String>> {
+        self.import_calls.fetch_add(1, Ordering::SeqCst);
+        if matches!(room, DataPlaneRoom::Meta)
+            && self.fail_doc_imports_left.swap(0, Ordering::SeqCst) > 0
+        {
+            return Err(PortError::retryable("transient local db failure", None));
+        }
+        Ok(Some("v_imported".to_string()))
+    }
+
+    fn merge_imported_delta_versions(
+        &self,
+        _room: &DataPlaneRoom,
+        _have_version: Option<&str>,
+        _payloads: &[DataPlaneDelta],
+    ) -> PortResult<Option<String>> {
+        self.merge_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(Some("v_merged".to_string()))
+    }
+
+    fn export_room_delta(
+        &self,
+        _workspace_id: &WorkspaceId,
+        room: &DataPlaneRoom,
+        _have_version: Option<&str>,
+    ) -> PortResult<DataPlaneSyncResult> {
+        if matches!(room, DataPlaneRoom::Doc { doc_id } if doc_id == "session-push-retry")
+            && self.export_delta_once.load(Ordering::SeqCst)
+        {
+            let idx = self.exported_count.fetch_add(1, Ordering::SeqCst);
+            return Ok(DataPlaneSyncResult {
+                payload: Some(DataPlaneDelta::DocUpdate {
+                    data_base64: STANDARD.encode(format!("local-delta-{idx}")),
+                }),
+                server_version: Some(format!("v_push_{idx}")),
+            });
+        }
+        Ok(DataPlaneSyncResult {
+            payload: None,
+            server_version: Some("v1".to_string()),
+        })
+    }
+
+    fn register_local_machine(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _reg: &LocalMachineRegistration,
+    ) -> PortResult<()> {
+        Ok(())
+    }
+
+    fn encode_local_machine_presence(
+        &self,
+        machine_id: &str,
+        _instance_id: &str,
+        _now_ms: u64,
+    ) -> PortResult<Option<String>> {
+        Ok(Some(STANDARD.encode(format!("presence:{machine_id}"))))
+    }
+
+    fn encode_session_presence(
+        &self,
+        _machine_id: &str,
+        _instance_id: &str,
+        session_id: &str,
+        _status: Option<&Value>,
+        _now_ms: u64,
+    ) -> PortResult<Option<String>> {
+        Ok(Some(STANDARD.encode(format!("session:{session_id}"))))
+    }
+
+    fn list_machine_sessions_needing_dispatch(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _machine_id: &str,
+    ) -> PortResult<Vec<LoroMetaSessionInfo>> {
+        Ok(Vec::new())
+    }
+}
+
+struct BridgeHarnessState {
+    origin: String,
+    mint_calls_ws_retry: AtomicU32,
+    mint_calls_ws_revoked: AtomicU32,
+    meta_boot_attempts: AtomicU32,
+    mf_boot_attempts: AtomicU32,
+    meta_sse_offsets: parking_lot::Mutex<Vec<String>>,
+    meta_sse_send_data_once: AtomicBool,
+    push_session_attempts: AtomicU32,
+    push_session_ok: AtomicU32,
+    push_ok_tx: tokio::sync::watch::Sender<u32>,
+    presence_posts: AtomicU32,
+    presence_tx: tokio::sync::watch::Sender<u32>,
+    sse_hits: AtomicU32,
+    sse_hits_tx: tokio::sync::watch::Sender<u32>,
+    sse_offset_10_tx: tokio::sync::watch::Sender<u32>,
+}
+
+#[derive(Deserialize)]
+struct HarnessMintBody {
+    #[serde(rename = "workspaceId")]
+    workspace_id: String,
+}
+
+#[derive(Deserialize)]
+struct HarnessStreamQuery {
+    live: Option<String>,
+    offset: Option<String>,
+    ephemeral: Option<String>,
+}
+
+async fn harness_query(Json(body): Json<ConvexCallBody>) -> Json<Value> {
+    let val = match body.path.as_str() {
+        "deviceAuth:listMyWorkspacesForCliToken" => json!({
+            "valid": true,
+            "userId": "user_h_1",
+            "workspaces": [
+                { "id": "ws_retry", "name": "Retry WS", "slug": "retry", "role": "owner" },
+                { "id": "ws_revoked", "name": "Revoked WS", "slug": "revoked", "role": "owner" }
+            ]
+        }),
+        _ => json!(null),
+    };
+    Json(json!({ "status": "success", "value": val }))
+}
+
+async fn harness_mutation() -> Json<Value> {
+    Json(json!({ "status": "success", "value": {} }))
+}
+
+async fn harness_time() -> Json<Value> {
+    Json(json!({ "serverTimeMs": 1_760_000_000_000u64 }))
+}
+
+async fn harness_mint_token(
+    State(st): State<Arc<BridgeHarnessState>>,
+    Json(body): Json<HarnessMintBody>,
+) -> Response {
+    if body.workspace_id == "ws_revoked" {
+        st.mint_calls_ws_revoked.fetch_add(1, Ordering::SeqCst);
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "revoked cli token" })),
+        )
+            .into_response();
+    }
+    let attempt = st.mint_calls_ws_retry.fetch_add(1, Ordering::SeqCst) + 1;
+    if attempt == 1 {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::RETRY_AFTER,
+            axum::http::HeaderValue::from_static("1"),
+        );
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            headers,
+            Json(json!({ "error": "control plane starting" })),
+        )
+            .into_response();
+    }
+    Json(json!({
+        "token": "tok_harness_ok",
+        "gatewayBaseUrl": format!("{}/gw", st.origin),
+        "expiresIn": 3600
+    }))
+    .into_response()
+}
+
+async fn harness_stream_get(
+    State(st): State<Arc<BridgeHarnessState>>,
+    axum::extract::Path(stream_id): axum::extract::Path<String>,
+    Query(q): Query<HarnessStreamQuery>,
+) -> Result<(HeaderMap, String), StatusCode> {
+    if stream_id.ends_with(":meta") && q.live.is_none() && q.ephemeral.is_none() {
+        let n = st.meta_boot_attempts.fetch_add(1, Ordering::SeqCst) + 1;
+        if n == 1 {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        let mut h = HeaderMap::new();
+        h.insert(
+            "stream-next-offset",
+            axum::http::HeaderValue::from_static("00000000000000000001"),
+        );
+        return Ok((h, String::new()));
+    }
+    if stream_id.contains(":mf:") && q.live.is_none() {
+        let n = st.mf_boot_attempts.fetch_add(1, Ordering::SeqCst) + 1;
+        if n == 1 {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        let mut h = HeaderMap::new();
+        h.insert(
+            "stream-next-offset",
+            axum::http::HeaderValue::from_static("00000000000000000001"),
+        );
+        return Ok((h, String::new()));
+    }
+    if q.live.as_deref() == Some("sse") {
+        let total = st.sse_hits.fetch_add(1, Ordering::SeqCst) + 1;
+        let _delivered = st.sse_hits_tx.send(total).is_ok();
+        if stream_id.ends_with(":meta") && q.ephemeral.is_none() {
+            let off = q.offset.clone().unwrap_or_default();
+            st.meta_sse_offsets.lock().push(off.clone());
+            if off == "00000000000000000010" {
+                let next = st.sse_offset_10_tx.borrow().saturating_add(1);
+                let _delivered = st.sse_offset_10_tx.send(next).is_ok();
+            }
+            let mut h = HeaderMap::new();
+            h.insert(
+                axum::http::header::CONTENT_TYPE,
+                axum::http::HeaderValue::from_static("text/event-stream"),
+            );
+            if st.meta_sse_send_data_once.load(Ordering::SeqCst) && off == "00000000000000000001" {
+                let item = serde_json::to_vec(&json!({ "entries": [] })).unwrap();
+                let mut framed = Vec::new();
+                framed.extend_from_slice(&(item.len() as u32).to_be_bytes());
+                framed.extend_from_slice(&item);
+                let b64 = STANDARD.encode(&framed);
+                return Ok((
+                    h,
+                    format!(
+                        "event: data\ndata: {b64}\n\nevent: control\ndata: {{\"streamNextOffset\":\"00000000000000000010\"}}\n\n"
+                    ),
+                ));
+            }
+            return Ok((
+                h,
+                "event: control\ndata: {\"streamNextOffset\":\"00000000000000000001\"}\n\n"
+                    .to_string(),
+            ));
+        }
+        let mut h = HeaderMap::new();
+        h.insert(
+            axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("text/event-stream"),
+        );
+        return Ok((h, ":ok\n\n".to_string()));
+    }
+    let mut h = HeaderMap::new();
+    h.insert(
+        "stream-next-offset",
+        axum::http::HeaderValue::from_static("00000000000000000001"),
+    );
+    Ok((h, String::new()))
+}
+
+async fn harness_stream_post_or_put(
+    State(st): State<Arc<BridgeHarnessState>>,
+    axum::extract::Path(stream_id): axum::extract::Path<String>,
+    Query(q): Query<HarnessStreamQuery>,
+) -> StatusCode {
+    if q.ephemeral.as_deref() == Some("presence") {
+        let total = st.presence_posts.fetch_add(1, Ordering::SeqCst) + 1;
+        let _delivered = st.presence_tx.send(total).is_ok();
+        return StatusCode::OK;
+    }
+    if stream_id.ends_with(":s:push-retry") {
+        let attempt = st.push_session_attempts.fetch_add(1, Ordering::SeqCst) + 1;
+        if attempt <= 2 {
+            return StatusCode::SERVICE_UNAVAILABLE;
+        }
+        let ok = st.push_session_ok.fetch_add(1, Ordering::SeqCst) + 1;
+        let _delivered = st.push_ok_tx.send(ok).is_ok();
+        return StatusCode::OK;
+    }
+    StatusCode::OK
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cloud_bridge_retries_bootstrap_preserves_sse_offset_on_import_error_and_retries_non_401_push()
+ {
+    tokio::time::pause();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let origin = format!("http://{addr}");
+
+    let (push_ok_tx, mut push_ok_rx) = tokio::sync::watch::channel(0u32);
+    let (presence_tx, mut presence_rx) = tokio::sync::watch::channel(0u32);
+    let (sse_hits_tx, mut sse_hits_rx) = tokio::sync::watch::channel(0u32);
+    let (sse_offset_10_tx, mut sse_offset_10_rx) = tokio::sync::watch::channel(0u32);
+
+    let state = Arc::new(BridgeHarnessState {
+        origin: origin.clone(),
+        mint_calls_ws_retry: AtomicU32::new(0),
+        mint_calls_ws_revoked: AtomicU32::new(0),
+        meta_boot_attempts: AtomicU32::new(0),
+        mf_boot_attempts: AtomicU32::new(0),
+        meta_sse_offsets: parking_lot::Mutex::new(Vec::new()),
+        meta_sse_send_data_once: AtomicBool::new(false),
+        push_session_attempts: AtomicU32::new(0),
+        push_session_ok: AtomicU32::new(0),
+        push_ok_tx,
+        presence_posts: AtomicU32::new(0),
+        presence_tx,
+        sse_hits: AtomicU32::new(0),
+        sse_hits_tx,
+        sse_offset_10_tx,
+    });
+
+    let app = Router::new()
+        .route("/api/query", post(harness_query))
+        .route("/api/mutation", post(harness_mutation))
+        .route("/api/time", get(harness_time))
+        .route("/api/loro-streams/token", post(harness_mint_token))
+        .route("/gw/ds/lody/{stream_id}/bootstrap", get(harness_stream_get))
+        .route(
+            "/gw/ds/lody/{stream_id}",
+            get(harness_stream_get)
+                .post(harness_stream_post_or_put)
+                .put(harness_stream_post_or_put),
+        )
+        .with_state(Arc::clone(&state));
+
+    let server = tokio::spawn(async move {
+        drop(axum::serve(listener, app).await);
+    });
+
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        temp.path().join("credentials.json"),
+        json!({ "token": "cli_tok_h", "user": { "id": "user_h_1" } }).to_string(),
+    )
+    .unwrap();
+
+    let env = CloudEnvConfig {
+        is_cloud_platform: true,
+        auth_url: Some(origin.clone()),
+        auth_site_url: Some(origin.clone()),
+        server_url: Some(origin.clone()),
+        loro_streams_ws_enabled: false,
+        https_proxy: None,
+        no_proxy: Vec::new(),
+    };
+    let bridge = CloudSyncBridge::from_env_and_data_dir(env, temp.path()).expect("bridge");
+    let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let bootstrap = tokio::task::spawn_blocking({
+        let b = Arc::clone(&bridge);
+        let p = temp.path().to_path_buf();
+        move || b.bootstrap_catalog(&p, "m_h_1").unwrap().unwrap()
+    })
+    .await
+    .unwrap();
+
+    let sync_port = Arc::new(HarnessSyncPort {
+        fail_doc_imports_left: AtomicU32::new(0),
+        import_calls: AtomicU32::new(0),
+        merge_calls: AtomicU32::new(0),
+        export_delta_once: AtomicBool::new(false),
+        exported_count: AtomicU32::new(0),
+    });
+
+    let (push_tx, mut push_rx) = tokio::sync::mpsc::unbounded_channel::<(String, DataPlaneRoom)>();
+    struct ForwardingPushSink(tokio::sync::mpsc::UnboundedSender<(String, DataPlaneRoom)>);
+    impl DataPlanePushSink for ForwardingPushSink {
+        fn notify_room_updated(&self, workspace_id: &str, room: DataPlaneRoom) {
+            drop(self.0.send((workspace_id.to_string(), room)));
+        }
+        fn push_session_presence(&self, _: &str, _: &str, _: Option<Value>) {}
+    }
+
+    let handle = bridge
+        .start(RemoteSyncContext {
+            machine_id: "m_h_1".to_string(),
+            default_machine_name: "HarnessMac".to_string(),
+            os: "macos".to_string(),
+            cli_version: "0.1.0".to_string(),
+            bootstrap,
+            sync_port: Arc::clone(&sync_port) as Arc<dyn DataPlaneSyncPort>,
+            local_push_sink: Arc::new(ForwardingPushSink(push_tx)),
+            room_changed_notifier: Arc::new(|_, _| {}),
+            machine_monitor_sampler: None,
+            clock: Arc::clone(&clock) as Arc<dyn ClockPort>,
+            ids: Arc::new(SequentialIdGenerator::new(1)),
+        })
+        .expect("start bridge");
+
+    // Y-01: ws_retry suffered 503 on token mint, 503 on meta bootstrap, and 503 on machine-flock
+    // bootstrap, yet must self-heal into Live with presence + SSE running; ws_revoked returned 401
+    // and must stop immediately after 1 attempt.
+    wait_watch_at_least(&mut presence_rx, 1, 30).await;
+    wait_watch_at_least(&mut sse_hits_rx, 2, 30).await;
+    assert_eq!(state.mint_calls_ws_retry.load(Ordering::SeqCst), 2);
+    assert_eq!(state.meta_boot_attempts.load(Ordering::SeqCst), 3);
+    assert_eq!(state.mf_boot_attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        state.mint_calls_ws_revoked.load(Ordering::SeqCst),
+        1,
+        "Revoked workspace must not retry bootstrap"
+    );
+    // Drain the initial meta notify_room_updated emitted upon entering Live.
+    while push_rx.try_recv().is_ok() {}
+
+    // Y-02: Now make `import_room_delta` fail once for `Meta` while SSE sends `data` + `control`
+    // (`streamNextOffset = 00000000000000000010`). Verify offset does NOT advance to 10 on retry
+    // and `merge_imported_delta_versions` is NOT called until import succeeds.
+    sync_port.fail_doc_imports_left.store(1, Ordering::SeqCst);
+    state.meta_sse_send_data_once.store(true, Ordering::SeqCst);
+    wait_watch_at_least(&mut sse_offset_10_rx, 1, 30).await;
+    let offsets = state.meta_sse_offsets.lock().clone();
+    let offset_1_count = offsets
+        .iter()
+        .filter(|o| o.as_str() == "00000000000000000001")
+        .count();
+    assert!(
+        offset_1_count >= 2,
+        "SSE must reconnect at previous offset after import failure; observed offsets: {offsets:?}"
+    );
+    assert_eq!(sync_port.import_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        sync_port.merge_calls.load(Ordering::SeqCst),
+        1,
+        "merge_imported_delta_versions must run only after successful import"
+    );
+
+    // Y-08: Trigger a local session doc delta whose first two POSTs fail with 503; verify the
+    // room push retry scheduler delivers the delta on attempt 3 without another notify call.
+    sync_port.export_delta_once.store(true, Ordering::SeqCst);
+    let session_room = DataPlaneRoom::Doc {
+        doc_id: "session-push-retry".to_string(),
+    };
+    handle.notify_room_updated("ws_retry", session_room);
+    wait_watch_at_least(&mut push_ok_rx, 1, 30).await;
+    assert_eq!(state.push_session_attempts.load(Ordering::SeqCst), 3);
+    assert_eq!(state.push_session_ok.load(Ordering::SeqCst), 1);
 
     handle.shutdown();
     server.abort();

@@ -860,3 +860,394 @@ fn i12_operations_sqlite_preserves_all_six_node_shared_tables() {
         );
     }
 }
+
+#[test]
+fn inbox_stage_transitions_are_atomic_guarded_and_recover_submitting_and_submitted_on_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let layout = SqliteDataLayout::with_machine_id(dir.path(), "mach_p03");
+    let ws = WorkspaceId("ws_p03".to_string());
+    let sid = SessionId("00000000-0000-4000-8000-000000000103".to_string());
+    let uid = UserId("u_p03".to_string());
+
+    let make_input = |id: &str| AdmittedTurnInput {
+        workspace_id: ws.clone(),
+        session_id: sid.clone(),
+        turn_id: TurnId(id.to_string()),
+        category: InboxCategory::Human,
+        verified_requester: uid.clone(),
+        prompt_text: format!("prompt {id}"),
+        adapter_id: "codex".to_string(),
+        custom_acp: None,
+        signed_intent_verified: true,
+        signature_hex: None,
+    };
+
+    {
+        let store = SqliteStore::open(layout.clone()).unwrap();
+        store.admit_turn(&make_input("t_settled")).unwrap();
+        let claimed = store.claim_next_runnable(&ws, &sid).unwrap().unwrap();
+        assert_eq!(claimed.turn_id.0, "t_settled");
+
+        // Invalid transition `submitting` -> `submitting`? Same stage is idempotent, but
+        // after `Settled`, regressing back to `Submitted` or `Prepared` must be rejected.
+        store
+            .update_submission_stage(
+                &ws,
+                &sid,
+                &TurnId("t_settled".to_string()),
+                SubmissionStage::Settled,
+            )
+            .unwrap();
+        assert!(
+            store
+                .is_input_ended(&ws, &sid, &TurnId("t_settled".to_string()))
+                .unwrap()
+        );
+        assert_eq!(
+            store
+                .update_submission_stage(
+                    &ws,
+                    &sid,
+                    &TurnId("t_settled".to_string()),
+                    SubmissionStage::Submitted,
+                )
+                .unwrap_err()
+                .kind,
+            PortErrorKind::Conflict
+        );
+        assert_eq!(
+            store
+                .update_submission_stage(
+                    &ws,
+                    &sid,
+                    &TurnId("t_settled".to_string()),
+                    SubmissionStage::Prepared,
+                )
+                .unwrap_err()
+                .kind,
+            PortErrorKind::Conflict
+        );
+
+        // Leave one human prompt in `submitted` and one in `submitting` before crash/reopen.
+        store.admit_turn(&make_input("t_submitted_crash")).unwrap();
+        let c1 = store.claim_next_runnable(&ws, &sid).unwrap().unwrap();
+        assert_eq!(c1.turn_id.0, "t_submitted_crash");
+        store
+            .update_submission_stage(
+                &ws,
+                &sid,
+                &TurnId("t_submitted_crash".to_string()),
+                SubmissionStage::Submitted,
+            )
+            .unwrap();
+
+        store.admit_turn(&make_input("t_submitting_crash")).unwrap();
+        let c2 = store.claim_next_runnable(&ws, &sid).unwrap().unwrap();
+        assert_eq!(c2.turn_id.0, "t_submitting_crash");
+        // Prepared turn cannot jump directly to `Submitted` without `Submitting`.
+        store.admit_turn(&make_input("t_prepared_guard")).unwrap();
+        assert_eq!(
+            store
+                .update_submission_stage(
+                    &ws,
+                    &sid,
+                    &TurnId("t_prepared_guard".to_string()),
+                    SubmissionStage::Submitted,
+                )
+                .unwrap_err()
+                .kind,
+            PortErrorKind::Conflict
+        );
+    }
+
+    // Reopen simulates daemon restart after crash (`P-03`).
+    let reopened = SqliteStore::open(layout.clone()).unwrap();
+    let conn = Connection::open(layout.operations_db()).unwrap();
+    let settled_state: String = conn
+        .query_row(
+            "SELECT state FROM inbox_batches WHERE input_id = 't_settled'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(settled_state, "settled");
+
+    let submitted_state: String = conn
+        .query_row(
+            "SELECT state FROM inbox_batches WHERE input_id = 't_submitted_crash'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(submitted_state, "unknown");
+    assert!(
+        reopened
+            .is_input_ended(&ws, &sid, &TurnId("t_submitted_crash".to_string()))
+            .unwrap()
+    );
+
+    let submitting_state: String = conn
+        .query_row(
+            "SELECT state FROM inbox_batches WHERE input_id = 't_submitting_crash'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(submitting_state, "prepared");
+
+    // Queued human prompt that crashed in `submitting` MUST be runnable again (never lost!).
+    let pending = reopened.list_pending_inbox_inputs(&ws, &sid).unwrap();
+    assert!(pending.iter().any(|p| p.turn_id.0 == "t_submitting_crash"));
+    let reclaimed = reopened.claim_next_runnable(&ws, &sid).unwrap().unwrap();
+    assert_eq!(reclaimed.turn_id.0, "t_submitting_crash");
+}
+
+#[test]
+fn inbox_batch_states_and_delegated_completion_json_match_node_zod_schemas() {
+    use lody_ports::DelegatedResultRecord;
+
+    let dir = tempfile::tempdir().unwrap();
+    let layout = SqliteDataLayout::with_machine_id(dir.path(), "mach_p04");
+    let store = SqliteStore::open(layout.clone()).unwrap();
+    let ws = WorkspaceId("ws_p04".to_string());
+    let sid = SessionId("00000000-0000-4000-8000-000000000104".to_string());
+    let uid = UserId("u_p04".to_string());
+
+    store
+        .admit_turn(&AdmittedTurnInput {
+            workspace_id: ws.clone(),
+            session_id: sid.clone(),
+            turn_id: TurnId("t_withdraw".to_string()),
+            category: InboxCategory::Human,
+            verified_requester: uid.clone(),
+            prompt_text: "withdraw me".to_string(),
+            adapter_id: "codex".to_string(),
+            custom_acp: None,
+            signed_intent_verified: true,
+            signature_hex: None,
+        })
+        .unwrap();
+    assert!(
+        store
+            .withdraw_pending_inbox_input(&ws, &sid, &TurnId("t_withdraw".to_string()))
+            .unwrap()
+    );
+
+    store
+        .record_delegated_result(&DelegatedResultRecord {
+            workspace_id: ws.clone(),
+            parent_session_id: sid.clone(),
+            user_id: uid.clone(),
+            operation_id: "op_p04_ok".to_string(),
+            child_session_id: SessionId("child_ok".to_string()),
+            source_turn_id: Some(TurnId("t_src_1".to_string())),
+            chain_depth: 1,
+            succeeded: true,
+            summary_preview: "all checks green".to_string(),
+        })
+        .unwrap();
+    store
+        .record_delegated_result(&DelegatedResultRecord {
+            workspace_id: ws.clone(),
+            parent_session_id: sid.clone(),
+            user_id: uid,
+            operation_id: "op_p04_fail".to_string(),
+            child_session_id: SessionId("child_fail".to_string()),
+            source_turn_id: None,
+            chain_depth: 2,
+            succeeded: false,
+            summary_preview: "build exited 1".to_string(),
+        })
+        .unwrap();
+
+    let conn = Connection::open(layout.operations_db()).unwrap();
+    let batch_state: String = conn
+        .query_row(
+            "SELECT state FROM inbox_batches WHERE input_id = 't_withdraw'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(batch_state, "superseded");
+    assert!(
+        [
+            "prepared",
+            "submitting",
+            "submitted",
+            "unknown",
+            "settled",
+            "superseded"
+        ]
+        .contains(&batch_state.as_str())
+    );
+
+    // Verify strict Node `LodyOperationCompletionSchema` compatibility for both rows.
+    for (op_id, expected_status, expected_child, expected_turn, expected_text) in [
+        (
+            "op_p04_ok",
+            "succeeded",
+            "child_ok",
+            "t_src_1",
+            "all checks green",
+        ),
+        ("op_p04_fail", "failed", "child_fail", "", "build exited 1"),
+    ] {
+        let raw: String = conn
+            .query_row(
+                "SELECT completion_json FROM inbox_results WHERE operation_id = ?1",
+                rusqlite::params![op_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let val: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let root_obj = val.as_object().expect("completion object");
+        let root_keys: std::collections::BTreeSet<&str> =
+            root_obj.keys().map(String::as_str).collect();
+        assert_eq!(
+            root_keys,
+            std::collections::BTreeSet::from(["type", "value"]),
+            "LodyOperationCompletionSchema .strict() root keys mismatch for {op_id}: {val}"
+        );
+        assert_eq!(val["type"], "result");
+        let value_obj = val["value"].as_object().expect("value object");
+        let value_keys: std::collections::BTreeSet<&str> =
+            value_obj.keys().map(String::as_str).collect();
+        assert_eq!(value_keys, std::collections::BTreeSet::from(["items"]));
+        let items = value_obj["items"].as_array().expect("items array");
+        assert_eq!(items.len(), 1);
+        let item = items[0].as_object().expect("item object");
+        let item_keys: std::collections::BTreeSet<&str> = item.keys().map(String::as_str).collect();
+        assert_eq!(item["status"], expected_status);
+        let target = item["target"].as_object().expect("target object");
+        let target_keys: std::collections::BTreeSet<&str> =
+            target.keys().map(String::as_str).collect();
+        assert_eq!(
+            target_keys,
+            std::collections::BTreeSet::from(["sessionId", "userTurnId"])
+        );
+        assert_eq!(target["sessionId"], expected_child);
+        assert_eq!(target["userTurnId"], expected_turn);
+
+        if expected_status == "succeeded" {
+            assert_eq!(
+                item_keys,
+                std::collections::BTreeSet::from(["status", "target", "assistantTurnId", "output"])
+            );
+            assert!(item["assistantTurnId"].is_string());
+            let output = item["output"].as_object().expect("output object");
+            let out_keys: std::collections::BTreeSet<&str> =
+                output.keys().map(String::as_str).collect();
+            assert_eq!(out_keys, std::collections::BTreeSet::from(["text"]));
+            assert_eq!(output["text"], expected_text);
+        } else {
+            assert_eq!(
+                item_keys,
+                std::collections::BTreeSet::from(["status", "target", "error"])
+            );
+            let err_obj = item["error"].as_object().expect("error object");
+            let err_keys: std::collections::BTreeSet<&str> =
+                err_obj.keys().map(String::as_str).collect();
+            assert_eq!(
+                err_keys,
+                std::collections::BTreeSet::from(["code", "message", "retryable"])
+            );
+            assert!(!err_obj["code"].as_str().unwrap().trim().is_empty());
+            assert_eq!(err_obj["message"], expected_text);
+            assert_eq!(err_obj["retryable"], false);
+        }
+    }
+
+    let ok_rec = store
+        .get_delegated_result_by_operation(&ws, "op_p04_ok")
+        .unwrap()
+        .unwrap();
+    assert!(ok_rec.succeeded);
+    assert_eq!(ok_rec.child_session_id.0, "child_ok");
+    assert_eq!(ok_rec.summary_preview, "all checks green");
+
+    let fail_rec = store
+        .get_delegated_result_by_operation(&ws, "op_p04_fail")
+        .unwrap()
+        .unwrap();
+    assert!(!fail_rec.succeeded);
+    assert_eq!(fail_rec.child_session_id.0, "child_fail");
+    assert_eq!(fail_rec.summary_preview, "build exited 1");
+}
+
+#[test]
+fn storage_only_lease_cleans_stale_yield_signal_when_online_host_is_dead() {
+    let dir = tempfile::tempdir().unwrap();
+    let locks_dir = dir.path().join("locks");
+    fs::create_dir_all(&locks_dir).unwrap();
+    let signal_path = locks_dir.join("storage-yield.signal");
+    let online_lock_path = locks_dir.join("online-host.lock");
+    // Simulate crashed OnlineHost: signal file exists + empty unlocked online-host.lock.
+    fs::write(&online_lock_path, "").unwrap();
+    fs::write(&signal_path, "999999").unwrap();
+
+    let clock = TestWallClock::new();
+    let lease = FileStorageLease::acquire(
+        &locks_dir,
+        StorageLeaseMode::StorageOnly,
+        Duration::from_millis(200),
+        &clock,
+    )
+    .expect("stale yield signal without held online-host.lock must not block StorageOnly");
+    assert!(!lease.yield_requested());
+    assert!(
+        !signal_path.exists(),
+        "stale storage-yield.signal must be cleaned up automatically"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn operations_sqlite_and_sidecars_enforce_0600_permissions_on_unix() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let layout = SqliteDataLayout::with_machine_id(dir.path(), "mach_p08");
+    let store = SqliteStore::open(layout.clone()).unwrap();
+    store
+        .admit_turn(&AdmittedTurnInput {
+            workspace_id: WorkspaceId("ws_p08".to_string()),
+            session_id: SessionId("sess_p08".to_string()),
+            turn_id: TurnId("t_p08".to_string()),
+            category: InboxCategory::Human,
+            verified_requester: UserId("u_p08".to_string()),
+            prompt_text: "sensitive prompt body".to_string(),
+            adapter_id: "codex".to_string(),
+            custom_acp: None,
+            signed_intent_verified: true,
+            signature_hex: None,
+        })
+        .unwrap();
+
+    let db_path = layout.operations_db();
+    let db_mode = fs::metadata(&db_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(
+        db_mode, 0o600,
+        "operations.sqlite3 must have 0600 permissions"
+    );
+    let parent_mode = fs::metadata(db_path.parent().unwrap())
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        parent_mode, 0o700,
+        "operations.sqlite3 parent directory must have 0700 permissions"
+    );
+    for suffix in ["-wal", "-shm"] {
+        let mut s = db_path.as_os_str().to_os_string();
+        s.push(suffix);
+        let sidecar = std::path::PathBuf::from(s);
+        if sidecar.exists() {
+            let mode = fs::metadata(&sidecar).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                mode, 0o600,
+                "sidecar {sidecar:?} must have 0600 permissions"
+            );
+        }
+    }
+}

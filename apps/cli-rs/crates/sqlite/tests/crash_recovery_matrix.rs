@@ -318,8 +318,16 @@ fn execute_step(
             assert_eq!(claimed.turn_id.0, "t_human_1");
             assert!(model.claimed_turns.insert("t_human_1".to_string()));
         }
-        // 4: Pause inbox again + transition t_human_1 to Submitted -> Settled + schedule Claimed.
+        // 4: If `t_human_1` was recovered back to `prepared` after a step-3 `submitting` crash,
+        //    re-claim it before pausing inbox; then transition to Submitted -> Settled + schedule Claimed.
         4 => {
+            if model.pending_turns.remove("t_human_1") {
+                let reclaimed = inbox
+                    .claim_next_runnable(ws, sid)
+                    .unwrap()
+                    .expect("recovered human turn re-claimed");
+                assert_eq!(reclaimed.turn_id.0, "t_human_1");
+            }
             inbox.set_inbox_paused(ws, sid, true).unwrap();
             model.paused = true;
             inbox
@@ -594,6 +602,11 @@ fn crash_recovery_matrix_k_1_to_n_preserves_zero_orphans_pause_truth_and_schema(
         simulate_uncommitted_wal_crash(&layout, &ws, &sid);
 
         // Reopen both SQLite stores from disk and assert every invariant.
+        // Note: if crash occurred at k=3 while `t_human_1` was in `submitting` (not yet submitted),
+        // startup recovery returns it to `prepared` so the human prompt is never silently lost.
+        if k == 3 {
+            model.pending_turns.insert("t_human_1".to_string());
+        }
         let reopened_inbox = SqliteStore::open(layout.clone()).expect("reopen inbox");
         let reopened_sched =
             SqliteScheduleLedgerStore::open(&layout.schedules_db()).expect("reopen sched");

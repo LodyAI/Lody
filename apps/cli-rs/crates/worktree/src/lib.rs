@@ -58,6 +58,92 @@ impl Default for GitWorktreeManager {
     }
 }
 
+pub fn is_safe_project_id_segment(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.trim() == raw
+        && raw != "."
+        && raw != ".."
+        && !raw.contains(['/', '\\', '\0'])
+        && !raw.contains("..")
+}
+
+fn resolve_common_git_repo_root(worktree_path: &Path) -> Option<PathBuf> {
+    let out = Command::new("git")
+        .args(["rev-parse", "--git-common-dir"])
+        .current_dir(worktree_path)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let reported = String::from_utf8(out.stdout).ok()?;
+    let trimmed = reported.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let resolved = Path::new(trimmed);
+    let candidate = if resolved.is_absolute() {
+        resolved.to_path_buf()
+    } else {
+        worktree_path.join(resolved)
+    };
+    let canonical = fs::canonicalize(candidate).ok()?;
+    if canonical.file_name().and_then(|n| n.to_str()) == Some(".git") {
+        canonical.parent().map(Path::to_path_buf)
+    } else {
+        Some(canonical)
+    }
+}
+
+fn branch_exists(project_root: &Path, branch_name: &str) -> PortResult<bool> {
+    let full_ref = format!("refs/heads/{branch_name}");
+    let out = Command::new("git")
+        .args(["show-ref", "--verify", "--quiet", "--", &full_ref])
+        .current_dir(project_root)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
+    match out.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(PortError::new(
+            PortErrorKind::Internal,
+            format!("git show-ref failed for branch '{branch_name}'"),
+        )),
+    }
+}
+
+fn has_unmerged_commits(repo_dir: &Path, branch_name: &str, base_branch: Option<&str>) -> bool {
+    let candidate_base = base_branch
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with('-'))
+        .map(ToOwned::to_owned)
+        .or_else(|| resolve_default_worktree_base(repo_dir));
+    let Some(base) = candidate_base else {
+        return true;
+    };
+    let range = format!("{base}..{branch_name}");
+    let Ok(out) = Command::new("git")
+        .args(["rev-list", "--count", &range, "--"])
+        .current_dir(repo_dir)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return true;
+    };
+    if !out.status.success() {
+        return true;
+    }
+    let Ok(count) = String::from_utf8_lossy(&out.stdout).trim().parse::<u64>() else {
+        return true;
+    };
+    count > 0
+}
+
 fn verify_existing_worktree_belongs_to_repo(worktree_path: &Path, project_root: &Path) -> bool {
     let Ok(expected_git_dir) = fs::canonicalize(project_root.join(".git")) else {
         return false;
@@ -131,10 +217,26 @@ impl WorktreePort for GitWorktreeManager {
         session_id: &SessionId,
         base_branch: Option<&str>,
     ) -> PortResult<WorktreeLease> {
+        use lody_telemetry::ResultObserveExt as _;
+        if !is_safe_project_id_segment(&project_id.0) {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "invalid project_id for worktree path",
+            ));
+        }
         let normalized_base = base_branch
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
+        if normalized_base
+            .as_deref()
+            .is_some_and(|b| b.starts_with('-'))
+        {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "invalid base_branch: must not start with '-'",
+            ));
+        }
         let sanitized_sid = sanitize_worktree_session_id(session_id)?;
         let branch_name = format!("session/{sanitized_sid}");
         let worktree_path = self
@@ -142,6 +244,14 @@ impl WorktreePort for GitWorktreeManager {
             .join(&project_id.0)
             .join("worktrees")
             .join(&sanitized_sid);
+
+        // Prune stale worktree registrations left behind by crashes before inspecting/creating (`P-07`).
+        Command::new("git")
+            .args(["worktree", "prune"])
+            .current_dir(project_root)
+            .stdin(Stdio::null())
+            .output()
+            .log_debug_if_err("worktree.git_prune");
 
         if worktree_path.exists() {
             if verify_existing_worktree_belongs_to_repo(&worktree_path, project_root) {
@@ -162,8 +272,9 @@ impl WorktreePort for GitWorktreeManager {
             ));
         }
 
-        let effective_base =
-            normalized_base.or_else(|| resolve_default_worktree_base(project_root));
+        let effective_base = normalized_base
+            .or_else(|| resolve_default_worktree_base(project_root))
+            .filter(|b| !b.starts_with('-'));
 
         if let Some(parent) = worktree_path.parent() {
             fs::create_dir_all(parent)
@@ -171,14 +282,20 @@ impl WorktreePort for GitWorktreeManager {
         }
 
         let wt_str = worktree_path.to_string_lossy();
+        let existing_branch = branch_exists(project_root, &branch_name)?;
         let mut cmd = Command::new("git");
-        cmd.arg("worktree")
-            .arg("add")
-            .arg("-B")
-            .arg(&branch_name)
-            .arg(wt_str.as_ref());
-        if let Some(ref base) = effective_base {
-            cmd.arg(base);
+        cmd.arg("worktree").arg("add");
+        if existing_branch {
+            // Preserve existing commits on `session/<sid>` when restoring an archived session (`P-06`).
+            cmd.arg("--").arg(wt_str.as_ref()).arg(&branch_name);
+        } else {
+            cmd.arg("-b")
+                .arg(&branch_name)
+                .arg("--")
+                .arg(wt_str.as_ref());
+            if let Some(ref base) = effective_base {
+                cmd.arg(base);
+            }
         }
         let out = cmd
             .current_dir(project_root)
@@ -210,15 +327,27 @@ impl WorktreePort for GitWorktreeManager {
         if !lease.worktree_path.exists() || is_worktree_dirty(&lease.worktree_path) {
             return Ok(());
         }
+        let repo_dir = resolve_common_git_repo_root(&lease.worktree_path)
+            .unwrap_or_else(|| lease.worktree_path.clone());
+        let has_commits =
+            has_unmerged_commits(&repo_dir, &lease.branch_name, lease.base_branch.as_deref());
         let wt_str = lease.worktree_path.to_string_lossy();
         Command::new("git")
-            .args(["worktree", "remove", "--force", wt_str.as_ref()])
-            .current_dir(&lease.worktree_path)
+            .args(["worktree", "remove", "--force", "--", wt_str.as_ref()])
+            .current_dir(&repo_dir)
             .stdin(Stdio::null())
             .output()
             .log_debug_if_err("worktree.git_remove");
         if lease.worktree_path.exists() {
             fs::remove_dir_all(&lease.worktree_path).log_warn_if_err("worktree.remove_dir_all");
+        }
+        if !has_commits {
+            Command::new("git")
+                .args(["branch", "-d", "--", &lease.branch_name])
+                .current_dir(&repo_dir)
+                .stdin(Stdio::null())
+                .output()
+                .log_debug_if_err("worktree.git_branch_delete_empty");
         }
         Ok(())
     }
