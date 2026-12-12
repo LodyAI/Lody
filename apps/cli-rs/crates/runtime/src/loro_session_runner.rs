@@ -2017,7 +2017,7 @@ impl LoroSessionRunner {
                         }
                     }
                     maybe_ev = ev_rx.recv() => {
-                        let Some(TaggedAcpEvent { generation: ev_gen, event: ev }) = maybe_ev else {
+                        let Some((ev_gen, ev)) = maybe_ev.map(TaggedAcpEvent::into_parts) else {
                             self.flush_text_thought(sink, turn_id, assistant_id, &mut thought_buf, &mut text_buf).await;
                             self.drop_warm_agent(slot).await;
                             let actions = self.step_slot(
@@ -2838,7 +2838,7 @@ impl LoroSessionRunner {
                 tokio::select! {
                     _ = stop_wait.notified() => break,
                     maybe_ev = rx.recv() => {
-                        let Some(TaggedAcpEvent { generation: ev_gen, event: ev }) = maybe_ev else {
+                        let Some((ev_gen, ev)) = maybe_ev.map(TaggedAcpEvent::into_parts) else {
                             let actions = runner.step_slot(
                                 &slot_for_task,
                                 &session_id,
