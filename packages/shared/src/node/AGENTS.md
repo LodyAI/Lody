@@ -138,11 +138,9 @@ Control, probe and Loro data-plane requests require the private daemon token bef
 ## Native engine switch and the legacy path
 
 - Keep both Workspace Meta and named local Flock paths usable. Test with the switch off and on.
-- Nightly (`releaseChannel === 'nightly'`) defaults the native engine (`workspaceMeta` + `encrypted`)
-  to on and exposes the local Settings toggle (`settingEnables = true`, `defaultEnabled = true`).
-  Stable, Staging, and Local default to off, hide the Settings toggle, and ignore the stored
-  setting (`NATIVE_ENGINE_SETTING_ENABLES = false`) so Nightly's choice in shared
-  `~/.lody/native-engine.json` never affects Stable.
+- While the Nightly rollout is paused, all desktop channels default the native engine off,
+  hide the Settings toggle, and ignore saved opt-ins. Explicit environment variables remain
+  available for development and tests. Preserve the stored choice and rollback markers.
 - Never-enabled installations do not launch a host, create its data directory, or register native
   IPC. A previous native run can launch the host once to write back if the workspace's durable
   marker still exists. If write-back fails, retain the marker. Neither the daemon nor the
