@@ -1,4 +1,5 @@
-import { Effect } from 'effect';
+import { Effect, Result } from 'effect';
+import { decodeRecord, hashRecordBytes } from '@lody/e2ee-core/protocol';
 import { cpSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -45,8 +46,16 @@ describe('device-local E2EE state written by the previous format version still o
             id: FIXTURE_DISTRIBUTION.id,
             phase: 'Pending',
           });
-          expect(yield* s.candidates.active()).toMatchObject({ id: FIXTURE_CANDIDATE.id });
-          expect((yield* s.feed.tail())?.count).toBe(1);
+          expect(yield* s.candidates.active()).toMatchObject({
+            id: FIXTURE_CANDIDATE.id,
+            binding: 'current',
+          });
+          const feed = yield* s.feed.load(16);
+          expect(feed?.originCount).toBe(1);
+          const origin = Result.getOrThrow(decodeRecord(feed!.origin));
+          expect(origin).toBeDefined();
+          expect(hashRecordBytes(feed!.origin).toBytes()).toEqual(s.f.context.genesis.toBytes());
+          expect((yield* s.pin.read())?.length).toBe(s.f.records().length);
         })
       )
     );

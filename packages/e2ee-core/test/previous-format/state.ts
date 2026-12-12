@@ -4,6 +4,7 @@ import {
   sqliteDistributionJournal,
   sqliteEpochCandidateStore,
   sqliteLedgerFeedStore,
+  sqliteLedgerPinStore,
   sqliteReceiveJournal,
   sqliteRepairJournal,
 } from '@lody/e2ee-core/adapters/node-sqlite';
@@ -12,11 +13,13 @@ import {
   DistributionJournal,
   EpochCandidateStore,
   LedgerFeedStore,
+  LedgerPinStore,
   ReceiveJournal,
   RepairJournal,
   WorkspaceScope,
   type EpochCandidateRow,
 } from '@lody/e2ee-core/services';
+import { hashRecordBytes } from '@lody/e2ee-core/protocol';
 import { makeSqliteProtectedEpochKeys } from '../../src/internal/testing/components';
 import { envelopeFixture } from '../keys/fixture';
 
@@ -61,7 +64,7 @@ const row: EpochCandidateRow = {
   envelopes: bytes(16, 5),
   blob: bytes(48, 6),
   outcome: null,
-  binding: null,
+  binding: 'current',
   consumed: false,
 };
 export const FIXTURE_CANDIDATE = row;
@@ -108,6 +111,11 @@ const build = <I, S>(
 export const openStores = (directory: string, mode: Mode, f = fixtureWorkspace()) =>
   Effect.gen(function* () {
     const file = (name: (typeof FIXTURE_FILES)[number]) => ({ path: dir(directory, name), mode });
+    const pin = yield* build(
+      LedgerPinStore,
+      sqliteLedgerPinStore(file('ledger-pin.sqlite')) as never,
+      f
+    );
     const keys = yield* makeSqliteProtectedEpochKeys({
       ...file('installed-keys.sqlite'),
       genesis: f.context.genesis,
@@ -117,6 +125,7 @@ export const openStores = (directory: string, mode: Mode, f = fixtureWorkspace()
     });
     return {
       f,
+      pin,
       keys,
       receive: yield* build(
         ReceiveJournal,
@@ -154,7 +163,7 @@ export const writeState = (directory: string) =>
       yield* s.candidates.insert(FIXTURE_CANDIDATE);
       const records = s.f.records();
       yield* s.feed.initialize(records[0]!, 1, {
-        head: bytes(32, 9),
+        head: hashRecordBytes(records[0]!).toBytes(),
         count: 1,
         offset: '0',
         bootstrap: true,

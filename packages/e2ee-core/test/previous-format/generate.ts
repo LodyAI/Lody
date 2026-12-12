@@ -1,6 +1,6 @@
 /**
- * Regenerates `state/` with the current code. Run only when a device-local format change
- * is deliberate and approved (see packages/e2ee-core/AGENTS.md):
+ * Regenerates `state/` with the current code. The inputs are fixed seeds and the stores
+ * write no clock values, so no fake clock is needed. Run only when a device-local format change is deliberate and approved (see packages/e2ee-core/AGENTS.md):
  * `pnpm --dir packages/e2ee-core exec tsx test/previous-format/generate.ts`
  */
 import { Effect } from 'effect';
