@@ -14,6 +14,10 @@ Apply this to edit evidence as well as history, after terminal-output compaction
 
 ## Ownership is bound at enqueue time
 
+Drain queued mode/config updates before comparisons, RPC commits and setup exit.
+During setup or without a target, discover options and commands only.
+Buffered selections must not overwrite newer confirmed settings.
+
 Negotiated Core subagent events retain root/run ownership through the shared
 history reducer. Enrich child tools per `(sessionId, runId, toolCallId)`; root
 permission mirrors must not duplicate child edit evidence. Child turn IDs never

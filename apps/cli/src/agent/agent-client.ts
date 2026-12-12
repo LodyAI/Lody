@@ -616,6 +616,7 @@ export class AgentClient {
   private authenticationRequired = false;
   private readonly steerApplicationWaiters = new Map<string, SteerApplicationWaiter>();
   private activePromptCompletion: ActivePromptCompletion | null = null;
+  private readonly pendingConfigUpdates = new Set<Promise<void>>();
   private readonly pendingPrompts = new Set<Promise<unknown>>();
   private sessionWorkdir: string | null = null;
   /** Session config options returned by the agent; the source of model/mode choices and names. */
@@ -974,7 +975,27 @@ export class AgentClient {
       signal,
     });
   }
-  async sessionUpdate(params: acp.SessionNotification) {
+  get pendingConfigUpdateCompletion(): Promise<void> | null {
+    return this.pendingConfigUpdates.size > 0
+      ? Promise.allSettled(this.pendingConfigUpdates).then(() => undefined)
+      : null;
+  }
+
+  private readonly trackConfigUpdate = (kind: string, delivery: Promise<void>): Promise<void> => {
+    if (kind !== 'config_option_update' && kind !== 'current_mode_update') return delivery;
+    this.pendingConfigUpdates.add(delivery);
+    const release = () => {
+      this.pendingConfigUpdates.delete(delivery);
+    };
+    void delivery.then(release, release);
+    return delivery;
+  };
+
+  sessionUpdate(params: acp.SessionNotification): Promise<void> {
+    return this.trackConfigUpdate(params.update.sessionUpdate, this.handleV1SessionUpdate(params));
+  }
+
+  private async handleV1SessionUpdate(params: acp.SessionNotification) {
     await this.sessionRuntime.awaitSteerBarrier();
     if (
       this.acpSessionId !== null &&
@@ -1281,7 +1302,11 @@ export class AgentClient {
     return [...expandedHead, ...blocks.slice(1)];
   }
 
-  private async v2SessionUpdate(params: v2.UpdateSessionNotification): Promise<void> {
+  private v2SessionUpdate(params: v2.UpdateSessionNotification): Promise<void> {
+    return this.trackConfigUpdate(params.update.sessionUpdate, this.handleV2SessionUpdate(params));
+  }
+
+  private async handleV2SessionUpdate(params: v2.UpdateSessionNotification): Promise<void> {
     await this.sessionRuntime.awaitSteerBarrier();
     if (!this.isAcceptedV2SessionId(params.sessionId)) {
       this.logger.debug(
@@ -2211,14 +2236,16 @@ export class AgentClient {
               v2InitRequest,
               v1InitRequest,
               v2Callbacks: {
-                sessionUpdate: (params) => this.v2SessionUpdate(params),
+                onUpdateQueued: this.trackConfigUpdate,
+                sessionUpdate: (params) => this.handleV2SessionUpdate(params),
                 requestPermission: (params, sig) => this.v2RequestPermission(params, sig),
                 createElicitation: (params, sig) => this.v2CreateElicitation(params, sig),
                 onExtensionRequest: (method, params) => this.extMethod(method, params),
                 onExtensionNotification: (method, params) => this.extNotification!(method, params),
               },
               v1Callbacks: {
-                sessionUpdate: (params) => this.sessionUpdate(params),
+                onUpdateQueued: this.trackConfigUpdate,
+                sessionUpdate: (params) => this.handleV1SessionUpdate(params),
                 requestPermission: (params) => this.requestPermission(params),
                 createElicitation: (params, sig) => this.unstable_createElicitation(params, sig),
                 readTextFile: (params) => this.readTextFile!(params),
@@ -3391,6 +3418,7 @@ export class AgentClient {
     );
     if (!outcome) return undefined;
 
+    if (this.pendingConfigUpdates.size) await this.pendingConfigUpdateCompletion;
     if (outcome.configOptions !== undefined) {
       await this.sessionRuntime.ingestEvents([
         {
@@ -3600,6 +3628,7 @@ export class AgentClient {
         ),
       'setSessionMode'
     );
+    if (this.pendingConfigUpdates.size) await this.pendingConfigUpdateCompletion;
     const legacyModeOption = this.findConfigOptionByCategory('mode');
     if (legacyModeOption) {
       this.retainLegacyConfigOptionValue(legacyModeOption.id, modeId);
@@ -3681,6 +3710,7 @@ export class AgentClient {
       'setSessionModel'
     );
     if (!switched) return;
+    if (this.pendingConfigUpdates.size) await this.pendingConfigUpdateCompletion;
     this.currentModel = this.resolveModelInfo(modelId);
     const legacyModelOption = this.findConfigOptionByCategory('model');
     if (legacyModelOption) {

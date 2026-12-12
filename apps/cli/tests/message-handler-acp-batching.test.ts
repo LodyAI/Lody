@@ -424,6 +424,7 @@ const createRecoveryHarness = async (
     service,
     manager,
     originalSession,
+    applyConfig: deps.applyAcpModeAndModel,
     message,
     sessionId,
     turnId,
@@ -870,6 +871,370 @@ describe('MessageHandler ACP batching', () => {
       await h.close();
     }
   });
+
+  const buildOptions = (mode: string, thoughtLevel: string, model = 'model-a') => [
+    {
+      id: 'mode',
+      name: 'Mode',
+      type: 'select' as const,
+      category: 'mode',
+      currentValue: mode,
+      options: [
+        { value: 'default', name: 'Default' },
+        { value: 'auto', name: 'Auto' },
+      ],
+    },
+    {
+      id: 'model',
+      name: 'Model',
+      type: 'select' as const,
+      category: 'model',
+      currentValue: model,
+      options: [
+        { value: 'model-a', name: 'Model A' },
+        { value: 'model-b', name: 'Model B' },
+      ],
+    },
+    {
+      id: 'thought_level',
+      name: 'Thought level',
+      type: 'select' as const,
+      category: 'thought_level',
+      currentValue: thoughtLevel,
+      options: [
+        { value: 'low', name: 'Low' },
+        { value: 'medium', name: 'Medium' },
+        { value: 'high', name: 'High' },
+        { value: 'xhigh', name: 'Extra High' },
+      ],
+    },
+  ];
+
+  const runConfig = {
+    cliType: 'builtin',
+    agentType: 'antigravity',
+    modeId: 'auto',
+    modelId: 'model-b',
+    configOptionValues: { thought_level: 'xhigh' },
+  } as const;
+
+  const confirmedConfig = {
+    acpSessionId: 'acp-old' as ACPSessionId,
+    modeId: 'auto',
+    modelId: 'model-b',
+    configOptionValues: { mode: 'auto', model: 'model-b', thought_level: 'xhigh' },
+  };
+
+  const simulateConfigSwitch = (h: Awaited<ReturnType<typeof createRecoveryHarness>>) => {
+    const observed = vi.fn(
+      async (_machine: string, _agent: string, _version: string, _options: unknown) => true
+    );
+    Object.assign(h.workspaceDocument, {
+      getAcpCapabilities: async () => ({ sourceVersion: 'v-test' }),
+      recordObservedAcpModelConfigOptions: observed,
+    });
+    Object.assign(h.originalSession, {
+      getAgentIdentity: () => ({ agentConfigId: 'agent-cfg-1' }),
+    });
+
+    let liveOptions = buildOptions('default', 'high');
+    const notify = () =>
+      h.manager.emit('onACPUpdateMessage', h.sessionId, {
+        sessionId: 'acp-old',
+        update: { sessionUpdate: 'config_option_update', configOptions: liveOptions },
+      });
+    Object.assign(h.originalSession.agentClient as object, {
+      reportsSessionActivity: () => false,
+      getConfigOptions: () => liveOptions,
+      setSessionMode: async (_id: string, mode: string) => {
+        liveOptions = buildOptions(mode, 'high');
+        h.manager.emit('onACPUpdateMessage', h.sessionId, {
+          sessionId: 'acp-old',
+          update: { sessionUpdate: 'current_mode_update', currentModeId: 'default' },
+        });
+        notify();
+      },
+      unstable_setSessionModel: async (_id: string, model: string) => {
+        liveOptions = buildOptions('auto', 'high', model);
+        notify();
+      },
+      setSessionConfigOption: async (_id: string, configId: string, value: string) => {
+        if (configId === 'thought_level') liveOptions = buildOptions('auto', value, 'model-b');
+        return liveOptions;
+      },
+    });
+    return (level: string) =>
+      expect(observed).toHaveBeenCalledWith(
+        'm-1',
+        'agent-cfg-1',
+        'v-test',
+        ['mode', 'model', 'thought_level'].map((id) =>
+          expect.objectContaining({
+            id,
+            ...(id === 'thought_level' ? { currentValue: level } : {}),
+          })
+        )
+      );
+  };
+
+  it('ignores out-of-turn config_option_update for acpRuntimeConfig while preserving passive option discovery', async () => {
+    const h = await createRecoveryHarness({ resume: true });
+    try {
+      const expectObserved = simulateConfigSwitch(h);
+      await h.doc.applyAcpRuntimeConfigPatch(h.message.userTurnId, confirmedConfig);
+      expect(h.host.store.getCurrentACPUpdateTarget(h.sessionId)).toBeUndefined();
+      await h.applyConfig(h.originalSession, runConfig, { sessionDoc: h.doc });
+      h.manager.emit('onACPUpdateMessage', h.sessionId, {
+        sessionId: 'acp-old',
+        update: {
+          sessionUpdate: 'config_option_update',
+          configOptions: buildOptions('auto', 'low'),
+        },
+      });
+      h.manager.emit('onACPUpdateMessage', h.sessionId, {
+        sessionId: 'acp-old',
+        update: {
+          sessionUpdate: 'available_commands_update',
+          availableCommands: [{ name: 'goal', description: 'goal' }],
+        },
+      });
+      await vi.waitFor(async () => {
+        expectObserved('high');
+        expectObserved('low');
+        expect((await h.doc.getDocState())?.acpRuntimeConfig?.availableCommands).toEqual([
+          { name: 'goal', description: 'goal' },
+        ]);
+      });
+      expect((await h.doc.getDocState())?.acpRuntimeConfig).toMatchObject({
+        ...confirmedConfig,
+        basedOnUserTurnId: h.message.userTurnId,
+        revision: 2,
+      });
+      expect(h.host.store.get(h.sessionId).acpUpdateBuffer).toEqual([]);
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('still updates acpRuntimeConfig when config_option_update arrives during a driving user turn', async () => {
+    const h = await createRecoveryHarness({
+      completeNormally: true,
+      updates: [
+        {
+          sessionUpdate: 'config_option_update',
+          configOptions: buildOptions('auto', 'medium'),
+        },
+        { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'done' } },
+      ],
+    });
+    try {
+      await h.service.continueSession(h.message);
+      await h.service.drainInboxExecutions();
+
+      await vi.waitFor(async () =>
+        expect((await h.doc.getDocState())?.acpRuntimeConfig).toMatchObject({
+          basedOnUserTurnId: h.message.userTurnId,
+          modeId: 'auto',
+          modelId: 'model-a',
+          configOptionValues: {
+            mode: 'auto',
+            model: 'model-a',
+            thought_level: 'medium',
+          },
+        })
+      );
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('keeps final acpRuntimeConfig when applying intermediate options under an active turn', async () => {
+    const h = await createRecoveryHarness();
+    try {
+      const expectObserved = simulateConfigSwitch(h);
+      h.host.store.beginTurn(h.sessionId, {
+        turnId: h.turnId,
+        assistantEntryId: h.turnId,
+        userTurnId: h.message.userTurnId,
+      });
+      h.manager.emit('onACPUpdateMessage', h.sessionId, {
+        sessionId: 'acp-old',
+        update: {
+          sessionUpdate: 'config_option_update',
+          configOptions: buildOptions('auto', 'low', 'model-b'),
+        },
+      });
+      h.manager.emit('onACPUpdateMessage', h.sessionId, {
+        sessionId: 'acp-old',
+        update: { sessionUpdate: 'current_mode_update', currentModeId: 'default' },
+      });
+      await h.applyConfig(h.originalSession, runConfig, {
+        sessionDoc: h.doc,
+        basedOnUserTurnId: h.message.userTurnId,
+      });
+      await h.host.flushACPUpdatesNow(h.sessionId);
+      await vi.waitFor(async () => {
+        expectObserved('low');
+        expectObserved('high');
+        expect((await h.doc.getDocState())?.acpRuntimeConfig).toMatchObject({
+          ...confirmedConfig,
+          basedOnUserTurnId: h.message.userTurnId,
+          revision: 1,
+        });
+      });
+      expect(h.host.store.get(h.sessionId).acpUpdateBuffer).toEqual([]);
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('does not route intermediate updates into the previous finalized turn snapshot', async () => {
+    const h = await createRecoveryHarness();
+    try {
+      simulateConfigSwitch(h);
+      await h.doc.applyAcpRuntimeConfigPatch(h.message.userTurnId, confirmedConfig);
+      h.host.store.rememberFinalizedTurnForLateACPUpdates(h.sessionId, {
+        kind: 'assistant_entry',
+        assistantEntryId: h.turnId,
+        turnId: h.turnId,
+        turnEpoch: 1,
+        source: 'finalized_turn',
+        userTurnId: h.message.userTurnId,
+      });
+      h.host.store.beginTurn(h.sessionId, {
+        turnId: 'assistant:turn-2',
+        assistantEntryId: 'assistant:turn-2',
+        userTurnId: 'turn-2',
+        ownsACPUpdates: false,
+      });
+      await h.applyConfig(h.originalSession, runConfig, {
+        sessionDoc: h.doc,
+        basedOnUserTurnId: 'turn-2',
+      });
+      await h.host.flushACPUpdatesNow(h.sessionId);
+      expect((await h.doc.getDocState())?.acpRuntimeConfig).toEqual({
+        ...confirmedConfig,
+        basedOnUserTurnId: h.message.userTurnId,
+        revision: 1,
+      });
+    } finally {
+      await h.close();
+    }
+  });
+
+  it.each([
+    ['v1', 'mode'],
+    ['v2', 'mode'],
+    ['v1', 'effort'],
+    ['v2', 'effort'],
+    ['v1', 'restore'],
+    ['v2', 'restore'],
+  ] as const)(
+    'drains delayed %s config notifications from the %s switch',
+    async (protocol, step) => {
+      const h = await createRecoveryHarness();
+      const client = new AgentClient({
+        sessionId: h.sessionId,
+        logger: createSilentLogger(),
+        terminalManager: {} as never,
+        agentConfig: { cliType: 'builtin', agentType: 'antigravity' },
+        onRequestPermission: async () => ({ outcome: { outcome: 'cancelled' } }),
+        onUpdateMessage: (update) => {
+          h.manager.emit('onACPUpdateMessage', h.sessionId, update);
+        },
+      });
+      try {
+        h.host.store.beginTurn(h.sessionId, {
+          turnId: h.turnId,
+          assistantEntryId: h.turnId,
+          userTurnId: h.message.userTurnId,
+        });
+        const sessionId = 'acp-old';
+        const notify = (level: string) => {
+          const configOptions = buildOptions('auto', level);
+          return protocol === 'v1'
+            ? client.sessionUpdate({
+                sessionId,
+                update: { sessionUpdate: 'config_option_update', configOptions },
+              })
+            : client['v2SessionUpdate']({
+                sessionId,
+                update: {
+                  sessionUpdate: 'config_option_update',
+                  configOptions: configOptions.map(({ id, ...option }) => ({
+                    ...option,
+                    configId: id,
+                  })),
+                },
+              });
+        };
+        let pending: Promise<void> | undefined;
+        Object.assign(client, { acpSessionId: sessionId });
+        if (step === 'mode') {
+          let liveOptions = buildOptions('default', 'high');
+          Object.assign(client, {
+            isCreated: () => true,
+            getConfigOptions: () => liveOptions,
+            setSessionMode: async () => {
+              pending = notify('high');
+            },
+            setSessionConfigOption: async () => {
+              liveOptions = buildOptions('auto', 'xhigh');
+            },
+          });
+        } else {
+          await notify(step === 'restore' ? 'xhigh' : 'high');
+          await h.host.flushACPUpdatesNow(h.sessionId);
+          vi.spyOn(client['sessionRuntime'], 'awaitSteerBarrier').mockImplementationOnce(
+            () => new Promise<void>((resolve) => setImmediate(resolve))
+          );
+          if (step === 'restore') pending = notify('high');
+          Object.assign(client, {
+            transport: {
+              kind: protocol,
+              connection: { close: () => {} },
+              lodyCapabilities: {},
+              ports: {
+                setConfigOption: async () => {
+                  if (step === 'effort') pending = notify('high');
+                  return buildOptions('auto', 'xhigh').map(({ id, ...option }) => ({
+                    ...option,
+                    configId: id,
+                  }));
+                },
+              },
+            },
+          });
+        }
+        h.originalSession.agentClient = client;
+        await h.applyConfig(
+          h.originalSession,
+          { modeId: 'auto', configOptionValues: { thought_level: 'xhigh' } },
+          { sessionDoc: h.doc, basedOnUserTurnId: h.message.userTurnId }
+        );
+        expect(pending).toBeDefined();
+        await pending;
+        await h.host.flushACPUpdatesNow(h.sessionId);
+        await vi.waitFor(async () =>
+          expect((await h.doc.getDocState())?.acpRuntimeConfig).toMatchObject({
+            revision: step === 'effort' ? 2 : 1,
+            configOptionValues: { thought_level: 'xhigh' },
+          })
+        );
+        expect(
+          client.getConfigOptions().find((option) => option.id === 'thought_level')?.currentValue
+        ).toBe('xhigh');
+        await notify('low');
+        await h.host.flushACPUpdatesNow(h.sessionId);
+        expect((await h.doc.getDocState())?.acpRuntimeConfig).toMatchObject({
+          configOptionValues: { thought_level: 'low' },
+        });
+      } finally {
+        await client.shutdownRuntime();
+        await h.close();
+      }
+    }
+  );
 
   it.each([false, true])(
     'silent-turn acceptance: metadata-only completion fails (flushed=%s)',

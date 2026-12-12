@@ -29,7 +29,7 @@ import {
   rootSessionScope,
   setRootWireSession,
 } from '@lody/shared/agent-domain';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { Logger } from '../../../utils/logger';
 import {
   MCP_HTTP_MACHINE_ID_HEADER,
@@ -319,6 +319,90 @@ describe('ACP v2 wire protocol E2E over duplex SDK streams', () => {
       }
     );
   });
+
+  it.each([1, 2])(
+    'keeps the confirmed ACP v%s selection when a config notification queues behind another update',
+    async (version) => {
+      const sessionId = 'queued-config';
+      const option = (currentValue: string) => ({
+        type: 'select' as const,
+        name: 'Thought level',
+        currentValue,
+        options: ['high', 'xhigh'].map((value) => ({ name: value, value })),
+      });
+      const v1Options = (level: string) => [{ id: 'thought_level', ...option(level) }];
+      const v2Options = (level: string) => [{ configId: 'thought_level', ...option(level) }];
+      const first = {
+        sessionId,
+        update: { sessionUpdate: 'available_commands_update' as const, availableCommands: [] },
+      };
+      const agent =
+        version === 1
+          ? v1
+              .agent({ name: 'test' })
+              .onRequest(v1.methods.agent.initialize, async () => ({
+                protocolVersion: 1,
+                agentCapabilities: {},
+              }))
+              .onRequest(v1.methods.agent.session.new, async () => ({
+                sessionId,
+                configOptions: v1Options('high'),
+              }))
+              .onRequest(v1.methods.agent.session.setConfigOption, async ({ client }) => {
+                await client.notify(v1.methods.client.session.update, first);
+                await client.notify(v1.methods.client.session.update, {
+                  sessionId,
+                  update: {
+                    sessionUpdate: 'config_option_update',
+                    configOptions: v1Options('high'),
+                  },
+                });
+                return { configOptions: v1Options('xhigh') };
+              })
+          : v2
+              .agent({ name: 'test' })
+              .onRequest(v2.methods.agent.initialize, async () => ({
+                protocolVersion: 2,
+                info: { name: 'test', version: '2' },
+                capabilities: { session: {} },
+              }))
+              .onRequest(v2.methods.agent.session.new, async () => ({
+                sessionId,
+                configOptions: v2Options('high'),
+              }))
+              .onRequest(v2.methods.agent.session.setConfigOption, async ({ client }) => {
+                await client.notify(v2.methods.client.session.update, first);
+                await client.notify(v2.methods.client.session.update, {
+                  sessionId,
+                  update: {
+                    sessionUpdate: 'config_option_update',
+                    configOptions: v2Options('high'),
+                  },
+                });
+                return { configOptions: v2Options('xhigh') };
+              });
+      const delivered = createDeferred();
+      await withTestClient<v1.AgentConnection | v2.AgentConnection>(
+        agent,
+        {
+          sessionId: 'test-queued' as SessionId,
+          onUpdateMessage: (msg) => {
+            if (msg.update.sessionUpdate === 'config_option_update') delivered.resolve();
+          },
+        },
+        async ({ client, clientStream }) => {
+          await client.startSession(clientStream, '/workspace');
+          expect(client.getProtocolVersion()).toBe(version);
+          vi.spyOn(client['sessionRuntime'], 'awaitSteerBarrier').mockImplementationOnce(
+            () => new Promise<void>((resolve) => setImmediate(resolve))
+          );
+          await client.setSessionConfigOption(sessionId as ACPSessionId, 'thought_level', 'xhigh');
+          await delivered.promise;
+          expect(client.getConfigOptions()[0]?.currentValue).toBe('xhigh');
+        }
+      );
+    }
+  );
 
   it('downgrades to V1 in 1 RTT against v1.agent(), preserves V1 fs capabilities, and caches V1 for subsequent connects', async () => {
     const tempDir = await mkdtemp(path.join(os.tmpdir(), 'acp-v1-downgrade-'));
