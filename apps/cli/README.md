@@ -2,17 +2,29 @@
 
 [lody.ai](https://lody.ai)
 
-Orchestrate your coding agents, together:
+Orchestrate your coding agents, together. Install Lody on a machine with the official
+installer, which bundles Node.js, verifies its downloads with SHA-256, signs the machine in,
+starts the daemon with login/boot autostart, and (on macOS and Linux) lets Lody update it
+remotely:
 
-```
-npx lody start
+```sh
+# macOS / Linux
+curl -fsSL 'https://api.lody.ai/install.sh' | sh -s -- --channel 'stable'
 ```
 
-Install the CLI package:
+```powershell
+# Windows (PowerShell)
+& ([scriptblock]::Create((irm 'https://api.lody.ai/install.ps1'))) -Channel 'stable'
+```
 
-```
-npm install -g lody@next
-```
+**Add machine** in the app gives the same command with a one-time pairing token, so the
+machine needs no interactive sign-in. The commands come from
+`packages/components/src/lib/daemon-installation.ts`; the scripts are
+[`install.sh`](install.sh) and [`install.ps1`](install.ps1).
+
+The npm package remains an alternative (`npm install -g lody`, or `npx lody` for a one-off
+run). npm installs are upgraded only locally with `lody upgrade`, and npx runs cannot be
+upgraded by Lody.
 
 ## Agent session identity
 

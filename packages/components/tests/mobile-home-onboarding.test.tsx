@@ -9,6 +9,7 @@ import {
   MobileHomeScreen,
 } from '../src/components/mobile/mobile-home-screen';
 import { initI18n } from '../src/i18n';
+import { buildDaemonInstallCommands } from '../src/lib/daemon-installation';
 
 describe('mobile-home-onboarding', () => {
   describe('MobileHomeOnboarding first-run guide', () => {
@@ -60,8 +61,9 @@ describe('mobile-home-onboarding', () => {
       renderOnboarding({ labels: {} });
 
       const text = container?.textContent ?? '';
-      // The one-command path is the headline: a copyable `lody daemon start`.
-      expect(text).toContain('npx lody daemon start');
+      // The one-command path is the headline: the official installer, never npx.
+      expect(text).toContain(buildDaemonInstallCommands().command);
+      expect(text).not.toContain('npx');
       // The "what happens next" preview keeps the three follow-up steps.
       expect(container?.querySelectorAll('ol li')).toHaveLength(3);
       // The phone never links out to the download page — the desktop path
@@ -83,7 +85,7 @@ describe('mobile-home-onboarding', () => {
       click(button!);
       await settleMicrotasks();
 
-      expect(writeText).toHaveBeenCalledWith('npx lody daemon start');
+      expect(writeText).toHaveBeenCalledWith(buildDaemonInstallCommands().command);
       // The icon swaps Copy → Check; there is no "Copied" text label.
       const copied = container?.querySelector('button[data-copied="true"]');
       expect(copied).not.toBeNull();
