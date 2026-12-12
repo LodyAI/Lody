@@ -2,11 +2,14 @@ import { setTimeout as pause } from 'node:timers/promises';
 import { Data, Effect, Result } from 'effect';
 import {
   boundRemoteMachineReportedText,
+  RemoteMachinePairingDescriptionSchema,
   RemoteMachineStatusV2Schema,
   remoteMachineClaimMacV1,
+  removeDisplayControls,
   remoteMachineSummaryV2,
   verifyRemoteMachineCommandV2,
   type RemoteMachineCommandV2,
+  type RemoteMachinePairingDescription,
   type RemoteMachineReported,
   type RemoteMachineStatusV2,
 } from '@lody/shared/e2ee-remote-pairing';
@@ -151,6 +154,40 @@ export async function decodeRemoteMachineOffer(encoded: string): Promise<RemoteM
   const offer = await Effect.runPromise(verifyRemoteMachineCommandV2(input));
   if (!offer) throw new FatalPairingError({ code: 'e2ee_pairing_invalid_command' });
   return offer;
+}
+
+const DESCRIBE_TIMEOUT_MS = 15_000;
+/**
+ * Asks the Lody service, with the command's own session and one-time token, which account
+ * and workspace the command will join, with names made safe to print. `null` when the answer cannot be confirmed (an older
+ * service, a network failure, or a reply for another session); the caller says so instead.
+ */
+export async function describeRemoteMachineCommand(
+  offer: Pick<RemoteMachineCommandV2, 'workspaceId' | 'pairingSessionId' | 'token'>,
+  describe: (originalBody: string, signal: AbortSignal) => Promise<unknown>,
+  signal: AbortSignal
+): Promise<RemoteMachinePairingDescription | null> {
+  const body = JSON.stringify({
+    workspaceId: offer.workspaceId,
+    pairingSessionId: offer.pairingSessionId,
+    token: offer.token,
+  });
+  try {
+    const reply = RemoteMachinePairingDescriptionSchema.safeParse(
+      await describe(body, AbortSignal.any([signal, AbortSignal.timeout(DESCRIBE_TIMEOUT_MS)]))
+    );
+    if (!reply.success || reply.data.pairingSessionId !== offer.pairingSessionId) return null;
+    const printable = (value: string | null) =>
+      (value && removeDisplayControls(value).trim()) || null;
+    return {
+      ...reply.data,
+      accountEmail: printable(reply.data.accountEmail),
+      workspaceName: printable(reply.data.workspaceName),
+    };
+  } catch {
+    signal.throwIfAborted();
+    return null;
+  }
 }
 
 /** What this machine says about itself to the approving device, bounded for the relay.
