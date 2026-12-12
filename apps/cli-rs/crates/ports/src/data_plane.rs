@@ -456,7 +456,59 @@ pub struct ScheduleProposalOutcome {
     pub status: String,
 }
 
+/// Public schedule catalog metadata. Message bodies are only returned by show.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduleSummary {
+    pub schedule_id: String,
+    pub title: String,
+    pub owner_id: UserId,
+    pub machine_id: MachineId,
+    pub enabled: bool,
+    pub activation_id: String,
+    pub active_from: i64,
+    pub trigger: Value,
+    pub destination: ScheduleDestination,
+    pub agent_config_id: String,
+    pub definition_fingerprint: String,
+    pub elevated_permissions: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scheduled_message: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_key: Option<String>,
+}
+
+/// A page of catalog rows with the total number of matches before pagination.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduleListResult<T = ScheduleSummary> {
+    pub schedules: Vec<T>,
+    pub matched: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_offset: Option<usize>,
+}
+
 pub trait ScheduleRepoPort: Send + Sync {
+    /// Returns public registry rows filtered by title without exposing message content.
+    fn list_schedule_page(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _query: Option<&str>,
+        _limit: usize,
+        _offset: usize,
+    ) -> PortResult<ScheduleListResult> {
+        Err(PortError::new(
+            PortErrorKind::Unavailable,
+            "schedule catalog unavailable",
+        ))
+    }
+
     fn list_schedules(
         &self,
         workspace_id: &WorkspaceId,

@@ -24,8 +24,8 @@ use crate::loro_workdir::{prepare_loro_turn_start, release_loro_worktree_lease};
 use crate::mcp_mounts::{external_mcp_digest, resolve_external_mcp};
 use crate::session_history_sink::{
     DiffCaptureScopeFallback, DrainAllPermMeta as _, LoroHistorySink, PendingPermMeta,
-    PermissionPromptInput, RoostMutatedCallback, STREAM_FLUSH_BYTES, SessionHistorySink,
-    active_turn_id, cancel_pending_permission_sink, finish_loro_simple_failure,
+    PermissionOwner, PermissionPromptInput, RoostMutatedCallback, STREAM_FLUSH_BYTES,
+    SessionHistorySink, active_turn_id, cancel_pending_permission_sink, finish_loro_simple_failure,
     flush_text_thought_buffers, publish_running_presence_sink,
     reconcile_loro_session_startup_processing, settle_gen_or,
 };
@@ -770,7 +770,7 @@ impl LoroSessionRunner {
         workspace_id: &WorkspaceId,
         session_id: &str,
         decision: &PermissionDecision,
-        stored: Option<(Generation, &str)>,
+        stored: Option<(&PermissionOwner, &str)>,
     ) -> bool {
         let targets = self.existing_targets(workspace_id, session_id);
         for (ws, slot) in targets {
@@ -784,11 +784,20 @@ impl LoroSessionRunner {
                 let Some(pending) = running.pending_permissions.get(&decision.request_id) else {
                     continue;
                 };
-                if let Some((generation, tool)) = stored
-                    && (generation != running.generation || tool != pending.tool_call_id)
+                let Some(meta) = guard.pending_perm_meta.get(&decision.request_id) else {
+                    continue;
+                };
+                if meta.owner.generation != running.generation
+                    || meta.tool_call_id != pending.tool_call_id
+                    || stored.is_some_and(|(owner, tool)| {
+                        owner != &meta.owner || tool != meta.tool_call_id
+                    })
                 {
                     continue;
                 }
+                let Some(perm_meta) = guard.pending_perm_meta.remove(&decision.request_id) else {
+                    continue;
+                };
                 let actions = self.step_locked(
                     &mut guard,
                     session_id,
@@ -804,7 +813,7 @@ impl LoroSessionRunner {
                     guard.is_roost,
                     guard.warm.as_ref().map(|w| Arc::clone(&w.port)),
                     active_turn_id(&guard.state).map(ToOwned::to_owned),
-                    guard.pending_perm_meta.remove(&decision.request_id),
+                    perm_meta,
                 )
             };
             let sink = self.history_sink_for(&ws, session_id, is_roost);
@@ -827,11 +836,11 @@ impl LoroSessionRunner {
                         let now_ms = self.deps.clock.now_epoch_ms().as_u64();
                         if forward_loro_permission_reply(
                             &sink,
-                            perm_meta.as_ref(),
+                            &perm_meta,
                             port.as_ref(),
                             &ws,
                             session_id,
-                            active_tid.as_deref().filter(|_| stored.is_none()),
+                            stored.is_none(),
                             request_id,
                             selected_option_id,
                             cancelled,
@@ -1130,7 +1139,7 @@ impl LoroSessionRunner {
     }
 
     async fn check_permission_replies(&self, workspace_id: &WorkspaceId, session_id: &str) {
-        let (turn_id, generation, is_roost) = {
+        let (owners, is_roost) = {
             let slots = self.slots.lock();
             let Some(slot) = slots.get(&(workspace_id.0.clone(), session_id.to_string())) else {
                 return;
@@ -1139,24 +1148,29 @@ impl LoroSessionRunner {
             let SessionPhase::Running(running) = &guard.state.phase else {
                 return;
             };
-            if running.pending_permissions.is_empty() {
+            let owners: BTreeSet<_> = running
+                .pending_permissions
+                .keys()
+                .filter_map(|request_id| guard.pending_perm_meta.get(request_id))
+                .filter(|meta| meta.owner.generation == running.generation)
+                .map(|meta| meta.owner.clone())
+                .collect();
+            if owners.is_empty() {
                 return;
             }
-            (
-                running.invocation.turn_id.clone(),
-                running.generation,
-                guard.is_roost,
-            )
+            (owners, guard.is_roost)
         };
         let sink = self.history_sink_for(workspace_id, session_id, is_roost);
-        for (tool, decision) in sink.permission_replies(&turn_id).await {
-            self.apply_permission_reply(
-                workspace_id,
-                session_id,
-                &decision,
-                Some((generation, &tool)),
-            )
-            .await;
+        for owner in owners {
+            for (tool, decision) in sink.permission_replies(&owner).await {
+                self.apply_permission_reply(
+                    workspace_id,
+                    session_id,
+                    &decision,
+                    Some((&owner, &tool)),
+                )
+                .await;
+            }
         }
     }
 
@@ -2778,36 +2792,47 @@ impl LoroSessionRunner {
         });
         let now_ms = self.deps.clock.now_epoch_ms().as_u64();
         let auto_resolve_at_ms = extract_auto_resolve_at_ms(&options);
-        slot.lock().pending_perm_meta.insert(
-            request_id.clone(),
-            PendingPermMeta {
-                tool_call_id: tool_call_id.clone(),
-                options: options.clone(),
-            },
-        );
-        let actions = self.step_slot(
-            slot,
-            session_id,
-            KernelEvent::AgentRequestedPermission {
-                generation,
-                request_id,
-                tool_call_id,
-                requested_at_ms: now_ms,
-                auto_resolve_at_ms,
-            },
-            "permission_requested",
-        );
+        let actions = {
+            let mut guard = slot.lock();
+            if !matches!(&guard.state.phase, SessionPhase::Running(running) if running.generation == generation)
+            {
+                return;
+            }
+            guard.pending_perm_meta.insert(
+                request_id.clone(),
+                PendingPermMeta {
+                    owner: PermissionOwner {
+                        generation,
+                        user_turn_id: turn_id.to_owned(),
+                        assistant_id: assistant_id.to_owned(),
+                    },
+                    tool_call_id: tool_call_id.clone(),
+                    options: options.clone(),
+                },
+            );
+            self.step_locked(
+                &mut guard,
+                session_id,
+                KernelEvent::AgentRequestedPermission {
+                    generation,
+                    request_id,
+                    tool_call_id,
+                    requested_at_ms: now_ms,
+                    auto_resolve_at_ms,
+                },
+                "permission_requested",
+            )
+        };
         let port_opt = slot.lock().warm.as_ref().map(|w| Arc::clone(&w.port));
         for action in actions {
             match action {
                 KernelAction::PublishPermissionPrompt {
-                    turn_id: tid,
                     request_id: req_id,
                     tool_call_id: tcid,
                     ..
                 } => {
                     sink.publish_permission_prompt(
-                        &tid,
+                        turn_id,
                         assistant_id,
                         PermissionPromptInput {
                             request_id: req_id,

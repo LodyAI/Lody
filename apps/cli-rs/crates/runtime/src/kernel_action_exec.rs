@@ -363,11 +363,11 @@ pub(crate) fn compute_pending_exit(slot: &Arc<Mutex<SessionSlot>>) -> LoroPendin
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn forward_loro_permission_reply(
     sink: &LoroHistorySink,
-    perm_meta: Option<&PendingPermMeta>,
+    perm_meta: &PendingPermMeta,
     port: Option<&Arc<dyn AcpSessionPort>>,
     ws: &WorkspaceId,
     session_id: &str,
-    persist_to_turn: Option<&str>,
+    persist: bool,
     request_id: String,
     selected_option_id: Option<String>,
     cancelled: bool,
@@ -375,14 +375,13 @@ pub(crate) async fn forward_loro_permission_reply(
     now_ms: u64,
 ) -> bool {
     // A history reply is already durable. Replacing it would erase client metadata.
-    if let Some(tid) = persist_to_turn {
-        let assistant_id = format!("assistant-{tid}");
+    if persist {
         sink.resolve_permission_outcome(
-            tid,
-            &assistant_id,
+            &perm_meta.owner.user_turn_id,
+            &perm_meta.owner.assistant_id,
             &request_id,
-            perm_meta.map(|m| m.tool_call_id.as_str()),
-            perm_meta.map_or(&[][..], |m| m.options.as_slice()),
+            Some(&perm_meta.tool_call_id),
+            &perm_meta.options,
             selected_option_id.as_deref(),
             cancelled,
             now_ms,
@@ -1181,6 +1180,12 @@ pub(crate) async fn cancel_pending_permissions_for_settling(
 ) {
     let now_ms = clock.now_epoch_ms().as_u64();
     for (req_id, meta) in pending_perms {
+        let (turn_id, assistant_id) = meta.as_ref().map_or((turn_id, assistant_id), |meta| {
+            (
+                meta.owner.user_turn_id.as_str(),
+                meta.owner.assistant_id.as_str(),
+            )
+        });
         sink.resolve_permission_outcome(
             turn_id,
             assistant_id,

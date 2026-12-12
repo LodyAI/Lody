@@ -1903,6 +1903,32 @@ fn ts_published_disabled_schedules_persist_and_read_with_rust_records_without_re
         "disabled/import-fenced schedules must remain disabled"
     );
 
+    // Public list pages count all matching titles, without exposing or searching prompt text.
+    let first = repo.list_schedule_page(&ws, Some("ts "), 2, 0).unwrap();
+    assert_eq!(first.matched, 3);
+    assert_eq!(first.next_offset, Some(2));
+    assert_eq!(first.schedules.len(), 2);
+    assert_eq!(serde_json::to_value(&first.schedules[0]).unwrap(), cron_row);
+    assert!(!first.schedules[1].enabled);
+    let last = repo.list_schedule_page(&ws, Some("TS "), 2, 2).unwrap();
+    assert_eq!(
+        serde_json::to_value(last).unwrap(),
+        json!({"matched": 3, "schedules": [msg_row]})
+    );
+    let local = repo.list_schedule_page(&ws, Some("Rust"), 10, 0).unwrap();
+    assert_eq!(local.matched, 1);
+    assert!(
+        !serde_json::to_string(&local)
+            .unwrap()
+            .contains("Rust prompt")
+    );
+    assert_eq!(
+        repo.list_schedule_page(&ws, Some("Line two"), 30, 0)
+            .unwrap()
+            .matched,
+        0
+    );
+
     let filtered_msg = repo.list_schedules(&ws, Some("Line two"), 30, 0).unwrap();
     assert_eq!(filtered_msg.len(), 1);
     assert_eq!(filtered_msg[0].schedule_id, "sched_ts_msg");

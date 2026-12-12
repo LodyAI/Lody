@@ -1273,9 +1273,20 @@ impl DaemonRuntime {
                 if let Some(handle) = self.session_handle(&workspace_id, &session_id) {
                     handle.reply_permission(decision).await?;
                 } else if let Some(runner) = &self.loro_runner {
-                    runner
+                    if !runner
                         .reply_permission(&workspace_id, &session_id.0, &decision)
-                        .await;
+                        .await
+                    {
+                        return Err(PortError::new(
+                            PortErrorKind::Conflict,
+                            "permission request is no longer pending or could not be delivered",
+                        ));
+                    }
+                } else {
+                    return Err(PortError::new(
+                        PortErrorKind::NotFound,
+                        "session not active",
+                    ));
                 }
                 Ok(AppResponse::PermissionReplied {
                     session_id,
@@ -1851,13 +1862,13 @@ impl DaemonRuntime {
                 let _author = self
                     .authorize_schedule_caller(caller, &workspace_id, invoking_session_id.as_ref())
                     .await?;
-                let schedules = self.deps.schedule_repo.list_schedules(
+                let result = self.deps.schedule_repo.list_schedule_page(
                     &workspace_id,
                     filter_query.as_deref(),
                     limit,
                     offset,
                 )?;
-                Ok(AppResponse::SchedulesListed { schedules })
+                Ok(AppResponse::SchedulesListed { result })
             }
             AppQuery::GetSchedule {
                 workspace_id,
@@ -2440,13 +2451,13 @@ impl DaemonRuntime {
                         "Schedule commands require a verified user identity",
                     )
                 })?;
-                let schedules = self.deps.schedule_repo.list_schedules(
+                let result = self.deps.schedule_repo.list_schedule_page(
                     &workspace_id,
                     filter_query.as_deref(),
                     limit,
                     offset,
                 )?;
-                Ok(AppResponse::SchedulesListed { schedules })
+                Ok(AppResponse::SchedulesListed { result })
             }
             AppQuery::GetSchedule {
                 workspace_id,

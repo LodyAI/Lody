@@ -120,12 +120,26 @@ impl<'a> Admission<'a> {
     }
 }
 
+/// An RPC can finish before its user row arrives. Once the next turn
+/// advances lastHandledUserMsgId, only the linked assistant still proves the
+/// input ran. This says nothing about success or a separate continuation.
+fn completed_input_ids(history: &[Value]) -> impl Iterator<Item = &str> {
+    history
+        .iter()
+        .filter(|row| {
+            row["role"] == "assistant"
+                && (row["finished"].as_bool() == Some(true) || row["endedAt"].is_number())
+        })
+        .filter_map(|row| row["userTurnId"].as_str())
+}
+
 pub(super) fn dispatchable_history_inputs(
     history: &[Value],
     meta: &Value,
     workspace_id: &str,
 ) -> Vec<LoroPendingUserTurn> {
     let gate = Admission::new(meta, workspace_id);
+    let completed: HashSet<_> = completed_input_ids(history).collect();
     let last_positions: HashMap<_, _> = history
         .iter()
         .enumerate()
@@ -136,7 +150,7 @@ pub(super) fn dispatchable_history_inputs(
         let Some(turn_id) = entry["id"].as_str() else {
             continue;
         };
-        if last_positions.get(turn_id) != Some(&position) {
+        if last_positions.get(turn_id) != Some(&position) || completed.contains(turn_id) {
             continue;
         }
         let Some(status) = gate.ready_status(entry, turn_id) else {
@@ -259,6 +273,9 @@ pub(crate) fn rpc_turn_state(
         return Ok(RpcTurnState::Retired);
     }
     let history = read_history(hub, workspace_id, session_id, &meta)?;
+    if completed_input_ids(&history).any(|completed| completed == id) {
+        return Ok(RpcTurnState::Retired);
+    }
     let Some(entry) = history
         .iter()
         .rev()

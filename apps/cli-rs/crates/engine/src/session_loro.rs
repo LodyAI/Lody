@@ -2047,6 +2047,93 @@ mod tests {
     }
 
     #[test]
+    fn a_completed_rpc_turn_cannot_replay_after_a_newer_turn_and_late_history() {
+        use lody_ports::RpcTurnState;
+        for is_roost in [false, true] {
+            let hub = LoroEngineHub::in_memory(MachineId("machine".into()));
+            let ws = WorkspaceId("workspace".into());
+            let sid = "late-rpc";
+            let backend = if is_roost { "roost" } else { "loro" };
+            write_session_meta_entry(
+                &hub,
+                &ws,
+                sid,
+                true,
+                &BTreeMap::from([("historyBackend".into(), json!(backend))]),
+            )
+            .expect("create session");
+            let apply = |op| {
+                mutate_loro_session_doc(&hub, &ws, sid, is_roost, &op).expect("store turn");
+            };
+            let state = || rpc_turn_state(&hub, &ws, sid, "x").expect("check RPC");
+            assert_eq!(state(), RpcTurnState::AwaitingHistory);
+            for id in ["x", "y"] {
+                let assistant_id = format!("reply-{id}");
+                apply(LoroSessionDocMutation::EnsureAssistantTurn {
+                    assistant_id: assistant_id.clone(),
+                    user_turn_id: id.into(),
+                    timestamp: "2026-01-01T00:00:00Z".into(),
+                    started_at: 10,
+                    model_info: None,
+                });
+                apply(LoroSessionDocMutation::FinishAssistantTurn {
+                    assistant_id,
+                    ended_at: 20,
+                    error_text: None,
+                });
+                // No user entry yet. The status write cannot attach to any row.
+                apply(LoroSessionDocMutation::SetUserTurnStatus {
+                    turn_id: id.into(),
+                    status: "handled".into(),
+                    mark_read: true,
+                });
+                update_loro_session_meta_fields(
+                    &hub,
+                    &ws,
+                    sid,
+                    &BTreeMap::from([("lastHandledUserMsgId".into(), json!(id))]),
+                )
+                .expect("advance receipt");
+            }
+            let before_sync = state();
+            let late = json!({"id":"x","role":"user","status":"pending","inputConfig":{"prompt":"run once"}});
+            if is_roost {
+                roost_append_raw_entry(&hub, &ws, sid, &late).expect("sync user input");
+            } else {
+                let (room, doc) = load_session_doc(&hub, &ws, sid).expect("open session");
+                let before = doc.oplog_vv();
+                doc.get_list("history")
+                    .push(json_to_loro_value(&late))
+                    .expect("sync user input");
+                commit_session_doc_delta(&hub, &ws, &room, &doc, &before).expect("commit");
+            }
+            let turns = read_pending_loro_session_turns(&hub, &ws, sid).expect("scan history");
+            assert!(turns.is_empty(), "{backend} replayed a completed RPC");
+            assert_eq!(state(), RpcTurnState::Retired);
+            assert_eq!(before_sync, RpcTurnState::Retired);
+        }
+    }
+
+    #[test]
+    fn only_a_completed_assistant_retires_its_exact_input_and_not_a_continuation() {
+        let history = [
+            json!({"role":"assistant","id":"a","userTurnId":"old","finished":true}),
+            json!({"role":"user","id":"old","status":"seen"}),
+            json!({"role":"user","id":"other","status":"pending"}),
+            json!({"role":"assistant","id":"b","userTurnId":"other","endedAt":0}),
+            json!({"role":"assistant","id":"c","userTurnId":"live","finished":false}),
+            json!({"role":"user","id":"live","status":"pending","finished":true}),
+            json!({"role":"user","id":"lody-continue-old","status":"pending","finished":true}),
+        ];
+        let turns =
+            dispatchable_history_inputs(&history, &json!({"processingUserMsgId":"live"}), "ws");
+        assert_eq!(
+            turns.iter().map(|t| t.turn_id.as_str()).collect::<Vec<_>>(),
+            ["live", "lody-continue-old"]
+        );
+    }
+
+    #[test]
     fn pending_turns_preserve_only_their_own_mcp_selection() {
         let turns = dispatchable_history_inputs(
             &[

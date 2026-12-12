@@ -932,8 +932,8 @@ async fn execute_tool_call(
                     offset,
                 };
                 return match tokio::task::spawn_blocking(move || service.query(&caller, q)).await {
-                    Ok(Ok(AppResponse::SchedulesListed { schedules })) => {
-                        mcp_tool_result(&json!({ "schedules": schedules }), false)
+                    Ok(Ok(AppResponse::SchedulesListed { result })) => {
+                        mcp_tool_result(&json!(result), false)
                     }
                     Ok(Ok(_)) => mcp_tool_result(&json!({ "error": "unexpected response" }), true),
                     Ok(Err(err)) => mcp_tool_result(
