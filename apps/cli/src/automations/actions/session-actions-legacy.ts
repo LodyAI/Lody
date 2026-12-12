@@ -25,6 +25,7 @@ import type { Lody } from '@/lib/lody';
 import type { SessionDocument } from '@/lib/loro/doc';
 import type { AuthContext } from '@/lib/command-runtime';
 import type { WorkspaceSummary } from '@/lib/workspace';
+import { supportsNativeCompact } from '@/session/automation-observations';
 import { createSessionBackend } from '@/session/session-backend';
 import { readMergedAgentConfigById } from '@/lib/agent-config-machine-flock';
 import {
@@ -218,11 +219,7 @@ export class AutomationSessionActionsLegacy {
       this.options.auth.machineId,
       meta.agentConfigId
     );
-    if (
-      !capability?.availableCommands?.some(
-        (command) => command.name.replace(/^\//, '') === 'compact'
-      )
-    )
+    if (!supportsNativeCompact(capability?.availableCommands))
       return { state: 'blocked', reason: 'native_compact_unavailable' };
     const original = await backend.readTurn(compact.idleTurnId);
     if (original.state !== 'ready')
