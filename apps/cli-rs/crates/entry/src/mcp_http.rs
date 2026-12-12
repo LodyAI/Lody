@@ -1388,6 +1388,13 @@ pub async fn dispatch_automation_command(
                     "program length out of bounds",
                 ));
             }
+            let key = match obj.get("key") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) if !s.is_empty() && s.len() <= 128 => Some(s.clone()),
+                Some(_) => {
+                    return Err(PortError::new(PortErrorKind::InvalidInput, "Invalid key"));
+                }
+            };
             let reason = match obj.get("reason") {
                 None | Some(Value::Null) => None,
                 Some(Value::String(s)) if s.len() <= 2_000 => Some(s.clone()),
@@ -1434,6 +1441,7 @@ pub async fn dispatch_automation_command(
                 target_session_id: target_sid,
                 registration: AutomationRegistrationInput {
                     program: program.to_string(),
+                    key,
                     reason,
                     interval_ms,
                     expires_at,

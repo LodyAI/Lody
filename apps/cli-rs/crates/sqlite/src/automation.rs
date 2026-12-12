@@ -134,6 +134,9 @@ CREATE INDEX IF NOT EXISTS receipts_event ON receipts(event_source, event_id);
 CREATE INDEX IF NOT EXISTS receipts_capacity ON receipts(event_type, policy, state);
 CREATE INDEX IF NOT EXISTS receipts_owner ON receipts(owner_user_id);
 CREATE INDEX IF NOT EXISTS waits_due_at ON waits(state, due_at);
+CREATE INDEX IF NOT EXISTS waits_slot ON waits(session_id, slot_key, state);
+CREATE INDEX IF NOT EXISTS waits_terminal ON waits(updated_at)
+  WHERE state IN ('cancelled','expired','failed','superseded');
 CREATE INDEX IF NOT EXISTS waits_owner ON waits(owner_user_id, session_id);
 CREATE INDEX IF NOT EXISTS waits_session ON waits(session_id);
 CREATE INDEX IF NOT EXISTS waits_run ON waits(state, run_pending);
@@ -163,23 +166,6 @@ pub fn automation_identity_json(parts: &[Value]) -> String {
 
 pub fn automation_workspace_storage_key(machine_id: &str, workspace_id: &str) -> String {
     automation_identity_json(&[json!(machine_id), json!(workspace_id)])
-}
-
-fn deterministic_uuid_v8(parts: &[Value]) -> String {
-    let digest = automation_identity_json(parts);
-    let mut chars: Vec<char> = digest.chars().take(32).collect();
-    chars[12] = '8';
-    let variant = chars[16].to_digit(16).unwrap_or(0);
-    chars[16] = char::from_digit((variant & 0x3) | 0x8, 16).unwrap_or('8');
-    let hex: String = chars.into_iter().collect();
-    format!(
-        "{}-{}-{}-{}-{}",
-        &hex[0..8],
-        &hex[8..12],
-        &hex[12..16],
-        &hex[16..20],
-        &hex[20..32]
-    )
 }
 
 fn ensure_private_dir(dir: &Path) -> PortResult<()> {
@@ -615,7 +601,11 @@ fn wait_run_pending(wait: &AutomationWaitRecord) -> i64 {
 fn write_wait_tx(tx: &Transaction<'_>, wait: &AutomationWaitRecord) -> PortResult<()> {
     let payload = serde_json::to_string(wait)
         .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-    let slot_key: Option<&str> = if wait.run.is_some() { None } else { Some("") };
+    let slot_key: Option<&str> = if wait.run.is_some() {
+        None
+    } else {
+        Some(wait.key.as_deref().unwrap_or(""))
+    };
     tx.execute(
         "INSERT OR REPLACE INTO waits
          (id, state, next_check_at, payload, session_id, owner_user_id, invocation_id, slot_key, created_at, updated_at, due_at, run_pending)
@@ -675,7 +665,8 @@ fn write_receipt_tx(tx: &Transaction<'_>, receipt: &AutomationReceiptRecord) -> 
     let scope_session_id = receipt
         .rule
         .pointer("/scope/sessionId")
-        .and_then(Value::as_str);
+        .and_then(Value::as_str)
+        .or_else(|| receipt.session_id.as_ref().map(|s| s.0.as_str()));
     let owner_user_id = receipt.rule.get("ownerUserId").and_then(Value::as_str);
     let rule_id = receipt.rule.get("id").and_then(Value::as_str);
     let action_kind = receipt
@@ -685,7 +676,12 @@ fn write_receipt_tx(tx: &Transaction<'_>, receipt: &AutomationReceiptRecord) -> 
     let event_type = receipt.event.get("type").and_then(Value::as_str);
     let event_source = receipt.event.get("source").and_then(Value::as_str);
     let event_id = receipt.event.get("id").and_then(Value::as_str);
-    let correlation_key = receipt.intent.get("correlationKey").and_then(Value::as_str);
+    let correlation_key = receipt
+        .event
+        .pointer("/correlationId")
+        .and_then(Value::as_str)
+        .or_else(|| receipt.intent.get("correlationKey").and_then(Value::as_str))
+        .or(Some(receipt.delivery_id.as_str()));
     let policy = receipt
         .rule
         .pointer("/handler/policy")
@@ -722,6 +718,60 @@ fn write_receipt_tx(tx: &Transaction<'_>, receipt: &AutomationReceiptRecord) -> 
         ],
     )
     .map_err(map_sql_err)?;
+    Ok(())
+}
+
+fn disable_rule_by_id_tx(tx: &Transaction<'_>, rule_id: &str, now_ms: i64) -> PortResult<()> {
+    let raw: Option<String> = tx
+        .query_row(
+            "SELECT payload FROM rules WHERE id = ?1",
+            params![rule_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(map_sql_err)?;
+    let Some(raw) = raw else {
+        return Ok(());
+    };
+    let Ok(mut doc) = serde_json::from_str::<Value>(&raw) else {
+        return Ok(());
+    };
+    if doc.get("enabled").and_then(Value::as_bool) != Some(true) {
+        return Ok(());
+    }
+    if let Some(obj) = doc.as_object_mut() {
+        let rev = obj.get("revision").and_then(Value::as_u64).unwrap_or(0);
+        obj.insert("revision".to_string(), json!(rev.saturating_add(1)));
+        obj.insert("enabled".to_string(), json!(false));
+        obj.insert("updatedAt".to_string(), json!(now_ms));
+    }
+    tx.execute(
+        "INSERT OR REPLACE INTO rules (id, payload) VALUES (?1, ?2)",
+        params![rule_id, doc.to_string()],
+    )
+    .map_err(map_sql_err)?;
+    Ok(())
+}
+
+fn disable_condition_rule_tx(
+    tx: &Transaction<'_>,
+    receipt: &AutomationReceiptRecord,
+    now_ms: i64,
+) -> PortResult<()> {
+    let Some(rule_id) = receipt.rule.get("id").and_then(Value::as_str) else {
+        return Ok(());
+    };
+    let wait_exists: Option<i32> = tx
+        .query_row(
+            "SELECT 1 FROM waits WHERE id = ?1 LIMIT 1",
+            params![rule_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(map_sql_err)?;
+    if wait_exists.is_some() {
+        disable_rule_by_id_tx(tx, rule_id, now_ms)?;
+    }
     Ok(())
 }
 
@@ -819,6 +869,12 @@ impl AutomationStorePort for SqliteAutomationStore {
         input: &AutomationRegistrationInput,
         now_ms: i64,
     ) -> PortResult<AutomationWaitRecord> {
+        if let Some(ref k) = input.key
+            && (k.is_empty() || k.len() > 128)
+        {
+            return Err(PortError::new(PortErrorKind::InvalidInput, "Invalid key"));
+        }
+        let slot_key = input.key.as_deref().unwrap_or("");
         let conn_arc = self.connection_for(scope)?;
         let mut conn = conn_arc.lock();
         let tx = conn
@@ -841,38 +897,108 @@ impl AutomationStorePort for SqliteAutomationStore {
         for raw in existing_payloads {
             let candidate: AutomationWaitRecord = serde_json::from_str(&raw)
                 .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-            if !matches!(
-                candidate.state,
-                AutomationWaitState::Waiting
-                    | AutomationWaitState::Checking
-                    | AutomationWaitState::Matched
-            ) {
-                continue;
-            }
-            let receipt_terminal = if let Some(inv_id) = &candidate.invocation_id {
-                let rcpt_state: Option<String> = tx
-                    .query_row(
-                        "SELECT state FROM receipts WHERE id = ?1",
-                        params![inv_id],
-                        |r| r.get(0),
-                    )
-                    .optional()
-                    .map_err(map_sql_err)?;
-                rcpt_state
-                    .as_deref()
-                    .and_then(AutomationReceiptState::from_wire_str)
-                    .is_some_and(AutomationReceiptState::is_terminal)
-            } else {
-                false
+            let live_match = match candidate.state {
+                AutomationWaitState::Waiting | AutomationWaitState::Checking => true,
+                AutomationWaitState::Matched => {
+                    if let Some(inv_id) = &candidate.invocation_id {
+                        let rcpt_state: Option<String> = tx
+                            .query_row(
+                                "SELECT state FROM receipts WHERE id = ?1",
+                                params![inv_id],
+                                |r| r.get(0),
+                            )
+                            .optional()
+                            .map_err(map_sql_err)?;
+                        !rcpt_state
+                            .as_deref()
+                            .and_then(AutomationReceiptState::from_wire_str)
+                            .is_some_and(AutomationReceiptState::is_terminal)
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
             };
-            if !receipt_terminal
+            if live_match
                 && candidate.program.as_deref() == Some(input.program.as_str())
                 && candidate.interval_ms == normalized_interval
                 && candidate.expires_at == input.expires_at
                 && candidate.reason == input.reason
+                && candidate.key.as_deref().unwrap_or("") == slot_key
             {
                 return Ok(candidate);
             }
+        }
+
+        // Slot supersession: at most one unfinished wait (or live continuation) per slot.
+        let slot_priors: Vec<String> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT payload FROM waits
+                     WHERE session_id = ?1 AND owner_user_id = ?2 AND slot_key = ?3
+                       AND state IN ('waiting', 'checking', 'matched', 'failed')
+                     ORDER BY created_at ASC, id ASC",
+                )
+                .map_err(map_sql_err)?;
+            let rows = stmt
+                .query_map(params![&session_id.0, &owner_user_id.0, slot_key], |r| {
+                    r.get(0)
+                })
+                .map_err(map_sql_err)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(map_sql_err)?
+        };
+        for raw in slot_priors {
+            let mut old: AutomationWaitRecord = serde_json::from_str(&raw)
+                .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+            let receipt_opt: Option<AutomationReceiptRecord> =
+                if let Some(inv_id) = &old.invocation_id {
+                    tx.query_row(
+                        "SELECT payload FROM receipts WHERE id = ?1",
+                        params![inv_id],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()
+                    .map_err(map_sql_err)?
+                    .map(|s| {
+                        serde_json::from_str::<AutomationReceiptRecord>(&s)
+                            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))
+                    })
+                    .transpose()?
+                } else {
+                    None
+                };
+            let receipt_live = receipt_opt.as_ref().is_some_and(|r| !r.state.is_terminal());
+            if matches!(
+                old.state,
+                AutomationWaitState::Matched | AutomationWaitState::Failed
+            ) && !receipt_live
+            {
+                continue;
+            }
+            if let Some(mut rcpt) = receipt_opt
+                && !rcpt.state.is_terminal()
+            {
+                rcpt.state = if matches!(
+                    rcpt.state,
+                    AutomationReceiptState::Submitting
+                        | AutomationReceiptState::Queued
+                        | AutomationReceiptState::Running
+                        | AutomationReceiptState::Unknown
+                ) {
+                    AutomationReceiptState::Cancelling
+                } else {
+                    AutomationReceiptState::Superseded
+                };
+                rcpt.reason = Some("guard:slot_superseded".to_string());
+                rcpt.updated_at = now_ms;
+                write_receipt_tx(&tx, &rcpt)?;
+                if rcpt.state.is_terminal() {
+                    disable_condition_rule_tx(&tx, &rcpt, now_ms)?;
+                }
+            }
+            old.state = AutomationWaitState::Superseded;
+            old.updated_at = now_ms;
+            write_wait_tx(&tx, &old)?;
         }
 
         let id = Self::allocate_wait_id(&tx, scope, session_id, now_ms)?;
@@ -882,8 +1008,10 @@ impl AutomationStorePort for SqliteAutomationStore {
             workspace_id: scope.workspace_id.clone(),
             owner_user_id: owner_user_id.clone(),
             owner_machine_id: scope.machine_id.clone(),
+            key: input.key.clone(),
             program: Some(input.program.clone()),
             run: None,
+            causal: None,
             reason: input.reason.clone(),
             interval_ms: normalized_interval,
             expires_at: input.expires_at,
@@ -965,6 +1093,7 @@ impl AutomationStorePort for SqliteAutomationStore {
             workspace_id: scope.workspace_id.clone(),
             owner_user_id: owner_user_id.clone(),
             owner_machine_id: scope.machine_id.clone(),
+            key: None,
             program: None,
             run: Some(lody_ports::AutomationManagedRun {
                 command: input.command.clone(),
@@ -976,6 +1105,7 @@ impl AutomationStorePort for SqliteAutomationStore {
                 pid: None,
                 exit: None,
             }),
+            causal: None,
             reason: Some(input.reason.clone().unwrap_or(default_reason)),
             interval_ms: 60_000,
             expires_at: None,
@@ -1335,32 +1465,56 @@ impl AutomationStorePort for SqliteAutomationStore {
             return Ok(None);
         }
 
-        let rule_id = automation_identity_json(&[json!("condition-rule"), json!(&wait.id)]);
-        let event_id = automation_identity_json(&[json!("condition-event"), json!(&wait.id)]);
-        let delivery_id = automation_identity_json(&[json!("condition-delivery"), json!(&wait.id)]);
-        let receipt_id = automation_identity_json(&[json!("condition-receipt"), json!(&wait.id)]);
-        let turn_id = deterministic_uuid_v8(&[
-            json!("lody.automation.v1"),
-            json!("turn"),
-            json!(&receipt_id),
-        ]);
+        let rule_id = wait.id.clone();
+        let event_id = wait.id.clone();
+        let event_source = format!("automation/{}", wait.id);
+        let event_key = automation_identity_json(&[json!(&event_source), json!(&event_id)]);
+        let delivery_id = automation_identity_json(&[json!(&event_key), json!(&rule_id), json!(1)]);
+        let receipt_id = automation_identity_json(&[json!(&delivery_id), json!("resume")]);
+        let turn_id = automation_identity_json(&[json!(&receipt_id), json!("turn")]);
+        let activation_sequence: i64 = tx
+            .query_row("SELECT COALESCE(MAX(sequence), 0) FROM events", [], |r| {
+                r.get(0)
+            })
+            .map_err(map_sql_err)?;
+        let rule_name = wait
+            .reason
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(200).collect::<String>())
+            .unwrap_or_else(|| "Session condition".to_string());
+        let invocation_json = json!({
+            "target": {
+                "kind": "existing",
+                "sessionId": wait.session_id.0,
+                "onUnavailable": "blocked"
+            },
+            "input": {
+                "kind": "external_event",
+                "ref": wait.id
+            },
+            "ifBusy": "enqueue"
+        });
 
         let rule_json = json!({
             "id": rule_id,
             "revision": 1,
-            "name": format!("condition:{}", wait.id),
+            "name": rule_name,
             "ownerUserId": wait.owner_user_id.0,
             "ownerMachineId": wait.owner_machine_id.0,
+            "activationSequence": activation_sequence,
             "scope": {
                 "workspaceId": wait.workspace_id.0,
                 "sessionId": wait.session_id.0
             },
-            "selector": { "types": ["automation.condition.completed"] },
-            "enabled": false,
+            "selector": {
+                "types": ["automation.condition.completed", "automation.condition.failed"],
+                "sources": [event_source]
+            },
+            "enabled": true,
             "handler": {
-                "kind": "policy",
-                "policy": "condition-wait",
-                "options": { "waitId": wait.id }
+                "kind": "agent",
+                "invocation": invocation_json
             },
             "grants": {
                 "actions": ["agent.invoke"],
@@ -1369,6 +1523,12 @@ impl AutomationStorePort for SqliteAutomationStore {
                 "agentRoleIds": [],
                 "allowLinkedSession": false,
                 "allowCapacityAttempt": false
+            },
+            "budget": {
+                "maxActionsPerEvent": 1,
+                "maxInvocationsPerCorrelation": 1,
+                "maxPendingActions": 1,
+                "maxDepth": 1
             },
             "createdAt": wait.created_at,
             "updatedAt": completion.now_ms
@@ -1379,23 +1539,27 @@ impl AutomationStorePort for SqliteAutomationStore {
         )
         .map_err(map_sql_err)?;
 
+        let mut event_data = Map::new();
+        event_data.insert("resumeText".to_string(), json!(result.resume_text));
+        if let Some(ref payload_val) = result.payload {
+            event_data.insert("payload".to_string(), payload_val.clone());
+        }
         let event_json = json!({
             "id": event_id,
+            "source": event_source,
             "type": "automation.condition.completed",
-            "source": "automation.wait",
+            "version": 1,
             "subject": wait.id,
+            "observedAt": completion.now_ms,
             "scope": {
                 "workspaceId": wait.workspace_id.0,
                 "sessionId": wait.session_id.0
             },
-            "observedAt": completion.now_ms,
-            "data": {
-                "waitId": wait.id,
-                "resumeText": result.resume_text,
-                "payload": result.payload
-            }
+            "data": Value::Object(event_data),
+            "provenance": "callback",
+            "completeness": "observed",
+            "depth": 0
         });
-        let event_key = format!("automation.wait:{event_id}");
         tx.execute(
             "INSERT OR IGNORE INTO events
              (event_key, payload, type, source, subject, session_id, project_id, work_id, observed_at)
@@ -1404,7 +1568,7 @@ impl AutomationStorePort for SqliteAutomationStore {
                 event_key,
                 event_json.to_string(),
                 "automation.condition.completed",
-                "automation.wait",
+                &event_source,
                 &wait.id,
                 &wait.session_id.0,
                 completion.now_ms,
@@ -1414,7 +1578,7 @@ impl AutomationStorePort for SqliteAutomationStore {
 
         let delivery_json = json!({
             "id": delivery_id,
-            "state": "completed",
+            "state": "settled",
             "rule": rule_json,
             "event": event_json,
             "updatedAt": completion.now_ms
@@ -1422,13 +1586,14 @@ impl AutomationStorePort for SqliteAutomationStore {
         tx.execute(
             "INSERT OR REPLACE INTO deliveries
              (id, state, payload, rule_id, owner_user_id, scope_session_id, event_source, event_id, event_work_id, updated_at)
-             VALUES (?1, 'completed', ?2, ?3, ?4, ?5, 'automation.wait', ?6, NULL, ?7)",
+             VALUES (?1, 'settled', ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8)",
             params![
                 &delivery_id,
                 delivery_json.to_string(),
                 &rule_id,
                 &wait.owner_user_id.0,
                 &wait.session_id.0,
+                &event_source,
                 &event_id,
                 completion.now_ms,
             ],
@@ -1436,28 +1601,22 @@ impl AutomationStorePort for SqliteAutomationStore {
         .map_err(map_sql_err)?;
 
         let intent_json = json!({
-            "correlationKey": wait.id,
+            "key": "resume",
+            "condition": {
+                "kind": "automation.wait.ready",
+                "parameters": { "waitId": wait.id }
+            },
             "action": {
                 "kind": "agent.invoke",
-                "parameters": {
-                    "target": {
-                        "kind": "existing",
-                        "sessionId": wait.session_id.0,
-                        "onUnavailable": "blocked"
-                    },
-                    "input": {
-                        "kind": "condition_result",
-                        "resumeText": result.resume_text,
-                        "payload": result.payload
-                    },
-                    "ifBusy": "enqueue"
-                }
+                "parameters": invocation_json
             }
         });
 
         let receipt = AutomationReceiptRecord {
             id: receipt_id.clone(),
             delivery_id,
+            evidence: (!completion.evidence.is_empty()).then(|| completion.evidence.clone()),
+            causal: wait.causal.clone(),
             state: AutomationReceiptState::Accepted,
             reason: None,
             rule: rule_json,
@@ -1467,6 +1626,8 @@ impl AutomationStorePort for SqliteAutomationStore {
             turn_id: Some(TurnId(turn_id)),
             attempts: 0,
             retry_at: Some(0),
+            capacity_wake_revision: None,
+            prepared: None,
             created_at: completion.now_ms,
             updated_at: completion.now_ms,
         };
@@ -1563,6 +1724,7 @@ impl AutomationStorePort for SqliteAutomationStore {
                 wait.state = AutomationWaitState::Cancelled;
                 wait.updated_at = now_ms;
                 write_wait_tx(&tx, &wait)?;
+                disable_rule_by_id_tx(&tx, &wait.id, now_ms)?;
             }
             if let Some(inv_id) = &wait.invocation_id
                 && let Some(raw_rcpt) = tx
@@ -1581,6 +1743,7 @@ impl AutomationStorePort for SqliteAutomationStore {
                     receipt.reason = Some("cancelled_by_user".to_string());
                     receipt.updated_at = now_ms;
                     write_receipt_tx(&tx, &receipt)?;
+                    disable_condition_rule_tx(&tx, &receipt, now_ms)?;
                 }
             }
             let out = serde_json::to_value(&wait)
@@ -1605,6 +1768,7 @@ impl AutomationStorePort for SqliteAutomationStore {
                 receipt.reason = Some("cancelled_by_user".to_string());
                 receipt.updated_at = now_ms;
                 write_receipt_tx(&tx, &receipt)?;
+                disable_condition_rule_tx(&tx, &receipt, now_ms)?;
             }
             let out = serde_json::to_value(&receipt)
                 .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
@@ -1702,6 +1866,9 @@ impl AutomationStorePort for SqliteAutomationStore {
             receipt.retry_at = patch.retry_at;
             receipt.updated_at = patch.now_ms;
             write_receipt_tx(&tx, &receipt)?;
+            if receipt.state.is_terminal() {
+                disable_condition_rule_tx(&tx, &receipt, patch.now_ms)?;
+            }
         }
         tx.commit().map_err(map_sql_err)?;
         Ok(())
@@ -1735,6 +1902,12 @@ impl AutomationStorePort for SqliteAutomationStore {
         let mut conn = conn_arc.lock();
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+
+        let activation_sequence: i64 = tx
+            .query_row("SELECT COALESCE(MAX(sequence), 0) FROM events", [], |r| {
+                r.get(0)
+            })
             .map_err(map_sql_err)?;
 
         let specs = [
@@ -1811,6 +1984,7 @@ impl AutomationStorePort for SqliteAutomationStore {
                 "name": policy_name,
                 "ownerUserId": user_id.0,
                 "ownerMachineId": scope.machine_id.0,
+                "activationSequence": activation_sequence,
                 "scope": {
                     "workspaceId": scope.workspace_id.0,
                     "sessionId": session_id.0

@@ -16,7 +16,8 @@ use lody_ports::{
     AutomationEvidenceEntry, AutomationHostOps, AutomationMatchResult, AutomationProgramContext,
     AutomationReadObservation, AutomationReceiptPatch, AutomationReceiptState, AutomationRunExit,
     AutomationRunOutcome, AutomationWaitCompletion, AutomationWaitRecord, AutomationWorkspaceScope,
-    InboxCategory, SessionMetaSnapshot, SessionRunStatus, WorkspaceSecurityMode,
+    InboxCategory, SessionMetaSnapshot, SessionRunStatus, TurnTerminalOutcome,
+    WorkspaceSecurityMode,
 };
 use lody_telemetry::ResultObserveExt as _;
 use parking_lot::Mutex;
@@ -515,7 +516,8 @@ fn unwrap_source_checkpoint(cp: &Value) -> Option<UnwrappedCheckpoint<'_>> {
     let observed_at = outer
         .get("observedAt")
         .and_then(Value::as_i64)
-        .or_else(|| data.get("updatedAt").and_then(Value::as_i64));
+        .or_else(|| data.get("updatedAt").and_then(Value::as_i64))
+        .or_else(|| data.get("providerUpdatedAt").and_then(Value::as_i64));
     let revision = outer
         .get("revision")
         .and_then(Value::as_str)
@@ -548,14 +550,14 @@ impl RuntimeAutomationHostOps {
             let cp_obj = unwrapped.as_ref().map(|u| u.data);
             let observed_ts = unwrapped.as_ref().and_then(|u| u.observed_at);
             let updated_at = cp_obj
-                .and_then(|o| o.get("updatedAt"))
+                .and_then(|o| o.get("updatedAt").or_else(|| o.get("providerUpdatedAt")))
                 .and_then(Value::as_i64)
                 .or(observed_ts);
             if let Some(ts) = observed_ts.or(updated_at) {
                 oldest_observed_at = Some(oldest_observed_at.map_or(ts, |cur| cur.min(ts)));
             }
             let repository = cp_obj
-                .and_then(|o| o.get("repository"))
+                .and_then(|o| o.get("repository").or_else(|| o.get("repoFullName")))
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned)
                 .or_else(|| parsed.as_ref().map(|(r, _)| r.clone()));
@@ -564,13 +566,13 @@ impl RuntimeAutomationHostOps {
                 .and_then(Value::as_u64)
                 .or_else(|| parsed.as_ref().map(|(_, n)| *n));
             let state = cp_obj
-                .and_then(|o| o.get("state"))
+                .and_then(|o| o.get("state").or_else(|| o.get("status")))
                 .and_then(Value::as_str)
                 .unwrap_or(link.status.as_str());
             let merged = cp_obj
                 .and_then(|o| o.get("merged"))
                 .and_then(Value::as_bool)
-                .unwrap_or(link.status == "merged");
+                .unwrap_or_else(|| state == "merged" || link.status == "merged");
             let head_sha = cp_obj
                 .and_then(|o| o.get("headSha"))
                 .and_then(Value::as_str);
@@ -669,12 +671,13 @@ impl RuntimeAutomationHostOps {
             }
             let pr_state = pr_obj
                 .get("state")
+                .or_else(|| pr_obj.get("status"))
                 .and_then(Value::as_str)
-                .unwrap_or("open");
+                .unwrap_or(link.status.as_str());
             let pr_merged = pr_obj
                 .get("merged")
                 .and_then(Value::as_bool)
-                .unwrap_or(false);
+                .unwrap_or_else(|| pr_state == "merged");
             if pr_merged || pr_state != "open" {
                 continue;
             }
@@ -694,6 +697,7 @@ impl RuntimeAutomationHostOps {
             };
             let repository = pr_obj
                 .get("repository")
+                .or_else(|| pr_obj.get("repoFullName"))
                 .and_then(Value::as_str)
                 .unwrap_or(parsed_repo.as_str());
             let pr_number = pr_obj
@@ -741,7 +745,9 @@ impl RuntimeAutomationHostOps {
                     evidence: Vec::new(),
                 });
             }
-            if wf_obj.get("headSha").and_then(Value::as_str) != Some(head_sha) {
+            if let Some(wf_sha) = wf_obj.get("headSha").and_then(Value::as_str)
+                && wf_sha != head_sha
+            {
                 return Ok(AutomationReadObservation {
                     value: json!({
                         "status": "unknown",
@@ -751,7 +757,10 @@ impl RuntimeAutomationHostOps {
                     evidence: Vec::new(),
                 });
             }
-            if wf_obj.get("gap").is_some_and(|g| !g.is_null()) {
+            if wf_obj
+                .get("gap")
+                .is_some_and(|g| !g.is_null() && g != &Value::Bool(false))
+            {
                 return Ok(AutomationReadObservation {
                     value: json!({
                         "status": "unknown",
@@ -761,15 +770,27 @@ impl RuntimeAutomationHostOps {
                     evidence: Vec::new(),
                 });
             }
-            let Some(runs) = wf_obj.get("runs").and_then(Value::as_array) else {
-                return Ok(AutomationReadObservation {
-                    value: json!({
-                        "status": "unknown",
-                        "reason": "current_ci_evidence_unavailable",
-                    }),
-                    observed_at: wf_updated_at,
-                    evidence: Vec::new(),
-                });
+            let runs: Vec<Value> = match wf_obj.get("runs") {
+                Some(Value::Array(arr)) => arr.clone(),
+                Some(Value::Object(map)) => map
+                    .values()
+                    .filter(|item| {
+                        item.get("headSha")
+                            .and_then(Value::as_str)
+                            .is_none_or(|s| s == head_sha)
+                    })
+                    .cloned()
+                    .collect(),
+                _ => {
+                    return Ok(AutomationReadObservation {
+                        value: json!({
+                            "status": "unknown",
+                            "reason": "current_ci_evidence_unavailable",
+                        }),
+                        observed_at: wf_updated_at,
+                        evidence: Vec::new(),
+                    });
+                }
             };
             let revision = wf_rev
                 .map(ToOwned::to_owned)
@@ -1491,6 +1512,162 @@ async fn dispatch_actionable_receipts(
             continue;
         };
 
+        let slot_superseded = receipt
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.contains("slot_superseded"));
+        if receipt.state == AutomationReceiptState::Cancelling || slot_superseded {
+            let fallback_terminal = if slot_superseded {
+                AutomationReceiptState::Superseded
+            } else {
+                AutomationReceiptState::Cancelled
+            };
+            let next_patch = if let Some(ref tid) = receipt.turn_id {
+                let withdrawn = runtime
+                    .deps
+                    .inbox
+                    .withdraw_pending_inbox_input(&scope.workspace_id, &target_sid, tid)
+                    .unwrap_or(false);
+                if withdrawn {
+                    Some((fallback_terminal, receipt.reason.clone(), None))
+                } else {
+                    let ended_in_inbox = matches!(
+                        runtime
+                            .deps
+                            .inbox
+                            .is_input_ended(&scope.workspace_id, &target_sid, tid),
+                        Ok(true)
+                    );
+                    let history_turn = runtime
+                        .deps
+                        .history
+                        .read_session_turns(&scope.workspace_id, &target_sid)
+                        .ok()
+                        .and_then(|turns| turns.into_iter().find(|t| &t.turn_id == tid));
+                    match history_turn.as_ref().and_then(|t| t.outcome) {
+                        Some(TurnTerminalOutcome::Finished) => Some((
+                            AutomationReceiptState::Settled,
+                            receipt.reason.clone(),
+                            None,
+                        )),
+                        Some(TurnTerminalOutcome::Canceled) => Some((
+                            AutomationReceiptState::Cancelled,
+                            receipt.reason.clone(),
+                            None,
+                        )),
+                        Some(TurnTerminalOutcome::Failed) => {
+                            Some((AutomationReceiptState::Failed, receipt.reason.clone(), None))
+                        }
+                        None if ended_in_inbox => Some((
+                            AutomationReceiptState::Settled,
+                            receipt.reason.clone(),
+                            None,
+                        )),
+                        None if history_turn.is_some() => Some((
+                            AutomationReceiptState::Cancelling,
+                            receipt.reason.clone(),
+                            Some(now_ms.saturating_add(15_000)),
+                        )),
+                        None => Some((fallback_terminal, receipt.reason.clone(), None)),
+                    }
+                }
+            } else {
+                Some((fallback_terminal, receipt.reason.clone(), None))
+            };
+            if let Some((next_state, next_reason, next_retry)) = next_patch {
+                runtime.deps.automation_store.update_receipt(
+                    scope,
+                    &receipt.id,
+                    &AutomationReceiptPatch {
+                        state: next_state,
+                        reason: next_reason,
+                        turn_id: receipt.turn_id.clone(),
+                        attempts: receipt.attempts,
+                        retry_at: next_retry,
+                        now_ms,
+                    },
+                )?;
+            }
+            continue;
+        }
+
+        let action_kind = receipt
+            .intent
+            .pointer("/action/kind")
+            .and_then(Value::as_str);
+        let target_kind = receipt
+            .intent
+            .pointer("/action/parameters/target/kind")
+            .and_then(Value::as_str);
+        if action_kind.is_some_and(|k| k != "agent.invoke") || target_kind == Some("new") {
+            runtime.deps.automation_store.update_receipt(
+                scope,
+                &receipt.id,
+                &AutomationReceiptPatch {
+                    state: AutomationReceiptState::Blocked,
+                    reason: Some("action_capability_unavailable".to_string()),
+                    turn_id: receipt.turn_id.clone(),
+                    attempts: receipt.attempts,
+                    retry_at: Some(now_ms.saturating_add(15_000)),
+                    now_ms,
+                },
+            )?;
+            continue;
+        }
+
+        if let Some(ref existing_tid) = receipt.turn_id {
+            let ended_in_inbox = matches!(
+                runtime
+                    .deps
+                    .inbox
+                    .is_input_ended(&scope.workspace_id, &target_sid, existing_tid),
+                Ok(true)
+            );
+            let history_turn = runtime
+                .deps
+                .history
+                .read_session_turns(&scope.workspace_id, &target_sid)
+                .ok()
+                .and_then(|turns| turns.into_iter().find(|t| &t.turn_id == existing_tid));
+            if ended_in_inbox || history_turn.is_some() {
+                let (next_state, next_reason, next_retry) =
+                    match history_turn.and_then(|t| t.outcome) {
+                        Some(TurnTerminalOutcome::Canceled) => (
+                            AutomationReceiptState::Cancelled,
+                            Some("session_input_cancelled".to_string()),
+                            None,
+                        ),
+                        Some(TurnTerminalOutcome::Failed) => (
+                            AutomationReceiptState::Failed,
+                            Some("agent_turn_failed".to_string()),
+                            None,
+                        ),
+                        Some(TurnTerminalOutcome::Finished) => {
+                            (AutomationReceiptState::Settled, None, None)
+                        }
+                        None if ended_in_inbox => (AutomationReceiptState::Settled, None, None),
+                        None => (
+                            AutomationReceiptState::Running,
+                            receipt.reason.clone(),
+                            Some(now_ms.saturating_add(15_000)),
+                        ),
+                    };
+                runtime.deps.automation_store.update_receipt(
+                    scope,
+                    &receipt.id,
+                    &AutomationReceiptPatch {
+                        state: next_state,
+                        reason: next_reason,
+                        turn_id: Some(existing_tid.clone()),
+                        attempts: receipt.attempts,
+                        retry_at: next_retry,
+                        now_ms,
+                    },
+                )?;
+                continue;
+            }
+        }
+
         let Some(owner_uid_str) = receipt
             .rule
             .get("ownerUserId")
@@ -1582,6 +1759,12 @@ async fn dispatch_actionable_receipts(
                     .intent
                     .pointer("/action/parameters/input/resumeText")
                     .and_then(Value::as_str)
+                    .or_else(|| {
+                        receipt
+                            .event
+                            .pointer("/data/resumeText")
+                            .and_then(Value::as_str)
+                    })
                     .unwrap_or("Automation condition matched.")
                     .to_string();
                 let turn_id = receipt
