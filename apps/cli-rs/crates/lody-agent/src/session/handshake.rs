@@ -543,14 +543,16 @@ pub(crate) fn open_session(
                     .to_string();
                 Ok(Some((sid, res)))
             }
-            // AuthRequired MUST NEVER fall back silently to session/new!
-            Err(err @ AcpFailure::AuthRequired { .. }) => Err(err),
+            // AuthRequired and transient/internal errors MUST NEVER fall back silently to session/new!
             Err(err)
                 if matches!(
                     err,
-                    AcpFailure::AgentRpc { .. }
-                        | AcpFailure::SessionNotFound { .. }
+                    AcpFailure::SessionNotFound { .. }
                         | AcpFailure::Unsupported(_)
+                        | AcpFailure::AgentRpc {
+                            code: -32001 | -32601,
+                            ..
+                        }
                 ) =>
             {
                 lody_telemetry::tracing::warn!(

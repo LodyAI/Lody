@@ -66,6 +66,10 @@ impl AntigravityPlanTracker {
         }
     }
 
+    pub(crate) fn clear(&mut self) {
+        self.tracked.clear();
+    }
+
     fn get_fingerprint(&self, tool_call_id: &str) -> Option<&str> {
         self.tracked
             .iter()

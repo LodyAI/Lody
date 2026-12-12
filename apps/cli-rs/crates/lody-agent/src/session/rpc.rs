@@ -1,7 +1,7 @@
 //! JSON-RPC channel, pending waiter tables, and session-scoped HTTP MCP bridge client.
 
-use super::process::ProcessSupervisor;
-use super::{ConnEffect, ConnPhase, ConnState, execute_effects};
+use super::process::{ProcessSupervisor, WriteErrorSink, serialize_json_line};
+use super::{ConnEffect, ConnPhase, ConnState, enqueue_write_effects, execute_effects};
 use lody_ports::{AcpEventSink, AcpFailure, AcpPhase, McpHttpHeader, SteerVerdict};
 use lody_telemetry::ResultObserveExt as _;
 use parking_lot::Mutex;
@@ -311,8 +311,12 @@ impl RpcChannel {
     }
 
     pub(crate) fn apply_and_run(&self, ev: super::ConnEvent) -> Result<(), super::Illegal> {
-        let effects = self.state.lock().apply(ev)?;
-        execute_effects(&self.supervisor, self.sink.as_ref(), effects);
+        let deferred = {
+            let mut st = self.state.lock();
+            let effects = st.apply(ev)?;
+            enqueue_write_effects(&self.supervisor, effects)
+        };
+        execute_effects(&self.supervisor, self.sink.as_ref(), deferred);
         Ok(())
     }
 
@@ -354,8 +358,14 @@ impl RpcChannel {
         timeout: Duration,
         phase: AcpPhase,
     ) -> Result<Value, AcpFailure> {
+        let serialized = serialize_json_line(&json!({
+            "jsonrpc": "2.0",
+            "id": rpc_id.to_json(),
+            "method": method,
+            "params": params,
+        }))?;
         let (tx, rx) = mpsc::channel();
-        {
+        let immediate_write_err = {
             let mut st = self.state.lock();
             if let Some(closed_err) = st.closed_error_for_method(method) {
                 return Err(closed_err);
@@ -365,28 +375,27 @@ impl RpcChannel {
                 rpc_id.clone(),
                 PendingRpcWaiter {
                     method: method.to_string(),
-                    tx,
+                    tx: tx.clone(),
                 },
             );
-        }
+            self.supervisor
+                .write_serialized_with_sink(serialized, Some(WriteErrorSink::Rpc(tx)))
+                .err()
+        };
 
-        if let Err(err) = self.write_json(&json!({
-            "jsonrpc": "2.0",
-            "id": rpc_id.to_json(),
-            "method": method,
-            "params": params,
-        })) {
-            let mut st = self.state.lock();
-            drop(st.pending_rpc.waiters.remove(&rpc_id));
-            if let ConnPhase::Closed { ref reason } = st.phase {
-                return Err(reason.clone());
-            }
-            return Err(err);
+        if let Some(err) = immediate_write_err {
+            return self.resolve_transport_write_error(&rpc_id, err, &rx, timeout);
         }
 
         match rx.recv_timeout(timeout) {
             Ok(Ok(result)) => Ok(result),
-            Ok(Err(failure)) => Err(failure),
+            Ok(Err(failure @ AcpFailure::TransportIo { .. })) => {
+                self.resolve_transport_write_error(&rpc_id, failure, &rx, timeout)
+            }
+            Ok(Err(failure)) => {
+                drop(self.state.lock().pending_rpc.waiters.remove(&rpc_id));
+                Err(failure)
+            }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 let st = self.state.lock();
                 if let ConnPhase::Closed { ref reason } = st.phase {
@@ -411,6 +420,55 @@ impl RpcChannel {
                 })
             }
         }
+    }
+
+    /// If `stdin` write fails with `TransportIo` (e.g. `BrokenPipe` on an unexpected crash)
+    /// while not explicitly closing, wait briefly on `rx` so `ProcessExited` can surface the
+    /// richer `ProcessCrashed { exit, stderr_tail }` reason instead of a raw pipe error.
+    pub(crate) fn resolve_write_error_or_crash<T>(
+        &self,
+        write_err: AcpFailure,
+        rx: &mpsc::Receiver<Result<T, AcpFailure>>,
+        grace: Duration,
+    ) -> Result<T, AcpFailure> {
+        {
+            let st = self.state.lock();
+            if let ConnPhase::Closed { ref reason } = st.phase {
+                return Err(reason.clone());
+            }
+            if matches!(st.phase, ConnPhase::Closing { .. }) || self.supervisor.is_closing() {
+                return Err(write_err);
+            }
+        }
+
+        match rx.recv_timeout(grace) {
+            Ok(Ok(val)) => Ok(val),
+            Ok(Err(err)) => Err(err),
+            Err(_) => {
+                let st = self.state.lock();
+                if let ConnPhase::Closed { ref reason } = st.phase {
+                    Err(reason.clone())
+                } else {
+                    Err(write_err)
+                }
+            }
+        }
+    }
+
+    fn resolve_transport_write_error(
+        &self,
+        rpc_id: &RpcId,
+        write_err: AcpFailure,
+        rx: &mpsc::Receiver<Result<Value, AcpFailure>>,
+        timeout: Duration,
+    ) -> Result<Value, AcpFailure> {
+        let outcome = self.resolve_write_error_or_crash(
+            write_err,
+            rx,
+            timeout.min(Duration::from_millis(250)),
+        );
+        drop(self.state.lock().pending_rpc.waiters.remove(rpc_id));
+        outcome
     }
 
     pub(crate) fn reply_method_not_found(&self, raw_id: Value, method: &str) {
@@ -465,8 +523,14 @@ impl RpcChannel {
             self.supervisor.graceful_shutdown(None);
         }
 
-        if let Ok(effects) = self.state.lock().apply(super::ConnEvent::FinishClose) {
+        let deferred = {
+            let mut st = self.state.lock();
+            st.apply(super::ConnEvent::FinishClose)
+                .map(|effs| enqueue_write_effects(&self.supervisor, effs))
+        };
+        if let Ok(effects) = deferred {
             execute_effects(&self.supervisor, self.sink.as_ref(), effects);
         }
+        self.supervisor.notify_watchdog_stop();
     }
 }

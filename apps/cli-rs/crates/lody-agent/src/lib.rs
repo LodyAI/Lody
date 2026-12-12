@@ -815,4 +815,548 @@ rl.on("line", (line) => {
             PortErrorKind::InvalidInput
         );
     }
+
+    #[allow(clippy::disallowed_methods)]
+    #[test]
+    fn a01_non_utf8_stdout_frame_and_oversized_line_do_not_kill_reader_or_hang_shutdown() {
+        let temp = tempfile::tempdir().unwrap();
+        let script = temp.path().join("non-utf8.mjs");
+        fs::write(
+            &script,
+            r#"
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { protocolVersion: 1, agentCapabilities: {} }
+    }) + "\n");
+  } else if (msg.method === "session/new") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { sessionId: "sess-utf8" }
+    }) + "\n");
+  } else if (msg.method === "session/prompt") {
+    // Emit raw 0xFF non-UTF-8 frame, an oversized (>16MiB) line, then valid JSON-RPC chunks.
+    process.stdout.write(Buffer.from([0xff, 0xfe, 0x7b, 0x0a]));
+    process.stdout.write("x".repeat(16 * 1024 * 1024 + 64) + "\n");
+    process.stdout.write(Buffer.concat([
+      Buffer.from(JSON.stringify({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: "sess-utf8",
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "SURVIVED_NON_UTF8:" }
+          }
+        }
+      })),
+      Buffer.from("\n"),
+      Buffer.from([0x7b, 0x22, 0xff, 0x22, 0x0a]),
+    ]));
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { stopReason: "end_turn" }
+    }) + "\n");
+  }
+});
+"#,
+        )
+        .unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let session = StdioAcpSession::spawn(
+            &AcpSpawnSpec {
+                adapter_id: "custom:a01".to_string(),
+                command: PathBuf::from("node"),
+                args: vec![script.to_string_lossy().into_owned()],
+                cwd: temp.path().to_path_buf(),
+                env: BTreeMap::new(),
+                mcp_mounts: Vec::new(),
+                resume_session_id: None,
+            },
+            Arc::new(ChannelEventSink(tx)),
+            Duration::from_secs(10),
+        )
+        .expect("spawn non-utf8 session");
+
+        AcpSessionPort::send_prompt(&session, "go").expect("send prompt");
+        let mut got_text = String::new();
+        let mut finished = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if let Ok(ev) = rx.recv_timeout(Duration::from_millis(100)) {
+                match ev {
+                    AcpInboundEvent::MessageChunk { text } => got_text.push_str(&text),
+                    AcpInboundEvent::PromptFinished { .. } => {
+                        finished = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(
+            finished && got_text.contains("SURVIVED_NON_UTF8:"),
+            "A-01: reader exited on 0xFF frame (finished={finished}, text={got_text:?})"
+        );
+
+        let term_started = std::time::Instant::now();
+        AcpSessionPort::terminate(&session).expect("terminate");
+        assert!(
+            term_started.elapsed() < Duration::from_secs(3),
+            "A-01: graceful_shutdown hung after 0xFF frame"
+        );
+    }
+
+    #[cfg(unix)]
+    #[allow(clippy::disallowed_methods)]
+    #[test]
+    fn a02_blocked_stdin_over_128kib_kills_process_group_on_shutdown_and_times_out_rpc() {
+        let temp = tempfile::tempdir().unwrap();
+        let pid_file = temp.path().join("grandchild.pid");
+        let script = temp.path().join("paused-stdin.mjs");
+        fs::write(
+            &script,
+            format!(
+                r#"
+import {{ spawn }} from "node:child_process";
+import {{ writeFileSync }} from "node:fs";
+import readline from "node:readline";
+const gc = spawn("/bin/sleep", ["30"], {{ stdio: "ignore" }});
+writeFileSync({:?}, String(gc.pid));
+const rl = readline.createInterface({{ input: process.stdin, crlfDelay: Infinity }});
+rl.on("line", (line) => {{
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {{
+    process.stdout.write(JSON.stringify({{
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {{ protocolVersion: 1, agentCapabilities: {{}} }}
+    }}) + "\n");
+  }} else if (msg.method === "session/new") {{
+    process.stdout.write(JSON.stringify({{
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {{ sessionId: "sess-a02" }}
+    }}) + "\n");
+    // Stop draining stdin completely so >128KiB writes fill the OS pipe buffer and block.
+    rl.close();
+    process.stdin.pause();
+  }}
+}});
+"#,
+                pid_file.to_string_lossy().into_owned()
+            ),
+        )
+        .unwrap();
+
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let session = StdioAcpSession::spawn(
+            &AcpSpawnSpec {
+                adapter_id: "custom:a02".to_string(),
+                command: PathBuf::from("node"),
+                args: vec![script.to_string_lossy().into_owned()],
+                cwd: temp.path().to_path_buf(),
+                env: BTreeMap::new(),
+                mcp_mounts: Vec::new(),
+                resume_session_id: None,
+            },
+            Arc::new(ChannelEventSink(tx)),
+            Duration::from_secs(10),
+        )
+        .expect("spawn paused-stdin session");
+
+        let grandchild_pid: u32 = fs::read_to_string(&pid_file)
+            .expect("grandchild pid file")
+            .trim()
+            .parse()
+            .expect("parse grandchild pid");
+
+        let large_payload = "A".repeat(256 * 1024);
+        let started = std::time::Instant::now();
+        let rpc_err = session
+            .rpc
+            .call_blocking(
+                "custom/large",
+                json!({ "blob": large_payload }),
+                Duration::from_millis(150),
+            )
+            .expect_err("A-02: call_blocking must time out during blocked write phase");
+        assert!(
+            matches!(rpc_err, AcpFailure::Timeout { .. }),
+            "expected Timeout during blocked write, got {rpc_err:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        let prompt_started = std::time::Instant::now();
+        AcpSessionPort::send_prompt(&session, &"B".repeat(256 * 1024))
+            .expect("enqueue >128KiB prompt");
+        AcpSessionPort::terminate(&session).expect("shutdown after >128KiB blocked write");
+        assert!(
+            prompt_started.elapsed() < Duration::from_secs(5),
+            "A-02: shutdown hung on blocked stdin ({:?})",
+            prompt_started.elapsed()
+        );
+
+        let mut dead = false;
+        for _ in 0..100 {
+            let alive = std::process::Command::new("/bin/kill")
+                .args(["-0", &grandchild_pid.to_string()])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            if !alive {
+                dead = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            dead,
+            "A-02: grandchild pid {grandchild_pid} survived shutdown"
+        );
+    }
+
+    #[cfg(unix)]
+    #[allow(clippy::disallowed_methods)]
+    #[test]
+    fn a03_leader_exit_with_detached_pipe_holding_grandchild_closes_connection_bounded() {
+        let temp = tempfile::tempdir().unwrap();
+        let pid_file = temp.path().join("detached-pipe.pid");
+        let script = temp.path().join("leader-exit-pipe-leak.mjs");
+        fs::write(
+            &script,
+            format!(
+                r#"
+import {{ spawn }} from "node:child_process";
+import {{ writeFileSync }} from "node:fs";
+import readline from "node:readline";
+const rl = readline.createInterface({{ input: process.stdin, crlfDelay: Infinity }});
+rl.on("line", (line) => {{
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {{
+    process.stdout.write(JSON.stringify({{
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {{ protocolVersion: 1, agentCapabilities: {{}} }}
+    }}) + "\n");
+  }} else if (msg.method === "session/new") {{
+    process.stdout.write(JSON.stringify({{
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {{ sessionId: "sess-a03" }}
+    }}) + "\n");
+  }} else if (msg.method === "custom/exit_leaking_pipes") {{
+    const gc = spawn(process.execPath, ["-e", "setTimeout(() => {{}}, 30000)"], {{
+      detached: true,
+      stdio: ["ignore", process.stdout, process.stderr],
+    }});
+    gc.unref();
+    writeFileSync({:?}, String(gc.pid));
+    process.stderr.write("fatal: leader exited leaving pipe holder\n");
+    process.exit(19);
+  }}
+}});
+"#,
+                pid_file.to_string_lossy().into_owned()
+            ),
+        )
+        .unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let session = StdioAcpSession::spawn(
+            &AcpSpawnSpec {
+                adapter_id: "custom:a03".to_string(),
+                command: PathBuf::from("node"),
+                args: vec![script.to_string_lossy().into_owned()],
+                cwd: temp.path().to_path_buf(),
+                env: BTreeMap::new(),
+                mcp_mounts: Vec::new(),
+                resume_session_id: None,
+            },
+            Arc::new(ChannelEventSink(tx)),
+            Duration::from_secs(10),
+        )
+        .expect("spawn a03 session");
+
+        let started = std::time::Instant::now();
+        let err = session
+            .rpc
+            .call_blocking(
+                "custom/exit_leaking_pipes",
+                json!({}),
+                Duration::from_secs(60),
+            )
+            .expect_err(
+                "A-03: pending_rpc must wake when leader exits despite pipe-holding grandchild",
+            );
+        let elapsed = started.elapsed();
+
+        if let Ok(raw) = fs::read_to_string(&pid_file)
+            && let Ok(pid) = raw.trim().parse::<u32>()
+        {
+            drop(
+                std::process::Command::new("/bin/kill")
+                    .args(["-KILL", &pid.to_string()])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status(),
+            );
+        }
+
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "A-03: connection did not close in bounded time ({elapsed:?})"
+        );
+        assert!(
+            matches!(err, AcpFailure::ProcessCrashed { exit: Some(19), .. }),
+            "expected ProcessCrashed(19), got {err:?}"
+        );
+
+        let mut saw_exited_event = false;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(
+                ev,
+                AcpInboundEvent::ProcessExited {
+                    exit_code: Some(19),
+                    ..
+                }
+            ) {
+                saw_exited_event = true;
+            }
+        }
+        assert!(saw_exited_event, "A-03: expected ProcessExited event");
+    }
+
+    #[allow(clippy::disallowed_methods)]
+    #[test]
+    fn a04_session_load_transient_32603_never_falls_back_to_session_new() {
+        let temp = tempfile::tempdir().unwrap();
+        let log_path = temp.path().join("calls.log");
+        let script = temp.path().join("load-32603.mjs");
+        fs::write(
+            &script,
+            format!(
+                r#"
+import {{ appendFileSync }} from "node:fs";
+import readline from "node:readline";
+const logPath = {:?};
+const mode = process.env.LOAD_ERR_MODE || "internal";
+const rl = readline.createInterface({{ input: process.stdin, crlfDelay: Infinity }});
+rl.on("line", (line) => {{
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  appendFileSync(logPath, msg.method + "\n");
+  if (msg.method === "initialize") {{
+    process.stdout.write(JSON.stringify({{
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {{
+        protocolVersion: 1,
+        agentCapabilities: {{ loadSession: true }}
+      }}
+    }}) + "\n");
+  }} else if (msg.method === "session/load") {{
+    const code = mode === "not_found" ? -32001 : -32603;
+    process.stdout.write(JSON.stringify({{
+      jsonrpc: "2.0",
+      id: msg.id,
+      error: {{ code, message: mode === "not_found" ? "session missing" : "transient internal error" }}
+    }}) + "\n");
+  }} else if (msg.method === "session/new") {{
+    process.stdout.write(JSON.stringify({{
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {{ sessionId: "unexpected-new-sess" }}
+    }}) + "\n");
+  }}
+}});
+"#,
+                log_path.to_string_lossy().into_owned()
+            ),
+        )
+        .unwrap();
+
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let err = match StdioAcpSession::spawn(
+            &AcpSpawnSpec {
+                adapter_id: "custom:a04".to_string(),
+                command: PathBuf::from("node"),
+                args: vec![script.to_string_lossy().into_owned()],
+                cwd: temp.path().to_path_buf(),
+                env: BTreeMap::new(),
+                mcp_mounts: Vec::new(),
+                resume_session_id: Some("orig-native-sid".to_string()),
+            },
+            Arc::new(ChannelEventSink(tx)),
+            Duration::from_secs(10),
+        ) {
+            Ok(_) => {
+                panic!("A-04: -32603 on session/load must fail instead of calling session/new")
+            }
+            Err(e) => e,
+        };
+        assert!(
+            matches!(err, AcpFailure::AgentRpc { code: -32603, .. }),
+            "expected AgentRpc(-32603), got {err:?}"
+        );
+        let calls = fs::read_to_string(&log_path).unwrap_or_default();
+        assert!(
+            !calls.lines().any(|l| l == "session/new"),
+            "A-04: session/new was silently called after -32603! calls={calls:?}"
+        );
+
+        // Explicit -32001 (SessionNotFound) MUST still fall back cleanly to session/new.
+        fs::write(&log_path, "").unwrap();
+        let (tx2, _rx2) = std::sync::mpsc::channel();
+        let session2 = StdioAcpSession::spawn(
+            &AcpSpawnSpec {
+                adapter_id: "custom:a04".to_string(),
+                command: PathBuf::from("node"),
+                args: vec![script.to_string_lossy().into_owned()],
+                cwd: temp.path().to_path_buf(),
+                env: BTreeMap::from([("LOAD_ERR_MODE".to_string(), "not_found".to_string())]),
+                mcp_mounts: Vec::new(),
+                resume_session_id: Some("missing-sid".to_string()),
+            },
+            Arc::new(ChannelEventSink(tx2)),
+            Duration::from_secs(10),
+        )
+        .expect("-32001 should fall back to session/new");
+        assert_eq!(
+            AcpSessionPort::acp_session_id(&session2),
+            "unexpected-new-sess"
+        );
+    }
+
+    #[test]
+    fn a08_prompt_and_cancel_preserve_strict_fifo_order() {
+        let temp = tempfile::tempdir().unwrap();
+        let log_path = temp.path().join("order.log");
+        let script = temp.path().join("fifo-order.mjs");
+        fs::write(
+            &script,
+            format!(
+                r#"
+import {{ appendFileSync }} from "node:fs";
+import readline from "node:readline";
+const logPath = {:?};
+let pendingPromptId = null;
+const rl = readline.createInterface({{ input: process.stdin, crlfDelay: Infinity }});
+rl.on("line", (line) => {{
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  appendFileSync(logPath, msg.method + "\n");
+  if (msg.method === "initialize") {{
+    process.stdout.write(JSON.stringify({{
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {{ protocolVersion: 1, agentCapabilities: {{}} }}
+    }}) + "\n");
+  }} else if (msg.method === "session/new") {{
+    process.stdout.write(JSON.stringify({{
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {{ sessionId: "sess-a08" }}
+    }}) + "\n");
+  }} else if (msg.method === "session/prompt") {{
+    pendingPromptId = msg.id;
+  }} else if (msg.method === "session/cancel") {{
+    if (pendingPromptId !== null) {{
+      const pid = pendingPromptId;
+      pendingPromptId = null;
+      process.stdout.write(JSON.stringify({{
+        jsonrpc: "2.0",
+        id: pid,
+        result: {{ stopReason: "cancelled" }}
+      }}) + "\n");
+    }}
+  }}
+}});
+"#,
+                log_path.to_string_lossy().into_owned()
+            ),
+        )
+        .unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let session = Arc::new(
+            StdioAcpSession::spawn(
+                &AcpSpawnSpec {
+                    adapter_id: "custom:a08".to_string(),
+                    command: PathBuf::from("node"),
+                    args: vec![script.to_string_lossy().into_owned()],
+                    cwd: temp.path().to_path_buf(),
+                    env: BTreeMap::new(),
+                    mcp_mounts: Vec::new(),
+                    resume_session_id: None,
+                },
+                Arc::new(ChannelEventSink(tx)),
+                Duration::from_secs(10),
+            )
+            .expect("spawn fifo session"),
+        );
+
+        for round in 0..8 {
+            let s_cancel = Arc::clone(&session);
+            let cancel_handle = std::thread::spawn(move || {
+                while !matches!(s_cancel.rpc.state.lock().phase, ConnPhase::InTurn { .. }) {
+                    std::thread::yield_now();
+                }
+                AcpSessionPort::cancel_turn(s_cancel.as_ref()).expect("cancel_turn");
+            });
+            let large_pad = "Z".repeat(200 * 1024);
+            AcpSessionPort::send_prompt(session.as_ref(), &format!("prompt-{round}-{large_pad}"))
+                .expect("send prompt");
+            cancel_handle.join().expect("cancel thread");
+
+            let mut done = false;
+            for _ in 0..50 {
+                if let Ok(AcpInboundEvent::PromptFinished { .. }) =
+                    rx.recv_timeout(Duration::from_millis(100))
+                {
+                    done = true;
+                    break;
+                }
+            }
+            assert!(done, "round {round} did not finish");
+        }
+
+        let methods: Vec<String> = fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .filter(|l| *l == "session/prompt" || *l == "session/cancel")
+            .map(ToOwned::to_owned)
+            .collect();
+        assert_eq!(methods.len(), 16, "methods={methods:?}");
+        let (pairs, remainder) = methods.as_chunks::<2>();
+        assert!(remainder.is_empty(), "methods={methods:?}");
+        for pair in pairs {
+            assert_eq!(
+                pair,
+                &["session/prompt".to_string(), "session/cancel".to_string()],
+                "A-08: session/cancel arrived before session/prompt: {methods:?}"
+            );
+        }
+    }
+
+    struct ChannelEventSink(std::sync::mpsc::Sender<AcpInboundEvent>);
+    impl AcpEventSink for ChannelEventSink {
+        fn on_acp_event(&self, event: AcpInboundEvent) {
+            drop(self.0.send(event));
+        }
+    }
 }

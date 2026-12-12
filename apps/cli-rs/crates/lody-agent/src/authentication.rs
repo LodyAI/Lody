@@ -4,8 +4,13 @@ use crate::launch::{LaunchRequest, resolve as resolve_acp_launch};
 use crate::managed_runtime::InFlightRegistry;
 use crate::protocol::ProtocolVersionCache;
 use crate::session::handshake::{NegotiateOptions, negotiate};
-use crate::session::process::{ProcessSupervisor, graceful_shutdown_standalone_child};
-use crate::session::reader::{ReaderCallbacks, spawn_stdout_reader};
+use crate::session::process::{
+    ProcessSupervisor, STDERR_JOIN_TIMEOUT, SignalOnDrop, cleanup_standalone_pgid,
+    graceful_shutdown_standalone_child, wait_done_signal,
+};
+use crate::session::reader::{
+    BoundedLine, ReaderCallbacks, read_bounded_line, spawn_stdout_reader,
+};
 use crate::session::rpc::RpcChannel;
 use crate::session::{ConnEvent, ConnState};
 use lody_ports::{
@@ -17,7 +22,7 @@ use lody_ports::{
 use lody_telemetry::ResultObserveExt as _;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufReader, Read, Write};
 use std::path::Path;
 use std::process::{ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -652,6 +657,62 @@ impl AcpAuthCoordinator {
     }
 }
 
+fn spawn_auth_line_reader<R: Read + Send + 'static>(
+    pipe: R,
+    stream_name: &'static str,
+    tx: std::sync::mpsc::Sender<(String, String)>,
+    done: Arc<(parking_lot::Mutex<bool>, parking_lot::Condvar)>,
+) -> std::thread::JoinHandle<()> {
+    const MAX_AUTH_LINE_BYTES: usize = 64 * 1024;
+    std::thread::spawn(move || {
+        let _signal = SignalOnDrop(done);
+        let mut reader = BufReader::new(pipe);
+        loop {
+            match read_bounded_line(&mut reader, MAX_AUTH_LINE_BYTES) {
+                Ok(BoundedLine::Line(bytes)) => {
+                    let raw = String::from_utf8_lossy(&bytes);
+                    let line = raw.trim_end_matches(['\r', '\n']).to_string();
+                    tx.send((stream_name.to_string(), line))
+                        .log_trace_if_err("acp_auth.line_send");
+                }
+                Ok(BoundedLine::Oversized) => {
+                    lody_telemetry::tracing::debug!(
+                        stream = stream_name,
+                        "discarded oversized builtin auth output line"
+                    );
+                }
+                Ok(BoundedLine::Eof) | Err(_) => break,
+            }
+        }
+    })
+}
+
+fn wait_auth_child_exit_bounded(
+    child: &mut std::process::Child,
+    timeout: Duration,
+) -> Result<Option<std::process::ExitStatus>, AcpFailure> {
+    let steps = u64::try_from(timeout.as_millis())
+        .unwrap_or(200)
+        .div_ceil(15)
+        .max(1);
+    for _ in 0..steps {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(Some(status)),
+            Ok(None) => std::thread::sleep(Duration::from_millis(15)),
+            Err(e) => {
+                return Err(AcpFailure::TransportIo {
+                    operation: "acp_builtin_auth_wait".to_string(),
+                    detail: e.to_string(),
+                });
+            }
+        }
+    }
+    child.try_wait().map_err(|e| AcpFailure::TransportIo {
+        operation: "acp_builtin_auth_wait".to_string(),
+        detail: e.to_string(),
+    })
+}
+
 fn run_builtin_cli_auth(
     launch: &ResolvedBuiltinAuthLaunch,
     agent_type: &str,
@@ -678,39 +739,50 @@ fn run_builtin_cli_auth(
         command: launch.command.to_string_lossy().into_owned(),
         detail: format!("Failed to launch {agent_type} login: {e}"),
     })?;
+    let child_pid = child.id();
     *handle.stdin.lock().expect("auth stdin lock") = child.stdin.take();
 
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let (line_tx, line_rx) = std::sync::mpsc::channel::<(String, String)>();
 
-    let t_out = stdout.map(|out| {
-        let tx = line_tx.clone();
-        std::thread::spawn(move || {
-            use lody_telemetry::ResultObserveExt as _;
-            let reader = BufReader::new(out);
-            for line in reader.lines().map_while(Result::ok) {
-                tx.send(("stdout".to_string(), line))
-                    .log_trace_if_err("acp_auth.stdout_line_send");
-            }
-        })
-    });
-    let t_err = stderr.map(|err| {
-        let tx = line_tx.clone();
-        std::thread::spawn(move || {
-            use lody_telemetry::ResultObserveExt as _;
-            let reader = BufReader::new(err);
-            for line in reader.lines().map_while(Result::ok) {
-                tx.send(("stderr".to_string(), line))
-                    .log_trace_if_err("acp_auth.stderr_line_send");
-            }
-        })
-    });
+    let out_done = Arc::new((
+        parking_lot::Mutex::new(stdout.is_none()),
+        parking_lot::Condvar::new(),
+    ));
+    let err_done = Arc::new((
+        parking_lot::Mutex::new(stderr.is_none()),
+        parking_lot::Condvar::new(),
+    ));
+
+    let t_out = stdout
+        .map(|out| spawn_auth_line_reader(out, "stdout", line_tx.clone(), Arc::clone(&out_done)));
+    let t_err = stderr
+        .map(|err| spawn_auth_line_reader(err, "stderr", line_tx.clone(), Arc::clone(&err_done)));
     drop(line_tx);
 
     let mut last_url: Option<String> = None;
     let mut last_code: Option<String> = None;
+    let mut handle_line = |line: &str| {
+        if let Some(url) = extract_auth_url_from_line(line) {
+            last_url = Some(url.clone());
+            let mut ev = base_progress(request_id, agent_type, "authorization");
+            ev.authorization_url = Some(url);
+            ev.user_code = last_code.clone();
+            on_progress(ev);
+        } else if let Some(code) = extract_user_code_from_line(line) {
+            last_code = Some(code.clone());
+            if let Some(url) = &last_url {
+                let mut ev = base_progress(request_id, agent_type, "authorization");
+                ev.authorization_url = Some(url.clone());
+                ev.user_code = Some(code);
+                on_progress(ev);
+            }
+        }
+    };
+
     let deadline = clock.now_monotonic_ms().add_ms(285_000);
+    let mut child_exit_status: Option<std::process::ExitStatus> = None;
 
     loop {
         if handle.cancelled.load(Ordering::SeqCst) {
@@ -747,26 +819,16 @@ fn run_builtin_cli_auth(
             });
         }
 
+        if let Ok(Some(st)) = child.try_wait() {
+            child_exit_status = Some(st);
+            break;
+        }
+
         match line_rx.recv_timeout(Duration::from_millis(150)) {
-            Ok((_stream, line)) => {
-                if let Some(url) = extract_auth_url_from_line(&line) {
-                    last_url = Some(url.clone());
-                    let mut ev = base_progress(request_id, agent_type, "authorization");
-                    ev.authorization_url = Some(url);
-                    ev.user_code = last_code.clone();
-                    on_progress(ev);
-                } else if let Some(code) = extract_user_code_from_line(&line) {
-                    last_code = Some(code.clone());
-                    if let Some(url) = &last_url {
-                        let mut ev = base_progress(request_id, agent_type, "authorization");
-                        ev.authorization_url = Some(url.clone());
-                        ev.user_code = Some(code);
-                        on_progress(ev);
-                    }
-                }
-            }
+            Ok((_stream, line)) => handle_line(&line),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                if let Ok(Some(_)) = child.try_wait() {
+                if let Ok(Some(st)) = child.try_wait() {
+                    child_exit_status = Some(st);
                     break;
                 }
             }
@@ -774,21 +836,42 @@ fn run_builtin_cli_auth(
         }
     }
 
-    if let Some(t) = t_out
+    drop(handle.stdin.lock().expect("auth stdin lock").take());
+    let status = match child_exit_status {
+        Some(st) => {
+            cleanup_standalone_pgid(child_pid);
+            st
+        }
+        None => match wait_auth_child_exit_bounded(&mut child, Duration::from_secs(3))? {
+            Some(st) => {
+                cleanup_standalone_pgid(child_pid);
+                st
+            }
+            None => {
+                graceful_shutdown_standalone_child(child, None);
+                return Err(AcpFailure::TransportIo {
+                    operation: "acp_builtin_auth_wait".to_string(),
+                    detail: "auth process closed output pipes without exiting".to_string(),
+                });
+            }
+        },
+    };
+
+    if wait_done_signal(&out_done, STDERR_JOIN_TIMEOUT)
+        && let Some(t) = t_out
         && t.join().is_err()
     {
         lody_telemetry::tracing::warn!(op = "acp_auth.stdout_join", "auth stdout reader panicked");
     }
-    if let Some(t) = t_err
+    if wait_done_signal(&err_done, STDERR_JOIN_TIMEOUT)
+        && let Some(t) = t_err
         && t.join().is_err()
     {
         lody_telemetry::tracing::warn!(op = "acp_auth.stderr_join", "auth stderr reader panicked");
     }
-    drop(handle.stdin.lock().expect("auth stdin lock").take());
-    let status = child.wait().map_err(|e| AcpFailure::TransportIo {
-        operation: "acp_builtin_auth_wait".to_string(),
-        detail: e.to_string(),
-    })?;
+    while let Ok((_stream, line)) = line_rx.try_recv() {
+        handle_line(&line);
+    }
 
     if status.success() {
         on_progress(base_progress(request_id, agent_type, "authenticated"));
@@ -1174,5 +1257,82 @@ fn run_protocol_auth(
             rpc.shutdown();
             Err(err)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn builtin_cli_auth_does_not_hang_when_detached_grandchild_holds_pipes() {
+        let temp = tempfile::tempdir().unwrap();
+        let pid_file = temp.path().join("detached.pid");
+        let script = temp.path().join("auth-with-grandchild.mjs");
+        std::fs::write(
+            &script,
+            format!(
+                r#"
+import {{ spawn }} from "node:child_process";
+import {{ writeFileSync }} from "node:fs";
+const child = spawn(process.execPath, ["-e", "setTimeout(() => {{}}, 30000)"], {{
+  detached: true,
+  stdio: ["ignore", process.stdout, process.stderr],
+}});
+child.unref();
+writeFileSync({:?}, String(child.pid));
+process.stdout.write("Open https://example.com/auth?user_code=CODE-1234\n");
+process.exit(0);
+"#,
+                pid_file.to_string_lossy().into_owned()
+            ),
+        )
+        .unwrap();
+
+        let launch = ResolvedBuiltinAuthLaunch {
+            command: std::path::PathBuf::from("node"),
+            args: vec![script.to_string_lossy().into_owned()],
+            env: BTreeMap::new(),
+        };
+        let handle = ActiveAuthHandle::new("claude".to_string());
+        let clock = VirtualClock::default();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let events_cb = Arc::clone(&events);
+
+        let started = std::time::Instant::now();
+        let outcome = run_builtin_cli_auth(
+            &launch,
+            "claude",
+            "req-auth-a03",
+            &handle,
+            &clock,
+            &move |ev| {
+                events_cb.lock().expect("events lock").push(ev);
+            },
+        )
+        .expect("builtin auth outcome");
+        let elapsed = started.elapsed();
+
+        if let Ok(pid_raw) = std::fs::read_to_string(&pid_file)
+            && let Ok(pid) = pid_raw.trim().parse::<u32>()
+        {
+            drop(
+                Command::new("/bin/kill")
+                    .args(["-KILL", &pid.to_string()])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status(),
+            );
+        }
+
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "A-03: builtin auth hung on pipe EOF ({elapsed:?})"
+        );
+        assert!(outcome.success);
+        assert_eq!(outcome.disposition, "authenticated");
     }
 }
