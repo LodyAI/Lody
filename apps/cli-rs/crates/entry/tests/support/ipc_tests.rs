@@ -716,4 +716,298 @@ mod moved_tests {
         tracker.close();
         server_task.await.expect("server join");
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn d04_machine_rpc_and_ipc_cancel_propagate_target_fields_and_pause_inbox() {
+        use lody_app::{ClockPort, IdGeneratorPort, SequentialIdGenerator, VirtualClock};
+        use std::os::unix::fs::MetadataExt;
+
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        struct RecordedCancel {
+            session_id: String,
+            turn_id: Option<String>,
+            subagent_task_id: Option<String>,
+            cancel_id: Option<String>,
+            pause_inbox: bool,
+        }
+
+        struct RecordingCancelService {
+            ids: Arc<SequentialIdGenerator>,
+            clock: Arc<VirtualClock>,
+            cancels: parking_lot::Mutex<Vec<RecordedCancel>>,
+            fail_conflict: std::sync::atomic::AtomicBool,
+        }
+
+        impl ApplicationService for RecordingCancelService {
+            fn execute(
+                &self,
+                _caller: &VerifiedPrincipal,
+                cmd: AppCommand,
+            ) -> PortResult<AppResponse> {
+                match cmd {
+                    AppCommand::CancelSession {
+                        session_id,
+                        turn_id,
+                        subagent_task_id,
+                        cancel_id,
+                        pause_inbox,
+                        ..
+                    } => {
+                        self.cancels.lock().push(RecordedCancel {
+                            session_id: session_id.0.clone(),
+                            turn_id: turn_id.map(|t| t.0),
+                            subagent_task_id,
+                            cancel_id,
+                            pause_inbox,
+                        });
+                        if self.fail_conflict.load(std::sync::atomic::Ordering::SeqCst) {
+                            return Err(PortError::new(
+                                PortErrorKind::Conflict,
+                                "The parent turn is no longer active.",
+                            ));
+                        }
+                        Ok(AppResponse::SessionCancelled { session_id })
+                    }
+                    _ => Err(PortError::new(PortErrorKind::Unavailable, "unused")),
+                }
+            }
+
+            fn query(
+                &self,
+                _caller: &VerifiedPrincipal,
+                _query: AppQuery,
+            ) -> PortResult<AppResponse> {
+                Ok(AppResponse::OperationsListed {
+                    operations: Vec::new(),
+                })
+            }
+
+            fn clock(&self) -> Arc<dyn ClockPort> {
+                Arc::clone(&self.clock) as Arc<dyn ClockPort>
+            }
+
+            fn ids(&self) -> Arc<dyn IdGeneratorPort> {
+                Arc::clone(&self.ids) as Arc<dyn IdGeneratorPort>
+            }
+        }
+
+        let svc = Arc::new(RecordingCancelService {
+            ids: Arc::new(SequentialIdGenerator::new(1)),
+            clock: Arc::new(VirtualClock::new(1_760_000_000_000)),
+            cancels: parking_lot::Mutex::new(Vec::new()),
+            fail_conflict: std::sync::atomic::AtomicBool::new(false),
+        });
+        let caller = VerifiedPrincipal::LocalHost {
+            caller_pid: Some(1),
+            account_id: None,
+        };
+        let app_svc = Arc::clone(&svc) as Arc<dyn ApplicationService>;
+
+        // 1. machine-rpc (`dispatch_machine_rpc_value`) cases:
+        let rpc_res_1 = crate::host::dispatch_machine_rpc_value(
+            Arc::clone(&app_svc),
+            "m-local",
+            caller.clone(),
+            lody_app::WorkspaceId("ws-d04".to_string()),
+            "session/cancel",
+            None,
+            &json!({
+                "sessionId": "s-1",
+                "turnId": "turn-a",
+                "subagentTaskId": "sub-1",
+                "cancelId": "cid-1"
+            }),
+        )
+        .await
+        .expect("rpc cancel 1");
+        assert_eq!(
+            rpc_res_1,
+            json!({
+                "type": "session/cancel_response",
+                "sessionId": "s-1",
+                "success": true
+            })
+        );
+
+        let _ = crate::host::dispatch_machine_rpc_value(
+            Arc::clone(&app_svc),
+            "m-local",
+            caller.clone(),
+            lody_app::WorkspaceId("ws-d04".to_string()),
+            "session/cancel",
+            None,
+            &json!({ "sessionId": "s-1", "turnId": "turn-a" }),
+        )
+        .await
+        .expect("rpc cancel legacy no cancelId");
+
+        let _ = crate::host::dispatch_machine_rpc_value(
+            Arc::clone(&app_svc),
+            "m-local",
+            caller,
+            lody_app::WorkspaceId("ws-d04".to_string()),
+            "session/cancel",
+            None,
+            &json!({ "sessionId": "s-1", "cancelId": "cid-2", "pauseInbox": false }),
+        )
+        .await
+        .expect("rpc cancel pauseInbox false");
+
+        // 2. HTTP `/session-control` UDS server cases:
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock_path = dir.path().join("run").join("d04.sock");
+        ensure_private_dir_entry(sock_path.parent().expect("parent")).expect("0700 dir");
+        let listener = tokio::net::UnixListener::bind(&sock_path).expect("bind uds");
+        fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600)).expect("0600 sock");
+        let owner_uid = fs::metadata(&sock_path).expect("stat sock").uid();
+
+        let shutdown = CancellationToken::new();
+        let tracker = TaskTracker::new();
+        let token = "tok-d04".to_string();
+        let shared = Arc::new(ServerState {
+            service: Arc::clone(&app_svc),
+            mcp_dispatcher: Arc::new(crate::mcp_http::McpDispatcher::new(
+                Arc::clone(&app_svc),
+                "0.1.0",
+            )),
+            data_plane: None,
+            machine_id: "m-local".to_string(),
+            local_user_id: "u-local".to_string(),
+            data_dir: dir.path().to_path_buf(),
+            home_dir: dir.path().to_string_lossy().into_owned(),
+            version: "0.1.0".to_string(),
+            token: token.clone(),
+            shutdown: shutdown.clone(),
+            task_tracker: tracker.clone(),
+        });
+        let server_shutdown = shutdown.clone();
+        let server_task = tokio::spawn(async move {
+            axum::serve(
+                PeerCredUnixListener {
+                    inner: listener,
+                    owner_uid,
+                },
+                build_control_router(shared),
+            )
+            .with_graceful_shutdown(async move {
+                server_shutdown.cancelled().await;
+            })
+            .await
+            .expect("serve control");
+        });
+
+        let send_ctrl = |payload: Value| {
+            let sock = sock_path.clone();
+            let tok = token.clone();
+            tokio::task::spawn_blocking(move || {
+                send_unix_http(
+                    &sock,
+                    "POST",
+                    "/session-control",
+                    Some(&tok),
+                    Some(&payload),
+                )
+            })
+        };
+
+        let (st_empty, body_empty) = send_ctrl(json!({
+            "type": "session/cancel",
+            "workspaceId": "ws-d04",
+            "sessionId": "   "
+        }))
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(st_empty, 400);
+        let parsed_empty: Value = serde_json::from_str(&body_empty).unwrap();
+        assert!(
+            parsed_empty["error"].as_str().is_some()
+                || parsed_empty["error"]["message"].as_str().is_some(),
+            "empty sessionId must return error payload: {body_empty}"
+        );
+
+        let (st_ok, body_ok) = send_ctrl(json!({
+            "type": "session/cancel",
+            "workspaceId": "ws-d04",
+            "sessionId": "s-1",
+            "turnId": "assistant-turn-b",
+            "pauseInbox": true
+        }))
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(st_ok, 200);
+        let ok_json: Value = serde_json::from_str(&body_ok).unwrap();
+        assert_eq!(ok_json["ok"], true);
+        assert_eq!(ok_json["responses"][0]["type"], "session/cancel_response");
+        assert_eq!(ok_json["responses"][0]["success"], true);
+
+        svc.fail_conflict
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let (st_sub, body_sub) = send_ctrl(json!({
+            "type": "session/cancel",
+            "workspaceId": "ws-d04",
+            "sessionId": "s-1",
+            "turnId": "turn-stale",
+            "subagentTaskId": "sub-9"
+        }))
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(st_sub, 200);
+        let sub_json: Value = serde_json::from_str(&body_sub).unwrap();
+        assert_eq!(sub_json["ok"], true);
+        assert_eq!(sub_json["responses"][0]["type"], "session/cancel_response");
+        assert_eq!(sub_json["responses"][0]["success"], false);
+        assert_eq!(
+            sub_json["responses"][0]["error"],
+            "The parent turn is no longer active."
+        );
+
+        shutdown.cancel();
+        server_task.await.expect("server join");
+
+        let recorded = svc.cancels.lock().clone();
+        assert_eq!(
+            recorded,
+            vec![
+                RecordedCancel {
+                    session_id: "s-1".into(),
+                    turn_id: Some("turn-a".into()),
+                    subagent_task_id: Some("sub-1".into()),
+                    cancel_id: Some("cid-1".into()),
+                    pause_inbox: true,
+                },
+                RecordedCancel {
+                    session_id: "s-1".into(),
+                    turn_id: Some("turn-a".into()),
+                    subagent_task_id: None,
+                    cancel_id: None,
+                    pause_inbox: false,
+                },
+                RecordedCancel {
+                    session_id: "s-1".into(),
+                    turn_id: None,
+                    subagent_task_id: None,
+                    cancel_id: Some("cid-2".into()),
+                    pause_inbox: false,
+                },
+                RecordedCancel {
+                    session_id: "s-1".into(),
+                    turn_id: Some("assistant-turn-b".into()),
+                    subagent_task_id: None,
+                    cancel_id: None,
+                    pause_inbox: true,
+                },
+                RecordedCancel {
+                    session_id: "s-1".into(),
+                    turn_id: Some("turn-stale".into()),
+                    subagent_task_id: Some("sub-9".into()),
+                    cancel_id: None,
+                    pause_inbox: false,
+                },
+            ]
+        );
+    }
 }

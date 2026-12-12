@@ -620,6 +620,9 @@ async fn control_cancel_preempts_backlog_coalesces_writes_and_isolates_sibling_f
             AppCommand::CancelSession {
                 workspace_id: ws.clone(),
                 session_id: healthy_sid.clone(),
+                turn_id: None,
+                subagent_task_id: None,
+                cancel_id: None,
                 pause_inbox: true,
             },
         )
@@ -920,6 +923,9 @@ async fn child_delegation_rejects_when_stopped_or_over_depth_and_delivers_receip
             AppCommand::CancelSession {
                 workspace_id: ws.clone(),
                 session_id: parent_sid.clone(),
+                turn_id: None,
+                subagent_task_id: None,
+                cancel_id: None,
                 pause_inbox: true,
             },
         )

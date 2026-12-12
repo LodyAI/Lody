@@ -562,6 +562,53 @@ pub fn parse_dispatch_turn_payload_with_hint(
     Ok((sid_str, turn))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ParsedCancelSessionParams {
+    pub(crate) turn_id: Option<lody_app::TurnId>,
+    pub(crate) subagent_task_id: Option<String>,
+    pub(crate) cancel_id: Option<String>,
+    pub(crate) pause_inbox: bool,
+}
+
+fn parse_optional_nonempty_str(params: &Value, key: &str) -> PortResult<Option<String>> {
+    let Some(val) = params.get(key) else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let Some(raw) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            format!("params.{key} must be a non-empty string"),
+        ));
+    };
+    Ok(Some(raw.to_string()))
+}
+
+pub(crate) fn parse_cancel_session_params(params: &Value) -> PortResult<ParsedCancelSessionParams> {
+    let turn_id = parse_optional_nonempty_str(params, "turnId")?.map(lody_app::TurnId);
+    let subagent_task_id = parse_optional_nonempty_str(params, "subagentTaskId")?;
+    let cancel_id = parse_optional_nonempty_str(params, "cancelId")?;
+    let explicit_pause_inbox = match params.get("pauseInbox") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(b)) => Some(*b),
+        Some(_) => {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "params.pauseInbox must be a boolean",
+            ));
+        }
+    };
+    let pause_inbox = explicit_pause_inbox.unwrap_or_else(|| cancel_id.is_some());
+    Ok(ParsedCancelSessionParams {
+        turn_id,
+        subagent_task_id,
+        cancel_id,
+        pause_inbox,
+    })
+}
+
 /// Dispatches unified core `machine/*` and `session/*` control RPCs across `lody` HTTP IPC
 /// and `lody-app-server` `machine/rpc`, producing canonical `lody-wire` payloads (`"type"`, `"success"`).
 pub async fn dispatch_machine_rpc_value(
@@ -722,14 +769,14 @@ pub async fn dispatch_machine_rpc_value(
             let sid_str = extract_session_id(params, session_id_hint).ok_or_else(|| {
                 PortError::new(PortErrorKind::InvalidInput, "missing params.sessionId")
             })?;
-            let pause_inbox = params
-                .get("pauseInbox")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+            let parsed = parse_cancel_session_params(params)?;
             let cmd = AppCommand::CancelSession {
                 workspace_id,
                 session_id: SessionId(sid_str.clone()),
-                pause_inbox,
+                turn_id: parsed.turn_id,
+                subagent_task_id: parsed.subagent_task_id,
+                cancel_id: parsed.cancel_id,
+                pause_inbox: parsed.pause_inbox,
             };
             let res = tokio::task::spawn_blocking(move || service.execute(&caller, cmd))
                 .await

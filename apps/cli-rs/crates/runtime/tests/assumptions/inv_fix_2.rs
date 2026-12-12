@@ -778,6 +778,9 @@ async fn l01_loro_cancel_during_prepare_new_agent_settles_to_idle_and_allows_nex
             AppCommand::CancelSession {
                 workspace_id: ws.clone(),
                 session_id: SessionId(sid.to_string()),
+                turn_id: None,
+                subagent_task_id: None,
+                cancel_id: None,
                 pause_inbox: false,
             },
         ),
@@ -1004,6 +1007,9 @@ async fn l03_loro_detach_agent_never_reuses_timed_out_agent_and_discards_stale_e
                 AppCommand::CancelSession {
                     workspace_id: ws_c,
                     session_id: SessionId(sid.to_string()),
+                    turn_id: None,
+                    subagent_task_id: None,
+                    cancel_id: None,
                     pause_inbox: false,
                 },
             )
@@ -1128,6 +1134,9 @@ async fn l04_actor_cancel_isolation_does_not_poison_next_inbox_turn() {
             AppCommand::CancelSession {
                 workspace_id: ws.clone(),
                 session_id: sid.clone(),
+                turn_id: None,
+                subagent_task_id: None,
+                cancel_id: None,
                 pause_inbox: false,
             },
         )
@@ -1148,6 +1157,9 @@ async fn l04_actor_cancel_isolation_does_not_poison_next_inbox_turn() {
             AppCommand::CancelSession {
                 workspace_id: ws.clone(),
                 session_id: sid.clone(),
+                turn_id: None,
+                subagent_task_id: None,
+                cancel_id: None,
                 pause_inbox: false,
             },
         )

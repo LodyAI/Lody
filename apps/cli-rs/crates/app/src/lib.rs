@@ -139,6 +139,12 @@ pub enum AppCommand {
     CancelSession {
         workspace_id: WorkspaceId,
         session_id: SessionId,
+        #[serde(default)]
+        turn_id: Option<TurnId>,
+        #[serde(default)]
+        subagent_task_id: Option<String>,
+        #[serde(default)]
+        cancel_id: Option<String>,
         pause_inbox: bool,
     },
     ReplyPermission {
