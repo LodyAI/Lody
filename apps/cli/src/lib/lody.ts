@@ -259,7 +259,11 @@ export class Lody {
       }
       options = {
         ...options,
-        cloudPort: encryptedRuntimeCloudPort(options.cloudPort, options.userId),
+        cloudPort: encryptedRuntimeCloudPort(
+          options.cloudPort,
+          options.userId,
+          e2ee.sealNotification
+        ),
       };
     }
     let manager: LoroDocumentManager | undefined;
