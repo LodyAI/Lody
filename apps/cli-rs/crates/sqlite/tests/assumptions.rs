@@ -1261,3 +1261,75 @@ fn operations_sqlite_and_sidecars_enforce_0600_permissions_on_unix() {
         }
     }
 }
+
+#[test]
+fn inbox_input_presence_distinguishes_canceled_finished_inflight_and_absent() {
+    use lody_ports::InboxInputPresence;
+
+    let dir = tempfile::tempdir().unwrap();
+    let layout = SqliteDataLayout::with_machine_id(dir.path(), "mach_presence");
+    let store = SqliteStore::open(layout).unwrap();
+    let ws = WorkspaceId("ws_presence".to_string());
+    let sid = SessionId("sess_presence".to_string());
+    let uid = UserId("u_presence".to_string());
+
+    let mk_input = |tid: &str| AdmittedTurnInput {
+        mcp_server_ids: Vec::new(),
+        workspace_id: ws.clone(),
+        session_id: sid.clone(),
+        turn_id: TurnId(tid.to_string()),
+        category: InboxCategory::Automation,
+        verified_requester: uid.clone(),
+        prompt_text: format!("prompt {tid}"),
+        adapter_id: "codex".to_string(),
+        custom_acp: None,
+        signed_intent_verified: true,
+        signature_hex: None,
+    };
+
+    assert_eq!(
+        store
+            .input_presence(&ws, &sid, &TurnId("t_absent".to_string()))
+            .unwrap(),
+        None
+    );
+
+    let tid_withdrawn = TurnId("t_withdrawn".to_string());
+    store.admit_turn(&mk_input("t_withdrawn")).unwrap();
+    assert_eq!(
+        store.input_presence(&ws, &sid, &tid_withdrawn).unwrap(),
+        Some(InboxInputPresence::Pending)
+    );
+    assert!(
+        store
+            .withdraw_pending_inbox_input(&ws, &sid, &tid_withdrawn)
+            .unwrap()
+    );
+    assert_eq!(
+        store.input_presence(&ws, &sid, &tid_withdrawn).unwrap(),
+        Some(InboxInputPresence::Canceled)
+    );
+
+    let tid_done = TurnId("t_done".to_string());
+    store.admit_turn(&mk_input("t_done")).unwrap();
+    let claimed = store.claim_next_runnable(&ws, &sid).unwrap().unwrap();
+    assert_eq!(claimed.turn_id, tid_done);
+    assert_eq!(
+        store.input_presence(&ws, &sid, &tid_done).unwrap(),
+        Some(InboxInputPresence::InFlight)
+    );
+    store
+        .update_submission_stage(&ws, &sid, &tid_done, SubmissionStage::Submitted)
+        .unwrap();
+    assert_eq!(
+        store.input_presence(&ws, &sid, &tid_done).unwrap(),
+        Some(InboxInputPresence::InFlight)
+    );
+    store
+        .update_submission_stage(&ws, &sid, &tid_done, SubmissionStage::Settled)
+        .unwrap();
+    assert_eq!(
+        store.input_presence(&ws, &sid, &tid_done).unwrap(),
+        Some(InboxInputPresence::Finished)
+    );
+}
