@@ -4609,6 +4609,8 @@
   "session.mcp.loadCount_one": "加载 {{count}} 个 MCP",
   "session.mcp.loadCount_other": "加载 {{count}} 个 MCP",
   "session.mcp.loadNone": "未加载 MCP",
+  "session.mcp.noWorkspace": "不加载工作区 MCP",
+  "session.mcp.antigravityHint": "在 Antigravity 里找不到 Lody 工具？可尝试此选项，保留内置 Lody，暂不加载工作区服务器。",
   "session.mcp.nextStartHint": "选择变更会在 Agent 下次启动时生效。",
   "session.mcp.title": "MCP 服务器",
   "settings.machines.manage": "管理",

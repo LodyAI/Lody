@@ -4610,6 +4610,8 @@
   "session.mcp.loadCount_one": "Load {{count}} MCP server",
   "session.mcp.loadCount_other": "Load {{count}} MCP servers",
   "session.mcp.loadNone": "No MCP servers loaded",
+  "session.mcp.noWorkspace": "No workspace MCP servers",
+  "session.mcp.antigravityHint": "Missing Lody tools in Antigravity? Try this option to keep Lody enabled without workspace servers.",
   "session.mcp.nextStartHint": "Selection changes take effect the next time the agent starts.",
   "session.mcp.title": "MCP servers",
   "settings.machines.manage": "Manage",

@@ -4378,6 +4378,8 @@
   "session.mcp.loadCount_one": "Charger {{count}} serveur MCP",
   "session.mcp.loadCount_other": "Charger {{count}} serveurs MCP",
   "session.mcp.loadNone": "Aucun serveur MCP chargé",
+  "session.mcp.noWorkspace": "Sans les MCP de l’espace",
+  "session.mcp.antigravityHint": "Des outils Lody manquent dans Antigravity ? Essayez cette option pour garder Lody actif sans charger les serveurs de l’espace de travail.",
   "session.mcp.nextStartHint": "Les modifications de sélection prennent effet au prochain démarrage de l'agent.",
   "session.mcp.title": "Serveurs MCP",
   "settings.machines.manage": "Gérer",
