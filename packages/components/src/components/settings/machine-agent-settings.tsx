@@ -117,6 +117,7 @@ import {
   buildWorkspaceMachineSelectionPool,
   getMachineIdentityRestoreCandidates,
   resolveDesktopMachineSelection,
+  resolveMachineListFilter,
 } from './machine-selection';
 import { MachinePills } from './machine-pills';
 import {
@@ -618,12 +619,14 @@ export function MachineAgentSettings({
   const [fleetPreset, setFleetPreset] = useState<MachineFleetFilterPreset>('all');
   const [pingLatencyByMachineId, setPingLatencyByMachineId] = useState<Record<string, number>>({});
   const [pingingMachineIds, setPingingMachineIds] = useState<ReadonlySet<string>>(() => new Set());
-  const effectiveFilter = filter;
+  const usesDesktopMachineAccordion = !isMobile && mode === 'machines' && remoteMachinesAvailable;
+  const effectiveFilter = resolveMachineListFilter(filter, {
+    usesDesktopFleet: usesDesktopMachineAccordion,
+  });
   const [desktopExpandedMachineId, setDesktopExpandedMachineId] = useState<MachineId | null>(
     selectedMachineId
   );
   const selectionFramesRef = useRef<{ first: number; second: number | null } | null>(null);
-  const usesDesktopMachineAccordion = !isMobile && mode === 'machines' && remoteMachinesAvailable;
   const visibleSelectedMachineId = usesDesktopMachineAccordion
     ? desktopExpandedMachineId
     : selectedMachineId;
