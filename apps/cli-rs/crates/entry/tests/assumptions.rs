@@ -1283,7 +1283,9 @@ fn live_daemon_machine_rpc_status_steer_and_local_project_control_parity_and_gua
     .unwrap();
     assert_eq!(bad_flag_code, 400);
 
-    // 3. local-project/control over /machine-rpc reuses /project-control entrypoint and preserves workspace/caller guards.
+    // 3. local-project/control and sibling encrypted-ingress-only methods over unencrypted
+    // /machine-rpc validate params and return HTTP 200 `{ ok: false, error: "e2ee_feature_unavailable" }`
+    // matching TS `dispatchLocalMachineRpc`, without mutating local project state.
     let (missing_req_code, _) = send_unix_http(
         control_sock,
         "POST",
@@ -1320,113 +1322,121 @@ fn live_daemon_machine_rpc_status_steer_and_local_project_control_parity_and_gua
     .unwrap();
     assert_eq!(owner_forbidden_code, 403);
 
-    let (ws_mismatch_code, _) = send_unix_http(
+    for (method, params) in [
+        (
+            "local-project/control",
+            json!({
+                "request": {
+                    "type": "local-project/add",
+                    "machineId": fixed_machine_id,
+                    "workspaceId": "local",
+                    "rootPath": project_dir
+                }
+            }),
+        ),
+        (
+            "machine/acp-binary-install",
+            json!({ "agentType": "claude" }),
+        ),
+        (
+            "machine/provider-rate-limits-refresh",
+            json!({ "configId": "cfg-1" }),
+        ),
+        (
+            "session/withdraw-input",
+            json!({
+                "sessionId": "s-1",
+                "userTurnId": "t-1",
+                "requesterSessionId": "s-parent",
+                "userId": "u-test"
+            }),
+        ),
+    ] {
+        let (code, body) = send_unix_http(
+            control_sock,
+            "POST",
+            "/machine-rpc",
+            tok,
+            Some(&json!({
+                "method": method,
+                "machineId": fixed_machine_id,
+                "workspaceId": "local",
+                "params": params
+            })),
+        )
+        .unwrap();
+        assert_eq!(code, 200, "{method} body={body}");
+        let parsed: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["ok"], false, "{method} body={body}");
+        assert_eq!(
+            parsed["error"], "e2ee_feature_unavailable",
+            "{method} body={body}"
+        );
+    }
+
+    // Verify /machine-rpc local-project/control did NOT register `project_dir`, while /project-control still works.
+    let (list_code, list_body) = send_unix_http(
         control_sock,
         "POST",
-        "/machine-rpc",
+        "/project-control",
         tok,
         Some(&json!({
-            "method": "local-project/control",
+            "type": "local-project/list",
             "machineId": fixed_machine_id,
-            "workspaceId": "ws-a",
-            "params": {
-                "request": {
-                    "type": "local-project/git-state",
-                    "machineId": fixed_machine_id,
-                    "workspaceId": "ws-b",
-                    "localProjectId": "proj-1"
-                }
-            }
+            "workspaceId": "local"
         })),
     )
     .unwrap();
-    assert_eq!(ws_mismatch_code, 403);
+    assert_eq!(list_code, 200, "{list_body}");
+    let list_json: Value = serde_json::from_str(&list_body).unwrap();
+    let projects_before = list_json["result"]["workspaces"][0]["projects"]
+        .as_array()
+        .unwrap();
+    assert!(
+        projects_before.is_empty(),
+        "local-project/control over /machine-rpc must not mutate project catalog: {list_body}"
+    );
 
     let (add_code, add_body) = send_unix_http(
         control_sock,
         "POST",
-        "/machine-rpc",
+        "/project-control",
         tok,
         Some(&json!({
-            "method": "local-project/control",
+            "type": "local-project/add",
             "machineId": fixed_machine_id,
             "workspaceId": "local",
-            "params": {
-                "request": {
-                    "type": "local-project/add",
-                    "machineId": fixed_machine_id,
-                    "rootPath": project_dir
-                }
-            }
+            "rootPath": project_dir
         })),
     )
     .unwrap();
     assert_eq!(add_code, 200, "{add_body}");
     let add_json: Value = serde_json::from_str(&add_body).unwrap();
     assert_eq!(add_json["ok"], true);
-    assert_eq!(add_json["result"]["ok"], true);
-    assert_eq!(add_json["result"]["type"], "local-project/add");
-    let local_project_id = add_json["result"]["result"]["localProjectId"]
+    let local_project_id = add_json["result"]["localProjectId"]
         .as_str()
         .unwrap()
         .to_string();
-
     let (read_code, read_body) = send_unix_http(
         control_sock,
         "POST",
-        "/machine-rpc",
+        "/project-control",
         tok,
         Some(&json!({
-            "method": "local-project/control",
+            "type": "local-project/read-file",
             "machineId": fixed_machine_id,
             "workspaceId": "local",
-            "params": {
-                "request": {
-                    "type": "local-project/read-file",
-                    "machineId": fixed_machine_id,
-                    "workspaceId": "local",
-                    "localProjectId": local_project_id,
-                    "relativePath": "README.md"
-                }
-            }
+            "localProjectId": local_project_id,
+            "relativePath": "README.md"
         })),
     )
     .unwrap();
     assert_eq!(read_code, 200, "{read_body}");
     let read_json: Value = serde_json::from_str(&read_body).unwrap();
     assert_eq!(read_json["ok"], true);
-    assert_eq!(read_json["result"]["ok"], true);
-    assert_eq!(
-        read_json["result"]["result"]["content"],
-        "hello machine-rpc\n"
-    );
+    assert_eq!(read_json["result"]["content"], "hello machine-rpc\n");
 
-    let (unsup_proj_code, unsup_proj_body) = send_unix_http(
-        control_sock,
-        "POST",
-        "/machine-rpc",
-        tok,
-        Some(&json!({
-            "method": "local-project/control",
-            "machineId": fixed_machine_id,
-            "workspaceId": "local",
-            "params": {
-                "request": {
-                    "type": "local-project/sync-history",
-                    "machineId": fixed_machine_id,
-                    "workspaceId": "local",
-                    "localProjectId": local_project_id
-                }
-            }
-        })),
-    )
-    .unwrap();
-    assert_eq!(unsup_proj_code, 200, "{unsup_proj_body}");
-    let unsup_proj_json: Value = serde_json::from_str(&unsup_proj_body).unwrap();
-    assert_eq!(unsup_proj_json["result"]["ok"], false);
-    assert_eq!(unsup_proj_json["result"]["error"], "invalid_request");
-
-    // 4. session/steer over /machine-rpc uses shared /session-control logic (apply, refuse, idle reject, 404, 403).
+    // 4. session/steer over /machine-rpc uses shared /session-control logic (apply, refuse, no-active-turn on idle & missing session, 403).
     for (route, req) in [
         (
             "/machine-rpc",
@@ -1436,8 +1446,10 @@ fn live_daemon_machine_rpc_status_steer_and_local_project_control_parity_and_gua
                 "workspaceId": "local",
                 "params": {
                     "sessionId": "nonexistent-steer-sess",
+                    "expectedTurnId": "turn-0",
                     "userTurnId": "t-missing",
                     "userId": "u-test",
+                    "timestamp": "2026-01-01T00:00:00.000Z",
                     "inputConfig": { "prompt": "hi" }
                 }
             }),
@@ -1456,7 +1468,21 @@ fn live_daemon_machine_rpc_status_steer_and_local_project_control_parity_and_gua
         ),
     ] {
         let (code, body) = send_unix_http(control_sock, "POST", route, tok, Some(&req)).unwrap();
-        assert_eq!(code, 404, "missing session on {route} must 404: {body}");
+        assert_eq!(
+            code, 200,
+            "no-active-turn session on {route} must return 200: {body}"
+        );
+        let parsed: Value = serde_json::from_str(&body).unwrap();
+        let res = if route == "/machine-rpc" {
+            assert_eq!(parsed["ok"], true, "{body}");
+            &parsed["result"]
+        } else {
+            assert_eq!(parsed["ok"], true, "{body}");
+            &parsed["responses"][0]
+        };
+        assert_eq!(res["type"], "session/steer_response", "{body}");
+        assert_eq!(res["applied"], false, "{body}");
+        assert_eq!(res["disposition"], "no-active-turn", "{body}");
     }
 
     let (spoof_steer_code, _) = send_unix_http(
@@ -1563,10 +1589,10 @@ fn live_daemon_machine_rpc_status_steer_and_local_project_control_parity_and_gua
     assert_eq!(steer_refuse_json["responses"][0]["applied"], false);
     assert_eq!(
         steer_refuse_json["responses"][0]["disposition"],
-        "not_applied"
+        "no-active-turn"
     );
 
-    // Release the HOLD barrier. Because `steer-sc-refuse` returned `not_applied`, the kernel
+    // Release the HOLD barrier. Because `steer-sc-refuse` returned `no-active-turn` (`NotApplied`), the kernel
     // admitted it into the inbox as a follow-up turn; wait for both turns (`steer-rpc-1` and
     // `steer-sc-refuse`) to finish in `event_log` and `session/history` before testing idle rejection.
     fs::write(barrier_dir.join("release"), "done").unwrap();
@@ -1638,7 +1664,7 @@ fn live_daemon_machine_rpc_status_steer_and_local_project_control_parity_and_gua
     assert_eq!(rpc_idle_code, 200, "{rpc_idle_body}");
     let rpc_idle_json: Value = serde_json::from_str(&rpc_idle_body).unwrap();
     assert_eq!(rpc_idle_json["result"]["applied"], false);
-    assert_eq!(rpc_idle_json["result"]["disposition"], "rejected");
+    assert_eq!(rpc_idle_json["result"]["disposition"], "no-active-turn");
 
     let (sc_idle_code, sc_idle_body) = send_unix_http(
         control_sock,
@@ -1657,5 +1683,8 @@ fn live_daemon_machine_rpc_status_steer_and_local_project_control_parity_and_gua
     assert_eq!(sc_idle_code, 200, "{sc_idle_body}");
     let sc_idle_json: Value = serde_json::from_str(&sc_idle_body).unwrap();
     assert_eq!(sc_idle_json["responses"][0]["applied"], false);
-    assert_eq!(sc_idle_json["responses"][0]["disposition"], "rejected");
+    assert_eq!(
+        sc_idle_json["responses"][0]["disposition"],
+        "no-active-turn"
+    );
 }

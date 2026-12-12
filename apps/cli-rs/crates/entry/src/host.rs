@@ -654,11 +654,22 @@ pub(crate) async fn execute_session_steer(
             PortErrorKind::Internal,
             "unexpected steer response",
         )),
-        Err(err) if err.kind == PortErrorKind::Conflict => Ok(crate::ipc::steer_response_value(
+        Err(err) if err.kind == PortErrorKind::NotFound => Ok(crate::ipc::steer_response_value(
             sid_str,
             user_turn_id,
-            Err(("rejected", err.message)),
+            Err(("no-active-turn", None)),
         )),
+        Err(err) if err.kind == PortErrorKind::Conflict => {
+            let (disposition, msg) = match err.message.as_str() {
+                "session_not_running" | "session_cancelling" => ("no-active-turn", None),
+                _ => ("busy", Some(err.message)),
+            };
+            Ok(crate::ipc::steer_response_value(
+                sid_str,
+                user_turn_id,
+                Err((disposition, msg)),
+            ))
+        }
         Err(err) => Err(err),
     }
 }

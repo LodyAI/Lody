@@ -2668,13 +2668,13 @@ struct SteerResponsePayload {
 pub(crate) fn steer_response_value(
     session_id: String,
     user_turn_id: String,
-    outcome: Result<lody_ports::SteerVerdict, (&'static str, String)>,
+    outcome: Result<lody_ports::SteerVerdict, (&'static str, Option<String>)>,
 ) -> Value {
     let (applied, disposition, error) = match outcome {
         Ok(lody_ports::SteerVerdict::Applied) => (true, "applied", None),
-        Ok(lody_ports::SteerVerdict::NotApplied) => (false, "not_applied", None),
-        Ok(lody_ports::SteerVerdict::Unknown) => (false, "unknown", None),
-        Err((disp, msg)) => (false, disp, Some(msg)),
+        Ok(lody_ports::SteerVerdict::NotApplied) => (false, "no-active-turn", None),
+        Ok(lody_ports::SteerVerdict::Unknown) => (false, "delivery-unknown", None),
+        Err((disp, msg)) => (false, disp, msg),
     };
     serde_json::to_value(SteerResponsePayload {
         kind: "session/steer_response",
