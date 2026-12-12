@@ -3,6 +3,7 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { getLodyDataDir } from '@lody/shared/node/installation-profile';
+import { remoteActivationPendingReferences } from '@/lib/e2ee/retained-binding';
 
 /**
  * The mode this profile's daemon service runs in when nobody names one: a
@@ -66,6 +67,20 @@ export function readDaemonServiceMode(
  * Atomically records that the service runs this encrypted workspace. This
  * version runs one paired workspace, so the new reference replaces the list.
  */
+/** Recorded paired workspaces that were approved but have not installed their key.
+ * Status display only: an unreadable mode record shows nothing here. */
+export function pairedWorkspacesWaitingForKey(
+  filePath: string = daemonServiceModePath()
+): string[] {
+  let mode: DaemonServiceMode | null;
+  try {
+    mode = readDaemonServiceMode(filePath);
+  } catch {
+    return [];
+  }
+  return mode ? remoteActivationPendingReferences(mode.pairedWorkspaces) : [];
+}
+
 export function recordPairedWorkspaceService(
   pairedWorkspace: string,
   filePath: string = daemonServiceModePath()

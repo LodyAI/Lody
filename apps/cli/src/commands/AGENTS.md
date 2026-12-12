@@ -28,7 +28,7 @@ Parent rules apply; see [Session rules](../session/AGENTS.md).
   preserve foreign definitions and report unavailable registration independently.
   Never persist pairing credentials in download URLs or service definitions.
   See [upgrade contract](../../../../specs/daemon-upgrade-installation.md).
-- A successful encrypted `lody machine pair` runs its workspace as this profile's managed
+- An admitted encrypted `lody machine pair` runs its workspace as this profile's managed
   daemon, never in the foreground. While any Host runs, it neither stops it nor records a
   mode; it prints the explicit `--paired-workspace` switch. `daemon-service.json` lists
   `account/workspace` references that flag-less starts, restarts, reinstalls and service-manager

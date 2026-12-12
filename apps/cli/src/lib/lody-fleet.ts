@@ -26,7 +26,7 @@ import { WorkspaceWatchCoordinator } from '@/lib/code-collab/workspace-watch-coo
 import { listAliveSessionMetas } from '@/lib/command-runtime';
 import type { DaemonWorkspaceAccess } from '@/lib/session-command-environment';
 import { TonboHoldManager } from '@/lib/tonbo-hold';
-import type { CliE2eeWorkspaceLegacy } from '@/lib/e2ee/workspace-legacy';
+import type { CliE2eeRemoteActivation, CliE2eeWorkspaceLegacy } from '@/lib/e2ee/workspace-legacy';
 import {
   startLocalIpcSocketServers,
   stopLocalIpcSocketServers,
@@ -217,6 +217,9 @@ export class LodyFleet {
   private readonly onFatalAuthFailure?: (error: Error) => void;
   private readonly localPlatform: boolean;
   private readonly localFirstBootstrap: boolean;
+  private readonly pendingRemoteActivation: CliE2eeRemoteActivation | undefined;
+  private remoteActivationAbort: AbortController | undefined;
+  private remoteActivationCompletion: Promise<void> | undefined;
   private readonly onProcessLifecycleAction?: (action: MachineProcessLifecycleAction) => void;
   private readonly startupTimeSync?: Promise<void>;
   private readonly machineLifecycleCapability: MachineLifecycleCapability;
@@ -306,6 +309,7 @@ export class LodyFleet {
     localWorkspaceCatalog?: LocalWorkspaceCatalogService;
     cloudPort: CloudPort;
     localFirstBootstrap?: boolean;
+    pendingRemoteActivation?: CliE2eeRemoteActivation;
     startupTimeSync?: Promise<void>;
     machineLifecycleCapability: MachineLifecycleCapability;
     prepareManagedUpgrade?: (
@@ -352,6 +356,7 @@ export class LodyFleet {
     this.localPlatform = this.cloudPort.kind === 'local';
     // The local platform has no cloud reconcile: the catalog bootstrap is the
     // only workspace source, so it is unconditionally on.
+    this.pendingRemoteActivation = options.pendingRemoteActivation;
     this.localFirstBootstrap =
       this.localPlatform ||
       (options.localFirstBootstrap ?? process.env.LODY_LOCAL_FIRST_BOOTSTRAP !== '0');
@@ -381,6 +386,7 @@ export class LodyFleet {
       initCliAnalytics();
     }
     this.memoryPressure.start();
+    if (this.pendingRemoteActivation) this.finishRemoteActivation(this.pendingRemoteActivation);
 
     const localProbeConfig: LocalProbeConfig = {
       machineId: this.machineId,
@@ -1029,6 +1035,7 @@ export class LodyFleet {
   private async shutdownOnce(): Promise<void> {
     this.stopped = true;
     this.rejectedMachineAccessAbort?.abort();
+    this.remoteActivationAbort?.abort();
     this.settleFirstRemoteWorkspaceList();
     this.stopRuntimeStateLoop();
     this.memoryPressure.stop();
@@ -1112,6 +1119,7 @@ export class LodyFleet {
             ? [this.rejectedMachineAccessSettlement.then(() => undefined)]
             : []
         )
+        .concat(this.remoteActivationCompletion ? [this.remoteActivationCompletion] : [])
     );
     await this.workspaceWatchCoordinator.dispose();
     await this.cloudPort.dispose();
@@ -1405,6 +1413,59 @@ export class LodyFleet {
       this.retryTimers.delete(workspaceId);
     }
     this.refreshRuntimeState();
+  }
+
+  /**
+   * Remote pairing step 3: the service started at admission. Keep the workspace parked
+   * while bounded activation rounds wait for the key, then start it normally. Waiting
+   * raises no issue; only an activation that can never succeed for this identity does.
+   */
+  private finishRemoteActivation(activation: CliE2eeRemoteActivation): void {
+    const workspaceId = activation.workspaceId;
+    const reference = `${activation.accountId}/${workspaceId}`;
+    this.parkForPairing(workspaceId);
+    const cloud = this.cloudPort.e2ee;
+    if (!cloud) return;
+    const abort = new AbortController();
+    this.remoteActivationAbort = abort;
+    this.logger.info(
+      `[fleet] Encrypted workspace ${reference} is approved; waiting in the background for its workspace key.`
+    );
+    this.remoteActivationCompletion = (async () => {
+      const { finishRemoteMachineActivation } = await import('./e2ee/remote-pairing');
+      const outcome = await finishRemoteMachineActivation({
+        activation,
+        cloud,
+        signal: abort.signal,
+        onRetry: (code, delayMs) =>
+          this.logger.debug(
+            `[fleet] Encrypted workspace ${reference} still waiting for its key (${code}); next check in ${Math.round(delayMs / 1000)}s.`
+          ),
+      });
+      if (this.stopped) return;
+      if (outcome.status === 'stopped') {
+        const message = `Encrypted workspace ${reference} cannot finish pairing (${outcome.code}). Create a new pairing command in the Lody app and run it on this machine.`;
+        this.logger.error(`[fleet] ${message}`);
+        this.runtimeStateReporter.upsertIssue({
+          code: `e2ee_pairing_failed:${workspaceId}`,
+          severity: 'error',
+          recoverable: false,
+          message,
+        });
+        return;
+      }
+      this.logger.info(`[fleet] Encrypted workspace ${reference} installed its key; starting it.`);
+      await this.startInFlight.get(workspaceId);
+      this.waitingForPairing.delete(workspaceId);
+      const workspace = this.desiredWorkspaces.get(workspaceId);
+      if (workspace && this.mayStart(workspaceId)) void this.startWorkspace(workspace);
+      this.refreshRuntimeState();
+    })().catch((error: unknown) => {
+      if (abort.signal.aborted) return;
+      this.logger.warn(
+        `[fleet] Background key wait for ${reference} ended: ${formatErrorMessage(error)}`
+      );
+    });
   }
 
   /** A promoted encrypted owner is handed only to a start that registers its

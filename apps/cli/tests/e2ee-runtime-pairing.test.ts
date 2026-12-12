@@ -67,12 +67,15 @@ import { makeDesktopLocalPairing } from '../../electron/src/main/services/e2ee-l
 import {
   activateAndPromoteCliE2eeWorkspaceLegacy,
   activateCliE2eeWorkspaceLegacy,
+  loadCliE2eeMachineBootstrapLegacy,
   openCliE2eePairingRuntimeLegacy,
   openCliE2eeWorkspaceLegacy,
   prepareCliE2eeMachineLegacy,
+  retainCliE2eeMachineBootstrapLegacy,
   retainCliE2eeWorkspaceBinding,
   validateCliE2eePairingIntentLegacy,
 } from '../src/lib/e2ee/workspace-legacy';
+import { finishRemoteMachineActivation } from '../src/lib/e2ee/remote-pairing';
 import type { CloudE2eePort } from '@lody/platform';
 import { e2eeRpcRequestStream } from '@lody/loro-streams-rpc/e2ee-resource';
 import { KeyMailbox } from '@lody/e2ee-core/services';
@@ -3242,7 +3245,11 @@ describe('remote machine command', () => {
         now: () => 0,
       });
 
-      expect(result).toMatchObject({ workspaceId: 'workspace', machineId: 'machine', ready: true });
+      expect(result).toMatchObject({
+        workspaceId: 'workspace',
+        machineId: 'machine',
+        keyInstalled: true,
+      });
       expect(statuses).toContain('waiting-for-key');
     } finally {
       activation.mockRestore();
@@ -3311,7 +3318,11 @@ describe('remote machine command', () => {
         now: () => clock,
       });
 
-      expect(result).toMatchObject({ workspaceId: 'workspace', machineId: 'machine', ready: true });
+      expect(result).toMatchObject({
+        workspaceId: 'workspace',
+        machineId: 'machine',
+        keyInstalled: true,
+      });
       expect(claimCalls).toBe(3);
       expect(activationCalls).toBe(3);
       expect(delays.slice(0, 2)).toEqual([1500, 3000]);
@@ -3470,16 +3481,18 @@ describe('remote machine command', () => {
     }
   });
 
-  it('stops waiting for the key at its deadline and keeps other activation failures terminal', async () => {
+  it('hands the key wait to the daemon after a short wait; the daemon keeps waiting until the key arrives', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'remote-machine-key-deadline-'));
     vi.stubEnv('LODY_DATA_DIR', join(directory, 'profile'));
     const legacy = await import('../src/lib/e2ee/workspace-legacy');
     const { pairRemoteMachineLegacy } = await import('../src/lib/e2ee/remote-pairing');
+    const failures: Error[] = [];
     let failure = new Error('e2ee_waiting_for_key');
     const activation = vi
       .spyOn(legacy, 'activateCliE2eeWorkspaceLegacy')
       .mockImplementation(async () => {
-        throw failure;
+        const next = failures.shift() ?? failure;
+        if (next.message !== 'installed') throw next;
       });
     try {
       const { offer, encoded } = await admittedBeforeKey(directory);
@@ -3500,17 +3513,81 @@ describe('remote machine command', () => {
           }),
           show: () => {},
           wait: async () => {
-            clock += 60_000;
+            clock += 10_000;
           },
           now: () => clock,
         });
-      await expect(run()).rejects.toThrow('e2ee_waiting_for_key');
-      expect(clock).toBeGreaterThanOrEqual(10 * 60_000);
+      const handedOver = await run();
+      expect(handedOver).toMatchObject({
+        reference: `${offer.accountId}/workspace`,
+        keyInstalled: false,
+      });
+      expect(clock).toBeGreaterThanOrEqual(30_000);
+      expect(clock).toBeLessThan(10 * 60_000);
+
+      const waiting = await loadCliE2eeMachineBootstrapLegacy(
+        handedOver.reference,
+        'machine',
+        noKeyring
+      );
+      expect(waiting.pendingActivation).toMatchObject({
+        pairingSessionId: offer.pairingSessionId,
+        approverDeviceId: offer.approverDeviceId,
+        approverSigningPublicKey: offer.approverSigningPublicKey,
+        checkpointPosition: offer.checkpointPosition,
+        checkpointHash: offer.checkpointHash,
+      });
+      const pendingActivation = waiting.pendingActivation;
+      if (!pendingActivation) throw new Error('expected a pending activation');
+
+      failures.push(
+        new Error('e2ee_waiting_for_key'),
+        new Error('fetch failed'),
+        new Error('e2ee_pairing_unconfirmed'),
+        new Error('installed')
+      );
+      const delays: number[] = [];
+      await expect(
+        finishRemoteMachineActivation({
+          activation: pendingActivation,
+          cloud: {} as CloudE2eePort,
+          signal: new AbortController().signal,
+          keyring: noKeyring,
+          onRetry: (_code, delayMs) => delays.push(delayMs),
+          wait: async () => {},
+        })
+      ).resolves.toEqual({ status: 'installed' });
+      expect(delays).toEqual([1_000, 2_000, 4_000]);
+
+      failure = new Error('e2ee_binding_conflict');
+      await expect(
+        finishRemoteMachineActivation({
+          activation: pendingActivation,
+          cloud: {} as CloudE2eePort,
+          signal: new AbortController().signal,
+          keyring: noKeyring,
+          wait: async () => {},
+        })
+      ).resolves.toEqual({ status: 'stopped', code: 'e2ee_binding_conflict' });
 
       clock = 0;
-      failure = new Error('e2ee_binding_conflict');
       await expect(run()).rejects.toThrow('e2ee_binding_conflict');
       expect(clock).toBe(0);
+
+      failure = new Error('e2ee_waiting_for_key');
+      const shutdown = new AbortController();
+      await expect(
+        finishRemoteMachineActivation({
+          activation: pendingActivation,
+          cloud: {} as CloudE2eePort,
+          signal: shutdown.signal,
+          keyring: noKeyring,
+          wait: async (signal) => {
+            shutdown.abort(new Error('daemon_stopping'));
+            signal.throwIfAborted();
+          },
+        })
+      ).rejects.toThrow('daemon_stopping');
     } finally {
       activation.mockRestore();
       vi.unstubAllEnvs();
@@ -4525,7 +4602,45 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
                 onUnavailable: () => undefined,
               };
               if (mode === 'remote') {
-                yield* Effect.promise(() => activateCliE2eeWorkspaceLegacy(activationOpts));
+                yield* Effect.promise(() =>
+                  retainCliE2eeMachineBootstrapLegacy(
+                    {
+                      accountId: 'account',
+                      workspaceId: 'workspace',
+                      genesisHash: fx.genesisHex,
+                      deviceId: prepared.deviceId,
+                      machineId: 'machine-remote',
+                      deploymentUrl: 'https://cloud.synthetic.test',
+                    },
+                    noKeyring,
+                    { pendingPairingSessionId: sessionId }
+                  )
+                );
+                const waiting = yield* Effect.promise(() =>
+                  loadCliE2eeMachineBootstrapLegacy('account/workspace', 'machine-remote', noKeyring)
+                );
+                const pendingActivation = waiting.pendingActivation;
+                expect(pendingActivation).toMatchObject({
+                  pairingSessionId: sessionId,
+                  expectedDeviceId: prepared.deviceId,
+                  checkpointPosition: fx.checkpointPosition,
+                });
+                if (!pendingActivation) throw new Error('expected a pending activation');
+                expect(
+                  yield* Effect.promise(() =>
+                    finishRemoteMachineActivation({
+                      activation: pendingActivation,
+                      cloud,
+                      signal: new AbortController().signal,
+                      keyring: noKeyring,
+                    })
+                  )
+                ).toEqual({ status: 'installed' });
+                const activated = yield* Effect.promise(() =>
+                  loadCliE2eeMachineBootstrapLegacy('account/workspace', 'machine-remote', noKeyring)
+                );
+                expect(activated.pendingActivation).toBeUndefined();
+                expect(activated.credential).toBe(waiting.credential);
               } else {
                 promoted = yield* Effect.promise(() =>
                   activateAndPromoteCliE2eeWorkspaceLegacy(activationOpts)

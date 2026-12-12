@@ -781,6 +781,76 @@ it.each(['e2ee_pairing_required', 'e2ee_device_revoked'] as const)(
   }
 );
 
+it.each(['installed', 'stopped'] as const)(
+  'keeps an approved paired workspace parked until its key wait ends: %s',
+  async (result) => {
+    const remote = await import('../src/lib/e2ee/remote-pairing');
+    const outcome = Promise.withResolvers<
+      { status: 'installed' } | { status: 'stopped'; code: string }
+    >();
+    let signal: AbortSignal | undefined;
+    const finish = vi
+      .spyOn(remote, 'finishRemoteMachineActivation')
+      .mockImplementation(async (options) => {
+        signal = options.signal;
+        return outcome.promise;
+      });
+    const harness = createFleetHarness(
+      createCatalogStub(() => Effect.succeed(catalogSnapshot({}))),
+      { ...createTestCloudPort(), e2ee: {} as never }
+    );
+    const fleet = harness.fleet as unknown as {
+      desiredWorkspaces: Map<string, unknown>;
+      waitingForPairing: Set<string>;
+      finishRemoteActivation(activation: never): void;
+      remoteActivationCompletion: Promise<void> | undefined;
+      remoteActivationAbort: AbortController | undefined;
+    };
+    const workspace = {
+      id: 'paired',
+      name: 'Paired',
+      slug: null,
+      role: 'owner',
+      contentMode: 'e2ee',
+      genesisHash: 'ab'.repeat(32),
+    };
+    fleet.desiredWorkspaces.set(workspace.id, workspace);
+    try {
+      fleet.finishRemoteActivation({
+        accountId: 'user-1',
+        workspaceId: workspace.id,
+        genesisHash: workspace.genesisHash,
+      } as never);
+      expect(fleet.waitingForPairing.has(workspace.id)).toBe(true);
+
+      outcome.resolve(
+        result === 'installed'
+          ? { status: 'installed' }
+          : { status: 'stopped', code: 'e2ee_binding_conflict' }
+      );
+      await fleet.remoteActivationCompletion;
+      expect(finish).toHaveBeenCalledTimes(1);
+      expect(signal?.aborted).toBe(false);
+      const issueCodes = harness.runtimeStateReporter.upsertIssue.mock.calls
+        .map(([issue]) => issue.code)
+        .filter((code) => code.endsWith(`:${workspace.id}`));
+      if (result === 'installed') {
+        expect(fleet.waitingForPairing.has(workspace.id)).toBe(false);
+        expect(harness.started).toEqual([workspace.id]);
+        expect(issueCodes).toEqual([]);
+      } else {
+        expect(fleet.waitingForPairing.has(workspace.id)).toBe(true);
+        expect(harness.started).toEqual([]);
+        expect(issueCodes).toEqual([`e2ee_pairing_failed:${workspace.id}`]);
+      }
+      fleet.remoteActivationAbort?.abort();
+      expect(signal?.aborted).toBe(true);
+    } finally {
+      finish.mockRestore();
+    }
+  }
+);
+
 it.each(['EMFILE', 'EACCES'])(
   'retries an encrypted workspace after %s clears without requiring activation',
   async (code) => {
