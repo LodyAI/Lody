@@ -1650,3 +1650,333 @@ async fn integrated_worktree_explicit_cwd_stale_cancel_new_turn_and_restart() {
 
     runtime_2.shutdown().await;
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn p1_archiving_child_or_grandchild_preserves_parent_worktree_branch_contents_and_turns() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let fake_home = temp.path().join("home");
+    let data_dir = temp.path().join("data");
+    let repos_root = temp.path().join("repos");
+    let repo_root = temp.path().join("repo-parent-wt");
+    std::fs::create_dir_all(&fake_home).unwrap();
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&repos_root).unwrap();
+    init_git_repo_on_main(&repo_root);
+    // Add an ignored `.env` pattern so the worktree stays git-clean while holding ignored files
+    // (the exact condition where unintended `git worktree remove` deletes user files too).
+    std::fs::write(repo_root.join(".gitignore"), ".env\n").unwrap();
+    run_git(&repo_root, &["add", ".gitignore"]);
+    run_git(&repo_root, &["commit", "-m", "ignore env"]);
+
+    let mid = "m-p1-child-wt";
+    let hub =
+        LoroEngineHub::open_dir(data_dir.join("engine"), MachineId(mid.to_string())).expect("hub");
+    let projects = FlockProjectStore::local(Arc::clone(&hub));
+    let project = projects
+        .register_project("parent-repo", &repo_root)
+        .expect("register project");
+
+    let ws = WorkspaceId("local".to_string());
+    let parent_sid = "s-p1-parent";
+    let child_sid = "s-p1-child";
+    let grandchild_sid = "s-p1-grandchild";
+
+    seed_loro_session_and_config(
+        &hub,
+        &ws,
+        mid,
+        parent_sid,
+        json!({
+            "kind": "local",
+            "localProjectId": project.project_id.0,
+            "useWorktree": true,
+            "branch": "main",
+        }),
+        vec![("latestUserMsgId", json!("t-p1"))],
+    );
+    hub.roost_upsert_raw_entry(
+        &ws,
+        parent_sid,
+        &json!({
+            "id": "t-p1",
+            "role": "user",
+            "userId": "user-local",
+            "status": "pending",
+            "items": [{ "type": "text", "text": "parent init" }],
+        }),
+    )
+    .unwrap();
+
+    let acp_state = Arc::new(ScriptedWorkdirAcpState::default());
+    let term_sink = Arc::new(RecordingTerminalSink::default());
+    let runtime = build_real_loro_runtime(
+        &hub,
+        &data_dir,
+        &fake_home,
+        &repos_root,
+        mid,
+        Arc::clone(&acp_state),
+        term_sink,
+    );
+    let caller = VerifiedPrincipal::LocalHost {
+        caller_pid: Some(1),
+        account_id: None,
+    };
+
+    runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
+    assert_eq!(
+        wait_for_roost_turn_settled(&hub, &ws, parent_sid, "t-p1").await,
+        "handled"
+    );
+
+    let wt_mgr = GitWorktreeManager::new(&repos_root);
+    let expected_wt = wt_mgr
+        .resolve_session_worktree_path(&project.project_id.0, &SessionId(parent_sid.to_string()))
+        .expect("parent worktree path");
+    assert!(expected_wt.is_dir(), "parent worktree must exist");
+    let expected_wt_canon = std::fs::canonicalize(&expected_wt).unwrap();
+    let parent_branch = format!("session/{parent_sid}");
+
+    // Seed an ignored `.env` file inside parent's worktree and keep git tree clean.
+    let env_path = expected_wt.join(".env");
+    std::fs::write(&env_path, "DUMMY_TOKEN=temp_fixture_only\n").unwrap();
+
+    // Child and grandchild inherit parent's worktree recursively without owning a lease or
+    // copying `isWorktree` / `branchName` into their own session metadata.
+    seed_loro_session_and_config(
+        &hub,
+        &ws,
+        mid,
+        child_sid,
+        Value::Null,
+        vec![
+            ("parentSessionId", json!(parent_sid)),
+            ("latestUserMsgId", json!("t-c1")),
+        ],
+    );
+    hub.roost_upsert_raw_entry(
+        &ws,
+        child_sid,
+        &json!({
+            "id": "t-c1",
+            "role": "user",
+            "userId": "user-local",
+            "status": "pending",
+            "items": [{ "type": "text", "text": "child run" }],
+        }),
+    )
+    .unwrap();
+    runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
+    assert_eq!(
+        wait_for_roost_turn_settled(&hub, &ws, child_sid, "t-c1").await,
+        "handled"
+    );
+    let child_meta = hub
+        .read_session_meta_entry(&ws, child_sid)
+        .unwrap()
+        .expect("child meta");
+    assert!(!child_meta.is_worktree);
+    assert_eq!(child_meta.branch_name, None);
+    assert_eq!(child_meta.base_branch, None);
+
+    seed_loro_session_and_config(
+        &hub,
+        &ws,
+        mid,
+        grandchild_sid,
+        Value::Null,
+        vec![
+            ("parentSessionId", json!(child_sid)),
+            ("latestUserMsgId", json!("t-g1")),
+        ],
+    );
+    hub.roost_upsert_raw_entry(
+        &ws,
+        grandchild_sid,
+        &json!({
+            "id": "t-g1",
+            "role": "user",
+            "userId": "user-local",
+            "status": "pending",
+            "items": [{ "type": "text", "text": "grandchild run" }],
+        }),
+    )
+    .unwrap();
+    runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
+    assert_eq!(
+        wait_for_roost_turn_settled(&hub, &ws, grandchild_sid, "t-g1").await,
+        "handled"
+    );
+    let grandchild_meta = hub
+        .read_session_meta_entry(&ws, grandchild_sid)
+        .unwrap()
+        .expect("grandchild meta");
+    assert!(!grandchild_meta.is_worktree);
+    assert_eq!(grandchild_meta.branch_name, None);
+    assert_eq!(grandchild_meta.base_branch, None);
+
+    {
+        let pwds = acp_state.child_pwds.lock().expect("pwds");
+        assert_eq!(std::fs::canonicalize(&pwds[0]).unwrap(), expected_wt_canon);
+        assert_eq!(std::fs::canonicalize(&pwds[1]).unwrap(), expected_wt_canon);
+        assert_eq!(std::fs::canonicalize(&pwds[2]).unwrap(), expected_wt_canon);
+    }
+
+    // Hold a live parent turn `t-p2` while archiving BOTH grandchild (`ArchiveSession` command)
+    // and child (`Meta` `isArchived = true`): parent's worktree, branch, `.env`, and running
+    // turn must all remain intact.
+    let release_p2 = acp_state.queue_hold();
+    let mut upd_p2 = BTreeMap::new();
+    upd_p2.insert("latestUserMsgId".to_string(), json!("t-p2"));
+    hub.update_loro_session_meta_fields(&ws, parent_sid, &upd_p2)
+        .unwrap();
+    hub.roost_upsert_raw_entry(
+        &ws,
+        parent_sid,
+        &json!({
+            "id": "t-p2",
+            "role": "user",
+            "userId": "user-local",
+            "status": "pending",
+            "items": [{ "type": "text", "text": "parent running turn" }],
+        }),
+    )
+    .unwrap();
+    runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
+    acp_state.wait_for_prompt_count(4).await;
+
+    runtime
+        .execute_async(
+            &caller,
+            AppCommand::ArchiveSession {
+                workspace_id: ws.clone(),
+                session_id: SessionId(grandchild_sid.to_string()),
+            },
+        )
+        .await
+        .expect("archive grandchild");
+
+    let mut child_arch = BTreeMap::new();
+    child_arch.insert("isArchived".to_string(), json!(true));
+    hub.update_loro_session_meta_fields(&ws, child_sid, &child_arch)
+        .unwrap();
+    runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let res = runtime
+                .execute_async(
+                    &caller,
+                    AppCommand::TerminalOpen {
+                        session_id: SessionId(child_sid.to_string()),
+                        cols: 80,
+                        rows: 24,
+                    },
+                )
+                .await;
+            if matches!(res, Err(ref err) if err.code() == ErrorCode::SessionArchived) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("child archived via Meta");
+
+    assert!(
+        expected_wt.is_dir(),
+        "parent worktree must survive child/grandchild archive"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&env_path).expect("read .env"),
+        "DUMMY_TOKEN=temp_fixture_only\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(expected_wt.join("README.md")).expect("read README"),
+        "hello\n"
+    );
+    assert!(
+        Command::new("git")
+            .args(["rev-parse", "--verify", &parent_branch])
+            .current_dir(&repo_root)
+            .status()
+            .unwrap()
+            .success(),
+        "parent git branch {parent_branch} must remain intact"
+    );
+
+    release_p2.send(()).expect("release p2");
+    assert_eq!(
+        wait_for_roost_turn_settled(&hub, &ws, parent_sid, "t-p2").await,
+        "handled"
+    );
+
+    // Parent can still run a fresh turn and open a terminal in its preserved worktree.
+    let mut upd_p3 = BTreeMap::new();
+    upd_p3.insert("latestUserMsgId".to_string(), json!("t-p3"));
+    hub.update_loro_session_meta_fields(&ws, parent_sid, &upd_p3)
+        .unwrap();
+    hub.roost_upsert_raw_entry(
+        &ws,
+        parent_sid,
+        &json!({
+            "id": "t-p3",
+            "role": "user",
+            "userId": "user-local",
+            "status": "pending",
+            "items": [{ "type": "text", "text": "parent post child archive" }],
+        }),
+    )
+    .unwrap();
+    runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
+    assert_eq!(
+        wait_for_roost_turn_settled(&hub, &ws, parent_sid, "t-p3").await,
+        "handled"
+    );
+    let AppResponse::TerminalOpened(opened) = runtime
+        .execute_async(
+            &caller,
+            AppCommand::TerminalOpen {
+                session_id: SessionId(parent_sid.to_string()),
+                cols: 80,
+                rows: 24,
+            },
+        )
+        .await
+        .expect("open parent terminal")
+    else {
+        panic!("expected TerminalOpened");
+    };
+    assert_eq!(
+        std::fs::canonicalize(&opened.cwd).unwrap(),
+        expected_wt_canon
+    );
+
+    // Archiving the parent session itself still cleans up its own owned worktree and branch.
+    runtime
+        .execute_async(
+            &caller,
+            AppCommand::ArchiveSession {
+                workspace_id: ws.clone(),
+                session_id: SessionId(parent_sid.to_string()),
+            },
+        )
+        .await
+        .expect("archive parent");
+    assert!(
+        !expected_wt.exists(),
+        "archiving parent itself must clean up its own owned worktree"
+    );
+    assert!(
+        !Command::new("git")
+            .args(["rev-parse", "--verify", &parent_branch])
+            .current_dir(&repo_root)
+            .output()
+            .unwrap()
+            .status
+            .success(),
+        "archiving parent itself must clean up its own session branch"
+    );
+
+    runtime.shutdown().await;
+}

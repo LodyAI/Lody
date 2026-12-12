@@ -208,7 +208,7 @@ async fn resolve_loro_session_workdir_inner(
                         format!("Parent session '{parent_sid}' was not found"),
                     )
                 })?;
-        return Box::pin(resolve_loro_session_workdir_inner(
+        let mut resolved = Box::pin(resolve_loro_session_workdir_inner(
             deps,
             data_plane,
             data_dir,
@@ -217,7 +217,15 @@ async fn resolve_loro_session_workdir_inner(
             create_worktree_if_missing,
             visited,
         ))
-        .await;
+        .await?;
+        // Child sessions inherit the parent's working directory (creating the
+        // parent's worktree if missing) without owning the parent's worktree
+        // lease or copying the parent's `isWorktree` / `branchName` into meta.
+        resolved.worktree_lease = None;
+        resolved.persist_is_worktree = false;
+        resolved.persist_branch_name = None;
+        resolved.persist_base_branch = None;
+        return Ok(resolved);
     }
 
     let wants_worktree = meta.use_worktree || meta.is_worktree;
@@ -519,7 +527,10 @@ pub(crate) async fn prepare_loro_session_workdir_for_start(
 
     {
         let mut guard = slot.lock();
-        if let Some(lease) = resolved.worktree_lease {
+        if let Some(lease) = resolved.worktree_lease
+            && meta.parent_session_id.is_none()
+            && lease.session_id.0 == meta.session_id
+        {
             guard.worktree_lease = Some(lease);
         }
         guard.resolved_workdir = Some(resolved.cwd.clone());
@@ -529,11 +540,15 @@ pub(crate) async fn prepare_loro_session_workdir_for_start(
 
 pub(crate) async fn release_loro_worktree_lease(
     worktree: &Arc<dyn WorktreePort>,
+    session_id: &str,
     lease_opt: Option<WorktreeLease>,
 ) {
     let Some(lease) = lease_opt else {
         return;
     };
+    if lease.session_id.0 != session_id {
+        return;
+    }
     let wt = Arc::clone(worktree);
     match tokio::task::spawn_blocking(move || wt.release_worktree(&lease)).await {
         Ok(res) => res.log_warn_if_err("loro.release_worktree"),

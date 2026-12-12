@@ -911,7 +911,7 @@ impl LoroSessionRunner {
             actions,
         )
         .await;
-        release_loro_worktree_lease(&self.deps.worktree, lease_opt).await;
+        release_loro_worktree_lease(&self.deps.worktree, session_id, lease_opt).await;
         self.push_presence(&workspace_id.0, session_id, None);
     }
 
