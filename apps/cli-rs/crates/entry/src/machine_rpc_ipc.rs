@@ -12,9 +12,9 @@ use lody_app::{
     ErrorCode, PortError, PortErrorKind, PortResult, RemoteE2eeRpcEnvelope, SessionId, UserId,
     VerifiedPrincipal, WorkspaceId,
 };
-use lody_wire::LocalMachineRpcOkResponse;
 #[cfg(test)]
 use lody_wire::SessionDispatchTurnResponse;
+use lody_wire::{LocalMachineRpcErrResponse, LocalMachineRpcOkResponse};
 use serde::Serialize;
 use serde_json::Value;
 use std::sync::Arc;
@@ -66,12 +66,23 @@ fn parse_optional_nonempty_str(obj: &Value, key: &str) -> PortResult<Option<Stri
     }
 }
 
-fn prepare_local_project_control_request(
-    st: &ServerState,
+fn rpc_err_200(error: impl Into<String>) -> axum::response::Response {
+    (
+        StatusCode::OK,
+        Json(LocalMachineRpcErrResponse {
+            ok: false,
+            error: error.into(),
+            code: None,
+            data: None,
+        }),
+    )
+        .into_response()
+}
+
+fn validate_local_project_control_params(
     params: &Value,
-    explicit_workspace_id: Option<&str>,
     owner_session_id: Option<&str>,
-) -> PortResult<Value> {
+) -> PortResult<()> {
     if owner_session_id.is_some() {
         return Err(PortError::new(
             PortErrorKind::Forbidden,
@@ -84,82 +95,23 @@ fn prepare_local_project_control_request(
             "missing params.request",
         ));
     };
-    let mut req_map = req_obj.clone();
-    let req_type = match req_map.get("type").and_then(Value::as_str) {
-        Some(raw) if !raw.trim().is_empty() => raw.trim().to_string(),
-        _ => {
-            return Err(PortError::new(
-                PortErrorKind::InvalidInput,
-                "missing params.request.type",
-            ));
-        }
-    };
-
-    if let Some(inner_mid) =
-        parse_optional_nonempty_str(&Value::Object(req_map.clone()), "machineId")?
-        && inner_mid != st.machine_id
-    {
-        return Err(PortError::with_code(
-            ErrorCode::MachineIdMismatch,
-            "machine_id_mismatch",
-        ));
+    match req_obj.get("type").and_then(Value::as_str) {
+        Some(raw) if !raw.trim().is_empty() => Ok(()),
+        _ => Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "missing params.request.type",
+        )),
     }
+}
 
-    let inner_ws = match req_map
-        .get("workspaceId")
-        .or_else(|| req_map.get("workspace"))
-    {
-        None | Some(Value::Null) => None,
-        Some(Value::String(raw)) => {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                return Err(PortError::new(
-                    PortErrorKind::InvalidInput,
-                    "params.request.workspaceId must not be empty",
-                ));
-            }
-            Some(trimmed.to_string())
-        }
-        Some(_) => {
-            return Err(PortError::new(
-                PortErrorKind::InvalidInput,
-                "params.request.workspaceId must be a string",
-            ));
-        }
-    };
-
-    if let (Some(outer_ws), Some(inner)) = (explicit_workspace_id, inner_ws.as_deref())
-        && outer_ws != inner
-    {
-        return Err(PortError::new(
-            PortErrorKind::Forbidden,
-            "local-project/control workspaceId mismatch",
-        ));
+fn require_nonempty_param(params: &Value, key: &str) -> PortResult<()> {
+    match params.get(key).and_then(Value::as_str) {
+        Some(raw) if !raw.trim().is_empty() => Ok(()),
+        _ => Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            format!("missing params.{key}"),
+        )),
     }
-
-    if inner_ws.is_none()
-        && let Some(outer_ws) = explicit_workspace_id
-        && matches!(
-            req_type.as_str(),
-            "local-project/git-state"
-                | "local-project/list-branches"
-                | "local-project/search-files"
-                | "local-project/list-files"
-                | "local-project/list-dir"
-                | "local-project/read-file"
-                | "local-project/checkout-branch"
-                | "local-project/list-skills"
-                | "worktree/list-files"
-                | "worktree/read-file"
-        )
-    {
-        req_map.insert(
-            "workspaceId".to_string(),
-            Value::String(outer_ws.to_string()),
-        );
-    }
-
-    Ok(Value::Object(req_map))
 }
 
 pub(crate) async fn handle_machine_rpc(
@@ -214,11 +166,7 @@ pub(crate) async fn handle_machine_rpc(
             ));
         }
     };
-    let workspace_id = WorkspaceId(
-        explicit_workspace_id
-            .clone()
-            .unwrap_or_else(|| "local".to_string()),
-    );
+    let workspace_id = WorkspaceId(explicit_workspace_id.unwrap_or_else(|| "local".to_string()));
     let user_id = params
         .get("userId")
         .and_then(Value::as_str)
@@ -267,25 +215,40 @@ pub(crate) async fn handle_machine_rpc(
                 Err(err) => rpc_port_err(&err),
             }
         }
+        // Unencrypted local `/machine-rpc` mirrors TS `dispatchLocalMachineRpc`:
+        // encrypted-ingress-only operations return `200 { ok: false, error: "e2ee_feature_unavailable" }`.
         "local-project/control" => {
-            let req_value = match prepare_local_project_control_request(
-                &st,
-                &params,
-                explicit_workspace_id.as_deref(),
-                owner_session_id.as_deref(),
-            ) {
-                Ok(val) => val,
-                Err(err) => return rpc_port_err(&err),
-            };
-            match crate::project_ipc::handle_project_control_inner(Arc::clone(&st), req_value).await
+            if let Err(err) =
+                validate_local_project_control_params(&params, owner_session_id.as_deref())
             {
-                Ok(Json(val)) => rpc_ok(val),
-                Err((StatusCode::BAD_REQUEST, msg)) => {
-                    rpc_port_err(&PortError::new(PortErrorKind::InvalidInput, msg))
-                }
-                Err((_, msg)) => rpc_port_err(&PortError::new(PortErrorKind::Internal, msg)),
+                return rpc_port_err(&err);
             }
+            rpc_err_200("e2ee_feature_unavailable")
         }
+        "session/withdraw-input" => {
+            for key in ["sessionId", "userTurnId", "requesterSessionId", "userId"] {
+                if let Err(err) = require_nonempty_param(&params, key) {
+                    return rpc_port_err(&err);
+                }
+            }
+            rpc_err_200("e2ee_feature_unavailable")
+        }
+        "machine/acp-binary-install" => {
+            if let Err(err) = require_nonempty_param(&params, "agentType") {
+                return rpc_port_err(&err);
+            }
+            rpc_err_200("e2ee_feature_unavailable")
+        }
+        "machine/provider-rate-limits-refresh" => {
+            if let Err(err) = require_nonempty_param(&params, "configId") {
+                return rpc_port_err(&err);
+            }
+            rpc_err_200("e2ee_feature_unavailable")
+        }
+        "machine/acp-interaction" => rpc_err_200("e2ee_feature_unavailable"),
+        "machine/resolve-fork-claim" | "machine/list-fork-conflicts" => rpc_err_200(format!(
+            "{method} requires an encrypted workspace RPC channel"
+        )),
         "session/history-read" => {
             let sid_str = params
                 .get("sessionId")
