@@ -17,8 +17,10 @@ import {
 vi.mock('../src/hooks/use-online-machines', () => ({ useOnlineMachines: () => [] }));
 import {
   DesktopMachineMenu,
+  DesktopPermissionModeButton,
   DesktopRunConfigMenu,
 } from '../src/components/sessions/desktop-run-config-menu';
+import { MobileRunConfigButton } from '../src/components/mobile/mobile-run-config-button';
 import { MobileSessionRunConfig } from '../src/components/mobile/mobile-session-run-config';
 import type { ComposerAgentRoleItem } from '../src/lib/composer-agent-roles';
 import { initI18n } from '../src/i18n';
@@ -513,5 +515,96 @@ describe('DesktopMachineMenu offline selection', () => {
     expect(trigger?.textContent).toContain('8C · 16G');
     expect(trigger?.querySelectorAll('svg').length).toBe(1);
     expect(view.querySelector('[data-testid="chat-cloud-machine-settings"]')).toBeNull();
+  });
+});
+
+describe('accept-edits permission mode face', () => {
+  let view: HTMLDivElement;
+  let root: Root;
+
+  const antigravityModes = [
+    { value: 'default', label: 'Default' },
+    { value: 'accept-edits', label: 'Accept edits' },
+    { value: 'auto', label: 'Auto' },
+    { value: 'plan', label: 'Plan' },
+  ];
+
+  beforeEach(async () => {
+    await initI18n('en');
+    view = document.createElement('div');
+    document.body.append(view);
+    root = createRoot(view);
+  });
+
+  afterEach(() => {
+    act(() => root.unmount());
+    view.remove();
+  });
+
+  const renderDesktopButton = (
+    selectedModeId: string,
+    modeOptions = antigravityModes
+  ): { ariaLabel: string | null; svgMarkup: string } => {
+    act(() => {
+      root.render(
+        <Tooltip.Provider delayDuration={0}>
+          <DesktopPermissionModeButton
+            modeOptions={modeOptions}
+            selectedModeId={selectedModeId}
+            onModeChange={() => undefined}
+          />
+        </Tooltip.Provider>
+      );
+    });
+    const button = view.querySelector<HTMLButtonElement>('button');
+    return {
+      ariaLabel: button?.getAttribute('aria-label') ?? null,
+      svgMarkup: button?.querySelector('svg')?.innerHTML ?? '',
+    };
+  };
+
+  it('renders the same edit icon for accept-edits as acceptEdits on desktop, distinct from default', () => {
+    const defaultRender = renderDesktopButton('default');
+    const kebabRender = renderDesktopButton('accept-edits');
+    const camelRender = renderDesktopButton('acceptEdits', [
+      { value: 'default', label: 'Default' },
+      { value: 'acceptEdits', label: 'Accept Edits' },
+    ]);
+
+    expect(kebabRender.ariaLabel).toBe('Mode: Accept edits');
+    expect(kebabRender.svgMarkup).not.toBe('');
+    expect(kebabRender.svgMarkup).toBe(camelRender.svgMarkup);
+    expect(kebabRender.svgMarkup).not.toBe(defaultRender.svgMarkup);
+  });
+
+  it('shows the edit indicator on MobileRunConfigButton for accept-edits instead of hiding it', () => {
+    const renderMobileButton = (
+      selectedModeId: string,
+      modeOptions = antigravityModes
+    ): SVGElement | null => {
+      act(() => {
+        root.render(
+          <MobileRunConfigButton
+            modelOptions={[{ value: 'gemini-3', label: 'Gemini 3' }]}
+            selectedModelId="gemini-3"
+            modeOptions={modeOptions}
+            selectedModeId={selectedModeId}
+            onOpen={() => undefined}
+          />
+        );
+      });
+      return view.querySelector('button svg');
+    };
+
+    expect(renderMobileButton('default')).toBeNull();
+    const kebabIconMarkup = renderMobileButton('accept-edits')?.innerHTML ?? '';
+    const camelIconMarkup =
+      renderMobileButton('acceptEdits', [
+        { value: 'default', label: 'Default' },
+        { value: 'acceptEdits', label: 'Accept Edits' },
+      ])?.innerHTML ?? '';
+
+    expect(kebabIconMarkup).not.toBe('');
+    expect(kebabIconMarkup).toBe(camelIconMarkup);
   });
 });
