@@ -1071,6 +1071,7 @@ struct BridgeHarnessState {
     workspace_catalog_sse_tx: tokio::sync::watch::Sender<u32>,
     push_session_attempts: AtomicU32,
     push_session_ok: AtomicU32,
+    release_first_push: tokio::sync::Notify,
     push_ok_tx: tokio::sync::watch::Sender<u32>,
     presence_posts: AtomicU32,
     presence_tx: tokio::sync::watch::Sender<u32>,
@@ -1292,6 +1293,9 @@ async fn harness_stream_post_or_put(
         }
         let ok = st.push_session_ok.fetch_add(1, Ordering::SeqCst) + 1;
         let _delivered = st.push_ok_tx.send(ok).is_ok();
+        if ok == 1 {
+            st.release_first_push.notified().await;
+        }
         return StatusCode::OK;
     }
     StatusCode::OK
@@ -1334,6 +1338,7 @@ async fn cloud_bridge_retries_bootstrap_preserves_sse_offset_on_import_error_and
         workspace_catalog_sse_tx,
         push_session_attempts: AtomicU32::new(0),
         push_session_ok: AtomicU32::new(0),
+        release_first_push: tokio::sync::Notify::new(),
         push_ok_tx,
         presence_posts: AtomicU32::new(0),
         presence_tx,
@@ -1510,10 +1515,27 @@ async fn cloud_bridge_retries_bootstrap_preserves_sse_offset_on_import_error_and
     let session_room = DataPlaneRoom::Doc {
         doc_id: "session-push-retry".to_string(),
     };
-    handle.notify_room_updated("ws_retry", session_room);
+    // No yield on this current-thread runtime: one room can receive a burst of
+    // local writes before the transport gets a chance to drain even one task.
+    let metrics = tokio::runtime::Handle::current().metrics();
+    let before = metrics.num_alive_tasks();
+    for _ in 0..4096 {
+        handle.notify_room_updated("ws_retry", session_room.clone());
+    }
+    let queued = metrics.num_alive_tasks().saturating_sub(before);
+    assert!(queued <= 1, "queued {queued} push tasks for one session");
     wait_watch_at_least(&mut push_ok_rx, 1, 30).await;
     assert_eq!(state.push_session_attempts.load(Ordering::SeqCst), 3);
     assert_eq!(state.push_session_ok.load(Ordering::SeqCst), 1);
+    // The server has the first payload but has not acknowledged it. Later
+    // changes must reach the peer even if there are no more notifications.
+    let before = metrics.num_alive_tasks();
+    for _ in 0..4096 {
+        handle.notify_room_updated("ws_retry", session_room.clone());
+    }
+    assert!(metrics.num_alive_tasks().saturating_sub(before) <= 1);
+    state.release_first_push.notify_one();
+    wait_watch_at_least(&mut push_ok_rx, 2, 30).await;
 
     handle.shutdown();
     server.abort();
