@@ -8,10 +8,7 @@ use lody_app::{
     AppCommand, AppQuery, AppResponse, ErrorCode, PortError, PortErrorKind, ScheduleEditPatch,
     SessionId, UserId, VerifiedPrincipal, WorkspaceId,
 };
-use lody_wire::{
-    ControlErrResponse, ControlOkResponse, ScheduleListResult, SchedulePauseResult,
-    ScheduleShowResult,
-};
+use lody_wire::{ControlErrResponse, ControlOkResponse, SchedulePauseResult, ScheduleShowResult};
 use serde::Serialize;
 use serde_json::Value;
 use std::path::PathBuf;
@@ -99,9 +96,7 @@ pub(crate) async fn handle_schedule_control(
             };
             let res = tokio::task::spawn_blocking(move || service.query(&caller, q)).await;
             match res {
-                Ok(Ok(AppResponse::SchedulesListed { schedules })) => {
-                    control_ok(ScheduleListResult { schedules })
-                }
+                Ok(Ok(AppResponse::SchedulesListed { result })) => control_ok(result),
                 Ok(Ok(_)) => control_err(StatusCode::OK, "unexpected schedule response"),
                 Ok(Err(err)) => error_map::ok_false_envelope(&err),
                 Err(err) => error_map::http_json_error(&PortError::new(

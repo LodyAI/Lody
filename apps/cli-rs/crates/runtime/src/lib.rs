@@ -1879,13 +1879,13 @@ impl DaemonRuntime {
                 let _author = self
                     .authorize_schedule_caller(caller, &workspace_id, invoking_session_id.as_ref())
                     .await?;
-                let schedules = self.deps.schedule_repo.list_schedules(
+                let result = self.deps.schedule_repo.list_schedule_page(
                     &workspace_id,
                     filter_query.as_deref(),
                     limit,
                     offset,
                 )?;
-                Ok(AppResponse::SchedulesListed { schedules })
+                Ok(AppResponse::SchedulesListed { result })
             }
             AppQuery::GetSchedule {
                 workspace_id,
@@ -2468,13 +2468,13 @@ impl DaemonRuntime {
                         "Schedule commands require a verified user identity",
                     )
                 })?;
-                let schedules = self.deps.schedule_repo.list_schedules(
+                let result = self.deps.schedule_repo.list_schedule_page(
                     &workspace_id,
                     filter_query.as_deref(),
                     limit,
                     offset,
                 )?;
-                Ok(AppResponse::SchedulesListed { schedules })
+                Ok(AppResponse::SchedulesListed { result })
             }
             AppQuery::GetSchedule {
                 workspace_id,

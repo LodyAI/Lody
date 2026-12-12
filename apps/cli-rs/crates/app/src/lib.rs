@@ -35,10 +35,10 @@ pub use lody_ports::{
     ResolveLocalImageRequest, ResolvedLocalAttachment, RoomChangedNotifier, RoostRawEntryRecord,
     SESSION_FILE_MAX_COUNT, SESSION_FILE_MAX_SIZE_BYTES, SESSION_IMAGE_MAX_SIZE_BYTES,
     SESSION_LOCAL_IMAGE_MAX_SIZE_BYTES, ScannedFileEntry, ScannedFileIndex, ScheduleEditPatch,
-    ScheduleProposalOutcome, ScheduleRecord, SendLocalFilesRequest, SentLocalFileRecord,
-    SequentialIdGenerator, SessionAttachmentPort, SessionHistoryReadResult, SessionHistoryRpcPort,
-    SessionHistorySubscriptionSink, SessionHistoryWriteResult, SessionId, SessionLiveActivity,
-    SessionLiveStatus, SessionMetaSnapshot, SteerVerdict, StorageLeaseMode,
+    ScheduleListResult, ScheduleProposalOutcome, ScheduleRecord, SendLocalFilesRequest,
+    SentLocalFileRecord, SequentialIdGenerator, SessionAttachmentPort, SessionHistoryReadResult,
+    SessionHistoryRpcPort, SessionHistorySubscriptionSink, SessionHistoryWriteResult, SessionId,
+    SessionLiveActivity, SessionLiveStatus, SessionMetaSnapshot, SteerVerdict, StorageLeaseMode,
     TERMINAL_MAX_PER_SESSION, TerminalAttachReplay, TerminalEventSink, TerminalOpenOutcome,
     TerminalOutboundEvent, TerminalSnapshot, TurnDiffSummary, TurnId, TurnTerminalOutcome, UserId,
     VerifiedPrincipal, VirtualClock, WorkspaceBundleExportSummary, WorkspaceBundleGap,
@@ -646,7 +646,7 @@ pub enum AppResponse {
         index: ScannedFileIndex,
     },
     SchedulesListed {
-        schedules: Vec<ScheduleRecord>,
+        result: ScheduleListResult,
     },
     ScheduleRead {
         schedule: Option<ScheduleRecord>,
