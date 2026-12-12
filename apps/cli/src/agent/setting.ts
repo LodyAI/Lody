@@ -151,11 +151,35 @@ type BuiltinLaunchSpec = {
   authArgs: { login: readonly string[] | null; status: readonly string[] | null } | null;
 };
 
+type RawBuiltinLaunchEntry = (typeof builtinAcpLaunchJson.builtins)[number];
+
+function parseBuiltinStaticEnv(
+  raw: Readonly<Record<string, string | undefined>>,
+  agentType: string
+): Readonly<Record<string, string>> {
+  const staticEnv: Record<string, string> = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (value === undefined) continue;
+    if (typeof value !== 'string') {
+      throw new Error(`Invalid staticEnv entry '${key}' for builtin '${agentType}'`);
+    }
+    staticEnv[key] = value;
+  }
+  return staticEnv;
+}
+
+function toBuiltinLaunchSpec(entry: RawBuiltinLaunchEntry): BuiltinLaunchSpec {
+  return {
+    ...entry,
+    staticEnv: parseBuiltinStaticEnv(entry.staticEnv, entry.agentType),
+  };
+}
+
 const builtinLaunchByType: Record<string, BuiltinLaunchSpec> = Object.fromEntries(
-  (builtinAcpLaunchJson.builtins as readonly BuiltinLaunchSpec[]).map((entry) => [
-    entry.agentType,
-    entry,
-  ])
+  builtinAcpLaunchJson.builtins.map((entry): [string, BuiltinLaunchSpec] => {
+    const spec = toBuiltinLaunchSpec(entry);
+    return [spec.agentType, spec];
+  })
 );
 
 function getBuiltinLaunchSpec(agentType: string): BuiltinLaunchSpec {
