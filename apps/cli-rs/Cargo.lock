@@ -2704,6 +2704,7 @@ dependencies = [
  "lody-ports",
  "lody-telemetry",
  "lody-worktree",
+ "loro",
  "loro-e2ee-core",
  "parking_lot",
  "portable-pty",

@@ -38,6 +38,7 @@ zeroize.workspace = true
 flock-rs.workspace = true
 lody-engine.workspace = true
 lody-worktree.workspace = true
+loro.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

@@ -730,8 +730,8 @@ mod tests {
     use lody_engine::{LoroEngineHub, RepoEngineClient};
     use lody_ports::{
         DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, EnginePort, LoroSessionDocMutation,
-        MachineId, QueuedDraftItem, SessionId, SessionMetaSnapshot, SessionRunStatus, TurnId,
-        UserId, VirtualClock, WorkspaceId,
+        MachineId, SessionId, SessionMetaSnapshot, SessionRunStatus, UserId, VirtualClock,
+        WorkspaceId,
     };
     use serde_json::{Value, json};
     use std::fs;
@@ -750,6 +750,38 @@ mod tests {
         svc.attach_data_plane(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>);
         svc.set_data_dir(dir.to_path_buf());
         (hub, svc)
+    }
+
+    // Seed the same movable-list rows as the TS session queue. Legacy Rust
+    // draft records use different keys and have no userTurnId to preserve.
+    fn seed_queued_input(
+        hub: &LoroEngineHub,
+        ws: &WorkspaceId,
+        sid: &str,
+        turn_id: &str,
+        task: &str,
+    ) {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let doc = loro::LoroDoc::new();
+        let draft = doc
+            .get_movable_list("mq")
+            .push_container(loro::LoroMap::new())
+            .expect("queue row");
+        draft.insert("userTurnId", turn_id).expect("turn id");
+        draft.insert("userId", "owner-1").expect("author");
+        draft.insert("task", task).expect("prompt");
+        doc.commit();
+        hub.import_room_delta(
+            ws,
+            &DataPlaneRoom::Doc {
+                doc_id: format!("session-{sid}"),
+            },
+            DataPlaneDelta::DocUpdate {
+                data_base64: STANDARD
+                    .encode(doc.export(loro::ExportMode::Snapshot).expect("snapshot")),
+            },
+        )
+        .expect("seed session queue");
     }
 
     fn seed_session(
@@ -782,17 +814,7 @@ mod tests {
             linked_pull_requests: Vec::new(),
         })
         .expect("upsert session meta");
-        repo.enqueue_draft(
-            ws,
-            &session_id,
-            &QueuedDraftItem {
-                turn_id: TurnId(turn_id.clone()),
-                author_user_id: UserId("owner-1".to_string()),
-                prompt_text: prompt.to_string(),
-                signature_hex: None,
-            },
-        )
-        .expect("enqueue draft");
+        seed_queued_input(hub, ws, sid, &turn_id, prompt);
         let dp: &dyn DataPlaneSyncPort = hub.as_ref();
         let promoted = dp
             .mutate_loro_session_doc(
@@ -1108,6 +1130,9 @@ mod tests {
             .read_loro_session_history_entries(&ws_b, "s1")
             .expect("history");
         assert_eq!(history.len(), 2);
+        assert_eq!(history[0]["id"], "turn-s1-1");
+        assert_eq!(history[0]["userId"], "owner-1");
+        assert_eq!(history[0]["items"][0]["text"], "hi target");
 
         let fence = dst_dp
             .flock_get_value(
@@ -1613,17 +1638,7 @@ mod tests {
             linked_pull_requests: Vec::new(),
         })
         .expect("create");
-        repo.enqueue_draft(
-            &ws_a,
-            &sid,
-            &QueuedDraftItem {
-                turn_id: TurnId("u-file-1".to_string()),
-                author_user_id: UserId("owner-1".to_string()),
-                prompt_text: "see file".to_string(),
-                signature_hex: None,
-            },
-        )
-        .expect("enqueue");
+        seed_queued_input(&src_hub, &ws_a, "s-blob", "u-file-1", "see file");
         let dp: &dyn DataPlaneSyncPort = src_hub.as_ref();
         dp.mutate_loro_session_doc(
             &ws_a,
