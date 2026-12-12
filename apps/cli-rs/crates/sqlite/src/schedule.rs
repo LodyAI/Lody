@@ -11,6 +11,21 @@ use std::path::Path;
 
 const SCHEDULE_LEDGER_USER_VERSION: i64 = 1;
 
+fn sync_schedule_payload_state(payload_json: &str, state: ScheduleRunState) -> String {
+    if let Ok(mut val) = serde_json::from_str::<serde_json::Value>(payload_json)
+        && let Some(obj) = val.as_object_mut()
+    {
+        obj.insert(
+            "state".to_string(),
+            serde_json::Value::String(state.as_wire_str().to_string()),
+        );
+        if let Ok(serialized) = serde_json::to_string(&val) {
+            return serialized;
+        }
+    }
+    payload_json.to_string()
+}
+
 fn set_private_permissions(db_path: &Path) {
     #[cfg(unix)]
     {
@@ -177,6 +192,7 @@ impl ScheduleLedgerPort for SqliteScheduleLedgerStore {
         }
 
         if let Some(run_rec) = run {
+            let synced_payload = sync_schedule_payload_state(&run_rec.payload_json, run_rec.state);
             tx.execute(
                 "INSERT OR IGNORE INTO schedule_runs
                  (run_key, workspace_id, schedule_id, state, planned_at, payload)
@@ -187,7 +203,7 @@ impl ScheduleLedgerPort for SqliteScheduleLedgerStore {
                     &run_rec.schedule_id,
                     run_rec.state.as_wire_str(),
                     run_rec.planned_at,
-                    &run_rec.payload_json,
+                    &synced_payload,
                 ],
             )
             .map_err(map_sql_err)?;
@@ -335,9 +351,10 @@ impl ScheduleLedgerPort for SqliteScheduleLedgerStore {
             ));
         };
 
+        let synced_payload = sync_schedule_payload_state(updated_payload_json, next_state);
         tx.execute(
             "UPDATE schedule_runs SET state = ?1, payload = ?2 WHERE run_key = ?3",
-            params![next_state.as_wire_str(), updated_payload_json, run_key],
+            params![next_state.as_wire_str(), &synced_payload, run_key],
         )
         .map_err(map_sql_err)?;
         tx.commit().map_err(map_sql_err)?;

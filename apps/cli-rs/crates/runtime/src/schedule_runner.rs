@@ -47,6 +47,111 @@ fn map_destination(dest: &ScheduleDestination) -> KernelScheduleDestination {
     }
 }
 
+fn effective_schedule_destination(schedule: &ScheduleRecord) -> KernelScheduleDestination {
+    schedule
+        .session_id
+        .as_ref()
+        .map(|sid| KernelScheduleDestination::ExistingSession {
+            session_id: sid.0.clone(),
+        })
+        .unwrap_or_else(|| map_destination(&schedule.destination))
+}
+
+fn schedule_agent_config_id(schedule: &ScheduleRecord) -> &str {
+    let trimmed = schedule.adapter_id.trim();
+    if trimmed.is_empty() { "codex" } else { trimmed }
+}
+
+fn build_schedule_definition_json(schedule: &ScheduleRecord, now_ms: i64) -> Value {
+    let misfire_kind = match schedule.misfire_policy {
+        ScheduleMisfirePolicy::Skip => "skip",
+        ScheduleMisfirePolicy::RunOnce => "run_once",
+    };
+    let overlap_policy = match schedule.overlap_policy {
+        ScheduleOverlapPolicy::Skip => "skip",
+        ScheduleOverlapPolicy::QueueOne => "queue_one",
+    };
+    let destination = match effective_schedule_destination(schedule) {
+        KernelScheduleDestination::NewSession => json!({ "kind": "new_session" }),
+        KernelScheduleDestination::OwnSession { epoch } => {
+            json!({ "kind": "own_session", "epoch": epoch })
+        }
+        KernelScheduleDestination::ExistingSession { session_id } => {
+            json!({ "kind": "existing_session", "sessionId": session_id })
+        }
+    };
+    json!({
+        "scheduleId": schedule.schedule_id,
+        "title": schedule.title,
+        "ownerId": schedule.author_user_id.0,
+        "machineId": schedule.machine_id.0,
+        "enabled": schedule.enabled,
+        "activationId": schedule.activation_id,
+        "activeFrom": schedule.active_from,
+        "trigger": schedule.rule,
+        "misfirePolicy": { "kind": misfire_kind },
+        "overlapPolicy": overlap_policy,
+        "agent": {
+            "agentConfigId": schedule_agent_config_id(schedule),
+        },
+        "destination": destination,
+        "retryPolicy": {
+            "dispatchMaxAttempts": schedule.retry_policy.max_attempts,
+            "dispatchMaxAgeMs": schedule.retry_policy.dispatch_max_age_ms,
+        },
+        "createdAt": schedule.active_from,
+        "updatedAt": now_ms,
+        "createdBy": schedule.author_user_id.0,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ensure_node_schedule_run_fields(
+    payload: &mut Value,
+    workspace_id: &WorkspaceId,
+    schedule: &ScheduleRecord,
+    run_key: &str,
+    state: ScheduleRunState,
+    scheduled_for: i64,
+    planned_at: i64,
+    now_ms: i64,
+) {
+    let dest = effective_schedule_destination(schedule);
+    let ids = schedule_run_ids(run_key, &schedule.schedule_id, &dest);
+    let Some(obj) = payload.as_object_mut() else {
+        return;
+    };
+    obj.entry("runKey").or_insert_with(|| json!(run_key));
+    obj.entry("workspaceId")
+        .or_insert_with(|| json!(workspace_id.0));
+    obj.entry("scheduleId")
+        .or_insert_with(|| json!(schedule.schedule_id));
+    obj.entry("activationId")
+        .or_insert_with(|| json!(schedule.activation_id));
+    obj.entry("machineId")
+        .or_insert_with(|| json!(schedule.machine_id.0));
+    obj.entry("agentConfigId")
+        .or_insert_with(|| json!(schedule_agent_config_id(schedule)));
+    obj.entry("scheduledFor")
+        .or_insert_with(|| json!(scheduled_for));
+    obj.entry("plannedAt").or_insert_with(|| json!(planned_at));
+    obj.entry("definitionFingerprint")
+        .or_insert_with(|| json!(schedule.definition_fingerprint));
+    obj.insert("state".to_string(), json!(state.as_wire_str()));
+    obj.entry("manual").or_insert_with(|| json!(false));
+    obj.entry("sessionId")
+        .or_insert_with(|| json!(ids.session_id));
+    obj.entry("userTurnId")
+        .or_insert_with(|| json!(ids.user_turn_id));
+    obj.entry("sourceEntryId")
+        .or_insert_with(|| json!(ids.source_entry_id));
+    obj.entry("attempts").or_insert_with(|| json!(0));
+    obj.entry("definition")
+        .or_insert_with(|| build_schedule_definition_json(schedule, now_ms));
+    obj.entry("prompt")
+        .or_insert_with(|| json!(schedule.prompt_text));
+}
+
 fn schedule_matches_record(a: &ScheduleRecord, b: &ScheduleRecord) -> bool {
     a.enabled
         && b.enabled
@@ -429,6 +534,10 @@ fn plan_single_schedule(
             for (old_key, mut old_payload) in pending_auto_runs {
                 if let Some(obj) = old_payload.as_object_mut() {
                     obj.insert(
+                        "state".to_string(),
+                        Value::String(ScheduleRunState::Skipped.as_wire_str().to_string()),
+                    );
+                    obj.insert(
                         "errorCode".to_string(),
                         Value::String("SUPERSEDED".to_string()),
                     );
@@ -453,19 +562,25 @@ fn plan_single_schedule(
                 (ScheduleRunState::Skipped, Some(error_code))
             }
         };
-        let run_payload = json!({
-            "runKey": run_key,
-            "scheduleId": schedule.schedule_id,
-            "activationId": schedule.activation_id,
-            "definitionFingerprint": schedule.definition_fingerprint,
-            "scheduledFor": slot_ms,
-            "plannedAt": now_ms,
+        let mut run_payload = json!({
             "updatedAt": now_ms,
-            "attempts": 0,
             "nextAttemptAt": now_ms,
-            "manual": false,
-            "errorCode": err_code,
         });
+        ensure_node_schedule_run_fields(
+            &mut run_payload,
+            workspace_id,
+            schedule,
+            &run_key,
+            initial_state,
+            slot_ms,
+            now_ms,
+            now_ms,
+        );
+        if let Some(code) = err_code
+            && let Some(obj) = run_payload.as_object_mut()
+        {
+            obj.insert("errorCode".to_string(), Value::String(code.to_string()));
+        }
         let new_cursor = ScheduleCursorRecord {
             workspace_id: workspace_id.clone(),
             schedule_id: schedule.schedule_id.clone(),
@@ -568,6 +683,17 @@ async fn process_single_active_run(
         return Ok(());
     };
 
+    ensure_node_schedule_run_fields(
+        &mut payload,
+        workspace_id,
+        &schedule,
+        &run.run_key,
+        run.state,
+        run.planned_at,
+        run.planned_at,
+        now_ms,
+    );
+
     if now_ms.saturating_sub(run.planned_at) >= schedule.retry_policy.dispatch_max_age_ms {
         mark_run_state(
             runtime,
@@ -603,6 +729,7 @@ async fn process_single_active_run(
         Ok(WorkspaceSecurityMode::Unknown) | Err(_) => {
             let retry_at = now_ms.saturating_add(AUTH_RETRY_DELAY_MS);
             if let Some(obj) = payload.as_object_mut() {
+                obj.insert("retryAt".to_string(), json!(retry_at));
                 obj.insert("nextAttemptAt".to_string(), json!(retry_at));
             }
             record_wake(Some(retry_at));
@@ -641,6 +768,7 @@ async fn process_single_active_run(
             Err(_) => {
                 let retry_at = now_ms.saturating_add(AUTH_RETRY_DELAY_MS);
                 if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("retryAt".to_string(), json!(retry_at));
                     obj.insert("nextAttemptAt".to_string(), json!(retry_at));
                 }
                 record_wake(Some(retry_at));
@@ -658,16 +786,11 @@ async fn process_single_active_run(
         }
     }
 
-    let dest = schedule
-        .session_id
-        .as_ref()
-        .map(|sid| KernelScheduleDestination::ExistingSession {
-            session_id: sid.0.clone(),
-        })
-        .unwrap_or_else(|| map_destination(&schedule.destination));
+    let dest = effective_schedule_destination(&schedule);
     let ids = schedule_run_ids(&run.run_key, &schedule.schedule_id, &dest);
     let target_session_id = SessionId(ids.session_id);
     let turn_id = TurnId(ids.user_turn_id);
+    let source_entry_id = ids.source_entry_id;
 
     if is_session_archived_or_deleted(runtime, workspace_id, &target_session_id) {
         mark_run_state(
@@ -699,10 +822,17 @@ async fn process_single_active_run(
             Value::String(target_session_id.0.clone()),
         );
         obj.insert("userTurnId".to_string(), Value::String(turn_id.0.clone()));
+        obj.insert("sourceEntryId".to_string(), Value::String(source_entry_id));
+        obj.remove("retryAt");
+        obj.remove("errorCode");
     }
 
     if run.state != ScheduleRunState::SessionPrepared {
         if let Some(obj) = payload.as_object_mut() {
+            obj.insert(
+                "state".to_string(),
+                Value::String(ScheduleRunState::Claimed.as_wire_str().to_string()),
+            );
             obj.insert("updatedAt".to_string(), json!(now_ms));
         }
         if runtime
@@ -725,6 +855,10 @@ async fn process_single_active_run(
     }
 
     if let Some(obj) = payload.as_object_mut() {
+        obj.insert(
+            "state".to_string(),
+            Value::String(ScheduleRunState::SessionPrepared.as_wire_str().to_string()),
+        );
         obj.insert("updatedAt".to_string(), json!(now_ms));
     }
     if runtime
@@ -813,6 +947,7 @@ async fn process_single_active_run(
             if err.code == ErrorCode::MachineSigningUnavailable {
                 let retry_at = now_ms.saturating_add(AUTH_RETRY_DELAY_MS);
                 if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("retryAt".to_string(), json!(retry_at));
                     obj.insert("nextAttemptAt".to_string(), json!(retry_at));
                 }
                 record_wake(Some(retry_at));
@@ -870,6 +1005,7 @@ async fn process_single_active_run(
                 }
                 ScheduleRetryVerdict::DeferForCapacity { next_attempt_at_ms } => {
                     if let Some(obj) = payload.as_object_mut() {
+                        obj.insert("retryAt".to_string(), json!(next_attempt_at_ms));
                         obj.insert("nextAttemptAt".to_string(), json!(next_attempt_at_ms));
                     }
                     record_wake(Some(next_attempt_at_ms));
@@ -885,6 +1021,7 @@ async fn process_single_active_run(
                 }
                 ScheduleRetryVerdict::RetryAfter { next_attempt_at_ms } => {
                     if let Some(obj) = payload.as_object_mut() {
+                        obj.insert("retryAt".to_string(), json!(next_attempt_at_ms));
                         obj.insert("nextAttemptAt".to_string(), json!(next_attempt_at_ms));
                     }
                     record_wake(Some(next_attempt_at_ms));
@@ -950,7 +1087,17 @@ fn mark_run_state(
     now_ms: i64,
 ) -> PortResult<()> {
     if let Some(obj) = payload.as_object_mut() {
+        obj.insert(
+            "state".to_string(),
+            Value::String(next_state.as_wire_str().to_string()),
+        );
         obj.insert("updatedAt".to_string(), json!(now_ms));
+        if next_state == ScheduleRunState::Dispatched {
+            obj.entry("dispatchedAt").or_insert_with(|| json!(now_ms));
+        }
+        if next_state != ScheduleRunState::RetryWait {
+            obj.remove("retryAt");
+        }
         match error_code {
             Some(code) => {
                 obj.insert("errorCode".to_string(), Value::String(code.to_string()));
@@ -1530,5 +1677,158 @@ mod tests {
             payload.get("errorCode").and_then(Value::as_str),
             Some("SESSION_ARCHIVED")
         );
+        assert_eq!(
+            payload.get("state").and_then(Value::as_str),
+            Some("skipped")
+        );
+        assert_eq!(
+            payload.get("workspaceId").and_then(Value::as_str),
+            Some(ws.0.as_str())
+        );
+        assert_eq!(
+            payload.get("machineId").and_then(Value::as_str),
+            Some("m_sched_arch")
+        );
+        assert_eq!(
+            payload.get("agentConfigId").and_then(Value::as_str),
+            Some("codex")
+        );
+        assert_eq!(
+            payload
+                .pointer("/definition/agent/agentConfigId")
+                .and_then(Value::as_str),
+            Some("codex")
+        );
+        assert_eq!(
+            payload.get("prompt").and_then(Value::as_str),
+            Some("wake archived session")
+        );
+        assert!(
+            payload
+                .get("sourceEntryId")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty()),
+            "sourceEntryId must be populated: {payload}"
+        );
+    }
+
+    #[tokio::test]
+    async fn schedule_runner_writes_and_transitions_node_compatible_payload() {
+        let mid = MachineId("m_sched_node".to_string());
+        let ws = WorkspaceId("ws_sched_node".to_string());
+        let sid = SessionId("sess_active_1".to_string());
+        let uid = UserId("u_owner".to_string());
+
+        let active_meta = SessionMetaSnapshot {
+            workspace_id: ws.clone(),
+            session_id: sid.clone(),
+            root_session_id: sid.clone(),
+            owner_user_id: uid.clone(),
+            owner_machine_id: mid.clone(),
+            deleted: false,
+            local_project_id: None,
+            base_branch: None,
+            title: Some("Active Session".to_string()),
+            status: SessionRunStatus::Idle,
+            queue_paused: false,
+            queued_count: 0,
+            agent_config_id: Some("codex".to_string()),
+            agent_config_fingerprint: None,
+            latest_user_msg_id: None,
+            last_handled_user_msg_id: None,
+            linked_pull_requests: Vec::new(),
+        };
+        let active_from_ms = 1_760_000_000_000i64;
+        let anchor_at = chrono::DateTime::from_timestamp_millis(active_from_ms)
+            .expect("valid timestamp")
+            .to_rfc3339();
+        let sched = ScheduleRecord {
+            schedule_id: "sched_active".to_string(),
+            workspace_id: ws.clone(),
+            machine_id: mid.clone(),
+            author_user_id: uid,
+            session_id: Some(sid.clone()),
+            destination: ScheduleDestination::ExistingSession {
+                session_id: sid.clone(),
+            },
+            title: "Active Interval".to_string(),
+            prompt_text: "run node compatible check".to_string(),
+            adapter_id: "claude".to_string(),
+            rule: json!({
+                "kind": "interval",
+                "everyMs": 60_000,
+                "anchorAt": anchor_at
+            }),
+            misfire_policy: ScheduleMisfirePolicy::RunOnce,
+            overlap_policy: ScheduleOverlapPolicy::Skip,
+            retry_policy: lody_ports::ScheduleRetryPolicy::default(),
+            enabled: true,
+            activation_id: "act_node_1".to_string(),
+            definition_fingerprint: "fp_node_1".to_string(),
+            content_revision: 1,
+            active_from: active_from_ms,
+        };
+
+        let inbox = Arc::new(TrackingInbox::default());
+        let history = Arc::new(TrackingHistory::default());
+        let ledger = Arc::new(MemoryLedger::default());
+        let acp = Arc::new(CountingAcp(AtomicU32::new(0)));
+
+        let runtime = DaemonRuntime::new(DaemonDependencies {
+            machine_id: mid.clone(),
+            identity: Arc::new(StaticMachineIdentity(mid)),
+            default_cwd: PathBuf::from("."),
+            shell_command: ("/bin/sh".to_string(), Vec::new()),
+            agent_env_builder: Arc::new(|_| BTreeMap::new()),
+            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
+            storage_lease_mode: StorageLeaseMode::OnlineHost,
+            storage_lease: None,
+            engine: Arc::new(ArchivedSessionEngine { meta: active_meta }),
+            history: Arc::clone(&history) as Arc<dyn lody_ports::HistoryPort>,
+            inbox: Arc::clone(&inbox) as Arc<dyn InboxStorePort>,
+            projects: Arc::new(DummyProjects),
+            schedule_repo: Arc::new(StubScheduleRepo(sched)),
+            schedule_ledger: Arc::clone(&ledger) as Arc<dyn ScheduleLedgerPort>,
+            automation_store: Arc::new(lody_ports::UnavailableAutomationStore),
+            automation_sandbox: Arc::new(lody_ports::UnavailableAutomationSandbox),
+            pr_poller_store: Arc::new(lody_ports::UnavailablePrPollerStore),
+            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
+            diff_store: Arc::new(DummyDiff),
+            artifacts: Arc::new(DummyArtifacts(ManagedArtifactSource::Disabled)),
+            acp: Arc::clone(&acp) as Arc<dyn AcpLauncherPort>,
+            pty: Arc::new(lody_ports::UnavailablePtyPort),
+            worktree: Arc::new(DummyWorktree),
+            backend: None,
+            clock: Arc::new(VirtualClock::new((active_from_ms as u64) + 120_000)),
+            ids: Arc::new(SequentialIdGenerator::new(1)),
+        });
+
+        let _ = tick_workspace_schedules(&runtime, &ws, active_from_ms + 120_000)
+            .await
+            .expect("tick succeeds");
+
+        let runs = ledger.runs.lock();
+        assert_eq!(runs.len(), 1);
+        let rec = runs.values().next().expect("run recorded");
+        assert_eq!(rec.state, ScheduleRunState::Dispatched);
+        let payload: Value = serde_json::from_str(&rec.payload_json).expect("valid payload json");
+        assert_eq!(payload["state"], "dispatched");
+        assert_eq!(payload["workspaceId"], ws.0);
+        assert_eq!(payload["machineId"], "m_sched_node");
+        assert_eq!(payload["agentConfigId"], "claude");
+        assert_eq!(payload["definition"]["agent"]["agentConfigId"], "claude");
+        assert_eq!(payload["definition"]["scheduleId"], "sched_active");
+        assert_eq!(
+            payload["definition"]["retryPolicy"]["dispatchMaxAttempts"],
+            3
+        );
+        assert_eq!(payload["prompt"], "run node compatible check");
+        assert!(
+            payload["sourceEntryId"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        );
+        assert!(payload["dispatchedAt"].is_i64());
+        assert_eq!(inbox.admitted.lock().len(), 1);
     }
 }
