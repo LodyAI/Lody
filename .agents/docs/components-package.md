@@ -590,3 +590,28 @@ session map. `readSessionOperationTargets` resolves session trees from one synch
 Flock snapshot instead of `repo.listDoc` N+1 scans. Rationale, rejected client-side
 preview/deferral trade-offs, and 10× measurements:
 [Flock session metadata paging](../notes/implemented/architecture/2026-12-02-flock-session-metadata-paging.md).
+
+## Sidebar render cost
+
+The `AGENTS.md` rules on layout subscriptions and memoized sidebar rows exist because
+re-rendering every row costs 130–150 ms on a full desktop sidebar: each row mounts its
+own context menu, ⋯ menu, tooltip and hover card. A December 2026 desktop trace (v0.121.0)
+spent 15 s of 71 s in such long tasks, triggered by clicks, pointer moves between
+scopes and background metadata updates. Three leaks caused them:
+
+- `activeFocusScopeAtom` changes on every press or focus move between scopes, and
+  `LoroAppSidebar` and `WebWorkspaceLayout` subscribed to it through the keyboard
+  navigation hooks. `ui/focus-scope.tsx` now reads it with `store.get` in key handlers.
+- `useConfirmedSessionAction` returned a new archive action whenever its caller passed
+  an inline `run`, and every row receives that action. It now holds `run` in a ref.
+- Row objects were rebuilt from every session, presence or sharing change. Sharing
+  states carry per-resolve closures, so content comparison never matched.
+  `lib/sidebar-row-identity.ts` strips those actions from what rows receive, reuses
+  unchanged row objects by id, and gives rows a `memo` comparator for per-render tree
+  slots. The Status view clock advances only on its tick or wake, not on every session
+  change.
+
+`tests/encrypted-chat-landing.test.tsx` observes row renders through React's devtools
+hook in Workspace, Updated and Status modes. Focus moves render no row, and renaming one
+session renders only that row. Per-row overlay mounting (`ui/armed-overlays.tsx`) is not
+applied to sidebar rows yet, so a change that does reach every row is still expensive.

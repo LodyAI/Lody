@@ -141,6 +141,7 @@ import {
   useOpenParentConversationPicker,
 } from '@/components/sessions/parent-conversation-picker-dialog';
 import { copyTextToClipboard } from '@/lib/clipboard';
+import { sidebarRowPropsEqual } from '@/lib/sidebar-row-identity';
 
 export type { PrStatus };
 
@@ -1205,6 +1206,14 @@ function setSidebarSessionTitleSwipeOffset(
   );
 }
 
+/** The tree `node` is rebuilt with its group; an unchanged one must not re-render the row. */
+const SESSION_GROUP_ROW_VALUE_KEYS: ReadonlySet<string> = new Set([
+  'node',
+  'foldedChildrenActivity',
+]);
+const sessionGroupRowPropsEqual = (prev: SessionGroupRowProps, next: SessionGroupRowProps) =>
+  sidebarRowPropsEqual(prev, next, SESSION_GROUP_ROW_VALUE_KEYS);
+
 /**
  * One session row of a group. Memoized on its own props so a selection change
  * re-renders only the previously and newly selected rows: a group can hold
@@ -2012,7 +2021,7 @@ const SessionGroupRow = memo(function SessionGroupRow({
       {rowContent}
     </SessionOpenedByTreeRow>
   );
-});
+}, sessionGroupRowPropsEqual);
 
 /**
  * A Project group's row, built like a local project's: the group mark turns
