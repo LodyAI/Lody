@@ -3,7 +3,7 @@ import {
   type LocalE2eeResetRequest
 } from '@lody/shared/e2ee-local-pairing'
 import type { ChildProcess, SpawnOptions } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import { createRequire } from 'node:module'
 import { totalmem } from 'node:os'
@@ -140,6 +140,18 @@ const CLI_CREDENTIALS_PATH = join(LODY_DATA_DIR, 'credentials.json')
 const ELECTRON_SETTINGS_PATH = join(LODY_DATA_DIR, 'electron-settings.json')
 const BUNDLED_CLI_ENTRY_FILE = 'index.js'
 const BUNDLED_RUST_CLI_BINARY = process.platform === 'win32' ? 'lody.exe' : 'lody'
+const RUST_CLI_BACKUP_DIR_NAME = 'repair-backups'
+const RUST_CLI_BACKUP_PREFIX = 'rust-cli-pre-cutover-'
+const RUST_CLI_BACKUP_RETENTION_LIMIT = 3
+const RUST_CLI_BACKUP_RECENT_WINDOW_MS = 5 * 60_000
+const RUST_CLI_CRASH_GUARD_FILE = 'rust-cli-crash-guard.json'
+const RUST_CLI_CRASH_WINDOW_MS = 60_000
+const RUST_CLI_CRASH_THRESHOLD = 3
+const RUST_CLI_STABILITY_WINDOW_MS = 15_000
+const RUST_CLI_CRASH_GUARD_RESET_ENV = 'LODY_RUST_CLI_CRASH_GUARD_RESET'
+const SHARED_SQLITE_ROOT_FILES = ['schedules.sqlite', 'pr-poller-state.sqlite3'] as const
+const SQLITE_SIDECAR_SUFFIXES = ['-wal', '-shm'] as const
+const consumedEnvResetGuardPaths = new Set<string>()
 
 export type BundledCliLaunchTarget =
   | { kind: 'rust'; binaryPath: string }
@@ -150,6 +162,63 @@ export type BundledCliResolutionOptions = {
   resourcesPath?: string
   appPath?: string
   existsSync?: (path: string) => boolean
+  dataDir?: string
+  now?: () => number
+}
+
+type CliGuardLog = {
+  info: (scope: string, message: string) => void
+  warn: (scope: string, message: string) => void
+}
+
+export type RustCliBackupOptions = {
+  dataDir?: string
+  now?: () => number
+  recentWindowMs?: number
+  retentionLimit?: number
+  log?: CliGuardLog
+}
+
+export type RustCliBackupResult = {
+  status: 'created' | 'skipped_recent' | 'skipped_empty' | 'failed'
+  snapshotDir?: string
+  copiedFiles: string[]
+  prunedDirs: string[]
+  error?: string
+}
+
+export type RustCliCrashGuardState = {
+  schemaVersion: 1
+  binaryPath: string | null
+  binaryFingerprint: string | null
+  crashTimestampsMs: number[]
+  trippedAtMs: number | null
+  reason: string | null
+}
+
+export type RustCliCrashGuardOptions = {
+  dataDir?: string
+  env?: NodeJS.ProcessEnv
+  now?: () => number
+  log?: CliGuardLog
+}
+
+export type RustCliCrashGuardDecision =
+  | { allowed: true; binaryFingerprint: string | null }
+  | {
+      allowed: false
+      binaryFingerprint: string | null
+      reason: string
+      state: RustCliCrashGuardState
+    }
+
+type ActiveRustRun = {
+  child: ChildProcess
+  binaryPath: string
+  binaryFingerprint: string | null
+  startedAtMs: number
+  confirmedHealthy: boolean
+  stabilityTimer: ReturnType<typeof setTimeout> | null
 }
 
 function decideEmbeddedCliExit(result: CliRunResult): SupervisorExitDecision {
@@ -283,6 +352,8 @@ type CliServiceOptions = {
   executionHost?: DesktopExecutionHost
   /** Every runtime-state snapshot the Supervisor observes. */
   onRuntimeState?: (runtime: CliRuntimeState) => void
+  dataDir?: string
+  now?: () => number
 }
 
 function resolveLocalProjectControlTimeoutMs(type: LocalProjectControlRequest['type']): number {
@@ -402,24 +473,557 @@ export function resolveBundledRustCliBinary(
 }
 
 /**
- * Selects the embedded CLI launch target. Defaults to the Node CLI entry unless
- * `isRustCliRuntimeEnabled` enables Rust and a Rust binary is available.
+ * Formats a UTC ISO-8601 timestamp safe for cross-platform backup directory names.
  */
-export function resolveBundledCliTarget(
-  options: BundledCliResolutionOptions = {}
-): BundledCliLaunchTarget | null {
+function formatBackupTimestamp(nowMs: number): string {
+  return new Date(nowMs).toISOString().replace(/[:.]/g, '-')
+}
+
+/**
+ * Parses a snapshot timestamp from its directory name, falling back to mtime.
+ */
+function parseBackupTimestampMs(dirName: string, dirPath: string): number {
+  const suffix = dirName.slice(RUST_CLI_BACKUP_PREFIX.length)
+  const isoMatch = /^(\d{4}-\d{2}-\d{2})T(\d{2})-(\d{2})-(\d{2})-(\d{3})Z(?:-\d+)?$/.exec(suffix)
+  if (isoMatch) {
+    const parsed = Date.parse(
+      `${isoMatch[1]}T${isoMatch[2]}:${isoMatch[3]}:${isoMatch[4]}.${isoMatch[5]}Z`
+    )
+    if (Number.isFinite(parsed)) return parsed
+  }
+  const numericMatch = /^(\d+)(?:-\d+)?$/.exec(suffix)
+  if (numericMatch) {
+    const parsed = Number(numericMatch[1])
+    if (Number.isFinite(parsed)) return parsed
+  }
+  try {
+    return fs.statSync(dirPath).mtimeMs
+  } catch {
+    return 0
+  }
+}
+
+function listRustBackupSnapshots(
+  backupsRoot: string
+): Array<{ name: string; path: string; timestampMs: number }> {
+  if (!fs.existsSync(backupsRoot)) return []
+  const entries = fs.readdirSync(backupsRoot, { withFileTypes: true })
+  const snapshots: Array<{ name: string; path: string; timestampMs: number }> = []
+  for (const entry of entries) {
+    if (!entry.isDirectory() || !entry.name.startsWith(RUST_CLI_BACKUP_PREFIX)) continue
+    const fullPath = join(backupsRoot, entry.name)
+    snapshots.push({
+      name: entry.name,
+      path: fullPath,
+      timestampMs: parseBackupTimestampMs(entry.name, fullPath)
+    })
+  }
+  snapshots.sort((a, b) => a.timestampMs - b.timestampMs || a.name.localeCompare(b.name))
+  return snapshots
+}
+
+function isRegularFile(filePath: string): boolean {
+  try {
+    return fs.statSync(filePath).isFile()
+  } catch {
+    return false
+  }
+}
+
+function discoverSharedSqliteFiles(dataDir: string): string[] {
+  const candidates: string[] = [...SHARED_SQLITE_ROOT_FILES]
+  const orchestrationRoot = join(dataDir, 'orchestration')
+  if (isRegularFile(join(orchestrationRoot, 'operations.sqlite3'))) {
+    candidates.push(join('orchestration', 'operations.sqlite3'))
+  }
+  try {
+    if (fs.existsSync(orchestrationRoot) && fs.statSync(orchestrationRoot).isDirectory()) {
+      for (const entry of fs.readdirSync(orchestrationRoot, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue
+        const rel = join('orchestration', entry.name, 'operations.sqlite3')
+        if (isRegularFile(join(dataDir, rel))) {
+          candidates.push(rel)
+        }
+      }
+    }
+  } catch {}
+
+  const existing: string[] = []
+  for (const relPath of candidates) {
+    if (!isRegularFile(join(dataDir, relPath))) continue
+    existing.push(relPath)
+    for (const suffix of SQLITE_SIDECAR_SUFFIXES) {
+      const sidecarRel = `${relPath}${suffix}`
+      if (isRegularFile(join(dataDir, sidecarRel))) {
+        existing.push(sidecarRel)
+      }
+    }
+  }
+  return existing
+}
+
+function allocateUniqueBackupDirName(backupsRoot: string, nowMs: number): string {
+  const baseName = `${RUST_CLI_BACKUP_PREFIX}${formatBackupTimestamp(nowMs)}`
+  if (!fs.existsSync(join(backupsRoot, baseName))) {
+    return baseName
+  }
+  for (let suffix = 1; suffix < 1000; suffix += 1) {
+    const candidate = `${baseName}-${suffix}`
+    if (!fs.existsSync(join(backupsRoot, candidate))) {
+      return candidate
+    }
+  }
+  return `${baseName}-${randomUUID()}`
+}
+
+/**
+ * Best-effort snapshot of shared SQLite databases before cutting over to the Rust CLI.
+ * Retains at most `retentionLimit` snapshots and never throws so daemon startup is never blocked.
+ */
+export function backupSqliteBeforeRustCutover(
+  options: RustCliBackupOptions = {}
+): RustCliBackupResult {
+  const dataDir = options.dataDir ?? LODY_DATA_DIR
+  const nowMs = (options.now ?? Date.now)()
+  const recentWindowMs = options.recentWindowMs ?? RUST_CLI_BACKUP_RECENT_WINDOW_MS
+  const retentionLimit = Math.max(1, options.retentionLimit ?? RUST_CLI_BACKUP_RETENTION_LIMIT)
+  const log = options.log ?? getDesktopLog()
+  const backupsRoot = join(dataDir, RUST_CLI_BACKUP_DIR_NAME)
+  let stagingDir: string | null = null
+
+  try {
+    const existingSnapshots = listRustBackupSnapshots(backupsRoot)
+    const newest = existingSnapshots[existingSnapshots.length - 1]
+    if (
+      newest &&
+      recentWindowMs > 0 &&
+      nowMs - newest.timestampMs >= 0 &&
+      nowMs - newest.timestampMs < recentWindowMs
+    ) {
+      return {
+        status: 'skipped_recent',
+        snapshotDir: newest.path,
+        copiedFiles: [],
+        prunedDirs: []
+      }
+    }
+
+    const filesToCopy = discoverSharedSqliteFiles(dataDir)
+    if (filesToCopy.length === 0) {
+      return {
+        status: 'skipped_empty',
+        copiedFiles: [],
+        prunedDirs: []
+      }
+    }
+
+    fs.mkdirSync(backupsRoot, { recursive: true, mode: 0o700 })
+    fs.chmodSync(backupsRoot, 0o700)
+
+    const snapshotName = allocateUniqueBackupDirName(backupsRoot, nowMs)
+    const finalDir = join(backupsRoot, snapshotName)
+    stagingDir = join(backupsRoot, `.tmp-${snapshotName}-${randomUUID()}`)
+    fs.mkdirSync(stagingDir, { recursive: true, mode: 0o700 })
+    fs.chmodSync(stagingDir, 0o700)
+
+    for (const relPath of filesToCopy) {
+      const dstPath = join(stagingDir, relPath)
+      const dstParent = dirname(dstPath)
+      fs.mkdirSync(dstParent, { recursive: true, mode: 0o700 })
+      fs.chmodSync(dstParent, 0o700)
+      fs.copyFileSync(join(dataDir, relPath), dstPath)
+      fs.chmodSync(dstPath, 0o600)
+    }
+
+    fs.chmodSync(stagingDir, 0o700)
+    fs.renameSync(stagingDir, finalDir)
+    stagingDir = null
+    fs.chmodSync(finalDir, 0o700)
+
+    const prunedDirs: string[] = []
+    const allSnapshots = listRustBackupSnapshots(backupsRoot)
+    while (allSnapshots.length > retentionLimit) {
+      const oldest = allSnapshots.shift()
+      if (!oldest) break
+      try {
+        fs.rmSync(oldest.path, { recursive: true, force: true })
+        prunedDirs.push(oldest.name)
+      } catch (pruneError) {
+        log.warn(
+          'cli-backup',
+          `failed to prune old Rust CLI backup ${oldest.name}: ${formatUnknownError(pruneError)}`
+        )
+      }
+    }
+
+    log.info(
+      'cli-backup',
+      `created pre-cutover SQLite snapshot dir=${finalDir} files=${filesToCopy.length} pruned=${prunedDirs.length}`
+    )
+    return {
+      status: 'created',
+      snapshotDir: finalDir,
+      copiedFiles: filesToCopy,
+      prunedDirs
+    }
+  } catch (error) {
+    if (stagingDir) {
+      try {
+        fs.rmSync(stagingDir, { recursive: true, force: true })
+      } catch {}
+    }
+    const message = formatUnknownError(error)
+    log.warn('cli-backup', `pre-cutover SQLite backup failed (continuing startup): ${message}`)
+    return {
+      status: 'failed',
+      copiedFiles: [],
+      prunedDirs: [],
+      error: message
+    }
+  }
+}
+
+/**
+ * Computes a fingerprint (`sha256:size:mtimeMs`) for a Rust CLI binary without spawning it.
+ */
+export function computeRustBinaryFingerprint(binaryPath: string): string | null {
+  let fd: number | null = null
+  try {
+    const stat = fs.statSync(binaryPath)
+    if (!stat.isFile()) return null
+    const hash = createHash('sha256')
+    const buffer = Buffer.allocUnsafe(256 * 1024)
+    fd = fs.openSync(binaryPath, 'r')
+    while (true) {
+      const bytesRead = fs.readSync(fd, buffer, 0, buffer.length, null)
+      if (bytesRead <= 0) break
+      hash.update(buffer.subarray(0, bytesRead))
+    }
+    return `sha256:${hash.digest('hex')}:${stat.size}:${Math.trunc(stat.mtimeMs)}`
+  } catch {
+    return null
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd)
+      } catch {}
+    }
+  }
+}
+
+function emptyRustCliCrashGuardState(): RustCliCrashGuardState {
+  return {
+    schemaVersion: 1,
+    binaryPath: null,
+    binaryFingerprint: null,
+    crashTimestampsMs: [],
+    trippedAtMs: null,
+    reason: null
+  }
+}
+
+function rustCrashGuardFilePath(dataDir: string): string {
+  return join(dataDir, RUST_CLI_CRASH_GUARD_FILE)
+}
+
+function isRustCrashGuardResetRequested(env: NodeJS.ProcessEnv = process.env): boolean {
+  const value = env[RUST_CLI_CRASH_GUARD_RESET_ENV]?.trim().toLowerCase()
+  return value === '1' || value === 'true' || value === 'yes'
+}
+
+/**
+ * Reads the persisted Rust CLI crash-guard state file, returning a clean default on missing or corrupt data.
+ */
+export function readRustCliCrashGuardState(
+  dataDir: string = LODY_DATA_DIR
+): RustCliCrashGuardState {
+  const filePath = rustCrashGuardFilePath(dataDir)
+  try {
+    if (!fs.existsSync(filePath)) return emptyRustCliCrashGuardState()
+    const raw = fs.readFileSync(filePath, 'utf8')
+    const parsed = JSON.parse(raw) as unknown
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return emptyRustCliCrashGuardState()
+    }
+    const obj = parsed as Record<string, unknown>
+    const crashTimestampsMs = Array.isArray(obj.crashTimestampsMs)
+      ? obj.crashTimestampsMs.filter(
+          (ts): ts is number => typeof ts === 'number' && Number.isFinite(ts)
+        )
+      : []
+    return {
+      schemaVersion: 1,
+      binaryPath: typeof obj.binaryPath === 'string' ? obj.binaryPath : null,
+      binaryFingerprint: typeof obj.binaryFingerprint === 'string' ? obj.binaryFingerprint : null,
+      crashTimestampsMs,
+      trippedAtMs:
+        typeof obj.trippedAtMs === 'number' && Number.isFinite(obj.trippedAtMs)
+          ? obj.trippedAtMs
+          : null,
+      reason: typeof obj.reason === 'string' ? obj.reason : null
+    }
+  } catch {
+    return emptyRustCliCrashGuardState()
+  }
+}
+
+function writeRustCliCrashGuardState(
+  dataDir: string,
+  state: RustCliCrashGuardState,
+  log: CliGuardLog = getDesktopLog()
+): void {
+  const filePath = rustCrashGuardFilePath(dataDir)
+  let tmpPath: string | null = null
+  try {
+    fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 })
+    tmpPath = join(dataDir, `.tmp-${RUST_CLI_CRASH_GUARD_FILE}-${randomUUID()}`)
+    fs.writeFileSync(tmpPath, `${JSON.stringify(state, null, 2)}\n`, {
+      encoding: 'utf8',
+      mode: 0o600
+    })
+    fs.chmodSync(tmpPath, 0o600)
+    fs.renameSync(tmpPath, filePath)
+    tmpPath = null
+    fs.chmodSync(filePath, 0o600)
+  } catch (error) {
+    if (tmpPath) {
+      try {
+        fs.rmSync(tmpPath, { force: true })
+      } catch {}
+    }
+    log.warn('cli-crash-guard', `failed to persist crash guard state: ${formatUnknownError(error)}`)
+  }
+}
+
+/**
+ * Clears the persisted Rust CLI crash-guard state file so the next launch can retry Rust CLI.
+ */
+export function resetRustCliCrashGuard(
+  options: { dataDir?: string; log?: CliGuardLog } = {}
+): void {
+  const dataDir = options.dataDir ?? LODY_DATA_DIR
+  const log = options.log ?? getDesktopLog()
+  const filePath = rustCrashGuardFilePath(dataDir)
+  consumedEnvResetGuardPaths.delete(filePath)
+  try {
+    if (fs.existsSync(filePath)) {
+      fs.rmSync(filePath, { force: true })
+      log.info('cli-crash-guard', `cleared Rust CLI crash guard at ${filePath}`)
+    }
+  } catch (error) {
+    log.warn('cli-crash-guard', `failed to clear crash guard: ${formatUnknownError(error)}`)
+  }
+}
+
+/**
+ * Evaluates whether launching the given Rust CLI binary is allowed by the local crash guard.
+ * Automatically clears tripped state when the binary fingerprint changes or reset env override is set.
+ */
+export function evaluateRustCliCrashGuard(
+  options: RustCliCrashGuardOptions & { binaryPath: string }
+): RustCliCrashGuardDecision {
+  const dataDir = options.dataDir ?? LODY_DATA_DIR
   const env = options.env ?? process.env
+  const log = options.log ?? getDesktopLog()
+  const guardPath = rustCrashGuardFilePath(dataDir)
+  const currentFingerprint = computeRustBinaryFingerprint(options.binaryPath)
+  const state = readRustCliCrashGuardState(dataDir)
+
+  const fingerprintChanged =
+    currentFingerprint !== null &&
+    state.binaryFingerprint !== null &&
+    currentFingerprint !== state.binaryFingerprint
+
+  if (fingerprintChanged) {
+    consumedEnvResetGuardPaths.delete(guardPath)
+    if (state.trippedAtMs !== null || state.crashTimestampsMs.length > 0) {
+      writeRustCliCrashGuardState(
+        dataDir,
+        {
+          schemaVersion: 1,
+          binaryPath: options.binaryPath,
+          binaryFingerprint: currentFingerprint,
+          crashTimestampsMs: [],
+          trippedAtMs: null,
+          reason: null
+        },
+        log
+      )
+      log.info(
+        'cli-crash-guard',
+        `Rust CLI binary changed; cleared crash guard for ${options.binaryPath}`
+      )
+    }
+    return { allowed: true, binaryFingerprint: currentFingerprint }
+  }
+
+  if (state.trippedAtMs !== null) {
+    if (isRustCrashGuardResetRequested(env) && !consumedEnvResetGuardPaths.has(guardPath)) {
+      consumedEnvResetGuardPaths.add(guardPath)
+      writeRustCliCrashGuardState(
+        dataDir,
+        {
+          schemaVersion: 1,
+          binaryPath: options.binaryPath,
+          binaryFingerprint: currentFingerprint,
+          crashTimestampsMs: [],
+          trippedAtMs: null,
+          reason: null
+        },
+        log
+      )
+      log.info(
+        'cli-crash-guard',
+        `Rust CLI crash guard reset by ${RUST_CLI_CRASH_GUARD_RESET_ENV}; allowing launch`
+      )
+      return { allowed: true, binaryFingerprint: currentFingerprint }
+    }
+
+    return {
+      allowed: false,
+      binaryFingerprint: currentFingerprint,
+      reason:
+        state.reason ??
+        `Rust CLI crash guard tripped at ${new Date(state.trippedAtMs).toISOString()}; falling back to Node CLI`,
+      state
+    }
+  }
+
+  return { allowed: true, binaryFingerprint: currentFingerprint }
+}
+
+/**
+ * Records a Rust CLI daemon launch or startup-window crash and trips the circuit breaker
+ * once 3 crashes occur within a 60-second sliding window.
+ */
+export function recordRustCliCrashFailure(
+  options: RustCliCrashGuardOptions & {
+    binaryPath: string
+    binaryFingerprint?: string | null
+    reason: string
+  }
+): RustCliCrashGuardState {
+  const dataDir = options.dataDir ?? LODY_DATA_DIR
+  const nowMs = (options.now ?? Date.now)()
+  const log = options.log ?? getDesktopLog()
+  const binaryFingerprint =
+    options.binaryFingerprint !== undefined
+      ? options.binaryFingerprint
+      : computeRustBinaryFingerprint(options.binaryPath)
+  const prev = readRustCliCrashGuardState(dataDir)
+  const sameBinary =
+    binaryFingerprint === null ||
+    prev.binaryFingerprint === null ||
+    binaryFingerprint === prev.binaryFingerprint
+  const windowStart = nowMs - RUST_CLI_CRASH_WINDOW_MS
+  const recentCrashes = (sameBinary ? prev.crashTimestampsMs : []).filter(
+    (ts) => ts >= windowStart && ts <= nowMs
+  )
+  recentCrashes.push(nowMs)
+
+  const tripped = recentCrashes.length >= RUST_CLI_CRASH_THRESHOLD
+  const nextState: RustCliCrashGuardState = {
+    schemaVersion: 1,
+    binaryPath: options.binaryPath,
+    binaryFingerprint,
+    crashTimestampsMs: recentCrashes,
+    trippedAtMs: tripped
+      ? sameBinary && prev.trippedAtMs !== null
+        ? prev.trippedAtMs
+        : nowMs
+      : null,
+    reason: tripped
+      ? `Rust CLI crashed ${recentCrashes.length} times within ${RUST_CLI_CRASH_WINDOW_MS / 1000}s (${options.reason}); falling back to Node CLI`
+      : null
+  }
+  writeRustCliCrashGuardState(dataDir, nextState, log)
+
+  if (tripped) {
+    log.warn(
+      'cli-crash-guard',
+      `TRIPPED Rust CLI crash guard (${recentCrashes.length}/${RUST_CLI_CRASH_THRESHOLD} crashes within ${RUST_CLI_CRASH_WINDOW_MS / 1000}s) binary=${options.binaryPath} fingerprint=${binaryFingerprint ?? 'unknown'}: ${options.reason}`
+    )
+  } else {
+    log.warn(
+      'cli-crash-guard',
+      `Rust CLI startup failure recorded (${recentCrashes.length}/${RUST_CLI_CRASH_THRESHOLD} within ${RUST_CLI_CRASH_WINDOW_MS / 1000}s): ${options.reason}`
+    )
+  }
+  return nextState
+}
+
+/**
+ * Clears any accumulated Rust CLI crash streak once the daemon confirms healthy startup.
+ */
+export function recordRustCliHealthyRun(
+  options: RustCliCrashGuardOptions & {
+    binaryPath: string
+    binaryFingerprint?: string | null
+  }
+): RustCliCrashGuardState {
+  const dataDir = options.dataDir ?? LODY_DATA_DIR
+  const log = options.log ?? getDesktopLog()
+  const current = readRustCliCrashGuardState(dataDir)
+  if (current.trippedAtMs === null && current.crashTimestampsMs.length === 0) {
+    return current
+  }
+  const binaryFingerprint =
+    options.binaryFingerprint !== undefined
+      ? options.binaryFingerprint
+      : computeRustBinaryFingerprint(options.binaryPath)
+  const nextState: RustCliCrashGuardState = {
+    schemaVersion: 1,
+    binaryPath: options.binaryPath,
+    binaryFingerprint,
+    crashTimestampsMs: [],
+    trippedAtMs: null,
+    reason: null
+  }
+  writeRustCliCrashGuardState(dataDir, nextState, log)
+  log.info(
+    'cli-crash-guard',
+    `Rust CLI confirmed healthy; cleared ${current.crashTimestampsMs.length} recorded crash(es)`
+  )
+  return nextState
+}
+
+function resolveBundledCliTargetWithGuard(options: BundledCliResolutionOptions = {}): {
+  target: BundledCliLaunchTarget | null
+  guardFallbackReason?: string
+} {
+  const env = options.env ?? process.env
+  let guardFallbackReason: string | undefined
   if (isRustCliRuntimeEnabled(env)) {
     const rustBin = resolveBundledRustCliBinary(options)
     if (rustBin) {
-      return { kind: 'rust', binaryPath: rustBin }
+      const decision = evaluateRustCliCrashGuard({
+        binaryPath: rustBin,
+        dataDir: options.dataDir ?? LODY_DATA_DIR,
+        env,
+        now: options.now
+      })
+      if (decision.allowed) {
+        return { target: { kind: 'rust', binaryPath: rustBin } }
+      }
+      guardFallbackReason = decision.reason
     }
   }
   const nodeEntry = resolveBundledCliEntry(options)
   if (nodeEntry) {
-    return { kind: 'node', entryPath: nodeEntry }
+    return { target: { kind: 'node', entryPath: nodeEntry }, guardFallbackReason }
   }
-  return null
+  return { target: null, guardFallbackReason }
+}
+
+/**
+ * Selects the embedded CLI launch target. Defaults to the Node CLI entry unless
+ * `isRustCliRuntimeEnabled` enables Rust, a Rust binary is available, and the
+ * local crash guard has not tripped for that binary.
+ */
+export function resolveBundledCliTarget(
+  options: BundledCliResolutionOptions = {}
+): BundledCliLaunchTarget | null {
+  return resolveBundledCliTargetWithGuard(options).target
 }
 
 function resolveBundledCliEntry(options: BundledCliResolutionOptions = {}): string | null {
@@ -586,7 +1190,7 @@ function assignEnvIfPresent(env: NodeJS.ProcessEnv, key: string, value: string |
   }
 }
 
-function buildCliRuntimeEnvOverrides(): NodeJS.ProcessEnv {
+function buildCliRuntimeEnvOverrides(dataDir: string = LODY_DATA_DIR): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {
     // The public source is shared by local and cloud composition roots. Make
     // the selected platform explicit because the standalone source defaults
@@ -596,7 +1200,7 @@ function buildCliRuntimeEnvOverrides(): NodeJS.ProcessEnv {
   }
 
   if (isLocalPlatform()) {
-    env.LODY_DATA_DIR = LODY_DATA_DIR
+    env.LODY_DATA_DIR = dataDir
     return env
   }
 
@@ -728,11 +1332,16 @@ export class CliService {
   private readonly supervisorInstanceId: string
   private readonly executionHost: DesktopExecutionHost | undefined
   private readonly onRuntimeState: ((runtime: CliRuntimeState) => void) | undefined
+  private readonly dataDir: string
+  private readonly now: () => number
   private readonly supervisorToken = `${randomUUID()}${randomUUID()}`
   private hostLease: LocalCliHostLease | null = null
   /** The last Host acquisition was refused by an endpoint this process may not open. */
   private hostAccessDenied = false
   private lastTracedSupervisorState = ''
+  private preCutoverBackupAttempted = false
+  private activeRustRun: ActiveRustRun | null = null
+  private lastLoggedGuardFallbackReason: string | null = null
   private readonly cliProbeTrace = createCliProbeTrace({
     getLog: getDesktopLog,
     getChildPid: () => this.supervisor?.getActiveChild()?.pid
@@ -742,6 +1351,8 @@ export class CliService {
     this.resolveBootstrapSession = options.resolveBootstrapSession
     this.executionHost = options.executionHost
     this.onRuntimeState = options.onRuntimeState
+    this.dataDir = options.dataDir ?? LODY_DATA_DIR
+    this.now = options.now ?? Date.now
     this.supervisorInstanceId = options.executionHost?.instanceId ?? randomUUID()
     const settings = readElectronSettings()
     if (typeof settings.preventSleepEnabled === 'boolean') {
@@ -775,6 +1386,7 @@ export class CliService {
               )
           )
           this.cliProbeTrace.success(runtime, performance.now() - startedAt)
+          this.observeRuntimeHealthForRustGuard(runtime)
           return runtime
         } catch {
           return null
@@ -783,7 +1395,10 @@ export class CliService {
       isWorkerAlive: async ({ timeoutMs }) =>
         await isLocalCliWorkerAlive({ timeoutMs, platform: mainPlatformKind }),
       startupProbeIntervalMs: 75,
-      decideExit: (result) => traceEmbeddedCliExitDecision(result, decideEmbeddedCliExit(result)),
+      decideExit: (result) => {
+        this.handleActiveRustRunExit(result)
+        return traceEmbeddedCliExitDecision(result, decideEmbeddedCliExit(result))
+      },
       processOptions: CLI_PROCESS_OPTIONS,
       existingRuntimePolicy:
         desktopInstallationProfile.releaseChannel === 'nightly' ? 'reject' : 'attach',
@@ -827,7 +1442,10 @@ export class CliService {
         if (runtime?.machineId) {
           this.cachedMachineId = runtime.machineId
         }
-        if (runtime) this.onRuntimeState?.(runtime)
+        if (runtime) {
+          this.observeRuntimeHealthForRustGuard(runtime)
+          this.onRuntimeState?.(runtime)
+        }
         this.publishCliState()
         this.updatePowerSaveBlocker()
       }
@@ -883,7 +1501,7 @@ export class CliService {
 
     const finalArgs = ['start']
     const envOverrides: NodeJS.ProcessEnv = {
-      ...buildCliRuntimeEnvOverrides(),
+      ...buildCliRuntimeEnvOverrides(this.dataDir),
       [CLI_ELECTRON_BOOTSTRAP_ENV]: '1',
       [LODY_SUPERVISOR_CONTRACT_ENV]: LOCAL_CLI_SUPERVISOR_CONTRACT_VERSION,
       [LODY_SUPERVISOR_PID_ENV]: String(process.pid),
@@ -970,6 +1588,7 @@ export class CliService {
     if (!this.cliAutoStartEnabled) {
       return { ok: false }
     }
+    this.clearActiveRustRun()
     const supervisor = this.ensureSupervisor()
     try {
       await supervisor.restart()
@@ -984,6 +1603,7 @@ export class CliService {
 
   async terminateAutoStart(): Promise<TerminateCliResult> {
     const supervisor = this.supervisor
+    this.clearActiveRustRun()
     this.clearMachineIdCache()
 
     if (!supervisor) {
@@ -1230,6 +1850,7 @@ export class CliService {
   }
 
   killAllProcesses(): void {
+    this.clearActiveRustRun()
     if (this.supervisor) {
       void this.supervisor.stop()
       this.supervisor = null
@@ -1254,6 +1875,7 @@ export class CliService {
    * after that bounded wait fails quit instead of being orphaned.
    */
   async shutdownForQuit(graceMs = CLI_QUIT_GRACE_MS): Promise<void> {
+    this.clearActiveRustRun()
     let supervisorFailure: unknown
     if (this.supervisor) {
       // Stop polling/retry first so the supervisor does not relaunch the child
@@ -1442,12 +2064,95 @@ export class CliService {
     }
   }
 
+  private clearActiveRustRun(): void {
+    const run = this.activeRustRun
+    if (!run) return
+    if (run.stabilityTimer) {
+      clearTimeout(run.stabilityTimer)
+      run.stabilityTimer = null
+    }
+    this.activeRustRun = null
+  }
+
+  private confirmActiveRustRunHealthy(run: ActiveRustRun): void {
+    if (this.activeRustRun !== run || run.confirmedHealthy) return
+    run.confirmedHealthy = true
+    if (run.stabilityTimer) {
+      clearTimeout(run.stabilityTimer)
+      run.stabilityTimer = null
+    }
+    this.lastLoggedGuardFallbackReason = null
+    recordRustCliHealthyRun({
+      binaryPath: run.binaryPath,
+      binaryFingerprint: run.binaryFingerprint,
+      dataDir: this.dataDir,
+      now: this.now,
+      log: getDesktopLog()
+    })
+  }
+
+  private observeRuntimeHealthForRustGuard(runtime: CliRuntimeState): void {
+    const run = this.activeRustRun
+    if (!run || run.confirmedHealthy) return
+    if (
+      runtime.pid === run.child.pid &&
+      (runtime.phase === 'running' || runtime.startupStage === 'ready')
+    ) {
+      this.confirmActiveRustRunHealthy(run)
+    }
+  }
+
+  private handleActiveRustRunExit(result: CliRunResult): void {
+    const run = this.activeRustRun
+    if (!run) return
+    this.clearActiveRustRun()
+    if (
+      result.code === CLI_EXIT_CODE_AUTH_FAILURE ||
+      result.code === CLI_EXIT_CODE_RETRYABLE_STARTUP
+    ) {
+      return
+    }
+    const uptimeMs = Math.max(0, this.now() - run.startedAtMs)
+    if (uptimeMs >= RUST_CLI_STABILITY_WINDOW_MS) {
+      return
+    }
+    const reason =
+      result.signal !== undefined && result.signal !== null
+        ? `signal ${result.signal}`
+        : result.code !== null
+          ? `exit code ${result.code}`
+          : result.stderr.trim() || 'spawn error'
+    const state = recordRustCliCrashFailure({
+      binaryPath: run.binaryPath,
+      binaryFingerprint: run.binaryFingerprint,
+      dataDir: this.dataDir,
+      reason,
+      now: this.now,
+      log: getDesktopLog()
+    })
+    if (state.trippedAtMs !== null && state.reason) {
+      this.recordCliMeta(`[electron] ${state.reason}\n`)
+    }
+  }
+
   private async prepareBundledCli(
     args: string[],
     options?: CliRunOptions
   ): Promise<PreparedLaunch> {
     throwIfAborted(options?.signal)
-    const target = resolveBundledCliTarget()
+    const { target, guardFallbackReason } = resolveBundledCliTargetWithGuard({
+      dataDir: this.dataDir,
+      now: this.now
+    })
+    if (
+      guardFallbackReason &&
+      args[0] === 'start' &&
+      guardFallbackReason !== this.lastLoggedGuardFallbackReason
+    ) {
+      this.lastLoggedGuardFallbackReason = guardFallbackReason
+      getDesktopLog().warn('cli-crash-guard', guardFallbackReason)
+      this.recordCliMeta(`[electron] ${guardFallbackReason}\n`)
+    }
     if (!target) {
       throw new Error(
         isRustCliRuntimeEnabled()
@@ -1485,10 +2190,54 @@ export class CliService {
     throwIfAborted(options?.signal)
 
     if (target.kind === 'rust') {
+      const isDaemonStart = args[0] === 'start'
+      if (isDaemonStart && !this.preCutoverBackupAttempted) {
+        this.preCutoverBackupAttempted = true
+        backupSqliteBeforeRustCutover({
+          dataDir: this.dataDir,
+          now: this.now,
+          log: getDesktopLog()
+        })
+      }
+      const binaryFingerprint = isDaemonStart
+        ? computeRustBinaryFingerprint(target.binaryPath)
+        : null
       return {
-        spawn: () =>
-          traceEmbeddedCliProcess(
-            this.spawnCli(
+        spawn: () => {
+          if (!isDaemonStart) {
+            return traceEmbeddedCliProcess(
+              this.spawnCli(
+                target.binaryPath,
+                args,
+                {
+                  env,
+                  windowsHide: true,
+                  stdio: ['ignore', 'pipe', 'pipe']
+                },
+                options
+              ),
+              {
+                subcommand: args[0] ?? '(none)',
+                argCount: args.length
+              }
+            )
+          }
+
+          this.clearActiveRustRun()
+          let activeRun: ActiveRustRun | null = null
+          const wrappedOptions: CliRunOptions = {
+            ...options,
+            onClose: (payload) => {
+              if (activeRun?.stabilityTimer) {
+                clearTimeout(activeRun.stabilityTimer)
+                activeRun.stabilityTimer = null
+              }
+              options?.onClose?.(payload)
+            }
+          }
+          let handle: LaunchHandle
+          try {
+            handle = this.spawnCli(
               target.binaryPath,
               args,
               {
@@ -1496,13 +2245,59 @@ export class CliService {
                 windowsHide: true,
                 stdio: ['ignore', 'pipe', 'pipe']
               },
-              options
-            ),
-            {
-              subcommand: args[0] ?? '(none)',
-              argCount: args.length
-            }
-          )
+              wrappedOptions
+            )
+          } catch (error) {
+            recordRustCliCrashFailure({
+              binaryPath: target.binaryPath,
+              binaryFingerprint,
+              dataDir: this.dataDir,
+              reason: formatUnknownError(error),
+              now: this.now,
+              log: getDesktopLog()
+            })
+            throw error
+          }
+
+          activeRun = {
+            child: handle.child,
+            binaryPath: target.binaryPath,
+            binaryFingerprint,
+            startedAtMs: this.now(),
+            confirmedHealthy: false,
+            stabilityTimer: null
+          }
+          const stabilityTimer = setTimeout(() => {
+            if (activeRun) this.confirmActiveRustRunHealthy(activeRun)
+          }, RUST_CLI_STABILITY_WINDOW_MS)
+          stabilityTimer.unref?.()
+          activeRun.stabilityTimer = stabilityTimer
+          this.activeRustRun = activeRun
+
+          if (!options?.supervisorControl) {
+            void handle.result.then(
+              (result) => {
+                if (result.code !== 0 || result.signal) {
+                  this.handleActiveRustRunExit(result)
+                } else {
+                  this.clearActiveRustRun()
+                }
+              },
+              (error: unknown) => {
+                this.handleActiveRustRunExit({
+                  code: null,
+                  stdout: '',
+                  stderr: formatUnknownError(error)
+                })
+              }
+            )
+          }
+
+          return traceEmbeddedCliProcess(handle, {
+            subcommand: args[0] ?? '(none)',
+            argCount: args.length
+          })
+        }
       }
     }
 
