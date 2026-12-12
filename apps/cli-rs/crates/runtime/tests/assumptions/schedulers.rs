@@ -182,8 +182,10 @@ impl AutomationStorePort for MemoryAutomationStore {
             workspace_id: scope.workspace_id.clone(),
             owner_user_id: uid.clone(),
             owner_machine_id: scope.machine_id.clone(),
+            key: input.key.clone(),
             program: Some(input.program.clone()),
             run: None,
+            causal: None,
             reason: input.reason.clone(),
             interval_ms: input.interval_ms,
             expires_at: input.expires_at,
@@ -219,6 +221,7 @@ impl AutomationStorePort for MemoryAutomationStore {
             workspace_id: scope.workspace_id.clone(),
             owner_user_id: uid.clone(),
             owner_machine_id: scope.machine_id.clone(),
+            key: None,
             program: None,
             run: Some(AutomationManagedRun {
                 command: input.command.clone(),
@@ -230,6 +233,7 @@ impl AutomationStorePort for MemoryAutomationStore {
                 pid: None,
                 exit: None,
             }),
+            causal: None,
             reason: input.reason.clone(),
             interval_ms: 60_000,
             expires_at: None,
@@ -392,6 +396,8 @@ impl AutomationStorePort for MemoryAutomationStore {
         let rcpt = AutomationReceiptRecord {
             id: rcpt_id.clone(),
             delivery_id: format!("del_{}", w.id),
+            evidence: None,
+            causal: None,
             state: AutomationReceiptState::Accepted,
             reason: None,
             rule: json!({ "ownerUserId": w.owner_user_id.0 }),
@@ -403,6 +409,8 @@ impl AutomationStorePort for MemoryAutomationStore {
             turn_id: Some(TurnId(format!("turn_{rcpt_id}"))),
             attempts: 0,
             retry_at: Some(0),
+            capacity_wake_revision: None,
+            prepared: None,
             created_at: comp.now_ms,
             updated_at: comp.now_ms,
         };
@@ -455,10 +463,9 @@ impl AutomationStorePort for MemoryAutomationStore {
             .unwrap()
             .values()
             .filter(|r| {
-                matches!(
-                    r.state,
-                    AutomationReceiptState::Accepted | AutomationReceiptState::Waiting
-                ) && r.retry_at.unwrap_or(0) <= now_ms
+                !r.state.is_terminal()
+                    && r.state != AutomationReceiptState::Blocked
+                    && r.retry_at.unwrap_or(0) <= now_ms
             })
             .cloned()
             .collect())
@@ -698,6 +705,7 @@ async fn schedule_and_automation_runners_dispatch_due_slots_and_block_continuati
                 target_session_id: None,
                 registration: AutomationRegistrationInput {
                     program: "() => MATCH".to_string(),
+                    key: None,
                     reason: Some("test stop barrier".to_string()),
                     interval_ms: 5_000,
                     expires_at: None,
@@ -1129,6 +1137,7 @@ async fn encrypted_signing_gate_process_containment_real_reads_and_supervisor_de
             &uid,
             &AutomationRegistrationInput {
                 program: "async () => false".to_string(),
+                key: None,
                 reason: Some("wait for real CI + capacity".to_string()),
                 interval_ms: 5_000,
                 expires_at: None,
@@ -2097,6 +2106,358 @@ async fn local_first_remote_sync_configures_refreshes_on_401_and_backs_off_offli
         .expect("offline backoff 2");
     assert_eq!(backoff2, 1_865_000);
     assert_eq!(sync_state.lock().consecutive_failures, 2);
+
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn automation_runner_reads_ts_checkpoints_and_prevents_duplicate_dispatch() {
+    let temp = tempfile::tempdir().unwrap();
+    let mid = MachineId("m_ts_runner_1".to_string());
+    let ws = WorkspaceId("ws_ts_runner".to_string());
+    let sid = SessionId("00000000-0000-4000-8000-000000000801".to_string());
+    let uid = UserId("u_ts_runner".to_string());
+    let pr_url = "https://github.com/LodyAI/Lody/pull/512";
+
+    let logs_dir = temp.path().join("run-logs");
+    std::fs::create_dir_all(&logs_dir).unwrap();
+    let auto_store = Arc::new(MemoryAutomationStore::with_logs_dir(logs_dir));
+    let inbox = Arc::new(MemoryInbox::default());
+    let history = Arc::new(MemoryHistory::default());
+    let engine = Arc::new(TestEngine::default());
+    engine
+        .upsert_session_meta(&SessionMetaSnapshot {
+            workspace_id: ws.clone(),
+            session_id: sid.clone(),
+            root_session_id: sid.clone(),
+            owner_user_id: uid.clone(),
+            owner_machine_id: mid.clone(),
+            deleted: false,
+            local_project_id: None,
+            base_branch: None,
+            title: None,
+            status: SessionRunStatus::Idle,
+            queue_paused: false,
+            queued_count: 0,
+            agent_config_id: Some("codex".to_string()),
+            agent_config_fingerprint: None,
+            latest_user_msg_id: None,
+            last_handled_user_msg_id: None,
+            linked_pull_requests: vec![SessionPullRequestLink {
+                url: pr_url.to_string(),
+                status: "open".to_string(),
+            }],
+        })
+        .unwrap();
+
+    let scope = AutomationWorkspaceScope {
+        machine_id: mid.clone(),
+        workspace_id: ws.clone(),
+    };
+    let now_ms = 1_760_000_000_000i64;
+
+    // Seed TS-format PR and workflow checkpoints (`repoFullName`, `status`, `providerUpdatedAt`,
+    // `runs` object map, `gap: false`, no top-level `headSha`).
+    let pr_cp_id = pull_request_checkpoint_id(&sid.0, pr_url);
+    auto_store
+        .write_source_checkpoint(
+            &scope,
+            &pr_cp_id,
+            &json!({
+                "revision": "rev_ts_pr",
+                "observedAt": now_ms,
+                "data": {
+                    "provider": "github",
+                    "status": "open",
+                    "providerUpdatedAt": now_ms - 5_000,
+                    "repoFullName": "lodyai/lody",
+                    "prUrl": pr_url,
+                    "prNumber": 512,
+                    "headSha": "deadbeef1234567890",
+                    "headRepository": "lodyai/lody"
+                }
+            }),
+        )
+        .unwrap();
+    let wf_cp_id = workflow_checkpoint_id(&sid.0, "lodyai/lody", "deadbeef1234567890");
+    auto_store
+        .write_source_checkpoint(
+            &scope,
+            &wf_cp_id,
+            &json!({
+                "revision": "rev_ts_wf",
+                "observedAt": now_ms,
+                "data": {
+                    "repository": "lodyai/lody",
+                    "gap": false,
+                    "runs": {
+                        "9001": {
+                            "runId": 9001,
+                            "attempt": 1,
+                            "status": "completed",
+                            "conclusion": "success",
+                            "headSha": "deadbeef1234567890"
+                        }
+                    }
+                }
+            }),
+        )
+        .unwrap();
+
+    struct TsCheckpointSandbox;
+    impl AutomationSandboxPort for TsCheckpointSandbox {
+        fn validate_program(&self, _: &str, _: &AutomationProgramContext) -> PortResult<()> {
+            Ok(())
+        }
+        fn evaluate_program(
+            &self,
+            _: &str,
+            _: &AutomationProgramContext,
+            host_ops: Arc<dyn AutomationHostOps>,
+        ) -> PortResult<AutomationProgramEvaluation> {
+            let prs = host_ops.read_resource("github.pullRequests", &json!({}))?;
+            let prs_arr = prs.value.as_array().expect("pullRequests array");
+            assert_eq!(prs_arr.len(), 1);
+            assert_eq!(prs_arr[0]["repository"], "lodyai/lody");
+            assert_eq!(prs_arr[0]["state"], "open");
+            assert_eq!(prs_arr[0]["merged"], false);
+
+            let wf = host_ops.read_resource("github.workflowRuns", &json!({}))?;
+            assert_eq!(wf.value["status"], "observed");
+            assert_eq!(
+                wf.value["pullRequests"][0]["runs"].as_array().map(Vec::len),
+                Some(1)
+            );
+            Ok(AutomationProgramEvaluation {
+                matched: Some(AutomationMatchResult {
+                    resume_text: "ts checkpoint green".to_string(),
+                    payload: None,
+                }),
+                reads: vec![
+                    "github.pullRequests".to_string(),
+                    "github.workflowRuns".to_string(),
+                ],
+                evidence: wf.evidence,
+            })
+        }
+    }
+
+    // Seed a TS wait so we exercise TS checkpoint reading through `tick_workspace_automations`.
+    let w_check = auto_store
+        .register_wait(
+            &scope,
+            &sid,
+            &uid,
+            &AutomationRegistrationInput {
+                program: "async () => true".to_string(),
+                key: Some("ts-check".to_string()),
+                reason: Some("read ts checkpoints".to_string()),
+                interval_ms: 5_000,
+                expires_at: None,
+            },
+            now_ms,
+        )
+        .unwrap();
+
+    // Seed a TS-shaped `external_event` receipt (resumeText in event.data only) +
+    // TS `queued` receipt whose turn is ALREADY durable/finished in history +
+    // `cancelling` (`guard:slot_superseded`) receipt + `session.archive` receipt.
+    let dup_turn_id = TurnId("turn_ts_already_done".to_string());
+    history
+        .upsert_turn_record(
+            &ws,
+            &sid,
+            &HistoryTurnRecord {
+                turn_id: dup_turn_id.clone(),
+                author_user_id: Some(uid.clone()),
+                user_prompt: "already handled by TS".to_string(),
+                assistant_blocks: vec![],
+                outcome: Some(TurnTerminalOutcome::Finished),
+            },
+        )
+        .unwrap();
+
+    {
+        let mut guard = auto_store.receipts.lock().unwrap();
+        for (id, state, reason, action_kind, resume_text, turn_id) in [
+            (
+                "rcpt_ts_external_event",
+                AutomationReceiptState::Accepted,
+                None,
+                "agent.invoke",
+                "resumed from ts event.data",
+                "turn_ts_external_1",
+            ),
+            (
+                "rcpt_already_in_history",
+                AutomationReceiptState::Queued,
+                None,
+                "agent.invoke",
+                "should not duplicate",
+                dup_turn_id.0.as_str(),
+            ),
+            (
+                "rcpt_cancelling",
+                AutomationReceiptState::Cancelling,
+                Some("guard:slot_superseded"),
+                "agent.invoke",
+                "should not dispatch superseded",
+                "turn_superseded_1",
+            ),
+            (
+                "rcpt_non_invoke",
+                AutomationReceiptState::Accepted,
+                None,
+                "session.archive",
+                "unused",
+                "turn_archive_1",
+            ),
+        ] {
+            guard.insert(
+                id.to_string(),
+                AutomationReceiptRecord {
+                    id: id.to_string(),
+                    delivery_id: format!("del_{id}"),
+                    evidence: None,
+                    causal: None,
+                    state,
+                    reason: reason.map(ToOwned::to_owned),
+                    rule: json!({
+                        "id": format!("rule_{id}"),
+                        "revision": 1,
+                        "ownerUserId": uid.0,
+                        "scope": { "workspaceId": ws.0, "sessionId": sid.0 }
+                    }),
+                    event: json!({
+                        "id": format!("ev_{id}"),
+                        "source": "automation/test",
+                        "type": "automation.condition.completed",
+                        "data": { "resumeText": resume_text }
+                    }),
+                    intent: json!({
+                        "key": "resume",
+                        "action": {
+                            "kind": action_kind,
+                            "parameters": {
+                                "target": { "kind": "existing", "sessionId": sid.0, "onUnavailable": "blocked" },
+                                "input": { "kind": "external_event", "ref": "w_1" }
+                            }
+                        }
+                    }),
+                    session_id: Some(sid.clone()),
+                    turn_id: Some(TurnId(turn_id.to_string())),
+                    attempts: 1,
+                    retry_at: Some(0),
+                    capacity_wake_revision: None,
+                    prepared: None,
+                    created_at: now_ms - 1_000,
+                    updated_at: now_ms - 1_000,
+                },
+            );
+        }
+    }
+
+    let workdir_root = temp.path().join("workdir");
+    std::fs::create_dir_all(&workdir_root).unwrap();
+    let runtime = DaemonRuntime::with_settling_timeout(
+        DaemonDependencies {
+            machine_id: mid.clone(),
+            identity: Arc::new(StaticMachineIdentity(mid.clone())),
+            default_cwd: workdir_root,
+            shell_command: ("/bin/sh".to_string(), Vec::new()),
+            agent_env_builder: Arc::new(|_| std::collections::BTreeMap::new()),
+            terminal_env_builder: Arc::new(|_| {
+                std::collections::BTreeMap::from([(
+                    "PATH".to_string(),
+                    "/usr/bin:/bin:/usr/sbin:/sbin".to_string(),
+                )])
+            }),
+            storage_lease_mode: StorageLeaseMode::OnlineHost,
+            storage_lease: None,
+            engine: Arc::clone(&engine) as Arc<dyn EnginePort>,
+            history: Arc::clone(&history) as Arc<dyn HistoryPort>,
+            inbox: Arc::clone(&inbox) as Arc<dyn InboxStorePort>,
+            projects: Arc::new(FixedProjects),
+            schedule_repo: Arc::new(StaticScheduleRepo(Vec::new())),
+            schedule_ledger: Arc::new(MemoryScheduleLedger::default()),
+            automation_store: Arc::clone(&auto_store) as Arc<dyn AutomationStorePort>,
+            automation_sandbox: Arc::new(TsCheckpointSandbox),
+            pr_poller_store: Arc::new(UnavailablePrPollerStore),
+            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
+            diff_store: Arc::new(RecordingDiff::default()),
+            artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
+            acp: Arc::new(FakeAcpLauncher {
+                cancel_calls: Arc::new(AtomicUsize::new(0)),
+            }),
+            pty: Arc::new(lody_ports::UnavailablePtyPort),
+            worktree: Arc::new(RecordingWorktree::default()),
+            backend: None,
+            clock: Arc::new(lody_ports::VirtualClock::new(now_ms as u64)),
+            ids: Arc::new(SystemIdGenerator::new()),
+        },
+        Duration::from_millis(50),
+    );
+    let host_caller = VerifiedPrincipal::LocalHost {
+        caller_pid: None,
+        account_id: Some(uid.clone()),
+    };
+
+    runtime
+        .execute_async(
+            &host_caller,
+            AppCommand::TickWorkspaceSchedulers {
+                workspace_id: ws.clone(),
+                now_ms: Some(now_ms),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Only `w_check` and unsubmitted `rcpt_ts_external_event` should be admitted;
+    // TS durable/cancelling/non-invoke receipts must not be re-sent.
+    let admitted = inbox.admitted_log.lock().unwrap().clone();
+    assert_eq!(
+        admitted.len(),
+        2,
+        "expected only matched w_check and unsubmitted external_event, got: {admitted:?}"
+    );
+    let prompts: std::collections::BTreeSet<String> =
+        admitted.iter().map(|a| a.prompt_text.clone()).collect();
+    assert!(prompts.contains("ts checkpoint green"));
+    assert!(prompts.contains("resumed from ts event.data"));
+
+    let checked_wait = auto_store.get_wait(&scope, &w_check.id).unwrap().unwrap();
+    assert_eq!(checked_wait.state, AutomationWaitState::Matched);
+    let matched_rcpt = auto_store
+        .get_receipt(&scope, checked_wait.invocation_id.as_deref().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(matched_rcpt.state, AutomationReceiptState::Completed);
+
+    assert_eq!(
+        auto_store
+            .get_receipt(&scope, "rcpt_already_in_history")
+            .unwrap()
+            .unwrap()
+            .state,
+        AutomationReceiptState::Settled
+    );
+    assert_eq!(
+        auto_store
+            .get_receipt(&scope, "rcpt_cancelling")
+            .unwrap()
+            .unwrap()
+            .state,
+        AutomationReceiptState::Superseded
+    );
+    assert_eq!(
+        auto_store
+            .get_receipt(&scope, "rcpt_non_invoke")
+            .unwrap()
+            .unwrap()
+            .state,
+        AutomationReceiptState::Blocked
+    );
 
     runtime.shutdown().await;
 }

@@ -486,6 +486,7 @@ fn automation_and_pr_poller_stores_match_node_v4_layout_recover_orphan_runs_and_
             &uid,
             &AutomationRegistrationInput {
                 program: "async () => false".to_string(),
+                key: None,
                 reason: Some("wait for CI".to_string()),
                 interval_ms: 5_000,
                 expires_at: Some(90_000),
@@ -682,6 +683,7 @@ fn automation_and_pr_poller_stores_match_node_v4_layout_recover_orphan_runs_and_
             &uid,
             &AutomationRegistrationInput {
                 program: "async () => ({ resumeText: 'ok' })".to_string(),
+                key: None,
                 reason: Some("mid-check crash test".to_string()),
                 interval_ms: 5_000,
                 expires_at: None,

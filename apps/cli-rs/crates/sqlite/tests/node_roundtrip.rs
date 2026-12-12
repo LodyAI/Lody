@@ -1582,3 +1582,509 @@ fn rust_schedule_runs_payload_preserves_node_required_fields_across_transitions(
         assert_row_sync(expected_wire);
     }
 }
+
+#[test]
+fn node_automation_ts_keys_slot_supersession_and_no_reuse_roundtrip() {
+    use lody_ports::{
+        AutomationMatchResult, AutomationRegistrationInput, AutomationWaitCompletion,
+    };
+    use lody_sqlite::automation_identity_json;
+
+    let dir = TempDir::new().expect("tempdir");
+    let mid = "m_ts_auto_rt";
+    let ws = "ws_ts_auto_rt";
+    let uid = "u_ts_auto_rt";
+    let sid = "00000000-0000-4000-8000-000000000303";
+    let layout = SqliteDataLayout::with_machine_id(dir.path(), mid);
+    let storage_key = automation_workspace_storage_key(mid, ws);
+    let db_path = layout.automation_workspace_db(&storage_key);
+    std::fs::create_dir_all(db_path.parent().expect("db parent")).expect("mkdir automations");
+
+    let w_done_id = "w_ts_done_ci";
+    let w_active_default_id = "w_ts_active_default";
+    let w_live_merge_id = "w_ts_live_merge";
+    let done_event_source = format!("automation/{w_done_id}");
+    let done_event_key = automation_identity_json(&[json!(&done_event_source), json!(w_done_id)]);
+    let done_delivery_id =
+        automation_identity_json(&[json!(&done_event_key), json!(w_done_id), json!(1)]);
+    let done_receipt_id = automation_identity_json(&[json!(&done_delivery_id), json!("resume")]);
+    let done_turn_id = automation_identity_json(&[json!(&done_receipt_id), json!("turn")]);
+
+    let live_event_source = format!("automation/{w_live_merge_id}");
+    let live_event_key =
+        automation_identity_json(&[json!(&live_event_source), json!(w_live_merge_id)]);
+    let live_delivery_id =
+        automation_identity_json(&[json!(&live_event_key), json!(w_live_merge_id), json!(1)]);
+    let live_receipt_id = automation_identity_json(&[json!(&live_delivery_id), json!("resume")]);
+    let live_turn_id = automation_identity_json(&[json!(&live_receipt_id), json!("turn")]);
+
+    let ci_program = "async ({ ctx }) => { await ctx.read('github.pullRequests'); return { resumeText: 'ci ready' }; }";
+
+    {
+        let conn = Connection::open(&db_path).expect("open ts v5 db");
+        conn.execute_batch(
+            "CREATE TABLE rules (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
+             CREATE TABLE events (
+               sequence INTEGER PRIMARY KEY AUTOINCREMENT, event_key TEXT NOT NULL UNIQUE,
+               payload TEXT NOT NULL, type TEXT, source TEXT, subject TEXT,
+               session_id TEXT, project_id TEXT, work_id TEXT, observed_at INTEGER
+             );
+             CREATE TABLE sources (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
+             CREATE TABLE deliveries (
+               id TEXT PRIMARY KEY, state TEXT NOT NULL, payload TEXT NOT NULL,
+               rule_id TEXT, owner_user_id TEXT, scope_session_id TEXT,
+               event_source TEXT, event_id TEXT, event_work_id TEXT, updated_at INTEGER
+             );
+             CREATE TABLE receipts (
+               id TEXT PRIMARY KEY, delivery_id TEXT NOT NULL, state TEXT NOT NULL,
+               updated_at INTEGER NOT NULL, payload TEXT NOT NULL,
+               session_id TEXT, scope_session_id TEXT, owner_user_id TEXT, rule_id TEXT,
+               action_kind TEXT, event_type TEXT, event_source TEXT, event_id TEXT,
+               correlation_key TEXT, policy TEXT, work_id TEXT, retry_at INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE capacity (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
+             CREATE TABLE work (
+               id TEXT PRIMARY KEY, payload TEXT NOT NULL, session_id TEXT, owner_user_id TEXT,
+               state TEXT, turn_id TEXT, invocation_id TEXT, updated_at INTEGER,
+               binding_id TEXT, fingerprint TEXT, model_id TEXT
+             );
+             CREATE TABLE waits (
+               id TEXT PRIMARY KEY, state TEXT NOT NULL, next_check_at INTEGER NOT NULL,
+               payload TEXT NOT NULL, session_id TEXT, owner_user_id TEXT,
+               invocation_id TEXT, slot_key TEXT, created_at INTEGER, updated_at INTEGER,
+               due_at INTEGER, run_pending INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE turn_observations (
+               id TEXT PRIMARY KEY, payload TEXT NOT NULL, retry_at INTEGER NOT NULL DEFAULT 0,
+               user_id TEXT, session_id TEXT, observed_at INTEGER
+             );
+             CREATE TABLE wait_reads (
+               wait_id TEXT NOT NULL, resource TEXT NOT NULL,
+               PRIMARY KEY (wait_id, resource)
+             );
+             PRAGMA user_version = 5;",
+        )
+        .expect("create ts v5 schema");
+
+        // 1. Finished TS condition wait in named slot "ci" with settled receipt + disabled rule.
+        let done_rule = json!({
+            "id": w_done_id,
+            "revision": 2,
+            "name": "wait ci",
+            "ownerUserId": uid,
+            "ownerMachineId": mid,
+            "activationSequence": 0,
+            "scope": { "workspaceId": ws, "sessionId": sid },
+            "selector": { "types": ["automation.condition.completed", "automation.condition.failed"], "sources": [&done_event_source] },
+            "enabled": false,
+            "handler": {
+                "kind": "agent",
+                "invocation": {
+                    "target": { "kind": "existing", "sessionId": sid, "onUnavailable": "blocked" },
+                    "input": { "kind": "external_event", "ref": w_done_id },
+                    "ifBusy": "enqueue"
+                }
+            },
+            "grants": {
+                "actions": ["agent.invoke"],
+                "sessionIds": [sid],
+                "agentRoleIds": [],
+                "bindingIds": [],
+                "allowLinkedSession": false,
+                "allowCapacityAttempt": false
+            },
+            "budget": { "maxActionsPerEvent": 1, "maxInvocationsPerCorrelation": 1, "maxPendingActions": 1, "maxDepth": 1 },
+            "createdAt": 1000,
+            "updatedAt": 1500
+        });
+        conn.execute(
+            "INSERT INTO rules (id, payload) VALUES (?1, ?2)",
+            params![w_done_id, done_rule.to_string()],
+        )
+        .expect("seed done rule");
+
+        let done_event = json!({
+            "id": w_done_id,
+            "source": done_event_source,
+            "type": "automation.condition.completed",
+            "version": 1,
+            "subject": w_done_id,
+            "observedAt": 1200,
+            "scope": { "workspaceId": ws, "sessionId": sid },
+            "data": { "resumeText": "ci ready" },
+            "provenance": "callback",
+            "completeness": "observed",
+            "depth": 0
+        });
+        conn.execute(
+            "INSERT INTO events (event_key, payload, type, source, subject, session_id, observed_at)
+             VALUES (?1, ?2, 'automation.condition.completed', ?3, ?4, ?5, 1200)",
+            params![&done_event_key, done_event.to_string(), &done_event_source, w_done_id, sid],
+        )
+        .expect("seed done event");
+
+        let done_delivery = json!({
+            "id": done_delivery_id,
+            "rule": done_rule,
+            "event": done_event,
+            "state": "settled",
+            "updatedAt": 1200
+        });
+        conn.execute(
+            "INSERT INTO deliveries (id, state, payload, rule_id, owner_user_id, scope_session_id, event_source, event_id, updated_at)
+             VALUES (?1, 'settled', ?2, ?3, ?4, ?5, ?6, ?7, 1200)",
+            params![&done_delivery_id, done_delivery.to_string(), w_done_id, uid, sid, &done_event_source, w_done_id],
+        )
+        .expect("seed done delivery");
+
+        let done_receipt = json!({
+            "id": done_receipt_id,
+            "deliveryId": done_delivery_id,
+            "causal": { "depth": 1, "sessionId": sid, "turnId": "t_origin_1" },
+            "rule": done_rule,
+            "event": done_event,
+            "intent": {
+                "key": "resume",
+                "condition": { "kind": "automation.wait.ready", "parameters": { "waitId": w_done_id } },
+                "action": {
+                    "kind": "agent.invoke",
+                    "parameters": {
+                        "target": { "kind": "existing", "sessionId": sid, "onUnavailable": "blocked" },
+                        "input": { "kind": "external_event", "ref": w_done_id },
+                        "ifBusy": "enqueue"
+                    }
+                }
+            },
+            "state": "settled",
+            "attempts": 1,
+            "sessionId": sid,
+            "turnId": done_turn_id,
+            "createdAt": 1200,
+            "updatedAt": 1500
+        });
+        conn.execute(
+            "INSERT INTO receipts (id, delivery_id, state, updated_at, payload, session_id, scope_session_id, owner_user_id, rule_id, action_kind, event_type, event_source, event_id, correlation_key, retry_at)
+             VALUES (?1, ?2, 'settled', 1500, ?3, ?4, ?4, ?5, ?6, 'agent.invoke', 'automation.condition.completed', ?7, ?6, ?2, 0)",
+            params![&done_receipt_id, &done_delivery_id, done_receipt.to_string(), sid, uid, w_done_id, &done_event_source],
+        )
+        .expect("seed done receipt");
+
+        let w_done_payload = json!({
+            "id": w_done_id,
+            "sessionId": sid,
+            "workspaceId": ws,
+            "ownerUserId": uid,
+            "ownerMachineId": mid,
+            "key": "ci",
+            "program": ci_program,
+            "causal": { "depth": 1, "sessionId": sid, "turnId": "t_origin_1" },
+            "reason": "wait for ci",
+            "intervalMs": 30_000,
+            "expiresAt": 90_000,
+            "createdAt": 1000,
+            "updatedAt": 1200,
+            "nextCheckAt": 1000,
+            "checks": 1,
+            "consecutiveErrors": 0,
+            "state": "matched",
+            "result": { "resumeText": "ci ready" },
+            "invocationId": done_receipt_id
+        });
+        conn.execute(
+            "INSERT INTO waits (id, state, next_check_at, payload, session_id, owner_user_id, invocation_id, slot_key, created_at, updated_at, due_at, run_pending)
+             VALUES (?1, 'matched', 1000, ?2, ?3, ?4, ?5, 'ci', 1000, 1200, 1000, 0)",
+            params![w_done_id, w_done_payload.to_string(), sid, uid, &done_receipt_id],
+        )
+        .expect("seed done wait");
+
+        // 2. Active TS wait in default slot (slot_key = '').
+        let w_active_payload = json!({
+            "id": w_active_default_id,
+            "sessionId": sid,
+            "workspaceId": ws,
+            "ownerUserId": uid,
+            "ownerMachineId": mid,
+            "program": "async () => false",
+            "causal": { "depth": 2 },
+            "reason": "default wait",
+            "intervalMs": 5_000,
+            "createdAt": 1100,
+            "updatedAt": 1100,
+            "nextCheckAt": 1100,
+            "checks": 0,
+            "consecutiveErrors": 0,
+            "state": "waiting"
+        });
+        conn.execute(
+            "INSERT INTO waits (id, state, next_check_at, payload, session_id, owner_user_id, slot_key, created_at, updated_at, due_at, run_pending)
+             VALUES (?1, 'waiting', 1100, ?2, ?3, ?4, '', 1100, 1100, 1100, 0)",
+            params![w_active_default_id, w_active_payload.to_string(), sid, uid],
+        )
+        .expect("seed default slot active wait");
+
+        // 3. Matched TS wait in slot "merge" with in-flight queued receipt.
+        let live_receipt = json!({
+            "id": live_receipt_id,
+            "deliveryId": live_delivery_id,
+            "rule": { "id": w_live_merge_id, "revision": 1, "ownerUserId": uid, "scope": { "workspaceId": ws, "sessionId": sid } },
+            "event": { "id": w_live_merge_id, "source": live_event_source, "type": "automation.condition.completed", "data": { "resumeText": "merge ok" } },
+            "intent": { "key": "resume", "action": { "kind": "agent.invoke", "parameters": { "target": { "kind": "existing", "sessionId": sid, "onUnavailable": "blocked" }, "input": { "kind": "external_event", "ref": w_live_merge_id }, "ifBusy": "enqueue" } } },
+            "state": "queued",
+            "attempts": 1,
+            "sessionId": sid,
+            "turnId": live_turn_id,
+            "createdAt": 1200,
+            "updatedAt": 1250
+        });
+        conn.execute(
+            "INSERT INTO receipts (id, delivery_id, state, updated_at, payload, session_id, scope_session_id, owner_user_id, rule_id, action_kind, event_type, event_source, event_id, correlation_key, retry_at)
+             VALUES (?1, ?2, 'queued', 1250, ?3, ?4, ?4, ?5, ?6, 'agent.invoke', 'automation.condition.completed', ?7, ?6, ?2, 0)",
+            params![&live_receipt_id, &live_delivery_id, live_receipt.to_string(), sid, uid, w_live_merge_id, &live_event_source],
+        )
+        .expect("seed live receipt");
+        let w_live_payload = json!({
+            "id": w_live_merge_id,
+            "sessionId": sid,
+            "workspaceId": ws,
+            "ownerUserId": uid,
+            "ownerMachineId": mid,
+            "key": "merge",
+            "program": "async () => false",
+            "intervalMs": 5_000,
+            "createdAt": 1200,
+            "updatedAt": 1250,
+            "nextCheckAt": 1200,
+            "checks": 1,
+            "consecutiveErrors": 0,
+            "state": "matched",
+            "invocationId": live_receipt_id
+        });
+        conn.execute(
+            "INSERT INTO waits (id, state, next_check_at, payload, session_id, owner_user_id, invocation_id, slot_key, created_at, updated_at, due_at, run_pending)
+             VALUES (?1, 'matched', 1200, ?2, ?3, ?4, ?5, 'merge', 1200, 1250, 1200, 0)",
+            params![w_live_merge_id, w_live_payload.to_string(), sid, uid, &live_receipt_id],
+        )
+        .expect("seed live merge wait");
+    }
+
+    let store = SqliteAutomationStore::new(layout.clone());
+    let scope = AutomationWorkspaceScope {
+        machine_id: lody_ports::MachineId(mid.to_string()),
+        workspace_id: WorkspaceId(ws.to_string()),
+    };
+    let sid_typed = SessionId(sid.to_string());
+    let uid_typed = UserId(uid.to_string());
+
+    // Readback before writes: key & causal preserved, settled TS receipt excluded from actionable_receipts.
+    let read_done = store
+        .get_wait(&scope, w_done_id)
+        .expect("get done wait")
+        .expect("done wait exists");
+    assert_eq!(read_done.key.as_deref(), Some("ci"));
+    assert_eq!(
+        read_done
+            .causal
+            .as_ref()
+            .and_then(|c| c.get("depth"))
+            .and_then(Value::as_i64),
+        Some(1)
+    );
+    let read_done_rcpt = store
+        .get_receipt(&scope, &done_receipt_id)
+        .expect("get done receipt")
+        .expect("done receipt exists");
+    assert_eq!(read_done_rcpt.state, AutomationReceiptState::Settled);
+    assert_eq!(
+        read_done_rcpt
+            .causal
+            .as_ref()
+            .and_then(|c| c.get("turnId"))
+            .and_then(Value::as_str),
+        Some("t_origin_1")
+    );
+    let actionable_before = store
+        .actionable_receipts(&scope, 5_000, 50)
+        .expect("actionable before");
+    assert_eq!(actionable_before.len(), 1);
+    assert_eq!(actionable_before[0].id, live_receipt_id);
+
+    // Re-registering identical params in slot "ci" must NOT reuse finished TS wait w_done_id.
+    let new_ci = store
+        .register_wait(
+            &scope,
+            &sid_typed,
+            &uid_typed,
+            &AutomationRegistrationInput {
+                program: ci_program.to_string(),
+                key: Some("ci".to_string()),
+                reason: Some("wait for ci".to_string()),
+                interval_ms: 30_000,
+                expires_at: Some(90_000),
+            },
+            2_000,
+        )
+        .expect("register new wait in ci slot");
+    assert_ne!(new_ci.id, w_done_id, "must not reuse finished TS wait");
+    assert_eq!(new_ci.key.as_deref(), Some("ci"));
+
+    // Registering identical params again while new_ci is still waiting deduplicates cleanly.
+    let dedup_ci = store
+        .register_wait(
+            &scope,
+            &sid_typed,
+            &uid_typed,
+            &AutomationRegistrationInput {
+                program: ci_program.to_string(),
+                key: Some("ci".to_string()),
+                reason: Some("wait for ci".to_string()),
+                interval_ms: 30_000,
+                expires_at: Some(90_000),
+            },
+            2_100,
+        )
+        .expect("dedup live ci wait");
+    assert_eq!(dedup_ci.id, new_ci.id);
+
+    // Registering in default slot supersedes w_active_default_id without touching "ci" or "merge".
+    let new_default = store
+        .register_wait(
+            &scope,
+            &sid_typed,
+            &uid_typed,
+            &AutomationRegistrationInput {
+                program: "async () => true".to_string(),
+                key: None,
+                reason: Some("new default".to_string()),
+                interval_ms: 10_000,
+                expires_at: None,
+            },
+            2_200,
+        )
+        .expect("register default wait");
+    assert_eq!(
+        store
+            .get_wait(&scope, w_active_default_id)
+            .unwrap()
+            .unwrap()
+            .state,
+        AutomationWaitState::Superseded
+    );
+    assert_eq!(
+        store.get_wait(&scope, w_done_id).unwrap().unwrap().state,
+        AutomationWaitState::Matched,
+        "finished TS wait in another slot must remain matched"
+    );
+    assert_eq!(
+        store.get_wait(&scope, &new_ci.id).unwrap().unwrap().state,
+        AutomationWaitState::Waiting
+    );
+    assert!(new_default.key.is_none());
+
+    // Registering in slot "merge" supersedes w_live_merge_id and fences its in-flight receipt to Cancelling.
+    let new_merge = store
+        .register_wait(
+            &scope,
+            &sid_typed,
+            &uid_typed,
+            &AutomationRegistrationInput {
+                program: "async () => true".to_string(),
+                key: Some("merge".to_string()),
+                reason: Some("new merge".to_string()),
+                interval_ms: 10_000,
+                expires_at: None,
+            },
+            2_300,
+        )
+        .expect("register merge wait");
+    assert_ne!(new_merge.id, w_live_merge_id);
+    assert_eq!(
+        store
+            .get_wait(&scope, w_live_merge_id)
+            .unwrap()
+            .unwrap()
+            .state,
+        AutomationWaitState::Superseded
+    );
+    let fenced_live = store
+        .get_receipt(&scope, &live_receipt_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(fenced_live.state, AutomationReceiptState::Cancelling);
+    assert_eq!(fenced_live.reason.as_deref(), Some("guard:slot_superseded"));
+
+    // Complete new_ci wait via finish_wait_matched and verify TS-compatible SQLite keys & columns.
+    let _ = store
+        .claim_wait(&scope, &new_ci.id, 2_400)
+        .unwrap()
+        .unwrap();
+    let matched_rcpt = store
+        .finish_wait_matched(
+            &scope,
+            &AutomationWaitCompletion {
+                wait_id: new_ci.id.clone(),
+                reads: vec!["github.pullRequests".to_string()],
+                evidence: Vec::new(),
+                now_ms: 2_500,
+            },
+            &AutomationMatchResult {
+                resume_text: "ci ready".to_string(),
+                payload: Some(json!({ "ok": true })),
+            },
+        )
+        .expect("finish_wait_matched")
+        .expect("receipt created");
+
+    let expected_ev_src = format!("automation/{}", new_ci.id);
+    let expected_ev_key = automation_identity_json(&[json!(&expected_ev_src), json!(&new_ci.id)]);
+    let expected_del_id =
+        automation_identity_json(&[json!(&expected_ev_key), json!(&new_ci.id), json!(1)]);
+    let expected_rcpt_id = automation_identity_json(&[json!(&expected_del_id), json!("resume")]);
+    let expected_turn_id = automation_identity_json(&[json!(&expected_rcpt_id), json!("turn")]);
+    assert_eq!(matched_rcpt.id, expected_rcpt_id);
+    assert_eq!(matched_rcpt.delivery_id, expected_del_id);
+    assert_eq!(
+        matched_rcpt.turn_id.as_ref().map(|t| t.0.as_str()),
+        Some(expected_turn_id.as_str())
+    );
+    assert_eq!(matched_rcpt.rule["id"], new_ci.id);
+    assert_eq!(matched_rcpt.rule["enabled"], true);
+    assert_eq!(matched_rcpt.event["source"], expected_ev_src);
+    assert!(matched_rcpt.event["data"].get("waitId").is_none());
+    assert_eq!(matched_rcpt.event["data"]["resumeText"], "ci ready");
+    assert_eq!(matched_rcpt.intent["key"], "resume");
+    assert_eq!(
+        matched_rcpt.intent["action"]["parameters"]["input"]["kind"],
+        "external_event"
+    );
+
+    // Reopen raw SQLite and confirm slot_key, deliveries.state, correlation_key, and readback.
+    let raw_conn = Connection::open(&db_path).expect("reopen raw sqlite");
+    let (ci_slot, ci_payload): (Option<String>, String) = raw_conn
+        .query_row(
+            "SELECT slot_key, payload FROM waits WHERE id = ?1",
+            params![&new_ci.id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .expect("read new_ci row");
+    assert_eq!(ci_slot.as_deref(), Some("ci"));
+    let ci_json: Value = serde_json::from_str(&ci_payload).expect("parse ci payload");
+    assert_eq!(ci_json["key"], "ci");
+
+    let (del_state,): (String,) = raw_conn
+        .query_row(
+            "SELECT state FROM deliveries WHERE id = ?1",
+            params![&expected_del_id],
+            |r| Ok((r.get(0)?,)),
+        )
+        .expect("read delivery state");
+    assert_eq!(del_state, "settled");
+
+    let (corr_key,): (Option<String>,) = raw_conn
+        .query_row(
+            "SELECT correlation_key FROM receipts WHERE id = ?1",
+            params![&expected_rcpt_id],
+            |r| Ok((r.get(0)?,)),
+        )
+        .expect("read correlation_key");
+    assert_eq!(corr_key.as_deref(), Some(expected_del_id.as_str()));
+}

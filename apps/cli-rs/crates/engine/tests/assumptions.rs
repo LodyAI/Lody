@@ -2037,3 +2037,145 @@ fn ts_published_disabled_schedules_persist_and_read_with_rust_records_without_re
         "test must not create or trigger schedule execution ledger"
     );
 }
+
+#[test]
+fn repo_client_reads_ts_pull_requests_with_links_and_lifecycle_and_writes_pull_requests() {
+    let temp = tempfile::tempdir().unwrap();
+    let data_dir = temp.path().join("data");
+    let mid = MachineId("m_pr_compat".to_string());
+    let ws = WorkspaceId("local".to_string());
+    let sid_ts = SessionId("sess_ts_prs".to_string());
+    let sid_legacy = SessionId("sess_legacy_prs".to_string());
+    let meta_room = loro_repo_engine::RoomKey::meta();
+
+    let pr1 = "https://github.com/LodyAI/Lody/pull/101";
+    let pr2 = "https://github.com/LodyAI/Lody/pull/102";
+    let pr1_key = "https://github.com/lodyai/lody/pull/101";
+    let pr2_key = "https://github.com/lodyai/lody/pull/102";
+
+    {
+        let hub = LoroEngineHub::open_dir(&data_dir, mid.clone()).unwrap();
+        let engine = RepoEngineClient::new(Arc::clone(&hub));
+        hub.ensure_room(&ws, &meta_room, Default::default())
+            .unwrap();
+
+        // Seed TS-shaped session meta using `pullRequests`, `prLink:*`, and `prLifecycle:*`.
+        let ts_room = format!("session-{}", sid_ts.0);
+        hub.flock_put(&ws, &meta_room, &["e", &ts_room], &json!(true))
+            .unwrap();
+        hub.flock_put(
+            &ws,
+            &meta_room,
+            &["m", &ts_room, "machineId"],
+            &json!(mid.0),
+        )
+        .unwrap();
+        hub.flock_put(&ws, &meta_room, &["m", &ts_room, "userId"], &json!("u_ts"))
+            .unwrap();
+        hub.flock_put(
+            &ws,
+            &meta_room,
+            &["m", &ts_room, "pullRequests"],
+            &json!([
+                { "url": pr1, "status": "open", "number": 101 },
+                { "url": pr2, "status": "open" }
+            ]),
+        )
+        .unwrap();
+        hub.flock_put(
+            &ws,
+            &meta_room,
+            &["m", &ts_room, &format!("prLink:{pr2_key}")],
+            &json!({ "k": "u", "o": "u", "t": 200 }),
+        )
+        .unwrap();
+        hub.flock_put(
+            &ws,
+            &meta_room,
+            &["m", &ts_room, &format!("prLifecycle:webhook:{pr1_key}")],
+            &json!({ "s": "open", "u": 100 }),
+        )
+        .unwrap();
+        hub.flock_put(
+            &ws,
+            &meta_room,
+            &["m", &ts_room, &format!("prLifecycle:machine:{pr1_key}")],
+            &json!({ "s": "merged", "u": 300 }),
+        )
+        .unwrap();
+
+        // Seed legacy Rust-only session meta with `linkedPullRequests`.
+        let legacy_room = format!("session-{}", sid_legacy.0);
+        hub.flock_put(&ws, &meta_room, &["e", &legacy_room], &json!(true))
+            .unwrap();
+        hub.flock_put(
+            &ws,
+            &meta_room,
+            &["m", &legacy_room, "machineId"],
+            &json!(mid.0),
+        )
+        .unwrap();
+        hub.flock_put(
+            &ws,
+            &meta_room,
+            &["m", &legacy_room, "userId"],
+            &json!("u_legacy"),
+        )
+        .unwrap();
+        hub.flock_put(
+            &ws,
+            &meta_room,
+            &["m", &legacy_room, "linkedPullRequests"],
+            &json!([{ "url": pr2, "status": "closed" }]),
+        )
+        .unwrap();
+
+        let ts_snap = engine
+            .read_session_meta(&ws, &sid_ts)
+            .unwrap()
+            .expect("ts meta exists");
+        assert_eq!(
+            ts_snap.linked_pull_requests,
+            vec![SessionPullRequestLink {
+                url: pr1.to_string(),
+                status: "merged".to_string(),
+            }],
+            "must read TS pullRequests, filter unlinked pr2, and apply newer prLifecycle status"
+        );
+
+        let legacy_snap = engine
+            .read_session_meta(&ws, &sid_legacy)
+            .unwrap()
+            .expect("legacy meta exists");
+        assert_eq!(
+            legacy_snap.linked_pull_requests,
+            vec![SessionPullRequestLink {
+                url: pr2.to_string(),
+                status: "closed".to_string(),
+            }]
+        );
+
+        // Updating session meta (e.g., set_message_queue_paused) must preserve & write `pullRequests`.
+        engine.set_message_queue_paused(&ws, &sid_ts, true).unwrap();
+    }
+
+    let hub2 = LoroEngineHub::open_dir(&data_dir, mid).unwrap();
+    let engine2 = RepoEngineClient::new(Arc::clone(&hub2));
+    let raw_prs = hub2
+        .flock_get_optional(
+            &ws,
+            &meta_room,
+            &["m", &format!("session-{}", sid_ts.0), "pullRequests"],
+        )
+        .unwrap()
+        .expect("pullRequests key must be persisted for TS compatibility");
+    assert_eq!(raw_prs, json!([{ "url": pr1, "status": "merged" }]));
+    let reopened = engine2
+        .read_session_meta(&ws, &sid_ts)
+        .unwrap()
+        .expect("reopened ts meta");
+    assert!(reopened.queue_paused);
+    assert_eq!(reopened.linked_pull_requests.len(), 1);
+    assert_eq!(reopened.linked_pull_requests[0].url, pr1);
+    assert_eq!(reopened.linked_pull_requests[0].status, "merged");
+}

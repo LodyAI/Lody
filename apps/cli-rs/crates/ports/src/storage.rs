@@ -563,10 +563,14 @@ pub struct AutomationWaitRecord {
     pub workspace_id: WorkspaceId,
     pub owner_user_id: UserId,
     pub owner_machine_id: MachineId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub program: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub run: Option<AutomationManagedRun>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub causal: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     pub interval_ms: i64,
@@ -594,6 +598,8 @@ pub struct AutomationWaitRecord {
 #[serde(rename_all = "camelCase")]
 pub struct AutomationRegistrationInput {
     pub program: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
     pub reason: Option<String>,
     pub interval_ms: i64,
     pub expires_at: Option<i64>,
@@ -697,6 +703,10 @@ impl AutomationReceiptState {
 pub struct AutomationReceiptRecord {
     pub id: String,
     pub delivery_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<Vec<AutomationEvidenceEntry>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub causal: Option<Value>,
     pub state: AutomationReceiptState,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -710,6 +720,10 @@ pub struct AutomationReceiptRecord {
     pub attempts: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retry_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capacity_wake_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepared: Option<Value>,
     pub created_at: i64,
     pub updated_at: i64,
 }
