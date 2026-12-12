@@ -29,6 +29,7 @@ function phaseFromRuntime(runtime: CliRuntimeState): SupervisorPhase {
 const DEFAULT_PROBE_INTERVAL_MS = 1_000;
 const DEFAULT_PROBE_TIMEOUT_MS = 800;
 const DEFAULT_PROBE_FAILURE_THRESHOLD = 3;
+const OWNED_PROBE_TIMEOUT_GRACE_MS = 8_000;
 const DEFAULT_MIN_RETRY_MS = 1_000;
 const DEFAULT_MAX_RETRY_MS = 60_000;
 const DEFAULT_FATAL_FAILURE_WINDOW_MS = 5 * 60_000;
@@ -45,6 +46,7 @@ type ActiveRun = {
   settled: Promise<CliRunResult>;
   startedAtMs: number;
   hasObservedRuntime: boolean;
+  lastHealthyProbeMs?: number;
 };
 
 function isChildProcessRunning(child: ChildProcess | null): boolean {
@@ -922,7 +924,13 @@ export class CliSupervisor {
         return;
       }
     }
-    const runtime = await this.fetchRuntimeState({ timeoutMs: this.probeTimeoutMs });
+    let timedOut = false;
+    const runtime = await this.fetchRuntimeState({
+      timeoutMs: this.probeTimeoutMs,
+      onTimeout: () => {
+        timedOut = true;
+      },
+    });
     if (!this.isCurrent(generation)) return;
 
     const activePid = this.activeRun?.handle.child.pid;
@@ -949,7 +957,11 @@ export class CliSupervisor {
       this.probeFailureCount = 0;
       this.probeUnavailable = false;
       if (activePid !== undefined && runtime.pid === activePid) {
-        if (this.activeRun) this.activeRun.hasObservedRuntime = true;
+        if (this.activeRun) {
+          this.activeRun.hasObservedRuntime = true;
+          this.activeRun.lastHealthyProbeMs =
+            phaseFromRuntime(runtime) === 'running' ? performance.now() : undefined;
+        }
         this.latestRuntimeState = runtime;
         this.externalRuntimeState = null;
         this.lastStateMessage = undefined;
@@ -975,6 +987,16 @@ export class CliSupervisor {
     }
 
     this.probeFailureCount += 1;
+    if (this.activeRun && !timedOut) this.activeRun.lastHealthyProbeMs = undefined;
+    if (
+      timedOut &&
+      this.activeRun?.lastHealthyProbeMs !== undefined &&
+      this.latestRuntimeState?.pid === activePid &&
+      isChildProcessRunning(this.activeRun.handle.child) &&
+      performance.now() - this.activeRun.lastHealthyProbeMs < OWNED_PROBE_TIMEOUT_GRACE_MS
+    ) {
+      return;
+    }
     if (this.probeFailureCount < this.probeFailureThreshold || this.isWithinStartupProbeGrace()) {
       return;
     }

@@ -616,19 +616,18 @@ export class CliService {
 
     this.supervisor = new CliSupervisor({
       prepareLaunch: async (signal) => await this.buildLaunchPreparation(signal),
-      fetchRuntimeState: async ({ timeoutMs }) => {
+      fetchRuntimeState: async ({ timeoutMs, onTimeout }) => {
         const startedAt = performance.now()
         try {
           const runtime = await Effect.runPromise(
-            this.localProbeClient
-              .state({ timeoutMs })
-              .pipe(
-                Effect.tapError((error) =>
-                  Effect.sync(() =>
-                    this.cliProbeTrace.failure(error, timeoutMs, performance.now() - startedAt)
-                  )
-                )
+            this.localProbeClient.state({ timeoutMs }).pipe(
+              Effect.tapError((error) =>
+                Effect.sync(() => {
+                  if (error._tag === 'IpcTimeoutError') onTimeout?.()
+                  this.cliProbeTrace.failure(error, timeoutMs, performance.now() - startedAt)
+                })
               )
+            )
           )
           this.cliProbeTrace.success(runtime, performance.now() - startedAt)
           return runtime
