@@ -694,6 +694,77 @@ fn cancel_all_pending_permissions(running: &mut RunningTurnState, actions: &mut 
     let _had_pending = drain_pending_permissions_cancelled(running, actions);
 }
 
+struct FinishRunningDisposition {
+    detach_agent: bool,
+    reason: TurnTerminalReason,
+    outcome: TurnOutcome,
+    early_persisted: bool,
+    flush_outputs: bool,
+}
+
+fn retire_in_flight_steer(state: &mut SessionState, steer_flight: SteerFlightState) {
+    if let SteerFlightState::WaitingVerdict { replacement } = steer_flight {
+        state.inbox.mark_uncertain_and_retire(&replacement.turn_id);
+    }
+}
+
+fn finish_running(
+    state: &mut SessionState,
+    mut running: RunningTurnState,
+    disp: FinishRunningDisposition,
+    actions: &mut Vec<KernelAction>,
+) {
+    if disp.flush_outputs && running.user_turn_durable {
+        flush_buffered_outputs(&mut running, actions);
+    }
+    let had_pending = drain_pending_permissions_cancelled(&mut running, actions);
+    let RunningTurnState {
+        invocation,
+        agent,
+        generation,
+        started_at_ms,
+        prompt_started,
+        produced_visible_output,
+        steer_flight,
+        ..
+    } = running;
+    retire_in_flight_steer(state, steer_flight);
+    let settling_agent = if disp.detach_agent {
+        state.native_activity = NativeSessionActivity::Unsupported;
+        actions.push(KernelAction::DetachAgentBackgroundCleanup {
+            agent_instance_id: agent.agent_instance_id,
+        });
+        None
+    } else {
+        Some(agent)
+    };
+    let turn_id = invocation.turn_id.clone();
+    let ctx = build_finalization_ctx(
+        state,
+        produced_visible_output,
+        prompt_started,
+        had_pending,
+        disp.outcome,
+        disp.early_persisted,
+    );
+    state.phase = SessionPhase::Settling {
+        invocation,
+        agent: settling_agent,
+        generation,
+        started_at_ms,
+        reason: disp.reason.clone(),
+        outcome: disp.outcome,
+        finalization_ctx: ctx.clone(),
+    };
+    actions.push(KernelAction::BeginSettling {
+        turn_id,
+        generation,
+        reason: disp.reason,
+        outcome: disp.outcome,
+        finalization_ctx: ctx,
+    });
+}
+
 fn build_finalization_ctx(
     state: &SessionState,
     has_visible_output: bool,
@@ -886,22 +957,21 @@ pub fn step(mut state: SessionState, event: KernelEvent) -> (SessionState, Vec<K
         KernelEvent::AgentDisconnectedBeforeEvents { generation } => {
             match take_phase(&mut state.phase) {
                 SessionPhase::Running(running) if running.generation == generation => {
-                    let can_retry =
-                        running.can_retry_stale_acp_before_events(state.workspace_encrypted);
-                    let RunningTurnState {
-                        invocation,
-                        agent,
-                        started_at_ms,
-                        user_turn_durable,
-                        stale_acp_retries_used,
-                        cancelling,
-                        ..
-                    } = *running;
-                    state.native_activity = NativeSessionActivity::Unsupported;
-                    actions.push(KernelAction::DetachAgentBackgroundCleanup {
-                        agent_instance_id: agent.agent_instance_id.clone(),
-                    });
-                    if can_retry {
+                    if running.can_retry_stale_acp_before_events(state.workspace_encrypted) {
+                        let RunningTurnState {
+                            invocation,
+                            agent,
+                            started_at_ms,
+                            user_turn_durable,
+                            stale_acp_retries_used,
+                            steer_flight,
+                            ..
+                        } = *running;
+                        retire_in_flight_steer(&mut state, steer_flight);
+                        state.native_activity = NativeSessionActivity::Unsupported;
+                        actions.push(KernelAction::DetachAgentBackgroundCleanup {
+                            agent_instance_id: agent.agent_instance_id,
+                        });
                         let next_gen = state.allocate_generation();
                         let turn_id = invocation.turn_id.clone();
                         let adapter_id = invocation.adapter_id.clone();
@@ -921,7 +991,7 @@ pub fn step(mut state: SessionState, event: KernelEvent) -> (SessionState, Vec<K
                             generation: next_gen,
                         });
                     } else {
-                        let (reason, outcome, early_persisted) = if cancelling {
+                        let (reason, outcome, early_persisted) = if running.cancelling {
                             (TurnTerminalReason::Canceled, TurnOutcome::Canceled, true)
                         } else {
                             (
@@ -932,31 +1002,18 @@ pub fn step(mut state: SessionState, event: KernelEvent) -> (SessionState, Vec<K
                                 false,
                             )
                         };
-                        let turn_id = invocation.turn_id.clone();
-                        let ctx = build_finalization_ctx(
-                            &state,
-                            false,
-                            true,
-                            false,
-                            outcome,
-                            early_persisted,
+                        finish_running(
+                            &mut state,
+                            *running,
+                            FinishRunningDisposition {
+                                detach_agent: true,
+                                reason,
+                                outcome,
+                                early_persisted,
+                                flush_outputs: false,
+                            },
+                            &mut actions,
                         );
-                        state.phase = SessionPhase::Settling {
-                            invocation,
-                            agent: None,
-                            generation,
-                            started_at_ms,
-                            reason: reason.clone(),
-                            outcome,
-                            finalization_ctx: ctx.clone(),
-                        };
-                        actions.push(KernelAction::BeginSettling {
-                            turn_id,
-                            generation,
-                            reason,
-                            outcome,
-                            finalization_ctx: ctx,
-                        });
                     }
                 }
                 other => state.phase = other,
@@ -1541,11 +1598,7 @@ pub fn step(mut state: SessionState, event: KernelEvent) -> (SessionState, Vec<K
             }
         }
         KernelEvent::AgentPromptFinished { generation } => match take_phase(&mut state.phase) {
-            SessionPhase::Running(mut running) if running.generation == generation => {
-                if running.user_turn_durable {
-                    flush_buffered_outputs(&mut running, &mut actions);
-                }
-                let had_pending = drain_pending_permissions_cancelled(&mut running, &mut actions);
+            SessionPhase::Running(running) if running.generation == generation => {
                 let (reason, outcome, early_persisted) = if running.cancelling {
                     (TurnTerminalReason::Canceled, TurnOutcome::Canceled, true)
                 } else if running.produced_visible_output {
@@ -1557,66 +1610,24 @@ pub fn step(mut state: SessionState, event: KernelEvent) -> (SessionState, Vec<K
                         false,
                     )
                 };
-                let RunningTurnState {
-                    invocation,
-                    agent,
-                    started_at_ms,
-                    prompt_started,
-                    produced_visible_output,
-                    ..
-                } = *running;
-                let turn_id = invocation.turn_id.clone();
-                let ctx = build_finalization_ctx(
-                    &state,
-                    produced_visible_output,
-                    prompt_started,
-                    had_pending,
-                    outcome,
-                    early_persisted,
+                finish_running(
+                    &mut state,
+                    *running,
+                    FinishRunningDisposition {
+                        detach_agent: false,
+                        reason,
+                        outcome,
+                        early_persisted,
+                        flush_outputs: true,
+                    },
+                    &mut actions,
                 );
-                state.phase = SessionPhase::Settling {
-                    invocation,
-                    agent: Some(agent),
-                    generation,
-                    started_at_ms,
-                    reason: reason.clone(),
-                    outcome,
-                    finalization_ctx: ctx.clone(),
-                };
-                actions.push(KernelAction::BeginSettling {
-                    turn_id,
-                    generation,
-                    reason,
-                    outcome,
-                    finalization_ctx: ctx,
-                });
             }
             other => state.phase = other,
         },
         KernelEvent::AgentCrashed { generation, code } => match take_phase(&mut state.phase) {
-            SessionPhase::Running(mut running) if running.generation == generation => {
-                if running.user_turn_durable {
-                    flush_buffered_outputs(&mut running, &mut actions);
-                }
-                let had_pending = drain_pending_permissions_cancelled(&mut running, &mut actions);
-                let RunningTurnState {
-                    invocation,
-                    agent,
-                    started_at_ms,
-                    prompt_started,
-                    produced_visible_output,
-                    cancelling,
-                    steer_flight,
-                    ..
-                } = *running;
-                state.native_activity = NativeSessionActivity::Unsupported;
-                if let SteerFlightState::WaitingVerdict { replacement } = steer_flight {
-                    state.inbox.mark_uncertain_and_retire(&replacement.turn_id);
-                }
-                actions.push(KernelAction::DetachAgentBackgroundCleanup {
-                    agent_instance_id: agent.agent_instance_id,
-                });
-                let (reason, outcome, early_persisted) = if cancelling {
+            SessionPhase::Running(running) if running.generation == generation => {
+                let (reason, outcome, early_persisted) = if running.cancelling {
                     (TurnTerminalReason::Canceled, TurnOutcome::Canceled, true)
                 } else {
                     (
@@ -1625,76 +1636,37 @@ pub fn step(mut state: SessionState, event: KernelEvent) -> (SessionState, Vec<K
                         false,
                     )
                 };
-                let turn_id = invocation.turn_id.clone();
-                let ctx = build_finalization_ctx(
-                    &state,
-                    produced_visible_output,
-                    prompt_started,
-                    had_pending,
-                    outcome,
-                    early_persisted,
+                finish_running(
+                    &mut state,
+                    *running,
+                    FinishRunningDisposition {
+                        detach_agent: true,
+                        reason,
+                        outcome,
+                        early_persisted,
+                        flush_outputs: true,
+                    },
+                    &mut actions,
                 );
-                state.phase = SessionPhase::Settling {
-                    invocation,
-                    agent: None,
-                    generation,
-                    started_at_ms,
-                    reason: reason.clone(),
-                    outcome,
-                    finalization_ctx: ctx.clone(),
-                };
-                actions.push(KernelAction::BeginSettling {
-                    turn_id,
-                    generation,
-                    reason,
-                    outcome,
-                    finalization_ctx: ctx,
-                });
             }
             other => state.phase = other,
         },
         KernelEvent::CancelDrainTimedOut { generation } => match take_phase(&mut state.phase) {
-            SessionPhase::Running(mut running)
+            SessionPhase::Running(running)
                 if running.generation == generation && running.cancelling =>
             {
-                let had_pending = drain_pending_permissions_cancelled(&mut running, &mut actions);
-                let RunningTurnState {
-                    invocation,
-                    agent,
-                    started_at_ms,
-                    prompt_started,
-                    produced_visible_output,
-                    ..
-                } = *running;
-                state.native_activity = NativeSessionActivity::Unsupported;
-                actions.push(KernelAction::DetachAgentBackgroundCleanup {
-                    agent_instance_id: agent.agent_instance_id,
-                });
-                let turn_id = invocation.turn_id.clone();
-                let ctx = build_finalization_ctx(
-                    &state,
-                    produced_visible_output,
-                    prompt_started,
-                    had_pending,
-                    TurnOutcome::Canceled,
-                    true,
+                finish_running(
+                    &mut state,
+                    *running,
+                    FinishRunningDisposition {
+                        detach_agent: true,
+                        reason: TurnTerminalReason::Canceled,
+                        outcome: TurnOutcome::Canceled,
+                        early_persisted: true,
+                        flush_outputs: false,
+                    },
+                    &mut actions,
                 );
-                state.phase = SessionPhase::Settling {
-                    invocation,
-                    agent: None,
-                    generation,
-                    started_at_ms,
-                    reason: TurnTerminalReason::Canceled,
-                    outcome: TurnOutcome::Canceled,
-                    finalization_ctx: ctx.clone(),
-                };
-                actions.push(KernelAction::BeginSettling {
-                    turn_id,
-                    generation,
-                    reason: TurnTerminalReason::Canceled,
-                    outcome: TurnOutcome::Canceled,
-                    finalization_ctx: ctx,
-                });
             }
             other => state.phase = other,
         },
@@ -1916,6 +1888,9 @@ pub fn step(mut state: SessionState, event: KernelEvent) -> (SessionState, Vec<K
                 }
                 SessionPhase::Running(mut running) => {
                     cancel_all_pending_permissions(&mut running, &mut actions);
+                    let steer_flight =
+                        std::mem::replace(&mut running.steer_flight, SteerFlightState::None);
+                    retire_in_flight_steer(&mut state, steer_flight);
                     actions.push(KernelAction::InterruptAgent {
                         generation: running.generation,
                     });
@@ -1968,6 +1943,9 @@ pub fn step(mut state: SessionState, event: KernelEvent) -> (SessionState, Vec<K
                 }
                 SessionPhase::Running(mut running) => {
                     cancel_all_pending_permissions(&mut running, &mut actions);
+                    let steer_flight =
+                        std::mem::replace(&mut running.steer_flight, SteerFlightState::None);
+                    retire_in_flight_steer(&mut state, steer_flight);
                     actions.push(KernelAction::InterruptAgent {
                         generation: running.generation,
                     });

@@ -11,8 +11,8 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Clone)]
 pub(crate) struct FinalizationStageBudgets {
@@ -75,7 +75,7 @@ pub(crate) struct FinalizationRunnerInput<'a> {
     pub diff_store: &'a Arc<dyn DiffStorePort>,
     pub clock: &'a Arc<dyn ClockPort>,
     pub sink: &'a dyn SessionHistorySink,
-    pub cancel_signal: Option<&'a AtomicBool>,
+    pub cancel_signal: Option<&'a CancellationToken>,
     pub phase_before: &'static str,
     pub phase_after: &'static str,
     pub budgets: FinalizationStageBudgets,
@@ -148,7 +148,7 @@ pub(crate) async fn run_finalization_pipeline<'a>(
             )
             && input
                 .cancel_signal
-                .is_some_and(|sig| sig.load(Ordering::SeqCst))
+                .is_some_and(CancellationToken::is_cancelled)
             && !cancelled_mid_flight
         {
             cancelled_mid_flight = true;
@@ -438,7 +438,7 @@ mod tests {
     use lody_ports::{PortResult, TurnDiffSummary, VirtualClock};
     use serde_json::Value;
     use std::path::Path;
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     struct NoopHistorySink;
 

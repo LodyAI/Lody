@@ -3,9 +3,9 @@ use crate::finalize_runner::{
     FinalizationHooks, FinalizationRunnerInput, FinalizationStageBudgets,
     run_finalization_pipeline, trace_kernel_step,
 };
+use crate::kernel_action_exec::{execute_shared_sink_action, spawn_background_port_terminate};
 use crate::session_history_sink::{
     BufferedPortTurn, PermissionPromptInput, PortHistorySink, SessionHistorySink,
-    ToolCallDetailInput,
 };
 use crate::task_scope::TaskSpawner;
 use crate::{DaemonDependencies, McpStdioMountBuilder};
@@ -15,15 +15,15 @@ use lody_app::McpHttpEndpointConfig;
 use lody_kernel::{
     ChildRejectReason, DEFAULT_CANCEL_DRAIN_TIMEOUT_MS, DEFAULT_PERMISSION_TIMEOUT_MS,
     DelegatedReceipt, FrozenTurnInvocation, Generation, KernelAction, KernelEvent,
-    NativeSessionActivity, SessionPhase, SessionState, SteerOutcome, TurnOutcome, TurnSourceKind,
-    TurnTerminalReason, WarmAgentHandle, plan_delegated_receipt, step,
+    NativeSessionActivity, SessionPhase, SessionState, SteerFlightState, SteerOutcome, TurnOutcome,
+    TurnSourceKind, TurnTerminalReason, WarmAgentHandle, plan_delegated_receipt, step,
 };
 use lody_ports::{
     AcpEventSink, AcpInboundEvent, AcpNativeActivity, AcpSessionPort, AcpSpawnSpec,
     AdmittedTurnInput, ClockPort, CustomCommandSpec, DelegatedResultRecord, DiffCaptureScope,
     HistoryBlock, HistoryTurnRecord, InboxCategory, LocalProjectId, McpHttpHeader, McpServerMount,
     McpServerTransport, PermissionDecision, PortError, PortErrorKind, PortResult, SessionId,
-    SteerVerdict, SubmissionStage, TurnId, UserId, WorkspaceId, WorktreeLease,
+    SteerVerdict, SubmissionStage, TurnId, TurnTerminalOutcome, UserId, WorkspaceId, WorktreeLease,
 };
 use lody_telemetry::{
     ParityTraceEvent, ResultObserveExt as _, ResultOpaqueObserveExt as _, emit_parity_event,
@@ -530,7 +530,7 @@ struct SessionActor {
     worktree_lease: Option<WorktreeLease>,
     active_turn: Arc<Mutex<Option<BufferedPortTurn>>>,
     history_sink: Arc<PortHistorySink>,
-    cancel_signal: AtomicBool,
+    turn_cancel: CancellationToken,
     cancel_drain_deadline_ms: Option<u64>,
     pending_cancel_replies: Vec<oneshot::Sender<()>>,
     pending_native_work: Option<PendingNativeWork>,
@@ -582,7 +582,7 @@ pub fn spawn_session_actor(
         worktree_lease: None,
         active_turn,
         history_sink,
-        cancel_signal: AtomicBool::new(false),
+        turn_cancel: CancellationToken::new(),
         cancel_drain_deadline_ms: None,
         pending_cancel_replies: Vec::new(),
         pending_native_work: None,
@@ -596,21 +596,6 @@ pub fn spawn_session_actor(
     SessionHandle {
         control_tx,
         event_tx,
-    }
-}
-
-fn check_user_turn_durable_or_unwired(
-    deps: &DaemonDependencies,
-    workspace_id: &WorkspaceId,
-    session_id: &SessionId,
-    turn_id: &TurnId,
-) -> bool {
-    match deps
-        .history
-        .is_user_turn_durable(workspace_id, session_id, turn_id)
-    {
-        Ok(durable) => durable,
-        Err(err) => err.kind == PortErrorKind::Unavailable,
     }
 }
 
@@ -707,7 +692,7 @@ impl SessionActor {
 
         loop {
             if cancel.is_cancelled() {
-                self.cancel_signal.store(true, Ordering::SeqCst);
+                self.turn_cancel.cancel();
                 self.abort_pending_prepare();
                 self.process_event_loop(KernelEvent::ShutdownRequested)
                     .await;
@@ -727,7 +712,7 @@ impl SessionActor {
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {
-                    self.cancel_signal.store(true, Ordering::SeqCst);
+                    self.turn_cancel.cancel();
                     self.abort_pending_prepare();
                     self.process_event_loop(KernelEvent::ShutdownRequested).await;
                     for r in self.pending_cancel_replies.drain(..) {
@@ -881,11 +866,69 @@ impl SessionActor {
                 verdict,
                 reply,
             } => {
+                let applied_steer = if outcome == SteerOutcome::Applied {
+                    match &self.state.phase {
+                        SessionPhase::Running(r) if r.generation == generation => {
+                            match &r.steer_flight {
+                                SteerFlightState::WaitingVerdict { replacement } => {
+                                    Some((r.invocation.turn_id.clone(), replacement.clone()))
+                                }
+                                SteerFlightState::None => None,
+                            }
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+
+                if let Some((old_turn_id, _)) = &applied_steer {
+                    {
+                        let mut guard = self.active_turn.lock();
+                        if let Some(buf) = &mut *guard
+                            && buf.record.turn_id.0 == *old_turn_id
+                            && buf.record.outcome.is_none()
+                        {
+                            buf.record.outcome = Some(TurnTerminalOutcome::Finished);
+                            buf.dirty = true;
+                        }
+                    }
+                    self.flush_active_turn();
+                    self.deps
+                        .inbox
+                        .update_submission_stage(
+                            &self.opts.workspace_id,
+                            &self.opts.session_id,
+                            &TurnId(old_turn_id.clone()),
+                            SubmissionStage::Settled,
+                        )
+                        .log_warn_if_err("actor.steer_settle_replaced_turn");
+                }
+
                 self.process_event_loop(KernelEvent::SteerVerdictReceived {
                     generation,
                     outcome,
                 })
                 .await;
+
+                if let Some((_, replacement)) = applied_steer
+                    && self.admit_turn_record(&replacement)
+                {
+                    self.deps
+                        .inbox
+                        .update_submission_stage(
+                            &self.opts.workspace_id,
+                            &self.opts.session_id,
+                            &TurnId(replacement.turn_id.clone()),
+                            SubmissionStage::Submitted,
+                        )
+                        .log_warn_if_err("actor.steer_mark_submitted");
+                    self.process_event_loop(KernelEvent::UserTurnBecameDurable {
+                        turn_id: replacement.turn_id,
+                    })
+                    .await;
+                }
+
                 self.maybe_claim_from_durable_inbox().await;
                 if let Some(tx) = reply {
                     tx.send(Ok(verdict))
@@ -933,27 +976,60 @@ impl SessionActor {
             self.opts.custom_acp = Some(custom);
         }
 
+        self.turn_cancel = CancellationToken::new();
+        let claimed_record = HistoryTurnRecord {
+            turn_id: admitted.turn_id.clone(),
+            author_user_id: Some(admitted.verified_requester.clone()),
+            user_prompt: admitted.prompt_text.clone(),
+            assistant_blocks: Vec::new(),
+            outcome: None,
+        };
         {
             let mut guard = self.active_turn.lock();
             *guard = Some(BufferedPortTurn {
-                record: HistoryTurnRecord {
-                    turn_id: admitted.turn_id.clone(),
-                    author_user_id: Some(admitted.verified_requester.clone()),
-                    user_prompt: admitted.prompt_text.clone(),
-                    assistant_blocks: Vec::new(),
-                    outcome: None,
-                },
+                record: claimed_record.clone(),
                 dirty: false,
                 unflushed_bytes: 0,
             });
         }
 
-        if check_user_turn_durable_or_unwired(
-            &self.deps,
+        let became_durable = match self.deps.history.is_user_turn_durable(
             &self.opts.workspace_id,
             &self.opts.session_id,
             &admitted.turn_id,
         ) {
+            Ok(true) => true,
+            Ok(false) => {
+                match self.deps.history.upsert_turn_record(
+                    &self.opts.workspace_id,
+                    &self.opts.session_id,
+                    &claimed_record,
+                ) {
+                    Ok(()) => true,
+                    Err(err) => {
+                        lody_telemetry::tracing::warn!(
+                            workspace_id = %self.opts.workspace_id.0,
+                            session_id = %self.opts.session_id.0,
+                            turn_id = %admitted.turn_id.0,
+                            error = %err,
+                            "actor.claim_upsert_turn_record"
+                        );
+                        false
+                    }
+                }
+            }
+            Err(err) => {
+                lody_telemetry::tracing::warn!(
+                    workspace_id = %self.opts.workspace_id.0,
+                    session_id = %self.opts.session_id.0,
+                    turn_id = %admitted.turn_id.0,
+                    error = %err,
+                    "actor.check_turn_durable"
+                );
+                false
+            }
+        };
+        if became_durable {
             self.state
                 .durable_user_turn_ids
                 .insert(admitted.turn_id.0.clone());
@@ -997,7 +1073,7 @@ impl SessionActor {
     async fn handle_control(&mut self, cmd: ControlCommand) -> bool {
         match cmd {
             ControlCommand::Cancel { pause_inbox, reply } => {
-                self.cancel_signal.store(true, Ordering::SeqCst);
+                self.turn_cancel.cancel();
                 self.abort_pending_prepare();
                 self.deps
                     .inbox
@@ -1091,7 +1167,7 @@ impl SessionActor {
                 false
             }
             ControlCommand::Archive { reply } => {
-                self.cancel_signal.store(true, Ordering::SeqCst);
+                self.turn_cancel.cancel();
                 self.abort_pending_prepare();
                 self.process_event_loop(KernelEvent::ArchiveRequested).await;
                 self.flush_active_turn();
@@ -1147,7 +1223,7 @@ impl SessionActor {
                 false
             }
             ControlCommand::Shutdown { reply } => {
-                self.cancel_signal.store(true, Ordering::SeqCst);
+                self.turn_cancel.cancel();
                 self.abort_pending_prepare();
                 self.process_event_loop(KernelEvent::ShutdownRequested)
                     .await;
@@ -1321,15 +1397,26 @@ impl SessionActor {
                     .as_ref()
                     .is_some_and(|b| b.record.turn_id.0 == invocation.turn_id);
                 if !matches_active {
-                    self.admit_turn_record(invocation, false);
+                    let _admitted = self.admit_turn_record(invocation);
                 }
             }
 
-            let prev_phase_was_idle = matches!(self.state.phase, SessionPhase::Idle { .. });
+            let is_cancel_or_stop = matches!(
+                event,
+                KernelEvent::CancelRequested { .. }
+                    | KernelEvent::ArchiveRequested
+                    | KernelEvent::ShutdownRequested
+            );
+            let prev_phase_was_preparing =
+                matches!(self.state.phase, SessionPhase::Preparing { .. });
             let (next_state, actions) = self.step_with_trace(event, "kernel_event");
             self.state = next_state;
 
-            if prev_phase_was_idle
+            if is_cancel_or_stop && (!actions.is_empty() || self.state.is_cancelling()) {
+                self.turn_cancel.cancel();
+            }
+
+            if !prev_phase_was_preparing
                 && let SessionPhase::Preparing { invocation, .. } = &self.state.phase
             {
                 let matches_active = self
@@ -1339,7 +1426,7 @@ impl SessionActor {
                     .is_some_and(|b| b.record.turn_id.0 == invocation.turn_id);
                 if !matches_active {
                     let inv = invocation.clone();
-                    self.admit_turn_record(&inv, true);
+                    let _admitted = self.admit_turn_record(&inv);
                 }
             }
 
@@ -1349,8 +1436,10 @@ impl SessionActor {
         }
     }
 
-    fn admit_turn_record(&mut self, invocation: &FrozenTurnInvocation, mark_durable: bool) {
-        self.cancel_signal.store(false, Ordering::SeqCst);
+    fn admit_turn_record(&mut self, invocation: &FrozenTurnInvocation) -> bool {
+        if !matches!(self.state.phase, SessionPhase::Running(_)) {
+            self.turn_cancel = CancellationToken::new();
+        }
         let cat = match invocation.source {
             TurnSourceKind::DelegatedReceiptBatch => InboxCategory::DelegatedReceiptBatch,
             TurnSourceKind::Schedule => InboxCategory::Schedule,
@@ -1379,37 +1468,53 @@ impl SessionActor {
             assistant_blocks: Vec::new(),
             outcome: None,
         };
-        self.deps
-            .history
-            .upsert_turn_record(&self.opts.workspace_id, &self.opts.session_id, &rec)
-            .log_debug_if_err("actor.upsert_turn_record");
         {
             let mut guard = self.active_turn.lock();
             *guard = Some(BufferedPortTurn {
-                record: rec,
+                record: rec.clone(),
                 dirty: false,
                 unflushed_bytes: 0,
             });
         }
-        if mark_durable
-            || check_user_turn_durable_or_unwired(
-                &self.deps,
-                &self.opts.workspace_id,
-                &self.opts.session_id,
-                &TurnId(invocation.turn_id.clone()),
-            )
-        {
+        let persisted = match self.deps.history.upsert_turn_record(
+            &self.opts.workspace_id,
+            &self.opts.session_id,
+            &rec,
+        ) {
+            Ok(()) => true,
+            Err(err) => {
+                lody_telemetry::tracing::warn!(
+                    workspace_id = %self.opts.workspace_id.0,
+                    session_id = %self.opts.session_id.0,
+                    turn_id = %invocation.turn_id,
+                    error = %err,
+                    "actor.upsert_turn_record"
+                );
+                matches!(
+                    self.deps.history.is_user_turn_durable(
+                        &self.opts.workspace_id,
+                        &self.opts.session_id,
+                        &TurnId(invocation.turn_id.clone()),
+                    ),
+                    Ok(true)
+                )
+            }
+        };
+        if persisted {
             self.state
                 .durable_user_turn_ids
                 .insert(invocation.turn_id.clone());
-            if mark_durable
-                && let SessionPhase::Preparing {
-                    user_turn_durable, ..
-                } = &mut self.state.phase
+            if let SessionPhase::Preparing {
+                invocation: prep_inv,
+                user_turn_durable,
+                ..
+            } = &mut self.state.phase
+                && prep_inv.turn_id == invocation.turn_id
             {
                 *user_turn_durable = true;
             }
         }
+        persisted
     }
 
     fn build_mcp_mounts(&self, cwd: &std::path::Path) -> Vec<McpServerMount> {
@@ -1568,8 +1673,7 @@ impl SessionActor {
                     agent: handle,
                 });
             }
-            KernelAction::RetireAgent { agent_instance_id }
-            | KernelAction::DetachAgentBackgroundCleanup { agent_instance_id } => {
+            KernelAction::RetireAgent { agent_instance_id } => {
                 if self
                     .live_agent
                     .as_ref()
@@ -1579,6 +1683,21 @@ impl SessionActor {
                     slot.port
                         .terminate()
                         .log_debug_if_err("actor.retire_agent_terminate");
+                }
+            }
+            KernelAction::DetachAgentBackgroundCleanup { agent_instance_id } => {
+                if self
+                    .live_agent
+                    .as_ref()
+                    .is_some_and(|slot| slot.instance_id == agent_instance_id)
+                    && let Some(slot) = self.live_agent.take()
+                {
+                    slot.active_generation.store(0, Ordering::SeqCst);
+                    spawn_background_port_terminate(
+                        slot.port,
+                        "actor.detach_agent_terminate_join",
+                        "actor.detach_agent_terminate",
+                    );
                 }
             }
             KernelAction::PublishRunningPresence { reason } => {
@@ -1645,63 +1764,14 @@ impl SessionActor {
                     }
                 }
             }
-            KernelAction::AppendAssistantOutput { turn_id, text } => {
-                self.history_sink
-                    .append_assistant_text(&turn_id, "", &text)
-                    .await;
-            }
-            KernelAction::AppendAssistantThought { turn_id, text } => {
-                self.history_sink
-                    .append_assistant_thought(&turn_id, "", &text)
-                    .await;
-            }
-            KernelAction::RecordToolStatus {
-                turn_id,
-                tool_call_id,
-                title,
-                status,
-            } => {
+            act @ (KernelAction::AppendAssistantOutput { .. }
+            | KernelAction::AppendAssistantThought { .. }
+            | KernelAction::RecordToolStatus { .. }
+            | KernelAction::RecordToolCallDetail { .. }
+            | KernelAction::RecordPlanUpdate { .. }
+            | KernelAction::PersistSessionRuntimeConfig { .. }) => {
                 let now_ms = self.deps.clock.now_epoch_ms().as_u64();
-                self.history_sink
-                    .upsert_tool_status(&turn_id, "", &tool_call_id, &title, &status, now_ms)
-                    .await;
-            }
-            KernelAction::RecordToolCallDetail {
-                turn_id,
-                tool_call_id,
-                title,
-                status,
-                kind,
-                raw_input,
-                raw_output,
-                content,
-                meta,
-                locations,
-                tool_name,
-            } => {
-                let now_ms = self.deps.clock.now_epoch_ms().as_u64();
-                self.history_sink
-                    .upsert_tool_detail(
-                        &turn_id,
-                        "",
-                        ToolCallDetailInput {
-                            tool_call_id,
-                            title,
-                            status,
-                            kind,
-                            raw_input,
-                            raw_output,
-                            content,
-                            meta,
-                            locations,
-                            tool_name,
-                            now_ms,
-                        },
-                    )
-                    .await;
-            }
-            KernelAction::RecordPlanUpdate { turn_id, entries } => {
-                self.history_sink.upsert_plan(&turn_id, "", entries).await;
+                drop(execute_shared_sink_action(self.history_sink.as_ref(), "", now_ms, act).await);
             }
             KernelAction::PublishPermissionPrompt {
                 turn_id,
@@ -1850,7 +1920,7 @@ impl SessionActor {
                             diff_store: &self.deps.diff_store,
                             clock: &self.deps.clock,
                             sink: sink_ref,
-                            cancel_signal: Some(&self.cancel_signal),
+                            cancel_signal: Some(&self.turn_cancel),
                             phase_before: "settling",
                             phase_after: "idle",
                             budgets,
@@ -1914,14 +1984,6 @@ impl SessionActor {
                         self.notify_parent_if_delegated(pending.outcome, &pending.reason);
                     }
                 }
-            }
-            KernelAction::PersistSessionRuntimeConfig {
-                available_commands,
-                config_options,
-            } => {
-                self.history_sink
-                    .persist_runtime_config(available_commands, config_options)
-                    .await;
             }
             KernelAction::SendAgentSteer { .. }
             | KernelAction::SteerRejected { .. }
