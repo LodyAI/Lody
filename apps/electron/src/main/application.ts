@@ -27,7 +27,7 @@ import { registerLodyProtocolClient } from './protocol-client'
 import { getDesktopCallbackProtocol } from './desktop-channel'
 import { registerIpcServices } from './ipc/register-services'
 import { appServerCutoverDaemonEnv, initAppServerCutoverSwitch } from './app-server-cutover-switch'
-import { initNativeEngineSwitch } from './native-engine-switch'
+import { initNativeEngineSwitch, restoreNativeEngineLaunchEnv } from './native-engine-switch'
 import {
   openMainWindow,
   openOrFocusMainWindow,
@@ -561,7 +561,10 @@ export function startApplication(executionHost?: DesktopExecutionHost): void {
         cancelRequestedRelaunch()
       }
     })
-    app.on('will-quit', relaunchIfRequested)
+    app.on('will-quit', () => {
+      restoreNativeEngineLaunchEnv()
+      relaunchIfRequested()
+    })
     app.on('before-quit', (event) => {
       void beforeQuit(event)
     })
