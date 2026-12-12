@@ -6,6 +6,7 @@
 //!   `machine/agent-config`, and `${workspaceId}:dn` device notes.
 
 mod binding;
+mod legacy;
 mod pairing;
 mod projection;
 mod recovery;
@@ -30,7 +31,8 @@ use loro_e2ee::{
 use loro_repo_client::RepoClient;
 use parking_lot::RwLock;
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -61,6 +63,8 @@ pub struct LoroE2eeRuntimeEngine {
     pub(super) last_unlocked_epoch: RwLock<BTreeMap<WorkspaceId, Option<u32>>>,
     pub(super) pins: RwLock<BTreeMap<WorkspaceId, WorkspaceSecurityMode>>,
     pub(super) workspaces: AsyncMutex<BTreeMap<WorkspaceId, WorkspaceEntry>>,
+    legacy_ts_data_dir: RwLock<Option<PathBuf>>,
+    legacy_ts_workspaces: RwLock<BTreeSet<WorkspaceId>>,
 }
 
 impl std::fmt::Debug for LoroE2eeRuntimeEngine {
@@ -103,6 +107,8 @@ impl LoroE2eeRuntimeEngine {
             last_unlocked_epoch: RwLock::new(BTreeMap::new()),
             pins: RwLock::new(BTreeMap::new()),
             workspaces: AsyncMutex::new(BTreeMap::new()),
+            legacy_ts_data_dir: RwLock::new(None),
+            legacy_ts_workspaces: RwLock::new(BTreeSet::new()),
         }
     }
 
@@ -196,6 +202,15 @@ impl LoroE2eeRuntimeEngine {
 
 #[async_trait]
 impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
+    fn set_legacy_ts_data_dir(&self, base_data_dir: &Path) {
+        *self.legacy_ts_data_dir.write() = Some(base_data_dir.to_path_buf());
+    }
+
+    fn mark_legacy_ts_e2ee_workspace(&self, workspace_id: WorkspaceId) -> PortResult<()> {
+        self.legacy_ts_workspaces.write().insert(workspace_id);
+        Ok(())
+    }
+
     fn pinned_mode(&self, workspace_id: &WorkspaceId) -> Option<WorkspaceSecurityMode> {
         self.pins.read().get(workspace_id).cloned()
     }

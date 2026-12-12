@@ -146,7 +146,8 @@ pub enum SessionEvent {
     },
 }
 
-/// E2EE lock/unlock/verification state transitions for a workspace.
+/// V1 E2EE state transitions for a workspace. Legacy TS custody is projected as
+/// `Locked`; the V2 snapshot reports the recovery reason.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum E2eeState {

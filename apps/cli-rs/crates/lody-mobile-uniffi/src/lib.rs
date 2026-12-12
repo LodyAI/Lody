@@ -1266,6 +1266,26 @@ impl MobileLodyClient {
         encode_reply_envelope(reply)
     }
 
+    /// Reports a legacy TS E2EE marker found in host-owned storage on this device.
+    /// Call after starting the client and before reading the workspace's E2EE state.
+    pub fn mark_legacy_ts_e2ee_workspace(
+        &self,
+        workspace_id: String,
+    ) -> Result<(), MobileClientError> {
+        if workspace_id.trim().is_empty() {
+            return Err(MobileClientError::invalid_input(
+                "workspace_id must not be empty",
+            ));
+        }
+        self.ensure_ready()?;
+        let port = self.require_client_port()?;
+        let engine = port.e2ee_engine().ok_or_else(|| {
+            MobileClientError::unavailable("e2ee_engine is not available on attached client_port")
+        })?;
+        engine.mark_legacy_ts_e2ee_workspace(WorkspaceId(workspace_id))?;
+        Ok(())
+    }
+
     /// Returns the current single-oracle V2 E2EE state snapshot for `workspace_id`.
     pub fn e2ee_state_v2(
         &self,

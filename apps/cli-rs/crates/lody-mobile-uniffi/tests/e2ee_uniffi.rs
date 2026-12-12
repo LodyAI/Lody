@@ -478,6 +478,13 @@ fn mobile_lody_client_drives_real_e2ee_pairing_rotation_lock_unlock_and_events()
         .expect("genesis")
         .to_string();
 
+    assert!(matches!(
+        mobile_a
+            .e2ee_state_v2(ws.to_string())
+            .expect("fresh Rust state"),
+        Some(MobileE2eeStateV2::Unlocked { epoch: Some(0), .. })
+    ));
+
     // Active workspace + raw external doc bridge & Today engine work on unlocked encrypted workspace!
     mobile_a
         .execute_json(format!(
@@ -493,6 +500,24 @@ fn mobile_lody_client_drives_real_e2ee_pairing_rotation_lock_unlock_and_events()
     mobile_a
         .close_external_doc(opened.handle_id)
         .expect("close external doc");
+
+    mobile_b
+        .execute_json(format!(
+            r#"{{"schemaVersion":1,"command":{{"domain":"workspace","action":"pin_security_mode","workspace_id":"{ws}","payload":{{"mode":"encrypted","genesis_hash":"{genesis_hash}"}}}}}}"#
+        ))
+        .expect("pin peer encrypted workspace");
+    mobile_b
+        .mark_legacy_ts_e2ee_workspace(ws.to_string())
+        .expect("supply the host marker");
+    assert!(matches!(
+        mobile_b.e2ee_state_v2(ws.to_string()).expect("legacy state"),
+        Some(MobileE2eeStateV2::LocalDataIncompatible { workspace_id, reason })
+            if workspace_id == ws && reason.contains("Recovery Vault")
+    ));
+    let blocked = exec_mobile_e2ee(&mobile_b, ws, "unlock", json!({}))
+        .expect("unlock returns the recovery state");
+    assert_eq!(blocked["state"]["phase"], "local-data-incompatible");
+    assert_eq!(blocked["locked"], true);
 
     // 2. Peer initiates pairing -> Admin approves -> Peer completes.
     let pair_init = exec_mobile_e2ee(
@@ -525,6 +550,12 @@ fn mobile_lody_client_drives_real_e2ee_pairing_rotation_lock_unlock_and_events()
     )
     .expect("mobile pair_complete");
     assert_eq!(completed["genesisHash"], genesis_hash);
+    assert!(matches!(
+        mobile_b
+            .e2ee_state_v2(ws.to_string())
+            .expect("paired Rust state"),
+        Some(MobileE2eeStateV2::Unlocked { epoch: Some(0), .. })
+    ));
 
     // 3. Rotate epoch, lock, unlock, rewrap KEK, and revoke device!
     let rot =
@@ -821,12 +852,13 @@ fn sqlite_store_cold_start_encrypted_pin_reports_locked_and_v2_exports_work() {
         read_only_offline: false,
     })
     .expect("create mobile_2");
+    let listener_2 = Arc::new(V2Listener::default());
     mobile_2
         .start_v2(
             Box::new(MockAuth),
             Some(Box::new(ArcKek(Arc::clone(&kek)))),
             Some(Box::new(V2Passkey)),
-            Box::new(ArcV2(Arc::new(V2Listener::default()))),
+            Box::new(ArcV2(Arc::clone(&listener_2))),
         )
         .expect("start_v2 2");
     let store_2 = Arc::new(SqliteE2eeStore::open(&db_path).expect("sqlite open 2"));
@@ -867,6 +899,26 @@ fn sqlite_store_cold_start_encrypted_pin_reports_locked_and_v2_exports_work() {
         .attach_client_port(Arc::clone(&rt_2) as Arc<dyn LodyClientPort>)
         .expect("attach 2");
 
+    let legacy_ws = "ws-sqlite-legacy";
+    let legacy_genesis = "c1".repeat(32);
+    mobile_2
+        .execute_json(format!(
+            r#"{{"schemaVersion":1,"command":{{"domain":"workspace","action":"pin_security_mode","workspace_id":"{legacy_ws}","payload":{{"mode":"encrypted","genesis_hash":"{legacy_genesis}"}}}}}}"#
+        ))
+        .expect("pin legacy workspace");
+    mobile_2
+        .mark_legacy_ts_e2ee_workspace(legacy_ws.to_string())
+        .expect("supply legacy marker");
+    exec_mobile_e2ee(&mobile_2, legacy_ws, "status", json!({})).expect("legacy status");
+    assert!(listener_2.events.lock().expect("v2").iter().any(|event| {
+        matches!(
+            &event.kind,
+            MobileClientEventKindV2::E2ee {
+                state: MobileE2eeStateV2::LocalDataIncompatible { workspace_id, .. },
+            } if workspace_id == legacy_ws
+        )
+    }));
+
     // Re-seed persisted encrypted workspace pin on cold start (as catalog metadata does on boot).
     mobile_2
         .execute_json(format!(
@@ -874,6 +926,9 @@ fn sqlite_store_cold_start_encrypted_pin_reports_locked_and_v2_exports_work() {
         ))
         .expect("pin encrypted mode on cold start");
 
+    mobile_2
+        .mark_legacy_ts_e2ee_workspace(ws.to_string())
+        .expect("supply legacy marker on cold start");
     let cold_state = mobile_2
         .e2ee_state_v2(ws.to_string())
         .expect("cold state_v2")

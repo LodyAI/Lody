@@ -303,6 +303,11 @@ pub enum MobileE2eeStateV2 {
         workspace_id: String,
         upgrade_required: String,
     },
+    /// This device needs pairing or Recovery Vault restore after switching engines.
+    LocalDataIncompatible {
+        workspace_id: String,
+        reason: String,
+    },
 }
 
 impl From<E2eeStateV2> for MobileE2eeStateV2 {
@@ -367,6 +372,13 @@ impl From<E2eeStateV2> for MobileE2eeStateV2 {
             } => Self::Wiped {
                 workspace_id: workspace_id.0,
                 wiped_reason,
+            },
+            E2eeStateV2::LocalDataIncompatible {
+                workspace_id,
+                reason,
+            } => Self::LocalDataIncompatible {
+                workspace_id: workspace_id.0,
+                reason,
             },
             E2eeStateV2::UpgradeRequired {
                 workspace_id,

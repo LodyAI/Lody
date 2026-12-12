@@ -453,6 +453,8 @@ impl LodyClientRuntime {
 impl LodyClientPort for LodyClientRuntime {
     async fn start(&self, config: ClientStartConfig) -> PortResult<()> {
         config.server_profile.validate()?;
+        self.e2ee_engine
+            .set_legacy_ts_data_dir(&config.server_profile.scoped_data_dir(&config.base_data_dir));
         self.auth_provider
             .set_server_id(config.server_profile.server_id.clone());
 
