@@ -3401,7 +3401,8 @@ async fn assembled_four_layer_agent_subsystem_toggle_and_t10_sorbet_gateway_e2e(
 
     // 8. Verify live T10 E2eeRemoteRpcGateway + rpc-secret v2 unseal inside AppServerState!
     // Seed cfg-sorbet-1 directly into Machine Flock via `state.agent_subsystem.active_runtime()`.
-    let mut seed_flock = flock::Flock::create_v2_native("seed-peer").expect("flock");
+    let mut seed_flock =
+        flock::Flock::create(flock::FormatConfig::v1(), "seed-peer").expect("flock");
     seed_flock
         .put(
             vec![json!("agentConfig"), json!("cfg-sorbet-1")],

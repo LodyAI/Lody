@@ -534,7 +534,7 @@ fn data_plane_sync_port_round_trips_doc_and_flock_deltas_persistently() {
     let flock_room = DataPlaneRoom::FlockDoc {
         flock_doc_id: "machine-dp-1".to_string(),
     };
-    let mut peer_flock = flock::Flock::create_v2_native("peer-a").unwrap();
+    let mut peer_flock = flock::Flock::create(flock::FormatConfig::v1(), "peer-a").unwrap();
     peer_flock
         .put(
             vec![serde_json::json!("project"), serde_json::json!("p1")],
@@ -607,7 +607,7 @@ fn data_plane_registers_local_machine_meta_and_presence_snapshot() {
         panic!("expected meta flock bundle after register_local_machine");
     };
     let parsed_bundle: flock::ExportBundle = serde_json::from_value(bundle).unwrap();
-    let mut follower = flock::Flock::create_v2_native("renderer-peer").unwrap();
+    let mut follower = flock::Flock::create(flock::FormatConfig::v1(), "renderer-peer").unwrap();
     follower.import_json(parsed_bundle).unwrap();
     let room_id = format!("machine-{}", mid.0);
     assert_eq!(
@@ -936,7 +936,7 @@ fn flock_single_field_import_into_500_entry_room_writes_small_delta_not_full_sna
         flock_doc_id: flock_doc_id.clone(),
     };
 
-    let mut seed = flock::Flock::create_v2_native("seed-peer").unwrap();
+    let mut seed = flock::Flock::create(flock::FormatConfig::v1(), "seed-peer").unwrap();
     let mut rng_state = 0x9e37_79b9_7f4a_7c15u64;
     for i in 0..500 {
         let mut blob = String::with_capacity(128);
@@ -1003,7 +1003,7 @@ fn flock_single_field_import_into_500_entry_room_writes_small_delta_not_full_sna
         .unwrap();
     assert_eq!(oplog_before, 0);
 
-    let mut delta_peer = flock::Flock::create_v2_native("delta-peer").unwrap();
+    let mut delta_peer = flock::Flock::create(flock::FormatConfig::v1(), "delta-peer").unwrap();
     delta_peer
         .put(
             vec![json!("entry"), json!("k250")],
@@ -1073,7 +1073,7 @@ fn flock_single_field_import_into_500_entry_room_writes_small_delta_not_full_sna
         panic!("expected FlockJson on reopened export");
     };
     let parsed: flock::ExportBundle = serde_json::from_value(bundle).unwrap();
-    let mut check = flock::Flock::create_v2_native("checker").unwrap();
+    let mut check = flock::Flock::create(flock::FormatConfig::v1(), "checker").unwrap();
     check.import_json(parsed).unwrap();
     assert_eq!(
         check.get(vec![json!("entry"), json!("k250")]),
@@ -1090,5 +1090,200 @@ fn flock_single_field_import_into_500_entry_room_writes_small_delta_not_full_sna
             .get(vec![json!("entry"), json!("k499")])
             .and_then(|v| v.get("index").cloned()),
         Some(json!(499))
+    );
+}
+
+#[test]
+fn large_flock_import_compacts_oplog_and_reopens_cleanly() {
+    use lody_ports::{DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort};
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let ws = WorkspaceId("ws-compact-test".to_string());
+    let mid = MachineId("m-compact-test".to_string());
+
+    let mut source = flock::Flock::create(flock::FormatConfig::v1(), "remote-peer").expect("flock");
+    for i in 0..48 {
+        source
+            .put(
+                vec![json!("s"), json!(format!("sess-{i}")), json!("title")],
+                json!(format!(
+                    "Session title {i} with payload {}",
+                    "x".repeat(512)
+                )),
+                None,
+            )
+            .expect("put");
+    }
+    let bundle = serde_json::to_value(source.export_json(None, None, None)).expect("bundle");
+
+    {
+        let hub = LoroEngineHub::open_dir(temp.path(), mid.clone()).expect("open hub");
+        hub.import_room_delta(
+            &ws,
+            &DataPlaneRoom::Meta,
+            DataPlaneDelta::FlockJson { bundle },
+        )
+        .expect("import large flock");
+    }
+
+    let ns_dir = temp.path().join("loro").join("namespaces");
+    let db_path = std::fs::read_dir(&ns_dir)
+        .expect("read namespaces")
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().and_then(|e| e.to_str()) == Some("sqlite3"))
+        .expect("sqlite db");
+
+    let conn = rusqlite::Connection::open(&db_path).expect("open sqlite");
+    let oplog_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM v2_room_oplog WHERE room_kind = 3 AND room_id = 'meta'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("count oplog");
+    let snap_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM v2_room_snapshots WHERE room_kind = 3 AND room_id = 'meta'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("count snap");
+    assert_eq!(oplog_count, 0, "large flock import must compact oplog to 0");
+    assert_eq!(
+        snap_count, 1,
+        "large flock import must persist native v2 snapshot"
+    );
+    drop(conn);
+
+    let reopened = LoroEngineHub::open_dir(temp.path(), mid).expect("reopen hub");
+    let exported = reopened
+        .export_room_delta(&ws, &DataPlaneRoom::Meta, None)
+        .expect("export reopened meta");
+    assert!(exported.payload.is_some());
+}
+
+#[test]
+fn existing_oversized_flkd_oplog_row_under_64kib_compressed_loads_and_compacts_cleanly() {
+    use loro_json_patch::JsonValue;
+    use loro_repo_engine::{ClientRequest, EncryptionPolicy, RoomKey};
+    use loro_repo_types::{FlockOp, WireValue};
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let ws = WorkspaceId("ws-oversized-oplog".to_string());
+    let mid = MachineId("m-oversized-oplog".to_string());
+    let big_len = 66 * 1024 * 1024;
+    let big_payload = "x".repeat(big_len);
+
+    // 1. Write a single highly compressible local entry (>64 MiB expanded, <64 KiB zstd-compressed)
+    //    so it lands directly in `v2_room_oplog` on disk.
+    {
+        let hub = LoroEngineHub::open_dir(temp.path(), mid.clone()).expect("open hub");
+        hub.execute(ClientRequest::CreateRoom {
+            namespace: ws.0.clone(),
+            room: RoomKey::meta(),
+            encryption: EncryptionPolicy::Plaintext,
+            root_containers: Default::default(),
+            doc_schema: None,
+        })
+        .expect("create meta room");
+        hub.execute(ClientRequest::FlockBatch {
+            namespace: ws.0.clone(),
+            room: RoomKey::meta(),
+            ops: vec![FlockOp::Put {
+                key: vec![
+                    WireValue(JsonValue::String("blob".into())),
+                    WireValue(JsonValue::String("huge".into())),
+                ],
+                value: WireValue(JsonValue::object(vec![(
+                    "text".to_string(),
+                    JsonValue::String(big_payload),
+                )])),
+            }],
+            precondition: None,
+            writer: None,
+        })
+        .expect("write oversized compressible flock batch");
+    }
+
+    let ns_dir = temp.path().join("loro").join("namespaces");
+    let db_path = std::fs::read_dir(&ns_dir)
+        .expect("read namespaces")
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().and_then(|e| e.to_str()) == Some("sqlite3"))
+        .expect("sqlite db");
+
+    let conn = rusqlite::Connection::open(&db_path).expect("open sqlite");
+    let oplog_payload: Vec<u8> = conn
+        .query_row(
+            "SELECT payload FROM v2_room_oplog WHERE room_kind = 3 AND room_id = 'meta'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("existing oversized oplog row must exist on disk");
+    assert!(
+        oplog_payload.len() < 64 * 1024,
+        "test requires compressed FLKD row < 64 KiB (got {} bytes)",
+        oplog_payload.len()
+    );
+    assert!(
+        matches!(
+            flock::ChangeReport::from_compact_delta(&oplog_payload),
+            Err(flock::CompactDeltaError::TooLarge { .. })
+        ),
+        "row must exceed flock default 64 MiB untrusted decode budget"
+    );
+    drop(conn);
+
+    // 2. Reopen LoroEngineHub: room must load without error and compact cleanly into v2 snapshot.
+    {
+        let reopened = LoroEngineHub::open_dir(temp.path(), mid.clone()).expect("reopen hub");
+        let val = reopened
+            .flock_get_optional(&ws, &RoomKey::meta(), &["blob", "huge"])
+            .expect("load oversized oplog row cleanly")
+            .expect("entry must exist");
+        assert_eq!(
+            val.get("text").and_then(Value::as_str).map(str::len),
+            Some(big_len)
+        );
+
+        reopened
+            .execute(ClientRequest::CompactRoom {
+                namespace: ws.0.clone(),
+                room: RoomKey::meta(),
+                writer: None,
+            })
+            .expect("compact oversized oplog room");
+    }
+
+    let conn = rusqlite::Connection::open(&db_path).expect("reopen sqlite");
+    let oplog_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM v2_room_oplog WHERE room_kind = 3 AND room_id = 'meta'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("count oplog after compact");
+    let snap_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM v2_room_snapshots WHERE room_kind = 3 AND room_id = 'meta'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("count snap after compact");
+    assert_eq!(oplog_count, 0, "compaction must drain v2_room_oplog");
+    assert_eq!(snap_count, 1, "compaction must persist v2 snapshot");
+    drop(conn);
+
+    // 3. Final reopen from compacted snapshot must still serve the full value cleanly.
+    let final_hub = LoroEngineHub::open_dir(temp.path(), mid).expect("final reopen");
+    let val = final_hub
+        .flock_get_optional(&ws, &RoomKey::meta(), &["blob", "huge"])
+        .expect("read compacted snapshot")
+        .expect("entry must persist after compaction");
+    assert_eq!(
+        val.get("text").and_then(Value::as_str).map(str::len),
+        Some(big_len)
     );
 }

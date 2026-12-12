@@ -666,7 +666,7 @@ fn seed_agent_config_in_flock(
     cli_type: &str,
     agent_type: &str,
 ) {
-    let mut flock = flock::Flock::create_v2_native("seed-peer").expect("flock");
+    let mut flock = flock::Flock::create(flock::FormatConfig::v1(), "seed-peer").expect("flock");
     flock
         .put(
             vec![json!("agentConfig"), json!(config_id)],
@@ -710,7 +710,8 @@ fn read_sorbet_mirror_flock(
     };
     let parsed: flock::ExportBundle =
         serde_json::from_value(bundle.clone()).expect("parse ExportBundle");
-    let mut flock = flock::Flock::create_v2_native("reader").expect("reader flock");
+    let mut flock =
+        flock::Flock::create(flock::FormatConfig::v1(), "reader").expect("reader flock");
     flock.import_json(parsed).expect("import flock");
     (flock, bundle)
 }
