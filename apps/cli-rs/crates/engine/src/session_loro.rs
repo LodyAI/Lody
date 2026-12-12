@@ -200,6 +200,14 @@ fn append_streaming_text_item(entry_map: &LoroMap, item_type: &str, chunk: &str)
     Ok(())
 }
 
+fn non_empty_trimmed_str(value: Option<&Value>) -> Option<String> {
+    value
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
 fn parse_meta_session_info(
     session_id: &str,
     fields: &serde_json::Map<String, Value>,
@@ -211,6 +219,11 @@ fn parse_meta_session_info(
         .to_string();
     let is_archived = fields
         .get("isArchived")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let is_deleted = fields
+        .get("deleted")
+        .or_else(|| fields.get("isDeleted"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let latest = fields
@@ -226,49 +239,45 @@ fn parse_meta_session_info(
         .and_then(Value::as_str)
         .map(ToOwned::to_owned);
     let project_obj = fields.get("project");
-    let is_local_project = project_obj
-        .and_then(|p| p.get("kind").or_else(|| p.get("type")))
-        .and_then(Value::as_str)
-        == Some("local");
+    let project_kind =
+        non_empty_trimmed_str(project_obj.and_then(|p| p.get("kind").or_else(|| p.get("type"))));
+    let is_local_project = project_kind.as_deref() == Some("local");
     let local_project_id = if is_local_project {
-        project_obj
-            .and_then(|p| p.get("localProjectId").or_else(|| p.get("id")))
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned)
+        non_empty_trimmed_str(
+            project_obj.and_then(|p| p.get("localProjectId").or_else(|| p.get("id"))),
+        )
     } else {
         None
     };
     let local_project_path = if is_local_project {
-        project_obj
-            .and_then(|p| p.get("path").or_else(|| p.get("rootPath")))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
+        non_empty_trimmed_str(project_obj.and_then(|p| p.get("path").or_else(|| p.get("rootPath"))))
     } else {
         None
     };
-    let acp_session_id = fields
-        .get("acpSessionId")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
-    let history_backend = fields
-        .get("historyBackend")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
+    let use_worktree = project_obj
+        .and_then(|p| p.get("useWorktree"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let is_worktree = fields
+        .get("isWorktree")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let project_branch = non_empty_trimmed_str(project_obj.and_then(|p| p.get("branch")));
+    let base_branch = non_empty_trimmed_str(fields.get("baseBranch"));
+    let branch_name = non_empty_trimmed_str(fields.get("branchName"));
+    let parent_session_id = non_empty_trimmed_str(fields.get("parentSessionId"));
+    let repo_full_name = non_empty_trimmed_str(fields.get("repoFullName").or_else(|| {
+        project_obj.and_then(|p| {
+            p.get("repoFullName")
+                .or_else(|| p.get("githubRepoFullName"))
+        })
+    }));
+    let acp_session_id = non_empty_trimmed_str(fields.get("acpSessionId"));
+    let history_backend = non_empty_trimmed_str(fields.get("historyBackend"));
     let message_queue_updated_at = fields
         .get("messageQueueUpdatedAt")
         .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f as u64)));
-    let owner_user_id = fields
-        .get("userId")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
+    let owner_user_id = non_empty_trimmed_str(fields.get("userId"));
     LoroMetaSessionInfo {
         session_id: session_id.to_string(),
         machine_id: owner_mid,
@@ -287,8 +296,16 @@ fn parse_meta_session_info(
             .and_then(Value::as_str)
             .unwrap_or("codex")
             .to_string(),
+        project_kind,
         local_project_id,
         local_project_path,
+        use_worktree,
+        is_worktree,
+        project_branch,
+        base_branch,
+        branch_name,
+        parent_session_id,
+        repo_full_name,
         acp_session_id,
         history_backend,
         message_queue_updated_at,
@@ -300,6 +317,7 @@ fn parse_meta_session_info(
             .map(ToOwned::to_owned),
         last_canceled_turn: canceled,
         is_archived,
+        is_deleted,
     }
 }
 
@@ -2201,5 +2219,67 @@ mod tests {
         assert_eq!(matching.len(), 1);
         assert_eq!(matching[0].entry.get("edited"), Some(&json!(true)));
         assert_eq!(matching[0].roost_turn_id, original_turn_id);
+    }
+
+    #[test]
+    fn meta_session_info_parses_local_worktree_branch_and_routing_fields() {
+        let mut fields = serde_json::Map::new();
+        fields.insert("machineId".into(), json!("m1"));
+        fields.insert("userId".into(), json!("user-1"));
+        fields.insert(
+            "project".into(),
+            json!({
+                "kind": "local",
+                "localProjectId": "local-project-abc123",
+                "path": "/tmp/proj",
+                "useWorktree": true,
+                "branch": "main",
+            }),
+        );
+        fields.insert("isWorktree".into(), json!(true));
+        fields.insert("baseBranch".into(), json!("main"));
+        fields.insert("branchName".into(), json!("session/s-wt-1"));
+        fields.insert("parentSessionId".into(), json!("s-parent"));
+        fields.insert("repoFullName".into(), json!("LodyAI/Lody"));
+        fields.insert("deleted".into(), json!(true));
+
+        let parsed = parse_meta_session_info("s-wt-1", &fields);
+        assert_eq!(parsed.project_kind.as_deref(), Some("local"));
+        assert_eq!(
+            parsed.local_project_id.as_deref(),
+            Some("local-project-abc123")
+        );
+        assert_eq!(parsed.local_project_path.as_deref(), Some("/tmp/proj"));
+        assert!(parsed.use_worktree);
+        assert!(parsed.is_worktree);
+        assert_eq!(parsed.project_branch.as_deref(), Some("main"));
+        assert_eq!(parsed.base_branch.as_deref(), Some("main"));
+        assert_eq!(parsed.branch_name.as_deref(), Some("session/s-wt-1"));
+        assert_eq!(parsed.parent_session_id.as_deref(), Some("s-parent"));
+        assert_eq!(parsed.repo_full_name.as_deref(), Some("LodyAI/Lody"));
+        assert!(parsed.is_deleted);
+
+        let mut legacy = serde_json::Map::new();
+        legacy.insert(
+            "project".into(),
+            json!({
+                "type": "local",
+                "id": "legacy-pid",
+                "rootPath": " /tmp/legacy ",
+            }),
+        );
+        let parsed_legacy = parse_meta_session_info("s-leg-1", &legacy);
+        assert_eq!(parsed_legacy.project_kind.as_deref(), Some("local"));
+        assert_eq!(
+            parsed_legacy.local_project_id.as_deref(),
+            Some("legacy-pid")
+        );
+        assert_eq!(
+            parsed_legacy.local_project_path.as_deref(),
+            Some("/tmp/legacy")
+        );
+        assert!(!parsed_legacy.use_worktree);
+        assert!(!parsed_legacy.is_worktree);
+        assert!(!parsed_legacy.is_deleted);
     }
 }

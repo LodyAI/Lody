@@ -91,6 +91,7 @@ impl LoroSessionRunner {
         session_id: &str,
         turn: LoroPendingUserTurn,
     ) -> PortResult<String> {
+        self.note_known_workspace(workspace_id);
         if self.shutdown_token.is_cancelled() {
             return Ok("not-owned".to_owned());
         }

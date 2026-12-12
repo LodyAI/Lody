@@ -3,8 +3,8 @@ use lody_app::ApplicationService as _;
 use lody_ports::{
     AcpInboundEvent, DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, DataPlaneSyncResult,
     DelegatedResultRecord, EnginePort, LoroMetaSessionInfo, LoroPendingUserTurn,
-    LoroSessionDocMutation, McpServerMount, McpServerTransport, PermissionDecision,
-    SessionLiveStatus, SteerVerdict, WorkspaceSecurityMode,
+    LoroSessionControlSnapshot, LoroSessionDocMutation, McpServerMount, McpServerTransport,
+    PermissionDecision, SessionLiveStatus, SteerVerdict, WorkspaceSecurityMode,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -49,6 +49,18 @@ struct RecordingInbox {
     inner: MemoryInbox,
     delegated: Mutex<Vec<DelegatedResultRecord>>,
     delegated_notify: WatchSignal,
+    paused_states: Mutex<BTreeMap<(WorkspaceId, SessionId), bool>>,
+}
+
+impl RecordingInbox {
+    fn is_paused(&self, ws: &WorkspaceId, sid: &SessionId) -> bool {
+        self.paused_states
+            .lock()
+            .expect("paused_states")
+            .get(&(ws.clone(), sid.clone()))
+            .copied()
+            .unwrap_or(false)
+    }
 }
 
 impl InboxStorePort for RecordingInbox {
@@ -78,6 +90,10 @@ impl InboxStorePort for RecordingInbox {
         self.inner.is_input_ended(ws, sid, tid)
     }
     fn set_inbox_paused(&self, ws: &WorkspaceId, sid: &SessionId, paused: bool) -> PortResult<()> {
+        self.paused_states
+            .lock()
+            .expect("paused_states")
+            .insert((ws.clone(), sid.clone()), paused);
         self.inner.set_inbox_paused(ws, sid, paused)
     }
     fn record_delegated_result(&self, rec: &DelegatedResultRecord) -> PortResult<bool> {
@@ -92,9 +108,11 @@ impl InboxStorePort for RecordingInbox {
 
 struct RecordingAcpState {
     actions: Mutex<Vec<String>>,
+    subagent_cancels: Mutex<Vec<String>>,
     mcp_mounts: Mutex<Vec<Vec<McpServerMount>>>,
     reply_notify: WatchSignal,
     cancel_notify: WatchSignal,
+    subagent_cancel_notify: WatchSignal,
     sink_notify: WatchSignal,
     prompt_notify: WatchSignal,
     steer_entered: WatchSignal,
@@ -106,9 +124,11 @@ impl Default for RecordingAcpState {
     fn default() -> Self {
         Self {
             actions: Mutex::new(Vec::new()),
+            subagent_cancels: Mutex::new(Vec::new()),
             mcp_mounts: Mutex::new(Vec::new()),
             reply_notify: WatchSignal::default(),
             cancel_notify: WatchSignal::default(),
+            subagent_cancel_notify: WatchSignal::default(),
             sink_notify: WatchSignal::default(),
             prompt_notify: WatchSignal::default(),
             steer_entered: WatchSignal::default(),
@@ -175,6 +195,16 @@ impl AcpSessionPort for RecordingAcpSession {
         self.sink.on_acp_event(AcpInboundEvent::PromptFinished {
             stop_reason: "cancelled".to_string(),
         });
+        Ok(())
+    }
+
+    fn cancel_subagent(&self, task_id: &str) -> PortResult<()> {
+        self.state
+            .subagent_cancels
+            .lock()
+            .expect("subagent_cancels")
+            .push(task_id.to_string());
+        self.state.subagent_cancel_notify.signal();
         Ok(())
     }
 
@@ -292,6 +322,7 @@ struct StubDataPlane {
     agent_configs: Mutex<BTreeMap<(String, String), Value>>,
     session_metas: Mutex<BTreeMap<(String, String), LoroMetaSessionInfo>>,
     meta_fields: Mutex<BTreeMap<(String, String), BTreeMap<String, Value>>>,
+    loro_controls: Mutex<BTreeMap<(String, String), LoroSessionControlSnapshot>>,
     roost_entries: Mutex<BTreeMap<(String, String), Vec<Value>>>,
     loro_entries: Mutex<BTreeMap<(String, String), Vec<Value>>>,
     idle_notify: WatchSignal,
@@ -545,6 +576,9 @@ impl DataPlaneSyncPort for StubDataPlane {
             if let Some(v) = fields.get("latestUserMsgId").and_then(Value::as_str) {
                 meta.latest_user_msg_id = Some(v.to_string());
             }
+            if let Some(v) = fields.get("lastCanceledTurn").and_then(Value::as_str) {
+                meta.last_canceled_turn = Some(v.to_string());
+            }
         }
         self.meta_fields_notify.signal();
         if fields
@@ -723,6 +757,20 @@ impl DataPlaneSyncPort for StubDataPlane {
         }
         list.push(entry.clone());
         Ok(())
+    }
+
+    fn read_loro_session_control(
+        &self,
+        ws: &WorkspaceId,
+        sid: &str,
+    ) -> PortResult<LoroSessionControlSnapshot> {
+        Ok(self
+            .loro_controls
+            .lock()
+            .expect("loro_controls")
+            .get(&(ws.0.clone(), sid.to_string()))
+            .cloned()
+            .unwrap_or_default())
     }
 }
 
@@ -1359,6 +1407,9 @@ async fn cancel_replies_permission_cancelled_strictly_before_cancel_turn() {
             AppCommand::CancelSession {
                 workspace_id: ws.clone(),
                 session_id: sid.clone(),
+                turn_id: None,
+                subagent_task_id: None,
+                cancel_id: None,
                 pause_inbox: true,
             },
         )
@@ -1622,6 +1673,9 @@ async fn manual_stop_child_never_sends_receipt_and_background_activity_defers_co
             AppCommand::CancelSession {
                 workspace_id: ws.clone(),
                 session_id: stopped_child_sid,
+                turn_id: None,
+                subagent_task_id: None,
+                cancel_id: None,
                 pause_inbox: true,
             },
         )
@@ -1734,8 +1788,16 @@ async fn loro_runner_handles_crash_recovery_silent_no_output_and_permission_canc
             agent_config_id: None,
             cli_type: "builtin".to_string(),
             agent_type: "ok".to_string(),
+            project_kind: None,
             local_project_id: None,
             local_project_path: None,
+            use_worktree: false,
+            is_worktree: false,
+            project_branch: None,
+            base_branch: None,
+            branch_name: None,
+            parent_session_id: None,
+            repo_full_name: None,
             acp_session_id: None,
             history_backend: Some("roost".to_string()),
             message_queue_updated_at: None,
@@ -1744,6 +1806,7 @@ async fn loro_runner_handles_crash_recovery_silent_no_output_and_permission_canc
             processing_user_msg_id: Some("u_crash_1".to_string()),
             last_canceled_turn: None,
             is_archived: false,
+            is_deleted: false,
         },
     );
     dp.insert_roost_user_turn(
@@ -1763,8 +1826,16 @@ async fn loro_runner_handles_crash_recovery_silent_no_output_and_permission_canc
             agent_config_id: None,
             cli_type: "builtin".to_string(),
             agent_type: "ok".to_string(),
+            project_kind: None,
             local_project_id: None,
             local_project_path: None,
+            use_worktree: false,
+            is_worktree: false,
+            project_branch: None,
+            base_branch: None,
+            branch_name: None,
+            parent_session_id: None,
+            repo_full_name: None,
             acp_session_id: None,
             history_backend: Some("roost".to_string()),
             message_queue_updated_at: None,
@@ -1773,6 +1844,7 @@ async fn loro_runner_handles_crash_recovery_silent_no_output_and_permission_canc
             processing_user_msg_id: Some("u_crash_enc".to_string()),
             last_canceled_turn: None,
             is_archived: false,
+            is_deleted: false,
         },
     );
     dp.insert_roost_user_turn(
@@ -1886,8 +1958,16 @@ async fn loro_runner_handles_crash_recovery_silent_no_output_and_permission_canc
             agent_config_id: None,
             cli_type: "builtin".to_string(),
             agent_type: "ok".to_string(),
+            project_kind: None,
             local_project_id: None,
             local_project_path: None,
+            use_worktree: false,
+            is_worktree: false,
+            project_branch: None,
+            base_branch: None,
+            branch_name: None,
+            parent_session_id: None,
+            repo_full_name: None,
             acp_session_id: None,
             history_backend: Some("roost".to_string()),
             message_queue_updated_at: None,
@@ -1896,6 +1976,7 @@ async fn loro_runner_handles_crash_recovery_silent_no_output_and_permission_canc
             processing_user_msg_id: None,
             last_canceled_turn: None,
             is_archived: false,
+            is_deleted: false,
         },
     );
     dp.insert_roost_user_turn(
@@ -1948,8 +2029,16 @@ async fn loro_runner_handles_crash_recovery_silent_no_output_and_permission_canc
             agent_config_id: None,
             cli_type: "builtin".to_string(),
             agent_type: "ok".to_string(),
+            project_kind: None,
             local_project_id: None,
             local_project_path: None,
+            use_worktree: false,
+            is_worktree: false,
+            project_branch: None,
+            base_branch: None,
+            branch_name: None,
+            parent_session_id: None,
+            repo_full_name: None,
             acp_session_id: None,
             history_backend: Some("roost".to_string()),
             message_queue_updated_at: None,
@@ -1958,6 +2047,7 @@ async fn loro_runner_handles_crash_recovery_silent_no_output_and_permission_canc
             processing_user_msg_id: None,
             last_canceled_turn: None,
             is_archived: false,
+            is_deleted: false,
         },
     );
     dp.insert_roost_user_turn(
@@ -2020,6 +2110,9 @@ async fn loro_runner_handles_crash_recovery_silent_no_output_and_permission_canc
             AppCommand::CancelSession {
                 workspace_id: ws_plain.clone(),
                 session_id: SessionId("s_loro_cancel".to_string()),
+                turn_id: None,
+                subagent_task_id: None,
+                cancel_id: None,
                 pause_inbox: true,
             },
         )
@@ -2114,6 +2207,9 @@ async fn blocking_steer_runs_off_worker_and_does_not_block_cancel_session() {
             AppCommand::CancelSession {
                 workspace_id: ws.clone(),
                 session_id: sid.clone(),
+                turn_id: None,
+                subagent_task_id: None,
+                cancel_id: None,
                 pause_inbox: false,
             },
         ),
@@ -2323,6 +2419,571 @@ async fn roost_history_rpc_copy_history_and_cursor_pagination_roundtrip_with_lor
     assert_eq!(page3.result["cursor"], Value::Null);
     assert_eq!(page3.result["rows"].as_array().expect("rows3").len(), 1);
     assert_eq!(page3.result["rows"][0]["turnId"], json!("x"));
+
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn d04_session_actor_ignores_stale_turn_id_dedups_cancel_id_and_honors_pause_inbox() {
+    let acp_state = Arc::new(RecordingAcpState::default());
+    let history = Arc::new(MemoryHistory::default());
+    let ws = WorkspaceId("ws_d04_actor".to_string());
+    let sid = SessionId("s_d04_actor".to_string());
+    let (runtime, inbox, _) = build_recording_runtime(
+        Arc::clone(&acp_state),
+        Arc::clone(&history),
+        vec![],
+        Duration::from_secs(60),
+    );
+    let caller = VerifiedPrincipal::LocalHost {
+        caller_pid: Some(1),
+        account_id: None,
+    };
+
+    // Start turn_b and hold its PromptFinished so B is actively running.
+    runtime
+        .execute_async(
+            &caller,
+            AppCommand::CreateSession {
+                mcp_server_ids: Vec::new(),
+                workspace_id: ws.clone(),
+                session_id: sid.clone(),
+                turn_id: TurnId("turn_b".to_string()),
+                local_project_id: None,
+                base_branch: None,
+                use_worktree: false,
+                adapter_id: "ok".to_string(),
+                custom_acp: None,
+                prompt: "run B".to_string(),
+            },
+        )
+        .await
+        .expect("create session turn B");
+    let handle = runtime.session_handle(&ws, &sid).expect("actor handle");
+    wait_for_running_or_idle(&handle, true).await;
+    let sink_b = wait_for_acp_sink(&acp_state).await;
+
+    // 1. Stale turn_id ("turn_a") while turn_b is running must NOT interrupt B or pause inbox.
+    runtime
+        .execute_async(
+            &caller,
+            AppCommand::CancelSession {
+                workspace_id: ws.clone(),
+                session_id: sid.clone(),
+                turn_id: Some(TurnId("turn_a".to_string())),
+                subagent_task_id: None,
+                cancel_id: Some("cid-stale".to_string()),
+                pause_inbox: true,
+            },
+        )
+        .await
+        .expect("stale cancel returns success");
+    tokio::task::yield_now().await;
+    assert!(
+        !acp_state
+            .actions
+            .lock()
+            .expect("actions")
+            .iter()
+            .any(|a| a == "cancel_turn"),
+        "stale turnId must not interrupt running turn B"
+    );
+    assert!(
+        !inbox.is_paused(&ws, &sid),
+        "stale cancel must not pause inbox"
+    );
+    let phase = handle.inspect_phase().await.expect("inspect phase");
+    assert!(
+        matches!(phase, SessionPhase::Running(ref running) if running.invocation.turn_id == "turn_b")
+    );
+
+    // Finish B normally.
+    sink_b.on_acp_event(AcpInboundEvent::PromptFinished {
+        stop_reason: "end_turn".to_string(),
+    });
+    wait_for_running_or_idle(&handle, false).await;
+
+    // 2. Matching assistant-prefixed target turnId cancels B2 with pause_inbox = false.
+    let prompt_wait_b2 = acp_state.prompt_notify.subscribe_next();
+    runtime
+        .execute_async(
+            &caller,
+            AppCommand::SendChat {
+                workspace_id: ws.clone(),
+                session_id: sid.clone(),
+                turn_id: TurnId("turn_b2".to_string()),
+                prompt: "run B2".to_string(),
+                mcp_server_ids: Vec::new(),
+                custom_acp: None,
+            },
+        )
+        .await
+        .expect("start B2");
+    tokio::time::timeout(Duration::from_secs(2), prompt_wait_b2)
+        .await
+        .expect("B2 prompt sent");
+    wait_for_running_or_idle(&handle, true).await;
+
+    let cancel_wait_1 = acp_state.cancel_notify.subscribe_next();
+    runtime
+        .execute_async(
+            &caller,
+            AppCommand::CancelSession {
+                workspace_id: ws.clone(),
+                session_id: sid.clone(),
+                turn_id: Some(TurnId("assistant:turn_b2".to_string())),
+                subagent_task_id: None,
+                cancel_id: Some("cid-b2".to_string()),
+                pause_inbox: false,
+            },
+        )
+        .await
+        .expect("cancel B2");
+    tokio::time::timeout(Duration::from_secs(2), cancel_wait_1)
+        .await
+        .expect("B2 cancelled");
+    wait_for_running_or_idle(&handle, false).await;
+    assert!(
+        !inbox.is_paused(&ws, &sid),
+        "pause_inbox=false must keep inbox unpaused"
+    );
+
+    // 3. Start B3, replay duplicate cancel_id ("cid-b2") -> ignored; then omit turnId with pause_inbox=true -> cancels + pauses.
+    let prompt_wait_b3 = acp_state.prompt_notify.subscribe_next();
+    runtime
+        .execute_async(
+            &caller,
+            AppCommand::SendChat {
+                workspace_id: ws.clone(),
+                session_id: sid.clone(),
+                turn_id: TurnId("turn_b3".to_string()),
+                prompt: "run B3".to_string(),
+                mcp_server_ids: Vec::new(),
+                custom_acp: None,
+            },
+        )
+        .await
+        .expect("start B3");
+    tokio::time::timeout(Duration::from_secs(2), prompt_wait_b3)
+        .await
+        .expect("B3 prompt sent");
+    wait_for_running_or_idle(&handle, true).await;
+
+    let cancel_count_before = acp_state
+        .actions
+        .lock()
+        .expect("actions")
+        .iter()
+        .filter(|a| a.as_str() == "cancel_turn")
+        .count();
+    runtime
+        .execute_async(
+            &caller,
+            AppCommand::CancelSession {
+                workspace_id: ws.clone(),
+                session_id: sid.clone(),
+                turn_id: Some(TurnId("turn_b3".to_string())),
+                subagent_task_id: None,
+                cancel_id: Some("cid-b2".to_string()),
+                pause_inbox: true,
+            },
+        )
+        .await
+        .expect("duplicate cancelId ignored");
+    assert_eq!(
+        acp_state
+            .actions
+            .lock()
+            .expect("actions")
+            .iter()
+            .filter(|a| a.as_str() == "cancel_turn")
+            .count(),
+        cancel_count_before,
+        "duplicate cancelId must not cancel active turn"
+    );
+    assert!(!inbox.is_paused(&ws, &sid));
+
+    let cancel_wait_2 = acp_state.cancel_notify.subscribe_next();
+    runtime
+        .execute_async(
+            &caller,
+            AppCommand::CancelSession {
+                workspace_id: ws.clone(),
+                session_id: sid.clone(),
+                turn_id: None,
+                subagent_task_id: None,
+                cancel_id: None,
+                pause_inbox: true,
+            },
+        )
+        .await
+        .expect("untargeted cancel with pause_inbox=true");
+    tokio::time::timeout(Duration::from_secs(2), cancel_wait_2)
+        .await
+        .expect("B3 cancelled");
+    wait_for_running_or_idle(&handle, false).await;
+    assert!(inbox.is_paused(&ws, &sid));
+
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn d04_session_actor_subagent_cancel_validates_parent_turn_without_pausing_parent() {
+    let acp_state = Arc::new(RecordingAcpState::default());
+    let history = Arc::new(MemoryHistory::default());
+    let ws = WorkspaceId("ws_d04_sub".to_string());
+    let sid = SessionId("s_d04_sub".to_string());
+    let (runtime, inbox, _) = build_recording_runtime(
+        Arc::clone(&acp_state),
+        Arc::clone(&history),
+        vec![],
+        Duration::from_secs(60),
+    );
+    let caller = VerifiedPrincipal::LocalHost {
+        caller_pid: Some(1),
+        account_id: None,
+    };
+
+    runtime
+        .execute_async(
+            &caller,
+            AppCommand::CreateSession {
+                mcp_server_ids: Vec::new(),
+                workspace_id: ws.clone(),
+                session_id: sid.clone(),
+                turn_id: TurnId("parent_b".to_string()),
+                local_project_id: None,
+                base_branch: None,
+                use_worktree: false,
+                adapter_id: "ok".to_string(),
+                custom_acp: None,
+                prompt: "parent run".to_string(),
+            },
+        )
+        .await
+        .expect("create session");
+    let handle = runtime.session_handle(&ws, &sid).expect("actor handle");
+    wait_for_running_or_idle(&handle, true).await;
+    let sink = wait_for_acp_sink(&acp_state).await;
+
+    // Wrong parent turnId must fail with Conflict without cancelling parent or pausing inbox.
+    let mismatch_err = runtime
+        .execute_async(
+            &caller,
+            AppCommand::CancelSession {
+                workspace_id: ws.clone(),
+                session_id: sid.clone(),
+                turn_id: Some(TurnId("parent_a".to_string())),
+                subagent_task_id: Some("sub-1".to_string()),
+                cancel_id: Some("cid-sub-bad".to_string()),
+                pause_inbox: true,
+            },
+        )
+        .await
+        .expect_err("mismatched subagent parent turn must error");
+    assert_eq!(mismatch_err.kind, PortErrorKind::Conflict);
+    assert!(acp_state.subagent_cancels.lock().expect("sub").is_empty());
+    assert!(!inbox.is_paused(&ws, &sid));
+
+    // Matching assistant-prefixed parent turnId calls cancel_subagent without interrupting parent_b.
+    let sub_wait = acp_state.subagent_cancel_notify.subscribe_next();
+    runtime
+        .execute_async(
+            &caller,
+            AppCommand::CancelSession {
+                workspace_id: ws.clone(),
+                session_id: sid.clone(),
+                turn_id: Some(TurnId("assistant-parent_b".to_string())),
+                subagent_task_id: Some("sub-1".to_string()),
+                cancel_id: Some("cid-sub-ok".to_string()),
+                pause_inbox: true,
+            },
+        )
+        .await
+        .expect("subagent cancel succeeds while parent runs");
+    tokio::time::timeout(Duration::from_secs(2), sub_wait)
+        .await
+        .expect("cancel_subagent invoked");
+    assert_eq!(
+        acp_state.subagent_cancels.lock().expect("sub").as_slice(),
+        &["sub-1".to_string()]
+    );
+    assert!(
+        !acp_state
+            .actions
+            .lock()
+            .expect("actions")
+            .iter()
+            .any(|a| a == "cancel_turn"),
+        "subagent cancel must not cancel parent turn"
+    );
+    assert!(!inbox.is_paused(&ws, &sid));
+
+    // Parent completes cleanly; subsequent subagent cancel on Idle session fails with Conflict.
+    sink.on_acp_event(AcpInboundEvent::PromptFinished {
+        stop_reason: "end_turn".to_string(),
+    });
+    wait_for_running_or_idle(&handle, false).await;
+
+    let idle_err = runtime
+        .execute_async(
+            &caller,
+            AppCommand::CancelSession {
+                workspace_id: ws.clone(),
+                session_id: sid.clone(),
+                turn_id: None,
+                subagent_task_id: Some("sub-2".to_string()),
+                cancel_id: None,
+                pause_inbox: true,
+            },
+        )
+        .await
+        .expect_err("subagent cancel while idle must fail");
+    assert_eq!(idle_err.kind, PortErrorKind::Conflict);
+
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn d04_loro_runner_rpc_meta_and_doc_cancel_target_id_dedup_pause_inbox_and_subagent() {
+    let acp_state = Arc::new(RecordingAcpState::default());
+    let history = Arc::new(MemoryHistory::default());
+    let ws = WorkspaceId("ws_d04_loro".to_string());
+    let sid = SessionId("s_d04_loro".to_string());
+    let (runtime_base, inbox, _) = build_recording_runtime(
+        Arc::clone(&acp_state),
+        Arc::clone(&history),
+        vec![],
+        Duration::from_secs(60),
+    );
+    let dp = Arc::new(StubDataPlane::default());
+    dp.seed_agent_config(&ws.0, "m_rec", "builtin", "ok");
+    dp.session_metas.lock().expect("metas").insert(
+        (ws.0.clone(), sid.0.clone()),
+        LoroMetaSessionInfo {
+            session_id: sid.0.clone(),
+            machine_id: "m_rec".to_string(),
+            owner_user_id: Some("u_host".to_string()),
+            agent_config_id: None,
+            cli_type: "builtin".to_string(),
+            agent_type: "ok".to_string(),
+            project_kind: None,
+            local_project_id: None,
+            local_project_path: None,
+            use_worktree: false,
+            is_worktree: false,
+            project_branch: None,
+            base_branch: None,
+            branch_name: None,
+            parent_session_id: None,
+            repo_full_name: None,
+            acp_session_id: None,
+            history_backend: Some("roost".to_string()),
+            message_queue_updated_at: None,
+            latest_user_msg_id: Some("turn_loro_b".to_string()),
+            last_handled_user_msg_id: None,
+            processing_user_msg_id: None,
+            last_canceled_turn: None,
+            is_archived: false,
+            is_deleted: false,
+        },
+    );
+    dp.insert_roost_user_turn(&ws.0, &sid.0, "turn_loro_b", "pending", "run loro B");
+    let runtime = runtime_base.with_data_plane(Arc::clone(&dp) as Arc<dyn DataPlaneSyncPort>);
+    let caller = VerifiedPrincipal::LocalHost {
+        caller_pid: Some(1),
+        account_id: None,
+    };
+
+    let prompt_wait_b = acp_state.prompt_notify.subscribe_next();
+    runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
+    tokio::time::timeout(Duration::from_secs(2), prompt_wait_b)
+        .await
+        .expect("turn_loro_b started");
+    let _sink_b = wait_for_acp_sink(&acp_state).await;
+
+    // 1. Doc cancelRequest + Meta lastCanceledTurn targeting stale `turn_loro_a` must NOT cancel B.
+    dp.loro_controls.lock().expect("controls").insert(
+        (ws.0.clone(), sid.0.clone()),
+        LoroSessionControlSnapshot {
+            cancel_request_id: Some("doc-stale".to_string()),
+            cancel_turn_id: Some("turn_loro_a".to_string()),
+            cancel_pause_inbox: Some(true),
+            ..Default::default()
+        },
+    );
+    if let Some(meta) = dp
+        .session_metas
+        .lock()
+        .expect("metas")
+        .get_mut(&(ws.0.clone(), sid.0.clone()))
+    {
+        meta.last_canceled_turn = Some("cancel-request:doc-stale".to_string());
+    }
+    runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
+    runtime.notify_data_plane_room_changed(
+        &ws,
+        &DataPlaneRoom::Doc {
+            doc_id: format!("session-{}", sid.0),
+        },
+    );
+    tokio::task::yield_now().await;
+    assert!(
+        !acp_state
+            .actions
+            .lock()
+            .expect("actions")
+            .iter()
+            .any(|a| a == "cancel_turn"),
+        "stale doc/meta cancelRequest must not interrupt running Loro turn B"
+    );
+    assert!(!inbox.is_paused(&ws, &sid));
+
+    // 2. Stale subagent parent turn fails without interrupting B; matching parent turn routes subagent cancel cleanly.
+    let sub_err = runtime
+        .execute_async(
+            &caller,
+            AppCommand::CancelSession {
+                workspace_id: ws.clone(),
+                session_id: sid.clone(),
+                turn_id: Some(TurnId("turn_loro_a".to_string())),
+                subagent_task_id: Some("loro-sub-1".to_string()),
+                cancel_id: None,
+                pause_inbox: true,
+            },
+        )
+        .await
+        .expect_err("stale subagent parent turn must return Conflict");
+    assert_eq!(sub_err.kind, PortErrorKind::Conflict);
+
+    let sub_ok_wait = acp_state.subagent_cancel_notify.subscribe_next();
+    runtime
+        .execute_async(
+            &caller,
+            AppCommand::CancelSession {
+                workspace_id: ws.clone(),
+                session_id: sid.clone(),
+                turn_id: Some(TurnId("assistant:turn_loro_b".to_string())),
+                subagent_task_id: Some("loro-sub-1".to_string()),
+                cancel_id: None,
+                pause_inbox: true,
+            },
+        )
+        .await
+        .expect("matching subagent parent turn cancels child");
+    tokio::time::timeout(Duration::from_secs(2), sub_ok_wait)
+        .await
+        .expect("subagent cancel dispatched");
+    assert_eq!(
+        acp_state.subagent_cancels.lock().expect("sub").as_slice(),
+        &["loro-sub-1".to_string()]
+    );
+    assert!(!inbox.is_paused(&ws, &sid));
+
+    // 3. Matching Doc cancelRequest with pauseInbox=false cancels B without pausing inbox.
+    dp.loro_controls.lock().expect("controls").insert(
+        (ws.0.clone(), sid.0.clone()),
+        LoroSessionControlSnapshot {
+            cancel_request_id: Some("doc-match-b".to_string()),
+            cancel_turn_id: Some("assistant-turn_loro_b".to_string()),
+            cancel_pause_inbox: Some(false),
+            ..Default::default()
+        },
+    );
+    if let Some(meta) = dp
+        .session_metas
+        .lock()
+        .expect("metas")
+        .get_mut(&(ws.0.clone(), sid.0.clone()))
+    {
+        meta.last_canceled_turn = Some("cancel-request:doc-match-b".to_string());
+    }
+    let cancel_b_wait = acp_state.cancel_notify.subscribe_next();
+    runtime.notify_data_plane_room_changed(
+        &ws,
+        &DataPlaneRoom::Doc {
+            doc_id: format!("session-{}", sid.0),
+        },
+    );
+    tokio::time::timeout(Duration::from_secs(2), cancel_b_wait)
+        .await
+        .expect("matching doc cancelRequest interrupted turn B");
+    dp.wait_for_session_idle_handled(&ws.0, &sid.0, "turn_loro_b")
+        .await;
+    assert!(!inbox.is_paused(&ws, &sid));
+
+    // 4. Start turn C; duplicate RPC cancel_id ("doc-match-b", even without "cancel-request:" prefix) is deduplicated!
+    let prompt_wait_c = acp_state.prompt_notify.subscribe_next();
+    if let Some(meta) = dp
+        .session_metas
+        .lock()
+        .expect("metas")
+        .get_mut(&(ws.0.clone(), sid.0.clone()))
+    {
+        meta.latest_user_msg_id = Some("turn_loro_c".to_string());
+    }
+    dp.insert_roost_user_turn(&ws.0, &sid.0, "turn_loro_c", "pending", "run loro C");
+    runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
+    tokio::time::timeout(Duration::from_secs(2), prompt_wait_c)
+        .await
+        .expect("turn_loro_c started");
+
+    let cancel_count_before = acp_state
+        .actions
+        .lock()
+        .expect("actions")
+        .iter()
+        .filter(|a| a.as_str() == "cancel_turn")
+        .count();
+    runtime
+        .execute_async(
+            &caller,
+            AppCommand::CancelSession {
+                workspace_id: ws.clone(),
+                session_id: sid.clone(),
+                turn_id: Some(TurnId("turn_loro_c".to_string())),
+                subagent_task_id: None,
+                cancel_id: Some("doc-match-b".to_string()),
+                pause_inbox: true,
+            },
+        )
+        .await
+        .expect("duplicate cancel_id across doc/RPC path returns success without acting");
+    assert_eq!(
+        acp_state
+            .actions
+            .lock()
+            .expect("actions")
+            .iter()
+            .filter(|a| a.as_str() == "cancel_turn")
+            .count(),
+        cancel_count_before,
+        "duplicate cancel marker shared between doc cancelRequest and RPC cancelId must not cancel C"
+    );
+    assert!(!inbox.is_paused(&ws, &sid));
+
+    // Fresh RPC cancel with omitted turnId + pauseInbox=true interrupts C cleanly.
+    let cancel_c_wait = acp_state.cancel_notify.subscribe_next();
+    runtime
+        .execute_async(
+            &caller,
+            AppCommand::CancelSession {
+                workspace_id: ws.clone(),
+                session_id: sid.clone(),
+                turn_id: None,
+                subagent_task_id: None,
+                cancel_id: Some("rpc-c-final".to_string()),
+                pause_inbox: true,
+            },
+        )
+        .await
+        .expect("fresh RPC cancel C");
+    tokio::time::timeout(Duration::from_secs(2), cancel_c_wait)
+        .await
+        .expect("C interrupted");
+    dp.wait_for_session_idle_handled(&ws.0, &sid.0, "turn_loro_c")
+        .await;
+    assert!(inbox.is_paused(&ws, &sid));
 
     runtime.shutdown().await;
 }

@@ -1,10 +1,13 @@
 use crate::DaemonDependencies;
+use crate::McpStdioMountBuilder;
 use crate::acp_helpers::{PromptFailureDisposition, prompt_failure_kernel_events};
 use crate::loro_prompt_blocks::build_loro_prompt_blocks;
+use crate::mcp_mounts::build_session_mcp_mounts;
 use crate::session_history_sink::{
     LoroHistorySink, PendingPermMeta, SessionHistorySink, ToolCallDetailInput,
     apply_turn_config_options, execute_native_completion_sink, map_native_activity,
 };
+use lody_app::McpHttpEndpointConfig;
 use lody_kernel::{
     FinalizationContext, Generation, KernelAction, KernelEvent, NativeSessionActivity,
     PresencePublishReason, SessionPhase, SessionState, TurnOutcome, TurnTerminalReason,
@@ -14,11 +17,11 @@ use lody_ports::{
     AcpEventSink, AcpInboundEvent, AcpSessionPort, AgentConfigRecord, ClockPort, DataPlaneRoom,
     DataPlaneSyncPort, LoroMetaSessionInfo, LoroPendingUserTurn, LoroSessionControlSnapshot,
     LoroSessionDocMutation, MachineFlockSessionCommand, McpServerMount, PermissionDecision,
-    PortError, PortErrorKind, SessionAttachmentPort, SessionLiveActivity, SessionLiveStatus,
-    WorkspaceId,
+    PortError, PortErrorKind, SessionAttachmentPort, SessionId, SessionLiveActivity,
+    SessionLiveStatus, WorkspaceId, WorktreeLease,
 };
 use lody_telemetry::{ParityTraceEvent, ResultObserveExt as _, emit_parity_event};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -79,6 +82,8 @@ pub(crate) struct SessionSlot {
     pub pending_perm_meta: BTreeMap<String, PendingPermMeta>,
     pub native_watch_tx: watch::Sender<(NativeSessionActivity, bool)>,
     pub turn_generation_active: Option<Generation>,
+    pub worktree_lease: Option<WorktreeLease>,
+    pub resolved_workdir: Option<PathBuf>,
 }
 
 impl SessionSlot {
@@ -106,12 +111,22 @@ impl SessionSlot {
             pending_perm_meta: BTreeMap::new(),
             native_watch_tx,
             turn_generation_active: None,
+            worktree_lease: None,
+            resolved_workdir: None,
         }
     }
 
     pub(crate) fn resolve_cancel_waiters(&mut self) {
         for waiter in self.cancel_waiters.drain(..) {
             let _sent = waiter.send(());
+        }
+    }
+
+    pub(crate) async fn stop_idle_pump(slot: &Arc<Mutex<SessionSlot>>) {
+        let pump = slot.lock().idle_pump.take();
+        if let Some(p) = pump {
+            p.stop_notify.notify_one();
+            drop(p.join.await);
         }
     }
 
@@ -300,6 +315,7 @@ pub(crate) fn compute_pending_exit(slot: &Arc<Mutex<SessionSlot>>) -> LoroPendin
         SessionPhase::Idle { .. } | SessionPhase::Archived => LoroPendingExit::Done,
         SessionPhase::Preparing { .. } => LoroPendingExit::Step(
             Box::new(KernelEvent::CancelRequested {
+                target_turn_id: None,
                 pause_inbox: false,
                 marker: None,
             }),
@@ -647,6 +663,7 @@ pub(crate) fn translate_running_acp_event(
             let already_cancelling = slot.lock().state.is_cancelling();
             if stop_reason == "cancelled" && !already_cancelling {
                 events.push(KernelEvent::CancelRequested {
+                    target_turn_id: None,
                     pause_inbox: false,
                     marker: None,
                 });
@@ -1324,4 +1341,113 @@ pub(crate) async fn dp_promote_first_queued(
             None
         }
     }
+}
+
+pub(crate) struct WarmAgentSpawnRequest<'a> {
+    pub deps: &'a Arc<DaemonDependencies>,
+    pub mcp_endpoint: &'a Arc<RwLock<Option<McpHttpEndpointConfig>>>,
+    pub mcp_stdio_mount_builder: Option<&'a Arc<McpStdioMountBuilder>>,
+    pub warm_agent_seq: &'a AtomicU64,
+    pub shutdown_token: &'a CancellationToken,
+    pub workspace_id: &'a WorkspaceId,
+    pub session_id: &'a str,
+    pub cfg: &'a AgentConfigRecord,
+    pub cwd: &'a Path,
+    pub fingerprint: &'a str,
+    pub external_mcp_mounts: &'a [McpServerMount],
+    pub mcp_selection_digest: &'a str,
+    pub resume_session_id: Option<&'a str>,
+    pub generation: Generation,
+    pub slot: &'a Arc<Mutex<SessionSlot>>,
+}
+
+pub(crate) async fn spawn_and_install_warm_agent(
+    req: WarmAgentSpawnRequest<'_>,
+) -> Result<WarmAgentHandle, String> {
+    if req.shutdown_token.is_cancelled() {
+        return Err("runner is shutting down".to_string());
+    }
+    let mcp_mounts = build_session_mcp_mounts(
+        req.mcp_endpoint,
+        req.mcp_stdio_mount_builder,
+        &req.deps.machine_id,
+        req.workspace_id,
+        &SessionId(req.session_id.to_owned()),
+        req.cwd,
+        req.external_mcp_mounts,
+    );
+    let resume_owned = req
+        .resume_session_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+    let active_generation = Arc::new(AtomicU64::new(req.generation.0));
+    let sink = PersistentAcpSink::new(ev_tx, Arc::clone(&active_generation));
+    let sink_for_spawn = Arc::clone(&sink) as Arc<dyn AcpEventSink>;
+
+    let port = launch_loro_acp_session_port(
+        Arc::clone(req.deps),
+        req.cfg.clone(),
+        req.cwd.to_path_buf(),
+        mcp_mounts,
+        resume_owned,
+        sink_for_spawn,
+    )
+    .await?;
+    let seq = req.warm_agent_seq.fetch_add(1, Ordering::Relaxed);
+    let instance_id = format!("loro-warm-{seq}");
+    let exited = Arc::new(AtomicBool::new(false));
+    let installed = {
+        let mut guard = req.slot.lock();
+        let still_preparing = !req.shutdown_token.is_cancelled()
+            && matches!(
+                &guard.state.phase,
+                SessionPhase::Preparing { generation: g, .. } if *g == req.generation
+            );
+        if still_preparing {
+            guard.warm = Some(WarmLoroAgent {
+                instance_id: instance_id.clone(),
+                fingerprint: req.fingerprint.to_string(),
+                mcp_selection_digest: req.mcp_selection_digest.to_string(),
+                cwd: req.cwd.to_path_buf(),
+                port: Arc::clone(&port),
+                active_generation: Arc::clone(&active_generation),
+                events_rx: Arc::new(tokio::sync::Mutex::new(ev_rx)),
+                exited,
+            });
+            guard
+                .native_watch_tx
+                .send_replace((guard.state.native_activity, false));
+            true
+        } else {
+            false
+        }
+    };
+    if !installed {
+        active_generation.store(0, Ordering::SeqCst);
+        terminate_port_blocking(
+            port,
+            "loro_runner.stale_spawn_terminate_join",
+            "loro_runner.stale_spawn_terminate",
+        )
+        .await;
+        return Err("agent preparation cancelled or superseded".to_string());
+    }
+
+    let requester_uid = {
+        let guard = req.slot.lock();
+        if guard.state.default_requester_user_id.is_empty() {
+            "local-host".to_string()
+        } else {
+            guard.state.default_requester_user_id.clone()
+        }
+    };
+    Ok(WarmAgentHandle {
+        agent_instance_id: instance_id,
+        adapter_id: req.fingerprint.to_string(),
+        mcp_selection_digest: req.mcp_selection_digest.to_string(),
+        owner_user_id: requester_uid,
+        advertises_session_activity: true,
+    })
 }

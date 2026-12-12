@@ -10,10 +10,12 @@ mod finalize_runner;
 pub mod github_poller;
 mod kernel_action_exec;
 pub mod lock;
+mod loro_cancel;
 mod loro_prompt_blocks;
 #[cfg(test)]
 mod loro_runner_tests;
 mod loro_session_runner;
+mod loro_workdir;
 pub mod machine_monitor;
 mod mcp_mounts;
 pub mod pr_poller_runner;
@@ -21,6 +23,7 @@ mod project_ops;
 pub mod pty;
 pub mod remote_sync_runner;
 mod roost_history;
+mod runtime_workdir;
 pub mod schedule_runner;
 mod session_history_sink;
 pub mod sorbet_bridge;
@@ -274,7 +277,10 @@ impl DaemonRuntime {
 
     pub fn with_data_dir(mut self, data_dir: PathBuf) -> Self {
         self.attachments.set_data_dir(data_dir.clone());
-        self.project_catalog_data_dir = Some(data_dir);
+        self.project_catalog_data_dir = Some(data_dir.clone());
+        if let Some(runner) = self.loro_runner.take() {
+            self.loro_runner = Some(runner.with_data_dir(Some(data_dir)));
+        }
         self
     }
 
@@ -291,7 +297,8 @@ impl DaemonRuntime {
             self.settling_timeout,
             self.permission_timeout,
             self.cancel_drain_timeout,
-        );
+        )
+        .with_data_dir(self.project_catalog_data_dir.clone());
         let roost_cb = Arc::clone(&self.roost_history);
         runner.set_roost_mutated_callback(Arc::new(move |ws, sid| {
             roost_cb.notify_external_change(ws, &SessionId(sid.to_string()));
@@ -1031,79 +1038,6 @@ impl DaemonRuntime {
         })
     }
 
-    async fn resolve_terminal_cwd(&self, session_id: &SessionId) -> PathBuf {
-        let handle_opt = self
-            .workspaces
-            .read()
-            .find_session_by_id(session_id)
-            .map(|(_, h)| h);
-        if let Some(handle) = handle_opt
-            && let Ok(Some(dir)) = handle.inspect_workdir().await
-        {
-            return dir;
-        }
-        self.deps.default_cwd.clone()
-    }
-
-    pub(crate) async fn resolve_automation_session_workdir(
-        &self,
-        workspace_id: &WorkspaceId,
-        session_id: &SessionId,
-    ) -> Option<PathBuf> {
-        if let Some(handle) = self.session_handle(workspace_id, session_id)
-            && let Ok(Some(dir)) = handle.inspect_workdir().await
-        {
-            return Some(dir);
-        }
-        if let Ok(Some(meta)) = self.deps.engine.read_session_meta(workspace_id, session_id)
-            && let Some(pid) = &meta.local_project_id
-            && let Ok(Some(proj)) = project_ops::get_session_project(&self.deps, workspace_id, pid)
-        {
-            return Some(proj.root_path);
-        }
-        Some(self.deps.default_cwd.clone())
-    }
-
-    pub(crate) async fn build_automation_session_snapshot(
-        &self,
-        workspace_id: &WorkspaceId,
-        session_id: &SessionId,
-        now_ms: i64,
-    ) -> Value {
-        if let Some(handle) = self.session_handle(workspace_id, session_id)
-            && let Ok((phase, live_out_of_turn)) = handle.inspect_status(now_ms.max(0) as u64).await
-        {
-            let (exec_state, phase_str) = match phase {
-                SessionPhase::Idle { .. } if live_out_of_turn => ("busy", "running"),
-                SessionPhase::Idle { .. } => ("idle", "idle"),
-                SessionPhase::Preparing { .. } => ("busy", "initializing"),
-                SessionPhase::Archived => ("idle", "archived"),
-                SessionPhase::Running(ref r) => {
-                    if r.pending_permissions.is_empty() {
-                        ("busy", "running")
-                    } else {
-                        ("busy", "waiting_permission")
-                    }
-                }
-                SessionPhase::Settling { .. } => ("busy", "settling"),
-            };
-            return json!({
-                "sessionId": session_id.0,
-                "workspaceId": workspace_id.0,
-                "executionState": exec_state,
-                "phase": phase_str,
-                "now": now_ms,
-            });
-        }
-        json!({
-            "sessionId": session_id.0,
-            "workspaceId": workspace_id.0,
-            "executionState": "idle",
-            "phase": "idle",
-            "now": now_ms,
-        })
-    }
-
     pub async fn execute_async(
         &self,
         caller: &VerifiedPrincipal,
@@ -1269,27 +1203,65 @@ impl DaemonRuntime {
             AppCommand::CancelSession {
                 workspace_id,
                 session_id,
+                turn_id,
+                subagent_task_id,
+                cancel_id,
                 pause_inbox,
             } => {
                 drop(self.resolve_session_dispatch_requester(caller).await?);
-                if let Some(handle) = self.session_handle(&workspace_id, &session_id) {
-                    handle.cancel(pause_inbox).await?;
-                } else {
-                    if let Some(runner) = &self.loro_runner {
-                        runner
-                            .cancel_session(&workspace_id, &session_id.0, pause_inbox)
-                            .await;
+                let outcome = if let Some(handle) = self.session_handle(&workspace_id, &session_id)
+                {
+                    let out = handle
+                        .cancel_targeted(
+                            turn_id.as_ref().map(|t| t.0.as_str()),
+                            subagent_task_id.as_deref(),
+                            cancel_id.as_deref(),
+                            pause_inbox,
+                        )
+                        .await?;
+                    if out.paused_inbox && self.deps.engine.is_connected() {
+                        self.deps
+                            .engine
+                            .set_message_queue_paused(&workspace_id, &session_id, true)
+                            .log_warn_if_err("runtime.pause_mq_on_cancel");
                     }
-                    self.deps
-                        .inbox
-                        .set_inbox_paused(&workspace_id, &session_id, pause_inbox)?;
-                }
-                if self.deps.engine.is_connected() {
-                    self.deps
-                        .engine
-                        .set_message_queue_paused(&workspace_id, &session_id, pause_inbox)
-                        .log_warn_if_err("runtime.pause_mq_on_cancel");
-                }
+                    out
+                } else if let Some(runner) = &self.loro_runner {
+                    runner
+                        .cancel_session_targeted(
+                            &workspace_id,
+                            &session_id.0,
+                            turn_id.as_ref().map(|t| t.0.as_str()),
+                            subagent_task_id.as_deref(),
+                            cancel_id.as_deref(),
+                            pause_inbox,
+                        )
+                        .await?
+                } else {
+                    if subagent_task_id.is_some() {
+                        return Err(PortError::new(
+                            PortErrorKind::Conflict,
+                            "The parent turn is no longer active.",
+                        ));
+                    }
+                    let paused_inbox = pause_inbox && turn_id.is_none();
+                    if paused_inbox {
+                        self.deps
+                            .inbox
+                            .set_inbox_paused(&workspace_id, &session_id, true)?;
+                        if self.deps.engine.is_connected() {
+                            self.deps
+                                .engine
+                                .set_message_queue_paused(&workspace_id, &session_id, true)
+                                .log_warn_if_err("runtime.pause_mq_on_cancel");
+                        }
+                    }
+                    loro_cancel::CancelOutcome {
+                        applied: false,
+                        paused_inbox,
+                    }
+                };
+                let _outcome = outcome;
                 Ok(AppResponse::SessionCancelled { session_id })
             }
             AppCommand::ReplyPermission {
@@ -1744,7 +1716,7 @@ impl DaemonRuntime {
                 cols,
                 rows,
             } => {
-                let cwd = self.resolve_terminal_cwd(&session_id).await;
+                let cwd = self.resolve_terminal_cwd(&session_id).await?;
                 let (shell_program, shell_args) = self.deps.shell_command.clone();
                 let env = (self.deps.terminal_env_builder)(&session_id.0);
                 let out = self.deps.pty.open_terminal(TerminalOpenSpec {

@@ -620,6 +620,9 @@ async fn control_cancel_preempts_backlog_coalesces_writes_and_isolates_sibling_f
             AppCommand::CancelSession {
                 workspace_id: ws.clone(),
                 session_id: healthy_sid.clone(),
+                turn_id: None,
+                subagent_task_id: None,
+                cancel_id: None,
                 pause_inbox: true,
             },
         )
@@ -920,6 +923,9 @@ async fn child_delegation_rejects_when_stopped_or_over_depth_and_delivers_receip
             AppCommand::CancelSession {
                 workspace_id: ws.clone(),
                 session_id: parent_sid.clone(),
+                turn_id: None,
+                subagent_task_id: None,
+                cancel_id: None,
                 pause_inbox: true,
             },
         )
@@ -1801,6 +1807,8 @@ async fn stuck_workspace_supervisor_shutdown_respects_budget_and_closes_sibling(
 mod e2ee_sorbet;
 #[path = "assumptions/inv_fix_2.rs"]
 mod inv_fix_2;
+#[path = "assumptions/loro_worktree_terminal.rs"]
+mod loro_worktree_terminal;
 #[path = "assumptions/schedulers.rs"]
 mod schedulers;
 #[path = "assumptions/session_orchestration.rs"]

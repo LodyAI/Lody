@@ -6,10 +6,11 @@ use lody_kernel::{
     NativeSessionActivity, PresencePublishReason, QueuePromotionAllocator, SessionPhase,
     SessionState, StartupProcessingRecoveryAction, StartupProcessingRecoveryInput, SteerOutcome,
     TurnOutcome, TurnSourceKind, TurnTerminalReason, WarmAgentHandle,
-    allows_stale_acp_pre_event_retry, classify_turn_failure,
-    deterministic_delegation_receipt_batch_id, deterministic_delegation_receipt_id,
-    effective_permission_timeout_ms, is_visible_acp_update, plan_delegated_receipt,
-    plan_finalization, plan_startup_processing_recovery, step,
+    allows_stale_acp_pre_event_retry, cancel_id_to_marker, canonical_cancel_marker,
+    classify_turn_failure, deterministic_delegation_receipt_batch_id,
+    deterministic_delegation_receipt_id, effective_permission_timeout_ms, is_visible_acp_update,
+    plan_delegated_receipt, plan_finalization, plan_startup_processing_recovery, step,
+    turn_id_matches_target,
 };
 
 fn human_turn(id: &str, prompt: &str) -> FrozenTurnInvocation {
@@ -181,6 +182,7 @@ fn mutual_exclusion_pause_blocks_pre_queued_turns_and_automation_yields_to_human
     let (s4, cancel_actions) = step(
         s3,
         KernelEvent::CancelRequested {
+            target_turn_id: None,
             pause_inbox: true,
             marker: None,
         },
@@ -1104,6 +1106,7 @@ fn policy_and_kernel_step_enforce_retry_exclusions_perm_timeout_and_out_of_turn_
     let (s, cancel_actions) = step(
         s,
         KernelEvent::CancelRequested {
+            target_turn_id: None,
             pause_inbox: true,
             marker: None,
         },
@@ -1263,6 +1266,7 @@ fn l06_finish_running_retires_in_flight_steer_across_prompt_finish_drain_timeout
         let (s, _) = step(
             s,
             KernelEvent::CancelRequested {
+                target_turn_id: None,
                 pause_inbox: false,
                 marker: None,
             },
@@ -1319,4 +1323,133 @@ fn l06_finish_running_retires_in_flight_steer_across_prompt_finish_drain_timeout
         );
         assert!(s_fail.inbox.retired_turn_ids.contains("t_steer_disc_fail"));
     }
+}
+
+#[test]
+fn d04_kernel_cancel_validates_target_turn_id_dedups_markers_and_guards_pause_inbox() {
+    assert!(turn_id_matches_target("turn_b", "turn_b"));
+    assert!(turn_id_matches_target("turn_b", "assistant-turn_b"));
+    assert!(turn_id_matches_target("turn_b", "assistant:turn_b"));
+    assert!(!turn_id_matches_target("turn_b", "turn_a"));
+    assert!(!turn_id_matches_target("turn_b", "assistant-turn_a"));
+    assert!(!turn_id_matches_target("turn_b", "assistant:"));
+    assert_eq!(
+        canonical_cancel_marker("  cancel-request:c1 "),
+        Some("cancel-request:c1".to_string())
+    );
+    assert_eq!(
+        cancel_id_to_marker("c1"),
+        Some("cancel-request:c1".to_string())
+    );
+    assert_eq!(
+        cancel_id_to_marker("cancel-request:c1"),
+        Some("cancel-request:c1".to_string())
+    );
+
+    let s = SessionState::new("s_d04", false, 0);
+    let (s1, _) = step(
+        s,
+        KernelEvent::SubmitInput {
+            invocation: human_turn("turn_b", "run B"),
+        },
+    );
+    let (s2, _) = step(
+        s1,
+        KernelEvent::AgentPrepared {
+            generation: Generation(1),
+            agent: agent_handle("a1"),
+        },
+    );
+    assert!(matches!(
+        s2.phase,
+        SessionPhase::Running(ref running) if running.invocation.turn_id == "turn_b"
+    ));
+
+    // Stale target turnId must be rejected without interrupting turn_b, pausing inbox, or burning marker.
+    let (s3, stale_actions) = step(
+        s2,
+        KernelEvent::CancelRequested {
+            target_turn_id: Some("turn_a".to_string()),
+            pause_inbox: true,
+            marker: Some("cancel-request:c-stale".to_string()),
+        },
+    );
+    assert!(stale_actions.is_empty());
+    assert!(matches!(
+        s3.phase,
+        SessionPhase::Running(ref running) if running.invocation.turn_id == "turn_b"
+    ));
+    assert!(!s3.inbox.paused);
+
+    // Matching assistant-prefixed target turnId interrupts without forcing pause_inbox when false.
+    let (s4, match_actions) = step(
+        s3,
+        KernelEvent::CancelRequested {
+            target_turn_id: Some("assistant:turn_b".to_string()),
+            pause_inbox: false,
+            marker: Some("cancel-request:c2".to_string()),
+        },
+    );
+    assert!(
+        match_actions
+            .iter()
+            .any(|a| matches!(a, KernelAction::InterruptAgent { .. }))
+    );
+    assert!(!s4.inbox.paused);
+
+    // Finish settling turn_b so a fresh turn_c can run, then replay duplicate marker c2 -> ignored.
+    let (s5, _) = step(
+        s4,
+        KernelEvent::AgentPromptFinished {
+            generation: Generation(1),
+        },
+    );
+    let (s6, _) = step(
+        s5,
+        KernelEvent::SettlingCompleted {
+            generation: Generation(1),
+        },
+    );
+    let (s7, _) = step(
+        s6,
+        KernelEvent::SubmitInput {
+            invocation: human_turn("turn_c", "run C"),
+        },
+    );
+    assert!(
+        matches!(
+            s7.phase,
+            SessionPhase::Preparing { ref invocation, .. } if invocation.turn_id == "turn_c"
+        ) || matches!(
+            s7.phase,
+            SessionPhase::Running(ref running) if running.invocation.turn_id == "turn_c"
+        )
+    );
+    let (s8, dup_actions) = step(
+        s7,
+        KernelEvent::CancelRequested {
+            target_turn_id: None,
+            pause_inbox: true,
+            marker: Some("cancel-request:c2".to_string()),
+        },
+    );
+    assert!(dup_actions.is_empty());
+    assert!(!s8.inbox.paused);
+
+    // Valid omitted target_turn_id with fresh request cancels turn_c and pauses inbox.
+    let (s9, untargeted_actions) = step(
+        s8,
+        KernelEvent::CancelRequested {
+            target_turn_id: None,
+            pause_inbox: true,
+            marker: None,
+        },
+    );
+    assert!(
+        untargeted_actions
+            .iter()
+            .any(|a| matches!(a, KernelAction::InterruptAgent { .. }))
+    );
+    assert!(s9.inbox.paused);
+    let _ = s9;
 }

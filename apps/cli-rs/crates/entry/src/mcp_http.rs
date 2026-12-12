@@ -772,6 +772,9 @@ async fn execute_tool_call(
             let cmd = AppCommand::CancelSession {
                 workspace_id: ctx.workspace_id.clone(),
                 session_id: SessionId(target_sid.to_string()),
+                turn_id: None,
+                subagent_task_id: None,
+                cancel_id: None,
                 pause_inbox: false,
             };
             match tokio::task::spawn_blocking(move || service.execute(&caller, cmd)).await {
