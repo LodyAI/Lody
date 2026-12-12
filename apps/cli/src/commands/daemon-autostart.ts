@@ -110,7 +110,7 @@ export async function registerDaemonAutostart(options: {
     const file = path.join(directory, `${name}.service`);
     await publishOwnedFile(
       file,
-      `[Unit]\nDescription=Lody managed daemon\n[Service]\nType=simple\nExecStart=${unit(service)} daemon-runner\nEnvironment=${unit(`LODY_DATA_DIR=${dataDir}`)}\nRestart=on-failure\nRestartSec=10\n[Install]\nWantedBy=${system ? 'multi-user.target' : 'default.target'}\n`
+      `[Unit]\nDescription=Lody managed daemon\n[Service]\nType=simple\n${system ? 'User=root\n' : ''}ExecStart=${unit(service)} daemon-runner\nEnvironment=${unit(`LODY_DATA_DIR=${dataDir}`)}\nRestart=on-failure\nRestartSec=10\n[Install]\nWantedBy=${system ? 'multi-user.target' : 'default.target'}\n`
     );
     await run('systemctl', [...flags, 'daemon-reload']);
     await run('systemctl', [...flags, 'enable', `${name}.service`]);

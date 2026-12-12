@@ -413,6 +413,45 @@ describe('registerDaemonAutostart', () => {
     expect(await fsp.readFile(file, 'utf8')).toBe('user-owned configuration');
   });
 
+  it('registers root boot services with an explicit account so systemd initializes the login environment', async () => {
+    const options = await autostartFixture();
+    const directory = path.join(options.home, 'system-units');
+    const uid = Object.getOwnPropertyDescriptor(process, 'getuid');
+    Object.defineProperty(process, 'getuid', { configurable: true, value: () => 0 });
+    const commands: string[][] = [];
+    try {
+      const registration = {
+        service: options.service,
+        dataDir: options.dataDir,
+        platform: 'linux' as const,
+        systemdDirectory: directory,
+        run: async (command: string, args: readonly string[]) => {
+          commands.push([command, ...args]);
+        },
+      };
+      const result = await registerDaemonAutostart(registration);
+      const [name] = await fsp.readdir(directory);
+      const file = path.join(directory, name ?? '');
+      const installed = await fsp.readFile(file, 'utf8');
+      expect(installed.split('\n')).toContain('User=root');
+      expect(installed.split('\n')).toContain('WantedBy=multi-user.target');
+      expect(result).toContain('Boot autostart registered');
+      expect(commands).toEqual([
+        ['systemctl', 'show', '--property=Version', '--value'],
+        ['systemctl', 'daemon-reload'],
+        ['systemctl', 'enable', name],
+      ]);
+      await registerDaemonAutostart(registration);
+      expect(await fsp.readFile(file, 'utf8')).toBe(installed);
+      await fsp.writeFile(file, installed.replace('User=root', 'User=custom'));
+      await expect(registerDaemonAutostart(registration)).rejects.toThrow(/preserved/);
+      expect(await fsp.readFile(file, 'utf8')).toContain('User=custom');
+    } finally {
+      if (uid) Object.defineProperty(process, 'getuid', uid);
+      else Reflect.deleteProperty(process, 'getuid');
+    }
+  });
+
   it('enables a user Linux unit without starting it, preserves percent/space paths, and leaves unavailable managers recoverable', async () => {
     const options = await autostartFixture();
     options.dataDir += '%profile';
@@ -426,7 +465,9 @@ describe('registerDaemonAutostart', () => {
     });
     const directory = path.join(options.home, '.config', 'systemd', 'user');
     const [name] = await fsp.readdir(directory);
-    expect(await fsp.readFile(path.join(directory, name ?? ''), 'utf8')).toContain('%%profile');
+    const installed = await fsp.readFile(path.join(directory, name ?? ''), 'utf8');
+    expect(installed).toContain('%%profile');
+    expect(installed.split('\n')).not.toContain('User=root');
     expect(commands).toEqual([
       ['systemctl', '--user', 'show', '--property=Version', '--value'],
       ['systemctl', '--user', 'daemon-reload'],
