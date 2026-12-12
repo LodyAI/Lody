@@ -27,8 +27,12 @@ Android, any browser, and a CLI you can run on a remote server.
 
 Run this on a server:
 
-```bash
-npx lody daemon start
+```bash tab="macOS / Linux"
+curl -fsSL 'https://api.lody.ai/install.sh' | sh -s -- --channel 'stable'
+```
+
+```powershell tab="Windows (PowerShell)"
+& ([scriptblock]::Create((irm 'https://api.lody.ai/install.ps1'))) -Channel 'stable'
 ```
 
 ## Start from the Desktop App
@@ -44,14 +48,59 @@ npx lody daemon start
 
 ## Start from the CLI
 
-### Prerequisites
+### Install with the official installer (recommended)
 
-- Node.js 22.23.4+ (22.x), 24.22.1+ (24.x), or 26.12.1+ (26.x), with Node-API 10+
+```bash tab="macOS / Linux"
+curl -fsSL 'https://api.lody.ai/install.sh' | sh -s -- --channel 'stable'
+```
 
-### Start
+```powershell tab="Windows (PowerShell)"
+& ([scriptblock]::Create((irm 'https://api.lody.ai/install.ps1'))) -Channel 'stable'
+```
 
-```bash tab="Daemon (recommended)"
-npx lody daemon start
+The machine does not need Node.js. The installer:
+
+- downloads the Lody runtime for this OS and CPU, with Node.js included, and checks its SHA-256
+  before running it;
+- installs the `lody` command in `~/.local/bin` and adds that directory to your PATH (open a new
+  terminal to use it);
+- signs the machine in and starts the [daemon](/docs/cli#daemon-mode) in the background;
+- registers the daemon to start at login (launchd on macOS, a systemd user service on Linux, a
+  scheduled task on Windows). On a headless Linux server, keep it running after you log out with
+  `loginctl enable-linger`.
+
+If the machine is not signed in, the installer starts the device code flow: it opens the sign-in
+page in your browser, or prints the link on a headless machine so you can open it on any device.
+This is how you connect a remote machine — run it over SSH on a server, cloud VM, or another
+workstation and that machine shows up in your workspace.
+
+<Callout type="idea" title="Connect a server without signing in on it">
+  In the app, open the machine menu and choose **Add machine**, then **Command line**. Lody gives
+  you the same installer command with a one-time pairing token (`--auth`), so the server connects to
+  your workspace without an interactive login. The token expires if it is not used.
+</Callout>
+
+Installer options (PowerShell uses `-Channel`, `-Auth`, `-Replace`, `-NoStart`, `-NoModifyPath`):
+
+| Option                              | Effect                                                              |
+| ----------------------------------- | ------------------------------------------------------------------- |
+| `--channel <stable\|next\|nightly>` | Release channel to install. Defaults to `stable`.                   |
+| `--auth <token>`                    | Connect with a pairing token from **Add machine** or a CLI token.   |
+| `--replace`                         | Stop a Lody that is already running here without asking first.      |
+| `--no-start`                        | Only install; do not sign in, start, or register autostart.         |
+| `--no-modify-path`                  | Install the `lody` command without changing PATH or shell profiles. |
+
+On macOS and Linux, the machine owner can update an installed daemon from the Lody app, or run
+[`lody upgrade`](/docs/cli#upgrading-the-cli) on the machine. On Windows, rerun the installer to update.
+
+### Alternative: npm or npx
+
+The CLI is also published to npm. This needs Node.js 22.23.4+ (22.x), 24.22.1+ (24.x), or 26.12.1+
+(26.x), with Node-API 10+.
+
+```bash tab="Daemon"
+npm install -g lody
+lody daemon start
 ```
 
 ```bash tab="Foreground"
@@ -59,16 +108,14 @@ npx lody login
 npx lody start
 ```
 
-`npx lody daemon start` first checks that it can reach Lody and that this machine is signed in. If it
-is not, it starts the device code flow right there: it opens the sign-in page in your browser (on a
-headless machine it prints the link instead) and waits until you finish, then goes into the
-background. This is also how you connect a remote machine — run it over SSH on a server, cloud VM, or
-another workstation and that machine shows up in your workspace.
+A global npm install is only updated when you run `lody upgrade` on that machine, and Lody cannot
+update a CLI started with `npx` at all. Use `npx` for one-off runs; for a machine that should stay
+connected, use the installer.
 
 The daemon brings the CLI back if it exits unexpectedly. If you cannot reach a browser at all, start
-it directly with `npx lody daemon start --auth <cli_token>`. You can view and generate a `cli_token`
-in the desktop app under **Settings** -> **Account** -> **CLI Token**. `npx lody login` remains
-available if you prefer to sign in as a separate step.
+it with `lody daemon start --auth <cli_token>`. You can view and generate a `cli_token` in the
+desktop app under **Settings** -> **Account** -> **CLI Token**. `lody login` remains available if you
+prefer to sign in as a separate step.
 
 <Callout title="Using the desktop app purely as a remote control">
 The desktop app starts its bundled local CLI by default so it can run agents on this computer. If
@@ -94,7 +141,7 @@ Use the button in the top-right corner of **Projects**. Pick the machine you wan
 its directories so you can choose one as the project root.
 </Tab>
 <Tab value="CLI">
-Run `npx lody project add <path>`, where `<path>` is the project root directory.
+Run `lody project add <path>`, where `<path>` is the project root directory.
 </Tab>
 </Tabs>
 

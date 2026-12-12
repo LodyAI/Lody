@@ -12,7 +12,7 @@ Translation: current
 页面会转而推荐用户刚刚装好的这个手机 App，而且无论点什么都无法把东西装
 到真正需要它的机器上。现在这张卡变成了「连接机器」引导，围绕手机唯一能
 递给另一台设备的两样东西构建：CLI 路径是可复制的
-`npx lody daemon start` 命令胶囊；命令和本地化下载链接都可以通过「发送到
+官方安装脚本命令胶囊；命令和本地化下载链接都可以通过「发送到
 电脑」系统分享面板（AirDrop / 信息 / 邮件）递过去，剪贴板复制作为通用
 兜底。手机本身不再打开下载页。底部三步预览（机器出现 → 添加项目文件夹 →
 选 Agent）完成闭环。有意取舍：所有新文案字段都是可选的、带中文兜底，因此
@@ -51,8 +51,9 @@ Translation: current
 传输任何东西——它只能*展示*用户自己带过去的内容。因此两张卡都把制品以
 可敲字的 mono 胶囊作为主体：
 
-- **命令卡**——大字号 mono 胶囊展示 `npx lody daemon start`。走到机器前
-  照敲是基准路径（22 个字符，好记）；点胶囊复制（覆盖贴进 Termius/Blink
+- **命令卡**——大字号 mono 胶囊展示 `buildDaemonInstallCommands`
+  （`src/lib/daemon-installation.ts`）给出的官方安装脚本命令。它取代了最初的
+  `npx lody daemon start`，因为 npx 运行无法远程更新，还需要系统 Node.js；点胶囊复制（覆盖贴进 Termius/Blink
   这类手机 SSH 客户端的场景），胶囊右缘挂一个纯图标的分享按钮，把
   「命令 + 链接」打包在一个 `text` 字段里发出。
 - **桌面卡**——分享面板就是交互本身：一个全宽带文案的「发送到电脑」
@@ -74,7 +75,7 @@ Translation: current
 ### 命令是主路径，桌面端是次路径
 
 文档和 CLI 自己的预检（`apps/cli/src/commands/daemon-auth-preflight.ts`）
-对真实旅程的描述一致：`npx lody daemon start` 校验凭据、在可见终端里发起
+对真实旅程的描述一致：安装脚本执行的 `daemon install --start` 校验凭据、在可见终端里发起
 设备授权、打开或打印登录链接并等待——所以没有浏览器的远程服务器打印出的
 链接，可以直接在显示着引导的这台手机上打开，而手机端本身已经登录。桌面端
 只在自己的电脑上才是更友好的路径。排序由此而来：命令卡在前，因为它覆盖
@@ -95,7 +96,7 @@ Translation: current
 
 `tests/mobile-home-onboarding.test.tsx` 在 jsdom 中渲染组件并断言可观察
 行为：命令胶囊通过桩化的 `navigator.clipboard` 复制
-`npx lody daemon start` 并切换到已复制标签；整个引导不渲染任何外跳
+安装脚本命令并切换到已复制标签；整个引导不渲染任何外跳
 `<a href>`（手机端不链接出去）；命令覆盖值原样渲染；桩化
 `navigator.share` 后两个分享按钮发出正确的载荷（命令路径的 `text` 含命令
 与链接，桌面路径为 `{ url }`）；URL 胶囊显示去 scheme 的短链但复制完整的

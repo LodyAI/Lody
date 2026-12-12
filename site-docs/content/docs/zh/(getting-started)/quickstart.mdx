@@ -26,8 +26,12 @@ Lody 全面支持了所有平台浏览器访问和客户端应用，包括 macOS
 
 在服务器上运行：
 
-```bash
-npx lody daemon start
+```bash tab="macOS / Linux"
+curl -fsSL 'https://api.lody.ai/install.sh' | sh -s -- --channel 'stable'
+```
+
+```powershell tab="Windows（PowerShell）"
+& ([scriptblock]::Create((irm 'https://api.lody.ai/install.ps1'))) -Channel 'stable'
 ```
 
 ## 桌面端方式启动
@@ -42,14 +46,50 @@ npx lody daemon start
 
 ## CLI 方式启动
 
-### 前置条件
+### 使用官方安装脚本（推荐）
 
-- Node.js 22.23.4+（22.x）、24.22.1+（24.x）或 26.12.1+（26.x），且支持 Node-API 10+
+```bash tab="macOS / Linux"
+curl -fsSL 'https://api.lody.ai/install.sh' | sh -s -- --channel 'stable'
+```
 
-### 启动
+```powershell tab="Windows（PowerShell）"
+& ([scriptblock]::Create((irm 'https://api.lody.ai/install.ps1'))) -Channel 'stable'
+```
 
-```bash tab="守护进程（推荐）"
-npx lody daemon start
+机器上不需要预装 Node.js。安装脚本会：
+
+- 下载适合当前系统和 CPU 的 Lody 运行时（已包含 Node.js），运行前先校验 SHA-256；
+- 把 `lody` 命令装到 `~/.local/bin`，并把这个目录加入 PATH（新开一个终端即可使用）；
+- 登录这台机器，并在后台启动 [daemon](/zh/docs/cli#daemon-%E6%A8%A1%E5%BC%8F)；
+- 把 daemon 注册为登录自启（macOS 用 launchd，Linux 用 systemd 用户服务，Windows 用计划任务）。在
+  headless 的 Linux 服务器上，执行 `loginctl enable-linger` 可以让它在你退出登录后继续运行。
+
+如果这台机器还没登录，安装脚本会走 device code 流程：在浏览器中打开登录页面，headless 环境则打印登录链接，你可以在任意设备上打开。接入远端机器也是这一条命令——通过 SSH 在服务器、云主机或另一台电脑上执行，那台机器就会出现在你的工作区里。
+
+<Callout type="idea" title="不在服务器上登录也能接入">
+在 App 中打开机器菜单，选择 **添加机器** -> **命令行**。Lody 会给出带一次性配对令牌（`--auth`）的同一条安装命令，服务器无需交互式登录即可接入你的工作区。令牌在一段时间内未使用会过期。
+</Callout>
+
+安装脚本选项（PowerShell 中对应 `-Channel`、`-Auth`、`-Replace`、`-NoStart`、`-NoModifyPath`）：
+
+| 选项                                | 作用                                                |
+| ----------------------------------- | --------------------------------------------------- |
+| `--channel <stable\|next\|nightly>` | 要安装的发布渠道，默认 `stable`。                   |
+| `--auth <token>`                    | 用 **添加机器** 给出的配对令牌或 CLI Token 接入。   |
+| `--replace`                         | 不询问，直接停止这台机器上已在运行的 Lody。         |
+| `--no-start`                        | 只安装，不登录、不启动，也不注册自启。              |
+| `--no-modify-path`                  | 安装 `lody` 命令，但不修改 PATH 和 shell 配置文件。 |
+
+在 macOS 和 Linux 上，机器所有者可以在 Lody App 里远程更新已安装的 daemon，也可以在机器上运行
+[`lody upgrade`](/zh/docs/cli#%E5%8D%87%E7%BA%A7-cli)。Windows 上请重新运行安装脚本来更新。
+
+### 其他方式：npm 或 npx
+
+CLI 也发布在 npm 上。这种方式需要 Node.js 22.23.4+（22.x）、24.22.1+（24.x）或 26.12.1+（26.x），且支持 Node-API 10+。
+
+```bash tab="守护进程"
+npm install -g lody
+lody daemon start
 ```
 
 ```bash tab="前台运行"
@@ -57,9 +97,9 @@ npx lody login
 npx lody start
 ```
 
-`npx lody daemon start` 会先检查能否连上 Lody、以及这台机器是否已登录。如果没有登录，它会直接走 device code 流程：在浏览器中打开登录页面（headless 环境则打印登录链接），等你完成登录后再进入后台运行。接入远端机器也是这一条命令——通过 SSH 在服务器、云主机或另一台电脑上执行，那台机器就会出现在你的工作区里。
+npm 全局安装只有在你于那台机器上运行 `lody upgrade` 时才会更新，用 `npx` 启动的 CLI 则完全无法由 Lody 更新。`npx` 适合临时运行一次；需要长期在线的机器请使用安装脚本。
 
-守护进程会在 CLI 异常退出后自动恢复。如果你完全不方便访问浏览器，可以使用 `npx lody daemon start --auth <cli_token>` 直接启动，`cli_token` 可以在桌面端的 **设置** -> **账户** -> **CLI Token** 中查看和生成。如果你更习惯把登录作为单独一步，`npx lody login` 依然可用。
+守护进程会在 CLI 异常退出后自动恢复。如果你完全不方便访问浏览器，可以使用 `lody daemon start --auth <cli_token>` 直接启动，`cli_token` 可以在桌面端的 **设置** -> **账户** -> **CLI Token** 中查看和生成。如果你更习惯把登录作为单独一步，`lody login` 依然可用。
 
 <Callout title="将桌面端作为纯远程控制端">
 桌面端默认会启动内置的本地 CLI，以便在当前电脑运行 Agent。如果你只想控制其他机器上的 Agent，可以
@@ -81,7 +121,7 @@ npx lody start
 你可以在移动端的 **项目** 中右上角的按钮添加本地项目，选择对应的机器后，Lody 将展示所有的目录，你可以选择一个目录作为项目的根目录。
 </Tab>
 <Tab value="CLI">
-你可以在 CLI 中使用 `npx lody project add <path>` 命令添加本地项目，`<path>` 是项目的根目录。
+你可以在 CLI 中使用 `lody project add <path>` 命令添加本地项目，`<path>` 是项目的根目录。
 </Tab>
 </Tabs>
 

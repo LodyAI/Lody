@@ -48,6 +48,7 @@ import type { IconType } from 'react-icons';
 import { isIOSRuntimeEnvironment } from '@/lib/native-platform';
 import { writeTextToClipboard } from '@/lib/clipboard';
 import { getDownloadPageUrl } from '@/lib/lody-urls';
+import { buildDaemonInstallCommands } from '@/lib/daemon-installation';
 import { observeResizeOnAnimationFrame } from '@/lib/resize-observer';
 import { cn } from '@/lib/utils';
 import { withClassName } from '@/lib/stylex';
@@ -3662,7 +3663,7 @@ function ChatsFlatView({
    + no conversations). The mobile app is a thin client over the user's own
    machines, so the only thing standing between a new user and their first
    task is getting ONE machine connected. The guide offers the two real
-   paths — the `lody daemon start` one-liner on any machine (including a
+   paths — the official installer one-liner on any machine (including a
    headless server reached over SSH, whose printed sign-in link can be
    opened right on this phone) and the desktop app on their computer —
    then previews what happens once a machine comes online.
@@ -3685,7 +3686,7 @@ export function MobileHomeOnboarding({
   /** Encrypted workspaces route directly to E2EE machine pairing instead of the ordinary CLI installer. */
   onConnectMachine?: () => void;
 }) {
-  const command = labels.command ?? 'npx lody daemon start';
+  const command = labels.command ?? buildDaemonInstallCommands().command;
   const copyLabel = labels.copyCommandLabel ?? '复制命令';
   const linkUrl = downloadUrl ?? getDownloadPageUrl(undefined);
   /* The pill displays the URL without its scheme — `lody.ai/download` is

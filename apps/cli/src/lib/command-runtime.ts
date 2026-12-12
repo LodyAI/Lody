@@ -121,7 +121,7 @@ export { getAliveDocMeta, hasAliveDoc, listAliveRoomIds } from '@/lib/loro/repo-
 const DEFAULT_LOCAL_CONTROL_TIMEOUT_MS = 30_000;
 const DAEMON_HEALTH_PROBE_TIMEOUT_MS = 2_000;
 export const DAEMON_NOT_RUNNING_MESSAGE =
-  'Local CLI daemon is not running. Run `npx lody start` first.';
+  'Local CLI daemon is not running. Run `lody daemon start` first.';
 export const DAEMON_BUSY_MESSAGE =
   'Local CLI daemon did not answer in time. It may be busy; retry the request and reuse the same operationId when present.';
 export const WORKSPACE_SYNC_UNAVAILABLE_MESSAGE =
