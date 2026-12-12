@@ -56,6 +56,13 @@ pub trait AgentSessionHandle: Send + Sync {
     /// Requests cancellation of the currently active turn.
     fn cancel_turn(&self) -> PortResult<()>;
 
+    /// Requests cancellation of a single subagent task or V2 child session.
+    fn cancel_subagent(&self, _task_id: &str) -> PortResult<()> {
+        Err(lody_ports::PortError::capability_unavailable(
+            "subagentCancel",
+        ))
+    }
+
     /// Terminates the underlying agent process and cleans up its process group.
     fn terminate(&self) -> PortResult<()>;
 }
@@ -91,6 +98,10 @@ impl AgentSessionHandle for StdioAcpSession {
 
     fn cancel_turn(&self) -> PortResult<()> {
         <Self as AcpSessionPort>::cancel_turn(self)
+    }
+
+    fn cancel_subagent(&self, task_id: &str) -> PortResult<()> {
+        <Self as AcpSessionPort>::cancel_subagent(self, task_id)
     }
 
     fn terminate(&self) -> PortResult<()> {

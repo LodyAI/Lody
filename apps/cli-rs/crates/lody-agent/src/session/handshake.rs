@@ -39,6 +39,7 @@ pub struct NegotiatedAcpCapabilities {
     pub advertises_session_activity: bool,
     pub steer_capability: Option<AcknowledgedSteerCapability>,
     pub archive_mode: Option<AcpSessionArchiveMode>,
+    pub subagents_cancel: bool,
     pub raw_init_result: Value,
 }
 
@@ -196,6 +197,7 @@ pub fn extract_negotiated_capabilities(
             advertises_session_activity: true,
             steer_capability: lody_ext.acknowledged_steer,
             archive_mode: lody_ext.archive_mode,
+            subagents_cancel: lody_ext.subagents_cancel,
             raw_init_result: init_res.clone(),
         };
     }
@@ -253,6 +255,7 @@ pub fn extract_negotiated_capabilities(
         advertises_session_activity: lody_ext.session_activity,
         steer_capability: lody_ext.acknowledged_steer,
         archive_mode: lody_ext.archive_mode,
+        subagents_cancel: lody_ext.subagents_cancel,
         raw_init_result: init_res.clone(),
     }
 }

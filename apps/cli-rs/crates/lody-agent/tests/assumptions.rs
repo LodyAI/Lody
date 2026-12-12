@@ -1693,3 +1693,179 @@ fn offline_local_cli_binaries_version_and_launch_resolve_smoke() {
         }
     }
 }
+
+#[test]
+fn d04_subagent_cancel_routes_v2_child_or_v1_extension_without_cancelling_parent() {
+    use lody_ports::PortErrorKind;
+
+    let temp = tempfile::tempdir().unwrap();
+
+    // Case A: V2 ACP routes child sessionId via `session/cancel` without touching root session.
+    let v2_script = temp.path().join("mock_v2_subagent_cancel.mjs");
+    let v2_log = temp.path().join("v2_cancel_calls.jsonl");
+    let v2_code = format!(
+        r#"
+import fs from 'node:fs';
+import readline from 'node:readline';
+
+const logPath = {log_path};
+const rl = readline.createInterface({{ input: process.stdin, crlfDelay: Infinity }});
+function send(obj) {{ process.stdout.write(JSON.stringify(obj) + '\n'); }}
+function logCall(obj) {{ fs.appendFileSync(logPath, JSON.stringify(obj) + '\n'); }}
+
+rl.on('line', (line) => {{
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {{
+    send({{ jsonrpc: '2.0', id: msg.id, result: {{ protocolVersion: 2, info: {{ name: 'mock-v2-sub', version: '2.0.0' }}, capabilities: {{ session: {{}} }} }} }});
+    return;
+  }}
+  if (msg.method === 'session/new') {{
+    send({{ jsonrpc: '2.0', id: msg.id, result: {{ sessionId: 'v2-root' }} }});
+    return;
+  }}
+  if (msg.method === 'session/prompt') {{
+    send({{ jsonrpc: '2.0', id: msg.id, result: {{ messageId: 'u-1' }} }});
+    send({{ jsonrpc: '2.0', method: 'session/update', params: {{ sessionId: 'v2-child-1', update: {{ sessionUpdate: 'state_update', state: 'running' }} }} }});
+    send({{ jsonrpc: '2.0', method: 'session/update', params: {{ sessionId: 'v2-root', update: {{ sessionUpdate: 'agent_message_chunk', content: {{ type: 'text', text: 'child-ready' }} }} }} }});
+    return;
+  }}
+  if (msg.method === 'session/cancel') {{
+    logCall({{ method: 'session/cancel', sessionId: msg.params?.sessionId ?? null }});
+    if (msg.params?.sessionId === 'v2-root') {{
+      send({{ jsonrpc: '2.0', method: 'session/update', params: {{ sessionId: 'v2-root', update: {{ sessionUpdate: 'state_update', state: 'idle', stopReason: 'cancelled' }} }} }});
+    }}
+    return;
+  }}
+}});
+"#,
+        log_path = serde_json::to_string(&v2_log.to_string_lossy().to_string()).unwrap()
+    );
+    fs::write(&v2_script, v2_code).unwrap();
+
+    struct NoopSink(std::sync::mpsc::Sender<AcpInboundEvent>);
+    impl AcpEventSink for NoopSink {
+        fn on_acp_event(&self, event: AcpInboundEvent) {
+            let _ = self.0.send(event);
+        }
+    }
+    let (v2_tx, v2_rx) = std::sync::mpsc::channel();
+    let adapter = StdioAcpLauncher::new(2);
+    let v2_sess = adapter
+        .launch_session(
+            &AcpSpawnSpec {
+                adapter_id: "mock-v2-sub".to_string(),
+                command: PathBuf::from("node"),
+                args: vec![v2_script.to_string_lossy().into_owned()],
+                cwd: temp.path().to_path_buf(),
+                env: BTreeMap::new(),
+                mcp_mounts: Vec::new(),
+                resume_session_id: None,
+            },
+            Arc::new(NoopSink(v2_tx)),
+        )
+        .expect("spawn v2 subagent mock");
+    v2_sess.send_prompt("run parent").expect("send prompt");
+    let mut ready = false;
+    while let Ok(ev) = v2_rx.recv_timeout(Duration::from_secs(5)) {
+        if matches!(ev, AcpInboundEvent::MessageChunk { ref text } if text == "child-ready") {
+            ready = true;
+            break;
+        }
+    }
+    assert!(ready, "v2 mock child session update must be processed");
+    v2_sess
+        .cancel_subagent("v2-child-1")
+        .expect("cancel tracked v2 child session");
+    let unknown_err = v2_sess
+        .cancel_subagent("unknown-child")
+        .expect_err("untracked v2 child without extension must fail without cancelling parent");
+    assert_eq!(unknown_err.kind, PortErrorKind::CapabilityUnavailable);
+    v2_sess.terminate().expect("terminate v2 mock");
+
+    let recorded_v2 = fs::read_to_string(&v2_log).expect("read v2 cancel log");
+    let v2_calls: Vec<serde_json::Value> = recorded_v2
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(v2_calls.len(), 1);
+    assert_eq!(v2_calls[0]["sessionId"], "v2-child-1");
+
+    // Case B: V1 ACP with `ai.lody/subagents: { version: 1, cancel: true }` calls `_lody/subagents/cancel`.
+    let v1_script = temp.path().join("mock_v1_subagent_cancel.mjs");
+    let v1_log = temp.path().join("v1_cancel_calls.jsonl");
+    let v1_code = format!(
+        r#"
+import fs from 'node:fs';
+import readline from 'node:readline';
+
+const logPath = {log_path};
+const rl = readline.createInterface({{ input: process.stdin, crlfDelay: Infinity }});
+function send(obj) {{ process.stdout.write(JSON.stringify(obj) + '\n'); }}
+function logCall(obj) {{ fs.appendFileSync(logPath, JSON.stringify(obj) + '\n'); }}
+
+rl.on('line', (line) => {{
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {{
+    send({{
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {{
+        protocolVersion: 1,
+        info: {{ name: 'mock-v1-sub', version: '1.0.0' }},
+        agentCapabilities: {{
+          _meta: {{ 'ai.lody/subagents': {{ version: 1, cancel: true }} }}
+        }}
+      }}
+    }});
+    return;
+  }}
+  if (msg.method === 'session/new') {{
+    send({{ jsonrpc: '2.0', id: msg.id, result: {{ sessionId: 'v1-root' }} }});
+    return;
+  }}
+  if (msg.method === '_lody/subagents/cancel') {{
+    logCall({{ method: msg.method, taskId: msg.params?.taskId ?? null }});
+    send({{ jsonrpc: '2.0', id: msg.id, result: {{ cancelled: true }} }});
+    return;
+  }}
+  if (msg.method === 'session/cancel') {{
+    logCall({{ method: 'session/cancel' }});
+    return;
+  }}
+}});
+"#,
+        log_path = serde_json::to_string(&v1_log.to_string_lossy().to_string()).unwrap()
+    );
+    fs::write(&v1_script, v1_code).unwrap();
+
+    let (v1_tx, _v1_rx) = std::sync::mpsc::channel();
+    let v1_sess = adapter
+        .launch_session(
+            &AcpSpawnSpec {
+                adapter_id: "mock-v1-sub".to_string(),
+                command: PathBuf::from("node"),
+                args: vec![v1_script.to_string_lossy().into_owned()],
+                cwd: temp.path().to_path_buf(),
+                env: BTreeMap::new(),
+                mcp_mounts: Vec::new(),
+                resume_session_id: None,
+            },
+            Arc::new(NoopSink(v1_tx)),
+        )
+        .expect("spawn v1 subagent mock");
+    v1_sess
+        .cancel_subagent("task-42")
+        .expect("v1 subagent extension cancel");
+    v1_sess.terminate().expect("terminate v1 mock");
+
+    let recorded_v1 = fs::read_to_string(&v1_log).expect("read v1 cancel log");
+    let v1_calls: Vec<serde_json::Value> = recorded_v1
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(v1_calls.len(), 1);
+    assert_eq!(v1_calls[0]["method"], "_lody/subagents/cancel");
+    assert_eq!(v1_calls[0]["taskId"], "task-42");
+}

@@ -25,7 +25,7 @@ use rpc::{
     STEER_WAIT_TIMEOUT, SteerWaiter,
 };
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
@@ -223,6 +223,7 @@ pub(crate) struct ConnState {
     pub advertises_session_activity: bool,
     pub steer_capability: Option<AcknowledgedSteerCapability>,
     pub mcp_http_bridges: HashMap<String, HttpMcpBridgeTarget>,
+    pub v2_child_session_ids: BTreeSet<String>,
 }
 
 impl ConnState {
@@ -239,6 +240,7 @@ impl ConnState {
             advertises_session_activity: false,
             steer_capability: None,
             mcp_http_bridges: HashMap::new(),
+            v2_child_session_ids: BTreeSet::new(),
         }
     }
 
@@ -924,6 +926,7 @@ pub struct StdioAcpSession {
     protocol_version: AcpProtocolVersion,
     advertises_session_activity: bool,
     steer_capability: Option<AcknowledgedSteerCapability>,
+    subagents_cancel: bool,
     pub(crate) rpc: Arc<RpcChannel>,
 }
 
@@ -990,6 +993,7 @@ impl StdioAcpSession {
                     protocol_version: negotiated.protocol_version,
                     advertises_session_activity: negotiated.advertises_session_activity,
                     steer_capability: negotiated.steer_capability,
+                    subagents_cancel: negotiated.subagents_cancel,
                     rpc,
                 })
             }
@@ -1438,6 +1442,53 @@ impl AcpSessionPort for StdioAcpSession {
         self.rpc
             .apply_and_run(ConnEvent::CancelTurn)
             .map_err(|ill| PortError::new(PortErrorKind::Conflict, ill.to_string()))
+    }
+
+    fn cancel_subagent(&self, task_id: &str) -> PortResult<()> {
+        let trimmed = task_id.trim();
+        if trimmed.is_empty() {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "subagentTaskId must be a non-empty string",
+            ));
+        }
+        let (is_v2_child, closed_err) = {
+            let st = self.rpc.state.lock();
+            (
+                self.protocol_version == AcpProtocolVersion::V2
+                    && st.v2_child_session_ids.contains(trimmed),
+                st.closed_error_for_method("session/cancel"),
+            )
+        };
+        if let Some(err) = closed_err {
+            return Err(PortError::from(err));
+        }
+        if is_v2_child {
+            self.rpc
+                .write_json(&json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/cancel",
+                    "params": { "sessionId": trimmed }
+                }))
+                .map_err(PortError::from)?;
+            return Ok(());
+        }
+        if self.subagents_cancel {
+            drop(
+                self.rpc
+                    .call_blocking(
+                        crate::extensions::lody_extension_methods::SUBAGENTS_CANCEL,
+                        json!({
+                            "sessionId": self.acp_session_id,
+                            "taskId": trimmed,
+                        }),
+                        Duration::from_secs(10),
+                    )
+                    .map_err(PortError::from)?,
+            );
+            return Ok(());
+        }
+        Err(PortError::capability_unavailable("subagentCancel"))
     }
 
     fn terminate(&self) -> PortResult<()> {

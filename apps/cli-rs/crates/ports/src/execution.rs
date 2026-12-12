@@ -532,6 +532,9 @@ pub trait AcpSessionPort: Send + Sync {
     fn steer(&self, prompt_text: &str) -> PortResult<SteerVerdict>;
     fn reply_permission(&self, decision: &PermissionDecision) -> PortResult<()>;
     fn cancel_turn(&self) -> PortResult<()>;
+    fn cancel_subagent(&self, _task_id: &str) -> PortResult<()> {
+        Err(PortError::capability_unavailable("subagentCancel"))
+    }
     fn terminate(&self) -> PortResult<()>;
 }
 

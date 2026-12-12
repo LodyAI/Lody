@@ -727,14 +727,21 @@ async fn handle_session_control(
             }
         }
         "session/cancel" => {
-            let pause_inbox = payload
-                .get("pauseInbox")
-                .and_then(Value::as_bool)
-                .unwrap_or(true);
+            if session_id_str.trim().is_empty() {
+                return session_control_err(&headers, "missing sessionId");
+            }
+            let parsed = match crate::host::parse_cancel_session_params(&payload) {
+                Ok(p) => p,
+                Err(e) => return session_control_port_err(&headers, &e),
+            };
+            let is_subagent = parsed.subagent_task_id.is_some();
             let cmd = AppCommand::CancelSession {
                 workspace_id,
                 session_id,
-                pause_inbox,
+                turn_id: parsed.turn_id,
+                subagent_task_id: parsed.subagent_task_id,
+                cancel_id: parsed.cancel_id,
+                pause_inbox: parsed.pause_inbox,
             };
             let res = tokio::task::spawn_blocking(move || service.execute(&caller, cmd)).await;
             match res {
@@ -746,6 +753,26 @@ async fn handle_session_control(
                         "success": true
                     })],
                 ),
+                Ok(Err(e))
+                    if is_subagent
+                        && matches!(
+                            e.kind,
+                            lody_ports::PortErrorKind::Conflict
+                                | lody_ports::PortErrorKind::NotFound
+                                | lody_ports::PortErrorKind::Unavailable
+                                | lody_ports::PortErrorKind::CapabilityUnavailable
+                        ) =>
+                {
+                    session_control_ok(
+                        &headers,
+                        &[json!({
+                            "type": "session/cancel_response",
+                            "sessionId": session_id_str,
+                            "success": false,
+                            "error": e.message
+                        })],
+                    )
+                }
                 Ok(Err(e)) => session_control_port_err(&headers, &e),
                 Err(e) => session_control_err(&headers, &e.to_string()),
             }

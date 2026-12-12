@@ -173,6 +173,9 @@ fn x10_requires_local_host_authority_uses_explicit_allowlist_and_blocks_remote_s
     let agent_allowed = AppCommand::CancelSession {
         workspace_id: WorkspaceId("ws_1".to_string()),
         session_id: SessionId("s_1".to_string()),
+        turn_id: None,
+        subagent_task_id: None,
+        cancel_id: None,
         pause_inbox: false,
     };
     assert!(!agent_allowed.requires_local_host_authority());

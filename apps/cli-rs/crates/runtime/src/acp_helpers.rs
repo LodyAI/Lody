@@ -35,6 +35,7 @@ pub(crate) fn prompt_failure_kernel_events(
         PromptFailureDisposition::Cancelled => {
             if !already_cancelling {
                 events.push(KernelEvent::CancelRequested {
+                    target_turn_id: None,
                     pause_inbox: false,
                     marker: None,
                 });

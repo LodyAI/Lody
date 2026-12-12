@@ -432,6 +432,9 @@ fn handle_session_update(rpc: &RpcChannel, params: &Value) {
         if let (Some(got), Some(expected)) = (update_sid, active_sid)
             && got != expected
         {
+            if is_v2 && !got.trim().is_empty() {
+                st.v2_child_session_ids.insert(got.to_string());
+            }
             return;
         }
 

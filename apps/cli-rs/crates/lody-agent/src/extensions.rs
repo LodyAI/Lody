@@ -106,6 +106,7 @@ pub struct LodyExtensionCapabilities {
     pub goal_actions: Vec<String>,
     pub session_fork_at_turn: bool,
     pub session_title: bool,
+    pub subagents_cancel: bool,
 }
 
 /// Normalizes leading `_` on extension methods so `_lody/*` and `lody/*` match uniformly.
@@ -310,6 +311,11 @@ pub fn parse_lody_extension_capabilities(
         read_lody_extension_meta(m, lody_meta_keys::FORK_AT_TURN, "forkAtTurn").is_some();
     let session_title =
         read_lody_extension_meta(m, lody_meta_keys::SESSION_TITLE, "sessionTitle").is_some();
+    let subagents_cancel = read_lody_extension_meta(m, lody_meta_keys::SUBAGENTS, "subagents")
+        .is_some_and(|s| {
+            s.get("version").and_then(Value::as_u64) == Some(1)
+                && s.get("cancel").and_then(Value::as_bool) == Some(true)
+        });
 
     LodyExtensionCapabilities {
         session_activity,
@@ -318,6 +324,7 @@ pub fn parse_lody_extension_capabilities(
         goal_actions,
         session_fork_at_turn,
         session_title,
+        subagents_cancel,
     }
 }
 

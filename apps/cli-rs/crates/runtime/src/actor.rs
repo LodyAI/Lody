@@ -4,6 +4,7 @@ use crate::finalize_runner::{
     run_finalization_pipeline, trace_kernel_step,
 };
 use crate::kernel_action_exec::{execute_shared_sink_action, spawn_background_port_terminate};
+use crate::loro_cancel::{CancelOutcome, execute_subagent_cancel, normalize_cancel_id_marker};
 use crate::mcp_mounts::{build_session_mcp_mounts, external_mcp_digest, resolve_external_mcp};
 use crate::session_history_sink::{
     BufferedPortTurn, PermissionPromptInput, PortHistorySink, SessionHistorySink,
@@ -16,6 +17,7 @@ use lody_kernel::{
     DelegatedReceipt, FrozenTurnInvocation, Generation, KernelAction, KernelEvent,
     NativeSessionActivity, SessionPhase, SessionState, SteerFlightState, SteerOutcome, TurnOutcome,
     TurnSourceKind, TurnTerminalReason, WarmAgentHandle, plan_delegated_receipt, step,
+    turn_id_matches_target,
 };
 use lody_ports::{
     AcpEventSink, AcpInboundEvent, AcpNativeActivity, AcpSessionPort, AcpSpawnSpec,
@@ -61,8 +63,11 @@ pub struct ChildAdmissionGrant {
 
 pub enum ControlCommand {
     Cancel {
+        target_turn_id: Option<String>,
+        subagent_task_id: Option<String>,
+        cancel_id: Option<String>,
         pause_inbox: bool,
-        reply: oneshot::Sender<()>,
+        reply: oneshot::Sender<PortResult<CancelOutcome>>,
     },
     ReplyPermission {
         decision: PermissionDecision,
@@ -157,16 +162,32 @@ impl SessionHandle {
     }
 
     pub async fn cancel(&self, pause_inbox: bool) -> PortResult<()> {
+        let _outcome = self.cancel_targeted(None, None, None, pause_inbox).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn cancel_targeted(
+        &self,
+        target_turn_id: Option<&str>,
+        subagent_task_id: Option<&str>,
+        cancel_id: Option<&str>,
+        pause_inbox: bool,
+    ) -> PortResult<CancelOutcome> {
         let (tx, rx) = oneshot::channel();
         self.control_tx
             .send(ControlCommand::Cancel {
+                target_turn_id: target_turn_id.map(ToOwned::to_owned),
+                subagent_task_id: subagent_task_id.map(ToOwned::to_owned),
+                cancel_id: cancel_id.map(ToOwned::to_owned),
                 pause_inbox,
                 reply: tx,
             })
             .await
             .map_err(|_| PortError::new(PortErrorKind::Unavailable, "session actor closed"))?;
-        rx.await.log_trace_if_err("actor.cancel_reply");
-        Ok(())
+        match rx.await {
+            Ok(res) => res,
+            Err(_) => Ok(CancelOutcome::default()),
+        }
     }
 
     pub async fn reply_permission(&self, decision: PermissionDecision) -> PortResult<()> {
@@ -533,7 +554,7 @@ struct SessionActor {
     history_sink: Arc<PortHistorySink>,
     turn_cancel: CancellationToken,
     cancel_drain_deadline_ms: Option<u64>,
-    pending_cancel_replies: Vec<oneshot::Sender<()>>,
+    pending_cancel_replies: Vec<(oneshot::Sender<PortResult<CancelOutcome>>, CancelOutcome)>,
     pending_native_work: Option<PendingNativeWork>,
     event_tx: mpsc::Sender<ActorEvent>,
     control_rx: mpsc::Receiver<ControlCommand>,
@@ -617,6 +638,15 @@ fn extract_turn_summary_preview(record: &HistoryTurnRecord, fallback: &str) -> S
     trimmed.chars().take(SUMMARY_PREVIEW_MAX_CHARS).collect()
 }
 
+fn busy_turn_id_of_state(state: &SessionState) -> Option<&str> {
+    match &state.phase {
+        SessionPhase::Preparing { invocation, .. } => Some(invocation.turn_id.as_str()),
+        SessionPhase::Running(r) => Some(r.invocation.turn_id.as_str()),
+        SessionPhase::Settling { invocation, .. } => Some(invocation.turn_id.as_str()),
+        SessionPhase::Idle { .. } | SessionPhase::Archived => None,
+    }
+}
+
 fn active_turn_id_of_state(state: &SessionState) -> Option<&str> {
     match &state.phase {
         SessionPhase::Preparing { invocation, .. } => Some(invocation.turn_id.as_str()),
@@ -679,8 +709,10 @@ impl SessionActor {
     fn resolve_cancel_waiters_if_idle(&mut self) {
         if !self.state.is_busy() && !self.pending_cancel_replies.is_empty() {
             self.cancel_drain_deadline_ms = None;
-            for reply in self.pending_cancel_replies.drain(..) {
-                reply.send(()).log_trace_opaque("actor.cancel_reply_send");
+            for (reply, outcome) in self.pending_cancel_replies.drain(..) {
+                reply
+                    .send(Ok(outcome))
+                    .log_trace_opaque("actor.cancel_reply_send");
             }
         }
     }
@@ -700,8 +732,9 @@ impl SessionActor {
                 self.abort_pending_prepare();
                 self.process_event_loop(KernelEvent::ShutdownRequested)
                     .await;
-                for r in self.pending_cancel_replies.drain(..) {
-                    r.send(()).log_trace_opaque("actor.shutdown_cancel_reply");
+                for (r, outcome) in self.pending_cancel_replies.drain(..) {
+                    r.send(Ok(outcome))
+                        .log_trace_opaque("actor.shutdown_cancel_reply");
                 }
                 break;
             }
@@ -719,8 +752,8 @@ impl SessionActor {
                     self.turn_cancel.cancel();
                     self.abort_pending_prepare();
                     self.process_event_loop(KernelEvent::ShutdownRequested).await;
-                    for r in self.pending_cancel_replies.drain(..) {
-                        r.send(()).log_trace_opaque("actor.shutdown_cancel_reply");
+                    for (r, outcome) in self.pending_cancel_replies.drain(..) {
+                        r.send(Ok(outcome)).log_trace_opaque("actor.shutdown_cancel_reply");
                     }
                     break;
                 }
@@ -1085,19 +1118,115 @@ impl SessionActor {
 
     async fn handle_control(&mut self, cmd: ControlCommand) -> bool {
         match cmd {
-            ControlCommand::Cancel { pause_inbox, reply } => {
-                self.turn_cancel.cancel();
-                self.abort_pending_prepare();
-                self.deps
-                    .inbox
-                    .set_inbox_paused(&self.opts.workspace_id, &self.opts.session_id, pause_inbox)
-                    .log_warn_if_err("actor.set_inbox_paused");
+            ControlCommand::Cancel {
+                target_turn_id,
+                subagent_task_id,
+                cancel_id,
+                pause_inbox,
+                reply,
+            } => {
+                if let Some(task_id) = subagent_task_id {
+                    let active_matches =
+                        busy_turn_id_of_state(&self.state).is_some_and(|active_tid| {
+                            target_turn_id
+                                .as_deref()
+                                .is_none_or(|req| turn_id_matches_target(active_tid, req))
+                        });
+                    if !active_matches {
+                        reply
+                            .send(Err(PortError::new(
+                                PortErrorKind::Conflict,
+                                "The parent turn is no longer active.",
+                            )))
+                            .log_trace_opaque("actor.cancel_subagent_inactive");
+                        return false;
+                    }
+                    let port = self.live_agent.as_ref().map(|slot| Arc::clone(&slot.port));
+                    tokio::spawn(async move {
+                        let res = execute_subagent_cancel(port, task_id).await;
+                        reply
+                            .send(res)
+                            .log_trace_opaque("actor.cancel_subagent_reply");
+                    });
+                    return false;
+                }
+
+                let marker = normalize_cancel_id_marker(cancel_id.as_deref());
+                if let Some(m) = marker.as_deref()
+                    && self.state.seen_cancel_markers.contains(m)
+                {
+                    reply
+                        .send(Ok(CancelOutcome::default()))
+                        .log_trace_opaque("actor.cancel_reply_dup");
+                    return false;
+                }
+
+                let now_ms = self.deps.clock.now_epoch_ms().as_u64();
+                self.state.last_observed_clock_ms = now_ms;
+                if let Some(req_tid) = target_turn_id.as_deref() {
+                    let is_busy_match =
+                        self.state.is_busy() && self.state.cancel_target_matches(req_tid);
+                    let is_live_out_of_turn_match = !self.state.is_busy()
+                        && self.state.has_live_out_of_turn_work(now_ms)
+                        && self.state.cancel_target_matches(req_tid);
+                    if !is_busy_match && !is_live_out_of_turn_match {
+                        if let Some(m) = marker {
+                            self.state.seen_cancel_markers.insert(m);
+                        }
+                        let paused_inbox = if !self.state.is_busy()
+                            && !self.state.is_archived()
+                            && pause_inbox
+                            && matches!(
+                                &self.state.phase,
+                                SessionPhase::Idle { retained_turn: Some(r), .. }
+                                if turn_id_matches_target(&r.invocation.turn_id, req_tid)
+                            ) {
+                            self.state.inbox.paused = true;
+                            self.deps
+                                .inbox
+                                .set_inbox_paused(
+                                    &self.opts.workspace_id,
+                                    &self.opts.session_id,
+                                    true,
+                                )
+                                .log_warn_if_err("actor.set_inbox_paused");
+                            true
+                        } else {
+                            false
+                        };
+                        reply
+                            .send(Ok(CancelOutcome {
+                                applied: false,
+                                paused_inbox,
+                            }))
+                            .log_trace_opaque("actor.cancel_reply_stale");
+                        return false;
+                    }
+                }
+
+                let should_interrupt =
+                    self.state.is_busy() || self.state.has_live_out_of_turn_work(now_ms);
+                if should_interrupt {
+                    self.turn_cancel.cancel();
+                    self.abort_pending_prepare();
+                }
+                if pause_inbox && !self.state.is_archived() {
+                    self.deps
+                        .inbox
+                        .set_inbox_paused(&self.opts.workspace_id, &self.opts.session_id, true)
+                        .log_warn_if_err("actor.set_inbox_paused");
+                }
                 self.process_event_loop(KernelEvent::CancelRequested {
+                    target_turn_id,
                     pause_inbox,
-                    marker: None,
+                    marker,
                 })
                 .await;
                 self.flush_active_turn();
+                let outcome = CancelOutcome {
+                    applied: should_interrupt,
+                    paused_inbox: pause_inbox && !self.state.is_archived(),
+                };
                 if self.state.is_busy() {
                     if matches!(self.state.phase, SessionPhase::Running(_))
                         && self.cancel_drain_deadline_ms.is_none()
@@ -1107,10 +1236,12 @@ impl SessionActor {
                         let now_ms = self.deps.clock.now_epoch_ms().as_u64();
                         self.cancel_drain_deadline_ms = Some(now_ms.saturating_add(drain_ms));
                     }
-                    self.pending_cancel_replies.push(reply);
+                    self.pending_cancel_replies.push((reply, outcome));
                 } else {
                     self.maybe_claim_from_durable_inbox().await;
-                    reply.send(()).log_trace_opaque("actor.cancel_reply_send");
+                    reply
+                        .send(Ok(outcome))
+                        .log_trace_opaque("actor.cancel_reply_send");
                 }
                 false
             }
@@ -1242,8 +1373,9 @@ impl SessionActor {
                     .await;
                 self.flush_active_turn();
                 self.cleanup_resources();
-                for r in self.pending_cancel_replies.drain(..) {
-                    r.send(()).log_trace_opaque("actor.shutdown_cancel_reply");
+                for (r, outcome) in self.pending_cancel_replies.drain(..) {
+                    r.send(Ok(outcome))
+                        .log_trace_opaque("actor.shutdown_cancel_reply");
                 }
                 reply.send(()).log_trace_opaque("actor.shutdown_reply_send");
                 true
