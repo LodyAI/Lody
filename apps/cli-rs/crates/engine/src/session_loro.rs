@@ -285,6 +285,8 @@ fn parse_meta_session_info(
         agent_config_id: fields
             .get("agentConfigId")
             .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned),
         cli_type: fields
             .get("cliType")

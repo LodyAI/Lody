@@ -733,13 +733,18 @@ pub fn parse_dispatch_turn_payload_with_hint(
         prompt,
         input_blocks,
         mcp_server_ids: lody_ports::read_turn_mcp_server_ids(payload.get("inputConfig")),
+        agent_config_id: lody_ports::read_turn_agent_config_id(payload.get("inputConfig")),
         cli_type: input_cfg
             .get("cliType")
             .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned),
         agent_type: input_cfg
             .get("agentType")
             .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned),
         mode_id: input_cfg
             .get("modeId")

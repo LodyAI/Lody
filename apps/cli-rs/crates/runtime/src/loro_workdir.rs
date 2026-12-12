@@ -1,8 +1,8 @@
 use crate::DaemonDependencies;
 use crate::kernel_action_exec::SessionSlot;
 use crate::session_history_sink::{
-    LoroHistorySink, SessionHistorySink, finish_loro_simple_failure,
-    resolve_loro_turn_config_for_start,
+    LoroHistorySink, SessionHistorySink, build_loro_adapter_fingerprint,
+    finish_loro_simple_failure, resolve_loro_turn_config_for_start,
 };
 use lody_ports::{
     AgentConfigRecord, ClockPort, DataPlaneSyncPort, ErrorCode, LocalProjectId,
@@ -602,13 +602,7 @@ pub(crate) async fn prepare_loro_turn_start(
         slot,
     )
     .await?;
-    let fingerprint = format!(
-        "{}:{}:{}:{}",
-        cfg.id,
-        cfg.cli_type,
-        cfg.agent_type,
-        cwd.display()
-    );
+    let fingerprint = build_loro_adapter_fingerprint(&cfg, &cwd);
     {
         let mut guard = slot.lock();
         guard.turn_cancel = CancellationToken::new();

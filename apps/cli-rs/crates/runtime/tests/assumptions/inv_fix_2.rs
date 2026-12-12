@@ -408,7 +408,8 @@ impl DataPlaneSyncPort for ControlledDataPlane {
                 .unwrap_or("")
                 .to_string();
             out.push(LoroPendingUserTurn {
-                mcp_server_ids: Vec::new(),
+                mcp_server_ids: lody_ports::read_turn_mcp_server_ids(e.get("inputConfig")),
+                agent_config_id: lody_ports::read_turn_agent_config_id(e.get("inputConfig")),
                 turn_id: turn_id.to_string(),
                 user_id: e.get("userId").and_then(Value::as_str).map(String::from),
                 prompt,

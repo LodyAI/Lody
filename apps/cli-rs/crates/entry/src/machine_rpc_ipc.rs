@@ -389,6 +389,7 @@ mod tests {
             "userId": "u-1",
             "inputConfig": {
                 "prompt": "hi",
+                "agentConfigId": "  cfg-claude-1  ",
                 "cliType": "builtin",
                 "agentType": "claude",
                 "modelId": "sonnet",
@@ -399,8 +400,21 @@ mod tests {
         assert_eq!(sid, "s-1");
         assert_eq!(turn.turn_id, "t-1");
         assert_eq!(turn.prompt, "hi");
+        assert_eq!(turn.agent_config_id.as_deref(), Some("cfg-claude-1"));
         assert_eq!(turn.model_id.as_deref(), Some("sonnet"));
         assert_eq!(turn.mcp_server_ids, ["docs", "search"]);
+
+        let blank_cfg_payload = json!({
+            "sessionId": "s-1",
+            "userTurnId": "t-2",
+            "inputConfig": {
+                "prompt": "hi",
+                "agentConfigId": "   "
+            }
+        });
+        let (_, blank_turn) =
+            parse_dispatch_turn_payload(&blank_cfg_payload).expect("parse blank agentConfigId");
+        assert_eq!(blank_turn.agent_config_id, None);
 
         let resp = SessionDispatchTurnResponse::with_disposition("s-1", "t-1", "accepted");
         let val = serde_json::to_value(&resp).expect("serialize response");

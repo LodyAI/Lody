@@ -729,6 +729,8 @@ pub struct LoroPendingUserTurn {
     pub input_blocks: Vec<Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mcp_server_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_config_id: Option<String>,
     pub cli_type: Option<String>,
     pub agent_type: Option<String>,
     pub mode_id: Option<String>,
@@ -744,6 +746,16 @@ pub enum RpcTurnState {
     AwaitingHistory,
     InHistory,
     Retired,
+}
+
+/// Reads the explicit agent configuration ID from a turn input configuration.
+pub fn read_turn_agent_config_id(config: Option<&Value>) -> Option<String> {
+    config
+        .and_then(|config| config.get("agentConfigId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
 }
 
 /// Reads the explicit MCP selection from a turn input configuration.

@@ -280,6 +280,7 @@ mod tests {
             prompt: prompt.to_string(),
             input_blocks,
             mcp_server_ids: Vec::new(),
+            agent_config_id: None,
             cli_type: None,
             agent_type: None,
             mode_id: None,
