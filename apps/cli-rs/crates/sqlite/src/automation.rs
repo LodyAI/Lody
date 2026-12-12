@@ -858,12 +858,10 @@ impl AutomationStorePort for SqliteAutomationStore {
                     )
                     .optional()
                     .map_err(map_sql_err)?;
-                matches!(
-                    rcpt_state.as_deref(),
-                    Some(
-                        "completed" | "cancelled" | "dropped" | "failed" | "settled" | "superseded"
-                    )
-                )
+                rcpt_state
+                    .as_deref()
+                    .and_then(AutomationReceiptState::from_wire_str)
+                    .is_some_and(AutomationReceiptState::is_terminal)
             } else {
                 false
             };
@@ -1280,7 +1278,7 @@ impl AutomationStorePort for SqliteAutomationStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_sql_err)?;
         if let Some(mut wait) = read_wait_tx(&tx, &completion.wait_id)?
-            && wait.state != AutomationWaitState::Cancelled
+            && !wait.state.is_terminal()
         {
             wait.state = AutomationWaitState::Waiting;
             wait.next_check_at = next_check_at;
@@ -1309,7 +1307,13 @@ impl AutomationStorePort for SqliteAutomationStore {
         let Some(mut wait) = read_wait_tx(&tx, &completion.wait_id)? else {
             return Ok(None);
         };
-        if wait.state == AutomationWaitState::Cancelled {
+        if matches!(
+            wait.state,
+            AutomationWaitState::Cancelled
+                | AutomationWaitState::Expired
+                | AutomationWaitState::Failed
+                | AutomationWaitState::Superseded
+        ) {
             return Ok(None);
         }
         if wait.state == AutomationWaitState::Matched {
@@ -1497,10 +1501,7 @@ impl AutomationStorePort for SqliteAutomationStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_sql_err)?;
         if let Some(mut wait) = read_wait_tx(&tx, wait_id)?
-            && !matches!(
-                wait.state,
-                AutomationWaitState::Cancelled | AutomationWaitState::Matched
-            )
+            && !wait.state.is_terminal()
         {
             wait.consecutive_errors = wait.consecutive_errors.saturating_add(1);
             wait.last_error = Some(error_msg.chars().take(2_000).collect());

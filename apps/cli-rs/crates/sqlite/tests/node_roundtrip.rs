@@ -1,10 +1,15 @@
 #![forbid(unsafe_code)]
 
 use lody_ports::{
-    AdmissionVerdict, AdmittedTurnInput, DelegatedResultRecord, InboxCategory, InboxStorePort,
-    ScheduleLedgerPort, ScheduleRunState, SessionId, SubmissionStage, TurnId, UserId, WorkspaceId,
+    AdmissionVerdict, AdmittedTurnInput, AutomationReceiptState, AutomationStorePort,
+    AutomationWaitState, AutomationWorkspaceScope, DelegatedResultRecord, InboxCategory,
+    InboxStorePort, ScheduleLedgerPort, ScheduleRunState, SessionId, SubmissionStage, TurnId,
+    UserId, WorkspaceId,
 };
-use lody_sqlite::{SqliteDataLayout, SqliteScheduleLedgerStore, SqliteStore};
+use lody_sqlite::{
+    SqliteAutomationStore, SqliteDataLayout, SqliteScheduleLedgerStore, SqliteStore,
+    automation_workspace_storage_key,
+};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -832,8 +837,14 @@ fn pebble_node_to_rust_to_node_sqlite_roundtrip_is_lossless_and_schema_strict() 
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .expect("node inbox_sessions row preserved");
-    assert_eq!(sess_rev, 4);
-    assert_eq!(sess_depth, 1);
+    assert_eq!(
+        sess_rev, 8,
+        "4 Rust inputs increment inbox_sessions.revision from 4 to 8"
+    );
+    assert_eq!(
+        sess_depth, 0,
+        "final Human input resets last_chain_depth to 0"
+    );
     assert_eq!(sess_cfg.as_deref(), Some("{\"adapterId\":\"codex\"}"));
     let max_paused: i64 = conn
         .query_row(
@@ -918,6 +929,28 @@ fn pebble_node_to_rust_to_node_sqlite_roundtrip_is_lossless_and_schema_strict() 
             serde_json::from_str(&cfg_json).expect("config_json must parse as JSON object");
         assert!(cfg.is_object(), "config_json must be a JSON object");
 
+        if input_id.starts_with("t_rust_") {
+            let member_rows: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM inbox_members WHERE batch_id = ?1",
+                    params![&batch_id],
+                    |r| r.get(0),
+                )
+                .expect("count inbox_members for rust batch");
+            assert_eq!(
+                member_rows, member_count,
+                "inbox_members row count must match member_count on {batch_id}"
+            );
+            assert!(
+                cfg.get("chainDepth").and_then(Value::as_i64).is_some(),
+                "Rust config_json must include camelCase chainDepth on {batch_id}: {cfg}"
+            );
+            assert!(
+                cfg.get("prompt").and_then(Value::as_str).is_some(),
+                "Rust config_json must include camelCase prompt on {batch_id}: {cfg}"
+            );
+        }
+
         if state == "settled" {
             assert_eq!(
                 finished, 1,
@@ -962,6 +995,7 @@ fn pebble_node_to_rust_to_node_sqlite_roundtrip_is_lossless_and_schema_strict() 
             "SELECT operation_id, operation_kind, completion_json
              FROM inbox_results
              WHERE workspace_id = ?1 AND session_id = ?2
+               AND operation_id NOT LIKE '__lody_turn:%'
              ORDER BY sequence ASC",
         )
         .expect("prepare inbox_results query");
@@ -979,9 +1013,37 @@ fn pebble_node_to_rust_to_node_sqlite_roundtrip_is_lossless_and_schema_strict() 
     assert_eq!(
         results.len(),
         3,
-        "expected 1 Node + 2 Rust inbox_results rows"
+        "expected 1 Node + 2 Rust delegated inbox_results rows"
     );
     for (op_id, op_kind, comp_json) in results {
+        assert!(
+            VALID_NODE_OP_KINDS.contains(&op_kind.as_str()),
+            "invalid operation_kind '{op_kind}' on {op_id}"
+        );
+        assert_strict_node_completion_schema(&op_id, &comp_json);
+    }
+
+    // Also verify ALL inbox_results (including turn-carrier rows) match MemberRow + strict completion schema.
+    let mut all_res_stmt = conn
+        .prepare(
+            "SELECT operation_id, operation_kind, completion_json
+             FROM inbox_results
+             WHERE workspace_id = ?1 AND session_id = ?2
+             ORDER BY sequence ASC",
+        )
+        .expect("prepare all inbox_results query");
+    let all_results = all_res_stmt
+        .query_map(params![&ws.0, &sid.0], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })
+        .expect("query all inbox_results")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("collect all inbox_results");
+    for (op_id, op_kind, comp_json) in all_results {
         assert!(
             VALID_NODE_OP_KINDS.contains(&op_kind.as_str()),
             "invalid operation_kind '{op_kind}' on {op_id}"
@@ -1011,4 +1073,509 @@ fn pebble_node_to_rust_to_node_sqlite_roundtrip_is_lossless_and_schema_strict() 
     assert_eq!(sched_state, "finished");
     let sched_json: Value = serde_json::from_str(&sched_payload).expect("schedule payload JSON");
     assert_eq!(sched_json["state"], "finished");
+}
+
+#[test]
+fn node_automation_settled_and_superseded_receipts_roundtrip() {
+    let dir = TempDir::new().expect("tempdir");
+    let mid = "m_auto_corpus";
+    let ws = "ws_auto_corpus";
+    let uid = "u_auto_corpus";
+    let sid = "00000000-0000-4000-8000-000000000101";
+    let layout = SqliteDataLayout::with_machine_id(dir.path(), mid);
+    let storage_key = automation_workspace_storage_key(mid, ws);
+    let db_path = layout.automation_workspace_db(&storage_key);
+    std::fs::create_dir_all(db_path.parent().expect("db parent")).expect("mkdir automations");
+
+    // Seed Node automations/*.sqlite v5 DB with settled + superseded receipts and superseded wait.
+    {
+        let conn = Connection::open(&db_path).expect("open node automation sqlite");
+        conn.execute_batch(
+            "CREATE TABLE rules (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
+             CREATE TABLE events (
+               sequence INTEGER PRIMARY KEY AUTOINCREMENT, event_key TEXT NOT NULL UNIQUE,
+               payload TEXT NOT NULL, type TEXT, source TEXT, subject TEXT,
+               session_id TEXT, project_id TEXT, work_id TEXT, observed_at INTEGER
+             );
+             CREATE TABLE sources (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
+             CREATE TABLE deliveries (
+               id TEXT PRIMARY KEY, state TEXT NOT NULL, payload TEXT NOT NULL,
+               rule_id TEXT, owner_user_id TEXT, scope_session_id TEXT,
+               event_source TEXT, event_id TEXT, event_work_id TEXT, updated_at INTEGER
+             );
+             CREATE TABLE receipts (
+               id TEXT PRIMARY KEY, delivery_id TEXT NOT NULL, state TEXT NOT NULL,
+               updated_at INTEGER NOT NULL, payload TEXT NOT NULL,
+               session_id TEXT, scope_session_id TEXT, owner_user_id TEXT, rule_id TEXT,
+               action_kind TEXT, event_type TEXT, event_source TEXT, event_id TEXT,
+               correlation_key TEXT, policy TEXT, work_id TEXT, retry_at INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE capacity (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
+             CREATE TABLE work (
+               id TEXT PRIMARY KEY, payload TEXT NOT NULL, session_id TEXT, owner_user_id TEXT,
+               state TEXT, turn_id TEXT, invocation_id TEXT, updated_at INTEGER,
+               binding_id TEXT, fingerprint TEXT, model_id TEXT
+             );
+             CREATE TABLE waits (
+               id TEXT PRIMARY KEY, state TEXT NOT NULL, next_check_at INTEGER NOT NULL,
+               payload TEXT NOT NULL, session_id TEXT, owner_user_id TEXT,
+               invocation_id TEXT, slot_key TEXT, created_at INTEGER, updated_at INTEGER,
+               due_at INTEGER, run_pending INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE turn_observations (
+               id TEXT PRIMARY KEY, payload TEXT NOT NULL, retry_at INTEGER NOT NULL DEFAULT 0,
+               user_id TEXT, session_id TEXT, observed_at INTEGER
+             );
+             CREATE TABLE wait_reads (
+               wait_id TEXT NOT NULL, resource TEXT NOT NULL,
+               PRIMARY KEY (wait_id, resource)
+             );
+             PRAGMA user_version = 5;",
+        )
+        .expect("create node v5 schema");
+
+        for (id, state, updated_at) in [
+            ("rcpt_node_superseded", "superseded", 1_000i64),
+            ("rcpt_node_settled", "settled", 2_000i64),
+        ] {
+            let payload = json!({
+                "id": id,
+                "deliveryId": format!("del_{id}"),
+                "state": state,
+                "reason": if state == "superseded" { Some("guard:slot_superseded") } else { None },
+                "rule": {
+                    "id": "rule_node_1",
+                    "revision": 1,
+                    "ownerUserId": uid,
+                    "scope": { "workspaceId": ws, "sessionId": sid }
+                },
+                "event": {
+                    "id": format!("evt_{id}"),
+                    "source": "github.pr",
+                    "type": "github.pr.checks.passed"
+                },
+                "intent": {
+                    "key": "k1",
+                    "action": { "kind": "agent.invoke", "parameters": {} }
+                },
+                "sessionId": sid,
+                "turnId": format!("turn_{id}"),
+                "attempts": 1,
+                "createdAt": 900,
+                "updatedAt": updated_at
+            })
+            .to_string();
+            conn.execute(
+                "INSERT INTO receipts
+                 (id, delivery_id, state, updated_at, payload, session_id, scope_session_id,
+                  owner_user_id, rule_id, action_kind, event_type, event_source, event_id, retry_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, 'rule_node_1', 'agent.invoke',
+                         'github.pr.checks.passed', 'github.pr', ?8, 0)",
+                params![
+                    id,
+                    format!("del_{id}"),
+                    state,
+                    updated_at,
+                    payload,
+                    sid,
+                    uid,
+                    format!("evt_{id}")
+                ],
+            )
+            .expect("insert node receipt");
+        }
+
+        let superseded_wait = json!({
+            "id": "wait_node_superseded",
+            "sessionId": sid,
+            "workspaceId": ws,
+            "ownerUserId": uid,
+            "ownerMachineId": mid,
+            "program": "() => false",
+            "intervalMs": 5000,
+            "createdAt": 500,
+            "updatedAt": 1000,
+            "nextCheckAt": 5500,
+            "checks": 1,
+            "consecutiveErrors": 0,
+            "state": "superseded"
+        })
+        .to_string();
+        conn.execute(
+            "INSERT INTO waits
+             (id, state, next_check_at, payload, session_id, owner_user_id, slot_key, created_at, updated_at, due_at, run_pending)
+             VALUES ('wait_node_superseded', 'superseded', 5500, ?1, ?2, ?3, '', 500, 1000, 5500, 0)",
+            params![superseded_wait, sid, uid],
+        )
+        .expect("insert node superseded wait");
+    }
+
+    let store = SqliteAutomationStore::new(layout);
+    let scope = AutomationWorkspaceScope {
+        machine_id: lody_ports::MachineId(mid.to_string()),
+        workspace_id: WorkspaceId(ws.to_string()),
+    };
+
+    let page = store
+        .list_activities(&scope, Some(&UserId(uid.to_string())), None, 50, None)
+        .expect("list_activities must decode settled and superseded receipts");
+    assert_eq!(page.items.len(), 2);
+    assert_eq!(page.items[0]["id"], "rcpt_node_settled");
+    assert_eq!(page.items[0]["state"], "settled");
+    assert_eq!(page.items[1]["id"], "rcpt_node_superseded");
+    assert_eq!(page.items[1]["state"], "superseded");
+
+    let settled = store
+        .get_receipt(&scope, "rcpt_node_settled")
+        .expect("get_receipt settled")
+        .expect("settled exists");
+    assert_eq!(settled.state, AutomationReceiptState::Settled);
+    assert!(settled.state.is_terminal());
+
+    let superseded = store
+        .get_receipt(&scope, "rcpt_node_superseded")
+        .expect("get_receipt superseded")
+        .expect("superseded exists");
+    assert_eq!(superseded.state, AutomationReceiptState::Superseded);
+    assert!(superseded.state.is_terminal());
+
+    let actionable = store
+        .actionable_receipts(&scope, 10_000, 50)
+        .expect("actionable_receipts");
+    assert!(actionable.is_empty());
+
+    let wait = store
+        .get_wait(&scope, "wait_node_superseded")
+        .expect("get_wait superseded")
+        .expect("wait exists");
+    assert_eq!(wait.state, AutomationWaitState::Superseded);
+    assert!(wait.state.is_terminal());
+}
+
+#[test]
+fn rust_inbox_batches_members_chain_depth_and_read_turns_match_node_schema() {
+    let dir = TempDir::new().expect("tempdir");
+    let layout = SqliteDataLayout::with_machine_id(dir.path(), "m_fresh_rust");
+    let ws = WorkspaceId("ws_fresh_rust".to_string());
+    let sid = SessionId("00000000-0000-4000-8000-000000000202".to_string());
+    let uid = UserId("u_fresh_rust".to_string());
+
+    {
+        let store = SqliteStore::open(layout.clone()).expect("open fresh SqliteStore");
+
+        // 1. Plain Human turn -> member_count=1, 1 inbox_members row, camelCase config_json with chainDepth=0.
+        assert_eq!(
+            store
+                .admit_turn(&AdmittedTurnInput {
+                    workspace_id: ws.clone(),
+                    session_id: sid.clone(),
+                    turn_id: TurnId("t_human_1".to_string()),
+                    category: InboxCategory::Human,
+                    verified_requester: uid.clone(),
+                    prompt_text: "hello from rust".to_string(),
+                    adapter_id: "codex".to_string(),
+                    custom_acp: None,
+                    signed_intent_verified: true,
+                    signature_hex: None,
+                })
+                .expect("admit human"),
+            AdmissionVerdict::Admitted
+        );
+
+        // 2. Record two delegated results at depths 1 and 3, then admit a DelegatedReceiptBatch.
+        assert!(
+            store
+                .record_delegated_result(&DelegatedResultRecord {
+                    workspace_id: ws.clone(),
+                    parent_session_id: sid.clone(),
+                    user_id: uid.clone(),
+                    operation_id: "op_depth_1".to_string(),
+                    child_session_id: SessionId("child_1".to_string()),
+                    source_turn_id: Some(TurnId("t_human_1".to_string())),
+                    chain_depth: 1,
+                    succeeded: true,
+                    summary_preview: "ok 1".to_string(),
+                })
+                .expect("record op_depth_1")
+        );
+        assert!(
+            store
+                .record_delegated_result(&DelegatedResultRecord {
+                    workspace_id: ws.clone(),
+                    parent_session_id: sid.clone(),
+                    user_id: uid.clone(),
+                    operation_id: "op_depth_3".to_string(),
+                    child_session_id: SessionId("child_3".to_string()),
+                    source_turn_id: Some(TurnId("t_human_1".to_string())),
+                    chain_depth: 3,
+                    succeeded: true,
+                    summary_preview: "ok 3".to_string(),
+                })
+                .expect("record op_depth_3")
+        );
+
+        assert_eq!(
+            store
+                .admit_turn(&AdmittedTurnInput {
+                    workspace_id: ws.clone(),
+                    session_id: sid.clone(),
+                    turn_id: TurnId("t_batch_2".to_string()),
+                    category: InboxCategory::DelegatedReceiptBatch,
+                    verified_requester: uid.clone(),
+                    prompt_text: "deliver delegated batch".to_string(),
+                    adapter_id: "claude".to_string(),
+                    custom_acp: None,
+                    signed_intent_verified: true,
+                    signature_hex: None,
+                })
+                .expect("admit delegated batch"),
+            AdmissionVerdict::Admitted
+        );
+    }
+
+    // Seed a legacy snake_case batch and a Node camelCase batch and verify Rust still claims both cleanly.
+    let conn = Connection::open(layout.operations_db()).expect("open operations.sqlite3");
+    conn.execute_batch("PRAGMA foreign_keys = ON;")
+        .expect("enable foreign_keys");
+    let fk_violations: usize = conn
+        .prepare("PRAGMA foreign_key_check;")
+        .expect("prepare fk check")
+        .query_map([], |_| Ok(()))
+        .expect("exec fk check")
+        .count();
+    assert_eq!(fk_violations, 0);
+
+    // Assert inbox_read_turns exists and is writable/readable.
+    conn.execute(
+        "INSERT INTO inbox_read_turns(workspace_id, session_id, user_id, target_session_id, assistant_turn_id)
+         VALUES (?1, ?2, ?3, 'child_1', 'asst_1')",
+        params![&ws.0, &sid.0, &uid.0],
+    )
+    .expect("insert inbox_read_turns");
+    let read_turn_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM inbox_read_turns WHERE workspace_id = ?1 AND session_id = ?2",
+            params![&ws.0, &sid.0],
+            |r| r.get(0),
+        )
+        .expect("read inbox_read_turns");
+    assert_eq!(read_turn_count, 1);
+
+    // Assert inbox_sessions.last_chain_depth incremented to 3.
+    let last_chain_depth: i64 = conn
+        .query_row(
+            "SELECT last_chain_depth FROM inbox_sessions WHERE workspace_id = ?1 AND session_id = ?2 AND user_id = ?3",
+            params![&ws.0, &sid.0, &uid.0],
+            |r| r.get(0),
+        )
+        .expect("query last_chain_depth");
+    assert_eq!(last_chain_depth, 3);
+
+    // Assert every batch has member_count == COUNT(inbox_members) and camelCase config_json with chainDepth.
+    let mut stmt = conn
+        .prepare(
+            "SELECT batch_id, input_id, member_count, chain_depth, config_json
+             FROM inbox_batches WHERE workspace_id = ?1 AND session_id = ?2 ORDER BY rowid ASC",
+        )
+        .expect("prepare batches");
+    let rows = stmt
+        .query_map(params![&ws.0, &sid.0], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        })
+        .expect("query batches")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("collect batches");
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].1, "t_human_1");
+    assert_eq!(rows[0].2, 1);
+    assert_eq!(rows[0].3, 0);
+    assert_eq!(rows[1].1, "t_batch_2");
+    assert_eq!(rows[1].2, 2);
+    assert_eq!(rows[1].3, 3);
+
+    for (batch_id, _, member_count, batch_depth, cfg_raw) in rows {
+        let member_rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM inbox_members WHERE batch_id = ?1",
+                params![&batch_id],
+                |r| r.get(0),
+            )
+            .expect("count members");
+        assert_eq!(member_rows, member_count);
+        let cfg: Value = serde_json::from_str(&cfg_raw).expect("parse config_json");
+        assert_eq!(cfg["chainDepth"].as_i64(), Some(batch_depth));
+        assert!(cfg["prompt"].is_string());
+    }
+
+    // Verify backward compatibility: Rust reads legacy snake_case batch and Node camelCase batch.
+    conn.execute(
+        "INSERT INTO inbox_inputs(workspace_id, session_id, user_id, input_id, kind, revision, canceled, finished)
+         VALUES (?1, ?2, ?3, 't_legacy_snake', 'human', 10, 0, 0),
+                (?1, ?2, ?3, 't_node_camel', 'human', 11, 0, 0)",
+        params![&ws.0, &sid.0, &uid.0],
+    )
+    .expect("seed legacy and node inputs");
+    conn.execute(
+        "INSERT INTO inbox_batches(batch_id, workspace_id, session_id, user_id, input_id, kind, config_json, revision, owner, watermark, member_count, chain_depth, state)
+         VALUES ('b_legacy', ?1, ?2, ?3, 't_legacy_snake', 'human', ?4, 10, 'lodyd', 1, 1, 0, 'prepared'),
+                ('b_node', ?1, ?2, ?3, 't_node_camel', 'human', ?5, 11, 'node-cli-host', 1, 1, 0, 'prepared')",
+        params![
+            &ws.0,
+            &sid.0,
+            &uid.0,
+            json!({
+                "prompt_text": "legacy snake",
+                "adapter_id": "codex",
+                "custom_acp": null,
+                "signed_intent_verified": false
+            })
+            .to_string(),
+            json!({
+                "prompt": "node camel",
+                "agentType": "claude",
+                "chainDepth": 0
+            })
+            .to_string()
+        ],
+    )
+    .expect("seed legacy and node batches");
+    drop(stmt);
+    drop(conn);
+
+    let reopened = SqliteStore::open(layout).expect("reopen SqliteStore");
+    let pending = reopened
+        .list_pending_inbox_inputs(&ws, &sid)
+        .expect("list pending with legacy and node batches");
+    let by_id: std::collections::BTreeMap<String, (String, String)> = pending
+        .into_iter()
+        .map(|p| (p.turn_id.0, (p.prompt_preview, p.adapter_id)))
+        .collect();
+    assert_eq!(
+        by_id.get("t_legacy_snake"),
+        Some(&("legacy snake".to_string(), "codex".to_string()))
+    );
+    assert_eq!(
+        by_id.get("t_node_camel"),
+        Some(&("node camel".to_string(), "claude".to_string()))
+    );
+}
+
+#[test]
+fn rust_schedule_runs_payload_preserves_node_required_fields_across_transitions() {
+    use lody_ports::{ScheduleCursorRecord, ScheduleLedgerRunRecord};
+
+    let dir = TempDir::new().expect("tempdir");
+    let layout = SqliteDataLayout::with_machine_id(dir.path(), "m_sched_roundtrip");
+    let ws = WorkspaceId("ws_sched_rt".to_string());
+    let ledger = SqliteScheduleLedgerStore::open(&layout.schedules_db()).expect("open schedules");
+
+    let cursor = ScheduleCursorRecord {
+        workspace_id: ws.clone(),
+        schedule_id: "sched_rt_1".to_string(),
+        activation_id: "act_rt_1".to_string(),
+        fingerprint: "fp_rt_1".to_string(),
+        last_slot: Some(1_760_000_000_000),
+        next_slot: Some(1_760_000_060_000),
+        updated_at: 1_760_000_000_000,
+    };
+    let run_key = "rk_rt_1";
+    let base_payload = json!({
+        "runKey": run_key,
+        "workspaceId": ws.0,
+        "scheduleId": "sched_rt_1",
+        "activationId": "act_rt_1",
+        "machineId": "m_sched_roundtrip",
+        "agentConfigId": "codex",
+        "scheduledFor": 1_760_000_000_000i64,
+        "plannedAt": 1_760_000_000_000i64,
+        "definitionFingerprint": "fp_rt_1",
+        "manual": false,
+        "sessionId": "sess_rt_1",
+        "userTurnId": "turn_rt_1",
+        "sourceEntryId": "src_rt_1",
+        "attempts": 0,
+        "definition": {
+            "scheduleId": "sched_rt_1",
+            "agent": { "agentConfigId": "codex" }
+        },
+        "prompt": "check repo status"
+    });
+    // Deliberately omit `state` in initial payload to verify SqliteScheduleLedgerStore syncs it.
+    let run = ScheduleLedgerRunRecord {
+        run_key: run_key.to_string(),
+        workspace_id: ws.clone(),
+        schedule_id: "sched_rt_1".to_string(),
+        state: ScheduleRunState::Pending,
+        planned_at: 1_760_000_000_000,
+        payload_json: base_payload.to_string(),
+    };
+    ledger
+        .commit_planned_slot(&cursor, Some(&run))
+        .expect("commit planned slot");
+
+    let assert_row_sync = |expected_state: &str| {
+        let conn = Connection::open(layout.schedules_db()).expect("open raw schedules.sqlite");
+        let (col_state, raw_payload): (String, String) = conn
+            .query_row(
+                "SELECT state, payload FROM schedule_runs WHERE run_key = ?1",
+                params![run_key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("query schedule_runs");
+        assert_eq!(col_state, expected_state);
+        let val: Value = serde_json::from_str(&raw_payload).expect("parse payload");
+        assert_eq!(val["state"].as_str(), Some(expected_state));
+        assert_eq!(val["workspaceId"].as_str(), Some(ws.0.as_str()));
+        assert_eq!(val["machineId"].as_str(), Some("m_sched_roundtrip"));
+        assert_eq!(val["agentConfigId"].as_str(), Some("codex"));
+        assert_eq!(val["definition"]["agent"]["agentConfigId"], "codex");
+        assert_eq!(val["prompt"].as_str(), Some("check repo status"));
+        assert_eq!(val["sourceEntryId"].as_str(), Some("src_rt_1"));
+    };
+
+    assert_row_sync("pending");
+
+    for (from, next, expected_wire) in [
+        (
+            ScheduleRunState::Pending,
+            ScheduleRunState::Claimed,
+            "claimed",
+        ),
+        (
+            ScheduleRunState::Claimed,
+            ScheduleRunState::SessionPrepared,
+            "session_prepared",
+        ),
+        (
+            ScheduleRunState::SessionPrepared,
+            ScheduleRunState::RetryWait,
+            "retry_wait",
+        ),
+        (
+            ScheduleRunState::RetryWait,
+            ScheduleRunState::Dispatched,
+            "dispatched",
+        ),
+        (
+            ScheduleRunState::Dispatched,
+            ScheduleRunState::Finished,
+            "finished",
+        ),
+    ] {
+        let mut p = base_payload.clone();
+        if let Some(obj) = p.as_object_mut() {
+            // Deliberately pass stale `state` to prove transition_run keeps payload.state == column.state.
+            obj.insert("state".to_string(), json!("stale_should_be_overwritten"));
+        }
+        ledger
+            .transition_run(run_key, &[from], next, &p.to_string())
+            .expect("transition run");
+        assert_row_sync(expected_wire);
+    }
 }

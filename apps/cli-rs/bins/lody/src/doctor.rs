@@ -1,4 +1,4 @@
-use lody_entry::{DaemonRunMetadata, probe_live_daemon};
+use lody_entry::{DaemonRunMetadata, probe_live_daemon, send_unix_http};
 use lody_env::AppServerEnv;
 use lody_ports::ClockPort;
 use lody_telemetry::{
@@ -132,11 +132,20 @@ pub fn run_doctor_daemon(
 
 fn collect_doctor_report(data_dir: &Path, app_env: &AppServerEnv, clock: &dyn ClockPort) -> Value {
     let now_ms = clock.now_epoch_ms().as_i64();
-    let app_server_json_path = data_dir.join("app-server.json");
+    let app_server_json_path = {
+        let legacy = data_dir.join("app-server.json");
+        let run_scoped = data_dir.join("run").join("app-server.json");
+        if legacy.exists() || !run_scoped.exists() {
+            legacy
+        } else {
+            run_scoped
+        }
+    };
     let app_server_meta = read_json_file(&app_server_json_path);
     let daemon_meta_path = DaemonRunMetadata::file_path(data_dir);
     let daemon_meta_live = probe_live_daemon(data_dir);
     let daemon_meta_raw = read_json_file(&daemon_meta_path);
+    let daemon_meta_disk = DaemonRunMetadata::read(data_dir);
 
     let meta_pid = app_server_meta
         .as_ref()
@@ -150,7 +159,7 @@ fn collect_doctor_report(data_dir: &Path, app_env: &AppServerEnv, clock: &dyn Cl
     });
     let app_server_pid_alive = meta_pid.map(is_pid_alive);
 
-    let configured_endpoint = app_env
+    let configured_app_server_endpoint = app_env
         .listen_endpoint
         .as_deref()
         .map(str::trim)
@@ -163,20 +172,26 @@ fn collect_doctor_report(data_dir: &Path, app_env: &AppServerEnv, clock: &dyn Cl
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned)
-        })
-        .or_else(|| daemon_meta_live.as_ref().map(|m| m.socket_path.clone()));
+        });
+    let configured_endpoint = configured_app_server_endpoint
+        .clone()
+        .or_else(|| daemon_meta_live.as_ref().map(|m| m.socket_path.clone()))
+        .or_else(|| daemon_meta_disk.as_ref().map(|m| m.socket_path.clone()));
 
-    let probe = configured_endpoint
-        .as_deref()
-        .map(|ep| probe_and_fetch_snapshot(ep, app_env))
-        .unwrap_or_else(|| EndpointProbe {
+    let probe = if let Some(ep) = configured_app_server_endpoint.as_deref() {
+        probe_and_fetch_snapshot(ep, app_env)
+    } else if let Some(meta) = daemon_meta_live.as_ref().or(daemon_meta_disk.as_ref()) {
+        probe_local_daemon_http_endpoint(meta)
+    } else {
+        EndpointProbe {
             reachable: false,
             transport: "none".to_string(),
             error: Some("no app-server endpoint found in env or app-server.json".to_string()),
             snapshot: None,
             snapshot_status: "offline".to_string(),
             snapshot_hint: None,
-        });
+        }
+    };
 
     let locks = inspect_lockfiles(
         data_dir,
@@ -238,6 +253,54 @@ struct EndpointProbe {
     snapshot: Option<Value>,
     snapshot_status: String,
     snapshot_hint: Option<String>,
+}
+
+fn probe_local_daemon_http_endpoint(meta: &DaemonRunMetadata) -> EndpointProbe {
+    let sock = Path::new(&meta.socket_path);
+    let token = meta.token.as_deref();
+    let health = send_unix_http(sock, "GET", "/healthz", token, None);
+    let state = send_unix_http(sock, "GET", "/state", token, None);
+    match (health, state) {
+        (Ok((200, h_body)), Ok((200, s_body))) => {
+            let healthz = serde_json::from_str::<Value>(&h_body).unwrap_or(Value::String(h_body));
+            let state_val = serde_json::from_str::<Value>(&s_body).unwrap_or(Value::String(s_body));
+            EndpointProbe {
+                reachable: true,
+                transport: "uds".to_string(),
+                error: None,
+                snapshot: Some(json!({
+                    "healthz": healthz,
+                    "state": state_val,
+                })),
+                snapshot_status: "ok".to_string(),
+                snapshot_hint: None,
+            }
+        }
+        (Ok((401, body)), _) | (_, Ok((401, body))) => EndpointProbe {
+            reachable: true,
+            transport: "uds".to_string(),
+            error: Some(redact_log_text(&body)),
+            snapshot: None,
+            snapshot_status: "unauthorized".to_string(),
+            snapshot_hint: Some("local daemon rejected IPC token from run/daemon.json".to_string()),
+        },
+        (Err(err), _) | (_, Err(err)) => EndpointProbe {
+            reachable: false,
+            transport: "uds".to_string(),
+            error: Some(format!("connect failed: {err}")),
+            snapshot: None,
+            snapshot_status: "offline".to_string(),
+            snapshot_hint: None,
+        },
+        (Ok((200, _)), Ok((status, body))) | (Ok((status, body)), Ok(_)) => EndpointProbe {
+            reachable: true,
+            transport: "uds".to_string(),
+            error: Some(format!("HTTP {status}: {}", redact_log_text(&body))),
+            snapshot: None,
+            snapshot_status: "http_error".to_string(),
+            snapshot_hint: None,
+        },
+    }
 }
 
 fn probe_and_fetch_snapshot(endpoint: &str, app_env: &AppServerEnv) -> EndpointProbe {

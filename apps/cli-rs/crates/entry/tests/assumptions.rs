@@ -916,3 +916,129 @@ async fn mcp_dispatcher_supports_targeted_help_preview_candidate_queue_and_opera
     let op_payload: Value = serde_json::from_str(op_text).unwrap();
     assert_eq!(op_payload["operation"]["operation_id"], "op_9");
 }
+
+#[cfg(unix)]
+#[test]
+fn live_daemon_status_and_doctor_authenticate_with_local_token_and_reject_unauth_healthz() {
+    use lody_entry::{OneShotAction, try_execute_via_live_daemon};
+
+    let lody_bin = build_workspace_binary("lody", "lody");
+    let sandbox = tempfile::tempdir().unwrap();
+    let data_dir = sandbox.path().join("d");
+    let home_dir = sandbox.path().join("h");
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::create_dir_all(&home_dir).unwrap();
+
+    let restore_out = Command::new(&lody_bin)
+        .args([
+            "machine",
+            "restore-id",
+            "machine-status-token-test",
+            "--json",
+        ])
+        .env("LODY_DATA_DIR", &data_dir)
+        .env("HOME", &home_dir)
+        .env("LODY_PLATFORM", "local")
+        .output()
+        .expect("run machine restore-id");
+    assert!(restore_out.status.success());
+
+    let child = Command::new(&lody_bin)
+        .args(["daemon", "run"])
+        .env("LODY_DATA_DIR", &data_dir)
+        .env("HOME", &home_dir)
+        .env("LODY_PLATFORM", "local")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn lody daemon");
+    let _guard = DaemonGuard {
+        child,
+        data_dir: data_dir.clone(),
+    };
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let meta = loop {
+        if let Some(m) = lody_entry::probe_live_daemon(&data_dir) {
+            break m;
+        }
+        assert!(Instant::now() < deadline, "daemon did not become ready");
+        std::thread::yield_now();
+    };
+    let token = meta
+        .token
+        .as_deref()
+        .expect("daemon.json must publish IPC token");
+
+    // 1. In-process `try_execute_via_live_daemon(..., Status)` loads token and gets 200 OK.
+    let via_entry = try_execute_via_live_daemon(&data_dir, &OneShotAction::Status)
+        .expect("live daemon detected")
+        .expect("status succeeds with token");
+    let via_entry_json: Value = serde_json::from_str(&via_entry).expect("valid status json");
+    assert_eq!(via_entry_json["ok"], true);
+    assert_eq!(via_entry_json["machineId"], "machine-status-token-test");
+
+    // 2. Real `lody status` CLI command returns 200 OK JSON cleanly.
+    let status_out = Command::new(&lody_bin)
+        .arg("status")
+        .env("LODY_DATA_DIR", &data_dir)
+        .env("HOME", &home_dir)
+        .env("LODY_PLATFORM", "local")
+        .output()
+        .expect("run lody status");
+    assert!(
+        status_out.status.success(),
+        "lody status failed: {:?} stderr={}",
+        status_out.status,
+        String::from_utf8_lossy(&status_out.stderr)
+    );
+    let status_json: Value =
+        serde_json::from_slice(&status_out.stdout).expect("lody status stdout must be JSON");
+    assert_eq!(status_json["ok"], true);
+    assert_eq!(status_json["machineId"], "machine-status-token-test");
+
+    // 3. `lody doctor --daemon --json` loads local daemon.json token and reports online + snapshot.
+    let doctor_out = Command::new(&lody_bin)
+        .args(["doctor", "--daemon", "--json"])
+        .env("LODY_DATA_DIR", &data_dir)
+        .env("HOME", &home_dir)
+        .env("LODY_PLATFORM", "local")
+        .env_remove("LODY_APP_SERVER_SOCKET")
+        .env_remove("LODY_APP_SERVER_RUNNER_TOKEN")
+        .env_remove("LODY_APP_SERVER_HOST_SECRET")
+        .output()
+        .expect("run lody doctor --daemon --json");
+    assert!(
+        doctor_out.status.success(),
+        "lody doctor failed: {:?} stderr={}",
+        doctor_out.status,
+        String::from_utf8_lossy(&doctor_out.stderr)
+    );
+    let doctor_stdout = String::from_utf8(doctor_out.stdout).expect("doctor utf8");
+    assert!(
+        !doctor_stdout.contains(token),
+        "doctor output must never leak IPC token"
+    );
+    let doctor_json: Value = serde_json::from_str(&doctor_stdout).expect("doctor json");
+    assert_eq!(doctor_json["status"], "online");
+    assert_eq!(doctor_json["endpoint"]["reachable"], true);
+    assert_eq!(doctor_json["snapshotStatus"], "ok");
+    assert_eq!(doctor_json["snapshot"]["healthz"]["ok"], true);
+
+    // 4. Fail-closed: `/healthz` without token or with wrong token returns 401 local_ipc_unauthorized.
+    for bad_token in [None, Some("wrong-ipc-token")] {
+        let (code, body) = send_unix_http(
+            Path::new(&meta.socket_path),
+            "GET",
+            "/healthz",
+            bad_token,
+            None,
+        )
+        .expect("send unauth healthz");
+        assert_eq!(code, 401, "expected 401 for {bad_token:?}, got {body}");
+        let err_json: Value = serde_json::from_str(&body).expect("parse 401 body");
+        assert_eq!(err_json["ok"], false);
+        assert_eq!(err_json["error"], "local_ipc_unauthorized");
+    }
+}

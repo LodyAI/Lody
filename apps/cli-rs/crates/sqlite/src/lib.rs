@@ -90,15 +90,77 @@ impl SqliteDataLayout {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-struct StoredBatchConfig {
-    prompt_text: String,
-    adapter_id: String,
-    custom_acp: Option<CustomCommandSpec>,
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredBatchConfigWrite<'a> {
+    prompt: &'a str,
+    agent_type: &'a str,
+    adapter_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    custom_acp: &'a Option<CustomCommandSpec>,
+    chain_depth: i64,
     signed_intent_verified: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    signature_hex: &'a Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct StoredBatchConfigRead {
+    prompt: Option<String>,
+    prompt_text: Option<String>,
+    #[serde(rename = "agentType")]
+    agent_type: Option<String>,
+    #[serde(rename = "adapterId")]
+    adapter_id_camel: Option<String>,
+    adapter_id: Option<String>,
+    #[serde(rename = "agentConfigId")]
+    agent_config_id: Option<String>,
+    #[serde(rename = "customAcp")]
+    custom_acp_camel: Option<CustomCommandSpec>,
+    custom_acp: Option<CustomCommandSpec>,
+    #[serde(rename = "signedIntentVerified")]
+    signed_intent_verified_camel: Option<bool>,
+    signed_intent_verified: Option<bool>,
+    #[serde(rename = "signatureHex")]
+    signature_hex_camel: Option<String>,
     signature_hex: Option<String>,
 }
+
+impl StoredBatchConfigRead {
+    fn into_parts(
+        self,
+    ) -> (
+        String,
+        String,
+        Option<CustomCommandSpec>,
+        bool,
+        Option<String>,
+    ) {
+        let prompt_text = self.prompt.or(self.prompt_text).unwrap_or_default();
+        let adapter_id = self
+            .adapter_id_camel
+            .or(self.agent_type)
+            .or(self.adapter_id)
+            .or(self.agent_config_id)
+            .unwrap_or_else(|| "default".to_string());
+        let custom_acp = self.custom_acp_camel.or(self.custom_acp);
+        let signed_intent_verified = self
+            .signed_intent_verified_camel
+            .or(self.signed_intent_verified)
+            .unwrap_or(false);
+        let signature_hex = self.signature_hex_camel.or(self.signature_hex);
+        (
+            prompt_text,
+            adapter_id,
+            custom_acp,
+            signed_intent_verified,
+            signature_hex,
+        )
+    }
+}
+
+const SYNTHETIC_TURN_RESULT_OP_PREFIX: &str = "__lody_turn:";
 
 pub struct SqliteStore {
     layout: SqliteDataLayout,
@@ -192,10 +254,125 @@ fn recover_interrupted_inbox_batches(conn: &mut Connection) -> PortResult<()> {
                 params![&workspace_id, &session_id, &input_id],
             )
             .map_err(map_sql_err)?;
+            tx.execute(
+                "UPDATE inbox_results
+                 SET consumed = 1,
+                     consumed_at = COALESCE(consumed_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+                 WHERE claim = ?1 AND consumed = 0",
+                params![&batch_id],
+            )
+            .map_err(map_sql_err)?;
         }
     }
 
     tx.commit().map_err(map_sql_err)?;
+    Ok(())
+}
+
+fn ensure_sqlite_column(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+    definition: &str,
+) -> PortResult<()> {
+    let pragma = format!("PRAGMA table_info({table});");
+    let mut stmt = conn.prepare(&pragma).map_err(map_sql_err)?;
+    let exists = stmt
+        .query_map([], |r| r.get::<_, String>(1))
+        .map_err(map_sql_err)?
+        .any(|r| r.is_ok_and(|name| name == column));
+    drop(stmt);
+    if !exists {
+        let alter = format!("ALTER TABLE {table} ADD COLUMN {column} {definition};");
+        conn.execute_batch(&alter).map_err(map_sql_err)?;
+    }
+    Ok(())
+}
+
+fn allocate_inbox_result_sequence(tx: &rusqlite::Transaction<'_>) -> PortResult<i64> {
+    let max_result_seq: i64 = tx
+        .query_row(
+            "SELECT COALESCE(MAX(sequence), 0) FROM inbox_results",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(map_sql_err)?;
+    let has_meta: Option<i64> = tx
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'orchestration_meta'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(map_sql_err)?;
+    let meta_seq: i64 = if has_meta.is_some() {
+        tx.query_row(
+            "SELECT COALESCE(CAST(value AS INTEGER), 0)
+             FROM orchestration_meta WHERE key = 'inbox_sequence'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(map_sql_err)?
+        .unwrap_or(0)
+    } else {
+        0
+    };
+    let next_seq = max_result_seq.max(meta_seq).saturating_add(1);
+    if has_meta.is_some() {
+        tx.execute(
+            "INSERT INTO orchestration_meta(key, value) VALUES ('inbox_sequence', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = CAST(?2 AS TEXT)",
+            params![next_seq.to_string(), next_seq],
+        )
+        .map_err(map_sql_err)?;
+    }
+    Ok(next_seq)
+}
+
+fn ensure_inbox_session_tx(
+    tx: &rusqlite::Transaction<'_>,
+    workspace_id: &str,
+    session_id: &str,
+    user_id: &str,
+) -> PortResult<(i64, i64)> {
+    tx.execute(
+        "INSERT OR IGNORE INTO inbox_sessions
+         (workspace_id, session_id, user_id, paused, last_chain_depth)
+         SELECT ?1, ?2, ?3, COALESCE(MAX(paused), 0), COALESCE(MAX(last_chain_depth), 0)
+         FROM inbox_sessions
+         WHERE workspace_id = ?1 AND session_id = ?2",
+        params![workspace_id, session_id, user_id],
+    )
+    .map_err(map_sql_err)?;
+    tx.query_row(
+        "SELECT revision, last_chain_depth
+         FROM inbox_sessions
+         WHERE workspace_id = ?1 AND session_id = ?2 AND user_id = ?3",
+        params![workspace_id, session_id, user_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .map_err(map_sql_err)
+}
+
+fn release_superseded_batch_claims(
+    tx: &rusqlite::Transaction<'_>,
+    batch_id: &str,
+) -> PortResult<()> {
+    tx.execute(
+        "UPDATE inbox_results SET claim = NULL
+         WHERE claim = ?1 AND consumed = 0 AND automatic_eligible = 1",
+        params![batch_id],
+    )
+    .map_err(map_sql_err)?;
+    tx.execute(
+        "UPDATE inbox_results
+         SET consumed = 1,
+             consumed_at = COALESCE(consumed_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+         WHERE claim = ?1 AND automatic_eligible = 0 AND consumed = 0",
+        params![batch_id],
+    )
+    .map_err(map_sql_err)?;
     Ok(())
 }
 
@@ -231,7 +408,8 @@ impl SqliteStore {
              CREATE TABLE IF NOT EXISTS inbox_sessions(
                  workspace_id TEXT NOT NULL, session_id TEXT NOT NULL, user_id TEXT NOT NULL,
                  revision INTEGER NOT NULL DEFAULT 0, paused INTEGER NOT NULL DEFAULT 0,
-                 blocked INTEGER NOT NULL DEFAULT 0, active_execution TEXT, active_input TEXT, config_json TEXT,
+                 blocked INTEGER NOT NULL DEFAULT 0, active_execution TEXT, active_input TEXT,
+                 last_chain_depth INTEGER NOT NULL DEFAULT 0, config_json TEXT,
                  PRIMARY KEY(workspace_id,session_id,user_id));
              CREATE TABLE IF NOT EXISTS inbox_results(
                  sequence INTEGER PRIMARY KEY, workspace_id TEXT NOT NULL, session_id TEXT NOT NULL,
@@ -267,9 +445,28 @@ impl SqliteStore {
              CREATE TABLE IF NOT EXISTS inbox_members(
                  batch_id TEXT NOT NULL REFERENCES inbox_batches(batch_id),
                  sequence INTEGER NOT NULL REFERENCES inbox_results(sequence),
-                 PRIMARY KEY(batch_id,sequence));",
+                 PRIMARY KEY(batch_id,sequence));
+             CREATE TABLE IF NOT EXISTS inbox_read_turns(
+                 workspace_id TEXT NOT NULL, session_id TEXT NOT NULL, user_id TEXT NOT NULL,
+                 target_session_id TEXT NOT NULL, assistant_turn_id TEXT NOT NULL,
+                 PRIMARY KEY(workspace_id,session_id,user_id,target_session_id,assistant_turn_id));",
         )
         .map_err(map_sql_err)?;
+        ensure_sqlite_column(&conn, "inbox_sessions", "active_input", "TEXT")?;
+        ensure_sqlite_column(
+            &conn,
+            "inbox_sessions",
+            "last_chain_depth",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        ensure_sqlite_column(
+            &conn,
+            "inbox_resources",
+            "generation",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        ensure_sqlite_column(&conn, "inbox_results", "consumed_at", "TEXT")?;
+        ensure_sqlite_column(&conn, "inbox_inputs", "cancellation_reason", "TEXT")?;
         restrict_private_db_files(&db_path);
         recover_interrupted_inbox_batches(&mut conn)?;
 
@@ -378,66 +575,244 @@ impl InboxStorePort for SqliteStore {
     }
 
     fn admit_turn(&self, input: &AdmittedTurnInput) -> PortResult<AdmissionVerdict> {
-        let cfg = StoredBatchConfig {
-            prompt_text: input.prompt_text.clone(),
-            adapter_id: input.adapter_id.clone(),
-            custom_acp: input.custom_acp.clone(),
-            signed_intent_verified: input.signed_intent_verified,
-            signature_hex: input.signature_hex.clone(),
-        };
-        let cfg_json = serde_json::to_string(&cfg)
-            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-
         let mut conn = self.conn.lock();
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_sql_err)?;
+
+        let (current_revision, session_last_chain_depth) = ensure_inbox_session_tx(
+            &tx,
+            &input.workspace_id.0,
+            &input.session_id.0,
+            &input.verified_requester.0,
+        )?;
+        let next_revision = current_revision.saturating_add(1);
 
         let kind_str = category_to_wire(input.category);
         let inserted = tx
             .execute(
                 "INSERT OR IGNORE INTO inbox_inputs
                  (workspace_id, session_id, user_id, input_id, kind, revision, canceled, finished)
-                 VALUES (?1, ?2, ?3, ?4, ?5, 1, 0, 0)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, 0)",
                 params![
                     &input.workspace_id.0,
                     &input.session_id.0,
                     &input.verified_requester.0,
                     &input.turn_id.0,
                     kind_str,
+                    next_revision,
                 ],
             )
             .map_err(map_sql_err)?;
 
         if inserted > 0 {
+            tx.execute(
+                "UPDATE inbox_sessions SET revision = revision + 1
+                 WHERE workspace_id = ?1 AND session_id = ?2 AND user_id <> ?3",
+                params![
+                    &input.workspace_id.0,
+                    &input.session_id.0,
+                    &input.verified_requester.0,
+                ],
+            )
+            .map_err(map_sql_err)?;
+            tx.execute(
+                "UPDATE inbox_sessions SET revision = ?4
+                 WHERE workspace_id = ?1 AND session_id = ?2 AND user_id = ?3",
+                params![
+                    &input.workspace_id.0,
+                    &input.session_id.0,
+                    &input.verified_requester.0,
+                    next_revision,
+                ],
+            )
+            .map_err(map_sql_err)?;
+            if matches!(input.category, InboxCategory::Human) {
+                tx.execute(
+                    "UPDATE inbox_sessions SET paused = 0
+                     WHERE workspace_id = ?1 AND session_id = ?2",
+                    params![&input.workspace_id.0, &input.session_id.0],
+                )
+                .map_err(map_sql_err)?;
+            }
+
             let batch_id = format!(
                 "batch:{}:{}:{}",
                 input.workspace_id.0, input.session_id.0, input.turn_id.0
             );
-            tx.execute(
-                "INSERT OR IGNORE INTO inbox_batches
-                 (batch_id, workspace_id, session_id, user_id, input_id, kind, config_json,
-                  revision, owner, watermark, member_count, chain_depth, state)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, 'lodyd', 0, 1, 0, 'prepared')",
-                params![
-                    &batch_id,
-                    &input.workspace_id.0,
-                    &input.session_id.0,
-                    &input.verified_requester.0,
-                    &input.turn_id.0,
-                    kind_str,
-                    &cfg_json,
-                ],
-            )
-            .map_err(map_sql_err)?;
-        }
 
-        if inserted > 0 && matches!(input.category, InboxCategory::Human) {
-            tx.execute(
-                "UPDATE inbox_sessions SET paused = 0 WHERE workspace_id = ?1 AND session_id = ?2",
-                params![&input.workspace_id.0, &input.session_id.0],
-            )
-            .map_err(map_sql_err)?;
+            let available: Vec<(i64, i64)> = {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT sequence, chain_depth
+                         FROM inbox_results
+                         WHERE workspace_id = ?1 AND session_id = ?2 AND user_id = ?3
+                           AND claim IS NULL AND consumed = 0
+                         ORDER BY sequence ASC",
+                    )
+                    .map_err(map_sql_err)?;
+                let rows = stmt
+                    .query_map(
+                        params![
+                            &input.workspace_id.0,
+                            &input.session_id.0,
+                            &input.verified_requester.0,
+                        ],
+                        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+                    )
+                    .map_err(map_sql_err)?;
+                let mut collected = Vec::new();
+                for row in rows {
+                    collected.push(row.map_err(map_sql_err)?);
+                }
+                collected
+            };
+
+            let (claimed_sequences, watermark, batch_chain_depth) = if !available.is_empty() {
+                let max_member_depth = available.iter().map(|(_, d)| *d).max().unwrap_or(0);
+                let depth = if matches!(input.category, InboxCategory::Human) {
+                    0
+                } else {
+                    session_last_chain_depth.max(max_member_depth)
+                };
+                let seqs: Vec<i64> = available.iter().map(|(s, _)| *s).collect();
+                let wm = *seqs.last().unwrap_or(&0);
+                (seqs, wm, depth)
+            } else {
+                let depth = if matches!(input.category, InboxCategory::Human) {
+                    0
+                } else {
+                    session_last_chain_depth
+                };
+                let seq = allocate_inbox_result_sequence(&tx)?;
+                let op_id = format!(
+                    "{SYNTHETIC_TURN_RESULT_OP_PREFIX}{}:{}",
+                    input.workspace_id.0, input.turn_id.0
+                );
+                let completion_json = serde_json::to_string(&serde_json::json!({
+                    "type": "result",
+                    "value": {
+                        "items": [{
+                            "status": "succeeded",
+                            "target": {
+                                "sessionId": input.session_id.0,
+                                "userTurnId": input.turn_id.0,
+                            },
+                            "assistantTurnId": "",
+                            "output": {
+                                "text": "",
+                            },
+                        }],
+                    },
+                }))
+                .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                tx.execute(
+                    "INSERT INTO inbox_results
+                     (sequence, workspace_id, session_id, user_id, operation_id, operation_kind,
+                      source_turn_id, chain_depth, completion_json, automatic_eligible, claim, consumed)
+                     VALUES (?1, ?2, ?3, ?4, ?5, 'session_chat', ?6, ?7, ?8, 0, ?9, 0)",
+                    params![
+                        seq,
+                        &input.workspace_id.0,
+                        &input.session_id.0,
+                        &input.verified_requester.0,
+                        &op_id,
+                        &input.turn_id.0,
+                        depth,
+                        &completion_json,
+                        &batch_id,
+                    ],
+                )
+                .map_err(map_sql_err)?;
+                (vec![seq], seq, depth)
+            };
+
+            if matches!(input.category, InboxCategory::Human) {
+                tx.execute(
+                    "UPDATE inbox_sessions SET last_chain_depth = ?3
+                     WHERE workspace_id = ?1 AND session_id = ?2",
+                    params![
+                        &input.workspace_id.0,
+                        &input.session_id.0,
+                        batch_chain_depth,
+                    ],
+                )
+                .map_err(map_sql_err)?;
+            } else {
+                tx.execute(
+                    "UPDATE inbox_sessions SET last_chain_depth = MAX(last_chain_depth, ?3)
+                     WHERE workspace_id = ?1 AND session_id = ?2",
+                    params![
+                        &input.workspace_id.0,
+                        &input.session_id.0,
+                        batch_chain_depth,
+                    ],
+                )
+                .map_err(map_sql_err)?;
+            }
+
+            let cfg = StoredBatchConfigWrite {
+                prompt: &input.prompt_text,
+                agent_type: &input.adapter_id,
+                adapter_id: &input.adapter_id,
+                custom_acp: &input.custom_acp,
+                chain_depth: batch_chain_depth,
+                signed_intent_verified: input.signed_intent_verified,
+                signature_hex: &input.signature_hex,
+            };
+            let cfg_json = serde_json::to_string(&cfg)
+                .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+
+            let owner: String = tx
+                .query_row(
+                    "SELECT owner FROM inbox_modes WHERE workspace_id = ?1",
+                    params![&input.workspace_id.0],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(map_sql_err)?
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "lodyd".to_string());
+
+            let member_count = i64::try_from(claimed_sequences.len()).unwrap_or(1);
+            let batch_inserted = tx
+                .execute(
+                    "INSERT OR IGNORE INTO inbox_batches
+                     (batch_id, workspace_id, session_id, user_id, input_id, kind, config_json,
+                      revision, owner, watermark, member_count, chain_depth, state)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'prepared')",
+                    params![
+                        &batch_id,
+                        &input.workspace_id.0,
+                        &input.session_id.0,
+                        &input.verified_requester.0,
+                        &input.turn_id.0,
+                        kind_str,
+                        &cfg_json,
+                        next_revision,
+                        &owner,
+                        watermark,
+                        member_count,
+                        batch_chain_depth,
+                    ],
+                )
+                .map_err(map_sql_err)?;
+
+            if batch_inserted > 0 {
+                for seq in claimed_sequences {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO inbox_members (batch_id, sequence) VALUES (?1, ?2)",
+                        params![&batch_id, seq],
+                    )
+                    .map_err(map_sql_err)?;
+                    tx.execute(
+                        "UPDATE inbox_results SET claim = ?1
+                         WHERE sequence = ?2 AND claim IS NULL AND consumed = 0",
+                        params![&batch_id, seq],
+                    )
+                    .map_err(map_sql_err)?;
+                }
+            }
         }
 
         tx.commit().map_err(map_sql_err)?;
@@ -458,6 +833,23 @@ impl InboxStorePort for SqliteStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_sql_err)?;
 
+        tx.execute(
+            "UPDATE inbox_results
+             SET consumed = 1,
+                 consumed_at = COALESCE(consumed_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+             WHERE consumed = 0
+               AND claim IN (
+                 SELECT b.batch_id FROM inbox_batches b
+                 JOIN inbox_inputs i
+                   ON i.workspace_id = b.workspace_id
+                  AND i.session_id = b.session_id
+                  AND i.input_id = b.input_id
+                 WHERE b.workspace_id = ?1 AND b.session_id = ?2 AND b.state = 'prepared'
+                   AND (i.canceled != 0 OR i.finished != 0)
+               )",
+            params![&workspace_id.0, &session_id.0],
+        )
+        .map_err(map_sql_err)?;
         tx.execute(
             "UPDATE inbox_batches
              SET state = 'settled'
@@ -520,8 +912,10 @@ impl InboxStorePort for SqliteStore {
 
         tx.commit().map_err(map_sql_err)?;
 
-        let cfg: StoredBatchConfig = serde_json::from_str(&cfg_json)
+        let cfg: StoredBatchConfigRead = serde_json::from_str(&cfg_json)
             .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+        let (prompt_text, adapter_id, custom_acp, signed_intent_verified, signature_hex) =
+            cfg.into_parts();
 
         Ok(Some(AdmittedTurnInput {
             workspace_id: workspace_id.clone(),
@@ -529,11 +923,11 @@ impl InboxStorePort for SqliteStore {
             turn_id: TurnId(turn_id),
             category: category_from_wire(&kind_raw),
             verified_requester: UserId(requester),
-            prompt_text: cfg.prompt_text,
-            adapter_id: cfg.adapter_id,
-            custom_acp: cfg.custom_acp,
-            signed_intent_verified: cfg.signed_intent_verified,
-            signature_hex: cfg.signature_hex,
+            prompt_text,
+            adapter_id,
+            custom_acp,
+            signed_intent_verified,
+            signature_hex,
         }))
     }
 
@@ -548,18 +942,18 @@ impl InboxStorePort for SqliteStore {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_sql_err)?;
-        let current_state: Option<String> = tx
+        let current_row: Option<(String, String)> = tx
             .query_row(
-                "SELECT state FROM inbox_batches
+                "SELECT batch_id, state FROM inbox_batches
                  WHERE workspace_id = ?1 AND session_id = ?2 AND input_id = ?3
                  ORDER BY rowid DESC LIMIT 1",
                 params![&workspace_id.0, &session_id.0, &turn_id.0],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()
             .map_err(map_sql_err)?;
 
-        let Some(prev) = current_state else {
+        let Some((batch_id, prev)) = current_row else {
             tx.commit().map_err(map_sql_err)?;
             return Ok(());
         };
@@ -570,6 +964,14 @@ impl InboxStorePort for SqliteStore {
                     "UPDATE inbox_inputs SET finished = 1
                      WHERE workspace_id = ?1 AND session_id = ?2 AND input_id = ?3",
                     params![&workspace_id.0, &session_id.0, &turn_id.0],
+                )
+                .map_err(map_sql_err)?;
+                tx.execute(
+                    "UPDATE inbox_results
+                     SET consumed = 1,
+                         consumed_at = COALESCE(consumed_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+                     WHERE claim = ?1 AND consumed = 0",
+                    params![&batch_id],
                 )
                 .map_err(map_sql_err)?;
             }
@@ -614,6 +1016,16 @@ impl InboxStorePort for SqliteStore {
                 params![&workspace_id.0, &session_id.0, &turn_id.0],
             )
             .map_err(map_sql_err)?;
+            tx.execute(
+                "UPDATE inbox_results
+                 SET consumed = 1,
+                     consumed_at = COALESCE(consumed_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+                 WHERE claim = ?1 AND consumed = 0",
+                params![&batch_id],
+            )
+            .map_err(map_sql_err)?;
+        } else if matches!(stage, SubmissionStage::Retired) {
+            release_superseded_batch_claims(&tx, &batch_id)?;
         }
         tx.commit().map_err(map_sql_err)?;
         Ok(())
@@ -693,6 +1105,18 @@ impl InboxStorePort for SqliteStore {
         if !out.is_empty() {
             for tid in &out {
                 tx.execute(
+                    "UPDATE inbox_results
+                     SET consumed = 1,
+                         consumed_at = COALESCE(consumed_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+                     WHERE consumed = 0
+                       AND claim IN (
+                         SELECT batch_id FROM inbox_batches
+                         WHERE workspace_id = ?1 AND session_id = ?2 AND input_id = ?3
+                       )",
+                    params![&workspace_id.0, &session_id.0, &tid.0],
+                )
+                .map_err(map_sql_err)?;
+                tx.execute(
                     "UPDATE inbox_batches SET state = 'settled'
                      WHERE workspace_id = ?1 AND session_id = ?2 AND input_id = ?3",
                     params![&workspace_id.0, &session_id.0, &tid.0],
@@ -744,14 +1168,31 @@ impl InboxStorePort for SqliteStore {
         }))
         .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
 
-        let conn = self.conn.lock();
-        let inserted = conn
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        let existing: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM inbox_results WHERE session_id = ?1 AND operation_id = ?2",
+                params![&record.parent_session_id.0, &record.operation_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(map_sql_err)?;
+        if existing.is_some() {
+            tx.commit().map_err(map_sql_err)?;
+            return Ok(false);
+        }
+        let seq = allocate_inbox_result_sequence(&tx)?;
+        let inserted = tx
             .execute(
                 "INSERT OR IGNORE INTO inbox_results
-                 (workspace_id, session_id, user_id, operation_id, operation_kind, source_turn_id,
+                 (sequence, workspace_id, session_id, user_id, operation_id, operation_kind, source_turn_id,
                   chain_depth, completion_json, automatic_eligible, consumed)
-                 VALUES (?1, ?2, ?3, ?4, 'session_create', ?5, ?6, ?7, 1, 0)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'session_create', ?6, ?7, ?8, 1, 0)",
                 params![
+                    seq,
                     &record.workspace_id.0,
                     &record.parent_session_id.0,
                     &record.user_id.0,
@@ -762,6 +1203,7 @@ impl InboxStorePort for SqliteStore {
                 ],
             )
             .map_err(map_sql_err)?;
+        tx.commit().map_err(map_sql_err)?;
         Ok(inserted > 0)
     }
 
@@ -800,21 +1242,17 @@ impl InboxStorePort for SqliteStore {
         let mut out = Vec::new();
         for item in rows {
             let (input_id, kind_raw, uid, cfg_json) = item.map_err(map_sql_err)?;
-            let cfg =
-                serde_json::from_str::<StoredBatchConfig>(&cfg_json).unwrap_or(StoredBatchConfig {
-                    adapter_id: "default".to_string(),
-                    prompt_text: String::new(),
-                    custom_acp: None,
-                    signed_intent_verified: false,
-                    signature_hex: None,
-                });
-            let preview: String = cfg.prompt_text.chars().take(160).collect();
+            let (prompt_text, adapter_id, _, _, _) =
+                serde_json::from_str::<StoredBatchConfigRead>(&cfg_json)
+                    .unwrap_or_default()
+                    .into_parts();
+            let preview: String = prompt_text.chars().take(160).collect();
             out.push(lody_ports::PendingInboxInputSummary {
                 turn_id: TurnId(input_id),
                 category: category_from_wire(&kind_raw),
                 requester: UserId(uid),
                 prompt_preview: preview,
-                adapter_id: cfg.adapter_id,
+                adapter_id,
             });
         }
         Ok(out)
@@ -830,6 +1268,24 @@ impl InboxStorePort for SqliteStore {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_sql_err)?;
+        let prepared_batch_ids: Vec<String> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT batch_id FROM inbox_batches
+                     WHERE workspace_id = ?1 AND session_id = ?2 AND input_id = ?3 AND state = 'prepared'",
+                )
+                .map_err(map_sql_err)?;
+            let rows = stmt
+                .query_map(params![&workspace_id.0, &session_id.0, &turn_id.0], |r| {
+                    r.get::<_, String>(0)
+                })
+                .map_err(map_sql_err)?;
+            let mut collected = Vec::new();
+            for row in rows {
+                collected.push(row.map_err(map_sql_err)?);
+            }
+            collected
+        };
         let updated = tx
             .execute(
                 "UPDATE inbox_batches SET state = 'superseded', cause = 'withdrawn'
@@ -838,6 +1294,9 @@ impl InboxStorePort for SqliteStore {
             )
             .map_err(map_sql_err)?;
         if updated > 0 {
+            for batch_id in &prepared_batch_ids {
+                release_superseded_batch_claims(&tx, batch_id)?;
+            }
             tx.execute(
                 "UPDATE inbox_inputs SET canceled = 1, cancellation_reason = 'withdrawn'
                  WHERE workspace_id = ?1 AND session_id = ?2 AND input_id = ?3",
@@ -886,6 +1345,7 @@ impl InboxStorePort for SqliteStore {
                     "SELECT workspace_id, session_id, user_id, operation_id, source_turn_id, chain_depth, completion_json
                      FROM inbox_results
                      WHERE workspace_id = ?1 AND session_id = ?2
+                       AND operation_id NOT LIKE '__lody_turn:%'
                      ORDER BY rowid DESC LIMIT ?3",
                 )
                 .map_err(map_sql_err)?;
@@ -912,6 +1372,7 @@ impl InboxStorePort for SqliteStore {
                     "SELECT workspace_id, session_id, user_id, operation_id, source_turn_id, chain_depth, completion_json
                      FROM inbox_results
                      WHERE workspace_id = ?1
+                       AND operation_id NOT LIKE '__lody_turn:%'
                      ORDER BY rowid DESC LIMIT ?2",
                 )
                 .map_err(map_sql_err)?;
@@ -947,6 +1408,7 @@ impl InboxStorePort for SqliteStore {
                 "SELECT workspace_id, session_id, user_id, operation_id, source_turn_id, chain_depth, completion_json
                  FROM inbox_results
                  WHERE workspace_id = ?1 AND operation_id = ?2
+                   AND operation_id NOT LIKE '__lody_turn:%'
                  ORDER BY rowid DESC LIMIT 1",
                 params![&workspace_id.0, operation_id],
                 |r| {
@@ -987,6 +1449,7 @@ impl InboxStorePort for SqliteStore {
         for table in [
             "inbox_members",
             "inbox_batches",
+            "inbox_read_turns",
             "inbox_intents",
             "inbox_releases",
             "inbox_inputs",

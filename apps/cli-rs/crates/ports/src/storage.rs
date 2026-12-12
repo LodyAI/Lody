@@ -428,6 +428,7 @@ pub enum AutomationWaitState {
     Cancelled,
     Expired,
     Failed,
+    Superseded,
 }
 
 impl AutomationWaitState {
@@ -439,6 +440,7 @@ impl AutomationWaitState {
             Self::Cancelled => "cancelled",
             Self::Expired => "expired",
             Self::Failed => "failed",
+            Self::Superseded => "superseded",
         }
     }
 
@@ -450,7 +452,17 @@ impl AutomationWaitState {
             "cancelled" => Some(Self::Cancelled),
             "expired" => Some(Self::Expired),
             "failed" => Some(Self::Failed),
+            "superseded" => Some(Self::Superseded),
             _ => None,
+        }
+    }
+
+    pub fn is_terminal(self) -> bool {
+        match self {
+            Self::Matched | Self::Cancelled | Self::Expired | Self::Failed | Self::Superseded => {
+                true
+            }
+            Self::Waiting | Self::Checking => false,
         }
     }
 }
@@ -590,9 +602,11 @@ pub enum AutomationReceiptState {
     Unknown,
     Cancelling,
     Completed,
+    Settled,
     Cancelled,
     Dropped,
     Failed,
+    Superseded,
 }
 
 impl AutomationReceiptState {
@@ -608,17 +622,53 @@ impl AutomationReceiptState {
             Self::Unknown => "unknown",
             Self::Cancelling => "cancelling",
             Self::Completed => "completed",
+            Self::Settled => "settled",
             Self::Cancelled => "cancelled",
             Self::Dropped => "dropped",
             Self::Failed => "failed",
+            Self::Superseded => "superseded",
+        }
+    }
+
+    pub fn from_wire_str(raw: &str) -> Option<Self> {
+        match raw {
+            "accepted" => Some(Self::Accepted),
+            "waiting" => Some(Self::Waiting),
+            "resolved" => Some(Self::Resolved),
+            "submitting" => Some(Self::Submitting),
+            "queued" => Some(Self::Queued),
+            "running" => Some(Self::Running),
+            "blocked" => Some(Self::Blocked),
+            "unknown" => Some(Self::Unknown),
+            "cancelling" => Some(Self::Cancelling),
+            "completed" => Some(Self::Completed),
+            "settled" => Some(Self::Settled),
+            "cancelled" => Some(Self::Cancelled),
+            "dropped" => Some(Self::Dropped),
+            "failed" => Some(Self::Failed),
+            "superseded" => Some(Self::Superseded),
+            _ => None,
         }
     }
 
     pub fn is_terminal(self) -> bool {
-        matches!(
-            self,
-            Self::Completed | Self::Cancelled | Self::Dropped | Self::Failed
-        )
+        match self {
+            Self::Completed
+            | Self::Settled
+            | Self::Cancelled
+            | Self::Dropped
+            | Self::Failed
+            | Self::Superseded => true,
+            Self::Accepted
+            | Self::Waiting
+            | Self::Resolved
+            | Self::Submitting
+            | Self::Queued
+            | Self::Running
+            | Self::Blocked
+            | Self::Unknown
+            | Self::Cancelling => false,
+        }
     }
 }
 

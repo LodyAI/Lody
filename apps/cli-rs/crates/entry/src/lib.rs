@@ -542,6 +542,19 @@ fn unix_http_body(res: std::io::Result<(u16, String)>) -> PortResult<String> {
         .map_err(|e| PortError::from_source(PortErrorKind::Unavailable, e.to_string(), e))
 }
 
+fn unix_http_status_checked(res: std::io::Result<(u16, String)>) -> PortResult<String> {
+    match res {
+        Ok((status, body)) if (200..300).contains(&status) => Ok(body),
+        Ok((401, body)) => Err(PortError::new(PortErrorKind::Unauthorized, body)),
+        Ok((_, body)) => Err(PortError::new(PortErrorKind::Internal, body)),
+        Err(e) => Err(PortError::from_source(
+            PortErrorKind::Unavailable,
+            e.to_string(),
+            e,
+        )),
+    }
+}
+
 fn ipc_json_err(err: serde_json::Error) -> PortError {
     PortError::from_source(PortErrorKind::Internal, err.to_string(), err)
 }
@@ -569,8 +582,8 @@ pub fn try_execute_via_live_daemon(
 
     match action {
         OneShotAction::Status => {
-            let res = send_unix_http(Path::new(&meta.socket_path), "GET", "/healthz", None, None);
-            Some(unix_http_body(res))
+            let res = send_unix_http(Path::new(&meta.socket_path), "GET", "/healthz", tok, None);
+            Some(unix_http_status_checked(res))
         }
         OneShotAction::ProjectAdd { path, .. } => {
             let machine_id =
