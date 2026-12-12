@@ -173,6 +173,7 @@ export interface ForkAgentSessionParams {
   readonly modelId?: string;
   readonly worktreeProject?: DomainWorktreeProject;
   readonly additionalDirectories?: readonly string[];
+  readonly systemPrompt?: DomainSystemPromptInput;
   readonly signal?: AbortSignal;
 }
 

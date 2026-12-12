@@ -33,6 +33,7 @@ import type { Logger } from '@/utils/logger';
 import { TURN_BUDGETS } from '@/session/turn-budgets';
 
 import {
+  type CoordinatorCursorStorePort,
   getLodyOperationStorePath,
   LodyOperationStore,
   LodyOperationStoreError,
@@ -74,6 +75,8 @@ export type LodyOperationCoordinatorOptions = {
     index: number,
     signal: AbortSignal
   ) => Promise<void>;
+  listSessionMetas?: () => Promise<readonly SessionMeta[]>;
+  readCoordinatorWorkItems?: (sessionId: SessionId) => Promise<unknown>;
 };
 
 export class LodyOperationCoordinator {
@@ -173,9 +176,10 @@ export class LodyOperationCoordinator {
         // successful recovery wakes the Inbox, which runs this check again.
         if (execution.releaseBlocked)
           void this.options.executionService.requestReleaseRecovery?.(sessionId);
-        return (
-          !execution.hasActiveTurn && !this.options.dispatchWatcher.hasPendingDispatch(sessionId)
-        );
+        if (execution.hasActiveTurn || this.options.dispatchWatcher.hasPendingDispatch(sessionId)) {
+          return false;
+        }
+        return true;
       },
       admit: (batch) =>
         this.started &&
@@ -433,6 +437,17 @@ export class LodyOperationCoordinator {
       })
       .catch(() => undefined);
     return recovery;
+  }
+
+  getCoordinatorCursorStore(): CoordinatorCursorStorePort | undefined {
+    return this.started && this.store ? this.store : undefined;
+  }
+
+  readCoordinatorStoreDiagnostics(coordinatorSessionId: SessionId) {
+    if (!this.started || !this.store) {
+      return { cursors: [], operations: [] };
+    }
+    return this.store.readCoordinatorStoreDiagnostics(coordinatorSessionId);
   }
 
   wake(reason: string): Promise<void> {

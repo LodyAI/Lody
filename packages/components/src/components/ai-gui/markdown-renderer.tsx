@@ -85,6 +85,7 @@ import {
   useSessionLinkNavigator,
   useTodayLinkNavigator,
 } from './session-link-context';
+import { useCoordinatorConversation } from '@/components/project-mode/coordinator-conversation';
 import {
   buildAppActionLink,
   parseSessionLink,
@@ -639,6 +640,7 @@ function MarkdownExternalLink({
   ...rest
 }: MarkdownExternalLinkProps) {
   const prHandler = usePrLinkInterceptor(href);
+  const coordinator = useCoordinatorConversation();
   const navigateSession = useSessionLinkNavigator();
   const readonly = useContext(SessionReadonlyContext);
   const store = useStore();
@@ -661,11 +663,18 @@ function MarkdownExternalLink({
         navigateSession({ sessionId: session.sessionId as SessionId, workspaceId });
         return;
       }
+      if (coordinator?.openExternalLink && href) {
+        const label = markdownLinkText(children).trim() || undefined;
+        if (coordinator.openExternalLink(href, label)) {
+          event.preventDefault();
+          return;
+        }
+      }
       if (readonly || !prHandler) return;
       event.preventDefault();
       prHandler();
     },
-    [href, navigateSession, onClick, prHandler, readonly, store]
+    [children, coordinator, href, navigateSession, onClick, prHandler, readonly, store]
   );
   return (
     <a {...rest} href={href} target="_blank" rel={ensureLinkRel(rel)} onClick={handleClick}>

@@ -6,6 +6,7 @@ import {
 import {
   getServerNow,
   hasUnseenFailedLatestTurn,
+  isCoordinatorSession,
   resolveSessionPrimaryPullRequest,
 } from '@lody/shared';
 import type {
@@ -39,10 +40,11 @@ export function selectSidebarTaskSessions(
 ): SessionMeta[] {
   return sessions.filter(
     (session) =>
-      session.project?.kind !== 'local' ||
-      session.projectRun !== undefined ||
-      (workspaceHistoryReadable &&
-        !visibleLocalProjects.has(`${session.machineId}:${session.project.localProjectId}`))
+      !isCoordinatorSession(session) &&
+      (session.project?.kind !== 'local' ||
+        session.projectRun !== undefined ||
+        (workspaceHistoryReadable &&
+          !visibleLocalProjects.has(`${session.machineId}:${session.project.localProjectId}`)))
   );
 }
 
@@ -620,7 +622,7 @@ export function placeWorkspaceSessionsWithOpeners(
   };
   for (const task of natural.chatSessions) addTask(task, 'chats');
   for (const task of natural.repoSessions)
-    addTask(task, `repo:${(task.repoFullName ?? '').trim()}`);
+    addTask(task, `repo:${(task.repoFullName ?? '').trim().toLowerCase()}`);
   for (const task of natural.projectGroupSessions)
     addTask(task, `group:${task.projectGroup?.id ?? ''}`);
   const sessionById = new Map<string, SessionMeta>();

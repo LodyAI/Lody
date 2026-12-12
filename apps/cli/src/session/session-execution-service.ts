@@ -1,5 +1,11 @@
 import { machineTurnInterruptionReason, reserveMachineTurn } from './machine-turn-admission';
-import { isMissingHistoryUserTurn, resolveProjectFromSessionMeta } from '@lody/shared';
+import {
+  isMissingHistoryUserTurn,
+  mergeThreadRootsScalar,
+  readSessionBotProfile,
+  readSessionCoordinatorKind,
+  resolveProjectFromSessionMeta,
+} from '@lody/shared';
 import { verifyAutomationWorktreeHeads } from './automation-worktree';
 import { classifyCapacityFailure } from './acp-error-classification';
 import {
@@ -927,6 +933,7 @@ export type SessionExecutionServiceDeps = {
     sessionFork: boolean;
     acknowledgedSteer: boolean;
     sessionTitle?: boolean;
+    systemPrompt?: boolean;
     rateLimits?: LodyRateLimitsCapability;
     goalActions?: SessionGoalAction[];
     modelReasoningEfforts?: Record<string, string[]>;
@@ -6018,6 +6025,10 @@ export class SessionExecutionService {
                       return;
                     }
                   }
+                  const batchThreadRoots = mergeThreadRootsScalar(
+                    undefined,
+                    members.map((member) => member.originThreadId)
+                  );
                   await backend.applyHistoryAction({
                     kind: 'upsert-turn',
                     beforeTurnId: batchBeforeTurnId,
@@ -6027,6 +6038,7 @@ export class SessionExecutionService {
                       author: { v: 1, kind: 'system' },
                       userId: batch.userId,
                       timestamp: batchTimestamp,
+                      ...(batchThreadRoots ? { threadRoots: batchThreadRoots } : {}),
                       finished: true,
                       fileDiff: [],
                       items: [
@@ -7986,8 +7998,15 @@ export class SessionExecutionService {
       // and for an existing session worktree: the user's current branch is
       // part of the workspace state being resumed.
       const restoreBranch = project?.branch?.trim() || meta?.baseBranch?.trim() || undefined;
+      const restoreBotConfig =
+        readSessionCoordinatorKind(meta) === 'v1'
+          ? (yield* self.tryPromise(() => sessionDoc.getDocState()))?.botConfig
+          : undefined;
+      const restoreBotProfile = readSessionBotProfile(meta, restoreBotConfig);
       const restoreConfig: SessionConfig = {
         projectRun: meta?.projectRun,
+        coordinator: readSessionCoordinatorKind(meta),
+        coordinatorProfile: restoreBotProfile ?? undefined,
         sessionId,
         agentConfigId: restoreTarget.agentConfigId,
         codexAuth: restoreTarget.codexAuth,
@@ -7999,7 +8018,9 @@ export class SessionExecutionService {
         modelId: acpSessionConfig.modelId,
         configOptionValues: acpSessionConfig.configOptionValues,
         memory: acpSessionConfig.memory,
-        mcpServerIds: acpSessionConfig.mcpServerIds ?? [],
+        mcpServerIds:
+          acpSessionConfig.mcpServerIds ??
+          (restoreBotProfile?.mcpServerIds ? [...restoreBotProfile.mcpServerIds] : []),
         customAcp: restoreTarget.customAcp,
         runtimeOverrides: restoreTarget.runtimeOverrides,
         magpieGatewayUrl: restoreTarget.magpieGatewayUrl,
@@ -9053,15 +9074,24 @@ export class SessionExecutionService {
       fromFeedbackPostId,
     };
     this.deps.logger.debug(`[${sessionId}] session/create summary`, configForLog);
+    const createBotConfig =
+      readSessionCoordinatorKind(existingMeta) === 'v1'
+        ? (await sessionDoc.getDocState())?.botConfig
+        : undefined;
+    const createBotProfile = readSessionBotProfile(existingMeta, createBotConfig);
     const sessionConfig: SessionConfig = {
       sessionId,
       workspaceId,
+      coordinator: readSessionCoordinatorKind(existingMeta),
+      coordinatorProfile: createBotProfile ?? undefined,
       agentCliType: acpSessionConfig.cliType,
       agentType: acpSessionConfig.agentType,
       modelId: acpSessionConfig.modelId,
       configOptionValues: acpSessionConfig.configOptionValues,
       memory: acpSessionConfig.memory,
-      mcpServerIds: acpSessionConfig.mcpServerIds ?? [],
+      mcpServerIds:
+        acpSessionConfig.mcpServerIds ??
+        (createBotProfile?.mcpServerIds ? [...createBotProfile.mcpServerIds] : []),
       agentConfigId: acpSessionConfig.agentConfigId ?? existingMeta?.agentConfigId,
       customAcp: acpSessionConfig.customAcp,
       runtimeOverrides: acpSessionConfig.runtimeOverrides,
@@ -10113,6 +10143,7 @@ export class SessionExecutionService {
         capabilities.goalActions,
         {
           sessionTitle: capabilities.sessionTitle,
+          systemPrompt: capabilities.systemPrompt,
           rateLimits: capabilities.rateLimits,
           modelCapabilities: capabilities.modelCapabilities,
         }
@@ -10673,6 +10704,7 @@ export class SessionExecutionService {
         sessionFork,
         acknowledgedSteer,
         sessionTitle,
+        systemPrompt,
         rateLimits,
         goalActions,
         modelReasoningEfforts,
@@ -10759,6 +10791,7 @@ export class SessionExecutionService {
         {
           signal: options.signal,
           sessionTitle,
+          systemPrompt,
           rateLimits,
           modelCapabilities,
           authMethods: advertisedAuthMethods,

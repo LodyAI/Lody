@@ -43,6 +43,13 @@ export interface SessionConfig {
   project?: ProjectRef;
   projectRun?: import('@lody/shared').SessionProjectRun;
   /**
+   * From `SessionMeta.coordinator`. A coordinator sends its system prompt over ACP on
+   * every session establishment; absent or `none` leaves the conversation unchanged.
+   */
+  coordinator?: import('@lody/shared').SessionCoordinatorKind;
+  /** Optional Bot name and custom instructions from `SessionMeta.coordinator`. */
+  coordinatorProfile?: import('@lody/shared').SessionBotProfile;
+  /**
    * Encrypted turns: rejects execution inputs outside the authorized project scope.
    * Called on every Project group or parent project read from synced metadata,
    * because those can change after authorization.

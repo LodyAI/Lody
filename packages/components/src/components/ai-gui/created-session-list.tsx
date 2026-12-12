@@ -1,14 +1,20 @@
 import { useId, useState } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { Button } from '@lody/ui/button';
-import { control } from '@lody/ui/tokens/scales.stylex';
+import { colors } from '@lody/ui/tokens/colors.stylex';
+import { control, radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { styles as taskStyles } from './subagent-task-panel.stylex';
-import { ChevronRight, GitBranchPlus, MessageSquare } from 'lucide-react';
+import { Ban, ChevronRight, GitBranchPlus, MessageSquare, X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import type { ComponentProps } from 'react';
 import type { LodyOperationKind, SessionHistoryParsed } from '@lody/shared';
 import { withClassName } from '@/lib/stylex';
-import { CreatedSessionOperationCard } from './created-session-operation-card';
+import { AgentIcon } from '@/components/icons/agent-icon';
+import {
+  CreatedSessionOperationCard,
+  useCreatedSessionIdentity,
+  useOperationTargetTitle,
+} from './created-session-operation-card';
 
 export type OperationProgressGroupKind = 'create' | 'chat';
 
@@ -71,6 +77,29 @@ export function getOperationProgressGroup(
   return groupKind && cards.length ? { kind: groupKind, cards } : null;
 }
 
+/** Pure `operation_progress` rows for coordinator conversations (excludes completion receipts). */
+export function getCoordinatorOperationProgressGroup(
+  message: SessionHistoryParsed
+): OperationProgressGroup | null {
+  if (message.role !== 'system') return null;
+  let groupKind: OperationProgressGroupKind | null = null;
+  const cards: Card[] = [];
+  for (const item of message.items) {
+    if (item.type !== 'operation_progress') return null;
+    const nextKind = getOperationProgressGroupKind(item.operationKind);
+    if (groupKind && groupKind !== nextKind) return null;
+    groupKind = nextKind;
+    cards.push(
+      ...item.items.map((entry) => ({
+        sessionId: entry.target.sessionId,
+        fallbackTitle: entry.label,
+        status: entry.status,
+      }))
+    );
+  }
+  return groupKind && cards.length ? { kind: groupKind, cards } : null;
+}
+
 const styles = stylex.create({
   header: { display: 'grid', minWidth: 0 },
   headerLabel: { flexGrow: 1, textAlign: 'start' },
@@ -78,6 +107,100 @@ const styles = stylex.create({
   bounded: {
     // Five compact control rows, with four separators.
     maxHeight: `calc(5 * ${control.small} + 4px)`,
+  },
+  coordinatorRail: {
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'flex-start',
+    gap: space[1],
+    minWidth: 0,
+    paddingInlineStart: 42,
+  },
+  coordinatorRowBtn: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 6,
+    maxWidth: '100%',
+    minWidth: 0,
+    height: 30,
+    paddingInline: 10,
+    borderWidth: 1,
+    borderStyle: 'solid',
+    borderColor: colors.separator,
+    borderRadius: radius.medium,
+    backgroundColor: {
+      default: colors.wellBackground,
+      ':hover': colors.hoverFill,
+    },
+    color: colors.label,
+    fontFamily: 'inherit',
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
+    textAlign: 'start',
+    cursor: 'pointer',
+    transitionProperty: 'background-color, border-color',
+    transitionDuration: '150ms',
+  },
+  coordinatorRowIcon: {
+    width: 13,
+    height: 13,
+    flexShrink: 0,
+    color: colors.tertiaryLabel,
+  },
+  coordinatorRowIconFailed: {
+    color: colors.destructive,
+  },
+  coordinatorRowTitle: {
+    minWidth: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    fontWeight: 500,
+    color: colors.label,
+  },
+  coordinatorRowAgent: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 3,
+    flexShrink: 0,
+    maxWidth: 120,
+    color: colors.secondaryLabel,
+  },
+  coordinatorRowAgentIcon: {
+    width: 12,
+    height: 12,
+    flexShrink: 0,
+  },
+  coordinatorRowAgentEmoji: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    flexShrink: 0,
+    fontSize: 12,
+    lineHeight: 1,
+  },
+  coordinatorRowAgentName: {
+    minWidth: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  },
+  coordinatorRowSep: {
+    flexShrink: 0,
+    color: colors.tertiaryLabel,
+  },
+  coordinatorRowStatus: {
+    flexShrink: 0,
+    color: colors.secondaryLabel,
+  },
+  coordinatorRowStatusFailed: {
+    color: colors.destructive,
+  },
+  coordinatorRowChevron: {
+    width: 12,
+    height: 12,
+    flexShrink: 0,
+    color: colors.tertiaryLabel,
   },
 });
 
@@ -161,6 +284,132 @@ export function CreatedSessionList({
           </div>
         ))}
       </div>
+    </div>
+  );
+}
+
+/** Single-line clickable child-conversation receipt row for coordinator chats. */
+function CoordinatorDispatchedSessionRow({
+  card,
+  kind,
+  onOpenTask,
+  onNavigateSession,
+}: {
+  card: Card;
+  kind: OperationProgressGroupKind;
+  onOpenTask?: (sessionId: string) => void;
+  onNavigateSession?: ComponentProps<typeof CreatedSessionOperationCard>['onNavigateSession'];
+}) {
+  const { t } = useTranslation();
+  const title = useOperationTargetTitle(card.sessionId, card.fallbackTitle);
+  const identity = useCreatedSessionIdentity(card.sessionId);
+  const agentName = identity ? (identity.roleName ?? identity.providerName) : null;
+  const isFailed = card.status === 'failed';
+  const isCancelled = card.status === 'cancelled';
+  const statusLabel = isFailed
+    ? t('sessions.openedBy.status.failed', 'Failed')
+    : isCancelled
+      ? t('sessions.openedBy.status.cancelled', 'Cancelled')
+      : kind === 'chat'
+        ? t('sessions.operationProgress.status.created', 'Sent')
+        : t('sessions.openedBy.status.created', 'Created');
+  const LeadingIcon = isFailed
+    ? X
+    : isCancelled
+      ? Ban
+      : kind === 'chat'
+        ? MessageSquare
+        : GitBranchPlus;
+  const handleClick = onOpenTask
+    ? () => onOpenTask(card.sessionId)
+    : onNavigateSession
+      ? () => onNavigateSession({ sessionId: card.sessionId })
+      : undefined;
+
+  return (
+    <button
+      type="button"
+      disabled={!handleClick}
+      onClick={handleClick}
+      title={agentName ? `${title} · ${agentName} · ${statusLabel}` : `${title} · ${statusLabel}`}
+      aria-label={`${title} · ${statusLabel}`}
+      data-coordinator-dispatched-session={card.sessionId}
+      data-coordinator-dispatch-kind={kind}
+      data-coordinator-dispatch-status={card.status}
+      {...stylex.props(styles.coordinatorRowBtn)}
+    >
+      <LeadingIcon
+        aria-hidden="true"
+        {...stylex.props(styles.coordinatorRowIcon, isFailed && styles.coordinatorRowIconFailed)}
+      />
+      <span {...stylex.props(styles.coordinatorRowTitle)}>{title}</span>
+      {identity && agentName ? (
+        <>
+          <span aria-hidden="true" {...stylex.props(styles.coordinatorRowSep)}>
+            ·
+          </span>
+          <span {...stylex.props(styles.coordinatorRowAgent)}>
+            {identity.roleEmoji ? (
+              <span aria-hidden="true" {...stylex.props(styles.coordinatorRowAgentEmoji)}>
+                {identity.roleEmoji}
+              </span>
+            ) : (
+              <AgentIcon
+                cliType={identity.cliType}
+                agentType={identity.agentType}
+                brandId={identity.brandId}
+                env={identity.env}
+                className={stylex.props(styles.coordinatorRowAgentIcon).className}
+              />
+            )}
+            <span {...stylex.props(styles.coordinatorRowAgentName)}>{agentName}</span>
+          </span>
+        </>
+      ) : null}
+      <span aria-hidden="true" {...stylex.props(styles.coordinatorRowSep)}>
+        ·
+      </span>
+      <span
+        {...stylex.props(
+          styles.coordinatorRowStatus,
+          isFailed && styles.coordinatorRowStatusFailed
+        )}
+      >
+        {statusLabel}
+      </span>
+      {handleClick ? (
+        <ChevronRight aria-hidden="true" {...stylex.props(styles.coordinatorRowChevron)} />
+      ) : null}
+    </button>
+  );
+}
+
+export function CoordinatorDispatchedSessionList({
+  cards,
+  kind = 'create',
+  onOpenTask,
+  onNavigateSession,
+}: {
+  cards: readonly Card[];
+  kind?: OperationProgressGroupKind;
+  onOpenTask?: (sessionId: string) => void;
+  onNavigateSession?: ComponentProps<typeof CreatedSessionOperationCard>['onNavigateSession'];
+}) {
+  if (cards.length === 0) return null;
+  return (
+    <div
+      data-coordinator-dispatched-list={kind}
+      {...stylex.props(styles.coordinatorRail)}
+    >
+      {cards.map((card, index) => (
+        <CoordinatorDispatchedSessionRow
+          key={`${card.sessionId}-${index}`}
+          card={card}
+          kind={kind}
+          onOpenTask={onOpenTask}
+          onNavigateSession={onNavigateSession}
+        />
+      ))}
     </div>
   );
 }

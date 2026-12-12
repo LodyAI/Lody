@@ -1,11 +1,14 @@
+import type { ComponentType } from 'react';
 import type { LucideIcon } from 'lucide-react';
 import { LodyAgentIcon } from '../icons/lody-agent-icon';
 import type { PlatformCapability } from '@lody/platform';
 import { useAtomValue } from 'jotai';
 import {
-  lodyAgentFeatureEnabledAtom,
+  botModeFeatureEnabledAtom,
   internalExtensionsFeatureEnabledAtom,
+  lodyAgentFeatureEnabledAtom,
 } from '../../atoms/settings';
+import { LodyBotIcon } from '../project-mode/lody-bot-icon';
 import { useAppCapabilityCheck } from '../../lib/app-platform';
 import { getIpcServices } from '../../lib/electron-ipc-client';
 import { useIsEncryptedWorkspace, useWorkspaceFeature } from '../../hooks/use-workspace-feature';
@@ -71,6 +74,7 @@ export type SettingsTabId =
   | 'machines'
   | 'agents'
   | 'lody-agent'
+  | 'bot'
   | 'memory'
   | 'agent-roles'
   | 'prompt-shortcuts'
@@ -94,6 +98,7 @@ export type SettingsPath =
   | '/$workspaceName/settings/machines'
   | '/$workspaceName/settings/agents'
   | '/$workspaceName/settings/lody-agent'
+  | '/$workspaceName/settings/bot'
   | '/$workspaceName/settings/memory'
   | '/$workspaceName/settings/agent-roles'
   | '/$workspaceName/settings/prompt-shortcuts'
@@ -106,18 +111,24 @@ export type SettingsPath =
   | '/$workspaceName/settings/plugins'
   | '/$workspaceName/settings/about';
 
+export type SettingsTabIcon =
+  | LucideIcon
+  | ComponentType<{ className?: string; size?: number; strokeWidth?: number }>;
+
 export type SettingsTabConfig = {
   id: SettingsTabId;
   section: SettingsSectionId;
   labelKey: string;
   descriptionKey: string;
-  icon: LucideIcon;
+  icon: SettingsTabIcon;
   /** Cloud capability the whole tab depends on; the tab hides when missing. */
   capability?: PlatformCapability;
   /** Keyboard-centric surfaces are hidden from the mobile settings list. */
   desktopOnly?: boolean;
   /** Shown only while Developer mode and the Lody Agent beta are both on. */
   lodyAgent?: boolean;
+  /** Shown only while Bot mode (and its Lody Agent prerequisite) is enabled. */
+  botMode?: boolean;
   /** Needs the desktop host's workspace bundle service (file dialogs and the local agent). */
   workspaceBundleHost?: boolean;
   /** Shown only in an end-to-end encrypted workspace. */
@@ -252,6 +263,15 @@ export const SETTINGS_TAB_CONFIGS: SettingsTabConfig[] = [
     path: '/$workspaceName/settings/lody-agent',
   },
   {
+    id: 'bot',
+    section: 'agent',
+    labelKey: 'settings.tabs.bot',
+    descriptionKey: 'settings.bot.description',
+    icon: LodyBotIcon,
+    botMode: true,
+    path: '/$workspaceName/settings/bot',
+  },
+  {
     id: 'mcp',
     section: 'agent',
     labelKey: 'settings.tabs.mcp',
@@ -323,6 +343,7 @@ export function useVisibleSettingsTabs(): SettingsTabConfig[] {
   const internalExtensions = useAtomValue(internalExtensionsFeatureEnabledAtom);
   const hasCapability = useAppCapabilityCheck();
   const lodyAgentEnabled = useAtomValue(lodyAgentFeatureEnabledAtom);
+  const botModeEnabled = useAtomValue(botModeFeatureEnabledAtom);
   const shortcutsAllowed = useWorkspaceFeature('shortcuts');
   const sharingAllowed = useWorkspaceFeature('sharing');
   const encrypted = useIsEncryptedWorkspace();
@@ -331,6 +352,7 @@ export function useVisibleSettingsTabs(): SettingsTabConfig[] {
       (tab.id !== 'plugins' || internalExtensions) &&
       (tab.capability === undefined || hasCapability(tab.capability)) &&
       (!tab.lodyAgent || lodyAgentEnabled) &&
+      (!tab.botMode || botModeEnabled) &&
       (!tab.workspaceBundleHost || Boolean(getIpcServices()?.workspaceBundle)) &&
       (!tab.encryptedWorkspace || encrypted) &&
       (tab.id !== 'prompt-shortcuts' || shortcutsAllowed) &&
@@ -361,6 +383,7 @@ export function getActiveSettingsTabId(pathname: string): SettingsTabId | null {
     ['/settings/agents', 'agents'],
     ['/settings/agent-config', 'agents'],
     ['/settings/lody-agent', 'lody-agent'],
+    ['/settings/bot', 'bot'],
     ['/settings/memory', 'memory'],
     ['/settings/agent-roles', 'agent-roles'],
     ['/settings/prompt-shortcuts', 'prompt-shortcuts'],

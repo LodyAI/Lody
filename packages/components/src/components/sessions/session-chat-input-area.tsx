@@ -153,6 +153,7 @@ import type {
   AgentRole,
   AgentRoleId,
   CommentReferencePayload,
+  CoordinatorReplyRef,
   SessionMeta,
   SessionId,
   SessionInputBlock,
@@ -172,6 +173,7 @@ import {
 } from '@/components/chat/visual-annotation-reference-state';
 import { SESSION_IMAGE_MAX_COUNT } from '@lody/shared';
 import { ConversationColumn } from '@/components/shared/conversation-column';
+import { CoordinatorComposerReplyBanner } from '@/components/project-mode/coordinator-reply-ui';
 import { useIsMobile } from '@/hooks/use-mobile';
 import type {
   AcpConfigOptionSelector,
@@ -629,6 +631,14 @@ const revokeImagePreviewUrls = (
   }
 };
 
+/** Evict only in-memory composer draft caches in tests to simulate a cold reload. */
+export const evictSessionChatInputMemoryDraftsForTest = (sessionId: SessionId): void => {
+  sessionQuoteDraftKeys.delete(sessionId);
+  sessionDraftsCache.delete(sessionId);
+  sessionPastedTextDraftsCache.delete(sessionId);
+  sessionMentionRangesCache.delete(sessionId);
+};
+
 /**
  * The draft a composer held when a queued-message edit took it over. Same
  * lifetime as the draft caches: it survives leaving the Session and returns
@@ -850,6 +860,9 @@ export interface SessionChatInputAreaProps {
   onVisualAnnotationReferencesSubmitted?: (
     references: VisualAnnotationReferencePayload[]
   ) => void | Promise<void>;
+  coordinatorReplyDraft?: CoordinatorReplyRef | null;
+  onClearCoordinatorReplyDraft?: () => void;
+  onOpenCoordinatorReplyThread?: (threadRootId: string, previewHint?: string) => void;
 }
 
 export type SessionTurnAgentRoleSelection = ComposerTurnAgentRoleSelection;
@@ -866,6 +879,7 @@ export type SessionSendMessageOptions = {
   mcpServerIds?: readonly McpServerId[];
   /** Local UI intent; never part of the durable input config. */
   skipMcpOnce?: boolean;
+  replyTo?: CoordinatorReplyRef;
 };
 
 export type SessionChatInputAreaHandle = {
@@ -960,12 +974,17 @@ export const SessionChatInputArea = memo(
       onCommentReferencesChange,
       onVisualAnnotationReferencesChange,
       onVisualAnnotationReferencesSubmitted,
+      coordinatorReplyDraft = null,
+      onClearCoordinatorReplyDraft,
+      onOpenCoordinatorReplyThread,
     }: SessionChatInputAreaProps,
     ref: React.ForwardedRef<SessionChatInputAreaHandle>
   ) {
     const { t, i18n } = useTranslation();
     const [restoring, setRestoring] = useState(false);
     const restoringRef = useRef(false);
+    const coordinatorReplyDraftRef = useRef(coordinatorReplyDraft);
+    coordinatorReplyDraftRef.current = coordinatorReplyDraft;
     const handleRestore = useCallback(async () => {
       if (!onRestoreSession || restoringRef.current) return;
       restoringRef.current = true;
@@ -994,6 +1013,7 @@ export const SessionChatInputArea = memo(
     const numberFormatter = useMemo(() => new Intl.NumberFormat(intlLocale), [intlLocale]);
     const workspaceId = useAtomValue(currentWorkspaceIdAtom) as WorkspaceId | null;
     const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
+    const storageDraftKey = workspaceId ? conversationQuoteDraftKey(workspaceId, session.id) : null;
     useMemo(() => {
       if (workspaceId) hydrateSessionDraft(workspaceId, session.id);
     }, [workspaceId, session.id]);
@@ -1332,10 +1352,11 @@ export const SessionChatInputArea = memo(
         });
     }, [session.id, submissionPending]);
 
-    // Load new session's draft when session changes (during-render state adjustment)
     const [prevSessionId, setPrevSessionId] = useState(session.id);
+    const [hydratedDraftKey, setHydratedDraftKey] = useState<string | null>(storageDraftKey);
     if (prevSessionId !== session.id) {
       setPrevSessionId(session.id);
+      setHydratedDraftKey(storageDraftKey);
       const cached = sessionDraftsCache.get(session.id) ?? initialInputText ?? '';
       setUserInputState(cached);
       setPendingImages(getSessionImageDrafts(session.id));
@@ -1343,13 +1364,23 @@ export const SessionChatInputArea = memo(
       setPastedTextDrafts(getSessionPastedTextDrafts(session.id));
       setPersistedMentionRanges(getSessionMentionRanges(session.id));
       setDraftMentionRevision(0);
-      // Cleared with the rest of the draft: the incoming session's own ranges
-      // arrive from its hydrators, and until they do there must be none.
       mentionRangesRef.current = [];
       commentReferencesRef.current = [];
       setCommentReferences([]);
       visualAnnotationReferencesRef.current = [];
       setVisualAnnotationReferences([]);
+    } else if (storageDraftKey && hydratedDraftKey !== storageDraftKey) {
+      setHydratedDraftKey(storageDraftKey);
+      if (
+        (userInput === '' || userInput === (initialInputText ?? '')) &&
+        pastedTextDrafts.length === 0 &&
+        sessionDraftsCache.has(session.id)
+      ) {
+        setUserInputState(sessionDraftsCache.get(session.id) ?? '');
+        setPastedTextDrafts(getSessionPastedTextDrafts(session.id));
+        setPersistedMentionRanges(getSessionMentionRanges(session.id));
+        setDraftMentionRevision((revision) => revision + 1);
+      }
     }
 
     useEffect(() => {
@@ -2606,6 +2637,7 @@ export const SessionChatInputArea = memo(
           // Use the committed callback and Role after waiting: routing and run
           // config must come from the same current composer state.
           const role = agentRoleTurnSelectionRef.current;
+          const submittedReplyTo = coordinatorReplyDraftRef.current ?? undefined;
           accepted = scheduledAt
             ? await scheduledSaveRef.current({
                 inputBlocks,
@@ -2634,8 +2666,16 @@ export const SessionChatInputArea = memo(
                 effectivePrompt,
                 attachments,
                 ...(mcpServerIds ? { mcpServerIds } : {}),
+                ...(submittedReplyTo ? { replyTo: submittedReplyTo } : {}),
               });
           if (accepted) {
+            if (
+              !scheduled.at &&
+              submittedReplyTo &&
+              coordinatorReplyDraftRef.current === submittedReplyTo
+            ) {
+              onClearCoordinatorReplyDraft?.();
+            }
             if (scheduledAt && composerAgentModeRef.current.kind === 'switch-only') {
               composerAgentModeRef.current.pendingSwitch?.onRevert();
             }
@@ -2743,6 +2783,7 @@ export const SessionChatInputArea = memo(
         isExternalHistoryRefreshing,
         isMachineRemoved,
         isVisible,
+        onClearCoordinatorReplyDraft,
         onVisualAnnotationReferencesSubmitted,
         pendingFiles,
         pendingImages,
@@ -3351,6 +3392,15 @@ export const SessionChatInputArea = memo(
         preservePromptFocus={usesMobileKeyboardAction && submissionPending && !isArchived}
         promptRows={2}
         promptEnterKeyHint={promptEnterKeyHint}
+        replyBanner={
+          !submissionPending && coordinatorReplyDraft ? (
+            <CoordinatorComposerReplyBanner
+              reply={coordinatorReplyDraft}
+              onClear={isArchived ? undefined : onClearCoordinatorReplyDraft}
+              onOpenThread={onOpenCoordinatorReplyThread}
+            />
+          ) : null
+        }
         commentReferenceItems={submissionPending ? [] : commentReferences}
         onCommentReferenceRemove={
           submissionPending || isArchived ? undefined : removeCommentReference

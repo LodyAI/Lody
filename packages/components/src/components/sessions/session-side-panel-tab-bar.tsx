@@ -31,8 +31,10 @@ import {
   FileDiff,
   Files,
   GitPullRequest,
+  LayoutList,
   MessageSquare,
   MonitorPlay,
+  Plug,
   Plus,
   Smartphone,
   X,
@@ -580,6 +582,10 @@ export function SidePanelTabIcon({
       return <Smartphone {...stylex.props(styles.tabGlyphDimmed)} />;
     case 'session':
       return <MessageSquare {...stylex.props(styles.tabGlyphDimmed)} />;
+    case 'board':
+      return <LayoutList {...stylex.props(styles.tabGlyphDimmed)} />;
+    case 'connectors':
+      return <Plug {...stylex.props(styles.tabGlyphDimmed)} />;
     case 'file':
     case 'attachment':
       return tab.filePath ? (

@@ -1,0 +1,301 @@
+import type { AcpCapabilityCacheEntry } from './ai';
+import type { McpServerId } from './ids';
+import { machineSupportsCoordinatorSessions } from './machine-protocol-capabilities';
+import type {
+  AgentConfigMeta,
+  SessionBotConfigDoc,
+  SessionBotKind,
+  SessionBotVisibility,
+  SessionCoordinatorMarker,
+  SessionMeta,
+} from './schema';
+
+export const DEFAULT_BOT_NAME = 'Lody';
+export const BOT_NAME_MAX_CHARS = 120;
+export const BOT_DESCRIPTION_MAX_CHARS = 280;
+export const BOT_AVATAR_URL_MAX_CHARS = 24_000;
+
+export const SESSION_COORDINATOR_MARKER: SessionCoordinatorMarker = { version: 1 };
+
+export const derivePrimaryBotId = (workspaceId: string, ownerUserId: string): string =>
+  `bot:primary:${workspaceId.trim()}:${ownerUserId.trim()}`;
+
+export const createSpecialistBotId = (ownerUserId: string, nonce: string): string =>
+  `bot:specialist:${ownerUserId.trim()}:${nonce.trim()}`;
+
+export type SessionBotProfile = {
+  readonly botId?: string;
+  readonly botKind: SessionBotKind;
+  readonly name: string;
+  readonly description?: string;
+  readonly customPrompt?: string;
+  readonly avatarUrl?: string;
+  readonly visibility: SessionBotVisibility;
+  readonly mcpServerIds?: readonly McpServerId[];
+  readonly skillNames?: readonly string[];
+};
+
+const normalizeStringList = (raw: unknown, maxCount = 64): string[] | undefined => {
+  if (!Array.isArray(raw)) return undefined;
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+    if (out.length >= maxCount) break;
+  }
+  return out.length > 0 ? out : undefined;
+};
+
+const normalizeBoundedText = (raw: unknown, maxChars: number): string | undefined => {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  return trimmed.length > maxChars ? trimmed.slice(0, maxChars).trimEnd() : trimmed;
+};
+
+/**
+ * Builds the slim Workspace Meta marker (`SessionMeta.coordinator`).
+ * Intentionally excludes heavy/private runtime fields (`customPrompt`, `mcpServerIds`,
+ * `skillNames`), which live in `SessionDoc.botConfig`.
+ */
+export const createSessionCoordinatorMarker = (profile?: {
+  botId?: string | null;
+  botKind?: SessionBotKind | null;
+  name?: string | null;
+  description?: string | null;
+  avatarUrl?: string | null;
+  visibility?: SessionBotVisibility | null;
+}): SessionCoordinatorMarker => {
+  const botId = profile?.botId?.trim();
+  const botKind: SessionBotKind = profile?.botKind === 'specialist' ? 'specialist' : 'primary';
+  const name = normalizeBoundedText(profile?.name, BOT_NAME_MAX_CHARS) || DEFAULT_BOT_NAME;
+  const description = normalizeBoundedText(profile?.description, BOT_DESCRIPTION_MAX_CHARS);
+  const rawAvatarUrl = profile?.avatarUrl?.trim();
+  const avatarUrl =
+    rawAvatarUrl && rawAvatarUrl.length <= BOT_AVATAR_URL_MAX_CHARS ? rawAvatarUrl : undefined;
+  const visibility: SessionBotVisibility =
+    profile?.visibility === 'workspace' || profile?.visibility === 'private'
+      ? profile.visibility
+      : botKind === 'specialist'
+        ? 'private'
+        : 'workspace';
+  return {
+    version: 1,
+    mode: 'bot',
+    ...(botId ? { botId } : {}),
+    ...(botKind === 'specialist' ? { botKind } : {}),
+    name,
+    ...(description ? { description } : {}),
+    ...(avatarUrl ? { avatarUrl } : {}),
+    ...(visibility !== (botKind === 'specialist' ? 'private' : 'workspace') ? { visibility } : {}),
+  };
+};
+
+/**
+ * Strips heavy fields (such as inline `avatarUrl` and any legacy runtime fields) from a
+ * Bot's `SessionMeta.coordinator` before archiving or resetting so Workspace Meta does not
+ * accumulate redundant Base64 payloads across archived shells.
+ */
+export const stripArchivedBotCoordinatorMarker = (
+  meta: Pick<SessionMeta, 'coordinator'> | null | undefined
+): SessionCoordinatorMarker | undefined => {
+  const profile = readSessionBotProfile(meta);
+  if (!profile) return undefined;
+  return createSessionCoordinatorMarker({
+    botId: profile.botId,
+    botKind: profile.botKind,
+    name: profile.name,
+    description: profile.description,
+    visibility: profile.visibility,
+  });
+};
+
+/** Builds the normalized per-Bot runtime config stored in `SessionDoc.botConfig`. */
+export const createSessionBotConfigDoc = (config?: {
+  customPrompt?: string | null;
+  mcpServerIds?: readonly McpServerId[] | null;
+  skillNames?: readonly string[] | null;
+}): SessionBotConfigDoc => {
+  const customPrompt = config?.customPrompt?.trim();
+  const mcpServerIds = normalizeStringList(config?.mcpServerIds) as McpServerId[] | undefined;
+  const skillNames = normalizeStringList(config?.skillNames);
+  return {
+    ...(customPrompt ? { customPrompt } : {}),
+    ...(mcpServerIds ? { mcpServerIds } : {}),
+    ...(skillNames ? { skillNames } : {}),
+  };
+};
+
+export const readSessionBotConfigDoc = (raw: unknown): SessionBotConfigDoc | undefined => {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const record = raw as {
+    customPrompt?: unknown;
+    mcpServerIds?: unknown;
+    skillNames?: unknown;
+  };
+  return createSessionBotConfigDoc({
+    customPrompt: typeof record.customPrompt === 'string' ? record.customPrompt : undefined,
+    mcpServerIds: normalizeStringList(record.mcpServerIds) as McpServerId[] | undefined,
+    skillNames: normalizeStringList(record.skillNames),
+  });
+};
+
+/**
+ * Standalone workspace Bot conversation (either the user's primary Bot or a
+ * specialist Bot). Legacy project-bound or pre-onboarding coordinator sessions
+ * intentionally do not match.
+ */
+export const isStandaloneBotSession = (
+  meta: Pick<SessionMeta, 'coordinator' | 'project' | 'repoFullName'> | null | undefined
+): boolean => {
+  if (readSessionCoordinatorKind(meta) !== 'v1') return false;
+  if (meta?.project || meta?.repoFullName?.trim()) return false;
+  const marker = meta?.coordinator as { mode?: unknown } | null | undefined;
+  return marker?.mode === 'bot';
+};
+
+export const isPrimaryBotSession = (
+  meta: Pick<SessionMeta, 'coordinator' | 'project' | 'repoFullName'> | null | undefined
+): boolean => isStandaloneBotSession(meta) && readSessionBotProfile(meta)?.botKind === 'primary';
+
+export const isSpecialistBotSession = (
+  meta: Pick<SessionMeta, 'coordinator' | 'project' | 'repoFullName'> | null | undefined
+): boolean => isStandaloneBotSession(meta) && readSessionBotProfile(meta)?.botKind === 'specialist';
+
+/**
+ * Reads a Bot's merged profile from slim Workspace Meta (`meta.coordinator`) overlaid
+ * with the authoritative per-Bot `SessionDoc.botConfig` when provided.
+ *
+ * When `botConfig` is omitted (e.g. sidebar listings or pre-decoupling sessions), any
+ * legacy runtime fields present on `meta.coordinator` remain readable as a fallback.
+ * When `botConfig` is present (even if `{}`), it is authoritative and never resurrects
+ * stale legacy fields from `meta.coordinator`.
+ */
+export const readSessionBotProfile = (
+  meta: Pick<SessionMeta, 'coordinator'> | null | undefined,
+  botConfig?: unknown
+): SessionBotProfile | null => {
+  if (readSessionCoordinatorKind(meta) !== 'v1') return null;
+  const marker = meta?.coordinator as
+    | {
+        botId?: unknown;
+        botKind?: unknown;
+        name?: unknown;
+        description?: unknown;
+        customPrompt?: unknown;
+        avatarUrl?: unknown;
+        visibility?: unknown;
+        mcpServerIds?: unknown;
+        skillNames?: unknown;
+      }
+    | null
+    | undefined;
+  const botId =
+    typeof marker?.botId === 'string' && marker.botId.trim() ? marker.botId.trim() : undefined;
+  const botKind: SessionBotKind = marker?.botKind === 'specialist' ? 'specialist' : 'primary';
+  const rawName = normalizeBoundedText(marker?.name, BOT_NAME_MAX_CHARS);
+  const rawDescription = normalizeBoundedText(marker?.description, BOT_DESCRIPTION_MAX_CHARS);
+  const rawAvatarUrl = typeof marker?.avatarUrl === 'string' ? marker.avatarUrl.trim() : '';
+  const visibility: SessionBotVisibility =
+    marker?.visibility === 'workspace' || marker?.visibility === 'private'
+      ? marker.visibility
+      : botKind === 'specialist'
+        ? 'private'
+        : 'workspace';
+  const parsedDocConfig = readSessionBotConfigDoc(botConfig);
+  const customPrompt =
+    parsedDocConfig !== undefined
+      ? parsedDocConfig.customPrompt
+      : typeof marker?.customPrompt === 'string' && marker.customPrompt.trim()
+        ? marker.customPrompt.trim()
+        : undefined;
+  const mcpServerIds =
+    parsedDocConfig !== undefined
+      ? parsedDocConfig.mcpServerIds
+      : (normalizeStringList(marker?.mcpServerIds) as McpServerId[] | undefined);
+  const skillNames =
+    parsedDocConfig !== undefined
+      ? parsedDocConfig.skillNames
+      : normalizeStringList(marker?.skillNames);
+  return {
+    ...(botId ? { botId } : {}),
+    botKind,
+    name: rawName || DEFAULT_BOT_NAME,
+    ...(rawDescription ? { description: rawDescription } : {}),
+    ...(customPrompt ? { customPrompt } : {}),
+    ...(rawAvatarUrl ? { avatarUrl: rawAvatarUrl } : {}),
+    visibility,
+    ...(mcpServerIds ? { mcpServerIds } : {}),
+    ...(skillNames ? { skillNames } : {}),
+  };
+};
+
+/** Lody Agent (`builtin:sorbet`). */
+export const isLodyAgentConfig = (
+  config: Pick<AgentConfigMeta, 'cliType' | 'agentType'> | null | undefined
+): boolean => config?.cliType === 'builtin' && config?.agentType === 'sorbet';
+
+/** Builtin Agent providers supported as Bot hosts (`builtin:sorbet` and `builtin:pi`). */
+export const isSupportedBotAgentConfig = (
+  config: Pick<AgentConfigMeta, 'cliType' | 'agentType'> | null | undefined
+): boolean =>
+  config?.cliType === 'builtin' && (config.agentType === 'sorbet' || config.agentType === 'pi');
+
+/** Human-readable provider label for a Bot-capable builtin agent configuration. */
+export const getBotAgentProviderLabel = (
+  config: Pick<AgentConfigMeta, 'agentType'> | null | undefined
+): string => {
+  if (config?.agentType === 'sorbet') return 'Lody Agent';
+  if (config?.agentType === 'pi') return 'Pi';
+  return config?.agentType ?? 'Agent';
+};
+
+/**
+ * How a daemon must treat a conversation's coordinator marker.
+ *
+ * - `none`: an ordinary conversation; nothing about its prompts changes.
+ * - `v1`: deliver the coordinator system prompt on every ACP session establishment.
+ * - `unsupported`: a marker this build does not understand. Running it as an
+ *   ordinary conversation would drop the coordinator's instructions, so execution
+ *   must refuse instead.
+ */
+export type SessionCoordinatorKind = 'none' | 'v1' | 'unsupported';
+
+export const readSessionCoordinatorKind = (
+  meta: Pick<SessionMeta, 'coordinator'> | null | undefined
+): SessionCoordinatorKind => {
+  const marker: unknown = meta?.coordinator;
+  if (marker === undefined || marker === null) return 'none';
+  if (
+    typeof marker === 'object' &&
+    (marker as { version?: unknown }).version === SESSION_COORDINATOR_MARKER.version
+  ) {
+    return 'v1';
+  }
+  return 'unsupported';
+};
+
+export const isCoordinatorSession = (
+  meta: Pick<SessionMeta, 'coordinator'> | null | undefined
+): boolean => readSessionCoordinatorKind(meta) !== 'none';
+
+/**
+ * Whether an agent configuration may run a coordinator conversation: its runtime
+ * probe must have reported standard ACP `sessionCapabilities.systemPrompt`.
+ * Unknown (no probe yet, or a probe from a build that did not record the field)
+ * counts as unsupported; there is no fallback that sends the prompt as user text.
+ */
+export const acpCapabilitySupportsCoordinator = (
+  capability: Pick<AcpCapabilityCacheEntry, 'systemPrompt'> | null | undefined
+): boolean => capability?.systemPrompt === true;
+
+/** Both halves of the coordinator gate: the daemon understands the marker and the agent accepts a system prompt. */
+export const canStartCoordinatorSession = (
+  machine: Parameters<typeof machineSupportsCoordinatorSessions>[0],
+  capability: Pick<AcpCapabilityCacheEntry, 'systemPrompt'> | null | undefined
+): boolean =>
+  machineSupportsCoordinatorSessions(machine) && acpCapabilitySupportsCoordinator(capability);

@@ -2,6 +2,7 @@ import { useAtom, useAtomValue } from 'jotai';
 import { useTranslation } from 'react-i18next';
 import { Switch } from '@lody/ui/switch';
 import {
+  botModeBetaEnabledAtom,
   cloudMachinesBetaEnabledAtom,
   developerModeEnabledAtom,
   internalExtensionsBetaEnabledAtom,
@@ -37,6 +38,7 @@ export function BetaFeaturesSection() {
   const [internalExtensions, setInternalExtensions] = useAtom(internalExtensionsBetaEnabledAtom);
   const developerModeEnabled = useAtomValue(developerModeEnabledAtom);
   const [lodyAgentEnabled, setLodyAgentEnabled] = useAtom(lodyAgentBetaEnabledAtom);
+  const [botModeEnabled, setBotModeEnabled] = useAtom(botModeBetaEnabledAtom);
   const [inboxBetaEnabled, setInboxBetaEnabled] = useAtom(inboxBetaEnabledAtom);
   const [e2eeCreationEnabled, setE2eeCreationEnabled] = useAtom(e2eeWorkspaceCreationEnabledAtom);
 
@@ -84,6 +86,20 @@ export function BetaFeaturesSection() {
           />
         ) : null}
       </div>
+      <CompactRow
+        label={t('settings.beta.bot', 'Bot')}
+        info={t(
+          'settings.beta.botHelper',
+          'Standalone personal assistant across all your machines and projects. Requires Lody Agent to be enabled.'
+        )}
+      >
+        <Switch
+          checked={lodyAgentEnabled && botModeEnabled}
+          disabled={!lodyAgentEnabled}
+          onCheckedChange={setBotModeEnabled}
+          aria-label={t('settings.beta.bot', 'Bot')}
+        />
+      </CompactRow>
       <CompactRow
         label={t('settings.beta.e2eeWorkspace', 'Encrypted workspace creation')}
         info={t(

@@ -4,9 +4,19 @@ import { Loro, LoroDoc, LoroList, LoroMap, LoroText } from 'loro-crdt';
 import { Mirror, schema } from 'loro-mirror';
 
 import {
+  BOT_AVATAR_URL_MAX_CHARS,
+  BOT_DESCRIPTION_MAX_CHARS,
+  createSessionBotConfigDoc,
+  createSessionCoordinatorMarker,
+  formatCoordinatorTriggerWakePrompt,
   getLoroStreamIdForDocId,
   getSessionIdFromRoomId,
   isSessionDocRoomId,
+  normalizeCoordinatorTriggersMap,
+  parseCoordinatorTriggerWakePrompt,
+  readSessionBotProfile,
+  stripArchivedBotCoordinatorMarker,
+  type McpServerId,
   type WorkspaceId,
 } from '../src';
 import { sessionDocSchema } from '../src/session-doc-schemas';
@@ -292,6 +302,143 @@ describe('createSessionControlPlaneMirror', () => {
     mirror.dispose();
   });
 
+  it('round-trips coordinator workItems across control-plane snapshots without hydrating history', () => {
+    const sourceDoc = new LoroDoc();
+    const fullMirror = createSessionMirror(sourceDoc);
+    fullMirror.setState((draft) => ({
+      ...draft,
+      history: [
+        {
+          id: 'heavy-turn-1',
+          role: 'user',
+          timestamp: '2026-11-24T00:00:00.000Z',
+          items: [{ type: 'text', text: 'large conversation body' }],
+        },
+      ],
+      workItems: {
+        'child-impl-1': {
+          id: 'child-impl-1',
+          title: 'ACP submodule auth sync',
+          mode: 'direct',
+          externalRefs: [
+            {
+              kind: 'linear_issue',
+              label: 'ENG-204',
+              uri: 'https://linear.app/lody/issue/ENG-204',
+            },
+          ],
+          createdAt: 1_700_000_000_000,
+          updatedAt: 1_700_000_005_000,
+        },
+      },
+    }));
+
+    const replicaDoc = new LoroDoc();
+    replicaDoc.import(sourceDoc.export({ mode: 'snapshot' }));
+    const controlMirror = createSessionControlPlaneMirror({
+      doc: replicaDoc,
+      initialState: { session: { id: sessionId } },
+    });
+
+    expect((controlMirror.getState() as Record<string, unknown>).history).toBeUndefined();
+    expect(controlMirror.getState().workItems).toMatchObject({
+      'child-impl-1': {
+        id: 'child-impl-1',
+        title: 'ACP submodule auth sync',
+        mode: 'direct',
+        externalRefs: [
+          {
+            kind: 'linear_issue',
+            label: 'ENG-204',
+            uri: 'https://linear.app/lody/issue/ENG-204',
+          },
+        ],
+        createdAt: 1_700_000_000_000,
+        updatedAt: 1_700_000_005_000,
+      },
+    });
+
+    controlMirror.dispose();
+    fullMirror.dispose();
+  });
+
+  it('syncs coordinator triggers projection across control-plane mirrors and round-trips wake envelopes', () => {
+    const sourceDoc = new LoroDoc();
+    const fullMirror = createSessionMirror(sourceDoc);
+    fullMirror.setState((state) => ({
+      ...state,
+      triggers: {
+        trg_gh_1: {
+          id: 'trg_gh_1',
+          pluginId: 'github',
+          title: 'GitHub · LodyAI/Lody',
+          enabled: true,
+          summary: 'LodyAI/Lody · issue.opened',
+          instruction: 'Summarize new issues concisely.',
+          policyMode: 'summarize_and_notify',
+          createdAt: 1_700_000_000_000,
+          updatedAt: 1_700_000_010_000,
+        },
+      },
+    }));
+
+    const replicaDoc = new LoroDoc();
+    replicaDoc.import(sourceDoc.export({ mode: 'snapshot' }));
+    const controlMirror = createSessionControlPlaneMirror({
+      doc: replicaDoc,
+      initialState: { session: { id: sessionId } },
+    });
+
+    const triggers = normalizeCoordinatorTriggersMap(controlMirror.getState().triggers);
+    expect(triggers.trg_gh_1).toMatchObject({
+      id: 'trg_gh_1',
+      pluginId: 'github',
+      title: 'GitHub · LodyAI/Lody',
+      enabled: true,
+      policyMode: 'summarize_and_notify',
+    });
+
+    const prompt = formatCoordinatorTriggerWakePrompt({
+      triggerId: 'trg_gh_1',
+      pluginId: 'github',
+      title: 'GitHub · LodyAI/Lody',
+      summary: 'LodyAI/Lody · issue.opened',
+      policy: { mode: 'summarize_and_notify', maxChildrenPerRun: 2 },
+      instruction: 'Summarize new issues concisely.',
+      events: [
+        {
+          dedupKey: 'github:LodyAI/Lody:issue.opened:42',
+          eventKind: 'issue.opened',
+          occurredAt: 1_700_000_020_000,
+          actor: 'alice',
+          title: 'Fix coordinator header spacing',
+          url: 'https://github.com/LodyAI/Lody/issues/42',
+          externalRefLabel: '#42',
+        },
+      ],
+    });
+    const header = parseCoordinatorTriggerWakePrompt(prompt);
+    expect(header).toMatchObject({
+      v: 1,
+      triggerId: 'trg_gh_1',
+      pluginId: 'github',
+      title: 'GitHub · LodyAI/Lody',
+      policyMode: 'summarize_and_notify',
+      eventCount: 1,
+      events: [
+        {
+          eventKind: 'issue.opened',
+          title: 'Fix coordinator header spacing',
+          label: '#42',
+        },
+      ],
+    });
+    expect(prompt).toContain('trigger.grant_delegate');
+
+    controlMirror.dispose();
+    fullMirror.dispose();
+  });
+
   it('bounds editable tails at agent_switched notices', () => {
     const switchBoundary = [
       { id: 'u-1', role: 'user' as const },
@@ -330,5 +477,80 @@ describe('createSessionControlPlaneMirror', () => {
     expect(resolveEditableTail(postSwitchEditable, 'u-3')).toMatchObject({
       forkTurnId: 'acp-turn-2',
     });
+  });
+
+  it('decouples Bot runtime config into SessionDoc.botConfig while keeping Workspace Meta slim and legacy-compatible', () => {
+    const slimMarker = createSessionCoordinatorMarker({
+      botId: 'bot:specialist:u1:abc',
+      botKind: 'specialist',
+      name: 'Release Bot',
+      description: 'x'.repeat(BOT_DESCRIPTION_MAX_CHARS + 50),
+      avatarUrl: `data:image/jpeg;base64,${'A'.repeat(BOT_AVATAR_URL_MAX_CHARS + 10)}`,
+      visibility: 'workspace',
+    });
+    expect(slimMarker.description?.length).toBe(BOT_DESCRIPTION_MAX_CHARS);
+    expect(slimMarker.avatarUrl).toBeUndefined();
+    expect('customPrompt' in slimMarker).toBe(false);
+    expect('mcpServerIds' in slimMarker).toBe(false);
+    expect('skillNames' in slimMarker).toBe(false);
+
+    const doc = new Loro();
+    const mirror = createSessionMirror(doc);
+    mirror.setState((draft) => {
+      draft.botConfig = createSessionBotConfigDoc({
+        customPrompt: 'Confirm tag versions before publishing.',
+        mcpServerIds: ['mcp-github' as McpServerId],
+        skillNames: ['release-checklist', 'changelog-sync'],
+      });
+    });
+
+    const reopened = new Loro();
+    reopened.import(doc.export({ mode: 'snapshot' }));
+    const readerMirror = createSessionMirror(reopened);
+    const persistedBotConfig = readerMirror.getState().botConfig;
+    expect(persistedBotConfig).toEqual({
+      customPrompt: 'Confirm tag versions before publishing.',
+      mcpServerIds: ['mcp-github'],
+      skillNames: ['release-checklist', 'changelog-sync'],
+    });
+
+    // Authoritative overlay: SessionDoc.botConfig wins over legacy SessionMeta fields, even when cleared to {}.
+    const legacyMeta = {
+      coordinator: {
+        ...slimMarker,
+        avatarUrl: 'data:image/jpeg;base64,tiny',
+        customPrompt: 'Legacy prompt in workspace meta',
+        mcpServerIds: ['mcp-old' as McpServerId],
+        skillNames: ['old-skill'],
+      },
+    };
+    expect(readSessionBotProfile(legacyMeta)).toMatchObject({
+      customPrompt: 'Legacy prompt in workspace meta',
+      mcpServerIds: ['mcp-old'],
+      skillNames: ['old-skill'],
+    });
+    expect(readSessionBotProfile(legacyMeta, persistedBotConfig)).toMatchObject({
+      customPrompt: 'Confirm tag versions before publishing.',
+      mcpServerIds: ['mcp-github'],
+      skillNames: ['release-checklist', 'changelog-sync'],
+    });
+    expect(readSessionBotProfile(legacyMeta, {})).not.toHaveProperty('customPrompt');
+    expect(readSessionBotProfile(legacyMeta, {})).not.toHaveProperty('mcpServerIds');
+    expect(readSessionBotProfile(legacyMeta, {})).not.toHaveProperty('skillNames');
+
+    // Archiving strips inline avatarUrl and any legacy heavy fields from Workspace Meta.
+    const stripped = stripArchivedBotCoordinatorMarker(legacyMeta);
+    expect(stripped).toEqual({
+      version: 1,
+      mode: 'bot',
+      botId: 'bot:specialist:u1:abc',
+      botKind: 'specialist',
+      name: 'Release Bot',
+      description: 'x'.repeat(BOT_DESCRIPTION_MAX_CHARS),
+      visibility: 'workspace',
+    });
+
+    readerMirror.dispose();
+    mirror.dispose();
   });
 });

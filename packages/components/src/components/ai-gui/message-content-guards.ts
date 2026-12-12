@@ -253,6 +253,32 @@ export const isMessageContent = (value: unknown): value is MessageContent => {
         typeof value.body === 'string' &&
         isRecord(value.anchor)
       );
+    case 'coordinator_message':
+      return (
+        typeof value.id === 'string' &&
+        value.id.length > 0 &&
+        typeof value.body === 'string' &&
+        (value.images === undefined || Array.isArray(value.images)) &&
+        (value.files === undefined || Array.isArray(value.files)) &&
+        (value.replyTo === undefined || isRecord(value.replyTo)) &&
+        (value.linkedSessionIds === undefined || Array.isArray(value.linkedSessionIds)) &&
+        (value.card === undefined || isRecord(value.card)) &&
+        (value.actions === undefined || Array.isArray(value.actions)) &&
+        (value.actionResolutions === undefined || isRecord(value.actionResolutions)) &&
+        (value.createdAt === undefined || typeof value.createdAt === 'number')
+      );
+    case 'coordinator_status':
+      return (
+        typeof value.status === 'string' &&
+        (value.updatedAt === undefined || typeof value.updatedAt === 'number')
+      );
+    case 'coordinator_reaction':
+      return (
+        typeof value.emoji === 'string' &&
+        value.emoji.trim().length > 0 &&
+        (value.targetTurnId === undefined || typeof value.targetTurnId === 'string') &&
+        (value.createdAt === undefined || typeof value.createdAt === 'number')
+      );
     default:
       return false;
   }

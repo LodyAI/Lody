@@ -1,13 +1,20 @@
 import type {
   LodyError,
+  LodyOperationOutputAttachment,
   LodyOperationOutputPreview,
   MachineId,
   MessageContent,
   SessionHistoryInput,
+  SessionImagePayload,
   SessionMeta,
   StoredLodyOperation,
 } from '@lody/shared';
-import { describeChatFailure, LODY_MAX_CHAIN_DEPTH, readChatFailureNotice } from '@lody/shared';
+import {
+  LODY_MAX_CHAIN_DEPTH,
+  LODY_OPERATION_OUTPUT_MAX_ATTACHMENTS,
+  describeChatFailure,
+  readChatFailureNotice,
+} from '@lody/shared';
 import {
   getOperationProgressTargetKey,
   type OperationProgressStatusByTarget,
@@ -17,24 +24,95 @@ import { previewOutput, type OutputContinuation } from './output-preview';
 const TARGET_OUTPUT_PREVIEW_MAX_TOKENS = 8_000;
 const TARGET_OUTPUT_PREVIEW_MAX_BYTES = 48 * 1024;
 
+const toOutputImageAttachment = (image: SessionImagePayload): LodyOperationOutputAttachment => ({
+  kind: 'image',
+  ref: `image:${image.imageId}`,
+  ...(image.fileName ? { fileName: image.fileName } : {}),
+  mimeType: image.mimeType,
+  ...(typeof image.sizeBytes === 'number' ? { sizeBytes: image.sizeBytes } : {}),
+  ...(typeof image.width === 'number' && image.width > 0 ? { width: image.width } : {}),
+  ...(typeof image.height === 'number' && image.height > 0 ? { height: image.height } : {}),
+});
+
+const assistantOutputAttachments = (
+  items: readonly MessageContent[]
+): LodyOperationOutputAttachment[] => {
+  const attachments: LodyOperationOutputAttachment[] = [];
+  const seen = new Set<string>();
+  const push = (attachment: LodyOperationOutputAttachment) => {
+    if (attachments.length >= LODY_OPERATION_OUTPUT_MAX_ATTACHMENTS) return;
+    if (seen.has(attachment.ref)) return;
+    seen.add(attachment.ref);
+    attachments.push(attachment);
+  };
+  for (const item of items) {
+    if (attachments.length >= LODY_OPERATION_OUTPUT_MAX_ATTACHMENTS) break;
+    if (item.type === 'image') {
+      push(toOutputImageAttachment(item));
+    } else if (item.type === 'image_group') {
+      for (const image of item.images) {
+        push(toOutputImageAttachment(image));
+      }
+    } else if (item.type === 'file') {
+      push({
+        kind: 'file',
+        ref: `file:${item.fileId}`,
+        ...(item.fileName ? { fileName: item.fileName } : {}),
+        mimeType: item.mimeType,
+        ...(typeof item.sizeBytes === 'number' ? { sizeBytes: item.sizeBytes } : {}),
+      });
+    } else if (item.type === 'coordinator_message') {
+      for (const image of item.images ?? []) {
+        push(toOutputImageAttachment(image));
+      }
+      for (const file of item.files ?? []) {
+        push({
+          kind: 'file',
+          ref: `file:${file.fileId}`,
+          ...(file.fileName ? { fileName: file.fileName } : {}),
+          mimeType: file.mimeType,
+          ...(typeof file.sizeBytes === 'number' ? { sizeBytes: file.sizeBytes } : {}),
+        });
+      }
+    }
+  }
+  return attachments;
+};
+
 /**
- * The assistant output an Operation previews: every visible text item, joined. A
- * `lody_session_history` read by turnId pages this same text, so preview offsets apply.
+ * The assistant output an Operation previews: every visible text item (including
+ * coordinator bubbles), joined. A `lody_session_history` read by turnId pages
+ * this same text, so preview offsets apply.
  */
 export const assistantOutputText = (assistant: {
   readonly items?: readonly unknown[];
 }): string | undefined => {
-  const text = (assistant.items ?? [])
-    .filter(
-      (item): item is Extract<MessageContent, { type: 'text' }> =>
-        typeof item === 'object' &&
-        item !== null &&
-        (item as { type?: unknown }).type === 'text' &&
-        typeof (item as { text?: unknown }).text === 'string'
-    )
-    .map((item) => item.text)
-    .filter((item) => item.length > 0)
-    .join('\n\n');
+  const parts: string[] = [];
+  for (const item of assistant.items ?? []) {
+    if (typeof item !== 'object' || item === null) continue;
+    const record = item as {
+      type?: unknown;
+      text?: unknown;
+      body?: unknown;
+      card?: { title?: unknown; summary?: unknown };
+    };
+    if (record.type === 'text' && typeof record.text === 'string' && record.text.length > 0) {
+      parts.push(record.text);
+    } else if (record.type === 'coordinator_message') {
+      if (typeof record.body === 'string' && record.body.length > 0) {
+        parts.push(record.body);
+      } else if (record.card) {
+        const cardParts = [
+          typeof record.card.title === 'string' ? record.card.title.trim() : '',
+          typeof record.card.summary === 'string' ? record.card.summary.trim() : '',
+        ].filter(Boolean);
+        if (cardParts.length > 0) {
+          parts.push(cardParts.join('\n'));
+        }
+      }
+    }
+  }
+  const text = parts.join('\n\n');
   return text.length > 0 ? text : undefined;
 };
 
@@ -42,14 +120,22 @@ export const assistantOutputPreview = (
   assistant: Pick<SessionHistoryInput, 'items'>,
   continuation: OutputContinuation
 ): LodyOperationOutputPreview | undefined => {
+  const items = assistant.items ?? [];
   const text = assistantOutputText(assistant);
-  return text === undefined
-    ? undefined
-    : previewOutput(
-        text,
-        { maxTokens: TARGET_OUTPUT_PREVIEW_MAX_TOKENS, maxBytes: TARGET_OUTPUT_PREVIEW_MAX_BYTES },
-        continuation
-      );
+  const attachments = assistantOutputAttachments(items);
+  if (text === undefined && attachments.length === 0) return undefined;
+  const preview =
+    text !== undefined
+      ? previewOutput(
+          text,
+          {
+            maxTokens: TARGET_OUTPUT_PREVIEW_MAX_TOKENS,
+            maxBytes: TARGET_OUTPUT_PREVIEW_MAX_BYTES,
+          },
+          continuation
+        )
+      : { text: '' };
+  return attachments.length > 0 ? { ...preview, attachments } : preview;
 };
 
 const failureReferenceMs = (output: readonly SessionHistoryInput[], fallbackMs: number): number => {

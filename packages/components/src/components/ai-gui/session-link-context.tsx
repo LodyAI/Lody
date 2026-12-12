@@ -33,19 +33,26 @@ export function parseAppActionLinkHref(href: string): AppActionLink | null {
  * False outside a live workspace (share pages, settings), where chips render inert.
  */
 const ResourceLinksEnabledContext = createContext<boolean>(false);
+const SessionLinkOverrideContext = createContext<
+  ((target: SessionNavigationTarget & Pick<SessionLink, 'workspaceId'>) => void) | null
+>(null);
 
 export function SessionLinkProvider({
   enabled,
+  onNavigate,
   children,
 }: {
   enabled: boolean;
+  onNavigate?: (target: SessionNavigationTarget & Pick<SessionLink, 'workspaceId'>) => void;
   children: ReactNode;
 }) {
   // Resource links always select their exact target, including in this workspace.
   // Ordinary related-session navigation may instead restore the last active tab.
   return (
     <ResourceLinksEnabledContext.Provider value={enabled}>
-      {children}
+      <SessionLinkOverrideContext.Provider value={enabled ? (onNavigate ?? null) : null}>
+        {children}
+      </SessionLinkOverrideContext.Provider>
     </ResourceLinksEnabledContext.Provider>
   );
 }
@@ -53,7 +60,9 @@ export function SessionLinkProvider({
 export function useSessionLinkNavigator():
   | ((target: SessionNavigationTarget & Pick<SessionLink, 'workspaceId'>) => void)
   | null {
-  return useContext(ResourceLinksEnabledContext) ? openSessionDeepLink : null;
+  const enabled = useContext(ResourceLinksEnabledContext);
+  const override = useContext(SessionLinkOverrideContext);
+  return enabled ? (override ?? openSessionDeepLink) : null;
 }
 
 export function useAppActionLinkNavigator(): ((target: AppActionLink) => void) | null {

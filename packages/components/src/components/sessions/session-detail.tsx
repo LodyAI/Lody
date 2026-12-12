@@ -69,10 +69,13 @@ import { useRouter, useRouterState } from '@tanstack/react-router';
 import { useComposerNavigationFocus } from '../chat/submission/use-composer-navigation-focus';
 import { usePostHog } from '@/lib/posthog-context';
 import {
+  DEFAULT_BOT_NAME,
   getProjectRefBranch,
   getServerNow,
   statusViewTier,
   getSessionRoomId,
+  isCoordinatorSession,
+  readSessionBotProfile,
   isLoroRepoDocDeleted,
   isManagedRemoteProject,
   resolveProjectGitHubRepo,
@@ -81,6 +84,7 @@ import {
   MACHINE_PROTOCOL_CAPABILITIES,
   machineSupportsProtocolCapability,
   type CommentReferencePayload,
+  type CoordinatorReplyRef,
   type LocalProjectHistoryProvider,
   type LocalProjectId,
   type LocalProjectMeta,
@@ -94,6 +98,7 @@ import {
 } from '@lody/shared';
 import {
   SessionChatInterface,
+  type CoordinatorThreadHostState,
   type SessionChatInterfaceHandle,
   type SessionChatInterfaceProps,
   type SessionChatToolbar,
@@ -354,6 +359,10 @@ import {
   type DraftSessionTab,
 } from '@/lib/session-draft-tabs';
 import {
+  readCoordinatorReplyDraft,
+  writeCoordinatorReplyDraft,
+} from '@/components/project-mode/coordinator-composer-draft';
+import {
   getPullRequestNumber,
   getPullRequestRepoFullName,
   getSessionGitHubState,
@@ -454,6 +463,32 @@ import {
 } from '@/lib/session-create-analytics';
 import { persistAgentSessionDefaults } from '@/lib/local-storage-cache';
 import { SessionChangesSidebar } from './session-changes-sidebar';
+import { botModeFeatureEnabledAtom } from '@/atoms/settings';
+import { useResetBotConversation } from '@/components/project-mode/bot-onboarding';
+import { BotSessionTopBar } from '@/components/project-mode/lody-bot-icon';
+import { SpecialistBotDialog } from '@/components/project-mode/specialist-bot-dialog';
+import {
+  parseBrowserAddress,
+  resolveSessionPrimaryPullRequest,
+  type SessionPullRequestView,
+} from '@lody/shared';
+import { parseGitHubReferenceUrl } from '@/components/ai-gui/github-reference-link';
+import { ProjectBoard } from '@/components/project-mode/project-board';
+import { CoordinatorConnectorsPanel } from '@/components/project-mode/coordinator-triggers-panel';
+import { CoordinatorConversationProvider } from '@/components/project-mode/coordinator-conversation';
+import { ConnectedCoordinatorThreadPanel } from '@/components/project-mode/coordinator-thread-panel';
+import {
+  getCoordinatorThreadPanelTabId,
+  parseCoordinatorThreadPanelTabId,
+} from '@/components/project-mode/coordinator-thread-model';
+import {
+  formatExternalUrlTabLabel,
+  OwnedSessionFileViewer,
+  OwnedUrlViewer,
+  PROJECT_BOARD_PANEL_TAB_ID,
+  PROJECT_CONNECTORS_PANEL_TAB_ID,
+  usePanelSessionMetas,
+} from '@/components/project-mode/coordinator-side-panel';
 
 type ViewerOpenDestination =
   | { readonly kind: 'sidebar' }
@@ -632,7 +667,9 @@ const DetachedSidePanelItem = memo(function DetachedSidePanelItem({
       title={headerTitle}
       windowTitle={windowTitle}
       subtitle={headerSubtitle}
-      icon={<SidePanelTabIcon tab={{ kind: iconKind, filePath: iconFilePath, pending: iconPending }} />}
+      icon={
+        <SidePanelTabIcon tab={{ kind: iconKind, filePath: iconFilePath, pending: iconPending }} />
+      }
       dirty={dirty}
       saving={saving}
       conflict={conflict}
@@ -661,6 +698,11 @@ type ViewerTab =
       focusRequestSeq?: number;
       /** One-shot request to enter the executable HTML preview after opening. */
       htmlPreviewRequestSeq?: number;
+      /**
+       * Project mode: opened from a conversation hosted in the panel, read from
+       * that conversation's own workspace. Never persisted.
+       */
+      ownerSessionId?: SessionId;
     }
   | {
       id: string;
@@ -674,6 +716,20 @@ type ViewerTab =
       label: string;
     }
   | {
+      id: string;
+      type: 'pr';
+      repoFullName: string;
+      prNumber: number;
+      ownerSessionId?: SessionId | null;
+      label: string;
+    }
+  | {
+      id: string;
+      type: 'url';
+      url: string;
+      label: string;
+    }
+  | {
       /** A message attachment: bytes come from the attachment store, not a workspace path. */
       id: string;
       type: 'attachment';
@@ -683,8 +739,16 @@ type ViewerTab =
       label: string;
     };
 
-const getViewerTabAnalyticsType = (tabId: string): 'file' | 'diff' | 'attachment' =>
-  tabId.startsWith('file:') ? 'file' : tabId.startsWith('attachment:') ? 'attachment' : 'diff';
+const getViewerTabAnalyticsType = (tabId: string): 'file' | 'diff' | 'attachment' | 'pr' | 'url' =>
+  tabId.startsWith('file:')
+    ? 'file'
+    : tabId.startsWith('attachment:')
+      ? 'attachment'
+      : tabId.startsWith('pr:')
+        ? 'pr'
+        : tabId.startsWith('url:')
+          ? 'url'
+          : 'diff';
 
 type SessionDetailOpenFileOptions = {
   /** Analytics only. */
@@ -842,6 +906,11 @@ const detailStyles = stylex.create({
   fillNoShrink: {
     height: '100%',
     flexShrink: 0,
+  },
+  panelToolbarHost: {
+    display: 'flex',
+    height: '100%',
+    alignItems: 'center',
   },
   background: {
     backgroundColor: 'hsl(var(--background))',
@@ -1107,6 +1176,18 @@ const areViewerTabsEquivalent = (prev: ViewerTab, next: ViewerTab): boolean => {
     );
   }
 
+  if (prev.type === 'pr' && next.type === 'pr') {
+    return (
+      prev.repoFullName === next.repoFullName &&
+      prev.prNumber === next.prNumber &&
+      prev.ownerSessionId === next.ownerSessionId
+    );
+  }
+
+  if (prev.type === 'url' && next.type === 'url') {
+    return prev.url === next.url;
+  }
+
   return false;
 };
 
@@ -1365,6 +1446,8 @@ const SessionDetail = ({
   const setZenLayoutMode = useSetAtom(zenLayoutModeAtom);
   const hidesBillingUi = isMobile || isNativeAppShell();
   const { openSettings } = useOpenSettings();
+  const { resetBotConversation, creating: creatingFreshBotSession } = useResetBotConversation();
+  const [specialistSettingsOpen, setSpecialistSettingsOpen] = useState(false);
   const isElectronFullscreen = useElectronFullscreen();
   const windowsCaptionPadStyle = useWindowsCaptionPadStyle();
   const windowsCaptionRowPadStyle = useWindowsCaptionRowPadStyle();
@@ -1380,10 +1463,8 @@ const SessionDetail = ({
     insideWorkspaceFrame: true,
     includeDesktopWeb: true,
   });
-  // Publish ephemeral "viewing this session" presence (drives the owning
-  // machine's PR poller priority); actively cleared on switch/hide/unmount.
-  usePublishSessionViewing(sessionId);
   const [desktopToolbarContainer, setDesktopToolbarContainer] = useState<HTMLElement | null>(null);
+  const [panelToolbarContainer, setPanelToolbarContainer] = useState<HTMLElement | null>(null);
   const chatRefsMap = useRef<
     Map<string, SessionChatInterfaceHandle | DraftSessionChatInterfaceHandle | null>
   >(new Map());
@@ -1434,6 +1515,9 @@ const SessionDetail = ({
   const [activeSideSessionId, setActiveSideSessionId] = useState<SessionId | null>(
     () => getSidePanelTabSelection(getInitialTabState().sidePanel.activeTabId).activeSideSessionId
   );
+  usePublishSessionViewing(
+    isSidebarVisible && activeSideSessionId ? activeSideSessionId : sessionId
+  );
   const [openedPanelInstances, setOpenedPanelInstances] = useState<SidePanelInstance[]>(
     () => getInitialTabState().sidePanel.instances
   );
@@ -1473,9 +1557,7 @@ const SessionDetail = ({
   const [activeViewerTabId, setActiveViewerTabId] = useState<string | null>(
     () => getInitialTabState().activeViewerTabId
   );
-  const activeSidebarTabKind = activeSidebarTab
-    ? parseSidePanelKindFromId(activeSidebarTab)
-    : null;
+  const activeSidebarTabKind = activeSidebarTab ? parseSidePanelKindFromId(activeSidebarTab) : null;
   const detachedCloseHandlerRef = useRef<(tabId: string, kind: SidePanelKind) => void>(() => {});
   const detachedPanels = useDetachedPanelWindows({
     resetKey: sessionId,
@@ -1497,6 +1579,17 @@ const SessionDetail = ({
   const selectSidePanelTab = useCallback((tabId: string | null) => {
     if (tabId !== null) {
       desktopTabFocusRegionRef.current = 'side-panel';
+    }
+    if (
+      tabId !== null &&
+      (tabId === PROJECT_BOARD_PANEL_TAB_ID ||
+        tabId === PROJECT_CONNECTORS_PANEL_TAB_ID ||
+        Boolean(parseCoordinatorThreadPanelTabId(tabId)))
+    ) {
+      setActiveSidebarTab(tabId as SidePanelInstance['id']);
+      setActiveSideSessionId(null);
+      setActiveViewerTabId(null);
+      return;
     }
     const selection = getSidePanelTabSelection(tabId);
     setActiveSidebarTab(selection.activeSidebarTab);
@@ -1721,7 +1814,7 @@ const SessionDetail = ({
     () =>
       viewerTabs.some(
         (tab) =>
-          (tab.type === 'file' || tab.type === 'diff') &&
+          ((tab.type === 'file' && !tab.ownerSessionId) || tab.type === 'diff') &&
           (!isMobile || tab.id === activeViewerTabId)
       ),
     [activeViewerTabId, isMobile, viewerTabs]
@@ -1856,6 +1949,23 @@ const SessionDetail = ({
   // session doc per side chat on every session-detail mount — even for a user
   // who never expands the panel. A side chat mounts when it is first selected
   // and stays mounted afterwards, so switching panels never tears down its state.
+  /** Project mode: independent conversations opened from the board into the right panel. */
+  const [panelSessionIds, setPanelSessionIds] = useState<SessionId[]>([]);
+  const coordinatorReplyStorageScope = currentWorkspaceId
+    ? `${currentWorkspaceId}:${sessionId}`
+    : null;
+  const [coordinatorReplyDraft, setCoordinatorReplyDraft] = useState<CoordinatorReplyRef | null>(
+    () => readCoordinatorReplyDraft(currentWorkspaceId, sessionId)
+  );
+  const [hydratedCoordinatorReplyScope, setHydratedCoordinatorReplyScope] = useState<string | null>(
+    coordinatorReplyStorageScope
+  );
+  const [coordinatorThreadHostState, setCoordinatorThreadHostState] =
+    useState<CoordinatorThreadHostState | null>(null);
+  const [openedThreadTabs, setOpenedThreadTabs] = useState<
+    Array<{ threadRootId: string; previewHint?: string }>
+  >([]);
+  const pendingChatPrefillRef = useRef<Map<string, string>>(new Map());
   const [mountedSideSessionIds, setMountedSideSessionIds] = useState<Set<SessionId>>(
     () => new Set()
   );
@@ -1903,6 +2013,12 @@ const SessionDetail = ({
     worktreeAvailabilityRequestRef.current = new Set();
     setClosingSideSessionIds(new Set());
     setMountedSideSessionIds(new Set());
+    setPanelSessionIds([]);
+    setHydratedCoordinatorReplyScope(coordinatorReplyStorageScope);
+    setCoordinatorReplyDraft(readCoordinatorReplyDraft(currentWorkspaceId, sessionId));
+    setCoordinatorThreadHostState(null);
+    setOpenedThreadTabs([]);
+    pendingChatPrefillRef.current.clear();
     setMountedChatSessionIds(new Set());
     setTabOrderState(readStoredTabOrder(sessionId));
     setViewerTabs(nextInitialTabState.viewerTabs);
@@ -1911,6 +2027,17 @@ const SessionDetail = ({
     setMobileDiffState(null);
     setMobileFilesBrowserOpen(false);
     setFileProviderRequestedByInteraction(false);
+  } else if (
+    coordinatorReplyStorageScope &&
+    hydratedCoordinatorReplyScope !== coordinatorReplyStorageScope
+  ) {
+    setHydratedCoordinatorReplyScope(coordinatorReplyStorageScope);
+    if (!coordinatorReplyDraft) {
+      const restoredReply = readCoordinatorReplyDraft(currentWorkspaceId, sessionId);
+      if (restoredReply) {
+        setCoordinatorReplyDraft(restoredReply);
+      }
+    }
   }
 
   const setDraftTabs = useCallback(
@@ -1949,6 +2076,21 @@ const SessionDetail = ({
         ? [...sideSessions, ...optimisticSideSessions]
         : sideSessions,
     [optimisticSideSessions, sideSessions]
+  );
+  const botModeEnabled = useAtomValue(botModeFeatureEnabledAtom);
+  const isProjectCoordinator = Boolean(
+    botModeEnabled && activeSession && isCoordinatorSession(activeSession)
+  );
+  const panelSessions = usePanelSessionMetas(isProjectCoordinator ? panelSessionIds : []);
+  const panelSessionIdSet = useMemo(
+    () => new Set<string>(panelSessions.map((panelSession) => panelSession.id)),
+    [panelSessions]
+  );
+  /** Everything rendered as a conversation inside the right panel. */
+  const panelHostedSessions = useMemo(
+    () =>
+      panelSessions.length > 0 ? [...visibleSideSessions, ...panelSessions] : visibleSideSessions,
+    [panelSessions, visibleSideSessions]
   );
 
   const sessionGroupIds = useMemo(
@@ -2794,6 +2936,15 @@ const SessionDetail = ({
   const setChatTabRef = useCallback(
     (tabId: string, ref: SessionChatInterfaceHandle | DraftSessionChatInterfaceHandle | null) => {
       chatRefsMap.current.set(tabId, ref);
+      if (ref && 'setInputText' in ref) {
+        const pendingText = pendingChatPrefillRef.current.get(tabId);
+        if (pendingText !== undefined) {
+          pendingChatPrefillRef.current.delete(tabId);
+          requestAnimationFrame(() => {
+            ref.setInputText(pendingText);
+          });
+        }
+      }
     },
     []
   );
@@ -4540,7 +4691,13 @@ const SessionDetail = ({
         change_file_count: filePaths.length,
       });
     }
-  }, [activateSidebarTab, captureSessionDetailEvent, changeFilePaths, isMobile, nextFocusRequestSeq]);
+  }, [
+    activateSidebarTab,
+    captureSessionDetailEvent,
+    changeFilePaths,
+    isMobile,
+    nextFocusRequestSeq,
+  ]);
 
   const handleOpenPrTab = useCallback(
     (args: SelectedPrTab) => {
@@ -4807,7 +4964,7 @@ const SessionDetail = ({
     void (async () => {
       const resolutions = await Promise.all(
         viewerTabs.map(async (tab) => {
-          if (tab.type !== 'file') {
+          if (tab.type !== 'file' || tab.ownerSessionId) {
             return { tab, next: tab };
           }
 
@@ -5348,9 +5505,7 @@ const SessionDetail = ({
       const dynamicLabel = dynamicSidePanelLabels[instance.id];
       const baseLabel =
         dynamicLabel ??
-        ((countByKind.get(instance.kind) ?? 0) > 1
-          ? `${option.label} ${nextIndex}`
-          : option.label);
+        ((countByKind.get(instance.kind) ?? 0) > 1 ? `${option.label} ${nextIndex}` : option.label);
       return [
         {
           id: instance.id,
@@ -5361,6 +5516,34 @@ const SessionDetail = ({
       ];
     });
     const combined: SessionSidePanelTabItem[] = [
+      ...(isProjectCoordinator
+        ? [
+            {
+              id: PROJECT_BOARD_PANEL_TAB_ID,
+              label: t('projectMode.board.title', 'All conversations'),
+              kind: 'board' as const,
+              closeable: false,
+            },
+            {
+              id: PROJECT_CONNECTORS_PANEL_TAB_ID,
+              label: t('projectMode.triggers.headerLabel', 'Connectors'),
+              kind: 'connectors' as const,
+              closeable: false,
+            },
+            ...openedThreadTabs.map((threadTab): SessionSidePanelTabItem => {
+              const shortHint = threadTab.previewHint?.trim()
+                ? threadTab.previewHint.trim().slice(0, 28)
+                : '';
+              const prefix = t('projectMode.thread.tabPrefix', 'Thread');
+              return {
+                id: getCoordinatorThreadPanelTabId(threadTab.threadRootId),
+                label: shortHint ? `${prefix}: ${shortHint}` : prefix,
+                kind: 'session',
+                closeable: true,
+              };
+            }),
+          ]
+        : []),
       ...instanceTabs,
       ...visibleSideSessions.map((sideSession): SessionSidePanelTabItem => ({
         id: getSideSessionPanelTabId(sideSession.id),
@@ -5369,9 +5552,15 @@ const SessionDetail = ({
         closeable: true,
         pending: closingSideSessionIds.has(sideSession.id),
       })),
+      ...panelSessions.map((panelSession): SessionSidePanelTabItem => ({
+        id: getSideSessionPanelTabId(panelSession.id),
+        label: panelSession.title?.trim() || t('sessions.untitled', 'Untitled session'),
+        kind: 'session',
+        closeable: true,
+      })),
       ...viewerTabItems.map((tab): SessionSidePanelTabItem => ({
         ...tab,
-        kind: tab.type,
+        kind: tab.type === 'url' ? 'browser' : tab.type,
         closeable: true,
       })),
     ];
@@ -5379,6 +5568,9 @@ const SessionDetail = ({
   }, [
     closingSideSessionIds,
     dynamicSidePanelLabels,
+    isProjectCoordinator,
+    openedThreadTabs,
+    panelSessions,
     sidePanelFixedOptions,
     sidePanelTabOrder,
     t,
@@ -5957,19 +6149,31 @@ const SessionDetail = ({
         : activeTabSessionId;
     const isPersistableViewerTab = (
       tab: ViewerTab
-    ): tab is Exclude<ViewerTab, { type: 'attachment' }> =>
+    ): tab is Exclude<ViewerTab, { type: 'attachment' | 'pr' | 'url' }> =>
+      tab.type !== 'attachment' &&
+      tab.type !== 'pr' &&
+      tab.type !== 'url' &&
+      !(tab.type === 'file' && Boolean(tab.ownerSessionId)) &&
       isPersistableSidePanelSelection(tab.type);
     const persistableViewerTabs = viewerTabs.filter(isPersistableViewerTab);
     const persistableActiveViewerTab =
       activeViewerTab && isPersistableViewerTab(activeViewerTab) ? activeViewerTab : null;
+    const isTransientCoordinatorSidebarTab =
+      (activeSidebarTab as string | null) === PROJECT_BOARD_PANEL_TAB_ID ||
+      (activeSidebarTab as string | null) === PROJECT_CONNECTORS_PANEL_TAB_ID ||
+      Boolean(activeSidebarTab && parseCoordinatorThreadPanelTabId(activeSidebarTab as string));
     const persistedActiveTabId = persistableActiveViewerTab
       ? persistableActiveViewerTab.id
       : activeSideSessionId
-        ? getSideSessionPanelTabId(activeSideSessionId)
-        : activeSidebarTab;
+        ? panelSessionIdSet.has(activeSideSessionId)
+          ? null
+          : getSideSessionPanelTabId(activeSideSessionId)
+        : isTransientCoordinatorSidebarTab
+          ? null
+          : activeSidebarTab;
     writeStoredLastActiveTabState(sessionId, {
       sessionTabId: persistedSessionTabId,
-      // Attachment tabs are not restored: their payload is message data, not a path.
+      // Attachment, owned-session file, PR, and URL tabs are not restored across reloads.
       viewerTab: persistableActiveViewerTab,
       viewerTabs: persistableViewerTabs,
       sidePanel: {
@@ -5989,6 +6193,7 @@ const SessionDetail = ({
     activeViewerTab,
     isSidebarOpen,
     openedPanelInstances,
+    panelSessionIdSet,
     sessionId,
     sidePanelSplit,
     sidePanelTabOrder,
@@ -6013,10 +6218,10 @@ const SessionDetail = ({
   const effectiveActiveSideSessionId = useMemo(
     () =>
       activeSideSessionId &&
-      visibleSideSessions.some((sideSession) => sideSession.id === activeSideSessionId)
+      panelHostedSessions.some((sideSession) => sideSession.id === activeSideSessionId)
         ? activeSideSessionId
         : null,
-    [activeSideSessionId, visibleSideSessions]
+    [activeSideSessionId, panelHostedSessions]
   );
   useEffect(() => {
     if (!effectiveActiveSideSessionId || mountedSideSessionIds.has(effectiveActiveSideSessionId)) {
@@ -6115,7 +6320,12 @@ const SessionDetail = ({
         handleViewerTabSelect(tabId);
         return;
       }
-      if (parseSideSessionPanelTabId(tabId)) {
+      if (
+        parseSideSessionPanelTabId(tabId) ||
+        tabId === PROJECT_BOARD_PANEL_TAB_ID ||
+        tabId === PROJECT_CONNECTORS_PANEL_TAB_ID ||
+        parseCoordinatorThreadPanelTabId(tabId) !== null
+      ) {
         selectSidePanelTab(tabId);
         return;
       }
@@ -6126,7 +6336,24 @@ const SessionDetail = ({
 
   const handleSidePanelTabClose = useCallback(
     (tabId: string) => {
+      const threadRootId = parseCoordinatorThreadPanelTabId(tabId);
+      if (threadRootId) {
+        const { fallbackTabId } = getSidePanelTabStateAfterClose(sidePanelTabIds, tabId);
+        setOpenedThreadTabs((current) =>
+          current.filter((entry) => entry.threadRootId !== threadRootId)
+        );
+        if ((activeSidebarTab as string | null) === tabId) {
+          selectSidePanelTab(fallbackTabId);
+        }
+        return;
+      }
       const sideSessionId = parseSideSessionPanelTabId(tabId);
+      if (sideSessionId && panelSessionIdSet.has(sideSessionId)) {
+        const { fallbackTabId } = getSidePanelTabStateAfterClose(sidePanelTabIds, tabId);
+        setPanelSessionIds((current) => current.filter((id) => id !== sideSessionId));
+        if (activeSideSessionId === sideSessionId) selectSidePanelTab(fallbackTabId);
+        return;
+      }
       if (sideSessionId) {
         void handleCloseSideSession(sideSessionId);
         return;
@@ -6137,7 +6364,16 @@ const SessionDetail = ({
       }
       handleCloseSidebarTab(tabId);
     },
-    [handleCloseSideSession, handleCloseSidebarTab, handleCloseViewerTab]
+    [
+      activeSideSessionId,
+      activeSidebarTab,
+      handleCloseSideSession,
+      handleCloseSidebarTab,
+      handleCloseViewerTab,
+      panelSessionIdSet,
+      selectSidePanelTab,
+      sidePanelTabIds,
+    ]
   );
 
   const handleCloseOtherSidePanelTabs = useCallback(
@@ -6188,6 +6424,271 @@ const SessionDetail = ({
     (effectiveActiveSideSessionId
       ? getSideSessionPanelTabId(effectiveActiveSideSessionId)
       : activeSidebarTab);
+  const boardEntrySessionRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!isProjectCoordinator || isMobile) return;
+    if (boardEntrySessionRef.current === sessionId) return;
+    boardEntrySessionRef.current = sessionId;
+    if (activeSidePanelTabId === null) selectSidePanelTab(PROJECT_BOARD_PANEL_TAB_ID);
+    if (!isSidebarOpen) {
+      setIsSidebarOpen(true);
+      setSidebarRestoreSeq((seq) => seq + 1);
+    }
+  }, [
+    activeSidePanelTabId,
+    isMobile,
+    isProjectCoordinator,
+    isSidebarOpen,
+    selectSidePanelTab,
+    sessionId,
+  ]);
+
+  /** Opens a board conversation as a right-panel tab, keeping the coordinator on the left. */
+  const handleOpenPanelSession = useCallback(
+    (panelSessionId: string) => {
+      const id = panelSessionId as SessionId;
+      setPanelSessionIds((current) => (current.includes(id) ? current : [...current, id]));
+      selectSidePanelTab(getSideSessionPanelTabId(id));
+      setIsSidebarOpen(true);
+    },
+    [selectSidePanelTab]
+  );
+
+  const handleCoordinatorNavigateSession = useCallback(
+    (target: SessionNavigationTarget) => {
+      const targetId = (target.tabSessionId ?? target.sessionId) as SessionId;
+      if (!targetId || targetId === sessionId) return;
+      handleOpenPanelSession(targetId);
+    },
+    [handleOpenPanelSession, sessionId]
+  );
+
+  const handleReplyToCoordinatorBubble = useCallback(
+    (reply: CoordinatorReplyRef) => {
+      writeCoordinatorReplyDraft(currentWorkspaceId, sessionId, reply);
+      setCoordinatorReplyDraft(reply);
+      requestAnimationFrame(() => {
+        const handle = chatRefsMap.current.get(sessionId);
+        if (handle && 'focusInput' in handle) {
+          handle.focusInput();
+        }
+      });
+    },
+    [currentWorkspaceId, sessionId]
+  );
+
+  const handleClearCoordinatorReplyDraft = useCallback(() => {
+    writeCoordinatorReplyDraft(currentWorkspaceId, sessionId, null);
+    setCoordinatorReplyDraft(null);
+  }, [currentWorkspaceId, sessionId]);
+
+  const handleOpenCoordinatorThread = useCallback(
+    (threadRootId: string, previewHint?: string) => {
+      const tabId = getCoordinatorThreadPanelTabId(threadRootId);
+      setOpenedThreadTabs((current) => {
+        const existingIdx = current.findIndex((item) => item.threadRootId === threadRootId);
+        if (existingIdx !== -1) {
+          if (previewHint && !current[existingIdx]?.previewHint) {
+            const next = [...current];
+            next[existingIdx] = { ...current[existingIdx]!, previewHint };
+            return next;
+          }
+          return current;
+        }
+        return [...current, { threadRootId, previewHint }];
+      });
+      if (!isMobile) {
+        selectSidePanelTab(tabId);
+        setIsSidebarOpen(true);
+      }
+    },
+    [isMobile, selectSidePanelTab]
+  );
+
+  const handleSendCoordinatorThreadReply = useCallback(
+    async (prompt: string, replyTo: CoordinatorReplyRef): Promise<boolean> => {
+      const handle = chatRefsMap.current.get(sessionId);
+      if (!handle || !('sendCoordinatorThreadReply' in handle)) return false;
+      return handle.sendCoordinatorThreadReply(prompt, replyTo);
+    },
+    [sessionId]
+  );
+
+  const handlePrefillCoordinatorPrompt = useCallback(
+    (prompt: string, replyTo: CoordinatorReplyRef) => {
+      writeCoordinatorReplyDraft(currentWorkspaceId, sessionId, replyTo);
+      setCoordinatorReplyDraft(replyTo);
+      requestAnimationFrame(() => {
+        const handle = chatRefsMap.current.get(sessionId);
+        if (handle && 'setInputText' in handle) {
+          handle.setInputText(prompt);
+        }
+      });
+    },
+    [currentWorkspaceId, sessionId]
+  );
+
+  const handleSendCoordinatorTaskCardPrompt = useCallback(
+    (prompt: string) => {
+      const handle = chatRefsMap.current.get(sessionId);
+      if (!handle || !('sendCoordinatorThreadReply' in handle)) return;
+      void handle.sendCoordinatorThreadReply(prompt);
+    },
+    [sessionId]
+  );
+
+  const handlePrefillCoordinatorTaskCardPrompt = useCallback(
+    (prompt: string) => {
+      const handle = chatRefsMap.current.get(sessionId);
+      if (handle && 'setInputText' in handle) {
+        handle.setInputText(prompt);
+      }
+    },
+    [sessionId]
+  );
+
+  const handlePrefillChildSession = useCallback(
+    (targetSessionId: SessionId, prompt: string) => {
+      handleOpenPanelSession(targetSessionId);
+      const handle = chatRefsMap.current.get(targetSessionId);
+      if (handle && 'setInputText' in handle) {
+        requestAnimationFrame(() => {
+          handle.setInputText(prompt);
+        });
+      } else {
+        pendingChatPrefillRef.current.set(targetSessionId, prompt);
+      }
+    },
+    [handleOpenPanelSession]
+  );
+
+  const handleViewerUrlTabTitleChange = useCallback((tabId: string, title: string) => {
+    const trimmed = title.trim();
+    if (!trimmed) return;
+    setViewerTabs((current) => {
+      const idx = current.findIndex((tab) => tab.id === tabId && tab.type === 'url');
+      if (idx === -1 || current[idx]?.label === trimmed) return current;
+      const next = [...current];
+      const existing = next[idx];
+      if (!existing || existing.type !== 'url') return current;
+      next[idx] = { ...existing, label: trimmed };
+      return next;
+    });
+  }, []);
+
+  const handleOpenOwnedPrTab = useCallback(
+    (
+      ownerSessionId: SessionId | null,
+      pr: Pick<SessionPullRequestView, 'repoFullName' | 'number' | 'url'>
+    ): boolean => {
+      const parsed = parseGitHubReferenceUrl(pr.url);
+      const repoFullName =
+        pr.repoFullName?.trim() || (parsed ? `${parsed.owner}/${parsed.repo}` : '');
+      const prNumber = pr.number ?? (parsed?.kind === 'pull' ? parsed.number : null);
+      if (!repoFullName || prNumber === null) return false;
+      const repoName = repoFullName.split('/')[1] ?? repoFullName;
+      const tabId = `pr:${repoFullName.toLowerCase()}#${prNumber}`;
+      upsertViewerTab({
+        id: tabId,
+        type: 'pr',
+        repoFullName,
+        prNumber,
+        ownerSessionId,
+        label: `${repoName} #${prNumber}`,
+      });
+      return true;
+    },
+    [upsertViewerTab]
+  );
+
+  /**
+   * Opens GitHub PR links, web session links for this workspace, and public
+   * HTTP(S) URLs clicked inside the coordinator conversation as right-panel tabs.
+   */
+  const handleOpenCoordinatorExternalLink = useCallback(
+    (rawHref: string, linkLabel?: string): boolean => {
+      const trimmed = rawHref.trim();
+      if (!trimmed || isMobile) return false;
+
+      if (workspaceSlug) {
+        const appSessionMatch =
+          /^https?:\/\/[^/]+\/([^/]+)\/sessions\/([A-Za-z0-9_-]+)(?:[/?#].*)?$/i.exec(trimmed);
+        if (appSessionMatch) {
+          const [, linkWorkspaceSlug, linkedSessionId] = appSessionMatch;
+          if (
+            decodeURIComponent(linkWorkspaceSlug ?? '') === workspaceSlug &&
+            linkedSessionId &&
+            linkedSessionId !== sessionId
+          ) {
+            handleOpenPanelSession(linkedSessionId);
+            return true;
+          }
+        }
+      }
+
+      const githubRef = parseGitHubReferenceUrl(trimmed);
+      if (githubRef?.kind === 'pull') {
+        return handleOpenOwnedPrTab(null, {
+          repoFullName: `${githubRef.owner}/${githubRef.repo}`,
+          number: githubRef.number,
+          url: trimmed,
+        });
+      }
+
+      try {
+        const parsed = parseBrowserAddress(trimmed);
+        if (parsed.engine !== 'public-web') return false;
+        if (getPublicBrowserBridge()?.capability !== 'web-contents-view-v1') {
+          return false;
+        }
+        const tabId = `url:${parsed.logicalUrl}`;
+        upsertViewerTab({
+          id: tabId,
+          type: 'url',
+          url: parsed.logicalUrl,
+          label: formatExternalUrlTabLabel(parsed.logicalUrl, linkLabel),
+        });
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    [
+      handleOpenOwnedPrTab,
+      handleOpenPanelSession,
+      isMobile,
+      sessionId,
+      upsertViewerTab,
+      workspaceSlug,
+    ]
+  );
+
+  /** A file link in a panel-hosted conversation opens a tab on that conversation's workspace. */
+  const handleOpenOwnedFile = useCallback(
+    (ownerSessionId: SessionId, rawPath: string, previewHtml = false) => {
+      const target = resolveDirectMarkdownFileOpenTarget(rawPath);
+      if (!target) {
+        void writeTextToClipboard(rawPath).then((copied) => {
+          if (copied) toast.success(t('sessions.fileViewer.pathCopied', 'File path copied'));
+        });
+        return;
+      }
+      const requestSeq = nextFocusRequestSeq();
+      upsertViewerTab({
+        id: `file:owned:${ownerSessionId}:${target.filePath}`,
+        type: 'file',
+        filePath: target.filePath,
+        label: getBasename(target.filePath),
+        startLine: target.startLine,
+        endLine: target.endLine,
+        focusRequestSeq: requestSeq,
+        ownerSessionId,
+        ...(previewHtml ? { htmlPreviewRequestSeq: requestSeq } : {}),
+      });
+    },
+    [nextFocusRequestSeq, t, upsertViewerTab]
+  );
+
   const activeSidePanelTabIdRef = useRef(activeSidePanelTabId);
   activeSidePanelTabIdRef.current = activeSidePanelTabId;
 
@@ -6528,7 +7029,7 @@ const SessionDetail = ({
       list.push({
         id: v.id,
         label: v.label,
-        kind: v.type,
+        kind: v.type === 'url' ? 'browser' : v.type,
         active:
           v.type === 'file'
             ? mobileFileViewerOpen && mobileFileViewerTabId === v.id
@@ -6972,6 +7473,17 @@ const SessionDetail = ({
         active={active}
         className={className}
       />
+    ) : tab.type === 'file' && tab.ownerSessionId ? (
+      <OwnedSessionFileViewer
+        ownerSessionId={tab.ownerSessionId}
+        filePath={tab.filePath}
+        startLine={tab.startLine}
+        endLine={tab.endLine}
+        focusRequestSeq={tab.focusRequestSeq}
+        htmlPreviewRequestSeq={tab.htmlPreviewRequestSeq}
+        active={active}
+        className={className}
+      />
     ) : tab.type === 'file' ? (
       <SessionFileContentView
         key={`${activeSession.id}:${tab.id}`}
@@ -7032,6 +7544,23 @@ const SessionDetail = ({
           handleOpenFile(target.filePath, openOptions);
         }}
         className={className}
+      />
+    ) : tab.type === 'pr' ? (
+      <PrTabContainer
+        repoFullName={tab.repoFullName}
+        prNumber={tab.prNumber}
+        sessionId={tab.ownerSessionId ?? null}
+        actionSessionId={tab.ownerSessionId ?? null}
+        visible={active}
+        className={className}
+      />
+    ) : tab.type === 'url' ? (
+      <OwnedUrlViewer
+        tabId={tab.id}
+        initialUrl={tab.url}
+        active={active}
+        className={className}
+        onTitleChange={(title) => handleViewerUrlTabTitleChange(tab.id, title)}
       />
     ) : (
       <SessionConversationDiffPanel
@@ -8282,9 +8811,13 @@ const SessionDetail = ({
       ) : null}
     </div>
   );
-  const defaultSizes = showFixedSidePanelBody
-    ? { main: 75, sidebar: 25 }
-    : { main: 60, sidebar: 40 };
+  const activeCoordinatorThreadRootId = activeSidebarTab
+    ? parseCoordinatorThreadPanelTabId(activeSidebarTab as string)
+    : null;
+  const defaultSizes =
+    showFixedSidePanelBody && activeCoordinatorThreadRootId === null
+      ? { main: 75, sidebar: 25 }
+      : { main: 60, sidebar: 40 };
 
   // The hidden sidebar's own header controls: Toggle, Back and Forward.
   const leftSidebarExpandButton = isLeftSidebarHidden ? (
@@ -8308,7 +8841,45 @@ const SessionDetail = ({
     activeSession.isTabClosed === true && !closedConversationIds.has(activeSession.id)
       ? { ...activeSession, isTabClosed: false }
       : activeSession;
-  const tabBar = (
+  const botProfile = isProjectCoordinator ? readSessionBotProfile(activeSession) : null;
+  const tabBar = isProjectCoordinator ? (
+    <BotSessionTopBar
+      botName={botProfile?.name ?? DEFAULT_BOT_NAME}
+      avatarUrl={botProfile?.avatarUrl ?? null}
+      machineName={sessionMachine?.name ?? null}
+      onIdentityClick={() => {
+        if (botProfile?.botKind === 'specialist') {
+          setSpecialistSettingsOpen(true);
+          return;
+        }
+        openSettings('bot');
+      }}
+      identityTitle={
+        botProfile?.botKind === 'specialist'
+          ? t('bot.specialist.editTitle', 'Specialist Bot Settings')
+          : t('settings.tabs.bot', 'Assistant')
+      }
+      onNewConversation={() => {
+        void resetBotConversation(activeSession, { workspaceSlug });
+      }}
+      newConversationLabel={t('bot.newConversation', 'New chat')}
+      newConversationTitle={t(
+        'bot.newConversationTooltip',
+        'Start a fresh underlying conversation for this assistant'
+      )}
+      creatingNewConversation={creatingFreshBotSession}
+      leftSlot={leftSidebarExpandButton}
+      rightSlot={desktopHeaderToolbar}
+      xstyle={[
+        detailStyles.topBarHeight,
+        detailStyles.parentActiveScope,
+        isLeftSidebarHidden && hasMacOSTitlebarInset && detailStyles.topBarMacInset,
+        macTrafficLightRowPadStyle,
+        windowsCaptionRowPadStyle,
+        !isSidebarVisible && windowsCaptionPadStyle,
+      ]}
+    />
+  ) : (
     <SessionTabBar
       variant="session"
       parentSession={tabBarParentSession}
@@ -8382,7 +8953,18 @@ const SessionDetail = ({
       ),
       onOpenPrTab: handleOpenPrTab,
       onOpenAllChanges: handleOpenAllChanges,
-      onNavigateSession: handleNavigateSession,
+      onNavigateSession:
+        isProjectCoordinator && chatSession.id === sessionId
+          ? handleCoordinatorNavigateSession
+          : handleNavigateSession,
+      ...(isProjectCoordinator && chatSession.id === sessionId
+        ? {
+            coordinatorReplyDraft,
+            onClearCoordinatorReplyDraft: handleClearCoordinatorReplyDraft,
+            onOpenCoordinatorThread: handleOpenCoordinatorThread,
+            onCoordinatorThreadHostStateChange: setCoordinatorThreadHostState,
+          }
+        : {}),
       onRetryOptimisticFork: forkController.retryFork,
       onDismissOptimisticFork: forkController.dismissFork,
     };
@@ -8408,6 +8990,29 @@ const SessionDetail = ({
           const externalHistoryProviderLabel = externalHistoryRefresh
             ? getExternalHistoryProviderLabel(externalHistoryRefresh.provider)
             : undefined;
+          const chatSurface = (
+            <SessionChatSurface
+              {...getSharedChatSurfaceProps(tabSession, isActive)}
+              paintSessionMentionOverlay={false}
+              isChildTab={tabSession.id !== sessionId}
+              isExternalHistoryRefreshing={externalHistoryRefresh !== undefined}
+              externalHistoryProviderLabel={externalHistoryProviderLabel}
+              messageFileDiffEntriesByTurn={
+                tabSession.id === activeSessionTabId ? messageFileDiffEntriesByTurn : undefined
+              }
+              onOpenBrowser={
+                previewAllowed ? () => handleOpenBrowser(tabSession.id, true) : undefined
+              }
+              changesDiffStat={changesDiffStat}
+              onForkLastAssistant={
+                canForkSession(tabSession) && !forkController.isOptimisticFork(tabSession.id)
+                  ? (turnId, destination) => handleForkDestination(tabSession, turnId, destination)
+                  : undefined
+              }
+              forkWorktreeAvailability={getForkWorktreeAvailability(tabSession)}
+              forkingAssistantMessageId={forkController.getForkingTurnId(tabSession.id)}
+            />
+          );
           return (
             <div
               key={tabSession.id}
@@ -8420,28 +9025,26 @@ const SessionDetail = ({
               }
               aria-hidden={!isActive}
             >
-              <SessionChatSurface
-                {...getSharedChatSurfaceProps(tabSession, isActive)}
-                paintSessionMentionOverlay={false}
-                isChildTab={tabSession.id !== sessionId}
-                isExternalHistoryRefreshing={externalHistoryRefresh !== undefined}
-                externalHistoryProviderLabel={externalHistoryProviderLabel}
-                messageFileDiffEntriesByTurn={
-                  tabSession.id === activeSessionTabId ? messageFileDiffEntriesByTurn : undefined
-                }
-                onOpenBrowser={
-                  previewAllowed ? () => handleOpenBrowser(tabSession.id, true) : undefined
-                }
-                changesDiffStat={changesDiffStat}
-                onForkLastAssistant={
-                  canForkSession(tabSession) && !forkController.isOptimisticFork(tabSession.id)
-                    ? (turnId, destination) =>
-                        handleForkDestination(tabSession, turnId, destination)
-                    : undefined
-                }
-                forkWorktreeAvailability={getForkWorktreeAvailability(tabSession)}
-                forkingAssistantMessageId={forkController.getForkingTurnId(tabSession.id)}
-              />
+              {isProjectCoordinator && tabSession.id === sessionId ? (
+                <CoordinatorConversationProvider
+                  coordinatorSessionId={tabSession.id}
+                  onOpenTask={handleOpenPanelSession}
+                  onOpenPr={(ownerId, pr) => {
+                    handleOpenOwnedPrTab(ownerId as SessionId, pr);
+                  }}
+                  onOpenExternalLink={handleOpenCoordinatorExternalLink}
+                  replyCountByRootId={coordinatorThreadHostState?.threadIndex.replyCountByRootId}
+                  onReplyToBubble={handleReplyToCoordinatorBubble}
+                  onOpenThread={handleOpenCoordinatorThread}
+                  onSendCoordinatorPrompt={handleSendCoordinatorThreadReply}
+                  onPrefillCoordinatorPrompt={handlePrefillCoordinatorPrompt}
+                  onPrefillChildSession={handlePrefillChildSession}
+                >
+                  {chatSurface}
+                </CoordinatorConversationProvider>
+              ) : (
+                chatSurface
+              )}
             </div>
           );
         })}
@@ -8498,7 +9101,69 @@ const SessionDetail = ({
     );
   });
 
-  const desktopSideSessionSurfaces = visibleSideSessions
+  /**
+   * A conversation opened from the board into the right panel puts its own
+   * header actions (launchers and the ⋯ menu) in the panel's tab bar, acting on
+   * that conversation rather than the coordinator.
+   */
+  const restorePanelSession = async (panelSessionId: SessionId) => {
+    try {
+      await restoreSession(panelSessionId);
+    } catch (error) {
+      if (isArchivedLocalProjectRestoreUnavailableError(error)) {
+        toast.info(
+          t(
+            'archive.localProject.restoreUnavailable',
+            'Re-add this local project to restore its conversations.'
+          )
+        );
+        return;
+      }
+      console.error('Failed to restore archived conversation', error);
+      toast.error(t('archive.restoreFailed', 'Failed to restore conversation.'));
+    }
+  };
+  const getPanelSessionToolbar = (panelSession: SessionMeta): SessionChatToolbar => ({
+    container: panelToolbarContainer,
+    className: stylex.props(detailStyles.fillNoShrink).className,
+    actions: {
+      onArchiveSession: async () => {
+        if (!(await archiveSessionWithConfirmation(panelSession.id))) return;
+        handleSidePanelTabClose(getSideSessionPanelTabId(panelSession.id));
+      },
+      onRestoreSession: () => restorePanelSession(panelSession.id),
+      onOpenSearch: () => {
+        const chatRef = chatRefsMap.current.get(panelSession.id);
+        if (chatRef && 'openSearch' in chatRef) chatRef.openSearch();
+      },
+      onRequestRename: () =>
+        setRenameDialogTarget({
+          sessionId: panelSession.id,
+          initialTitle: panelSession.title ?? '',
+        }),
+      onCopyUrl: async (linkFormat) => {
+        try {
+          if (!currentWorkspaceId || !workspaceSlug) throw new Error('Session is not ready');
+          await copyTextToClipboard(
+            linkFormat === 'deeplink'
+              ? buildSessionLink({ sessionId: panelSession.id, workspaceId: currentWorkspaceId })
+              : buildAppSessionUrl(workspaceSlug, panelSession.id)
+          );
+          toast.success(t('sessions.urlCopied', 'Session URL copied to clipboard'));
+        } catch {
+          toast.error(t('sessions.copyFailed', 'Unable to copy'));
+        }
+      },
+      forkWorktreeAvailability: 'hidden',
+    },
+  });
+  const activePanelSession =
+    isProjectCoordinator && effectiveActiveSideSessionId
+      ? (panelSessions.find((panelSession) => panelSession.id === effectiveActiveSideSessionId) ??
+        null)
+      : null;
+
+  const desktopSideSessionSurfaces = panelHostedSessions
     .filter(
       (sideSession) =>
         !detachedPanels.detachedTabIds.has(getSideSessionPanelTabId(sideSession.id)) &&
@@ -8522,6 +9187,25 @@ const SessionDetail = ({
           <SessionChatSurface
             {...getSharedChatSurfaceProps(sideSession, isActive, isActive && isSidebarVisible)}
             isChildTab
+            {...(panelSessionIdSet.has(sideSession.id)
+              ? {
+                  workspaceSession: sideSession,
+                  onFilePathClick: (filePath: string) =>
+                    handleOpenOwnedFile(sideSession.id, filePath),
+                  onFileDiffClick: (_turnId: string, filePath: string) =>
+                    handleOpenOwnedFile(sideSession.id, filePath),
+                  onOpenHtmlFile: (filePath: string) =>
+                    handleOpenOwnedFile(sideSession.id, filePath, true),
+                  onOpenBrowser: undefined,
+                  onOpenPrTab: () => {
+                    const pr = resolveSessionPrimaryPullRequest(sideSession);
+                    if (pr) handleOpenOwnedPrTab(sideSession.id, pr);
+                  },
+                  onOpenAllChanges: undefined,
+                  onRestoreSession: () => restorePanelSession(sideSession.id),
+                  toolbar: isActive ? getPanelSessionToolbar(sideSession) : undefined,
+                }
+              : {})}
           />
         </div>
       );
@@ -8643,7 +9327,7 @@ const SessionDetail = ({
           visualAnnotationReferenceKeysBySession[activeSession.id],
           closedConversationIds.has(activeSession.id),
         ];
-      } else {
+      } else if (displayedViewerTab.type === 'diff') {
         const isBaseDiff = (displayedViewerTab.mode ?? 'conversation') === 'base';
         const needsFileProvider =
           isBaseDiff || canOpenHistoricalDiffs || activeSessionFileProviderRequested;
@@ -8658,6 +9342,8 @@ const SessionDetail = ({
           needsFileProvider ? activeSessionFileProvider : null,
           needsFileProvider ? activeSessionFileProviderPending : false,
         ];
+      } else {
+        contentDeps = [displayedViewerTab, activeSession.id];
       }
     } else {
       switch (kind) {
@@ -8818,10 +9504,30 @@ const SessionDetail = ({
         onTabsSplit={handleSidePanelTabsSplit}
         onTabUnsplit={handleSidePanelTabUnsplit}
         moreSlot={
-          <SessionFileActionsMenu
-            filePath={activeViewerFilePath}
-            items={activeSessionFileActions.menuItems}
-          />
+          <>
+            {activePanelSession ? (
+              <>
+                <div
+                  ref={setPanelToolbarContainer}
+                  {...stylex.props(detailStyles.panelToolbarHost)}
+                />
+                <Button
+                  icon
+                  size="small"
+                  variant="ghost"
+                  title={t('projectMode.panelSession.openFull', 'Open as a full conversation')}
+                  aria-label={t('projectMode.panelSession.openFull', 'Open as a full conversation')}
+                  onClick={() => handleNavigateSession({ sessionId: activePanelSession.id })}
+                >
+                  <SquareArrowOutUpRight size={14} aria-hidden="true" />
+                </Button>
+              </>
+            ) : null}
+            <SessionFileActionsMenu
+              filePath={activeViewerFilePath}
+              items={activeSessionFileActions.menuItems}
+            />
+          </>
         }
         endSlot={sidebarToggleButton}
         xstyle={[
@@ -8842,25 +9548,129 @@ const SessionDetail = ({
                 detailStyles.absoluteFill,
                 (!showFixedSidePanelBody ||
                   activeSidebarTab === null ||
-                  activeSidebarTabKind === 'browser') &&
+                  activeSidebarTabKind === 'browser' ||
+                  (activeSidebarTab as string) === PROJECT_BOARD_PANEL_TAB_ID ||
+                  (activeSidebarTab as string) === PROJECT_CONNECTORS_PANEL_TAB_ID ||
+                  activeCoordinatorThreadRootId !== null) &&
                   detailStyles.invisibleFill
               ).className
             }
             inert={
               !showFixedSidePanelBody ||
               activeSidebarTab === null ||
-              activeSidebarTabKind === 'browser'
+              activeSidebarTabKind === 'browser' ||
+              (activeSidebarTab as string) === PROJECT_BOARD_PANEL_TAB_ID ||
+              (activeSidebarTab as string) === PROJECT_CONNECTORS_PANEL_TAB_ID ||
+              activeCoordinatorThreadRootId !== null
             }
             aria-hidden={
               !showFixedSidePanelBody ||
               activeSidebarTab === null ||
-              activeSidebarTabKind === 'browser'
+              activeSidebarTabKind === 'browser' ||
+              (activeSidebarTab as string) === PROJECT_BOARD_PANEL_TAB_ID ||
+              (activeSidebarTab as string) === PROJECT_CONNECTORS_PANEL_TAB_ID ||
+              activeCoordinatorThreadRootId !== null
             }
           >
             {sidebarContent}
           </div>
         ) : null}
         {desktopBrowserSurfaces}
+        {isProjectCoordinator && activeSession ? (
+          <>
+            <div
+              className={
+                stylex.props(
+                  detailStyles.absoluteFill,
+                  !(
+                    showFixedSidePanelBody &&
+                    (activeSidebarTab as string) === PROJECT_BOARD_PANEL_TAB_ID
+                  ) && detailStyles.hidden
+                ).className
+              }
+              aria-hidden={
+                !(
+                  showFixedSidePanelBody &&
+                  (activeSidebarTab as string) === PROJECT_BOARD_PANEL_TAB_ID
+                )
+              }
+            >
+              <ProjectBoard
+                coordinatorSessionId={activeSession.id}
+                onOpenSession={handleOpenPanelSession}
+                onOpenPr={(ownerId, pr) => {
+                  handleOpenOwnedPrTab(ownerId as SessionId, pr);
+                }}
+                onSendCoordinatorPrompt={handleSendCoordinatorTaskCardPrompt}
+                onPrefillCoordinatorPrompt={handlePrefillCoordinatorTaskCardPrompt}
+                hideTitle
+              />
+            </div>
+            <div
+              className={
+                stylex.props(
+                  detailStyles.absoluteFill,
+                  !(
+                    showFixedSidePanelBody &&
+                    (activeSidebarTab as string) === PROJECT_CONNECTORS_PANEL_TAB_ID
+                  ) && detailStyles.hidden
+                ).className
+              }
+              aria-hidden={
+                !(
+                  showFixedSidePanelBody &&
+                  (activeSidebarTab as string) === PROJECT_CONNECTORS_PANEL_TAB_ID
+                )
+              }
+            >
+              <CoordinatorConnectorsPanel
+                coordinatorSessionId={activeSession.id}
+                machineId={activeSession.machineId}
+                active={
+                  showFixedSidePanelBody &&
+                  (activeSidebarTab as string) === PROJECT_CONNECTORS_PANEL_TAB_ID &&
+                  isSidebarVisible
+                }
+              />
+            </div>
+            {openedThreadTabs.map((threadTab) => {
+              const isThreadActive =
+                showFixedSidePanelBody && activeCoordinatorThreadRootId === threadTab.threadRootId;
+              return (
+                <div
+                  key={threadTab.threadRootId}
+                  className={
+                    stylex.props(
+                      detailStyles.absoluteFill,
+                      detailStyles.conversationContainment,
+                      !isThreadActive && detailStyles.hidden
+                    ).className
+                  }
+                  aria-hidden={!isThreadActive || !isSidebarVisible}
+                >
+                  <ConnectedCoordinatorThreadPanel
+                    coordinatorSessionId={activeSession.id}
+                    threadRootId={threadTab.threadRootId}
+                    previewHint={threadTab.previewHint}
+                    conversationView={coordinatorThreadHostState?.conversationView ?? null}
+                    threadIndex={coordinatorThreadHostState?.threadIndex}
+                    onOpenTask={handleOpenPanelSession}
+                    onOpenPr={(ownerId, pr) => {
+                      handleOpenOwnedPrTab(ownerId as SessionId, pr);
+                    }}
+                    onOpenExternalLink={handleOpenCoordinatorExternalLink}
+                    onNavigateSession={handleCoordinatorNavigateSession}
+                    onSendReply={handleSendCoordinatorThreadReply}
+                    onPrefillChildSession={handlePrefillChildSession}
+                    agentActivityLabel={coordinatorThreadHostState?.agentActivityLabel ?? null}
+                    agentActivityTone={coordinatorThreadHostState?.agentActivityTone ?? 'primary'}
+                    isVisible={isThreadActive && isSidebarVisible}
+                  />
+                </div>
+              );
+            })}
+          </>
+        ) : null}
         {showFixedSidePanelBody && activeSidebarTab === null && sidePanelTabs.length === 0 ? (
           <SessionSidePanelEmptyState
             panels={sidePanelOptions}
@@ -8954,6 +9764,22 @@ const SessionDetail = ({
           messages={shareImageTarget?.messages ?? []}
           agentName={shareImageTarget?.agentName}
         />
+        {botProfile?.botKind === 'specialist' ? (
+          <SpecialistBotDialog
+            open={specialistSettingsOpen}
+            onOpenChange={setSpecialistSettingsOpen}
+            mode="edit"
+            editSession={activeSession}
+            onArchived={() => {
+              if (workspaceSlug) {
+                void router.navigate({
+                  to: '/$workspaceName/chat',
+                  params: { workspaceName: workspaceSlug },
+                });
+              }
+            }}
+          />
+        ) : null}
       </div>
     </PrLinkProvider>
   );
