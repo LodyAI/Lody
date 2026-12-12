@@ -195,8 +195,8 @@ export class DataPlaneTestClient {
       sock.on('connect', () => {
         sock.write(`${JSON.stringify({ type: 'authenticate', token: this.token })}\n`);
       });
-      sock.on('data', (chunk) => {
-        this.buf += chunk.toString('utf8');
+      sock.setEncoding('utf8').on('data', (chunk) => {
+        this.buf += chunk;
         let idx: number;
         while ((idx = this.buf.indexOf('\n')) !== -1) {
           const line = this.buf.slice(0, idx).replace(/\r$/, '');
@@ -411,11 +411,11 @@ export async function startDaemon(options: StartDaemonOptions = {}): Promise<Dae
   });
   let out = '';
   let err = '';
-  child.stdout?.on('data', (d) => {
-    out += d.toString('utf8');
+  child.stdout?.setEncoding('utf8').on('data', (chunk) => {
+    out += chunk;
   });
-  child.stderr?.on('data', (d) => {
-    err += d.toString('utf8');
+  child.stderr?.setEncoding('utf8').on('data', (chunk) => {
+    err += chunk;
   });
 
   const exitedPromise = new Promise<{ exitCode: number | null; signal: string | null }>((resolve) => {
@@ -474,8 +474,8 @@ export async function startDaemon(options: StartDaemonOptions = {}): Promise<Dae
       };
       const req = http.request({ socketPath, agent: false, method, path: reqPath, headers: reqHeaders }, (res) => {
         let bodyText = '';
-        res.on('data', (c) => {
-          bodyText += c.toString('utf8');
+        res.setEncoding('utf8').on('data', (chunk) => {
+          bodyText += chunk;
         });
         res.on('end', () => {
           let json: any = null;
@@ -588,11 +588,10 @@ export async function startDaemon(options: StartDaemonOptions = {}): Promise<Dae
           const frames: any[] = [];
           let buf = '';
           let raw = '';
-          res.on('data', (chunk) => {
-            const s = chunk.toString('utf8');
-            raw += s;
+          res.setEncoding('utf8').on('data', (chunk) => {
+            raw += chunk;
             if (opts.stream) {
-              buf += s;
+              buf += chunk;
               let idx: number;
               while ((idx = buf.indexOf('\n')) !== -1) {
                 const line = buf.slice(0, idx).trim();
