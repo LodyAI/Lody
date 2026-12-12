@@ -12,7 +12,7 @@ import {
 import {
   getDocument,
   GlobalWorkerOptions,
-  type PDFDataRangeTransport,
+  type PDFDocumentLoadingTask,
   type PDFDocumentProxy,
 } from 'pdfjs-dist/legacy/build/pdf.mjs';
 import pdfWorkerUrl from './session-file-pdf.worker.js?worker&url';
@@ -184,11 +184,10 @@ export function SessionFilePdfPreview({ bytes, url, fileActions }: SessionFilePd
   useEffect(() => {
     const container = containerRef.current;
     const viewerElement = viewerElementRef.current;
-    if (!container || !viewerElement || !hasSource) return undefined;
+    if (!container || !viewerElement || !hasSource || loadError) return undefined;
 
     let disposed = false;
-    let rangeTransport: PDFDataRangeTransport | undefined;
-    let loadingTask: ReturnType<typeof getDocument> | undefined;
+    let loadingTask: Pick<PDFDocumentLoadingTask, 'promise' | 'destroy'> | undefined;
     const abortController = new AbortController();
     const eventBus = new EventBus();
     const linkService = new PDFLinkService({
@@ -262,7 +261,6 @@ export function SessionFilePdfPreview({ bytes, url, fileActions }: SessionFilePd
     eventBus.on('updatefindcontrolstate', handleFindMatchesCount);
 
     setLoading(true);
-    setLoadError(false);
     setPageNumber(1);
     setPageInput('1');
     setPageCount(0);
@@ -274,31 +272,27 @@ export function SessionFilePdfPreview({ bytes, url, fileActions }: SessionFilePd
 
     void (async () => {
       try {
-        let source: { data: Uint8Array } | { range: PDFDataRangeTransport } | { url: string };
-        if (bytes !== undefined) {
-          source = { data: bytes.slice() };
-        } else if (url !== undefined && url.startsWith('lody-resource://')) {
-          rangeTransport = await createLocalPdfRangeTransport({
+        if (bytes === undefined && url?.startsWith('lody-resource://')) {
+          const rangeTransport = await createLocalPdfRangeTransport({
             url,
             signal: abortController.signal,
+            onError: () => {
+              if (!disposed) setLoadError(true);
+            },
           });
-          source = { range: rangeTransport };
-        } else if (url !== undefined) {
-          source = { url };
+          if (disposed) {
+            rangeTransport.abort();
+            return;
+          }
+          loadingTask = rangeTransport.open(PDF_RANGE_CHUNK_BYTES);
         } else {
-          throw new Error('PDF source is missing.');
+          loadingTask = getDocument({
+            ...(bytes !== undefined ? { data: bytes.slice() } : { url }),
+            disableStream: true,
+            disableAutoFetch: true,
+            rangeChunkSize: PDF_RANGE_CHUNK_BYTES,
+          });
         }
-        if (disposed) {
-          rangeTransport?.abort();
-          return;
-        }
-
-        loadingTask = getDocument({
-          ...source,
-          disableStream: true,
-          disableAutoFetch: true,
-          rangeChunkSize: PDF_RANGE_CHUNK_BYTES,
-        });
         const loadedDocument = await loadingTask.promise;
         if (disposed) {
           return;
@@ -317,7 +311,6 @@ export function SessionFilePdfPreview({ bytes, url, fileActions }: SessionFilePd
 
     return () => {
       disposed = true;
-      rangeTransport?.abort();
       resizeObserver.disconnect();
       eventBus.off('pagechanging', handlePageChanging);
       eventBus.off('scalechanging', handleScaleChanging);
@@ -338,7 +331,7 @@ export function SessionFilePdfPreview({ bytes, url, fileActions }: SessionFilePd
       eventBusRef.current = null;
       if (loadingTask) void loadingTask.destroy().catch(() => {});
     };
-  }, [bytes, hasSource, url]);
+  }, [bytes, hasSource, loadError, url]);
 
   useLayoutEffect(() => {
     const viewer = viewerRef.current;
