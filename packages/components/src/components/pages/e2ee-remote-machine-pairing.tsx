@@ -19,6 +19,7 @@ import { Check, ChevronDown, Copy, Server } from 'lucide-react';
 import { usePoll } from '@/hooks/use-poll';
 import { copyTextToClipboard } from '@/lib/clipboard';
 import { buildDaemonInstallCommands } from '@/lib/daemon-installation';
+import { toIntlLocaleOrEn } from '@/lib/intl-locale';
 import { Dialog } from '@/ui/dialog';
 type Runtime = Pick<
   E2eeWorkspaceRuntime,
@@ -79,7 +80,45 @@ const styles = stylex.create({
     userSelect: 'all',
   },
   message: { margin: 0, color: colors.secondaryLabel, fontSize: text.footnoteSize },
+  reported: { display: 'flex', flexDirection: 'column', gap: space[1] },
+  reportedFields: {
+    display: 'grid',
+    gridTemplateColumns: 'max-content minmax(0, 1fr)',
+    columnGap: space[3],
+    rowGap: space[1],
+    margin: 0,
+    fontSize: text.footnoteSize,
+  },
+  reportedName: { color: colors.secondaryLabel },
+  reportedValue: { margin: 0, overflowWrap: 'anywhere' },
 });
+/** "Frankfurt, Hesse, Germany": the edge's coarse fields for the claiming request, with a
+ * two-letter country code named in the interface language and repeated names dropped. */
+function formatApproximateLocation(location: Preview['location'], language: string) {
+  let country = location?.country ?? null;
+  if (country && /^[A-Z]{2}$/.test(country)) {
+    try {
+      country =
+        new Intl.DisplayNames(toIntlLocaleOrEn(language), { type: 'region' }).of(country) ??
+        country;
+    } catch {
+      // A runtime without region names keeps the code itself.
+    }
+  }
+  return [location?.city, location?.region, country]
+    .filter((part, index, parts): part is string => !!part && parts.indexOf(part) === index)
+    .join(', ');
+}
+/** "3 minutes ago" in the interface language, for the time since this device made the command. */
+function formatElapsed(since: number, language: string) {
+  const seconds = Math.max(0, Math.floor((Date.now() - since) / 1_000));
+  const format = new Intl.RelativeTimeFormat(toIntlLocaleOrEn(language), { numeric: 'always' });
+  if (seconds < 60) return format.format(-seconds, 'second');
+  const minutes = Math.floor(seconds / 60);
+  return minutes < 60
+    ? format.format(-minutes, 'minute')
+    : format.format(-Math.floor(minutes / 60), 'hour');
+}
 function remotePairingFailureKey(cause: unknown) {
   const code = requestFailureCode(cause);
   if (code === 'e2ee_pairing_mac_invalid') return 'e2ee.remoteMachine.macInvalid';
@@ -112,6 +151,7 @@ function useE2eeRemoteMachinePairing(workspaceId: string, runtime: Runtime, visi
     command: string;
     payload: string;
     expiresAt: number;
+    createdAt: number;
   } | null>(null);
   const [form, setForm] = useState<CommandForm>('unix');
   /** The installer installs Lody and pairs in one line; `command` is for an existing install. */
@@ -293,7 +333,7 @@ function useE2eeRemoteMachinePairing(workspaceId: string, runtime: Runtime, visi
 type PairingController = NonNullable<ReturnType<typeof useE2eeRemoteMachinePairing>>;
 
 function E2eeRemoteMachinePairingBody({ controller }: { controller: PairingController }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const {
     session,
     commands,
@@ -315,8 +355,9 @@ function E2eeRemoteMachinePairingBody({ controller }: { controller: PairingContr
   const terminal = preview && isTerminal(preview.status);
   const commandUsable = session && !terminal && !expired;
   const location =
-    [preview?.location?.city, preview?.location?.country].filter(Boolean).join(', ') ||
+    formatApproximateLocation(preview?.location ?? null, i18n.language) ||
     t('e2ee.remoteMachine.unknown');
+  const reported = preview?.reported ?? null;
   return (
     <div {...stylex.props(styles.body)}>
       {error && <p role="alert">{t(error)}</p>}
@@ -387,6 +428,37 @@ function E2eeRemoteMachinePairingBody({ controller }: { controller: PairingContr
                 : 'e2ee.remoteMachine.osProtection'
             )}
           </p>
+          {reported && (
+            <div data-testid="e2ee-remote-machine-reported" {...stylex.props(styles.reported)}>
+              <p {...stylex.props(styles.message)}>
+                {t('e2ee.remoteMachine.reportedUnverified')}
+              </p>
+              <dl {...stylex.props(styles.reportedFields)}>
+                <dt {...stylex.props(styles.reportedName)}>{t('e2ee.remoteMachine.hostname')}</dt>
+                <dd {...stylex.props(styles.reportedValue)}>
+                  <bdi>{reported.hostname ?? t('e2ee.remoteMachine.unknown')}</bdi>
+                </dd>
+                <dt {...stylex.props(styles.reportedName)}>
+                  {t('e2ee.remoteMachine.operatingSystem')}
+                </dt>
+                <dd {...stylex.props(styles.reportedValue)}>
+                  <bdi>{reported.os ?? t('e2ee.remoteMachine.unknown')}</bdi>
+                </dd>
+              </dl>
+            </div>
+          )}
+          {preview.status === 'claimed' && (
+            <>
+              {session && Number.isFinite(session.createdAt) && (
+                <p {...stylex.props(styles.message)}>
+                  {t('e2ee.remoteMachine.createdAgo', {
+                    ago: formatElapsed(session.createdAt, i18n.language),
+                  })}
+                </p>
+              )}
+              <p role="note">{t('e2ee.remoteMachine.approveWarning')}</p>
+            </>
+          )}
           {preview.status === 'claimed' && <p>{t('e2ee.remoteMachine.compare')}</p>}
           <p data-testid="e2ee-remote-machine-summary" {...stylex.props(styles.code)}>
             {preview.summary}

@@ -1336,8 +1336,20 @@ export function createCloudRemoteMachinePairingClaim(options: {
   ingressUrl: string;
   logger: Logger;
 }) {
+  return remoteMachinePairingPost('/api/e2ee/machine-pairing/claim', options);
+}
+
+/** The pre-claim lookup of who a command will join (`E2eeMachinePairingRequests['describe']`). */
+export function createCloudRemoteMachinePairingDescribe(options: {
+  ingressUrl: string;
+  logger: Logger;
+}) {
+  return remoteMachinePairingPost('/api/e2ee/machine-pairing/describe', options);
+}
+
+function remoteMachinePairingPost(path: string, options: { ingressUrl: string; logger: Logger }) {
   if (getCliPlatformKind() !== 'cloud') throw new Error('e2ee_unavailable');
-  const endpoint = new URL('/api/e2ee/machine-pairing/claim', options.ingressUrl);
+  const endpoint = new URL(path, options.ingressUrl);
   const transport = getCliHttpFetch({ logger: options.logger });
   return async (originalBody: string, signal: AbortSignal): Promise<unknown> => {
     const response = await transport(endpoint, {

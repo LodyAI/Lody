@@ -244,10 +244,76 @@ export const verifyRemoteMachineCommandV2 = (
     ) satisfies RemoteMachineCommandV2;
   });
 
-/** `RemoteMachineStatus` carrying v2 machine material and optional out-of-band claim MAC. */
+/** A command is signed to expire this long after the approving device creates it, so that
+ * device recovers the creation time from its own signed `expiresAt`. */
+export const REMOTE_MACHINE_OFFER_LIFETIME_MS = 30 * 60_000;
+const REPORTED_MAX_LENGTH = 64;
+/** C0, DEL and C1 controls: the relay drops them from what a machine reports. */
+const CONTROL_CHARACTERS = /[\u0000-\u001f\u007f-\u009f]/u;
+/** Bidirectional overrides and isolates, which can make displayed text read backwards. */
+const BIDI_CONTROLS = /[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu;
+const reportedText = z
+  .string()
+  .min(1)
+  .max(REPORTED_MAX_LENGTH)
+  .refine((value) => !CONTROL_CHARACTERS.test(value));
+/**
+ * Hostname and operating system as the claiming machine describes itself. Sent beside the
+ * claim and not covered by claim MAC v1, so the machine chooses them and the relay could
+ * alter them: they help a person recognise their own machine and never decide anything.
+ */
+export const RemoteMachineReportedSchema = z
+  .object({ hostname: reportedText.nullable(), os: reportedText.nullable() })
+  .strict();
+export type RemoteMachineReported = z.infer<typeof RemoteMachineReportedSchema>;
+/** Text a peer or the relay chose, made safe to print: no control characters (so no terminal
+ * escape sequences) and no bidirectional formatting characters. */
+export function removeDisplayControls(value: string): string {
+  return value.replace(new RegExp(CONTROL_CHARACTERS.source, 'gu'), '').replace(BIDI_CONTROLS, '');
+}
+/** Removes control and bidirectional formatting characters and trims to the relay's bound,
+ * never splitting a character. `null` when nothing printable remains. */
+export function boundRemoteMachineReportedText(value: string | undefined): string | null {
+  if (value === undefined) return null;
+  let bounded = '';
+  for (const character of removeDisplayControls(value).trim()) {
+    if (bounded.length + character.length > REPORTED_MAX_LENGTH) break;
+    bounded += character;
+  }
+  bounded = bounded.trim();
+  return bounded === '' ? null : bounded;
+}
+/**
+ * Who the command will join, as the Lody service reports it before the machine claims:
+ * the email of the account that created the command and the workspace name. The machine
+ * asks with the command's own pairing session and one-time token. These names come from
+ * the service, not from the signed command, so they only warn a person who was handed
+ * someone else's command; they authorize nothing.
+ */
+export const RemoteMachinePairingDescriptionSchema = z
+  .object({
+    pairingSessionId: hex16,
+    accountEmail: z.string().min(1).max(320).nullable(),
+    workspaceName: z.string().min(1).max(200).nullable(),
+  })
+  .strict();
+export type RemoteMachinePairingDescription = z.infer<typeof RemoteMachinePairingDescriptionSchema>;
+/** Approximate location of the claiming request, from the edge's own metadata; never an IP. */
+export const RemoteMachineLocationV2Schema = z
+  .object({
+    country: z.string().max(80).nullable(),
+    region: z.string().max(80).nullable().optional(),
+    city: z.string().max(80).nullable(),
+  })
+  .strict();
+
+/** `RemoteMachineStatus` carrying v2 machine material and optional out-of-band claim MAC.
+ * `location.region` and `reported` reach only callers that sent `includeDetails`. */
 export const RemoteMachineStatusV2Schema = RemoteMachineStatusSchema.extend({
   material: LocalE2eePrepareResponseV2Schema.nullable(),
   claimMac: hash.nullable().optional(),
+  location: RemoteMachineLocationV2Schema.nullable(),
+  reported: RemoteMachineReportedSchema.nullable().optional(),
 }).strict();
 export type RemoteMachineStatusV2 = z.infer<typeof RemoteMachineStatusV2Schema>;
 

@@ -19,24 +19,30 @@ const readText = (path: string) => {
   }
 };
 
-/** "build-01 · Ubuntu 24.04.1 LTS", "MacBook-Pro · macOS 26.1". Kernel versions are not OS versions. */
-export function machineDeviceLabel(): string | undefined {
+/** This machine's hostname and operating system ("Ubuntu 24.04.1 LTS", "macOS 26.1").
+ * Kernel versions are not OS versions. */
+export function machineOsIdentity(): { name: string; os: string; osVersion?: string } {
   const name = hostname();
   switch (platform()) {
     case 'darwin': {
       const plist = readText('/System/Library/CoreServices/SystemVersion.plist');
       const osVersion = /<key>ProductVersion<\/key>\s*<string>([^<]+)</.exec(plist)?.[1];
-      return formatE2eeDeviceLabel({ name, os: 'macOS', osVersion });
+      return { name, os: 'macOS', osVersion };
     }
     case 'win32':
-      return formatE2eeDeviceLabel({ name, os: 'Windows', osVersion: release() });
+      return { name, os: 'Windows', osVersion: release() };
     case 'linux': {
       const distribution = /^PRETTY_NAME="?([^"\n]+)/m.exec(readText('/etc/os-release'))?.[1];
-      return formatE2eeDeviceLabel({ name, os: distribution ?? 'Linux' });
+      return { name, os: distribution ?? 'Linux' };
     }
     default:
-      return formatE2eeDeviceLabel({ name, os: platform() });
+      return { name, os: platform() };
   }
+}
+
+/** "build-01 · Ubuntu 24.04.1 LTS", "MacBook-Pro · macOS 26.1". */
+export function machineDeviceLabel(): string | undefined {
+  return formatE2eeDeviceLabel(machineOsIdentity());
 }
 
 /**

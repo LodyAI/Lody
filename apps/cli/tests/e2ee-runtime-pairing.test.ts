@@ -3252,6 +3252,62 @@ describe('remote machine command', () => {
     }
   });
 
+  it('sends its self-reported hostname and OS beside the claim and shows the approximate region', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'remote-machine-reported-'));
+    vi.stubEnv('LODY_DATA_DIR', join(directory, 'profile'));
+    const legacy = await import('../src/lib/e2ee/workspace-legacy');
+    const { pairRemoteMachineLegacy } = await import('../src/lib/e2ee/remote-pairing');
+    const activation = vi
+      .spyOn(legacy, 'activateCliE2eeWorkspaceLegacy')
+      .mockResolvedValue(undefined as never);
+    const retained = vi
+      .spyOn(legacy, 'retainCliE2eeMachineBootstrapLegacy')
+      .mockResolvedValue(undefined as never);
+    try {
+      const { offer, encoded } = await admittedBeforeKey(directory);
+      const bodies: Record<string, unknown>[] = [];
+      const shown: unknown[] = [];
+      const location = { country: 'DE', region: 'Hesse', city: 'Frankfurt' };
+      await pairRemoteMachineLegacy({
+        encodedOffer: encoded,
+        machineId: 'machine',
+        cloud: {} as CloudE2eePort,
+        signal: new AbortController().signal,
+        keyring: noKeyring,
+        reported: { hostname: 'build-01', os: 'Ubuntu 24.04.1 LTS' },
+        claim: async (body) => {
+          bodies.push(JSON.parse(body));
+          return {
+            pairingSessionId: offer.pairingSessionId,
+            status: 'admitted',
+            expiresAt: offer.expiresAt,
+            material: JSON.parse(body).material,
+            location,
+            reported: { hostname: 'build-01', os: 'Ubuntu 24.04.1 LTS' },
+          };
+        },
+        show: (value) => shown.push(value.location),
+        wait: async () => undefined,
+        now: () => 0,
+      });
+
+      expect(bodies[0]).toMatchObject({
+        workspaceId: offer.workspaceId,
+        pairingSessionId: offer.pairingSessionId,
+        reported: { hostname: 'build-01', os: 'Ubuntu 24.04.1 LTS' },
+        includeDetails: true,
+      });
+      // The details ride beside the material; claim MAC v1 still covers the material alone.
+      expect(Object.keys(bodies[0]!.material as object)).not.toContain('reported');
+      expect(shown).toContainEqual(location);
+    } finally {
+      activation.mockRestore();
+      retained.mockRestore();
+      vi.unstubAllEnvs();
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
   it('retries transient claim 5xx/network errors with bounded backoff and never re-calls claim after admission', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'remote-machine-claim-retry-'));
     vi.stubEnv('LODY_DATA_DIR', join(directory, 'profile'));

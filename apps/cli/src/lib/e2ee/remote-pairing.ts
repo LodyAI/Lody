@@ -1,11 +1,17 @@
 import { setTimeout as pause } from 'node:timers/promises';
 import { Data, Effect, Result } from 'effect';
 import {
+  boundRemoteMachineReportedText,
+  RemoteMachinePairingDescriptionSchema,
   RemoteMachineStatusV2Schema,
   remoteMachineClaimMacV1,
+  removeDisplayControls,
   remoteMachineSummaryV2,
   verifyRemoteMachineCommandV2,
   type RemoteMachineCommandV2,
+  type RemoteMachinePairingDescription,
+  type RemoteMachineReported,
+  type RemoteMachineStatusV2,
 } from '@lody/shared/e2ee-remote-pairing';
 import { LocalE2eePrepareResponseV2Schema } from '@lody/shared/e2ee-local-pairing';
 import { isTransientHttpStatus, isTransportInterruption } from '../cloud-e2ee-errors';
@@ -16,6 +22,7 @@ import {
 } from './workspace-legacy';
 import type { CloudE2eePort } from '@lody/platform';
 import type { MachineKeyring } from './custody';
+import { machineOsIdentity } from './machine-device-note';
 
 const POLL_MS = 1500;
 const KEY_RETRY_MAX_MS = 15_000;
@@ -149,6 +156,50 @@ export async function decodeRemoteMachineOffer(encoded: string): Promise<RemoteM
   return offer;
 }
 
+const DESCRIBE_TIMEOUT_MS = 15_000;
+/**
+ * Asks the Lody service, with the command's own session and one-time token, which account
+ * and workspace the command will join, with names made safe to print. `null` when the answer cannot be confirmed (an older
+ * service, a network failure, or a reply for another session); the caller says so instead.
+ */
+export async function describeRemoteMachineCommand(
+  offer: Pick<RemoteMachineCommandV2, 'workspaceId' | 'pairingSessionId' | 'token'>,
+  describe: (originalBody: string, signal: AbortSignal) => Promise<unknown>,
+  signal: AbortSignal
+): Promise<RemoteMachinePairingDescription | null> {
+  const body = JSON.stringify({
+    workspaceId: offer.workspaceId,
+    pairingSessionId: offer.pairingSessionId,
+    token: offer.token,
+  });
+  try {
+    const reply = RemoteMachinePairingDescriptionSchema.safeParse(
+      await describe(body, AbortSignal.any([signal, AbortSignal.timeout(DESCRIBE_TIMEOUT_MS)]))
+    );
+    if (!reply.success || reply.data.pairingSessionId !== offer.pairingSessionId) return null;
+    const printable = (value: string | null) =>
+      (value && removeDisplayControls(value).trim()) || null;
+    return {
+      ...reply.data,
+      accountEmail: printable(reply.data.accountEmail),
+      workspaceName: printable(reply.data.workspaceName),
+    };
+  } catch {
+    signal.throwIfAborted();
+    return null;
+  }
+}
+
+/** What this machine says about itself to the approving device, bounded for the relay.
+ * Display only: it is outside the claim MAC and never authorizes anything. */
+export function reportedMachineIdentity(): RemoteMachineReported {
+  const identity = machineOsIdentity();
+  return {
+    hostname: boundRemoteMachineReportedText(identity.name),
+    os: boundRemoteMachineReportedText([identity.os, identity.osVersion].filter(Boolean).join(' ')),
+  };
+}
+
 /** Command-owned facade over the existing custody and activation owners. No account login/key is created. */
 export async function pairRemoteMachineLegacy(options: {
   encodedOffer: string;
@@ -157,10 +208,12 @@ export async function pairRemoteMachineLegacy(options: {
   signal: AbortSignal;
   claim: (originalBody: string, signal: AbortSignal) => Promise<unknown>;
   keyring?: MachineKeyring;
+  /** Hostname and OS sent beside the claim; defaults to this machine's own. */
+  reported?: RemoteMachineReported;
   show: (value: {
     summary: string;
     protection: 'os-keystore' | 'file';
-    location?: { country: string | null; city: string | null } | null;
+    location?: RemoteMachineStatusV2['location'];
     status: string;
   }) => void;
   wait?: (signal: AbortSignal, delayMs: number) => Promise<void>;
@@ -207,6 +260,8 @@ export async function pairRemoteMachineLegacy(options: {
     token: offer.token,
     material,
     ...(claimMac ? { claimMac } : {}),
+    reported: options.reported ?? reportedMachineIdentity(),
+    includeDetails: true,
   });
 
   return Effect.runPromise(

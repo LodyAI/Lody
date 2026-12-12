@@ -512,6 +512,7 @@ describe('remote encrypted machine approval', () => {
         ...view(),
         command: 'lody machine pair --offer synthetic-command',
         payload: 'synthetic-command',
+        createdAt: Date.now(),
       }),
       inspectRemoteMachinePairing: async () => view(),
       approveRemoteMachinePairing: async (_workspace: string, session: string, shown: string) => {
@@ -560,6 +561,105 @@ describe('remote encrypted machine approval', () => {
       expect(container.textContent).toContain('e2ee.remoteMachine.status.admitted');
       expect(container.textContent).toContain('e2ee.remoteMachine.resume');
       expect(container.textContent).not.toContain('e2ee.remoteMachine.status.ready');
+    } finally {
+      await act(async () => root.unmount());
+      container.remove();
+    }
+  });
+
+  it('shows the approximate region and the hostname and OS the machine reported, marked unverified', async () => {
+    const { E2eeRemoteMachinePairing } =
+      await import('../src/components/pages/e2ee-remote-machine-pairing');
+    Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+    const valuesI18n = createTestI18n({ keyLabels: true, exposeValues: true });
+    const container = document.createElement('div');
+    document.body.append(container);
+    const root = createRoot(container);
+    const pairingSessionId = '11'.repeat(16);
+    let details: {
+      location: { country: string | null; region?: string | null; city: string | null } | null;
+      reported?: { hostname: string | null; os: string | null } | null;
+    } = {
+      location: { country: 'DE', region: 'Hesse', city: 'Frankfurt' },
+      reported: { hostname: 'build-01', os: 'Ubuntu 24.04.1 LTS' },
+    };
+    const view = () => ({
+      pairingSessionId,
+      summary: Array(8).fill('12345678').join(' '),
+      macVerified: true,
+      material: {
+        ok: true as const,
+        version: 2 as const,
+        type: 'prepare' as const,
+        machineId: 'synthetic-machine',
+        pairingSessionId,
+        deviceId: '11'.repeat(32),
+        possessionEvidenceHex: '44'.repeat(7200),
+        credentialHash: '55'.repeat(32),
+        bindingSignature: '66'.repeat(96),
+        protection: 'os-keystore' as const,
+      },
+      status: 'claimed' as const,
+      expiresAt: Date.now() + 10 * 60_000,
+      ...details,
+    });
+    const runtime = {
+      beginRemoteMachinePairing: async () => ({
+        ...view(),
+        command: 'lody machine pair --offer synthetic-command',
+        payload: 'synthetic-command',
+        createdAt: Date.now() - 3 * 60_000 - 5_000,
+      }),
+      inspectRemoteMachinePairing: async () => view(),
+      approveRemoteMachinePairing: async () => ({ admitted: true, ready: false }),
+      cancelRemoteMachinePairing: async () => ({ ...view(), status: 'cancelled' as const }),
+    };
+    const click = async (key: string) => {
+      const button = Array.from(container.querySelectorAll('button')).find(
+        (item) => item.textContent === key
+      );
+      if (!button) throw new Error(`missing ${key}`);
+      await act(async () => button.click());
+    };
+    try {
+      await act(async () =>
+        root.render(
+          withTestI18n(
+            <E2eeRemoteMachinePairing workspaceId="workspace" runtime={runtime} />,
+            valuesI18n
+          )
+        )
+      );
+      await click('e2ee.remoteMachine.create');
+      await click('e2ee.remoteMachine.check');
+      expect(container.textContent).toContain(
+        'e2ee.remoteMachine.location {"location":"Frankfurt, Hesse, Germany"}'
+      );
+      // Elapsed time comes from this device's own command, never from the machine or relay.
+      expect(container.textContent).toContain(
+        'e2ee.remoteMachine.createdAgo {"ago":"3 minutes ago"}'
+      );
+      expect(container.textContent).toContain('e2ee.remoteMachine.approveWarning');
+      const reported = container.querySelector('[data-testid="e2ee-remote-machine-reported"]');
+      expect(reported?.textContent).toContain('e2ee.remoteMachine.reportedUnverified');
+      expect(reported?.textContent).toContain('build-01');
+      expect(reported?.textContent).toContain('Ubuntu 24.04.1 LTS');
+
+      // A machine on an older Lody reports nothing; a field it left out reads as unknown.
+      details = { location: { country: 'SG', region: 'Singapore', city: 'Singapore' }, reported: { hostname: 'build-02', os: null } };
+      await click('e2ee.remoteMachine.check');
+      expect(container.textContent).toContain(
+        'e2ee.remoteMachine.location {"location":"Singapore"}'
+      );
+      expect(
+        container.querySelector('[data-testid="e2ee-remote-machine-reported"]')?.textContent
+      ).toContain('e2ee.remoteMachine.unknown');
+      details = { location: null };
+      await click('e2ee.remoteMachine.check');
+      expect(container.querySelector('[data-testid="e2ee-remote-machine-reported"]')).toBeNull();
+      expect(container.textContent).toContain(
+        'e2ee.remoteMachine.location {"location":"e2ee.remoteMachine.unknown"}'
+      );
     } finally {
       await act(async () => root.unmount());
       container.remove();

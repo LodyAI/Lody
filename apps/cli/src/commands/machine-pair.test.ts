@@ -5,6 +5,7 @@ import path from 'node:path';
 import type { LocalCliHostRecord } from '@lody/shared/node/local-cli-host-lease';
 import type { SpawnDaemonRunnerResult } from './daemon-shared';
 
+const SESSION = vi.hoisted(() => '11'.repeat(16));
 const state = vi.hoisted(() => ({
   runnerArgs: [] as string[][],
   runnerResult: { status: 'ready', pid: 4242, instanceId: 'inst-1' } as SpawnDaemonRunnerResult,
@@ -12,7 +13,12 @@ const state = vi.hoisted(() => ({
   ownDaemon: null as { pid: number; instanceId: string } | null,
   publishedService: null as string | null,
   autostart: [] as string[],
-  progress: [] as { status: string; location?: { country: string | null; city: string | null } }[],
+  describeBodies: [] as string[],
+  describe: (() => undefined) as () => unknown,
+  progress: [] as {
+    status: string;
+    location?: { country: string | null; region?: string | null; city: string | null };
+  }[],
 }));
 
 vi.mock('@/lib/cli-platform', () => ({ getCliPlatformKind: () => 'cloud' }));
@@ -23,10 +29,18 @@ vi.mock('@/utils/logger', () => ({
 vi.mock('@/lib/cloud-cli-port', () => ({
   createCloudE2eePort: () => ({}),
   createCloudRemoteMachinePairingClaim: () => async () => ({}),
+  createCloudRemoteMachinePairingDescribe: () => async (body: string) => {
+    state.describeBodies.push(body);
+    return state.describe();
+  },
 }));
-vi.mock('@/lib/e2ee/remote-pairing', () => ({
+vi.mock('@/lib/e2ee/remote-pairing', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/e2ee/remote-pairing')>()),
   decodeRemoteMachineOffer: () => ({
+    accountId: 'acct-1',
     workspaceId: 'ws-1',
+    pairingSessionId: SESSION,
+    token: 'ab'.repeat(32),
     deploymentUrl: 'https://deployment.invalid',
     ingressUrl: 'https://ingress.invalid',
   }),
@@ -91,6 +105,12 @@ describe('machine pair command', () => {
     state.publishedService = null;
     state.autostart = [];
     state.progress = [];
+    state.describeBodies = [];
+    state.describe = () => ({
+      pairingSessionId: SESSION,
+      accountEmail: 'alice@example.com',
+      workspaceName: 'Acme R&D',
+    });
     process.exitCode = undefined;
     errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
     logSpy = vi.spyOn(console, 'log').mockImplementation(() => undefined);
@@ -115,6 +135,60 @@ describe('machine pair command', () => {
     expect(state.runnerArgs).toEqual([['--paired-workspace', 'acct-1/ws-1']]);
     expect(output()).toMatch(/Running in the background \(PID 4242\)/);
     expect(process.exitCode).toBe(0);
+  });
+
+  it('names the account and workspace, as the Lody server reports them, before claiming', async () => {
+    state.progress = [{ status: 'connecting' }];
+    state.describe = () => ({
+      pairingSessionId: SESSION,
+      accountEmail: 'alice@example.com',
+      workspaceName: 'Acme\u001b[2K\r R&D',
+    });
+    const { machinePairCommand } = await import('./machine-pair');
+
+    await machinePairCommand.parseAsync(['--offer', 'synthetic-offer'], { from: 'user' });
+
+    expect(state.describeBodies.map((body) => JSON.parse(body))).toEqual([
+      { workspaceId: 'ws-1', pairingSessionId: SESSION, token: 'ab'.repeat(32) },
+    ]);
+    const text = output();
+    expect(text).toContain('Account: alice@example.com (created this pairing command)');
+    expect(text).toContain('Workspace: Acme[2K R&D');
+    expect(text).not.toContain('\u001b');
+    expect(text).toMatch(/reported by the Lody server/i);
+    expect(text).toMatch(/not your own account and workspace, press Ctrl\+C/);
+    expect(text.indexOf('alice@example.com')).toBeLessThan(text.indexOf('Summary: ABCD-1234'));
+    expect(state.runnerArgs).toEqual([['--paired-workspace', 'acct-1/ws-1']]);
+  });
+
+  it('without confirmed names, shows the IDs with a warning and still pairs', async () => {
+    const { machinePairCommand } = await import('./machine-pair');
+    for (const unconfirmed of [
+      () => {
+        throw Object.assign(new Error('e2ee_pairing_unavailable_retry_same_command'), {
+          status: 404,
+        });
+      },
+      () => ({
+        pairingSessionId: '22'.repeat(16),
+        accountEmail: 'x@example.com',
+        workspaceName: 'X',
+      }),
+      () => ({ unexpected: true }),
+    ]) {
+      state.describe = unconfirmed;
+      logSpy.mockClear();
+      errorSpy.mockClear();
+      state.runnerArgs = [];
+      await machinePairCommand.parseAsync(['--offer', 'synthetic-offer'], { from: 'user' });
+      const text = output();
+      expect(text).toMatch(/could not confirm the account and workspace names/i);
+      expect(text).toContain('Account ID: acct-1');
+      expect(text).toContain('Workspace ID: ws-1');
+      expect(text).not.toContain('x@example.com');
+      expect(text).toMatch(/created this pairing command yourself.*Ctrl\+C/s);
+      expect(state.runnerArgs).toEqual([['--paired-workspace', 'acct-1/ws-1']]);
+    }
   });
 
   it('never stops a running Host: it keeps the pairing and says how to switch', async () => {
@@ -149,7 +223,7 @@ describe('machine pair command', () => {
   });
 
   it('tells the terminal user which step each wait needs, once per change', async () => {
-    const helsinki = { country: 'FI', city: 'Helsinki' };
+    const helsinki = { country: 'FI', region: 'Uusimaa', city: 'Helsinki' };
     state.progress = [
       { status: 'connecting' },
       { status: 'retrying' },
@@ -172,6 +246,6 @@ describe('machine pair command', () => {
     expect(step('claimed')).toMatch(/Lody app.*compare.*summary.*authorize/i);
     expect(step('waiting-for-key')).toMatch(/keep .*open/i);
     expect(output.split('ABCD-1234')).toHaveLength(2);
-    expect(output).toContain('Helsinki, FI');
+    expect(output).toContain('Helsinki, Uusimaa, FI');
   });
 });
