@@ -63,6 +63,7 @@ export const E2EE_PUBLIC_FAILURE_CODES = new Set([
   'restart-required',
   'local-history-recovery-required',
   'trusted-pin-unavailable',
+  'local-data-incompatible',
 ] as const);
 
 export type E2eeIpcErrorPayload =

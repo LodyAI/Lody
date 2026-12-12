@@ -1,54 +1,54 @@
 {
   "name": "grok-build",
-  "version": "1.0.104",
+  "version": "1.0.106",
   "artifacts": {
     "darwin-arm64": {
-      "fileName": "xai-official-grok-darwin-arm64-1.0.104.tar.zst",
-      "sourceIntegrity": "sha512-U86WMkNGO8/xcdW8RgMzjl3UqlM1P8HKzVZAROV+M0Uc7k7h9rz9TRdGVOuh/kuQg5U/1uT7mTUMJLzeSnbQRA==",
-      "sha256": "98ddd97f79c2e4815bc7263ef3fb32fefd09282ef5121db5db0998c738c02fbf",
-      "size": 66213649,
-      "executableSha256": "c7e41cfa17ff46bc7098e52cb5f820fb29bac48e8e99b5aba245da1edc7a4a1b",
-      "executableSize": 191948560
+      "fileName": "xai-official-grok-darwin-arm64-1.0.106.tar.zst",
+      "sourceIntegrity": "sha512-6Nt91h3GpVP6iBPjosYiXrNQha0Gx2KfwLxnNuhgg02HN+nMaQnmrO/9AHNZyNcaHVcypzrkRdqxakZ8i4mryg==",
+      "sha256": "bf82d372b82b5f5d519b4cf782d0a46d4e5f1afdeabf3b316f0483135373078c",
+      "size": 66368504,
+      "executableSha256": "3ee7ba24e3c1b8252882d5ccd4e30c3b0d0c245527266f81447a1ba20e80ae42",
+      "executableSize": 192088800
     },
     "darwin-x64": {
-      "fileName": "xai-official-grok-darwin-x64-1.0.104.tar.zst",
-      "sourceIntegrity": "sha512-FoFzqQjclNLTuGiNZ9Ywbl56wDJZj8aawCTryOb3bL+UUISit/OW+ROgnftft3OYBiSSASy3n15cBnYoCN7BkA==",
-      "sha256": "e567a98fd54778a5e06040703be40d677fe37a91935be5ce1adb4448f3b3e2c3",
-      "size": 69713296,
-      "executableSha256": "0296742c7293efc6565553421188e4045fed919481dfdbc229307416fc1ce641",
-      "executableSize": 207564848
+      "fileName": "xai-official-grok-darwin-x64-1.0.106.tar.zst",
+      "sourceIntegrity": "sha512-GYZztKSU30v1LnnepGMD2AnyJaY52KdCO/WHfImymuTmmeeRMSETXlLFjNQQf8cgoRuHqgsKsHRPiHJmvyJQsg==",
+      "sha256": "f82b76bc03eb5d3e79b3507e1931bd091fa9db3ec850158650eefba25043285a",
+      "size": 69797808,
+      "executableSha256": "2dfc822e957803ccd70e5836fb74fef2b79f3aba4f232f333a6bfae631581644",
+      "executableSize": 207534400
     },
     "linux-arm64": {
-      "fileName": "xai-official-grok-linux-arm64-1.0.104.tar.zst",
-      "sourceIntegrity": "sha512-ZxT0kQVmxvIwR6WmfWr9zTKpc+OW0P7Pe9xJX+zweVj7soBr231m0TB0VPp0rSIITSwtW6OkkF5l28M9/dEWTA==",
-      "sha256": "d9e8c33375c2bda5d9b5032b13196c173b366a02f910012994c519900a8fa852",
-      "size": 65762525,
-      "executableSha256": "001c0e0e1cafe59eebc10fee070037efe3df2b96484e50e502671c7f5a88391d",
-      "executableSize": 177204480
+      "fileName": "xai-official-grok-linux-arm64-1.0.106.tar.zst",
+      "sourceIntegrity": "sha512-a9o0vbycbz4p4kPUFl3Iehg8rLhDtFJyrxJoXEluGDPc6HfylbzSmhxb1Xi/TQw3RpV0wCl3HL2Ju92Si2AQCA==",
+      "sha256": "b1dd3ce67d7df7750cdd46e315e78f48c46a6758037d5e0e261b89fa31bc699b",
+      "size": 65734356,
+      "executableSha256": "235612a56544557bef8cac1b4384a1c17e817df857e640f3f945a2d848fdec13",
+      "executableSize": 177383392
     },
     "linux-x64": {
-      "fileName": "xai-official-grok-linux-x64-1.0.104.tar.zst",
-      "sourceIntegrity": "sha512-2V4VeRBEdglae/lpb9/9pKMVsZO05vYG9IbegFsaZgOK9VzHfK7Ukg8aa2UrHyqaGIbHgTcvI41w9YsqhKirXA==",
-      "sha256": "5c99de9795a28d2b8e813cc63bc5644898d135f0f6ceab31e85eac24c4a4bd9e",
-      "size": 68720562,
-      "executableSha256": "04d1d6192c3e9f0f3ae1b646444309d79e6fa9ec02bbcc7ba57f384b8d0406b1",
-      "executableSize": 207626248
+      "fileName": "xai-official-grok-linux-x64-1.0.106.tar.zst",
+      "sourceIntegrity": "sha512-ZYx23oPx9WicfBZ1M1QrvFt7YdEdLcz5M8XWCvypdQqxsOGHez4xrPOfQXJuvopQzkUUdvNOoZgW0Yn8Kh2EnA==",
+      "sha256": "54c08acffe0ed99f1c1c2b78152e0eadcdc8cb7766e814a53488be3804c42632",
+      "size": 68702708,
+      "executableSha256": "73e6e0dcb737e85ead1f463073fae12662262493e4bbc4df5368042ae0bfa1cd",
+      "executableSize": 207793288
     },
     "win32-arm64": {
-      "fileName": "xai-official-grok-win32-arm64-1.0.104.tar.zst",
-      "sourceIntegrity": "sha512-IdqTRVRF+pMqH6upPXxhjWdFbi/Xmn3TrGMC8w8VHiiu7xwayYr17gIl1FAlYB8SHv718Bqso639vYs8EMNfhw==",
-      "sha256": "9121faf093cc63c2390b3fd8ed4dba5cae04488a90f9ce298db2f356b6e775a1",
-      "size": 60252636,
-      "executableSha256": "efab01a15777b6c1ae42dbc3d4e5f77ffc24e94d3e2fa21cb1cb4fbbe6b4767b",
-      "executableSize": 158485504
+      "fileName": "xai-official-grok-win32-arm64-1.0.106.tar.zst",
+      "sourceIntegrity": "sha512-22o5OjlQqCOmM34IC9ZiXRBLGP1ZyrRrzmVPp4zCUH01NfM1ycLoLr6mOyfeOdCYHkHhdYtA3Ec93/sHTuBhgw==",
+      "sha256": "6d8f02751ba280f983c9d3d38a3cb87e32cea43c7f5d05c110b5b46a1984dee7",
+      "size": 60185833,
+      "executableSha256": "620742801baf3ceaead67760928ab600e3c449c02bacbd3a25705c83d582fdc8",
+      "executableSize": 158459904
     },
     "win32-x64": {
-      "fileName": "xai-official-grok-win32-x64-1.0.104.tar.zst",
-      "sourceIntegrity": "sha512-5iCfPAbnAH0+9YGzhgqvvZdiEOaE2tIAlRyidAGc7C6nKryhpUqqaCzUJueF/I34Zya3j6qjHSxztgMuhuoe8g==",
-      "sha256": "b7c57a0507b418e92db52d573dd353a59670ba1425784b45597b77ae495865ca",
-      "size": 62538202,
-      "executableSha256": "e502c722f36fb41a0e5275d4bd5f3c0de2a496696793c9724d3fc5044f4bea3f",
-      "executableSize": 186496000
+      "fileName": "xai-official-grok-win32-x64-1.0.106.tar.zst",
+      "sourceIntegrity": "sha512-ybbTtiOAJSiBwWNxDu6eE8GRgua5p6J34vB61z7J3De48LZDznDXMPJPGVt7uCtoR466yzX3h0rvbb++aB+k/g==",
+      "sha256": "ec8a625e7e927e28c31f55700756eb8e4813e4036e97c22209c883daa593c6e1",
+      "size": 62548264,
+      "executableSha256": "2ca7f1bb872c28eb2ad84059f22f6748e6012354c36ddfb7a23acf63820a5693",
+      "executableSize": 186520576
     }
   }
 }

@@ -64,11 +64,13 @@ export class DesktopApp {
           this.harness.assertHealthy();
           const boundary = await this.harness.checkErrorBoundary();
           if (boundary) throw new Error(`ErrorBoundary rendered during boot: ${boundary}`);
-          return await this.page.evaluate(
-            () => window.__LODY_E2E_BRIDGE__?.getState().runtimeReady ?? false
-          );
+          return await this.page.evaluate(async () => {
+            const bridge = window.__LODY_E2E_BRIDGE__;
+            if (!bridge?.getState().runtimeReady) return false;
+            return bridge.isAgentStoreReady ? await bridge.isAgentStoreReady() : true;
+          });
         },
-        { timeout: timeoutMs, intervals: [50, 100, 200] }
+        { timeout: timeoutMs, intervals: [100, 200, 500] }
       )
       .toBe(true);
   }

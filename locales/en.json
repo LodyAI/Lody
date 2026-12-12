@@ -8479,6 +8479,11 @@
   "e2ee.addPhone.newCode": "Show a new code",
   "e2ee.addPhone.notice.title": "Use this workspace on your phone",
   "e2ee.addPhone.notice.help": "This computer shows a QR code; scan it with Lody on your phone.",
+  "e2ee.newDevice.titleOwn": "A new device was added to your account",
+  "e2ee.newDevice.titleOther": "A new device was added to another member's account",
+  "e2ee.newDevice.more": "and {{count}} more",
+  "e2ee.newDevice.ack": "That's me",
+  "e2ee.newDevice.review": "Not me? Review devices",
   "e2ee.scanJoin.action": "Scan the code on your computer",
   "e2ee.scanJoin.entryHelp": "On a computer that already has access, choose “Add a phone”, then scan its QR code with this phone.",
   "e2ee.scanJoin.ownCode": "Or enter this phone’s pairing code on your computer",
@@ -8559,5 +8564,11 @@
   "harness.permissions.allowedDomains": "Allowed domains",
   "harness.permissions.allowedDomainsHint": "Domains tools and shell commands may reach when Network is set to Allowlist.",
   "harness.permissions.removeDomainAria": "Remove {{domain}}",
-  "harness.permissions.addDomain": "Add domain"
+  "harness.permissions.addDomain": "Add domain",
+  "settings.about.syncDiagnostics.label": "On-demand sync diagnostics",
+  "settings.about.syncDiagnostics.helper": "Off by default with zero automatic uploads. Only when enabled and investigating abnormal workspace sync traffic will redacted causal sync logs for a requested date be uploaded on demand (containing opaque stream IDs, never document content, titles, file paths, or secrets).",
+  "settings.about.syncDiagnostics.exportLabel": "Export local sync logs",
+  "settings.about.syncDiagnostics.exportHelper": "Save compressed local sync trace logs (.jsonl.zst) for offline inspection without uploading.",
+  "settings.about.syncDiagnostics.exportAction": "Export logs",
+  "settings.about.syncDiagnostics.exportFailed": "Failed to export local sync logs."
 }

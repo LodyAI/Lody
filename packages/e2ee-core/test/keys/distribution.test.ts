@@ -71,7 +71,7 @@ async function setup(kind: 0 | 1 | 2 = 0) {
           path: file('keys'),
           mode: 'create',
           genesis: f.context.genesis,
-          recipient: f.owner.publicKey,
+          recipient: f.owner.deviceId,
           ledger: f.ledger,
           protector: protect,
         });
@@ -231,7 +231,7 @@ describe('verified targets and durable finite distribution', () => {
             path: file('recovery-keys'),
             mode: 'create',
             genesis: f.context.genesis,
-            recipient: f.phone.publicKey,
+            recipient: f.phone.deviceId,
             ledger: f.ledger,
             protector: protect,
           });

@@ -8,7 +8,7 @@ import {
   readSessionMcpConfigFingerprint,
 } from '@/agent/session-mcp-resolver';
 import { resolveSessionWorktreeCleanupConfig } from '@/session/worktree/worktree-config-resolver';
-import { scriptApprovalItem, stdioApprovalItem } from '@/lib/execution-approval';
+import { mayRunShared, scriptApprovalItem, stdioApprovalItem } from '@/lib/execution-approval';
 import { MachineAgentStore } from '@/lib/machine-agent-store';
 
 vi.mock('@/lib/workspace', () => ({
@@ -162,5 +162,19 @@ describe('owner approval of shared commands', () => {
     ).approvals.awaiting;
     store.control({ action: 'approve', operationId: operationId(), hash: awaiting!.hash });
     expect(await resolve()).toEqual({ scripts: { bash: 'rm -rf build' } });
+  });
+
+  it('does not gate ordinary workspaces (importsSharedAgents) while still gating encrypted workspaces', () => {
+    const item = stdioApprovalItem(server('node'))!;
+    const encryptedStore = open();
+    const ordinaryStore = new MachineAgentStore({
+      file,
+      machineId,
+      now: () => 5,
+      importsSharedAgents: true,
+    });
+    expect(mayRunShared(undefined, item)).toBe(true);
+    expect(mayRunShared(ordinaryStore, item)).toBe(true);
+    expect(mayRunShared(encryptedStore, item)).toBe(false);
   });
 });

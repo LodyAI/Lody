@@ -8482,6 +8482,11 @@
   "e2ee.addPhone.newCode": "Afficher un nouveau code",
   "e2ee.addPhone.notice.title": "Utilisez cet espace sur votre téléphone",
   "e2ee.addPhone.notice.help": "Cet ordinateur affiche un code QR ; scannez-le avec Lody sur votre téléphone.",
+  "e2ee.newDevice.titleOwn": "Un nouvel appareil a été ajouté à votre compte",
+  "e2ee.newDevice.titleOther": "Un nouvel appareil a été ajouté au compte d'un autre membre",
+  "e2ee.newDevice.more": "et {{count}} de plus",
+  "e2ee.newDevice.ack": "C'est moi",
+  "e2ee.newDevice.review": "Pas vous ? Vérifier les appareils",
   "e2ee.scanJoin.action": "Scanner le code de l’ordinateur",
   "e2ee.scanJoin.entryHelp": "Sur un ordinateur qui a déjà accès, choisissez « Ajouter un téléphone », puis scannez son code QR avec ce téléphone.",
   "e2ee.scanJoin.ownCode": "Ou saisissez sur l’ordinateur le code d’appairage de ce téléphone",
@@ -8562,5 +8567,11 @@
   "harness.permissions.allowedDomains": "Domaines autorisés",
   "harness.permissions.allowedDomainsHint": "Domaines accessibles aux outils et commandes lorsque le réseau est en liste blanche.",
   "harness.permissions.removeDomainAria": "Supprimer {{domain}}",
-  "harness.permissions.addDomain": "Ajouter un domaine"
+  "harness.permissions.addDomain": "Ajouter un domaine",
+  "settings.about.syncDiagnostics.label": "Diagnostics de synchronisation à la demande",
+  "settings.about.syncDiagnostics.helper": "Désactivé par défaut sans aucun envoi automatique. Uniquement lorsque l'option est activée et qu'un trafic de synchronisation anormal est analysé, les journaux causaux anonymisés de la date demandée sont envoyés à la demande (contenant des identifiants de flux opaques, jamais le contenu des documents, les titres, les chemins de fichiers ni les secrets).",
+  "settings.about.syncDiagnostics.exportLabel": "Exporter les journaux locaux de synchronisation",
+  "settings.about.syncDiagnostics.exportHelper": "Enregistre les journaux locaux compressés de trace de synchronisation (.jsonl.zst) pour une inspection hors ligne sans envoi.",
+  "settings.about.syncDiagnostics.exportAction": "Exporter les journaux",
+  "settings.about.syncDiagnostics.exportFailed": "Échec de l'exportation des journaux locaux de synchronisation."
 }

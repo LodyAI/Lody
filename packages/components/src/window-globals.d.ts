@@ -33,6 +33,7 @@ declare global {
     __LODY_NATIVE__?: boolean;
     __LODY_CORDOVA_READY__?: boolean;
     __LODY_ELECTRON__?: true;
+    __LODY_WEB_UTILS__?: { getPathForFile: (file: File) => string };
     __LODY_PLATFORM__?: {
       os: string;
       osVersion?: string;

@@ -372,7 +372,7 @@ export const makeLabScenarioFixture = Effect.fn('Lab.prepareExistingFixture')(fu
     path: join(directory, `${primary.id}-keys.sqlite`),
     mode: 'create',
     genesis: genesis.genesis,
-    recipient: owner.publicKey,
+    recipient: owner.deviceId,
     ledger,
     protector: labSyntheticProtector,
   });

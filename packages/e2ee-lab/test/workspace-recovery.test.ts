@@ -170,6 +170,7 @@ it('uses the public facade to set up/test a real R via HTTP, then restores into 
           const recoveryPublic = ok(
             Bytes.signingPublicKey(new Uint8Array(Buffer.from(recoveryRows[0]![0], 'hex')))
           );
+          const recoveryDeviceId = recoveryRows[0]![1].deviceId;
           yield* owner.close();
           delivery = undefined;
           const fresh = yield* generateDevice(),
@@ -218,7 +219,7 @@ it('uses the public facade to set up/test a real R via HTTP, then restores into 
                       vault,
                       local: storage.local,
                       reference: reference!,
-                      ports: ({ genesis, membershipId: selected, recovery }) =>
+                      ports: ({ genesis, membershipId: selected }) =>
                         Effect.gen(function* () {
                           expect(genesis.equals(f.genesis)).toBe(true);
                           expect(selected.equals(membershipId)).toBe(true);
@@ -226,7 +227,7 @@ it('uses the public facade to set up/test a real R via HTTP, then restores into 
                             path: join(root, 'temporary-R-keys.sqlite'),
                             mode: 'create',
                             genesis,
-                            recipient: recovery,
+                            recipient: recoveryDeviceId,
                             ledger: f.ledger,
                             protector: labSyntheticProtector,
                           });

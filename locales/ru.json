@@ -8622,6 +8622,11 @@
   "e2ee.addPhone.newCode": "Показать новый код",
   "e2ee.addPhone.notice.title": "Используйте это пространство на телефоне",
   "e2ee.addPhone.notice.help": "Компьютер покажет QR-код; отсканируйте его в Lody на телефоне.",
+  "e2ee.newDevice.titleOwn": "К вашему аккаунту добавлено новое устройство",
+  "e2ee.newDevice.titleOther": "К аккаунту другого участника добавлено новое устройство",
+  "e2ee.newDevice.more": "и ещё {{count}}",
+  "e2ee.newDevice.ack": "Это я",
+  "e2ee.newDevice.review": "Не вы? Проверить устройства",
   "e2ee.scanJoin.action": "Сканировать код на компьютере",
   "e2ee.scanJoin.entryHelp": "На компьютере с доступом выберите «Добавить телефон» и отсканируйте его QR-код этим телефоном.",
   "e2ee.scanJoin.ownCode": "Или введите код связывания этого телефона на компьютере",
@@ -8702,5 +8707,11 @@
   "harness.permissions.allowedDomains": "Разрешённые домены",
   "harness.permissions.allowedDomainsHint": "Домены, доступные инструментам и командам, когда сеть работает по белому списку.",
   "harness.permissions.removeDomainAria": "Удалить {{domain}}",
-  "harness.permissions.addDomain": "Добавить домен"
+  "harness.permissions.addDomain": "Добавить домен",
+  "settings.about.syncDiagnostics.label": "Диагностика синхронизации по запросу",
+  "settings.about.syncDiagnostics.helper": "По умолчанию отключено, автоматическая отправка не выполняется. Обезличенные причинно-следственные журналы синхронизации за запрошенную дату отправляются по запросу только при включении этой настройки и расследовании аномального трафика синхронизации рабочего пространства (содержат непрозрачные идентификаторы потоков, но никогда не содержат содержимое документов, заголовки, пути к файлам или секреты).",
+  "settings.about.syncDiagnostics.exportLabel": "Экспорт локальных журналов синхронизации",
+  "settings.about.syncDiagnostics.exportHelper": "Сохранить сжатые локальные журналы трассировки синхронизации (.jsonl.zst) для автономного анализа без отправки.",
+  "settings.about.syncDiagnostics.exportAction": "Экспортировать журналы",
+  "settings.about.syncDiagnostics.exportFailed": "Не удалось экспортировать локальные журналы синхронизации."
 }

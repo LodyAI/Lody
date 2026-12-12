@@ -49,7 +49,9 @@ export function stripSkippedPostinstallPackages(workspaceYaml) {
 }
 
 export function isOutdatedLockfileError(output) {
-  return /\bERR_PNPM_OUTDATED_LOCKFILE\b/u.test(String(output ?? ''));
+  return /\b(?:ERR_PNPM_OUTDATED_LOCKFILE|ERR_PNPM_LOCKFILE_CONFIG_MISMATCH)\b/u.test(
+    String(output ?? '')
+  );
 }
 
 export function isTransientPnpmInstallError(output) {
