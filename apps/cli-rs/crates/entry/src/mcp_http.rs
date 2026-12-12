@@ -1,4 +1,3 @@
-use crate::ipc::format_history_json;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, State};
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -426,39 +425,82 @@ fn builtin_mcp_tool_definitions() -> Value {
         },
         {
             "name": "lody_session_list",
-            "description": "List sessions in the current workspace.",
+            "description": "Search and filter workspace sessions for discovery. Excludes archived sessions by default.",
             "annotations": { "readOnlyHint": true },
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "query": { "type": "string" },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 100 }
+                    "query": { "type": "string", "description": "Filter by session title substring." },
+                    "machineId": { "type": "string", "description": "Filter by machine ID." },
+                    "agentConfigId": { "type": "string", "description": "Filter by agent provider/config ID." },
+                    "agentRoleId": { "type": "string", "description": "Filter by agent role ID." },
+                    "archive": { "type": "string", "enum": ["active", "archived", "any"], "description": "Archive visibility scope. Defaults to active." },
+                    "createdBy": { "type": "string", "description": "Filter by creator filter (\"me\")." },
+                    "openedBy": { "type": "string", "description": "Filter by opener ID." },
+                    "parentConversation": { "type": "string", "description": "Filter by parent session URI/ID." },
+                    "parent": { "type": "string", "description": "Alias for parentConversation." },
+                    "executionState": { "type": "string", "enum": ["busy", "idle"], "description": "Filter by live execution state." },
+                    "executionContext": {
+                        "type": "object",
+                        "oneOf": [
+                            { "type": "object", "properties": { "kind": { "const": "chat" } }, "required": ["kind"], "additionalProperties": false },
+                            { "type": "object", "properties": { "kind": { "const": "github" }, "repo": { "type": "string" } }, "required": ["kind", "repo"], "additionalProperties": false },
+                            { "type": "object", "properties": { "kind": { "const": "local" }, "projectId": { "type": "string" } }, "required": ["kind", "projectId"], "additionalProperties": false }
+                        ]
+                    },
+                    "pullRequest": {
+                        "type": "object",
+                        "properties": {
+                            "url": { "type": "string" },
+                            "number": { "type": "integer", "minimum": 1 },
+                            "exists": { "type": "boolean" },
+                            "state": { "type": "string", "enum": ["open", "closed", "merged"] },
+                            "draft": { "type": "boolean" }
+                        },
+                        "additionalProperties": false
+                    },
+                    "updatedAfter": { "type": "string", "description": "Filter to sessions updated on or after an ISO-8601 timestamp." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 100 },
+                    "cursor": { "type": "string" }
                 },
                 "additionalProperties": false
             }
         },
         {
             "name": "lody_session_history",
-            "description": "Read visible turns from a session.",
+            "description": "Read turns from a session's persisted history with token-bounded truncation.",
             "annotations": { "readOnlyHint": true },
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "sessionId": { "type": "string" }
+                    "sessionId": { "type": "string", "description": "Session ID, URI, title, or \"current\". Defaults to the current session." },
+                    "cursor": { "type": "string", "description": "Opaque pagination cursor from a previous lody_session_history response." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Max turns per page (1-50). Defaults to 10." },
+                    "direction": { "type": "string", "enum": ["backward", "forward"], "description": "Pagination direction. Defaults to backward." },
+                    "role": { "type": "string", "enum": ["user", "assistant", "all"], "description": "Filter content to user prompts, assistant replies, or all (default)." },
+                    "since": { "type": "string", "description": "Filter to turns updated on or after this ISO timestamp." },
+                    "maxChars": { "type": "integer", "minimum": 100, "maximum": 100000, "description": "Optional character cap across all turns." },
+                    "maxTokens": { "type": "integer", "minimum": 500, "maximum": 32000, "description": "Optional token budget (500-32000). Defaults to 8000." },
+                    "format": { "type": "string", "enum": ["compact", "json"], "description": "Output format: json (default) or compact markdown text." },
+                    "turnId": { "type": "string", "description": "Inspect one specific turn in detail with offset paging." },
+                    "offset": { "type": "integer", "minimum": 0, "description": "Character offset within the turn when turnId is set." },
+                    "verbose": { "type": "boolean", "description": "Include detailed tool call arguments and output summaries." }
                 },
                 "additionalProperties": false
             }
         },
         {
             "name": "lody_session_status_many",
-            "description": "Inspect live execution state for one or more sessions.",
+            "description": "Batch read live status snapshots for one or more sessions.",
             "annotations": { "readOnlyHint": true },
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "sessionIds": {
                         "type": "array",
-                        "items": { "type": "string", "minLength": 1 }
+                        "items": { "type": "string", "minLength": 1 },
+                        "minItems": 1,
+                        "maxItems": 50
                     }
                 },
                 "required": ["sessionIds"],
@@ -640,13 +682,15 @@ async fn execute_tool_call(
                 ),
             }
         }
-        "lody_session_list" => mcp_tool_result(
-            &json!({
-                "workspaceId": ctx.workspace_id.0,
-                "sessions": [],
-            }),
-            false,
-        ),
+        "lody_session_list" => {
+            crate::mcp_session_read::handle_session_list(
+                service,
+                caller,
+                ctx.workspace_id.clone(),
+                args,
+            )
+            .await
+        }
         "lody_session_create" => {
             let Some(prompt) = args
                 .get("prompt")
@@ -786,66 +830,23 @@ async fn execute_tool_call(
             }
         }
         "lody_session_history" => {
-            let target_sid = args
-                .get("sessionId")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty() && *s != "current")
-                .unwrap_or(&ctx.session_id.0)
-                .to_string();
-            let q = AppQuery::GetSessionHistory {
-                workspace_id: ctx.workspace_id.clone(),
-                session_id: SessionId(target_sid.clone()),
-            };
-            match tokio::task::spawn_blocking(move || service.query(&caller, q)).await {
-                Ok(Ok(AppResponse::SessionHistory { turns })) => {
-                    mcp_tool_result(&format_history_json(&target_sid, &turns), false)
-                }
-                Ok(Ok(_)) => mcp_tool_result(&json!({ "error": "unexpected response" }), true),
-                Ok(Err(err)) => mcp_tool_result(&json!({ "error": err.message }), true),
-                Err(err) => mcp_tool_result(&json!({ "error": err.to_string() }), true),
-            }
+            crate::mcp_session_read::handle_session_history(
+                service,
+                caller,
+                ctx.workspace_id.clone(),
+                &ctx.session_id,
+                args,
+            )
+            .await
         }
         "lody_session_status_many" => {
-            let ids: Vec<SessionId> = args
-                .get("sessionIds")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .map(|s| SessionId(s.to_string()))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let machine_id = ctx.machine_id.clone();
-            let q = AppQuery::GetSessionStatuses {
-                workspace_id: ctx.workspace_id.clone(),
-                session_ids: ids,
-            };
-            match tokio::task::spawn_blocking(move || service.query(&caller, q)).await {
-                Ok(Ok(AppResponse::SessionStatuses { statuses })) => {
-                    let items: Vec<Value> = statuses
-                        .into_iter()
-                        .map(|st| {
-                            json!({
-                                "sessionId": st.session_id.0,
-                                "ok": true,
-                                "value": {
-                                    "execution": {
-                                        "executionState": st.execution_state,
-                                        "phase": st.phase,
-                                        "activeTurnId": st.active_turn_id.map(|t| t.0),
-                                    },
-                                    "machine": { "state": "online", "machineId": machine_id }
-                                }
-                            })
-                        })
-                        .collect();
-                    mcp_tool_result(&json!({ "items": items }), false)
-                }
-                Ok(Ok(_)) => mcp_tool_result(&json!({ "error": "unexpected response" }), true),
-                Ok(Err(err)) => mcp_tool_result(&json!({ "error": err.message }), true),
-                Err(err) => mcp_tool_result(&json!({ "error": err.to_string() }), true),
-            }
+            crate::mcp_session_read::handle_session_status_many(
+                service,
+                caller,
+                ctx.workspace_id.clone(),
+                args,
+            )
+            .await
         }
         "lody_catalog" => {
             let action = args

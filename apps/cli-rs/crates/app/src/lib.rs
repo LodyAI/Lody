@@ -2,6 +2,7 @@
 
 pub mod error;
 pub mod history_query;
+pub mod mcp_session_read;
 
 pub use error::{IntoPortError, kernel_error_to_port_error};
 pub use lody_kernel::KernelError;
@@ -46,6 +47,14 @@ pub use lody_ports::{
     WorkspaceBundlePlanRoom, WorkspaceBundlePort, WorkspaceId, WorkspaceSecurityMode,
     encode_uri_component, get_machine_monitor_observer_key, get_machine_monitor_snapshot_key,
     platform_machine_monitor_sample_ms,
+};
+pub use mcp_session_read::{
+    DEFAULT_MCP_SESSION_HISTORY_LIMIT, DEFAULT_MCP_SESSION_HISTORY_TOKENS,
+    DEFAULT_MCP_SESSION_LIST_LIMIT, MAX_MCP_SESSION_HISTORY_BYTES, MAX_MCP_SESSION_HISTORY_CHARS,
+    MAX_MCP_SESSION_HISTORY_LIMIT, MAX_MCP_SESSION_HISTORY_TOKENS, MAX_MCP_SESSION_LIST_LIMIT,
+    MAX_MCP_STATUS_BATCH_SIZE, McpErrorEnvelope, McpExecutionContextFilter, McpPullRequestFilter,
+    McpSessionArchiveScope, McpSessionHistoryQuery, McpSessionListQuery, McpSessionReadOutcome,
+    McpSessionStatusItem, McpSessionStatusesPayload, McpStructuredError,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -437,6 +446,18 @@ pub enum AppQuery {
         workspace_id: WorkspaceId,
         session_id: SessionId,
     },
+    McpListSessions {
+        workspace_id: WorkspaceId,
+        params: McpSessionListQuery,
+    },
+    McpGetSessionStatuses {
+        workspace_id: WorkspaceId,
+        session_ids: Vec<String>,
+    },
+    McpGetSessionHistory {
+        workspace_id: WorkspaceId,
+        params: McpSessionHistoryQuery,
+    },
     GetTurnDiff {
         workspace_id: WorkspaceId,
         session_id: SessionId,
@@ -517,6 +538,9 @@ impl AppQuery {
             | Self::ListSessions { workspace_id }
             | Self::GetSessionStatuses { workspace_id, .. }
             | Self::GetSessionHistory { workspace_id, .. }
+            | Self::McpListSessions { workspace_id, .. }
+            | Self::McpGetSessionStatuses { workspace_id, .. }
+            | Self::McpGetSessionHistory { workspace_id, .. }
             | Self::GetTurnDiff { workspace_id, .. }
             | Self::ListSchedules { workspace_id, .. }
             | Self::GetSchedule { workspace_id, .. }
@@ -645,6 +669,7 @@ pub enum AppResponse {
     SessionHistory {
         turns: Vec<HistoryTurnRecord>,
     },
+    McpSessionRead(McpSessionReadOutcome),
     TurnDiff {
         diff: Option<TurnDiffSummary>,
     },

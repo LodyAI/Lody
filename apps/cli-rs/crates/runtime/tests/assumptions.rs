@@ -1809,6 +1809,8 @@ mod e2ee_sorbet;
 mod inv_fix_2;
 #[path = "assumptions/loro_worktree_terminal.rs"]
 mod loro_worktree_terminal;
+#[path = "assumptions/mcp_session_read.rs"]
+mod mcp_session_read;
 #[path = "assumptions/schedulers.rs"]
 mod schedulers;
 #[path = "assumptions/session_orchestration.rs"]

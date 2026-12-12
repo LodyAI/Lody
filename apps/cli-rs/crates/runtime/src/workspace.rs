@@ -456,6 +456,23 @@ impl FleetWorkspaceTable {
         }
         out
     }
+
+    pub fn workspace_sessions(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> Vec<(SessionId, SessionHandle)> {
+        let Some(mount) = self.get(workspace_id) else {
+            return Vec::new();
+        };
+        if let MountState::Active { sessions, .. } = &mount.state {
+            sessions
+                .iter()
+                .map(|(sid, handle)| (sid.clone(), handle.clone()))
+                .collect()
+        } else {
+            Vec::new()
+        }
+    }
 }
 
 /// Spawns the cooperative per-workspace background supervisor loop inside its `TaskScope`.
