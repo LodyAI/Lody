@@ -687,7 +687,9 @@ function SupportedSchedulesWorkspace({
           })
         : false;
     try {
-      await runtime.withScheduleStore(id, () => repository.delete(id, user.id, getServerNow()));
+      await runtime.withScheduleStore(id, () => repository.delete(id, user.id, getServerNow()), {
+        deletion: true,
+      });
     } catch (err) {
       if (didDeleteAlarm && rowMachineId) {
         const previous = targetRow ?? fallbackDef;
@@ -1002,7 +1004,7 @@ function SupportedSchedulesWorkspace({
       ) : null}
       {detail.document.message ? (
         <ScheduledMessageEditor
-          key={`${runtime?.workspaceId}:${scheduleId}:${row.activationId}`}
+          key={`${runtime?.workspaceId}:${scheduleId}:${detail.document.definition.activationId}`}
           document={detail.document}
           disabledReason={
             !isOwner
@@ -1032,7 +1034,7 @@ function SupportedSchedulesWorkspace({
         />
       ) : (
         <ScheduleEditor
-          key={`${runtime?.workspaceId}:${scheduleId}:${row.activationId}`}
+          key={`${runtime?.workspaceId}:${scheduleId}:${detail.document.definition.activationId}`}
           document={detail.document}
           disabledReason={
             !isOwner
