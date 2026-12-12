@@ -13,9 +13,22 @@ use lody_wire::{
     SessionHistoryReadResponse, SessionHistorySubscriptionResponse, SessionHistoryWriteResponse,
 };
 use serde_json::Value;
+use std::collections::hash_map::RandomState;
+use std::hash::BuildHasher;
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use tokio::sync::mpsc;
+
+fn fallback_checkpoint_generation() -> &'static str {
+    static FALLBACK_GENERATION: OnceLock<String> = OnceLock::new();
+    FALLBACK_GENERATION
+        .get_or_init(|| {
+            let hi = RandomState::new().hash_one(0u64);
+            let lo = RandomState::new().hash_one(1u64);
+            format!("{hi:016x}{lo:016x}")
+        })
+        .as_str()
+}
 
 fn wire_value<T: serde::Serialize>(dto: &T) -> Value {
     serde_json::to_value(dto).unwrap_or(Value::Null)
@@ -112,16 +125,23 @@ pub(crate) async fn execute_history_read_value(
                     entry,
                 })
                 .collect();
-            let eval = match evaluate_history_query(&records, &query_obj, count as u64, None) {
-                Ok(eval) => eval,
-                Err(err) => {
-                    return Ok(crate::error_map::session_control_err_envelope(
-                        "session/history-read_response",
-                        &session_id_str,
-                        &err,
-                    ));
-                }
-            };
+            let generation = st
+                .service
+                .session_history_rpc()
+                .and_then(|rpc| rpc.checkpoint_generation().map(ToOwned::to_owned))
+                .unwrap_or_else(|| fallback_checkpoint_generation().to_owned());
+            let eval =
+                match evaluate_history_query(&records, &query_obj, &generation, count as u64, None)
+                {
+                    Ok(eval) => eval,
+                    Err(err) => {
+                        return Ok(crate::error_map::session_control_err_envelope(
+                            "session/history-read_response",
+                            &session_id_str,
+                            &err,
+                        ));
+                    }
+                };
             Ok(wire_value(&SessionHistoryReadResponse {
                 kind: "session/history-read_response".to_string(),
                 session_id: session_id_str,

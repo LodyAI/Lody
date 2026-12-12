@@ -155,12 +155,17 @@ impl SessionRevisionLog {
     }
 }
 
-pub fn checkpoint_for_revision(revision: u64) -> String {
-    format!("rev:{revision}")
+pub fn checkpoint_for_revision(generation: &str, revision: u64) -> String {
+    format!("gen:{generation}:rev:{revision}")
 }
 
-fn parse_revision_checkpoint(checkpoint: &str) -> Option<u64> {
-    checkpoint.strip_prefix("rev:")?.parse::<u64>().ok()
+fn parse_revision_checkpoint(checkpoint: &str, expected_generation: &str) -> Option<u64> {
+    let rest = checkpoint.strip_prefix("gen:")?;
+    let (generation, rev_str) = rest.split_once(":rev:")?;
+    if generation.is_empty() || generation != expected_generation {
+        return None;
+    }
+    rev_str.parse::<u64>().ok()
 }
 
 pub fn entry_business_id(entry: &Value) -> Option<&str> {
@@ -513,6 +518,7 @@ fn evaluate_turn_output(records: &[RoostRawEntryRecord], user_turn_id: &str) -> 
 fn evaluate_read_changes(
     records: &[RoostRawEntryRecord],
     query: &Value,
+    generation: &str,
     revision: u64,
     revision_log: Option<&SessionRevisionLog>,
 ) -> PortResult<Value> {
@@ -527,8 +533,8 @@ fn evaluate_read_changes(
                 "History readChanges requires checkpoint",
             )
         })?;
-    let current_cp = checkpoint_for_revision(revision);
-    let Some(since_rev) = parse_revision_checkpoint(requested_cp) else {
+    let current_cp = checkpoint_for_revision(generation, revision);
+    let Some(since_rev) = parse_revision_checkpoint(requested_cp, generation) else {
         return Ok(json!({ "state": "reset", "checkpoint": current_cp }));
     };
     let delta = match revision_log {
@@ -667,6 +673,7 @@ fn evaluate_read_changes(
 pub fn evaluate_history_query(
     records: &[RoostRawEntryRecord],
     query: &Value,
+    generation: &str,
     revision: u64,
     revision_log: Option<&SessionRevisionLog>,
 ) -> PortResult<EvaluatedHistoryQuery> {
@@ -683,7 +690,7 @@ pub fn evaluate_history_query(
                 .and_then(Value::as_bool)
                 .unwrap_or(false)
             {
-                json!({ "count": count, "checkpoint": checkpoint_for_revision(revision) })
+                json!({ "count": count, "checkpoint": checkpoint_for_revision(generation, revision) })
             } else {
                 json!(count)
             };
@@ -849,7 +856,7 @@ pub fn evaluate_history_query(
                 .get("withCheckpoint")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let cp = with_checkpoint.then(|| checkpoint_for_revision(revision));
+            let cp = with_checkpoint.then(|| checkpoint_for_revision(generation, revision));
             let start = count.saturating_sub(limit);
             let (page, turns) =
                 build_backward_page(records, start, count, cursor_addressed, cp.as_deref());
@@ -879,7 +886,7 @@ pub fn evaluate_history_query(
                 .get("withCheckpoint")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let cp = with_checkpoint.then(|| checkpoint_for_revision(revision));
+            let cp = with_checkpoint.then(|| checkpoint_for_revision(generation, revision));
             let end = if !cursor_addressed && cursor_str.bytes().all(|b| b.is_ascii_digit()) {
                 cursor_str
                     .parse::<usize>()
@@ -912,7 +919,7 @@ pub fn evaluate_history_query(
                 .get("withCheckpoint")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let cp = with_checkpoint.then(|| checkpoint_for_revision(revision));
+            let cp = with_checkpoint.then(|| checkpoint_for_revision(generation, revision));
             let end = limit.min(count);
             let (page, turns) = build_forward_page(records, 0, end, false, cp.as_deref());
             Ok(EvaluatedHistoryQuery {
@@ -937,7 +944,7 @@ pub fn evaluate_history_query(
                 .get("withCheckpoint")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let cp = with_checkpoint.then(|| checkpoint_for_revision(revision));
+            let cp = with_checkpoint.then(|| checkpoint_for_revision(generation, revision));
             let idx = resolve_cursor_index(records, cursor_str).ok_or_else(|| {
                 PortError::new(
                     PortErrorKind::InvalidInput,
@@ -953,7 +960,7 @@ pub fn evaluate_history_query(
             })
         }
         "readChanges" => {
-            let result = evaluate_read_changes(records, query, revision, revision_log)?;
+            let result = evaluate_read_changes(records, query, generation, revision, revision_log)?;
             Ok(EvaluatedHistoryQuery {
                 result,
                 page_turns: None,

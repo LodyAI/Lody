@@ -2150,7 +2150,33 @@ async fn roost_history_rpc_copy_history_and_cursor_pagination_roundtrip_with_lor
         .expect("readLatestPage");
     assert_eq!(page1.history_revision, 5);
     assert_eq!(page1.history_count, 5);
-    assert_eq!(page1.result["checkpoint"], json!("rev:5"));
+    let cp5 = page1.result["checkpoint"]
+        .as_str()
+        .expect("checkpoint string");
+    assert!(
+        cp5.starts_with("gen:") && cp5.ends_with(":rev:5"),
+        "expected generation-scoped rev:5 checkpoint, got {cp5}"
+    );
+    let same_gen_changes = rpc
+        .read_history(
+            &ws,
+            &sid,
+            &json!({ "kind": "readChanges", "checkpoint": cp5 }),
+        )
+        .expect("same-gen readChanges");
+    assert_eq!(same_gen_changes.result["state"], json!("ready"));
+    assert_eq!(same_gen_changes.result["ids"], json!([]));
+    let legacy_changes = rpc
+        .read_history(
+            &ws,
+            &sid,
+            &json!({ "kind": "readChanges", "checkpoint": "rev:5" }),
+        )
+        .expect("legacy checkpoint readChanges");
+    assert_eq!(
+        legacy_changes.result,
+        json!({ "state": "reset", "checkpoint": cp5 })
+    );
     assert_eq!(page1.result["hasMoreOlder"], json!(true));
     assert!(page1.result.get("startPosition").is_none());
     assert!(page1.result.get("totalCount").is_none());
