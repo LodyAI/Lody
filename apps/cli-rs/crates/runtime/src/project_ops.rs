@@ -1,13 +1,188 @@
 #![forbid(unsafe_code)]
 
 use crate::DaemonDependencies;
+use lody_app::AttachedWorkspaceView;
 use lody_ports::{
     LocalProjectId, LocalProjectRecord, LocalProjectRemovalPreflight,
     LocalProjectWorktreeCleanupItem, PortError, PortErrorKind, PortResult, PreparedProjectAdd,
-    WorkspaceId,
+    ProjectStorePort, WorkspaceId,
 };
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::io::ErrorKind;
 use std::path::Path;
 use std::process::{Command, Stdio};
+
+const LOCAL_PROJECT_WORKSPACE: &str = "local";
+
+pub(crate) fn with_project_store<T>(
+    deps: &DaemonDependencies,
+    workspace_id: &WorkspaceId,
+    operation: impl FnOnce(&dyn ProjectStorePort) -> PortResult<T>,
+) -> PortResult<T> {
+    if workspace_id.0 == LOCAL_PROJECT_WORKSPACE {
+        operation(deps.projects.as_ref())
+    } else {
+        let store = deps.projects.for_workspace(workspace_id).ok_or_else(|| {
+            PortError::new(
+                PortErrorKind::Unavailable,
+                format!(
+                    "project storage is unavailable for workspace '{}'",
+                    workspace_id.0
+                ),
+            )
+        })?;
+        operation(store.as_ref())
+    }
+}
+
+/// Older session hosts can supply an unscoped store. The Flock implementation
+/// always provides a scoped view, including when a project is absent in that view.
+pub(crate) fn get_session_project(
+    deps: &DaemonDependencies,
+    workspace_id: &WorkspaceId,
+    project_id: &LocalProjectId,
+) -> PortResult<Option<LocalProjectRecord>> {
+    match deps.projects.for_workspace(workspace_id) {
+        Some(store) => store.get_project(project_id),
+        None => deps.projects.get_project(project_id),
+    }
+}
+
+pub(crate) fn resolve_project_workspace(
+    data_dir: Option<&Path>,
+    attached: Vec<AttachedWorkspaceView>,
+    requested: Option<&WorkspaceId>,
+) -> PortResult<(WorkspaceId, String)> {
+    let local_workspace = || {
+        (
+            WorkspaceId(LOCAL_PROJECT_WORKSPACE.to_owned()),
+            "Local Workspace".to_owned(),
+        )
+    };
+    let requested = requested.map(|id| id.0.trim());
+    match requested {
+        Some("") => {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "--workspace must contain a workspace ID",
+            ));
+        }
+        Some(LOCAL_PROJECT_WORKSPACE) => return Ok(local_workspace()),
+        _ => {}
+    }
+    let mut active: BTreeMap<_, _> = attached
+        .into_iter()
+        .map(|view| {
+            let id = view.workspace_id;
+            let local = id.0 == LOCAL_PROJECT_WORKSPACE || id.0.starts_with("lw_");
+            let name = id.0.clone();
+            (id, (name, local))
+        })
+        .collect();
+    let mut has_cloud_catalog = active.values().any(|(_, local)| !local);
+    if let Some(dir) = data_dir {
+        let file = dir.join("workspace-catalog.json");
+        match std::fs::read_to_string(&file) {
+            Ok(raw) => {
+                let catalog: Value = serde_json::from_str(&raw).map_err(|err| {
+                    PortError::from_source(
+                        PortErrorKind::Unavailable,
+                        "cannot read project workspace catalog",
+                        err,
+                    )
+                })?;
+                let rows = catalog["workspaces"].as_array().ok_or_else(|| {
+                    PortError::new(
+                        PortErrorKind::Unavailable,
+                        "project workspace catalog is missing workspaces",
+                    )
+                })?;
+                has_cloud_catalog |= catalog
+                    .pointer("/identity/userId")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| !id.is_empty() && !id.starts_with("local:"));
+                for row in rows {
+                    let Some(id) = row["workspaceId"].as_str().filter(|id| !id.is_empty()) else {
+                        continue;
+                    };
+                    let local = id == LOCAL_PROJECT_WORKSPACE
+                        || id.starts_with("lw_")
+                        || row["slug"].as_str() == Some("local");
+                    has_cloud_catalog |= !local;
+                    let workspace = WorkspaceId(id.to_owned());
+                    if row["state"].as_str().is_some_and(|state| state != "active") {
+                        active.remove(&workspace);
+                        continue;
+                    }
+                    // The catalog represents the mounted plaintext data plane, including
+                    // storage-only CLI runs. Encrypted workspaces require a runtime mount.
+                    let mode = row["contentMode"].as_str();
+                    let cached_plaintext = (mode == Some("plaintext") || (local && mode.is_none()))
+                        && row["genesisHash"]
+                            .as_str()
+                            .is_none_or(|hash| hash.trim().is_empty())
+                        && ["e2eeBinding", "e2ee", "encryption"]
+                            .iter()
+                            .all(|key| row[*key].is_null());
+                    if active.contains_key(&workspace) || cached_plaintext {
+                        let name = row["name"].as_str().unwrap_or(id);
+                        active.insert(workspace, (name.to_owned(), local));
+                    }
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(PortError::from_source(
+                    PortErrorKind::Unavailable,
+                    "cannot open project workspace catalog",
+                    err,
+                ));
+            }
+        }
+    }
+
+    if let Some(id) = requested {
+        let id = WorkspaceId(id.to_owned());
+        return active
+            .remove(&id)
+            .map(|(name, _)| (id.clone(), name))
+            .ok_or_else(|| {
+                PortError::new(
+                    PortErrorKind::NotFound,
+                    format!("Workspace '{}' is not active", id.0),
+                )
+            });
+    }
+
+    let mut cloud = active.into_iter().filter(|(_, (_, local))| !local);
+    match (cloud.next(), cloud.next()) {
+        (Some((id, (name, _))), None) => Ok((id, name)),
+        (Some(_), Some(_)) => Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "Multiple cloud workspaces are active; specify --workspace <id>",
+        )),
+        _ => {
+            if !has_cloud_catalog && let Some(dir) = data_dir {
+                has_cloud_catalog = dir.join("credentials.json").try_exists().map_err(|err| {
+                    PortError::from_source(
+                        PortErrorKind::Unavailable,
+                        "cannot read project workspace login state",
+                        err,
+                    )
+                })?;
+            }
+            if has_cloud_catalog {
+                Err(PortError::new(
+                    PortErrorKind::Unavailable,
+                    "No cloud workspace is active",
+                ))
+            } else {
+                Ok(local_workspace())
+            }
+        }
+    }
+}
 
 pub(crate) fn prepare_project_add(
     deps: &DaemonDependencies,
@@ -38,9 +213,12 @@ pub(crate) fn prepare_project_add(
 
 pub(crate) fn delete_project(
     deps: &DaemonDependencies,
+    workspace_id: &WorkspaceId,
     local_project_id: &LocalProjectId,
 ) -> PortResult<LocalProjectRecord> {
-    match deps.projects.delete_project(local_project_id)? {
+    match with_project_store(deps, workspace_id, |store| {
+        store.delete_project(local_project_id)
+    })? {
         Some(record) => Ok(record),
         None => Err(PortError::new(
             PortErrorKind::NotFound,
@@ -54,7 +232,10 @@ pub(crate) fn preflight_project_removal(
     workspace_id: &WorkspaceId,
     local_project_id: &LocalProjectId,
 ) -> PortResult<LocalProjectRemovalPreflight> {
-    let Some(_project) = deps.projects.get_project(local_project_id)? else {
+    let Some(_project) = with_project_store(deps, workspace_id, |store| {
+        store.get_project(local_project_id)
+    })?
+    else {
         return Err(PortError::new(
             PortErrorKind::NotFound,
             format!("Local project not found: {}", local_project_id.0),

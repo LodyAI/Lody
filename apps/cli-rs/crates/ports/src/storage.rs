@@ -79,13 +79,31 @@ pub enum AdmissionVerdict {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalProjectRecord {
+    #[serde(alias = "id")]
     pub project_id: LocalProjectId,
     pub name: String,
+    #[serde(alias = "rootPath")]
     pub root_path: PathBuf,
     pub git_summary: Option<LocalProjectGitSummary>,
 }
 
 pub trait ProjectStorePort: Send + Sync {
+    /// Opens the current machine's project catalog in exactly one workspace.
+    /// Stores without workspace catalogs return `None`.
+    fn for_workspace(&self, _workspace_id: &WorkspaceId) -> Option<Box<dyn ProjectStorePort + '_>> {
+        None
+    }
+
+    /// Records the registration time when the backing catalog stores it.
+    fn register_project_at(
+        &self,
+        name: &str,
+        root_path: &std::path::Path,
+        _now_ms: u64,
+    ) -> PortResult<LocalProjectRecord> {
+        self.register_project(name, root_path)
+    }
+
     fn register_project(
         &self,
         name: &str,

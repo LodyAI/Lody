@@ -1,0 +1,373 @@
+#![cfg(unix)]
+#![allow(clippy::disallowed_methods)]
+
+use lody_entry::{
+    DaemonRunMetadata, LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION, probe_live_daemon,
+    query_live_daemon_machine_id, send_unix_http,
+};
+use serde_json::{Value, json};
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+const A: &str = "cloud-a";
+const B: &str = "cloud-b";
+
+fn lody_binary() -> PathBuf {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let exe = std::env::current_exe().unwrap();
+    let profile = exe.parent().unwrap().parent().unwrap();
+    let mut build = Command::new(env!("CARGO"));
+    build
+        .current_dir(root)
+        .args(["build", "--locked", "-p", "lody"]);
+    if profile.ends_with("release") {
+        build.arg("--release");
+    }
+    assert!(build.status().unwrap().success());
+    profile.join("lody")
+}
+
+struct TestMachine {
+    binary: PathBuf,
+    data: PathBuf,
+    home: PathBuf,
+}
+
+impl TestMachine {
+    fn lody(&self) -> Command {
+        let mut cmd = Command::new(&self.binary);
+        cmd.env("HOME", &self.home)
+            .env("LODY_DATA_DIR", &self.data)
+            .env("LODY_PLATFORM", "local");
+        cmd
+    }
+
+    fn write_catalog(&self, b_state: &str) {
+        fs::write(
+            self.data.join("workspace-catalog.json"),
+            json!({
+                "version": 1,
+                "identity": {"userId": "test-cloud-account"},
+                "workspaces": [
+                    {"workspaceId": A, "name": "Workspace A", "slug": "a", "contentMode": "plaintext", "state": "active"},
+                    {"workspaceId": B, "name": "Workspace B", "slug": "b", "contentMode": "plaintext", "state": b_state},
+                ]
+            }).to_string(),
+        ).unwrap();
+    }
+
+    fn start_daemon(&self) -> Daemon {
+        let mut guard = Daemon {
+            child: self
+                .lody()
+                .args(["daemon", "run"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap(),
+            meta: None,
+        };
+        let deadline = Instant::now() + Duration::from_secs(15);
+        guard.meta = Some(loop {
+            if let Some(meta) = probe_live_daemon(&self.data) {
+                assert_eq!(meta.pid, guard.child.id());
+                break meta;
+            }
+            assert!(
+                guard.child.try_wait().unwrap().is_none(),
+                "daemon exited before readiness"
+            );
+            assert!(Instant::now() < deadline, "daemon readiness timed out");
+            std::thread::yield_now();
+        });
+        guard
+    }
+}
+
+struct Daemon {
+    child: Child,
+    meta: Option<DaemonRunMetadata>,
+}
+
+impl Daemon {
+    fn control(&self, route: &str, payload: Value) -> Value {
+        let meta = self.meta.as_ref().unwrap();
+        let (status, body) = send_unix_http(
+            Path::new(&meta.control_socket_path),
+            "POST",
+            route,
+            meta.token.as_deref(),
+            Some(&payload),
+        )
+        .unwrap();
+        assert_eq!(status, 200, "{body}");
+        serde_json::from_str(&body).unwrap()
+    }
+
+    fn subscribe_project_flock(&self, workspace: &str) -> BufReader<UnixStream> {
+        let meta = self.meta.as_ref().unwrap();
+        let mid = query_live_daemon_machine_id(meta).unwrap();
+        let socket = UnixStream::connect(meta.data_plane_socket_path.as_ref().unwrap()).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut reader = BufReader::new(socket);
+        writeln!(
+            reader.get_mut(),
+            "{}",
+            json!({"type": "authenticate", "token": meta.token})
+        )
+        .unwrap();
+        assert_eq!(read_frame(&mut reader)["type"], "authenticated");
+        writeln!(
+            reader.get_mut(),
+            "{}",
+            json!({
+                "type": "join",
+                "protocolVersion": LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+                "workspaceId": workspace,
+                "peerId": "project-workspace-test",
+                "requestId": "join-projects",
+                "room": {"scope": "flock-doc", "flockDocId": format!("{workspace}:mf:{mid}")},
+            })
+        )
+        .unwrap();
+        loop {
+            let frame = read_frame(&mut reader);
+            assert_ne!(frame["type"], "error", "{frame}");
+            if frame["type"] == "joined" {
+                assert_eq!(frame["workspaceId"], workspace);
+                return reader;
+            }
+        }
+    }
+
+    fn stop(mut self) {
+        assert_eq!(self.control("/daemon-shutdown", json!({}))["ok"], true);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                assert!(status.success(), "{status}");
+                break;
+            }
+            assert!(Instant::now() < deadline, "daemon shutdown timed out");
+            std::thread::yield_now();
+        }
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        drop(self.child.kill());
+        drop(self.child.wait());
+    }
+}
+
+fn read_frame(reader: &mut BufReader<UnixStream>) -> Value {
+    let mut line = String::new();
+    assert_ne!(reader.read_line(&mut line).unwrap(), 0, "data plane closed");
+    serde_json::from_str(&line).unwrap()
+}
+
+fn cli_json(output: Output) -> Value {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+fn assert_workspace_required(output: Output) {
+    assert!(
+        !output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("specify --workspace <id>"));
+}
+
+fn assert_offline_projects(machine: &TestMachine, workspace: &str, expected: &[&str]) {
+    let listed = cli_json(
+        machine
+            .lody()
+            .args(["project", "list", "--workspace", workspace, "--json"])
+            .output()
+            .unwrap(),
+    );
+    let projects = listed["projects"].as_array().unwrap();
+    let names: Vec<_> = projects
+        .iter()
+        .map(|row| row["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, expected);
+}
+
+fn project_control(daemon: &Daemon, payload: Value) -> Value {
+    daemon.control("/project-control", payload)
+}
+
+fn assert_live_projects(daemon: &Daemon, workspace: &str, expected: &[&str]) {
+    let response = project_control(
+        daemon,
+        json!({"type": "local-project/list", "workspaceId": workspace}),
+    );
+    assert_eq!(response["ok"], true, "{response}");
+    let groups = response["result"]["workspaces"].as_array().unwrap();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0]["workspaceId"], workspace);
+    let names: Vec<_> = groups[0]["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, expected);
+}
+
+#[test]
+fn cli_and_ipc_route_to_each_workspace_before_and_after_restart() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let machine = TestMachine {
+        binary: lody_binary(),
+        data: sandbox.path().join("d"),
+        home: sandbox.path().join("h"),
+    };
+    fs::create_dir(&machine.data).unwrap();
+    fs::create_dir(&machine.home).unwrap();
+    let local = sandbox.path().join("local-only");
+    let alpha = sandbox.path().join("alpha");
+    let beta = sandbox.path().join("beta");
+    let rejected = sandbox.path().join("rejected");
+    for path in [&local, &alpha, &beta, &rejected] {
+        fs::create_dir(path).unwrap();
+    }
+
+    let added = cli_json(
+        machine
+            .lody()
+            .args(["project", "add"])
+            .arg(local)
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(added["result"]["workspaceIds"], json!(["local"]));
+    machine.write_catalog("remote_missing");
+    let added = cli_json(
+        machine
+            .lody()
+            .args(["project", "add"])
+            .arg(&alpha)
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(added["result"]["workspaceIds"], json!([A]));
+    machine.write_catalog("active");
+    let added = cli_json(
+        machine
+            .lody()
+            .args(["project", "add", "--workspace", A])
+            .arg(&alpha)
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(added["result"]["workspaceIds"], json!([A]));
+    let alpha_id = added["result"]["localProjectId"].clone();
+
+    assert_workspace_required(
+        machine
+            .lody()
+            .args(["project", "add"])
+            .arg(&rejected)
+            .output()
+            .unwrap(),
+    );
+    assert_workspace_required(machine.lody().args(["project", "list"]).output().unwrap());
+    assert_offline_projects(&machine, A, &["alpha"]);
+    assert_offline_projects(&machine, B, &[]);
+    assert_offline_projects(&machine, "local", &["local-only"]);
+
+    let daemon = machine.start_daemon();
+    let mut replica = daemon.subscribe_project_flock(B);
+    let added = cli_json(
+        machine
+            .lody()
+            .args(["project", "add", "--workspace", B])
+            .arg(&beta)
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(added["result"]["workspaceIds"], json!([B]));
+    let beta_id = added["result"]["localProjectId"].as_str().unwrap();
+    loop {
+        let frame = read_frame(&mut replica);
+        if frame["type"] == "update" {
+            assert_eq!(frame["workspaceId"], B);
+            let entries = frame["payload"]["bundle"]["entries"].as_object().unwrap();
+            let key = json!(["localProject", beta_id]).to_string();
+            let row = &entries[&key]["d"];
+            assert_eq!(row["id"], beta_id);
+            assert_eq!(row["name"], "beta");
+            assert_eq!(row["rootPath"], json!(beta.canonicalize().unwrap()));
+            assert!(row["createdAtMs"].is_number());
+            break;
+        }
+    }
+    drop(replica);
+
+    assert_workspace_required(machine.lody().args(["project", "list"]).output().unwrap());
+    let refused = project_control(
+        &daemon,
+        json!({"type": "local-project/add", "rootPath": rejected}),
+    );
+    assert_eq!(refused["ok"], false);
+    assert!(
+        refused["message"]
+            .as_str()
+            .unwrap()
+            .contains("specify --workspace")
+    );
+    let wrong_delete = project_control(
+        &daemon,
+        json!({
+            "type": "local-project/delete", "workspaceId": B, "localProjectId": alpha_id,
+        }),
+    );
+    assert_eq!(wrong_delete["error"], "local_project_not_found");
+    assert_live_projects(&daemon, A, &["alpha"]);
+    assert_live_projects(&daemon, B, &["beta"]);
+    assert_live_projects(&daemon, "local", &["local-only"]);
+    let listed = cli_json(
+        machine
+            .lody()
+            .args(["project", "list", "--workspace", B])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(
+        listed["result"]["workspaces"][0]["projects"][0]["localProjectId"],
+        beta_id
+    );
+    daemon.stop();
+
+    assert_offline_projects(&machine, A, &["alpha"]);
+    assert_offline_projects(&machine, B, &["beta"]);
+    let daemon = machine.start_daemon();
+    assert_live_projects(&daemon, A, &["alpha"]);
+    assert_live_projects(&daemon, B, &["beta"]);
+    assert_live_projects(&daemon, "local", &["local-only"]);
+    let deleted = project_control(
+        &daemon,
+        json!({
+            "type": "local-project/delete", "workspaceId": B, "localProjectId": beta_id,
+        }),
+    );
+    assert_eq!(deleted["ok"], true, "{deleted}");
+    assert_live_projects(&daemon, A, &["alpha"]);
+    assert_live_projects(&daemon, B, &[]);
+    daemon.stop();
+}

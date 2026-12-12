@@ -131,10 +131,14 @@ enum MachineSubcommand {
 enum ProjectSubcommand {
     Add {
         path: PathBuf,
+        #[arg(long, value_name = "ID")]
+        workspace: Option<String>,
         #[arg(long)]
         json: bool,
     },
     List {
+        #[arg(long, value_name = "ID")]
+        workspace: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -189,9 +193,11 @@ pub enum OneShotAction {
     },
     ProjectAdd {
         path: PathBuf,
+        workspace: Option<WorkspaceId>,
         json: bool,
     },
     ProjectList {
+        workspace: Option<WorkspaceId>,
         json: bool,
     },
     ProjectScan {
@@ -252,14 +258,20 @@ pub fn parse_cli_args(args: &[String]) -> PortResult<DispatchPlan> {
             }
         },
         Some(CliCommand::Project { action }) => match action {
-            ProjectSubcommand::Add { path, json } => {
-                Ok(DispatchPlan::OneShot(OneShotAction::ProjectAdd {
-                    path,
+            ProjectSubcommand::Add {
+                path,
+                workspace,
+                json,
+            } => Ok(DispatchPlan::OneShot(OneShotAction::ProjectAdd {
+                path,
+                workspace: workspace.map(WorkspaceId),
+                json,
+            })),
+            ProjectSubcommand::List { workspace, json } => {
+                Ok(DispatchPlan::OneShot(OneShotAction::ProjectList {
+                    workspace: workspace.map(WorkspaceId),
                     json,
                 }))
-            }
-            ProjectSubcommand::List { json } => {
-                Ok(DispatchPlan::OneShot(OneShotAction::ProjectList { json }))
             }
             ProjectSubcommand::Scan { path, json } => {
                 Ok(DispatchPlan::OneShot(OneShotAction::ProjectScan {
@@ -568,6 +580,38 @@ fn daemon_control_port_err(code: Option<&str>, message: &str) -> PortError {
     }
 }
 
+fn project_control_cli(control: &Path, token: Option<&str>, payload: Value) -> PortResult<String> {
+    let body = unix_http_status_checked(send_unix_http(
+        control,
+        "POST",
+        "/project-control",
+        token,
+        Some(&payload),
+    ))?;
+    let reply: Value = serde_json::from_str(&body).map_err(ipc_json_err)?;
+    if reply["ok"] != true {
+        let message = reply["message"]
+            .as_str()
+            .unwrap_or("Project request failed");
+        return Err(daemon_control_port_err(reply["error"].as_str(), message));
+    }
+    Ok(body)
+}
+
+pub(crate) fn resolve_project_workspace(
+    service: &dyn ApplicationService,
+    caller: &VerifiedPrincipal,
+    requested: Option<WorkspaceId>,
+) -> PortResult<(WorkspaceId, String)> {
+    match service.query(caller, AppQuery::ResolveProjectWorkspace { requested })? {
+        AppResponse::ProjectWorkspaceResolved { workspace_id, name } => Ok((workspace_id, name)),
+        _ => Err(PortError::new(
+            PortErrorKind::Internal,
+            "unexpected project workspace response",
+        )),
+    }
+}
+
 pub fn try_execute_via_live_daemon(
     data_dir: &Path,
     action: &OneShotAction,
@@ -585,37 +629,25 @@ pub fn try_execute_via_live_daemon(
             let res = send_unix_http(Path::new(&meta.socket_path), "GET", "/healthz", tok, None);
             Some(unix_http_status_checked(res))
         }
-        OneShotAction::ProjectAdd { path, .. } => {
-            let machine_id =
-                query_live_daemon_machine_id(&meta).unwrap_or_else(|| "local".to_string());
-            let res = send_unix_http(
-                control,
-                "POST",
-                "/project-control",
-                tok,
-                Some(&json!({
-                    "type": "local-project/add",
-                    "machineId": machine_id,
-                    "rootPath": path,
-                })),
-            );
-            Some(unix_http_body(res))
-        }
-        OneShotAction::ProjectList { .. } => {
-            let machine_id =
-                query_live_daemon_machine_id(&meta).unwrap_or_else(|| "local".to_string());
-            let res = send_unix_http(
-                control,
-                "POST",
-                "/project-control",
-                tok,
-                Some(&json!({
-                    "type": "local-project/list",
-                    "machineId": machine_id,
-                })),
-            );
-            Some(unix_http_body(res))
-        }
+        OneShotAction::ProjectAdd {
+            path, workspace, ..
+        } => Some(project_control_cli(
+            control,
+            tok,
+            json!({
+                "type": "local-project/add",
+                "rootPath": path,
+                "workspaceId": workspace,
+            }),
+        )),
+        OneShotAction::ProjectList { workspace, .. } => Some(project_control_cli(
+            control,
+            tok,
+            json!({
+                "type": "local-project/list",
+                "workspaceId": workspace,
+            }),
+        )),
         OneShotAction::ProjectScan { path, .. } => {
             let machine_id =
                 query_live_daemon_machine_id(&meta).unwrap_or_else(|| "local".to_string());
@@ -757,14 +789,18 @@ pub fn execute_offline_oneshot(
                 ))
             }
         }
-        OneShotAction::ProjectAdd { path, .. } => {
+        OneShotAction::ProjectAdd {
+            path, workspace, ..
+        } => {
+            let (workspace_id, _) = resolve_project_workspace(service, &caller, workspace)?;
             let name = path
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "project".to_string());
             let resp = service.execute(
                 &caller,
-                AppCommand::RegisterProject {
+                AppCommand::RegisterWorkspaceProject {
+                    workspace_id: workspace_id.clone(),
                     name,
                     root_path: path,
                 },
@@ -777,7 +813,7 @@ pub fn execute_offline_oneshot(
                         "localProjectId": rec.project_id.0,
                         "name": rec.name,
                         "rootPath": rec.root_path,
-                        "workspaceIds": ["local"],
+                        "workspaceIds": [workspace_id.0],
                     }
                 }))
                 .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))
@@ -788,8 +824,9 @@ pub fn execute_offline_oneshot(
                 ))
             }
         }
-        OneShotAction::ProjectList { .. } => {
-            let resp = service.query(&caller, AppQuery::ListProjects)?;
+        OneShotAction::ProjectList { workspace, .. } => {
+            let (workspace_id, _) = resolve_project_workspace(service, &caller, workspace)?;
+            let resp = service.query(&caller, AppQuery::ListWorkspaceProjects { workspace_id })?;
             serde_json::to_string(&resp)
                 .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))
         }
