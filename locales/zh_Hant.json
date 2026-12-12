@@ -2411,6 +2411,8 @@
   "sessions.forkNoAssistant": "沒有可供分岔的助理回覆",
   "sessions.forkOpenFailed": "工作階段已分岔，但無法載入其對話內容",
   "sessions.forkPartial": "工作階段已分岔，但部分歷史內容無法使用",
+  "sessions.forkDestination.editDraft": "在新分頁編輯",
+  "sessions.forkDestination.editDraftHint": "從上一則回覆繼續，將這段文字填入草稿。原對話和檔案保持不變。",
   "sessions.forkDestination.title": "分岔對話",
   "sessions.forkDestination.newTab": "分岔至新分頁",
   "sessions.forkDestination.newTabHint": "在此工作階段中開啟新分頁，於相同目錄中作業，並共用其中的檔案與未提交的變更。",

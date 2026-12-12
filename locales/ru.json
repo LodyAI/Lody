@@ -2179,6 +2179,8 @@
   "sessions.forkNoAssistant": "Нет ответа ассистента для ответвления",
   "sessions.forkOpenFailed": "Сессия ответвлена, но не удалось загрузить её диалог",
   "sessions.forkPartial": "Сессия ответвлена, но часть истории диалога недоступна",
+  "sessions.forkDestination.editDraft": "Изменить в новой вкладке",
+  "sessions.forkDestination.editDraftHint": "Продолжите с предыдущего ответа. Этот текст появится в черновике. Исходный диалог и файлы останутся без изменений.",
   "sessions.forkDestination.title": "Ответвить диалог",
   "sessions.forkDestination.newTab": "Ответвить в новую вкладку",
   "sessions.forkDestination.newTabHint": "Открывает новую вкладку в этой сессии с тем же каталогом, общими файлами и незафиксированными изменениями.",

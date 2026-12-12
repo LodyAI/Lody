@@ -2179,6 +2179,8 @@
   "sessions.forkNoAssistant": "Aucune réponse de l'assistant disponible pour le fork",
   "sessions.forkOpenFailed": "Session forkée, mais sa conversation n'a pas pu être chargée",
   "sessions.forkPartial": "Session forkée, mais une partie de l'historique est indisponible",
+  "sessions.forkDestination.editDraft": "Modifier dans un nouvel onglet",
+  "sessions.forkDestination.editDraftHint": "Reprenez après la réponse précédente avec ce texte en brouillon. La conversation d’origine et les fichiers restent intacts.",
   "sessions.forkDestination.title": "Forker la conversation",
   "sessions.forkDestination.newTab": "Forker dans un nouvel onglet",
   "sessions.forkDestination.newTabHint": "Ouvre un nouvel onglet dans cette session qui travaille dans le même répertoire, en partageant ses fichiers et ses modifications non commitées.",
