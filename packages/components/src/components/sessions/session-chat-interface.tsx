@@ -3843,6 +3843,7 @@ export const SessionChatInterface = memo(
     );
 
     const mcpSelection = useSessionMcpSelection(sessionConversationConfig.mcpServerIds, {
+      agent: composerTarget,
       existingSession: true,
       disabled: isArchivedSession,
       scopeKey: session.id,

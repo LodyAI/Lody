@@ -4377,6 +4377,8 @@
   "session.mcp.loadCount_one": "{{count}} 個の MCP サーバーを読み込む",
   "session.mcp.loadCount_other": "{{count}} 個の MCP サーバーを読み込む",
   "session.mcp.loadNone": "読み込む MCP サーバーなし",
+  "session.mcp.noWorkspace": "ワークスペースの MCP を使わない",
+  "session.mcp.antigravityHint": "Antigravity で Lody のツールが見つからない場合は、この設定をお試しください。内蔵の Lody は有効なまま、ワークスペースのサーバーを外せます。",
   "session.mcp.nextStartHint": "選択の変更は、次回エージェントの起動時から有効になります。",
   "session.mcp.title": "MCP サーバー",
   "settings.machines.manage": "管理",

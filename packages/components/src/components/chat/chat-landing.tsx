@@ -1542,6 +1542,11 @@ function WorkspaceChatLanding({
   const [draftChoice, setDraftChoice] = useAtom(draftAgentChoiceAtomFamily(chatLandingDraftKey));
   const draftAgent = draftChoice?.kind === 'setup' ? draftChoice.target : null;
   const selectedAgent = draftAgent ?? ordinaryAgent;
+  const selectedConfig = useMemo<AgentConfigMeta | undefined>(
+    () =>
+      selectedAgent ? executorConfigs.find((cfg) => cfg.id === selectedAgent.agentId) : undefined,
+    [executorConfigs, selectedAgent]
+  );
   const setSelectedAgent = useCallback(
     (value: AgentSelection | null) => {
       setDraftChoice({ kind: 'manual' });
@@ -1688,6 +1693,7 @@ function WorkspaceChatLanding({
   // A new conversation starts from its target project's or machine's defaults.
   // Branch and worktree are not part of the project's identity, so they are left out.
   const mcpSelection = useSessionMcpSelection(undefined, {
+    agent: selectedConfig,
     disabled: submitting,
     defaultsTarget:
       contextType === 'local' && activeLocalProjectId
@@ -2209,11 +2215,6 @@ function WorkspaceChatLanding({
     visibleLocalProjectsLoading,
   ]);
 
-  const selectedConfig = useMemo<AgentConfigMeta | undefined>(
-    () =>
-      selectedAgent ? executorConfigs.find((cfg) => cfg.id === selectedAgent.agentId) : undefined,
-    [executorConfigs, selectedAgent]
-  );
   const selectedMachine = useMemo(
     () => (selectedAgent ? machines.get(selectedAgent.machineId) : undefined),
     [machines, selectedAgent]
