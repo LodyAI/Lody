@@ -866,6 +866,18 @@ pub trait ApplicationService: Send + Sync {
             error: Some("managed runtime artifacts unavailable".to_string()),
         })
     }
+    /// Workspace RPCs are restricted to approved builtin launch settings.
+    fn cloud_provider_check(
+        &self,
+        _workspace: &WorkspaceId,
+        _method: &str,
+        _params: &Value,
+        _host: &std::collections::BTreeMap<String, String>,
+        _binary: &(dyn Fn(AcpBinaryProgress) + Send + Sync),
+        _auth: &(dyn Fn(AcpAuthenticationProgress) + Send + Sync),
+    ) -> PortResult<Value> {
+        Err(PortError::capability_unavailable("cloudProviderCheck"))
+    }
     fn refresh_acp_capabilities(
         &self,
         _caller: &VerifiedPrincipal,

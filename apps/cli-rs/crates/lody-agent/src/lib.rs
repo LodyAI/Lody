@@ -238,6 +238,9 @@ impl ManagedArtifactInstaller {
 }
 
 impl ArtifactRegistryPort for ManagedArtifactInstaller {
+    fn is_builtin(&self, agent: &str) -> bool {
+        launch::builtin::find_builtin_spec(agent).is_some()
+    }
     fn source(&self) -> &ManagedArtifactSource {
         &self.source
     }

@@ -1,3 +1,5 @@
+mod agent_rpc;
+mod provider;
 use crate::cloud_config::{CloudEnvConfig, CloudSessionConfig};
 use crate::cloud_link::{
     SecretString, StreamBackoff, TokenSnapshot, WorkspaceCloudLink, WorkspaceTokenRefresher,
@@ -1131,6 +1133,15 @@ impl CloudCoordinator {
         ))
     }
 
+    async fn machine_resources(&self) -> Option<Value> {
+        let sampler = self.ctx.machine_monitor_sampler.clone()?;
+        let dir = self.ctx.data_dir.clone();
+        tokio::task::spawn_blocking(move || sampler.resources(&dir))
+            .await
+            .ok()
+            .flatten()
+    }
+
     async fn post_machine_presence(&self, link: &WorkspaceCloudLink) {
         let Ok(snap) = link.auth.current_or_proactive_refresh(self).await else {
             return;
@@ -1138,10 +1149,12 @@ impl CloudCoordinator {
         let workspace_id = link.workspace_id.as_str();
         let presence_url = presence_stream_url(&snap.gateway_base_url, workspace_id);
         let now_ms = self.ctx.clock.now_epoch_ms().as_u64();
-        if let Ok(Some(b64)) = self.ctx.sync_port.encode_local_machine_presence(
+        let resources = self.machine_resources().await;
+        if let Ok(Some(b64)) = self.ctx.sync_port.encode_cloud_machine_presence(
             &self.ctx.machine_id,
             &self.presence_instance_id,
             now_ms,
+            resources.as_ref().and_then(|v| v.get("r")),
         ) && let Ok(raw) = STANDARD.decode(&b64)
             && self
                 .post_with_auth_retry(link, &presence_url, raw)
@@ -1534,6 +1547,7 @@ impl CloudCoordinator {
             .spawn_workspace_sse(Arc::clone(&link), refresher);
         self.post_machine_presence(&link).await;
         self.spawn_presence_tasks(Arc::clone(&link));
+        self.spawn_agent_rpc(Arc::clone(&link));
         self.ensure_machine_sessions_synced(workspace_id).await;
         Ok(true)
     }

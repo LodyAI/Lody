@@ -28,6 +28,7 @@ impl HostMachineMonitorSampler {
     ) -> Self {
         let instance_id = ids.next_prefixed("lody-mm");
         let mut sys = System::new();
+        sys.refresh_cpu_usage();
         let pid = Pid::from_u32(std::process::id());
         sys.refresh_memory_specifics(MemoryRefreshKind::nothing().with_ram());
         sys.refresh_processes_specifics(
@@ -64,6 +65,39 @@ fn logical_cpu_cores() -> u32 {
 }
 
 impl MachineMonitorSampler for HostMachineMonitorSampler {
+    fn resources(&self, data_dir: &std::path::Path) -> Option<serde_json::Value> {
+        use serde_json::json;
+        let mut guard = self.inner.lock();
+        let sys = &mut guard.sys;
+        sys.refresh_memory_specifics(MemoryRefreshKind::nothing().with_ram());
+        sys.refresh_cpu_usage();
+        let total = sys.total_memory();
+        if total == 0 {
+            return None;
+        }
+        let free = sys.available_memory().min(total);
+        let cpu = f64::from(sys.global_cpu_usage()).clamp(0., 100.);
+        let cores = logical_cpu_cores();
+        drop(guard);
+        let gib = |bytes: u64| bytes as f64 / 1073741824.;
+        let tenths = |bytes| (gib(bytes) * 10.).round() as u64;
+        let mut result = json!({"r":{"cc":cores,"cp":(cpu*f64::from(cores)).round() as u64,"mt":tenths(total).max(1),"mu":tenths(total-free)},
+            "resources":{"totalMemoryGB":gib(total),"usedMemoryGB":gib(total-free),"freeMemoryGB":gib(free),"totalCpus":cores,"cpuUsagePercent":cpu}});
+        let disks = sysinfo::Disks::new_with_refreshed_list();
+        if let Some(d) = disks
+            .iter()
+            .filter(|d| data_dir.starts_with(d.mount_point()) && d.total_space() > 0)
+            .max_by_key(|d| d.mount_point().components().count())
+        {
+            let total = d.total_space();
+            let free = d.available_space().min(total);
+            result["r"]["dt"] = json!(tenths(total));
+            result["r"]["df"] = json!(tenths(free));
+            result["disk"] = json!({"totalGB":gib(total),"freeGB":gib(free),"usedPercent":100.*(total-free) as f64/total as f64});
+        }
+        Some(result)
+    }
+
     fn sample(&self) -> PortResult<MachineMonitorSnapshot> {
         let sampled_at_ms = self.clock.now_epoch_ms().as_u64();
         let cpu_cores_count = logical_cpu_cores();

@@ -687,6 +687,8 @@ async fn cloud_bridge_presence_stays_online_past_initial_token_ttl_and_revokes_o
 
     let handle = bridge
         .start(RemoteSyncContext {
+            provider_check: None,
+            data_dir: Default::default(),
             machine_id: "m_cloud_1".to_string(),
             default_machine_name: "TestMac".to_string(),
             os: "macos".to_string(),
@@ -1409,6 +1411,8 @@ async fn cloud_bridge_retries_bootstrap_preserves_sse_offset_on_import_error_and
 
     let handle = bridge
         .start(RemoteSyncContext {
+            provider_check: None,
+            data_dir: Default::default(),
             machine_id: "m_h_1".to_string(),
             default_machine_name: "HarnessMac".to_string(),
             os: "macos".to_string(),

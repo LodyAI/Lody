@@ -1,0 +1,284 @@
+use super::{CloudCoordinator, DataPlaneRoom, WorkspaceCloudLink, WorkspaceId};
+use crate::loro_streams::durable_stream_url;
+use lody_core::e2ee::rpc_secret::{
+    RpcSecretRecipientV2, machine_acp_authentication_input_secret_context,
+    machine_acp_authorization_code_secret_context,
+};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Weak},
+};
+use tokio::sync::{Semaphore, mpsc};
+
+const AUTH: &str = "machine/acp-authenticate";
+struct Login {
+    local_id: String,
+    recipient: RpcSecretRecipientV2,
+}
+
+/// Per workspace. Only live, locally allocated login IDs can receive follow-up input.
+#[derive(Default)]
+pub(super) struct Logins(BTreeMap<String, Weak<Login>>);
+impl Logins {
+    fn prepare(
+        &mut self,
+        p: &mut Value,
+        ws: &str,
+        mid: &str,
+        local_id: String,
+    ) -> Option<Arc<Login>> {
+        self.0.retain(|_, v| v.strong_count() > 0);
+        if p.get("authorizationCode").is_some() || p.get("authenticationInput").is_some() {
+            return None;
+        }
+        let valid = |s: &&str| !s.trim().is_empty() && s.len() <= 1024 && !s.contains('\0');
+        let id = p["requestId"].as_str().filter(valid)?.to_owned();
+        if p["action"] == "start" {
+            if p["rpcSecretVersion"] != 2 || self.0.contains_key(&id) {
+                return None;
+            }
+            let login = Arc::new(Login {
+                local_id,
+                recipient: RpcSecretRecipientV2::generate().ok()?,
+            });
+            self.0.insert(id, Arc::downgrade(&login));
+            p["requestId"] = json!(login.local_id);
+            return Some(login);
+        }
+        let target = p["authenticationRequestId"]
+            .as_str()
+            .filter(valid)?
+            .to_owned();
+        let login = self.0.get(&target)?.upgrade()?;
+        match p["action"].as_str()? {
+            "cancel" => {}
+            "submit-input" | "submit-code" => {
+                let (field, context, max) = if p["action"] == "submit-code" {
+                    (
+                        "authorizationCode",
+                        machine_acp_authorization_code_secret_context(ws, mid, &target),
+                        4096,
+                    )
+                } else {
+                    let interaction = p["interactionId"].as_str().filter(valid)?;
+                    (
+                        "authenticationInput",
+                        machine_acp_authentication_input_secret_context(
+                            ws,
+                            mid,
+                            &target,
+                            interaction,
+                        ),
+                        65536,
+                    )
+                };
+                let envelope = serde_json::from_value(p[format!("{field}Envelope")].take()).ok()?;
+                let text = login.recipient.decrypt(&envelope, &context).ok()?;
+                if text.trim().is_empty() || text.len() > max {
+                    return None;
+                }
+                p[field] = Value::String(text);
+            }
+            _ => return None,
+        }
+        p["authenticationRequestId"] = json!(login.local_id);
+        Some(login)
+    }
+}
+
+impl CloudCoordinator {
+    async fn send_provider_result(
+        self: &Arc<Self>,
+        link: &WorkspaceCloudLink,
+        reply: &str,
+        body: &Value,
+    ) {
+        let Ok(current) = link.auth.current_or_proactive_refresh(self.as_ref()).await else {
+            return;
+        };
+        let target = durable_stream_url(&current.gateway_base_url, reply);
+        if !self
+            .convex
+            .http_client()
+            .post(target)
+            .bearer_auth(current.token.expose_secret())
+            .json(body)
+            .send()
+            .await
+            .is_ok_and(|r| r.status().is_success())
+        {
+            lody_telemetry::tracing::warn!(
+                op = "cloud_provider.reply",
+                "Provider response unavailable"
+            );
+        }
+    }
+
+    pub(super) fn start_provider(
+        self: &Arc<Self>,
+        link: &Arc<WorkspaceCloudLink>,
+        slots: &Arc<Semaphore>,
+        logins: &mut Logins,
+        req: &Value,
+        mut response: Value,
+    ) -> Result<(), &'static str> {
+        let method = req["method"].as_str().ok_or("Missing method")?.to_owned();
+        let mut params = req["params"].clone();
+        let is_auth = method == AUTH;
+        let followup = is_auth && params["action"] != "start";
+        let permit = if followup {
+            None
+        } else {
+            Some(
+                Arc::clone(slots)
+                    .try_acquire_owned()
+                    .map_err(|_| "Provider checks are busy. Try again shortly.")?,
+            )
+        };
+        let check = self
+            .ctx
+            .provider_check
+            .clone()
+            .ok_or("Provider service unavailable")?;
+        let request_id = params["requestId"].clone();
+        let login = if is_auth {
+            Some(
+                logins
+                    .prepare(
+                        &mut params,
+                        &link.workspace_id,
+                        &self.ctx.machine_id,
+                        self.ctx.ids.next_uuid(),
+                    )
+                    .ok_or("The login expired or the encrypted request is invalid.")?,
+            )
+        } else {
+            None
+        };
+        let reply = req["replyTo"]
+            .as_str()
+            .ok_or("Missing reply stream")?
+            .to_owned();
+        let owner = Arc::clone(self);
+        let provider_link = Arc::clone(link);
+        let task = async move {
+            let ws = &provider_link.workspace_id;
+            let workspace = WorkspaceId(ws.clone());
+            let (tx, mut rx) = mpsc::channel::<Value>(32);
+            let work = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                check(&workspace, &method, &params, &|event| {
+                    if event["status"] == "downloading" {
+                        let _ = tx.try_send(event);
+                    } else {
+                        let _ = tx.blocking_send(event);
+                    }
+                })
+            });
+            while let Some(mut event) = rx.recv().await {
+                if let Some(active) = &login {
+                    event["requestId"] = request_id.clone();
+                    let key = active.recipient.public_key();
+                    if event["status"] == "authorization" && event.get("interactionId").is_some() {
+                        event["requiresAuthorizationConsent"] = json!(true);
+                    }
+                    if event["acceptsAuthorizationCode"] == true {
+                        event["authorizationCodePublicKey"] = json!(key)
+                    }
+                    if matches!(
+                        event["status"].as_str(),
+                        Some("auth-methods" | "input-required")
+                    ) || event["requiresAuthorizationConsent"] == true
+                    {
+                        event["authenticationInputPublicKey"] = json!(key)
+                    }
+                }
+                response["result"] = event;
+                owner
+                    .send_provider_result(&provider_link, &reply, &response)
+                    .await;
+            }
+            if let Ok(Ok(mut result)) = work.await {
+                if is_auth {
+                    result["requestId"] = request_id
+                }
+                let publish = result["type"] == "machine/acp-capabilities-refresh_response"
+                    || result["capabilitiesRefreshed"] == true;
+                response["result"] = result;
+                if publish {
+                    let room = DataPlaneRoom::FlockDoc {
+                        flock_doc_id: format!("{ws}:mf:{}", owner.ctx.machine_id),
+                    };
+                    owner
+                        .ctx
+                        .local_push_sink
+                        .notify_room_updated(ws, room.clone());
+                    owner.push_room_delta(ws, room).await;
+                }
+            } else {
+                response
+                    .as_object_mut()
+                    .expect("RPC response")
+                    .remove("result");
+                response["error"] = json!({"code":"request_failed","message":"Could not run the built-in provider. Check the saved configuration, runtime and sign-in method."});
+            }
+            owner
+                .send_provider_result(&provider_link, &reply, &response)
+                .await;
+        };
+        link.spawn(task);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lody_core::e2ee::rpc_secret::encrypt_rpc_secret_v2;
+
+    #[test]
+    fn login_input_is_bound_to_live_interaction_and_machine() {
+        let mut logins = Logins::default();
+        let mut start = json!({"requestId":"client","rpcSecretVersion":2,"action":"start"});
+        let active = logins
+            .prepare(&mut start, "ws", "machine", "local".into())
+            .unwrap();
+        assert_eq!(start["requestId"], "local");
+        let context = machine_acp_authentication_input_secret_context(
+            "ws",
+            "machine",
+            "client",
+            "interaction",
+        );
+        let envelope =
+            encrypt_rpc_secret_v2(active.recipient.public_key(), "synthetic", &context).unwrap();
+        let input = json!({"requestId":"reply","action":"submit-input","authenticationRequestId":"client","interactionId":"interaction","authenticationInputEnvelope":envelope});
+        let mut spoof = input.clone();
+        spoof["authenticationInput"] = json!("plaintext");
+        assert!(
+            logins
+                .prepare(&mut spoof, "ws", "machine", String::new())
+                .is_none()
+        );
+        assert!(
+            logins
+                .prepare(&mut input.clone(), "ws", "other", String::new())
+                .is_none()
+        );
+        let mut actual = input.clone();
+        assert!(
+            logins
+                .prepare(&mut actual, "ws", "machine", String::new())
+                .is_some()
+        );
+        assert_eq!(actual["authenticationInput"], "synthetic");
+        assert_eq!(actual["authenticationRequestId"], "local");
+        drop(active);
+        assert!(
+            logins
+                .prepare(&mut input.clone(), "ws", "machine", String::new())
+                .is_none()
+        );
+    }
+}

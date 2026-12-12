@@ -48,6 +48,7 @@ struct ActiveAuthHandle {
     agent_type: String,
     cancelled: AtomicBool,
     stdin: Mutex<Option<ChildStdin>>,
+    accepts_code: AtomicBool,
     interaction: Mutex<Option<PendingInteraction>>,
     interaction_cv: Condvar,
 }
@@ -58,6 +59,7 @@ impl ActiveAuthHandle {
             agent_type,
             cancelled: AtomicBool::new(false),
             stdin: Mutex::new(None),
+            accepts_code: AtomicBool::new(false),
             interaction: Mutex::new(None),
             interaction_cv: Condvar::new(),
         })
@@ -78,6 +80,10 @@ impl ActiveAuthHandle {
 
     fn submit_code(&self, code: &str) -> bool {
         if let Some(stdin) = self.stdin.lock().expect("auth stdin lock").as_mut() {
+            if code.contains(['\r', '\n', '\0']) || !self.accepts_code.swap(false, Ordering::SeqCst)
+            {
+                return false;
+            }
             let line = format!("{code}\n");
             if stdin
                 .write_all(line.as_bytes())
@@ -222,14 +228,20 @@ fn schema_to_authentication_form(schema: &Value) -> Option<Value> {
                     .collect()
             })
             .unwrap_or_default();
-        let is_secret = matches!(
-            prop.get("format").and_then(Value::as_str),
-            Some("password" | "secret")
-        ) || prop.get("writeOnly").and_then(Value::as_bool) == Some(true);
-        let field_type = if !enum_vals.is_empty() {
-            "select"
-        } else if is_secret {
+        let meta = &prop["_meta"];
+        let is_secret = meta["secret"] == true
+            || meta["sensitive"] == true
+            || meta[crate::extensions::lody_meta_keys::ELICITATION]["secret"] == true
+            || meta["lody"]["elicitation"]["secret"] == true
+            || matches!(
+                prop.get("format").and_then(Value::as_str),
+                Some("password" | "secret")
+            )
+            || prop.get("writeOnly").and_then(Value::as_bool) == Some(true);
+        let field_type = if is_secret {
             "secret"
+        } else if !enum_vals.is_empty() {
+            "select"
         } else {
             "text"
         };
@@ -329,16 +341,67 @@ fn is_allowed_auth_url(url: &str) -> bool {
     (lower.starts_with("https://") || lower.starts_with("http://")) && url.len() <= 8192
 }
 
-fn extract_auth_url_from_line(line: &str) -> Option<String> {
-    for token in line.split_whitespace() {
-        let cleaned = token.trim_matches(|c: char| {
-            matches!(
-                c,
-                '(' | ')' | '[' | ']' | '<' | '>' | '"' | '\'' | ',' | '.'
-            )
-        });
-        if is_allowed_auth_url(cleaned) {
-            return Some(cleaned.to_string());
+// Built-in CLIs print colored URLs and device codes on separate lines.
+fn plain_terminal_text(line: &str) -> String {
+    let mut chars = line.chars().peekable();
+    let mut out = String::new();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            match chars.next() {
+                Some('[') => {
+                    for x in chars.by_ref() {
+                        if ('@'..='~').contains(&x) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    while let Some(x) = chars.next() {
+                        if x == '\x07' || (x == '\x1b' && chars.next_if_eq(&'\\').is_some()) {
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        } else if !c.is_control() || c.is_whitespace() {
+            out.push(c)
+        }
+    }
+    out
+}
+
+fn extract_auth_url_from_line(agent: &str, line: &str) -> Option<String> {
+    for (i, _) in line.match_indices("https://") {
+        let raw = line[i..]
+            .split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>'))
+            .next()?
+            .trim_end_matches([')', ',', '.', ';']);
+        let Ok(url) = reqwest::Url::parse(raw) else {
+            continue;
+        };
+        if raw.len() > 8192 || !url.username().is_empty() || url.password().is_some() {
+            continue;
+        }
+        let host = url.host_str().unwrap_or_default();
+        let domain = |name: &str| host == name || host.ends_with(&format!(".{name}"));
+        let path = url.path();
+        let ok = match agent {
+            "codex" => {
+                host == "auth.openai.com"
+                    && (path.starts_with("/codex/device") || path.starts_with("/oauth/authorize"))
+            }
+            "claude" => (domain("claude.ai") || domain("claude.com")) && path.contains("/oauth/"),
+            "antigravity" => host == "accounts.google.com" && path == "/o/oauth2/auth",
+            "grok" => {
+                domain("accounts.x.ai")
+                    && (path.starts_with("/oauth2/device") || path.starts_with("/device"))
+            }
+            "kimi" => domain("kimi.com") && path.starts_with("/code/authorize_device"),
+            _ => false,
+        };
+        if ok {
+            return Some(url.to_string());
         }
     }
     None
@@ -369,23 +432,17 @@ pub(crate) fn extract_user_code_from_url_or_message(
 }
 
 fn extract_user_code_from_line(line: &str) -> Option<String> {
-    let lower = line.to_ascii_lowercase();
-    if !(lower.contains("code") || lower.contains("enter")) {
-        return None;
-    }
-    for token in line.split_whitespace() {
-        let cleaned = token.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-');
-        if cleaned.len() >= 6
-            && cleaned.len() <= 16
-            && cleaned.contains('-')
-            && cleaned
-                .chars()
-                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '-')
-        {
-            return Some(cleaned.to_string());
-        }
-    }
-    None
+    line.split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
+        .find(|s| {
+            s.split_once('-').is_some_and(|(a, b)| {
+                a.len() == 4
+                    && (4..=8).contains(&b.len())
+                    && a.bytes()
+                        .chain(b.bytes())
+                        .all(|x| x.is_ascii_uppercase() || x.is_ascii_digit())
+            })
+        })
+        .map(str::to_owned)
 }
 
 fn is_agent_auth_method(method: &AcpAuthMethodSummary) -> bool {
@@ -529,15 +586,23 @@ impl AcpAuthCoordinator {
                     ));
                 };
                 let handle = ActiveAuthHandle::new(cfg.agent_type.clone());
-                self.active
-                    .lock()
-                    .expect("auth map lock")
-                    .insert(request.request_id.clone(), Arc::clone(&handle));
+                {
+                    let mut active = self.active.lock().expect("auth map lock");
+                    if active.contains_key(&request.request_id)
+                        || active.values().any(|v| v.agent_type == cfg.agent_type)
+                    {
+                        return Err(PortError::new(
+                            PortErrorKind::Conflict,
+                            "Sign-in is already running for this provider",
+                        ));
+                    }
+                    active.insert(request.request_id.clone(), Arc::clone(&handle));
+                }
 
                 lody_telemetry::tracing::info!(
                     agent_type = %cfg.agent_type,
                     request_id = %request.request_id,
-                    method_id = ?method_id,
+                    explicit_method = method_id.is_some(),
                     "starting acp authentication"
                 );
                 let result = self.run_start(
@@ -566,7 +631,6 @@ impl AcpAuthCoordinator {
                             agent_type = %cfg.agent_type,
                             request_id = %request.request_id,
                             disposition = %outcome.disposition,
-                            error = ?outcome.error,
                             "acp authentication did not succeed"
                         );
                     }
@@ -574,7 +638,7 @@ impl AcpAuthCoordinator {
                         lody_telemetry::tracing::warn!(
                             agent_type = %cfg.agent_type,
                             request_id = %request.request_id,
-                            error = %err,
+                            error_kind = ?err.port_kind(),
                             "acp authentication failed"
                         );
                     }
@@ -687,7 +751,7 @@ fn spawn_auth_line_reader<R: Read + Send + 'static>(
     })
 }
 
-fn wait_auth_child_exit_bounded(
+pub(crate) fn wait_auth_child_exit_bounded(
     child: &mut std::process::Child,
     timeout: Duration,
 ) -> Result<Option<std::process::ExitStatus>, AcpFailure> {
@@ -722,7 +786,9 @@ fn run_builtin_cli_auth(
     on_progress: &(dyn Fn(AcpAuthenticationProgress) + Send + Sync),
 ) -> Result<AcpAuthenticateOutcome, AcpFailure> {
     let mut cmd = Command::new(&launch.command);
-    cmd.args(&launch.args)
+    cmd.env("NO_COLOR", "1")
+        .env_remove("FORCE_COLOR")
+        .args(&launch.args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -764,20 +830,30 @@ fn run_builtin_cli_auth(
     let mut last_url: Option<String> = None;
     let mut last_code: Option<String> = None;
     let mut handle_line = |line: &str| {
-        if let Some(url) = extract_auth_url_from_line(line) {
-            last_url = Some(url.clone());
+        let line = plain_terminal_text(line);
+        let accepts = matches!(agent_type, "claude" | "antigravity");
+        let url = extract_auth_url_from_line(agent_type, &line);
+        let code = if accepts {
+            None
+        } else {
+            extract_user_code_from_url_or_message(url.as_deref().unwrap_or_default(), Some(&line))
+        };
+        if url.is_none() && code.is_none() {
+            return;
+        }
+        if let Some(url) = url {
+            last_url = Some(url)
+        }
+        if let Some(code) = code {
+            last_code = Some(code)
+        }
+        if let Some(url) = &last_url {
             let mut ev = base_progress(request_id, agent_type, "authorization");
-            ev.authorization_url = Some(url);
+            ev.authorization_url = Some(url.clone());
             ev.user_code = last_code.clone();
+            handle.accepts_code.store(accepts, Ordering::SeqCst);
+            ev.accepts_authorization_code = accepts.then_some(true);
             on_progress(ev);
-        } else if let Some(code) = extract_user_code_from_line(line) {
-            last_code = Some(code.clone());
-            if let Some(url) = &last_url {
-                let mut ev = base_progress(request_id, agent_type, "authorization");
-                ev.authorization_url = Some(url.clone());
-                ev.user_code = Some(code);
-                on_progress(ev);
-            }
         }
     };
 
@@ -1263,6 +1339,43 @@ fn run_protocol_auth(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_secret_fields_never_publish_defaults_or_options() {
+        for meta in [
+            json!({"secret":true}),
+            json!({"sensitive":true}),
+            json!({"lody":{"elicitation":{"version":1,"secret":true}}}),
+            json!({"ai.lody/elicitation":{"version":1,"secret":true}}),
+        ] {
+            let form = schema_to_authentication_form(&json!({"properties":{
+                "apiKey":{"type":"string","_meta":meta,"default":"synthetic","enum":["synthetic"]}
+            }}))
+            .unwrap();
+            assert_eq!(form["fields"][0]["type"], "secret");
+            assert!(!form.to_string().contains("synthetic"));
+        }
+    }
+
+    #[test]
+    fn codex_device_signin_accepts_colored_prompts_but_not_untrusted_links() {
+        let line = plain_terminal_text("Visit \x1b[36mhttps://auth.openai.com/codex/device\x1b[0m");
+        assert_eq!(
+            extract_auth_url_from_line("codex", &line).as_deref(),
+            Some("https://auth.openai.com/codex/device")
+        );
+        assert_eq!(
+            extract_user_code_from_line(&plain_terminal_text("\x1b[1mAB12-CD345\x1b[0m"))
+                .as_deref(),
+            Some("AB12-CD345")
+        );
+        assert!(
+            extract_auth_url_from_line("codex", "https://auth.openai.com.example.org/codex/device")
+                .is_none()
+        );
+        assert!(extract_auth_url_from_line("codex", "https://auth.openai.com/docs").is_none());
+        assert!(extract_user_code_from_line("session-id-EXAMPLE").is_none());
+    }
 
     #[cfg(unix)]
     #[test]

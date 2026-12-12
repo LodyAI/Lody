@@ -5,6 +5,7 @@ mod acp_helpers;
 pub mod actor;
 mod attachments;
 pub mod automation_runner;
+mod cloud_provider;
 pub mod e2ee_gateway;
 mod finalize_runner;
 pub mod github_poller;
@@ -2473,11 +2474,29 @@ impl DaemonRuntime {
         on_progress: &(dyn Fn(AcpBinaryProgress) + Send + Sync),
     ) -> PortResult<AcpCapabilityRefreshOutcome> {
         let cfg = self.resolve_agent_config(&request.workspace_id, &request.config_id)?;
+        self.probe_config(request, on_progress, cfg, None)
+    }
+
+    fn probe_config(
+        &self,
+        request: &AcpCapabilityRefreshRequest,
+        on_progress: &(dyn Fn(AcpBinaryProgress) + Send + Sync),
+        cfg: AgentConfigRecord,
+        saved: Option<AgentConfigRecord>,
+    ) -> PortResult<AcpCapabilityRefreshOutcome> {
         let outcome = self.deps.artifacts.probe_acp_capabilities(
             &cfg,
             request.read_model_options,
             on_progress,
         )?;
+        if let Some(saved) = saved
+            && self.resolve_agent_config(&request.workspace_id, &request.config_id)? != saved
+        {
+            return Err(PortError::new(
+                PortErrorKind::Conflict,
+                "Provider changed during verification",
+            ));
+        }
         if let Some(dp) = &self.data_plane {
             if outcome.success {
                 let entry = build_acp_capability_cache_entry(
@@ -2617,6 +2636,18 @@ impl ApplicationService for DaemonRuntime {
         self.deps
             .artifacts
             .acp_binary_install(agent_type, on_progress)
+    }
+
+    fn cloud_provider_check(
+        &self,
+        ws: &WorkspaceId,
+        method: &str,
+        params: &Value,
+        host: &BTreeMap<String, String>,
+        binary: &(dyn Fn(AcpBinaryProgress) + Send + Sync),
+        auth: &(dyn Fn(AcpAuthenticationProgress) + Send + Sync),
+    ) -> PortResult<Value> {
+        self.provider_rpc(ws, method, params, host, binary, auth)
     }
 
     fn refresh_acp_capabilities(

@@ -2387,7 +2387,7 @@ dependencies = [
 
 [[package]]
 name = "lody"
-version = "0.1.0"
+version = "0.121.0"
 dependencies = [
  "lody-agent",
  "lody-app",
