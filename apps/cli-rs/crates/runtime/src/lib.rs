@@ -1301,9 +1301,20 @@ impl DaemonRuntime {
                 if let Some(handle) = self.session_handle(&workspace_id, &session_id) {
                     handle.reply_permission(decision).await?;
                 } else if let Some(runner) = &self.loro_runner {
-                    runner
+                    if !runner
                         .reply_permission(&workspace_id, &session_id.0, &decision)
-                        .await;
+                        .await
+                    {
+                        return Err(PortError::new(
+                            PortErrorKind::Conflict,
+                            "permission request is no longer pending or could not be delivered",
+                        ));
+                    }
+                } else {
+                    return Err(PortError::new(
+                        PortErrorKind::NotFound,
+                        "session not active",
+                    ));
                 }
                 Ok(AppResponse::PermissionReplied {
                     session_id,
