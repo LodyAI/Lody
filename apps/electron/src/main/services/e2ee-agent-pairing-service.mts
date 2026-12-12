@@ -212,7 +212,8 @@ export function makeDesktopAgentPairing(ports: DesktopAgentPairingPorts) {
       const status = yield* cloud.client.machineInspect({
         workspaceId,
         pairingSessionId,
-        credential: access.credential
+        credential: access.credential,
+        includeDetails: true
       })
       if (status.pairingSessionId !== pairingSessionId)
         return yield* Effect.fail(new Error('e2ee_conflict'))

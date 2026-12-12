@@ -93,7 +93,9 @@ export async function pairMachineWithOffer(encodedOffer: string): Promise<number
             `Workspace: ${offer.workspaceId}\nSummary: ${value.summary}\nKey protection: ${value.protection}`
           );
         }
-        const location = [value.location?.city, value.location?.country].filter(Boolean).join(', ');
+        const location = [value.location?.city, value.location?.region, value.location?.country]
+          .filter((part, index, parts) => part && parts.indexOf(part) === index)
+          .join(', ');
         if (location && location !== shownLocation) {
           shownLocation = location;
           console.log(`Location (estimated; VPN may differ): ${location}`);
