@@ -3,7 +3,7 @@
 import { useState, useCallback, useMemo } from 'react';
 import { Check, ChevronDown, ExternalLink, SendHorizontal } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
-import type { CommentReferencePayload } from '@lody/shared';
+import type { CommentReferencePayload, GitHostKind } from '@lody/shared';
 import { useTranslation } from 'react-i18next';
 
 import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
@@ -15,6 +15,7 @@ import { Badge } from '@lody/ui/badge';
 import { Button } from '@lody/ui/button';
 import { Textarea } from '@lody/ui/textarea';
 import { withClassName } from '@/lib/stylex';
+import { getGitHostPresentation } from '@/lib/git-host-presentation';
 import type { GitHubReviewThread, GitHubReviewComment } from './session-comment-types';
 import { SessionCommentMarkdown } from './session-comment-markdown';
 import { useSendToChatState } from '@/components/chat/comment-reference-state';
@@ -266,10 +267,12 @@ export function threadHunkExcerpt(thread: GitHubReviewThread): string[] {
 
 interface GitHubCommentItemProps {
   comment: GitHubReviewComment;
+  provider?: GitHostKind;
 }
 
-export function GitHubCommentItem({ comment }: GitHubCommentItemProps) {
+export function GitHubCommentItem({ comment, provider = 'github' }: GitHubCommentItemProps) {
   const { t } = useTranslation();
+  const presentation = getGitHostPresentation(provider);
   const login = comment.user?.login ?? 'ghost';
   const avatarUrl = comment.user?.avatarUrl;
 
@@ -289,7 +292,10 @@ export function GitHubCommentItem({ comment }: GitHubCommentItemProps) {
             href={comment.htmlUrl}
             target="_blank"
             rel="noopener noreferrer"
-            aria-label={t('sessions.prTab.openOnGitHub', 'Open on GitHub')}
+            aria-label={t(
+              presentation.openExternalLabelKey,
+              presentation.openExternalLabelFallback
+            )}
             {...stylex.props(styles.commentLink)}
           >
             <ExternalLink {...stylex.props(styles.glyph)} />
@@ -316,6 +322,8 @@ interface GitHubCommentThreadProps {
    */
   showAnchor?: boolean;
   onReply?: (input: { githubCommentId: number; body: string }) => void | Promise<void>;
+  onResolve?: (resolved: boolean) => void | Promise<void>;
+  provider?: GitHostKind;
   onSendToChat?: (reference: CommentReferencePayload) => boolean | void;
   commentReferenceKeys?: readonly string[];
   className?: string;
@@ -330,6 +338,8 @@ export function GitHubCommentThread({
   surface = 'card',
   showAnchor = false,
   onReply,
+  onResolve,
+  provider = 'github',
   onSendToChat,
   commentReferenceKeys,
   className,
@@ -338,7 +348,8 @@ export function GitHubCommentThread({
   const [isReplying, setIsReplying] = useState(false);
   const [replyBody, setReplyBody] = useState('');
   const [isSubmittingReply, setIsSubmittingReply] = useState(false);
-  const [isCollapsed, setIsCollapsed] = useState(thread.outdated);
+  const [isTogglingResolve, setIsTogglingResolve] = useState(false);
+  const [isCollapsed, setIsCollapsed] = useState(thread.outdated || thread.resolved === true);
   const commentCount = thread.comments.length;
   const firstComment = thread.comments[0];
   const excerpt = useMemo(
@@ -401,6 +412,16 @@ export function GitHubCommentThread({
     [handleSubmitReply, isSubmittingReply]
   );
 
+  const handleToggleResolve = useCallback(async () => {
+    if (!onResolve || isTogglingResolve) return;
+    setIsTogglingResolve(true);
+    try {
+      await onResolve(!thread.resolved);
+    } finally {
+      setIsTogglingResolve(false);
+    }
+  }, [isTogglingResolve, onResolve, thread.resolved]);
+
   const countLabel =
     commentCount === 1
       ? t('comments.countOne', '1 comment')
@@ -439,12 +460,26 @@ export function GitHubCommentThread({
             <span {...stylex.props(styles.count)}>{countLabel}</span>
           )}
           {thread.outdated && <Badge>{t('comments.outdated', 'Outdated')}</Badge>}
+          {thread.resolved && <Badge>{t('comments.resolved', 'Resolved')}</Badge>}
           {isCollapsed && firstComment && (
             <span {...stylex.props(styles.preview)}>
               {firstComment.user?.login ?? 'ghost'}: {firstComment.body}
             </span>
           )}
         </button>
+        {onResolve && thread.resolvable && (
+          <Button
+            type="button"
+            variant="ghost"
+            size="mini"
+            disabled={isTogglingResolve}
+            onClick={() => void handleToggleResolve()}
+          >
+            {thread.resolved
+              ? t('comments.unresolve', 'Unresolve')
+              : t('comments.resolve', 'Resolve')}
+          </Button>
+        )}
         {onSendToChat && (
           <Button
             type="button"
@@ -486,7 +521,7 @@ export function GitHubCommentThread({
 
           <div {...stylex.props(styles.comments)}>
             {thread.comments.map((comment) => (
-              <GitHubCommentItem key={comment.id} comment={comment} />
+              <GitHubCommentItem key={comment.id} comment={comment} provider={provider} />
             ))}
           </div>
 
@@ -497,7 +532,11 @@ export function GitHubCommentThread({
                   value={replyBody}
                   onChange={(e) => setReplyBody(e.target.value)}
                   onKeyDown={handleReplyKeyDown}
-                  placeholder={t('comments.replyOnGitHub', 'Reply (will be posted to GitHub)...')}
+                  placeholder={
+                    provider === 'gitlab'
+                      ? t('comments.replyOnGitLab', 'Reply (will be posted to GitLab)...')
+                      : t('comments.replyOnGitHub', 'Reply (will be posted to GitHub)...')
+                  }
                   rows={2}
                   resize="none"
                   disabled={isSubmittingReply}
@@ -525,7 +564,9 @@ export function GitHubCommentThread({
                     disabled={!replyBody.trim() || isSubmittingReply}
                     onClick={() => void handleSubmitReply()}
                   >
-                    {t('comments.replyToGitHub', 'Reply on GitHub')}
+                    {provider === 'gitlab'
+                      ? t('comments.replyToGitLab', 'Reply on GitLab')
+                      : t('comments.replyToGitHub', 'Reply on GitHub')}
                   </Button>
                 </div>
               </div>

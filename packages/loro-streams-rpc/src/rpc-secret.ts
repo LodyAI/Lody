@@ -1,28 +1,17 @@
 import {
-  AnyRpcSecretEnvelopeSchema,
-  AnyRpcSecretPublicKeySchema,
-  RPC_SECRET_ALGORITHM,
   RPC_SECRET_ENVELOPE_V2_TYPE,
   RPC_SECRET_PUBLIC_KEY_V2_TYPE,
   RPC_SECRET_V2_ALGORITHM,
-  RpcSecretEcPublicJwkSchema,
-  RpcSecretEnvelopeSchema,
-  RpcSecretPublicKeySchema,
+  RpcSecretEnvelopeV2Schema,
   RpcSecretPublicKeyV2Schema,
   machineSupportsRpcSecretV2,
-  type AnyRpcSecretEnvelope,
-  type AnyRpcSecretPublicKey,
   type MachineProtocolCapabilities,
-  type RpcSecretEcPublicJwk,
-  type RpcSecretPublicKey,
+  type RpcSecretEnvelopeV2,
   type RpcSecretPublicKeyV2,
-  type RpcSecretVersion,
 } from '@lody/shared';
 import type { XWingSealedBoxPort } from '@lody/shared/session-share-delivery';
 import { Result } from 'effect';
 import type { z } from 'zod';
-
-const RPC_SECRET_AAD_LABEL = 'lody-machine-rpc-secret-v1';
 
 const getCryptoOrThrow = (): Crypto => {
   const crypto = globalThis.crypto;
@@ -30,12 +19,6 @@ const getCryptoOrThrow = (): Crypto => {
     throw new Error('WebCrypto is required for secret-safe Machine RPC input.');
   }
   return crypto;
-};
-
-const copyToArrayBuffer = (bytes: Uint8Array): ArrayBuffer => {
-  const buffer = new ArrayBuffer(bytes.byteLength);
-  new Uint8Array(buffer).set(bytes);
-  return buffer;
 };
 
 const bytesToBase64Url = (bytes: Uint8Array): string => {
@@ -60,49 +43,6 @@ const base64UrlToBytes = (value: string): Uint8Array => {
   return bytes;
 };
 
-const exportPublicJwk = async (key: CryptoKey): Promise<RpcSecretEcPublicJwk> => {
-  const exported = await getCryptoOrThrow().subtle.exportKey('jwk', key);
-  return RpcSecretEcPublicJwkSchema.parse({
-    kty: exported.kty,
-    crv: exported.crv,
-    x: exported.x,
-    y: exported.y,
-  });
-};
-
-const importPublicKey = async (jwk: RpcSecretEcPublicJwk): Promise<CryptoKey> =>
-  await getCryptoOrThrow().subtle.importKey(
-    'jwk',
-    { ...jwk, ext: true, key_ops: [] },
-    { name: 'ECDH', namedCurve: 'P-256' },
-    false,
-    []
-  );
-
-const deriveSecretKey = async (privateKey: CryptoKey, publicKey: CryptoKey): Promise<CryptoKey> =>
-  await getCryptoOrThrow().subtle.deriveKey(
-    { name: 'ECDH', public: publicKey },
-    privateKey,
-    { name: 'AES-GCM', length: 256 },
-    false,
-    ['encrypt', 'decrypt']
-  );
-
-const buildAdditionalData = (keyId: string, context: string): Uint8Array =>
-  new TextEncoder().encode(`${RPC_SECRET_AAD_LABEL}\0${keyId}\0${context}`);
-
-const createKeyPair = async (): Promise<CryptoKeyPair> => {
-  const pair = await getCryptoOrThrow().subtle.generateKey(
-    { name: 'ECDH', namedCurve: 'P-256' },
-    false,
-    ['deriveKey']
-  );
-  if (!('privateKey' in pair)) {
-    throw new Error('WebCrypto did not return an ECDH key pair.');
-  }
-  return pair;
-};
-
 export const getMachineAcpAuthorizationCodeSecretContext = (options: {
   workspaceId: string;
   machineId: string;
@@ -118,18 +58,17 @@ export const getMachineAcpAuthenticationInputSecretContext = (options: {
 }): string =>
   `machine/acp-authenticate-input\0${options.workspaceId}\0${options.machineId}\0${options.authenticationRequestId}\0${options.interactionId}`;
 
-/** A recipient of one negotiated version; it opens only envelopes of that version. */
-export type RpcSecretRecipient<K extends AnyRpcSecretPublicKey = AnyRpcSecretPublicKey> = {
-  readonly publicKey: K;
+/** A request-scoped recipient of sealed machine secrets. */
+export type RpcSecretRecipient = {
+  readonly publicKey: RpcSecretPublicKeyV2;
   decrypt(
-    envelope: AnyRpcSecretEnvelope,
+    envelope: RpcSecretEnvelopeV2,
     context: string,
-    schema?: z.ZodType<AnyRpcSecretEnvelope>
+    schema?: z.ZodType<RpcSecretEnvelopeV2>
   ): Promise<string>;
   /**
-   * Ends the recipient: v2 zeroes its X-Wing seed, v1 drops its non-extractable
-   * private key. Later `decrypt` calls reject. Idempotent; owners call it when the
-   * request that created the key completes, fails or expires.
+   * Zeroes the X-Wing seed; later `decrypt` calls reject. Idempotent. Owners call it
+   * when the request that created the key completes, fails or expires.
    */
   dispose(): void;
 };
@@ -204,19 +143,33 @@ export const xwingSealedBoxPort: XWingSealedBoxPort = {
   },
 };
 
+/** The user-facing refusal for a peer that cannot take part in `rpc-secret`. */
+export const RPC_SECRET_PEER_UPDATE_MESSAGE =
+  'This feature needs the newer secret exchange. Update Lody on that machine, then try again.';
+
 /**
- * The version a client uses toward one machine: v2 only when the machine
- * advertises `rpcSecretV2` and this runtime has WebAssembly; otherwise v1.
- * Decide once per business request and never retry it under the other version:
- * a released machine drops a request it cannot parse without replying.
+ * Throws `rpc_secret_peer_unsupported` unless the machine advertises `rpcSecretV2`
+ * and this runtime has WebAssembly. There is no older exchange to fall back to.
  */
-export const selectRpcSecretVersion = async (
+export const requireRpcSecretPeer = async (
   capabilities: MachineProtocolCapabilities | null | undefined
-): Promise<RpcSecretVersion> =>
-  machineSupportsRpcSecretV2({ protocolCapabilities: capabilities ?? undefined }) &&
-  (await rpcSecretV2Available())
-    ? 2
-    : 1;
+): Promise<void> => {
+  if (!machineSupportsRpcSecretV2({ protocolCapabilities: capabilities ?? undefined })) {
+    throw new Error(`rpc_secret_peer_unsupported: ${RPC_SECRET_PEER_UPDATE_MESSAGE}`);
+  }
+  if (!(await rpcSecretV2Available())) {
+    throw new Error(
+      'e2ee_wasm_unavailable: This feature needs WebAssembly, which is unavailable in this runtime.'
+    );
+  }
+};
+
+/** Refuses a request from a client that predates the X-Wing exchange. */
+export const requireRpcSecretRequestVersion = (version: 2 | undefined): void => {
+  if (version !== 2) {
+    throw new Error(`rpc_secret_peer_unsupported: ${RPC_SECRET_PEER_UPDATE_MESSAGE}`);
+  }
+};
 
 const randomKeyId = (): string => {
   const keyIdBytes = new Uint8Array(16);
@@ -224,48 +177,7 @@ const randomKeyId = (): string => {
   return bytesToBase64Url(keyIdBytes);
 };
 
-const createRpcSecretRecipientV1 = async (): Promise<RpcSecretRecipient<RpcSecretPublicKey>> => {
-  let pair: CryptoKeyPair | undefined = await createKeyPair();
-  const publicKey = RpcSecretPublicKeySchema.parse({
-    type: 'rpc-secret-public-key-v1',
-    algorithm: RPC_SECRET_ALGORITHM,
-    keyId: randomKeyId(),
-    publicKey: await exportPublicJwk(pair.publicKey),
-  });
-
-  return {
-    publicKey,
-    async decrypt(envelope, context, schema = RpcSecretEnvelopeSchema) {
-      if (!pair) throw new Error('Machine RPC secret recipient was disposed.');
-      const parsed = schema.parse(envelope);
-      if (parsed.type !== 'rpc-secret-envelope-v1') {
-        throw new Error('Machine RPC secret version mismatch.');
-      }
-      if (parsed.keyId !== publicKey.keyId) {
-        throw new Error('Machine RPC secret recipient key mismatch.');
-      }
-      const sharedKey = await deriveSecretKey(
-        pair.privateKey,
-        await importPublicKey(parsed.ephemeralPublicKey)
-      );
-      const plaintext = await getCryptoOrThrow().subtle.decrypt(
-        {
-          name: 'AES-GCM',
-          iv: copyToArrayBuffer(base64UrlToBytes(parsed.iv)),
-          additionalData: copyToArrayBuffer(buildAdditionalData(parsed.keyId, context)),
-        },
-        sharedKey,
-        copyToArrayBuffer(base64UrlToBytes(parsed.ciphertext))
-      );
-      return new TextDecoder().decode(plaintext);
-    },
-    dispose() {
-      pair = undefined;
-    },
-  };
-};
-
-const createRpcSecretRecipientV2 = async (): Promise<RpcSecretRecipient<RpcSecretPublicKeyV2>> => {
+export const createRpcSecretRecipient = async (): Promise<RpcSecretRecipient> => {
   const box = await loadSealedBox();
   const generated = box.generateXWingSealedBoxKey();
   if (Result.isFailure(generated)) {
@@ -281,12 +193,9 @@ const createRpcSecretRecipientV2 = async (): Promise<RpcSecretRecipient<RpcSecre
   });
   return {
     publicKey,
-    async decrypt(envelope, context, schema = AnyRpcSecretEnvelopeSchema) {
+    async decrypt(envelope, context, schema = RpcSecretEnvelopeV2Schema) {
       if (disposed) throw new Error('Machine RPC secret recipient was disposed.');
       const parsed = schema.parse(envelope);
-      if (parsed.type !== RPC_SECRET_ENVELOPE_V2_TYPE) {
-        throw new Error('Machine RPC secret version mismatch.');
-      }
       if (parsed.keyId !== publicKey.keyId) {
         throw new Error('Machine RPC secret recipient key mismatch.');
       }
@@ -313,77 +222,33 @@ const createRpcSecretRecipientV2 = async (): Promise<RpcSecretRecipient<RpcSecre
 };
 
 /**
- * Create a request-scoped recipient. Version 1 (the default) is the shipped
- * P-256 format; version 2 requires WebAssembly and throws without it.
- */
-export function createRpcSecretRecipient(): Promise<RpcSecretRecipient<RpcSecretPublicKey>>;
-export function createRpcSecretRecipient(
-  version: 1
-): Promise<RpcSecretRecipient<RpcSecretPublicKey>>;
-export function createRpcSecretRecipient(
-  version: RpcSecretVersion
-): Promise<RpcSecretRecipient<AnyRpcSecretPublicKey>>;
-export async function createRpcSecretRecipient(
-  version: RpcSecretVersion = 1
-): Promise<RpcSecretRecipient<AnyRpcSecretPublicKey>> {
-  return version === 2 ? await createRpcSecretRecipientV2() : await createRpcSecretRecipientV1();
-}
-
-/**
- * Encrypt to a recipient key; the envelope's version is the key's version.
- * The default schema accepts either version; pass a narrower one (for example
- * a larger ciphertext limit) to validate the produced envelope.
+ * Encrypt to a recipient key. Pass a narrower `schema` (for example a larger
+ * ciphertext limit) to validate the produced envelope.
  */
 export const encryptRpcSecret = async (
-  recipientPublicKey: AnyRpcSecretPublicKey,
+  recipientPublicKey: RpcSecretPublicKeyV2,
   plaintext: string,
   context: string,
-  schema: z.ZodType<AnyRpcSecretEnvelope> = AnyRpcSecretEnvelopeSchema
-): Promise<AnyRpcSecretEnvelope> => {
-  const recipient = AnyRpcSecretPublicKeySchema.parse(recipientPublicKey);
-  if (recipient.type === RPC_SECRET_PUBLIC_KEY_V2_TYPE) {
-    const box = await loadSealedBox();
-    const plaintextBytes = new TextEncoder().encode(plaintext);
-    const sealed = box.sealXWingSealedBox(
-      base64UrlToBytes(recipient.publicKey),
-      RPC_SECRET_V2_INFO,
-      buildV2AdditionalData(recipient.keyId, context),
-      plaintextBytes
-    );
-    plaintextBytes.fill(0);
-    if (Result.isFailure(sealed)) {
-      throw sealedBoxFailure('Sealing a machine RPC secret', sealed.failure.code);
-    }
-    return schema.parse({
-      type: RPC_SECRET_ENVELOPE_V2_TYPE,
-      algorithm: RPC_SECRET_V2_ALGORITHM,
-      keyId: recipient.keyId,
-      sealed: bytesToBase64Url(sealed.success),
-    });
+  schema: z.ZodType<RpcSecretEnvelopeV2> = RpcSecretEnvelopeV2Schema
+): Promise<RpcSecretEnvelopeV2> => {
+  const recipient = RpcSecretPublicKeyV2Schema.parse(recipientPublicKey);
+  const box = await loadSealedBox();
+  const plaintextBytes = new TextEncoder().encode(plaintext);
+  const sealed = box.sealXWingSealedBox(
+    base64UrlToBytes(recipient.publicKey),
+    RPC_SECRET_V2_INFO,
+    buildV2AdditionalData(recipient.keyId, context),
+    plaintextBytes
+  );
+  plaintextBytes.fill(0);
+  if (Result.isFailure(sealed)) {
+    throw sealedBoxFailure('Sealing a machine RPC secret', sealed.failure.code);
   }
-  const senderPair = await createKeyPair();
-  const sharedKey = await deriveSecretKey(
-    senderPair.privateKey,
-    await importPublicKey(recipient.publicKey)
-  );
-  const iv = new Uint8Array(12);
-  getCryptoOrThrow().getRandomValues(iv);
-  const ciphertext = await getCryptoOrThrow().subtle.encrypt(
-    {
-      name: 'AES-GCM',
-      iv: copyToArrayBuffer(iv),
-      additionalData: copyToArrayBuffer(buildAdditionalData(recipient.keyId, context)),
-    },
-    sharedKey,
-    copyToArrayBuffer(new TextEncoder().encode(plaintext))
-  );
   return schema.parse({
-    type: 'rpc-secret-envelope-v1',
-    algorithm: RPC_SECRET_ALGORITHM,
+    type: RPC_SECRET_ENVELOPE_V2_TYPE,
+    algorithm: RPC_SECRET_V2_ALGORITHM,
     keyId: recipient.keyId,
-    ephemeralPublicKey: await exportPublicJwk(senderPair.publicKey),
-    iv: bytesToBase64Url(iv),
-    ciphertext: bytesToBase64Url(new Uint8Array(ciphertext)),
+    sealed: bytesToBase64Url(sealed.success),
   });
 };
 

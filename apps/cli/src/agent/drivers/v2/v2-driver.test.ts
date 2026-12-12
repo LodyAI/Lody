@@ -45,7 +45,16 @@ import {
   type AgentClientOptions,
   type NativeAgentWork,
 } from '../../agent-client';
-import { getSubmissionOutcomeFromError } from '../../runtime/session-runtime';
+import {
+  AgentPromptRejectedBeforeInsertError,
+  getSubmissionOutcomeFromError,
+} from '../../runtime/session-runtime';
+import {
+  getACPErrorUserMessage,
+  mapACPErrorToFailureReason,
+  parseACPError,
+} from '../../../session/acp-error-classification';
+import { formatErrorMessage } from '../../../utils/format-error';
 import {
   initializeAndQueryAcpRateLimits,
   initializeAndSetStandaloneSessionArchived,
@@ -778,6 +787,7 @@ describe('ACP v2 wire protocol E2E over duplex SDK streams', () => {
       .onNotification(v2.methods.agent.session.cancel, async () => {});
 
     const nativeWorkLog: NativeAgentWork[] = [];
+    const subagentRunningObserved = createDeferred<void>();
     await withTestClient(
       v2StreamingAgent,
       {
@@ -789,7 +799,10 @@ describe('ACP v2 wire protocol E2E over duplex SDK streams', () => {
         },
         onNativeWorkChanged: (w) => {
           nativeWorkLog.push(w);
-          if (w === 'running') runningObserved.resolve();
+          if (w === 'running') {
+            if (nativeWorkLog.length === 1) runningObserved.resolve();
+            else subagentRunningObserved.resolve();
+          }
           if (w === null) idleClearedObserved.resolve();
         },
         onRequestPermission: async () => {
@@ -847,10 +860,24 @@ describe('ACP v2 wire protocol E2E over duplex SDK streams', () => {
         expect(client.getNativeWork()).toBe('background');
         await agentConn.client.notify(v2.methods.client.session.update, {
           sessionId: 'v2-live',
+          update: {
+            sessionUpdate: 'state_update',
+            state: 'idle',
+            background: [
+              { type: 'terminal', terminalId: 'bg-term-1' },
+              { type: 'subagent', sessionId: 'child-sess-1' },
+            ],
+          },
+        });
+        await subagentRunningObserved.promise;
+        expect(client.getNativeWork()).toBe('running');
+
+        await agentConn.client.notify(v2.methods.client.session.update, {
+          sessionId: 'v2-live',
           update: { sessionUpdate: 'state_update', state: 'idle', background: [] },
         });
         await idleClearedObserved.promise;
-        expect(nativeWorkLog).toEqual(['running', 'background', null]);
+        expect(nativeWorkLog).toEqual(['running', 'background', 'running', null]);
 
         /** Pre-insertion auth refusal (`-32000`) raises `AcpAuthenticationRequiredError` with verdict. */
         promptErrorMode = 'require_auth';
@@ -869,6 +896,78 @@ describe('ACP v2 wire protocol E2E over duplex SDK streams', () => {
         expect(authOutcomes).toEqual([
           expect.objectContaining({ status: 'rejected_before_insert', code: -32000 }),
         ]);
+
+        promptErrorMode = 'refuse_steer';
+        const caughtInvalidRequest = await client
+          .prompt('v2-live' as ACPSessionId, [{ type: 'text', text: 'overlapped prompt' }])
+          .catch((e: unknown) => e);
+        expect(caughtInvalidRequest).toBeInstanceOf(AgentPromptRejectedBeforeInsertError);
+        const parsedInvalidRequest = parseACPError(caughtInvalidRequest);
+        expect(parsedInvalidRequest).toMatchObject({
+          code: -32600,
+          message: 'Turn just closed before steer arrived',
+        });
+        expect(getACPErrorUserMessage(parsedInvalidRequest!)).toBe(
+          'Turn just closed before steer arrived'
+        );
+        expect(mapACPErrorToFailureReason(parsedInvalidRequest!)).toBe('acp_invalid_request');
+        expect(formatErrorMessage(caughtInvalidRequest)).toBe(
+          'Turn just closed before steer arrived'
+        );
+      }
+    );
+  });
+
+  it('settles V2 prompt and updates getNativeWork even when onNativeWorkChanged throws on root state_update', async () => {
+    const turnInserted = createDeferred<void>();
+    const agent = v2
+      .agent({ name: 'v2-callback-throw', version: '2.0.0' })
+      .onRequest(v2.methods.agent.initialize, async () => ({
+        protocolVersion: 2,
+        info: { name: 'v2-callback-throw', version: '2.0.0' },
+        capabilities: { session: {} },
+      }))
+      .onRequest(v2.methods.agent.session.new, async () => ({ sessionId: 'v2-throw-sess' }))
+      .onRequest(v2.methods.agent.session.prompt, async () => ({ messageId: 'u-throw-1' }))
+      .onNotification(v2.methods.agent.session.cancel, async () => {});
+
+    await withTestClient(
+      agent,
+      {
+        sessionId: 'lody-v2-callback-throw' as SessionId,
+        onNativeWorkChanged: (work) => {
+          if (work === 'background') {
+            throw new Error('native work listener failure');
+          }
+        },
+      },
+      async ({ client, clientStream, agentConn }) => {
+        await client.startSession(clientStream, '/workspace');
+
+        const promptPromise = client.prompt(
+          'v2-throw-sess' as ACPSessionId,
+          [{ type: 'text', text: 'run' }],
+          {
+            onSubmissionOutcome: (outcome) => {
+              if (outcome.status === 'inserted') turnInserted.resolve();
+            },
+          }
+        );
+        await turnInserted.promise;
+
+        await agentConn.client.notify(v2.methods.client.session.update, {
+          sessionId: 'v2-throw-sess',
+          update: {
+            sessionUpdate: 'state_update',
+            state: 'idle',
+            stopReason: 'end_turn',
+            background: [{ type: 'terminal', terminalId: 'bg-1' }],
+          },
+        });
+
+        const result = await promptPromise;
+        expect(result?.stopReason).toBe('end_turn');
+        expect(client.getNativeWork()).toBe('background');
       }
     );
   });
@@ -1852,5 +1951,128 @@ describe('V2 event mapper & legacy compat pure unit invariants', () => {
         lody: { toolName: 'Edit' },
       },
     });
+  });
+
+  it('treats an idle background subagent that only retains a background terminal as background native work, while keeping running nested subagents as running', async () => {
+    const v2Agent = v2
+      .agent({ name: 'v2-subagent-bg', version: '1.0.0' })
+      .onRequest(v2.methods.agent.initialize, async () => ({
+        protocolVersion: 2,
+        info: { name: 'v2-subagent-bg', version: '1.0.0' },
+        capabilities: { session: {} },
+      }))
+      .onRequest(v2.methods.agent.session.new, async () => ({
+        sessionId: 'v2-root',
+      }))
+      .onRequest(v2.methods.agent.session.prompt, async () => ({ messageId: 'u-1' }))
+      .onNotification(v2.methods.agent.session.cancel, async () => {});
+
+    const nativeWorkLog: NativeAgentWork[] = [];
+    const waiters: Array<{
+      expected: NativeAgentWork;
+      deferred: ReturnType<typeof createDeferred<void>>;
+    }> = [];
+    const waitForWork = (expected: NativeAgentWork) => {
+      const deferred = createDeferred<void>();
+      waiters.push({ expected, deferred });
+      return deferred.promise;
+    };
+
+    await withTestClient(
+      v2Agent,
+      {
+        sessionId: 'lody-v2-subagent-bg' as SessionId,
+        onNativeWorkChanged: (work) => {
+          nativeWorkLog.push(work);
+          const next = waiters[0];
+          if (next && next.expected === work) {
+            waiters.shift();
+            next.deferred.resolve();
+          }
+        },
+      },
+      async ({ client, clientStream, agentConn }) => {
+        await client.startSession(clientStream, '/workspace');
+
+        const childRunning = waitForWork('running');
+        await agentConn.client.notify(v2.methods.client.session.update, {
+          sessionId: 'v2-root',
+          update: {
+            sessionUpdate: 'subagent_update',
+            sessionId: 'child-1',
+            title: 'Worker',
+            state: { state: 'running', background: [] },
+          },
+        });
+        await agentConn.client.notify(v2.methods.client.session.update, {
+          sessionId: 'v2-root',
+          update: {
+            sessionUpdate: 'state_update',
+            state: 'idle',
+            background: [{ type: 'subagent', sessionId: 'child-1' }],
+          },
+        });
+        await childRunning;
+        expect(client.getNativeWork()).toBe('running');
+
+        const childIdleWithTerminal = waitForWork('background');
+        await agentConn.client.notify(v2.methods.client.session.update, {
+          sessionId: 'child-1',
+          update: {
+            sessionUpdate: 'state_update',
+            state: 'idle',
+            stopReason: 'end_turn',
+            background: [{ type: 'terminal', terminalId: 'dev-server-1' }],
+          },
+        });
+        await childIdleWithTerminal;
+        expect(client.getNativeWork()).toBe('background');
+
+        const grandchildRunning = waitForWork('running');
+        await agentConn.client.notify(v2.methods.client.session.update, {
+          sessionId: 'child-1',
+          update: {
+            sessionUpdate: 'subagent_update',
+            sessionId: 'grandchild-1',
+            title: 'Nested Worker',
+            state: { state: 'running', background: [] },
+          },
+        });
+        await agentConn.client.notify(v2.methods.client.session.update, {
+          sessionId: 'child-1',
+          update: {
+            sessionUpdate: 'state_update',
+            state: 'idle',
+            background: [{ type: 'subagent', sessionId: 'grandchild-1' }],
+          },
+        });
+        await grandchildRunning;
+        expect(client.getNativeWork()).toBe('running');
+
+        const grandchildIdleWithTerminal = waitForWork('background');
+        await agentConn.client.notify(v2.methods.client.session.update, {
+          sessionId: 'child-1',
+          update: {
+            sessionUpdate: 'subagent_update',
+            sessionId: 'grandchild-1',
+            state: {
+              state: 'idle',
+              stopReason: 'end_turn',
+              background: [{ type: 'terminal', terminalId: 'dev-server-2' }],
+            },
+          },
+        });
+        await grandchildIdleWithTerminal;
+        expect(client.getNativeWork()).toBe('background');
+
+        const cleared = waitForWork(null);
+        await agentConn.client.notify(v2.methods.client.session.update, {
+          sessionId: 'v2-root',
+          update: { sessionUpdate: 'state_update', state: 'idle', background: [] },
+        });
+        await cleared;
+        expect(nativeWorkLog).toEqual(['running', 'background', 'running', 'background', null]);
+      }
+    );
   });
 });

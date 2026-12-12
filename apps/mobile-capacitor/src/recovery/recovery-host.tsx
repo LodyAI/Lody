@@ -13,10 +13,9 @@ import { Button } from '@lody/ui/button';
 import { useTranslation } from 'react-i18next';
 import { mobileRecoveryCopy } from './recovery-copy';
 
-/** Offers the console the shared recovery section over this login's port, only while
- * the native recovery config exists and the feature is on, exactly when account settings mounts
- * its recovery controls. Otherwise no section is provided, so the console shows where
- * recovery can be set up instead of an empty tab. The vault engine loads on first use. */
+/** Offers the shared recovery section over this login's port, only while the native
+ * recovery config exists and the feature is on. Otherwise no section is provided, so
+ * Settings says where recovery can be set up instead of showing an empty section. The vault engine loads on first use. */
 export function MobileRecoveryHostProvider({ children }: { children: ReactNode }) {
   const { t, i18n } = useTranslation();
   const [prompt, setPrompt] = useState<FilePromptMode | null>(null);

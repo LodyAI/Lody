@@ -1,4 +1,5 @@
 import type { LocalProjectId, LocalProjectMeta, MachineId, MachineViewMeta } from '@lody/shared';
+import { resolveMachineAccess, type WorkspaceSecurityContext } from './machine-access';
 import type { MachineVisibilityAccess } from './visible-machine-index';
 import { getLocalProjectVisibilityKey } from '@lody/shared/session-visibility';
 
@@ -28,6 +29,7 @@ type BuildArgs = {
   machineAccessByMachineId: ReadonlyMap<MachineId, MachineVisibilityAccess>;
   convexAccessRows: ReadonlyArray<LocalProjectVisibilityAccess>;
   currentUserId: string | null;
+  security?: WorkspaceSecurityContext;
   isLoading: boolean;
 };
 
@@ -54,6 +56,7 @@ export function buildVisibleLocalProjectIndex({
   machineAccessByMachineId,
   convexAccessRows,
   currentUserId,
+  security = { mode: 'unverified' },
   isLoading,
   includeMemberOnly = false,
 }: BuildArgs): VisibleLocalProjectIndex {
@@ -67,8 +70,20 @@ export function buildVisibleLocalProjectIndex({
   if (currentUserId) {
     for (const [machineId, machine] of rawMachines) {
       const machineAccess = machineAccessByMachineId.get(machineId);
-      const resolvedOwnerUserId = machineAccess?.ownerUserId ?? machine.ownerUserId;
-      if (resolvedOwnerUserId !== currentUserId) continue;
+      const resolvedAccess = resolveMachineAccess({
+        machineId,
+        machineOwnerUserId: machine.ownerUserId,
+        currentUserId,
+        security,
+        shareEvidence: {
+          kind: 'visibility_row',
+          access: machineAccess,
+          requireRegistered: true,
+        },
+      });
+      const isOwnMachine = resolvedAccess.kind === 'own_personal';
+      const isSharedCloudMachine = resolvedAccess.kind === 'workspace_cloud_shared';
+      if (!isOwnMachine && !isSharedCloudMachine) continue;
       const localProjects = machine.localProjects;
       if (!localProjects) continue;
       for (const [localProjectId, project] of Object.entries(localProjects)) {
@@ -76,6 +91,19 @@ export function buildVisibleLocalProjectIndex({
           typeof project?.id === 'string' && project.id.trim() ? project.id : localProjectId
         ) as LocalProjectId;
         const key = getLocalProjectVisibilityKey(machineId, resolvedProjectId);
+        if (isSharedCloudMachine) {
+          const existing = accessByProjectKey.get(key);
+          if (!existing || !existing.sharedWithTeam) {
+            accessByProjectKey.set(key, {
+              machineId,
+              localProjectId: resolvedProjectId,
+              ownerUserId: machineAccess!.ownerUserId,
+              sharedWithTeam: true,
+              updatedAt: Math.max(existing?.updatedAt ?? 0, machineAccess!.updatedAt),
+            });
+          }
+          continue;
+        }
         if (accessByProjectKey.has(key)) continue;
         accessByProjectKey.set(key, {
           machineId,

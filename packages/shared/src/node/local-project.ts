@@ -9,7 +9,13 @@ import type {
   LocalProjectListBranchesOptions,
   LocalProjectWorkingTreeState,
 } from '../project';
-import { parseGitHubRepo } from '../worktree-paths';
+import {
+  extractUnmatchedRemoteHost,
+  isDefaultGitHubRemoteRepo,
+  resolveRemoteRepoFromUrl,
+  type GitHostInstanceDescriptor,
+  type RemoteRepoRef,
+} from '../git-host';
 import {
   Cause,
   Context,
@@ -818,14 +824,6 @@ function resolveGitRemoteUrlImpl(
   });
 }
 
-function parseRemoteAsGitHubRepo(remoteUrl: string): string | null {
-  try {
-    const parsed = parseGitHubRepo(remoteUrl);
-    return parsed ? `${parsed.owner}/${parsed.repo}` : null;
-  } catch {
-    return null;
-  }
-}
 const DEFAULT_LOCAL_PROJECT_BRANCH_PAGE_LIMIT = 50;
 const MAX_LOCAL_PROJECT_BRANCH_PAGE_LIMIT = 200;
 
@@ -897,13 +895,16 @@ function resolveCurrentBranchRemoteNormalizedImpl(
   });
 }
 
-function probeGitHubRemoteNormalizedImpl(
+function probeRemoteRepoNormalizedImpl(
   rootPath: string,
   remotes: string[],
-  currentBranch: string | null
+  currentBranch: string | null,
+  gitHostInstances: readonly GitHostInstanceDescriptor[] = []
 ): Effect.Effect<
   {
-    repoFullName: string;
+    remoteRepo: RemoteRepoRef | null;
+    githubRepoFullName: string | null;
+    unmatchedRemoteHost: string | null;
     remoteName: string;
     remoteUrl: string;
   } | null,
@@ -935,6 +936,7 @@ function probeGitHubRemoteNormalizedImpl(
       candidates.push({ remoteName, direction: 'push' });
       candidates.push({ remoteName, direction: 'fetch' });
     }
+    let firstUnmatched: { remoteName: string; remoteUrl: string; host: string } | null = null;
     for (const candidate of candidates) {
       const remoteUrl = yield* resolveGitRemoteUrlImpl(
         rootPath,
@@ -944,39 +946,67 @@ function probeGitHubRemoteNormalizedImpl(
       if (!remoteUrl) {
         continue;
       }
-      const repoFullName = parseRemoteAsGitHubRepo(remoteUrl);
-      if (!repoFullName) {
-        continue;
+      const remoteRepo = resolveRemoteRepoFromUrl(remoteUrl, gitHostInstances);
+      if (remoteRepo) {
+        return {
+          remoteRepo,
+          githubRepoFullName: isDefaultGitHubRemoteRepo(remoteRepo) ? remoteRepo.repoPath : null,
+          unmatchedRemoteHost: null,
+          remoteName: candidate.remoteName,
+          remoteUrl,
+        };
       }
+      if (!firstUnmatched) {
+        const unmatchedHost = extractUnmatchedRemoteHost(remoteUrl);
+        if (unmatchedHost) {
+          firstUnmatched = {
+            remoteName: candidate.remoteName,
+            remoteUrl,
+            host: unmatchedHost,
+          };
+        }
+      }
+    }
+    if (firstUnmatched) {
       return {
-        repoFullName,
-        remoteName: candidate.remoteName,
-        remoteUrl,
+        remoteRepo: null,
+        githubRepoFullName: null,
+        unmatchedRemoteHost: firstUnmatched.host,
+        remoteName: firstUnmatched.remoteName,
+        remoteUrl: firstUnmatched.remoteUrl,
       };
     }
     return null;
   });
 }
 
-function probeGitHubRemoteAtRootPathImpl(rootPath: string): Effect.Effect<
-  {
-    repoFullName: string;
-    remoteName: string;
-    remoteUrl: string;
-  } | null,
+function getLocalProjectRemoteRepoAtRootPathImpl(
+  rootPath: string,
+  options?: { gitHostInstances?: readonly GitHostInstanceDescriptor[] }
+): Effect.Effect<
+  { remoteRepo: RemoteRepoRef | null; unmatchedRemoteHost: string | null },
   LocalProjectError,
   NativeServices
 > {
   return Effect.gen(function* () {
     const normalizedRootPath = yield* normalizeLocalProjectRootPathImpl(rootPath);
     if (!(yield* isGitRepositoryNormalizedImpl(normalizedRootPath))) {
-      return null;
+      return { remoteRepo: null, unmatchedRemoteHost: null };
     }
     const [remotes, currentBranch] = yield* Effect.all(
       [listGitRemotesImpl(normalizedRootPath), readCommittedHeadBranchNameImpl(normalizedRootPath)],
       { concurrency: 'unbounded' }
     );
-    return yield* probeGitHubRemoteNormalizedImpl(normalizedRootPath, remotes, currentBranch);
+    const probed = yield* probeRemoteRepoNormalizedImpl(
+      normalizedRootPath,
+      remotes,
+      currentBranch,
+      options?.gitHostInstances
+    );
+    return {
+      remoteRepo: probed?.remoteRepo ?? null,
+      unmatchedRemoteHost: probed?.unmatchedRemoteHost ?? null,
+    };
   });
 }
 
@@ -984,7 +1014,8 @@ function getLocalProjectGitHubRepoAtRootPathImpl(
   rootPath: string
 ): Effect.Effect<string | null, LocalProjectError, NativeServices> {
   return Effect.gen(function* () {
-    return (yield* probeGitHubRemoteAtRootPathImpl(rootPath))?.repoFullName ?? null;
+    const { remoteRepo } = yield* getLocalProjectRemoteRepoAtRootPathImpl(rootPath);
+    return isDefaultGitHubRemoteRepo(remoteRepo) ? remoteRepo.repoPath : null;
   });
 }
 
@@ -1281,7 +1312,8 @@ function listLocalProjectBranchesPageAtRootPathImpl(
 }
 
 function getLocalProjectGitSummaryAtRootPathImpl(
-  rootPath: string
+  rootPath: string,
+  options?: { gitHostInstances?: readonly GitHostInstanceDescriptor[] }
 ): Effect.Effect<LocalProjectGitSummary, LocalProjectError, NativeServices> {
   return Effect.gen(function* () {
     const normalizedRootPath = yield* ensureLocalProjectRootPathImpl(rootPath);
@@ -1292,9 +1324,14 @@ function getLocalProjectGitSummaryAtRootPathImpl(
       [listGitRemotesImpl(normalizedRootPath), readCommittedHeadBranchNameImpl(normalizedRootPath)],
       { concurrency: 'unbounded' }
     );
-    const [githubRemote, defaultBranchFromRemote] = yield* Effect.all(
+    const [probedRemote, defaultBranchFromRemote] = yield* Effect.all(
       [
-        probeGitHubRemoteNormalizedImpl(normalizedRootPath, remotes, currentBranchName),
+        probeRemoteRepoNormalizedImpl(
+          normalizedRootPath,
+          remotes,
+          currentBranchName,
+          options?.gitHostInstances
+        ),
         resolveRemoteDefaultBranchesImpl(normalizedRootPath, remotes),
       ],
       { concurrency: 'unbounded' }
@@ -1379,7 +1416,9 @@ function getLocalProjectGitSummaryAtRootPathImpl(
       git: true,
       currentBranch,
       defaultBranch,
-      githubRepoFullName: githubRemote?.repoFullName ?? null,
+      githubRepoFullName: probedRemote?.githubRepoFullName ?? null,
+      remoteRepo: probedRemote?.remoteRepo ?? null,
+      unmatchedRemoteHost: probedRemote?.unmatchedRemoteHost ?? null,
     };
   });
 }
@@ -1449,7 +1488,8 @@ function getLocalProjectWorkingTreeAtRootPathImpl(
 }
 
 function getLocalProjectGitStateAtRootPathImpl(
-  rootPath: string
+  rootPath: string,
+  options?: { gitHostInstances?: readonly GitHostInstanceDescriptor[] }
 ): Effect.Effect<LocalProjectGitState, LocalProjectError, NativeServices> {
   return Effect.gen(function* () {
     const normalizedRootPath = yield* ensureLocalProjectRootPathImpl(rootPath);
@@ -1460,10 +1500,15 @@ function getLocalProjectGitStateAtRootPathImpl(
       [listGitRemotesImpl(normalizedRootPath), readCommittedHeadBranchNameImpl(normalizedRootPath)],
       { concurrency: 'unbounded' }
     );
-    const [inspected, githubRemote] = yield* Effect.all(
+    const [inspected, probedRemote] = yield* Effect.all(
       [
         inspectLocalProjectBranchesNormalizedImpl(normalizedRootPath, remotes, currentBranchName),
-        probeGitHubRemoteNormalizedImpl(normalizedRootPath, remotes, currentBranchName),
+        probeRemoteRepoNormalizedImpl(
+          normalizedRootPath,
+          remotes,
+          currentBranchName,
+          options?.gitHostInstances
+        ),
       ],
       { concurrency: 'unbounded' }
     );
@@ -1472,7 +1517,9 @@ function getLocalProjectGitStateAtRootPathImpl(
       branches: inspected.alphabeticalBranches,
       currentBranch: inspected.currentBranch,
       defaultBranch: inspected.defaultBranch,
-      githubRepoFullName: githubRemote?.repoFullName ?? null,
+      githubRepoFullName: probedRemote?.githubRepoFullName ?? null,
+      remoteRepo: probedRemote?.remoteRepo ?? null,
+      unmatchedRemoteHost: probedRemote?.unmatchedRemoteHost ?? null,
     };
   });
 }
@@ -1703,6 +1750,7 @@ const kernel = {
   resolveLocalProjectBranchAtRootPath: resolveLocalProjectBranchAtRootPathImpl,
   refreshLocalProjectWorktreeBaseAtRootPath: refreshLocalProjectWorktreeBaseAtRootPathImpl,
   getLocalProjectGitHubRepoAtRootPath: getLocalProjectGitHubRepoAtRootPathImpl,
+  getLocalProjectRemoteRepoAtRootPath: getLocalProjectRemoteRepoAtRootPathImpl,
   getLocalProjectGitSummaryAtRootPath: getLocalProjectGitSummaryAtRootPathImpl,
   listLocalProjectBranchesAtRootPath: listLocalProjectBranchesPageAtRootPathImpl,
   getLocalProjectWorkingTreeAtRootPath: getLocalProjectWorkingTreeAtRootPathImpl,
@@ -1749,6 +1797,8 @@ export const LocalProjectsLive = Layer.effect(
         provide(refreshLocalProjectWorktreeBaseAtRootPathImpl(...args)),
       getLocalProjectGitHubRepoAtRootPath: (...args) =>
         provide(getLocalProjectGitHubRepoAtRootPathImpl(...args)),
+      getLocalProjectRemoteRepoAtRootPath: (...args) =>
+        provide(getLocalProjectRemoteRepoAtRootPathImpl(...args)),
       getLocalProjectGitSummaryAtRootPath: (...args) =>
         provide(getLocalProjectGitSummaryAtRootPathImpl(...args)),
       listLocalProjectBranchesAtRootPath: (...args) =>
@@ -1821,6 +1871,12 @@ export const getLocalProjectGitHubRepoAtRootPath = (
 ) =>
   Effect.flatMap(LocalProjects, (projects) =>
     projects.getLocalProjectGitHubRepoAtRootPath(...args)
+  );
+export const getLocalProjectRemoteRepoAtRootPath = (
+  ...args: Parameters<typeof getLocalProjectRemoteRepoAtRootPathImpl>
+) =>
+  Effect.flatMap(LocalProjects, (projects) =>
+    projects.getLocalProjectRemoteRepoAtRootPath(...args)
   );
 export const getLocalProjectGitSummaryAtRootPath = (
   ...args: Parameters<typeof getLocalProjectGitSummaryAtRootPathImpl>
@@ -1920,6 +1976,9 @@ export const localProjectsLegacy = {
   getLocalProjectGitHubRepoAtRootPath: (
     ...args: Parameters<typeof getLocalProjectGitHubRepoAtRootPathImpl>
   ) => runLocalProjectPromiseLegacy(getLocalProjectGitHubRepoAtRootPath(...args)),
+  getLocalProjectRemoteRepoAtRootPath: (
+    ...args: Parameters<typeof getLocalProjectRemoteRepoAtRootPathImpl>
+  ) => runLocalProjectPromiseLegacy(getLocalProjectRemoteRepoAtRootPath(...args)),
   getLocalProjectGitSummaryAtRootPath: (
     ...args: Parameters<typeof getLocalProjectGitSummaryAtRootPathImpl>
   ) => runLocalProjectPromiseLegacy(getLocalProjectGitSummaryAtRootPath(...args)),

@@ -3,20 +3,29 @@
 Ancestor rules apply. `CLAUDE.md` is a symlink to this file.
 
 The reader logic lives in `components/pages/e2ee-workspace-console.tsx`; these rules bind
-it in both presentations. The route renders it as a page that clears the workspace
-context. Settings renders it as a dialog over the open workspace: it keeps that
-context, closes instead of navigating, and still owns exactly one reader. The route
+it in every presentation. Settings renders it as the Encryption and Members tabs of the
+open workspace: it keeps that workspace context and owns exactly one reader while mounted.
+
+The route renders it as a full-screen page that clears the workspace context. This page
+exists only for a workspace that cannot be opened: the device is not approved, was
+revoked, or has no key. It offers what helps there, including restoring from a backup,
+and no management: replacing the key needs the current key. When the first settled read
+shows a workspace that works (this device holds any retained key, the runtime's own
+opening rule), the page replaces itself with Settings, keeping the section an old `tab` link named. Callers that
+send a person here because admission failed pass the `blocked` search flag, which
+prevents that redirect and so a loop between the two. A pairing join in progress also
+holds it. Creating an encrypted workspace never leads here. The route
 imports the console relatively because the e2ee-client browser suite replaces every
 `@/` import of this bundle with its injected ports.
 
-The console owns its account/workspace reader until actual retirement. A successful
+The component owns its account/workspace reader until actual retirement. A successful
 member admission or member-management operation refreshes the verified ledger through that same
 reader; it must not increment the reader generation or close/reopen the host.
 Management success alone does not supply the displayed role: publish only the
 validated host ledger and retain its observed checkpoint. A failed validation
 blocks management and preserves prior verified evidence.
 
-Only an open console with a native or portable reader owns the optional cloud
+Only a mounted console with a native or portable reader owns the optional cloud
 ledger-head subscription. Treat its workspace/genesis/checkpoint as an untrusted
 change hint, coalesce notifications and fetch suffixes from the reader's verified
 position. Cancel the subscription on scope exit; late work cannot ingest or

@@ -251,8 +251,6 @@ export class EpochPublisher extends Context.Service<
     Effect.gen(function* () {
       const anchor = (yield* WorkspaceScope).genesis;
       const identity = ownIdentity(yield* DeviceIdentity);
-      const signer = identity.signer;
-      const publicKey = signer.publicKey;
       const ledgerSigner = identity.ledgerSigner;
       const deviceId = Result.getOrThrow(Bytes.deviceId(ledgerSigner.deviceId));
       const ledger = yield* VerifiedLedger;
@@ -268,7 +266,7 @@ export class EpochPublisher extends Context.Service<
       const gate = yield* makeAdmissionGate(() => fail('closed'));
       const serial = yield* Semaphore.make(1);
       const org = keyId(anchor.toBytes()),
-        publisher = keyId(publicKey.toBytes());
+        publisher = keyId(deviceId.toBytes());
       const store = <A>(effect: Effect.Effect<A, LocalStoreError>) =>
         gate.guard.pipe(Effect.flatMap(() => effect.pipe(Effect.mapError(fromStore))));
       const submit = <A, E>(effect: Effect.Effect<A, E>) =>
@@ -283,7 +281,7 @@ export class EpochPublisher extends Context.Service<
       const manager = (view: LedgerView, target?: Target) => {
         const state = internalViewState(view);
         if (!state) return Effect.fail(fail('unauthorized'));
-        const device = Option.getOrUndefined(HashMap.get(state.devices, publisher)),
+        const device = activeDevice(state, publisher),
           member =
             device &&
             Option.getOrUndefined(HashMap.get(state.members, keyId(device.membershipId.toBytes())));
@@ -401,7 +399,7 @@ export class EpochPublisher extends Context.Service<
         at += purpose.length;
         for (const bytes of [
           anchor.toBytes(),
-          publicKey.toBytes(),
+          deviceId.toBytes(),
           row.parent,
           row.commitment,
           hashRecordBytes(row.record).toBytes(),
@@ -897,7 +895,7 @@ export class EpochPublisher extends Context.Service<
         const viewState = internalViewState(view);
         if (!viewState) return yield* fail('unauthorized');
         if (baseEpoch !== undefined) {
-          const device = Option.getOrUndefined(HashMap.get(viewState.devices, publisher));
+          const device = activeDevice(viewState, publisher);
           if (
             !device?.membershipId.equals(viewState.owner) ||
             !HashSet.has(viewState.capabilities, 2) ||

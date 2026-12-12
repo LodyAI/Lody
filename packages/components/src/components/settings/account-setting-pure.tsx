@@ -166,8 +166,9 @@ export interface AccountSettingsPureProps {
   members: AccountMember[];
   pendingInvitations: Invitation[];
   workspaceJoinRequestsSlot?: ReactNode;
-  /** Encrypted workspaces: the row that opens member management in the encryption console. */
-  encryptedMembersSlot?: ReactNode;
+  /** Encrypted workspaces: draws the members from the verified ledger in place of the
+   * account list, which it receives for when the ledger cannot be read. */
+  encryptedMembersSlot?: (accountList: ReactNode) => ReactNode;
   workspaceOwnershipSlot?: ReactNode;
   /**
    * The encrypted workspace's security entry. It opens the workspace page inside
@@ -612,6 +613,7 @@ export function AccountSettingsPure({
   };
 
   const securitySlot = surface === 'workspace' ? workspaceSecuritySlot : undefined;
+  const membersView = encryptedMembersSlot ?? ((accountList: ReactNode) => accountList);
 
   if (loading) {
     return (
@@ -640,6 +642,7 @@ export function AccountSettingsPure({
           members={members}
           pendingInvitations={initialPendingInvitations}
           workspaceJoinRequestsSlot={workspaceJoinRequestsSlot}
+          encryptedMembersSlot={encryptedMembersSlot}
           workspaceOwnershipSlot={workspaceOwnershipSlot}
           memberLimit={memberLimit}
           memberLimitReached={memberLimitReached}
@@ -948,94 +951,97 @@ export function AccountSettingsPure({
       ) : null}
 
       {/* Members: each a row answered by their role; the role menu also removes them. */}
-      {isMembersSurface ? (
-        <CompactSection
-          title={t('workspace.members.title')}
-          actions={
-            hasAdminPermission && (
-              <Button variant="ghost" icon={false} onClick={() => setInviteDialogOpen(true)}>
-                {t('workspace.members.invite')}
-              </Button>
-            )
-          }
-        >
-          {members.map((member) => {
-            const isEditable =
-              hasAdminPermission && member.role !== 'owner' && member.userId !== currentUser?.id;
-            const name = member.user?.name || member.user?.email || '—';
-            const label =
-              member.userId === currentUser?.id
-                ? `${name} (${t('workspace.members.you', 'you')})`
-                : name;
-
-            return (
-              <CompactRow
-                key={member.id}
-                leading={<UserAvatar user={member.user} size="large" />}
-                label={label}
-                helper={member.user?.name ? member.user?.email : undefined}
-              >
-                {!encryptedWorkspace &&
-                onOpenMachinesForOwner &&
-                (machineCountsByOwnerId?.get(member.userId) ?? 0) > 0 ? (
-                  <Button
-                    type="button"
-                    variant="link"
-                    size="small"
-                    onClick={() => onOpenMachinesForOwner(member.userId)}
-                  >
-                    {t('workspace.members.machineCount', '{{count}} machines', {
-                      count: machineCountsByOwnerId?.get(member.userId) ?? 0,
-                    })}
+      {isMembersSurface
+        ? membersView(
+            <CompactSection
+              title={t('workspace.members.title')}
+              actions={
+                hasAdminPermission && (
+                  <Button variant="ghost" icon={false} onClick={() => setInviteDialogOpen(true)}>
+                    {t('workspace.members.invite')}
                   </Button>
-                ) : null}
-                {isEditable ? (
-                  <Menu.Root>
-                    <Menu.Trigger render={<Button variant="secondary" size="small" />}>
-                      {t(`organization.role.${member.role}`)}
-                      <ChevronDown {...stylex.props(styles.valueIcon)} />
-                    </Menu.Trigger>
-                    <Menu.Content align="end">
-                      {(['member', 'admin'] as const).map((nextRole) => (
-                        <Menu.Item
-                          key={nextRole}
-                          inset
-                          icon={
-                            member.role === nextRole ? (
-                              <Check {...stylex.props(styles.glyph)} />
-                            ) : undefined
-                          }
-                          onClick={() => {
-                            void onUpdateRole(member, nextRole);
-                          }}
-                        >
-                          {t(`organization.role.${nextRole}`)}
-                        </Menu.Item>
-                      ))}
-                      <Menu.Separator />
-                      <Menu.Item
-                        inset
-                        tone="destructive"
-                        onClick={() => {
-                          setUserToDelete(member.id);
-                          setDeleteUserDialogOpen(true);
-                        }}
+                )
+              }
+            >
+              {members.map((member) => {
+                const isEditable =
+                  hasAdminPermission &&
+                  member.role !== 'owner' &&
+                  member.userId !== currentUser?.id;
+                const name = member.user?.name || member.user?.email || '—';
+                const label =
+                  member.userId === currentUser?.id
+                    ? `${name} (${t('workspace.members.you', 'you')})`
+                    : name;
+
+                return (
+                  <CompactRow
+                    key={member.id}
+                    leading={<UserAvatar user={member.user} size="large" />}
+                    label={label}
+                    helper={member.user?.name ? member.user?.email : undefined}
+                  >
+                    {!encryptedWorkspace &&
+                    onOpenMachinesForOwner &&
+                    (machineCountsByOwnerId?.get(member.userId) ?? 0) > 0 ? (
+                      <Button
+                        type="button"
+                        variant="link"
+                        size="small"
+                        onClick={() => onOpenMachinesForOwner(member.userId)}
                       >
-                        {t('workspace.members.removeFromWorkspace')}
-                      </Menu.Item>
-                    </Menu.Content>
-                  </Menu.Root>
-                ) : (
-                  <span {...stylex.props(styles.valueText, styles.valueQuiet)}>
-                    {t(`organization.role.${member.role}`)}
-                  </span>
-                )}
-              </CompactRow>
-            );
-          })}
-          {encryptedMembersSlot}
-        </CompactSection>
-      ) : null}
+                        {t('workspace.members.machineCount', '{{count}} machines', {
+                          count: machineCountsByOwnerId?.get(member.userId) ?? 0,
+                        })}
+                      </Button>
+                    ) : null}
+                    {isEditable ? (
+                      <Menu.Root>
+                        <Menu.Trigger render={<Button variant="secondary" size="small" />}>
+                          {t(`organization.role.${member.role}`)}
+                          <ChevronDown {...stylex.props(styles.valueIcon)} />
+                        </Menu.Trigger>
+                        <Menu.Content align="end">
+                          {(['member', 'admin'] as const).map((nextRole) => (
+                            <Menu.Item
+                              key={nextRole}
+                              inset
+                              icon={
+                                member.role === nextRole ? (
+                                  <Check {...stylex.props(styles.glyph)} />
+                                ) : undefined
+                              }
+                              onClick={() => {
+                                void onUpdateRole(member, nextRole);
+                              }}
+                            >
+                              {t(`organization.role.${nextRole}`)}
+                            </Menu.Item>
+                          ))}
+                          <Menu.Separator />
+                          <Menu.Item
+                            inset
+                            tone="destructive"
+                            onClick={() => {
+                              setUserToDelete(member.id);
+                              setDeleteUserDialogOpen(true);
+                            }}
+                          >
+                            {t('workspace.members.removeFromWorkspace')}
+                          </Menu.Item>
+                        </Menu.Content>
+                      </Menu.Root>
+                    ) : (
+                      <span {...stylex.props(styles.valueText, styles.valueQuiet)}>
+                        {t(`organization.role.${member.role}`)}
+                      </span>
+                    )}
+                  </CompactRow>
+                );
+              })}
+            </CompactSection>
+          )
+        : null}
 
       {/* Pending invitations: each answered by its status; the menu copies or withdraws it. */}
       {isMembersSurface && pendingInvitations.length > 0 ? (

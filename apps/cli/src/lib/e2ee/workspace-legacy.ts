@@ -3222,11 +3222,13 @@ async function openWorkspaceOwned(
     stopRpc,
     /** `null`: no verified reply within `timeoutMs`; the signed original stays retained. */
     requestFeature: async (
-      request: LocalMachineRpcRequest
+      request: LocalMachineRpcRequest,
+      onPrepared?: (requesterDevice: string) => void
     ): Promise<LocalMachineRpcResponse | null> => {
       if (closed) throw new Error('e2ee_closed');
       const input: E2eeFeatureInput = { requestId: randomBytes(16).toString('hex'), request };
       const prepared = await run(dispatchNative.prepareFeature(input));
+      onPrepared?.(prepared.requesterDevice);
       const channel = await openFeatureChannel();
       return await run(channel.send(prepared, { input }, request.timeoutMs ?? 30_000));
     },

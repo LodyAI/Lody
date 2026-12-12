@@ -488,6 +488,47 @@ describe('purpose-specific opaque realtime content', () => {
     );
   });
 
+  it('seals a notification frame only through a notification-resource binding, openable with the epoch subkey', async () => {
+    const f = envelopeFixture(1);
+    const make = (resource: string) =>
+      makeRealtimeContentBinding({
+        genesis: f.context.genesis,
+        resource,
+        signer: f.owner.ledgerSigner,
+        ledger: f.ledger,
+        readEpochKey: () => Effect.sync(() => read(P.Bytes.epochKey(copyEpochKeyBytes(f.secret)))),
+      });
+    const body = read(P.encodeNotificationBody({ title: 'Done', body: 'All good' }));
+    const binding = read(P.notificationBinding('user-1', 'event-1'));
+    const frame = await Effect.runPromise(
+      Effect.scoped(Effect.flatMap(make('notification'), (b) => b.sealNotification(body, binding)))
+    );
+    const genesis = hex(f.context.genesis.toBytes());
+    const key = read(
+      P.deriveNotificationKey(
+        { genesis, epoch: 0 },
+        read(P.Bytes.epochKey(copyEpochKeyBytes(f.secret)))
+      )
+    );
+    expect(
+      read(
+        P.openNotificationContentWithKey({
+          scope: { genesis, epoch: 0 },
+          key,
+          frame,
+          recipientUserId: 'user-1',
+          eventId: 'event-1',
+        })
+      )
+    ).toEqual({ title: 'Done', body: 'All good' });
+    const refused = await Effect.runPromise(
+      Effect.scoped(
+        Effect.flatMap(make('rpc:target'), (b) => Effect.result(b.sealNotification(body, binding)))
+      )
+    );
+    expect(Result.isFailure(refused)).toBe(true);
+  });
+
   it('distinguishes active-device epoch-mismatch from revoked-device unauthorized in realtime binding', async () => {
     const f = envelopeFixture(1);
     const epochKeys = new Map<number, Uint8Array>([

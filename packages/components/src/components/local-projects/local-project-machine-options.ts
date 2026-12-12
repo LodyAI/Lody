@@ -1,3 +1,4 @@
+import type { TFunction } from 'i18next';
 import {
   MACHINE_PROTOCOL_CAPABILITIES,
   LOCAL_PROJECT_CREATE_DIRECTORY_PROTOCOL_VERSION,
@@ -5,8 +6,13 @@ import {
   type MachineId,
   type MachineViewMeta,
 } from '@lody/shared';
+import { resolveMachineAccess, type WorkspaceSecurityContext } from '@/lib/machine-access';
 import type { MachineVisibilityAccess } from '@/lib/visible-machine-index';
-import type { RemoteDirectoryPickerMachine } from './use-remote-directory-picker';
+import {
+  canAddProjectsToPickerMachine,
+  type RemoteDirectoryPickerMachine,
+  type RemoteDirectoryPickerMachineOwnership,
+} from './use-remote-directory-picker';
 
 export function buildAddLocalProjectMachineOptions({
   visibleMachines,
@@ -14,6 +20,7 @@ export function buildAddLocalProjectMachineOptions({
   onlineMachineIds,
   localMachineId,
   currentUserId,
+  security,
   ownerNameByUserId,
 }: {
   visibleMachines: ReadonlyMap<MachineId, MachineViewMeta>;
@@ -21,6 +28,7 @@ export function buildAddLocalProjectMachineOptions({
   onlineMachineIds: ReadonlySet<MachineId>;
   localMachineId: MachineId | null;
   currentUserId: string | null;
+  security: WorkspaceSecurityContext;
   ownerNameByUserId: ReadonlyMap<string, string>;
 }): RemoteDirectoryPickerMachine[] {
   if (!currentUserId) {
@@ -30,12 +38,33 @@ export function buildAddLocalProjectMachineOptions({
   const options: RemoteDirectoryPickerMachine[] = [];
 
   for (const [machineId, meta] of visibleMachines) {
-    const ownerUserId = accessByMachineId.get(machineId)?.ownerUserId ?? meta.ownerUserId ?? null;
+    const resolved = resolveMachineAccess({
+      machineId,
+      machineOwnerUserId: meta.ownerUserId,
+      currentUserId,
+      localMachineId,
+      security,
+      shareEvidence: {
+        kind: 'visibility_row',
+        access: accessByMachineId.get(machineId),
+      },
+    });
+    const ownership: RemoteDirectoryPickerMachineOwnership =
+      resolved.kind === 'own_personal'
+        ? { kind: 'own' }
+        : resolved.kind === 'workspace_cloud_shared'
+          ? { kind: 'workspace_cloud' }
+          : {
+              kind: 'teammate',
+              ownerName: resolved.ownerUserId
+                ? (ownerNameByUserId.get(resolved.ownerUserId) ?? null)
+                : null,
+            };
     options.push({
       id: machineId,
       name: meta.name || machineId,
       online: machineId === localMachineId || onlineMachineIds.has(machineId),
-      canAddProjects: ownerUserId === currentUserId,
+      ownership,
       supportsProjectFolderSelection: machineSupportsProtocolCapability(
         meta,
         MACHINE_PROTOCOL_CAPABILITIES.projectFolderSelection,
@@ -46,13 +75,14 @@ export function buildAddLocalProjectMachineOptions({
         MACHINE_PROTOCOL_CAPABILITIES.localProjectCreateDirectory,
         LOCAL_PROJECT_CREATE_DIRECTORY_PROTOCOL_VERSION
       ),
-      ownerName: ownerUserId ? (ownerNameByUserId.get(ownerUserId) ?? null) : null,
     });
   }
 
   options.sort((left, right) => {
-    if (left.canAddProjects !== right.canAddProjects) {
-      return left.canAddProjects ? -1 : 1;
+    const leftAddable = canAddProjectsToPickerMachine(left);
+    const rightAddable = canAddProjectsToPickerMachine(right);
+    if (leftAddable !== rightAddable) {
+      return leftAddable ? -1 : 1;
     }
     if (left.online !== right.online) {
       return left.online ? -1 : 1;
@@ -61,4 +91,22 @@ export function buildAddLocalProjectMachineOptions({
   });
 
   return options;
+}
+
+export function formatLocalProjectMachineSubtitle(
+  machine: Pick<RemoteDirectoryPickerMachine, 'ownership'>,
+  t: TFunction
+): string {
+  switch (machine.ownership.kind) {
+    case 'workspace_cloud':
+      return t('localProjects.add.workspaceCloudMachine', 'Workspace cloud machine');
+    case 'own':
+      return t('localProjects.add.yourMachine', 'Your machine');
+    case 'teammate':
+      return machine.ownership.ownerName
+        ? t('localProjects.add.ownedBy', 'Owned by {{owner}}', {
+            owner: machine.ownership.ownerName,
+          })
+        : t('localProjects.add.ownedByWorkspaceMember', 'Owned by another workspace member');
+  }
 }

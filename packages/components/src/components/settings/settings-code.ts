@@ -85,6 +85,7 @@ const panels = {
   preferences: loadGeneralSettingsComponent,
   account: loadAccountSettingsComponent,
   people: loadWorkspaceSettings,
+  encryption: loadWorkspaceSettings,
   workspace: loadWorkspaceSettings,
   billing: loadBillingSettingsComponent,
   'ai-usage': loadStatsSettingsComponent,

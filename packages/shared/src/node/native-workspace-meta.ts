@@ -234,6 +234,8 @@ export type NotCommitted = (reason: string) => Error;
 export interface NativeWorkspaceMeta extends IncrementalExternalMetadataAdapter<JsonObject> {
   /** One document's current row from the live projection (main's per-request read checks). */
   readDoc(docId: string): Promise<RepoDocMeta<JsonObject> | undefined>;
+  /** One document's authoritative row read directly from SQLite with zero async observation lag. */
+  readDocFresh(docId: string): Promise<RepoDocMeta<JsonObject> | undefined>;
   /** All document rows from the live projection (main's workspace search allow-list). */
   listDocs(): Promise<readonly RepoDocMeta<JsonObject>[]>;
   /** The whole Meta room as a Flock file, tombstones and clocks included (workspace bundles). */
@@ -257,10 +259,31 @@ export function createNativeWorkspaceMeta(
   const projection = new Projection();
   const listeners = new Set<Listener>();
   let revision = 0;
+  let closed = false;
+  const closeController = new AbortController();
+  let notifyClosed!: (error: Error) => void;
+  const closedSignal = new Promise<never>((_resolve, reject) => {
+    notifyClosed = reject;
+  });
+  closedSignal.catch(() => {});
   let observation: FlockObservation | undefined;
   let opening: Promise<void> | undefined;
+  let closing: Promise<void> | undefined;
   /** Commits waiting for the first reload after a lost connection. */
-  const reloadWaiters = new Set<{ invalidated: boolean; resolve: () => void }>();
+  const reloadWaiters = new Set<{
+    invalidated: boolean;
+    resolve: () => void;
+    reject: (error: unknown) => void;
+  }>();
+
+  const assertOpen = () => {
+    if (closed) throw new Error('native_meta_closed');
+  };
+
+  const raceClosed = <A>(work: Promise<A>): Promise<A> => {
+    work.catch(() => {});
+    return Promise.race([work, closedSignal]);
+  };
 
   const emit = (update: IncrementalExternalMetadataUpdate<JsonObject>) => {
     for (const listener of listeners) {
@@ -270,11 +293,18 @@ export function createNativeWorkspaceMeta(
     }
   };
 
-  const start = () =>
-    (opening ??= (async () => {
-      await client.createRoom(namespace, META_ROOM, nativeRoomEncryption(client, namespace));
-      await syncNativeColdRooms(client, namespace, [META_ROOM], { once: true });
-      observation = observeFlock(client, namespace, META_ROOM, [], (event) => {
+  const start = () => {
+    if (closed) return Promise.reject(new Error('native_meta_closed'));
+    return (opening ??= (async () => {
+      assertOpen();
+      await raceClosed(
+        client.createRoom(namespace, META_ROOM, nativeRoomEncryption(client, namespace))
+      );
+      assertOpen();
+      await raceClosed(syncNativeColdRooms(client, namespace, [META_ROOM], { once: true }));
+      assertOpen();
+      const nextObservation = observeFlock(client, namespace, META_ROOM, [], (event) => {
+        if (closed || observation !== nextObservation) return;
         if (event.kind === 'invalidated') {
           for (const waiter of reloadWaiters) waiter.invalidated = true;
           return;
@@ -319,7 +349,17 @@ export function createNativeWorkspaceMeta(
           by: 'sync',
         });
       });
-      await observation.ready;
+      if (closed) {
+        await nextObservation.release().catch(() => {});
+        throw new Error('native_meta_closed');
+      }
+      observation = nextObservation;
+      await raceClosed(nextObservation.ready);
+      if (closed) {
+        if (observation === nextObservation) observation = undefined;
+        await nextObservation.release().catch(() => {});
+        throw new Error('native_meta_closed');
+      }
     })().catch((error: unknown) => {
       opening = undefined;
       const failed = observation;
@@ -327,12 +367,17 @@ export function createNativeWorkspaceMeta(
       void failed?.release().catch(() => {});
       throw error;
     }));
+  };
 
   /** Nothing was sent: any failure here is a certain non-commit. */
   const beforeWrite = async <A>(work: () => Promise<A>): Promise<A> => {
+    assertOpen();
     try {
-      return await work();
+      const result = await work();
+      assertOpen();
+      return result;
     } catch (error) {
+      if (closed) throw new Error('native_meta_closed');
       throw notCommitted(error instanceof Error ? error.message : 'native_repo_unavailable');
     }
   };
@@ -341,48 +386,66 @@ export function createNativeWorkspaceMeta(
    * after a lost connection, once the reload that follows has read the room again.
    */
   const whenCommitVisible = (txId: number) => {
-    let waiter!: { invalidated: boolean; resolve: () => void };
-    const reloaded = new Promise<void>((resolve) => {
-      waiter = { invalidated: client.connectionState !== 'connected', resolve };
+    const current = observation;
+    if (closed || !current) return Promise.reject(new Error('native_meta_closed'));
+    let waiter!: {
+      invalidated: boolean;
+      resolve: () => void;
+      reject: (error: unknown) => void;
+    };
+    const reloaded = new Promise<void>((resolve, reject) => {
+      waiter = { invalidated: client.connectionState !== 'connected', resolve, reject };
       reloadWaiters.add(waiter);
     });
-    return Promise.race([observation!.whenVisible(txId), reloaded]).finally(() =>
+    const visible = current.whenVisible(txId);
+    visible.catch(() => {});
+    return Promise.race([visible, reloaded, closedSignal]).finally(() =>
       reloadWaiters.delete(waiter)
     );
   };
   const commit = async (command: ExternalMetadataCommand<JsonObject>) => {
+    assertOpen();
     await beforeWrite(start);
     const selectors = selectorsFor(command);
     for (let attempt = 0; attempt < MAX_CONFLICT_RETRIES; attempt++) {
+      assertOpen();
       if (client.connectionState !== 'connected') throw notCommitted('native_repo_disconnected');
       const read = await beforeWrite(() =>
-        client.flockReadMany(namespace, META_ROOM, selectors, READ_BUDGET)
+        raceClosed(client.flockReadMany(namespace, META_ROOM, selectors, READ_BUDGET))
       );
       const ops = opsFor(command, read.results);
       if (ops.length === 0) return { outcome: 'committed' as const, revision };
       let txId: number;
       try {
         txId = (
-          await withNativeWriter(client, namespace, () =>
-            client.flockBatchConditional(
-              namespace,
-              META_ROOM,
-              ops,
-              read.readSet,
-              nativeWriteOptions(client, namespace)
-            )
+          await withNativeWriter(
+            client,
+            namespace,
+            () => {
+              assertOpen();
+              return client.flockBatchConditional(
+                namespace,
+                META_ROOM,
+                ops,
+                read.readSet,
+                nativeWriteOptions(client, namespace)
+              );
+            },
+            { signal: closeController.signal }
           )
         ).txId;
       } catch (error) {
+        if (closed) throw new Error('native_meta_closed');
         if (error instanceof RepoRpcError && error.code === 'precondition_failed') continue;
         if (isHandingOff(error)) {
-          await beforeWrite(() => nextConnection(client, HANDOFF_WAIT_MS));
+          await beforeWrite(() => raceClosed(nextConnection(client, HANDOFF_WAIT_MS)));
           continue;
         }
         throw error;
       }
       await whenCommitVisible(txId);
       if (
+        !closed &&
         (command.kind === 'delete-doc' || command.kind === 'purge-doc') &&
         isNativeSessionDocId(command.docId)
       ) {
@@ -396,7 +459,9 @@ export function createNativeWorkspaceMeta(
   return {
     capability: INCREMENTAL_CAPABILITY,
     async open(listener) {
+      assertOpen();
       await start();
+      assertOpen();
       listeners.add(listener);
       return {
         snapshot: projection.snapshot(revision),
@@ -406,37 +471,105 @@ export function createNativeWorkspaceMeta(
       };
     },
     async readDoc(docId) {
+      assertOpen();
       await start();
-      await observation!.ready;
+      const current = observation;
+      if (closed || !current) throw new Error('native_meta_closed');
+      await raceClosed(current.ready);
+      assertOpen();
       return projection.docRow(docId);
     },
-    async listDocs() {
+    async readDocFresh(docId) {
+      assertOpen();
       await start();
-      await observation!.ready;
+      assertOpen();
+      const read = await raceClosed(
+        client.flockReadMany(
+          namespace,
+          META_ROOM,
+          [
+            { kind: 'key', key: ['e', docId] },
+            { kind: 'prefix', prefix: ['m', docId] },
+          ],
+          READ_BUDGET
+        )
+      );
+      assertOpen();
+      const single = new Projection();
+      single.apply(read.results.flat(), new Set(), new Set());
+      return single.docRow(docId);
+    },
+    async listDocs() {
+      assertOpen();
+      await start();
+      const current = observation;
+      if (closed || !current) throw new Error('native_meta_closed');
+      await raceClosed(current.ready);
+      assertOpen();
       return projection.snapshot(revision).docs;
     },
     async exportFile() {
+      assertOpen();
       await start();
-      return (await client.exportFlockRaw(namespace, META_ROOM)).bytes;
+      assertOpen();
+      const exported = await raceClosed(client.exportFlockRaw(namespace, META_ROOM));
+      assertOpen();
+      return exported.bytes;
     },
     async importFile(file) {
+      assertOpen();
       await beforeWrite(start);
-      const { txId } = await withNativeWriter(client, namespace, () =>
-        client.importRoomState(namespace, META_ROOM, {
-          snapshot: file,
-          ...nativeLocalImportOptions(client, namespace),
-        })
-      );
+      assertOpen();
+      let txId: number;
+      try {
+        txId = (
+          await withNativeWriter(
+            client,
+            namespace,
+            () => {
+              assertOpen();
+              return client.importRoomState(namespace, META_ROOM, {
+                snapshot: file,
+                ...nativeLocalImportOptions(client, namespace),
+              });
+            },
+            { signal: closeController.signal }
+          )
+        ).txId;
+      } catch (error) {
+        if (closed) throw new Error('native_meta_closed');
+        throw error;
+      }
+      assertOpen();
       await whenCommitVisible(txId);
     },
     commit,
     flush: async () => ({ outcome: 'committed' as const, revision }),
-    async close() {
+    close() {
+      if (!closed) {
+        closed = true;
+        const error = new Error('native_meta_closed');
+        closeController.abort(error);
+        notifyClosed(error);
+      }
       listeners.clear();
+      for (const waiter of reloadWaiters) {
+        reloadWaiters.delete(waiter);
+        waiter.reject(new Error('native_meta_closed'));
+      }
       const current = observation;
       observation = undefined;
       opening = undefined;
-      await current?.release();
+      if (current) {
+        const release = current.release();
+        closing = closing
+          ? closing.then(
+              () => release,
+              () => release
+            )
+          : release;
+      }
+      return closing ?? Promise.resolve();
     },
   };
 }

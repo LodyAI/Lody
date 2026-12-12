@@ -36,7 +36,7 @@ import type {
   SessionPreviewStatusResponse,
 } from './preview';
 import type { ProjectSkillsResult } from './acp/skills';
-import type { AnyRpcSecretPublicKey } from './rpc-secret';
+import type { RpcSecretPublicKeyV2 } from './rpc-secret';
 import type { SessionHistoryContentPatch } from './session-data/history-patches';
 import type { BugReportClientLog } from './bug-report';
 import type { RequestPermissionRequest, RequestPermissionResponse } from '@agentclientprotocol/sdk';
@@ -543,9 +543,9 @@ export interface MachineAcpAuthenticationProgressMessage {
   /** The provider may return a code that must be submitted back to the CLI. */
   acceptsAuthorizationCode?: boolean;
   /** Ephemeral target-machine key used only to encrypt the one-time browser code. */
-  authorizationCodePublicKey?: AnyRpcSecretPublicKey;
+  authorizationCodePublicKey?: RpcSecretPublicKeyV2;
   /** Ephemeral target-machine key for generic authentication interaction input. */
-  authenticationInputPublicKey?: AnyRpcSecretPublicKey;
+  authenticationInputPublicKey?: RpcSecretPublicKeyV2;
   /** URL-mode ACP elicitation requires an explicit user action before navigation. */
   requiresAuthorizationConsent?: boolean;
   expiresInSeconds?: number;

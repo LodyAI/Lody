@@ -58,13 +58,13 @@ Automations run on the session's owning machine daemon. For exact condition cont
 
 ## End-to-End Encrypted (E2EE) workspaces
 
-- **Security model**: Content keys stay on authorized devices; a signed permission ledger prevents silent member/device injection. Verify membership integrity under **Settings -> General -> Open encryption console -> Security code & history**.
+- **Security model**: Content keys stay on authorized devices; a signed permission ledger prevents silent member/device injection. Verify membership integrity under **Settings -> Encryption -> Security code & history**; invite, approve and remove members under **Settings -> Members**.
 - **Device & member onboarding**: Opening an E2EE workspace on a new device or browser requests approval from an already authorized device (match the displayed numbers before clicking **Authorize**).
-- **Mandatory recovery setup**: Configure a **Recovery file** or **Passkey** under **Open encryption console -> Recovery**. If every authorized device is lost without recovery, Lody cannot decrypt the workspace.
+- **Mandatory recovery setup**: Configure a **Recovery file** or **Passkey** under **Settings -> Encryption -> Recovery**. If every authorized device is lost without recovery, Lody cannot decrypt the workspace.
 - **Headless machine pairing without account login**: Claim an expiring desktop offer on the server with `lody machine pair --offer <cmd>`, then run `lody start --paired-workspace <account/workspace>`. Never echo pairing offers in chat or reuse a claimed offer.
 
 ## Usage, quota, and workspace data
 
 - **AI Usage (`Settings -> AI Usage` / `AI 用量`)**: Token and estimated-cost charts (24h, 7d, 30d, all time; hourly bars use device timezone while calendar/day detail uses UTC), broken down by model and member, plus shareable usage summary cards.
-- **Quota & device resources**: Check subscription rate-limit windows (e.g., 5h / 7d) and reset forecasts under **Settings -> Agents**, and live machine CPU/memory/disk in **Settings -> Machines** (or `lody_catalog` `machines` with `includeResources: true`).
+- **Quota & device resources**: Check subscription rate-limit windows (e.g., 5h / 7d) under **Settings -> Agents**, and live machine CPU/memory/disk in **Settings -> Machines** (or `lody_catalog` `machines` with `includeResources: true`).
 - **Workspace export & import**: Owners/admins can export or merge complete workspace bundles in **Settings -> Data** (desktop) or via `lody workspace export --out <file>` / `lody workspace import <file>` (**warning**: export bundles are plaintext and include every conversation and attachment). Use `lody export [dir]` to write readable session files locally.

@@ -40,7 +40,7 @@ import { Button } from '@lody/ui/button';
 import { Tabs } from '@lody/ui/tabs';
 import { Tooltip } from '@lody/ui/tooltip';
 import { useTranslation } from 'react-i18next';
-import { useAtom, useSetAtom } from 'jotai';
+import { useAtom, useAtomValue, useSetAtom } from 'jotai';
 import {
   bugReportDialogOpenAtom,
   settingsActiveTabAtom,
@@ -49,6 +49,7 @@ import {
   settingsDialogOpenAtom,
   settingsSelectedMachineIdAtom,
   settingsMachineOwnerFilterAtom,
+  settingsEncryptionSectionAtom,
 } from '@/atoms';
 import { ScrollArea } from '@lody/ui/scroll-area';
 import { Dialog } from '@/ui/dialog';
@@ -696,6 +697,7 @@ function SettingsTabContent({ tabId }: { tabId: SettingsTabId }) {
   // so Account shortcuts can select a machine before switching tabs.
   const [selectedMachineId, setSelectedMachineId] = useAtom(settingsSelectedMachineIdAtom);
   const [machineOwnerFilter, setMachineOwnerFilter] = useAtom(settingsMachineOwnerFilterAtom);
+  const encryptionSection = useAtomValue(settingsEncryptionSectionAtom);
 
   switch (tabId) {
     case 'preferences':
@@ -706,6 +708,8 @@ function SettingsTabContent({ tabId }: { tabId: SettingsTabId }) {
       return <WorkspaceSettings />;
     case 'people':
       return <WorkspaceSettings surface="members" />;
+    case 'encryption':
+      return <WorkspaceSettings surface="encryption" section={encryptionSection} />;
     case 'billing':
       return <BillingSettingsComponent />;
     case 'ai-usage':

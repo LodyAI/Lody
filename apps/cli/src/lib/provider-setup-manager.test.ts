@@ -315,6 +315,10 @@ describe('ProviderSetupManager', () => {
     ],
     ['minimax', 'spawn mcode ENOENT', 'runtime-unavailable'],
     ['minimax', 'ACP handshake timed out', 'verification-failed'],
+    ['sorbet', 'spawn bwrap ENOENT', 'runtime-unavailable'],
+    ['sorbet', 'spawn socat ENOENT', 'runtime-unavailable'],
+    ['sorbet', 'bubblewrap (bwrap) not found on PATH', 'runtime-unavailable'],
+    ['sorbet', 'ACP handshake timed out', 'verification-failed'],
   ] as const)('keeps failed %s probes unpublished: %s', async (agentType, error, failureCode) => {
     const harness = createHarness({
       refreshMachineAcpCapabilities: vi.fn(async () => ({

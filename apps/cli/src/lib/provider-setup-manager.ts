@@ -3,7 +3,6 @@ import {
   encodeAgentAccountProfileConfig,
   deleteMachineFlockRowFromFlock,
   getMachineFlockAgentConfigs,
-  getMachineFlockDocId,
   getMachineFlockProviderSetups,
   findBuiltinAgentOptOutToRetract,
   getMachineFlockProviderSetupCancellations,
@@ -24,6 +23,7 @@ import {
   type WorkspaceId,
 } from '@lody/shared';
 import type { LoroRepo } from 'loro-repo';
+import { openMachineAgentRows } from '@/lib/machine-agent-rows';
 
 import type { SessionExecutionService } from '@/session/session-execution-service';
 import { formatErrorMessage } from '@/utils/format-error';
@@ -90,6 +90,26 @@ const isMissingMiniMaxRuntimeError = (error: string | undefined): boolean => {
   );
 };
 
+/**
+ * System tools an agent may spawn while starting (sandbox/runtime deps).
+ * Missing from PATH deterministically, so retrying on the same machine
+ * cannot succeed: classify as runtime-unavailable, not verification-failed.
+ */
+// Bare 'rg' is excluded: it appears inside unrelated words ('target'); the spawn-ENOENT check above still catches `spawn rg ENOENT`.
+const SYSTEM_RUNTIME_DEPENDENCIES = ['bubblewrap', 'bwrap', 'socat', 'ripgrep'] as const;
+const isMissingSystemDependencyError = (error: string | undefined): boolean => {
+  const normalized = error?.toLowerCase() ?? '';
+  if (!normalized) return false;
+  if (/spawn [^\s]+ enoent/.test(normalized)) return true;
+  return SYSTEM_RUNTIME_DEPENDENCIES.some(
+    (tool) =>
+      normalized.includes(tool) &&
+      (normalized.includes('command not found') ||
+        normalized.includes('no such file or directory') ||
+        normalized.includes('not recognized as an internal') ||
+        normalized.includes('not found'))
+  );
+};
 /**
  * Owns the non-interactive half of built-in provider creation on the target
  * machine. Flock rows are the durable queue: syncing a row or restarting the
@@ -282,7 +302,9 @@ export class ProviderSetupManager {
         (verifying.config.agentType === 'bub' && isMissingBubRuntimeError(response.error)) ||
           (verifying.config.agentType === 'dimcode' &&
             isMissingDimcodeRuntimeError(response.error)) ||
-          (verifying.config.agentType === 'minimax' && isMissingMiniMaxRuntimeError(response.error))
+          (verifying.config.agentType === 'minimax' &&
+            isMissingMiniMaxRuntimeError(response.error)) ||
+          isMissingSystemDependencyError(response.error)
           ? 'runtime-unavailable'
           : 'verification-failed'
       );
@@ -293,9 +315,7 @@ export class ProviderSetupManager {
   }
 
   private async readSetups(): Promise<ProviderSetupTask[]> {
-    const handle = await this.repo.openFlockDoc(
-      getMachineFlockDocId(this.workspaceId, this.machineId)
-    );
+    const handle = await openMachineAgentRows(this.repo, this.workspaceId, this.machineId);
     return Object.values(
       getMachineFlockProviderSetups(
         readMachineFlockRowsFromFlock(handle.flock, { families: ['providerSetup'] })
@@ -304,9 +324,7 @@ export class ProviderSetupManager {
   }
 
   private async reconcileCancellations(): Promise<void> {
-    const handle = await this.repo.openFlockDoc(
-      getMachineFlockDocId(this.workspaceId, this.machineId)
-    );
+    const handle = await openMachineAgentRows(this.repo, this.workspaceId, this.machineId);
     const cancellations = Object.values(
       getMachineFlockProviderSetupCancellations(
         readMachineFlockRowsFromFlock(handle.flock, {
@@ -334,9 +352,7 @@ export class ProviderSetupManager {
       machineId: this.machineId,
       logger: this.logger,
       loadFlockSnapshot: async () => {
-        const handle = await this.repo.openFlockDoc(
-          getMachineFlockDocId(this.workspaceId, this.machineId)
-        );
+        const handle = await openMachineAgentRows(this.repo, this.workspaceId, this.machineId);
         const rows = readMachineFlockRowsFromFlock(handle.flock, {
           families: ['agentConfig', 'providerSetup'],
         });
@@ -361,9 +377,7 @@ export class ProviderSetupManager {
   }
 
   private async readSetup(setupId: AgentConfigId): Promise<ProviderSetupTask | undefined> {
-    const handle = await this.repo.openFlockDoc(
-      getMachineFlockDocId(this.workspaceId, this.machineId)
-    );
+    const handle = await openMachineAgentRows(this.repo, this.workspaceId, this.machineId);
     const rows = readMachineFlockRowsFromFlock(handle.flock, {
       prefixes: [
         machineFlockKeys.providerSetup(setupId),
@@ -377,9 +391,7 @@ export class ProviderSetupManager {
   }
 
   private async readAgentConfig(setupId: AgentConfigId) {
-    const handle = await this.repo.openFlockDoc(
-      getMachineFlockDocId(this.workspaceId, this.machineId)
-    );
+    const handle = await openMachineAgentRows(this.repo, this.workspaceId, this.machineId);
     return getMachineFlockAgentConfigs(
       readMachineFlockRowsFromFlock(handle.flock, {
         prefixes: [machineFlockKeys.agentConfig(setupId)],
@@ -420,9 +432,7 @@ export class ProviderSetupManager {
   }
 
   private async writeSetup(setup: ProviderSetupTask): Promise<void> {
-    const handle = await this.repo.openFlockDoc(
-      getMachineFlockDocId(this.workspaceId, this.machineId)
-    );
+    const handle = await openMachineAgentRows(this.repo, this.workspaceId, this.machineId);
     const changed = writeMachineFlockRowToFlock(
       handle.flock,
       {
@@ -437,9 +447,7 @@ export class ProviderSetupManager {
   }
 
   private async deleteSetup(setupId: AgentConfigId): Promise<void> {
-    const handle = await this.repo.openFlockDoc(
-      getMachineFlockDocId(this.workspaceId, this.machineId)
-    );
+    const handle = await openMachineAgentRows(this.repo, this.workspaceId, this.machineId);
     const changed = deleteMachineFlockRowFromFlock(
       handle.flock,
       machineFlockKeys.providerSetup(setupId),
@@ -451,9 +459,7 @@ export class ProviderSetupManager {
   }
 
   private async publishVerifiedConfig(setupId: AgentConfigId, attempt: number): Promise<void> {
-    const handle = await this.repo.openFlockDoc(
-      getMachineFlockDocId(this.workspaceId, this.machineId)
-    );
+    const handle = await openMachineAgentRows(this.repo, this.workspaceId, this.machineId);
     const rows = readMachineFlockRowsFromFlock(handle.flock, {
       prefixes: [
         machineFlockKeys.providerSetup(setupId),

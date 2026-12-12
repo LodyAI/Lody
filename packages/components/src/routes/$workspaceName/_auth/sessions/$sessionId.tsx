@@ -6,15 +6,20 @@ import { getSessionDetailComponent } from '@/components/session-detail-code';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { readStoredLastActiveTabState } from '@/lib/session-draft-tabs';
 import { formatSessionTabSearch } from '@/lib/session-tab-url';
-import { parsePrRepoSearchParam } from '@/components/sessions/pr-tab-target';
+import {
+  parsePrBaseUrlSearchParam,
+  parsePrRepoSearchParam,
+} from '@/components/sessions/pr-tab-target';
 
 export type SessionDetailSearch = {
   panel?: string;
   tab?: string;
-  /** When set, opens the PR sidebar tab (desktop) or full-screen PR view (mobile). */
+  /** When set, opens the PR/MR sidebar tab (desktop) or full-screen PR/MR view (mobile). */
   pr?: number;
-  /** Optional `owner/repo` pairing for `?pr=<number>` when viewing any repository's PR. */
+  /** Optional repo path pairing for `?pr=<number>` (supports multi-segment GitLab groups). */
   prRepo?: string;
+  /** Optional GitLab host base URL pairing for `?pr=<number>` (distinguishes self-hosted hosts). */
+  prBaseUrl?: string;
   /** When true, opens the full-screen Browser view on mobile. */
   browser?: boolean;
   /** When true, opens the full-screen iOS Simulator view on mobile. */
@@ -55,6 +60,7 @@ const SessionDetailRoute = () => {
           urlTab={search.tab}
           urlPrNumber={search.pr}
           urlPrRepo={search.prRepo}
+          urlPrBaseUrl={search.prBaseUrl}
           urlBrowser={search.browser}
           urlSimulator={search.simulator}
         />
@@ -92,6 +98,7 @@ export const Route = createFileRoute('/$workspaceName/_auth/sessions/$sessionId'
       tab: typeof search.tab === 'string' ? search.tab : undefined,
       pr,
       prRepo: pr !== undefined ? parsePrRepoSearchParam(search.prRepo) : undefined,
+      prBaseUrl: pr !== undefined ? parsePrBaseUrlSearchParam(search.prBaseUrl) : undefined,
       browser: parseBrowserFlag(search.browser),
       simulator: parseBrowserFlag(search.simulator),
     };

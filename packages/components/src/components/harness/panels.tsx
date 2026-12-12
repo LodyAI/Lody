@@ -27,13 +27,22 @@ import {
 } from 'lucide-react';
 import { Input, Select } from '@lody/ui';
 
-import { describeMcpServer, type MachineId, type WorkspaceMcpServerMeta } from '@lody/shared';
+import {
+  describeMcpServer,
+  machineSupportsProviderSetupProtocol,
+  type MachineId,
+  type WorkspaceMcpServerMeta,
+} from '@lody/shared';
 
 import { localMachineIdAtom } from '@/atoms/local-probe';
 import { SearchableSelect } from '@/components/shared/searchable-select';
 import { useScopedMcpDefaults } from '@/hooks/use-scoped-mcp-defaults';
 import { useWorkspaceMcpCatalog } from '@/hooks/use-workspace-mcp-catalog';
 import { AcpAuthenticationPanel } from '@/components/settings/acp-authentication-panel';
+import { formatRuntimeProgress } from '@/components/settings/provider-setup-row';
+import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
+import { useMachineAcpBinaryProgress } from '@/hooks/use-machine-acp-binary-progress';
+import { useMachineOnlineStatus } from '@/hooks/use-machine-online-status';
 
 import {
   AUTONOMY,
@@ -179,6 +188,204 @@ function lockedReason(state: HarnessState, t: TFunction): string {
       );
 }
 
+/**
+ * The one place this page explains Lody Agent setup on the selected machine.
+ * Setup is machine-shared state, not a property of whichever provider row
+ * was clicked last, so its status, failure code and recovery actions live
+ * here, above the groups, with the machine named. Provider rows only record
+ * which sign-in to auto-start when setup reaches awaiting-auth.
+ */
+function ProviderSetupNotice({
+  machineName,
+  needsSetup,
+  selectedProviderName,
+}: {
+  machineName: string;
+  needsSetup: boolean;
+  selectedProviderName?: string;
+}) {
+  const { t } = useTranslation();
+  const bootstrap = useProviderBootstrap();
+  const { machine } = useHarnessMachine();
+  const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
+  const setup = bootstrap?.setup;
+  const progressRuntime =
+    runtime && typeof runtime.subscribeMachineAcpBinaryProgress === 'function' ? runtime : null;
+  const runtimeProgress = useMachineAcpBinaryProgress(
+    progressRuntime,
+    setup?.machineId ?? null,
+    setup?.config.agentType ?? null
+  );
+  const onlineStatus = useMachineOnlineStatus(setup?.machineId);
+  const [removing, setRemoving] = useState(false);
+  if (!bootstrap) return null;
+  const title = t('harness.bootstrap.title', 'Lody Agent on {{name}}', { name: machineName });
+  const removeButton = setup ? (
+    <Button
+      size="sm"
+      variant="ghost"
+      disabled={removing}
+      onClick={() => {
+        setRemoving(true);
+        void bootstrap.removeSetup().finally(() => setRemoving(false));
+      }}
+    >
+      <Trash2 size={13} />{' '}
+      {setup.status === 'failed'
+        ? t('harness.bootstrap.removeSetup', 'Remove setup')
+        : t('harness.bootstrap.cancelSetup', 'Cancel setup')}
+    </Button>
+  ) : null;
+  if (!setup) {
+    if (bootstrap.failed) {
+      return (
+        <NoticeBanner
+          tone="danger"
+          role="alert"
+          title={title}
+          action={
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={bootstrap.busy}
+              onClick={() =>
+                void bootstrap.prepare(bootstrap.selectedProvider, bootstrap.selectedMethod)
+              }
+            >
+              {bootstrap.busy ? <Spinner size={13} /> : null} {t('common.retry', 'Retry')}
+            </Button>
+          }
+        >
+          {bootstrap.error ? <>{bootstrap.error}. </> : null}
+          {t(
+            'harness.bootstrap.failedOnMachine',
+            'Could not complete setup action on {{name}}. Try again.',
+            { name: machineName }
+          )}
+        </NoticeBanner>
+      );
+    }
+    if (!needsSetup || !bootstrap.supported) return null;
+    return (
+      <NoticeBanner tone="info" title={title}>
+        {t(
+          'harness.bootstrap.needsSetup',
+          'Adding a key first sets up Lody Agent on {{name}}: it downloads its runtime and checks it on that machine, then the key field opens here.',
+          { name: machineName }
+        )}
+      </NoticeBanner>
+    );
+  }
+  let body: ReactNode;
+  switch (setup.status) {
+    case 'queued':
+      body =
+        machine && !machineSupportsProviderSetupProtocol(machine)
+          ? t(
+              'settings.agent.setup.unsupportedTarget',
+              'Update Lody on the target machine to finish this provider setup.'
+            )
+          : onlineStatus === 'offline'
+            ? t(
+                'settings.agent.setup.machineOffline',
+                'Waiting for the target machine to come online…'
+              )
+            : t('settings.agent.setup.queued', 'Waiting for {{name}}…', { name: machineName });
+      break;
+    case 'preparing-runtime':
+      body = runtimeProgress
+        ? formatRuntimeProgress(t, runtimeProgress)
+        : t('settings.agent.setup.preparingRuntime', 'Downloading the agent runtime…');
+      break;
+    case 'verifying':
+      body = t(
+        'settings.agent.setup.verifying',
+        'Checking credentials and provider access… on {{name}}',
+        { name: machineName }
+      );
+      break;
+    case 'awaiting-auth':
+      body = (
+        <>
+          {t(
+            'settings.agent.setup.awaitingAuthOnMachine',
+            'Lody Agent is ready on {{name}}. Sign in to finish this provider setup.',
+            { name: machineName }
+          )}
+          {selectedProviderName
+            ? ` ${t('harness.bootstrap.awaitingAuthProvider', 'Enter your credentials in the {{provider}} row below.', { provider: selectedProviderName })}`
+            : null}
+        </>
+      );
+      break;
+    case 'failed':
+      body = (
+        <>
+          {setup.failureCode === 'runtime-unavailable'
+            ? t(
+                'harness.bootstrap.runtimeUnavailableOnMachine',
+                "Lody Agent can't run on {{name}}: its runtime or a system dependency it needs (such as bubblewrap, socat, or ripgrep) is missing or unsupported there. Fix {{name}} first; retrying alone won't help.",
+                { name: machineName }
+              )
+            : setup.failureCode === 'runtime-install-failed'
+              ? t(
+                  'harness.bootstrap.runtimeInstallFailedOnMachine',
+                  "The Lody Agent runtime couldn't be downloaded on {{name}}. Check that machine's connection, then try again.",
+                  { name: machineName }
+                )
+              : t(
+                  'harness.bootstrap.verificationFailedOnMachine',
+                  "Lody Agent on {{name}} didn't pass verification: it may not have started, timed out, or returned no models. This isn't about an API key in a provider row. Check {{name}}, then try again.",
+                  { name: machineName }
+                )}
+          {setup.failureCode ? (
+            <span {...stylex.props(parts.provMeta)}>
+              {' '}
+              {t('harness.bootstrap.failureCode', 'Failure code: {{code}}', {
+                code: setup.failureCode,
+              })}
+            </span>
+          ) : null}
+        </>
+      );
+      break;
+    default:
+      body = setup.status satisfies never;
+  }
+  const failed = setup.status === 'failed';
+  return (
+    <NoticeBanner
+      tone={failed ? 'danger' : setup.status === 'awaiting-auth' ? 'info' : 'neutral'}
+      role={failed ? 'alert' : 'status'}
+      title={title}
+      action={
+        <>
+          {failed ? (
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={bootstrap.busy}
+              onClick={() =>
+                void bootstrap.prepare(bootstrap.selectedProvider, bootstrap.selectedMethod)
+              }
+            >
+              {bootstrap.busy ? <Spinner size={13} /> : null}{' '}
+              {setup.failureCode === 'runtime-unavailable'
+                ? t('harness.bootstrap.retryAfterFix', 'Retry after fixing {{name}}', {
+                    name: machineName,
+                  })
+                : t('common.retry', 'Retry')}
+            </Button>
+          ) : null}
+          {removeButton}
+        </>
+      }
+    >
+      {body}
+    </NoticeBanner>
+  );
+}
+
 export function ProvidersPanel() {
   return (
     <ProviderBootstrap>
@@ -276,6 +483,14 @@ function ProvidersContent() {
         </NoticeBanner>
       ) : null}
 
+      <ProviderSetupNotice
+        machineName={machineName}
+        needsSetup={state.status === 'no-agent'}
+        selectedProviderName={
+          allProviders.find((provider) => provider.id === bootstrap?.selectedProvider)?.name
+        }
+      />
+
       {isLoading && !hasAnyRows && !adding ? (
         <SkeletonRows
           count={4}
@@ -311,34 +526,9 @@ function ProvidersContent() {
                 </span>
               ) : null}
             </header>
-            {group.kind === 'custom' &&
-            managementTarget &&
-            bootstrap?.setup?.status === 'failed' ? (
-              <NoticeBanner
-                tone="danger"
-                role="alert"
-                action={
-                  <Button
-                    size="sm"
-                    variant="secondary"
-                    disabled={bootstrap.busy}
-                    onClick={() => void bootstrap.prepare(null, null)}
-                  >
-                    {t('common.retry', 'Retry')}
-                  </Button>
-                }
-              >
-                {t('harness.bootstrap.failed', 'Could not complete setup action. Try again.')}
-              </NoticeBanner>
-            ) : null}
             <div {...stylex.props(parts.list)}>
               {providers.map((provider, index) => (
-                <ProviderRow
-                  key={provider.id}
-                  provider={provider}
-                  ruled={index > 0}
-                  showSetupFailure={!adding}
-                />
+                <ProviderRow key={provider.id} provider={provider} ruled={index > 0} />
               ))}
               {customs.map((custom, index) => (
                 <CustomRow
@@ -397,27 +587,57 @@ function SignInAction({
   const { t } = useTranslation();
   const target = useSorbetTarget();
   const bootstrap = useProviderBootstrap();
+  const { machine } = useHarnessMachine();
   const setup = bootstrap?.setup;
   const authTarget =
     target ??
     (setup?.status === 'awaiting-auth'
       ? { machineId: setup.machineId, configId: setup.config.id, config: setup.config }
       : null);
-  if (!authTarget)
+  if (!authTarget) {
+    const machineName =
+      machine?.name || machine?.id || t('harness.device.thisMachine', 'this machine');
+    const selected =
+      bootstrap?.selectedProvider === provider.id && bootstrap.selectedMethod === method.id;
+    const settingUp = !!setup && setup.status !== 'failed';
+    const showSpinner =
+      selected &&
+      (bootstrap?.busy ||
+        setup?.status === 'queued' ||
+        setup?.status === 'preparing-runtime' ||
+        setup?.status === 'verifying');
+    const title = !bootstrap?.supported
+      ? t('harness.bootstrap.unsupportedOnMachine', 'Update Lody on {{name}} to add a key here.', {
+          name: machineName,
+        })
+      : setup?.status === 'failed'
+        ? undefined
+        : settingUp
+          ? selected
+            ? t('harness.bootstrap.settingUpOnMachine', 'Setting up Lody Agent on {{name}}…', {
+                name: machineName,
+              })
+            : t(
+                'harness.bootstrap.willOpenOnMachine',
+                'Selecting this row opens its sign-in as soon as Lody Agent is ready on {{name}}.',
+                { name: machineName }
+              )
+          : t(
+              'harness.bootstrap.firstSetupOnMachine',
+              'First sets up Lody Agent on {{name}}, then asks for your key.',
+              { name: machineName }
+            );
     return (
       <AuthButton
         type="button"
         size="small"
         variant={reauthentication ? 'ghost' : 'secondary'}
-        disabled={!bootstrap?.supported || bootstrap.busy || (!!setup && setup.status !== 'failed')}
+        disabled={!bootstrap?.supported || (showSpinner && !!bootstrap?.busy)}
+        aria-busy={showSpinner || undefined}
         onClick={() => void bootstrap?.prepare(provider.id, method.id)}
-        title={
-          bootstrap?.failed || setup?.status === 'failed'
-            ? t('harness.bootstrap.failed', 'Could not complete setup action. Try again.')
-            : undefined
-        }
+        title={title}
       >
-        {bootstrap?.busy || (setup && setup.status !== 'failed') ? <Spinner size={13} /> : null}
+        {showSpinner ? <Spinner size={13} /> : null}
         {method.type === 'api_key'
           ? reauthentication
             ? t('lodyAgentConnections.updateKey', 'Update API key')
@@ -427,6 +647,7 @@ function SignInAction({
             : t('agents.authentication.signInShort', 'Sign in')}
       </AuthButton>
     );
+  }
   return (
     <AcpAuthenticationPanel
       key={`${authTarget.machineId}:${authTarget.configId}:${reauthentication ? 'reauth' : 'auth'}`}
@@ -460,15 +681,7 @@ function localizeMethodSummary(name: string, t: TFunction): string {
   return name;
 }
 
-function ProviderRow({
-  provider,
-  ruled,
-  showSetupFailure,
-}: {
-  provider: Provider;
-  ruled: boolean;
-  showSetupFailure: boolean;
-}) {
+function ProviderRow({ provider, ruled }: { provider: Provider; ruled: boolean }) {
   const state = useHarness();
   const { t } = useTranslation();
   const credential = state.credentials[provider.id];
@@ -516,26 +729,6 @@ function ProviderRow({
                 .join(' · ')
             : provider.methods.map((method) => localizeMethodSummary(method.name, t)).join(' · ')}
         </div>
-        {showSetupFailure &&
-        (bootstrap?.selectedProvider ??
-          providerRows(
-            state.authenticationMethods,
-            Object.keys(state.credentials),
-            state.customs.map((custom) => custom.id)
-          )[0]?.id) === provider.id &&
-        (bootstrap?.failed || bootstrap?.setup?.status === 'failed') ? (
-          <p role="alert" {...stylex.props(parts.error)}>
-            {t('harness.bootstrap.failed', 'Could not complete setup action. Try again.')}
-          </p>
-        ) : bootstrap?.selectedProvider === provider.id &&
-          (bootstrap.busy ||
-            bootstrap.setup?.status === 'queued' ||
-            bootstrap.setup?.status === 'preparing-runtime' ||
-            bootstrap.setup?.status === 'verifying') ? (
-          <p role="status" {...stylex.props(parts.rowHint)}>
-            {t('settings.agent.setup.verifying', 'Verifying provider…')}
-          </p>
-        ) : null}
       </div>
 
       <div {...stylex.props(parts.provActions)}>
@@ -884,7 +1077,11 @@ function AddEndpointForm({ onDone }: { onDone: () => void }) {
             {bootstrap?.failed || bootstrap?.setup?.status === 'failed' ? (
               <>
                 <span>
-                  {t('harness.bootstrap.failed', 'Could not complete setup action. Try again.')}
+                  {bootstrap?.error ? `${bootstrap.error}. ` : null}
+                  {t(
+                    'harness.bootstrap.endpointSetupFailed',
+                    'Lody Agent setup on this machine needs attention — see the notice at the top of this page, fix it there, then retry.'
+                  )}
                 </span>
                 <div {...stylex.props(ps.endpointStatusActions)}>
                   <Button

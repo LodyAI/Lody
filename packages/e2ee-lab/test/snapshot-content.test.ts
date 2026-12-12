@@ -54,7 +54,7 @@ describe('current content-v1 protected snapshots with the released SDK', () => {
                 path: join(f.dir, 'keys.sqlite'),
                 mode: 'create',
                 genesis: genesis.genesis,
-                recipient: f.owner.publicKey,
+                recipient: f.owner.deviceId,
                 ledger,
                 protector: labSyntheticProtector,
               });

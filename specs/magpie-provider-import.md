@@ -62,7 +62,7 @@ successful model request. Desktop link handling retains its confirmation boundar
 ## Runtime ownership
 
 The renderer generates only known environment mappings and persists through the
-existing Machine Flock writer. Managed runtimes use the existing background setup
+local machine's [own Agent storage](machine-owned-agent-config.md). Managed runtimes use the existing background setup
 queue; Bub uses that queue to probe the user-installed `bub acp` (requiring its ACP plugin), without installing Bub. DSH uses its existing non-managed creation path. Import success means the
 configuration is durable, not that a model request has succeeded. Providers exposes
 managed setup progress and errors. Changes to the workspace/machine/request stop

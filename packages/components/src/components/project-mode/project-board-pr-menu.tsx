@@ -40,7 +40,7 @@ import {
   setPreferredPrMergeMethod,
   usePreferredPrMergeMethod,
 } from '@/components/sessions/pr-merge-method';
-import { PR_STATUS_META } from '@/components/sessions/pull-request-badge';
+import { resolveGitHostPresentationFromUrl } from '@/lib/git-host-presentation';
 import { resolveConflictsActionAtomFamily } from '@/components/sessions/session-pr-agent-action';
 import { SessionPrIcon } from '@/components/sidebar-row-shared';
 import { ReadyForReviewStillDraftError, useGitHubPrDetails } from '@/hooks/use-github-pr-details';
@@ -186,7 +186,7 @@ export function ProjectBoardPrMenu({
     ? mergeKind === 'ready'
     : pr.readiness === 'y' && pr.status !== 'merged' && pr.status !== 'closed';
 
-  const statusMeta = PR_STATUS_META[effectiveStatus] ?? PR_STATUS_META.open;
+  const statusMeta = resolveGitHostPresentationFromUrl(pr.url).getStatusVisual(effectiveStatus);
   const isLiveOpen = effectiveStatus === 'open' || effectiveStatus === 'draft';
   const hasConflict = isLiveOpen && (mergeKind === 'conflict' || pr.state?.m === 'd');
   const ciFailing = isLiveOpen && (pr.state?.s === 'f' || pr.state?.s === 'e');

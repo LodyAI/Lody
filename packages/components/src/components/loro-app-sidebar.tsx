@@ -43,7 +43,6 @@ import { useAtom, useAtomValue, useSetAtom } from 'jotai';
 import { useOpenToday } from '@/components/today/use-open-today';
 import { getCommandKeybindings, useCommand } from '@/lib/commands';
 import {
-  findFreshSessionPresenceState,
   isPrimaryBotSession,
   machineSupportsLocalProjectRemovalProtocol,
   readSessionBotProfile,
@@ -383,7 +382,8 @@ import { WindowDragStrip } from '@/ui/window-drag-region';
 import { getIpcServices } from '@/lib/electron-ipc-client';
 import { formatSessionTabSearch } from '@/lib/session-tab-url';
 import { openExternalUrl } from '@/lib/native-browser';
-import { parseGitHubPrLinkTarget } from '@/components/ai-gui/pr-link-context';
+import { parsePrLinkTarget } from '@/components/ai-gui/pr-link-context';
+import { prTargetToSearchParams } from '@/components/sessions/pr-tab-target';
 import { getChangelogUrl, getSiteLocalizedUrl } from '@/lib/lody-urls';
 import { getCachedWorkspaceName } from '@/lib/local-storage-cache';
 import {
@@ -430,10 +430,12 @@ import { resolveWorkspaceDataScope } from '@/lib/workspace-data-scope';
 import { lodyConnectionUiStateAtom } from '@/atoms/control-connection';
 import { lastKnownLocalMachineIdAtom, localMachineIdAtom } from '@/atoms/local-probe';
 import { compareSidebarMachineOrder } from './sidebar-machine-order';
+import { useWorkspaceSecurityContext } from '@/hooks/use-machine-access';
+import { resolveMachineAccess } from '@/lib/machine-access';
 import { getLocalProjectVisibilityKey } from '@/lib/visible-local-project-index';
 import { selectAndWriteLocalProject } from '@/lib/local-project-import';
 import { importSidebarLocalProject } from '@/components/sidebar-local-project-import';
-import { lodyPresenceNowMsAtom, lodyPresenceStatesAtom } from '@/atoms/presence';
+import { sessionLiveStatusesAtom } from '@/atoms/presence';
 import {
   useArchiveSessionWithConfirmation,
   useMoveToFocusWithConfirmation,
@@ -520,6 +522,7 @@ import {
   getEffectiveLatestMessageAt,
   getLatestPullRequestInfo,
   placeWorkspaceSessionsWithOpeners,
+  planSidebarMarkAllRead,
   resolveSidebarLogicalParentRowId,
   resolveSidebarOpenerProvenanceRootId,
   type EffectiveSessionActivitySummary,
@@ -1018,7 +1021,12 @@ const LocalProjectSessionItem = memo(function LocalProjectSessionItem({
                 <span {...stylex.props(appStyles.restMarks)}>
                   <SessionRowWorktreeIndicator isWorktree={showWorktreeIcon} atEnd={!showPr} />
                   {showPr ? (
-                    <SessionPrIcon compact prStatus={prStatus} prCiState={prInfo.ciState} />
+                    <SessionPrIcon
+                      compact
+                      prStatus={prStatus}
+                      prCiState={prInfo.ciState}
+                      prUrl={prInfo.url}
+                    />
                   ) : null}
                 </span>
               ) : undefined
@@ -2139,6 +2147,7 @@ export function LoroAppSidebar({
   const sessionsListLoading = Boolean(workspaceSlug) && !workspaceDataReady;
   const {
     machines: machineMetaMap,
+    accessByMachineId: machineAccessByMachineId,
     sessionAccessViews,
     projects: visibleLocalProjectMap,
     showSessionSharing,
@@ -2153,6 +2162,7 @@ export function LoroAppSidebar({
     workspaceId: scopedWorkspaceId,
     enabled: workspaceDataReady,
   });
+  const workspaceSecurity = useWorkspaceSecurityContext(scopedWorkspaceId ?? workspaceId);
   const localMachineId = useAtomValue(localMachineIdAtom);
   const lastKnownLocalMachineId = useAtomValue(lastKnownLocalMachineIdAtom);
   const onlineMachineIds = useOnlineMachineIds();
@@ -2373,8 +2383,7 @@ export function LoroAppSidebar({
   // A failed read cannot hold rows back forever: they fall back to the default section.
   const pinSectionsLoaded = pinSectionsRead || pinSectionsUnreadable;
   const { removeLocalProject } = useRemoveLocalProject();
-  const presenceStates = useAtomValue(lodyPresenceStatesAtom);
-  const presenceNowMs = useAtomValue(lodyPresenceNowMsAtom);
+  const liveSessionStatuses = useAtomValue(sessionLiveStatusesAtom);
 
   const archiveSessionWithConfirmation = useArchiveSessionWithConfirmation(archiveSession);
   const settleSessionWithConfirmation = useSettleSessionWithConfirmation(settleSession);
@@ -2543,38 +2552,6 @@ export function LoroAppSidebar({
     t,
   ]);
 
-  // Rebuilt on every presence tick; keep the previous map while no status
-  // changed, or every sidebar row is rebuilt and re-rendered several times a second.
-  const liveSessionStatusesRef = useRef<Map<string, SessionStatus> | null>(null);
-  const liveSessionStatuses = useMemo(() => {
-    const next = new Map<string, SessionStatus>();
-    const seen = new Set<string>();
-    for (const session of [...allActiveSessions, ...sessions]) {
-      if (seen.has(session.id)) continue;
-      seen.add(session.id);
-      const status = findFreshSessionPresenceState(
-        presenceStates,
-        session.id,
-        presenceNowMs
-      )?.status;
-      if (status) {
-        next.set(session.id, status);
-      }
-    }
-    const previous = liveSessionStatusesRef.current;
-    if (previous && previous.size === next.size) {
-      let unchanged = true;
-      for (const [sessionId, status] of next) {
-        if (!jsonValueEqual(previous.get(sessionId), status)) {
-          unchanged = false;
-          break;
-        }
-      }
-      if (unchanged) return previous;
-    }
-    return next;
-  }, [allActiveSessions, presenceNowMs, presenceStates, sessions]);
-  liveSessionStatusesRef.current = liveSessionStatuses;
   // `allActiveSessions` is the only view that still contains child Tabs, so it
   // is the only place an opener→sidebar-row mapping can be resolved. Shared by
   // every list plus the keyboard nav model so they agree on where a Session
@@ -2646,25 +2623,6 @@ export function LoroAppSidebar({
     () => tasks.filter((task) => !task.repoFullName && !task.projectGroup),
     [tasks]
   );
-  // `tasks` is scope-filtered already, so the sweep matches the sidebar in any mode.
-  const unreadScopedTasks = useMemo(() => tasks.filter((task) => task.hasUnreadMessages), [tasks]);
-  const handleMarkAllRead = useCallback(() => {
-    if (unreadScopedTasks.length === 0) return;
-    capturePostHogEvent(postHog, 'settings/changed', {
-      key: 'sidebar_mark_all_read',
-      value: unreadScopedTasks.length,
-    });
-    for (const task of unreadScopedTasks) {
-      // The receipt pins the row's latest message, so a mid-sweep message stays unread.
-      const latestMs =
-        typeof task.latestMessageAt === 'number' && Number.isFinite(task.latestMessageAt)
-          ? task.latestMessageAt
-          : null;
-      markSessionRead(task.sessionId as SessionId, latestMs).catch((error: unknown) => {
-        console.warn('[sidebar] Failed to mark session read:', task.sessionId, error);
-      });
-    }
-  }, [markSessionRead, postHog, unreadScopedTasks]);
   const repoSessions = useMemo(
     () => tasks.filter((task) => Boolean(task.repoFullName) && !task.projectGroup),
     [tasks]
@@ -3022,10 +2980,21 @@ export function LoroAppSidebar({
           }
         : null;
 
-    // The user's own machines come first; a teammate's machine follows,
-    // folded by default, so the first screen shows the user's own projects.
-    const isTeammateMachine = (machine: { ownerUserId?: string | null }) =>
-      Boolean(userId) && Boolean(machine.ownerUserId) && machine.ownerUserId !== userId;
+    // The user's own machines and shared workspace cloud machines come first;
+    // a teammate's personal machine follows, folded by default, so the first
+    // screen shows the user's own projects.
+    const resolveSidebarMachineAccess = (machine: { id: MachineId; ownerUserId?: string | null }) =>
+      resolveMachineAccess({
+        machineId: machine.id,
+        machineOwnerUserId: machine.ownerUserId,
+        currentUserId: userId,
+        localMachineId,
+        security: workspaceSecurity,
+        shareEvidence: {
+          kind: 'visibility_row',
+          access: machineAccessByMachineId.get(machine.id),
+        },
+      });
     const remoteSections = Array.from(remoteProjectsByMachineId.entries())
       .sort((left, right) => {
         const leftMachine = left[1][0]!.machine;
@@ -3036,12 +3005,13 @@ export function LoroAppSidebar({
           leftMachine,
           rightMachine,
           lastKnownLocalMachineId,
-          userId
+          userId,
+          { security: workspaceSecurity, accessByMachineId: machineAccessByMachineId }
         );
       })
       .map(([machineId, entries]) => {
         const machine = entries[0]!.machine;
-        const isOwnMachine = Boolean(userId) && machine.ownerUserId === userId;
+        const access = resolveSidebarMachineAccess(machine);
         return {
           kind: 'remote' as const,
           sectionKey: machineId,
@@ -3053,10 +3023,11 @@ export function LoroAppSidebar({
           machineDisplayName:
             typeof machine.name === 'string' && machine.name.trim() ? machine.name.trim() : null,
           canImport: false,
-          // Only the machine owner can remove a remote device's projects; the
-          // request is queued on that device's machine Flock doc.
-          canRemoveProject: isOwnMachine && machineSupportsLocalProjectRemovalProtocol(machine),
-          defaultCollapsed: isTeammateMachine(machine),
+          // The machine owner or any workspace member on a shared workspace cloud
+          // machine can remove a project; the request is queued on its machine Flock doc.
+          canRemoveProject:
+            access.canManageResources && machineSupportsLocalProjectRemovalProtocol(machine),
+          defaultCollapsed: access.isTeammateForGrouping,
           projects: entries.map((entry) => entry.project),
         };
       });
@@ -3087,12 +3058,14 @@ export function LoroAppSidebar({
     lastKnownLocalMachineId,
     localMachineId,
     localProjectOrder,
+    machineAccessByMachineId,
     machineMetaMap,
     pendingLocalProjectRemovals,
     sessionsListLoading,
     t,
     userId,
     visibleLocalProjectMap,
+    workspaceSecurity,
   ]);
 
   // Register newly visible projects without deleting saved entries. A project
@@ -3140,6 +3113,8 @@ export function LoroAppSidebar({
   // the rows whose data changed re-render.
   const previousSidebarItemsRef = useRef<readonly SidebarUpdatedItem[]>([]);
   const statusTick = useStableNow(SIDEBAR_RELATIVE_TIME_REFRESH_MS);
+  // Re-laid out at the layout's own next change, not only on the relative-time tick.
+  const [statusWake, setStatusWake] = useState(0);
   const allSidebarItems = useMemo<SidebarUpdatedItem[]>(() => {
     if (sessionsListLoading) return [];
 
@@ -3312,6 +3287,7 @@ export function LoroAppSidebar({
     }
 
     void statusTick;
+    void statusWake;
     const nowMs = getServerNow();
     const previousById = new Map(previousSidebarItemsRef.current.map((item) => [item.id, item]));
     return items.map((item) => {
@@ -3329,10 +3305,14 @@ export function LoroAppSidebar({
       // A woken snooze reads as activity, the same as the shared Status view.
       const activityAt = statusViewActivityAt(baseLatestMs, meta.snoozedUntil, nowMs);
       const latestMessageAt = activityAt > baseLatestMs ? activityAt : item.latestMessageAt;
+      const hasUnreadChild =
+        childSessionsByParent
+          .get(item.id)
+          ?.some((child) => sessionHasUnreadMessages(child, nowMs)) ?? false;
       const enriched: SidebarUpdatedItem = {
         ...item,
         latestMessageAt,
-        hasUnreadMessages: sessionHasUnreadMessages(meta, nowMs),
+        hasUnreadMessages: sessionHasUnreadMessages(meta, nowMs) || hasUnreadChild,
         orderKey: meta.orderKey ?? null,
         snoozedUntil: typeof meta.snoozedUntil === 'number' ? meta.snoozedUntil : null,
         settledAt: typeof meta.settledAt === 'number' ? meta.settledAt : null,
@@ -3357,9 +3337,56 @@ export function LoroAppSidebar({
     sessionById,
     sessionSharingById,
     statusTick,
+    statusWake,
     t,
   ]);
   previousSidebarItemsRef.current = allSidebarItems;
+  // `allSidebarItems` covers Chats, GitHub Worktrees, Project groups, and Local
+  // Projects in the active task-owner scope, matching every organize mode.
+  const unreadSidebarItems = useMemo(
+    () => allSidebarItems.filter((item) => item.hasUnreadMessages),
+    [allSidebarItems]
+  );
+  const hasUnreadSidebarItems = unreadSidebarItems.length > 0;
+  const markAllReadStateRef = useRef({
+    unreadItems: unreadSidebarItems,
+    sessionById,
+    childSessionsByParent,
+  });
+  markAllReadStateRef.current = {
+    unreadItems: unreadSidebarItems,
+    sessionById,
+    childSessionsByParent,
+  };
+  const handleMarkAllRead = useCallback(() => {
+    const {
+      unreadItems,
+      sessionById: currentSessionById,
+      childSessionsByParent: currentChildrenByParent,
+    } = markAllReadStateRef.current;
+    const chains = planSidebarMarkAllRead(
+      unreadItems,
+      currentSessionById,
+      currentChildrenByParent,
+      getServerNow()
+    );
+    if (chains.length === 0) return;
+    capturePostHogEvent(postHog, 'settings/changed', {
+      key: 'sidebar_mark_all_read',
+      value: chains.length,
+    });
+    for (const chain of chains) {
+      void (async () => {
+        for (const target of chain) {
+          try {
+            await markSessionRead(target.sessionId, target.lastMessageAt);
+          } catch (error: unknown) {
+            console.warn('[sidebar] Failed to mark session read:', target.sessionId, error);
+          }
+        }
+      })();
+    }
+  }, [markSessionRead, postHog]);
   const statusViewWritable = useStatusViewWritable(workspaceRole);
   // The shared Status view's input: presence, permissions and activity come from
   // the sidebar's rows, placement from each conversation's own metadata.
@@ -3445,8 +3472,6 @@ export function LoroAppSidebar({
     resolveOpenerRowId,
     pinnedSessionIds,
   ]);
-  // Re-laid out at the layout's own next change, not only on the relative-time tick.
-  const [statusWake, setStatusWake] = useState(0);
   const statusViewInput = useMemo<StatusViewLayoutInput>(() => {
     void statusTick;
     void statusWake;
@@ -3815,7 +3840,7 @@ export function LoroAppSidebar({
       hideEmptyProjects={hideEmptyProjects}
       onHideEmptyProjectsChange={handleHideEmptyProjectsChange}
       onMarkAllRead={handleMarkAllRead}
-      hasUnreadItems={unreadScopedTasks.length > 0}
+      hasUnreadItems={hasUnreadSidebarItems}
       labels={filterLabels}
       open={sidebarFilterOpen}
       onOpenChange={handleSidebarFilterOpenChange}
@@ -3842,16 +3867,20 @@ export function LoroAppSidebar({
     (request: SessionListPullRequestOpen) => {
       if (!workspaceSlug) return;
       closeMobileDrawer();
-      const parsedPr = parseGitHubPrLinkTarget(request.prUrl);
-      const prNumber =
-        typeof request.prNumber === 'number' && Number.isFinite(request.prNumber)
-          ? request.prNumber
-          : (parsedPr?.prNumber ?? null);
-      const prRepo = parsedPr?.repoFullName;
+      const parsedPr = parsePrLinkTarget(request.prUrl);
+      const search = parsedPr
+        ? prTargetToSearchParams(
+            typeof request.prNumber === 'number' && Number.isFinite(request.prNumber)
+              ? { ...parsedPr, prNumber: request.prNumber }
+              : parsedPr
+          )
+        : typeof request.prNumber === 'number' && Number.isFinite(request.prNumber)
+          ? { pr: request.prNumber }
+          : {};
       void router.navigate({
         to: '/$workspaceName/sessions/$sessionId',
         params: { workspaceName: workspaceSlug, sessionId: request.sessionId as SessionId },
-        search: prNumber ? { pr: prNumber, ...(prRepo ? { prRepo } : {}) } : {},
+        search,
       });
     },
     [closeMobileDrawer, router, workspaceSlug]
@@ -5216,6 +5245,8 @@ export function LoroAppSidebar({
         onShowBranchNamesChange={handleShowBranchNamesChange}
         hideEmptyProjects={hideEmptyProjects}
         onHideEmptyProjectsChange={handleHideEmptyProjectsChange}
+        onMarkAllRead={handleMarkAllRead}
+        hasUnreadItems={hasUnreadSidebarItems}
         onChatScopeChange={handleChatScopeChanged}
         onSelectUpdatedItem={handleSelectUpdatedItem}
         onTogglePinnedSection={handleTogglePinnedSection}

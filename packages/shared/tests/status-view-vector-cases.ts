@@ -529,6 +529,13 @@ export const COMMAND_CASES: CommandCase[] = [
     command: { type: 'settle', sessionId: 'ahead', includeOpened: false },
   },
   {
+    name: 'settle-pinned-row-unpins-keeping-order-key',
+    description:
+      'Settling a pinned row unpins it and clears its section while keeping orderKey and writing settledAt.',
+    state: pinState(),
+    command: { type: 'settle', sessionId: 'p-work-keyed', includeOpened: false },
+  },
+  {
     name: 'move-in-focus-over-read-only-unkeyed-row-is-refused',
     description:
       'A drop below a row without a key that the member cannot manage would have to write that row, so the move plans nothing.',

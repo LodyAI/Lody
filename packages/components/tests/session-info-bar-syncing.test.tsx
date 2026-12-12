@@ -1,12 +1,17 @@
 // @vitest-environment jsdom
+import { Provider, createStore } from 'jotai';
 import { act, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  getLodyMachinePresenceKey,
+  getServerNow,
   SESSION_GOAL_COMMANDS,
+  type LodyPresenceInstanceId,
   type RoostHistorySyncState,
   type SessionGoalMessage,
 } from '@lody/shared';
+import { setLodyPresenceStatesAtom } from '../src/atoms/presence';
 import { SessionInfoBar } from '../src/components/sessions/session-info-bar';
 import type { SessionMachineInfo } from '../src/components/sessions/session-machine-info';
 import { createTestI18n, withTestI18n } from './test-i18n';
@@ -418,5 +423,233 @@ describe('SessionInfoBar ambient information', () => {
 
     act(() => resumeButton?.click());
     expect(onGoalCommand).toHaveBeenCalledWith('resume', blockedGoal);
+  });
+
+  it.each([false, true])(
+    'shows CPU, memory, and disk usage inside the opened machine card (compact=%s)',
+    (compact) => {
+      act(() =>
+        root.render(
+          withTestI18n(
+            <SessionInfoBar
+              {...CONTEXT_LESS_PROPS}
+              compactMachineInfo={compact}
+              machine={{
+                ...MACHINE,
+                resources: { cp: 340, cc: 14, mu: 184, mt: 360, df: 4120, dt: 10240 },
+              }}
+            />,
+            testI18n
+          )
+        )
+      );
+
+      expect(container.textContent).not.toContain('24%');
+      expect(container.textContent).not.toContain('51%');
+      expect(container.textContent).not.toContain('412G free');
+
+      act(() =>
+        container
+          .querySelector<HTMLButtonElement>(`button[aria-label="Machine details: ${MACHINE.name}"]`)!
+          .click()
+      );
+      const card = document.body.querySelector('[role="dialog"]')!;
+      expect(card.querySelector('[role="separator"]')).not.toBeNull();
+      expect(card.querySelector('[aria-label="CPU usage 340% across 14 cores"]')?.textContent).toBe(
+        '24%'
+      );
+      expect(card.querySelector('[aria-label="Memory used: 18.4/36G"]')?.textContent).toBe('51%');
+      expect(card.querySelector('[aria-label="Disk available: 412G/1T"]')?.textContent).toBe(
+        '412G free'
+      );
+    }
+  );
+
+  it('renders CPU and memory cleanly when disk metrics are omitted', () => {
+    act(() =>
+      root.render(
+        withTestI18n(
+          <SessionInfoBar
+            {...CONTEXT_LESS_PROPS}
+            machine={{ ...MACHINE, resources: { cp: 200, cc: 8, mu: 90, mt: 160 } }}
+          />,
+          testI18n
+        )
+      )
+    );
+
+    act(() => container.querySelector<HTMLButtonElement>('button')!.click());
+    const card = document.body.querySelector('[role="dialog"]')!;
+    expect(card.querySelector('[role="separator"]')).not.toBeNull();
+    expect(card.querySelector('[aria-label="CPU usage 200% across 8 cores"]')?.textContent).toBe(
+      '25%'
+    );
+    expect(card.querySelector('[aria-label="Memory used: 9/16G"]')?.textContent).toBe('56%');
+    expect(card.querySelector('[aria-label^="Disk available"]')).toBeNull();
+  });
+
+  it('hides machine resources when offline, unavailable, asleep cloud, or null', () => {
+    const resources = { cp: 340, cc: 14, mu: 184, mt: 360, df: 4120, dt: 10240 };
+    const cases: SessionMachineInfo[] = [
+      { ...MACHINE, onlineStatus: 'offline', resources },
+      { ...MACHINE, onlineStatus: 'unknown', resources },
+      {
+        ...MACHINE,
+        onlineStatus: 'online',
+        cloud: {
+          shape: 'b-16',
+          region: 'ap-southeast-1',
+          displayState: 'asleep',
+          provisionStage: null,
+        },
+        resources,
+      },
+      { ...MACHINE, onlineStatus: 'online', resources: null },
+    ];
+
+    for (const machine of cases) {
+      act(() =>
+        root.render(
+          withTestI18n(<SessionInfoBar {...CONTEXT_LESS_PROPS} machine={machine} />, testI18n)
+        )
+      );
+      act(() => container.querySelector<HTMLButtonElement>('button')!.click());
+      const card = document.body.querySelector('[role="dialog"]')!;
+      expect(card.querySelector('[role="separator"]')).toBeNull();
+      expect(card.querySelector('[aria-label^="CPU usage"]')).toBeNull();
+      // Close before next iteration so each case opens cleanly.
+      act(() => container.querySelector<HTMLButtonElement>('button')!.click());
+    }
+  });
+
+  it('reads live presence resources only while the machine card is open', () => {
+    const store = createStore();
+    const now = getServerNow();
+    const instanceId = 'inst-live' as LodyPresenceInstanceId;
+    const cloudMachineId = 'cloud-machine-live' as SessionMachineInfo['machineId'];
+    const cloudInstanceId = 'inst-cloud' as LodyPresenceInstanceId;
+
+    store.set(setLodyPresenceStatesAtom, {
+      [getLodyMachinePresenceKey(MACHINE.machineId, instanceId)]: {
+        kind: 'machine',
+        machineId: MACHINE.machineId,
+        instanceId,
+        updatedAt: now,
+        r: { cp: 140, cc: 14, mu: 108, mt: 360, df: 5120, dt: 10240 },
+      },
+      [getLodyMachinePresenceKey(cloudMachineId, cloudInstanceId)]: {
+        kind: 'machine',
+        machineId: cloudMachineId,
+        instanceId: cloudInstanceId,
+        updatedAt: now,
+        r: { cp: 400, cc: 16, mu: 160, mt: 320, df: 512, dt: 10240 },
+      },
+    });
+
+    act(() =>
+      root.render(
+        <Provider store={store}>
+          {withTestI18n(<SessionInfoBar {...CONTEXT_LESS_PROPS} machine={MACHINE} />, testI18n)}
+        </Provider>
+      )
+    );
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull();
+
+    // Presence heartbeat updates while closed keep the popover content unmounted.
+    act(() =>
+      store.set(setLodyPresenceStatesAtom, {
+        [getLodyMachinePresenceKey(MACHINE.machineId, instanceId)]: {
+          kind: 'machine',
+          machineId: MACHINE.machineId,
+          instanceId,
+          updatedAt: now + 1000,
+          r: { cp: 280, cc: 14, mu: 144, mt: 360, df: 4120, dt: 10240 },
+        },
+        [getLodyMachinePresenceKey(cloudMachineId, cloudInstanceId)]: {
+          kind: 'machine',
+          machineId: cloudMachineId,
+          instanceId: cloudInstanceId,
+          updatedAt: now + 1000,
+          r: { cp: 400, cc: 16, mu: 160, mt: 320, df: 512, dt: 10240 },
+        },
+      })
+    );
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull();
+
+    act(() => container.querySelector<HTMLButtonElement>('button')!.click());
+    const card = document.body.querySelector('[role="dialog"]')!;
+    expect(card.querySelector('[aria-label="CPU usage 280% across 14 cores"]')?.textContent).toBe(
+      '20%'
+    );
+    expect(card.querySelector('[aria-label="Memory used: 14.4/36G"]')?.textContent).toBe('40%');
+    expect(card.querySelector('[aria-label="Disk available: 412G/1T"]')?.textContent).toBe(
+      '412G free'
+    );
+
+    // Live updates while open refresh the mounted card.
+    act(() =>
+      store.set(setLodyPresenceStatesAtom, {
+        [getLodyMachinePresenceKey(MACHINE.machineId, instanceId)]: {
+          kind: 'machine',
+          machineId: MACHINE.machineId,
+          instanceId,
+          updatedAt: now + 2000,
+          r: { cp: 700, cc: 14, mu: 180, mt: 360, df: 3000, dt: 10240 },
+        },
+        [getLodyMachinePresenceKey(cloudMachineId, cloudInstanceId)]: {
+          kind: 'machine',
+          machineId: cloudMachineId,
+          instanceId: cloudInstanceId,
+          updatedAt: now + 2000,
+          r: { cp: 400, cc: 16, mu: 160, mt: 320, df: 512, dt: 10240 },
+        },
+      })
+    );
+    expect(card.querySelector('[aria-label="CPU usage 700% across 14 cores"]')?.textContent).toBe(
+      '50%'
+    );
+    expect(card.querySelector('[aria-label="Memory used: 18/36G"]')?.textContent).toBe('50%');
+    expect(card.querySelector('[aria-label="Disk available: 300G/1T"]')?.textContent).toBe(
+      '300G free'
+    );
+
+    // Closing unmounts the popover portal again.
+    act(() => container.querySelector<HTMLButtonElement>('button')!.click());
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull();
+
+    // Awake Cloud Machines also read live presence resources when opened.
+    act(() =>
+      root.render(
+        <Provider store={store}>
+          {withTestI18n(
+            <SessionInfoBar
+              {...CONTEXT_LESS_PROPS}
+              machine={{
+                machineId: cloudMachineId,
+                name: 'Lody Cloud Machine',
+                isOwn: true,
+                onlineStatus: 'online',
+                cloud: {
+                  shape: 'b-16',
+                  region: 'ap-southeast-1',
+                  displayState: 'awake',
+                  provisionStage: null,
+                },
+              }}
+            />,
+            testI18n
+          )}
+        </Provider>
+      )
+    );
+    act(() => container.querySelector<HTMLButtonElement>('button')!.click());
+    const cloudCard = document.body.querySelector('[role="dialog"]')!;
+    expect(
+      cloudCard.querySelector('[aria-label="CPU usage 400% across 16 cores"]')?.textContent
+    ).toBe('25%');
+    expect(cloudCard.querySelector('[aria-label="Memory used: 16/32G"]')?.textContent).toBe('50%');
+    expect(cloudCard.querySelector('[aria-label="Disk available: 51.2G/1T"]')?.textContent).toBe(
+      '51.2G free'
+    );
   });
 });

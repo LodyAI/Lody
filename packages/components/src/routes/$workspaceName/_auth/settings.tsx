@@ -8,6 +8,7 @@ import {
   settingsActiveTabAtom,
   settingsDialogOpenAtom,
   settingsContextAtom,
+  parseEncryptionSettingsSection,
 } from '@/atoms';
 import type { MachineId } from '@lody/shared';
 import { AppThemeShell } from '@/components/app-theme-shell';
@@ -169,6 +170,7 @@ export function SettingsLayoutComponent() {
         typeof locationSearch.machine === 'string' ? (locationSearch.machine as MachineId) : null,
       projectKey: typeof locationSearch.project === 'string' ? locationSearch.project : null,
       machineOwnerUserId: typeof locationSearch.owner === 'string' ? locationSearch.owner : null,
+      encryptionSection: parseEncryptionSettingsSection(locationSearch.section),
     });
     setSettingsModalOpen(true);
     // OAuth returns through this route before the desktop GitHub settings modal mounts.
@@ -182,6 +184,7 @@ export function SettingsLayoutComponent() {
       const safe = { ...prev };
       delete safe.state;
       delete safe.page;
+      delete safe.section;
       delete safe['github-install-retry'];
       delete safe.github_install_retry;
       return { ...safe, github_install_error: githubInstallError };
@@ -211,6 +214,7 @@ export function SettingsLayoutComponent() {
     locationSearch.machine,
     locationSearch.project,
     locationSearch.owner,
+    locationSearch.section,
     location.hash,
     location.searchStr,
     location.pathname,

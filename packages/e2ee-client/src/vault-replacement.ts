@@ -1,9 +1,10 @@
 /** Whole-vault replacement: every workspace proves its new R before any old R is
  * revoked, and the old vault retires last. */
-import { Cause, Effect, Result, type Scope } from 'effect';
+import { Cause, Effect, Exit, Result, type Scope } from 'effect';
 import {
   Bytes,
   RecoveryVaults,
+  type readWorkspaceRecoveryProgress,
   type EpochStagedGroup,
   type PasswordKdfParams,
   type RecoveryCredentialRegistration,
@@ -98,18 +99,21 @@ export const readVaultMethods = (input: {
     const slotIds = Array.from({ length: MAX_VAULT_PASSWORD_GENERATIONS }, (_, generation) =>
       passwordWrapEntryId(input.vaultId, generation)
     );
-    const [fileEntry, slots, summaryRaw, remoteIndex] = yield* Effect.all([
-      input.store.readEntry(input.vaultId, input.vaultId),
-      typeof input.store.readEntries === 'function'
-        ? input.store.readEntries(input.vaultId, slotIds)
-        : Effect.forEach(slotIds, (entryId) => input.store.readEntry(input.vaultId, entryId), {
-            concurrency: 4,
-          }),
-      input.local.read(methodsSummaryKey(input.vaultId)),
-      typeof input.store.readIndex === 'function'
-        ? input.store.readIndex(input.vaultId)
-        : Effect.succeed(null),
-    ]);
+    const [fileEntry, slots, summaryRaw, remoteIndex] = yield* Effect.all(
+      [
+        input.store.readEntry(input.vaultId, input.vaultId),
+        typeof input.store.readEntries === 'function'
+          ? input.store.readEntries(input.vaultId, slotIds)
+          : Effect.forEach(slotIds, (entryId) => input.store.readEntry(input.vaultId, entryId), {
+              concurrency: 4,
+            }),
+        input.local.read(methodsSummaryKey(input.vaultId)),
+        typeof input.store.readIndex === 'function'
+          ? input.store.readIndex(input.vaultId)
+          : Effect.succeed(null),
+      ],
+      { concurrency: 'unbounded' }
+    );
     const hasFile = fileEntry !== null;
     const summary = parseMethodsSummary(summaryRaw);
     const remoteRevision = remoteIndex?.revision ?? -1;
@@ -135,6 +139,38 @@ export const readVaultMethods = (input: {
       hasPasskey: summary?.hasPasskey ?? null,
     };
   });
+
+export type RecoveryWorkspaceStatus =
+  | { readonly kind: 'notSet' }
+  | { readonly kind: 'saved' }
+  | { readonly kind: 'verified'; readonly update: number }
+  /** Its recovery device was revoked. This vault can never cover it again; a new one can. */
+  | { readonly kind: 'revoked' }
+  | { readonly kind: 'unknown' };
+
+/** One workspace's recovery status from this device's journal, which needs no V, and its
+ * stored verified ledger. A key update after the test shows only at the next real test. */
+export const recoveryWorkspaceStatus = Effect.fnUntraced(function* (
+  progress:
+    | Pick<
+        Effect.Success<ReturnType<typeof readWorkspaceRecoveryProgress>>[number],
+        'stage' | 'testedEpoch' | 'recoveryDevice'
+      >
+    | undefined,
+  /** The workspace's devices in the verified ledger, by transport key. */
+  ledgerDevices: Effect.Effect<readonly { readonly key: string; readonly kind: string }[], unknown>
+): Effect.fn.Return<RecoveryWorkspaceStatus> {
+  if (!progress) return { kind: 'notSet' };
+  if (progress.stage === 'unknown') return { kind: 'unknown' };
+  if (progress.recoveryDevice === null) return { kind: 'saved' };
+  const devices = yield* Effect.exit(ledgerDevices);
+  if (Exit.isFailure(devices)) return { kind: 'unknown' };
+  if (!devices.value.some((row) => row.kind === 'recovery' && row.key === progress.recoveryDevice))
+    return { kind: 'revoked' };
+  return progress.stage === 'recoverable' && progress.testedEpoch !== null
+    ? { kind: 'verified', update: progress.testedEpoch }
+    : { kind: 'saved' };
+});
 
 /** The service's replacement bookkeeping. It never decides trust. */
 export interface RecoveryVaultReplacement {

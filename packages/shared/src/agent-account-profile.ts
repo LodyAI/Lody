@@ -118,6 +118,27 @@ const ISOLATED_AGENT_POLICIES: Record<IsolatedProfileAgentType, IsolatedAgentPol
   },
 };
 
+const AGENT_ACCOUNT_KINDS = ['custom-api', 'isolated', 'isolated-shared', 'gateway'] as const;
+export type AgentAccountKind = (typeof AGENT_ACCOUNT_KINDS)[number];
+
+export const isAgentAccountKind = (value: unknown): value is AgentAccountKind =>
+  AGENT_ACCOUNT_KINDS.some((kind) => kind === value);
+
+/** For display only. Undefined means the machine's own sign-in. */
+export function resolveAgentAccountKind(config: {
+  accountKind?: AgentAccountKind;
+  magpieGatewayUrl?: string;
+  codexAuth?: CodexAuthProfile;
+  accountProfile?: AgentAccountProfile;
+  profileSharedAssets?: boolean;
+}): AgentAccountKind | undefined {
+  if (config.magpieGatewayUrl) return 'gateway';
+  if (config.codexAuth?.mode === 'api-key') return 'custom-api';
+  if (hasManagedAccountProfile(config))
+    return config.profileSharedAssets ? 'isolated-shared' : 'isolated';
+  return config.accountKind;
+}
+
 export function hasManagedAccountProfile(config: {
   codexAuth?: CodexAuthProfile;
   accountProfile?: AgentAccountProfile;

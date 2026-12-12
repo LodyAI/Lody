@@ -57,7 +57,6 @@ import {
 } from '@/components/mentions/issue-pr-hash-mention';
 import { useSessionMcpSelection } from '@/hooks/use-session-mcp-selection';
 import { canShowSubscriptionRateLimits } from '@/lib/session-usage';
-import { canShowCodexResetForecast } from '@/lib/codex-reset-forecast';
 import { useResolvedTheme } from '../../theme-provider';
 import {
   SessionChatInputArea,
@@ -82,7 +81,10 @@ import {
   useAcpSessionConfigSelectionState,
   useResolvedAcpSessionConfigSelection,
 } from '@/hooks/use-acp-session-config-selection';
-import { filterAcpSessionConfigOptionValues } from '@/lib/acp-session-config-selection';
+import {
+  filterAcpSessionConfigOptionValues,
+  overlayFlatAcpSessionConfigPreferences,
+} from '@/lib/acp-session-config-selection';
 import { useComposerCycleCommands } from '@/hooks/use-composer-cycle-commands';
 import { ChildTabEmptyState } from './child-tab-empty-state';
 import { useSessionDoc } from '@/hooks/use-session-doc';
@@ -268,36 +270,21 @@ export const DraftSessionChatInterface = memo(
         if (agentRolePreference) {
           return agentRolePreference.runConfig;
         }
-        const inheritedConfigOptionValues = preferAgentDefaults
-          ? draftAgentDefaults?.configOptionValues
-          : parentConversationConfig.configOptionValues;
-        return {
-          modeId:
-            draft.modeId ??
-            (preferAgentDefaults ? draftAgentDefaults?.modeId : parentConversationConfig.modeId),
-          modelId:
-            draft.modelId ??
-            (preferAgentDefaults ? draftAgentDefaults?.modelId : parentConversationConfig.modelId),
-          configOptionValues: {
-            ...(inheritedConfigOptionValues ?? {}),
-            ...(draft.configOptionValues ?? {}),
-          },
-          ...(preferAgentDefaults && draftAgentDefaults?.modelConfigOptionValues
-            ? { modelConfigOptionValues: draftAgentDefaults.modelConfigOptionValues }
-            : {}),
-        };
+        return overlayFlatAcpSessionConfigPreferences(
+          preferAgentDefaults ? draftAgentDefaults : parentConversationConfig,
+          {
+            modeId: draft.modeId,
+            modelId: draft.modelId,
+            configOptionValues: draft.configOptionValues,
+          }
+        );
       }, [
         agentRolePreference,
         draft.configOptionValues,
         draft.modeId,
         draft.modelId,
-        draftAgentDefaults?.configOptionValues,
-        draftAgentDefaults?.modeId,
-        draftAgentDefaults?.modelId,
-        draftAgentDefaults?.modelConfigOptionValues,
-        parentConversationConfig.configOptionValues,
-        parentConversationConfig.modeId,
-        parentConversationConfig.modelId,
+        draftAgentDefaults,
+        parentConversationConfig,
         preferAgentDefaults,
       ]);
       const sessionConfigPreferenceRevision = agentRolePreference
@@ -716,17 +703,6 @@ export const DraftSessionChatInterface = memo(
               })
                 ? sessionMachine?.raceLimits
                 : undefined
-            }
-            /* Judged here, with the resolved config: a side chat can run a
-               Codex-compatible provider whose identity `cliType`/`agentType`
-               alone would not reveal. */
-            showCodexResetForecast={
-              (!draft.agentConfigId || !!sessionAgentConfig) &&
-              canShowCodexResetForecast({
-                cliType: draft.cliType,
-                agentType: draft.agentType,
-                config: sessionAgentConfig,
-              })
             }
             configOptionSelectors={configOptionSelectors}
             configOptionValues={configOptionValues}

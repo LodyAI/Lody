@@ -18,36 +18,46 @@ export function isResizeObserverLoopError(error: unknown): boolean {
   return message !== null && RESIZE_OBSERVER_LOOP_MESSAGES.has(message);
 }
 
-function scheduleFrame(callback: FrameRequestCallback): () => void {
+function scheduleFrame(
+  ownerWindow: Window | typeof globalThis,
+  callback: FrameRequestCallback
+): () => void {
   if (
-    typeof globalThis.requestAnimationFrame === 'function' &&
-    typeof globalThis.cancelAnimationFrame === 'function'
+    typeof ownerWindow.requestAnimationFrame === 'function' &&
+    typeof ownerWindow.cancelAnimationFrame === 'function'
   ) {
-    const frameId = globalThis.requestAnimationFrame(callback);
-    return () => globalThis.cancelAnimationFrame(frameId);
+    const frameId = ownerWindow.requestAnimationFrame(callback);
+    return () => ownerWindow.cancelAnimationFrame(frameId);
   }
 
-  const timeoutId = globalThis.setTimeout(() => callback(Date.now()), 0);
-  return () => globalThis.clearTimeout(timeoutId);
+  const timeoutId = ownerWindow.setTimeout(() => callback(Date.now()), 0);
+  return () => ownerWindow.clearTimeout(timeoutId);
 }
 
 export function observeResizeOnAnimationFrame(
   target: Element,
   callback: ResizeObserverCallback
 ): () => void {
-  if (typeof ResizeObserver === 'undefined') return () => {};
+  const ownerWindow = target.ownerDocument?.defaultView ?? globalThis;
+  const ResizeObserverCtor =
+    typeof ownerWindow.ResizeObserver === 'function'
+      ? ownerWindow.ResizeObserver
+      : typeof ResizeObserver === 'function'
+        ? ResizeObserver
+        : undefined;
+  if (!ResizeObserverCtor) return () => {};
 
   let cancelFrame: (() => void) | null = null;
   let pendingEntries: ResizeObserverEntry[] | null = null;
   let pendingObserver: ResizeObserver | null = null;
   let disconnected = false;
 
-  const observer = new ResizeObserver((entries, currentObserver) => {
+  const observer = new ResizeObserverCtor((entries, currentObserver) => {
     pendingEntries = entries.slice();
     pendingObserver = currentObserver;
     if (cancelFrame) return;
 
-    cancelFrame = scheduleFrame(() => {
+    cancelFrame = scheduleFrame(ownerWindow, () => {
       cancelFrame = null;
       const nextEntries = pendingEntries;
       const nextObserver = pendingObserver;
@@ -71,19 +81,22 @@ export function observeResizeOnAnimationFrame(
   };
 }
 
-let resizeObserverLoopErrorHandlerInstalled = false;
+const installedLoopErrorWindows = new WeakSet<Window>();
 
-export function installResizeObserverLoopErrorHandler(): void {
-  if (resizeObserverLoopErrorHandlerInstalled || typeof window === 'undefined') return;
-  resizeObserverLoopErrorHandlerInstalled = true;
+export function installResizeObserverLoopErrorHandler(
+  targetWindow: Window | undefined = typeof window !== 'undefined' ? window : undefined
+): () => void {
+  if (!targetWindow || installedLoopErrorWindows.has(targetWindow)) return () => {};
+  installedLoopErrorWindows.add(targetWindow);
 
-  window.addEventListener(
-    'error',
-    (event) => {
-      if (!isResizeObserverLoopError(event.error ?? event.message)) return;
-      event.preventDefault();
-      event.stopImmediatePropagation();
-    },
-    true
-  );
+  const onError = (event: ErrorEvent) => {
+    if (!isResizeObserverLoopError(event.error ?? event.message)) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  };
+  targetWindow.addEventListener('error', onError, true);
+  return () => {
+    targetWindow.removeEventListener('error', onError, true);
+    installedLoopErrorWindows.delete(targetWindow);
+  };
 }

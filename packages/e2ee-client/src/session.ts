@@ -99,7 +99,11 @@ import { accountPairingMailboxPreview } from './account-requester';
 import type { E2eeAccountPairingMailboxPreview } from '@lody/cloud-api';
 import type { E2eeWorkspaceHistoryPage } from '@lody/cloud-api';
 import { fail } from './errors';
-import type { PersonalRecoveryAbandonInput, PersonalRecoverySetupInput } from './recovery-restore';
+import {
+  retryDisplacedOriginal,
+  type PersonalRecoveryAbandonInput,
+  type PersonalRecoverySetupInput,
+} from './recovery-restore';
 import { fromHex, toHex } from './bytes';
 // The subpath, never the package index: this host runs in browsers.
 import {
@@ -1160,6 +1164,7 @@ export const openPersonalSession = Effect.fnUntraced(function* (
           ...(Result.isFailure(pending) ? { recoveryIssue: 'candidate-unavailable' as const } : {}),
           devices: [...state.devices.values()].map((entry) => ({
             key: transportKeyHex(entry),
+            deviceId: toHex(entry.deviceId.toBytes()),
             kind: entry.kind,
             cryptoUserId: toHex(
               state.members.get(toHex(entry.membershipId.toBytes()))!.userId.toBytes()
@@ -1753,7 +1758,7 @@ export const openPersonalSession = Effect.fnUntraced(function* (
             withKeys((ctx) =>
               Effect.gen(function* () {
                 const workflow = yield* buildWorkspaceRecovery(ctx, input);
-                const result = yield* workflow.setup();
+                const result = yield* retryDisplacedOriginal(workflow.setup());
                 return { outcome: result.outcome, recoverable: result.status.recoverable };
               }).pipe(Effect.scoped)
             )

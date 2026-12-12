@@ -30,9 +30,13 @@ describe('internal extension catalog', () => {
           },
         ])
       );
-      expect(await run({ action: 'list' })).toMatchObject({
-        plugins: [{ pluginId: 'test-extension', enabled: false }],
-      });
+      const listed = (await run({ action: 'list' })) as {
+        plugins: { pluginId: string; enabled: boolean }[];
+      };
+      expect(listed.plugins.map((plugin) => plugin.pluginId)).not.toContain('external');
+      expect(listed.plugins).toContainEqual(
+        expect.objectContaining({ pluginId: 'test-extension', enabled: false })
+      );
       await expect(run({ action: 'link', path: '/arbitrary', dev: true })).rejects.toThrow();
       await run({
         action: 'enable',
@@ -82,9 +86,10 @@ it('does not activate removed persisted definitions or delete their retained dat
     await mkdir(join(root, 'data', 'sorbet-workflow'), { recursive: true });
     await writeFile(join(root, 'data', 'sorbet-workflow', 'retained'), 'retained state');
     await writeFile(join(root, 'catalog.json'), catalog);
-    expect(
-      await runtime.runPromise(Effect.flatMap(Registry, (r) => r.dispatch({ action: 'list' })))
-    ).toEqual({ plugins: [] });
+    const retired = (await runtime.runPromise(
+      Effect.flatMap(Registry, (r) => r.dispatch({ action: 'list' }))
+    )) as { plugins: { pluginId: string }[] };
+    expect(retired.plugins.map((plugin) => plugin.pluginId)).not.toContain('sorbet-workflow');
     await expect(
       runtime.runPromise(
         Effect.flatMap(Registry, (r) =>

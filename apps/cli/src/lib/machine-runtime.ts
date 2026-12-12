@@ -56,9 +56,12 @@ export class MachineRuntime {
     request: import('@lody/shared/local-machine-rpc').LocalMachineRpcRequest,
     context?: EncryptedFeatureContext
   ) {
-    // Sorbet's credential and Provider stores are the owner's: every method,
-    // read or write, needs the verified signer context.
-    if (request.method.startsWith('sorbet/') && !context)
+    // Sorbet's credential/Provider stores and machine Git host stores are the
+    // owner's: every method, read or write, needs the verified signer context.
+    if (
+      (request.method.startsWith('sorbet/') || request.method === 'machine/git-host-control') &&
+      !context
+    )
       throw new Error('e2ee_feature_unavailable');
     const config = this.options.handlerConfig;
     if (
@@ -158,6 +161,11 @@ export class MachineRuntime {
       if (!context?.authority || context.authority.signal.aborted || !context.authority.isCurrent())
         throw new Error('e2ee_feature_unavailable');
       return this.requireHandler().handleEncryptedAcpInteraction(request, context);
+    }
+    if (request.method === 'machine/agent-config') {
+      if (!context?.authority || context.authority.signal.aborted || !context.authority.isCurrent())
+        throw new Error('e2ee_feature_unavailable');
+      return this.requireHandler().handleEncryptedAgentConfig(request, context);
     }
     // This ingress ends in the local dispatcher but arrives from another
     // device, so account memory providers stay with the local channel.

@@ -51,7 +51,7 @@ const output = await Effect.runPromise(
         path: input.keysPath,
         mode: 'open',
         genesis,
-        recipient: device.publicKey,
+        recipient: device.deviceId,
         ledger,
         protector: labSyntheticProtector,
       });

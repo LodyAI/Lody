@@ -350,7 +350,6 @@ type WorkspaceHomePlaygroundProps = {
   agentsRunning: boolean;
   showActivityOverview: boolean;
   showPlanUsage: boolean;
-  showCodexForecast: boolean;
 };
 
 function createStoryStore() {
@@ -371,7 +370,6 @@ function WorkspaceLandingHarness({
   agentsRunning,
   showActivityOverview,
   showPlanUsage,
-  showCodexForecast,
 }: WorkspaceHomePlaygroundProps) {
   const [homeBoard, setHomeBoard] = useState<HomeBoard | null>(null);
   const [machineId, setMachineId] = useState<MachineId>(STORY_MACHINE_ID);
@@ -554,16 +552,9 @@ function WorkspaceLandingHarness({
       week={homeWeekFixture(weekScenario)}
       agentLabel={homeWeekAgentLabel}
       agentIcon={homeWeekAgentIcon}
-      usage={
-        showPlanUsage ? homeWeekUsageFixture(showCodexForecast ? 'nearReset' : 'steady') : null
-      }
+      usage={showPlanUsage ? homeWeekUsageFixture('steady') : null}
       usageSources={showPlanUsage ? HOME_WEEK_USAGE_SOURCES : []}
       usageSourceId={showPlanUsage ? HOME_WEEK_USAGE_SOURCES[0]!.id : null}
-      forecast={
-        showPlanUsage && showCodexForecast
-          ? { title: 'Codex reset forecast', chancePercent: 65, when: 'Today 2:00 PM' }
-          : undefined
-      }
       nowMs={HOME_WEEK_NOW.getTime()}
       animate={false}
     />
@@ -662,7 +653,6 @@ const meta = {
     showActivityOverview: { name: 'Show weekly overview', control: 'boolean' },
     agentsRunning: { name: 'Agents running', control: 'boolean' },
     showPlanUsage: { name: 'Show subscription usage', control: 'boolean' },
-    showCodexForecast: { name: 'Show Codex reset tile', control: 'boolean' },
   },
   args: {
     initialLocalProject: 'personal-tools',
@@ -674,7 +664,6 @@ const meta = {
     agentsRunning: true,
     showActivityOverview: true,
     showPlanUsage: true,
-    showCodexForecast: true,
   },
 } satisfies Meta<typeof WorkspaceHomePlayground>;
 

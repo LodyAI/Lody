@@ -3,7 +3,7 @@ import { useCallback, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { AgentConfigMeta, AgentSessionDefaults, MachineId } from '@lody/shared';
 
-import { cmdUpdateAgentConfigAtom, getAllAgentConfigAtom } from '@/atoms/agents';
+import { cmdPatchAgentConfigAtom, getAllAgentConfigAtom } from '@/atoms/agents';
 import { useRefreshMachineAcpCapabilities } from '@/hooks/use-refresh-machine-acp-capabilities';
 
 import type { Autonomy } from './catalog';
@@ -165,7 +165,7 @@ export function useSessionDefaults(scope: Scope): SessionDefaults {
   const { device } = useActiveDevice();
   const capabilities = useDeviceCapabilities();
   const allConfigs = useAtomValue(getAllAgentConfigAtom);
-  const updateConfig = useSetAtom(cmdUpdateAgentConfigAtom);
+  const patchConfig = useSetAtom(cmdPatchAgentConfigAtom);
   const refreshCapabilities = useRefreshMachineAcpCapabilities();
   const [saving, setSaving] = useState(0);
   const [error, setError] = useState<string | null>(null);
@@ -232,15 +232,17 @@ export function useSessionDefaults(scope: Scope): SessionDefaults {
             try {
               const fallbackModel =
                 config.machineId === device?.id ? currentDeviceModel : undefined;
-              await updateConfig({
-                ...config,
-                sessionDefaults: writeSessionDefault(
-                  config.sessionDefaults,
-                  key,
-                  value,
-                  ids,
-                  fallbackModel
-                ),
+              await patchConfig({
+                config,
+                patch: (current) => ({
+                  sessionDefaults: writeSessionDefault(
+                    current.sessionDefaults,
+                    key,
+                    value,
+                    ids,
+                    fallbackModel
+                  ),
+                }),
               });
             } catch {
               failed.push(config.machineId);
@@ -267,7 +269,7 @@ export function useSessionDefaults(scope: Scope): SessionDefaults {
         setSaving((count) => count - 1);
       }
     },
-    [currentDeviceModel, device?.id, ids, refreshCapabilities, t, updateConfig]
+    [currentDeviceModel, device?.id, ids, refreshCapabilities, t, patchConfig]
   );
 
   const set = useCallback(

@@ -1,5 +1,5 @@
 import { control } from '@lody/ui/tokens/scales.stylex';
-import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
+import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
 import { button } from '@lody/ui/button/button.tokens.stylex';
@@ -355,8 +355,9 @@ const styles = stylex.create({
   },
   /** The icon inside a round button. */
   smallIcon: { height: themeSpace[3.5], width: themeSpace[3.5] },
-  /** The join-requests block keeps the page's own inset. */
+  /** Blocks that draw no inset of their own keep the page's. */
   workspaceInset: { marginInline: themeSpace[3] },
+  workspaceBleed: { marginInline: `calc(-1 * ${themeSpace[3]})` },
 });
 import { useMobileSettingsFold } from './mobile-settings-fold-context';
 import { describeCliApiKey, partitionCliApiKeys } from '../settings/cli-api-key-display';
@@ -375,6 +376,7 @@ export function MobileAccountSettings({
   members,
   pendingInvitations: initialPendingInvitations,
   workspaceJoinRequestsSlot,
+  encryptedMembersSlot,
   workspaceOwnershipSlot,
   accountMachinesSlot,
   accountBillingSlot,
@@ -424,6 +426,15 @@ export function MobileAccountSettings({
   const { t, i18n } = useTranslation();
   const isWorkspaceSurface = surface === 'workspace';
   const isMembersSurface = surface === 'members';
+  // The account list draws its own inset, so inside the ledger's it bleeds back out.
+  const membersView = (accountList: ReactNode) =>
+    encryptedMembersSlot ? (
+      <div {...stylex.props(styles.workspaceInset)}>
+        {encryptedMembersSlot(<div {...stylex.props(styles.workspaceBleed)}>{accountList}</div>)}
+      </div>
+    ) : (
+      accountList
+    );
   const workspaceSubpages = useAvailableSettingsSubpages(['shares', 'data']);
   const settingsFold = useMobileSettingsFold();
   const fold = settingsFold;
@@ -908,113 +919,121 @@ export function MobileAccountSettings({
             </>
           ) : null}
 
-          {isMembersSurface ? (
-            <MobileSettingsSection
-              title={t('workspace.members.title')}
-              actions={
-                hasAdminPermission ? (
-                  <Button
-                    size="small"
-                    variant="secondary"
-                    height="calc(var(--spacing) * 8)"
-                    className={stylex.props(styles.actionSpacing).className}
-                    onClick={() => setInviteDialogOpen(true)}
-                  >
-                    <UserPlus {...stylex.props(styles.buttonIcon)} />
-                    {t('workspace.members.invite')}
-                  </Button>
-                ) : undefined
-              }
-            >
-              {members.map((member, index) => {
-                const isEditable =
-                  hasAdminPermission &&
-                  member.role !== 'owner' &&
-                  member.userId !== currentUser?.id;
+          {isMembersSurface
+            ? membersView(
+                <MobileSettingsSection
+                  title={t('workspace.members.title')}
+                  actions={
+                    hasAdminPermission ? (
+                      <Button
+                        size="small"
+                        variant="secondary"
+                        height="calc(var(--spacing) * 8)"
+                        className={stylex.props(styles.actionSpacing).className}
+                        onClick={() => setInviteDialogOpen(true)}
+                      >
+                        <UserPlus {...stylex.props(styles.buttonIcon)} />
+                        {t('workspace.members.invite')}
+                      </Button>
+                    ) : undefined
+                  }
+                >
+                  {members.map((member, index) => {
+                    const isEditable =
+                      hasAdminPermission &&
+                      member.role !== 'owner' &&
+                      member.userId !== currentUser?.id;
 
-                return (
-                  <div
-                    key={member.id}
-                    {...stylex.props(styles.listRow, index > 0 && styles.listRowDivider)}
-                  >
-                    <UserAvatar user={member.user} size="large" {...stylex.props(styles.shrink)} />
-                    <div {...stylex.props(styles.listBody)}>
-                      <p {...stylex.props(styles.listName)}>
-                        {member.user?.name || '—'}
-                        {member.userId === currentUser?.id && (
-                          <span {...stylex.props(styles.listYou)}>
-                            ({t('workspace.members.you', 'you')})
-                          </span>
-                        )}
-                      </p>
-                      {member.user?.email ? (
-                        <p {...stylex.props(styles.listMeta)}>{member.user.email}</p>
-                      ) : null}
-                    </div>
-                    <div {...stylex.props(styles.listActions)}>
-                      {!encryptedWorkspace &&
-                      onOpenMachinesForOwner &&
-                      (machineCountsByOwnerId?.get(member.userId) ?? 0) > 0 ? (
-                        <Button
-                          type="button"
-                          variant="link"
-                          size="small"
-                          onClick={() => onOpenMachinesForOwner(member.userId)}
-                        >
-                          {t('workspace.members.machineCount', '{{count}} machines', {
-                            count: machineCountsByOwnerId?.get(member.userId) ?? 0,
-                          })}
-                        </Button>
-                      ) : null}
-                      {isEditable ? (
-                        <Menu.Root>
-                          <Menu.Trigger render={<Button variant="ghost" size="mini" />}>
-                            {t(`organization.role.${member.role}`)}
-                            <ChevronDown {...stylex.props(styles.chevron)} />
-                          </Menu.Trigger>
-                          <Menu.Content align="end">
-                            <Menu.RadioGroup
-                              value={member.role}
-                              onValueChange={(nextRole) => {
-                                if (nextRole === 'member' || nextRole === 'admin') {
-                                  void onUpdateRole(member, nextRole);
-                                }
+                    return (
+                      <div
+                        key={member.id}
+                        {...stylex.props(styles.listRow, index > 0 && styles.listRowDivider)}
+                      >
+                        <UserAvatar
+                          user={member.user}
+                          size="large"
+                          {...stylex.props(styles.shrink)}
+                        />
+                        <div {...stylex.props(styles.listBody)}>
+                          <p {...stylex.props(styles.listName)}>
+                            {member.user?.name || '—'}
+                            {member.userId === currentUser?.id && (
+                              <span {...stylex.props(styles.listYou)}>
+                                ({t('workspace.members.you', 'you')})
+                              </span>
+                            )}
+                          </p>
+                          {member.user?.email ? (
+                            <p {...stylex.props(styles.listMeta)}>{member.user.email}</p>
+                          ) : null}
+                        </div>
+                        <div {...stylex.props(styles.listActions)}>
+                          {!encryptedWorkspace &&
+                          onOpenMachinesForOwner &&
+                          (machineCountsByOwnerId?.get(member.userId) ?? 0) > 0 ? (
+                            <Button
+                              type="button"
+                              variant="link"
+                              size="small"
+                              onClick={() => onOpenMachinesForOwner(member.userId)}
+                            >
+                              {t('workspace.members.machineCount', '{{count}} machines', {
+                                count: machineCountsByOwnerId?.get(member.userId) ?? 0,
+                              })}
+                            </Button>
+                          ) : null}
+                          {isEditable ? (
+                            <Menu.Root>
+                              <Menu.Trigger render={<Button variant="ghost" size="mini" />}>
+                                {t(`organization.role.${member.role}`)}
+                                <ChevronDown {...stylex.props(styles.chevron)} />
+                              </Menu.Trigger>
+                              <Menu.Content align="end">
+                                <Menu.RadioGroup
+                                  value={member.role}
+                                  onValueChange={(nextRole) => {
+                                    if (nextRole === 'member' || nextRole === 'admin') {
+                                      void onUpdateRole(member, nextRole);
+                                    }
+                                  }}
+                                >
+                                  <Menu.RadioItem value="member" indicator="check">
+                                    {t('organization.role.member')}
+                                  </Menu.RadioItem>
+                                  <Menu.RadioItem value="admin" indicator="check">
+                                    {t('organization.role.admin')}
+                                  </Menu.RadioItem>
+                                </Menu.RadioGroup>
+                              </Menu.Content>
+                            </Menu.Root>
+                          ) : (
+                            <Badge>{t(`organization.role.${member.role}`)}</Badge>
+                          )}
+                          {isEditable && (
+                            <Button
+                              variant="ghost"
+                              icon
+                              aria-label={t('workspace.removeMember.title')}
+                              height="calc(var(--spacing) * 9)"
+                              width="calc(var(--spacing) * 9)"
+                              className={
+                                stylex.props(styles.workspaceDestructiveActionInk).className
+                              }
+                              onClick={() => {
+                                setUserToDelete(member.id);
+                                setDeleteUserDialogOpen(true);
                               }}
                             >
-                              <Menu.RadioItem value="member" indicator="check">
-                                {t('organization.role.member')}
-                              </Menu.RadioItem>
-                              <Menu.RadioItem value="admin" indicator="check">
-                                {t('organization.role.admin')}
-                              </Menu.RadioItem>
-                            </Menu.RadioGroup>
-                          </Menu.Content>
-                        </Menu.Root>
-                      ) : (
-                        <Badge>{t(`organization.role.${member.role}`)}</Badge>
-                      )}
-                      {isEditable && (
-                        <Button
-                          variant="ghost"
-                          icon
-                          aria-label={t('workspace.removeMember.title')}
-                          height="calc(var(--spacing) * 9)"
-                          width="calc(var(--spacing) * 9)"
-                          className={stylex.props(styles.workspaceDestructiveActionInk).className}
-                          onClick={() => {
-                            setUserToDelete(member.id);
-                            setDeleteUserDialogOpen(true);
-                          }}
-                        >
-                          <Trash2 {...stylex.props(styles.smallIcon)} />
-                        </Button>
-                      )}
-                    </div>
-                  </div>
-                );
-              })}
-            </MobileSettingsSection>
-          ) : null}
+                              <Trash2 {...stylex.props(styles.smallIcon)} />
+                            </Button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </MobileSettingsSection>
+              )
+            : null}
 
           {isMembersSurface && pendingInvitations.length > 0 ? (
             <MobileSettingsSection title={t('workspace.invitations.title')}>

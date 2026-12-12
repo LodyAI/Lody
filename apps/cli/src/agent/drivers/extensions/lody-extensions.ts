@@ -18,10 +18,13 @@ import {
 } from '@lody/shared';
 import { createAntigravityQuotaReader, isAntigravityRegistryAgent } from '../../antigravity-quota';
 import {
+  asAgentWireSessionId,
   readLodyExtensionMeta,
+  rootSessionScope,
   type AgentProtocolVersion,
   type AgentSessionPorts,
   type AgentWireSessionId,
+  type DomainActivityChangedEvent,
   type DomainGoalControlResponse,
   type DomainRateLimitsRequest,
   type DomainWorktreeProject,
@@ -36,7 +39,6 @@ import {
   type LodyExtensionCapabilities,
   type LodyGoalCapability,
   type LodyPromptSuggestion,
-  type LodySessionActivityUpdate,
   type LodySessionConfig,
   type LodySubagentEvent,
   type RateLimitsGetRequest,
@@ -206,7 +208,10 @@ export type LodyExtensionEvent =
   | { readonly type: 'subagent'; readonly event: LodySubagentEvent }
   | { readonly type: 'usage'; readonly update: SessionUsageUpdate; readonly accountingId?: string }
   | { readonly type: 'rateLimits'; readonly snapshot: RateLimitsSnapshot }
-  | { readonly type: 'sessionActivity'; readonly update: LodySessionActivityUpdate }
+  | {
+      readonly type: 'sessionActivity';
+      readonly event: Extract<DomainActivityChangedEvent, { readonly authority: 'advisory' }>;
+    }
   | { readonly type: 'promptSuggestion'; readonly update: LodyPromptSuggestion };
 
 export function parseLodyExtensionCapabilities(
@@ -266,7 +271,23 @@ export function parseLodyExtensionMessage(args: {
       : null;
   }
   if (method === LODY_EXTENSION_METHODS.sessionActivityUpdate) {
-    return { type: 'sessionActivity', update: SessionActivityUpdateSchema.parse(args.params) };
+    const update = SessionActivityUpdateSchema.parse(args.params);
+    const background = Array.from({ length: update.backgroundTaskCount }, (_, idx) => ({
+      kind: 'tool_call' as const,
+      id: `v1-bg-${idx + 1}`,
+    }));
+    return {
+      type: 'sessionActivity',
+      event: {
+        kind: 'activity_changed',
+        authority: 'advisory',
+        scope: rootSessionScope(asAgentWireSessionId(update.sessionId)),
+        snapshot:
+          update.state === 'idle'
+            ? { state: 'idle', background }
+            : { state: update.state, background },
+      },
+    };
   }
   return null;
 }

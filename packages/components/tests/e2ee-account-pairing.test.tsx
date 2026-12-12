@@ -337,6 +337,22 @@ describe('approving device', () => {
     expect(text()).toContain('"name":"Beta"');
   });
 
+  it('shows a requested name without characters that reorder the text around it', async () => {
+    const host = approverHost();
+    const inspect = host.runtime.inspectAccountPairing!;
+    host.runtime.inspectAccountPairing = async (code) => ({
+      ...(await inspect(code))!,
+      deviceName: 'Phone\u202e\u2069 eno',
+    });
+    await act(async () => root.render(<E2eeAccountPairingApprove runtime={host.runtime} />));
+    await type(CODE);
+    await click('e2ee.accountPair.approve.check');
+    expect(
+      container.querySelector('[data-testid="e2ee-account-pairing-device"]')?.textContent
+    ).toBe('Phone eno');
+    expect(text()).not.toMatch(/\p{Cf}/u);
+  });
+
   it('cannot approve with every workspace deselected', async () => {
     const host = approverHost();
     await act(async () => root.render(<E2eeAccountPairingApprove runtime={host.runtime} />));
@@ -1245,7 +1261,7 @@ describe('automatic pairing product flow', () => {
       id: 'request',
       workspaceId: 'w1',
       workspaceName: 'Synthetic team',
-      deviceName: 'Phone',
+      deviceName: 'Pho\u202ene',
       expiresAt: Date.now() + 600_000,
       phase: 'waiting' as const,
     };
@@ -1304,6 +1320,9 @@ describe('automatic pairing product flow', () => {
       expect(replay()).toBeNull();
       await act(async () => find('e2ee.auto.inbox').click());
       expect(document.body.textContent).toContain('Synthetic team');
+      expect(document.body.textContent).toContain('Phone');
+      expect(document.body.textContent).not.toMatch(/\p{Cf}/u);
+      expect(document.body.textContent).toContain('e2ee.auto.deviceNameUnverified');
       expect(replay()).toBeNull();
       await act(async () => find('e2ee.auto.review').click());
       expect(check().disabled).toBe(true);

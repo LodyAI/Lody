@@ -25,6 +25,18 @@ export function useModalContainer(): PopupContainer {
   return useContext(ModalContainerContext);
 }
 
+/** Resolves a connected `PopupContainer` element safely across window realms. */
+export function resolvePopupContainerElement(container: PopupContainer): HTMLElement | null {
+  if (!container) return null;
+  const element = 'current' in container ? container.current : container;
+  return element && element.isConnected ? element : null;
+}
+
+/** Connected modal container element for raw `createPortal` overlays. */
+export function useModalContainerElement(): HTMLElement | null {
+  return resolvePopupContainerElement(useContext(ModalContainerContext));
+}
+
 const PopupContainerContext = createContext<PopupContainer>(undefined);
 
 /**

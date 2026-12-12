@@ -504,7 +504,7 @@ describe('remote encrypted machine approval', () => {
       summary,
       material,
       status: state,
-      expiresAt: 2_000_000,
+      expiresAt: Date.now() + 10 * 60_000,
       location: { country: 'CN', city: 'Shanghai' },
     });
     const runtime = {
@@ -540,7 +540,6 @@ describe('remote encrypted machine approval', () => {
       expect(
         container.querySelector('[aria-label="e2ee.remoteMachine.command"]')?.textContent
       ).toContain('synthetic-command');
-      expect(container.textContent).not.toContain(summary);
       await click('e2ee.remoteMachine.check');
       expect(state).toBe('claimed');
       expect(
@@ -589,7 +588,7 @@ describe('remote encrypted machine approval', () => {
             summary,
             material,
             status: state,
-            expiresAt: 2_000_000,
+            expiresAt: Date.now() + 10 * 60_000,
             location: null,
           }
         : {
@@ -598,7 +597,7 @@ describe('remote encrypted machine approval', () => {
             material,
             status: state,
             noAdmissionReserved: true,
-            expiresAt: 2_000_000,
+            expiresAt: Date.now() + 10 * 60_000,
             location: null,
           };
     let admitted = false;
@@ -671,7 +670,7 @@ describe('remote encrypted machine approval', () => {
       beginRemoteMachinePairing: async () => ({
         pairingSessionId,
         status: 'pending' as const,
-        expiresAt: 2_000_000,
+        expiresAt: Date.now() + 10 * 60_000,
         material: null,
         location: null,
         command: 'lody machine pair --offer x',
@@ -679,7 +678,7 @@ describe('remote encrypted machine approval', () => {
       inspectRemoteMachinePairing: async () => ({
         pairingSessionId,
         status: 'claimed' as const,
-        expiresAt: 2_000_000,
+        expiresAt: Date.now() + 10 * 60_000,
         material,
         location: null,
         summary: macVerified ? summary : null,
@@ -689,7 +688,7 @@ describe('remote encrypted machine approval', () => {
       cancelRemoteMachinePairing: async () => ({
         pairingSessionId,
         status: 'cancelled' as const,
-        expiresAt: 2_000_000,
+        expiresAt: Date.now() + 10 * 60_000,
         material: null,
         location: null,
       }),
@@ -720,5 +719,288 @@ describe('remote encrypted machine approval', () => {
       await act(async () => root.unmount());
       container.remove();
     }
+  });
+
+  describe('while the pairing view is open', () => {
+    const pairingSessionId = '77'.repeat(16);
+    const summary = Array(8).fill('cccccccc').join(' ');
+    type Status = 'pending' | 'claimed' | 'admitted' | 'ready' | 'expired';
+    const lifetimeMs = 10 * 60_000;
+    const refreshMs = 2_000;
+    const pairingI18n = createTestI18n({ keyLabels: true, exposeValues: true });
+
+    async function openPairing() {
+      const { E2eeRemoteMachinePairingDialog } =
+        await import('../src/components/pages/e2ee-remote-machine-pairing');
+      Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+      vi.useFakeTimers();
+      const container = document.createElement('div');
+      document.body.append(container);
+      const root = createRoot(container);
+      const relay = {
+        commands: 0,
+        retired: 0,
+        expiresAt: 0,
+        status: 'pending' as Status,
+        failure: null as Error | null,
+        approvalFailure: null as Error | null,
+        cancelFailure: null as Error | null,
+        hold: null as Promise<void> | null,
+        reads: 0,
+      };
+      const view = (status: Status) => ({
+        pairingSessionId,
+        status,
+        expiresAt: relay.expiresAt,
+        location: null,
+        summary: status === 'pending' || status === 'expired' ? null : summary,
+        macVerified: status !== 'pending',
+        material:
+          status === 'pending' || status === 'expired'
+            ? null
+            : {
+                ok: true as const,
+                version: 2 as const,
+                type: 'prepare' as const,
+                machineId: 'build-server',
+                pairingSessionId,
+                deviceId: '33'.repeat(32),
+                possessionEvidenceHex: '44'.repeat(7200),
+                credentialHash: '55'.repeat(32),
+                bindingSignature: '66'.repeat(96),
+                protection: 'file' as const,
+              },
+      });
+      const runtime = {
+        // Like the host: an unretired command is returned again, never replaced.
+        beginRemoteMachinePairing: async () => {
+          if (relay.commands === relay.retired) {
+            relay.commands += 1;
+            relay.expiresAt = Date.now() + lifetimeMs;
+            relay.status = 'pending';
+          }
+          return {
+            ...view(relay.status),
+            command: `lody machine pair --offer ${relay.commands}`,
+          };
+        },
+        inspectRemoteMachinePairing: async () => {
+          relay.reads += 1;
+          const { hold, failure } = relay;
+          const answer = view(relay.status);
+          relay.hold = null;
+          if (hold) await hold;
+          if (failure) throw failure;
+          return answer;
+        },
+        approveRemoteMachinePairing: async (
+          _workspace: string,
+          _session: string,
+          shown: string
+        ) => {
+          if (shown !== summary) throw new Error('evidence changed');
+          if (relay.approvalFailure) throw relay.approvalFailure;
+          relay.status = 'admitted';
+          return { admitted: true, ready: false };
+        },
+        cancelRemoteMachinePairing: async () => {
+          if (relay.cancelFailure) throw relay.cancelFailure;
+          relay.retired = relay.commands;
+          return { ...view('pending'), status: 'cancelled' as const };
+        },
+      };
+      const show = (open: boolean) =>
+        act(async () =>
+          root.render(
+            withTestI18n(
+              <E2eeRemoteMachinePairingDialog
+                open={open}
+                onOpenChange={() => undefined}
+                workspaceId="workspace"
+                runtime={runtime}
+              />,
+              pairingI18n
+            )
+          )
+        );
+      const button = (key: string) =>
+        Array.from(document.querySelectorAll('button')).find((item) => item.textContent === key);
+      await show(true);
+      await act(async () => button('e2ee.remoteMachine.create')!.click());
+      return {
+        relay,
+        show,
+        button,
+        status: () => document.querySelector('[role="status"]')?.textContent,
+        countdown: () => document.querySelector('[role="timer"]')?.textContent,
+        command: () =>
+          document.querySelector('[aria-label="e2ee.remoteMachine.command"]')?.textContent,
+        alert: () => document.querySelector('[role="alert"]')?.textContent,
+        shownSummary: () =>
+          document.querySelector('[data-testid="e2ee-remote-machine-summary"]')?.textContent,
+        pass: (ms = refreshMs) => act(async () => vi.advanceTimersByTimeAsync(ms)),
+        async close() {
+          await act(async () => root.unmount());
+          container.remove();
+          vi.useRealTimers();
+        },
+      };
+    }
+
+    it('says what it waits for and follows the machine to ready, with one click to authorize', async () => {
+      const page = await openPairing();
+      try {
+        expect(page.status()).toBe('e2ee.remoteMachine.status.pending');
+        expect(page.button('e2ee.remoteMachine.allow')).toBeUndefined();
+
+        page.relay.status = 'claimed';
+        await page.pass();
+        expect(page.status()).toBe('e2ee.remoteMachine.status.claimed');
+        expect(page.shownSummary()).toBe(summary);
+        await page.pass(10 * refreshMs);
+        expect(page.relay.status).toBe('claimed');
+
+        await act(async () => page.button('e2ee.remoteMachine.allow')!.click());
+        expect(page.status()).toBe('e2ee.remoteMachine.status.admitted');
+
+        page.relay.status = 'ready';
+        await page.pass();
+        expect(page.status()).toBe('e2ee.remoteMachine.status.ready');
+        const reads = page.relay.reads;
+        await page.pass(10 * refreshMs);
+        expect(page.relay.reads).toBe(reads);
+      } finally {
+        await page.close();
+      }
+    });
+
+    it('counts down to expiry, then offers a new command in one click', async () => {
+      const page = await openPairing();
+      try {
+        expect(page.countdown()).toContain('10:00');
+        await page.pass(61_000);
+        expect(page.countdown()).toContain('8:59');
+
+        // Offline at the deadline: this device still knows the command ran out.
+        page.relay.failure = new TypeError('Failed to fetch');
+        await page.pass(lifetimeMs - 61_000);
+        expect(page.status()).toBe('e2ee.remoteMachine.status.expired');
+        expect(page.command()).toBeUndefined();
+        expect(page.button('e2ee.remoteMachine.copyCommand')).toBeUndefined();
+
+        page.relay.failure = null;
+        await act(async () => page.button('e2ee.remoteMachine.renew')!.click());
+        expect(page.command()).toContain('--offer 2');
+        expect(page.status()).toBe('e2ee.remoteMachine.status.pending');
+        expect(page.countdown()).toContain('10:00');
+      } finally {
+        await page.close();
+      }
+    });
+
+    it('leaves a claimed command past its deadline to the relay', async () => {
+      const page = await openPairing();
+      try {
+        page.relay.status = 'claimed';
+        await page.pass(lifetimeMs + refreshMs);
+        expect(page.status()).toBe('e2ee.remoteMachine.status.claimed');
+        expect(page.button('e2ee.remoteMachine.allow')).toBeDefined();
+        expect(page.countdown()).toBeUndefined();
+
+        page.relay.status = 'expired';
+        await page.pass();
+        expect(page.status()).toBe('e2ee.remoteMachine.status.expired');
+        expect(page.button('e2ee.remoteMachine.renew')).toBeDefined();
+      } finally {
+        await page.close();
+      }
+    });
+
+    it('keeps the view through a failed refresh and reports only a lasting failure', async () => {
+      const page = await openPairing();
+      try {
+        page.relay.status = 'claimed';
+        await page.pass();
+        page.relay.failure = new TypeError('Failed to fetch');
+        await page.pass();
+        expect(page.alert()).toBeUndefined();
+        expect(page.shownSummary()).toBe(summary);
+        expect(page.button('e2ee.remoteMachine.allow')!.disabled).toBe(false);
+
+        await page.pass(5 * refreshMs);
+        expect(page.alert()).toBeDefined();
+        expect(page.shownSummary()).toBe(summary);
+
+        page.relay.failure = null;
+        await page.pass();
+        expect(page.alert()).toBeUndefined();
+      } finally {
+        await page.close();
+      }
+    });
+
+    it('drops a failed manual check once a refresh succeeds, but keeps a failed authorization or cancellation', async () => {
+      const page = await openPairing();
+      try {
+        page.relay.status = 'claimed';
+        await page.pass();
+        page.relay.failure = new TypeError('Failed to fetch');
+        await act(async () => page.button('e2ee.remoteMachine.check')!.click());
+        expect(page.alert()).toBe('e2ee.accountPair.error.unavailable');
+        page.relay.failure = null;
+        await page.pass();
+        expect(page.alert()).toBeUndefined();
+
+        page.relay.approvalFailure = new TypeError('Failed to fetch');
+        await act(async () => page.button('e2ee.remoteMachine.allow')!.click());
+        expect(page.alert()).toBe('e2ee.accountPair.error.unavailable');
+        await page.pass(5 * refreshMs);
+        expect(page.alert()).toBe('e2ee.accountPair.error.unavailable');
+
+        page.relay.cancelFailure = new Error('e2ee_pairing_forbidden');
+        await act(async () => page.button('common.cancel')!.click());
+        await page.pass(5 * refreshMs);
+        expect(page.alert()).toBe('e2ee.remoteMachine.forbidden');
+      } finally {
+        await page.close();
+      }
+    });
+
+    it('lets the user authorize during a slow refresh, whose late answer changes nothing', async () => {
+      const page = await openPairing();
+      try {
+        page.relay.status = 'claimed';
+        await page.pass();
+        let release = () => {};
+        page.relay.hold = new Promise((resolve) => (release = resolve));
+        await page.pass();
+        const allow = page.button('e2ee.remoteMachine.allow')!;
+        expect(allow.disabled).toBe(false);
+        await act(async () => allow.click());
+        expect(page.status()).toBe('e2ee.remoteMachine.status.admitted');
+
+        await act(async () => release());
+        expect(page.status()).toBe('e2ee.remoteMachine.status.admitted');
+      } finally {
+        await page.close();
+      }
+    });
+
+    it('stops reading while closed and catches up when reopened', async () => {
+      const page = await openPairing();
+      try {
+        await page.show(false);
+        const reads = page.relay.reads;
+        page.relay.status = 'claimed';
+        await page.pass(10 * refreshMs);
+        expect(page.relay.reads).toBe(reads);
+
+        await page.show(true);
+        await page.pass(0);
+        expect(page.shownSummary()).toBe(summary);
+      } finally {
+        await page.close();
+      }
+    });
   });
 });

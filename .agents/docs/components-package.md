@@ -69,7 +69,7 @@ explain the restriction before users begin editing or transfer. Presence
 uses a neutral status-slot message; Code Collab reports unavailable rather than
 waiting for an intentionally disabled index. Schedules use the protected Repo, including
 the workspace Registry, and retain ordinary machine/readiness validation. Confirmed local desktop file preview
-and prepared local file receipts keep their IPC paths. Encrypted attachments use per-file keys inside protected conversation content and opaque relay parts; preparation failures preserve the draft. The Loro pending queue prepares new images and files through that protected path and verifies their manifests before history writes. Direct ordinary uploads require an account/workspace-bound mode proof before any source bytes leave the client; unknown-mode admission waits before consuming the composer draft. The [attachment decision](../notes/implemented/architecture/2026-10-28-encrypted-attachments.md) explains historical reads, local backfill receipts and cloud authorization. Local failure cannot enable an unprotected upload. See the
+and prepared local file receipts keep their IPC paths. Same-computer local-project directory control (browse, create and prepare-add) also keeps its Electron `localProjects.control` path; other machines stay on the encrypted write lane. [Decision](../notes/implemented/bug-fix/2026-12-10-e2ee-local-project-control-latency.md). Encrypted attachments use per-file keys inside protected conversation content and opaque relay parts; preparation failures preserve the draft. The Loro pending queue prepares new images and files through that protected path and verifies their manifests before history writes. Direct ordinary uploads require an account/workspace-bound mode proof before any source bytes leave the client; unknown-mode admission waits before consuming the composer draft. The [attachment decision](../notes/implemented/architecture/2026-10-28-encrypted-attachments.md) explains historical reads, local backfill receipts and cloud authorization. Local failure cannot enable an unprotected upload. See the
 [availability decision](../notes/implemented/bug-fix/2026-10-27-e2ee-feature-availability.md).
 
 Legacy cloud machine/project visibility, inbox and content-bearing usage queries require
@@ -533,26 +533,9 @@ plugin ships an empty picker. Anchoring on `document.baseURI` fails for the same
 reason — the router uses browser history, so a deep route resolves the dataset path
 against the route and the dev server answers with the SPA fallback HTML.
 
-## Codex reset forecast
+## Provider quota overview
 
-`SessionUsagePopover` is mounted per open tab and side chat, hidden ones included, and
-`ProviderRow` per provider, so a mount-time fetch of the third-party forecast was a
-request storm. Loading only when a user opens a surface, coalescing concurrent callers
-onto one in-flight request, and clamping the served `Cache-Control: max-age` to 1m–5m
-(the endpoint's CDN-shaped 4h is wrong for someone who just opened the panel) keep it to
-roughly one 304 per interaction. Settings puts a stable read-only remaining-quota
-summary, a flat direct Reset forecast action, and a Provider action menu in the row.
-The action opens the existing forecast dialog in one step; there is no quota-details
-interstitial repeating visible data. Forecast probabilities appear only in that
-dialog, never beside the row's remaining-quota percentages. See the
-[provider quota overview draft](../../specs/provider-quota-overview.md).
-An always-visible composer band was rejected because it would have to load in the
-background to know whether to render at all.
-
-The parser also normalizes `scheduled_reset` independently of `active_watch`. Both entry
-points and the dialog prioritize an announced schedule over the forecast probability.
-The local scheduled time is optional; crossing it shows pending execution confirmation.
-See the [API compatibility decision](../notes/implemented/bug-fix/2026-10-02-codex-scheduled-reset.md).
+Settings puts a stable read-only remaining-quota summary and a persistent named Provider action menu in the row, without a quota-details interstitial repeating visible data. See the [provider quota overview draft](../../specs/provider-quota-overview.md).
 
 ## Direct folder project creation
 
@@ -577,10 +560,16 @@ remain available for earlier commands that explicitly requested cleanup. Behavio
 
 Foreground workspace runtimes default to HTTP. An explicit
 `streamsWebSocketEnabled` overrides `VITE_LORO_STREAMS_WS_ENABLED`; the environment
-opts in only with `true` or `1`. Durable, ephemeral, RPC, and shortcut transports
+opts in only with `true` or `1`. Durable, ephemeral, ordinary RPC, and shortcut transports
 then forward `webSocket: { enabled: true, url: streamsBaseUrl, authPoolKey }` where
 `authPoolKey` is `${workspaceId}:${accountId}` when authenticated (or `workspaceId`
 otherwise) so different accounts never share a pooled connection.
+Encrypted machine RPC (`ensureEncryptedRpc` in `create-workspace-runtime.ts`) uses an
+isolated `${authPoolKey}:e2ee-rpc:${signingPublicKey}` WebSocket pool so its narrowed
+`rpcOnly` token never collides with workspace content streams or a replaced device
+identity, detaches the channel abort signal from `/ds/ws` probes, and pre-warms its
+`autoCreate`-enabled response channel on cloud attach (retrying on token refresh or
+`online`) when WS and dispatch are enabled.
 Presence retains its sharded HTTP URL for fallback. Disposable eager-sync workers
 receive no WS option. The pinned `loro-repo` 0.29.2, `@loro-dev/streams-crdt` 0.26.2,
 and `@loro-dev/streams-client` 0.17.1 packages implement URL override, Repo

@@ -101,6 +101,7 @@ import { PersonalHostError } from '@lody/e2ee-client'
 import { LedgerJoinSource, LedgerLogError } from '@lody/e2ee-core/services'
 
 import { PersonalPairingOfferSchema } from './e2ee-personal-pairing.mts'
+import { makeDesktopOpenKeyRound } from './e2ee-open-key-round.mts'
 
 import { desktopE2eeFailure, rememberDesktopE2eeFailure } from './e2ee-diagnostics.mts'
 
@@ -203,10 +204,18 @@ function loadSync(relative, dependencies, console = globalThis.console, env = {}
           : id === './native-encrypted-workspaces' ||
               id === '../../services/native-encrypted-workspaces'
             ? {
+                beginNativeWorkspaceWipe: () => () => {},
+                detachNativeAccount() {},
+                detachNativeAccountsExcept() {},
                 detachNativeWorkspace() {},
+                emitNativeAccessLost() {},
+                emitNativeSenderWorkspaceClosed() {},
+                isNativeWorkspaceWiping: () => false,
+                onNativeSenderWorkspaceClosed: () => () => {},
                 refreshNativeWorkspace() {},
                 setNativeWorkspaceHalted() {},
-                setNativeCatchUp() {}
+                setNativeCatchUp() {},
+                ...dependencies[id]
               }
             : id === '@lody/shared/e2ee-ipc-error'
               ? e2eeIpcError
@@ -281,7 +290,9 @@ function loadSync(relative, dependencies, console = globalThis.console, env = {}
                                                       env,
                                                       globals
                                                     )
-                                                  : requireFromSource(id)
+                                                  : id === '../../services/e2ee-open-key-round.mjs'
+                                                    ? { makeDesktopOpenKeyRound }
+                                                    : requireFromSource(id)
   })
   return exports
 }
@@ -333,7 +344,10 @@ async function account(options = {}) {
         getIpcServiceDeps: () => ({
           authService: auth
         })
-      }
+      },
+      ...(options.nativeWorkspaces
+        ? { './native-encrypted-workspaces': options.nativeWorkspaces }
+        : {})
     },
     { warn: (...args) => warnings.push(args) }
   )
@@ -341,6 +355,9 @@ async function account(options = {}) {
     api,
     warnings,
     identity,
+    notifyIdentity: () => {
+      identityListener()
+    },
     publishIdentity: (userId) => {
       identity.userId = userId
       identity.generation += 1
@@ -707,7 +724,7 @@ async function personalJoinFixture(t) {
   return { open, rows, relay, db, workspaceId, append, admit, client, remote }
 }
 
-async function nativeAccountFixture(t, storage = identityStorage, clock) {
+async function nativeAccountFixture(t, storage = identityStorage, clock, nativeWorkspaces) {
   const directory = await mkdtemp(join(tmpdir(), 'desktop-identity-reset-'))
   let locked = false
   const wrapping = Buffer.alloc(32, 121)
@@ -733,6 +750,7 @@ async function nativeAccountFixture(t, storage = identityStorage, clock) {
     directory,
     clock,
     identityStorage: storage,
+    nativeWorkspaces,
     custody: (path) => makeDesktopE2eeCustody({ directory: path, platform: 'linux', safeStorage }),
     bootstrap: makeDesktopE2eeBootstrap,
     host: makeDesktopE2eeRuntimeHost,
@@ -1406,8 +1424,12 @@ class ObservedLedgerStorage {
 }
 
 /** Two real accounts (custody, bootstrap, host and account lock) behind real E2eeIpc,
- * sharing a synthetic relay: one ledger, member requests and a reference key mailbox. */
-async function twoDeviceMemberJoin(t, { latency = () => Effect.void } = {}) {
+ * sharing a synthetic relay: one ledger, member requests and a reference key mailbox.
+ * `reportedStatus` lets the relay's delivery-state claims lag the ledger. */
+async function twoDeviceMemberJoin(
+  t,
+  { latency = () => Effect.void, reportedStatus = (value) => value } = {}
+) {
   const logs = []
   const capture = { ...console, info: (...entry) => logs.push(entry) }
   const owner = await nativeAccountFixture(t)
@@ -1490,7 +1512,9 @@ async function twoDeviceMemberJoin(t, { latency = () => Effect.void } = {}) {
               recipient: args[0]?.recipient,
               args
             }),
-            Effect.flatMap(service(), (live) => live[name](...args))
+            Effect.flatMap(service(), (live) => live[name](...args)).pipe(
+              Effect.map((value) => (name === 'status' ? reportedStatus(value) : value))
+            )
           )
       ])
     )

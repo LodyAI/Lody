@@ -291,6 +291,7 @@ export function planStatusViewCommand(
           sessionWrite(session.id, 'manage', {
             settledAt: Math.max(nowMs, session.lastMessageAt ?? 0, session.activityAt ?? 0),
             snoozedUntil: null,
+            ...(session.isPinned ? { isPinned: false, pinSectionId: null } : {}),
           })
         )
       );

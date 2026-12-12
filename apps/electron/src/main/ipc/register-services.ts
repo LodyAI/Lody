@@ -17,6 +17,7 @@ import { NotificationsIpc } from './services/notifications-ipc'
 import { PublicBrowserIpc } from './services/public-browser-ipc'
 import { SessionControlIpc } from './services/session-control-ipc'
 import { StorageGuardIpc } from './services/storage-guard-ipc'
+import { SyncLogsIpc } from './services/sync-logs-ipc'
 import { TerminalIpc } from './services/terminal-ipc'
 import { UpdaterIpc } from './services/updater-ipc'
 import { WorkspaceBundleIpc } from './services/workspace-bundle-ipc'
@@ -42,6 +43,7 @@ export const IPC_SERVICE_CONSTRUCTORS = [
   PublicBrowserIpc,
   SessionControlIpc,
   StorageGuardIpc,
+  SyncLogsIpc,
   TerminalIpc,
   UpdaterIpc,
   WorkspaceBundleIpc
@@ -50,7 +52,7 @@ export const IPC_SERVICE_CONSTRUCTORS = [
 function createRegisteredIpcServices() {
   return createServices(
     IPC_SERVICE_CONSTRUCTORS.filter(
-      (service) => nativeWorkspaceMetaEnabled || service !== NativeWorkspaceMetaIpc
+      (service) => nativeWorkspaceMetaEnabled() || service !== NativeWorkspaceMetaIpc
     )
   )
 }

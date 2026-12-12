@@ -33,7 +33,10 @@ network wait under the per-repository worktree lock.
   recorded.
 - Notices go through the existing `SessionManager` `onAgentWarning` event. Their
   `source` values are the shared `LOCAL_WORKTREE_BASE_WARNING_SOURCES`, and the view's
-  copy is a `Record` over them.
+  copy is a `Record` over them. The notice also carries the start ref as `branch`.
+- The conversation shows that ref as a quiet dashed origin line above its first
+  turn, next to the fork-origin notice, rather than as a warning after the turn.
+  Older notices without `branch` fall back to `sessionMeta.baseBranch`.
 
 ## Alternatives
 

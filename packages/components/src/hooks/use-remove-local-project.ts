@@ -19,6 +19,7 @@ import {
   resyncMachineFlockRows,
   useMachineFlockRowsByMachineIds,
 } from '@/hooks/use-machine-flock-rows';
+import { useEnsureCloudMachineAwake } from '@/hooks/use-ensure-cloud-machine-awake';
 import { getLocalProjectVisibilityKey } from '@/lib/visible-local-project-index';
 
 export type RemoveLocalProjectTarget = {
@@ -77,6 +78,7 @@ export function usePendingLocalProjectRemovals(
 export function useRemoveLocalProject() {
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const currentUserId = useAtomValue(userAtom)?.id;
+  const ensureCloudMachineAwake = useEnsureCloudMachineAwake();
   const removeLocalProject = useCallback(
     async (target: RemoveLocalProjectTarget): Promise<boolean> => {
       if (!runtime) return false;
@@ -91,6 +93,7 @@ export function useRemoveLocalProject() {
             originalRootPath: target.originalRootPath,
           })
         );
+        void ensureCloudMachineAwake(target.machineId, { reason: 'send' });
         void resyncMachineFlockRows(runtime, target.machineId).catch(() => undefined);
         return true;
       } catch (error) {
@@ -98,7 +101,7 @@ export function useRemoveLocalProject() {
         return false;
       }
     },
-    [runtime, currentUserId]
+    [currentUserId, ensureCloudMachineAwake, runtime]
   );
   return { removeLocalProject };
 }

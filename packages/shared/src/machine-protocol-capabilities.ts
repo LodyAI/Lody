@@ -95,7 +95,9 @@ export const MACHINE_PROTOCOL_CAPABILITIES = {
   localProjectSkillsFingerprint: 'localProjectSkillsFingerprint',
   rpcSecretV2: 'rpcSecretV2',
   sessionTitleRegeneration: 'sessionTitleRegeneration',
+  gitHostControl: 'gitHostControl',
   sessionAgentSwitch: 'sessionAgentSwitch',
+  machineAgentConfig: 'machineAgentConfig',
 } as const;
 
 export const AGENT_ACCOUNT_PROFILES_PROTOCOL_VERSION = 1;
@@ -109,12 +111,22 @@ export const E2EE_SESSION_EDIT_AND_RESEND_PROTOCOL_VERSION = 1;
 export const E2EE_REMOTE_CONTROL_PROTOCOL_VERSION = 1;
 /** Encrypted workspace Roost history syncs directly over `lody-ec` Streams (`LSCE v2` `roost-update`). */
 export const E2EE_ROOST_STREAMS_PROTOCOL_VERSION = 1;
+/**
+ * This machine keeps its Agent configurations itself and changes them only through
+ * `machine/agent-config`; rows written to its shared document have no effect. Advertised per
+ * workspace, so it is not in `CURRENT_MACHINE_PROTOCOL_CAPABILITIES`.
+ */
+export const MACHINE_AGENT_CONFIG_PROTOCOL_VERSION = 1;
 export const SESSION_DIRECTORY_LISTING_PROTOCOL_VERSION = 1;
 
 export const OPERATION_INBOX_PROTOCOL_VERSION = 2;
-// v1 serves identity providers (Nowledge Mem). v2 adds account providers
-// (EverMe): sign-in, install, connect/disconnect; v3 adds uninstall.
-export const MEMORY_PROVIDERS_PROTOCOL_VERSION = 3;
+/**
+ * v1 serves identity providers (Nowledge Mem). v2 adds account providers
+ * (EverMe): sign-in, install, connect/disconnect; v3 adds uninstall; v4 lets
+ * an explicit refresh ask a provider that caches its probe for a fresh read.
+ */
+export const MEMORY_PROVIDERS_PROTOCOL_VERSION = 4;
+const MEMORY_PROVIDER_UNINSTALL_PROTOCOL_VERSION = 3;
 const ACCOUNT_MEMORY_PROVIDERS_PROTOCOL_VERSION = 2;
 const MEMORY_IDENTITY_PROVIDERS_PROTOCOL_VERSION = 1;
 export const MCP_TOOL_DISCOVERY_PROTOCOL_VERSION = 1;
@@ -147,8 +159,7 @@ export const LOCAL_PROJECT_HISTORY_PROVIDER_PROTOCOL_VERSION = 1;
 
 /**
  * Encrypted `machine/acp-interaction`. v2: its secret keys and envelopes are
- * `rpc-secret` v2 (X-Wing) only. Clients require exactly this version, so a
- * v1 peer on either side refuses instead of falling back to P-256.
+ * `rpc-secret` (X-Wing). Clients require exactly this version.
  */
 export const E2EE_ACP_INTERACTION_PROTOCOL_VERSION = 2;
 export const ACP_AUTHENTICATION_INTERACTIONS_PROTOCOL_VERSION = 2;
@@ -215,6 +226,10 @@ export const LOCAL_PROJECT_FILE_SEARCH_PROTOCOL_VERSION = 1;
 export const LOCAL_PROJECT_SKILLS_FINGERPRINT_PROTOCOL_VERSION = 1;
 /** Daemon answers `session/generate-title` to draft a title from recent session history. */
 export const SESSION_TITLE_REGENERATION_PROTOCOL_VERSION = 1;
+/** Base `machine/git-host-control` protocol (list/discover/upsert/remove/test). */
+export const GIT_HOST_CONTROL_BASE_PROTOCOL_VERSION = 1;
+/** Daemon answers `machine/git-host-control` v2 (adds MR details/actions and repo/branch browsing + managed GitLab worktrees). */
+export const GIT_HOST_CONTROL_PROTOCOL_VERSION = 2;
 /** Daemon supports switching to another Agent Config on the same machine for the next turn. */
 export const SESSION_AGENT_SWITCH_PROTOCOL_VERSION = 1;
 
@@ -238,6 +253,16 @@ export function machineSupportsProtocolCapability(
   return getMachineProtocolCapabilityVersion(machine, capability) >= minimumVersion;
 }
 
+export function machineOwnsAgentConfig(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return machineSupportsProtocolCapability(
+    machine,
+    MACHINE_PROTOCOL_CAPABILITIES.machineAgentConfig,
+    MACHINE_AGENT_CONFIG_PROTOCOL_VERSION
+  );
+}
+
 export function machineSupportsMemoryProviders(
   machine: MachineProtocolCapabilityCarrier | null | undefined
 ): boolean {
@@ -245,6 +270,18 @@ export function machineSupportsMemoryProviders(
     machine,
     MACHINE_PROTOCOL_CAPABILITIES.memoryProviders,
     MEMORY_IDENTITY_PROVIDERS_PROTOCOL_VERSION
+  );
+}
+
+/** Whether the daemon supports `machine/git-host-control` (v1: host settings; v2: MR review + managed repos). */
+export function machineSupportsGitHostControl(
+  machine: MachineProtocolCapabilityCarrier | null | undefined,
+  minimumVersion: 1 | 2 = GIT_HOST_CONTROL_BASE_PROTOCOL_VERSION
+): boolean {
+  return machineSupportsProtocolCapability(
+    machine,
+    MACHINE_PROTOCOL_CAPABILITIES.gitHostControl,
+    minimumVersion
   );
 }
 
@@ -261,6 +298,17 @@ export function machineSupportsAccountMemoryProviders(
 
 /** Whether the daemon can remove an installable provider's global package again. */
 export function machineSupportsMemoryProviderUninstall(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return machineSupportsProtocolCapability(
+    machine,
+    MACHINE_PROTOCOL_CAPABILITIES.memoryProviders,
+    MEMORY_PROVIDER_UNINSTALL_PROTOCOL_VERSION
+  );
+}
+
+/** Whether the daemon accepts `fresh` on a `list` request; older ones reject the field. */
+export function machineSupportsFreshMemoryRead(
   machine: MachineProtocolCapabilityCarrier | null | undefined
 ): boolean {
   return machineSupportsProtocolCapability(
@@ -327,6 +375,7 @@ export const CURRENT_MACHINE_PROTOCOL_CAPABILITIES: MachineProtocolCapabilities 
   [MACHINE_PROTOCOL_CAPABILITIES.terminalNotifications]: 1,
   [MACHINE_PROTOCOL_CAPABILITIES.sessionCollaborationControl]: 1,
   [MACHINE_PROTOCOL_CAPABILITIES.memoryProviders]: MEMORY_PROVIDERS_PROTOCOL_VERSION,
+  [MACHINE_PROTOCOL_CAPABILITIES.gitHostControl]: GIT_HOST_CONTROL_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.mcpToolDiscovery]: MCP_TOOL_DISCOVERY_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.mcpLocalAuthentication]:
     MCP_AUTHENTICATION_CALLBACK_PASTE_PROTOCOL_VERSION,
@@ -427,9 +476,8 @@ export function machineSupportsCoordinatorThreads(
 }
 
 /**
- * Whether the daemon accepts `rpc-secret` v2. Released daemons drop requests they
- * cannot parse without replying, so a client may send v2 only after this returns
- * true, and never retries a business request under the other version.
+ * Whether the daemon takes part in `rpc-secret`. Released daemons drop requests they
+ * cannot parse without replying, so a client sends only after this returns true.
  */
 export function machineSupportsRpcSecretV2(
   machine: MachineProtocolCapabilityCarrier | null | undefined

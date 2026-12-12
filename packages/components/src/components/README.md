@@ -93,12 +93,11 @@ conversations; off, every registered project under each machine stays listed.
 The selection lives in `selectVisibleLocalProjectSections`
 (`lib/project-group-placement.ts`); multi-repository projects that run anywhere
 sit with the GitHub repositories and stay listed only while they have
-conversations, whatever the switch says. `Mark all as read` closes the menu
-without a section heading — one caption row in the menu's uniform rhythm reads
-as dead air.
-It writes a read receipt for every unread row in the
-current task scope (in either organize mode, including collapsed groups) and
-stays disabled while nothing is unread. A new or unset branch preference
+conversations, whatever the switch says. Under `Actions`, `Mark all as read`
+closes the menu, writes a read receipt for every unread row in the current task
+scope across all organize modes (including local projects, woken snoozes, open
+child Tabs, and collapsed groups), and stays disabled while nothing is unread.
+A new or unset branch preference
 starts off; a previously saved choice is preserved. See the [default decision](../../../../.agents/notes/implemented/feature/2026-10-19-sidebar-branch-details-off-by-default.md).
 GitHub owner marks keep their original colors at a fixed
 60% opacity in every row state. Nested opened Sessions stay one title line so

@@ -77,7 +77,9 @@ import {
   isCoordinatorSession,
   readSessionBotProfile,
   isLoroRepoDocDeleted,
+  isManagedRemoteProject,
   resolveProjectGitHubRepo,
+  resolveProjectRepoLabel,
   resolveSessionPullRequestViews,
   MACHINE_PROTOCOL_CAPABILITIES,
   machineSupportsProtocolCapability,
@@ -86,7 +88,6 @@ import {
   type LocalProjectHistoryProvider,
   type LocalProjectId,
   type LocalProjectMeta,
-  type ProjectRef,
   type SessionFilePayload,
   type SessionId,
   type SessionMeta,
@@ -267,8 +268,16 @@ import { SessionFileContentView, type SessionFileSaveViewState } from './session
 import { SessionFileAttachmentPane } from '../ai-gui/session-file-attachment';
 import { SessionFileQuickOpen } from './session-file-quick-open';
 import { PrTabContainer } from './pr-tab-container';
-import { matchesPrTabUrl, resolveActivePrTab } from './pr-tab-target';
-import { PrLinkProvider } from '@/components/ai-gui/pr-link-context';
+import {
+  canMachineHandleGitLabMrRpc,
+  canOpenPrTargetInApp,
+  matchesPrTabUrl,
+  prTabKey,
+  resolveActivePrTab,
+  type SelectedPrTab,
+} from './pr-tab-target';
+import { getGitHostPresentation } from '@/lib/git-host-presentation';
+import { PrLinkProvider, type PrLinkTarget } from '@/components/ai-gui/pr-link-context';
 import { SessionBrowserPanel, toPublicBrowserId } from './session-browser-panel';
 import {
   MANAGED_PREVIEW_BACKGROUND_CACHE_TTL_MS,
@@ -366,6 +375,8 @@ import {
   resolveMachineDotlodyPath,
   resolveSessionWorkspacePath,
 } from '@/lib/session-workspace-path';
+import { GitLabIcon } from '@/lib/git-host-presentation';
+import { getSessionProjectAnalytics } from '@/lib/session-repo';
 import {
   EMPTY_SESSION_TAB_ID,
   getSessionTabFallback,
@@ -1185,39 +1196,6 @@ const getSortedUniqueDiffFilePaths = (filePaths: readonly string[]): string[] =>
     (left, right) => left.localeCompare(right)
   );
 
-const getSessionProjectAnalytics = (project: {
-  kind: ProjectRef['kind'] | null;
-  repoFullName: string | null;
-  githubRepoFullName: string | null;
-  localProjectId: LocalProjectId | null;
-  sessionRepoFullName: string | undefined;
-}) => {
-  const trimRepoFullName = (repoFullName: string | null | undefined): string | undefined => {
-    const trimmed = repoFullName?.trim();
-    return trimmed ? trimmed : undefined;
-  };
-  const resolvedProjectRepo =
-    project.kind === 'github'
-      ? project.repoFullName
-      : project.kind === 'local'
-        ? project.githubRepoFullName
-        : null;
-  const repoFullName =
-    trimRepoFullName(resolvedProjectRepo) ?? trimRepoFullName(project.sessionRepoFullName) ?? null;
-  const projectKind =
-    project.kind === 'local'
-      ? 'local'
-      : project.kind === 'github' || repoFullName
-        ? 'github'
-        : 'chat';
-
-  return {
-    project_kind: projectKind,
-    repo_full_name: repoFullName,
-    local_project_id: project.kind === 'local' ? project.localProjectId : null,
-  };
-};
-
 const getFileExtension = (filePath: string): string | null => {
   const basename = getBasename(filePath);
   const dotIndex = basename.lastIndexOf('.');
@@ -1236,13 +1214,11 @@ const MobileProjectInfo = memo(function MobileProjectInfo({
   localProjectMeta?: { name?: string; rootPath?: string } | null;
   isSyncing?: boolean;
 }) {
-  const project = session.project as
-    | { kind: 'github'; repoFullName?: string; branch?: string }
-    | { kind: 'local'; localProjectId?: string; branch?: string; githubRepoFullName?: string }
-    | undefined;
-  const repoFullName = (resolveProjectGitHubRepo(project) ?? session.repoFullName)?.trim() ?? '';
-  const isGitHub = project?.kind === 'github' || !!repoFullName;
-  const contextLabel = repoFullName || localProjectMeta?.name || '';
+  const project = session.project;
+  const repoLabel = resolveProjectRepoLabel(project, session.repoFullName) ?? '';
+  const isGitLab = project?.kind === 'gitlab';
+  const isGitHub = !isGitLab && (project?.kind === 'github' || !!repoLabel);
+  const contextLabel = repoLabel || localProjectMeta?.name || '';
   const sessionTitle = session.title?.trim() ?? '';
 
   if (!sessionTitle && !contextLabel) {
@@ -1265,7 +1241,9 @@ const MobileProjectInfo = memo(function MobileProjectInfo({
       {showSubtitle && (
         <span {...stylex.props(detailStyles.projectSubtitle)}>
           <span {...stylex.props(detailStyles.inlineIcon)}>
-            {isGitHub ? (
+            {isGitLab ? (
+              <GitLabIcon {...stylex.props(detailStyles.icon12)} />
+            ) : isGitHub ? (
               <Github {...stylex.props(detailStyles.icon12)} />
             ) : (
               <Folder {...stylex.props(detailStyles.icon12)} />
@@ -1441,6 +1419,7 @@ const SessionDetail = ({
   urlTab,
   urlPrNumber,
   urlPrRepo,
+  urlPrBaseUrl,
   urlBrowser,
   urlSimulator,
   onMobileBack,
@@ -1450,6 +1429,7 @@ const SessionDetail = ({
   urlTab?: string;
   urlPrNumber?: number;
   urlPrRepo?: string;
+  urlPrBaseUrl?: string;
   urlBrowser?: boolean;
   urlSimulator?: boolean;
   onMobileBack?: () => void;
@@ -1527,8 +1507,7 @@ const SessionDetail = ({
      session-switch reset is needed. */
   const [restoredPrSidebar, setRestoredPrSidebar] = useState<{
     sessionId: SessionId;
-    prNumber: number;
-    repoFullName?: string;
+    tabKey: string;
   } | null>(null);
   const [activeSidebarTab, setActiveSidebarTab] = useState<SidePanelInstance['id'] | null>(
     () => getSidePanelTabSelection(getInitialTabState().sidePanel.activeTabId).activeSidebarTab
@@ -2329,7 +2308,9 @@ const SessionDetail = ({
   const getForkWorktreeAvailability = useCallback(
     (source: SessionMeta): SessionForkWorktreeAvailability => {
       if (!canForkSessionToWorktree(source)) return 'hidden';
-      if (source.project?.kind === 'github') return 'available';
+      if (source.project?.kind === 'github' || source.project?.kind === 'gitlab') {
+        return 'available';
+      }
       if (source.project?.kind === 'local') {
         if (source.isWorktree === true || source.project.useWorktree === true) {
           return 'available';
@@ -2465,32 +2446,13 @@ const SessionDetail = ({
     sessionMachine,
     MACHINE_PROTOCOL_CAPABILITIES.codeCollabAllChangesScope
   );
-  const activeSessionProject = activeSession?.project;
-  const activeSessionProjectKind = activeSessionProject?.kind ?? null;
-  const activeSessionProjectRepoFullName =
-    activeSessionProject?.kind === 'github' ? activeSessionProject.repoFullName : null;
-  const activeSessionProjectGithubRepoFullName =
-    activeSessionProject?.kind === 'local'
-      ? (activeSessionProject.githubRepoFullName ?? null)
-      : null;
-  const activeSessionProjectLocalProjectId =
-    activeSessionProject?.kind === 'local' ? (activeSessionProject.localProjectId ?? null) : null;
   const sessionDetailProjectAnalytics = useMemo(
     () =>
       getSessionProjectAnalytics({
-        kind: activeSessionProjectKind,
-        repoFullName: activeSessionProjectRepoFullName,
-        githubRepoFullName: activeSessionProjectGithubRepoFullName,
-        localProjectId: activeSessionProjectLocalProjectId,
-        sessionRepoFullName: activeSession?.repoFullName,
+        project: activeSession?.project,
+        repoFullName: activeSession?.repoFullName,
       }),
-    [
-      activeSession?.repoFullName,
-      activeSessionProjectGithubRepoFullName,
-      activeSessionProjectKind,
-      activeSessionProjectLocalProjectId,
-      activeSessionProjectRepoFullName,
-    ]
+    [activeSession?.project, activeSession?.repoFullName]
   );
   const sessionDetailAnalyticsProperties = useMemo(
     () => ({
@@ -2659,12 +2621,9 @@ const SessionDetail = ({
   );
   const latestPrNumber = getPullRequestNumber(latestPr);
   const latestPrRepoFullName = getPullRequestRepoFullName(latestPr) ?? repoFullName;
-  const [selectedPrTab, setSelectedPrTab] = useState<{
-    sessionId: SessionId;
-    repoFullName: string;
-    prNumber: number;
-    headCommitSha?: string;
-  } | null>(null);
+  const [selectedPrTab, setSelectedPrTab] = useState<
+    (SelectedPrTab & { sessionId: SessionId }) | null
+  >(null);
   const prOwnerSession = workspaceOwnerSession ?? activeTabSession;
   const associatedPrViews = useMemo(
     () => resolveSessionPullRequestViews(prOwnerSession),
@@ -2677,6 +2636,7 @@ const SessionDetail = ({
           selectedPrTab && selectedPrTab.sessionId === sessionId ? selectedPrTab : null,
         urlPrNumber,
         urlPrRepo,
+        urlPrBaseUrl,
         latestPr,
         latestPrNumber,
         latestPrRepoFullName,
@@ -2689,9 +2649,20 @@ const SessionDetail = ({
       latestPrRepoFullName,
       selectedPrTab,
       sessionId,
+      urlPrBaseUrl,
       urlPrNumber,
       urlPrRepo,
     ]
+  );
+  const canUseGitLabMrRpc = canMachineHandleGitLabMrRpc(
+    activeSessionMachineId,
+    activeTabSessionMachineOnlineStatus,
+    sessionMachine
+  );
+  const canOpenPrTabTarget = useCallback(
+    (target: PrLinkTarget) =>
+      canOpenPrTargetInApp(target, { hasHostedGitHub, canUseGitLabMrRpc }),
+    [canUseGitLabMrRpc, hasHostedGitHub]
   );
 
   const writeSessionUrlTab = useCallback(
@@ -2829,7 +2800,7 @@ const SessionDetail = ({
     (
       nextPrNumber: number | undefined,
       nextPrRepo?: string,
-      { push = false }: { push?: boolean } = {}
+      { push = false, baseUrl }: { push?: boolean; baseUrl?: string } = {}
     ) => {
       if (!workspaceSlug) {
         return;
@@ -2840,23 +2811,35 @@ const SessionDetail = ({
         params: { workspaceName: workspaceSlug, sessionId },
         search: (prev) => {
           const normalizedRepo = nextPrNumber === undefined ? undefined : nextPrRepo;
-          if (prev.pr === nextPrNumber && prev.prRepo === normalizedRepo) {
+          const normalizedBaseUrl = nextPrNumber === undefined ? undefined : baseUrl;
+          if (
+            prev.pr === nextPrNumber &&
+            prev.prRepo === normalizedRepo &&
+            prev.prBaseUrl === normalizedBaseUrl
+          ) {
             return prev;
           }
           if (nextPrNumber === undefined) {
-            if (prev.pr === undefined && prev.prRepo === undefined) {
+            if (prev.pr === undefined && prev.prRepo === undefined && prev.prBaseUrl === undefined) {
               return prev;
             }
             const next = { ...prev };
             delete next.pr;
             delete next.prRepo;
+            delete next.prBaseUrl;
             return next;
           }
-          if (normalizedRepo) {
-            return { ...prev, pr: nextPrNumber, prRepo: normalizedRepo };
-          }
           const next = { ...prev, pr: nextPrNumber };
-          delete next.prRepo;
+          if (normalizedRepo) {
+            next.prRepo = normalizedRepo;
+          } else {
+            delete next.prRepo;
+          }
+          if (normalizedBaseUrl) {
+            next.prBaseUrl = normalizedBaseUrl;
+          } else {
+            delete next.prBaseUrl;
+          }
           return next;
         },
         replace: !push,
@@ -3905,15 +3888,12 @@ const SessionDetail = ({
 
   // Branch info for mobile menu
   const mobileBranchInfo = useMemo(() => {
-    const project = activeSession?.project as
-      | { kind: 'github'; repoFullName?: string; branch?: string }
-      | { kind: 'local'; localProjectId?: string; branch?: string; githubRepoFullName?: string }
-      | undefined;
-    const isGitHub = project?.kind === 'github' || !!repoFullName;
+    const project = activeSession?.project;
+    const isRemote = isManagedRemoteProject(project) || !!repoFullName;
     const baseBranch = activeSession?.baseBranch?.trim() || getProjectRefBranch(project) || '';
     const currentBranch = activeSession?.branchName?.trim() || '';
     const showBranchInfo = Boolean(
-      (isGitHub || project?.kind === 'local') && (baseBranch || currentBranch)
+      (isRemote || project?.kind === 'local') && (baseBranch || currentBranch)
     );
     const localPath = resolvedLocalProjectMeta?.rootPath ?? '';
     return { showBranchInfo, baseBranch, currentBranch, localPath };
@@ -3925,6 +3905,7 @@ const SessionDetail = ({
       ownerSessionId: activeSession.parentSessionId,
       isWorktree: activeSession.isWorktree,
       dotlodyPath: machineDotlodyPath,
+      project: activeSession.project,
       localProjectRootPath: resolvedLocalProjectMeta?.rootPath,
       repoFullName: resolveProjectGitHubRepo(activeSession.project) ?? activeSession.repoFullName,
       legacyWorkspacePath: sessionMachine?.workspacePaths?.[activeSession.id],
@@ -4176,17 +4157,16 @@ const SessionDetail = ({
      the restore); re-applying on every `latestPr` identity change would
      reopen a panel the user had closed. */
   if (!isMobile && urlPrNumber !== undefined) {
+    const activeTabKey = activePrTab ? prTabKey(activePrTab) : null;
     if (
       activePrTab &&
-      matchesPrTabUrl(activePrTab, urlPrNumber, urlPrRepo) &&
-      (restoredPrSidebar?.sessionId !== sessionId ||
-        restoredPrSidebar.prNumber !== urlPrNumber ||
-        restoredPrSidebar.repoFullName?.toLowerCase() !== activePrTab.repoFullName.toLowerCase())
+      activeTabKey &&
+      matchesPrTabUrl(activePrTab, urlPrNumber, urlPrRepo, urlPrBaseUrl) &&
+      (restoredPrSidebar?.sessionId !== sessionId || restoredPrSidebar.tabKey !== activeTabKey)
     ) {
       setRestoredPrSidebar({
         sessionId,
-        prNumber: urlPrNumber,
-        repoFullName: activePrTab.repoFullName,
+        tabKey: activeTabKey,
       });
       setSidebarRestoreSeq((seq) => seq + 1);
       setIsSidebarOpen(true);
@@ -4218,7 +4198,7 @@ const SessionDetail = ({
   useEffect(() => {
     if (isMobile) return;
     if (urlPrNumber === undefined) return;
-    if (!activePrTab || !matchesPrTabUrl(activePrTab, urlPrNumber, urlPrRepo)) return;
+    if (!activePrTab || !matchesPrTabUrl(activePrTab, urlPrNumber, urlPrRepo, urlPrBaseUrl)) return;
     if (
       (!isSidebarOpen || activeSidebarTabKind !== 'pr' || activeViewerTabId !== null) &&
       !detachedPanels.detachedTabIds.has('pr')
@@ -4233,6 +4213,7 @@ const SessionDetail = ({
     isMobile,
     isSidebarOpen,
     replaceSessionUrlPr,
+    urlPrBaseUrl,
     urlPrNumber,
     urlPrRepo,
   ]);
@@ -4719,14 +4700,15 @@ const SessionDetail = ({
   ]);
 
   const handleOpenPrTab = useCallback(
-    (args: { prNumber: number; repoFullName: string; headCommitSha?: string }) => {
+    (args: SelectedPrTab) => {
       setSelectedPrTab({
+        ...args,
         sessionId,
-        repoFullName: args.repoFullName,
-        prNumber: args.prNumber,
-        headCommitSha: args.headCommitSha,
       });
-      replaceSessionUrlPr(args.prNumber, args.repoFullName, { push: true });
+      replaceSessionUrlPr(args.prNumber, args.repoFullName, {
+        push: true,
+        baseUrl: args.provider === 'gitlab' ? args.baseUrl : undefined,
+      });
       if (!isMobile) {
         /* Expanding a collapsed sidebar restores the default/last panel size,
            and the empty state sits at whatever size it was left at — both are
@@ -5367,7 +5349,10 @@ const SessionDetail = ({
       const { tabId: activatedId } = activateSidebarTab(tabId, options);
       const kind = parseSidePanelKindFromId(activatedId);
       if (kind === 'pr' && activePrTab) {
-        replaceSessionUrlPr(activePrTab.prNumber, activePrTab.repoFullName, { push: true });
+        replaceSessionUrlPr(activePrTab.prNumber, activePrTab.repoFullName, {
+          push: true,
+          baseUrl: activePrTab.provider === 'gitlab' ? activePrTab.baseUrl : undefined,
+        });
       }
       captureSessionDetailEvent('session/sidebar_tab_selected', {
         sidebar_tab: kind ?? activatedId,
@@ -5426,7 +5411,10 @@ const SessionDetail = ({
     if (activePrTab) {
       options.push({
         id: 'pr',
-        label: t('sessions.detailTabs.pr', 'PR'),
+        label:
+          activePrTab.provider === 'gitlab'
+            ? t('sessions.detailTabs.mr', 'MR')
+            : t('sessions.detailTabs.pr', 'PR'),
         kind: 'pr',
       });
     }
@@ -7032,7 +7020,7 @@ const SessionDetail = ({
     if (activePrTab) {
       list.push({
         id: MOBILE_PR_VIEWER_ID,
-        label: `#${activePrTab.prNumber}`,
+        label: getGitHostPresentation(activePrTab.provider).formatNumber(activePrTab.prNumber),
         kind: 'pr',
         active: false,
       });
@@ -7099,11 +7087,7 @@ const SessionDetail = ({
     (id: string) => {
       if (id === MOBILE_PR_VIEWER_ID) {
         if (activePrTab) {
-          handleOpenPrTab({
-            prNumber: activePrTab.prNumber,
-            repoFullName: activePrTab.repoFullName,
-            headCommitSha: activePrTab.headCommitSha,
-          });
+          handleOpenPrTab(activePrTab);
         }
         return;
       }
@@ -7969,7 +7953,10 @@ const SessionDetail = ({
       // The slide / swipe-to-dismiss and the base layer beneath are owned by
       // `MobileWorkspaceStack` (this renders inside its Vaul right-drawer), so
       // here we only need the session's own flex column.
-      <PrLinkProvider onOpenPrTab={hasHostedGitHub ? handleOpenPrTab : undefined}>
+      <PrLinkProvider
+        onOpenPrTab={hasHostedGitHub || canUseGitLabMrRpc ? handleOpenPrTab : undefined}
+        canOpenPrTab={canOpenPrTabTarget}
+      >
         <div
           {...stylex.props(
             detailStyles.conversationPage,
@@ -8370,7 +8357,9 @@ const SessionDetail = ({
             direction="right"
             repositionInputs={isNativeAppShell()}
             open={Boolean(
-              urlPrNumber && activePrTab && matchesPrTabUrl(activePrTab, urlPrNumber, urlPrRepo)
+              urlPrNumber &&
+              activePrTab &&
+              matchesPrTabUrl(activePrTab, urlPrNumber, urlPrRepo, urlPrBaseUrl)
             )}
             onOpenChange={(open) => {
               if (!open) handleClosePrTab();
@@ -8383,17 +8372,23 @@ const SessionDetail = ({
               data-sidebar-swipe-open-disabled
             >
               <DrawerTitle className={stylex.props(detailStyles.srOnly).className}>
-                {t('sessions.detailTabs.pullRequest', 'Pull Request')}
+                {activePrTab?.provider === 'gitlab'
+                  ? t('sessions.detailTabs.mergeRequest', 'Merge Request')
+                  : t('sessions.detailTabs.pullRequest', 'Pull Request')}
               </DrawerTitle>
               <VaulDrawerBody topInset={MOBILE_DRAWER_HEADER_INSET}>
-                {activePrTab && matchesPrTabUrl(activePrTab, urlPrNumber, urlPrRepo) && (
-                  <PrTabContainer
-                    key={`${activePrTab.repoFullName}#${activePrTab.prNumber}`}
-                    sessionId={activePrTab.isAssociated ? prSessionId : undefined}
-                    actionSessionId={activePrTab.isCurrentWorkPr ? activeSessionTabId : null}
-                    repoFullName={activePrTab.repoFullName}
-                    prNumber={activePrTab.prNumber}
-                    headCommitSha={activePrTab.headCommitSha}
+                {activePrTab &&
+                  matchesPrTabUrl(activePrTab, urlPrNumber, urlPrRepo, urlPrBaseUrl) && (
+                    <PrTabContainer
+                      key={prTabKey(activePrTab)}
+                      provider={activePrTab.provider}
+                      baseUrl={activePrTab.provider === 'gitlab' ? activePrTab.baseUrl : undefined}
+                      machineId={activeSessionMachineId}
+                      sessionId={activePrTab.isAssociated ? prSessionId : undefined}
+                      actionSessionId={activePrTab.isCurrentWorkPr ? activeSessionTabId : null}
+                      repoFullName={activePrTab.repoFullName}
+                      prNumber={activePrTab.prNumber}
+                      headCommitSha={activePrTab.headCommitSha}
                     className={stylex.props(detailStyles.rootFill).className}
                     leadingSlot={
                       <Button
@@ -8654,7 +8649,10 @@ const SessionDetail = ({
     if (kind === 'pr' && activePrTab) {
       return (
         <PrTabContainer
-          key={`${activePrTab.repoFullName}#${activePrTab.prNumber}`}
+          key={prTabKey(activePrTab)}
+          provider={activePrTab.provider}
+          baseUrl={activePrTab.provider === 'gitlab' ? activePrTab.baseUrl : undefined}
+          machineId={activeSessionMachineId}
           sessionId={activePrTab.isAssociated ? prSessionId : undefined}
           actionSessionId={activePrTab.isCurrentWorkPr ? activeSessionTabId : null}
           repoFullName={activePrTab.repoFullName}
@@ -9696,7 +9694,10 @@ const SessionDetail = ({
   };
 
   return (
-    <PrLinkProvider onOpenPrTab={hasHostedGitHub ? handleOpenPrTab : undefined}>
+    <PrLinkProvider
+      onOpenPrTab={hasHostedGitHub || canUseGitLabMrRpc ? handleOpenPrTab : undefined}
+      canOpenPrTab={canOpenPrTabTarget}
+    >
       <div
         ref={desktopActionRootRef}
         className={stylex.props(detailStyles.rootFill).className}

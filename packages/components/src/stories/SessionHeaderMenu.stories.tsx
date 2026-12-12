@@ -204,7 +204,12 @@ export const InfoDialog: Story = {
       repoFullName="zxch3n/test-readme"
       currentBranch="docs/append-line-to-readmemd"
       baseBranch="main"
-      pullRequest={{ number: 42, status: 'open', onOpen: fn() }}
+      pullRequest={{
+        url: 'https://github.com/zxch3n/test-readme/pull/42',
+        number: 42,
+        status: 'open',
+        onOpen: fn(),
+      }}
       machineName="Rems-MacBook-Pro.local"
       workspacePath="/Users/developer/Code/test-readme"
       sharing={args.sharing}

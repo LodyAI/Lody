@@ -228,6 +228,8 @@ export async function pairRemoteMachineLegacy(options: {
             now,
             signal: options.signal,
             wait,
+            onRetry: () =>
+              options.show({ summary, protection: material.protection, status: 'retrying' }),
           }
         );
         const status = RemoteMachineStatusV2Schema.parse(rawStatus);

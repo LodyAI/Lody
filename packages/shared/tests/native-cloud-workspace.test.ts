@@ -10,10 +10,14 @@ import { Flock } from '@loro-dev/flock-wasm';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   connectNativeRepo,
+  isNativeNamespaceCloudSynced,
   nativeLocalImportOptions,
+  nativeNamespaceRemote,
   nativeRemoteReady,
   nativeSupportsRoost,
+  setNativeNamespaceCloudSynced,
   setNativeNamespaceEncryption,
+  setNativeNamespaceRemote,
   syncNativeColdRooms,
   type NativeRoostRepoClient,
 } from '../src/node/native-repo';
@@ -607,5 +611,254 @@ describe('attachNativeCloudWorkspace (phase 2 plaintext cloud)', () => {
     await refreshB;
 
     expect(registerCalls).toBe(1);
+  }, 30_000);
+
+  it('cleans up namespaceCloudSynced, remote, and abort listener when aborted before or during attach', async () => {
+    const server = await startStreamsServer();
+    const dir = await makeTempDir('lody-native-cloud-abort-');
+    const conn = await connectNativeRepo({ launcher, dataDir: dir });
+    cleanup.push(() => conn.close());
+
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const preWs = 'ws-cloud-pre-aborted';
+    let preTokenCalls = 0;
+    const preHandle = await attachNativeCloudWorkspace({
+      client: conn.client,
+      workspaceId: preWs,
+      streamsToken: async () => {
+        preTokenCalls += 1;
+        return {
+          token: server.token,
+          expiresIn: 300,
+          gatewayBaseUrl: server.baseUrl,
+          bucketId: LORO_STREAMS_BUCKET_ID,
+        };
+      },
+      signal: preAborted.signal,
+    });
+    expect(preTokenCalls).toBe(0);
+    expect(isNativeNamespaceCloudSynced(conn.client, preWs)).toBe(false);
+    expect(nativeNamespaceRemote(conn.client, preWs)).toBeUndefined();
+    await expect(preHandle.refresh()).resolves.toBeUndefined();
+    preHandle.close();
+
+    const midWs = 'ws-cloud-mid-aborted';
+    const controller = new AbortController();
+    let activeAbortListeners = 0;
+    const origAdd = controller.signal.addEventListener.bind(controller.signal);
+    const origRemove = controller.signal.removeEventListener.bind(controller.signal);
+    controller.signal.addEventListener = ((
+      ...args: Parameters<AbortSignal['addEventListener']>
+    ) => {
+      if (args[0] === 'abort') activeAbortListeners += 1;
+      return origAdd(...args);
+    }) as AbortSignal['addEventListener'];
+    controller.signal.removeEventListener = ((
+      ...args: Parameters<AbortSignal['removeEventListener']>
+    ) => {
+      if (args[0] === 'abort') activeAbortListeners -= 1;
+      return origRemove(...args);
+    }) as AbortSignal['removeEventListener'];
+
+    let enteredToken!: () => void;
+    const tokenEntered = new Promise<void>((resolve) => {
+      enteredToken = resolve;
+    });
+    let releaseToken!: () => void;
+    const tokenGate = new Promise<void>((resolve) => {
+      releaseToken = resolve;
+    });
+    let configureCalls = 0;
+    const origConfigure = conn.client.configureRemote.bind(conn.client);
+    (
+      conn.client as unknown as {
+        configureRemote: typeof conn.client.configureRemote;
+      }
+    ).configureRemote = async (...args) => {
+      if (args[0] === midWs) configureCalls += 1;
+      return origConfigure(...args);
+    };
+    let scheduledRetries = 0;
+
+    const attaching = attachNativeCloudWorkspace({
+      client: conn.client,
+      workspaceId: midWs,
+      streamsToken: async () => {
+        enteredToken();
+        await tokenGate;
+        return {
+          token: server.token,
+          expiresIn: 300,
+          gatewayBaseUrl: server.baseUrl,
+          bucketId: LORO_STREAMS_BUCKET_ID,
+        };
+      },
+      scheduleRetry: () => {
+        scheduledRetries += 1;
+        return () => {};
+      },
+      signal: controller.signal,
+      webSocket: false,
+    });
+    await tokenEntered;
+    expect(isNativeNamespaceCloudSynced(conn.client, midWs)).toBe(true);
+    controller.abort();
+    releaseToken();
+    const handle = await attaching;
+    handle.close();
+
+    expect(isNativeNamespaceCloudSynced(conn.client, midWs)).toBe(false);
+    expect(nativeNamespaceRemote(conn.client, midWs)).toBeUndefined();
+    expect(configureCalls).toBe(0);
+    expect(scheduledRetries).toBe(0);
+    expect(activeAbortListeners).toBe(0);
+  }, 30_000);
+
+  it('cleans up abort listener and namespaceCloudSynced when pre-install setup throws', async () => {
+    const dir = await makeTempDir('lody-native-cloud-preinstall-throw-');
+    const conn = await connectNativeRepo({ launcher, dataDir: dir });
+    cleanup.push(() => conn.close());
+
+    const encryptedWs = 'ws-cloud-encrypted-conflict';
+    const encOwner = Symbol('existing-encrypted');
+    setNativeNamespaceEncryption(conn.client, encryptedWs, 'encrypted');
+    setNativeNamespaceCloudSynced(conn.client, encryptedWs, true, encOwner);
+    setNativeNamespaceRemote(conn.client, encryptedWs, 'e2ee-content', encOwner);
+
+    const conflictController = new AbortController();
+    let conflictListeners = 0;
+    const origConflictAdd = conflictController.signal.addEventListener.bind(
+      conflictController.signal
+    );
+    const origConflictRemove = conflictController.signal.removeEventListener.bind(
+      conflictController.signal
+    );
+    conflictController.signal.addEventListener = ((
+      ...args: Parameters<AbortSignal['addEventListener']>
+    ) => {
+      if (args[0] === 'abort') conflictListeners += 1;
+      return origConflictAdd(...args);
+    }) as AbortSignal['addEventListener'];
+    conflictController.signal.removeEventListener = ((
+      ...args: Parameters<AbortSignal['removeEventListener']>
+    ) => {
+      if (args[0] === 'abort') conflictListeners -= 1;
+      return origConflictRemove(...args);
+    }) as AbortSignal['removeEventListener'];
+
+    await expect(
+      attachNativeCloudWorkspace({
+        client: conn.client,
+        workspaceId: encryptedWs,
+        streamsToken: async () => ({
+          token: 'unused',
+          expiresIn: 300,
+          gatewayBaseUrl: 'http://127.0.0.1:1',
+        }),
+        signal: conflictController.signal,
+      })
+    ).rejects.toThrow(/native_namespace_encryption_conflict/);
+    expect(conflictListeners).toBe(0);
+    expect(isNativeNamespaceCloudSynced(conn.client, encryptedWs)).toBe(true);
+    expect(nativeNamespaceRemote(conn.client, encryptedWs)).toBe('e2ee-content');
+
+    const failWs = 'ws-cloud-preinstall-create-fail';
+    const failController = new AbortController();
+    let failListeners = 0;
+    const origFailAdd = failController.signal.addEventListener.bind(failController.signal);
+    const origFailRemove = failController.signal.removeEventListener.bind(failController.signal);
+    failController.signal.addEventListener = ((
+      ...args: Parameters<AbortSignal['addEventListener']>
+    ) => {
+      if (args[0] === 'abort') failListeners += 1;
+      return origFailAdd(...args);
+    }) as AbortSignal['addEventListener'];
+    failController.signal.removeEventListener = ((
+      ...args: Parameters<AbortSignal['removeEventListener']>
+    ) => {
+      if (args[0] === 'abort') failListeners -= 1;
+      return origFailRemove(...args);
+    }) as AbortSignal['removeEventListener'];
+
+    const origCreateRoom = conn.client.createRoom.bind(conn.client);
+    (
+      conn.client as unknown as {
+        createRoom: typeof conn.client.createRoom;
+      }
+    ).createRoom = async (...args) => {
+      if (args[0] === failWs) throw new Error('simulated_migrations_room_create_failure');
+      return origCreateRoom(...args);
+    };
+
+    await expect(
+      attachNativeCloudWorkspace({
+        client: conn.client,
+        workspaceId: failWs,
+        streamsToken: async () => ({
+          token: 'unused',
+          expiresIn: 300,
+          gatewayBaseUrl: 'http://127.0.0.1:1',
+        }),
+        signal: failController.signal,
+      })
+    ).rejects.toThrow(/simulated_migrations_room_create_failure/);
+    expect(failListeners).toBe(0);
+    expect(isNativeNamespaceCloudSynced(conn.client, failWs)).toBe(false);
+    expect(nativeNamespaceRemote(conn.client, failWs)).toBeUndefined();
+  }, 30_000);
+
+  it('stale close does not clear successor owner remote or cloudSynced flags, while unowned clear clears unconditionally', async () => {
+    const server = await startStreamsServer();
+    const dir = await makeTempDir('lody-native-cloud-owner-fence-');
+    const conn = await connectNativeRepo({ launcher, dataDir: dir });
+    cleanup.push(() => conn.close());
+    const fencedWs = 'ws-cloud-owner-fence';
+    const tokenSource = async () => ({
+      token: server.token,
+      expiresIn: 300,
+      gatewayBaseUrl: server.baseUrl,
+      bucketId: LORO_STREAMS_BUCKET_ID,
+    });
+
+    const first = await attachNativeCloudWorkspace({
+      client: conn.client,
+      workspaceId: fencedWs,
+      streamsToken: tokenSource,
+      webSocket: false,
+    });
+    const second = await attachNativeCloudWorkspace({
+      client: conn.client,
+      workspaceId: fencedWs,
+      streamsToken: tokenSource,
+      webSocket: false,
+    });
+    cleanup.push(async () => second.close());
+
+    expect(isNativeNamespaceCloudSynced(conn.client, fencedWs)).toBe(true);
+    expect(nativeNamespaceRemote(conn.client, fencedWs)).toBe(NATIVE_CLOUD_REMOTE_ID);
+
+    first.close();
+    expect(isNativeNamespaceCloudSynced(conn.client, fencedWs)).toBe(true);
+    expect(nativeNamespaceRemote(conn.client, fencedWs)).toBe(NATIVE_CLOUD_REMOTE_ID);
+
+    second.close();
+    expect(isNativeNamespaceCloudSynced(conn.client, fencedWs)).toBe(false);
+    expect(nativeNamespaceRemote(conn.client, fencedWs)).toBeUndefined();
+
+    const third = await attachNativeCloudWorkspace({
+      client: conn.client,
+      workspaceId: fencedWs,
+      streamsToken: tokenSource,
+      webSocket: false,
+    });
+    cleanup.push(async () => third.close());
+    expect(isNativeNamespaceCloudSynced(conn.client, fencedWs)).toBe(true);
+    expect(nativeNamespaceRemote(conn.client, fencedWs)).toBe(NATIVE_CLOUD_REMOTE_ID);
+
+    setNativeNamespaceRemote(conn.client, fencedWs, undefined);
+    setNativeNamespaceCloudSynced(conn.client, fencedWs, false);
+    expect(isNativeNamespaceCloudSynced(conn.client, fencedWs)).toBe(false);
+    expect(nativeNamespaceRemote(conn.client, fencedWs)).toBeUndefined();
   }, 30_000);
 });

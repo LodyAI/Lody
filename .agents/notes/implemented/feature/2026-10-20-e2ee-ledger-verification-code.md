@@ -25,7 +25,7 @@ Members of an encrypted workspace had no way to check that the Lody server shows
   
   Different positions are never reported as an attack, as the whitepaper asks.
 - **Scanning** uses `getUserMedia` plus `jsqr` (Apache-2.0), only after the person presses the camera button, and releases the camera on the first decoded frame. When scanning is not possible, both people read the codes by eye and choose "all the same" or "something differs". The owner removed the paste field on 2026-11-09 because reading the groups aloud is faster than typing them back. A manual "differs" cannot tell an older copy from a fork, so it shows the refresh-then-stop guidance rather than a mismatch. The macOS build adds the camera entitlement and `NSCameraUsageDescription`.
-- **Names and avatars** are display data, not ledger facts. The ledger's user ID names an account but carries no display data, and this page takes profiles from a separate directory. The page accepts `you` and `memberProfiles`. The route supplies only `you`, attached to the genesis member and only when this device holds the creation pin; others show "Member N". The hint text tells people to confirm in person which member they are.
+- **Names and avatars** are display data, not ledger facts. The ledger's user ID names an account but carries no display data, and this page takes profiles from a separate directory. The page accepts `you` and `memberProfiles`. The route supplies only `you`, attached to the genesis member and only when this device holds the creation pin; others show "Member N". The public docs page linked from the code, not the help text, tells people to confirm who the other person is.
 
 ## Alternatives
 

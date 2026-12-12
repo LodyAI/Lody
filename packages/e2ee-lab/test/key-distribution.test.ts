@@ -131,7 +131,7 @@ describe('Lab finite key rounds using public HPKE/SQLite/HTTP owners', () => {
               path: file('owner-keys'),
               mode: 'create',
               genesis: genesis.genesis,
-              recipient: owner.publicKey,
+              recipient: owner.deviceId,
               ledger,
               protector: labSyntheticProtector,
             });
@@ -533,7 +533,7 @@ describe('Lab finite key rounds using public HPKE/SQLite/HTTP owners', () => {
               path: file('owner-keys'),
               mode: 'open',
               genesis: genesis.genesis,
-              recipient: owner.publicKey,
+              recipient: owner.deviceId,
               ledger,
               protector: labSyntheticProtector,
             });

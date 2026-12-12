@@ -15,6 +15,7 @@ import {
 } from '@lody/shared';
 import { createConversationSession } from '../src/lib/conversation-view';
 import { createSessionSendResources } from '../src/lib/session-send-resources';
+import { snapshotAttachmentDrafts } from '../src/lib/session-attachment-draft';
 
 import {
   clearSessionImageCache,
@@ -723,6 +724,43 @@ it('keeps an original path without host preparation or reading file bytes', asyn
   } finally {
     bridge.mockRestore();
   }
+});
+
+it('sends a file dropped on the desktop by its original path without reading the dropped snapshot', async () => {
+  Object.assign(local, { enabled: true, machineId: MACHINE });
+  const dropped = new File(['synthetic'], 'report.pdf', { type: 'application/pdf' });
+  // A source app that rewrites the file after the drop leaves Chromium's
+  // snapshot unreadable; the host must read the current file from its path.
+  vi.spyOn(Blob.prototype, 'arrayBuffer').mockRejectedValue(
+    new DOMException('The requested file could not be read', 'NotReadableError')
+  );
+  const host = globalThis as { window?: unknown };
+  host.window = {
+    __LODY_WEB_UTILS__: {
+      getPathForFile: (file: File) => (file === dropped ? '/synthetic/Downloads/report.pdf' : ''),
+    },
+  };
+  const attachments = snapshotAttachmentDrafts(
+    [],
+    [{ localId: 'dropped', file: dropped, status: 'draft', progress: 0 }]
+  );
+  delete host.window;
+  const f = fixture(false, null);
+  f.pending.enqueue({ ...send('dropped-original', []), attachments });
+  await f.delivered('dropped-original');
+  expect(f.turns()[0]?.inputConfig?.inputBlocks).toEqual(
+    expect.arrayContaining([
+      {
+        type: 'local_attachment',
+        machineId: MACHINE,
+        path: '/synthetic/Downloads/report.pdf',
+        kind: 'file',
+        fileName: 'report.pdf',
+        mimeType: 'application/pdf',
+        sizeBytes: 9,
+      },
+    ])
+  );
 });
 
 it('admits same-machine draft attachments without cloud identity', async () => {

@@ -787,6 +787,23 @@ export class CliService {
     return this.cliAutoStartEnabled
   }
 
+  /**
+   * Updates and persists the `Run local agent` preference without starting or
+   * stopping the legacy supervisor (used when `DesktopHost` owns `lody-daemon`).
+   */
+  setCliAutoStartPreference(enabled: boolean): void {
+    this.cliAutoStartEnabled = enabled
+    this.cliState = {
+      ...this.cliState,
+      localAgentEnabled: enabled,
+      updatedAtMs: Date.now()
+    }
+    const settings = readElectronSettings()
+    settings.cliAutoStartEnabled = enabled
+    writeElectronSettings(settings)
+    this.publishCliState()
+  }
+
   setCliAutoStartEnabled(enabled: boolean): void {
     this.cliAutoStartEnabled = enabled
     const settings = readElectronSettings()

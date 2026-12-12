@@ -211,11 +211,20 @@ import { streamsRoomBinding, type StreamsRoomBinding } from './streams-room-bind
 import { formatErrorMessage } from '@/utils/format-error';
 import {
   findSoleMachineAgentConfig,
+  deleteLoroRepoMetaAgentConfigIfPresent,
+  listLoroRepoMetaAgentConfigs,
   listMergedAgentConfigs,
+  readMachineAgentConfigs,
   readMachineBuiltinAgentOptOuts,
   readMergedAgentConfigById,
   upsertMachineAgentConfig,
 } from '@/lib/agent-config-machine-flock';
+import {
+  bindMachineAgentStore,
+  getBoundMachineAgentStore,
+  openMachineAgentRows,
+} from '@/lib/machine-agent-rows';
+import type { MachineAgentStore } from '@/lib/machine-agent-store';
 import { installCliHttpGlobalDispatcher } from '@/utils/http-transport';
 import { createCliStreamsTransport } from './streams-transport';
 import { resolveCliLoroStreamsWebSocketEnabled } from '@/platform/presence';
@@ -2180,10 +2189,10 @@ export class LoroDocumentManager {
 
   /** Encrypted workspaces: one feature request signed as this machine; `null` is no reply. */
   requestEncryptedFeature(
-    request: Parameters<CliE2eeWorkspaceLegacy['requestFeature']>[0]
+    ...args: Parameters<CliE2eeWorkspaceLegacy['requestFeature']>
   ): ReturnType<CliE2eeWorkspaceLegacy['requestFeature']> {
     if (!this.encryptedWorkspace) return Promise.reject(new Error('e2ee_rpc_unavailable'));
-    return this.encryptedWorkspace.requestFeature(request);
+    return this.encryptedWorkspace.requestFeature(...args);
   }
 
   /** Encrypted workspaces: verify a signed `permissionResponse` (`kind = 4`) and authorize its signer. */
@@ -4487,7 +4496,7 @@ export class LoroDocumentManager {
       return isValidDaemonLaunchConfig(config, agentConfigId, machineId) ? config : null;
     }
 
-    const handle = await this.repo.openFlockDoc(getMachineFlockDocId(this.workspaceId, machineId));
+    const handle = await openMachineAgentRows(this.repo, this.workspaceId, machineId);
     const rows = readMachineFlockRowsFromFlock(handle.flock, {
       prefixes: [
         machineFlockKeys.providerSetup(agentConfigId),
@@ -4526,6 +4535,83 @@ export class LoroDocumentManager {
       { sync: this, reason: 'agent-config-upsert' }
     );
     return agentConfigId;
+  }
+
+  /** Daemon only: this process alone owns the machine's Agents and publishes them. */
+  attachMachineAgentStore(store: MachineAgentStore): void {
+    bindMachineAgentStore(this.repo, store);
+    store.onChange(() => {
+      void this.publishMachineAgents();
+    });
+  }
+
+  getMachineAgentStore(): MachineAgentStore | undefined {
+    return getBoundMachineAgentStore(this.repo);
+  }
+
+  /** Runs after every store change and whenever someone else changed the published rows. */
+  async publishMachineAgents(): Promise<void> {
+    const store = this.getMachineAgentStore();
+    if (!store || this.cleaningUp) return;
+    try {
+      const handle = await this.repo.openFlockDoc(
+        getMachineFlockDocId(this.workspaceId, store.machineId)
+      );
+      if (this.cleaningUp || !store.publish(handle.flock)) return;
+      await this.repo.flush();
+      this.markMachineFlockDocDirty(store.machineId, { reason: 'machine-agents-publish' });
+    } catch (error) {
+      this.logger.warn(
+        `[${this.workspaceId}] Could not publish this machine's Agents: ${formatErrorMessage(error)}`
+      );
+    }
+  }
+
+  /**
+   * One import of Agents saved before this machine owned them; needs a synchronized document.
+   * Returns those whose model list did not come along and has to be read again.
+   */
+  async migrateMachineAgents(localAgentTypes: readonly string[]): Promise<AgentConfigId[]> {
+    const store = this.getMachineAgentStore();
+    if (!store) return [];
+    if (store.migrated) {
+      await this.removeImportedAgentRecords();
+      return [];
+    }
+    const handle = await this.repo.openFlockDoc(
+      getMachineFlockDocId(this.workspaceId, store.machineId)
+    );
+    const legacyConfigs = await this.listImportedAgentRecords(store.machineId);
+    store.completeMigration(handle.flock, { localAgentTypes, legacyConfigs });
+    await this.publishMachineAgents();
+    await this.removeImportedAgentRecords();
+    if (store.importsSharedAgents) return [];
+    return Object.values(
+      await readMachineAgentConfigs(this.repo, this.workspaceId, store.machineId)
+    ).map((config) => config.id);
+  }
+
+  private async listImportedAgentRecords(machineId: MachineId): Promise<AgentConfigMeta[]> {
+    return (await listLoroRepoMetaAgentConfigs(this.repo)).filter(
+      (config) => config.machineId === machineId
+    );
+  }
+
+  /**
+   * Removes old workspace metadata that held the same keys, once the store has them. Every
+   * start repeats it, because an earlier one can stop between the import and the removal.
+   */
+  async removeImportedAgentRecords(): Promise<void> {
+    const store = this.getMachineAgentStore();
+    if (!store?.migrated) return;
+    try {
+      for (const config of await this.listImportedAgentRecords(store.machineId))
+        await deleteLoroRepoMetaAgentConfigIfPresent(this.repo, config.id);
+    } catch (error) {
+      this.logger.warn(
+        `[${this.workspaceId}] Could not remove imported Agent records: ${formatErrorMessage(error)}`
+      );
+    }
   }
 
   async registerMachine(machineId: MachineId, machine: MachineMetaPatch): Promise<void> {
@@ -7165,6 +7251,10 @@ export class MachineDocument implements LoroDocument<{}, MachineMeta> {
     return this.repo.openFlockDoc(getMachineFlockDocId(this.workspaceId, this.machineId));
   }
 
+  private openAgentRows() {
+    return openMachineAgentRows(this.repo, this.workspaceId, this.machineId);
+  }
+
   private enqueueRateLimitsUpdate<T>(operation: () => Promise<T>): Promise<T> {
     const current = this.rateLimitsUpdateQueue.then(() => operation());
     this.rateLimitsUpdateQueue = current.then(
@@ -7190,7 +7280,9 @@ export class MachineDocument implements LoroDocument<{}, MachineMeta> {
       if (!shouldWrite()) return false;
       if (expectedConfig) {
         const current = getMachineFlockAgentConfigs(
-          readMachineFlockRowsFromFlock(handle.flock, { families: ['agentConfig'] })
+          readMachineFlockRowsFromFlock((await this.openAgentRows()).flock, {
+            families: ['agentConfig'],
+          })
         )[expectedConfig.id];
         if (!current || JSON.stringify(current) !== JSON.stringify(expectedConfig)) return false;
       }
@@ -7293,7 +7385,7 @@ export class MachineDocument implements LoroDocument<{}, MachineMeta> {
           : undefined,
       fetchedAt: getServerNow(),
     };
-    const handle = await this.openMachineFlockDoc();
+    const handle = await this.openAgentRows();
     options.signal?.throwIfAborted();
     const capabilityKey = getAcpCapabilityCacheKey(configId);
     // Reads the stored row alone, without per-model controls, so the
@@ -7383,7 +7475,7 @@ export class MachineDocument implements LoroDocument<{}, MachineMeta> {
     configId: AgentConfigId,
     authMethods: NonNullable<AcpCapabilityCacheEntry['authMethods']>
   ): Promise<void> {
-    const handle = await this.openMachineFlockDoc();
+    const handle = await this.openAgentRows();
     const key = getAcpCapabilityCacheKey(configId);
     const existing = getMachineFlockAcpCapabilities(
       readMachineFlockRowsFromFlock(handle.flock, { families: ['acpCapability'] })
@@ -7417,7 +7509,7 @@ export class MachineDocument implements LoroDocument<{}, MachineMeta> {
   ): Promise<boolean> {
     const modelId = getAcpConfigOptionsModelId(configOptions);
     if (!modelId || !sourceVersion || configOptions.length === 0) return false;
-    const handle = await this.openMachineFlockDoc();
+    const handle = await this.openAgentRows();
     const existing = getMachineFlockAcpCapabilities(
       readMachineFlockRowsFromFlock(handle.flock, { families: ['acpCapability'] })
     )[getAcpCapabilityCacheKey(configId)];
@@ -7437,7 +7529,7 @@ export class MachineDocument implements LoroDocument<{}, MachineMeta> {
 
   async getAcpCapabilities(configId: AgentConfigId): Promise<AcpCapabilityCacheEntry | undefined> {
     const key = getAcpCapabilityCacheKey(configId);
-    const handle = await this.openMachineFlockDoc();
+    const handle = await this.openAgentRows();
     const flockCapabilities = getMachineFlockAcpCapabilities(
       readMachineFlockRowsFromFlock(handle.flock, { families: ['acpCapability'] })
     );

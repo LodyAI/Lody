@@ -1,3 +1,4 @@
+import { remoteRepoKey } from './git-host';
 import type { SessionId, WorkspaceId } from './ids';
 import { sha256Hex } from './incremental-sha256';
 import {
@@ -101,7 +102,9 @@ export function buildScheduleRegistryRow(document: ScheduleDocument): ScheduleRe
     projectKey: d.project
       ? d.project.kind === 'local'
         ? d.project.localProjectId
-        : d.project.repoFullName
+        : d.project.kind === 'gitlab'
+          ? remoteRepoKey(d.project.remoteRepo)
+          : d.project.repoFullName
       : undefined,
     createdAt: d.createdAt,
     updatedAt: d.updatedAt,

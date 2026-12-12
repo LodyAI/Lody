@@ -199,8 +199,13 @@ export function CloudPlatformProvider({
   useEffect(() => uninstallCloudHttpPort, [uninstallCloudHttpPort]);
 
   useEffect(() => {
+    if (session.loginReplaced) {
+      sessionStore.set({ status: 'unauthenticated' });
+      return;
+    }
     if (session.isPending || session.isRetrying || session.isOptimistic) {
-      sessionStore.set({ status: 'loading' });
+      const localAccountId = session.confirmedUnauthenticated ? undefined : session.data?.user?.id;
+      sessionStore.set({ status: 'loading', ...(localAccountId ? { localAccountId } : {}) });
       return;
     }
     const user = session.data?.user;
@@ -227,6 +232,7 @@ export function CloudPlatformProvider({
     session.isOptimistic,
     session.isPending,
     session.isRetrying,
+    session.loginReplaced,
     sessionStore,
   ]);
 

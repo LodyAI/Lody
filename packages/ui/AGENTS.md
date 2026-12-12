@@ -128,3 +128,5 @@ StyleX rules must land in the initial renderer stylesheet: `index` for Web and
 - Scrollbars are hidden at rest. Native thumbs paint only under the attributes
   `installScrollbarPresence` publishes, which a host mounts once at its root;
   never reveal a bar on container hover.
+- Document listeners (`focus-modality`, `scrollbar-presence`) and `popup-container`
+  helpers stay cross-realm safe (`src/dom/realm.ts`, no bare `instanceof`).

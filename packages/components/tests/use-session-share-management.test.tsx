@@ -60,7 +60,6 @@ vi.mock('@lody/shared/session-sharing', async (original) => ({
 }));
 import {
   prepareSharePackage,
-  createShareDeliveryKey,
   createShareDeliveryXWingKey,
   decryptShareDelivery,
   decodeShareHistoryBytes,
@@ -99,7 +98,7 @@ const key = sessionShareSecretKey('alice', 'workspace', 'share');
 describe('static publication client lifecycle', () => {
   let root: Root, container: HTMLDivElement, store: ReturnType<typeof createStore>;
   let control: ReturnType<typeof useSessionShareManagement>;
-  let recipient: Awaited<ReturnType<typeof createShareDeliveryKey>>;
+  let recipient: Awaited<ReturnType<typeof createShareDeliveryXWingKey>>;
   let showEditor = false;
   let candidates = ['root'];
   let publication: Promise<void> | undefined;
@@ -107,7 +106,6 @@ describe('static publication client lifecycle', () => {
     | {
         requestId: string;
         sessionIds: string[];
-        deliveryPublicKey: string;
         deliveryXWingPublicKey?: string;
       }
     | undefined;
@@ -142,7 +140,7 @@ describe('static publication client lifecycle', () => {
     );
   beforeEach(async () => {
     vi.stubGlobal('crypto', webcrypto);
-    recipient = await createShareDeliveryKey();
+    recipient = await createShareDeliveryXWingKey(xwingSealedBoxPort);
     cloud.state = null;
     cloud.language = 'en';
     confirmation = undefined;
@@ -979,7 +977,7 @@ describe('static publication client lifecycle', () => {
     confirmation = {
       requestId: 'request',
       sessionIds: ['root'],
-      deliveryPublicKey: recipient.publicKey,
+      deliveryXWingPublicKey: recipient.xwingPublicKey,
     };
     await render();
     await act(async () => control.onSelect(['root', 'foreign']));
@@ -991,45 +989,35 @@ describe('static publication client lifecycle', () => {
     ).toEqual(['root']);
     expect(cloud.mutation.mock.calls[0]?.[1]).toMatchObject({ confirmationRequestId: 'request' });
     const delivery = cloud.mutation.mock.calls[0]?.[1].delivery;
-    expect(await decryptShareDelivery(recipient.privateKey, 'request', delivery)).toBe(
+    expect(await decryptShareDelivery(recipient, xwingSealedBoxPort, 'request', delivery)).toBe(
       'a'.repeat(64)
     );
     expect(control.result?.url).toBe('https://share.test/s/share#access=v1.' + 'a'.repeat(64));
   });
-  it('delivers version 2 when the requesting CLI offered an X-Wing key', async () => {
-    const xwing = await createShareDeliveryXWingKey(xwingSealedBoxPort);
-    confirmation = {
-      requestId: 'request',
-      sessionIds: ['root'],
-      deliveryPublicKey: recipient.publicKey,
-      deliveryXWingPublicKey: xwing.xwingPublicKey,
-    };
+  it('refuses to publish for a request without an X-Wing key instead of falling back to RSA', async () => {
+    confirmation = { requestId: 'request', sessionIds: ['root'] };
     await render();
     await act(async () => control.onPublish());
-    const delivery = cloud.mutation.mock.calls[0]?.[1].delivery;
-    expect(delivery.version).toBe(2);
-    expect(
-      await decryptShareDelivery(recipient.privateKey, 'request', delivery, {
-        key: xwing,
-        box: xwingSealedBoxPort,
-      })
-    ).toBe('a'.repeat(64));
+    expect(control.result).toBeNull();
+    expect(control.error).not.toBeNull();
+    expect(cloud.upload).not.toHaveBeenCalled();
+    expect(cloud.mutation).not.toHaveBeenCalled();
   });
   it("publishes an independent MCP link without requiring another device's existing secret", async () => {
     cloud.state = entry;
     confirmation = {
       requestId: 'request',
       sessionIds: ['root'],
-      deliveryPublicKey: recipient.publicKey,
+      deliveryXWingPublicKey: recipient.xwingPublicKey,
     };
     await render();
     await act(async () => control.onPublish());
     const args = cloud.mutation.mock.calls[0]?.[1];
     expect(args.shareId).toBeUndefined();
     expect(args.credentialHash).toBeDefined();
-    expect(await decryptShareDelivery(recipient.privateKey, 'request', args.delivery)).toBe(
-      'a'.repeat(64)
-    );
+    expect(
+      await decryptShareDelivery(recipient, xwingSealedBoxPort, 'request', args.delivery)
+    ).toBe('a'.repeat(64));
     expect(control.result?.url).toContain('/s/share#access=v1.');
   });
 
@@ -1062,7 +1050,7 @@ describe('static publication client lifecycle', () => {
       confirmation = {
         requestId: 'request',
         sessionIds: ['root'],
-        deliveryPublicKey: recipient.publicKey,
+        deliveryXWingPublicKey: recipient.xwingPublicKey,
       };
       let entered!: () => void, release!: () => void;
       const started = new Promise<void>((resolve) => {
@@ -1105,7 +1093,7 @@ describe('static publication client lifecycle', () => {
     confirmation = {
       requestId: 'request',
       sessionIds: ['root'],
-      deliveryPublicKey: recipient.publicKey,
+      deliveryXWingPublicKey: recipient.xwingPublicKey,
     };
     cloud.mutation.mockRejectedValueOnce(new Error('Response lost'));
     await render();
@@ -1122,7 +1110,7 @@ describe('static publication client lifecycle', () => {
     confirmation = {
       requestId: 'request',
       sessionIds: ['root'],
-      deliveryPublicKey: recipient.publicKey,
+      deliveryXWingPublicKey: recipient.xwingPublicKey,
     };
     cloud.capture.mockRejectedValueOnce(new Error('Capture unavailable'));
     await render();
@@ -1186,7 +1174,7 @@ describe('static publication client lifecycle', () => {
     confirmation = {
       requestId: 'request',
       sessionIds: ['root'],
-      deliveryPublicKey: recipient.publicKey,
+      deliveryXWingPublicKey: recipient.xwingPublicKey,
     };
     await render();
     await act(async () => control.onPublish());

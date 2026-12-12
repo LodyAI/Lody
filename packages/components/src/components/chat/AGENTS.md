@@ -79,9 +79,9 @@ project.sharedWithTeam`. The selected Private segment opens `ProjectShareDialog`
 - Key the whole landing draft with `buildChatLandingDraftKey` using the workspace SLUG,
   not its initially unresolved id. Persist prompt/pasted text/mentions through
   localStorage; workspace windows are peers and MUST NOT select draft persistence by
-  window launch relationship. Keep the reserved session id and attachments
-  in module-level atoms. Route unmount neither revokes previews nor aborts uploads;
-  revoke/abort only on removal/full draft clear. App restart may lose attachments.
+  window launch relationship. Keep the reserved session id, attachments, and
+  unsent run-config edits in module-level atoms. Route unmount preserves them;
+  clear only on explicit removal, accepted submit, embedded unmount, or logout.
 - An embedded landing (`ChatLanding embedding`, Today's "Convert to task") keys its draft
   with `buildChatLandingSurfaceDraftKey`, never the page's key, and releases that whole
   draft when it unmounts. It hands the accepted session to its host instead of navigating.
@@ -115,7 +115,7 @@ project.sharedWithTeam`. The selected Private segment opens `ProjectShareDialog`
 - The ACP provider cycle command uses the same single-machine scope as the visible
   provider menu. Never cycle all workspace configs while retaining the old machine id.
 - Home starts folded; Now/Week is local. Stage-fit Now priorities; keep Week
-  tiles hand-placed, empty-safe. Honor reduced motion; load Now-only Codex forecast.
+  tiles hand-placed, empty-safe. Honor reduced motion.
   [Contract](../../../../../.agents/notes/implemented/feature/2026-10-16-home-week-tiles.md).
 - Mobile composer pickers rely on `MobileInlinePicker` plus
   `MobileInlinePickerRowSlot` so dropdown panels project to a full-row slot,

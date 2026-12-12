@@ -25,6 +25,7 @@ export type {
 } from './ids';
 export * from './message';
 export * from './ai';
+export * from './git-ref';
 export * from './acp-model-capabilities';
 export * from './acp-model-config-options';
 export * from './pi-provider-migration';
@@ -243,6 +244,9 @@ export * from './project-path';
 export * from './session-pull-requests';
 export * from './session-pull-request-links';
 export * from './pull-request-url';
+export * from './git-host';
+export * from './agent-config-control';
+export * from './magpie-machine-import';
 
 export type * from './prompt-suggestions';
 
