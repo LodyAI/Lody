@@ -64,7 +64,7 @@ export function E2eeIdentityRecovery({
   // An uncertain response retries the same reset, never archives a newer identity.
   const resetIds = useRef(new Map<string, string>());
   const code =
-    /\be2ee_(?:machine_)?(permissions|custody_unavailable|unavailable|basic-text|identity-lost|corrupt|conflict|missing-binding|rewrap-failed|local-history-recovery-required|trusted-pin-unavailable|restart-required)\b/.exec(
+    /\be2ee_(?:machine_)?(permissions|custody_unavailable|unavailable|basic-text|identity-lost|corrupt|conflict|missing-binding|rewrap-failed|local-history-recovery-required|trusted-pin-unavailable|local-data-incompatible|restart-required)\b/.exec(
       error
     )?.[1] ?? '';
   const permissions = code === 'permissions';
@@ -80,6 +80,7 @@ export function E2eeIdentityRecovery({
     'rewrap-failed',
     'local-history-recovery-required',
     'trusted-pin-unavailable',
+    'local-data-incompatible',
   ].includes(code);
   if (!permissions && !locked && !lost && !restart) return null;
   const reset = machine ? runtime.resetLocalAgent : runtime.resetIdentity;

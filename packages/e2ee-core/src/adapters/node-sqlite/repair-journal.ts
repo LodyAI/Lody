@@ -3,7 +3,7 @@ import { keyId } from '../../internal/foundation/identifiers';
 import { LocalStoreError } from '../../services/errors';
 import { RepairJournal, type RepairTaskPhase, type RepairTaskRow } from '../../services/stores';
 import { DeviceIdentity, WorkspaceScope } from '../../services/workspace';
-import { openSqliteStore, type SqliteFileOptions } from './store';
+import { bindingFault, deviceBindingKey, openSqliteStore, type SqliteFileOptions } from './store';
 
 const APPLICATION_ID = 0x4c455232;
 const fail = (reason: LocalStoreError['reason']) =>
@@ -23,7 +23,7 @@ export const sqliteRepairJournal = (options: SqliteFileOptions) =>
     RepairJournal,
     Effect.gen(function* () {
       const genesis = keyId((yield* WorkspaceScope).genesis.toBytes());
-      const recipient = keyId((yield* DeviceIdentity).signer.publicKey.toBytes());
+      const recipient = yield* deviceBindingKey(yield* DeviceIdentity, () => fail('corrupt'));
       const db = yield* openSqliteStore({
         ...options,
         applicationId: APPLICATION_ID,
@@ -41,7 +41,8 @@ export const sqliteRepairJournal = (options: SqliteFileOptions) =>
           const meta = connection
             .prepare('SELECT genesis,recipient FROM repair_meta WHERE id=1')
             .get() as { genesis?: unknown; recipient?: unknown } | undefined;
-          if (meta?.genesis !== genesis || meta?.recipient !== recipient) throw fail('corrupt');
+          if (meta?.genesis !== genesis || meta?.recipient !== recipient)
+            throw fail(bindingFault(meta, genesis));
         },
       });
       const sql = <A>(work: () => A) =>
@@ -87,7 +88,8 @@ export const sqliteRepairJournal = (options: SqliteFileOptions) =>
         const meta = db.prepare('SELECT genesis,recipient FROM repair_meta WHERE id=1').get() as
           | Record<string, unknown>
           | undefined;
-        if (meta?.genesis !== genesis || meta?.recipient !== recipient) throw fail('corrupt');
+        if (meta?.genesis !== genesis || meta?.recipient !== recipient)
+          throw fail(bindingFault(meta, genesis));
       };
       /** Read back a write inside its transaction; any difference rolls it back. */
       const verify = (id: string, expected: RepairTaskRow, consumed: 0 | 1) => {
