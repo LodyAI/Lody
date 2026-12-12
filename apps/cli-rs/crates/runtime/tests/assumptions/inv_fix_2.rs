@@ -180,6 +180,7 @@ type PendingReadHook = Box<dyn FnMut(&WorkspaceId, &str, &mut Vec<Value>) + Send
 #[derive(Default)]
 struct ControlledDataPlane {
     session_metas: Mutex<BTreeMap<(String, String), LoroMetaSessionInfo>>,
+    agent_configs: Mutex<BTreeMap<(String, String), Value>>,
     loro_entries: Mutex<BTreeMap<(String, String), Vec<Value>>>,
     idle_notify: WatchSignal,
     fail_processing_mutation: AtomicBool,
@@ -188,7 +189,22 @@ struct ControlledDataPlane {
 }
 
 impl ControlledDataPlane {
+    fn seed_agent_config(&self, ws: &str, machine_id: &str, cli_type: &str, agent_type: &str) {
+        self.agent_configs.lock().expect("agent configs").insert(
+            (ws.to_string(), machine_id.to_string()),
+            json!({
+                "id": format!("test-{machine_id}-{agent_type}"),
+                "machineId": machine_id,
+                "name": format!("{agent_type} test config"),
+                "cliType": cli_type,
+                "agentType": agent_type,
+                "env": {}
+            }),
+        );
+    }
+
     fn seed_session(&self, ws: &str, sid: &str) {
+        self.seed_agent_config(ws, "m_inv2", "builtin", "ok");
         self.session_metas.lock().expect("metas").insert(
             (ws.to_string(), sid.to_string()),
             LoroMetaSessionInfo {
@@ -196,7 +212,7 @@ impl ControlledDataPlane {
                 machine_id: "m_inv2".to_string(),
                 owner_user_id: Some("u_host".to_string()),
                 agent_config_id: None,
-                cli_type: "codex".to_string(),
+                cli_type: "builtin".to_string(),
                 agent_type: "ok".to_string(),
                 local_project_id: None,
                 local_project_path: None,
@@ -276,13 +292,43 @@ impl ControlledDataPlane {
 impl DataPlaneSyncPort for ControlledDataPlane {
     fn export_room_delta(
         &self,
-        _: &WorkspaceId,
-        _: &DataPlaneRoom,
+        workspace_id: &WorkspaceId,
+        room: &DataPlaneRoom,
         _: Option<&str>,
     ) -> PortResult<DataPlaneSyncResult> {
+        let DataPlaneRoom::FlockDoc { flock_doc_id } = room else {
+            return Ok(DataPlaneSyncResult {
+                server_version: None,
+                payload: None,
+            });
+        };
+        let prefix = format!("{}:mf:", workspace_id.0);
+        let Some(machine_id) = flock_doc_id.strip_prefix(&prefix) else {
+            return Ok(DataPlaneSyncResult {
+                server_version: None,
+                payload: None,
+            });
+        };
+        let config = self
+            .agent_configs
+            .lock()
+            .expect("agent configs")
+            .get(&(workspace_id.0.clone(), machine_id.to_string()))
+            .cloned();
+        let Some(config) = config else {
+            return Ok(DataPlaneSyncResult {
+                server_version: None,
+                payload: None,
+            });
+        };
+        let config_id = config["id"].as_str().expect("fixture config id");
+        let key = serde_json::to_string(&["agentConfig", config_id])
+            .expect("serialize fixture config key");
         Ok(DataPlaneSyncResult {
             server_version: None,
-            payload: None,
+            payload: Some(DataPlaneDelta::FlockJson {
+                bundle: json!({"entries": {(key): {"d": config}}}),
+            }),
         })
     }
 

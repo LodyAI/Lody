@@ -33,6 +33,14 @@ struct ConvexEnvelope {
     code: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MachineRegistrationResponse {
+    success: bool,
+    existing: bool,
+    shared_with_team: bool,
+}
+
 fn extract_convex_error_code(env: &ConvexEnvelope) -> Option<&str> {
     env.error_code
         .as_deref()
@@ -90,27 +98,38 @@ fn classify_convex_envelope_error(
     env: &ConvexEnvelope,
     default_error_code: ErrorCode,
 ) -> PortError {
-    let msg = env
+    let reason = env
         .error_message
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
-        .unwrap_or_else(|| format!("{context} rejected"));
+        .unwrap_or_else(|| "request rejected".to_string());
+    let status = http_status
+        .map(|status| status.as_u16())
+        .or_else(|| extract_convex_http_status(env));
+    let msg = status
+        .filter(|status| *status != 200)
+        .map(|status| format!("{context} HTTP {status}: {reason}"))
+        .unwrap_or_else(|| {
+            if env.error_message.is_some() {
+                reason.clone()
+            } else {
+                format!("{context} rejected")
+            }
+        });
     if let Some(code) = extract_convex_error_code(env)
         && let Some(err) = classify_structured_convex_code(code, &msg)
     {
         return err;
     }
-    if let Some(status_u16) = http_status
-        .map(|s| s.as_u16())
-        .or_else(|| extract_convex_http_status(env))
+    if let Some(status_u16) = status
         && status_u16 != 200
         && let Ok(status) = StatusCode::from_u16(status_u16)
     {
-        return classify_http_status_error(context, status, &msg, retry_after_ms);
+        return classify_http_status_error(context, status, &reason, retry_after_ms);
     }
-    let lower = msg.to_ascii_lowercase();
+    let lower = reason.to_ascii_lowercase();
     if lower.contains("expired") && (lower.contains("token") || lower.contains("auth")) {
         return PortError::auth_expired(msg);
     }
@@ -568,7 +587,11 @@ impl ConvexAsyncClient {
         if !resp.status().is_success() {
             let status = resp.status();
             let retry_after = parse_retry_after_ms(resp.headers());
-            let body = resp.text().await.unwrap_or_default();
+            let mut body = resp.text().await.unwrap_or_default();
+            let token = &self.cfg.credentials.token;
+            if !token.is_empty() {
+                body = body.replace(token, "[redacted]");
+            }
             return Err(classify_non_success_convex_response(
                 &context,
                 status,
@@ -605,25 +628,39 @@ impl ConvexAsyncClient {
         &self,
         workspace_id: &str,
         machine_id: &str,
-        machine_name: &str,
-        os: &str,
-        cli_version: &str,
+        _machine_name: &str,
+        _os: &str,
+        _cli_version: &str,
     ) -> PortResult<()> {
-        drop(
-            self.call_convex(
+        let value = self
+            .call_convex(
                 "mutation",
                 "machines:upsertMachineRegistrationFromCliToken",
                 json!({
-                    "token": self.cfg.credentials.token,
+                    "cliToken": self.cfg.credentials.token,
                     "workspaceId": workspace_id,
                     "machineId": machine_id,
-                    "machineName": machine_name,
-                    "os": os,
-                    "cliVersion": cli_version,
                 }),
             )
-            .await?,
-        );
+            .await?;
+        let response: MachineRegistrationResponse = serde_json::from_value(value).map_err(|e| {
+            PortError::from_source(
+                PortErrorKind::Internal,
+                "convex machine registration returned an invalid response".to_string(),
+                e,
+            )
+        })?;
+        let MachineRegistrationResponse {
+            success,
+            existing: _existing,
+            shared_with_team: _shared_with_team,
+        } = response;
+        if !success {
+            return Err(PortError::with_code(
+                ErrorCode::UpstreamUnavailable,
+                "convex machine registration returned success=false",
+            ));
+        }
         Ok(())
     }
 

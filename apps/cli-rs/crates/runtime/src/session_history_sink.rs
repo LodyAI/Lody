@@ -1,4 +1,6 @@
 use crate::parse_agent_config_record;
+#[path = "session_config_resolution.rs"]
+mod session_config_resolution;
 use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -11,14 +13,17 @@ use lody_kernel::{
 };
 use lody_ports::{
     AcpNativeActivity, AcpPromptBlock, AcpSessionPort, AgentConfigRecord, ClockPort,
-    DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort, HistoryBlock, LoroMetaSessionInfo,
-    LoroPendingUserTurn, LoroSessionDocMutation, PermissionDecision, PortErrorKind,
-    ResolveLocalImageRequest, SessionAttachmentPort, SessionId, TurnId, TurnTerminalOutcome,
-    UserId, WorkspaceId,
+    DataPlaneDelta, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort, HistoryBlock,
+    LoroMetaSessionInfo, LoroPendingUserTurn, LoroSessionDocMutation, PermissionDecision,
+    PortError, PortErrorKind, PortResult, ResolveLocalImageRequest, SessionAttachmentPort,
+    SessionId, TurnId, TurnTerminalOutcome, UserId, WorkspaceId,
 };
 use lody_telemetry::ResultObserveExt as _;
 use parking_lot::{Mutex, RwLock};
 use serde_json::{Value, json};
+use session_config_resolution::{
+    legacy_meta_agent_configs, machine_flock_agent_configs, resolve_loro_session_config,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -1407,36 +1412,131 @@ pub(crate) async fn resolve_loro_turn_config(
     workspace_id: &WorkspaceId,
     meta: &LoroMetaSessionInfo,
     turn: &LoroPendingUserTurn,
-) -> AgentConfigRecord {
-    if let Some(cfg_id) = &meta.agent_config_id {
-        let dp = Arc::clone(data_plane);
-        let ws = workspace_id.clone();
-        let mid = machine_id.to_string();
-        let cid = cfg_id.clone();
-        if let Ok(Ok(Some(raw))) =
-            tokio::task::spawn_blocking(move || dp.read_agent_config(&ws, &mid, &cid)).await
-        {
-            return parse_agent_config_record(cfg_id, &raw);
+) -> PortResult<AgentConfigRecord> {
+    let requested_cli_type = turn
+        .cli_type
+        .as_deref()
+        .unwrap_or(&meta.cli_type)
+        .to_string();
+    let requested_agent_type = turn
+        .agent_type
+        .as_deref()
+        .unwrap_or(&meta.agent_type)
+        .to_string();
+    let explicit_config_id = meta.agent_config_id.clone();
+    let machine_id = machine_id.to_string();
+    let dp = Arc::clone(data_plane);
+    let ws = workspace_id.clone();
+
+    tokio::task::spawn_blocking(move || {
+        let machine_room = DataPlaneRoom::FlockDoc {
+            flock_doc_id: format!("{}:mf:{}", ws.0, machine_id),
+        };
+        let raw_configs = if let Some(config_id) = explicit_config_id.as_deref() {
+            let machine_config =
+                dp.flock_get_value(&ws, &machine_room, &["agentConfig", config_id])?;
+            if let Some(raw) = machine_config {
+                BTreeMap::from([(config_id.to_string(), raw)])
+            } else {
+                let legacy_bundle =
+                    export_flock_room_bundle(dp.as_ref(), &ws, &DataPlaneRoom::Meta)?;
+                legacy_meta_agent_configs(&legacy_bundle)?
+            }
+        } else {
+            let machine_bundle = export_flock_room_bundle(dp.as_ref(), &ws, &machine_room)?;
+            let legacy_bundle = export_flock_room_bundle(dp.as_ref(), &ws, &DataPlaneRoom::Meta)?;
+            let mut configs = legacy_meta_agent_configs(&legacy_bundle)?;
+            configs.extend(machine_flock_agent_configs(&machine_bundle)?);
+            configs
+        };
+
+        let configs = raw_configs
+            .into_iter()
+            .filter_map(|(config_id, raw)| {
+                parse_agent_config_for_machine(&config_id, &machine_id, &raw)
+            })
+            .collect::<Vec<_>>();
+        resolve_loro_session_config(
+            explicit_config_id.as_deref(),
+            &requested_cli_type,
+            &requested_agent_type,
+            &configs,
+        )
+    })
+    .await
+    .map_err(|error| {
+        PortError::new(
+            PortErrorKind::Internal,
+            format!("agent config lookup task failed: {error}"),
+        )
+    })?
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn resolve_loro_turn_config_for_start(
+    data_plane: &Arc<dyn DataPlaneSyncPort>,
+    machine_id: &str,
+    workspace_id: &WorkspaceId,
+    meta: &LoroMetaSessionInfo,
+    turn: &LoroPendingUserTurn,
+    sink: &LoroHistorySink,
+    clock: &Arc<dyn ClockPort>,
+    slot: &Arc<Mutex<crate::kernel_action_exec::SessionSlot>>,
+) -> Option<AgentConfigRecord> {
+    match resolve_loro_turn_config(data_plane, machine_id, workspace_id, meta, turn).await {
+        Ok(config) => Some(config),
+        Err(error) => {
+            let assistant_id = format!("assistant-{}", turn.turn_id);
+            fail_loro_agent_config_resolution(
+                sink,
+                clock,
+                slot,
+                &turn.turn_id,
+                &assistant_id,
+                &error,
+            )
+            .await;
+            None
         }
     }
-    AgentConfigRecord {
-        id: meta
-            .agent_config_id
-            .clone()
-            .unwrap_or_else(|| format!("inline:{}", meta.agent_type)),
-        cli_type: turn
-            .cli_type
-            .clone()
-            .unwrap_or_else(|| meta.cli_type.clone()),
-        agent_type: turn
-            .agent_type
-            .clone()
-            .unwrap_or_else(|| meta.agent_type.clone()),
-        name: meta.agent_type.clone(),
-        env: BTreeMap::new(),
-        custom_acp: None,
-        runtime_overrides: None,
+}
+
+fn export_flock_room_bundle(
+    data_plane: &dyn DataPlaneSyncPort,
+    workspace_id: &WorkspaceId,
+    room: &DataPlaneRoom,
+) -> PortResult<Value> {
+    let result = data_plane.export_room_delta(workspace_id, room, None)?;
+    match result.payload {
+        Some(DataPlaneDelta::FlockJson { bundle }) => Ok(bundle),
+        None => Ok(json!({ "entries": {} })),
+        Some(DataPlaneDelta::DocUpdate { .. }) => Err(PortError::new(
+            PortErrorKind::Internal,
+            "agent config lookup expected a Flock export",
+        )),
     }
+}
+
+fn parse_agent_config_for_machine(
+    config_id: &str,
+    machine_id: &str,
+    raw: &Value,
+) -> Option<AgentConfigRecord> {
+    let fields = raw.as_object()?;
+    let stored_id = fields.get("id")?.as_str()?.trim();
+    let stored_machine_id = fields.get("machineId")?.as_str()?.trim();
+    let name = fields.get("name")?.as_str()?.trim();
+    let cli_type = fields.get("cliType")?.as_str()?.trim();
+    let agent_type = fields.get("agentType")?.as_str()?.trim();
+    if stored_id != config_id
+        || stored_machine_id != machine_id
+        || name.is_empty()
+        || cli_type.is_empty()
+        || agent_type.is_empty()
+    {
+        return None;
+    }
+    Some(parse_agent_config_record(config_id, raw))
 }
 
 pub(crate) async fn resolve_loro_session_cwd(
@@ -1500,6 +1600,36 @@ pub(crate) async fn finish_loro_simple_failure(
     sink.end_assistant_turn(turn_id, assistant_id, now_ms, Some(msg.to_string()))
         .await;
     sink.set_idle_meta_and_presence(now_ms, true).await;
+}
+
+pub(crate) async fn fail_loro_agent_config_resolution(
+    sink: &LoroHistorySink,
+    clock: &Arc<dyn ClockPort>,
+    slot: &Arc<Mutex<crate::kernel_action_exec::SessionSlot>>,
+    turn_id: &str,
+    assistant_id: &str,
+    error: &PortError,
+) {
+    let message = format!(
+        "Agent configuration could not be resolved; this turn was not started. {}",
+        error.message()
+    );
+    lody_telemetry::tracing::warn!(
+        turn_id,
+        error_code = error.code().as_str(),
+        error = %error.message(),
+        "refusing to start a session with unresolved agent configuration"
+    );
+    finish_loro_simple_failure(sink, clock, turn_id, assistant_id, &message).await;
+    slot.lock().resolve_cancel_waiters();
+    sink.record_chat_failed_notice(
+        turn_id,
+        assistant_id,
+        &format!("agent-config-resolution-failed-{turn_id}"),
+        "agent_config_resolution_failed",
+        &message,
+    )
+    .await;
 }
 
 pub(crate) async fn execute_native_completion_sink(

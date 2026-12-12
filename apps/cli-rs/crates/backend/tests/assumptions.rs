@@ -107,11 +107,19 @@ async fn convex_mutation_handler(
     State(st): State<Arc<MockControlServerState>>,
     Json(body): Json<ConvexCallBody>,
 ) -> Json<Value> {
-    let token = body.args.get("token").and_then(Value::as_str).unwrap_or("");
+    let token = body
+        .args
+        .get("cliToken")
+        .or_else(|| body.args.get("token"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
     if let Err(err) = check_cli_token(token, &st.expected_token) {
         return Json(err);
     }
-    Json(json!({ "status": "success", "value": {} }))
+    Json(json!({
+        "status": "success",
+        "value": { "success": true, "existing": false, "sharedWithTeam": false }
+    }))
 }
 
 async fn streams_token_handler(
