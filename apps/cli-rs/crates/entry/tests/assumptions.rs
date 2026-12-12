@@ -1276,6 +1276,79 @@ fn live_daemon_status_and_doctor_authenticate_with_local_token_and_reject_unauth
         assert_eq!(err_json["ok"], false);
         assert_eq!(err_json["error"], "local_ipc_unauthorized");
     }
+
+    // 5. Real `/workspace-bundle` export -> ZIP64 -> dryRun -> cross-workspace import over Unix IPC.
+    let bundle_path = sandbox.path().join("live-export.lodybundle");
+    let export_body = json!({
+        "operation": "export",
+        "machineId": "machine-status-token-test",
+        "workspaceId": "local",
+        "out": bundle_path.to_string_lossy(),
+    });
+    let (code, body) = send_unix_http(
+        Path::new(&meta.control_socket_path),
+        "POST",
+        "/workspace-bundle",
+        Some(token),
+        Some(&export_body),
+    )
+    .expect("export bundle over control ipc");
+    assert_eq!(code, 200, "export failed: {body}");
+    let export_json: Value = serde_json::from_str(&body).expect("export json");
+    assert_eq!(export_json["ok"], true, "export response: {body}");
+    assert!(
+        fs::read(&bundle_path)
+            .expect("read exported bundle")
+            .starts_with(b"PK\x03\x04"),
+        "exported bundle must be a ZIP archive"
+    );
+
+    let dry_body = json!({
+        "operation": "import",
+        "machineId": "machine-status-token-test",
+        "workspaceId": "ws-target",
+        "file": bundle_path.to_string_lossy(),
+        "dryRun": true,
+    });
+    let (code, body) = send_unix_http(
+        Path::new(&meta.control_socket_path),
+        "POST",
+        "/workspace-bundle",
+        Some(token),
+        Some(&dry_body),
+    )
+    .expect("dryRun import over control ipc");
+    assert_eq!(code, 200, "dryRun failed: {body}");
+    let dry_json: Value = serde_json::from_str(&body).expect("dry json");
+    assert_eq!(dry_json["ok"], true, "dryRun response: {body}");
+    assert_eq!(dry_json["result"]["plan"]["sourceWorkspaceId"], "local");
+    assert_eq!(dry_json["result"]["plan"]["targetWorkspaceId"], "ws-target");
+    assert!(dry_json["result"]["result"].is_null());
+
+    let apply_body = json!({
+        "operation": "import",
+        "machineId": "machine-status-token-test",
+        "workspaceId": "ws-target",
+        "file": bundle_path.to_string_lossy(),
+        "dryRun": false,
+    });
+    let (code, body) = send_unix_http(
+        Path::new(&meta.control_socket_path),
+        "POST",
+        "/workspace-bundle",
+        Some(token),
+        Some(&apply_body),
+    )
+    .expect("apply import over control ipc");
+    assert_eq!(code, 200, "apply failed: {body}");
+    let apply_json: Value = serde_json::from_str(&body).expect("apply json");
+    assert_eq!(apply_json["ok"], true, "apply response: {body}");
+    assert!(
+        apply_json["result"]["result"]["imported"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1
+    );
 }
 
 #[cfg(unix)]

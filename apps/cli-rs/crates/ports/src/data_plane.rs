@@ -6,6 +6,10 @@ use crate::identity::{
     LocalProjectId, MachineId, SessionId, TurnId, UserId, WorkspaceId, WorkspaceSecurityMode,
 };
 use crate::machine_monitor::MachineMonitorSampler;
+use crate::workspace_bundle::{
+    WorkspaceBundleApplyRoomRequest, WorkspaceBundleEngineExport, WorkspaceBundleImportPlanRequest,
+    WorkspaceBundleImportPlanResult,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::Path;
@@ -1136,6 +1140,64 @@ pub trait DataPlaneSyncPort: Send + Sync {
         _entries: &[Value],
     ) -> PortResult<()> {
         Ok(())
+    }
+
+    /// Returns the workspace security mode visible to the data plane.
+    fn workspace_bundle_security_mode(
+        &self,
+        _workspace_id: &WorkspaceId,
+    ) -> PortResult<WorkspaceSecurityMode> {
+        Ok(WorkspaceSecurityMode::Plaintext)
+    }
+
+    /// Exports raw CRDT room snapshots and metadata for a workspace bundle without mutating state.
+    fn export_workspace_bundle_rooms(
+        &self,
+        _workspace_id: &WorkspaceId,
+    ) -> PortResult<WorkspaceBundleEngineExport> {
+        Err(PortError::new(
+            PortErrorKind::Unavailable,
+            "raw workspace bundle export is not supported by this data plane",
+        ))
+    }
+
+    /// Plans a workspace bundle import on detached copies without mutating the target workspace.
+    fn plan_workspace_bundle_import(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _request: &WorkspaceBundleImportPlanRequest,
+    ) -> PortResult<WorkspaceBundleImportPlanResult> {
+        Err(PortError::new(
+            PortErrorKind::Unavailable,
+            "raw workspace bundle import planning is not supported by this data plane",
+        ))
+    }
+
+    /// Applies one planned room merge into the target workspace.
+    fn apply_workspace_bundle_room(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _request: &WorkspaceBundleApplyRoomRequest<'_>,
+    ) -> PortResult<()> {
+        Err(PortError::new(
+            PortErrorKind::Unavailable,
+            "raw workspace bundle room import is not supported by this data plane",
+        ))
+    }
+
+    /// Records the visible workspace import receipt in the target workspace catalog.
+    fn write_workspace_bundle_receipt(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _source_workspace_id: &str,
+        _digest: &str,
+        _actor_user_id: &str,
+        _imported_at: &str,
+    ) -> PortResult<()> {
+        Err(PortError::new(
+            PortErrorKind::Unavailable,
+            "workspace bundle receipt write is not supported by this data plane",
+        ))
     }
 }
 

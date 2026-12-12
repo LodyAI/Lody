@@ -286,6 +286,7 @@ impl DaemonRuntime {
 
     pub fn with_data_dir(mut self, data_dir: PathBuf) -> Self {
         self.attachments.set_data_dir(data_dir.clone());
+        self.workspace_bundle.set_data_dir(data_dir.clone());
         self.project_catalog_data_dir = Some(data_dir.clone());
         if let Some(runner) = self.loro_runner.take() {
             self.loro_runner = Some(runner.with_data_dir(Some(data_dir)));
