@@ -28,3 +28,15 @@ it.each([
   vi.stubGlobal('__DESKTOP_RELEASE_CHANNEL__', build);
   expect(buildDaemonInstallCommands().command).toContain(`--channel '${expected}'`);
 });
+
+it('builds the encrypted one-line pairing command from the pairing payload alone', () => {
+  const payload = 'eyJ2ZXJzaW9uIjoyfQ_synthetic-offer';
+  const result = buildDaemonInstallCommands({ e2eeOffer: payload, channel: 'stable' });
+  expect(result.command).toBe(
+    `curl -fsSL '${new URL('/install.sh', DEFAULT_RUNTIME_ARTIFACTS_BASE_URL).href}' | sh -s -- --channel 'stable' --e2ee-offer '${payload}'`
+  );
+  expect(result.windowsCommand).toContain(` -E2eeOffer '${payload}'`);
+  expect(result.command).not.toContain('--auth');
+  expect(() => buildDaemonInstallCommands({ e2eeOffer: "x' --auth 'y" })).toThrow();
+  expect(() => buildDaemonInstallCommands({ e2eeOffer: payload, auth: 'lody_pair_x' })).toThrow();
+});

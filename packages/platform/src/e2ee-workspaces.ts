@@ -344,10 +344,13 @@ export interface E2eeWorkspaceRuntime
   account(options?: {
     token?: string;
   }): Promise<{ userId: string; source: 'network' | 'offline' } | null>;
-  beginRemoteMachinePairing?(
-    workspaceId: string
-  ): Promise<
-    import('@lody/shared/e2ee-remote-pairing').RemoteMachineStatusV2 & { command: string }
+  /** `payload` is the encoded command for `lody machine pair --offer` or the installer's
+   * `--e2ee-offer`; it holds the in-memory claim secret, so it is shown, never stored. */
+  beginRemoteMachinePairing?(workspaceId: string): Promise<
+    import('@lody/shared/e2ee-remote-pairing').RemoteMachineStatusV2 & {
+      command: string;
+      payload: string;
+    }
   >;
   inspectRemoteMachinePairing?(
     workspaceId: string,
