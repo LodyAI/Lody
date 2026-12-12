@@ -263,21 +263,38 @@ export const RemoteMachineReportedSchema = z
   .object({ hostname: reportedText.nullable(), os: reportedText.nullable() })
   .strict();
 export type RemoteMachineReported = z.infer<typeof RemoteMachineReportedSchema>;
+/** Text a peer or the relay chose, made safe to print: no control characters (so no terminal
+ * escape sequences) and no bidirectional formatting characters. */
+export function removeDisplayControls(value: string): string {
+  return value.replace(new RegExp(CONTROL_CHARACTERS.source, 'gu'), '').replace(BIDI_CONTROLS, '');
+}
 /** Removes control and bidirectional formatting characters and trims to the relay's bound,
  * never splitting a character. `null` when nothing printable remains. */
 export function boundRemoteMachineReportedText(value: string | undefined): string | null {
   if (value === undefined) return null;
   let bounded = '';
-  for (const character of value
-    .replace(new RegExp(CONTROL_CHARACTERS.source, 'gu'), '')
-    .replace(BIDI_CONTROLS, '')
-    .trim()) {
+  for (const character of removeDisplayControls(value).trim()) {
     if (bounded.length + character.length > REPORTED_MAX_LENGTH) break;
     bounded += character;
   }
   bounded = bounded.trim();
   return bounded === '' ? null : bounded;
 }
+/**
+ * Who the command will join, as the Lody service reports it before the machine claims:
+ * the email of the account that created the command and the workspace name. The machine
+ * asks with the command's own pairing session and one-time token. These names come from
+ * the service, not from the signed command, so they only warn a person who was handed
+ * someone else's command; they authorize nothing.
+ */
+export const RemoteMachinePairingDescriptionSchema = z
+  .object({
+    pairingSessionId: hex16,
+    accountEmail: z.string().min(1).max(320).nullable(),
+    workspaceName: z.string().min(1).max(200).nullable(),
+  })
+  .strict();
+export type RemoteMachinePairingDescription = z.infer<typeof RemoteMachinePairingDescriptionSchema>;
 /** Approximate location of the claiming request, from the edge's own metadata; never an IP. */
 export const RemoteMachineLocationV2Schema = z
   .object({
