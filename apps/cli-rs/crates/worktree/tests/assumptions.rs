@@ -689,3 +689,39 @@ fn worktree_rejects_traversal_and_option_injection_and_prunes_stale_registration
     assert!(lease2.worktree_path.exists());
     mgr.release_worktree(&lease2).unwrap();
 }
+
+#[test]
+fn worktree_acquisition_decodes_branch_selectors_and_rejects_non_git_or_missing_branch() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    let non_git = dir.path().join("non-git");
+    let repos_root = dir.path().join("repos");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&non_git).unwrap();
+    init_git_repo(&repo);
+
+    let mgr = GitWorktreeManager::new(&repos_root);
+    let pid = LocalProjectId("local-project-sel".to_string());
+
+    let sid_sel = SessionId("00000000-0000-4000-8000-000000000s01".to_string());
+    let lease = mgr
+        .acquire_worktree(&pid, &repo, &sid_sel, Some("lody:branch:local:main"))
+        .expect("lody:branch:local:main selector should resolve");
+    assert_eq!(lease.base_branch.as_deref(), Some("main"));
+    assert!(lease.worktree_path.is_dir());
+
+    let sid_bad_branch = SessionId("00000000-0000-4000-8000-000000000s02".to_string());
+    let bad_branch_err = mgr
+        .acquire_worktree(&pid, &repo, &sid_bad_branch, Some("nonexistent-branch"))
+        .unwrap_err();
+    assert!(
+        bad_branch_err.message.contains("git worktree add failed"),
+        "unexpected error: {}",
+        bad_branch_err.message
+    );
+
+    let non_git_err = mgr
+        .acquire_worktree(&pid, &non_git, &sid_bad_branch, Some("main"))
+        .unwrap_err();
+    assert_eq!(non_git_err.kind, PortErrorKind::Internal);
+}

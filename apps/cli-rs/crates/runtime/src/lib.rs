@@ -15,6 +15,7 @@ mod loro_prompt_blocks;
 #[cfg(test)]
 mod loro_runner_tests;
 mod loro_session_runner;
+mod loro_workdir;
 pub mod machine_monitor;
 mod mcp_mounts;
 pub mod pr_poller_runner;
@@ -69,7 +70,7 @@ use lody_ports::{
     AcpCapabilityRefreshRequest, AcpLauncherPort, AdmittedTurnInput, AgentConfigRecord,
     ArtifactRegistryPort, AutomationProgramContext, AutomationSandboxPort, AutomationStorePort,
     AutomationWorkspaceScope, BackendPort, ClockPort, DataPlaneSyncPort, DiffStorePort, EnginePort,
-    GithubPollerClientPort, HistoryPort, IdGeneratorPort, InboxCategory, InboxStorePort,
+    ErrorCode, GithubPollerClientPort, HistoryPort, IdGeneratorPort, InboxCategory, InboxStorePort,
     MachineIdentityPort, MachineMonitorSampler, McpServerMount, PrPollerStorePort,
     PreviewCandidateRecord, ProjectStorePort, PtyPort, ScheduleLedgerPort, ScheduleProposalInput,
     ScheduleRepoPort, SessionAttachmentPort, SessionHistoryRpcPort, SessionLiveStatus,
@@ -275,7 +276,10 @@ impl DaemonRuntime {
 
     pub fn with_data_dir(mut self, data_dir: PathBuf) -> Self {
         self.attachments.set_data_dir(data_dir.clone());
-        self.project_catalog_data_dir = Some(data_dir);
+        self.project_catalog_data_dir = Some(data_dir.clone());
+        if let Some(runner) = self.loro_runner.take() {
+            self.loro_runner = Some(runner.with_data_dir(Some(data_dir)));
+        }
         self
     }
 
@@ -292,7 +296,8 @@ impl DaemonRuntime {
             self.settling_timeout,
             self.permission_timeout,
             self.cancel_drain_timeout,
-        );
+        )
+        .with_data_dir(self.project_catalog_data_dir.clone());
         let roost_cb = Arc::clone(&self.roost_history);
         runner.set_roost_mutated_callback(Arc::new(move |ws, sid| {
             roost_cb.notify_external_change(ws, &SessionId(sid.to_string()));
@@ -1032,18 +1037,84 @@ impl DaemonRuntime {
         })
     }
 
-    async fn resolve_terminal_cwd(&self, session_id: &SessionId) -> PathBuf {
-        let handle_opt = self
-            .workspaces
-            .read()
-            .find_session_by_id(session_id)
-            .map(|(_, h)| h);
-        if let Some(handle) = handle_opt
-            && let Ok(Some(dir)) = handle.inspect_workdir().await
+    async fn resolve_terminal_cwd(&self, session_id: &SessionId) -> PortResult<PathBuf> {
+        let attached_views = self.workspaces.read().list_views();
+        let loro_workspaces = self
+            .loro_runner
+            .as_ref()
+            .map(loro_session_runner::LoroSessionRunner::known_workspace_ids)
+            .unwrap_or_default();
+        let candidates = loro_workdir::collect_terminal_candidate_workspaces(
+            self.project_catalog_data_dir.as_deref(),
+            attached_views,
+            loro_workspaces,
+        );
+        if let Some(dp) = &self.data_plane
+            && let Some(res) = loro_workdir::resolve_loro_terminal_cwd_from_data_plane(
+                &self.deps,
+                dp,
+                self.project_catalog_data_dir.as_deref(),
+                &candidates,
+                session_id,
+                |ws| {
+                    self.loro_runner
+                        .as_ref()
+                        .is_some_and(|r| r.is_session_archived(ws, &session_id.0))
+                },
+                |ws| {
+                    self.archived_sessions
+                        .read()
+                        .contains(&(ws.clone(), session_id.clone()))
+                },
+            )
+            .await
         {
-            return dir;
+            return res;
         }
-        self.deps.default_cwd.clone()
+        let handle_opt = self.workspaces.read().find_session_by_id(session_id);
+        if let Some((ws, handle)) = handle_opt {
+            if self
+                .archived_sessions
+                .read()
+                .contains(&(ws, session_id.clone()))
+            {
+                return Err(PortError::with_code(
+                    ErrorCode::SessionArchived,
+                    format!("Session '{}' is archived", session_id.0),
+                ));
+            }
+            if let Ok(Some(dir)) = handle.inspect_workdir().await {
+                if !dir.is_dir() {
+                    return Err(PortError::with_code(
+                        ErrorCode::WorkdirUnavailable,
+                        format!(
+                            "Session working directory is unavailable: {}",
+                            dir.display()
+                        ),
+                    ));
+                }
+                return Ok(dir);
+            }
+        }
+        if let Some(res) = loro_workdir::resolve_engine_terminal_cwd(
+            &self.deps,
+            self.project_catalog_data_dir.as_deref(),
+            &candidates,
+            session_id,
+            |ws| {
+                self.archived_sessions
+                    .read()
+                    .contains(&(ws.clone(), session_id.clone()))
+            },
+        )
+        .await
+        {
+            return res;
+        }
+        Err(PortError::with_code(
+            ErrorCode::SessionNotFound,
+            format!("Session '{}' was not found", session_id.0),
+        ))
     }
 
     pub(crate) async fn resolve_automation_session_workdir(
@@ -1772,7 +1843,7 @@ impl DaemonRuntime {
                 cols,
                 rows,
             } => {
-                let cwd = self.resolve_terminal_cwd(&session_id).await;
+                let cwd = self.resolve_terminal_cwd(&session_id).await?;
                 let (shell_program, shell_args) = self.deps.shell_command.clone();
                 let env = (self.deps.terminal_env_builder)(&session_id.0);
                 let out = self.deps.pty.open_terminal(TerminalOpenSpec {

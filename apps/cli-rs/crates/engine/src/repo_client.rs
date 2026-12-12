@@ -340,13 +340,29 @@ impl EnginePort for RepoEngineClient {
             Value::String(meta.root_session_id.0.clone()),
         );
         if let Some(pid) = &meta.local_project_id {
-            fields.insert(
-                "project".to_string(),
-                json!({
-                    "kind": "local",
-                    "localProjectId": pid.0,
-                }),
-            );
+            let mut project_obj = match read_session_meta_fields(
+                &self.hub,
+                &meta.workspace_id,
+                &meta.session_id.0,
+            )? {
+                Some(existing) => existing
+                    .get("project")
+                    .and_then(Value::as_object)
+                    .filter(|obj| {
+                        obj.get("localProjectId")
+                            .or_else(|| obj.get("id"))
+                            .and_then(Value::as_str)
+                            == Some(pid.0.as_str())
+                    })
+                    .cloned()
+                    .unwrap_or_default(),
+                None => serde_json::Map::new(),
+            };
+            project_obj
+                .entry("kind".to_string())
+                .or_insert_with(|| Value::String("local".to_string()));
+            project_obj.insert("localProjectId".to_string(), Value::String(pid.0.clone()));
+            fields.insert("project".to_string(), Value::Object(project_obj));
         }
         fields.insert(
             "baseBranch".to_string(),
