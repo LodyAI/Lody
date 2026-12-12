@@ -4,6 +4,7 @@ import { verifyAutomationWorktreeHeads } from './automation-worktree';
 import { classifyCapacityFailure } from './acp-error-classification';
 import {
   providerBindingFingerprint,
+  supportsNativeCompact,
   type AutomationObservationSink,
   type SessionAutomationObservation,
 } from './automation-observations';
@@ -366,6 +367,7 @@ function encryptedRefusalMessage(
 }
 
 const TURN_FINALIZATION_STAGE_WARN_MS = 5_000;
+const ACP_MAINTENANCE_COMMANDS_WAIT_MS = 2_000;
 /** Trailing history rows searched for the last assistant turn and its user input. */
 const DEAD_TURN_SCAN_ROWS = 64;
 const automationCancelKey = (sessionId: SessionId, turnId: string): string =>
@@ -5917,6 +5919,22 @@ export class SessionExecutionService {
                 });
               }
               yield* abortIfCancelled();
+              const origin = runtime.invocation?.inputConfig._lodyAutomation;
+              if (origin?.maintenance && origin.nativeSessionId === acpSessionId) {
+                const remaining = origin.maintenance.expiresAt - Date.now();
+                if (
+                  remaining > 0 &&
+                  agentClient.getAvailableCommandsForSession(acpSessionId) === undefined
+                ) {
+                  yield* self.tryPromise((signal) =>
+                    agentClient.waitForAvailableCommands(
+                      Math.min(remaining, ACP_MAINTENANCE_COMMANDS_WAIT_MS),
+                      signal
+                    )
+                  );
+                  yield* abortIfCancelled();
+                }
+              }
               if (!runtime.promptStarted && options.onTurnStarted) {
                 const started = yield* self.tryPromise(options.onTurnStarted).pipe(
                   Effect.mapError(
@@ -6104,11 +6122,11 @@ export class SessionExecutionService {
                               if (origin.maintenance.expiresAt <= Date.now())
                                 throw new Error('AUTOMATION_MAINTENANCE_EXPIRED');
                               if (
-                                !activeSession
-                                  .getAcpCapabilities?.()
-                                  ?.availableCommands?.some(
-                                    (command) => command.name.replace(/^\//, '') === 'compact'
-                                  )
+                                activeSession.agentClient !== agentClient ||
+                                activeSession.acpSessionId !== acpSessionId ||
+                                !supportsNativeCompact(
+                                  agentClient.getAvailableCommandsForSession(acpSessionId)
+                                )
                               )
                                 throw new Error('AUTOMATION_NATIVE_COMPACT_UNAVAILABLE');
                             }
