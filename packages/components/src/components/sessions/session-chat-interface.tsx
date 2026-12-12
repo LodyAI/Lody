@@ -255,6 +255,7 @@ import {
   sessionMetaAtomFamily,
 } from '@/atoms/doc-meta';
 import { useMachineOnlineStatus, useRealOnlineMachineIds } from '@/hooks/use-machine-online-status';
+import { useObserveWakeTurn } from '@/hooks/use-cloud-wake-milestones';
 import { useWorkspaceCloudMachines } from '@/hooks/use-workspace-cloud-machines';
 import { useEnsureCloudMachineAwake } from '@/hooks/use-ensure-cloud-machine-awake';
 import {
@@ -4024,6 +4025,7 @@ export const SessionChatInterface = memo(
 
     /** The hydrated tail; every reader below that scans backwards for the latest turn uses it. */
     const sessionHistory = sessionTailHistory;
+    useObserveWakeTurn(session.id, sessionHistory);
     usePluginTurnEvents(
       workspaceId,
       session,
@@ -5537,6 +5539,7 @@ export const SessionChatInterface = memo(
         inputBlocks: SessionInputBlock[],
         options: {
           delivery: HistorySendDelivery;
+          userTurnId?: string;
           attachments?: SessionAttachmentDraft[];
           modeIdOverride?: string | null;
           modelIdOverride?: string | null;
@@ -5571,11 +5574,14 @@ export const SessionChatInterface = memo(
           if (!guardNewBillableTurn()) {
             return false;
           }
-          const { entry: historyEntry, accepted } = await addSessionHistory(pendingHistoryEntry, {
-            delivery,
-            attachments: options.attachments,
-            onAccepted,
-          });
+          const { entry: historyEntry, accepted } = await addSessionHistory(
+            { ...pendingHistoryEntry, id: options.userTurnId },
+            {
+              delivery,
+              attachments: options.attachments,
+              onAccepted,
+            }
+          );
           const userTurnId = historyEntry.id;
           touchSessionActivity(session.id).catch((err: unknown) => {
             console.warn('Failed to update session lastMessageAt/lastReadAt', err);
@@ -5796,8 +5802,16 @@ export const SessionChatInterface = memo(
           model_id: turnModelId ?? null,
           config_option_count: Object.keys(turnConfigOptionValues).length,
         });
-        void ensureCloudMachineAwake(session.machineId, { reason: 'send' });
+        const userTurnId =
+          submitRoute.type === 'direct_dispatch' || submitRoute.type === 'interrupt_and_queue'
+            ? uuidv4()
+            : undefined;
+        void ensureCloudMachineAwake(session.machineId, {
+          reason: 'send',
+          telemetryTurn: userTurnId ? { sessionId: session.id, userTurnId } : undefined,
+        });
         const sharedTurnOptions = {
+          userTurnId,
           modeIdOverride: turnModeId,
           modelIdOverride: turnModelId,
           configOptionValuesOverride: turnConfigOptionValues,
@@ -7680,7 +7694,13 @@ export const SessionChatInterface = memo(
           void touchSessionActivity(session.id).catch((error: unknown) => {
             console.warn('Failed to update session activity for queued send', error);
           });
-          void ensureCloudMachineAwake(session.machineId, { reason: 'send' });
+          void ensureCloudMachineAwake(session.machineId, {
+            reason: 'send',
+            telemetryTurn:
+              delivery.kind === 'dispatch'
+                ? { sessionId: session.id, userTurnId: entry.id }
+                : undefined,
+          });
           if (delivery.kind === 'guide') {
             await guideHistoryEntry(entry.id, delivery.expectedTurnId);
           } else {

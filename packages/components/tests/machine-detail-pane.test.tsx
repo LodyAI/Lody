@@ -1533,9 +1533,11 @@ describe('useEnsureCloudMachineAwake & useFlushPendingCloudMachineSendWakes', ()
       actionCalls.push(args);
       return { status: 'waking', powerState: 'waking' };
     };
+    const reportMilestone = vi.fn(async () => null);
     const testCloudApi: CloudApi = {
       ...TEST_CLOUD_PLATFORM.cloudApi!,
       useAction: () => stableAction,
+      useMutation: (() => reportMilestone) as CloudApi['useMutation'],
     };
     const capturedCallbacks: Array<
       (

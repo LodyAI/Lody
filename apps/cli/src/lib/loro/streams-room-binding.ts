@@ -22,6 +22,7 @@ export type StreamsRoomBinding = {
   readonly status: RepoTransportRoomStatus;
   readonly onStatusChange: (listener: (status: RepoTransportRoomStatus) => void) => () => void;
   readonly firstSyncedWithRemote: Promise<void>;
+  readonly rejoin: ReturnType<RepoRoomSubscription['subscription']>['rejoin'];
   readonly waitUntilSynced: () => Promise<void>;
 };
 
@@ -62,6 +63,7 @@ export function streamsRoomBinding(sub: RepoRoomSubscription): StreamsRoomBindin
     get firstSyncedWithRemote() {
       return binding.firstSyncedWithRemote;
     },
+    rejoin: (options) => binding.rejoin(options),
     waitUntilSynced: () =>
       typeof binding.waitUntilSynced === 'function'
         ? binding.waitUntilSynced()

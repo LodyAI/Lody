@@ -324,6 +324,19 @@ export class LoroConnectionRecoveryController {
     );
   }
 
+  resumeMetaStream(): boolean {
+    if (this.isCleanedUp) return false;
+    const meta = this.metaSource;
+    if (!meta || meta.status === 'detached') return false;
+    try {
+      void meta.rejoin({ verifyLive: true, livenessTimeoutMs: 1_500 }).catch(() => {});
+      this.logger.debug('resumeTonboStreams: probing the attached Streams Meta connection');
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   async reconnect(reason: string): Promise<void> {
     if (this.isCleanedUp) {
       return;
