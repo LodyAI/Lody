@@ -10,7 +10,8 @@ import {
   backupAuthStorageFile,
   createRecoveringAuthStorage,
   openAuthStorageBackend,
-  makeOfflineAuthIdentityCache
+  makeOfflineAuthIdentityCache,
+  wrapAuthClientCookieFallback
 } from './auth-storage'
 import { isLocalPlatform, desktopInstallationProfile } from './platform'
 import { createDesktopAuthFetch } from './auth-fetch'
@@ -173,26 +174,29 @@ const authStorage = createRecoveringAuthStorage(
   }
 )
 
-export const authClient = createAuthClient({
-  baseURL: authBaseURL,
-  fetchOptions: {
-    customFetchImpl: createDesktopAuthFetch({
-      whenReady: () => app.whenReady(),
-      fetch: (input, init) => net.fetch(input, init)
-    })
-  },
-  plugins: [
-    organizationClient(),
-    convexClient(),
-    crossDomainClient({
-      storage: authStorage
-    }),
-    electronClient({
-      signInURL: `${import.meta.env.VITE_SITE_URL || 'https://lody.ai'}/login`,
-      protocol: {
-        scheme: desktopInstallationProfile.desktopProtocol
-      },
-      storage: authStorage
-    })
-  ]
-})
+export const authClient = wrapAuthClientCookieFallback(
+  createAuthClient({
+    baseURL: authBaseURL,
+    fetchOptions: {
+      customFetchImpl: createDesktopAuthFetch({
+        whenReady: () => app.whenReady(),
+        fetch: (input, init) => net.fetch(input, init)
+      })
+    },
+    plugins: [
+      organizationClient(),
+      convexClient(),
+      crossDomainClient({
+        storage: authStorage
+      }),
+      electronClient({
+        signInURL: `${import.meta.env.VITE_SITE_URL || 'https://lody.ai'}/login`,
+        protocol: {
+          scheme: desktopInstallationProfile.desktopProtocol
+        },
+        storage: authStorage
+      })
+    ]
+  }),
+  authStorage
+)

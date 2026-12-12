@@ -136,3 +136,72 @@ export function makeOfflineAuthIdentityCache(store: OfflineAuthIdentityStore) {
     }
   }
 }
+
+const CROSS_DOMAIN_COOKIE_KEY = 'better-auth_cookie'
+
+export function readStoredCrossDomainCookieHeader(
+  storage: Pick<AuthStorage, 'getItem'>,
+  cookieKey = CROSS_DOMAIN_COOKIE_KEY,
+  nowMs = Date.now()
+): string | null {
+  const raw = storage.getItem(cookieKey)
+  if (!raw) return null
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  } catch {
+    return null
+  }
+  if (!parsed || typeof parsed !== 'object') return null
+  const pairs: string[] = []
+  for (const [name, entry] of Object.entries(parsed as Record<string, unknown>)) {
+    if (!entry || typeof entry !== 'object') continue
+    const { value, expires } = entry as { value?: unknown; expires?: unknown }
+    if (typeof value !== 'string' || value.length === 0) continue
+    if (typeof expires === 'string') {
+      const expiresAt = Date.parse(expires)
+      if (!Number.isNaN(expiresAt) && expiresAt < nowMs) continue
+    }
+    pairs.push(`${name}=${value}`)
+  }
+  return pairs.length > 0 ? pairs.join('; ') : null
+}
+
+export function mergeAuthCookieHeaders(
+  primary: string | null | undefined,
+  fallback: string | null | undefined
+): string {
+  const seen = new Set<string>()
+  const merged: string[] = []
+  for (const header of [primary, fallback]) {
+    if (typeof header !== 'string' || header.trim().length === 0) continue
+    for (const rawSegment of header.split(';')) {
+      const segment = rawSegment.trim()
+      const eq = segment.indexOf('=')
+      if (eq <= 0) continue
+      const name = segment.slice(0, eq).trim()
+      if (!name || seen.has(name)) continue
+      seen.add(name)
+      merged.push(segment)
+    }
+  }
+  return merged.join('; ')
+}
+
+export function wrapAuthClientCookieFallback<T extends object>(
+  client: T,
+  storage: Pick<AuthStorage, 'getItem'>
+): T {
+  return new Proxy(client, {
+    get(target, prop, receiver) {
+      if (prop === 'getCookie') {
+        return () => {
+          const baseGetCookie = (target as { getCookie?: () => string }).getCookie
+          const primary = typeof baseGetCookie === 'function' ? baseGetCookie() : ''
+          return mergeAuthCookieHeaders(primary, readStoredCrossDomainCookieHeader(storage))
+        }
+      }
+      return Reflect.get(target, prop, receiver)
+    }
+  })
+}

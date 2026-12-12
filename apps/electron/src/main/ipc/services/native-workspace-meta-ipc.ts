@@ -635,15 +635,30 @@ export class NativeWorkspaceMetaIpc extends ProductWindowIpcService {
     const { workspaceId } = NativeMetaOpenSchema.pick({ workspaceId: true }).parse(input)
     if (!enabled()) return false
     if (!isLocalPlatform())
-      return admit(workspaceId).then(
-        () => true,
-        (error: unknown) => {
-          console.warn('[native-meta] cloud workspace stays on the legacy path', {
-            code: (error as Error | null)?.message?.slice(0, 64)
-          })
-          return false
-        }
-      )
+      return admit(workspaceId)
+        .catch(async (error: unknown) => {
+          const authService = getIpcServiceDeps().authService
+          if (
+            (error as Error | null)?.message === 'e2ee_account_unavailable' &&
+            !authService.getCachedSessionIdentity().userId &&
+            typeof authService.getSession === 'function'
+          ) {
+            await authService.getSession().catch(() => null)
+            if (authService.getCachedSessionIdentity().userId) {
+              return await admit(workspaceId)
+            }
+          }
+          throw error
+        })
+        .then(
+          () => true,
+          (error: unknown) => {
+            console.warn('[native-meta] cloud workspace stays on the legacy path', {
+              code: (error as Error | null)?.message?.slice(0, 64)
+            })
+            return false
+          }
+        )
     await admit(workspaceId)
     return true
   }
