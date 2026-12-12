@@ -3732,23 +3732,31 @@ export class SessionExecutionService {
   }
 
   /** Completion publications still waiting for agent work that outlived their Turn. */
-  private readonly nativeWorkSupersede = new Map<SessionId, Set<() => void>>();
+  private readonly nativeWorkSupersede = new Map<SessionId, Map<() => void, string>>();
 
   /**
    * Withdraws any pending post-turn background completion wait so Stop, archive, delete,
    * or a newer Turn will not emit stale `nativeWorkInterrupted` notices or outcomes.
    */
-  withdrawNativeWorkCompletion(sessionId: SessionId): void {
-    for (const supersede of [...(this.nativeWorkSupersede.get(sessionId) ?? [])]) supersede();
+  withdrawNativeWorkCompletion(sessionId: SessionId, turnId?: string): void {
+    const pending = this.nativeWorkSupersede.get(sessionId);
+    if (!pending) return;
+    for (const [withdraw, owner] of [...pending]) {
+      if (turnId === undefined || owner === turnId) withdraw();
+    }
   }
 
-  private registerNativeWorkWithdraw(sessionId: SessionId, withdraw: () => void): () => void {
-    const supersedeSet = this.nativeWorkSupersede.get(sessionId) ?? new Set();
-    supersedeSet.add(withdraw);
-    this.nativeWorkSupersede.set(sessionId, supersedeSet);
+  private registerNativeWorkWithdraw(
+    sessionId: SessionId,
+    turnId: string,
+    withdraw: () => void
+  ): () => void {
+    const pending = this.nativeWorkSupersede.get(sessionId) ?? new Map<() => void, string>();
+    pending.set(withdraw, turnId);
+    this.nativeWorkSupersede.set(sessionId, pending);
     return () => {
-      supersedeSet.delete(withdraw);
-      if (!supersedeSet.size && this.nativeWorkSupersede.get(sessionId) === supersedeSet)
+      pending.delete(withdraw);
+      if (!pending.size && this.nativeWorkSupersede.get(sessionId) === pending)
         this.nativeWorkSupersede.delete(sessionId);
     };
   }
@@ -3759,7 +3767,7 @@ export class SessionExecutionService {
    * `background` work (such as a dev server terminal) does not withhold turn
    * completion, and agents that report no `sessionActivity` keep immediate completion.
    */
-  private watchNativeWork(sessionId: SessionId): NativeWorkWatch | undefined {
+  private watchNativeWork(sessionId: SessionId, turnId: string): NativeWorkWatch | undefined {
     const sessionManager = this.deps.sessionManager;
     const session = sessionManager.getSession(sessionId);
     const client = session?.agentClient;
@@ -3781,7 +3789,9 @@ export class SessionExecutionService {
     return {
       current: readPending,
       subscribe: (onEvent) => {
-        const unregister = this.registerNativeWorkWithdraw(sessionId, () => onEvent('superseded'));
+        const unregister = this.registerNativeWorkWithdraw(sessionId, turnId, () =>
+          onEvent('superseded')
+        );
         // Detach publishes null before removing the instance; read it after that.
         const onChanged = (changed: SessionId) => {
           if (changed !== sessionId) return;
@@ -6726,13 +6736,17 @@ export class SessionExecutionService {
             .finally(clearPendingSettle);
         // Agent work that outlived the Turn keeps it unfinished for its reader. The wait
         // holds no write, so only the publication after it is owned bookkeeping.
-        const nativeWork = completion ? this.watchNativeWork(sessionId) : undefined;
+        const nativeWork = completion ? this.watchNativeWork(sessionId, runtime.turnId) : undefined;
         if (nativeWork) {
           let withdrawn = false;
-          const unregisterWithdraw = this.registerNativeWorkWithdraw(sessionId, () => {
-            withdrawn = true;
-            clearPendingSettle();
-          });
+          const unregisterWithdraw = this.registerNativeWorkWithdraw(
+            sessionId,
+            runtime.turnId,
+            () => {
+              withdrawn = true;
+              clearPendingSettle();
+            }
+          );
           void awaitNativeWorkSettlementLegacy(nativeWork, this.completionPublicationAbort.signal)
             .then((settlement) => {
               if (
@@ -9880,9 +9894,15 @@ export class SessionExecutionService {
             }),
           onStopRequested: (targetSessionId, targetTurnId) =>
             Effect.sync(() => {
-              // Stop also ends the authority of work the Agent continues by itself.
-              this.releasedTurnBySession.delete(targetSessionId);
-              this.withdrawNativeWorkCompletion(targetSessionId);
+              // Unlike a session-wide Stop, an interrupt may arrive after a successor finishes.
+              const onlyTurn = shouldPauseLegacyDrafts ? undefined : targetTurnId;
+              if (
+                onlyTurn === undefined ||
+                this.releasedTurnBySession.get(targetSessionId)?.turnId === onlyTurn
+              ) {
+                this.releasedTurnBySession.delete(targetSessionId);
+              }
+              this.withdrawNativeWorkCompletion(targetSessionId, onlyTurn);
               this.deps.logger.info(`Session stop requested: ${targetSessionId}`);
               this.deps.logger.debug(
                 `[${targetSessionId}] Received stop request for turn ${targetTurnId}`

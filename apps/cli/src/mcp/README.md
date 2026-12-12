@@ -113,7 +113,7 @@ requests a stop only for the turn observed in another Session owned by the same
 user. Use it only with permission to stop that work. The follow-up must be durable
 and accepted by the machine first. Earlier inputs keep their position.
 `interrupt_requested` confirms a stop request. The original turn may still be
-finishing. `queued` carries no stop confirmation, including on older machines
+finishing or may have ended before the request arrived. `queued` carries no stop confirmation, including on older machines
 that cannot keep the inbox running. Retrying the Operation never repeats a stop.
 
 ## Catalog size
