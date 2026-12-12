@@ -10,6 +10,7 @@ use parking_lot::{Mutex, RwLock};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
+use uuid::Uuid;
 
 type DispatchNotifier = Arc<dyn Fn(&WorkspaceId, &str) + Send + Sync>;
 
@@ -27,6 +28,7 @@ struct SessionRevisionState {
 }
 
 pub(crate) struct RoostHistoryService {
+    generation: String,
     data_plane: RwLock<Option<Arc<dyn DataPlaneSyncPort>>>,
     push_sink: RwLock<Option<Arc<dyn DataPlanePushSink>>>,
     dispatch_notifier: RwLock<Option<DispatchNotifier>>,
@@ -36,7 +38,18 @@ pub(crate) struct RoostHistoryService {
 
 impl RoostHistoryService {
     pub(crate) fn new() -> Self {
+        Self::with_generation(Uuid::new_v4().simple().to_string())
+    }
+
+    pub(crate) fn with_generation(generation: impl Into<String>) -> Self {
+        let raw = generation.into();
+        let normalized = if raw.trim().is_empty() {
+            Uuid::new_v4().simple().to_string()
+        } else {
+            raw
+        };
         Self {
+            generation: normalized,
             data_plane: RwLock::new(None),
             push_sink: RwLock::new(None),
             dispatch_notifier: RwLock::new(None),
@@ -147,7 +160,12 @@ impl RoostHistoryService {
                 .collect()
         };
         for (sub_id, sink) in targets {
-            sink(build_publication_frame(&session_id.0, &sub_id, revision));
+            sink(build_publication_frame(
+                &session_id.0,
+                &sub_id,
+                &self.generation,
+                revision,
+            ));
         }
     }
 
@@ -179,14 +197,19 @@ impl RoostHistoryService {
     }
 }
 
-fn build_publication_frame(session_id: &str, subscription_id: &str, revision: u64) -> Value {
+fn build_publication_frame(
+    session_id: &str,
+    subscription_id: &str,
+    generation: &str,
+    revision: u64,
+) -> Value {
     json!({
         "type": "session/history-subscription_response",
         "sessionId": session_id,
         "subscriptionId": subscription_id,
         "event": "publication",
         "publication": {
-            "checkpoint": checkpoint_for_revision(revision),
+            "checkpoint": checkpoint_for_revision(generation, revision),
             "revision": revision,
         }
     })
@@ -288,7 +311,13 @@ impl SessionHistoryRpcPort for RoostHistoryService {
         let records = self.read_records(&dp, workspace_id, session_id)?;
         let count = records.len();
         let (revision, revision_log) = self.current_state_snapshot(workspace_id, session_id, count);
-        let eval = evaluate_history_query(&records, query, revision, Some(&revision_log))?;
+        let eval = evaluate_history_query(
+            &records,
+            query,
+            &self.generation,
+            revision,
+            Some(&revision_log),
+        )?;
         Ok(SessionHistoryReadResult {
             result: eval.result,
             history_revision: revision,
@@ -876,6 +905,7 @@ impl SessionHistoryRpcPort for RoostHistoryService {
         sink(build_publication_frame(
             &session_id.0,
             subscription_id,
+            &self.generation,
             revision,
         ));
         Ok(())
@@ -892,6 +922,10 @@ impl SessionHistoryRpcPort for RoostHistoryService {
             return Ok(true);
         }
         Ok(false)
+    }
+
+    fn checkpoint_generation(&self) -> Option<&str> {
+        Some(self.generation.as_str())
     }
 }
 
@@ -1034,7 +1068,7 @@ mod tests {
     #[test]
     fn accept_input_and_dispatch_returns_receipt_updates_meta_and_wakes_runner() {
         let dp = Arc::new(StubRoostDataPlane::new());
-        let svc = RoostHistoryService::new();
+        let svc = RoostHistoryService::with_generation("gen-page");
         svc.attach_data_plane(Arc::clone(&dp) as Arc<dyn DataPlaneSyncPort>);
         let wakes = Arc::new(AtomicUsize::new(0));
         let wakes_cb = Arc::clone(&wakes);
@@ -1084,7 +1118,7 @@ mod tests {
     #[test]
     fn copy_history_appends_entries_rejects_collisions_and_does_not_bump_revision_on_failure() {
         let dp = Arc::new(StubRoostDataPlane::new());
-        let svc = RoostHistoryService::new();
+        let svc = RoostHistoryService::with_generation("gen-page");
         svc.attach_data_plane(Arc::clone(&dp) as Arc<dyn DataPlaneSyncPort>);
 
         let ws = WorkspaceId("ws-copy".to_string());
@@ -1163,7 +1197,7 @@ mod tests {
     #[test]
     fn pagination_and_subsequent_reads_match_ts_directory_and_turn_read_contracts() {
         let dp = Arc::new(StubRoostDataPlane::new());
-        let svc = RoostHistoryService::new();
+        let svc = RoostHistoryService::with_generation("gen-page");
         svc.attach_data_plane(Arc::clone(&dp) as Arc<dyn DataPlaneSyncPort>);
 
         let ws = WorkspaceId("ws-page".to_string());
@@ -1199,7 +1233,7 @@ mod tests {
             .expect("readLatestPage");
         assert_eq!(latest.history_revision, 5);
         assert_eq!(latest.history_count, 5);
-        assert_eq!(latest.result["checkpoint"], json!("rev:5"));
+        assert_eq!(latest.result["checkpoint"], json!("gen:gen-page:rev:5"));
         assert_eq!(latest.result["hasMoreOlder"], json!(true));
         assert!(latest.result.get("startPosition").is_none());
         assert!(latest.result.get("totalCount").is_none());
@@ -1338,21 +1372,21 @@ mod tests {
         assert_eq!(out_arr[0]["items"], json!([]));
         assert_eq!(out_arr[1]["id"], json!("turn-1"));
 
-        // Incremental readChanges from rev:3 to rev:5.
+        // Incremental readChanges from gen-page rev:3 to rev:5.
         let changes = svc
             .read_history(
                 &ws,
                 &sid,
                 &json!({
                     "kind": "readChanges",
-                    "checkpoint": "rev:3",
+                    "checkpoint": "gen:gen-page:rev:3",
                     "includeBodies": true,
                     "latestLimit": 2,
                 }),
             )
             .expect("readChanges");
         assert_eq!(changes.result["state"], json!("ready"));
-        assert_eq!(changes.result["checkpoint"], json!("rev:5"));
+        assert_eq!(changes.result["checkpoint"], json!("gen:gen-page:rev:5"));
         assert_eq!(changes.result["structure"], json!(true));
         assert_eq!(changes.result["ids"], json!(["turn-3", "turn-4"]));
         assert_eq!(
@@ -1361,6 +1395,225 @@ mod tests {
                 .unwrap()
                 .len(),
             2
+        );
+    }
+
+    #[test]
+    fn cross_generation_restart_collision_resets_while_same_generation_keeps_incremental_delta() {
+        let dp = Arc::new(StubRoostDataPlane::new());
+        let ws = WorkspaceId("ws-restart".to_string());
+        let sid = SessionId("sess-restart".to_string());
+
+        let x_v0 = json!({
+            "id": "x",
+            "role": "user",
+            "timestamp": "2026-12-13T00:00:00Z",
+            "items": [{ "type": "text", "text": "x0" }],
+        });
+        let y = json!({
+            "id": "y",
+            "role": "user",
+            "timestamp": "2026-12-13T00:00:01Z",
+            "items": [{ "type": "text", "text": "y0" }],
+        });
+        let z_v0 = json!({
+            "id": "z",
+            "role": "user",
+            "timestamp": "2026-12-13T00:00:02Z",
+            "items": [{ "type": "text", "text": "z0" }],
+        });
+        let z_v1 = json!({
+            "id": "z",
+            "role": "user",
+            "timestamp": "2026-12-13T00:00:02Z",
+            "items": [{ "type": "text", "text": "z1" }],
+        });
+
+        // Old instance: append x, replace x three times -> numeric revision 4.
+        let svc_old = RoostHistoryService::new();
+        svc_old.attach_data_plane(Arc::clone(&dp) as Arc<dyn DataPlaneSyncPort>);
+        let r1 = svc_old
+            .write_history(&ws, &sid, "append", &json!({ "entry": x_v0 }))
+            .expect("old append x");
+        assert_eq!(r1.history_revision, 1);
+        for i in 1..=3 {
+            let x_updated = json!({
+                "id": "x",
+                "role": "user",
+                "timestamp": "2026-12-13T00:00:00Z",
+                "items": [{ "type": "text", "text": format!("x{i}") }],
+            });
+            let r = svc_old
+                .write_history(
+                    &ws,
+                    &sid,
+                    "replace",
+                    &json!({ "turnId": "x", "entry": x_updated }),
+                )
+                .expect("old replace x");
+            assert_eq!(r.history_revision, 1 + i as u64);
+        }
+        let old_page = svc_old
+            .read_history(
+                &ws,
+                &sid,
+                &json!({ "kind": "readLatestPage", "limit": 40, "withCheckpoint": true, "cursorAddressed": true }),
+            )
+            .expect("old readLatestPage");
+        assert_eq!(old_page.history_revision, 4);
+        let old_cp_4 = old_page.result["checkpoint"]
+            .as_str()
+            .expect("old checkpoint")
+            .to_string();
+        assert!(old_cp_4.ends_with(":rev:4"));
+        let old_cp_3 = old_cp_4.replace(":rev:4", ":rev:3");
+
+        // New instance sharing storage: append y (rev 2), append z (rev 3), replace z (rev 4).
+        let svc_new = RoostHistoryService::new();
+        svc_new.attach_data_plane(Arc::clone(&dp) as Arc<dyn DataPlaneSyncPort>);
+        assert_ne!(
+            svc_old.checkpoint_generation(),
+            svc_new.checkpoint_generation(),
+            "distinct RoostHistoryService::new() instances must have distinct generations"
+        );
+
+        let sub_frames: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let sub_frames_cb = Arc::clone(&sub_frames);
+        svc_new
+            .open_subscription(
+                &ws,
+                &sid,
+                "sub-1",
+                Arc::new(move |frame| sub_frames_cb.lock().push(frame)),
+            )
+            .expect("open subscription");
+
+        let nw1 = svc_new
+            .write_history(&ws, &sid, "append", &json!({ "entry": y }))
+            .expect("new append y");
+        let nw2 = svc_new
+            .write_history(&ws, &sid, "append", &json!({ "entry": z_v0 }))
+            .expect("new append z");
+        let nw3 = svc_new
+            .write_history(
+                &ws,
+                &sid,
+                "replace",
+                &json!({ "turnId": "z", "entry": z_v1 }),
+            )
+            .expect("new replace z");
+        assert_eq!(nw1.history_revision, 2);
+        assert_eq!(nw2.history_revision, 3);
+        assert_eq!(nw3.history_revision, 4);
+
+        let new_page = svc_new
+            .read_history(
+                &ws,
+                &sid,
+                &json!({ "kind": "readLatestPage", "limit": 40, "withCheckpoint": true, "cursorAddressed": true }),
+            )
+            .expect("new readLatestPage");
+        let new_cp_4 = new_page.result["checkpoint"]
+            .as_str()
+            .expect("new checkpoint")
+            .to_string();
+        assert_ne!(new_cp_4, old_cp_4);
+        assert!(new_cp_4.ends_with(":rev:4"));
+
+        // Subscription publications must carry the same generation-scoped checkpoint and numeric revision.
+        let frames = sub_frames.lock().clone();
+        assert_eq!(
+            frames.last().expect("last sub frame")["publication"]["checkpoint"],
+            json!(new_cp_4)
+        );
+        assert_eq!(
+            frames.last().expect("last sub frame")["publication"]["revision"],
+            json!(4)
+        );
+
+        // Cross-generation and legacy checkpoints MUST reset despite identical numeric revisions.
+        for stale_cp in [old_cp_4.as_str(), old_cp_3.as_str(), "rev:4", "rev:3"] {
+            let res = svc_new
+                .read_history(
+                    &ws,
+                    &sid,
+                    &json!({
+                        "kind": "readChanges",
+                        "checkpoint": stale_cp,
+                        "includeBodies": true,
+                        "latestLimit": 40,
+                    }),
+                )
+                .expect("readChanges stale checkpoint");
+            assert_eq!(
+                res.result,
+                json!({ "state": "reset", "checkpoint": new_cp_4 }),
+                "stale checkpoint {stale_cp} must reset across generations"
+            );
+        }
+
+        // Same-generation checkpoint stays incremental (up-to-date, then delta on next write).
+        let up_to_date = svc_new
+            .read_history(
+                &ws,
+                &sid,
+                &json!({
+                    "kind": "readChanges",
+                    "checkpoint": new_cp_4,
+                    "includeBodies": true,
+                }),
+            )
+            .expect("same-gen up-to-date readChanges");
+        assert_eq!(up_to_date.result["state"], json!("ready"));
+        assert_eq!(up_to_date.result["ids"], json!([]));
+
+        let w = json!({
+            "id": "w",
+            "role": "assistant",
+            "timestamp": "2026-12-13T00:00:03Z",
+            "items": [{ "type": "text", "text": "w0" }],
+        });
+        let nw4 = svc_new
+            .write_history(&ws, &sid, "append", &json!({ "entry": w }))
+            .expect("new append w");
+        assert_eq!(nw4.history_revision, 5);
+
+        let delta = svc_new
+            .read_history(
+                &ws,
+                &sid,
+                &json!({
+                    "kind": "readChanges",
+                    "checkpoint": new_cp_4,
+                    "includeBodies": true,
+                    "latestLimit": 40,
+                }),
+            )
+            .expect("same-gen delta readChanges");
+        assert_eq!(delta.result["state"], json!("ready"));
+        assert_eq!(delta.result["ids"], json!(["w"]));
+        assert_eq!(
+            delta.result["checkpoint"].as_str(),
+            Some(new_cp_4.replace(":rev:4", ":rev:5").as_str())
+        );
+
+        // External notification bumps revision, emits generation-scoped checkpoint, and resets prior checkpoints.
+        svc_new.notify_external_change(&ws, &sid);
+        let after_ext = svc_new
+            .read_history(
+                &ws,
+                &sid,
+                &json!({
+                    "kind": "readChanges",
+                    "checkpoint": new_cp_4,
+                    "includeBodies": true,
+                }),
+            )
+            .expect("readChanges after external notify");
+        assert_eq!(after_ext.result["state"], json!("reset"));
+        assert_eq!(
+            after_ext.result["checkpoint"].as_str(),
+            Some(new_cp_4.replace(":rev:4", ":rev:6").as_str())
         );
     }
 }

@@ -660,8 +660,53 @@ mod moved_tests {
         assert_eq!(page_resp["success"], true);
         assert_eq!(page_resp["historyRevision"], 4);
         assert_eq!(page_resp["historyCount"], 4);
-        assert_eq!(page_resp["result"]["checkpoint"], "rev:4");
+        let cp4 = page_resp["result"]["checkpoint"]
+            .as_str()
+            .expect("checkpoint")
+            .to_string();
+        assert!(
+            cp4.starts_with("gen:") && cp4.ends_with(":rev:4"),
+            "expected generation-scoped rev:4 checkpoint, got {cp4}"
+        );
         assert_eq!(page_resp["result"]["hasMoreOlder"], true);
+
+        // Same-generation fallback readChanges stays ready; legacy/foreign generation resets.
+        for (req_cp, expected_state) in [
+            (cp4.as_str(), "ready"),
+            ("rev:4", "reset"),
+            ("gen:foreign-gen:rev:4", "reset"),
+        ] {
+            let sock_req = sock_path.clone();
+            let tok_req = token.clone();
+            let cp_owned = req_cp.to_string();
+            let (ch_status, ch_body) = tokio::task::spawn_blocking(move || {
+                send_unix_http(
+                    &sock_req,
+                    "POST",
+                    "/session-control",
+                    Some(&tok_req),
+                    Some(&json!({
+                        "type": "session/history-read",
+                        "machineId": "m-local",
+                        "workspaceId": "local",
+                        "sessionId": "sess-h",
+                        "query": {
+                            "kind": "readChanges",
+                            "checkpoint": cp_owned,
+                        },
+                    })),
+                )
+            })
+            .await
+            .expect("join changes client")
+            .expect("send changes request");
+            assert_eq!(ch_status, 200, "body: {ch_body}");
+            let ch_env: Value = serde_json::from_str(&ch_body).expect("parse changes response");
+            let ch_resp = &ch_env["responses"][0];
+            assert_eq!(ch_resp["success"], true);
+            assert_eq!(ch_resp["result"]["state"], expected_state);
+            assert_eq!(ch_resp["result"]["checkpoint"], cp4);
+        }
         assert!(page_resp["result"].get("startPosition").is_none());
         assert!(page_resp["result"].get("totalCount").is_none());
         assert_eq!(
