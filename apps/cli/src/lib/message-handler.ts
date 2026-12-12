@@ -4776,12 +4776,13 @@ export class MessageHandler {
               onProgress: args.onProgress,
             });
           },
-          getMachineAcpBinaryStatus: async ({ agentType }) =>
+          getMachineAcpBinaryStatus: async ({ agentType, includeRuntimeUpdate }) =>
             await this.executionService.getMachineAcpBinaryStatus({
               type: 'machine/acp-binary-status',
               machineId: this.machineId,
               workspaceId: this.workspaceId,
               agentType,
+              includeRuntimeUpdate,
             }),
           memoryProvider: (request) =>
             handleRelayedMemoryProviderRequest(request, undefined, this.memoryProviderHost()),

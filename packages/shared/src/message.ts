@@ -567,6 +567,8 @@ export interface MachineAcpBinaryStatusRequest {
   machineId: MachineId;
   workspaceId: WorkspaceId;
   agentType: string;
+  /** Opt in only on machines advertising managedRuntimeUpdates. */
+  includeRuntimeUpdate?: true;
 }
 
 export interface MachineAcpBinaryStatusResponse {
@@ -584,7 +586,14 @@ export interface MachineAcpBinaryStatusResponse {
   command?: string;
   platformArch?: string;
   installPath?: string;
+  /** Launchable version when installed, otherwise the pin for a missing runtime. */
   version?: string;
+  /** Only present when this host can install a missing or replacement runtime. */
+  runtimeUpdate?: {
+    targetVersion: string;
+    phase: 'available' | 'downloading' | 'verifying' | 'extracting' | 'publishing' | 'failed';
+    percent?: number;
+  };
   current?: string;
   required?: string;
   error?: string;

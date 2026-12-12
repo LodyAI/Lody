@@ -43,14 +43,24 @@ export function useMachineAcpBinaryActions(
   const { t } = useTranslation();
 
   const checkBinaryStatus = useCallback(
-    async ({ machineId, agentType }: MachineAcpBinaryActionArgs) => {
+    async ({
+      machineId,
+      agentType,
+      includeRuntimeUpdate,
+    }: MachineAcpBinaryActionArgs & { includeRuntimeUpdate?: true }) => {
       if (!runtime || workspaceId == null) {
         throw new Error(t('chat.validation.missingContext', 'Missing workspace context'));
       }
       const responsePromise = runtime.waitForMachineAcpBinaryStatusResponse(machineId, agentType, {
         timeoutMs: 30000,
       });
-      runtime.sendControl({ type: 'machine/acp-binary-status', machineId, workspaceId, agentType });
+      runtime.sendControl({
+        type: 'machine/acp-binary-status',
+        machineId,
+        workspaceId,
+        agentType,
+        ...(includeRuntimeUpdate && { includeRuntimeUpdate }),
+      });
       const response = await responsePromise;
       if (!response) {
         throw new Error(
@@ -71,6 +81,7 @@ export function useMachineAcpBinaryActions(
         status: response.status,
         command: response.command,
         version: response.version,
+        runtimeUpdate: response.runtimeUpdate,
         current: response.current,
         required: response.required,
       };

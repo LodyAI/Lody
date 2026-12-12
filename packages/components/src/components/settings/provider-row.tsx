@@ -1,13 +1,14 @@
 import { useProviderQuotaRefresh } from '@/hooks/use-provider-quota-refresh';
 import { text as uiText } from '@lody/ui/tokens/scales.stylex';
-import { useMemo, useState } from 'react';
+import { useId, useMemo, useState } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { useTranslation } from 'react-i18next';
 import { useAtomValue } from 'jotai';
-import { MoreHorizontal, RefreshCw, Trash2 } from 'lucide-react';
+import { Download, MoreHorizontal, RefreshCw, Trash2 } from 'lucide-react';
 import { Spinner } from '@lody/ui/spinner';
 import {
   getBuiltinAgentByAgentType,
+  getManagedBuiltinRuntimeByAgentType,
   resolveAgentAccountKind,
   isManagedAccountProfileAgentType,
   REGISTRY_ACP_AGENTS,
@@ -34,6 +35,12 @@ import { useAcpSelectorOptions } from '@/hooks/use-acp-selector-options';
 import { formatLocalizedRelativeTime } from '@/lib/format-relative-time';
 import { Menu } from '@lody/ui/menu';
 import { ProviderUsageSummary } from './provider-usage-summary';
+import { ProviderProgressButton } from './provider-progress-button';
+import {
+  binaryDownloadLabel,
+  useAgentBinaryStatus,
+  type BinaryActions,
+} from './use-agent-binary-status';
 import {
   canShowSubscriptionRateLimits,
   getAgentRateLimitEntries,
@@ -46,11 +53,12 @@ export type ProviderRefreshHandler = (
   options?: { onModelOptionsProgress?: (progress: AcpModelOptionsRefreshProgress) => void }
 ) => Promise<void>;
 
+const WIDE = '@container (min-width: 540px)';
 const styles = stylex.create({
-  root: { minWidth: 0 },
+  root: { minWidth: 0, containerType: 'inline-size' },
   row: {
     display: 'grid',
-    gridTemplateColumns: 'minmax(0, 1fr) auto',
+    gridTemplateColumns: 'minmax(0, 1fr) auto auto',
     alignItems: 'center',
     minWidth: 0,
     paddingInlineEnd: space[4],
@@ -79,11 +87,45 @@ const styles = stylex.create({
   glyph: { width: '16px', height: '16px' },
   glyphList: { width: '20px', height: '20px' },
   body: { flexGrow: 1, minWidth: 0 },
+  version: {
+    fontSize: uiText.captionSize,
+    color: colors.secondaryLabel,
+    fontVariantNumeric: 'tabular-nums',
+    overflowWrap: 'anywhere',
+  },
+  runtime: {
+    gridColumn: { default: '1 / -1', [WIDE]: '2' },
+    gridRow: { default: '2', [WIDE]: '1' },
+    display: 'flex',
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    gap: space[2],
+    paddingInlineStart: { default: '50px', [WIDE]: 0 },
+    paddingInlineEnd: { default: 0, [WIDE]: space[2] },
+    paddingBlockEnd: { default: space[2], [WIDE]: 0 },
+    maxWidth: { default: '100%', [WIDE]: '260px' },
+    fontSize: uiText.captionSize,
+    color: colors.secondaryLabel,
+  },
+  runtimeList: { paddingInlineStart: { default: '60px', [WIDE]: 0 } },
+  runtimeWithUsage: {
+    paddingBlockStart: { default: space[1.5], [WIDE]: 0 },
+    paddingBlockEnd: 0,
+  },
+  transfer: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: space[1.5],
+    fontSize: uiText.footnoteSize,
+    fontVariantNumeric: 'tabular-nums',
+    overflowWrap: 'anywhere',
+  },
+  failure: { color: colors.warning },
   // Quota is never worth the name it would squeeze: it takes the line under
   // the identity, aligned with the name text, and wraps at full row width.
   usage: {
     gridColumn: '1 / -1',
-    gridRow: 2,
+    gridRow: 3,
     display: 'flex',
     justifyContent: 'flex-start',
     paddingInlineStart: '50px',
@@ -92,7 +134,7 @@ const styles = stylex.create({
   },
   usageList: { paddingInlineStart: '60px' },
   trailing: {
-    gridColumn: 2,
+    gridColumn: 3,
     gridRow: 1,
     display: 'flex',
     alignItems: 'center',
@@ -109,7 +151,7 @@ const styles = stylex.create({
   },
 });
 
-export type ProviderRowProps = {
+export type ProviderRowProps = BinaryActions & {
   config: AgentConfigMeta;
   machine: MachineViewMeta | undefined;
   /** The row shows progress while a returned promise is pending. */
@@ -141,6 +183,8 @@ export function ProviderRow({
   onEdit,
   onDelete,
   onRefresh,
+  onCheckBinaryStatus,
+  onInstallBinary,
   variant = 'card',
   usage,
   className,
@@ -229,9 +273,32 @@ export function ProviderRow({
   const [opening, setOpening] = useState(false);
   const [modelProgress, setModelProgress] = useState<AcpModelOptionsRefreshProgress | null>(null);
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
+  const managed =
+    cliType === 'builtin' &&
+    config.usesManagedRuntime &&
+    !config.needsReview &&
+    machine?.id === config.machineId
+      ? getManagedBuiltinRuntimeByAgentType(agentType)
+      : undefined;
+  const binary = useAgentBinaryStatus({
+    machine,
+    agentType,
+    enabled: !!managed && !config.runtimeOverrides?.[managed.pathKey]?.trim(),
+    managed: !!managed,
+    onCheckBinaryStatus,
+    onInstallBinary,
+  });
+  const installed = binary.status === 'installed' ? binary.state?.version : undefined;
+  const versionId = useId();
+  const versionLabel =
+    installed && managed
+      ? [config.name === managed.displayName ? null : managed.displayName, installed]
+          .filter(Boolean)
+          .join(' ')
+      : undefined;
   const binaryProgress = useMachineAcpBinaryProgress(
     runtime,
-    machine?.id ?? null,
+    refreshing && !managed ? (machine?.id ?? null) : null,
     config.agentType
   );
   const binaryProgressText = binaryProgress ? formatBinaryProgressText(t, binaryProgress) : null;
@@ -326,6 +393,7 @@ export function ProviderRow({
             hasUsageSummary && styles.mainWithUsage
           )}
           aria-label={t('agents.editConfig', 'Edit config')}
+          aria-describedby={versionLabel ? versionId : undefined}
         >
           <div {...stylex.props(styles.icon, !compact && styles.iconList)}>
             <AgentIcon
@@ -341,6 +409,11 @@ export function ProviderRow({
               <span data-testid="agent-provider-name" {...stylex.props(catalog.name)}>
                 {config.name}
               </span>
+              {versionLabel && (
+                <span id={versionId} {...stylex.props(styles.version)}>
+                  {versionLabel}
+                </span>
+              )}
             </div>
             {facts.length > 0 ? (
               <span {...stylex.props(catalog.meta)}>
@@ -349,6 +422,14 @@ export function ProviderRow({
             ) : null}
           </div>
         </button>
+        {managed && (
+          <ProviderRuntimeAction
+            binary={binary}
+            installed={installed}
+            compact={compact}
+            hasUsage={hasUsageSummary}
+          />
+        )}
         {hasUsageSummary ? (
           <div {...stylex.props(styles.usage, !compact && styles.usageList)}>
             <ProviderUsageSummary name={config.name} windows={rateLimitWindows} />
@@ -447,9 +528,76 @@ export function ProviderRow({
   );
 }
 
+function ProviderRuntimeAction({
+  binary,
+  installed,
+  compact,
+  hasUsage,
+}: {
+  binary: ReturnType<typeof useAgentBinaryStatus>;
+  installed?: string;
+  compact: boolean;
+  hasUsage: boolean;
+}) {
+  const { t } = useTranslation();
+  const { checkFailed, download, failed, progress, targetVersion } = binary;
+  if (
+    !checkFailed &&
+    !progress &&
+    !(download && (targetVersion || binary.status === 'not-installed'))
+  )
+    return null;
+  return (
+    <div
+      {...stylex.props(
+        styles.runtime,
+        !compact && styles.runtimeList,
+        hasUsage && styles.runtimeWithUsage
+      )}
+    >
+      {checkFailed ? (
+        <>
+          <span {...stylex.props(styles.failure)}>
+            {t('agents.acpBinary.statusError', 'Could not check the agent download')}
+          </span>
+          <Button type="button" variant="secondary" size="small" onClick={binary.retryCheck}>
+            {t('common.retry', 'Retry')}
+          </Button>
+        </>
+      ) : progress ? (
+        <span role="status" {...stylex.props(styles.transfer)}>
+          <Spinner size="small" />
+          {[targetVersion, formatBinaryProgressText(t, progress)].filter(Boolean).join(' · ')}
+        </span>
+      ) : (
+        <>
+          {failed && (
+            <span {...stylex.props(styles.failure)}>
+              {[targetVersion, t('settings.agent.provider.binaryFailed', 'Download failed')]
+                .filter(Boolean)
+                .join(' · ')}
+            </span>
+          )}
+          <ProviderProgressButton
+            label={binaryDownloadLabel(t, failed, installed, targetVersion)}
+            icon={
+              failed ? (
+                <RefreshCw {...stylex.props(catalog.icon)} />
+              ) : (
+                <Download {...stylex.props(catalog.icon)} />
+              )
+            }
+            onClick={() => void download?.()}
+          />
+        </>
+      )}
+    </div>
+  );
+}
+
 function formatBinaryProgressText(
   t: ReturnType<typeof useTranslation>['t'],
-  progress: MachineAcpBinaryProgressMessage
+  progress: Pick<MachineAcpBinaryProgressMessage, 'status' | 'percent'>
 ): string {
   if (progress.status === 'downloading') {
     if (typeof progress.percent === 'number') {
