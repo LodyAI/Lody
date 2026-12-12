@@ -327,6 +327,9 @@ impl ProviderQuirks {
     }
 
     pub(crate) fn flush_turn_end(&mut self) -> Vec<Value> {
+        if self.provider_id == ProviderId::Antigravity {
+            self.antigravity.clear();
+        }
         if self.provider_id == ProviderId::Codex
             && let Some((_, completed)) = self.codex.complete_active()
         {

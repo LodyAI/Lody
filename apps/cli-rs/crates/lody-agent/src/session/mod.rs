@@ -17,7 +17,7 @@ use lody_ports::{
 };
 use lody_telemetry::ResultObserveExt as _;
 use parking_lot::Mutex;
-use process::ProcessSupervisor;
+use process::{ProcessSupervisor, WriteErrorSink, serialize_json_line};
 use reader::{ReaderCallbacks, spawn_stdout_reader};
 use router::RouterObservationState;
 use rpc::{
@@ -655,6 +655,9 @@ impl ConnState {
                             session_id,
                         };
                         self.last_op_phase = AcpPhase::Running;
+                        for ev in router::flush_quirks_turn_end(&mut self.quirks) {
+                            effects.push(ConnEffect::EmitEvent(ev));
+                        }
                         let settled_steers = self.collect_turn_end_steers(prompt_rpc_id);
                         if !settled_steers.is_empty() {
                             effects.push(ConnEffect::SettleSteersUnknown {
@@ -787,11 +790,11 @@ impl ConnState {
     }
 }
 
-pub(crate) fn execute_effects(
+pub(crate) fn enqueue_write_effects(
     supervisor: &ProcessSupervisor,
-    sink: &dyn AcpEventSink,
     effects: Vec<ConnEffect>,
-) {
+) -> Vec<ConnEffect> {
+    let mut deferred = Vec::with_capacity(effects.len());
     for eff in effects {
         match eff {
             ConnEffect::WriteJson(payload) => {
@@ -826,6 +829,23 @@ pub(crate) fn execute_effects(
                     }))
                     .log_trace_if_err("acp.effect_elicitation_cancelled");
             }
+            other => deferred.push(other),
+        }
+    }
+    deferred
+}
+
+pub(crate) fn execute_effects(
+    supervisor: &ProcessSupervisor,
+    sink: &dyn AcpEventSink,
+    effects: Vec<ConnEffect>,
+) {
+    for eff in enqueue_write_effects(supervisor, effects) {
+        match eff {
+            ConnEffect::WriteJson(_)
+            | ConnEffect::SendCancelNotification { .. }
+            | ConnEffect::ReplyPermissionCancelled { .. }
+            | ConnEffect::ReplyElicitationCancelled { .. } => {}
             ConnEffect::FailPendingRpcs { waiters, failure } => {
                 for w in waiters {
                     w.tx.send(Err(failure.clone()))
@@ -1053,31 +1073,6 @@ impl StdioAcpSession {
         let (verdict_tx, verdict_rx) = mpsc::channel();
         let is_prompt_transport = matches!(cap.transport, SteerTransport::Prompt { .. });
 
-        {
-            let mut st = self.rpc.state.lock();
-            if let Some(closed_err) = st.closed_error_for_method("session/steer") {
-                return Err(closed_err);
-            }
-            let target_prompt_id = match st.phase {
-                ConnPhase::InTurn { prompt_rpc_id, .. } => prompt_rpc_id,
-                _ => return Ok(SteerVerdict::NotApplied),
-            };
-            st.last_op_phase = AcpPhase::Steer;
-            st.steer_waiters.waiters.insert(
-                steer_id.clone(),
-                SteerWaiter {
-                    session_id: self.acp_session_id.clone(),
-                    applied_notification_method: cap.applied_notification_method.clone(),
-                    rpc_id: req_id,
-                    target_prompt_id,
-                    is_prompt_transport,
-                    submission_settled: false,
-                    turn_completed: false,
-                    verdict_tx,
-                },
-            );
-        }
-
         let payload = match &cap.transport {
             SteerTransport::Request { method } => json!({
                 "jsonrpc": "2.0",
@@ -1107,19 +1102,83 @@ impl StdioAcpSession {
                 })
             }
         };
+        let serialized = serialize_json_line(&payload)?;
 
-        if let Err(err) = self.rpc.write_json(&payload) {
+        let immediate_write_err = {
             let mut st = self.rpc.state.lock();
-            drop(st.steer_waiters.waiters.remove(&steer_id));
-            if let ConnPhase::Closed { ref reason } = st.phase {
-                return Err(reason.clone());
+            if let Some(closed_err) = st.closed_error_for_method("session/steer") {
+                return Err(closed_err);
             }
-            return Err(err);
+            let target_prompt_id = match st.phase {
+                ConnPhase::InTurn { prompt_rpc_id, .. } => prompt_rpc_id,
+                _ => return Ok(SteerVerdict::NotApplied),
+            };
+            st.last_op_phase = AcpPhase::Steer;
+            st.steer_waiters.waiters.insert(
+                steer_id.clone(),
+                SteerWaiter {
+                    session_id: self.acp_session_id.clone(),
+                    applied_notification_method: cap.applied_notification_method.clone(),
+                    rpc_id: req_id,
+                    target_prompt_id,
+                    is_prompt_transport,
+                    submission_settled: false,
+                    turn_completed: false,
+                    verdict_tx: verdict_tx.clone(),
+                },
+            );
+            self.rpc
+                .supervisor
+                .write_serialized_with_sink(serialized, Some(WriteErrorSink::Steer(verdict_tx)))
+                .err()
+        };
+
+        if let Some(err) = immediate_write_err {
+            let res = self.rpc.resolve_write_error_or_crash(
+                err,
+                &verdict_rx,
+                STEER_WAIT_TIMEOUT.min(Duration::from_millis(250)),
+            );
+            drop(
+                self.rpc
+                    .state
+                    .lock()
+                    .steer_waiters
+                    .waiters
+                    .remove(&steer_id),
+            );
+            return res;
         }
 
         match verdict_rx.recv_timeout(STEER_WAIT_TIMEOUT) {
             Ok(Ok(verdict)) => Ok(verdict),
-            Ok(Err(err)) => Err(err),
+            Ok(Err(err @ AcpFailure::TransportIo { .. })) => {
+                let res = self.rpc.resolve_write_error_or_crash(
+                    err,
+                    &verdict_rx,
+                    STEER_WAIT_TIMEOUT.min(Duration::from_millis(250)),
+                );
+                drop(
+                    self.rpc
+                        .state
+                        .lock()
+                        .steer_waiters
+                        .waiters
+                        .remove(&steer_id),
+                );
+                res
+            }
+            Ok(Err(err)) => {
+                drop(
+                    self.rpc
+                        .state
+                        .lock()
+                        .steer_waiters
+                        .waiters
+                        .remove(&steer_id),
+                );
+                Err(err)
+            }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 let st = self.rpc.state.lock();
                 if let ConnPhase::Closed { ref reason } = st.phase {
@@ -1303,28 +1362,46 @@ impl AcpSessionPort for StdioAcpSession {
                 "prompt": prompt_items,
             }
         });
+        let serialized = serialize_json_line(&payload).map_err(PortError::from)?;
 
-        let effects = self
-            .rpc
-            .state
-            .lock()
-            .apply(ConnEvent::StartPrompt {
-                rpc_id: req_id,
-                payload,
-            })
-            .map_err(|ill| PortError::new(PortErrorKind::Conflict, ill.to_string()))?;
+        let deferred = {
+            let mut st = self.rpc.state.lock();
+            let effects = st
+                .apply(ConnEvent::StartPrompt {
+                    rpc_id: req_id,
+                    payload,
+                })
+                .map_err(|ill| PortError::new(PortErrorKind::Conflict, ill.to_string()))?;
 
-        for eff in effects {
-            if let ConnEffect::WriteJson(p) = eff
-                && let Err(write_err) = self.rpc.write_json(&p)
-            {
-                drop(
-                    self.rpc
-                        .apply_and_run(ConnEvent::PromptWriteFailed { rpc_id: req_id }),
-                );
-                return Err(PortError::from(write_err));
+            let mut deferred = Vec::with_capacity(effects.len());
+            for eff in effects {
+                match eff {
+                    ConnEffect::WriteJson(_) => {
+                        if let Err(write_err) = self
+                            .rpc
+                            .supervisor
+                            .write_serialized_with_sink(serialized.clone(), None)
+                        {
+                            let rollback_effects = st
+                                .apply(ConnEvent::PromptWriteFailed { rpc_id: req_id })
+                                .unwrap_or_default();
+                            let rollback_deferred =
+                                enqueue_write_effects(&self.rpc.supervisor, rollback_effects);
+                            drop(st);
+                            execute_effects(
+                                &self.rpc.supervisor,
+                                self.rpc.sink.as_ref(),
+                                rollback_deferred,
+                            );
+                            return Err(PortError::from(write_err));
+                        }
+                    }
+                    other => deferred.push(other),
+                }
             }
-        }
+            deferred
+        };
+        execute_effects(&self.rpc.supervisor, self.rpc.sink.as_ref(), deferred);
         Ok(())
     }
 
@@ -1509,5 +1586,172 @@ mod tests {
             srx.try_recv().unwrap(),
             Err(AcpFailure::ProcessCrashed { exit: Some(9), .. })
         ));
+    }
+
+    #[test]
+    fn finish_turn_flushes_codex_retry_across_all_paths_and_clears_antigravity_tracker() {
+        // A-06: Codex retry synthetic tool_call must flush to completed on V1 FinishTurn and error FinishTurn.
+        for outcome in [
+            Ok("end_turn".to_string()),
+            Err(AcpFailure::Timeout {
+                operation: "session/prompt".to_string(),
+                timeout_ms: 1000,
+            }),
+        ] {
+            let mut st = ConnState::new("builtin:codex");
+            st.apply(ConnEvent::BeginNegotiating).unwrap();
+            st.apply(ConnEvent::NegotiationSucceeded {
+                version: AcpProtocolVersion::V1,
+                supports_resume: false,
+                supports_load: false,
+                agent_info_name: None,
+                advertises_session_activity: false,
+                steer_capability: None,
+            })
+            .unwrap();
+            st.apply(ConnEvent::BeginOpening).unwrap();
+            st.apply(ConnEvent::SessionOpened {
+                session_id: "codex-s1".to_string(),
+            })
+            .unwrap();
+            st.apply(ConnEvent::StartPrompt {
+                rpc_id: 1,
+                payload: json!({ "id": 1 }),
+            })
+            .unwrap();
+
+            let retry_update = json!({
+                "sessionUpdate": "session_info_update",
+                "_meta": {
+                    "codex": {
+                        "error": {
+                            "turnId": "turn-a06",
+                            "willRetry": true,
+                            "message": "rate limited"
+                        }
+                    }
+                }
+            });
+            let routed = router::route_session_update(
+                &mut st.quirks,
+                &mut st.router_obs,
+                "codex-s1",
+                &retry_update,
+                false,
+            );
+            assert!(routed.events.iter().any(|ev| matches!(
+                ev,
+                AcpInboundEvent::ToolStatus {
+                    tool_call_id,
+                    status,
+                    ..
+                } if tool_call_id == "codex-retry:turn-a06" && status == "in_progress"
+            )));
+
+            let finish_effs = st
+                .apply(ConnEvent::FinishTurn {
+                    rpc_id: Some(1),
+                    outcome,
+                })
+                .unwrap();
+            let completed_idx = finish_effs
+                .iter()
+                .position(|eff| {
+                    matches!(
+                        eff,
+                        ConnEffect::EmitEvent(AcpInboundEvent::ToolStatus {
+                            tool_call_id,
+                            status,
+                            ..
+                        }) if tool_call_id == "codex-retry:turn-a06" && status == "completed"
+                    )
+                })
+                .expect("A-06: FinishTurn must flush active codex retry to completed");
+            let terminal_idx = finish_effs
+                .iter()
+                .position(|eff| {
+                    matches!(
+                        eff,
+                        ConnEffect::EmitEvent(
+                            AcpInboundEvent::PromptFinished { .. }
+                                | AcpInboundEvent::PromptFailed { .. }
+                        )
+                    )
+                })
+                .expect("terminal prompt event emitted");
+            assert!(completed_idx < terminal_idx);
+        }
+
+        // A-07: Antigravity tracker state must be cleared at turn end so Turn 2 is not dropped.
+        let mut agy = ConnState::new("builtin:antigravity");
+        agy.apply(ConnEvent::BeginNegotiating).unwrap();
+        agy.apply(ConnEvent::NegotiationSucceeded {
+            version: AcpProtocolVersion::V1,
+            supports_resume: false,
+            supports_load: false,
+            agent_info_name: Some("Antigravity ACP Server".to_string()),
+            advertises_session_activity: false,
+            steer_capability: None,
+        })
+        .unwrap();
+        agy.apply(ConnEvent::BeginOpening).unwrap();
+        agy.apply(ConnEvent::SessionOpened {
+            session_id: "agy-s1".to_string(),
+        })
+        .unwrap();
+
+        let step_update = json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "tc-plan-1",
+            "name": "update_steps",
+            "status": "in_progress",
+            "rawInput": {
+                "steps": [{ "title": "Inspect bug", "status": "in_progress" }]
+            }
+        });
+
+        agy.apply(ConnEvent::StartPrompt {
+            rpc_id: 1,
+            payload: json!({ "id": 1 }),
+        })
+        .unwrap();
+        let turn1_routed = router::route_session_update(
+            &mut agy.quirks,
+            &mut agy.router_obs,
+            "agy-s1",
+            &step_update,
+            false,
+        );
+        assert!(
+            turn1_routed
+                .events
+                .iter()
+                .any(|e| matches!(e, AcpInboundEvent::PlanUpdated { .. }))
+        );
+        agy.apply(ConnEvent::FinishTurn {
+            rpc_id: Some(1),
+            outcome: Ok("end_turn".to_string()),
+        })
+        .unwrap();
+
+        agy.apply(ConnEvent::StartPrompt {
+            rpc_id: 2,
+            payload: json!({ "id": 2 }),
+        })
+        .unwrap();
+        let turn2_routed = router::route_session_update(
+            &mut agy.quirks,
+            &mut agy.router_obs,
+            "agy-s1",
+            &step_update,
+            false,
+        );
+        assert!(
+            turn2_routed
+                .events
+                .iter()
+                .any(|e| matches!(e, AcpInboundEvent::PlanUpdated { .. })),
+            "A-07: Antigravity tracker leaked across turn boundary and dropped Turn 2 plan"
+        );
     }
 }

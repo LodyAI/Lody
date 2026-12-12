@@ -1,6 +1,7 @@
 //! Stdout JSON-RPC reader loop dispatching responses, notifications, and inbound requests.
 
-use super::router::{flush_quirks_turn_end, route_session_update};
+use super::process::SignalOnDrop;
+use super::router::route_session_update;
 use super::rpc::{JSONRPC_INVALID_REQUEST_CODE, RpcChannel, RpcId, SteerWaiter};
 use super::{ConnEffect, ConnEvent, ConnPhase, classify_prompt_rpc_error, execute_effects};
 use crate::extensions::{normalize_lody_extension_method, parse_session_activity_update};
@@ -11,6 +12,65 @@ use std::io::{BufRead, BufReader};
 use std::process::ChildStdout;
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+const MAX_ACP_STDOUT_LINE_BYTES: usize = 16 * 1024 * 1024;
+const LIVENESS_WATCHDOG_INTERVAL: Duration = Duration::from_millis(25);
+
+pub(crate) enum BoundedLine {
+    Line(Vec<u8>),
+    Oversized,
+    Eof,
+}
+
+/// Reads a single `\n`-terminated line up to `max_bytes` without unbounded allocation.
+pub(crate) fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<BoundedLine> {
+    let mut buf = Vec::new();
+    let mut discarding = false;
+    loop {
+        let avail = match reader.fill_buf() {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if avail.is_empty() {
+            if discarding {
+                return Ok(BoundedLine::Oversized);
+            }
+            if buf.is_empty() {
+                return Ok(BoundedLine::Eof);
+            }
+            return Ok(BoundedLine::Line(buf));
+        }
+        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+            if discarding {
+                reader.consume(pos + 1);
+                return Ok(BoundedLine::Oversized);
+            }
+            if buf.len().saturating_add(pos + 1) > max_bytes {
+                reader.consume(pos + 1);
+                return Ok(BoundedLine::Oversized);
+            }
+            buf.extend_from_slice(&avail[..=pos]);
+            reader.consume(pos + 1);
+            return Ok(BoundedLine::Line(buf));
+        }
+        let len = avail.len();
+        if !discarding {
+            if buf.len().saturating_add(len) > max_bytes {
+                buf.clear();
+                buf.shrink_to_fit();
+                discarding = true;
+            } else {
+                buf.extend_from_slice(avail);
+            }
+        }
+        reader.consume(len);
+    }
+}
 
 pub(crate) type ElicitationHandler = Arc<dyn Fn(Value, Value, Arc<RpcChannel>) + Send + Sync>;
 pub(crate) type CancelHandler = Arc<dyn Fn(&str) + Send + Sync>;
@@ -26,7 +86,77 @@ pub(crate) fn spawn_stdout_reader(
     rpc: Arc<RpcChannel>,
     callbacks: ReaderCallbacks,
 ) -> JoinHandle<()> {
+    let rpc_watchdog = Arc::clone(&rpc);
+    drop(thread::spawn(move || run_liveness_watchdog(rpc_watchdog)));
     thread::spawn(move || run_stdout_reader(stdout, rpc, callbacks))
+}
+
+fn finalize_leader_exit(rpc: &RpcChannel, exit_code: Option<i32>, stderr_tail: String) {
+    let is_closing = matches!(
+        rpc.state.lock().phase,
+        ConnPhase::Closing { .. } | ConnPhase::Closed { .. }
+    );
+    let (effects, op_phase, was_in_flight) = {
+        let mut st = rpc.state.lock();
+        let op_phase = st.last_op_phase;
+        let was_in_flight = matches!(
+            st.phase,
+            ConnPhase::InTurn { .. } | ConnPhase::Cancelling { .. }
+        );
+        let effs = st
+            .apply(ConnEvent::ProcessExited {
+                exit_code,
+                stderr_tail: stderr_tail.clone(),
+            })
+            .unwrap_or_default();
+        (effs, op_phase, was_in_flight)
+    };
+
+    if !is_closing && !effects.is_empty() {
+        lody_telemetry::tracing::warn!(
+            adapter_id = %rpc.supervisor.adapter_id(),
+            pid = rpc.supervisor.pid(),
+            exit_code = ?exit_code,
+            phase = %op_phase,
+            prompt_was_in_flight = was_in_flight,
+            stderr_tail = %stderr_tail,
+            "acp process exited unexpectedly"
+        );
+    }
+
+    execute_effects(&rpc.supervisor, rpc.sink.as_ref(), effects);
+}
+
+fn run_liveness_watchdog(rpc: Arc<RpcChannel>) {
+    let stop_signal = rpc.supervisor.watchdog_stop_signal();
+    let (lock, cvar) = &*stop_signal;
+    loop {
+        if let Some(exit_code) = rpc.supervisor.poll_exit_status() {
+            let is_closing = matches!(
+                rpc.state.lock().phase,
+                ConnPhase::Closing { .. } | ConnPhase::Closed { .. }
+            );
+            let stderr_tail = if is_closing {
+                String::new()
+            } else {
+                rpc.supervisor.finish_stderr_and_summary()
+            };
+            finalize_leader_exit(&rpc, exit_code, stderr_tail);
+            return;
+        }
+
+        let mut stopped = lock.lock();
+        if *stopped {
+            return;
+        }
+        let wait = cvar.wait_for(&mut stopped, LIVENESS_WATCHDOG_INTERVAL);
+        if *stopped {
+            return;
+        }
+        if wait.timed_out() {
+            continue;
+        }
+    }
 }
 
 fn is_jsonrpc_invalid_request(err: &Value) -> bool {
@@ -319,17 +449,14 @@ fn handle_session_update(rpc: &RpcChannel, params: &Value) {
         let mut finish_effects = Vec::new();
         if let Some(outcome) = routed.v2_idle_finish {
             let has_stop_reason = update.get("stopReason").is_some();
-            if is_v2 && (in_turn_can_finish || has_stop_reason) {
-                let mut end_events = flush_quirks_turn_end(&mut st.quirks);
-                if let Ok(effs) = st.apply(ConnEvent::FinishTurn {
+            if is_v2
+                && (in_turn_can_finish || has_stop_reason)
+                && let Ok(effs) = st.apply(ConnEvent::FinishTurn {
                     rpc_id: None,
                     outcome,
-                }) {
-                    for ev in end_events.drain(..) {
-                        finish_effects.push(ConnEffect::EmitEvent(ev));
-                    }
-                    finish_effects.extend(effs);
-                }
+                })
+            {
+                finish_effects.extend(effs);
             }
         }
         (routed.events, finish_effects)
@@ -444,9 +571,26 @@ fn handle_mcp_message(rpc: &Arc<RpcChannel>, raw_id: Value, params: Value) {
 }
 
 fn run_stdout_reader(stdout: ChildStdout, rpc: Arc<RpcChannel>, callbacks: ReaderCallbacks) {
-    let reader = BufReader::new(stdout);
-    for line in reader.lines() {
-        let Ok(line) = line else { break };
+    let _stop_watchdog = SignalOnDrop(rpc.supervisor.watchdog_stop_signal());
+    let mut reader = BufReader::new(stdout);
+    loop {
+        if matches!(rpc.state.lock().phase, ConnPhase::Closed { .. }) {
+            break;
+        }
+        let line_bytes = match read_bounded_line(&mut reader, MAX_ACP_STDOUT_LINE_BYTES) {
+            Ok(BoundedLine::Line(bytes)) => bytes,
+            Ok(BoundedLine::Oversized) => {
+                lody_telemetry::tracing::warn!(
+                    adapter_id = %rpc.supervisor.adapter_id(),
+                    pid = rpc.supervisor.pid(),
+                    max_bytes = MAX_ACP_STDOUT_LINE_BYTES,
+                    "discarded oversized acp stdout line"
+                );
+                continue;
+            }
+            Ok(BoundedLine::Eof) | Err(_) => break,
+        };
+        let line = String::from_utf8_lossy(&line_bytes);
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -539,34 +683,5 @@ fn run_stdout_reader(stdout: ChildStdout, rpc: Arc<RpcChannel>, callbacks: Reade
             rpc.supervisor.finish_stderr_and_summary(),
         )
     };
-
-    let (effects, op_phase, was_in_flight) = {
-        let mut st = rpc.state.lock();
-        let op_phase = st.last_op_phase;
-        let was_in_flight = matches!(
-            st.phase,
-            ConnPhase::InTurn { .. } | ConnPhase::Cancelling { .. }
-        );
-        let effs = st
-            .apply(ConnEvent::ProcessExited {
-                exit_code,
-                stderr_tail: stderr_tail.clone(),
-            })
-            .unwrap_or_default();
-        (effs, op_phase, was_in_flight)
-    };
-
-    if !is_closing {
-        lody_telemetry::tracing::warn!(
-            adapter_id = %rpc.supervisor.adapter_id(),
-            pid = rpc.supervisor.pid(),
-            exit_code = ?exit_code,
-            phase = %op_phase,
-            prompt_was_in_flight = was_in_flight,
-            stderr_tail = %stderr_tail,
-            "acp process exited unexpectedly"
-        );
-    }
-
-    execute_effects(&rpc.supervisor, rpc.sink.as_ref(), effects);
+    finalize_leader_exit(&rpc, exit_code, stderr_tail);
 }
