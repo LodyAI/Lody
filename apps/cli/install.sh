@@ -8,16 +8,21 @@ main() {
   start=true
   replace=false
   no_modify_path=false
+  uninstall=false
+  uninstall_flags=
   base=${LODY_INSTALL_BASE_URL:-}
   [ -n "$base" ] || base='__LODY_INSTALL_ORIGIN__'
   usage='Usage: install.sh [--channel stable|next|nightly] [--auth <pairing credential>] [--replace] [--no-start] [--no-modify-path]
+       install.sh --uninstall [--purge] [--remove-from-account | --keep-account] [--yes]
 
 Installs the Lody daemon for this user, signs in and starts it.
   --channel   Release channel (default: stable)
   --auth      Connect this machine with a pairing credential from Lody
   --replace   Stop a running Lody (daemon, desktop app or terminal) without asking
   --no-start  Only install; do not sign in, start or register autostart
-  --no-modify-path  Install the lody command without changing PATH or shell profiles'
+  --no-modify-path  Install the lody command without changing PATH or shell profiles
+  --uninstall Remove Lody from this machine (same as `lody uninstall`); keeps your data
+  --purge     With --uninstall: also delete all Lody data, after confirmation in a terminal'
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --channel) [ "$#" -ge 2 ] || { echo 'Missing channel' >&2; exit 1; }; channel=$2; shift 2 ;;
@@ -25,14 +30,32 @@ Installs the Lody daemon for this user, signs in and starts it.
       --replace) replace=true; shift ;;
       --no-start) start=false; shift ;;
       --no-modify-path) no_modify_path=true; shift ;;
+      --uninstall) uninstall=true; shift ;;
+      --purge|--remove-from-account|--keep-account|--yes) uninstall_flags="$uninstall_flags $1"; shift ;;
       -h|--help) echo "$usage"; exit 0 ;;
       *) printf 'Unknown option: %s\n\n%s\n' "$1" "$usage" >&2; exit 1 ;;
     esac
   done
+  [ "$uninstall" = true ] || [ -z "$uninstall_flags" ] || { echo "$uninstall_flags only applies with --uninstall" >&2; exit 1; }
+  [ "$uninstall" != true ] || [ -z "$auth" ] || { echo '--auth cannot be combined with --uninstall.' >&2; exit 1; }
   [ "$start" = true ] || [ -z "$auth" ] || { echo '--auth connects and starts this machine; it cannot be combined with --no-start.' >&2; exit 1; }
   case "$channel" in stable|next|nightly) ;; *) echo 'Unsupported release channel' >&2; exit 1 ;; esac
   case "$base" in https://*) protocols='=https' ;; http://127.0.0.1|http://localhost|'http://[::1]') protocols='=http,https' ;; http://127.0.0.1:*|http://localhost:*|'http://[::1]':*) port=${base##*:}; case "$port" in ''|*[!0-9]*) echo 'Invalid loopback installer origin' >&2; exit 1 ;; esac; protocols='=http,https' ;; *) echo 'Installer origin must use HTTPS' >&2; exit 1 ;; esac
   base=${base%/}
+  # stdin is this script when piped from curl; questions go to the terminal instead.
+  run_lody() {
+    if ( : < /dev/tty ) 2>/dev/null; then "$@" < /dev/tty; else "$@"; fi
+  }
+  if [ "$uninstall" = true ]; then
+    # Prefer the installed program: uninstalling needs no download when it is intact.
+    service=${LODY_DATA_DIR:-${HOME:?HOME is not set}/.lody}/daemon-managed/service
+    if [ -f "$service" ] && [ -x "$service" ]; then
+      # shellcheck disable=SC2086 # fixed option words
+      run_lody "$service" uninstall $uninstall_flags
+      exit $?
+    fi
+    echo 'The installed Lody program was not found; downloading the current release to run its uninstall.'
+  fi
   case "$(uname -s)" in Darwin) os=darwin ;; Linux) os=linux ;; *) echo 'Use the PowerShell installer on Windows; this OS is unsupported.' >&2; exit 1 ;; esac
   case "$(uname -m)" in x86_64|amd64) arch=x64 ;; arm64|aarch64) arch=arm64 ;; *) echo 'Unsupported CPU architecture' >&2; exit 1 ;; esac
   platform=$os-$arch
@@ -93,6 +116,12 @@ Installs the Lody daemon for this user, signs in and starts it.
   # The verified capsule independently checks this Node archive against embedded
   # compressed and extracted identities before installing it in the digest cache.
   "$tmp/daemon" __sea-install-node "$tmp/node.gz"
+  if [ "$uninstall" = true ]; then
+    # shellcheck disable=SC2086 # fixed option words
+    set -- uninstall $uninstall_flags
+    run_lody "$tmp/daemon" "$@"
+    exit $?
+  fi
   if [ "$start" = true ]; then
     set -- daemon install --start --autostart
     [ -z "$auth" ] || set -- "$@" --auth "$auth"
@@ -101,11 +130,6 @@ Installs the Lody daemon for this user, signs in and starts it.
   fi
   [ "$replace" != true ] || set -- "$@" --replace
   [ "$no_modify_path" != true ] || set -- "$@" --no-modify-path
-  # stdin is this script when piped from curl; questions go to the terminal instead.
-  if ( : < /dev/tty ) 2>/dev/null; then
-    "$tmp/daemon" "$@" < /dev/tty
-  else
-    "$tmp/daemon" "$@"
-  fi
+  run_lody "$tmp/daemon" "$@"
 }
 main "$@"

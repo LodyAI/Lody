@@ -52,6 +52,7 @@ lody agent-config update --help
 | ------------------------------------- | ------------------------------------------- | -------------------------- | --------------------------------------- |
 | `lody` / `login` / `logout` / `start` | 登录、查看 CLI、前台启动本地运行进程        | `lody --help`              | [基础命令](#基础命令)                   |
 | `daemon`                              | 后台启动、停止、查看 Lody daemon 和日志     | `lody daemon --help`       | [Daemon 模式](#daemon-模式)             |
+| `uninstall`                           | 从本机移除 Lody；保留或删除其数据           | `lody uninstall --help`    | [卸载](#卸载)                           |
 | `workspace`                           | 查询可访问的 workspace ID 与 slug           | `lody workspace --help`    | [Workspace 命令](#workspace-命令)       |
 | `github`                              | 列出某个 workspace 中已经链接的 GitHub 仓库 | `lody github --help`       | [GitHub 命令](#github-命令)             |
 | `git-host`                            | 探测与管理本机 GitLab 及自部署 Git 主机     | `lody git-host --help`     | [Git Host 命令](#git-host-命令)         |
@@ -160,15 +161,56 @@ npm 等安装切换渠道需要 `--channel <stable|next|nightly> --allow-channel
 `npx lody@latest`，或使用项目自己的包管理器。桌面端或前台 `lody start` 会保持原版本，直到你重启它。
 不带参数的 `lody daemon restart` 会沿用正在运行的 daemon 原来的启动参数。
 
+## 卸载
+
+`lody uninstall` 用于移除通过独立安装器安装的 Lody。它先停止 daemon，然后移除：
+
+- 开机/登录自启动服务（安装器创建的 systemd unit、launchd agent 或 Windows 计划任务；
+  安装后被你改动过的定义会保留并在输出中说明）；
+- Lody 程序及其内置的 Node.js；
+- `lody` 命令以及安装器写入 shell 配置文件的 PATH 行（若该目录里还有其他命令，则保留这些行）；
+- 本机的登录凭据。
+
+它会保留你的数据——日志、本地同步数据、Lody worktree 和加密工作区密钥，并列出每一个已移除或
+保留的路径。如果桌面应用或 `lody start` 正在运行，请先退出。
+
+在做任何修改之前，它会询问是否同时把本机从你的 Lody 账户中移除（撤销本机凭据并从机器列表中删除）。
+只有你同意时才会联系 Lody。离线或失败时，本地卸载仍会完成，并提示你在应用的 **设置 → 机器**
+中移除本机。在应用中删除机器绝不会远程停止或清除这台机器。
+
+如需一并删除数据，加上 `--purge`。删除前它会列出有未提交或未推送改动的 worktree，说明尚未同步的
+本地数据会丢失，以及本机会失去端到端加密工作区的密钥、需要重新配对。你需要确认一次；若存在上述
+worktree 再确认一次；最后输入 `delete`。
+
+```bash
+lody uninstall                        # 保留数据；会询问是否从账户移除
+lody uninstall --remove-from-account  # 同时从账户中移除本机
+lody uninstall --purge                # 同时删除全部 Lody 数据（仅限交互终端）
+```
+
+没有终端时，`lody uninstall` 需要 `--yes`；除非传入 `--remove-from-account`，否则不会联系你的账户；
+并且会拒绝 `--purge`。如果 `lody` 命令已经无法使用，运行你安装时使用的安装器命令（在 Lody 中连接机器时显示），
+把其中的选项换成 `--uninstall`。它优先使用已安装的程序，否则下载经过校验的当前版本，并接受相同的选项：
+
+```bash
+curl -fsSL '<安装器地址>/install.sh' | sh -s -- --uninstall
+```
+
+```powershell
+& ([scriptblock]::Create((irm '<安装器地址>/install.ps1'))) -Uninstall
+```
+
+通过 npm 安装的 CLI 用 `npm uninstall -g lody` 移除。
+
 ## Workspace 命令
 
 当你需要精确的 workspace ID 或 slug 时，先用 workspace 命令查询。
 
-| 命令                     | 作用                                       | 帮助命令                        |
-| ------------------------ | ------------------------------------------ | ------------------------------- |
-| `lody workspace list`    | 列出当前账号可访问的 workspace             | `lody workspace list --help`    |
-| `lody workspace use`     | 设置、查看或清除当前账号的默认 CLI 工作区  | `lody workspace use --help`     |
-| `lody workspace members` | 列出已知工作区成员（用于 Today `--member`）| `lody workspace members --help` |
+| 命令                     | 作用                                        | 帮助命令                        |
+| ------------------------ | ------------------------------------------- | ------------------------------- |
+| `lody workspace list`    | 列出当前账号可访问的 workspace              | `lody workspace list --help`    |
+| `lody workspace use`     | 设置、查看或清除当前账号的默认 CLI 工作区   | `lody workspace use --help`     |
+| `lody workspace members` | 列出已知工作区成员（用于 Today `--member`） | `lody workspace members --help` |
 
 ### workspace list
 
@@ -214,13 +256,13 @@ lody github list --help
 
 `git-host` 命令用于在本机探测与管理按机器配置的 GitLab 及自部署 GitLab 实例（参见[GitLab 与自部署 Git 集成](/zh/docs/gitlab)）。配置与凭据仅保存在当前机器本地（`~/.lody/git-hosts.json` 与 `0600` 权限的 `~/.lody/git-host-credentials.json`）。
 
-| 命令                                | 作用                                                            | 帮助命令                        |
-| ----------------------------------- | --------------------------------------------------------------- | ------------------------------- |
+| 命令                                | 作用                                                           | 帮助命令                        |
+| ----------------------------------- | -------------------------------------------------------------- | ------------------------------- |
 | `lody git-host discover`            | 扫描本地项目 remote、`glab`、`~/.ssh/config` 与 `GITLAB_HOST`  | `lody git-host discover --help` |
-| `lody git-host list`                | 列出本机已配置与发现的 Git 主机实例                             | `lody git-host list --help`     |
-| `lody git-host add --url <url>`     | 添加或更新 GitLab 主机（支持子路径、SSH 别名、企业 CA、stdin）  | `lody git-host add --help`      |
-| `lody git-host test <target>`       | 测试连通性、当前账号、GitLab 版本与 API 模式                    | `lody git-host test --help`     |
-| `lody git-host remove <instanceId>` | 删除手动配置的主机及其本地保存的 Token                          | `lody git-host remove --help`   |
+| `lody git-host list`                | 列出本机已配置与发现的 Git 主机实例                            | `lody git-host list --help`     |
+| `lody git-host add --url <url>`     | 添加或更新 GitLab 主机（支持子路径、SSH 别名、企业 CA、stdin） | `lody git-host add --help`      |
+| `lody git-host test <target>`       | 测试连通性、当前账号、GitLab 版本与 API 模式                   | `lody git-host test --help`     |
+| `lody git-host remove <instanceId>` | 删除手动配置的主机及其本地保存的 Token                         | `lody git-host remove --help`   |
 
 常用示例：
 
@@ -882,18 +924,18 @@ lody agent-config refresh-capabilities --help
 
 `lody today` 用于读取、搜索、导出、打开和编辑每日 Today 大纲笔记。跨模块唯一节点地址为 `lody://today/<userId>/<YYYY-MM-DD>?workspace=<workspaceId>&focus=<treeId>`（单页操作也接受裸 Loro `TreeID`）。
 
-| 命令                | 作用                                                | 帮助命令                  |
-| ------------------- | --------------------------------------------------- | ------------------------- |
-| `lody today [date]` | 读取 Today 页面（支持 `today`、`yesterday`、日期）  | `lody today read --help`  |
-| `lody today list`   | 列出日期范围内的非空 Today 页面                     | `lody today list --help`  |
-| `lody today search` | 按文本、待办状态或会话提及搜索 Today 节点           | `lody today search --help`|
-| `lody today add`    | 追加或插入节点（`--outline` 支持多级缩进列表）      | `lody today add --help`   |
-| `lody today edit`   | 修改节点正文（支持 `--expect-text` 与提及丢失保护） | `lody today edit --help`  |
-| `lody today todo`   | 设置待办状态（`done`、`open`、`clear`）             | `lody today todo --help`  |
-| `lody today move`   | 在同一天页面内重排或调整父子节点                    | `lody today move --help`  |
-| `lody today rm`     | 删除节点（含子节点时需 `--recursive`）              | `lody today rm --help`    |
-| `lody today export` | 将 Today 页面导出为 Markdown 或 JSON                | `lody today export --help`|
-| `lody today open`   | 在桌面端打开 Today 页面或聚焦到指定节点             | `lody today open --help`  |
+| 命令                | 作用                                                | 帮助命令                   |
+| ------------------- | --------------------------------------------------- | -------------------------- |
+| `lody today [date]` | 读取 Today 页面（支持 `today`、`yesterday`、日期）  | `lody today read --help`   |
+| `lody today list`   | 列出日期范围内的非空 Today 页面                     | `lody today list --help`   |
+| `lody today search` | 按文本、待办状态或会话提及搜索 Today 节点           | `lody today search --help` |
+| `lody today add`    | 追加或插入节点（`--outline` 支持多级缩进列表）      | `lody today add --help`    |
+| `lody today edit`   | 修改节点正文（支持 `--expect-text` 与提及丢失保护） | `lody today edit --help`   |
+| `lody today todo`   | 设置待办状态（`done`、`open`、`clear`）             | `lody today todo --help`   |
+| `lody today move`   | 在同一天页面内重排或调整父子节点                    | `lody today move --help`   |
+| `lody today rm`     | 删除节点（含子节点时需 `--recursive`）              | `lody today rm --help`     |
+| `lody today export` | 将 Today 页面导出为 Markdown 或 JSON                | `lody today export --help` |
+| `lody today open`   | 在桌面端打开 Today 页面或聚焦到指定节点             | `lody today open --help`   |
 
 ```bash
 lody today
