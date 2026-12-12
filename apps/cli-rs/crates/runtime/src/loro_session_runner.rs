@@ -1278,6 +1278,7 @@ impl LoroSessionRunner {
             is_roost,
             new_turn_id,
             self.deps.clock.now_iso_utc(),
+            Some(now_ms),
         )
         .await;
         if let Some(promoted_id) = promoted {

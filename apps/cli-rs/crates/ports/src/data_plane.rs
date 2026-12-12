@@ -803,6 +803,8 @@ pub enum LoroSessionDocMutation {
     PromoteFirstQueuedMessage {
         new_turn_id: String,
         timestamp: String,
+        #[serde(default)]
+        now_ms: Option<u64>,
     },
     AppendInterruptedContinuation {
         interrupted_turn_id: String,
