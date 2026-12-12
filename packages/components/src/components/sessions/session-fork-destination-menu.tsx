@@ -2,7 +2,7 @@ import { type ComponentProps, type ReactElement, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
 import { tooltip as tooltipTokens } from '@lody/ui/tooltip/tooltip.tokens.stylex';
-import { Copy, Folder } from 'lucide-react';
+import { Copy, Folder, PencilLine } from 'lucide-react';
 
 import { WorktreeIcon } from '@/components/icons/worktree-icon';
 import { Menu } from '@/ui/menu';
@@ -142,9 +142,11 @@ export function SessionForkDestinationList({
   worktreeAvailability,
   onSelect,
   onCopyContext,
+  onEditInFork,
   nativeForkAvailable = true,
 }: {
   onCopyContext?: () => void;
+  onEditInFork?: () => void;
   nativeForkAvailable?: boolean;
   worktreeAvailability: SessionForkWorktreeAvailability;
   onSelect: (destination: SessionForkDestination) => void;
@@ -166,9 +168,22 @@ export function SessionForkDestinationList({
             onSelect={() => onSelect(option.id)}
           />
         ))}
+      {onEditInFork && (
+        <DestinationRow
+          testId="fork-edit-draft"
+          icon={PencilLine}
+          label={t('sessions.forkDestination.editDraft', 'Edit in a new tab')}
+          description={t(
+            'sessions.forkDestination.editDraftHint',
+            'Start after the previous reply with this text in a draft. The original conversation and files stay unchanged.'
+          )}
+          disabled={false}
+          onSelect={onEditInFork}
+        />
+      )}
       {onCopyContext && (
         <>
-          {nativeForkAvailable && <Menu.Separator />}
+          {(nativeForkAvailable || onEditInFork) && <Menu.Separator />}
           <DestinationRow
             testId="fork-copy-context"
             icon={Copy}
@@ -195,12 +210,14 @@ export function SessionForkDestinationMenu({
   onSelect,
   tooltip,
   onCopyContext,
+  onEditInFork,
   nativeForkAvailable,
   side = 'top',
   align = 'start',
 }: {
   children: ReactElement;
   onCopyContext?: () => void;
+  onEditInFork?: () => void;
   nativeForkAvailable?: boolean;
   open?: boolean;
   onOpenChange?: (open: boolean) => void;
@@ -239,6 +256,7 @@ export function SessionForkDestinationMenu({
           worktreeAvailability={worktreeAvailability}
           nativeForkAvailable={nativeForkAvailable}
           onCopyContext={onCopyContext}
+          onEditInFork={onEditInFork}
           onSelect={onSelect}
         />
       </Menu.Content>

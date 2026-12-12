@@ -2302,6 +2302,8 @@
   "sessions.forkNoAssistant": "没有可用于分叉的助手回复",
   "sessions.forkOpenFailed": "会话已分叉，但无法加载其对话内容",
   "sessions.forkPartial": "会话已分叉，但部分历史内容不可用",
+  "sessions.forkDestination.editDraft": "在新标签页编辑",
+  "sessions.forkDestination.editDraftHint": "从上一条回复继续，把这段文字填入草稿。原对话和文件保持不变。",
   "sessions.forkDestination.title": "分叉对话",
   "sessions.forkDestination.newTab": "分叉到新标签页",
   "sessions.forkDestination.newTabHint": "在当前会话中打开新标签页，在同一目录下工作，共享文件和未提交的改动。",

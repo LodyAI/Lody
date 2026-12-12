@@ -2658,7 +2658,11 @@ export interface SessionChatInterfaceProps {
   /** Called when the context strip's diffstat is clicked. */
   onOpenAllChanges?: () => void;
   /** Native ACP fork action for the latest completed assistant turn. */
-  onForkLastAssistant?: (turnId: string, destination?: SessionForkDestination) => void;
+  onForkLastAssistant?: (
+    turnId: string,
+    destination?: SessionForkDestination,
+    draft?: string
+  ) => void;
   forkWorktreeAvailability?: SessionForkWorktreeAvailability;
   onForkWorktreeMenuOpen?: () => void;
   forkingAssistantMessageId?: string | null;
@@ -8786,6 +8790,7 @@ export const SessionChatInterface = memo(
                                     void handleCopyConversationHistory(messageId);
                                   }}
                                   onForkLastAssistant={onForkLastAssistant}
+                                  forkDraftUserId={currentUser?.id}
                                   forkWorktreeAvailability={forkWorktreeAvailability}
                                   onForkWorktreeMenuOpen={onForkWorktreeMenuOpen}
                                   onEditLastUser={

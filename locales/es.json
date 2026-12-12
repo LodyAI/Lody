@@ -2179,6 +2179,8 @@
   "sessions.forkNoAssistant": "No hay ninguna respuesta del asistente disponible para bifurcar",
   "sessions.forkOpenFailed": "Sesión bifurcada, pero no se pudo cargar su conversación",
   "sessions.forkPartial": "Sesión bifurcada con parte del contenido histórico no disponible",
+  "sessions.forkDestination.editDraft": "Editar en una pestaña nueva",
+  "sessions.forkDestination.editDraftHint": "Continúa desde la respuesta anterior con este texto como borrador. La conversación original y los archivos quedan intactos.",
   "sessions.forkDestination.title": "Bifurcar conversación",
   "sessions.forkDestination.newTab": "Bifurcar en una nueva pestaña",
   "sessions.forkDestination.newTabHint": "Abre una nueva pestaña en esta sesión que trabaja en el mismo directorio, compartiendo sus archivos y los cambios sin confirmar.",

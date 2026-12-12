@@ -2179,6 +2179,8 @@
   "sessions.forkNoAssistant": "フォーク可能なアシスタントの応答がありません",
   "sessions.forkOpenFailed": "セッションをフォークしましたが、会話を読み込めませんでした",
   "sessions.forkPartial": "セッションをフォークしましたが、一部の履歴コンテンツを利用できません",
+  "sessions.forkDestination.editDraft": "新しいタブで編集",
+  "sessions.forkDestination.editDraftHint": "前の返信から会話を続け、このテキストを下書きに入れます。元の会話とファイルは変更されません。",
   "sessions.forkDestination.title": "会話をフォーク",
   "sessions.forkDestination.newTab": "新しいタブにフォーク",
   "sessions.forkDestination.newTabHint": "このセッション内に新しいタブを開き、同じディレクトリでファイルや未コミットの変更を共有しながら作業します。",
