@@ -140,8 +140,7 @@ the reasoning behind those rules.
 - `chat-failed-error-report.ts` owns raw error extraction; `view.tsx`'s
   `AgentNoticeBanner` renders warnings and failures, and
   `build-chat-stream-items.ts` folds them onto the emitting turn. Invariants live
-  in [agent-notices.md](agent-notices.md). `chat-failed-detail-dialog.tsx` is the
-  retired modal, no longer reached from the conversation.
+  in [agent-notices.md](agent-notices.md).
   `terminal-component.tsx` / `terminal-preview.ts` own terminal output;
   `tool-call-detail.tsx` is an expanded tool step's sheet.
   `tool-call-command.ts` formats its command and suppresses text echoes whose
