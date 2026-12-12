@@ -1515,11 +1515,7 @@ impl LoroSessionRunner {
             });
         });
 
-        let mut sink = self.history_sink_for(workspace_id, session_id, is_roost);
-        if !is_roost && !workspace_encrypted {
-            // Keep the replica on this turn's stack, never in the long-lived session slot.
-            sink.writer = Arc::clone(&self.data_plane).session_doc_writer(workspace_id, session_id);
-        }
+        let sink = self.history_sink_for(workspace_id, session_id, is_roost);
         let started_ms = self.deps.clock.now_epoch_ms().as_u64();
         let started_iso = self.deps.clock.now_iso_utc();
         let model_info = turn.model_id.as_ref().map(|m| {
@@ -1528,6 +1524,7 @@ impl LoroSessionRunner {
                 "name": m,
             })
         });
+        let sink = sink.for_streaming_turn(workspace_encrypted);
         if sink
             .mark_turn_processing_checked(
                 &turn_id,

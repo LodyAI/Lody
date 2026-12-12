@@ -187,6 +187,15 @@ pub(crate) struct LoroHistorySink {
 }
 
 impl LoroHistorySink {
+    /// Own the replica for this turn only. Idle sessions retain no writer.
+    pub(crate) fn for_streaming_turn(mut self, workspace_encrypted: bool) -> Self {
+        if !self.is_roost && !workspace_encrypted {
+            self.writer = Arc::clone(&self.data_plane)
+                .session_doc_writer(&self.workspace_id, &self.session_id);
+        }
+        self
+    }
+
     fn notify_doc_room(&self) {
         if let Some(sink) = self.push_sink.read().clone() {
             sink.notify_room_updated(
