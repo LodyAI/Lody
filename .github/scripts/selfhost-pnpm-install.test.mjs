@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import {
   installSelfhostWorkspace,
   isTransientPnpmInstallError,
+  mergeMinimumReleaseAgeExcludes,
   parseSelfhostPnpmInstallArgs,
   stripSkippedPostinstallPackages,
 } from './selfhost-pnpm-install.mjs';
@@ -216,4 +217,52 @@ await test('parseSelfhostPnpmInstallArgs forwards filtered pnpm prefix arguments
       ],
     ],
   ]);
+});
+
+await test('mergeMinimumReleaseAgeExcludes merges only missing entries from lody-oss and restores pnpm-workspace.yaml', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'selfhost-pnpm-install-age-'));
+  const workspaceYamlPath = join(dir, 'pnpm-workspace.yaml');
+  const ossDir = join(dir, 'lody-oss');
+  mkdirSync(ossDir, { recursive: true });
+  const originalYaml = [
+    'packages:',
+    '  - apps/*',
+    '',
+    'minimumReleaseAge: 10080',
+    'minimumReleaseAgeExclude:',
+    "  - '@sorbetai/acp@0.1.0-alpha.34'",
+    '',
+    'onlyBuiltDependencies:',
+    '  - esbuild',
+    '',
+  ].join('\n');
+  const ossYaml = [
+    'minimumReleaseAge: 10080',
+    'minimumReleaseAgeExclude:',
+    "  - '@sorbetai/acp@0.1.0-alpha.34'",
+    "  - '@sorbetai/acp@0.1.0-alpha.41'",
+    "  - '@sorbetai/providers'",
+    '',
+  ].join('\n');
+  writeFileSync(workspaceYamlPath, originalYaml, 'utf8');
+  writeFileSync(join(ossDir, 'pnpm-workspace.yaml'), ossYaml, 'utf8');
+
+  const mergedDirect = mergeMinimumReleaseAgeExcludes(originalYaml, ossYaml);
+  assert.deepEqual(mergedDirect.added, ['@sorbetai/acp@0.1.0-alpha.41', '@sorbetai/providers']);
+
+  let seenYaml = '';
+  try {
+    await installSelfhostWorkspace({
+      dir,
+      runCommand: async () => {
+        seenYaml = readFileSync(workspaceYamlPath, 'utf8');
+        return { status: 0, output: 'Done', error: null };
+      },
+    });
+    assert.match(seenYaml, /@sorbetai\/acp@0\.1\.0-alpha\.41/u);
+    assert.match(seenYaml, /@sorbetai\/providers/u);
+    assert.equal(readFileSync(workspaceYamlPath, 'utf8'), originalYaml);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
