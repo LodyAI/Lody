@@ -1133,7 +1133,8 @@ mod tests {
         trust.insert_ledger_head(ws.clone(), 1, ledger_head);
         trust.insert_epoch_key(ws.clone(), 1, Zeroizing::new([0x42u8; 32]));
 
-        let mut seed_flock = flock::Flock::create_v2_native("seed").expect("flock");
+        let mut seed_flock =
+            flock::Flock::create(flock::FormatConfig::v1(), "seed").expect("flock");
         seed_flock
             .put(
                 vec![json!("agentConfig"), json!("cfg-sorbet-gw")],

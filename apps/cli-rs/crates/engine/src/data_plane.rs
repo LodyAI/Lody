@@ -1,7 +1,9 @@
 use crate::hub::{LoroEngineHub, flock_key, map_v2_err, value_to_wire};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use flock::{ChangeReport, ExportBundle, Flock, Hlc, VersionVector as FlockVersionVector};
+use flock::{
+    ChangeReport, ExportBundle, Flock, FormatConfig, Hlc, VersionVector as FlockVersionVector,
+};
 use lody_ports::{
     DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, DataPlaneSyncResult,
     LocalMachineRegistration, PortError, PortErrorKind, PortResult, WorkspaceId,
@@ -272,14 +274,14 @@ impl LoroEngineHub {
             ));
         };
         if bytes_b64.is_empty() {
-            return Flock::create_v2_native(self.machine_id().0.clone())
+            return Flock::create(FormatConfig::v1(), self.machine_id().0.clone())
                 .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()));
         }
         let bytes = STANDARD
             .decode(&bytes_b64)
             .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
         if bytes.is_empty() {
-            return Flock::create_v2_native(self.machine_id().0.clone())
+            return Flock::create(FormatConfig::v1(), self.machine_id().0.clone())
                 .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()));
         }
         Flock::strict_from_file(bytes.into(), self.machine_id().0.clone())
@@ -900,7 +902,7 @@ mod tests {
 
     #[test]
     fn build_flock_import_request_uses_compact_delta_without_snapshot() {
-        let mut peer = Flock::create_v2_native("peer-inc").expect("flock");
+        let mut peer = Flock::create(FormatConfig::v1(), "peer-inc").expect("flock");
         peer.put(vec![json!("k1")], json!({"v": 1}), Some(1_000))
             .expect("put");
         let bundle = peer.export_json(None, None, None);
@@ -936,7 +938,7 @@ mod tests {
         let room = RoomKey::meta();
         let dp_room = DataPlaneRoom::Meta;
 
-        let mut peer_a = Flock::create_v2_native("peer-a").expect("peer_a");
+        let mut peer_a = Flock::create(FormatConfig::v1(), "peer-a").expect("peer_a");
         peer_a
             .put(vec![json!("a1")], json!("one"), Some(1_000))
             .expect("put a1");
@@ -945,7 +947,7 @@ mod tests {
             .expect("put a2");
         let bundle_a = serde_json::to_value(peer_a.export_json(None, None, None)).expect("json");
 
-        let mut peer_b = Flock::create_v2_native("peer-b").expect("peer_b");
+        let mut peer_b = Flock::create(FormatConfig::v1(), "peer-b").expect("peer_b");
         peer_b
             .put(vec![json!("b1")], json!("three"), Some(2_000))
             .expect("put b1");

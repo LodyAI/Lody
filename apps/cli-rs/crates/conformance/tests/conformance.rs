@@ -854,7 +854,8 @@ mod e2ee_sorbet_ipc_conformance {
             .expect("set machine sharing head");
 
         // Seed Machine Flock with a valid Sorbet configId bound to this machine.
-        let mut seed_flock = flock::Flock::create_v2_native("seed").expect("flock");
+        let mut seed_flock =
+            flock::Flock::create(flock::FormatConfig::v1(), "seed").expect("flock");
         seed_flock
             .put(
                 vec![json!("agentConfig"), json!("cfg-conf-1")],
