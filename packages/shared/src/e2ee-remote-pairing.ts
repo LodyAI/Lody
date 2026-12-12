@@ -244,6 +244,9 @@ export const verifyRemoteMachineCommandV2 = (
     ) satisfies RemoteMachineCommandV2;
   });
 
+/** A command is signed to expire this long after the approving device creates it, so that
+ * device recovers the creation time from its own signed `expiresAt`. */
+export const REMOTE_MACHINE_OFFER_LIFETIME_MS = 30 * 60_000;
 const REPORTED_MAX_LENGTH = 64;
 /** C0, DEL and C1 controls: the relay drops them from what a machine reports. */
 const CONTROL_CHARACTERS = /[\u0000-\u001f\u007f-\u009f]/u;

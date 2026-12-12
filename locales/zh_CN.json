@@ -6985,6 +6985,8 @@
   "e2ee.remoteMachine.reportedUnverified": "以下信息由机器自行报告，未经验证，仅用于帮你认出自己的机器。",
   "e2ee.remoteMachine.hostname": "主机名",
   "e2ee.remoteMachine.operatingSystem": "操作系统",
+  "e2ee.remoteMachine.createdAgo": "命令创建于{{ago}}。",
+  "e2ee.remoteMachine.approveWarning": "只批准你刚刚亲自设置的机器。Lody 绝不会要求你把这条命令发给任何人。",
   "e2ee.remoteMachine.osProtection": "密钥由机器的系统安全存储保护。",
   "e2ee.remoteMachine.machine": "{{id}} 已连接",
   "e2ee.remoteMachine.error": "配对尚未完成。请检查连接后重试，已有授权会保留。",

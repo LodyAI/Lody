@@ -9,7 +9,8 @@ function runtime(
   protection: 'file' | 'os-keystore',
   location: RemoteMachineStatus['location'],
   status: 'pending' | 'claimed' | 'expired' = 'claimed',
-  reported: RemoteMachineStatus['reported'] = null
+  reported: RemoteMachineStatus['reported'] = null,
+  createdMinutesAgo = 2
 ): Pick<
   E2eeWorkspaceRuntime,
   | 'beginRemoteMachinePairing'
@@ -49,6 +50,7 @@ function runtime(
       // As long as a real offer, so the command's height cap shows.
       command: `lody machine pair --offer ${'c3ludGhldGljLWV4YW1wbGUt'.repeat(60)}`,
       payload: 'c3ludGhldGljLWV4YW1wbGUt'.repeat(60),
+      createdAt: Date.now() - createdMinutesAgo * 60_000,
     }),
     inspectRemoteMachinePairing: async () => view(),
     approveRemoteMachinePairing: async (_workspace, requested, displayed) => {
@@ -94,6 +96,19 @@ export const ReportedMachineDetails: Story = {
       { country: 'DE', region: 'Hesse', city: 'Frankfurt' },
       'claimed',
       { hostname: 'build-01', os: 'Ubuntu 24.04.1 LTS' }
+    ),
+  },
+  play: CompareFileProtectedMachine.play,
+};
+/** A command created long ago: the elapsed time and warning ask whether this machine is yours. */
+export const ClaimedLongAfterCreation: Story = {
+  args: {
+    runtime: runtime(
+      'os-keystore',
+      { country: 'NL', region: 'North Holland', city: 'Amsterdam' },
+      'claimed',
+      { hostname: 'unknown-vps', os: 'Debian GNU/Linux 12 (bookworm)' },
+      27
     ),
   },
   play: CompareFileProtectedMachine.play,

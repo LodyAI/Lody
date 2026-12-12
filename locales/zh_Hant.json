@@ -6988,6 +6988,8 @@
   "e2ee.remoteMachine.reportedUnverified": "以下資訊由機器自行回報，未經驗證，僅用於協助你認出自己的機器。",
   "e2ee.remoteMachine.hostname": "主機名稱",
   "e2ee.remoteMachine.operatingSystem": "作業系統",
+  "e2ee.remoteMachine.createdAgo": "指令建立於{{ago}}。",
+  "e2ee.remoteMachine.approveWarning": "只核准你剛剛親自設定的機器。Lody 絕不會要求你把這條指令傳給任何人。",
   "e2ee.remoteMachine.osProtection": "金鑰受到該機器作業系統金鑰儲存區的保護。",
   "e2ee.remoteMachine.machine": "{{id}} 已連線",
   "e2ee.remoteMachine.error": "配對無法完成。請檢查連線後再試一次。現有授權將會保留。",

@@ -153,7 +153,6 @@ describe('machine pair command', () => {
     ]);
     const text = output();
     expect(text).toContain('Account: alice@example.com (created this pairing command)');
-    // Terminal escapes in a name the command's creator chose are never printed.
     expect(text).toContain('Workspace: Acme[2K R&D');
     expect(text).not.toContain('\u001b');
     expect(text).toMatch(/reported by the Lody server/i);
