@@ -842,6 +842,26 @@ function formatCost(value: number, locale: string = usageIntlLocale()): string {
   return formatUsdAmount(value, locale);
 }
 
+function bucketMayLackPrice(
+  timeline: SettingsUsageTimelineData,
+  bucket: SettingsUsageTimelineData['buckets'][number]
+): boolean {
+  // Price coverage is reported for the range. Only suppress a zero in
+  // intervals containing usage of a model with a gap in that range.
+  const models = timeline.totals.unpricedModels;
+  if (bucket.costUSD !== 0 || !models?.length) return false;
+  return bucket.byModel.some((row) => row.tokens > 0 && models.includes(row.modelId));
+}
+
+function formatBucketValue(
+  timeline: SettingsUsageTimelineData,
+  bucket: SettingsUsageTimelineData['buckets'][number],
+  metric: UsageCalendarMetric
+) {
+  if (metric === 'tokens') return formatTokens(bucket.tokens);
+  return bucketMayLackPrice(timeline, bucket) ? '—' : formatCost(bucket.costUSD);
+}
+
 function formatMetric(
   value: number,
   metric: UsageCalendarMetric,
@@ -1125,7 +1145,7 @@ function UsageDayMatrix({
           const value = metric === 'tokens' ? bucket.tokens : bucket.costUSD;
           const intensity = intensityOf(value);
           const height = value > 0 && maxValue > 0 ? Math.max(7, (value / maxValue) * 100) : 0;
-          const label = `${formatUsageTimelineBucketInterval(timeline, bucket, formats.timeline)} · ${formatMetric(value, metric)}`;
+          const label = `${formatUsageTimelineBucketInterval(timeline, bucket, formats.timeline)} · ${formatBucketValue(timeline, bucket, metric)}`;
           const dayStartMs = Math.floor(bucket.bucketStartMs / DAY_MS) * DAY_MS;
           const selected = bucket.bucketStartMs === selectedCellMs;
           return (
@@ -1272,7 +1292,7 @@ function UsageWeekMatrix({
                     intensity > 0
                       ? WEEK_DOT_MIN_PX + (WEEK_DOT_MAX_PX - WEEK_DOT_MIN_PX) * intensity
                       : WEEK_DOT_MIN_PX - 1;
-                  const label = `${formatUsageTimelineBucketLabel(timeline, bucket, formats.timeline)} · ${formatMetric(value, metric)}`;
+                  const label = `${formatUsageTimelineBucketLabel(timeline, bucket, formats.timeline)} · ${formatBucketValue(timeline, bucket, metric)}`;
                   const selected = cellMs === selectedCellMs;
                   return (
                     <button
@@ -1599,7 +1619,7 @@ function UsageTokenRings({
 }: {
   segments: UsageRingSegment[];
   caption: string;
-  total: number;
+  total: number | null;
   totalLabel: string;
   metric: UsageCalendarMetric;
   reduced: boolean;
@@ -1660,7 +1680,9 @@ function UsageTokenRings({
         </svg>
         <div {...stylex.props(styles.ringCenter)}>
           <span {...stylex.props(styles.ringValue)}>
-            {metric === 'tokens' ? (
+            {total === null ? (
+              '—'
+            ) : metric === 'tokens' ? (
               <NumberFlow
                 value={total}
                 locales={locale}
@@ -1782,16 +1804,18 @@ function UsageRangePanel({
     return () => observer.disconnect();
   }, [measureAnchorX, onMoveDayAnchor, selectedDayMs]);
 
-  const selectedDayTotal = useMemo(() => {
+  const selectedDayUsage = useMemo(() => {
     if (selectedDayMs === null) return null;
     let total = 0;
+    let missingPrice = false;
     for (const bucket of timeline.buckets) {
       if (Math.floor(bucket.bucketStartMs / DAY_MS) * DAY_MS === selectedDayMs) {
         total += metric === 'tokens' ? bucket.tokens : bucket.costUSD;
+        if (metric === 'costUSD' && bucketMayLackPrice(timeline, bucket)) missingPrice = true;
       }
     }
-    return total;
-  }, [metric, selectedDayMs, timeline.buckets]);
+    return { total, missingPrice };
+  }, [metric, selectedDayMs, timeline]);
 
   return (
     <div ref={rootRef} {...stylex.props(styles.minWidthZero)}>
@@ -1799,7 +1823,9 @@ function UsageRangePanel({
         <p title={spanLabel} {...stylex.props(styles.rangeLabel)}>
           {spanLabel}
           <span {...stylex.props(styles.mutedHalf)}>
-            {` · ${t('workspace.usage.skyline.activeIntervals')} ${activeCount}/${values.length}`}
+            {metric === 'costUSD' && noCostEstimate(timeline.totals)
+              ? ` · ${t('workspace.usage.noEstimate')}`
+              : ` · ${t('workspace.usage.skyline.activeIntervals')} ${activeCount}/${values.length}`}
           </span>
         </p>
         <div {...stylex.props(styles.peakLine)}>
@@ -1866,14 +1892,14 @@ function UsageRangePanel({
           trade places without resizing the panel. */}
       <div {...stylex.props(styles.rangeReadout)}>
         <p {...stylex.props(styles.readout)} aria-live="polite">
-          {selectedDayMs !== null && selectedDayTotal !== null ? (
+          {selectedDayMs !== null && selectedDayUsage !== null ? (
             <>
               {`${formats.day.format(selectedDayMs)} · UTC`}
-              {selectedDayTotal > 0
-                ? ` · ${formatMetric(selectedDayTotal, metric)}${
+              {selectedDayUsage.total > 0
+                ? ` · ${formatMetric(selectedDayUsage.total, metric)}${
                     metric === 'tokens' ? ` ${t('workspace.usage.tokens')}` : ''
                   }`
-                : ` · ${t('workspace.usage.skyline.noUsage')}`}
+                : ` · ${t(selectedDayUsage.missingPrice ? 'workspace.usage.noEstimate' : 'workspace.usage.skyline.noUsage')}`}
             </>
           ) : (
             <span {...stylex.props(styles.clickHint)}>
@@ -2601,6 +2627,13 @@ function UsageTimelineSummary({
   metric: UsageCalendarMetric;
 }) {
   const { t } = useTranslation();
+  if (metric === 'costUSD' && noCostEstimate(timeline.totals)) {
+    return (
+      <dl {...stylex.props(styles.summaryStats)}>
+        <SummaryStat label={t('workspace.usage.noEstimate')} value="—" />
+      </dl>
+    );
+  }
   const values = timeline.buckets.map((bucket) =>
     metric === 'tokens' ? bucket.tokens : bucket.costUSD
   );
@@ -2624,7 +2657,11 @@ function UsageTimelineSummary({
   return (
     <dl {...stylex.props(styles.summaryStats)}>
       <SummaryStat
-        label={t('workspace.usage.skyline.total')}
+        label={t(
+          metric === 'costUSD' && timeline.totals.unpricedModels?.length
+            ? 'workspace.usage.partialCost'
+            : 'workspace.usage.skyline.total'
+        )}
         value={formatMetric(
           metric === 'tokens' ? timeline.totals.tokens : timeline.totals.costUSD,
           metric
@@ -2901,7 +2938,7 @@ export function UsageCalendarVisualization({
             onChange={setMetric}
             options={[
               { value: 'tokens', label: t('workspace.usage.tokens') },
-              { value: 'costUSD', label: costLabel },
+              { value: 'costUSD', label: t('workspace.usage.cost') },
             ]}
           />
         </div>
@@ -2939,7 +2976,9 @@ export function UsageCalendarVisualization({
                   total={
                     metric === 'tokens'
                       ? hourlyTimeline.totals.tokens
-                      : hourlyTimeline.totals.costUSD
+                      : noCostEstimate(hourlyTimeline.totals)
+                        ? null
+                        : hourlyTimeline.totals.costUSD
                   }
                   totalLabel={metric === 'tokens' ? t('workspace.usage.tokens') : costLabel}
                   metric={metric}

@@ -287,6 +287,30 @@ describe('usage day selection across ranges', () => {
     expect(container.querySelector('output')!.textContent).toBe('closed');
   }
 
+  it.each(['day', 'week'] as const)(
+    'does not report zero cost for unpriced %s usage in the chart or range summary',
+    async (range) => {
+      const data = timeline(range);
+      data.totals.unpricedModels = ['synthetic-model'];
+      await show(data);
+      const controls = container.querySelectorAll<HTMLButtonElement>('[role="tab"]');
+      await act(async () => controls[1]!.click());
+      const chart = container.querySelector('[data-usage-view-frame]')!;
+      expect(chart.textContent).toContain('—workspace.usage.noEstimate');
+      expect(container.querySelector('dl')!.textContent).not.toContain('$0');
+      expect(
+        [...chart.querySelectorAll('[role="gridcell"]')].at(-1)?.getAttribute('aria-label')
+      ).toContain('—');
+      expect(controls[1]!.textContent).toBe('workspace.usage.cost');
+
+      await show({ ...data, totals: { ...data.totals, unpricedModels: [] } });
+      expect(chart.textContent).toContain('$0.00workspace.usage.cost');
+      expect(container.querySelector('dl')!.textContent).toContain('$0.00');
+      await show({ ...data, totals: { ...data.totals, costUSD: 2 } });
+      expect(chart.textContent).toContain('$2.00workspace.usage.partialCost');
+    }
+  );
+
   it.each([
     ['week', 'day'],
     ['day', 'week'],
