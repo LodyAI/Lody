@@ -136,7 +136,11 @@ pub(crate) async fn build_loro_prompt_blocks(
     let machine_owner = machine_owner_user_id.map(ToOwned::to_owned);
 
     tokio::task::spawn_blocking(move || -> PortResult<Vec<AcpPromptBlock>> {
+        // The default ACP prompt puts local attachments before other images
+        // and combines the authored text into one trailing block.
         let mut out = Vec::new();
+        let mut images = Vec::new();
+        let mut text_parts = Vec::new();
         for block in raw_blocks {
             let kind = block.get("type").and_then(Value::as_str).unwrap_or("");
             match kind {
@@ -144,9 +148,7 @@ pub(crate) async fn build_loro_prompt_blocks(
                     if let Some(text) = block.get("text").and_then(Value::as_str)
                         && !text.trim().is_empty()
                     {
-                        out.push(AcpPromptBlock::Text {
-                            text: text.to_string(),
-                        });
+                        text_parts.push(text.trim().to_owned());
                     }
                 }
                 "image" => {
@@ -161,7 +163,7 @@ pub(crate) async fn build_loro_prompt_blocks(
                         .and_then(Value::as_str)
                         .filter(|s| !s.trim().is_empty())
                     {
-                        out.push(AcpPromptBlock::Image {
+                        images.push(AcpPromptBlock::Image {
                             data: inline_data.to_string(),
                             mime_type,
                         });
@@ -197,7 +199,7 @@ pub(crate) async fn build_loro_prompt_blocks(
                             && let Ok(bytes) = std::fs::read(&path)
                             && !bytes.is_empty()
                         {
-                            out.push(AcpPromptBlock::Image {
+                            images.push(AcpPromptBlock::Image {
                                 data: STANDARD.encode(&bytes),
                                 mime_type,
                             });
@@ -218,6 +220,12 @@ pub(crate) async fn build_loro_prompt_blocks(
                 }
                 _ => {}
             }
+        }
+        out.extend(images);
+        if !text_parts.is_empty() {
+            out.push(AcpPromptBlock::Text {
+                text: text_parts.join("\n\n"),
+            });
         }
         if out.is_empty() {
             out.push(AcpPromptBlock::Text {
@@ -282,7 +290,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn prepared_attachment_emits_percent_encoded_resource_link_in_order() {
+    async fn prepared_attachment_precedes_text_and_links_the_staged_bytes() {
         let tmp = tempfile::tempdir().unwrap();
         let store = make_store(&tmp.path().join("data"), "m-1");
         let ws = WorkspaceId("ws-1".to_string());
@@ -325,12 +333,12 @@ mod tests {
 
         assert_eq!(blocks.len(), 2);
         assert_eq!(
-            blocks[0],
+            blocks[1],
             AcpPromptBlock::Text {
                 text: "check attachment".to_string(),
             }
         );
-        match &blocks[1] {
+        match &blocks[0] {
             AcpPromptBlock::ResourceLink {
                 uri,
                 name,
@@ -345,6 +353,7 @@ mod tests {
                     parsed.to_file_path().unwrap(),
                     fs::canonicalize(&prepared.path).unwrap()
                 );
+                assert_eq!(fs::read(parsed.to_file_path().unwrap()).unwrap(), content);
                 assert_eq!(name, "notes #1 文.txt");
                 assert_eq!(mime_type.as_deref(), Some("text/plain"));
                 assert_eq!(*size, Some(content.len() as u64));
@@ -396,6 +405,14 @@ mod tests {
             Some("u-owner"),
             "fallback",
             vec![
+                json!({ "type": "text", "text": " First " }),
+                json!({
+                    "type": "image",
+                    "imageId": prepared_img.image_id,
+                    "localImageId": prepared_img.local_image_id,
+                    "machineId": prepared_img.machine_id,
+                    "mimeType": "image/png"
+                }),
                 json!({
                     "type": "local_attachment",
                     "machineId": "m-1",
@@ -404,13 +421,6 @@ mod tests {
                     "fileName": "shot #1.png",
                     "mimeType": "image/png",
                     "sizeBytes": 7
-                }),
-                json!({
-                    "type": "image",
-                    "imageId": prepared_img.image_id,
-                    "localImageId": prepared_img.local_image_id,
-                    "machineId": prepared_img.machine_id,
-                    "mimeType": "image/png"
                 }),
                 json!({ "type": "text", "text": "compare both" }),
             ],
@@ -457,7 +467,7 @@ mod tests {
         assert_eq!(
             blocks[3],
             AcpPromptBlock::Text {
-                text: "compare both".to_string(),
+                text: "First\n\ncompare both".to_string(),
             }
         );
 
