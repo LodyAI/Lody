@@ -1,6 +1,16 @@
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  utimesSync,
+  writeFileSync
+} from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -27,6 +37,14 @@ function writeFixtureFile(filePath, content = '') {
   mkdirSync(dirname(filePath), { recursive: true })
   writeFileSync(filePath, content, 'utf8')
   return filePath
+}
+
+async function waitUntil(predicate, label = 'condition') {
+  for (let i = 0; i < 200; i += 1) {
+    if (predicate()) return
+    await new Promise((resolve) => setImmediate(resolve))
+  }
+  throw new Error(`Timed out waiting for ${label}`)
 }
 
 function createCliFixtureWorkspace(t) {
@@ -57,15 +75,32 @@ function createCliFixtureWorkspace(t) {
   }
 }
 
-async function loadCliServiceModule({ env = {}, resourcesPath = '', appPath = '', dataDir = '' }) {
+async function loadCliServiceModule({
+  env = {},
+  resourcesPath = '',
+  appPath = '',
+  dataDir = '',
+  startProcessLegacy: customStartProcessLegacy,
+  probeRuntimeState,
+  logs
+} = {}) {
   const source = await readFile(new URL('./cli-service.ts', import.meta.url), 'utf8')
   const exports = {}
   const spawned = []
-  const noopLog = {
-    debug() {},
-    info() {},
-    warn() {},
-    error() {}
+  const capturedLogs = logs ?? []
+  const captureLog = {
+    debug(scope, message) {
+      capturedLogs.push({ level: 'debug', scope, message })
+    },
+    info(scope, message) {
+      capturedLogs.push({ level: 'info', scope, message })
+    },
+    warn(scope, message) {
+      capturedLogs.push({ level: 'warn', scope, message })
+    },
+    error(scope, message) {
+      capturedLogs.push({ level: 'error', scope, message })
+    }
   }
 
   const syntheticProcess = {
@@ -97,14 +132,31 @@ async function loadCliServiceModule({ env = {}, resourcesPath = '', appPath = ''
     },
     '@lody/shared/node/local-cli-host-lease': localCliHostLease,
     '@lody/shared/node/local-cli-supervisor': localCliSupervisor,
-    '@lody/shared/node/local-cli-worker-lease': localCliWorkerLease,
-    '@lody/shared/node/local-ipc': localIpc,
+    '@lody/shared/node/local-cli-worker-lease': {
+      ...localCliWorkerLease,
+      isLocalCliWorkerAlive: async () => false
+    },
+    '@lody/shared/node/local-ipc': {
+      ...localIpc,
+      makeLocalProbeClientAuto: (opts) =>
+        probeRuntimeState
+          ? {
+              state: ({ timeoutMs }) =>
+                effectMod.Effect.tryPromise(() => probeRuntimeState({ timeoutMs })),
+              health: ({ timeoutMs }) =>
+                effectMod.Effect.tryPromise(() => probeRuntimeState({ timeoutMs }))
+            }
+          : localIpc.makeLocalProbeClientAuto(opts)
+    },
     '@lody/shared/node/local-project-control': localProjectControl,
     '@lody/shared/node/local-session-control': localSessionControl,
     '@lody/shared/node/process': {
       signalChildTreeNowLegacy() {},
       startProcessLegacy(spec) {
         spawned.push(spec)
+        if (customStartProcessLegacy) {
+          return customStartProcessLegacy(spec)
+        }
         const child = new EventEmitter()
         child.pid = 4242
         child.stdout = new EventEmitter()
@@ -135,7 +187,7 @@ async function loadCliServiceModule({ env = {}, resourcesPath = '', appPath = ''
       mainPlatformKind: 'local'
     },
     '../desktop-log': {
-      getDesktopLog: () => noopLog
+      getDesktopLog: () => captureLog
     },
     '../native-engine-switch': {
       nativeEngineDaemonEnv: () => ({})
@@ -145,6 +197,8 @@ async function loadCliServiceModule({ env = {}, resourcesPath = '', appPath = ''
     },
     '../desktop-log-core': {
       createCliProbeTrace: () => ({
+        failure() {},
+        success() {},
         recordSupervisorState() {},
         recordControlProbe() {},
         recordLifecycleEvent() {}
@@ -188,6 +242,7 @@ async function loadCliServiceModule({ env = {}, resourcesPath = '', appPath = ''
       URL,
       console: { log() {}, info() {}, warn() {}, error() {} },
       Date,
+      performance,
       Promise,
       setTimeout,
       clearTimeout,
@@ -197,7 +252,7 @@ async function loadCliServiceModule({ env = {}, resourcesPath = '', appPath = ''
     }
   )
 
-  return { module: exports, spawned, syntheticProcess }
+  return { module: exports, spawned, syntheticProcess, logs: capturedLogs }
 }
 
 void test('default environment never selects bundled Rust CLI even when Rust binaries exist', async (t) => {
@@ -397,5 +452,616 @@ void test('LODY_CLI_RUNTIME=rust falls back to Node CLI when no Rust binary exis
       })
     },
     { kind: 'node', entryPath: fixture.nodePackagedEntry }
+  )
+})
+
+void test('first Rust daemon cutover backs up shared SQLite databases and retains at most 3 snapshots', async (t) => {
+  const fixture = createCliFixtureWorkspace(t)
+  writeFixtureFile(fixture.nodeDistEntry, '// node cli\n')
+  writeFixtureFile(fixture.rustPackagedBin, 'rust-v1')
+
+  const opsDb = writeFixtureFile(
+    join(fixture.dataDir, 'orchestration', 'machine-abc', 'operations.sqlite3'),
+    'ops-bytes'
+  )
+  const opsWal = writeFixtureFile(`${opsDb}-wal`, 'ops-wal-bytes')
+  const schedulesDb = writeFixtureFile(join(fixture.dataDir, 'schedules.sqlite'), 'schedules-bytes')
+  const pollerDb = writeFixtureFile(
+    join(fixture.dataDir, 'pr-poller-state.sqlite3'),
+    'poller-bytes'
+  )
+
+  let nowMs = Date.UTC(2026, 11, 12, 0, 0, 0)
+  const logs = []
+  const { module, spawned } = await loadCliServiceModule({
+    env: { LODY_CLI_RUNTIME: 'rust' },
+    resourcesPath: fixture.resourcesPath,
+    appPath: fixture.appPath,
+    dataDir: fixture.dataDir,
+    logs
+  })
+
+  const service = new module.CliService({
+    dataDir: fixture.dataDir,
+    now: () => nowMs
+  })
+  await service.run(['start'], { preResolvedShellEnv: {}, preResolvedProxyEnv: {} })
+  assert.equal(spawned.length, 1)
+  assert.equal(spawned[0].command, fixture.rustPackagedBin)
+
+  const backupsDir = join(fixture.dataDir, 'repair-backups')
+  const firstSnapshots = readdirSync(backupsDir).filter((name) =>
+    name.startsWith('rust-cli-pre-cutover-')
+  )
+  assert.equal(firstSnapshots.length, 1)
+  const snapshot1Dir = join(backupsDir, firstSnapshots[0])
+  assert.equal(
+    readFileSync(join(snapshot1Dir, 'orchestration', 'machine-abc', 'operations.sqlite3'), 'utf8'),
+    'ops-bytes'
+  )
+  assert.equal(
+    readFileSync(
+      join(snapshot1Dir, 'orchestration', 'machine-abc', 'operations.sqlite3-wal'),
+      'utf8'
+    ),
+    'ops-wal-bytes'
+  )
+  assert.equal(readFileSync(join(snapshot1Dir, 'schedules.sqlite'), 'utf8'), 'schedules-bytes')
+  assert.equal(readFileSync(join(snapshot1Dir, 'pr-poller-state.sqlite3'), 'utf8'), 'poller-bytes')
+
+  if (process.platform !== 'win32') {
+    assert.equal(statSync(backupsDir).mode & 0o777, 0o700)
+    assert.equal(statSync(snapshot1Dir).mode & 0o777, 0o700)
+    assert.equal(statSync(join(snapshot1Dir, 'schedules.sqlite')).mode & 0o777, 0o600)
+  }
+
+  nowMs += 10_000
+  await service.run(['start'], { preResolvedShellEnv: {}, preResolvedProxyEnv: {} })
+  assert.equal(
+    readdirSync(backupsDir).filter((name) => name.startsWith('rust-cli-pre-cutover-')).length,
+    1
+  )
+
+  const skippedResult = module.backupSqliteBeforeRustCutover({
+    dataDir: fixture.dataDir,
+    now: () => nowMs
+  })
+  assert.equal(skippedResult.status, 'skipped_recent')
+
+  for (let i = 0; i < 3; i += 1) {
+    nowMs += 10 * 60_000
+    writeFileSync(schedulesDb, `schedules-v${i + 2}`, 'utf8')
+    const res = module.backupSqliteBeforeRustCutover({
+      dataDir: fixture.dataDir,
+      now: () => nowMs
+    })
+    assert.equal(res.status, 'created')
+  }
+
+  const retained = readdirSync(backupsDir)
+    .filter((name) => name.startsWith('rust-cli-pre-cutover-'))
+    .sort()
+  assert.equal(retained.length, 3)
+  assert.equal(retained.includes(firstSnapshots[0]), false)
+  assert.equal(
+    readFileSync(join(backupsDir, retained[2], 'schedules.sqlite'), 'utf8'),
+    'schedules-v4'
+  )
+
+  rmSync(backupsDir, { recursive: true, force: true })
+  writeFixtureFile(backupsDir, 'blocked-not-a-directory')
+  const serviceWithBrokenBackup = new module.CliService({
+    dataDir: fixture.dataDir,
+    now: () => nowMs + 10 * 60_000
+  })
+  await serviceWithBrokenBackup.run(['start'], { preResolvedShellEnv: {}, preResolvedProxyEnv: {} })
+  assert.equal(spawned.length, 3)
+  assert.equal(
+    logs.some((entry) => entry.level === 'warn' && entry.scope === 'cli-backup'),
+    true
+  )
+  assert.ok(existsSync(opsWal))
+})
+
+void test('3 crashes within 60s trip crash guard and fall back to Node CLI via CliSupervisor', async (t) => {
+  const fixture = createCliFixtureWorkspace(t)
+  writeFixtureFile(fixture.nodeDistEntry, '// node cli\n')
+  writeFixtureFile(fixture.rustPackagedBin, 'rust-crashy-v1')
+
+  let nowMs = Date.UTC(2026, 11, 12, 1, 0, 0)
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: nowMs })
+  t.after(() => t.mock.timers.reset())
+  const logs = []
+  let nextPid = 5000
+  let runtimeReady = false
+
+  const { module, spawned } = await loadCliServiceModule({
+    env: { LODY_CLI_RUNTIME: 'rust' },
+    resourcesPath: fixture.resourcesPath,
+    appPath: fixture.appPath,
+    dataDir: fixture.dataDir,
+    logs,
+    probeRuntimeState: async () => {
+      if (!runtimeReady) return null
+      return {
+        schemaVersion: 1,
+        phase: 'running',
+        startupStage: 'ready',
+        pid: nextPid - 1,
+        updatedAtMs: nowMs,
+        issues: []
+      }
+    },
+    startProcessLegacy: (spec) => {
+      const pid = nextPid++
+      const child = new EventEmitter()
+      child.pid = pid
+      child.exitCode = null
+      child.signalCode = null
+      child.connected = true
+      child.stdout = new EventEmitter()
+      child.stderr = new EventEmitter()
+      const isRust = spec.command === fixture.rustPackagedBin
+      let resolveResult
+      const result = new Promise((resolve) => {
+        resolveResult = resolve
+      })
+      const finishClean = () => {
+        if (child.exitCode !== null) return
+        child.exitCode = 0
+        child.connected = false
+        child.emit('exit', 0, null)
+        child.emit('close', 0, null)
+        resolveResult({
+          code: 0,
+          signal: null,
+          terminationKind: 'exit',
+          stdout: '',
+          stderr: ''
+        })
+      }
+      child.send = (_message, callback) => {
+        callback?.(null)
+        queueMicrotask(finishClean)
+        return true
+      }
+
+      if (isRust) {
+        queueMicrotask(() => {
+          child.exitCode = 1
+          child.connected = false
+          child.emit('exit', 1, null)
+          child.emit('close', 1, null)
+          resolveResult({
+            code: 1,
+            signal: null,
+            terminationKind: 'exit',
+            stdout: '',
+            stderr: 'panic: simulated rust startup crash'
+          })
+        })
+      } else {
+        runtimeReady = true
+      }
+
+      return {
+        child,
+        result,
+        terminate: async () => {
+          finishClean()
+        }
+      }
+    }
+  })
+
+  const service = new module.CliService({
+    dataDir: fixture.dataDir,
+    now: () => nowMs,
+    executionHost: {
+      instanceId: 'test-host',
+      ownership: {
+        acquire: async () => ({ status: 'acquired' }),
+        inspect: async () => null,
+        release: async () => {}
+      }
+    }
+  })
+
+  service.autoStart(undefined)
+  await waitUntil(
+    () =>
+      spawned.length === 1 &&
+      module.readRustCliCrashGuardState(fixture.dataDir).crashTimestampsMs.length === 1,
+    '1st rust crash recorded'
+  )
+  assert.equal(spawned[0].command, fixture.rustPackagedBin)
+  assert.equal(module.readRustCliCrashGuardState(fixture.dataDir).trippedAtMs, null)
+
+  nowMs += 1_000
+  t.mock.timers.tick(1_000)
+  await waitUntil(
+    () =>
+      spawned.length === 2 &&
+      module.readRustCliCrashGuardState(fixture.dataDir).crashTimestampsMs.length === 2,
+    '2nd rust crash recorded'
+  )
+  assert.equal(spawned[1].command, fixture.rustPackagedBin)
+  assert.equal(module.readRustCliCrashGuardState(fixture.dataDir).trippedAtMs, null)
+
+  nowMs += 2_000
+  t.mock.timers.tick(2_000)
+  await waitUntil(
+    () =>
+      spawned.length === 3 &&
+      module.readRustCliCrashGuardState(fixture.dataDir).trippedAtMs !== null,
+    '3rd rust crash trips circuit breaker'
+  )
+  assert.equal(spawned[2].command, fixture.rustPackagedBin)
+  const trippedState = module.readRustCliCrashGuardState(fixture.dataDir)
+  assert.notEqual(trippedState.trippedAtMs, null)
+  assert.equal(trippedState.crashTimestampsMs.length, 3)
+  assert.equal(
+    logs.some((entry) => entry.level === 'warn' && entry.scope === 'cli-crash-guard'),
+    true
+  )
+
+  nowMs += 4_000
+  t.mock.timers.tick(4_000)
+  await waitUntil(() => spawned.length === 4, '4th launch falls back to Node CLI')
+  assert.equal(spawned[3].command, process.execPath)
+  assert.deepEqual([...spawned[3].args.slice(-2)], [fixture.nodeDistEntry, 'start'])
+  assert.equal(spawned[3].options.env.ELECTRON_RUN_AS_NODE, '1')
+
+  t.mock.timers.reset()
+  await service.shutdownForQuit(0)
+})
+
+void test('crashes outside 60s sliding window do not trip guard, and healthy run clears crash count', async (t) => {
+  const fixture = createCliFixtureWorkspace(t)
+  writeFixtureFile(fixture.nodeDistEntry, '// node cli\n')
+  writeFixtureFile(fixture.rustPackagedBin, 'rust-v1')
+
+  let nowMs = Date.UTC(2026, 11, 12, 2, 0, 0)
+  const { module } = await loadCliServiceModule({
+    env: { LODY_CLI_RUNTIME: 'rust' },
+    resourcesPath: fixture.resourcesPath,
+    appPath: fixture.appPath,
+    dataDir: fixture.dataDir
+  })
+
+  module.recordRustCliCrashFailure({
+    binaryPath: fixture.rustPackagedBin,
+    dataDir: fixture.dataDir,
+    reason: 'crash-1',
+    now: () => nowMs
+  })
+  nowMs += 10_000
+  module.recordRustCliCrashFailure({
+    binaryPath: fixture.rustPackagedBin,
+    dataDir: fixture.dataDir,
+    reason: 'crash-2',
+    now: () => nowMs
+  })
+
+  nowMs += 55_000
+  const afterWindow = module.recordRustCliCrashFailure({
+    binaryPath: fixture.rustPackagedBin,
+    dataDir: fixture.dataDir,
+    reason: 'crash-3-after-window',
+    now: () => nowMs
+  })
+  assert.equal(afterWindow.trippedAtMs, null)
+  assert.equal(afterWindow.crashTimestampsMs.length, 2)
+  assert.deepEqual(
+    {
+      ...module.resolveBundledCliTarget({
+        env: { LODY_CLI_RUNTIME: 'rust' },
+        resourcesPath: fixture.resourcesPath,
+        appPath: fixture.appPath,
+        dataDir: fixture.dataDir,
+        now: () => nowMs
+      })
+    },
+    { kind: 'rust', binaryPath: fixture.rustPackagedBin }
+  )
+
+  const cleared = module.recordRustCliHealthyRun({
+    binaryPath: fixture.rustPackagedBin,
+    dataDir: fixture.dataDir,
+    now: () => nowMs + 5_000
+  })
+  assert.equal(cleared.trippedAtMs, null)
+  assert.deepEqual([...cleared.crashTimestampsMs], [])
+
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: nowMs })
+  t.after(() => t.mock.timers.reset())
+  module.recordRustCliCrashFailure({
+    binaryPath: fixture.rustPackagedBin,
+    dataDir: fixture.dataDir,
+    reason: 'pre-healthy-crash',
+    now: () => nowMs
+  })
+  assert.equal(module.readRustCliCrashGuardState(fixture.dataDir).crashTimestampsMs.length, 1)
+
+  let activeChild
+  let resolveRunResult
+  const { module: timerModule } = await loadCliServiceModule({
+    env: { LODY_CLI_RUNTIME: 'rust' },
+    resourcesPath: fixture.resourcesPath,
+    appPath: fixture.appPath,
+    dataDir: fixture.dataDir,
+    startProcessLegacy: () => {
+      activeChild = new EventEmitter()
+      activeChild.pid = 7777
+      activeChild.exitCode = null
+      activeChild.stdout = new EventEmitter()
+      activeChild.stderr = new EventEmitter()
+      return {
+        child: activeChild,
+        result: new Promise((resolve) => {
+          resolveRunResult = resolve
+        }),
+        terminate: async () => {}
+      }
+    }
+  })
+
+  const service = new timerModule.CliService({
+    dataDir: fixture.dataDir,
+    now: () => nowMs
+  })
+  const runPromise = service.run(['start'], { preResolvedShellEnv: {}, preResolvedProxyEnv: {} })
+  await waitUntil(() => Boolean(activeChild), 'rust start process spawn')
+
+  nowMs += 15_000
+  t.mock.timers.tick(15_000)
+  assert.deepEqual(
+    [...timerModule.readRustCliCrashGuardState(fixture.dataDir).crashTimestampsMs],
+    []
+  )
+
+  activeChild.exitCode = 0
+  activeChild.emit('close', 0, null)
+  resolveRunResult({
+    code: 0,
+    signal: null,
+    terminationKind: 'exit',
+    stdout: '',
+    stderr: ''
+  })
+  await runPromise
+  t.mock.timers.reset()
+
+  timerModule.recordRustCliCrashFailure({
+    binaryPath: fixture.rustPackagedBin,
+    dataDir: fixture.dataDir,
+    reason: 'pre-ready-crash',
+    now: () => nowMs
+  })
+  assert.equal(timerModule.readRustCliCrashGuardState(fixture.dataDir).crashTimestampsMs.length, 1)
+
+  let readyChild
+  let resolveReadyRun
+  let readyProbeEnabled = false
+  const { module: readyModule } = await loadCliServiceModule({
+    env: { LODY_CLI_RUNTIME: 'rust' },
+    resourcesPath: fixture.resourcesPath,
+    appPath: fixture.appPath,
+    dataDir: fixture.dataDir,
+    probeRuntimeState: async () =>
+      readyProbeEnabled
+        ? {
+            schemaVersion: 1,
+            phase: 'running',
+            startupStage: 'ready',
+            pid: readyChild.pid,
+            updatedAtMs: nowMs,
+            issues: []
+          }
+        : null,
+    startProcessLegacy: () => {
+      readyChild = new EventEmitter()
+      readyChild.pid = 8888
+      readyChild.exitCode = null
+      readyChild.signalCode = null
+      readyChild.connected = true
+      readyChild.stdout = new EventEmitter()
+      readyChild.stderr = new EventEmitter()
+      const finish = () => {
+        if (readyChild.exitCode !== null) return
+        readyChild.exitCode = 0
+        readyChild.connected = false
+        readyChild.emit('exit', 0, null)
+        readyChild.emit('close', 0, null)
+        resolveReadyRun({
+          code: 0,
+          signal: null,
+          terminationKind: 'exit',
+          stdout: '',
+          stderr: ''
+        })
+      }
+      readyChild.send = (_msg, cb) => {
+        cb?.(null)
+        queueMicrotask(finish)
+        return true
+      }
+      readyProbeEnabled = true
+      return {
+        child: readyChild,
+        result: new Promise((resolve) => {
+          resolveReadyRun = resolve
+        }),
+        terminate: async () => finish()
+      }
+    }
+  })
+
+  const readyService = new readyModule.CliService({
+    dataDir: fixture.dataDir,
+    now: () => nowMs,
+    executionHost: {
+      instanceId: 'test-host-ready',
+      ownership: {
+        acquire: async () => ({ status: 'acquired' }),
+        inspect: async () => null,
+        release: async () => {}
+      }
+    }
+  })
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: nowMs })
+  readyService.autoStart(undefined)
+  await waitUntil(() => Boolean(readyChild), 'rust child spawned for ready probe')
+  t.mock.timers.tick(75)
+  await waitUntil(
+    () => readyModule.readRustCliCrashGuardState(fixture.dataDir).crashTimestampsMs.length === 0,
+    'runtime ready probe clears crash streak'
+  )
+  t.mock.timers.reset()
+  await readyService.shutdownForQuit(0)
+
+  for (let i = 0; i < 3; i += 1) {
+    nowMs += 1_000
+    timerModule.recordRustCliCrashFailure({
+      binaryPath: fixture.rustPackagedBin,
+      dataDir: fixture.dataDir,
+      reason: `manual-reset-${i + 1}`,
+      now: () => nowMs
+    })
+  }
+  assert.notEqual(timerModule.readRustCliCrashGuardState(fixture.dataDir).trippedAtMs, null)
+  timerModule.resetRustCliCrashGuard({ dataDir: fixture.dataDir })
+  assert.equal(timerModule.readRustCliCrashGuardState(fixture.dataDir).trippedAtMs, null)
+})
+
+void test('tripped crash guard persists across processes and auto-resets on binary upgrade, mtime change, or reset env', async (t) => {
+  const fixture = createCliFixtureWorkspace(t)
+  writeFixtureFile(fixture.nodeDistEntry, '// node cli\n')
+  writeFixtureFile(fixture.rustPackagedBin, 'rust-v1')
+
+  let nowMs = Date.UTC(2026, 11, 12, 3, 0, 0)
+  const firstProc = await loadCliServiceModule({
+    env: { LODY_CLI_RUNTIME: 'rust' },
+    resourcesPath: fixture.resourcesPath,
+    appPath: fixture.appPath,
+    dataDir: fixture.dataDir
+  })
+
+  for (let i = 0; i < 3; i += 1) {
+    nowMs += 1_000
+    firstProc.module.recordRustCliCrashFailure({
+      binaryPath: fixture.rustPackagedBin,
+      dataDir: fixture.dataDir,
+      reason: `crash-${i + 1}`,
+      now: () => nowMs
+    })
+  }
+
+  const guardPath = join(fixture.dataDir, 'rust-cli-crash-guard.json')
+  assert.equal(existsSync(guardPath), true)
+  if (process.platform !== 'win32') {
+    assert.equal(statSync(guardPath).mode & 0o777, 0o600)
+  }
+
+  const secondProc = await loadCliServiceModule({
+    env: { LODY_CLI_RUNTIME: 'rust' },
+    resourcesPath: fixture.resourcesPath,
+    appPath: fixture.appPath,
+    dataDir: fixture.dataDir
+  })
+  assert.deepEqual(
+    {
+      ...secondProc.module.resolveBundledCliTarget({
+        env: { LODY_CLI_RUNTIME: 'rust' },
+        resourcesPath: fixture.resourcesPath,
+        appPath: fixture.appPath,
+        dataDir: fixture.dataDir
+      })
+    },
+    { kind: 'node', entryPath: fixture.nodeDistEntry }
+  )
+
+  assert.deepEqual(
+    {
+      ...secondProc.module.resolveBundledCliTarget({
+        env: { LODY_CLI_RUNTIME: 'rust', LODY_RUST_CLI_CRASH_GUARD_RESET: '1' },
+        resourcesPath: fixture.resourcesPath,
+        appPath: fixture.appPath,
+        dataDir: fixture.dataDir
+      })
+    },
+    { kind: 'rust', binaryPath: fixture.rustPackagedBin }
+  )
+  assert.equal(secondProc.module.readRustCliCrashGuardState(fixture.dataDir).trippedAtMs, null)
+
+  for (let i = 0; i < 3; i += 1) {
+    nowMs += 1_000
+    secondProc.module.recordRustCliCrashFailure({
+      binaryPath: fixture.rustPackagedBin,
+      dataDir: fixture.dataDir,
+      reason: `re-crash-${i + 1}`,
+      now: () => nowMs
+    })
+  }
+  assert.equal(
+    secondProc.module.resolveBundledCliTarget({
+      env: { LODY_CLI_RUNTIME: 'rust', LODY_RUST_CLI_CRASH_GUARD_RESET: '1' },
+      resourcesPath: fixture.resourcesPath,
+      appPath: fixture.appPath,
+      dataDir: fixture.dataDir
+    })?.kind,
+    'node'
+  )
+
+  writeFileSync(fixture.rustPackagedBin, 'rust-v2-fixed', 'utf8')
+  const thirdProc = await loadCliServiceModule({
+    env: { LODY_CLI_RUNTIME: 'rust' },
+    resourcesPath: fixture.resourcesPath,
+    appPath: fixture.appPath,
+    dataDir: fixture.dataDir
+  })
+  assert.deepEqual(
+    {
+      ...thirdProc.module.resolveBundledCliTarget({
+        env: { LODY_CLI_RUNTIME: 'rust' },
+        resourcesPath: fixture.resourcesPath,
+        appPath: fixture.appPath,
+        dataDir: fixture.dataDir
+      })
+    },
+    { kind: 'rust', binaryPath: fixture.rustPackagedBin }
+  )
+  assert.equal(thirdProc.module.readRustCliCrashGuardState(fixture.dataDir).trippedAtMs, null)
+
+  for (let i = 0; i < 3; i += 1) {
+    nowMs += 1_000
+    thirdProc.module.recordRustCliCrashFailure({
+      binaryPath: fixture.rustPackagedBin,
+      dataDir: fixture.dataDir,
+      reason: `mtime-crash-${i + 1}`,
+      now: () => nowMs
+    })
+  }
+  assert.equal(
+    thirdProc.module.resolveBundledCliTarget({
+      env: { LODY_CLI_RUNTIME: 'rust' },
+      resourcesPath: fixture.resourcesPath,
+      appPath: fixture.appPath,
+      dataDir: fixture.dataDir
+    })?.kind,
+    'node'
+  )
+  const newMtime = new Date(Date.now() + 10_000)
+  utimesSync(fixture.rustPackagedBin, newMtime, newMtime)
+  assert.deepEqual(
+    {
+      ...thirdProc.module.resolveBundledCliTarget({
+        env: { LODY_CLI_RUNTIME: 'rust' },
+        resourcesPath: fixture.resourcesPath,
+        appPath: fixture.appPath,
+        dataDir: fixture.dataDir
+      })
+    },
+    { kind: 'rust', binaryPath: fixture.rustPackagedBin }
   )
 })
