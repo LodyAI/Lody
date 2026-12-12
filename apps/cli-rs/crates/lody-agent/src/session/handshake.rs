@@ -32,6 +32,7 @@ pub struct NegotiatedAcpCapabilities {
     pub session_load_legacy: bool,
     pub mcp_acp_channel: bool,
     pub mcp_http: bool,
+    pub mcp_sse: bool,
     pub mcp_stdio: bool,
     pub acknowledged_steer: bool,
     pub goal_actions: Vec<String>,
@@ -185,6 +186,7 @@ pub fn extract_negotiated_capabilities(
             session_load_legacy: false,
             mcp_acp_channel: bool_or_obj(mcp.and_then(|m| m.get("acp"))),
             mcp_http: bool_or_obj(mcp.and_then(|m| m.get("http"))),
+            mcp_sse: bool_or_obj(mcp.and_then(|m| m.get("sse"))),
             mcp_stdio: mcp
                 .and_then(|m| m.get("stdio"))
                 .map(|v| bool_or_obj(Some(v)))
@@ -239,6 +241,10 @@ pub fn extract_negotiated_capabilities(
         mcp_acp_channel: false,
         mcp_http: mcp_caps
             .and_then(|m| m.get("http"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        mcp_sse: mcp_caps
+            .and_then(|m| m.get("sse"))
             .and_then(Value::as_bool)
             .unwrap_or(false),
         mcp_stdio: true,
@@ -414,6 +420,12 @@ fn build_mcp_servers_and_bridges(
                 bearer_token,
                 headers,
             } => {
+                if m.name != "lody" && !negotiated.mcp_http {
+                    lody_telemetry::tracing::warn!(
+                        "skipping external HTTP MCP server: ACP agent does not advertise HTTP"
+                    );
+                    continue;
+                }
                 if use_acp_mcp_bridge {
                     bridges.insert(
                         m.name.clone(),
@@ -453,8 +465,27 @@ fn build_mcp_servers_and_bridges(
                     }));
                 }
             }
+            McpServerTransport::Sse { url, headers } => {
+                if !negotiated.mcp_sse {
+                    lody_telemetry::tracing::warn!(
+                        "skipping external SSE MCP server: ACP agent does not advertise SSE"
+                    );
+                    continue;
+                }
+                servers.push(json!({
+                    "name": m.name,
+                    "type": "sse",
+                    "url": url,
+                    "headers": headers,
+                }));
+            }
             McpServerTransport::Stdio { command, args, env } => {
-                if negotiated.protocol_version == AcpProtocolVersion::V2 && !negotiated.mcp_stdio {
+                if negotiated.protocol_version == AcpProtocolVersion::V2
+                    && (!negotiated.mcp_stdio || (m.name != "lody" && !command.is_absolute()))
+                {
+                    lody_telemetry::tracing::warn!(
+                        "skipping stdio MCP server: ACP v2 requires stdio support and an absolute command path"
+                    );
                     continue;
                 }
                 let env_json: Vec<Value> = env

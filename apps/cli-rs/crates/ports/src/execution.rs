@@ -352,6 +352,10 @@ pub enum McpServerTransport {
         bearer_token: Option<String>,
         headers: Vec<McpHttpHeader>,
     },
+    Sse {
+        url: String,
+        headers: Vec<McpHttpHeader>,
+    },
     Stdio {
         command: PathBuf,
         args: Vec<String>,

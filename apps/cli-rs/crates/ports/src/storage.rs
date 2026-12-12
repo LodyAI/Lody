@@ -50,6 +50,8 @@ pub struct AdmittedTurnInput {
     pub prompt_text: String,
     pub adapter_id: String,
     pub custom_acp: Option<CustomCommandSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_server_ids: Vec<String>,
     pub signed_intent_verified: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature_hex: Option<String>,

@@ -81,6 +81,7 @@ fn make_turn(
     prompt: &str,
 ) -> AdmittedTurnInput {
     AdmittedTurnInput {
+        mcp_server_ids: Vec::new(),
         workspace_id: ws.clone(),
         session_id: sid.clone(),
         turn_id: TurnId(turn_id.to_string()),

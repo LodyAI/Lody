@@ -98,6 +98,8 @@ struct StoredBatchConfigWrite<'a> {
     adapter_id: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     custom_acp: &'a Option<CustomCommandSpec>,
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    mcp_server_ids: &'a [String],
     chain_depth: i64,
     signed_intent_verified: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -119,6 +121,8 @@ struct StoredBatchConfigRead {
     #[serde(rename = "customAcp")]
     custom_acp_camel: Option<CustomCommandSpec>,
     custom_acp: Option<CustomCommandSpec>,
+    #[serde(rename = "mcpServerIds")]
+    mcp_server_ids: Vec<String>,
     #[serde(rename = "signedIntentVerified")]
     signed_intent_verified_camel: Option<bool>,
     signed_intent_verified: Option<bool>,
@@ -756,6 +760,7 @@ impl InboxStorePort for SqliteStore {
                 agent_type: &input.adapter_id,
                 adapter_id: &input.adapter_id,
                 custom_acp: &input.custom_acp,
+                mcp_server_ids: &input.mcp_server_ids,
                 chain_depth: batch_chain_depth,
                 signed_intent_verified: input.signed_intent_verified,
                 signature_hex: &input.signature_hex,
@@ -912,8 +917,9 @@ impl InboxStorePort for SqliteStore {
 
         tx.commit().map_err(map_sql_err)?;
 
-        let cfg: StoredBatchConfigRead = serde_json::from_str(&cfg_json)
+        let mut cfg: StoredBatchConfigRead = serde_json::from_str(&cfg_json)
             .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+        let mcp_server_ids = std::mem::take(&mut cfg.mcp_server_ids);
         let (prompt_text, adapter_id, custom_acp, signed_intent_verified, signature_hex) =
             cfg.into_parts();
 
@@ -926,6 +932,7 @@ impl InboxStorePort for SqliteStore {
             prompt_text,
             adapter_id,
             custom_acp,
+            mcp_server_ids,
             signed_intent_verified,
             signature_hex,
         }))

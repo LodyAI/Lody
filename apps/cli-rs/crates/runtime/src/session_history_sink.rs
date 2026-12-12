@@ -1,8 +1,8 @@
-use crate::{McpStdioMountBuilder, parse_agent_config_record};
+use crate::parse_agent_config_record;
 use async_trait::async_trait;
 use base64::Engine as _;
-use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-use lody_app::{HistoryTurnRecord, MachineId, McpHttpEndpointConfig};
+use base64::engine::general_purpose::STANDARD;
+use lody_app::HistoryTurnRecord;
 use lody_kernel::{
     Generation, INTERRUPTED_TURN_CONTINUATION_ID_PREFIX, INTERRUPTED_TURN_CONTINUATION_TEXT,
     NativeSessionActivity, PresencePublishReason, SessionPhase, SessionState,
@@ -12,9 +12,9 @@ use lody_kernel::{
 use lody_ports::{
     AcpNativeActivity, AcpPromptBlock, AcpSessionPort, AgentConfigRecord, ClockPort,
     DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort, HistoryBlock, LoroMetaSessionInfo,
-    LoroPendingUserTurn, LoroSessionDocMutation, McpHttpHeader, McpServerMount, McpServerTransport,
-    PermissionDecision, PortErrorKind, ResolveLocalImageRequest, SessionAttachmentPort, SessionId,
-    TurnId, TurnTerminalOutcome, UserId, WorkspaceId,
+    LoroPendingUserTurn, LoroSessionDocMutation, PermissionDecision, PortErrorKind,
+    ResolveLocalImageRequest, SessionAttachmentPort, SessionId, TurnId, TurnTerminalOutcome,
+    UserId, WorkspaceId,
 };
 use lody_telemetry::ResultObserveExt as _;
 use parking_lot::{Mutex, RwLock};
@@ -1401,60 +1401,6 @@ pub(crate) async fn reconcile_loro_session_startup_processing(
     }
 }
 
-pub(crate) fn build_loro_mcp_mounts(
-    mcp_endpoint: &Arc<RwLock<Option<McpHttpEndpointConfig>>>,
-    mcp_stdio_mount_builder: Option<&Arc<McpStdioMountBuilder>>,
-    machine_id: &MachineId,
-    workspace_id: &WorkspaceId,
-    session_id: &str,
-    cwd: &Path,
-) -> Vec<McpServerMount> {
-    if let Some(endpoint) = mcp_endpoint.read().clone() {
-        let workdir_b64 = URL_SAFE_NO_PAD.encode(cwd.to_string_lossy().as_bytes());
-        let headers = vec![
-            McpHttpHeader {
-                name: "Authorization".to_string(),
-                value: format!("Bearer {}", endpoint.token),
-            },
-            McpHttpHeader {
-                name: "x-lody-mcp-session-id".to_string(),
-                value: session_id.to_string(),
-            },
-            McpHttpHeader {
-                name: "x-lody-mcp-workspace-id".to_string(),
-                value: workspace_id.0.clone(),
-            },
-            McpHttpHeader {
-                name: "x-lody-mcp-machine-id".to_string(),
-                value: machine_id.0.clone(),
-            },
-            McpHttpHeader {
-                name: "x-lody-mcp-workdir-b64".to_string(),
-                value: workdir_b64,
-            },
-        ];
-        return vec![McpServerMount {
-            name: "lody".to_string(),
-            transport: McpServerTransport::Http {
-                url: endpoint.url,
-                bearer_token: Some(endpoint.token),
-                headers,
-            },
-        }];
-    }
-    mcp_stdio_mount_builder
-        .and_then(|builder| {
-            builder(
-                &SessionId(session_id.to_string()),
-                workspace_id,
-                machine_id,
-                cwd,
-            )
-        })
-        .into_iter()
-        .collect()
-}
-
 pub(crate) async fn resolve_loro_turn_config(
     data_plane: &Arc<dyn DataPlaneSyncPort>,
     machine_id: &str,
@@ -1740,7 +1686,9 @@ mod tests {
         FrozenTurnInvocation, Generation, KernelAction, KernelEvent, SessionState, TurnSourceKind,
         WarmAgentHandle, step,
     };
-    use lody_ports::{AcpEventSink, AcpInboundEvent, AcpLauncherPort, AcpSpawnSpec, VirtualClock};
+    use lody_ports::{
+        AcpEventSink, AcpInboundEvent, AcpLauncherPort, AcpSpawnSpec, MachineId, VirtualClock,
+    };
     use std::sync::mpsc;
     use std::time::Duration;
 

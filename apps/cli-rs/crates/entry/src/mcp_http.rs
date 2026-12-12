@@ -747,6 +747,7 @@ async fn execute_tool_call(
                     session_id: session_id.clone(),
                     turn_id: turn_id.clone(),
                     custom_acp: None,
+                    mcp_server_ids: Vec::new(),
                     prompt: prompt.to_string(),
                 }
             };

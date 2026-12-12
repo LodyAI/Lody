@@ -36,6 +36,7 @@ pub(crate) struct TaggedAcpEvent {
 pub(crate) struct WarmLoroAgent {
     pub instance_id: String,
     pub fingerprint: String,
+    pub mcp_selection_digest: String,
     pub cwd: PathBuf,
     pub port: Arc<dyn AcpSessionPort>,
     pub active_generation: Arc<AtomicU64>,
@@ -146,10 +147,10 @@ impl SessionSlot {
     pub(crate) fn detach_warm_from_slot(slot: &Arc<Mutex<SessionSlot>>, agent_instance_id: &str) {
         let (pump, warm) = {
             let mut guard = slot.lock();
-            if !guard
+            if guard
                 .warm
                 .as_ref()
-                .is_some_and(|w| w.instance_id == agent_instance_id)
+                .is_none_or(|w| w.instance_id != agent_instance_id)
             {
                 return;
             }
@@ -200,7 +201,7 @@ impl SessionSlot {
                 warm_agent: Some(WarmAgentHandle {
                     agent_instance_id: warm.instance_id.clone(),
                     adapter_id: warm.fingerprint.clone(),
-                    mcp_selection_digest: "default".to_string(),
+                    mcp_selection_digest: warm.mcp_selection_digest.clone(),
                     owner_user_id: if owner_uid.is_empty() {
                         fallback_user_id.unwrap_or("local-host").to_string()
                     } else {

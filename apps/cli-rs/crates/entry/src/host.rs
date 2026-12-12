@@ -539,6 +539,7 @@ pub fn parse_dispatch_turn_payload_with_hint(
             .map(ToOwned::to_owned),
         prompt,
         input_blocks,
+        mcp_server_ids: lody_ports::read_turn_mcp_server_ids(payload.get("inputConfig")),
         cli_type: input_cfg
             .get("cliType")
             .and_then(Value::as_str)

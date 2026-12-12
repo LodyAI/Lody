@@ -66,9 +66,11 @@ fn doctor_daemon_offline_reports_cleanly_with_stale_lock_and_redacted_logs() {
         "level": "ERROR",
         "target": "lody_app_server::router",
         "fields": {
-            "method": "client/execute",
+            "op": "client/execute",
             "error_class": "actionable",
             "error_code": -32602,
+            "workspaceId": "legacy-workspace",
+            "turnId": "legacy-turn",
             "message": format!("bad auth Bearer {secret_token}"),
         }
     }))
@@ -121,9 +123,66 @@ fn doctor_daemon_offline_reports_cleanly_with_stale_lock_and_redacted_logs() {
             .iter()
             .any(|s| s.as_str().is_some_and(|p| p.ends_with("app-server.lock")))
     );
+    let errors = parsed["logs"]["recentErrors"]
+        .as_array()
+        .expect("recentErrors");
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0]["method"], "client/execute");
+    assert_eq!(errors[0]["errorCode"], -32602);
+    assert_eq!(errors[0]["workspaceId"], "legacy-workspace");
+    assert_eq!(errors[0]["turnId"], "legacy-turn");
+    assert_eq!(errors[0]["message"], "bad auth Bearer [REDACTED]");
+}
+
+#[test]
+fn doctor_daemon_reports_redacted_fields_from_the_jsonl_writer() {
+    use lody_telemetry::{TelemetryConfig, init_telemetry, tracing};
+    use std::sync::Arc;
+
+    let dir = TempDirGuard::new("jsonl-writer");
+    let token = "synthetic_doctor_jsonl_secret_12345";
+    let telemetry = init_telemetry(TelemetryConfig {
+        log_dir: Some(dir.path.join("logs")),
+        now_epoch_ms: Some(Arc::new(|| 1_797_027_200_000)),
+        ..TelemetryConfig::default()
+    });
+    tracing::warn!(
+        target: "lody_runtime::session",
+        method = "session/new",
+        error_code = "ACP_UNAVAILABLE",
+        workspace_id = "workspace-xyz",
+        turn_id = "turn-abc",
+        "failed ACP request with Bearer {token}"
+    );
+    drop(telemetry);
+
+    let out = Command::new(env!("CARGO_BIN_EXE_lody"))
+        .args(["doctor", "--daemon", "--json"])
+        .env("HOME", &dir.path)
+        .env("LODY_DATA_DIR", &dir.path)
+        .env_remove("LODY_APP_SERVER_SOCKET")
+        .output()
+        .expect("run lody doctor --daemon --json");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).expect("utf8 stdout");
+    assert!(!stdout.contains(token), "doctor leaked a token");
+    let report: Value = serde_json::from_str(&stdout).expect("json report");
+    let errors = report["logs"]["recentErrors"]
+        .as_array()
+        .expect("recentErrors");
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0]["level"], "WARN");
+    assert_eq!(errors[0]["method"], "session/new");
+    assert_eq!(errors[0]["errorCode"], "ACP_UNAVAILABLE");
+    assert_eq!(errors[0]["workspaceId"], "workspace-xyz");
+    assert_eq!(errors[0]["turnId"], "turn-abc");
     assert_eq!(
-        parsed["logs"]["recentErrors"].as_array().map(|a| a.len()),
-        Some(1)
+        errors[0]["message"],
+        "failed ACP request with Bearer [REDACTED]"
     );
 }
 

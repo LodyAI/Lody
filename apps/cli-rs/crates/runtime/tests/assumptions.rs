@@ -561,6 +561,7 @@ async fn control_cancel_preempts_backlog_coalesces_writes_and_isolates_sibling_f
         .execute_async(
             &caller,
             AppCommand::CreateSession {
+                mcp_server_ids: Vec::new(),
                 workspace_id: ws.clone(),
                 session_id: broken_sid.clone(),
                 turn_id: TurnId("t_fail".to_string()),
@@ -584,6 +585,7 @@ async fn control_cancel_preempts_backlog_coalesces_writes_and_isolates_sibling_f
         .execute_async(
             &caller,
             AppCommand::CreateSession {
+                mcp_server_ids: Vec::new(),
                 workspace_id: ws.clone(),
                 session_id: healthy_sid.clone(),
                 turn_id: TurnId("t_stream".to_string()),
@@ -708,6 +710,7 @@ async fn detaching_and_erasing_one_workspace_preserves_sibling_workspace_and_rej
             .execute_async(
                 &caller,
                 AppCommand::CreateSession {
+                    mcp_server_ids: Vec::new(),
                     workspace_id: ws.clone(),
                     session_id: session_id.clone(),
                     turn_id: TurnId("t_1".to_string()),
@@ -801,6 +804,7 @@ async fn child_delegation_rejects_when_stopped_or_over_depth_and_delivers_receip
         .execute_async(
             &caller,
             AppCommand::CreateSession {
+                mcp_server_ids: Vec::new(),
                 workspace_id: ws.clone(),
                 session_id: parent_sid.clone(),
                 turn_id: TurnId("t_parent_1".to_string()),
@@ -1209,6 +1213,7 @@ async fn schedule_service_boundary_rejects_non_owners_and_unwired_engine_while_p
         .execute_async(
             &guest_host,
             AppCommand::CreateSession {
+                mcp_server_ids: Vec::new(),
                 workspace_id: ws.clone(),
                 session_id: sid.clone(),
                 turn_id: TurnId("t_rel_1".to_string()),
@@ -1436,6 +1441,7 @@ async fn concurrent_second_detach_completes_without_hanging() {
         .execute_async(
             &caller,
             AppCommand::CreateSession {
+                mcp_server_ids: Vec::new(),
                 workspace_id: ws.clone(),
                 session_id: SessionId("s_det".to_string()),
                 turn_id: TurnId("t_det".to_string()),
@@ -1579,6 +1585,7 @@ async fn panicked_session_actor_is_evicted_and_respawned_on_next_dispatch() {
             .execute_async(
                 &caller,
                 AppCommand::CreateSession {
+                    mcp_server_ids: Vec::new(),
                     workspace_id: ws.clone(),
                     session_id: sid.clone(),
                     turn_id: TurnId("t_panic_1".to_string()),
@@ -1609,6 +1616,7 @@ async fn panicked_session_actor_is_evicted_and_respawned_on_next_dispatch() {
         .execute_async(
             &caller,
             AppCommand::CreateSession {
+                mcp_server_ids: Vec::new(),
                 workspace_id: ws.clone(),
                 session_id: sid.clone(),
                 turn_id: TurnId("t_ok_2".to_string()),
@@ -1739,6 +1747,7 @@ async fn stuck_workspace_supervisor_shutdown_respects_budget_and_closes_sibling(
         .execute_async(
             &caller,
             AppCommand::CreateSession {
+                mcp_server_ids: Vec::new(),
                 workspace_id: ws_ok.clone(),
                 session_id: sid_ok.clone(),
                 turn_id: TurnId("t_ok_1".to_string()),

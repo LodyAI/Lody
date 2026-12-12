@@ -43,7 +43,7 @@ fn default_machine_protocol_capabilities() -> Value {
         "localProjectSkillsFingerprint": 1,
         "localFileResources": 1,
         "sessionDirectoryListing": 1,
-        "schedules": 4,
+        // Advertise schedules after the Rust daemon supports the TS schedule index and cloud sync.
         "terminalNotifications": 1,
         "sessionCollaborationControl": 1,
         "acpCapabilityRefreshCache": 1,

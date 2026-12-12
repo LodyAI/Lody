@@ -516,6 +516,7 @@ async fn handle_session_control(
                 use_worktree,
                 adapter_id,
                 custom_acp,
+                mcp_server_ids: lody_ports::read_turn_mcp_server_ids(acp_cfg),
                 prompt,
             };
             let res = tokio::task::spawn_blocking(move || service.execute(&caller, cmd)).await;
@@ -550,6 +551,7 @@ async fn handle_session_control(
                 session_id,
                 turn_id,
                 custom_acp,
+                mcp_server_ids: lody_ports::read_turn_mcp_server_ids(acp_cfg),
                 prompt,
             };
             let res = tokio::task::spawn_blocking(move || service.execute(&caller, cmd)).await;

@@ -3,8 +3,8 @@ use lody_app::ApplicationService as _;
 use lody_ports::{
     AcpInboundEvent, DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, DataPlaneSyncResult,
     DelegatedResultRecord, EnginePort, LoroMetaSessionInfo, LoroPendingUserTurn,
-    LoroSessionDocMutation, PermissionDecision, SessionLiveStatus, SteerVerdict,
-    WorkspaceSecurityMode,
+    LoroSessionDocMutation, McpServerMount, McpServerTransport, PermissionDecision,
+    SessionLiveStatus, SteerVerdict, WorkspaceSecurityMode,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -92,6 +92,7 @@ impl InboxStorePort for RecordingInbox {
 
 struct RecordingAcpState {
     actions: Mutex<Vec<String>>,
+    mcp_mounts: Mutex<Vec<Vec<McpServerMount>>>,
     reply_notify: WatchSignal,
     cancel_notify: WatchSignal,
     sink_notify: WatchSignal,
@@ -105,6 +106,7 @@ impl Default for RecordingAcpState {
     fn default() -> Self {
         Self {
             actions: Mutex::new(Vec::new()),
+            mcp_mounts: Mutex::new(Vec::new()),
             reply_notify: WatchSignal::default(),
             cancel_notify: WatchSignal::default(),
             sink_notify: WatchSignal::default(),
@@ -192,9 +194,14 @@ impl AcpLauncherPort for RecordingAcpLauncher {
 
     fn launch_session(
         &self,
-        _spec: &AcpSpawnSpec,
+        spec: &AcpSpawnSpec,
         sink: Arc<dyn AcpEventSink>,
     ) -> PortResult<Box<dyn AcpSessionPort>> {
+        self.state
+            .mcp_mounts
+            .lock()
+            .expect("MCP mounts")
+            .push(spec.mcp_mounts.clone());
         self.state
             .sinks
             .lock()
@@ -281,6 +288,7 @@ impl EnginePort for ConfigurableEngine {
 
 #[derive(Default)]
 struct StubDataPlane {
+    mcp_catalog: Mutex<BTreeMap<String, Value>>,
     session_metas: Mutex<BTreeMap<(String, String), LoroMetaSessionInfo>>,
     meta_fields: Mutex<BTreeMap<(String, String), BTreeMap<String, Value>>>,
     roost_entries: Mutex<BTreeMap<(String, String), Vec<Value>>>,
@@ -362,6 +370,23 @@ impl DataPlaneSyncPort for StubDataPlane {
         Ok(None)
     }
 
+    fn flock_get_value(
+        &self,
+        ws: &WorkspaceId,
+        room: &DataPlaneRoom,
+        key: &[&str],
+    ) -> PortResult<Option<Value>> {
+        if let ["mcpServer", id] = key
+            && *room
+                == (DataPlaneRoom::FlockDoc {
+                    flock_doc_id: format!("{}:wf:workspace", ws.0),
+                })
+        {
+            return Ok(self.mcp_catalog.lock().expect("catalog").get(*id).cloned());
+        }
+        Ok(None)
+    }
+
     fn list_machine_sessions_needing_dispatch(
         &self,
         ws: &WorkspaceId,
@@ -435,6 +460,7 @@ impl DataPlaneSyncPort for StubDataPlane {
                 .unwrap_or("")
                 .to_string();
             out.push(LoroPendingUserTurn {
+                mcp_server_ids: Vec::new(),
                 turn_id: turn_id.to_string(),
                 user_id: e
                     .get("userId")
@@ -665,7 +691,7 @@ impl lody_ports::ArtifactRegistryPort for StubArtifacts {
         &self,
         cfg: &lody_ports::AgentConfigRecord,
         cwd: &Path,
-        _: Vec<lody_ports::McpServerMount>,
+        mcp_mounts: Vec<McpServerMount>,
     ) -> PortResult<AcpSpawnSpec> {
         Ok(AcpSpawnSpec {
             adapter_id: cfg.agent_type.clone(),
@@ -673,7 +699,7 @@ impl lody_ports::ArtifactRegistryPort for StubArtifacts {
             args: Vec::new(),
             env: BTreeMap::new(),
             cwd: cwd.to_path_buf(),
-            mcp_mounts: Vec::new(),
+            mcp_mounts,
             resume_session_id: None,
         })
     }
@@ -744,6 +770,199 @@ async fn wait_for_acp_sink(state: &RecordingAcpState) -> Arc<dyn AcpEventSink> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn both_execution_paths_mount_only_the_current_turns_selected_mcp_servers() {
+    let ws = WorkspaceId("ws_external_mcp".to_owned());
+    let caller = VerifiedPrincipal::LocalHost {
+        caller_pid: None,
+        account_id: None,
+    };
+    let acp = Arc::new(RecordingAcpState::default());
+    let dp = Arc::new(StubDataPlane::default());
+    let (runtime, _, _) = build_recording_runtime(
+        Arc::clone(&acp),
+        Arc::new(MemoryHistory::default()),
+        Vec::new(),
+        Duration::from_secs(60),
+    );
+    let runtime = runtime
+        .with_data_plane(Arc::clone(&dp) as Arc<dyn DataPlaneSyncPort>)
+        .with_mcp_stdio_mount_builder(Arc::new(|_, _, _, _| {
+            Some(McpServerMount {
+                name: "lody".to_owned(),
+                transport: McpServerTransport::Stdio {
+                    command: PathBuf::from("lody"),
+                    args: vec![],
+                    env: vec![],
+                },
+            })
+        }));
+
+    dp.mcp_catalog.lock().expect("catalog").extend([
+        ("stdio".to_owned(), json!({ "name": "docs", "transport": "stdio", "connection": {
+            "transport": "stdio", "command": "docs-mcp", "args": ["--stdio"],
+        }})),
+        ("http".to_owned(), json!({ "name": "search", "transport": "http", "connection": {
+            "transport": "http", "url": "https://search.example.test/mcp",
+        }})),
+        ("sse".to_owned(), json!({ "name": "news", "transport": "sse", "connection": {
+            "transport": "sse", "url": "https://news.example.test/sse",
+        }})),
+        ("unselected".to_owned(), json!({ "name": "other", "transport": "stdio", "connection": {
+            "transport": "stdio", "command": "other-mcp",
+        }})),
+        ("reserved".to_owned(), json!({ "name": "Lody", "transport": "stdio", "connection": {
+            "transport": "stdio", "command": "replacement",
+        }})),
+        ("unready".to_owned(), json!({ "name": "private", "transport": "http", "connection": {
+            "transport": "http", "url": "https://private.example.test/mcp", "authentication": "local",
+        }})),
+    ]);
+    let selected = [
+        "stdio", "http", "sse", "missing", "unready", "stdio", "reserved",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect::<Vec<_>>();
+
+    let actor = SessionId("actor_mcp".to_owned());
+    let actor_prompt = acp.prompt_notify.subscribe_next();
+    runtime
+        .execute_async(
+            &caller,
+            AppCommand::CreateSession {
+                workspace_id: ws.clone(),
+                session_id: actor.clone(),
+                turn_id: TurnId("actor_turn".to_owned()),
+                local_project_id: None,
+                base_branch: None,
+                use_worktree: false,
+                adapter_id: "ok".to_owned(),
+                custom_acp: None,
+                mcp_server_ids: selected.clone(),
+                prompt: "hello".to_owned(),
+            },
+        )
+        .await
+        .expect("submit actor turn");
+    let actor_sink = wait_for_acp_sink(&acp).await;
+    tokio::time::timeout(Duration::from_secs(2), actor_prompt)
+        .await
+        .expect("send actor prompt");
+    let handle = runtime.session_handle(&ws, &actor).expect("actor");
+    wait_for_running_or_idle(&handle, true).await;
+    actor_sink.on_acp_event(AcpInboundEvent::MessageChunk {
+        text: "done".to_owned(),
+    });
+    actor_sink.on_acp_event(AcpInboundEvent::PromptFinished {
+        stop_reason: "end_turn".to_owned(),
+    });
+    wait_for_running_or_idle(&handle, false).await;
+    let actor_prompt = acp.prompt_notify.subscribe_next();
+    runtime
+        .execute_async(
+            &caller,
+            AppCommand::SendChat {
+                workspace_id: ws.clone(),
+                session_id: actor,
+                turn_id: TurnId("actor_clear".to_owned()),
+                custom_acp: None,
+                mcp_server_ids: vec![],
+                prompt: "continue".to_owned(),
+            },
+        )
+        .await
+        .expect("clear actor selection");
+    let actor_sink = wait_for_acp_sink(&acp).await;
+    tokio::time::timeout(Duration::from_secs(2), actor_prompt)
+        .await
+        .expect("send actor prompt");
+    wait_for_running_or_idle(&handle, true).await;
+    actor_sink.on_acp_event(AcpInboundEvent::MessageChunk {
+        text: "done".to_owned(),
+    });
+    actor_sink.on_acp_event(AcpInboundEvent::PromptFinished {
+        stop_reason: "end_turn".to_owned(),
+    });
+    wait_for_running_or_idle(&handle, false).await;
+
+    let loro = SessionId("loro_mcp".to_owned());
+    dp.session_metas.lock().expect("meta").insert(
+        (ws.0.clone(), loro.0.clone()),
+        serde_json::from_value(json!({
+            "sessionId": loro.0, "machineId": "m_rec", "cliType": "codex", "agentType": "ok",
+            "isArchived": false, "latestUserMsgId": "loro_turn",
+        }))
+        .expect("session meta"),
+    );
+    for (turn_id, mcp_server_ids) in [("loro_turn", selected), ("loro_clear", vec![])] {
+        let prompt_sent = acp.prompt_notify.subscribe_next();
+        let accepted = runtime
+            .dispatch_session_turn(
+                &caller,
+                &ws,
+                &loro,
+                LoroPendingUserTurn {
+                    turn_id: turn_id.to_owned(),
+                    user_id: Some("u_host".to_owned()),
+                    prompt: "hello".to_owned(),
+                    input_blocks: vec![],
+                    mcp_server_ids,
+                    cli_type: None,
+                    agent_type: None,
+                    mode_id: None,
+                    model_id: None,
+                    config_option_values: BTreeMap::new(),
+                    status: "pending".to_owned(),
+                },
+            )
+            .expect("submit Loro turn");
+        assert_eq!(accepted, "accepted");
+        let sink = wait_for_acp_sink(&acp).await;
+        tokio::time::timeout(Duration::from_secs(2), prompt_sent)
+            .await
+            .expect("send prompt");
+        sink.on_acp_event(AcpInboundEvent::MessageChunk {
+            text: "done".to_owned(),
+        });
+        sink.on_acp_event(AcpInboundEvent::PromptFinished {
+            stop_reason: "end_turn".to_owned(),
+        });
+        dp.wait_for_session_idle_handled(&ws.0, &loro.0, turn_id)
+            .await;
+    }
+
+    {
+        let all = acp.mcp_mounts.lock().expect("MCP launches");
+        assert_eq!(all.len(), 4);
+        for mounts in [&all[0], &all[2]] {
+            assert_eq!(
+                mounts
+                    .iter()
+                    .map(|mount| mount.name.as_str())
+                    .collect::<Vec<_>>(),
+                ["lody", "docs", "search", "news"]
+            );
+            assert!(
+                matches!(&mounts[1].transport, McpServerTransport::Stdio { command, args, .. }
+                if command == Path::new("docs-mcp") && args == &["--stdio"])
+            );
+            assert!(
+                matches!(&mounts[2].transport, McpServerTransport::Http { url, .. }
+                if url == "https://search.example.test/mcp")
+            );
+            assert!(
+                matches!(&mounts[3].transport, McpServerTransport::Sse { url, .. }
+                if url == "https://news.example.test/sse")
+            );
+        }
+        assert_eq!(all[1].len(), 1);
+        assert_eq!(all[1][0].name, "lody");
+        assert_eq!(all[3], all[1]);
+    }
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancel_replies_permission_cancelled_strictly_before_cancel_turn() {
     let acp_state = Arc::new(RecordingAcpState::default());
     let history = Arc::new(MemoryHistory::default());
@@ -764,6 +983,7 @@ async fn cancel_replies_permission_cancelled_strictly_before_cancel_turn() {
         .execute_async(
             &caller,
             AppCommand::CreateSession {
+                mcp_server_ids: Vec::new(),
                 workspace_id: ws.clone(),
                 session_id: sid.clone(),
                 turn_id: TurnId("t_perm_1".to_string()),
@@ -869,6 +1089,7 @@ async fn permission_timeout_auto_cancels_via_configured_deadline_and_auto_resolv
         .execute_async(
             &caller,
             AppCommand::CreateSession {
+                mcp_server_ids: Vec::new(),
                 workspace_id: ws.clone(),
                 session_id: sid.clone(),
                 turn_id: TurnId("t_perm_to".to_string()),
@@ -936,6 +1157,7 @@ async fn silent_no_output_records_failed_with_agent_no_output_notice() {
         .execute_async(
             &caller,
             AppCommand::CreateSession {
+                mcp_server_ids: Vec::new(),
                 workspace_id: ws.clone(),
                 session_id: sid.clone(),
                 turn_id: TurnId("t_silent".to_string()),
@@ -1012,6 +1234,7 @@ async fn manual_stop_child_never_sends_receipt_and_background_activity_defers_co
         .execute_async(
             &caller,
             AppCommand::CreateSession {
+                mcp_server_ids: Vec::new(),
                 workspace_id: ws.clone(),
                 session_id: parent_sid.clone(),
                 turn_id: TurnId("t_parent".to_string()),
@@ -1500,6 +1723,7 @@ async fn blocking_steer_runs_off_worker_and_does_not_block_cancel_session() {
         .execute_async(
             &caller,
             AppCommand::CreateSession {
+                mcp_server_ids: Vec::new(),
                 workspace_id: ws.clone(),
                 session_id: sid.clone(),
                 turn_id: TurnId("t_base_1".to_string()),
