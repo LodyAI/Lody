@@ -5,7 +5,7 @@ import { keyId } from '../../internal/foundation/identifiers';
 import { LocalStoreError } from '../../services/errors';
 import { EpochCandidateStore, type EpochCandidateRow } from '../../services/stores';
 import { DeviceIdentity, WorkspaceScope } from '../../services/workspace';
-import { openSqliteStore, type SqliteFileOptions } from './store';
+import { bindingFault, deviceBindingKey, openSqliteStore, type SqliteFileOptions } from './store';
 
 const APPLICATION_ID = 0x4c455243;
 const MAX_BLOB = 24576;
@@ -77,7 +77,8 @@ export const sqliteEpochCandidateStore = (options: SqliteFileOptions) =>
           const meta = connection
             .prepare('SELECT genesis,publisher FROM epoch_rotation_meta WHERE id=1')
             .get() as { genesis?: unknown; publisher?: unknown } | undefined;
-          if (meta?.genesis !== genesis || meta?.publisher !== publisher) throw fail('corrupt');
+          if (meta?.genesis !== genesis || meta?.publisher !== publisher)
+            throw fail(bindingFault(meta, genesis));
         },
       });
       const sql = <A>(work: () => A) =>
@@ -112,7 +113,8 @@ export const sqliteEpochCandidateStore = (options: SqliteFileOptions) =>
         const meta = db
           .prepare('SELECT genesis,publisher FROM epoch_rotation_meta WHERE id=1')
           .get() as { genesis?: unknown; publisher?: unknown } | undefined;
-        if (meta?.genesis !== genesis || meta?.publisher !== publisher) throw fail('corrupt');
+        if (meta?.genesis !== genesis || meta?.publisher !== publisher)
+          throw fail(bindingFault(meta, genesis));
       };
       const select = (where: string, ...args: unknown[]) => {
         const rows = db.prepare(`${SELECT} WHERE ${where} LIMIT 2`).all(...args);

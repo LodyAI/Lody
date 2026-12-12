@@ -73,7 +73,8 @@ const markerDecode = Schema.decodeUnknownSync(Marker, { onExcessProperty: 'error
   keyDecode = Schema.decodeUnknownSync(KeyRow, { onExcessProperty: 'error' }),
   wrappedDecode = Schema.decodeUnknownSync(Wrapped, { onExcessProperty: 'error' });
 const hex = (body: Uint8Array) => Array.from(body, (x) => x.toString(16).padStart(2, '0')).join('');
-const aad = (b: ClientCustodyBinding, purpose: ClientKeyPurpose) =>
+/** @internal Pinned by `test/device-local-binding-vector.json`; the device slot is `deviceId(32)`. */
+export const clientCustodyAad = (b: ClientCustodyBinding, purpose: ClientKeyPurpose) =>
   new Uint8Array(
     encode([
       DOMAIN,
@@ -259,7 +260,7 @@ export const browserClientCustody = (input: BrowserClientCustodyOptions) => {
               {
                 name: 'AES-GCM',
                 iv: new Uint8Array(blob.subarray(1, 13)),
-                additionalData: aad(options.binding, purpose),
+                additionalData: clientCustodyAad(options.binding, purpose),
                 tagLength: 128,
               },
               k,
@@ -422,7 +423,7 @@ export const browserClientCustody = (input: BrowserClientCustodyOptions) => {
                       {
                         name: 'AES-GCM',
                         iv: nonce,
-                        additionalData: aad(options.binding, 'device-credential'),
+                        additionalData: clientCustodyAad(options.binding, 'device-credential'),
                         tagLength: 128,
                       },
                       k,
@@ -555,7 +556,7 @@ export const browserClientCustody = (input: BrowserClientCustodyOptions) => {
                                 {
                                   name: 'AES-GCM',
                                   iv: new Uint8Array(state.row.nonce),
-                                  additionalData: aad(options.binding, purpose),
+                                  additionalData: clientCustodyAad(options.binding, purpose),
                                   tagLength: 128,
                                 },
                                 state.key,

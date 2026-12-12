@@ -60,6 +60,28 @@ const HEADER = purpose.length + 32 + 32 + 4 + 32;
 const SIZE = HEADER + 32;
 /** Upper bound on one protected installed-key blob. */
 export const MAX_PROTECTED_EPOCH_BYTES = 8192;
+
+/**
+ * The `InstalledEpochKeyBody` bytes before the key: `purpose ‖ genesis ‖ deviceId ‖ epoch ‖
+ * commitment`. The device slot is `deviceId(32)` (formats-v1 §10.1), never the transport key.
+ * Pinned by `test/device-local-binding-vector.json`.
+ *
+ * @internal
+ */
+export const installedEpochKeyHeader = (
+  genesis: Bytes.GenesisHash,
+  deviceId: Bytes.DeviceId,
+  epoch: number,
+  commitment: Bytes.EpochCommitment
+) => {
+  const body = new Uint8Array(SIZE);
+  body.set(purpose);
+  body.set(genesis.toBytes(), purpose.length);
+  body.set(deviceId.toBytes(), purpose.length + 32);
+  new DataView(body.buffer).setUint32(purpose.length + 64, epoch);
+  body.set(commitment.toBytes(), purpose.length + 68);
+  return body;
+};
 const validBlob = (blob: unknown): blob is Uint8Array =>
   blob instanceof Uint8Array && blob.length > 0 && blob.length <= MAX_PROTECTED_EPOCH_BYTES;
 
@@ -92,15 +114,8 @@ export const makeInstalledKeySealer = Effect.fnUntraced(function* (
     yield* guard;
     return yield* Effect.fromResult(eligibleCommitment(view, recipient, epoch));
   });
-  const header = (epoch: number, commitment: Bytes.EpochCommitment) => {
-    const body = new Uint8Array(SIZE);
-    body.set(purpose);
-    body.set(anchor.toBytes(), purpose.length);
-    body.set(recipient.toBytes(), purpose.length + 32);
-    new DataView(body.buffer).setUint32(purpose.length + 64, epoch);
-    body.set(commitment.toBytes(), purpose.length + 68);
-    return body;
-  };
+  const header = (epoch: number, commitment: Bytes.EpochCommitment) =>
+    installedEpochKeyHeader(anchor, recipient, epoch, commitment);
   const commitment = (epoch: number, key: Bytes.EpochKey) =>
     Effect.fromResult(
       Result.mapError(commitEpochKey(anchor, epoch, key), () => fail('invalid-input'))
