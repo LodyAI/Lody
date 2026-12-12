@@ -32,6 +32,7 @@ export type UsageShareStats = {
    * another would render a token count with a dollar sign in front of it.
    */
   metric: UsageCalendarMetric;
+  costIncomplete?: boolean;
   /**
    * The range's total in the chosen metric. The card is denominated end to end —
    * headline, cells, graphic and split all read the same unit — so carrying both
@@ -89,12 +90,14 @@ export function computeUsageShareStats(
   const pick = (row: { tokens: number; costUSD: number }) =>
     metric === 'tokens' ? row.tokens : row.costUSD;
 
+  const costIncomplete = metric === 'costUSD' && Boolean(timeline?.totals.unpricedModels?.length);
   if (timeline && (range === 'day' || range === 'week')) {
     const values = timeline.buckets.map(pick);
     const { active, longest } = streaks(values);
     const total = pick(timeline.totals);
     return {
       trio: 'interval',
+      costIncomplete,
       metric,
       total,
       activeCount: active,
@@ -121,6 +124,7 @@ export function computeUsageShareStats(
 
   return {
     trio: 'daily',
+    costIncomplete,
     metric,
     total,
     activeCount: active,
