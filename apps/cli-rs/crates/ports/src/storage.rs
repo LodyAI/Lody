@@ -119,6 +119,15 @@ pub trait ProjectStorePort: Send + Sync {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InboxInputPresence {
+    Pending,
+    InFlight,
+    Finished,
+    Canceled,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PendingInboxInputSummary {
@@ -157,6 +166,25 @@ pub trait InboxStorePort: Send + Sync {
         _turn_id: &TurnId,
     ) -> PortResult<bool> {
         Ok(false)
+    }
+    /// Returns authoritative inbox presence for `turn_id` (`Ok(None)` confirms no record exists).
+    fn input_presence(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+        turn_id: &TurnId,
+    ) -> PortResult<Option<InboxInputPresence>> {
+        if self.is_input_ended(workspace_id, session_id, turn_id)? {
+            return Ok(Some(InboxInputPresence::Finished));
+        }
+        if self
+            .list_pending_inbox_inputs(workspace_id, session_id)?
+            .iter()
+            .any(|item| &item.turn_id == turn_id)
+        {
+            return Ok(Some(InboxInputPresence::Pending));
+        }
+        Ok(None)
     }
     fn find_ended_active_claims(
         &self,

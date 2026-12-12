@@ -103,12 +103,12 @@ pub use storage::{
     AutomationReceiptState, AutomationRegistrationInput, AutomationRunExit, AutomationRunInput,
     AutomationRunOutcome, AutomationStorePort, AutomationWaitCompletion, AutomationWaitRecord,
     AutomationWaitState, AutomationWorkspaceScope, DelegatedResultRecord, DiffCaptureScope,
-    DiffFileEntry, DiffStorePort, InboxCategory, InboxStorePort, LocalProjectRecord,
-    PendingInboxInputSummary, PrPollerRepoCooldown, PrPollerScopeBucket, PrPollerStorePort,
-    ProjectStorePort, ScheduleCursorRecord, ScheduleLedgerPort, ScheduleLedgerRunRecord,
-    ScheduleRunState, StorageLeaseMode, StorageLeasePort, SubmissionStage, TurnDiffCompression,
-    TurnDiffEventInput, TurnDiffSummary, UnavailableAutomationStore, UnavailablePrPollerStore,
-    UnavailableScheduleLedger,
+    DiffFileEntry, DiffStorePort, InboxCategory, InboxInputPresence, InboxStorePort,
+    LocalProjectRecord, PendingInboxInputSummary, PrPollerRepoCooldown, PrPollerScopeBucket,
+    PrPollerStorePort, ProjectStorePort, ScheduleCursorRecord, ScheduleLedgerPort,
+    ScheduleLedgerRunRecord, ScheduleRunState, StorageLeaseMode, StorageLeasePort, SubmissionStage,
+    TurnDiffCompression, TurnDiffEventInput, TurnDiffSummary, UnavailableAutomationStore,
+    UnavailablePrPollerStore, UnavailableScheduleLedger,
 };
 pub use workspace_bundle::{
     BUNDLE_META_ROOM_ID, BUNDLE_ROOST_ROOM_PREFIX, BundleCodecTraits, BundleRoomClass,

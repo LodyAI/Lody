@@ -89,6 +89,14 @@ impl InboxStorePort for RecordingInbox {
     fn is_input_ended(&self, ws: &WorkspaceId, sid: &SessionId, tid: &TurnId) -> PortResult<bool> {
         self.inner.is_input_ended(ws, sid, tid)
     }
+    fn input_presence(
+        &self,
+        ws: &WorkspaceId,
+        sid: &SessionId,
+        tid: &TurnId,
+    ) -> PortResult<Option<lody_ports::InboxInputPresence>> {
+        self.inner.input_presence(ws, sid, tid)
+    }
     fn set_inbox_paused(&self, ws: &WorkspaceId, sid: &SessionId, paused: bool) -> PortResult<()> {
         self.paused_states
             .lock()

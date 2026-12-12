@@ -208,6 +208,7 @@ impl HistoryPort for MemoryHistory {
 struct MemoryInbox {
     seen: Mutex<BTreeSet<(WorkspaceId, SessionId, TurnId)>>,
     ended: Mutex<BTreeSet<(WorkspaceId, SessionId, TurnId)>>,
+    canceled: Mutex<BTreeSet<(WorkspaceId, SessionId, TurnId)>>,
     paused: Mutex<BTreeSet<(WorkspaceId, SessionId)>>,
     queue: Mutex<HashMap<(WorkspaceId, SessionId), VecDeque<AdmittedTurnInput>>>,
     admitted_log: Mutex<Vec<AdmittedTurnInput>>,
@@ -262,20 +263,91 @@ impl InboxStorePort for MemoryInbox {
         tid: &TurnId,
         stage: SubmissionStage,
     ) -> PortResult<()> {
-        if matches!(stage, SubmissionStage::Settled | SubmissionStage::Retired) {
-            self.ended
-                .lock()
-                .expect("ended")
-                .insert((ws.clone(), sid.clone(), tid.clone()));
+        let key = (ws.clone(), sid.clone(), tid.clone());
+        match stage {
+            SubmissionStage::Settled => {
+                self.ended.lock().expect("ended").insert(key);
+            }
+            SubmissionStage::Retired => {
+                self.canceled.lock().expect("canceled").insert(key);
+            }
+            _ => {}
         }
         Ok(())
     }
     fn is_input_ended(&self, ws: &WorkspaceId, sid: &SessionId, tid: &TurnId) -> PortResult<bool> {
-        Ok(self
-            .ended
+        let key = (ws.clone(), sid.clone(), tid.clone());
+        Ok(self.ended.lock().expect("ended").contains(&key)
+            || self.canceled.lock().expect("canceled").contains(&key))
+    }
+    fn input_presence(
+        &self,
+        ws: &WorkspaceId,
+        sid: &SessionId,
+        tid: &TurnId,
+    ) -> PortResult<Option<lody_ports::InboxInputPresence>> {
+        let key = (ws.clone(), sid.clone(), tid.clone());
+        if self.canceled.lock().expect("canceled").contains(&key) {
+            return Ok(Some(lody_ports::InboxInputPresence::Canceled));
+        }
+        if self.ended.lock().expect("ended").contains(&key) {
+            return Ok(Some(lody_ports::InboxInputPresence::Finished));
+        }
+        if self
+            .queue
             .lock()
-            .expect("ended")
-            .contains(&(ws.clone(), sid.clone(), tid.clone())))
+            .expect("queue")
+            .get(&(ws.clone(), sid.clone()))
+            .is_some_and(|q| q.iter().any(|item| &item.turn_id == tid))
+        {
+            return Ok(Some(lody_ports::InboxInputPresence::Pending));
+        }
+        if self.seen.lock().expect("seen").contains(&key) {
+            return Ok(Some(lody_ports::InboxInputPresence::InFlight));
+        }
+        Ok(None)
+    }
+    fn list_pending_inbox_inputs(
+        &self,
+        ws: &WorkspaceId,
+        sid: &SessionId,
+    ) -> PortResult<Vec<lody_ports::PendingInboxInputSummary>> {
+        Ok(self
+            .queue
+            .lock()
+            .expect("queue")
+            .get(&(ws.clone(), sid.clone()))
+            .map(|q| {
+                q.iter()
+                    .map(|item| lody_ports::PendingInboxInputSummary {
+                        turn_id: item.turn_id.clone(),
+                        category: item.category,
+                        requester: item.verified_requester.clone(),
+                        prompt_preview: item.prompt_text.chars().take(160).collect(),
+                        adapter_id: item.adapter_id.clone(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+    fn withdraw_pending_inbox_input(
+        &self,
+        ws: &WorkspaceId,
+        sid: &SessionId,
+        tid: &TurnId,
+    ) -> PortResult<bool> {
+        let mut guard = self.queue.lock().expect("queue");
+        if let Some(q) = guard.get_mut(&(ws.clone(), sid.clone()))
+            && let Some(pos) = q.iter().position(|item| &item.turn_id == tid)
+        {
+            q.remove(pos);
+            self.canceled
+                .lock()
+                .expect("canceled")
+                .insert((ws.clone(), sid.clone(), tid.clone()));
+            return Ok(true);
+        }
+        Ok(false)
     }
     fn set_inbox_paused(&self, ws: &WorkspaceId, sid: &SessionId, paused: bool) -> PortResult<()> {
         let s_key = (ws.clone(), sid.clone());
@@ -298,6 +370,14 @@ impl InboxStorePort for MemoryInbox {
         self.ended
             .lock()
             .expect("ended")
+            .retain(|(k_ws, _, _)| k_ws != ws);
+        self.canceled
+            .lock()
+            .expect("canceled")
+            .retain(|(k_ws, _, _)| k_ws != ws);
+        self.seen
+            .lock()
+            .expect("seen")
             .retain(|(k_ws, _, _)| k_ws != ws);
         Ok(())
     }
@@ -1376,6 +1456,14 @@ async fn concurrent_second_detach_completes_without_hanging() {
             tid: &TurnId,
         ) -> PortResult<bool> {
             self.inner.is_input_ended(ws, sid, tid)
+        }
+        fn input_presence(
+            &self,
+            ws: &WorkspaceId,
+            sid: &SessionId,
+            tid: &TurnId,
+        ) -> PortResult<Option<lody_ports::InboxInputPresence>> {
+            self.inner.input_presence(ws, sid, tid)
         }
         fn set_inbox_paused(
             &self,

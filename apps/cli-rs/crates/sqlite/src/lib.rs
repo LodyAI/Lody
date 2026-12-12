@@ -1075,6 +1075,57 @@ impl InboxStorePort for SqliteStore {
         Ok(ended.unwrap_or(0) != 0)
     }
 
+    fn input_presence(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+        turn_id: &TurnId,
+    ) -> PortResult<Option<lody_ports::InboxInputPresence>> {
+        let conn = self.conn.lock();
+        let row: Option<(i64, i64, i64, i64)> = conn
+            .query_row(
+                "SELECT
+                     i.canceled,
+                     i.finished,
+                     EXISTS(
+                         SELECT 1 FROM inbox_batches b
+                         WHERE b.workspace_id = i.workspace_id
+                           AND b.session_id = i.session_id
+                           AND b.input_id = i.input_id
+                           AND b.state IN ('submitting', 'submitted')
+                     ),
+                     EXISTS(
+                         SELECT 1 FROM inbox_batches b
+                         WHERE b.workspace_id = i.workspace_id
+                           AND b.session_id = i.session_id
+                           AND b.input_id = i.input_id
+                           AND b.state = 'prepared'
+                     )
+                 FROM inbox_inputs i
+                 WHERE i.workspace_id = ?1 AND i.session_id = ?2 AND i.input_id = ?3",
+                params![&workspace_id.0, &session_id.0, &turn_id.0],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()
+            .map_err(map_sql_err)?;
+        Ok(match row {
+            None => None,
+            Some((canceled, _, _, _)) if canceled != 0 => {
+                Some(lody_ports::InboxInputPresence::Canceled)
+            }
+            Some((_, finished, _, _)) if finished != 0 => {
+                Some(lody_ports::InboxInputPresence::Finished)
+            }
+            Some((_, _, in_flight, _)) if in_flight != 0 => {
+                Some(lody_ports::InboxInputPresence::InFlight)
+            }
+            Some((_, _, _, prepared)) if prepared != 0 => {
+                Some(lody_ports::InboxInputPresence::Pending)
+            }
+            Some(_) => Some(lody_ports::InboxInputPresence::InFlight),
+        })
+    }
+
     fn find_ended_active_claims(
         &self,
         workspace_id: &WorkspaceId,
