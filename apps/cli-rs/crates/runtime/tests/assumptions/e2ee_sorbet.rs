@@ -1321,6 +1321,18 @@ async fn machine_sharing_v4_enforces_owner_only_project_scope_clock_expiry_revoc
 #[tokio::test]
 async fn store_mirror_sink_debounces_renews_on_clock_and_rejects_secret_leaks() {
     let h = build_harness();
+    let mf_room = DataPlaneRoom::FlockDoc {
+        flock_doc_id: format!("{}:mf:{}", h.workspace_id.0, h.machine_id.0),
+    };
+    let unrelated_val = json!({ "id": "proj-unrelated", "rootPath": "/tmp/unrelated" });
+    let unrelated_key: [&str; 2] = ["localProject", "proj-unrelated"];
+    h.hub
+        .flock_put_batch(
+            &h.workspace_id,
+            &mf_room,
+            &[(&unrelated_key, &unrelated_val)],
+        )
+        .expect("seed unrelated machine flock key");
     h.runtime
         .start_sorbet_store_mirror()
         .await
@@ -1403,6 +1415,16 @@ async fn store_mirror_sink_debounces_renews_on_clock_and_rejects_secret_leaks() 
         .get(vec![json!("sorbetStore"), json!("credentials")])
         .expect("credentials row");
     assert_eq!(creds["credentials"][0]["providerId"], "anthropic");
+    assert_eq!(
+        flock.get(vec![json!("localProject"), json!("proj-unrelated")]),
+        Some(unrelated_val)
+    );
+    assert_eq!(
+        flock
+            .get(vec![json!("agentConfig"), json!("cfg-sorbet-1")])
+            .and_then(|v| v.get("agentType").cloned()),
+        Some(json!("sorbet"))
+    );
     let raw = serde_json::to_string(&bundle_json).expect("bundle str");
     assert!(!raw.contains("sk-ant-leaked-plaintext"));
     assert!(!raw.contains("supersecret"));

@@ -923,3 +923,172 @@ fn session_doc_mutations_use_deterministic_peer_id_without_unbounded_vv_growth()
         "session doc version vector must contain 1 deterministic peer ID across restarts & 45+ writes, got: {vv:?}"
     );
 }
+
+#[test]
+fn flock_single_field_import_into_500_entry_room_writes_small_delta_not_full_snapshot() {
+    use lody_ports::{DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort};
+
+    let temp = tempfile::tempdir().unwrap();
+    let ws = WorkspaceId("ws_flock_500".to_string());
+    let mid = MachineId("m_flock_500".to_string());
+    let flock_doc_id = format!("{}:mf:{}", ws.0, mid.0);
+    let room = DataPlaneRoom::FlockDoc {
+        flock_doc_id: flock_doc_id.clone(),
+    };
+
+    let mut seed = flock::Flock::create_v2_native("seed-peer").unwrap();
+    let mut rng_state = 0x9e37_79b9_7f4a_7c15u64;
+    for i in 0..500 {
+        let mut blob = String::with_capacity(128);
+        for _ in 0..16 {
+            rng_state = rng_state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            use std::fmt::Write as _;
+            write!(&mut blob, "{:08x}", (rng_state >> 32) as u32).expect("write hex");
+        }
+        seed.put(
+            vec![json!("entry"), json!(format!("k{i:03}"))],
+            json!({
+                "index": i,
+                "payload": blob,
+            }),
+            Some(1_000 + i as i64),
+        )
+        .unwrap();
+    }
+    let seed_bundle = seed.export_json(None, None, None);
+
+    let hub = LoroEngineHub::open_dir(temp.path(), mid.clone()).expect("open hub");
+    hub.import_room_delta(
+        &ws,
+        &room,
+        DataPlaneDelta::FlockJson {
+            bundle: serde_json::to_value(&seed_bundle).unwrap(),
+        },
+    )
+    .expect("import 500-entry seed");
+
+    let initial_export = hub.export_room_delta(&ws, &room, None).unwrap();
+    let initial_ver = initial_export
+        .server_version
+        .clone()
+        .expect("initial version");
+
+    let ns_dir = temp.path().join("loro").join("namespaces");
+    let db_path = std::fs::read_dir(&ns_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().and_then(|e| e.to_str()) == Some("sqlite3"))
+        .expect("sqlite db");
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let (snap_tx_before, snap_len_before): (i64, i64) = conn
+        .query_row(
+            "SELECT tx_id, length(snapshot) FROM v2_room_snapshots WHERE room_kind = 2 AND room_id = ?1",
+            rusqlite::params![&flock_doc_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("snapshot row for 500-entry flock");
+    assert!(
+        snap_len_before > 10_000,
+        "500-entry room snapshot should be >10KB, got {snap_len_before}"
+    );
+    let oplog_before: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM v2_room_oplog WHERE room_kind = 2 AND room_id = ?1",
+            rusqlite::params![&flock_doc_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(oplog_before, 0);
+
+    let mut delta_peer = flock::Flock::create_v2_native("delta-peer").unwrap();
+    delta_peer
+        .put(
+            vec![json!("entry"), json!("k250")],
+            json!({"index": 250, "payload": "updated-single-field"}),
+            Some(9_999),
+        )
+        .unwrap();
+    let delta_bundle = serde_json::to_value(delta_peer.export_json(None, None, None)).unwrap();
+    let delta_payload = DataPlaneDelta::FlockJson {
+        bundle: delta_bundle,
+    };
+
+    let delta_ver = hub
+        .import_room_delta(&ws, &room, delta_payload.clone())
+        .expect("import single-field delta")
+        .expect("delta version");
+    assert!(delta_ver.contains("delta-peer"));
+
+    let merged_ver = hub
+        .merge_imported_delta_versions(&room, Some(&initial_ver), &[delta_payload])
+        .expect("merge versions")
+        .expect("merged version");
+    let merged_map: serde_json::Map<String, Value> = serde_json::from_str(&merged_ver).unwrap();
+    assert!(merged_map.contains_key("seed-peer"));
+    assert_eq!(merged_map["delta-peer"]["physicalTime"], 9_999);
+
+    let (snap_tx_after, snap_len_after): (i64, i64) = conn
+        .query_row(
+            "SELECT tx_id, length(snapshot) FROM v2_room_snapshots WHERE room_kind = 2 AND room_id = ?1",
+            rusqlite::params![&flock_doc_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        (snap_tx_after, snap_len_after),
+        (snap_tx_before, snap_len_before),
+        "single-field incremental import must not rewrite full room snapshot"
+    );
+
+    let oplog_payloads: Vec<Vec<u8>> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT payload FROM v2_room_oplog WHERE room_kind = 2 AND room_id = ?1 ORDER BY tx_id ASC",
+            )
+            .unwrap();
+        stmt.query_map(rusqlite::params![&flock_doc_id], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    assert_eq!(oplog_payloads.len(), 1);
+    assert!(
+        oplog_payloads[0].starts_with(b"FLKD"),
+        "oplog payload must be FLKD compact delta"
+    );
+    assert!(
+        oplog_payloads[0].len() < 512 && (oplog_payloads[0].len() as i64) * 20 < snap_len_before,
+        "1-field import oplog payload ({} bytes) must be far smaller than room snapshot ({snap_len_before} bytes)",
+        oplog_payloads[0].len()
+    );
+    drop(conn);
+
+    drop(hub);
+    let reopened = LoroEngineHub::open_dir(temp.path(), mid).expect("reopen hub");
+    let full = reopened.export_room_delta(&ws, &room, None).unwrap();
+    let Some(DataPlaneDelta::FlockJson { bundle }) = full.payload else {
+        panic!("expected FlockJson on reopened export");
+    };
+    let parsed: flock::ExportBundle = serde_json::from_value(bundle).unwrap();
+    let mut check = flock::Flock::create_v2_native("checker").unwrap();
+    check.import_json(parsed).unwrap();
+    assert_eq!(
+        check.get(vec![json!("entry"), json!("k250")]),
+        Some(json!({"index": 250, "payload": "updated-single-field"}))
+    );
+    assert_eq!(
+        check
+            .get(vec![json!("entry"), json!("k000")])
+            .and_then(|v| v.get("index").cloned()),
+        Some(json!(0))
+    );
+    assert_eq!(
+        check
+            .get(vec![json!("entry"), json!("k499")])
+            .and_then(|v| v.get("index").cloned()),
+        Some(json!(499))
+    );
+}
