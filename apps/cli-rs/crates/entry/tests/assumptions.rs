@@ -162,6 +162,22 @@ fn live_daemon_enforces_mcp_http_guards_delegates_child_and_caps_terminal_socket
     assert_eq!(probe_status, 200);
     let probe_json: Value = serde_json::from_str(&probe_body).unwrap();
     assert_eq!(probe_json["machineId"], "machine-e2e-fixed");
+    assert_eq!(probe_json["mountedWorkspaces"], json!([]));
+    let doctor = || -> Value {
+        let output = Command::new(&lody_bin)
+            .args(["doctor", "--daemon", "--json"])
+            .env("LODY_DATA_DIR", &data_dir)
+            .env("HOME", &home_dir)
+            .env("LODY_PLATFORM", "local")
+            .env_remove("LODY_APP_SERVER_SOCKET")
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let cold = doctor();
+    assert_eq!(cold["workspaces"]["catalogCount"], 1);
+    assert_eq!(cold["workspaces"]["mountedCount"], 0);
     assert_eq!(
         probe_json["protocolCapabilities"]["localProjectFileSearch"],
         true
@@ -241,6 +257,15 @@ fn live_daemon_enforces_mcp_http_guards_delegates_child_and_caps_terminal_socket
     .unwrap();
     assert_eq!(status, 200);
     assert!(body.contains("session/create_response"));
+
+    // Starting a session attaches its execution workspace, independent of the
+    // lw_* workspace registered in the local data plane at startup.
+    let report = doctor();
+    assert_eq!(
+        report["snapshot"]["state"]["mountedWorkspaces"],
+        json!(["local"])
+    );
+    assert_eq!(report["workspaces"]["mountedCount"], 1);
 
     let wait_until = Instant::now() + Duration::from_secs(10);
     let mut saw_accepted_child = false;

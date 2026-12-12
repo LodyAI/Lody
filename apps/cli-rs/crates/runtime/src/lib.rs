@@ -2168,6 +2168,16 @@ impl DaemonRuntime {
                 let (workspace_id, name) = self.resolve_project_workspace(requested.as_ref())?;
                 Ok(AppResponse::ProjectWorkspaceResolved { workspace_id, name })
             }
+            AppQuery::ListProjectCatalog { requested } => {
+                let attached = self.workspaces.read().list_views();
+                let workspaces = project_ops::list_project_catalog(
+                    &self.deps,
+                    self.project_catalog_data_dir.as_deref(),
+                    attached,
+                    requested.as_ref(),
+                )?;
+                Ok(AppResponse::ProjectCatalogListed { workspaces })
+            }
             AppQuery::ListWorkspaceProjects { workspace_id } => {
                 let (workspace_id, _) = self.resolve_project_workspace(Some(&workspace_id))?;
                 let projects =

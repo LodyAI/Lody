@@ -513,6 +513,35 @@ async fn handle_probe_state(
     headers: HeaderMap,
 ) -> Result<Json<lody_wire::DaemonStateResponse>, (StatusCode, Json<Value>)> {
     check_token(&headers, &st.token)?;
+    let service = Arc::clone(&st.service);
+    let mounts = tokio::task::spawn_blocking(move || {
+        let caller = VerifiedPrincipal::LocalHost {
+            caller_pid: Some(std::process::id()),
+            account_id: None,
+        };
+        service.query(&caller, AppQuery::ListAttachedWorkspaces)
+    })
+    .await;
+    let updated_at_ms = st.service.clock().now_epoch_ms().as_u64();
+    let (mounted_workspaces, issues) = match mounts {
+        Ok(Ok(AppResponse::AttachedWorkspacesListed { workspaces })) => (
+            Some(workspaces.into_iter().map(|ws| ws.workspace_id.0).collect()),
+            Vec::new(),
+        ),
+        _ => (
+            None,
+            vec![json!({
+                "id": "workspace_mount_count_unavailable",
+                "code": "workspace_mount_count_unavailable",
+                "severity": "warning",
+                "recoverable": true,
+                "message": "The daemon could not read its workspace mounts.",
+                "firstSeenAtMs": updated_at_ms,
+                "lastSeenAtMs": updated_at_ms,
+                "count": 1,
+            })],
+        ),
+    };
     Ok(Json(lody_wire::DaemonStateResponse {
         schema_version: 1,
         phase: "running".to_string(),
@@ -520,8 +549,9 @@ async fn handle_probe_state(
         machine_id: st.machine_id.clone(),
         user_id: st.local_user_id.clone(),
         pid: std::process::id(),
-        updated_at_ms: st.service.clock().now_epoch_ms().as_u64(),
-        issues: Vec::new(),
+        updated_at_ms,
+        mounted_workspaces,
+        issues,
         protocol_capabilities: lody_wire::ProtocolCapabilitiesWire::default(),
     }))
 }

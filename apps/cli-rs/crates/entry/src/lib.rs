@@ -598,6 +598,37 @@ fn project_control_cli(control: &Path, token: Option<&str>, payload: Value) -> P
     Ok(body)
 }
 
+// Preserve the storage-only CLI's flat array while retaining the owner when a
+// path (and therefore project ID) is registered in more than one workspace.
+fn format_offline_project_catalog(
+    workspaces: &[lody_app::WorkspaceProjects],
+) -> PortResult<String> {
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ProjectRow<'a> {
+        workspace_id: &'a WorkspaceId,
+        #[serde(flatten)]
+        project: &'a lody_app::LocalProjectRecord,
+    }
+    #[derive(serde::Serialize)]
+    struct ProjectList<'a> {
+        kind: &'static str,
+        projects: Vec<ProjectRow<'a>>,
+    }
+    let mut projects = Vec::new();
+    for group in workspaces {
+        projects.extend(group.projects.iter().map(|project| ProjectRow {
+            workspace_id: &group.workspace_id,
+            project,
+        }));
+    }
+    serde_json::to_string(&ProjectList {
+        kind: "projects_listed",
+        projects,
+    })
+    .map_err(ipc_json_err)
+}
+
 pub(crate) fn resolve_project_workspace(
     service: &dyn ApplicationService,
     caller: &VerifiedPrincipal,
@@ -824,11 +855,25 @@ pub fn execute_offline_oneshot(
                 ))
             }
         }
-        OneShotAction::ProjectList { workspace, .. } => {
-            let (workspace_id, _) = resolve_project_workspace(service, &caller, workspace)?;
+        OneShotAction::ProjectList {
+            workspace: Some(workspace_id),
+            ..
+        } => {
             let resp = service.query(&caller, AppQuery::ListWorkspaceProjects { workspace_id })?;
-            serde_json::to_string(&resp)
-                .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))
+            serde_json::to_string(&resp).map_err(ipc_json_err)
+        }
+        OneShotAction::ProjectList {
+            workspace: None, ..
+        } => {
+            let AppResponse::ProjectCatalogListed { workspaces } =
+                service.query(&caller, AppQuery::ListProjectCatalog { requested: None })?
+            else {
+                return Err(PortError::new(
+                    PortErrorKind::Internal,
+                    "unexpected project catalog response",
+                ));
+            };
+            format_offline_project_catalog(&workspaces)
         }
         OneShotAction::ProjectScan { path, .. } => {
             let resp = service.query(&caller, AppQuery::ScanProjectFiles { root_path: path })?;

@@ -745,6 +745,15 @@ async fn detaching_and_erasing_one_workspace_preserves_sibling_workspace_and_rej
             drained_sessions: 1,
         }
     );
+    let AppResponse::AttachedWorkspacesListed { workspaces } = runtime
+        .query_async(&caller, AppQuery::ListAttachedWorkspaces)
+        .await
+        .unwrap()
+    else {
+        panic!("expected live workspace mounts");
+    };
+    assert_eq!(workspaces.len(), 1);
+    assert_eq!(workspaces[0].workspace_id, ws_b);
     assert!(
         runtime
             .session_handle(&ws_a, &SessionId("s_a".to_string()))

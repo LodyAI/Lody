@@ -454,13 +454,27 @@ mod moved_tests {
         let metadata = DaemonRunMetadata::read(&data_dir).expect("daemon metadata");
         let probe = PathBuf::from(metadata.socket_path.clone());
         let token = metadata.token.expect("probe token");
-        let (status, body) = tokio::task::spawn_blocking(move || {
-            send_unix_http(&probe, "GET", "/healthz", Some(&token), None)
+        let (health, state) = tokio::task::spawn_blocking(move || {
+            (
+                send_unix_http(&probe, "GET", "/healthz", Some(&token), None),
+                send_unix_http(&probe, "GET", "/state", Some(&token), None),
+            )
         })
         .await
-        .expect("healthz client task")
-        .expect("healthz request");
+        .expect("probe client task");
+        let (status, body) = health.expect("healthz request");
         assert_eq!(status, 200, "healthz must remain available offline: {body}");
+        let (status, body) = state.expect("state request");
+        assert_eq!(
+            status, 200,
+            "an unavailable mount query must not take down the probe"
+        );
+        let snapshot: Value = serde_json::from_str(&body).unwrap();
+        assert!(snapshot["mountedWorkspaces"].is_null());
+        assert_eq!(
+            snapshot["issues"][0]["code"],
+            "workspace_mount_count_unavailable"
+        );
 
         tokio::time::advance(REMOTE_CATALOG_REFRESH_INTERVAL).await;
         tokio::time::timeout(Duration::from_secs(5), async {

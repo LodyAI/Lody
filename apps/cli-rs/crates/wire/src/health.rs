@@ -40,6 +40,9 @@ pub struct DaemonStateResponse {
     pub user_id: String,
     pub pid: u32,
     pub updated_at_ms: u64,
+    /// Live execution mounts. An absent snapshot is distinct from zero mounts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mounted_workspaces: Option<Vec<String>>,
     pub issues: Vec<Value>,
     pub protocol_capabilities: ProtocolCapabilitiesWire,
 }

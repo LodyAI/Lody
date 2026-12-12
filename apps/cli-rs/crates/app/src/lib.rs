@@ -336,6 +336,10 @@ pub enum AppQuery {
     ResolveProjectWorkspace {
         requested: Option<WorkspaceId>,
     },
+    /// The host can list projects grouped by workspace without selecting a write target.
+    ListProjectCatalog {
+        requested: Option<WorkspaceId>,
+    },
     ListWorkspaceProjects {
         workspace_id: WorkspaceId,
     },
@@ -523,6 +527,7 @@ impl AppQuery {
             | Self::ListAttachedWorkspaces
             | Self::ListProjects
             | Self::ResolveProjectWorkspace { .. }
+            | Self::ListProjectCatalog { .. }
             | Self::PrepareProjectAdd { .. }
             | Self::ListBrowseRoots { .. }
             | Self::BrowseLocalDirectory { .. }
@@ -550,6 +555,14 @@ pub struct AttachedWorkspaceView {
     pub active_session_count: usize,
 }
 
+/// Projects registered on this machine in a single visible workspace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceProjects {
+    pub workspace_id: WorkspaceId,
+    pub workspace_name: String,
+    pub projects: Vec<LocalProjectRecord>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AppResponse {
@@ -573,6 +586,9 @@ pub enum AppResponse {
     ProjectWorkspaceResolved {
         workspace_id: WorkspaceId,
         name: String,
+    },
+    ProjectCatalogListed {
+        workspaces: Vec<WorkspaceProjects>,
     },
     ProjectRegistered(LocalProjectRecord),
     ProjectDeleted(LocalProjectRecord),
@@ -767,8 +783,10 @@ pub fn enforce_command_policy(
 }
 
 pub fn enforce_query_policy(caller: &VerifiedPrincipal, query: &AppQuery) -> PortResult<()> {
-    if matches!(query, AppQuery::ResolveProjectWorkspace { .. })
-        && !caller.has_local_host_authority()
+    if matches!(
+        query,
+        AppQuery::ResolveProjectWorkspace { .. } | AppQuery::ListProjectCatalog { .. }
+    ) && !caller.has_local_host_authority()
     {
         return Err(PortError::new(
             PortErrorKind::Forbidden,

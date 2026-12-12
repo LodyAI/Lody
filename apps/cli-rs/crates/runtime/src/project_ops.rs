@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use crate::DaemonDependencies;
-use lody_app::AttachedWorkspaceView;
+use lody_app::{AttachedWorkspaceView, WorkspaceProjects};
 use lody_ports::{
     LocalProjectId, LocalProjectRecord, LocalProjectRemovalPreflight,
     LocalProjectWorktreeCleanupItem, PortError, PortErrorKind, PortResult, PreparedProjectAdd,
@@ -49,17 +49,65 @@ pub(crate) fn get_session_project(
     }
 }
 
+fn local_workspace() -> (WorkspaceId, String) {
+    (
+        WorkspaceId(LOCAL_PROJECT_WORKSPACE.to_owned()),
+        "Local Workspace".to_owned(),
+    )
+}
+
+enum ProjectSelection {
+    Single(WorkspaceId, String),
+    LocalCatalog(Vec<(WorkspaceId, String)>),
+}
+
 pub(crate) fn resolve_project_workspace(
     data_dir: Option<&Path>,
     attached: Vec<AttachedWorkspaceView>,
     requested: Option<&WorkspaceId>,
 ) -> PortResult<(WorkspaceId, String)> {
-    let local_workspace = || {
-        (
-            WorkspaceId(LOCAL_PROJECT_WORKSPACE.to_owned()),
-            "Local Workspace".to_owned(),
-        )
+    match select_project_workspaces(data_dir, attached, requested)? {
+        ProjectSelection::Single(id, name) => Ok((id, name)),
+        // An unscoped write still targets the original local store.
+        ProjectSelection::LocalCatalog(_) => Ok(local_workspace()),
+    }
+}
+
+pub(crate) fn list_project_catalog(
+    deps: &DaemonDependencies,
+    data_dir: Option<&Path>,
+    attached: Vec<AttachedWorkspaceView>,
+    requested: Option<&WorkspaceId>,
+) -> PortResult<Vec<WorkspaceProjects>> {
+    let selection = select_project_workspaces(data_dir, attached, requested)?;
+    let (scopes, group_local) = match selection {
+        ProjectSelection::Single(id, name) => (vec![(id, name)], false),
+        ProjectSelection::LocalCatalog(scopes) => (scopes, true),
     };
+    let mut groups = Vec::new();
+    for (workspace_id, workspace_name) in scopes {
+        let mut projects = with_project_store(deps, &workspace_id, |store| store.list_projects())?;
+        if group_local {
+            if projects.is_empty() {
+                continue;
+            }
+            projects.sort_by(|a, b| (&a.name, &a.root_path).cmp(&(&b.name, &b.root_path)));
+        }
+        groups.push(WorkspaceProjects {
+            workspace_id,
+            workspace_name,
+            projects,
+        });
+    }
+    groups.sort_by(|a, b| a.workspace_name.cmp(&b.workspace_name));
+    Ok(groups)
+}
+
+fn select_project_workspaces(
+    data_dir: Option<&Path>,
+    attached: Vec<AttachedWorkspaceView>,
+    requested: Option<&WorkspaceId>,
+) -> PortResult<ProjectSelection> {
     let requested = requested.map(|id| id.0.trim());
     match requested {
         Some("") => {
@@ -68,7 +116,10 @@ pub(crate) fn resolve_project_workspace(
                 "--workspace must contain a workspace ID",
             ));
         }
-        Some(LOCAL_PROJECT_WORKSPACE) => return Ok(local_workspace()),
+        Some(LOCAL_PROJECT_WORKSPACE) => {
+            let (id, name) = local_workspace();
+            return Ok(ProjectSelection::Single(id, name));
+        }
         _ => {}
     }
     let mut active: BTreeMap<_, _> = attached
@@ -81,6 +132,7 @@ pub(crate) fn resolve_project_workspace(
         })
         .collect();
     let mut has_cloud_catalog = active.values().any(|(_, local)| !local);
+    let mut catalog_has_legacy_local = false;
     if let Some(dir) = data_dir {
         let file = dir.join("workspace-catalog.json");
         match std::fs::read_to_string(&file) {
@@ -106,6 +158,7 @@ pub(crate) fn resolve_project_workspace(
                     let Some(id) = row["workspaceId"].as_str().filter(|id| !id.is_empty()) else {
                         continue;
                     };
+                    catalog_has_legacy_local |= id == LOCAL_PROJECT_WORKSPACE;
                     let local = id == LOCAL_PROJECT_WORKSPACE
                         || id.starts_with("lw_")
                         || row["slug"].as_str() == Some("local");
@@ -146,7 +199,7 @@ pub(crate) fn resolve_project_workspace(
         let id = WorkspaceId(id.to_owned());
         return active
             .remove(&id)
-            .map(|(name, _)| (id.clone(), name))
+            .map(|(name, _)| ProjectSelection::Single(id.clone(), name))
             .ok_or_else(|| {
                 PortError::new(
                     PortErrorKind::NotFound,
@@ -155,9 +208,9 @@ pub(crate) fn resolve_project_workspace(
             });
     }
 
-    let mut cloud = active.into_iter().filter(|(_, (_, local))| !local);
+    let mut cloud = active.iter().filter(|(_, (_, local))| !local);
     match (cloud.next(), cloud.next()) {
-        (Some((id, (name, _))), None) => Ok((id, name)),
+        (Some((id, (name, _))), None) => Ok(ProjectSelection::Single(id.clone(), name.clone())),
         (Some(_), Some(_)) => Err(PortError::new(
             PortErrorKind::InvalidInput,
             "Multiple cloud workspaces are active; specify --workspace <id>",
@@ -178,7 +231,18 @@ pub(crate) fn resolve_project_workspace(
                     "No cloud workspace is active",
                 ))
             } else {
-                Ok(local_workspace())
+                // The legacy local store and each catalog-backed lw_* store have
+                // separate machine Flocks. Keep their IDs even for identical paths.
+                if !catalog_has_legacy_local {
+                    let (id, name) = local_workspace();
+                    active.insert(id, (name, true));
+                }
+                Ok(ProjectSelection::LocalCatalog(
+                    active
+                        .into_iter()
+                        .map(|(id, (name, _))| (id, name))
+                        .collect(),
+                ))
             }
         }
     }

@@ -38,24 +38,61 @@ fn invalid_request_json(kind: &str, message: &str) -> Json<Value> {
     }))
 }
 
+fn project_workspace_selector(payload: &Value) -> PortResult<Option<WorkspaceId>> {
+    match payload
+        .get("workspaceId")
+        .filter(|id| !id.is_null())
+        .or_else(|| payload.get("workspace"))
+    {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(id)) => Ok(Some(WorkspaceId(id.clone()))),
+        _ => Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "workspaceId must be a string",
+        )),
+    }
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ListedProject {
+    local_project_id: LocalProjectId,
+    name: String,
+    root_path: PathBuf,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ListedWorkspace {
+    workspace_id: WorkspaceId,
+    workspace_name: String,
+    projects: Vec<ListedProject>,
+}
+
+impl From<lody_app::WorkspaceProjects> for ListedWorkspace {
+    fn from(group: lody_app::WorkspaceProjects) -> Self {
+        Self {
+            workspace_id: group.workspace_id,
+            workspace_name: group.workspace_name,
+            projects: group
+                .projects
+                .into_iter()
+                .map(|project| ListedProject {
+                    local_project_id: project.project_id,
+                    name: project.name,
+                    root_path: project.root_path,
+                })
+                .collect(),
+        }
+    }
+}
+
 async fn resolve_project_catalog(
     service: Arc<dyn ApplicationService>,
     caller: VerifiedPrincipal,
     payload: &Value,
 ) -> PortResult<(WorkspaceId, String)> {
-    let workspace = match payload
-        .get("workspaceId")
-        .or_else(|| payload.get("workspace"))
-    {
-        None | Some(Value::Null) => None,
-        Some(Value::String(id)) => Some(WorkspaceId(id.clone())),
-        _ => {
-            return Err(PortError::new(
-                PortErrorKind::InvalidInput,
-                "workspaceId must be a string",
-            ));
-        }
-    };
+    let workspace = project_workspace_selector(payload)?;
     tokio::task::spawn_blocking(move || {
         crate::resolve_project_workspace(service.as_ref(), &caller, workspace)
     })
@@ -1083,41 +1120,22 @@ async fn handle_project_control_inner(
             }
         }
         "local-project/list" | "project/list" | "" => {
-            let (workspace_id, workspace_name) =
-                match resolve_project_catalog(Arc::clone(&service), caller.clone(), &payload).await
-                {
-                    Ok(scope) => scope,
-                    Err(err) => return Ok(project_control_err_json("local-project/list", &err)),
-                };
-            let workspace_label = workspace_id.0.clone();
-            let q = AppQuery::ListWorkspaceProjects { workspace_id };
+            let requested = match project_workspace_selector(&payload) {
+                Ok(scope) => scope,
+                Err(err) => return Ok(project_control_err_json("local-project/list", &err)),
+            };
+            let q = AppQuery::ListProjectCatalog { requested };
             let resp = tokio::task::spawn_blocking(move || service.query(&caller, q))
                 .await
                 .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
             match resp {
-                Ok(AppResponse::ProjectsListed { projects }) => {
-                    let projects_json: Vec<Value> = projects
-                        .into_iter()
-                        .map(|p| {
-                            json!({
-                                "localProjectId": p.project_id.0,
-                                "name": p.name,
-                                "rootPath": p.root_path,
-                            })
-                        })
-                        .collect();
+                Ok(AppResponse::ProjectCatalogListed { workspaces }) => {
+                    let groups: Vec<_> =
+                        workspaces.into_iter().map(ListedWorkspace::from).collect();
                     Ok(Json(json!({
                         "ok": true,
                         "type": "local-project/list",
-                        "result": {
-                            "workspaces": [
-                                {
-                                    "workspaceId": workspace_label,
-                                    "workspaceName": workspace_name,
-                                    "projects": projects_json,
-                                }
-                            ]
-                        }
+                        "result": { "workspaces": groups }
                     })))
                 }
                 Ok(_) => Err((

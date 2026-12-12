@@ -67,6 +67,15 @@ fn remote_principal_cannot_register_local_projects_or_mutate_backend_profile() {
         machine_id: MachineId("m_local".to_string()),
         account_id: None,
     };
+    for caller in [&remote_caller, &mcp_caller] {
+        assert_eq!(
+            enforce_query_policy(caller, &AppQuery::ListProjectCatalog { requested: None })
+                .unwrap_err()
+                .kind,
+            PortErrorKind::Forbidden,
+            "only the local host can enumerate projects across workspaces"
+        );
+    }
     assert_eq!(
         enforce_command_policy(&mcp_caller, &register, None)
             .unwrap_err()

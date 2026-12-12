@@ -230,6 +230,121 @@ fn assert_live_projects(daemon: &Daemon, workspace: &str, expected: &[&str]) {
 }
 
 #[test]
+fn local_list_groups_same_named_projects_by_workspace_across_restart_and_deletion() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let machine = TestMachine {
+        binary: lody_binary(),
+        data: sandbox.path().join("d"),
+        home: sandbox.path().join("h"),
+    };
+    fs::create_dir(&machine.data).unwrap();
+    fs::create_dir(&machine.home).unwrap();
+    let catalog = machine.data.join("workspace-catalog.json");
+    fs::write(
+        &catalog,
+        json!({
+            "version": 1,
+            "identity": {"userId": "local:test"},
+            "workspaces": [
+                {"workspaceId": "lw_a", "name": "Zulu", "state": "active"},
+                {"workspaceId": "lw_b", "name": "Alpha", "contentMode": "plaintext", "state": "active"},
+            ]
+        }).to_string(),
+    ).unwrap();
+    let daemon = machine.start_daemon();
+    let list = |daemon: &Daemon| {
+        let reply = project_control(daemon, json!({"type": "local-project/list"}));
+        assert_eq!(reply["ok"], true, "{reply}");
+        reply["result"]["workspaces"].clone()
+    };
+    let register = |workspace: &str| {
+        let path = sandbox.path().join(workspace).join("shared");
+        fs::create_dir_all(&path).unwrap();
+        let added = project_control(
+            &daemon,
+            json!({
+                "type": "local-project/add", "workspace": workspace, "rootPath": path,
+            }),
+        );
+        assert_eq!(
+            added["result"]["workspaceIds"],
+            json!([workspace]),
+            "{added}"
+        );
+        json!({
+            "localProjectId": added["result"]["localProjectId"],
+            "name": "shared",
+            "rootPath": path.canonicalize().unwrap(),
+        })
+    };
+    let a = register("lw_a");
+    let a_group = json!({"workspaceId": "lw_a", "workspaceName": "Zulu", "projects": [a]});
+    assert_eq!(list(&daemon), json!([a_group]));
+    let b = register("lw_b");
+    let b_group = json!({"workspaceId": "lw_b", "workspaceName": "Alpha", "projects": [b]});
+    let legacy = register("local");
+    let legacy_group =
+        json!({"workspaceId": "local", "workspaceName": "Local Workspace", "projects": [legacy]});
+    let expected = json!([b_group, legacy_group, a_group]);
+    assert_eq!(list(&daemon), expected);
+    assert_live_projects(&daemon, "lw_a", &["shared"]);
+    assert_live_projects(&daemon, "local", &["shared"]);
+    for invalid in [json!(42), json!(" "), json!("lw_missing")] {
+        let refused = project_control(
+            &daemon,
+            json!({"type": "local-project/list", "workspace": invalid}),
+        );
+        assert_eq!(refused["ok"], false, "{refused}");
+    }
+    daemon.stop();
+
+    let offline = cli_json(
+        machine
+            .lody()
+            .args(["project", "list", "--json"])
+            .output()
+            .unwrap(),
+    );
+    let rows = offline["projects"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0]["workspaceId"], "lw_b");
+    assert_eq!(rows[0]["project_id"], b["localProjectId"]);
+
+    let daemon = machine.start_daemon();
+    let cli = cli_json(
+        machine
+            .lody()
+            .args(["project", "list", "--json"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(cli["result"]["workspaces"], expected);
+    let removed = project_control(
+        &daemon,
+        json!({
+            "type": "local-project/delete", "workspaceId": "lw_b", "localProjectId": b["localProjectId"],
+        }),
+    );
+    assert_eq!(removed["ok"], true, "{removed}");
+    assert_live_projects(&daemon, "lw_b", &[]);
+    assert_eq!(list(&daemon), json!([legacy_group, a_group]));
+
+    let mut narrowed: Value = serde_json::from_slice(&fs::read(&catalog).unwrap()).unwrap();
+    narrowed["workspaces"][0]["state"] = json!("remote_missing");
+    fs::write(&catalog, narrowed.to_string()).unwrap();
+    assert_eq!(list(&daemon), json!([legacy_group]));
+    narrowed["workspaces"].as_array_mut().unwrap().push(json!({
+        "workspaceId": "local", "state": "remote_missing"
+    }));
+    fs::write(&catalog, narrowed.to_string()).unwrap();
+    assert_eq!(list(&daemon), json!([]));
+    fs::write(&catalog, b"{").unwrap();
+    let refused = project_control(&daemon, json!({"type": "local-project/list"}));
+    assert_eq!(refused["error"], "daemon_unavailable", "{refused}");
+    daemon.stop();
+}
+
+#[test]
 fn cli_and_ipc_route_to_each_workspace_before_and_after_restart() {
     let sandbox = tempfile::tempdir().unwrap();
     let machine = TestMachine {
