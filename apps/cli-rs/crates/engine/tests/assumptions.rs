@@ -43,8 +43,11 @@ fn persistent_loro_engine_adapters_survive_reopen_for_meta_projects_roost_and_sc
         );
 
         let proj_first = projects.register_project("alpha", &proj_dir).unwrap();
-        let proj_dup = projects.register_project("alpha-dup", &proj_dir).unwrap();
-        assert_eq!(proj_first.project_id, proj_dup.project_id);
+        let proj_same = projects.register_project("alpha", &proj_dir).unwrap();
+        assert_eq!(proj_same, proj_first);
+        let proj_renamed = projects.register_project("alpha-dup", &proj_dir).unwrap();
+        assert_eq!(proj_renamed.project_id, proj_first.project_id);
+        assert_eq!(proj_renamed.name, "alpha-dup");
         registered_proj_id = proj_first.project_id.clone();
 
         engine
@@ -177,7 +180,7 @@ fn persistent_loro_engine_adapters_survive_reopen_for_meta_projects_roost_and_sc
         .get_project(&registered_proj_id)
         .unwrap()
         .expect("project persisted in machine flock");
-    assert_eq!(restored_proj.name, "alpha");
+    assert_eq!(restored_proj.name, "alpha-dup");
     assert_eq!(projects2.list_projects().unwrap().len(), 1);
 
     let restored_meta = engine2
@@ -1286,4 +1289,104 @@ fn existing_oversized_flkd_oplog_row_under_64kib_compressed_loads_and_compacts_c
         val.get("text").and_then(Value::as_str).map(str::len),
         Some(big_len)
     );
+}
+
+#[test]
+fn register_project_upserts_renamed_same_path_and_skips_write_when_unchanged() {
+    use lody_ports::{DataPlaneRoom, DataPlaneSyncPort, LocalProjectGitSummary};
+
+    let temp = tempfile::tempdir().unwrap();
+    let data_dir = temp.path().join("data");
+    let proj_dir = temp.path().join("repo-upsert");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+
+    let mid = MachineId("m_proj_upsert_1".to_string());
+    let ws = WorkspaceId("local".to_string());
+    let mf_room = DataPlaneRoom::FlockDoc {
+        flock_doc_id: format!("{}:mf:{}", ws.0, mid.0),
+    };
+    let flock_key_room = loro_repo_engine::RoomKey::flock(format!("{}:mf:{}", ws.0, mid.0));
+
+    let expected_git_summary = LocalProjectGitSummary {
+        git: true,
+        current_branch: Some("main".to_string()),
+        default_branch: Some("main".to_string()),
+        github_repo_full_name: Some("LodyAI/Lody".to_string()),
+    };
+    let project_id;
+    let canonical_path;
+
+    {
+        let hub = LoroEngineHub::open_dir(&data_dir, mid.clone()).unwrap();
+        let projects = FlockProjectStore::local(Arc::clone(&hub));
+
+        let created = projects.register_project("alpha", &proj_dir).unwrap();
+        assert_eq!(created.name, "alpha");
+        project_id = created.project_id.clone();
+        canonical_path = created.root_path.clone();
+
+        // Seed git_summary on the stored record so we verify rename preserves it.
+        let mut with_summary = created.clone();
+        with_summary.git_summary = Some(expected_git_summary.clone());
+        hub.flock_put(
+            &ws,
+            &flock_key_room,
+            &["localProject", &project_id.0],
+            &serde_json::to_value(&with_summary).unwrap(),
+        )
+        .unwrap();
+
+        let version_before_noop = hub
+            .export_room_delta(&ws, &mf_room, None)
+            .unwrap()
+            .server_version;
+
+        // Re-registering the same path with the identical trimmed name must be a zero-write no-op.
+        let idempotent = projects.register_project("  alpha  ", &proj_dir).unwrap();
+        assert_eq!(idempotent, with_summary);
+        let after_noop = hub
+            .export_room_delta(&ws, &mf_room, version_before_noop.as_deref())
+            .unwrap();
+        assert_eq!(after_noop.server_version, version_before_noop);
+        assert!(
+            after_noop.payload.is_none(),
+            "same-name register_project must not emit extra machine flock writes"
+        );
+
+        // Re-registering the same path with a new name must keep project_id, root_path, and git_summary.
+        let renamed = projects
+            .register_project("  alpha-renamed  ", &proj_dir)
+            .unwrap();
+        assert_eq!(renamed.project_id, project_id);
+        assert_eq!(renamed.root_path, canonical_path);
+        assert_eq!(renamed.git_summary, Some(expected_git_summary.clone()));
+        assert_eq!(renamed.name, "alpha-renamed");
+    }
+
+    let reopened = LoroEngineHub::open_dir(&data_dir, mid).unwrap();
+    let projects_reopened = FlockProjectStore::local(reopened);
+    let persisted = projects_reopened
+        .get_project(&project_id)
+        .unwrap()
+        .expect("renamed project persisted in machine flock");
+    assert_eq!(persisted.name, "alpha-renamed");
+    assert_eq!(persisted.root_path, canonical_path);
+    assert_eq!(persisted.git_summary, Some(expected_git_summary));
+    assert_eq!(projects_reopened.list_projects().unwrap().len(), 1);
+}
+
+#[test]
+fn open_dir_isolates_loro_from_existing_legacy_loro_repo() {
+    let temp = tempfile::tempdir().unwrap();
+    let data_dir = temp.path().join("data");
+    let legacy_dir = data_dir.join("loro-repo");
+    std::fs::create_dir_all(&legacy_dir).unwrap();
+    let sentinel = legacy_dir.join("legacy-sentinel.txt");
+    std::fs::write(&sentinel, b"do-not-modify").unwrap();
+
+    assert!(!data_dir.join("loro").exists());
+    let hub = LoroEngineHub::open_dir(&data_dir, MachineId("m_legacy_1".to_string())).unwrap();
+    assert_eq!(hub.data_dir(), Some(data_dir.join("loro").as_path()));
+    assert!(data_dir.join("loro").exists());
+    assert_eq!(std::fs::read(&sentinel).unwrap(), b"do-not-modify");
 }
