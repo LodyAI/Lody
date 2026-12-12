@@ -66,6 +66,7 @@ fn sha256_bytes_hex(bytes: &[u8]) -> String {
 pub struct ManagedArtifactInstaller {
     source: ManagedArtifactSource,
     install_root: PathBuf,
+    launch_paths: BTreeMap<String, String>,
     proxy_url: Option<String>,
     in_flight: managed_runtime::InFlightRegistry,
     version_cache: Arc<protocol::ProtocolVersionCache>,
@@ -84,11 +85,20 @@ impl ManagedArtifactInstaller {
         Self {
             source,
             install_root: install_root.into(),
+            launch_paths: BTreeMap::new(),
             proxy_url: None,
             in_flight: managed_runtime::InFlightRegistry::default(),
             version_cache: Arc::new(protocol::ProtocolVersionCache::default()),
             auth_coordinator: authentication::AcpAuthCoordinator::default(),
         }
+    }
+
+    /// Resolution prepares directories and locates executables before the
+    /// runtime merges the command-specific environment into the spawn spec.
+    pub fn with_launch_paths(mut self, mut host: BTreeMap<String, String>) -> Self {
+        host.retain(|k, _| matches!(k.as_str(), "HOME" | "USERPROFILE" | "PATH" | "SystemRoot"));
+        self.launch_paths = host;
+        self
     }
 
     pub fn with_proxy_url(mut self, proxy_url: Option<String>) -> Self {
@@ -343,14 +353,13 @@ impl ArtifactRegistryPort for ManagedArtifactInstaller {
         mcp_mounts: Vec<McpServerMount>,
     ) -> PortResult<AcpSpawnSpec> {
         let noop = |_p: AcpBinaryProgress| {};
-        let base_env = BTreeMap::new();
         let launch_req = launch::LaunchRequest::new(
             &self.in_flight,
             &self.source,
             &self.install_root,
             self.proxy_url.as_deref(),
             config,
-            &base_env,
+            &self.launch_paths,
             &noop,
         );
         let launch = launch::resolve(&launch_req).map_err(PortError::from)?;
