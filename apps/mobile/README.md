@@ -4,6 +4,10 @@ Lody’s new native mobile clients for iOS and Android, developed here alongside
 Lody’s desktop app and CLI. Follow agent conversations, create and send tasks,
 respond to permission requests, and inspect projects and code changes from your phone.
 
+On machines with `sessionAgentSwitch` v1, the composer’s Agent row lets you
+choose another provider on that computer for the next message. Tap the yellow
+exclamation mark to see the context warning or undo the selection before sending.
+
 Conversation rows summarize activity in their internal Tabs, so running work,
 permission requests, failures, and unread replies remain visible from the list.
 Tabs stay inside their conversation; independently opened child conversations
