@@ -5,7 +5,7 @@ import { keyId } from '../../internal/foundation/identifiers';
 import { LocalStoreError } from '../../services/errors';
 import { EpochCandidateStore, type EpochCandidateRow } from '../../services/stores';
 import { DeviceIdentity, WorkspaceScope } from '../../services/workspace';
-import { bindingFault, deviceBindingKey, openSqliteStore, type SqliteFileOptions } from './store';
+import { bindingFault, openSqliteStore, type SqliteFileOptions } from './store';
 
 const APPLICATION_ID = 0x4c455243;
 const MAX_BLOB = 24576;

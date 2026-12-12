@@ -248,7 +248,6 @@ const boundary = <A, E, R>(work: Effect.Effect<A, E, R>) =>
       const rateLimited = selfServiceRateLimit(error)
       if (rateLimited) return fail('self_service_rate_limited', rateLimited.retryAt)
       if (error instanceof MachineSharingError) return fail(error.code)
-      // Local key data written by an older, unsupported format: no migration, never a ledger verdict.
       if (error instanceof LocalStoreError && error.reason === 'incompatible')
         return fail('local-data-incompatible')
       if (error instanceof Error && error.message === 'e2ee_device_revoked')

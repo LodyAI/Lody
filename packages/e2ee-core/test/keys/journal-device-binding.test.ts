@@ -84,7 +84,6 @@ describe('device-local sqlite journals bind deviceId(32), never the transport pu
       expect(row.slot).toBe(hex(f.phone.deviceId.toBytes()));
       expect(row.slot).not.toBe(hex(f.phone.publicKey.toBytes()));
       expect(Exit.isSuccess(await open('open'))).toBe(true);
-      // Data written by the older format bound the transport key: refused as incompatible.
       db.prepare(`UPDATE ${table} SET ${column}=? WHERE id=1`).run(
         hex(f.phone.publicKey.toBytes())
       );

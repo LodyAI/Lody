@@ -1,12 +1,14 @@
 #!/usr/bin/env node
-// Cross-implementation vector drift. `test/shared-vectors.json` pins the sha256 of every vector
-// file that is a byte-identical copy of loro-dev/loro-repo
-// `rust/crates/loro-e2ee-core/tests/vectors/`. The unit test `test/shared-vectors.test.ts`
-// checks the local files against that manifest offline on every run.
-//
-//   node scripts/shared-vectors.mjs --write           rewrite hashes from the local files
-//   node scripts/shared-vectors.mjs --remote [ref]    compare the local files with loro-repo
-//                                                     (needs `gh` access; default ref: main)
+/**
+ * Cross-implementation vector drift. `test/shared-vectors.json` pins the sha256 of every vector
+ * file that is a byte-identical copy of loro-dev/loro-repo
+ * `rust/crates/loro-e2ee-core/tests/vectors/`. The unit test `test/shared-vectors.test.ts`
+ * checks the local files against that manifest offline on every run.
+ *
+ *   node scripts/shared-vectors.mjs --write           rewrite hashes from the local files
+ *   node scripts/shared-vectors.mjs --remote [ref]    compare the local files with loro-repo
+ *                                                     (needs `gh` access; default ref: main)
+ */
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { readFileSync, writeFileSync } from 'node:fs';

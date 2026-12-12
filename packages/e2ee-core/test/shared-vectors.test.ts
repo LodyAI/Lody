@@ -4,7 +4,6 @@ import { describe, expect, it } from 'vitest';
 import manifest from './shared-vectors.json';
 
 const here = new URL('.', import.meta.url);
-// Vector files only Lody consumes; every other `*-vector.json` is a copy of loro-repo's.
 const lodyOnly = new Set(['pairing-vector.json', 'execution-intent-v2-vector.json']);
 
 describe('cross-implementation vectors stay byte-identical with loro-repo', () => {

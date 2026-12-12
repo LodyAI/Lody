@@ -5,7 +5,7 @@ import { MAX_PROTECTED_EPOCH_BYTES } from '../../internal/keys/installed-keys';
 import { LocalStoreError } from '../../services/errors';
 import { InstalledKeyStore } from '../../services/stores';
 import { DeviceIdentity, WorkspaceScope } from '../../services/workspace';
-import { bindingFault, deviceBindingKey, openSqliteStore, type SqliteFileOptions } from './store';
+import { bindingFault, openSqliteStore, type SqliteFileOptions } from './store';
 
 const APPLICATION_ID = 0x4c45504b;
 const fail = (reason: LocalStoreError['reason']) =>
