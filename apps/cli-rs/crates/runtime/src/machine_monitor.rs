@@ -1,12 +1,14 @@
 #![forbid(unsafe_code)]
 
 use lody_ports::{
-    ClockPort, IdGeneratorPort, MachineMonitorResourceUsage, MachineMonitorSampler,
-    MachineMonitorSnapshot, PortResult,
+    ClockPort, IdGeneratorPort, MachineDiskInfo, MachineLifecycleCapability,
+    MachineMonitorResourceUsage, MachineMonitorSampler, MachineMonitorSnapshot,
+    MachineResourceInfo, MachineStatusSnapshot, PortResult,
 };
 use parking_lot::Mutex;
+use std::path::Path;
 use std::sync::Arc;
-use sysinfo::{MemoryRefreshKind, Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+use sysinfo::{Disks, MemoryRefreshKind, Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
 struct MonitorInner {
     sys: System,
@@ -61,6 +63,39 @@ fn logical_cpu_cores() -> u32 {
         .and_then(|n| u32::try_from(n.get()).ok())
         .unwrap_or(1)
         .max(1)
+}
+
+fn round_tenths(value: f64) -> f64 {
+    (value * 10.0).round() / 10.0
+}
+
+fn read_data_dir_disk_info(data_dir: Option<&Path>) -> Option<MachineDiskInfo> {
+    let dir = data_dir?;
+    if !dir.exists() {
+        return None;
+    }
+    let canonical = std::fs::canonicalize(dir).ok()?;
+    let disks = Disks::new_with_refreshed_list();
+    let best = disks
+        .list()
+        .iter()
+        .filter(|disk| disk.total_space() > 0 && canonical.starts_with(disk.mount_point()))
+        .max_by_key(|disk| disk.mount_point().as_os_str().len())?;
+    let total = best.total_space();
+    let free = best.available_space().min(total);
+    if total == 0 {
+        return None;
+    }
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let total_gb = round_tenths(total as f64 / GB);
+    let free_gb = round_tenths(free as f64 / GB);
+    let used_percent =
+        round_tenths((total.saturating_sub(free) as f64 / total as f64) * 100.0).clamp(0.0, 100.0);
+    Some(MachineDiskInfo {
+        total_gb,
+        free_gb,
+        used_percent,
+    })
 }
 
 impl MachineMonitorSampler for HostMachineMonitorSampler {
@@ -166,5 +201,100 @@ impl MachineMonitorSampler for HostMachineMonitorSampler {
             sessions_truncated: false,
             warnings,
         })
+    }
+
+    fn sample_machine_status(
+        &self,
+        data_dir: Option<&Path>,
+        include_disk: bool,
+        launch_mode: &str,
+    ) -> PortResult<MachineStatusSnapshot> {
+        let cpu_cores_count = logical_cpu_cores();
+        let (total_bytes, free_bytes) = {
+            let mut guard = self.inner.lock();
+            guard
+                .sys
+                .refresh_memory_specifics(MemoryRefreshKind::nothing().with_ram());
+            let total = guard.sys.total_memory();
+            let free = guard.sys.available_memory().min(total);
+            (total, free)
+        };
+        let load_one = System::load_average().one;
+        let cpu_usage_percent = if cpu_cores_count > 0 && load_one.is_finite() && load_one >= 0.0 {
+            ((load_one / f64::from(cpu_cores_count)) * 100.0).min(100.0)
+        } else {
+            0.0
+        };
+        let resources = if total_bytes > 0 {
+            const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+            Some(MachineResourceInfo {
+                total_memory_gb: total_bytes as f64 / GB,
+                used_memory_gb: total_bytes.saturating_sub(free_bytes) as f64 / GB,
+                free_memory_gb: free_bytes as f64 / GB,
+                total_cpus: cpu_cores_count,
+                cpu_usage_percent,
+            })
+        } else {
+            None
+        };
+        let disk = if include_disk {
+            read_data_dir_disk_info(data_dir)
+        } else {
+            None
+        };
+        Ok(MachineStatusSnapshot {
+            resources,
+            disk,
+            lifecycle: MachineLifecycleCapability::unsupported_for_mode(launch_mode),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lody_ports::{SequentialIdGenerator, VirtualClock};
+
+    #[test]
+    fn sample_machine_status_reads_real_resources_optional_disk_and_honest_lifecycle() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sampler = HostMachineMonitorSampler::new(
+            "m-status-unit".to_string(),
+            Arc::new(VirtualClock::new(1_760_000_000_000)),
+            Arc::new(SequentialIdGenerator::new(1)),
+        );
+
+        let without_disk = sampler
+            .sample_machine_status(Some(dir.path()), false, "daemon")
+            .expect("status without disk");
+        let res = without_disk.resources.expect("real host resources");
+        assert!(res.total_memory_gb > 0.0);
+        assert!(res.total_cpus >= 1);
+        assert!(res.cpu_usage_percent >= 0.0 && res.cpu_usage_percent <= 100.0);
+        assert!(without_disk.disk.is_none());
+        assert_eq!(without_disk.lifecycle.launch_mode, "daemon");
+        assert!(!without_disk.lifecycle.can_remote_restart);
+        assert!(!without_disk.lifecycle.can_remote_upgrade);
+        assert_eq!(
+            without_disk.lifecycle.reason.as_deref(),
+            Some("unsupported_install")
+        );
+
+        let with_disk = sampler
+            .sample_machine_status(Some(dir.path()), true, "electron")
+            .expect("status with disk");
+        let disk = with_disk.disk.expect("disk info for existing tempdir");
+        assert!(disk.total_gb > 0.0);
+        assert!(disk.free_gb <= disk.total_gb);
+        assert!(disk.used_percent >= 0.0 && disk.used_percent <= 100.0);
+        assert_eq!(with_disk.lifecycle.launch_mode, "electron");
+        assert_eq!(with_disk.lifecycle.reason.as_deref(), Some("electron"));
+
+        let missing = dir.path().join("does-not-exist");
+        let missing_disk = sampler
+            .sample_machine_status(Some(&missing), true, "foreground")
+            .expect("missing dir should not fail status");
+        assert!(missing_disk.disk.is_none());
+        assert_eq!(missing_disk.lifecycle.reason.as_deref(), Some("not_daemon"));
     }
 }

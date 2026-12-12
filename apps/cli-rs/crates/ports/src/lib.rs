@@ -83,9 +83,10 @@ pub use identity::{
 pub use machine_monitor::{
     AcpSessionMonitorSnapshot, LODY_MACHINE_MONITOR_MACOS_SAMPLE_MS,
     LODY_MACHINE_MONITOR_MAX_SESSION_ROWS, LODY_MACHINE_MONITOR_STATE_TTL_MS,
-    LODY_MACHINE_MONITOR_UNIX_SAMPLE_MS, LODY_MACHINE_MONITOR_WINDOWS_SAMPLE_MS,
-    MachineMonitorObserverState, MachineMonitorResourceUsage, MachineMonitorSampler,
-    MachineMonitorSnapshot, get_machine_monitor_observer_key, get_machine_monitor_snapshot_key,
+    LODY_MACHINE_MONITOR_UNIX_SAMPLE_MS, LODY_MACHINE_MONITOR_WINDOWS_SAMPLE_MS, MachineDiskInfo,
+    MachineLifecycleCapability, MachineMonitorObserverState, MachineMonitorResourceUsage,
+    MachineMonitorSampler, MachineMonitorSnapshot, MachineResourceInfo, MachineStatusSnapshot,
+    get_machine_monitor_observer_key, get_machine_monitor_snapshot_key,
     platform_machine_monitor_sample_ms,
 };
 pub use monitor_lease::{MonitorLeaseEffect, MonitorLeaseMachine, MonitorLeasePhase};

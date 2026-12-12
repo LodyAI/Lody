@@ -255,6 +255,8 @@ mod tests {
         assert!(authorize_agent_runner_machine_rpc("e2ee/pair").is_err());
         assert!(authorize_agent_runner_machine_rpc("permission/approve").is_err());
         assert!(authorize_agent_runner_machine_rpc("host/kek-unwrap").is_err());
+        assert!(authorize_agent_runner_machine_rpc("local-project/control").is_err());
+        assert!(authorize_agent_runner_machine_rpc("machine/upgrade").is_err());
 
         // daemon/debug-snapshot is open to all three authenticated roles.
         assert!(

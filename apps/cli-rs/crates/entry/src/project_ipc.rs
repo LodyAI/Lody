@@ -187,7 +187,7 @@ pub(crate) async fn handle_project_control(
     }
 }
 
-async fn handle_project_control_inner(
+pub(crate) async fn handle_project_control_inner(
     st: Arc<ServerState>,
     payload: Value,
 ) -> Result<Json<Value>, (StatusCode, String)> {
