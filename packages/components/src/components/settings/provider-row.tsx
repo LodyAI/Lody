@@ -1,13 +1,14 @@
 import { useProviderQuotaRefresh } from '@/hooks/use-provider-quota-refresh';
 import { text as uiText } from '@lody/ui/tokens/scales.stylex';
-import { useMemo, useState } from 'react';
+import { useId, useMemo, useState } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { useTranslation } from 'react-i18next';
 import { useAtomValue } from 'jotai';
-import { MoreHorizontal, RefreshCw, Trash2 } from 'lucide-react';
+import { Download, MoreHorizontal, RefreshCw, Trash2 } from 'lucide-react';
 import { Spinner } from '@lody/ui/spinner';
 import {
   getBuiltinAgentByAgentType,
+  getManagedBuiltinRuntimeByAgentType,
   resolveAgentAccountKind,
   isManagedAccountProfileAgentType,
   REGISTRY_ACP_AGENTS,
@@ -16,7 +17,6 @@ import {
   type BuiltinAgentType,
   type MachineAcpBinaryProgressMessage,
   type MachineViewMeta,
-  parseRateLimitEntryKey,
 } from '@lody/shared';
 import { toast } from '@/lib/toast';
 import { Button } from '@lody/ui/button';
@@ -34,6 +34,8 @@ import { useAcpSelectorOptions } from '@/hooks/use-acp-selector-options';
 import { formatLocalizedRelativeTime } from '@/lib/format-relative-time';
 import { Menu } from '@lody/ui/menu';
 import { ProviderUsageSummary } from './provider-usage-summary';
+import { ProviderProgressButton } from './provider-progress-button';
+import { useAgentBinaryStatus, type BinaryActions } from './use-agent-binary-status';
 import {
   canShowSubscriptionRateLimits,
   getAgentRateLimitEntries,
@@ -46,26 +48,24 @@ export type ProviderRefreshHandler = (
   options?: { onModelOptionsProgress?: (progress: AcpModelOptionsRefreshProgress) => void }
 ) => Promise<void>;
 
+const WIDE = '@container (min-width: 540px)';
+const NARROW = '@container (width < 540px)';
 const styles = stylex.create({
-  root: { minWidth: 0 },
+  root: { minWidth: 0, containerType: 'inline-size' },
   row: {
     display: 'grid',
-    gridTemplateColumns: 'minmax(0, 1fr) auto',
+    gridTemplateColumns: 'minmax(0, 1fr) fit-content(55%) auto',
     alignItems: 'center',
     minWidth: 0,
     paddingInlineEnd: space[4],
   },
-  main: { gridColumn: 1, gridRow: 1, gap: '10px', paddingInline: space[4], paddingBlock: space[2] },
-  // When quota follows on the next grid row, the main button's bottom padding
-  // becomes the inter-line gap instead of the row's edge — hand it to `usage`.
-  mainWithUsage: { paddingBlockEnd: 0 },
-  mainList: {
-    gridColumn: 1,
-    gridRow: 1,
-    gap: space[3],
-    paddingInline: space[4],
-    paddingBlock: space[3],
-  },
+  main: { gridColumn: 1, gridRow: 1, gap: '10px', paddingInline: space[4] },
+  mainList: { gap: space[3] },
+  // The identity, runtime and menu share a center line. Quota owns the bottom
+  // inset when present, even if a translated runtime message wraps.
+  inset: { paddingBlock: space[2] },
+  insetList: { paddingBlock: space[3] },
+  withUsage: { paddingBlockEnd: 0 },
   icon: {
     display: 'flex',
     flexShrink: 0,
@@ -79,11 +79,50 @@ const styles = stylex.create({
   glyph: { width: '16px', height: '16px' },
   glyphList: { width: '20px', height: '20px' },
   body: { flexGrow: 1, minWidth: 0 },
+  title: { alignItems: 'baseline' },
+  version: {
+    fontSize: uiText.captionSize,
+    lineHeight: uiText.captionLeading,
+    color: colors.secondaryLabel,
+    fontVariantNumeric: 'tabular-nums',
+    overflowWrap: 'anywhere',
+  },
+  runtime: {
+    gridColumn: { default: '1 / -1', [WIDE]: '2' },
+    gridRow: { default: '2', [WIDE]: '1' },
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: { default: 'flex-start', [WIDE]: 'flex-end' },
+    flexWrap: 'wrap',
+    columnGap: { default: space[2], [WIDE]: space[3] },
+    rowGap: space[1.5],
+    paddingInlineStart: { default: '50px', [WIDE]: 0 },
+    paddingInlineEnd: { default: 0, [WIDE]: space[2] },
+    minWidth: 0,
+    fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
+    fontVariantNumeric: 'tabular-nums',
+    color: colors.secondaryLabel,
+  },
+  runtimeList: { paddingInlineStart: { default: '60px', [WIDE]: 0 } },
+  runtimeBelow: { paddingBlockStart: { [NARROW]: 0 } },
+  runtimeBelowWithUsage: { paddingBlockStart: { [NARROW]: space[1.5] } },
+  transfer: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: space[1.5],
+    overflowWrap: 'anywhere',
+  },
+  failure: {
+    color: colors.warning,
+    overflowWrap: 'anywhere',
+    textAlign: { default: 'start', [WIDE]: 'end' },
+  },
   // Quota is never worth the name it would squeeze: it takes the line under
   // the identity, aligned with the name text, and wraps at full row width.
   usage: {
     gridColumn: '1 / -1',
-    gridRow: 2,
+    gridRow: 3,
     display: 'flex',
     justifyContent: 'flex-start',
     paddingInlineStart: '50px',
@@ -92,7 +131,7 @@ const styles = stylex.create({
   },
   usageList: { paddingInlineStart: '60px' },
   trailing: {
-    gridColumn: 2,
+    gridColumn: 3,
     gridRow: 1,
     display: 'flex',
     alignItems: 'center',
@@ -109,7 +148,7 @@ const styles = stylex.create({
   },
 });
 
-export type ProviderRowProps = {
+export type ProviderRowProps = BinaryActions & {
   config: AgentConfigMeta;
   machine: MachineViewMeta | undefined;
   /** The row shows progress while a returned promise is pending. */
@@ -141,6 +180,8 @@ export function ProviderRow({
   onEdit,
   onDelete,
   onRefresh,
+  onCheckBinaryStatus,
+  onInstallBinary,
   variant = 'card',
   usage,
   className,
@@ -162,29 +203,9 @@ export function ProviderRow({
       ? (selector.modelOptions.find((option) => option.value === selector.defaultModelId)?.label ??
         null)
       : null;
-  useProviderQuotaRefresh(
-    machine?.id,
-    config.id,
-    machine?.acpCapabilities?.[config.id]?.rateLimits?.query === true &&
-      canShowSubscriptionRateLimits({
-        cliType,
-        agentType,
-        config,
-        capability: machine?.acpCapabilities?.[config.id]?.rateLimits,
-      })
-  );
-  const showRateLimits =
-    canShowSubscriptionRateLimits({
-      cliType,
-      agentType,
-      config,
-      capability: machine?.acpCapabilities?.[config.id]?.rateLimits,
-    }) &&
-    !!machine?.raceLimits &&
-    Object.keys(machine.raceLimits).some((key) => {
-      const parsed = parseRateLimitEntryKey(key);
-      return parsed.cliType === agentType && parsed.agentConfigId === config.id;
-    });
+  const capability = machine?.acpCapabilities?.[config.id]?.rateLimits;
+  const showRateLimits = canShowSubscriptionRateLimits({ cliType, agentType, config, capability });
+  useProviderQuotaRefresh(machine?.id, config.id, showRateLimits && capability?.query === true);
 
   // Reported subscription windows for this exact provider configuration.
   const rateLimitWindows = useMemo(() => {
@@ -229,9 +250,31 @@ export function ProviderRow({
   const [opening, setOpening] = useState(false);
   const [modelProgress, setModelProgress] = useState<AcpModelOptionsRefreshProgress | null>(null);
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
+  const managed =
+    cliType === 'builtin' &&
+    config.usesManagedRuntime &&
+    !config.needsReview &&
+    machine?.id === config.machineId
+      ? getManagedBuiltinRuntimeByAgentType(agentType)
+      : undefined;
+  const binary = useAgentBinaryStatus({
+    machine,
+    agentType,
+    enabled: !!managed && !config.runtimeOverrides?.[managed.pathKey]?.trim(),
+    managed: !!managed,
+    onCheckBinaryStatus,
+    onInstallBinary,
+  });
+  const { installedVersion, targetVersion, progress, failed, checkFailed, action } = binary;
+  const versionId = useId();
+  const versionLabel =
+    installedVersion && managed && config.name !== managed.displayName
+      ? `${managed.displayName} ${installedVersion}`
+      : installedVersion;
+  const ActionIcon = failed ? RefreshCw : Download;
   const binaryProgress = useMachineAcpBinaryProgress(
     runtime,
-    machine?.id ?? null,
+    refreshing && !managed ? (machine?.id ?? null) : null,
     config.agentType
   );
   const binaryProgressText = binaryProgress ? formatBinaryProgressText(t, binaryProgress) : null;
@@ -286,6 +329,7 @@ export function ProviderRow({
 
   const compact = variant === 'card';
   const hasUsageSummary = rateLimitWindows.length > 0;
+  const inset = [compact ? styles.inset : styles.insetList, hasUsageSummary && styles.withUsage];
   const review = config.needsReview
     ? t('settings.agent.machineOwned.needsReview', 'Needs your review before it can run')
     : null;
@@ -320,12 +364,9 @@ export function ProviderRow({
           type="button"
           onClick={() => void handleEdit()}
           aria-busy={opening || undefined}
-          {...stylex.props(
-            catalog.rowMain,
-            compact ? styles.main : styles.mainList,
-            hasUsageSummary && styles.mainWithUsage
-          )}
+          {...stylex.props(catalog.rowMain, styles.main, !compact && styles.mainList, inset)}
           aria-label={t('agents.editConfig', 'Edit config')}
+          aria-describedby={versionLabel ? versionId : undefined}
         >
           <div {...stylex.props(styles.icon, !compact && styles.iconList)}>
             <AgentIcon
@@ -337,10 +378,15 @@ export function ProviderRow({
             />
           </div>
           <div {...stylex.props(styles.body)}>
-            <div {...stylex.props(catalog.titleLine)}>
+            <div {...stylex.props(catalog.titleLine, styles.title)}>
               <span data-testid="agent-provider-name" {...stylex.props(catalog.name)}>
                 {config.name}
               </span>
+              {versionLabel && (
+                <span id={versionId} {...stylex.props(styles.version)}>
+                  {versionLabel}
+                </span>
+              )}
             </div>
             {facts.length > 0 ? (
               <span {...stylex.props(catalog.meta)}>
@@ -349,12 +395,45 @@ export function ProviderRow({
             ) : null}
           </div>
         </button>
+        {managed && (action || progress) && (
+          <div
+            {...stylex.props(
+              styles.runtime,
+              inset,
+              !compact && styles.runtimeList,
+              hasUsageSummary ? styles.runtimeBelowWithUsage : styles.runtimeBelow
+            )}
+          >
+            {checkFailed ? (
+              <span {...stylex.props(styles.failure)}>
+                {t('agents.acpBinary.statusError', 'Could not check the agent download')}
+              </span>
+            ) : progress ? (
+              <span role="status" {...stylex.props(styles.transfer)}>
+                <Spinner size="small" />
+                {[targetVersion, formatBinaryProgressText(t, progress)].filter(Boolean).join(' · ')}
+              </span>
+            ) : failed ? (
+              <span {...stylex.props(styles.failure)}>
+                {[targetVersion, t('settings.agent.provider.binaryFailed', 'Download failed')]
+                  .filter(Boolean)
+                  .join(' · ')}
+              </span>
+            ) : null}
+            {action && (
+              <ProviderProgressButton
+                {...action}
+                icon={checkFailed ? undefined : <ActionIcon {...stylex.props(catalog.icon)} />}
+              />
+            )}
+          </div>
+        )}
         {hasUsageSummary ? (
           <div {...stylex.props(styles.usage, !compact && styles.usageList)}>
             <ProviderUsageSummary name={config.name} windows={rateLimitWindows} />
           </div>
         ) : null}
-        <div {...stylex.props(styles.trailing)}>
+        <div {...stylex.props(styles.trailing, inset)}>
           {envCount > 0 && !compact ? (
             <span>{t('settings.agent.provider.envCount', { count: envCount })}</span>
           ) : null}
@@ -449,7 +528,7 @@ export function ProviderRow({
 
 function formatBinaryProgressText(
   t: ReturnType<typeof useTranslation>['t'],
-  progress: MachineAcpBinaryProgressMessage
+  progress: Pick<MachineAcpBinaryProgressMessage, 'status' | 'percent'>
 ): string {
   if (progress.status === 'downloading') {
     if (typeof progress.percent === 'number') {

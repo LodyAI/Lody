@@ -89,6 +89,20 @@ remain visible when a capability is missing; display labels never replace stored
 execution values. Multi-machine rows compare raw summaries before displaying a
 shared label, so equal model names do not hide different model IDs.
 
+## Built-in runtime status
+
+The Provider list shows the launchable version by the name and the download
+target alongside the update action. The machine marks each managed row with
+`usesManagedRuntime` because its published copy omits all executable paths.
+Older rows without that marker leave version checks to the editor, which reads
+the owner's configuration. The list never wakes a sleeping cloud machine.
+
+Rows and the editor share one status read per workspace runtime, machine and
+harness. Only a machine advertising `managedRuntimeUpdates` receives
+`includeRuntimeUpdate`. Observation pauses while hidden and stops with the last
+subscriber. Explicit installs recheck status even after a timeout.
+See [runtime selection](../../../../../apps/cli/src/agent/README.md#managed-runtimes).
+
 ## Provider sign-in
 
 Built-in providers share the browser handoff and waiting states. Codex displays a

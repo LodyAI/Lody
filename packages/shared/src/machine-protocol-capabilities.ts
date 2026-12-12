@@ -46,6 +46,7 @@ export const MACHINE_PROTOCOL_CAPABILITIES = {
   localProjectCreateDirectory: 'localProjectCreateDirectory',
   localProjectBranchListing: 'localProjectBranchListing',
   providerSetup: 'providerSetup',
+  managedRuntimeUpdates: 'managedRuntimeUpdates',
   schedules: 'schedules',
   managedCloudSchedules: 'managedCloudSchedules',
   sessionAutomations: 'sessionAutomations',
@@ -389,6 +390,7 @@ export const CURRENT_MACHINE_PROTOCOL_CAPABILITIES: MachineProtocolCapabilities 
   [MACHINE_PROTOCOL_CAPABILITIES.localProjectBranchListing]:
     LOCAL_PROJECT_BRANCH_LISTING_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.providerSetup]: PROVIDER_SETUP_PROTOCOL_VERSION,
+  [MACHINE_PROTOCOL_CAPABILITIES.managedRuntimeUpdates]: 1,
   [MACHINE_PROTOCOL_CAPABILITIES.schedules]: SCHEDULES_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.managedCloudSchedules]: MANAGED_CLOUD_SCHEDULES_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.sessionAutomations]: 1,

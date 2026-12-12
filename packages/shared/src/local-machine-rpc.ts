@@ -655,7 +655,12 @@ export const LocalMachineRpcRequestSchema = z.discriminatedUnion('method', [
   }).strict(),
   BaseLocalMachineRpcRequestSchema.extend({
     method: z.literal('machine/acp-binary-status'),
-    params: z.object({ agentType: z.string().trim().min(1) }).strict(),
+    params: z
+      .object({
+        agentType: z.string().trim().min(1),
+        includeRuntimeUpdate: z.literal(true).optional(),
+      })
+      .strict(),
   }).strict(),
   BaseLocalMachineRpcRequestSchema.extend({
     method: z.literal('session/live-status'),

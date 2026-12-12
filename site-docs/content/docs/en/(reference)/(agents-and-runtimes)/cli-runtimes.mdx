@@ -11,6 +11,19 @@ static list of vendors or commands.
 
 <CliRuntimePreview locale="en" />
 
+## Update a built-in runtime
+
+Open **Settings → AI Providers** and select the machine. The list shows the installed
+version next to each provider that uses a Lody-managed runtime. Choose **Download**
+for a first install or **Update to** for an available update. The row shows the target
+version and download progress. Choose **Retry download** after a failure. The same
+controls are available in the provider editor.
+
+The target is the version supported by the Lody CLI on that machine. Configurations using
+the same managed runtime on that machine share the download. A running agent keeps its
+current version. The next launch uses the new version after verification. If you set a
+custom executable path, update that executable yourself.
+
 ## Built-in Lody Agent (Beta)
 
 Lody Agent is currently available behind **Settings → Preferences → Developer mode → Beta features → Lody Agent** and runs on the native agent runtime delivered directly with the Lody CLI. Opening its settings

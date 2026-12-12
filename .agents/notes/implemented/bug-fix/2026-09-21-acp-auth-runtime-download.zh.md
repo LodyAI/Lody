@@ -66,6 +66,22 @@ Translation: current
   Session/provider 编排保留 Promise；迁移其 owner 会超出局部修复范围。Provider setup
   的下载取消尚未实现：stop 信号没有被 session-execution-service 转发，属于后续工作。
 
+### 查看托管运行时下载
+
+Provider 列表和配置页需要看到由后台更新等其他调用方发起的下载。仅为了观察进度而加入安装，会在打开
+配置页时触发下载，还会导致原调用方取消后下载继续。运行时管理器直接提供共享下载的
+最近阶段。每个运行时最多在内存中保留一个失败标记，重试或守护进程退出后清除。标记不
+记录错误原文，也不参与启动判断。
+
+公开配置会省略可执行文件路径。机器根据自己的配置生成仅供显示的 `usesManagedRuntime`
+标记，列表据此区分托管安装和自定义路径。相同机器和运行时的列表行与配置页共用一次
+状态查询，最后一个视图关闭时停止观察。
+
+收发双方都会严格校验消息。只有声明支持 `managedRuntimeUpdates` 的机器才会收到带
+`includeRuntimeUpdate` 的 `machine/acp-binary-status` 请求，只有这样的请求才可能收到
+`runtimeUpdate`。更新期间，原有可用版本仍显示为已安装。安装请求超时后，守护进程可能
+还在下载，因此配置页会重新查询状态。重试仍复用同一套安装流程。
+
 ## 证据
 
 - `apps/cli/src/agent/acp-authentication.test.ts`：新增测试断言登录路径转发
