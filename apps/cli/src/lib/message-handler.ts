@@ -535,6 +535,7 @@ import {
 import {
   LocalProjectControlService,
   LocalProjectCreateDirectoryError,
+  skillGroupForClient,
 } from '@/lib/local-project-control-service';
 import {
   makeLocalWorkspaceCatalog,
@@ -14504,7 +14505,10 @@ export class MessageHandler {
           result: await this.localProjectControlService.listProjectSkills(
             rootPath,
             request.skillDirs,
-            { knownFingerprint: request.knownFingerprint }
+            {
+              knownFingerprint: request.knownFingerprint,
+              includeDisplayNames: request.includeDisplayNames,
+            }
           ),
         };
       }
@@ -14558,8 +14562,11 @@ export class MessageHandler {
 
       const native = await this.localProjectControlService.listGlobalSkills({
         magpieGatewayUrl: request.magpieGatewayUrl,
+        includeDisplayNames: request.includeDisplayNames,
       });
-      const workflow = await this.workspaceDocument.workflowSkills();
+      const workflow = (await this.workspaceDocument.workflowSkills()).map((group) =>
+        skillGroupForClient(group, request.includeDisplayNames)
+      );
       const contentFingerprint = crypto
         .createHash('sha256')
         .update(JSON.stringify([native.contentFingerprint, workflow]))

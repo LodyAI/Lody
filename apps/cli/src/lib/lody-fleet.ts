@@ -3304,7 +3304,10 @@ export class LodyFleet {
           result: await this.localProjectControlService.listProjectSkills(
             rootPath,
             message.skillDirs,
-            { knownFingerprint: message.knownFingerprint }
+            {
+              knownFingerprint: message.knownFingerprint,
+              includeDisplayNames: message.includeDisplayNames,
+            }
           ),
         };
       }
@@ -3317,6 +3320,7 @@ export class LodyFleet {
           result: await this.localProjectControlService.listGlobalSkills({
             magpieGatewayUrl: message.magpieGatewayUrl,
             knownFingerprint: message.knownFingerprint,
+            includeDisplayNames: message.includeDisplayNames,
           }),
         };
       }

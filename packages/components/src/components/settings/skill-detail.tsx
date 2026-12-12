@@ -161,7 +161,9 @@ export function SkillDetailDialog({
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
       <Dialog.Content width={SKILL_DIALOG_WIDTH}>
         <Dialog.Header>
-          <Dialog.Title {...stylex.props(styles.title)}>{skill?.name}</Dialog.Title>
+          <Dialog.Title {...stylex.props(styles.title)}>
+            {skill?.displayName ?? skill?.name}
+          </Dialog.Title>
         </Dialog.Header>
         {skill ? (
           <SkillDetailContent

@@ -1333,6 +1333,7 @@ export type LocalProjectControlRequest =
       localProjectId: LocalProjectId;
       skillDirs: string[];
       knownFingerprint?: string;
+      includeDisplayNames?: boolean;
       requestedByUserId?: string;
     }
   | {
@@ -1341,6 +1342,7 @@ export type LocalProjectControlRequest =
       machineId: MachineId;
       workspaceId: WorkspaceId;
       knownFingerprint?: string;
+      includeDisplayNames?: boolean;
       requestedByUserId?: string;
     }
   | {
