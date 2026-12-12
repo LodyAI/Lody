@@ -110,6 +110,9 @@ export function SkillDetailContent({
               {skill.author}
             </span>
           ) : null}
+          {skill.displayName && skill.displayName !== skill.name ? (
+            <code {...stylex.props(styles.path)}>{skill.name}</code>
+          ) : null}
           <span {...stylex.props(styles.path)}>{skill.relativePath}</span>
         </div>
       </div>
@@ -161,7 +164,9 @@ export function SkillDetailDialog({
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
       <Dialog.Content width={SKILL_DIALOG_WIDTH}>
         <Dialog.Header>
-          <Dialog.Title {...stylex.props(styles.title)}>{skill?.name}</Dialog.Title>
+          <Dialog.Title {...stylex.props(styles.title)}>
+            {skill?.displayName ?? skill?.name}
+          </Dialog.Title>
         </Dialog.Header>
         {skill ? (
           <SkillDetailContent

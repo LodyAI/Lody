@@ -218,6 +218,7 @@ export const BUG_REPORT_CLIENT_LOG_PROTOCOL_VERSION = 1;
 export const LOCAL_PROJECT_FILE_SEARCH_PROTOCOL_VERSION = 1;
 /** `local-project/list-skills` / `list-global-skills` accept `knownFingerprint`. */
 export const LOCAL_PROJECT_SKILLS_FINGERPRINT_PROTOCOL_VERSION = 1;
+const LOCAL_PROJECT_SKILLS_DISPLAY_NAMES_PROTOCOL_VERSION = 2;
 /** Daemon answers `session/generate-title` to draft a title from recent session history. */
 export const SESSION_TITLE_REGENERATION_PROTOCOL_VERSION = 1;
 /** Base `machine/git-host-control` protocol (list/discover/upsert/remove/test). */
@@ -437,7 +438,7 @@ export const CURRENT_MACHINE_PROTOCOL_CAPABILITIES: MachineProtocolCapabilities 
   [MACHINE_PROTOCOL_CAPABILITIES.localProjectFileSearch]:
     LOCAL_PROJECT_FILE_SEARCH_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.localProjectSkillsFingerprint]:
-    LOCAL_PROJECT_SKILLS_FINGERPRINT_PROTOCOL_VERSION,
+    LOCAL_PROJECT_SKILLS_DISPLAY_NAMES_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.rpcSecretV2]: RPC_SECRET_V2_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.sessionTitleRegeneration]:
     SESSION_TITLE_REGENERATION_PROTOCOL_VERSION,
@@ -465,7 +466,12 @@ export function machineSupportsRpcSecretV2(
  * answer returns `null` so the caller never sends it.
  */
 export function adaptLocalProjectControlRequestToMachine<
-  TRequest extends { type: string; knownFingerprint?: string; magpieGatewayUrl?: string },
+  TRequest extends {
+    type: string;
+    knownFingerprint?: string;
+    magpieGatewayUrl?: string;
+    includeDisplayNames?: boolean;
+  },
 >(
   machine: MachineProtocolCapabilityCarrier | null | undefined,
   request: TRequest
@@ -487,6 +493,17 @@ export function adaptLocalProjectControlRequestToMachine<
   ) {
     request = { ...request };
     delete request.magpieGatewayUrl;
+  }
+  if (
+    request.includeDisplayNames !== undefined &&
+    !machineSupportsProtocolCapability(
+      machine,
+      MACHINE_PROTOCOL_CAPABILITIES.localProjectSkillsFingerprint,
+      LOCAL_PROJECT_SKILLS_DISPLAY_NAMES_PROTOCOL_VERSION
+    )
+  ) {
+    request = { ...request };
+    delete request.includeDisplayNames;
   }
   if (
     request.knownFingerprint !== undefined &&

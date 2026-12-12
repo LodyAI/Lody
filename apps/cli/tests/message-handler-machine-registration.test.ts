@@ -319,7 +319,7 @@ describe('MessageHandler machine registration', () => {
         sessionTitleRegeneration: 1,
         sessionAgentSwitch: 1,
         localProjectFileSearch: 1,
-        localProjectSkillsFingerprint: 1,
+        localProjectSkillsFingerprint: 2,
         rpcSecretV2: 1,
       });
 
