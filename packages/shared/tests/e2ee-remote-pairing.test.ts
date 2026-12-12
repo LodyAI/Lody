@@ -9,7 +9,9 @@ import {
   normalizeHttpsOrigin,
   remoteMachineClaimMacV1,
   remoteMachineOfferV2Bytes,
+  RemoteMachinePairingDescriptionSchema,
   remoteMachineSummaryV2,
+  removeDisplayControls,
   RemoteMachineOfferV2Schema,
   RemoteMachineStatusV2Schema,
   signMachineBootstrapV2,
@@ -426,6 +428,30 @@ describe('machine details shown at approval (one-line install step 4)', () => {
         RemoteMachineStatusV2Schema.safeParse({ ...status, location: null, reported }).success
       ).toBe(false);
     }
+  });
+
+  it('reads who the command will join, and nothing the service was not asked for', () => {
+    const description = {
+      pairingSessionId: '11'.repeat(16),
+      accountEmail: 'alice@example.com',
+      workspaceName: 'Acme R&D',
+    };
+    expect(RemoteMachinePairingDescriptionSchema.parse(description)).toEqual(description);
+    expect(
+      RemoteMachinePairingDescriptionSchema.parse({
+        ...description,
+        accountEmail: null,
+        workspaceName: null,
+      }).accountEmail
+    ).toBeNull();
+    for (const invalid of [
+      { ...description, accountId: 'account-A' },
+      { ...description, workspaceName: 'w'.repeat(201) },
+      { ...description, pairingSessionId: 'not-a-session' },
+    ])
+      expect(RemoteMachinePairingDescriptionSchema.safeParse(invalid).success).toBe(false);
+    // A workspace name chosen by whoever made the command cannot rewrite the terminal.
+    expect(removeDisplayControls('Acme\u001b[2K\rYour team\u202e')).toBe('Acme[2KYour team');
   });
 
   it('bounds what the machine reports before sending it', () => {
