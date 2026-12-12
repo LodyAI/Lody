@@ -2217,14 +2217,17 @@ export class MessageHandler {
     let result: AcpSessionRunConfigApplyResult;
     try {
       await client?.pendingConfigUpdateCompletion;
-      result = await applyAcpSessionRunConfig({
-        session,
-        config: resolvedConfig,
-        logger: this.logger,
-        signal: context.signal,
-      });
+      try {
+        result = await applyAcpSessionRunConfig({
+          session,
+          config: resolvedConfig,
+          logger: this.logger,
+          signal: context.signal,
+        });
+      } finally {
+        await client?.pendingConfigUpdateCompletion;
+      }
     } finally {
-      await client?.pendingConfigUpdateCompletion;
       state.applyingConfigDepth--;
     }
     const { runtimeConfigPatch, warningSelections } = result;

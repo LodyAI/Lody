@@ -320,9 +320,18 @@ describe('ACP v2 wire protocol E2E over duplex SDK streams', () => {
     );
   });
 
-  it.each([1, 2])(
-    'keeps the confirmed ACP v%s selection when a config notification queues behind another update',
-    async (version) => {
+  it.each([
+    [1, 'startup'],
+    [2, 'startup'],
+    [1, 'switch'],
+    [2, 'switch'],
+    [1, 'empty'],
+    [2, 'empty'],
+    [1, 'omitted'],
+    [2, 'omitted'],
+  ] as const)(
+    'keeps the confirmed ACP v%s %s selection when a config notification queues behind another update',
+    async (version, step) => {
       const sessionId = 'queued-config';
       const option = (currentValue: string) => ({
         type: 'select' as const,
@@ -344,10 +353,24 @@ describe('ACP v2 wire protocol E2E over duplex SDK streams', () => {
                 protocolVersion: 1,
                 agentCapabilities: {},
               }))
-              .onRequest(v1.methods.agent.session.new, async () => ({
-                sessionId,
-                configOptions: v1Options('high'),
-              }))
+              .onRequest(v1.methods.agent.session.new, async ({ client }) => {
+                if (step !== 'switch') {
+                  await client.notify(v1.methods.client.session.update, first);
+                  await client.notify(v1.methods.client.session.update, {
+                    sessionId,
+                    update: {
+                      sessionUpdate: 'config_option_update',
+                      configOptions: v1Options('high'),
+                    },
+                  });
+                }
+                if (step === 'omitted') return { sessionId };
+                return {
+                  sessionId,
+                  configOptions:
+                    step === 'empty' ? [] : v1Options(step === 'startup' ? 'xhigh' : 'high'),
+                };
+              })
               .onRequest(v1.methods.agent.session.setConfigOption, async ({ client }) => {
                 await client.notify(v1.methods.client.session.update, first);
                 await client.notify(v1.methods.client.session.update, {
@@ -366,10 +389,24 @@ describe('ACP v2 wire protocol E2E over duplex SDK streams', () => {
                 info: { name: 'test', version: '2' },
                 capabilities: { session: {} },
               }))
-              .onRequest(v2.methods.agent.session.new, async () => ({
-                sessionId,
-                configOptions: v2Options('high'),
-              }))
+              .onRequest(v2.methods.agent.session.new, async ({ client }) => {
+                if (step !== 'switch') {
+                  await client.notify(v2.methods.client.session.update, first);
+                  await client.notify(v2.methods.client.session.update, {
+                    sessionId,
+                    update: {
+                      sessionUpdate: 'config_option_update',
+                      configOptions: v2Options('high'),
+                    },
+                  });
+                }
+                if (step === 'omitted') return { sessionId };
+                return {
+                  sessionId,
+                  configOptions:
+                    step === 'empty' ? [] : v2Options(step === 'startup' ? 'xhigh' : 'high'),
+                };
+              })
               .onRequest(v2.methods.agent.session.setConfigOption, async ({ client }) => {
                 await client.notify(v2.methods.client.session.update, first);
                 await client.notify(v2.methods.client.session.update, {
@@ -391,14 +428,31 @@ describe('ACP v2 wire protocol E2E over duplex SDK streams', () => {
           },
         },
         async ({ client, clientStream }) => {
-          await client.startSession(clientStream, '/workspace');
-          expect(client.getProtocolVersion()).toBe(version);
+          const start = () => client.startSession(clientStream, '/workspace');
+          if (step === 'switch') await start();
+          const gate = createDeferred();
           vi.spyOn(client['sessionRuntime'], 'awaitSteerBarrier').mockImplementationOnce(
-            () => new Promise<void>((resolve) => setImmediate(resolve))
+            () => gate.promise
           );
-          await client.setSessionConfigOption(sessionId as ACPSessionId, 'thought_level', 'xhigh');
+          const batches = vi.spyOn(client['pendingConfigUpdates'], Symbol.iterator);
+          const operation =
+            step !== 'switch'
+              ? start()
+              : client.setSessionConfigOption(sessionId as ACPSessionId, 'thought_level', 'xhigh');
+          let finished = false;
+          const result = operation.finally(() => {
+            finished = true;
+          });
+          await vi.waitFor(() => expect(finished || batches.mock.calls.length > 0).toBe(true));
+          gate.resolve();
+          await result;
+          expect(client.getProtocolVersion()).toBe(version);
           await delivered.promise;
-          expect(client.getConfigOptions()[0]?.currentValue).toBe('xhigh');
+          if (step === 'empty') expect(client.getConfigOptions()).toEqual([]);
+          else
+            expect(client.getConfigOptions()[0]?.currentValue).toBe(
+              step === 'omitted' ? 'high' : 'xhigh'
+            );
         }
       );
     }

@@ -33,6 +33,7 @@ import type { SessionTransientStore } from '../src/lib/session-transient-store';
 import type { SessionActivePresenceControllerLegacy } from '../src/lib/loro/session-active-presence-legacy';
 import type { Logger } from '../src/utils/logger';
 import { loadEnv } from '../src/utils/const';
+import { deferred } from '../src/utils/managed-runtime';
 import { createTestCloudPort } from './test-cloud-port';
 import { isSessionContextCompacting } from '../../../packages/components/src/lib/session-context-compaction';
 import { createConversationViewFromReader } from '../../../packages/components/src/lib/conversation-view/create-conversation-view-from-reader';
@@ -1122,6 +1123,24 @@ describe('MessageHandler ACP batching', () => {
     }
   });
 
+  it('releases the config guard if the final notification drain times out', async () => {
+    const h = await createRecoveryHarness();
+    try {
+      const client = h.originalSession.agentClient!;
+      simulateConfigSwitch(h);
+      let reads = 0;
+      Object.defineProperty(client, 'pendingConfigUpdateCompletion', {
+        get: () => (++reads === 1 ? null : Promise.reject(new Error('drain timeout'))),
+      });
+      await expect(
+        h.applyConfig(h.originalSession, runConfig, { sessionDoc: h.doc })
+      ).rejects.toThrow('drain timeout');
+      expect(h.host.store.get(h.sessionId).applyingConfigDepth).toBe(0);
+    } finally {
+      await h.close();
+    }
+  });
+
   it.each([
     ['v1', 'mode'],
     ['v2', 'mode'],
@@ -1170,6 +1189,14 @@ describe('MessageHandler ACP batching', () => {
         };
         let pending: Promise<void> | undefined;
         Object.assign(client, { acpSessionId: sessionId });
+        const gate = deferred<void>();
+        if (step !== 'mode') {
+          await notify(step === 'restore' ? 'xhigh' : 'high');
+          await h.host.flushACPUpdatesNow(h.sessionId);
+        }
+        vi.spyOn(client['sessionRuntime'], 'awaitSteerBarrier').mockImplementationOnce(
+          () => gate.promise
+        );
         if (step === 'mode') {
           let liveOptions = buildOptions('default', 'high');
           Object.assign(client, {
@@ -1183,11 +1210,6 @@ describe('MessageHandler ACP batching', () => {
             },
           });
         } else {
-          await notify(step === 'restore' ? 'xhigh' : 'high');
-          await h.host.flushACPUpdatesNow(h.sessionId);
-          vi.spyOn(client['sessionRuntime'], 'awaitSteerBarrier').mockImplementationOnce(
-            () => new Promise<void>((resolve) => setImmediate(resolve))
-          );
           if (step === 'restore') pending = notify('high');
           Object.assign(client, {
             transport: {
@@ -1207,13 +1229,28 @@ describe('MessageHandler ACP batching', () => {
           });
         }
         h.originalSession.agentClient = client;
-        await h.applyConfig(
-          h.originalSession,
-          { modeId: 'auto', configOptionValues: { thought_level: 'xhigh' } },
-          { sessionDoc: h.doc, basedOnUserTurnId: h.message.userTurnId }
-        );
+        const batches = vi.spyOn(client['pendingConfigUpdates'], Symbol.iterator);
+        let finished = false;
+        const applying = h
+          .applyConfig(
+            h.originalSession,
+            { modeId: 'auto', configOptionValues: { thought_level: 'xhigh' } },
+            { sessionDoc: h.doc, basedOnUserTurnId: h.message.userTurnId }
+          )
+          .finally(() => {
+            finished = true;
+          });
+        await vi.waitFor(() => expect(finished || batches.mock.calls.length > 0).toBe(true));
         expect(pending).toBeDefined();
-        await pending;
+        const next = deferred<void>();
+        vi.spyOn(client['sessionRuntime'], 'awaitSteerBarrier').mockImplementationOnce(
+          () => next.promise
+        );
+        const late = notify('high');
+        gate.resolve();
+        await vi.waitFor(() => expect(finished || batches.mock.calls.length > 1).toBe(true));
+        next.resolve();
+        await Promise.all([applying, pending, late]);
         await h.host.flushACPUpdatesNow(h.sessionId);
         await vi.waitFor(async () =>
           expect((await h.doc.getDocState())?.acpRuntimeConfig).toMatchObject({

@@ -976,9 +976,19 @@ export class AgentClient {
     });
   }
   get pendingConfigUpdateCompletion(): Promise<void> | null {
-    return this.pendingConfigUpdates.size > 0
-      ? Promise.allSettled(this.pendingConfigUpdates).then(() => undefined)
-      : null;
+    if (!this.pendingConfigUpdates.size) return null;
+    return this.sessionRuntime.runBounded(
+      (signal) => this.drainConfigUpdates(signal),
+      'session.drainConfigUpdates',
+      10_000
+    );
+  }
+
+  private async drainConfigUpdates(signal: AbortSignal): Promise<void> {
+    while (this.pendingConfigUpdates.size) {
+      signal.throwIfAborted();
+      await Promise.allSettled(this.pendingConfigUpdates);
+    }
   }
 
   private readonly trackConfigUpdate = (kind: string, delivery: Promise<void>): Promise<void> => {
@@ -1984,7 +1994,7 @@ export class AgentClient {
     for (const listener of this.configOptionsListeners) listener();
   }
 
-  private async runBoundedEstablish<T>(args: {
+  private async runBoundedEstablish<T extends { readonly configOptions?: unknown }>(args: {
     readonly thunk: (signal: AbortSignal) => Promise<T>;
     readonly operationName: string;
     readonly timeoutMs: number;
@@ -1996,7 +2006,14 @@ export class AgentClient {
   }): Promise<T> {
     try {
       return await this.sessionRuntime.runBounded(
-        (signal) => withAbort(args.thunk(signal), args.startupAbort),
+        (signal) =>
+          withAbort(
+            args.thunk(signal).then(async (response) => {
+              if (response.configOptions !== undefined) await this.drainConfigUpdates(signal);
+              return response;
+            }),
+            args.startupAbort
+          ),
         args.operationName,
         Math.max(0, args.timeoutMs)
       );
