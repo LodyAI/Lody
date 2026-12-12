@@ -7,9 +7,9 @@ use crate::today::rich_text::{
     slice_today_rich,
 };
 use crate::today::types::{
-    FocusIntent, MAX_TODAY_DOC_BYTES, TodayAppendSessionResult, TodayBreadcrumb, TodayCommand,
-    TodayCommandResult, TodayDate, TodayDatesChangedEvent, TodayEvent, TodayExtractResult,
-    TodayFragment, TodayListDatesResult, TodayMentionTarget, TodayMoveTarget, TodayNodeView,
+    FocusIntent, TodayAppendSessionResult, TodayBreadcrumb, TodayCommand, TodayCommandResult,
+    TodayDate, TodayDatesChangedEvent, TodayEvent, TodayExtractResult, TodayFragment,
+    TodayListDatesResult, TodayMentionTarget, TodayMoveTarget, TodayNodeView,
     TodayPageSnapshotPayload, TodayPasteKind, TodayPastePosition, TodayRichText, TodayRow,
     TodaySelection, TodaySubtreePayload, TodaySyncState, get_loro_today_stream_id,
     get_today_doc_id, parse_today_date,
@@ -345,7 +345,6 @@ impl TodayManager {
             && !b64.is_empty()
             && let Ok(bytes) = BASE64_STANDARD.decode(b64)
             && !bytes.is_empty()
-            && bytes.len() <= MAX_TODAY_DOC_BYTES
         {
             // Ignore corrupt local cache just like runtime/today.ts; page opens blank.
             if let Err(err) = doc.import(&bytes) {
@@ -1106,8 +1105,7 @@ impl TodayManager {
         let exported = page.doc.export(ExportMode::Snapshot).map_err(|err| {
             PortError::new(PortErrorKind::Internal, format!("loro export: {err}"))
         })?;
-        let snapshot_base64 =
-            (exported.len() <= MAX_TODAY_DOC_BYTES).then(|| BASE64_STANDARD.encode(&exported));
+        let snapshot_base64 = Some(BASE64_STANDARD.encode(&exported));
 
         if !was_open {
             self.close_page(workspace_id, user_id, date)?;
@@ -1684,7 +1682,7 @@ fn build_snapshot_payload(
         let exported = page.doc.export(ExportMode::Snapshot).map_err(|err| {
             PortError::new(PortErrorKind::Internal, format!("loro export: {err}"))
         })?;
-        (exported.len() <= MAX_TODAY_DOC_BYTES).then(|| BASE64_STANDARD.encode(&exported))
+        Some(BASE64_STANDARD.encode(&exported))
     } else {
         None
     };
@@ -1746,5 +1744,91 @@ fn register_page_and_emit(
         Err(err) => {
             tracing::warn!(error = %err, doc_id = %page.doc_id, "failed to register Today date");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lody_ports::VirtualClock;
+
+    fn pseudo_random_ascii(len: usize) -> String {
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut out = String::with_capacity(len);
+        for _ in 0..len {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let ch = b'A' + (state % 26) as u8;
+            out.push(ch as char);
+        }
+        out
+    }
+
+    #[test]
+    fn a2_5_today_snapshot_over_8mib_saves_and_reopens_without_data_loss() {
+        let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+        let mgr = TodayManager::new(clock.clone());
+        let date = "2026-12-12";
+
+        mgr.open_page("ws-a2", "u-a2", date, None)
+            .expect("open empty page");
+
+        // Use high-entropy text so Loro's exported snapshot exceeds the former 8 MiB cap.
+        let large_text = pseudo_random_ascii(9 * 1024 * 1024);
+        let cmd_res = mgr
+            .run_command(
+                "ws-a2",
+                "u-a2",
+                date,
+                TodayCommand::InsertFirst {
+                    text: Some(large_text.clone()),
+                    parent_id: None,
+                },
+            )
+            .expect("insert large text");
+
+        let saved_b64 = cmd_res
+            .page
+            .snapshot_base64
+            .expect("snapshot > 8 MiB must not be silently dropped on save");
+        let saved_bytes = BASE64_STANDARD.decode(&saved_b64).expect("decode b64");
+        assert!(
+            saved_bytes.len() > 8 * 1024 * 1024,
+            "expected exported Loro snapshot > 8 MiB, got {} bytes",
+            saved_bytes.len()
+        );
+
+        mgr.close_page("ws-a2", "u-a2", date).expect("close page");
+
+        // Reopen into a fresh manager from the >8 MiB cached snapshot.
+        let reopened_mgr = TodayManager::new(clock);
+        let reopened = reopened_mgr
+            .open_page("ws-a2", "u-a2", date, Some(&saved_b64))
+            .expect("reopen > 8 MiB page");
+        assert!(!reopened.is_empty);
+        assert_eq!(reopened.visible.len(), 1);
+        assert_eq!(reopened.visible[0].text, large_text);
+
+        // append_session on a >8 MiB closed page must also preserve snapshot_base64.
+        reopened_mgr
+            .close_page("ws-a2", "u-a2", date)
+            .expect("close reopened page");
+        let appended = reopened_mgr
+            .append_session("ws-a2", "u-a2", date, "sess-large", Some(&saved_b64))
+            .expect("append session to > 8 MiB page");
+        let appended_b64 = appended
+            .snapshot_base64
+            .expect("append_session must return > 8 MiB snapshot_base64");
+        let appended_bytes = BASE64_STANDARD
+            .decode(&appended_b64)
+            .expect("decode appended b64");
+        assert!(appended_bytes.len() > 8 * 1024 * 1024);
+
+        let after_append = reopened_mgr
+            .open_page("ws-a2", "u-a2", date, Some(&appended_b64))
+            .expect("reopen after append_session");
+        assert_eq!(after_append.visible.len(), 2);
+        assert_eq!(after_append.visible[0].text, large_text);
     }
 }

@@ -1,5 +1,5 @@
 use crate::ipc::format_history_json;
-use axum::extract::{ConnectInfo, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, State};
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
@@ -1993,6 +1993,7 @@ pub async fn start_mcp_http_server_with_registry(
 
     let app = Router::new()
         .route("/mcp", any(handle_mcp_endpoint))
+        .layer(DefaultBodyLimit::disable())
         .with_state((state, local_addr))
         .into_make_service_with_connect_info::<SocketAddr>();
 
@@ -2223,6 +2224,64 @@ mod tests {
         let (status_legacy_blocked, _) =
             post_mcp_http(&endpoint.url, &endpoint.token, &legacy_hdr_refs, &call_body).await;
         assert_eq!(status_legacy_blocked, 403);
+        assert_eq!(svc.recorded_calls.lock().len(), 1);
+
+        shutdown.cancel();
+        task.await.expect("mcp task join");
+    }
+
+    #[tokio::test]
+    async fn a2_1_mcp_http_accepts_over_3mib_json_body() {
+        let svc = Arc::new(RecordingMcpAppService::new());
+        let shutdown = CancellationToken::new();
+        let (endpoint, registry, task) = start_mcp_http_server_with_registry(
+            Arc::clone(&svc) as Arc<dyn ApplicationService>,
+            "m-local",
+            "0.1.0",
+            false,
+            shutdown.clone(),
+        )
+        .await
+        .expect("start mcp http");
+
+        let token = registry.mint_scoped_token(
+            svc.ids().as_ref(),
+            McpHttpTokenScope {
+                workspace_id: WorkspaceId("ws-a2".to_string()),
+                session_id: SessionId("sess-a2".to_string()),
+                turn_id: Some(TurnId("turn-a2".to_string())),
+                principal: VerifiedPrincipal::AgentSession {
+                    workspace_id: WorkspaceId("ws-a2".to_string()),
+                    session_id: SessionId("sess-a2".to_string()),
+                    machine_id: MachineId("m-local".to_string()),
+                    account_id: None,
+                },
+                machine_id: "m-local".to_string(),
+                workdir: "/tmp/ws-a2".to_string(),
+            },
+        );
+
+        let large_blob = "m".repeat(3 * 1024 * 1024 + 64 * 1024);
+        let call_body = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "lody_operation",
+                "arguments": {
+                    "action": "list",
+                    "payload": large_blob,
+                }
+            }
+        })
+        .to_string();
+        assert!(call_body.len() > 3 * 1024 * 1024);
+
+        let (status, resp_body) = post_mcp_http(&endpoint.url, &token, &[], &call_body).await;
+        assert_eq!(
+            status, 200,
+            "mcp_http should accept >3 MiB JSON without 413: {resp_body}"
+        );
         assert_eq!(svc.recorded_calls.lock().len(), 1);
 
         shutdown.cancel();

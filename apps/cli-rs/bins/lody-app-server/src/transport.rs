@@ -935,6 +935,7 @@ where
     );
     let shutdown_state = Arc::clone(&state);
     let mut session = ConnectionSession::new(state, connection_id, false, Arc::clone(&outbound));
+    let mut outbound_reassembler = WireFrameReassembler::new();
 
     loop {
         tokio::select! {
@@ -948,12 +949,25 @@ where
                 };
                 match action {
                     QueuedOutboundAction::Wire(frame) => {
-                        if frame.kind == WireFrameKind::RpcJson
-                            && (writer.write_all(&frame.payload).await.is_err()
-                                || writer.write_all(b"\n").await.is_err()
-                                || writer.flush().await.is_err())
-                        {
-                            break;
+                        if frame.kind == WireFrameKind::RpcJson {
+                            match outbound_reassembler.push(*frame) {
+                                Ok(Some(msg)) => {
+                                    if writer.write_all(&msg.payload).await.is_err()
+                                        || writer.write_all(b"\n").await.is_err()
+                                        || writer.flush().await.is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                                Ok(None) => {}
+                                Err(err) => {
+                                    lody_telemetry::tracing::warn!(
+                                        error = %err,
+                                        "failed to reassemble outbound stdio RpcJson frame"
+                                    );
+                                    break;
+                                }
+                            }
                         }
                     }
                     QueuedOutboundAction::GracefulPreempt(notice) => {
