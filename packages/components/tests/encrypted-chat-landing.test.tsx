@@ -86,15 +86,60 @@ import type { WorkspaceWriter } from '../src/providers/workspace-writer';
 vi.hoisted(() => {
   document.queryCommandSupported = () => false;
 });
-vi.mock('../src/hooks/useOrganization', () => ({
-  useOrganization: () => ({
-    activeOrganization: { id: 'onboarding-tour-workspace', slug: 'your-workspace', members: [] },
-    organizations: [
-      { id: 'onboarding-tour-workspace', slug: 'your-workspace', name: 'Synthetic workspace' },
-    ],
-    switchOrganization: async () => {},
-  }),
+// Like the real hook, the organization keeps its identity between renders.
+const organization = vi.hoisted(() => ({
+  activeOrganization: { id: 'onboarding-tour-workspace', slug: 'your-workspace', members: [] },
+  organizations: [
+    { id: 'onboarding-tour-workspace', slug: 'your-workspace', name: 'Synthetic workspace' },
+  ],
+  switchOrganization: async () => {},
 }));
+vi.mock('../src/hooks/useOrganization', () => ({ useOrganization: () => organization }));
+/**
+ * Sidebar row renders observed through React's devtools hook: a row rendered in a
+ * commit when its fiber was reworked (not carried over) and its function ran.
+ */
+const sidebarRowRenders = vi.hoisted(() => {
+  const rowTypes = new Set(['UpdatedItemRow', 'SessionGroupRow']);
+  type Fiber = {
+    type: unknown;
+    flags: number;
+    memoizedProps: Record<string, any>;
+    child: Fiber | null;
+    sibling: Fiber | null;
+  };
+  let previous = new Set<Fiber>();
+  const ids: string[] = [];
+  const PERFORMED_WORK = 1;
+  (globalThis as Record<string, unknown>).__REACT_DEVTOOLS_GLOBAL_HOOK__ = {
+    supportsFiber: true,
+    isDisabled: false,
+    renderers: new Map(),
+    inject: () => 1,
+    checkDCE: () => {},
+    onScheduleFiberRoot: () => {},
+    onCommitFiberUnmount: () => {},
+    onPostCommitFiberRoot: () => {},
+    onCommitFiberRoot: (_id: number, root: { current: Fiber }) => {
+      const seen = new Set<Fiber>();
+      const stack: Fiber[] = [root.current];
+      while (stack.length > 0) {
+        const fiber = stack.pop()!;
+        if (typeof fiber.type === 'function' && rowTypes.has(fiber.type.name)) {
+          seen.add(fiber);
+          if (!previous.has(fiber) && fiber.flags & PERFORMED_WORK)
+            ids.push(fiber.memoizedProps.item?.id ?? fiber.memoizedProps.node?.item?.sessionId);
+        }
+        if (fiber.child) stack.push(fiber.child);
+        if (fiber.sibling) stack.push(fiber.sibling);
+      }
+      previous = seen;
+    },
+  };
+  return {
+    take: () => ids.splice(0).sort(),
+  };
+});
 vi.mock('../src/providers/convex-provider', async (original) => ({
   ...(await original<object>()),
   useAuthClient: () => ({ useActiveOrganization: () => ({ data: null }) }),
@@ -171,6 +216,7 @@ import { TodayConvertDialog } from '../src/components/today/today-convert-dialog
 import { TodayMobileContext } from '../src/components/today/outline.stylex';
 import { ArchiveView } from '../src/components/archive/archive-view';
 import { LoroAppSidebar } from '../src/components/loro-app-sidebar';
+import { FocusScope } from '../src/ui/focus-scope';
 import {
   archiveScopeAtom,
   chatScopeAtom,
@@ -314,6 +360,11 @@ async function renderLanding(
               <Profiler id="sidebar" onRender={() => sidebarCommits++}>
                 <LoroAppSidebar />
               </Profiler>
+              <FocusScope id="workspace-content">
+                <button type="button" data-content-focus-target>
+                  Content
+                </button>
+              </FocusScope>
             </>
           ) : surface === 'archive' ? (
             <ArchiveView />
@@ -765,6 +816,72 @@ it('desktop sidebar does not re-render for presence heartbeats, only for a sessi
   });
   expect(sidebarCommits).toBeGreaterThan(0);
 });
+
+it.each(['workspace', 'updated', 'status'] as const)(
+  'desktop sidebar in %s mode leaves rows alone on focus moves and re-renders only the changed row',
+  async (mode) => {
+    const nowMs = getServerNow();
+    const sessions: Record<string, SessionMeta> = {};
+    for (let i = 0; i < 24; i++) {
+      const id = `render-row-${i}` as SessionId;
+      sessions[getSessionRoomId(id)] = {
+        id,
+        machineId: TOUR_MACHINE_ID,
+        userId: TOUR_USER_ID,
+        title: `Synthetic session ${i}`,
+        lastMessageAt: nowMs - i * 60_000,
+        lastReadAt: nowMs - i * 60_000,
+        cliType: 'builtin',
+        agentType: 'codex',
+        createdAt: '2026-10-01T00:00:00Z',
+        ...(i === 2 ? { openedBySessionId: 'render-row-1' } : {}),
+      } as SessionMeta;
+    }
+    const { store } = await renderLanding((store) => {
+      store.set(sidebarOrganizeModeAtom, mode);
+      store.set(machineMetaCacheAtom, {
+        [getMachineRoomId(TOUR_MACHINE_ID)]: {
+          ...buildTourMachine(DEFAULT_TOUR_IDENTITY),
+          ownerUserId: TOUR_USER_ID,
+        },
+      });
+      store.set(sessionMetaCacheAtom, sessions);
+    }, 'sidebar');
+    await act(async () => {});
+    expect(sidebarRowRenders.take().length).toBeGreaterThan(1);
+    const pointerDown = (target: Element) =>
+      target.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, button: 0 }));
+    const content = container.querySelector('[data-content-focus-target]')!;
+    const row = container.querySelector(
+      '[data-focus-scope="workspace-sidebar"] [data-scope-item]'
+    )!;
+    sidebarCommits = 0;
+
+    // Each press moves the active focus scope between the sidebar and the content.
+    await act(async () => pointerDown(content));
+    await act(async () => pointerDown(row));
+    await act(async () => pointerDown(content));
+    expect(sidebarCommits).toBe(0);
+    expect(sidebarRowRenders.take()).toEqual([]);
+
+    const rename = async (id: string, title: string) => {
+      const key = getSessionRoomId(id as SessionId);
+      const current = store.get(sessionMetaCacheAtom);
+      await act(async () =>
+        store.set(sessionMetaCacheAtom, {
+          ...current,
+          [key]: { ...current[key]!, title } as SessionMeta,
+        })
+      );
+    };
+    await rename('render-row-0', 'Renamed top-level session');
+    expect(sidebarRowRenders.take()).toEqual(['render-row-0']);
+    expect(container.textContent).toContain('Renamed top-level session');
+    await rename('render-row-2', 'Renamed opened session');
+    expect(sidebarRowRenders.take()).toEqual(['render-row-2']);
+    expect(container.textContent).toContain('Renamed opened session');
+  }
+);
 
 const PAGE_DRAFT_KEY = buildChatLandingDraftKey(TOUR_USER_ID, TOUR_WORKSPACE_SLUG);
 function RemountableComposer() {
