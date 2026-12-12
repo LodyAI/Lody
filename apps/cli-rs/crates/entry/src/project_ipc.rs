@@ -4,8 +4,9 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use lody_app::{
-    AppCommand, AppQuery, AppResponse, BranchListQuery, BrowseDirectoryQuery, LocalProjectId,
-    PortError, PortErrorKind, SessionId, VerifiedPrincipal, WorkspaceId,
+    AppCommand, AppQuery, AppResponse, ApplicationService, BranchListQuery, BrowseDirectoryQuery,
+    LocalProjectId, PortError, PortErrorKind, PortResult, SessionId, VerifiedPrincipal,
+    WorkspaceId,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -35,6 +36,31 @@ fn invalid_request_json(kind: &str, message: &str) -> Json<Value> {
         "error": "invalid_request",
         "message": message,
     }))
+}
+
+async fn resolve_project_catalog(
+    service: Arc<dyn ApplicationService>,
+    caller: VerifiedPrincipal,
+    payload: &Value,
+) -> PortResult<(WorkspaceId, String)> {
+    let workspace = match payload
+        .get("workspaceId")
+        .or_else(|| payload.get("workspace"))
+    {
+        None | Some(Value::Null) => None,
+        Some(Value::String(id)) => Some(WorkspaceId(id.clone())),
+        _ => {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "workspaceId must be a string",
+            ));
+        }
+    };
+    tokio::task::spawn_blocking(move || {
+        crate::resolve_project_workspace(service.as_ref(), &caller, workspace)
+    })
+    .await
+    .map_err(|err| PortError::new(PortErrorKind::Internal, err.to_string()))?
 }
 
 fn extract_project_scope(
@@ -202,19 +228,25 @@ async fn handle_project_control_inner(
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "project".to_string());
-            let ws = payload
-                .get("workspace")
-                .or_else(|| payload.get("workspaceId"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or("local")
-                .to_string();
-            let resp = tokio::task::spawn_blocking(move || {
-                service.execute(&caller, AppCommand::RegisterProject { name, root_path })
-            })
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+            let (workspace_id, _) =
+                match resolve_project_catalog(Arc::clone(&service), caller.clone(), &payload).await
+                {
+                    Ok(scope) => scope,
+                    Err(err) => return Ok(project_control_err_json("local-project/add", &err)),
+                };
+            let ws = workspace_id.0.clone();
+            let cmd = AppCommand::RegisterWorkspaceProject {
+                workspace_id,
+                name,
+                root_path,
+            };
+            let resp = tokio::task::spawn_blocking(move || service.execute(&caller, cmd))
+                .await
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            let resp = match resp {
+                Ok(resp) => resp,
+                Err(err) => return Ok(project_control_err_json("local-project/add", &err)),
+            };
             if let AppResponse::ProjectRegistered(rec) = resp {
                 Ok(Json(json!({
                     "ok": true,
@@ -269,14 +301,12 @@ async fn handle_project_control_inner(
             }
         }
         "local-project/delete" => {
-            let workspace_id = WorkspaceId(
-                payload
-                    .get("workspaceId")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or("local")
-                    .to_string(),
-            );
+            let (workspace_id, _) =
+                match resolve_project_catalog(Arc::clone(&service), caller.clone(), &payload).await
+                {
+                    Ok(scope) => scope,
+                    Err(err) => return Ok(project_control_err_json("local-project/delete", &err)),
+                };
             let Some(project_id_str) = payload
                 .get("localProjectId")
                 .and_then(Value::as_str)
@@ -291,6 +321,12 @@ async fn handle_project_control_inner(
             };
             let ws_out = workspace_id.0.clone();
             let pid_for_cleanup = project_id_str.clone();
+            // The setup directory is machine-local and may still be used in
+            // another workspace when this registration is deleted.
+            let cleanup_local_setup = ws_out == "local"
+                && resolve_project_catalog(Arc::clone(&service), caller.clone(), &Value::Null)
+                    .await
+                    .is_ok_and(|(workspace, _)| workspace.0 == "local");
             let cmd = AppCommand::DeleteProject {
                 workspace_id,
                 local_project_id: LocalProjectId(project_id_str),
@@ -300,7 +336,9 @@ async fn handle_project_control_inner(
                 .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
             match resp {
                 Ok(AppResponse::ProjectDeleted(rec)) => {
-                    delete_worktree_script_dir(&st.data_dir, &pid_for_cleanup);
+                    if cleanup_local_setup {
+                        delete_worktree_script_dir(&st.data_dir, &pid_for_cleanup);
+                    }
                     Ok(Json(json!({
                         "ok": true,
                         "type": "local-project/delete",
@@ -320,14 +358,17 @@ async fn handle_project_control_inner(
             }
         }
         "local-project/removal-preflight" => {
-            let workspace_id = WorkspaceId(
-                payload
-                    .get("workspaceId")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or("local")
-                    .to_string(),
-            );
+            let (workspace_id, _) =
+                match resolve_project_catalog(Arc::clone(&service), caller.clone(), &payload).await
+                {
+                    Ok(scope) => scope,
+                    Err(err) => {
+                        return Ok(project_control_err_json(
+                            "local-project/removal-preflight",
+                            &err,
+                        ));
+                    }
+                };
             let Some(project_id_str) = payload
                 .get("localProjectId")
                 .and_then(Value::as_str)
@@ -1041,11 +1082,18 @@ async fn handle_project_control_inner(
                 Err(err) => Ok(project_control_err_json("local-project/git-state", &err)),
             }
         }
-        "local-project/list" | "" => {
-            let resp =
-                tokio::task::spawn_blocking(move || service.query(&caller, AppQuery::ListProjects))
-                    .await
-                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        "local-project/list" | "project/list" | "" => {
+            let (workspace_id, workspace_name) =
+                match resolve_project_catalog(Arc::clone(&service), caller.clone(), &payload).await
+                {
+                    Ok(scope) => scope,
+                    Err(err) => return Ok(project_control_err_json("local-project/list", &err)),
+                };
+            let workspace_label = workspace_id.0.clone();
+            let q = AppQuery::ListWorkspaceProjects { workspace_id };
+            let resp = tokio::task::spawn_blocking(move || service.query(&caller, q))
+                .await
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
             match resp {
                 Ok(AppResponse::ProjectsListed { projects }) => {
                     let projects_json: Vec<Value> = projects
@@ -1064,8 +1112,8 @@ async fn handle_project_control_inner(
                         "result": {
                             "workspaces": [
                                 {
-                                    "workspaceId": "local",
-                                    "workspaceName": "Local Workspace",
+                                    "workspaceId": workspace_label,
+                                    "workspaceName": workspace_name,
                                     "projects": projects_json,
                                 }
                             ]

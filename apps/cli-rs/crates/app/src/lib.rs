@@ -87,6 +87,11 @@ pub enum AppCommand {
         name: String,
         root_path: PathBuf,
     },
+    RegisterWorkspaceProject {
+        workspace_id: WorkspaceId,
+        name: String,
+        root_path: PathBuf,
+    },
     DeleteProject {
         workspace_id: WorkspaceId,
         local_project_id: LocalProjectId,
@@ -258,6 +263,7 @@ impl AppCommand {
             | Self::AutomationCancel { workspace_id, .. }
             | Self::TickWorkspaceSchedulers { workspace_id, .. }
             | Self::CheckoutProjectBranch { workspace_id, .. }
+            | Self::RegisterWorkspaceProject { workspace_id, .. }
             | Self::DeleteProject { workspace_id, .. }
             | Self::WithdrawQueuedInput { workspace_id, .. }
             | Self::ReportPreviewCandidate { workspace_id, .. } => Some(workspace_id),
@@ -325,6 +331,12 @@ pub enum AppQuery {
     MachineIdentity,
     ListAttachedWorkspaces,
     ListProjects,
+    ResolveProjectWorkspace {
+        requested: Option<WorkspaceId>,
+    },
+    ListWorkspaceProjects {
+        workspace_id: WorkspaceId,
+    },
     PrepareProjectAdd {
         root_path: PathBuf,
         inspect: bool,
@@ -481,6 +493,7 @@ impl AppQuery {
         match self {
             Self::InspectProjectGitSummary { workspace_id, .. }
             | Self::PreflightProjectRemoval { workspace_id, .. }
+            | Self::ListWorkspaceProjects { workspace_id }
             | Self::ListProjectBranches { workspace_id, .. }
             | Self::SearchProjectFiles { workspace_id, .. }
             | Self::ListProjectFiles { workspace_id, .. }
@@ -507,6 +520,7 @@ impl AppQuery {
             | Self::MachineIdentity
             | Self::ListAttachedWorkspaces
             | Self::ListProjects
+            | Self::ResolveProjectWorkspace { .. }
             | Self::PrepareProjectAdd { .. }
             | Self::ListBrowseRoots { .. }
             | Self::BrowseLocalDirectory { .. }
@@ -553,6 +567,10 @@ pub enum AppResponse {
     },
     AttachedWorkspacesListed {
         workspaces: Vec<AttachedWorkspaceView>,
+    },
+    ProjectWorkspaceResolved {
+        workspace_id: WorkspaceId,
+        name: String,
     },
     ProjectRegistered(LocalProjectRecord),
     ProjectDeleted(LocalProjectRecord),
@@ -747,6 +765,25 @@ pub fn enforce_command_policy(
 }
 
 pub fn enforce_query_policy(caller: &VerifiedPrincipal, query: &AppQuery) -> PortResult<()> {
+    if matches!(query, AppQuery::ResolveProjectWorkspace { .. })
+        && !caller.has_local_host_authority()
+    {
+        return Err(PortError::new(
+            PortErrorKind::Forbidden,
+            "project workspace selection requires local host authority",
+        ));
+    }
+    if caller.is_remote()
+        && matches!(
+            query,
+            AppQuery::ListProjects | AppQuery::ListWorkspaceProjects { .. }
+        )
+    {
+        return Err(PortError::new(
+            PortErrorKind::Forbidden,
+            "the local project catalog requires a local host or agent session",
+        ));
+    }
     if let VerifiedPrincipal::AgentSession {
         workspace_id: caller_ws,
         session_id: caller_sid,

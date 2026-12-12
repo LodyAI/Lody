@@ -4,6 +4,7 @@ use lody_ports::{
     WorkspaceId,
 };
 use loro_repo_engine::RoomKey;
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -56,40 +57,70 @@ fn derive_project_id(canonical_path: &Path) -> LocalProjectId {
 }
 
 impl ProjectStorePort for FlockProjectStore {
+    fn for_workspace(&self, workspace_id: &WorkspaceId) -> Option<Box<dyn ProjectStorePort + '_>> {
+        Some(Box::new(Self::new(
+            Arc::clone(&self.hub),
+            workspace_id.clone(),
+        )))
+    }
+
     fn register_project(&self, name: &str, root_path: &Path) -> PortResult<LocalProjectRecord> {
-        let trimmed_name = name.trim();
-        if trimmed_name.is_empty() {
+        self.register_project_at(name, root_path, 0)
+    }
+
+    fn register_project_at(
+        &self,
+        name: &str,
+        root_path: &Path,
+        now_ms: u64,
+    ) -> PortResult<LocalProjectRecord> {
+        let name = name.trim();
+        if name.is_empty() {
             return Err(PortError::new(
                 PortErrorKind::InvalidInput,
                 "project name cannot be blank",
             ));
         }
         let canonical = canonical_root(root_path);
-        let existing = self.list_projects()?;
-        let record = if let Some(mut found) = existing
-            .into_iter()
-            .find(|p| canonical_root(&p.root_path) == canonical)
-        {
-            if found.name == trimmed_name {
-                return Ok(found);
+        let room = self.machine_flock_room();
+        let rows = self
+            .hub
+            .flock_scan_prefix(&self.workspace_id, &room, &["localProject"])?;
+        let existing = rows.into_iter().find_map(|(_, value)| {
+            let record = serde_json::from_value::<LocalProjectRecord>(value.clone()).ok()?;
+            (canonical_root(&record.root_path) == canonical).then_some((record, value))
+        });
+        let (mut record, mut value) = if let Some((record, value)) = existing {
+            if record.name == name && (now_ms == 0 || value.get("createdAtMs").is_some()) {
+                return Ok(record);
             }
-            found.name = trimmed_name.to_string();
-            found
+            (record, value)
         } else {
-            LocalProjectRecord {
-                project_id: derive_project_id(&canonical),
-                name: trimmed_name.to_string(),
-                root_path: canonical,
-                git_summary: None,
-            }
+            (
+                LocalProjectRecord {
+                    project_id: derive_project_id(&canonical),
+                    name: name.to_owned(),
+                    root_path: canonical,
+                    git_summary: None,
+                },
+                json!({}),
+            )
         };
-        let val = serde_json::to_value(&record)
-            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+        record.name = name.to_owned();
+        // Keep existing TS metadata, while upgrading legacy Rust row keys in place.
+        if let Some(fields) = value.as_object_mut() {
+            fields.remove("project_id");
+            fields.remove("root_path");
+            fields.entry("createdAtMs").or_insert_with(|| json!(now_ms));
+        }
+        value["id"] = json!(record.project_id.0);
+        value["name"] = json!(record.name);
+        value["rootPath"] = json!(record.root_path);
         self.hub.flock_put(
             &self.workspace_id,
-            &self.machine_flock_room(),
+            &room,
             &["localProject", &record.project_id.0],
-            &val,
+            &value,
         )?;
         Ok(record)
     }

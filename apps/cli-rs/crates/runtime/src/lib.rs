@@ -147,6 +147,7 @@ pub struct DaemonRuntime {
     machine_monitor: Arc<dyn MachineMonitorSampler>,
     roost_history: Arc<roost_history::RoostHistoryService>,
     attachments: Arc<attachments::LocalSessionAttachmentStore>,
+    project_catalog_data_dir: Option<PathBuf>,
     workspace_bundle: Arc<workspace_bundle::LocalWorkspaceBundleService>,
     data_plane: Option<Arc<dyn DataPlaneSyncPort>>,
     data_plane_slot: Arc<RwLock<Option<Arc<dyn DataPlaneSyncPort>>>>,
@@ -235,6 +236,7 @@ impl DaemonRuntime {
             machine_monitor,
             roost_history,
             attachments,
+            project_catalog_data_dir: None,
             workspace_bundle,
             data_plane: None,
             data_plane_slot,
@@ -269,8 +271,9 @@ impl DaemonRuntime {
         self
     }
 
-    pub fn with_data_dir(self, data_dir: PathBuf) -> Self {
-        self.attachments.set_data_dir(data_dir);
+    pub fn with_data_dir(mut self, data_dir: PathBuf) -> Self {
+        self.attachments.set_data_dir(data_dir.clone());
+        self.project_catalog_data_dir = Some(data_dir);
         self
     }
 
@@ -434,8 +437,49 @@ impl DaemonRuntime {
         !matches!(phase, SessionPhase::Idle { .. }) || live_out_of_turn
     }
 
+    fn resolve_project_workspace(
+        &self,
+        requested: Option<&WorkspaceId>,
+    ) -> PortResult<(WorkspaceId, String)> {
+        project_ops::resolve_project_workspace(
+            self.project_catalog_data_dir.as_deref(),
+            self.workspaces.read().list_views(),
+            requested,
+        )
+    }
+
+    fn register_workspace_project(
+        &self,
+        workspace_id: &WorkspaceId,
+        name: &str,
+        root_path: &Path,
+    ) -> PortResult<AppResponse> {
+        let git_summary = self.deps.worktree.inspect_git_summary(root_path);
+        let now_ms = self.deps.clock.now_epoch_ms().as_u64();
+        let mut record = project_ops::with_project_store(&self.deps, workspace_id, |store| {
+            store.register_project_at(name, root_path, now_ms)
+        })?;
+        self.notify_project_catalog_changed(workspace_id);
+        if record.git_summary.is_none() {
+            record.git_summary = Some(git_summary);
+        }
+        Ok(AppResponse::ProjectRegistered(record))
+    }
+
+    fn notify_project_catalog_changed(&self, workspace_id: &WorkspaceId) {
+        if let Some(sink) = self.push_sink_slot.read().clone() {
+            sink.notify_room_updated(
+                &workspace_id.0,
+                lody_ports::DataPlaneRoom::FlockDoc {
+                    flock_doc_id: format!("{}:mf:{}", workspace_id.0, self.deps.machine_id.0),
+                },
+            );
+        }
+    }
+
     fn resolve_project_root_for_query(
         &self,
+        workspace_id: &WorkspaceId,
         local_project_id: Option<&LocalProjectId>,
         explicit_root: Option<PathBuf>,
     ) -> PortResult<PathBuf> {
@@ -443,7 +487,9 @@ impl DaemonRuntime {
             return Ok(root);
         }
         if let Some(pid) = local_project_id {
-            match self.deps.projects.get_project(pid) {
+            match project_ops::with_project_store(&self.deps, workspace_id, |store| {
+                store.get_project(pid)
+            }) {
                 Ok(Some(rec)) => return Ok(rec.root_path),
                 Ok(None) => {
                     return Err(PortError::new(
@@ -731,11 +777,13 @@ impl DaemonRuntime {
         let project_root = match explicit_project_root {
             Some(explicit) => Some(explicit),
             None => match &local_project_id {
-                Some(pid) => match self.deps.projects.get_project(pid) {
-                    Ok(opt) => opt.map(|r| r.root_path),
-                    Err(err) if err.kind == PortErrorKind::Unavailable => None,
-                    Err(err) => return Err(err),
-                },
+                Some(pid) => {
+                    match project_ops::get_session_project(&self.deps, workspace_id, pid) {
+                        Ok(opt) => opt.map(|r| r.root_path),
+                        Err(err) if err.kind == PortErrorKind::Unavailable => None,
+                        Err(err) => return Err(err),
+                    }
+                }
                 None => None,
             },
         };
@@ -1008,7 +1056,7 @@ impl DaemonRuntime {
         }
         if let Ok(Some(meta)) = self.deps.engine.read_session_meta(workspace_id, session_id)
             && let Some(pid) = &meta.local_project_id
-            && let Ok(Some(proj)) = self.deps.projects.get_project(pid)
+            && let Ok(Some(proj)) = project_ops::get_session_project(&self.deps, workspace_id, pid)
         {
             return Some(proj.root_path);
         }
@@ -1104,17 +1152,25 @@ impl DaemonRuntime {
                 })
             }
             AppCommand::RegisterProject { name, root_path } => {
-                let git_summary = self.deps.worktree.inspect_git_summary(&root_path);
-                let mut rec = self.deps.projects.register_project(&name, &root_path)?;
-                if rec.git_summary.is_none() {
-                    rec.git_summary = Some(git_summary);
-                }
-                Ok(AppResponse::ProjectRegistered(rec))
+                let (workspace_id, _) = self.resolve_project_workspace(None)?;
+                self.register_workspace_project(&workspace_id, &name, &root_path)
+            }
+            AppCommand::RegisterWorkspaceProject {
+                workspace_id,
+                name,
+                root_path,
+            } => {
+                let (workspace_id, _) = self.resolve_project_workspace(Some(&workspace_id))?;
+                self.register_workspace_project(&workspace_id, &name, &root_path)
             }
             AppCommand::DeleteProject {
-                local_project_id, ..
+                workspace_id,
+                local_project_id,
             } => {
-                let rec = project_ops::delete_project(&self.deps, &local_project_id)?;
+                let (workspace_id, _) = self.resolve_project_workspace(Some(&workspace_id))?;
+                let rec =
+                    project_ops::delete_project(&self.deps, &workspace_id, &local_project_id)?;
+                self.notify_project_catalog_changed(&workspace_id);
                 Ok(AppResponse::ProjectDeleted(rec))
             }
             AppCommand::CreateLocalDirectory { parent_path, name } => {
@@ -1122,13 +1178,17 @@ impl DaemonRuntime {
                 Ok(AppResponse::LocalDirectoryCreated { path })
             }
             AppCommand::CheckoutProjectBranch {
+                workspace_id,
                 local_project_id,
                 root_path,
                 branch_name,
                 ..
             } => {
-                let resolved_root =
-                    self.resolve_project_root_for_query(local_project_id.as_ref(), root_path)?;
+                let resolved_root = self.resolve_project_root_for_query(
+                    &workspace_id,
+                    local_project_id.as_ref(),
+                    root_path,
+                )?;
                 let out = self
                     .deps
                     .worktree
@@ -2093,7 +2153,26 @@ impl DaemonRuntime {
                 Ok(AppResponse::AttachedWorkspacesListed { workspaces })
             }
             AppQuery::ListProjects => {
-                let projects = self.deps.projects.list_projects()?;
+                let workspace_id = match caller {
+                    VerifiedPrincipal::AgentSession { workspace_id, .. } => workspace_id.clone(),
+                    _ => self.resolve_project_workspace(None)?.0,
+                };
+                let projects =
+                    project_ops::with_project_store(&self.deps, &workspace_id, |store| {
+                        store.list_projects()
+                    })?;
+                Ok(AppResponse::ProjectsListed { projects })
+            }
+            AppQuery::ResolveProjectWorkspace { requested } => {
+                let (workspace_id, name) = self.resolve_project_workspace(requested.as_ref())?;
+                Ok(AppResponse::ProjectWorkspaceResolved { workspace_id, name })
+            }
+            AppQuery::ListWorkspaceProjects { workspace_id } => {
+                let (workspace_id, _) = self.resolve_project_workspace(Some(&workspace_id))?;
+                let projects =
+                    project_ops::with_project_store(&self.deps, &workspace_id, |store| {
+                        store.list_projects()
+                    })?;
                 Ok(AppResponse::ProjectsListed { projects })
             }
             AppQuery::PrepareProjectAdd { root_path, inspect } => {
@@ -2132,23 +2211,31 @@ impl DaemonRuntime {
                 Ok(AppResponse::LocalDirectoryBrowsed(page))
             }
             AppQuery::InspectProjectGitSummary {
+                workspace_id,
                 local_project_id,
                 root_path,
                 ..
             } => {
-                let resolved_root =
-                    self.resolve_project_root_for_query(local_project_id.as_ref(), root_path)?;
+                let resolved_root = self.resolve_project_root_for_query(
+                    &workspace_id,
+                    local_project_id.as_ref(),
+                    root_path,
+                )?;
                 let summary = self.deps.worktree.inspect_git_summary(&resolved_root);
                 Ok(AppResponse::ProjectGitSummary(summary))
             }
             AppQuery::ListProjectBranches {
+                workspace_id,
                 local_project_id,
                 root_path,
                 branch_query,
                 ..
             } => {
-                let resolved_root =
-                    self.resolve_project_root_for_query(local_project_id.as_ref(), root_path)?;
+                let resolved_root = self.resolve_project_root_for_query(
+                    &workspace_id,
+                    local_project_id.as_ref(),
+                    root_path,
+                )?;
                 let page = self
                     .deps
                     .worktree
@@ -2156,14 +2243,18 @@ impl DaemonRuntime {
                 Ok(AppResponse::ProjectBranchesListed(page))
             }
             AppQuery::SearchProjectFiles {
+                workspace_id,
                 local_project_id,
                 root_path,
                 search_query,
                 limit,
                 ..
             } => {
-                let resolved_root =
-                    self.resolve_project_root_for_query(local_project_id.as_ref(), root_path)?;
+                let resolved_root = self.resolve_project_root_for_query(
+                    &workspace_id,
+                    local_project_id.as_ref(),
+                    root_path,
+                )?;
                 let res = self.deps.worktree.search_project_files(
                     &resolved_root,
                     &search_query,
@@ -2172,13 +2263,17 @@ impl DaemonRuntime {
                 Ok(AppResponse::ProjectFilesSearched(res))
             }
             AppQuery::ListProjectFiles {
+                workspace_id,
                 local_project_id,
                 root_path,
                 max_files,
                 ..
             } => {
-                let resolved_root =
-                    self.resolve_project_root_for_query(local_project_id.as_ref(), root_path)?;
+                let resolved_root = self.resolve_project_root_for_query(
+                    &workspace_id,
+                    local_project_id.as_ref(),
+                    root_path,
+                )?;
                 let res = self
                     .deps
                     .worktree
@@ -2186,14 +2281,18 @@ impl DaemonRuntime {
                 Ok(AppResponse::ProjectFilesListed(res))
             }
             AppQuery::ListProjectDirectory {
+                workspace_id,
                 local_project_id,
                 root_path,
                 relative_path,
                 limit,
                 ..
             } => {
-                let resolved_root =
-                    self.resolve_project_root_for_query(local_project_id.as_ref(), root_path)?;
+                let resolved_root = self.resolve_project_root_for_query(
+                    &workspace_id,
+                    local_project_id.as_ref(),
+                    root_path,
+                )?;
                 let page = self.deps.worktree.list_project_directory(
                     &resolved_root,
                     &relative_path,
@@ -2202,14 +2301,18 @@ impl DaemonRuntime {
                 Ok(AppResponse::ProjectDirectoryListed(page))
             }
             AppQuery::ReadProjectFile {
+                workspace_id,
                 local_project_id,
                 root_path,
                 relative_path,
                 max_bytes,
                 ..
             } => {
-                let resolved_root =
-                    self.resolve_project_root_for_query(local_project_id.as_ref(), root_path)?;
+                let resolved_root = self.resolve_project_root_for_query(
+                    &workspace_id,
+                    local_project_id.as_ref(),
+                    root_path,
+                )?;
                 let file = self.deps.worktree.read_project_file(
                     &resolved_root,
                     &relative_path,
@@ -2219,14 +2322,18 @@ impl DaemonRuntime {
                 Ok(AppResponse::ProjectFileRead { file })
             }
             AppQuery::ListProjectSkills {
+                workspace_id,
                 local_project_id,
                 root_path,
                 skill_dirs,
                 known_fingerprint,
                 ..
             } => {
-                let resolved_root =
-                    self.resolve_project_root_for_query(local_project_id.as_ref(), root_path)?;
+                let resolved_root = self.resolve_project_root_for_query(
+                    &workspace_id,
+                    local_project_id.as_ref(),
+                    root_path,
+                )?;
                 let listing = self.deps.worktree.list_project_skills(
                     &resolved_root,
                     &skill_dirs,
