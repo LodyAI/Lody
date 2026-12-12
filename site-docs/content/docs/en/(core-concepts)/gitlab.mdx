@@ -39,15 +39,12 @@ works in open-source local-only builds without a cloud backend.
     - SSH host aliases in `~/.ssh/config`
     - The `GITLAB_HOST` environment variable
 
-    Detected hosts appear under **Detected on this machine** along with a live probe status (ready,
-    authentication required, TLS certificate issue, or unreachable). Click **Add** on any detected
-    host to register it in one step, or supply a Personal Access Token / CA file if the server
-    requires authentication or a private certificate.
+    **GitLab instances** lists configured and discovered instances together, with connected accounts first. Select a disconnected instance to use available credentials or enter a personal access token. Open **…** beside an instance to see details, test the connection or change settings. The refresh button rescans the machine and tests connections.
   </Step>
   <Step>
     ### Add or customize a host manually
 
-    Click **Add host** (or edit an existing entry) to configure:
+    Click **Add instance** (or **Configure** for an existing instance) to configure:
 
     - **Base URL**: e.g. `https://gitlab.com`, `https://git.corp.internal:8443`, or
       `https://corp.example.com/gitlab`
@@ -58,7 +55,14 @@ works in open-source local-only builds without a cloud backend.
     - **TLS options**: path to a corporate root/intermediate CA PEM bundle, or per-instance TLS
       verification skip for internal development servers
 
-    Use **Test** at any time to verify connectivity, account identity, GitLab version, and API mode.
+    Use **Test connection** at any time to verify connectivity, account identity, GitLab version, and API mode.
+  </Step>
+  <Step>
+    ### Select projects for new chats
+
+    Under **GitLab projects**, search or page through the selected instance and turn on the projects you want. Select another connected instance to switch project lists. Your choices are saved on this device separately for each workspace and machine.
+
+    In a new chat, choose the same machine, select a project by its full group path, then choose a branch. **Add a GitLab project** in the project picker or **Settings → Projects → Add project** returns to these switches. Turning a project off removes it from the picker and leaves the GitLab repository intact.
   </Step>
 </Steps>
 
