@@ -10332,6 +10332,7 @@ export class SessionExecutionService {
               codexAuth: config.codexAuth,
               accountProfile: config.accountProfile,
               profileSharedAssets: config.profileSharedAssets,
+              sessionDefaults: config.sessionDefaults,
               // Authentication changes what the agent will advertise (models and
               // config options gated on the account), and the persisted entry was
               // stamped with the same launch inputs, so only a real probe can tell

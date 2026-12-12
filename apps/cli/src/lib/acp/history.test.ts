@@ -175,6 +175,77 @@ describe('handleACPUpdateMessage', () => {
     }
   });
 
+  it('extracts fallback edit evidence from Sorbet rawInput edits across sparse completion updates', async () => {
+    const { doc } = createDoc();
+    const edits: unknown[] = [];
+    const callbacks = {
+      getCurrentSessionTurnId: () => 'turn-1',
+      editCallback: (value: unknown) => {
+        edits.push(value);
+      },
+    };
+    const send = async (update: unknown) =>
+      handleACPUpdateMessage(
+        doc,
+        parseSessionNotification({ sessionId: 'acp-session', update }),
+        callbacks
+      );
+
+    await send({
+      sessionUpdate: 'tool_call',
+      toolCallId: 'sorbet-edit-1',
+      title: 'Edit /repo/src/single.ts',
+      kind: 'edit',
+      status: 'in_progress',
+      rawInput: {
+        path: '/repo/src/single.ts',
+        edits: [{ oldText: 'const a = 1;', newText: 'const a = 2;' }],
+      },
+    });
+    await send({
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'sorbet-edit-1',
+      status: 'completed',
+    });
+
+    await send({
+      sessionUpdate: 'tool_call',
+      toolCallId: 'sorbet-edit-2',
+      title: 'Edit /repo/src/multi.ts',
+      kind: 'edit',
+      status: 'in_progress',
+      rawInput: {
+        path: '/repo/src/multi.ts',
+        edits: [
+          { oldText: 'const a = 1;', newText: 'const a = 2;' },
+          { oldText: 'return a;', newText: 'return a + 1;' },
+        ],
+      },
+    });
+    await send({
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'sorbet-edit-2',
+      status: 'completed',
+    });
+
+    expect(edits).toEqual([
+      [
+        {
+          path: '/repo/src/single.ts',
+          changeType: 'update',
+          oldString: 'const a = 1;',
+          newString: 'const a = 2;',
+        },
+      ],
+      [
+        {
+          path: '/repo/src/multi.ts',
+          changeType: 'update',
+        },
+      ],
+    ]);
+  });
+
   it('keeps sparse title and list updates through live filtering across flushes', async () => {
     const { doc, readHistory } = createDoc();
     const callbacks = { getCurrentSessionTurnId: () => 'turn-1' };

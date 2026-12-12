@@ -7,11 +7,13 @@ import { useAtomValue } from 'jotai';
 import { MoreHorizontal, RefreshCw, Trash2 } from 'lucide-react';
 import { Spinner } from '@lody/ui/spinner';
 import {
+  getBuiltinAgentByAgentType,
   resolveAgentAccountKind,
   isManagedAccountProfileAgentType,
   REGISTRY_ACP_AGENTS,
   type AgentConfigCliType,
   type AgentConfigMeta,
+  type BuiltinAgentType,
   type MachineAcpBinaryProgressMessage,
   type MachineViewMeta,
   parseRateLimitEntryKey,
@@ -480,10 +482,11 @@ function formatBinaryProgressText(
 
 export function labelForAgent(cliType: AgentConfigCliType, agentType: string): string {
   if (cliType === 'builtin') {
+    if (agentType === 'sorbet') return 'Lody Agent';
     if (agentType === 'claude') return 'Claude';
     if (agentType === 'codex') return 'Codex';
     if (agentType === 'antigravity') return 'Antigravity';
-    return agentType;
+    return getBuiltinAgentByAgentType(agentType as BuiltinAgentType)?.displayName ?? agentType;
   }
   if (cliType === 'custom') {
     return 'Custom';
