@@ -202,7 +202,7 @@ when it exists and otherwise the verified current release; neither needs the bac
 By default uninstall stops this profile's daemon through its control channel, then
 removes the autostart definition this profile registered (systemd unit, launchd job or
 Windows scheduled task, only when it still matches what was installed), the managed
-program directory with its bundled Node, the marked `lody` shim and the exact PATH lines
+program directory with its bundled Node, the `lody` shim that launches this profile (never another data directory's) and the exact PATH lines
 the installer wrote, and this machine's account and local broker credentials. The machine
 ID is kept so a reinstall reconnects as the same machine. PATH lines stay when other
 commands share the directory; the Windows PATH entry is removed only when the installer

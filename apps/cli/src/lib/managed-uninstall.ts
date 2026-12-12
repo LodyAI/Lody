@@ -274,7 +274,12 @@ export type UninstallReport = {
   purged: boolean;
 };
 
-/** Contract: specs/daemon-upgrade-installation.md#uninstallation. Without a receipt the Windows PATH is never guessed. */
+/**
+ * Contract: specs/daemon-upgrade-installation.md#uninstallation. Without a receipt the
+ * Windows PATH is never guessed. Broker session contexts (`broker-*.json.contexts`) are
+ * directories of per-session files. The `lody` command is removed last, so a failure
+ * part-way leaves `lody uninstall` available to retry.
+ */
 export async function uninstallLody(
   options: UninstallOptions,
   ports: UninstallPorts
@@ -375,20 +380,17 @@ export async function uninstallLody(
     else kept.push(`Account: ${result.message}`);
   }
 
-  const shim = await ports.removeShim(plan.windowsPathAdded);
-  if (shim.shim.status === 'removed') removed.push(`Command: ${shim.shim.path}`);
-  else if (shim.shim.status === 'preserved')
-    kept.push(`Command: ${shim.shim.path} (not installed by Lody’s installer; left in place)`);
-  for (const file of shim.pathRemoved) removed.push(`PATH lines added by the installer: ${file}`);
-  if (shim.pathKept)
-    kept.push(
-      `PATH lines for ${shim.pathKept.binDir} in ${shim.pathKept.files.join(', ')} (other commands still live there)`
-    );
-
   if (plan.credential) ports.persistMachineId(plan.credential.machineId);
   for (const file of plan.credentials) {
     assertDataPath(dataDir, file);
-    await fs.rm(file, { force: true });
+    const stat = await fs.lstat(file).catch(() => null);
+    if (!stat) continue;
+    const contexts = stat.isDirectory() && file.endsWith('.contexts');
+    if (stat.isSymbolicLink() || (stat.isDirectory() && !contexts)) {
+      kept.push(`Credentials: ${file} (not a regular file; left in place)`);
+      continue;
+    }
+    await fs.rm(file, { recursive: contexts, force: true });
     removed.push(`Credentials: ${file}`);
   }
 
@@ -401,6 +403,18 @@ export async function uninstallLody(
         : `Program: ${plan.program} (deleted when this command exits)`
     );
   }
+
+  const shim = await ports.removeShim(plan.windowsPathAdded);
+  if (shim.shim.status === 'removed') removed.push(`Command: ${shim.shim.path}`);
+  else if (shim.shim.status === 'preserved')
+    kept.push(`Command: ${shim.shim.path} (not installed by Lody’s installer; left in place)`);
+  else if (shim.shim.status === 'other-install')
+    kept.push(`Command: ${shim.shim.path} (belongs to another Lody installation; left in place)`);
+  for (const file of shim.pathRemoved) removed.push(`PATH lines added by the installer: ${file}`);
+  if (shim.pathKept)
+    kept.push(
+      `PATH lines for ${shim.pathKept.binDir} in ${shim.pathKept.files.join(', ')} (other commands still live there)`
+    );
 
   let purged = false;
   if (options.purge) {

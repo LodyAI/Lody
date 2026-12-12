@@ -134,7 +134,7 @@ flowchart TD
 程序，缺失时运行经过校验的当前版本；两者都不需要后端。
 
 默认卸载先通过控制通道停止本配置的 daemon，再移除本配置注册且仍与安装内容一致的自启动定义
-（systemd unit、launchd 任务或 Windows 计划任务）、托管程序目录及其内置 Node、带标记的
+（systemd unit、launchd 任务或 Windows 计划任务）、托管程序目录及其内置 Node、启动本配置的（绝不是其他数据目录的）
 `lody` 命令垫片和安装器写入的那几行 PATH，以及本机的账户凭据和本地 broker 凭据。保留 machine
 ID，重装后仍以同一台机器接入。若该目录中还有其他命令，PATH 行保留；Windows PATH 条目只在安装器
 记录过由它添加时才移除。日志、同步存储、worktree 和加密工作区设备密钥都保留。卸载会列出已移除

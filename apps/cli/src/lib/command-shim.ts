@@ -297,7 +297,8 @@ export async function installCommandShim(
 }
 
 export type CommandShimRemoval = {
-  shim: { path: string; status: 'removed' | 'absent' | 'preserved' };
+  /** `other-install`: a Lody shim that launches a different data directory's service. */
+  shim: { path: string; status: 'removed' | 'absent' | 'preserved' | 'other-install' };
   /** Profile files (or the Windows user PATH) from which the installer's exact lines were removed. */
   pathRemoved: string[];
   /** PATH lines left in place because other commands still live in the directory. */
@@ -371,24 +372,44 @@ export function commandShimLocation(options: CommandShimOptions = {}): {
 }
 
 /**
- * Undo `installCommandShim`: remove the marked shim and only the exact PATH lines the
- * installer wrote. A shim without the marker is someone else's file and stays. When other
+ * Undo `installCommandShim`: remove this profile's shim and only the exact PATH lines the
+ * installer wrote. Ownership is the exact shim text for this service and data directory
+ * (as resolved, as spelled in LODY_DATA_DIR, or without a data line for the default
+ * profile); another profile's shim or an unmarked file stays. When other
  * commands still live in the shim directory, its PATH lines stay too, so they keep working.
  * The Windows user PATH entry is removed only when the installer recorded adding it.
  */
 export async function removeCommandShim(
-  options: CommandShimOptions & { windowsPathAdded?: boolean } = {},
+  options: CommandShimOptions & {
+    /** This profile's fixed service entry; only a shim launching it is removed. */
+    service: string;
+    /** This profile's resolved data directory. */
+    dataDir: string;
+    /** True when this profile uses the default data directory (no LODY_DATA_DIR override). */
+    defaultDataDir: boolean;
+    windowsPathAdded?: boolean;
+  },
   ports: Partial<CommandShimRemovalPorts> = {}
 ): Promise<CommandShimRemoval> {
+  const env = options.env ?? process.env;
   const home = options.home ?? os.homedir();
   const platform = options.platform ?? process.platform;
   const effectivePorts = { ...defaultRemovalPorts, ...ports };
   const { binDir, path: shimPath } = commandShimLocation(options);
+  const owned = new Set(
+    [
+      ...(options.defaultDataDir ? [undefined] : []),
+      options.dataDir,
+      ...(env.LODY_DATA_DIR ? [env.LODY_DATA_DIR] : []),
+    ].map((dataDir) => shimContents(options.service, platform, dataDir))
+  );
   let status: CommandShimRemoval['shim']['status'] = 'absent';
-  if (await isMarkedShim(shimPath)) {
+  const existing = await readOptional(shimPath).catch(() => '');
+  if (existing !== null && owned.has(existing)) {
     await fs.rm(shimPath, { force: true });
     status = 'removed';
-  } else if ((await readOptional(shimPath).catch(() => '')) !== null) status = 'preserved';
+  } else if (existing !== null)
+    status = existing.includes(SHIM_MARKER) ? 'other-install' : 'preserved';
 
   const candidates =
     platform === 'win32'

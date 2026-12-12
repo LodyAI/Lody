@@ -103,7 +103,13 @@ function defaultPorts(): UninstallPorts {
     },
     describeAutostart: () => describeDaemonAutostart({ service, dataDir }),
     removeAutostart: () => unregisterDaemonAutostart({ service, dataDir }),
-    removeShim: (windowsPathAdded) => removeCommandShim({ windowsPathAdded }),
+    removeShim: (windowsPathAdded) =>
+      removeCommandShim({
+        service,
+        dataDir,
+        defaultDataDir: !process.env.LODY_DATA_DIR?.trim(),
+        windowsPathAdded,
+      }),
     persistMachineId: (machineId) => persistMachineId(MachineIdSchema.parse(machineId)),
     deregister: async (credential) => {
       const { deregisterMachineFromCliToken } = await import('@/lib/cloud-cli-port');

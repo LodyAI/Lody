@@ -10,7 +10,7 @@ import {
   unregisterDaemonAutostart,
 } from '@/commands/daemon-autostart';
 import { DEFAULT_RUNTIME_ARTIFACTS_BASE_URL } from '@lody/platform';
-import { installCommandShim, removeCommandShim } from './command-shim';
+import { commandShimLocation, installCommandShim, removeCommandShim } from './command-shim';
 import {
   COMMAND_SHIM_RECEIPT,
   UninstallStoppedError,
@@ -80,6 +80,8 @@ async function fixture(
   );
   await fs.writeFile(path.join(dataDir, 'broker.json'), '{}');
   await fs.writeFile(path.join(dataDir, 'broker-ws%201.json'), '{}');
+  await fs.mkdir(path.join(dataDir, 'broker-ws%201.json.contexts'));
+  await fs.writeFile(path.join(dataDir, 'broker-ws%201.json.contexts', 'session-token.json'), '{}');
   await fs.mkdir(path.join(dataDir, 'logs'), { recursive: true });
   await fs.writeFile(path.join(dataDir, 'logs', 'daemon.log'), 'log');
   await fs.mkdir(path.join(dataDir, 'e2ee', 'f'.repeat(64), 'ws-encrypted', 'custody'), {
@@ -110,7 +112,7 @@ async function fixture(
     },
   };
   if (platform !== 'win32') await registerDaemonAutostart(autostartTarget);
-  await installCommandShim(service, { env, home, platform, noModifyPath: platform === 'win32' });
+  if (platform !== 'win32') await installCommandShim(service, { env, home, platform });
   await fs.writeFile(
     path.join(program, COMMAND_SHIM_RECEIPT),
     JSON.stringify({ format: 1, pathModified: true })
@@ -154,11 +156,30 @@ async function fixture(
       inside(systemdDirectory);
       return unregisterDaemonAutostart(autostartTarget);
     },
-    removeShim: (windowsPathAdded) =>
-      removeCommandShim(
-        { env, home: inside(home), platform, windowsPathAdded },
-        { removeWindowsPath: async (directory) => (windowsPathRemovals.push(directory), true) }
-      ),
+    // Windows shim paths cannot be formed inside a POSIX temp dir; its PATH logic is unit-tested.
+    removeShim: async (windowsPathAdded) => {
+      if (platform === 'win32') {
+        if (windowsPathAdded) windowsPathRemovals.push(path.join(home, '.local', 'bin'));
+        return {
+          shim: { path: 'lody.cmd', status: 'absent' },
+          pathRemoved: windowsPathAdded ? ['user PATH'] : [],
+          pathKept: null,
+        };
+      }
+      inside(commandShimLocation({ env, home }).path);
+      return removeCommandShim(
+        {
+          env,
+          home: inside(home),
+          platform,
+          service,
+          dataDir,
+          defaultDataDir: true,
+          windowsPathAdded,
+        },
+        { removeWindowsPath: async () => false }
+      );
+    },
     persistMachineId: (machineId) => {
       events.push(`persist:${machineId}`);
       writeFileSync(inside(path.join(dataDir, 'machine-id')), machineId);
@@ -221,7 +242,12 @@ it('default uninstall stops the daemon, removes the program, systemd unit, comma
   expect(await exists(f.program)).toBe(false);
   expect(await exists(path.join(f.home, '.local', 'bin', 'lody'))).toBe(false);
   expect(await fs.readFile(path.join(f.home, '.profile'), 'utf8')).toBe('# mine\n');
-  for (const file of ['credentials.json', 'broker.json', 'broker-ws%201.json'])
+  for (const file of [
+    'credentials.json',
+    'broker.json',
+    'broker-ws%201.json',
+    'broker-ws%201.json.contexts',
+  ])
     expect(await exists(path.join(f.dataDir, file))).toBe(false);
   for (const kept of [
     'logs/daemon.log',
@@ -274,7 +300,6 @@ it('removes the Windows scheduled task and the user PATH entry the installer rec
   expect(f.commands[0]).toMatch(/powershell\.exe -NoProfile -NonInteractive$/);
   expect(f.output()).toContain('Autostart: Windows scheduled task lody-daemon-');
   expect(f.output()).toContain('(deleted when this command exits)');
-  expect(await exists(path.join(f.home, '.local', 'bin', 'lody.cmd'))).toBe(false);
   expect(f.windowsPathRemovals).toEqual([path.join(f.home, '.local', 'bin')]);
   expect(f.output()).toContain('PATH lines added by the installer: user PATH');
 });
@@ -421,3 +446,36 @@ it('refuses while another Lody Host uses this machine’s credentials, and never
   ).rejects.toBeInstanceOf(UninstallStoppedError);
   await untouched(g);
 });
+
+it('a failure part-way keeps the lody command so uninstall can be retried', async () => {
+  const f = await fixture({ answers: [true, false, true, false] });
+  const failing = {
+    ...f.ports,
+    removeProgram: () => Promise.reject(new Error('EBUSY: resource busy')),
+  };
+  await expect(uninstallLody({}, failing)).rejects.toThrow('EBUSY');
+  expect(await exists(path.join(f.home, '.local', 'bin', 'lody'))).toBe(true);
+  expect(await exists(path.join(f.dataDir, 'credentials.json'))).toBe(false);
+  expect(await exists(path.join(f.dataDir, 'broker-ws%201.json.contexts'))).toBe(false);
+
+  await uninstallLody({}, f.ports);
+  expect(await exists(path.join(f.home, '.local', 'bin', 'lody'))).toBe(false);
+  expect(await exists(f.program)).toBe(false);
+});
+
+it.skipIf(process.platform === 'win32')(
+  'leaves a symlinked credential entry and its target alone',
+  async () => {
+    const f = await fixture({ answers: [true, false] });
+    const target = path.join(f.root, 'elsewhere');
+    await fs.mkdir(target);
+    await fs.writeFile(path.join(target, 'keep.json'), '{}');
+    await fs.symlink(target, path.join(f.dataDir, 'broker-linked.json.contexts'));
+
+    await uninstallLody({}, f.ports);
+
+    expect(await exists(path.join(target, 'keep.json'))).toBe(true);
+    expect(await exists(path.join(f.dataDir, 'broker-linked.json.contexts'))).toBe(true);
+    expect(f.output()).toContain('broker-linked.json.contexts (not a regular file; left in place)');
+  }
+);
