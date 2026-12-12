@@ -620,16 +620,18 @@ pub(crate) fn collect_terminal_candidate_workspaces(
     attached_views: Vec<lody_app::AttachedWorkspaceView>,
     loro_workspaces: Vec<String>,
 ) -> Vec<WorkspaceId> {
-    let mut ids = BTreeSet::new();
-    for view in attached_views {
-        if !view.workspace_id.0.is_empty() {
-            ids.insert(view.workspace_id.0);
+    let mut seen = BTreeSet::new();
+    let mut ordered = Vec::new();
+    let mut push_unique = |raw: String| {
+        if !raw.is_empty() && raw != "*" && seen.insert(raw.clone()) {
+            ordered.push(WorkspaceId(raw));
         }
+    };
+    for view in attached_views {
+        push_unique(view.workspace_id.0);
     }
     for ws in loro_workspaces {
-        if !ws.is_empty() && ws != "*" {
-            ids.insert(ws);
-        }
+        push_unique(ws);
     }
     if let Some(dir) = data_dir {
         let catalog_file = dir.join("workspace-catalog.json");
@@ -642,7 +644,7 @@ pub(crate) fn collect_terminal_candidate_workspaces(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                ids.insert(active_ws.to_string());
+                push_unique(active_ws.to_string());
             }
             if let Some(rows) = catalog.get("workspaces").and_then(Value::as_array) {
                 for row in rows {
@@ -657,14 +659,14 @@ pub(crate) fn collect_terminal_candidate_workspaces(
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
                     {
-                        ids.insert(id.to_string());
+                        push_unique(id.to_string());
                     }
                 }
             }
         }
     }
-    ids.insert("local".to_string());
-    ids.into_iter().map(WorkspaceId).collect()
+    push_unique("local".to_string());
+    ordered
 }
 
 pub(crate) async fn resolve_loro_terminal_cwd_from_data_plane(
@@ -679,14 +681,14 @@ pub(crate) async fn resolve_loro_terminal_cwd_from_data_plane(
     let dp = Arc::clone(data_plane);
     let candidate_vec = candidates.to_vec();
     let sid = session_id.0.clone();
-    let matches = match tokio::task::spawn_blocking(move || {
-        let mut found = Vec::new();
+    // SessionId is globally unique across workspaces; return immediately on first hit.
+    let matched = match tokio::task::spawn_blocking(move || {
         for ws in candidate_vec {
             if let Ok(Some(meta)) = dp.read_session_meta_entry(&ws, &sid) {
-                found.push((ws, meta));
+                return Some((ws, meta));
             }
         }
-        found
+        None
     })
     .await
     {
@@ -698,13 +700,7 @@ pub(crate) async fn resolve_loro_terminal_cwd_from_data_plane(
             )));
         }
     };
-    if matches.len() > 1 {
-        return Some(Err(PortError::with_code(
-            ErrorCode::SessionAmbiguous,
-            format!("Session '{}' exists in multiple workspaces", session_id.0),
-        )));
-    }
-    let (ws, meta) = matches.into_iter().next()?;
+    let (ws, meta) = matched?;
     if meta.is_deleted {
         return Some(Err(PortError::with_code(
             ErrorCode::SessionDeleted,
@@ -731,14 +727,14 @@ pub(crate) async fn resolve_engine_terminal_cwd(
     let deps_clone = Arc::clone(deps);
     let candidate_vec = candidates.to_vec();
     let sid = session_id.clone();
-    let matches = match tokio::task::spawn_blocking(move || {
-        let mut found = Vec::new();
+    // SessionId is globally unique across workspaces; return immediately on first hit.
+    let matched = match tokio::task::spawn_blocking(move || {
         for ws in candidate_vec {
             if let Ok(Some(meta)) = deps_clone.engine.read_session_meta(&ws, &sid) {
-                found.push((ws, meta));
+                return Some((ws, meta));
             }
         }
-        found
+        None
     })
     .await
     {
@@ -750,13 +746,7 @@ pub(crate) async fn resolve_engine_terminal_cwd(
             )));
         }
     };
-    if matches.len() > 1 {
-        return Some(Err(PortError::with_code(
-            ErrorCode::SessionAmbiguous,
-            format!("Session '{}' exists in multiple workspaces", session_id.0),
-        )));
-    }
-    let (ws, meta) = matches.into_iter().next()?;
+    let (ws, meta) = matched?;
     if meta.status == lody_ports::SessionRunStatus::Archived || is_runtime_archived(&ws) {
         return Some(Err(PortError::with_code(
             ErrorCode::SessionArchived,

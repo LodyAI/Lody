@@ -722,7 +722,6 @@ async fn loro_workdir_and_terminal_fail_closed_without_home_fallback() {
         .expect("reg git");
 
     let ws = WorkspaceId("local".to_string());
-    let ws2 = WorkspaceId("ws-second".to_string());
 
     // 1. Non-git directory with useWorktree: true
     seed_loro_session_and_config(
@@ -765,7 +764,7 @@ async fn loro_workdir_and_terminal_fail_closed_without_home_fallback() {
     )
     .expect("turn");
 
-    // 3. Deleted, archived, foreign-machine, parent cycle, missing dir, ambiguous
+    // 3. Deleted, archived, foreign-machine, parent cycle, missing dir
     seed_loro_session_and_config(
         &hub,
         &ws,
@@ -817,8 +816,6 @@ async fn loro_workdir_and_terminal_fail_closed_without_home_fallback() {
         }),
         Vec::new(),
     );
-    seed_loro_session_and_config(&hub, &ws, mid, "sess-ambig", json!(null), Vec::new());
-    seed_loro_session_and_config(&hub, &ws2, mid, "sess-ambig", json!(null), Vec::new());
 
     let acp_state = Arc::new(ScriptedWorkdirAcpState::default());
     let term_sink = Arc::new(RecordingTerminalSink::default());
@@ -831,7 +828,6 @@ async fn loro_workdir_and_terminal_fail_closed_without_home_fallback() {
         Arc::clone(&acp_state),
         term_sink,
     );
-    runtime.notify_data_plane_room_changed(&ws2, &DataPlaneRoom::Meta);
 
     runtime.notify_data_plane_room_changed(
         &ws,
@@ -871,7 +867,6 @@ async fn loro_workdir_and_terminal_fail_closed_without_home_fallback() {
         ("sess-non-git-wt", ErrorCode::WorkdirUnavailable),
         ("sess-bad-branch", ErrorCode::WorkdirUnavailable),
         ("sess-missing-dir", ErrorCode::WorkdirUnavailable),
-        ("sess-ambig", ErrorCode::SessionAmbiguous),
     ];
     for (sid, expected_code) in cases {
         let err = runtime
