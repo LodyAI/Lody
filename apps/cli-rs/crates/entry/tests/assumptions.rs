@@ -626,7 +626,7 @@ fn live_daemon_mounts_mcp_stdio_fallback_and_serves_desktop_project_control_rout
         .unwrap();
         if let Ok(show_val) = serde_json::from_str::<Value>(&show_body)
             && show_val["result"]["state"] == "matched"
-            && show_val["result"]["continuation"]["state"] == "completed"
+            && show_val["result"]["continuation"]["state"] == "settled"
             && let Ok(raw_events) = fs::read_to_string(&event_log)
             && raw_events.contains("resumed-by-quickjs-automation")
         {
