@@ -618,16 +618,22 @@ pub(crate) fn write_remote_workspace_catalog(
 ) {
     use std::os::unix::fs::PermissionsExt;
 
-    let existing_name = fs::read_to_string(catalog_path)
+    let mut catalog = fs::read_to_string(catalog_path)
         .ok()
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        .and_then(|v| {
-            v.pointer("/machine/machineName")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
+        .filter(Value::is_object)
+        .unwrap_or_else(|| {
+            let mut catalog = serde_json::Map::new();
+            catalog.insert("version".to_string(), Value::from(1));
+            catalog.insert("workspaces".to_string(), Value::Array(Vec::new()));
+            Value::Object(catalog)
         });
+    let existing_name = catalog
+        .pointer("/machine/machineName")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
     let machine_name = bootstrap
         .machine_name
         .as_deref()
@@ -636,42 +642,130 @@ pub(crate) fn write_remote_workspace_catalog(
         .map(ToOwned::to_owned)
         .or(existing_name)
         .unwrap_or_else(|| fallback_machine_name.to_string());
-    let workspaces: Vec<Value> = bootstrap
-        .workspaces
-        .iter()
-        .map(|ws| {
-            json!({
-                "workspaceId": ws.workspace_id,
-                "name": ws.name,
-                "slug": ws.slug,
-                "role": ws.role,
-                "contentMode": "plaintext",
-                "state": "active",
-                "cachedAt": now_ms,
-                "machine": {
-                    "machineId": machine_id,
-                    "machineName": machine_name,
-                    "cachedAt": now_ms,
-                },
-                "accessSnapshot": {
-                    "ownerUserId": bootstrap.user_id,
-                    "verifiedAt": "2026-11-22T00:00:00.000Z",
-                },
-            })
+    let mut workspaces: BTreeMap<String, Value> = catalog
+        .get("workspaces")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|workspace| {
+            let id = workspace
+                .get("workspaceId")
+                .and_then(Value::as_str)?
+                .to_string();
+            Some((id, workspace.clone()))
         })
         .collect();
-    let catalog = json!({
-        "version": 1,
-        "identity": {
-            "userId": bootstrap.user_id,
-        },
-        "machine": {
-            "machineId": machine_id,
-            "machineName": machine_name,
-        },
-        "workspaces": workspaces,
-        "sessions": [],
-    });
+    let remote_ids: BTreeSet<&str> = bootstrap
+        .workspaces
+        .iter()
+        .map(|workspace| workspace.workspace_id.as_str())
+        .collect();
+
+    for ws in &bootstrap.workspaces {
+        let existing = workspaces.get(&ws.workspace_id).filter(|workspace| {
+            has_e2ee_evidence(workspace)
+                || workspace
+                    .get("contentMode")
+                    .and_then(Value::as_str)
+                    .is_some_and(|mode| mode != "plaintext")
+        });
+        if existing.is_some() {
+            lody_telemetry::tracing::warn!(
+                workspace_id = %ws.workspace_id,
+                "preserving locally encrypted or unknown-mode workspace outside plaintext catalog refresh"
+            );
+            continue;
+        }
+
+        let mut workspace = workspaces.remove(&ws.workspace_id).unwrap_or_else(|| {
+            Value::Object(serde_json::Map::from_iter([(
+                "workspaceId".to_string(),
+                Value::String(ws.workspace_id.clone()),
+            )]))
+        });
+        if let Some(fields) = workspace.as_object_mut() {
+            fields.insert(
+                "workspaceId".to_string(),
+                Value::String(ws.workspace_id.clone()),
+            );
+            fields.insert("name".to_string(), Value::String(ws.name.clone()));
+            fields.insert("slug".to_string(), Value::String(ws.slug.clone()));
+            fields.insert("role".to_string(), Value::String(ws.role.clone()));
+            fields.insert(
+                "contentMode".to_string(),
+                Value::String("plaintext".to_string()),
+            );
+            fields.insert("state".to_string(), Value::String("active".to_string()));
+            fields.insert("cachedAt".to_string(), Value::from(now_ms));
+            let machine = fields
+                .entry("machine".to_string())
+                .or_insert_with(|| Value::Object(serde_json::Map::new()));
+            if let Some(machine) = machine.as_object_mut() {
+                machine.insert(
+                    "machineId".to_string(),
+                    Value::String(machine_id.to_string()),
+                );
+                machine.insert(
+                    "machineName".to_string(),
+                    Value::String(machine_name.clone()),
+                );
+                machine.insert("cachedAt".to_string(), Value::from(now_ms));
+            }
+            fields.remove("remoteMissingAt");
+        }
+        workspaces.insert(ws.workspace_id.clone(), workspace);
+    }
+
+    for (workspace_id, workspace) in &mut workspaces {
+        let is_local_workspace = workspace_id.starts_with("lw_")
+            || workspace.get("slug").and_then(Value::as_str) == Some("local");
+        if remote_ids.contains(workspace_id.as_str())
+            || has_e2ee_evidence(workspace)
+            || is_local_workspace
+        {
+            continue;
+        }
+        if let Some(fields) = workspace.as_object_mut()
+            && fields.get("state").and_then(Value::as_str) != Some("archived")
+        {
+            fields.insert(
+                "state".to_string(),
+                Value::String("remote_missing".to_string()),
+            );
+            fields
+                .entry("remoteMissingAt".to_string())
+                .or_insert_with(|| Value::from(now_ms));
+        }
+    }
+
+    if let Some(root) = catalog.as_object_mut() {
+        let identity = root
+            .entry("identity".to_string())
+            .or_insert_with(|| Value::Object(serde_json::Map::new()));
+        if let Some(identity) = identity.as_object_mut() {
+            identity.insert(
+                "userId".to_string(),
+                Value::String(bootstrap.user_id.clone()),
+            );
+        }
+        let machine = root
+            .entry("machine".to_string())
+            .or_insert_with(|| Value::Object(serde_json::Map::new()));
+        if let Some(machine) = machine.as_object_mut() {
+            machine.insert(
+                "machineId".to_string(),
+                Value::String(machine_id.to_string()),
+            );
+            machine.insert(
+                "machineName".to_string(),
+                Value::String(machine_name.clone()),
+            );
+        }
+        root.insert(
+            "workspaces".to_string(),
+            Value::Array(workspaces.into_values().collect()),
+        );
+    }
     let tmp_catalog = catalog_path.with_extension("json.tmp");
     if let Ok(raw_cat) = serde_json::to_vec_pretty(&catalog)
         && fs::write(&tmp_catalog, raw_cat).is_ok()
@@ -680,6 +774,69 @@ pub(crate) fn write_remote_workspace_catalog(
             .log_debug_if_err("data_plane.chmod_catalog_tmp");
         fs::rename(&tmp_catalog, catalog_path).log_warn_if_err("data_plane.rename_catalog");
     }
+}
+
+pub(crate) fn has_e2ee_evidence(workspace: &Value) -> bool {
+    workspace.get("contentMode").and_then(Value::as_str) == Some("e2ee")
+        || workspace
+            .get("genesisHash")
+            .and_then(Value::as_str)
+            .is_some_and(|hash| !hash.trim().is_empty())
+        || ["e2eeBinding", "e2ee", "encryption"]
+            .iter()
+            .any(|key| workspace.get(*key).is_some_and(|value| !value.is_null()))
+}
+
+#[cfg(unix)]
+pub(crate) fn read_cached_remote_workspace_catalog(
+    catalog_path: &Path,
+) -> Option<RemoteCatalogBootstrap> {
+    let catalog: Value = serde_json::from_str(&fs::read_to_string(catalog_path).ok()?).ok()?;
+    let user_id = catalog
+        .pointer("/identity/userId")
+        .and_then(Value::as_str)
+        .filter(|user_id| !user_id.trim().is_empty())?
+        .to_string();
+    let machine_name = catalog
+        .pointer("/machine/machineName")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let workspaces = catalog
+        .get("workspaces")
+        .and_then(Value::as_array)?
+        .iter()
+        .filter(|workspace| {
+            workspace
+                .get("state")
+                .and_then(Value::as_str)
+                .unwrap_or("active")
+                == "active"
+                && workspace.get("contentMode").and_then(Value::as_str) == Some("plaintext")
+                && !has_e2ee_evidence(workspace)
+        })
+        .filter_map(|workspace| {
+            Some(lody_app::RemoteCatalogWorkspace {
+                workspace_id: workspace.get("workspaceId")?.as_str()?.to_string(),
+                name: workspace.get("name")?.as_str()?.to_string(),
+                slug: workspace
+                    .get("slug")
+                    .and_then(Value::as_str)
+                    .filter(|slug| !slug.is_empty())
+                    .or_else(|| workspace.get("workspaceId").and_then(Value::as_str))?
+                    .to_string(),
+                role: workspace
+                    .get("role")
+                    .and_then(Value::as_str)
+                    .unwrap_or("member")
+                    .to_string(),
+            })
+        })
+        .collect();
+    Some(RemoteCatalogBootstrap {
+        user_id,
+        machine_name,
+        workspaces,
+    })
 }
 
 #[cfg(unix)]
@@ -709,7 +866,7 @@ pub(crate) fn ensure_local_identity_and_catalog(
             let tmp_id = data_dir.join("local-identity.json.tmp");
             let doc = json!({
                 "userId": derived_user_id,
-                "createdAt": "2026-11-22T00:00:00.000Z"
+                "createdAt": lody_telemetry::format_iso_utc_timestamp(now_ms as i64)
             });
             if let Ok(raw_id) = serde_json::to_vec_pretty(&doc)
                 && fs::write(&tmp_id, raw_id).is_ok()
@@ -742,10 +899,6 @@ pub(crate) fn ensure_local_identity_and_catalog(
                         "machineId": machine_id,
                         "machineName": default_machine_name,
                         "cachedAt": now_ms
-                    },
-                    "accessSnapshot": {
-                        "ownerUserId": uid,
-                        "verifiedAt": "2026-11-22T00:00:00.000Z"
                     }
                 }
             ],
@@ -1640,3 +1793,8 @@ pub async fn start_local_loro_data_plane_server_with_broadcaster(
         "local Loro data-plane server currently requires Unix domain sockets",
     ))
 }
+
+#[cfg(test)]
+#[cfg(unix)]
+#[path = "../tests/support/data_plane_tests.rs"]
+mod remote_catalog_tests;

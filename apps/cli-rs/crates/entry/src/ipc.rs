@@ -38,6 +38,114 @@ use tokio_util::task::TaskTracker;
 
 pub const IPC_TOKEN_HEADER: &str = "x-lody-local-token";
 pub const LOCAL_CONTROL_HEADER: &str = "x-lody-local-control";
+const REMOTE_CATALOG_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
+
+#[cfg(unix)]
+fn is_transient_catalog_error(err: &PortError) -> bool {
+    err.disposition.is_retryable()
+        || matches!(
+            err.kind,
+            PortErrorKind::Unavailable | PortErrorKind::Timeout
+        )
+}
+
+#[cfg(unix)]
+fn cached_or_credential_user_id(data_dir: &Path) -> Option<String> {
+    crate::data_plane::read_cached_remote_workspace_catalog(
+        &data_dir.join("workspace-catalog.json"),
+    )
+    .map(|catalog| catalog.user_id)
+    .filter(|user_id| !user_id.starts_with("local:"))
+    .or_else(|| {
+        fs::read_to_string(data_dir.join("credentials.json"))
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .and_then(|value| {
+                value
+                    .pointer("/user/id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|user_id| !user_id.is_empty())
+                    .map(ToOwned::to_owned)
+            })
+    })
+}
+
+#[cfg(unix)]
+struct RemoteCatalogRefreshContext {
+    bridge: Arc<dyn RemoteSyncBridge>,
+    data_dir: PathBuf,
+    catalog_path: PathBuf,
+    machine_id: String,
+    machine_name: String,
+    service: Arc<dyn ApplicationService>,
+}
+
+#[cfg(unix)]
+fn spawn_remote_catalog_refresh(
+    context: RemoteCatalogRefreshContext,
+    cancel: CancellationToken,
+    tracker: &TaskTracker,
+) {
+    drop(tracker.spawn(async move {
+        let mut ticker = tokio::time::interval(REMOTE_CATALOG_REFRESH_INTERVAL);
+        ticker.tick().await;
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => return,
+                _ = ticker.tick() => {}
+            }
+            let bridge = Arc::clone(&context.bridge);
+            let dir = context.data_dir.clone();
+            let mid = context.machine_id.clone();
+            let refresh_task =
+                tokio::task::spawn_blocking(move || bridge.bootstrap_catalog(&dir, &mid));
+            let refreshed = tokio::select! {
+                _ = cancel.cancelled() => return,
+                result = refresh_task => result,
+            };
+            match refreshed {
+                Ok(Ok(Some(bootstrap))) => {
+                    let now_ms = context.service.clock().now_epoch_ms().as_u64();
+                    crate::data_plane::write_remote_workspace_catalog(
+                        &context.catalog_path,
+                        &context.machine_id,
+                        &context.machine_name,
+                        &bootstrap,
+                        now_ms,
+                    );
+                    for workspace in bootstrap.workspaces {
+                        context.service.notify_data_plane_room_changed(
+                            &WorkspaceId(workspace.workspace_id),
+                            &DataPlaneRoom::Meta,
+                        );
+                    }
+                }
+                Ok(Ok(None)) => {}
+                Ok(Err(err)) if is_transient_catalog_error(&err) => {
+                    lody_telemetry::tracing::debug!(
+                        error_code = err.code.as_str(),
+                        error = %err,
+                        "remote catalog refresh failed; cached local workspaces remain available"
+                    );
+                }
+                Ok(Err(err)) => {
+                    lody_telemetry::tracing::warn!(
+                        error_code = err.code.as_str(),
+                        error = %err,
+                        "remote catalog refresh was refused"
+                    );
+                }
+                Err(err) => {
+                    lody_telemetry::tracing::warn!(
+                        error = %err,
+                        "remote catalog refresh task failed"
+                    );
+                }
+            }
+        }
+    }));
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1487,7 +1595,7 @@ fn read_local_machine_data_plane_config(
         if let Some(workspaces) = parsed.get("workspaces").and_then(Value::as_array) {
             for ws in workspaces {
                 let state = ws.get("state").and_then(Value::as_str).unwrap_or("active");
-                if state == "archived" {
+                if state != "active" {
                     continue;
                 }
                 let Some(ws_id) = ws
@@ -1498,6 +1606,14 @@ fn read_local_machine_data_plane_config(
                 else {
                     continue;
                 };
+                let is_local_workspace = ws_id.starts_with("lw_")
+                    || ws.get("slug").and_then(Value::as_str) == Some("local");
+                if crate::data_plane::has_e2ee_evidence(ws)
+                    || (!is_local_workspace
+                        && ws.get("contentMode").and_then(Value::as_str) != Some("plaintext"))
+                {
+                    continue;
+                }
                 let ws_owner = ws
                     .pointer("/accessSnapshot/ownerUserId")
                     .and_then(Value::as_str)
@@ -2010,26 +2126,45 @@ async fn serve_local_daemon_inner(
     let default_machine_name = resolve_local_machine_name(&machine_id);
     let catalog_path = data_dir.join("workspace-catalog.json");
 
-    let remote_bootstrap = if let Some(bridge) = remote_sync.as_ref() {
+    let remote_bootstrap_result = if let Some(bridge) = remote_sync.as_ref() {
         let bridge_owned = Arc::clone(bridge);
         let dd = data_dir.to_path_buf();
         let mid = machine_id.clone();
-        tokio::task::spawn_blocking(move || bridge_owned.bootstrap_catalog(&dd, &mid))
-            .await
-            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??
+        Some(
+            tokio::task::spawn_blocking(move || bridge_owned.bootstrap_catalog(&dd, &mid))
+                .await
+                .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?,
+        )
     } else {
         None
+    };
+    let mut bootstrap_failed_offline = false;
+    let remote_bootstrap = match remote_bootstrap_result {
+        Some(Ok(bootstrap)) => bootstrap,
+        Some(Err(err)) if is_transient_catalog_error(&err) => {
+            bootstrap_failed_offline = true;
+            lody_telemetry::tracing::warn!(
+                error_code = err.code.as_str(),
+                error = %err,
+                "cloud catalog unavailable at startup; continuing with the local catalog cache"
+            );
+            crate::data_plane::read_cached_remote_workspace_catalog(&catalog_path)
+        }
+        Some(Err(err)) => return Err(err),
+        None => None,
     };
 
     let now_ms = service.clock().now_epoch_ms().as_u64();
     let default_user_id = if let Some(ref boot) = remote_bootstrap {
-        crate::data_plane::write_remote_workspace_catalog(
-            &catalog_path,
-            &machine_id,
-            &default_machine_name,
-            boot,
-            now_ms,
-        );
+        if !bootstrap_failed_offline {
+            crate::data_plane::write_remote_workspace_catalog(
+                &catalog_path,
+                &machine_id,
+                &default_machine_name,
+                boot,
+                now_ms,
+            );
+        }
         boot.user_id.clone()
     } else {
         let derived_uid = format!(
@@ -2062,7 +2197,9 @@ async fn serve_local_daemon_inner(
     );
     let local_user_id = local_machine_cfg.registration.owner_user_id.clone();
     local_machine_cfg.machine_monitor_sampler = service.machine_monitor_sampler();
-    local_machine_cfg.defer_initial_registration = remote_bootstrap.is_some();
+    local_machine_cfg.defer_initial_registration = remote_bootstrap
+        .as_ref()
+        .is_some_and(|bootstrap| !bootstrap.user_id.starts_with("local:"));
 
     let (dp_path, dp_broadcaster) = if let Some(sync_port) = data_plane {
         let initial_workspaces: Vec<String> =
@@ -2082,36 +2219,60 @@ async fn serve_local_daemon_inner(
         cleanup.dp_path = Some(path.clone());
         cleanup.dp_task = Some(task);
 
-        let started_remote = if let (Some(bridge), Some(boot)) = (remote_sync, remote_bootstrap) {
-            let local_sink: Arc<dyn DataPlanePushSink> = Arc::new(broadcaster.clone());
-            let svc_for_remote = Arc::clone(&service);
-            let ctx = RemoteSyncContext {
-                machine_id: machine_id.clone(),
-                default_machine_name: effective_machine_name,
-                cli_version: version.to_string(),
-                os: resolve_host_os_name(),
-                bootstrap: boot,
-                sync_port: sync_port_for_remote,
-                local_push_sink: local_sink,
-                room_changed_notifier: Arc::new(move |ws, room| {
-                    svc_for_remote.notify_data_plane_room_changed(ws, room);
-                }),
-                machine_monitor_sampler: service.machine_monitor_sampler(),
-                clock: service.clock(),
-                ids: service.ids(),
-            };
-            let rt_handle = tokio::runtime::Handle::current();
-            let handle = tokio::task::spawn_blocking(move || {
-                let _guard = rt_handle.enter();
-                bridge.start(ctx)
+        let remote_start_bootstrap = remote_bootstrap.clone().or_else(|| {
+            (bootstrap_failed_offline && remote_sync.is_some()).then(|| {
+                lody_app::RemoteCatalogBootstrap {
+                    user_id: cached_or_credential_user_id(data_dir)
+                        .unwrap_or_else(|| default_user_id.clone()),
+                    machine_name: None,
+                    workspaces: Vec::new(),
+                }
             })
-            .await
-            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
-            cleanup.remote_handle = Some(Arc::clone(&handle));
-            Some(handle)
-        } else {
-            None
-        };
+        });
+        let started_remote =
+            if let (Some(bridge), Some(boot)) = (remote_sync, remote_start_bootstrap) {
+                let local_sink: Arc<dyn DataPlanePushSink> = Arc::new(broadcaster.clone());
+                let svc_for_remote = Arc::clone(&service);
+                let ctx = RemoteSyncContext {
+                    machine_id: machine_id.clone(),
+                    default_machine_name: effective_machine_name.clone(),
+                    cli_version: version.to_string(),
+                    os: resolve_host_os_name(),
+                    bootstrap: boot,
+                    sync_port: sync_port_for_remote,
+                    local_push_sink: local_sink,
+                    room_changed_notifier: Arc::new(move |ws, room| {
+                        svc_for_remote.notify_data_plane_room_changed(ws, room);
+                    }),
+                    machine_monitor_sampler: service.machine_monitor_sampler(),
+                    clock: service.clock(),
+                    ids: service.ids(),
+                };
+                let rt_handle = tokio::runtime::Handle::current();
+                let bridge_for_start = Arc::clone(&bridge);
+                let handle = tokio::task::spawn_blocking(move || {
+                    let _guard = rt_handle.enter();
+                    bridge_for_start.start(ctx)
+                })
+                .await
+                .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
+                cleanup.remote_handle = Some(Arc::clone(&handle));
+                spawn_remote_catalog_refresh(
+                    RemoteCatalogRefreshContext {
+                        bridge: Arc::clone(&bridge),
+                        data_dir: data_dir.to_path_buf(),
+                        catalog_path: catalog_path.clone(),
+                        machine_id: machine_id.clone(),
+                        machine_name: effective_machine_name,
+                        service: Arc::clone(&service),
+                    },
+                    entry_scope.cancel.clone(),
+                    &entry_scope.tracker,
+                );
+                Some(handle)
+            } else {
+                None
+            };
 
         let local_sink: Arc<dyn DataPlanePushSink> = Arc::new(broadcaster.clone());
         let push_sink: Arc<dyn DataPlanePushSink> = match &started_remote {
@@ -2143,7 +2304,7 @@ async fn serve_local_daemon_inner(
         socket_path: probe_path.to_string_lossy().into_owned(),
         control_socket_path: control_path.to_string_lossy().into_owned(),
         version: version.to_string(),
-        started_at: "2026-11-22T00:00:00Z".to_string(),
+        started_at: lody_telemetry::format_iso_utc_timestamp(now_ms as i64),
         token: Some(token.clone()),
         data_plane_socket_path: dp_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
     };
@@ -2548,217 +2709,5 @@ pub(crate) fn steer_response_value(
 }
 
 #[cfg(test)]
-mod tests {
-    #[cfg(unix)]
-    use super::*;
-    #[cfg(unix)]
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-
-    #[cfg(unix)]
-    #[test]
-    fn x05_private_dir_and_atomic_token_file_enforce_0700_and_0600_modes() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let run_dir = dir.path().join("run");
-        let daemon_file = run_dir.join("daemon.json");
-
-        write_private_file_atomic(&daemon_file, br#"{"token":"secret"}"#)
-            .expect("write private daemon.json");
-
-        let dir_mode = fs::metadata(&run_dir)
-            .expect("stat run_dir")
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(dir_mode, 0o700, "run dir must be 0700");
-
-        let file_mode = fs::metadata(&daemon_file)
-            .expect("stat daemon.json")
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(file_mode, 0o600, "daemon.json must be 0600");
-
-        // Symlinked run directory must fail closed.
-        let real_target = dir.path().join("real-target");
-        fs::create_dir_all(&real_target).expect("create target");
-        let symlink_run = dir.path().join("sym-run");
-        std::os::unix::fs::symlink(&real_target, &symlink_run).expect("symlink");
-        let err = ensure_private_dir_entry(&symlink_run).expect_err("symlink dir must fail");
-        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn x05_peer_cred_unix_listener_accepts_same_uid_and_enforces_0600_socket() {
-        use axum::serve::Listener as _;
-
-        let dir = tempfile::tempdir().expect("tempdir");
-        let sock_path = dir.path().join("run").join("c.sock");
-        ensure_private_dir_entry(sock_path.parent().expect("parent")).expect("0700 dir");
-        let listener = tokio::net::UnixListener::bind(&sock_path).expect("bind uds");
-        fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600)).expect("0600 sock");
-        let meta = fs::metadata(&sock_path).expect("stat sock");
-        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
-        let owner_uid = meta.uid();
-
-        let mut peer_listener = PeerCredUnixListener {
-            inner: listener,
-            owner_uid,
-        };
-        let connect_path = sock_path.clone();
-        let client_task =
-            tokio::spawn(async move { tokio::net::UnixStream::connect(&connect_path).await });
-        let (server_stream, _) =
-            tokio::time::timeout(Duration::from_secs(2), peer_listener.accept())
-                .await
-                .expect("accept same-uid uds");
-        let cred = server_stream.peer_cred().expect("peer_cred");
-        assert_eq!(cred.uid(), owner_uid);
-        client_task
-            .await
-            .expect("client join")
-            .expect("client connect");
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a2_1_control_router_accepts_over_3mib_json_body() {
-        use lody_app::{ClockPort, IdGeneratorPort, SequentialIdGenerator, VirtualClock};
-        use std::os::unix::fs::MetadataExt;
-
-        struct RecordingControlService {
-            ids: Arc<SequentialIdGenerator>,
-            clock: Arc<VirtualClock>,
-            recorded_prompts: parking_lot::Mutex<Vec<usize>>,
-        }
-
-        impl ApplicationService for RecordingControlService {
-            fn execute(
-                &self,
-                _caller: &VerifiedPrincipal,
-                cmd: AppCommand,
-            ) -> PortResult<AppResponse> {
-                match cmd {
-                    AppCommand::SendChat {
-                        session_id,
-                        turn_id,
-                        prompt,
-                        ..
-                    } => {
-                        self.recorded_prompts.lock().push(prompt.len());
-                        Ok(AppResponse::SessionAccepted {
-                            session_id,
-                            turn_id,
-                        })
-                    }
-                    _ => Err(PortError::new(PortErrorKind::Unavailable, "unused")),
-                }
-            }
-
-            fn query(
-                &self,
-                _caller: &VerifiedPrincipal,
-                _query: AppQuery,
-            ) -> PortResult<AppResponse> {
-                Ok(AppResponse::OperationsListed {
-                    operations: Vec::new(),
-                })
-            }
-
-            fn clock(&self) -> Arc<dyn ClockPort> {
-                Arc::clone(&self.clock) as Arc<dyn ClockPort>
-            }
-
-            fn ids(&self) -> Arc<dyn IdGeneratorPort> {
-                Arc::clone(&self.ids) as Arc<dyn IdGeneratorPort>
-            }
-        }
-
-        let dir = tempfile::tempdir().expect("tempdir");
-        let sock_path = dir.path().join("run").join("c.sock");
-        ensure_private_dir_entry(sock_path.parent().expect("parent")).expect("0700 dir");
-        let listener = tokio::net::UnixListener::bind(&sock_path).expect("bind uds");
-        fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600)).expect("0600 sock");
-        let owner_uid = fs::metadata(&sock_path).expect("stat sock").uid();
-
-        let svc = Arc::new(RecordingControlService {
-            ids: Arc::new(SequentialIdGenerator::new(1)),
-            clock: Arc::new(VirtualClock::new(1_760_000_000_000)),
-            recorded_prompts: parking_lot::Mutex::new(Vec::new()),
-        });
-        let shutdown = CancellationToken::new();
-        let tracker = TaskTracker::new();
-        let token = "tok-a2-1-control".to_string();
-        let shared = Arc::new(ServerState {
-            service: Arc::clone(&svc) as Arc<dyn ApplicationService>,
-            mcp_dispatcher: Arc::new(crate::mcp_http::McpDispatcher::new(
-                Arc::clone(&svc) as Arc<dyn ApplicationService>,
-                "0.1.0",
-            )),
-            data_plane: None,
-            machine_id: "m-local".to_string(),
-            local_user_id: "u-local".to_string(),
-            data_dir: dir.path().to_path_buf(),
-            home_dir: dir.path().to_string_lossy().into_owned(),
-            version: "0.1.0".to_string(),
-            token: token.clone(),
-            shutdown: shutdown.clone(),
-            task_tracker: tracker.clone(),
-        });
-
-        let server_shutdown = shutdown.clone();
-        let server_task = tokio::spawn(async move {
-            axum::serve(
-                PeerCredUnixListener {
-                    inner: listener,
-                    owner_uid,
-                },
-                build_control_router(shared),
-            )
-            .with_graceful_shutdown(async move {
-                server_shutdown.cancelled().await;
-            })
-            .await
-            .expect("serve control");
-        });
-
-        let large_prompt = "a".repeat(3 * 1024 * 1024 + 64 * 1024);
-        let body = json!({
-            "type": "session/chat",
-            "workspaceId": "ws-a2",
-            "sessionId": "sess-a2",
-            "userTurnId": "turn-a2",
-            "acpSessionConfig": {
-                "prompt": large_prompt,
-            }
-        });
-
-        let sock_for_client = sock_path.clone();
-        let token_for_client = token.clone();
-        let (status, resp_body) = tokio::task::spawn_blocking(move || {
-            send_unix_http(
-                &sock_for_client,
-                "POST",
-                "/session-control",
-                Some(&token_for_client),
-                Some(&body),
-            )
-        })
-        .await
-        .expect("join blocking client")
-        .expect("send unix http");
-
-        assert_eq!(
-            status, 200,
-            "control_app should accept >3 MiB JSON without 413: {resp_body}"
-        );
-        assert_eq!(
-            svc.recorded_prompts.lock().as_slice(),
-            &[3 * 1024 * 1024 + 64 * 1024]
-        );
-
-        shutdown.cancel();
-        tracker.close();
-        server_task.await.expect("server join");
-    }
-}
+#[path = "../tests/support/ipc_tests.rs"]
+mod tests;

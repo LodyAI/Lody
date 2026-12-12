@@ -146,10 +146,10 @@ impl SessionSlot {
     pub(crate) fn detach_warm_from_slot(slot: &Arc<Mutex<SessionSlot>>, agent_instance_id: &str) {
         let (pump, warm) = {
             let mut guard = slot.lock();
-            if !guard
+            if guard
                 .warm
                 .as_ref()
-                .is_some_and(|w| w.instance_id == agent_instance_id)
+                .is_none_or(|w| w.instance_id != agent_instance_id)
             {
                 return;
             }

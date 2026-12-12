@@ -413,7 +413,7 @@ async fn mock_cloud_query(Json(body): Json<ConvexCallBody>) -> Json<Value> {
         "deviceAuth:listMyWorkspacesForCliToken" => json!({
             "valid": true,
             "userId": "user_cloud_1",
-            "workspaces": [{ "id": "ws_cloud_1", "name": "Cloud WS", "slug": "cloud", "role": "owner" }]
+            "workspaces": [{ "id": "ws_cloud_1", "name": "Cloud WS", "slug": "cloud", "role": "owner", "contentMode": "plaintext" }]
         }),
         _ => json!(null),
     };
@@ -934,6 +934,8 @@ struct HarnessSyncPort {
     merge_calls: AtomicU32,
     export_delta_once: AtomicBool,
     exported_count: AtomicU32,
+    session_pending: AtomicBool,
+    workspace_catalog_exports: AtomicU32,
 }
 
 impl DataPlaneSyncPort for HarnessSyncPort {
@@ -968,6 +970,11 @@ impl DataPlaneSyncPort for HarnessSyncPort {
         room: &DataPlaneRoom,
         _have_version: Option<&str>,
     ) -> PortResult<DataPlaneSyncResult> {
+        if matches!(room, DataPlaneRoom::FlockDoc { flock_doc_id } if flock_doc_id.ends_with(":wf:workspace"))
+        {
+            self.workspace_catalog_exports
+                .fetch_add(1, Ordering::SeqCst);
+        }
         if matches!(room, DataPlaneRoom::Doc { doc_id } if doc_id == "session-push-retry")
             && self.export_delta_once.load(Ordering::SeqCst)
         {
@@ -1015,10 +1022,32 @@ impl DataPlaneSyncPort for HarnessSyncPort {
 
     fn list_machine_sessions_needing_dispatch(
         &self,
-        _workspace_id: &WorkspaceId,
-        _machine_id: &str,
+        workspace_id: &WorkspaceId,
+        machine_id: &str,
     ) -> PortResult<Vec<LoroMetaSessionInfo>> {
-        Ok(Vec::new())
+        Ok(
+            if self.session_pending.load(Ordering::SeqCst) && workspace_id.0 == "ws_retry" {
+                vec![LoroMetaSessionInfo {
+                    session_id: "session-retry".to_string(),
+                    machine_id: machine_id.to_string(),
+                    owner_user_id: Some("user_h_1".to_string()),
+                    agent_config_id: None,
+                    cli_type: "test".to_string(),
+                    agent_type: "test".to_string(),
+                    local_project_id: None,
+                    local_project_path: None,
+                    acp_session_id: None,
+                    history_backend: None,
+                    message_queue_updated_at: None,
+                    latest_user_msg_id: Some("message-1".to_string()),
+                    last_handled_user_msg_id: None,
+                    last_canceled_turn: None,
+                    is_archived: false,
+                }]
+            } else {
+                Vec::new()
+            },
+        )
     }
 }
 
@@ -1030,6 +1059,14 @@ struct BridgeHarnessState {
     mf_boot_attempts: AtomicU32,
     meta_sse_offsets: parking_lot::Mutex<Vec<String>>,
     meta_sse_send_data_once: AtomicBool,
+    session_boot_attempts: AtomicU32,
+    session_boot_tx: tokio::sync::watch::Sender<u32>,
+    session_sse_hits: AtomicU32,
+    session_sse_tx: tokio::sync::watch::Sender<u32>,
+    workspace_catalog_boot_attempts: AtomicU32,
+    workspace_catalog_boot_tx: tokio::sync::watch::Sender<u32>,
+    workspace_catalog_sse_hits: AtomicU32,
+    workspace_catalog_sse_tx: tokio::sync::watch::Sender<u32>,
     push_session_attempts: AtomicU32,
     push_session_ok: AtomicU32,
     push_ok_tx: tokio::sync::watch::Sender<u32>,
@@ -1059,8 +1096,11 @@ async fn harness_query(Json(body): Json<ConvexCallBody>) -> Json<Value> {
             "valid": true,
             "userId": "user_h_1",
             "workspaces": [
-                { "id": "ws_retry", "name": "Retry WS", "slug": "retry", "role": "owner" },
-                { "id": "ws_revoked", "name": "Revoked WS", "slug": "revoked", "role": "owner" }
+                { "id": "ws_retry", "name": "Retry WS", "slug": "retry", "role": "owner", "contentMode": "plaintext" },
+                { "id": "ws_revoked", "name": "Revoked WS", "slug": "revoked", "role": "owner", "contentMode": "plaintext" },
+                { "id": "ws_e2ee", "name": "Encrypted WS", "slug": "encrypted", "role": "owner", "contentMode": "e2ee", "genesisHash": "1111111111111111111111111111111111111111111111111111111111111111" },
+                { "id": "ws_genesis_only", "name": "Bound WS", "slug": "bound", "role": "owner", "genesisHash": "2222222222222222222222222222222222222222222222222222222222222222" },
+                { "id": "ws_unknown", "name": "Unknown WS", "slug": "unknown", "role": "owner" }
             ]
         }),
         _ => json!(null),
@@ -1115,6 +1155,46 @@ async fn harness_stream_get(
     axum::extract::Path(stream_id): axum::extract::Path<String>,
     Query(q): Query<HarnessStreamQuery>,
 ) -> Result<(HeaderMap, String), StatusCode> {
+    if stream_id.ends_with(":wf:workspace") {
+        if q.live.as_deref() == Some("sse") {
+            let hits = st.workspace_catalog_sse_hits.fetch_add(1, Ordering::SeqCst) + 1;
+            let _delivered = st.workspace_catalog_sse_tx.send(hits).is_ok();
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                axum::http::header::CONTENT_TYPE,
+                axum::http::HeaderValue::from_static("text/event-stream"),
+            );
+            return Ok((headers, ":ok\n\n".to_string()));
+        }
+        let attempt = st
+            .workspace_catalog_boot_attempts
+            .fetch_add(1, Ordering::SeqCst)
+            + 1;
+        let _delivered = st.workspace_catalog_boot_tx.send(attempt).is_ok();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "stream-next-offset",
+            axum::http::HeaderValue::from_static("00000000000000000001"),
+        );
+        return Ok((headers, String::new()));
+    }
+    if stream_id.ends_with(":s:session-retry") {
+        if q.live.as_deref() == Some("sse") {
+            let hits = st.session_sse_hits.fetch_add(1, Ordering::SeqCst) + 1;
+            let _delivered = st.session_sse_tx.send(hits).is_ok();
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                axum::http::header::CONTENT_TYPE,
+                axum::http::HeaderValue::from_static("text/event-stream"),
+            );
+            return Ok((headers, ":ok\n\n".to_string()));
+        }
+        let attempt = st.session_boot_attempts.fetch_add(1, Ordering::SeqCst) + 1;
+        let _delivered = st.session_boot_tx.send(attempt).is_ok();
+        if attempt == 1 {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+    }
     if stream_id.ends_with(":meta") && q.live.is_none() && q.ephemeral.is_none() {
         let n = st.meta_boot_attempts.fetch_add(1, Ordering::SeqCst) + 1;
         if n == 1 {
@@ -1222,6 +1302,12 @@ async fn cloud_bridge_retries_bootstrap_preserves_sse_offset_on_import_error_and
     let (presence_tx, mut presence_rx) = tokio::sync::watch::channel(0u32);
     let (sse_hits_tx, mut sse_hits_rx) = tokio::sync::watch::channel(0u32);
     let (sse_offset_10_tx, mut sse_offset_10_rx) = tokio::sync::watch::channel(0u32);
+    let (session_boot_tx, mut session_boot_rx) = tokio::sync::watch::channel(0u32);
+    let (session_sse_tx, mut session_sse_rx) = tokio::sync::watch::channel(0u32);
+    let (workspace_catalog_boot_tx, mut workspace_catalog_boot_rx) =
+        tokio::sync::watch::channel(0u32);
+    let (workspace_catalog_sse_tx, mut workspace_catalog_sse_rx) =
+        tokio::sync::watch::channel(0u32);
 
     let state = Arc::new(BridgeHarnessState {
         origin: origin.clone(),
@@ -1231,6 +1317,14 @@ async fn cloud_bridge_retries_bootstrap_preserves_sse_offset_on_import_error_and
         mf_boot_attempts: AtomicU32::new(0),
         meta_sse_offsets: parking_lot::Mutex::new(Vec::new()),
         meta_sse_send_data_once: AtomicBool::new(false),
+        session_boot_attempts: AtomicU32::new(0),
+        session_boot_tx,
+        session_sse_hits: AtomicU32::new(0),
+        session_sse_tx,
+        workspace_catalog_boot_attempts: AtomicU32::new(0),
+        workspace_catalog_boot_tx,
+        workspace_catalog_sse_hits: AtomicU32::new(0),
+        workspace_catalog_sse_tx,
         push_session_attempts: AtomicU32::new(0),
         push_session_ok: AtomicU32::new(0),
         push_ok_tx,
@@ -1284,6 +1378,15 @@ async fn cloud_bridge_retries_bootstrap_preserves_sse_offset_on_import_error_and
     })
     .await
     .unwrap();
+    assert_eq!(
+        bootstrap
+            .workspaces
+            .iter()
+            .map(|workspace| workspace.workspace_id.as_str())
+            .collect::<Vec<_>>(),
+        ["ws_retry", "ws_revoked"],
+        "E2EE and genesis-bound workspaces must stay out of the plaintext mount list"
+    );
 
     let sync_port = Arc::new(HarnessSyncPort {
         fail_doc_imports_left: AtomicU32::new(0),
@@ -1291,6 +1394,8 @@ async fn cloud_bridge_retries_bootstrap_preserves_sse_offset_on_import_error_and
         merge_calls: AtomicU32::new(0),
         export_delta_once: AtomicBool::new(false),
         exported_count: AtomicU32::new(0),
+        session_pending: AtomicBool::new(true),
+        workspace_catalog_exports: AtomicU32::new(0),
     });
 
     let (push_tx, mut push_rx) = tokio::sync::mpsc::unbounded_channel::<(String, DataPlaneRoom)>();
@@ -1330,6 +1435,30 @@ async fn cloud_bridge_retries_bootstrap_preserves_sse_offset_on_import_error_and
         state.mint_calls_ws_revoked.load(Ordering::SeqCst),
         1,
         "Revoked workspace must not retry bootstrap"
+    );
+    wait_watch_at_least(&mut session_boot_rx, 2, 30).await;
+    wait_watch_at_least(&mut session_sse_rx, 1, 30).await;
+    wait_watch_at_least(&mut workspace_catalog_boot_rx, 1, 30).await;
+    wait_watch_at_least(&mut workspace_catalog_sse_rx, 1, 30).await;
+    assert_eq!(
+        state.session_boot_attempts.load(Ordering::SeqCst),
+        2,
+        "a one-time Session document 503 must retry without another Meta update"
+    );
+    sync_port.session_pending.store(false, Ordering::SeqCst);
+    handle.notify_room_updated(
+        "ws_retry",
+        DataPlaneRoom::FlockDoc {
+            flock_doc_id: "ws_retry:wf:workspace".to_string(),
+        },
+    );
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        sync_port.workspace_catalog_exports.load(Ordering::SeqCst),
+        0,
+        "workspace MCP catalog subscription is read-only"
     );
     // Drain the initial meta notify_room_updated emitted upon entering Live.
     while push_rx.try_recv().is_ok() {}
