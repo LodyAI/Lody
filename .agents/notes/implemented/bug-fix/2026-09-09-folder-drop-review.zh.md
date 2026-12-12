@@ -28,6 +28,12 @@ textarea 的值。输入框现在提交单一批次，一次性产出完整文�
   `apps/electron/src/preload/index.ts` 现在在 context isolation 的两个分支中只暴露
   `__LODY_WEB_UTILS__.getPathForFile`，并由 preload 测试断言，渲染进程不再依赖 toolkit 的
   `window.electron`。
+- 读不了的拖入文件：macOS 用按 App 授权、从不弹窗的"其他 App 的数据"权限保护沙盒 App
+  （微信、企业微信）的数据。在 隐私与安全性 › 文件与文件夹 中授权前，第一次读取拖入的 `File`
+  会得到 `NotReadableError`（2026-12-12 TCC 日志）；再拖一次有时能成功，日志看不出原因。
+  拖放数据也替代不了：微信只给文件 URL，企业微信的原尺寸 TIFF 只覆盖图片。因此桌面输入框对每个
+  拖入文件读 1 字节，只添加可读的文件，其余的用提示列出，并附 `app.openFilesAndFoldersSettings`
+  快捷入口。
 
 产品意图仍是绝对路径的目录 mention，普通文件继续作为附件，浏览器/移动端不可用的路径继续忽略。
 本次不引入任何云端或 IPC 能力变更。
@@ -40,3 +46,5 @@ textarea 的值。输入框现在提交单一批次，一次性产出完整文�
 
 path 桥接由 `apps/electron/src/main/ipc/ipc-channel-list.test.mjs` 中的 preload 断言，以及
 `packages/components/tests/session-attachment-preparation.test.ts` 中的拖入文件发送用例固定。
+`packages/components/tests/file-drop.test.ts` 与
+`packages/components/tests/chat-composer-focus.test.tsx` 覆盖不可读文件的拆分与提示。
