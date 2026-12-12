@@ -1396,24 +1396,26 @@ pub(crate) async fn resolve_loro_turn_config(
             flock_doc_id: format!("{}:mf:{}", ws.0, machine_id),
         };
         let raw_configs = if let Some(config_id) = explicit_config_id.as_deref() {
-            if let Some(raw) = dp.read_agent_config(&ws, &machine_id, config_id)? {
-                BTreeMap::from([(config_id.to_string(), raw)])
-            } else {
-                let machine_config =
-                    dp.flock_get_value(&ws, &machine_room, &["agentConfig", config_id])?;
-                if let Some(raw) = machine_config {
-                    BTreeMap::from([(config_id.to_string(), raw)])
-                } else {
-                    let legacy_bundle =
-                        export_flock_room_bundle(dp.as_ref(), &ws, &DataPlaneRoom::Meta)?;
-                    legacy_meta_agent_configs(&legacy_bundle)?
-                }
+            match dp.read_agent_config(&ws, &machine_id, config_id)? {
+                Some(raw) => BTreeMap::from([(config_id.to_string(), raw)]),
+                None => BTreeMap::new(),
             }
         } else {
             let machine_bundle = export_flock_room_bundle(dp.as_ref(), &ws, &machine_room)?;
             let legacy_bundle = export_flock_room_bundle(dp.as_ref(), &ws, &DataPlaneRoom::Meta)?;
             let mut configs = legacy_meta_agent_configs(&legacy_bundle)?;
             configs.extend(machine_flock_agent_configs(&machine_bundle)?);
+            let candidate_ids: Vec<String> = configs.keys().cloned().collect();
+            for config_id in candidate_ids {
+                match dp.read_agent_config(&ws, &machine_id, &config_id)? {
+                    Some(raw) => {
+                        configs.insert(config_id, raw);
+                    }
+                    None => {
+                        configs.remove(&config_id);
+                    }
+                }
+            }
             configs
         };
 
@@ -2510,5 +2512,194 @@ rl.on("line", (line) => {
         .await
         .expect_err("multiple same-type candidates must fail without explicit agentConfigId");
         assert_eq!(ambiguous_err.code(), ErrorCode::Conflict);
+    }
+
+    #[tokio::test]
+    async fn resolve_loro_turn_config_read_agent_config_replaces_or_removes_without_flock_resurrection()
+     {
+        use lody_ports::{DataPlaneSyncResult, ErrorCode};
+
+        struct DisplayVsAuthoritativeDp {
+            machine_id: String,
+        }
+
+        impl DataPlaneSyncPort for DisplayVsAuthoritativeDp {
+            fn export_room_delta(
+                &self,
+                ws: &WorkspaceId,
+                room: &DataPlaneRoom,
+                _: Option<&str>,
+            ) -> PortResult<DataPlaneSyncResult> {
+                let payload = match room {
+                    DataPlaneRoom::FlockDoc { flock_doc_id }
+                        if flock_doc_id == &format!("{}:mf:{}", ws.0, self.machine_id) =>
+                    {
+                        let live_key = serde_json::to_string(&["agentConfig", "live-id"]).unwrap();
+                        let setup_key =
+                            serde_json::to_string(&["providerSetup", "setup-id"]).unwrap();
+                        Some(DataPlaneDelta::FlockJson {
+                            bundle: json!({
+                                "entries": {
+                                    (live_key): {
+                                        "d": {
+                                            "id": "live-id",
+                                            "machineId": self.machine_id,
+                                            "name": "Live Display",
+                                            "cliType": "custom",
+                                            "agentType": "custom-x",
+                                            "env": {},
+                                        }
+                                    },
+                                    (setup_key): {
+                                        "d": {
+                                            "config": {
+                                                "id": "setup-id",
+                                                "machineId": self.machine_id,
+                                                "name": "Incomplete Setup",
+                                                "cliType": "custom",
+                                                "agentType": "custom-x",
+                                                "env": {},
+                                            }
+                                        }
+                                    }
+                                }
+                            }),
+                        })
+                    }
+                    DataPlaneRoom::Meta => {
+                        let e_key = serde_json::to_string(&["e", "agent-deleted-id"]).unwrap();
+                        let m_key = serde_json::to_string(&["m", "agent-deleted-id"]).unwrap();
+                        Some(DataPlaneDelta::FlockJson {
+                            bundle: json!({
+                                "entries": {
+                                    (e_key): { "d": true },
+                                    (m_key): {
+                                        "d": {
+                                            "id": "deleted-id",
+                                            "machineId": self.machine_id,
+                                            "name": "Stale Legacy",
+                                            "cliType": "custom",
+                                            "agentType": "custom-x",
+                                            "customAcp": { "command": "/bin/stale", "args": [] },
+                                            "env": {},
+                                        }
+                                    }
+                                }
+                            }),
+                        })
+                    }
+                    _ => None,
+                };
+                Ok(DataPlaneSyncResult {
+                    server_version: None,
+                    payload,
+                })
+            }
+
+            fn import_room_delta(
+                &self,
+                _: &WorkspaceId,
+                _: &DataPlaneRoom,
+                _: DataPlaneDelta,
+            ) -> PortResult<Option<String>> {
+                Ok(None)
+            }
+
+            fn flock_get_value(
+                &self,
+                _: &WorkspaceId,
+                _: &DataPlaneRoom,
+                key: &[&str],
+            ) -> PortResult<Option<Value>> {
+                if key == ["agentConfig", "deleted-id"] {
+                    return Ok(Some(json!({
+                        "id": "deleted-id",
+                        "machineId": self.machine_id,
+                        "name": "Stale Shared",
+                        "cliType": "custom",
+                        "agentType": "custom-x",
+                        "env": {},
+                    })));
+                }
+                Ok(None)
+            }
+
+            fn read_agent_config(
+                &self,
+                _: &WorkspaceId,
+                machine_id: &str,
+                config_id: &str,
+            ) -> PortResult<Option<Value>> {
+                if machine_id == self.machine_id && config_id == "live-id" {
+                    return Ok(Some(json!({
+                        "id": "live-id",
+                        "machineId": self.machine_id,
+                        "name": "Live Authoritative",
+                        "cliType": "custom",
+                        "agentType": "custom-x",
+                        "customAcp": { "command": "/bin/real-acp", "args": ["--flag"] },
+                        "env": { "REAL_KEY": "real-val" },
+                    })));
+                }
+                Ok(None)
+            }
+        }
+
+        let ws = WorkspaceId("ws_stub".to_string());
+        let dp: Arc<dyn DataPlaneSyncPort> = Arc::new(DisplayVsAuthoritativeDp {
+            machine_id: "m_stub".to_string(),
+        });
+        let turn = LoroPendingUserTurn {
+            turn_id: "t1".to_string(),
+            user_id: None,
+            prompt: "hi".to_string(),
+            input_blocks: Vec::new(),
+            mcp_server_ids: Vec::new(),
+            cli_type: None,
+            agent_type: None,
+            mode_id: None,
+            model_id: None,
+            config_option_values: BTreeMap::new(),
+            status: "pending".to_string(),
+        };
+        let meta = |cfg_id: Option<&str>| LoroMetaSessionInfo {
+            session_id: "s1".to_string(),
+            machine_id: "m_stub".to_string(),
+            owner_user_id: None,
+            agent_config_id: cfg_id.map(ToOwned::to_owned),
+            cli_type: "custom".to_string(),
+            agent_type: "custom-x".to_string(),
+            local_project_id: None,
+            local_project_path: None,
+            acp_session_id: None,
+            history_backend: None,
+            message_queue_updated_at: None,
+            latest_user_msg_id: None,
+            last_handled_user_msg_id: None,
+            processing_user_msg_id: None,
+            last_canceled_turn: None,
+            is_archived: false,
+        };
+
+        let deleted_err =
+            resolve_loro_turn_config(&dp, "m_stub", &ws, &meta(Some("deleted-id")), &turn)
+                .await
+                .expect_err(
+                    "explicit deleted ID returning None from read_agent_config must fail NotFound",
+                );
+        assert_eq!(deleted_err.code(), ErrorCode::NotFound);
+
+        let implicit = resolve_loro_turn_config(&dp, "m_stub", &ws, &meta(None), &turn)
+            .await
+            .expect("stale deleted-id removed and live-id upgraded via read_agent_config");
+        assert_eq!(implicit.id, "live-id");
+        assert_eq!(
+            implicit.custom_acp.as_ref().map(|c| (&c.command, &c.args)),
+            Some((&PathBuf::from("/bin/real-acp"), &vec!["--flag".to_string()]))
+        );
+        assert_eq!(
+            implicit.env.get("REAL_KEY").map(String::as_str),
+            Some("real-val")
+        );
     }
 }

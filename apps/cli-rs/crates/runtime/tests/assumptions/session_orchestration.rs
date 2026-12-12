@@ -439,6 +439,21 @@ impl DataPlaneSyncPort for StubDataPlane {
         Ok(None)
     }
 
+    fn read_agent_config(
+        &self,
+        ws: &WorkspaceId,
+        machine_id: &str,
+        config_id: &str,
+    ) -> PortResult<Option<Value>> {
+        Ok(self
+            .agent_configs
+            .lock()
+            .expect("agent configs")
+            .get(&(ws.0.clone(), machine_id.to_string()))
+            .filter(|cfg| cfg.get("id").and_then(Value::as_str) == Some(config_id))
+            .cloned())
+    }
+
     fn list_machine_sessions_needing_dispatch(
         &self,
         ws: &WorkspaceId,
