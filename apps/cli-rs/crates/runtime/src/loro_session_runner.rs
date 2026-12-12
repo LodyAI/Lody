@@ -20,8 +20,8 @@ use crate::session_history_sink::{
     PermissionPromptInput, RoostMutatedCallback, STREAM_FLUSH_BYTES, SessionHistorySink,
     active_turn_id, cancel_pending_permission_sink, extract_roost_resolved_permissions,
     finish_loro_simple_failure, flush_text_thought_buffers, publish_running_presence_sink,
-    reconcile_loro_session_startup_processing, resolve_loro_session_cwd, resolve_loro_turn_config,
-    settle_gen_or,
+    reconcile_loro_session_startup_processing, resolve_loro_session_cwd,
+    resolve_loro_turn_config_for_start, settle_gen_or,
 };
 use crate::{DaemonDependencies, McpStdioMountBuilder};
 use futures_util::future::join_all;
@@ -1439,14 +1439,21 @@ impl LoroSessionRunner {
         let is_roost = meta.history_backend.as_deref() == Some("roost");
         let turn_id = turn.turn_id.clone();
         let assistant_id = format!("assistant-{turn_id}");
-        let cfg = resolve_loro_turn_config(
+        let sink = self.history_sink_for(workspace_id, session_id, is_roost);
+        let Some(cfg) = resolve_loro_turn_config_for_start(
             &self.data_plane,
             &self.deps.machine_id.0,
             workspace_id,
             meta,
             &turn,
+            &sink,
+            &self.deps.clock,
+            slot,
         )
-        .await;
+        .await
+        else {
+            return;
+        };
         let cwd = resolve_loro_session_cwd(
             &self.data_plane,
             &self.deps.machine_id.0,
@@ -1517,7 +1524,6 @@ impl LoroSessionRunner {
             });
         });
 
-        let sink = self.history_sink_for(workspace_id, session_id, is_roost);
         let started_ms = self.deps.clock.now_epoch_ms().as_u64();
         let started_iso = self.deps.clock.now_iso_utc();
         let model_info = turn.model_id.as_ref().map(|m| {

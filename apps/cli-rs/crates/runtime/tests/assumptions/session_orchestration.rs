@@ -289,6 +289,7 @@ impl EnginePort for ConfigurableEngine {
 #[derive(Default)]
 struct StubDataPlane {
     mcp_catalog: Mutex<BTreeMap<String, Value>>,
+    agent_configs: Mutex<BTreeMap<(String, String), Value>>,
     session_metas: Mutex<BTreeMap<(String, String), LoroMetaSessionInfo>>,
     meta_fields: Mutex<BTreeMap<(String, String), BTreeMap<String, Value>>>,
     roost_entries: Mutex<BTreeMap<(String, String), Vec<Value>>>,
@@ -298,6 +299,20 @@ struct StubDataPlane {
 }
 
 impl StubDataPlane {
+    fn seed_agent_config(&self, ws: &str, machine_id: &str, cli_type: &str, agent_type: &str) {
+        self.agent_configs.lock().expect("agent configs").insert(
+            (ws.to_string(), machine_id.to_string()),
+            json!({
+                "id": format!("test-{machine_id}-{agent_type}"),
+                "machineId": machine_id,
+                "name": format!("{agent_type} test config"),
+                "cliType": cli_type,
+                "agentType": agent_type,
+                "env": {}
+            }),
+        );
+    }
+
     async fn wait_for_session_idle_handled(&self, ws: &str, sid: &str, turn_id: &str) {
         tokio::time::timeout(Duration::from_secs(2), async {
             let mut rx = self.meta_fields_notify.subscribe();
@@ -351,13 +366,43 @@ impl StubDataPlane {
 impl DataPlaneSyncPort for StubDataPlane {
     fn export_room_delta(
         &self,
-        _: &WorkspaceId,
-        _: &DataPlaneRoom,
+        workspace_id: &WorkspaceId,
+        room: &DataPlaneRoom,
         _: Option<&str>,
     ) -> PortResult<DataPlaneSyncResult> {
+        let DataPlaneRoom::FlockDoc { flock_doc_id } = room else {
+            return Ok(DataPlaneSyncResult {
+                server_version: None,
+                payload: None,
+            });
+        };
+        let prefix = format!("{}:mf:", workspace_id.0);
+        let Some(machine_id) = flock_doc_id.strip_prefix(&prefix) else {
+            return Ok(DataPlaneSyncResult {
+                server_version: None,
+                payload: None,
+            });
+        };
+        let config = self
+            .agent_configs
+            .lock()
+            .expect("agent configs")
+            .get(&(workspace_id.0.clone(), machine_id.to_string()))
+            .cloned();
+        let Some(config) = config else {
+            return Ok(DataPlaneSyncResult {
+                server_version: None,
+                payload: None,
+            });
+        };
+        let config_id = config["id"].as_str().expect("fixture config id");
+        let key = serde_json::to_string(&["agentConfig", config_id])
+            .expect("serialize fixture config key");
         Ok(DataPlaneSyncResult {
             server_version: None,
-            payload: None,
+            payload: Some(DataPlaneDelta::FlockJson {
+                bundle: json!({"entries": {(key): {"d": config}}}),
+            }),
         })
     }
 
@@ -778,6 +823,7 @@ async fn both_execution_paths_mount_only_the_current_turns_selected_mcp_servers(
     };
     let acp = Arc::new(RecordingAcpState::default());
     let dp = Arc::new(StubDataPlane::default());
+    dp.seed_agent_config(&ws.0, "m_rec", "builtin", "ok");
     let (runtime, _, _) = build_recording_runtime(
         Arc::clone(&acp),
         Arc::new(MemoryHistory::default()),
@@ -889,7 +935,7 @@ async fn both_execution_paths_mount_only_the_current_turns_selected_mcp_servers(
     dp.session_metas.lock().expect("meta").insert(
         (ws.0.clone(), loro.0.clone()),
         serde_json::from_value(json!({
-            "sessionId": loro.0, "machineId": "m_rec", "cliType": "codex", "agentType": "ok",
+            "sessionId": loro.0, "machineId": "m_rec", "cliType": "builtin", "agentType": "ok",
             "isArchived": false, "latestUserMsgId": "loro_turn",
         }))
         .expect("session meta"),
@@ -1381,6 +1427,8 @@ async fn loro_runner_handles_crash_recovery_silent_no_output_and_permission_canc
         Duration::from_secs(60),
     );
     let dp = Arc::new(StubDataPlane::default());
+    dp.seed_agent_config(&ws_plain.0, "m_rec", "builtin", "ok");
+    dp.seed_agent_config(&ws_enc.0, "m_rec", "builtin", "ok");
     let runtime = runtime_base.with_data_plane(Arc::clone(&dp) as Arc<dyn DataPlaneSyncPort>);
     let caller = VerifiedPrincipal::LocalHost {
         caller_pid: Some(1),
@@ -1395,7 +1443,7 @@ async fn loro_runner_handles_crash_recovery_silent_no_output_and_permission_canc
             machine_id: "m_rec".to_string(),
             owner_user_id: Some("u_host".to_string()),
             agent_config_id: None,
-            cli_type: "codex".to_string(),
+            cli_type: "builtin".to_string(),
             agent_type: "ok".to_string(),
             local_project_id: None,
             local_project_path: None,
@@ -1423,7 +1471,7 @@ async fn loro_runner_handles_crash_recovery_silent_no_output_and_permission_canc
             machine_id: "m_rec".to_string(),
             owner_user_id: Some("u_host".to_string()),
             agent_config_id: None,
-            cli_type: "codex".to_string(),
+            cli_type: "builtin".to_string(),
             agent_type: "ok".to_string(),
             local_project_id: None,
             local_project_path: None,
@@ -1545,7 +1593,7 @@ async fn loro_runner_handles_crash_recovery_silent_no_output_and_permission_canc
             machine_id: "m_rec".to_string(),
             owner_user_id: Some("u_host".to_string()),
             agent_config_id: None,
-            cli_type: "codex".to_string(),
+            cli_type: "builtin".to_string(),
             agent_type: "ok".to_string(),
             local_project_id: None,
             local_project_path: None,
@@ -1606,7 +1654,7 @@ async fn loro_runner_handles_crash_recovery_silent_no_output_and_permission_canc
             machine_id: "m_rec".to_string(),
             owner_user_id: Some("u_host".to_string()),
             agent_config_id: None,
-            cli_type: "codex".to_string(),
+            cli_type: "builtin".to_string(),
             agent_type: "ok".to_string(),
             local_project_id: None,
             local_project_path: None,
