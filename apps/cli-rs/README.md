@@ -20,6 +20,20 @@ Rust CLI (`lody`), execution daemon (`lodyd`), and black-box business conformanc
 - `crates/scripted-acp` (`lody-scripted-acp`) — Pure-Rust deterministic `ACP over stdio` agent double with explicit file barriers.
 - `crates/conformance` (`lody-conformance`) — Black-box business behavior harness for single-target runs, A/B baseline-vs-candidate comparison, and shared-directory handoff (`Node -> Rust -> Node`).
 
+## Experimental cloud provider management
+
+The connected daemon publishes resource samples in machine presence and handles
+ordinary workspace requests for machine status, Agent configuration, built-in
+runtime installation, capability refresh and sign-in. The local build does not
+start this listener. Sign-in may still require the provider CLI on the host.
+
+Use an isolated test account and data directory. The experimental Agent store
+reads migrated TypeScript v1 files under `agent-configs/` and imports older
+Rust files from `loro/` on first use. Run one owner per data directory.
+Background setup keeps launch settings private and publishes the display
+projection after verification. Per-account isolation is not implemented. A successful probe
+alone does not establish that an Agent can complete a turn.
+
 ## Build and verification
 
 Build and test both default (`local`) and `connected` compositions:

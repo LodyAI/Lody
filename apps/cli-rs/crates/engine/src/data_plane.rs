@@ -816,6 +816,16 @@ impl DataPlaneSyncPort for LoroEngineHub {
         instance_id: &str,
         now_ms: u64,
     ) -> PortResult<Option<String>> {
+        self.encode_cloud_machine_presence(machine_id, instance_id, now_ms, None)
+    }
+
+    fn encode_cloud_machine_presence(
+        &self,
+        machine_id: &str,
+        instance_id: &str,
+        now_ms: u64,
+        resources: Option<&Value>,
+    ) -> PortResult<Option<String>> {
         let store = EphemeralStore::new(LODY_PRESENCE_TTL_MS);
         let key = format!(
             "machine:{}:{}",
@@ -823,6 +833,9 @@ impl DataPlaneSyncPort for LoroEngineHub {
             encode_uri_component(instance_id)
         );
         let mut entry = HashMap::new();
+        if let Some(r) = resources {
+            entry.insert("r", crate::session_loro::json_to_loro_value(r));
+        }
         entry.insert("kind", LoroValue::String("machine".into()));
         entry.insert("machineId", LoroValue::String(machine_id.into()));
         entry.insert("instanceId", LoroValue::String(instance_id.into()));
@@ -838,12 +851,39 @@ impl DataPlaneSyncPort for LoroEngineHub {
         Ok(Some(STANDARD.encode(bytes)))
     }
 
+    fn control_machine_agents(
+        &self,
+        workspace_id: &WorkspaceId,
+        operation: Value,
+    ) -> PortResult<Value> {
+        self.control_agents(workspace_id, operation)
+    }
+
+    fn read_provider_config(
+        &self,
+        ws: &WorkspaceId,
+        mid: &str,
+        id: &str,
+    ) -> PortResult<Option<Value>> {
+        if mid != self.machine_id().0 || self.workspace_e2ee_state(ws).is_some() {
+            return Ok(None);
+        }
+        Ok(self.owner_read(ws, id, true)?.flatten())
+    }
+
     fn read_agent_config(
         &self,
         workspace_id: &WorkspaceId,
         machine_id: &str,
         config_id: &str,
     ) -> PortResult<Option<Value>> {
+        if machine_id == self.machine_id().0
+            && self.data_dir().is_some()
+            && self.workspace_e2ee_state(workspace_id).is_none()
+            && let Some(config) = self.owner_read(workspace_id, config_id, false)?
+        {
+            return Ok(config);
+        }
         let machine_flock_id = format!("{}:mf:{machine_id}", workspace_id.0);
         let machine_flock = RoomKey::flock(machine_flock_id);
         if let Some(val) =

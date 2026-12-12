@@ -84,6 +84,10 @@ pub struct MachineMonitorObserverState {
 
 pub trait MachineMonitorSampler: Send + Sync {
     fn sample(&self) -> PortResult<MachineMonitorSnapshot>;
+    /// Compact presence counters and the corresponding machine/status fields.
+    fn resources(&self, _data_dir: &std::path::Path) -> Option<serde_json::Value> {
+        None
+    }
 }
 
 pub fn get_machine_monitor_snapshot_key(machine_id: &str, instance_id: &str) -> String {

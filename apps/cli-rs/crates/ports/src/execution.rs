@@ -272,6 +272,10 @@ pub struct AcpAuthenticateOutcome {
 }
 
 pub trait ArtifactRegistryPort: Send + Sync {
+    /// Only accept remote launches present in the bundled launch catalog.
+    fn is_builtin(&self, _agent: &str) -> bool {
+        false
+    }
     fn source(&self) -> &ManagedArtifactSource;
     fn ensure_installed(&self, artifact_id: &str, version: &str) -> PortResult<InstalledArtifact>;
 

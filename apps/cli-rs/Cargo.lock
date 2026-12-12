@@ -2387,7 +2387,7 @@ dependencies = [
 
 [[package]]
 name = "lody"
-version = "0.1.0"
+version = "0.121.0"
 dependencies = [
  "lody-agent",
  "lody-app",
@@ -2608,6 +2608,7 @@ dependencies = [
  "sha2 0.11.1",
  "tempfile",
  "tokio",
+ "url",
 ]
 
 [[package]]

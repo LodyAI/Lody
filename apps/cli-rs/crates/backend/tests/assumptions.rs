@@ -695,6 +695,8 @@ async fn cloud_bridge_presence_stays_online_past_initial_token_ttl_and_revokes_o
 
     let handle = bridge
         .start(RemoteSyncContext {
+            provider_check: None,
+            data_dir: Default::default(),
             machine_id: "m_cloud_1".to_string(),
             default_machine_name: "TestMac".to_string(),
             os: "macos".to_string(),
@@ -1104,11 +1106,16 @@ async fn harness_query(Json(body): Json<ConvexCallBody>) -> Json<Value> {
             "valid": true,
             "userId": "user_h_1",
             "workspaces": [
-                { "id": "ws_retry", "name": "Retry WS", "slug": "retry", "role": "owner", "contentMode": "plaintext" },
+                { "id": "ws_retry", "name": "Retry WS", "slug": "retry", "role": "owner" },
                 { "id": "ws_revoked", "name": "Revoked WS", "slug": "revoked", "role": "owner", "contentMode": "plaintext" },
                 { "id": "ws_e2ee", "name": "Encrypted WS", "slug": "encrypted", "role": "owner", "contentMode": "e2ee", "genesisHash": "1111111111111111111111111111111111111111111111111111111111111111" },
                 { "id": "ws_genesis_only", "name": "Bound WS", "slug": "bound", "role": "owner", "genesisHash": "2222222222222222222222222222222222222222222222222222222222222222" },
-                { "id": "ws_unknown", "name": "Unknown WS", "slug": "unknown", "role": "owner" }
+                { "id": "ws_unknown", "name": "Unknown WS", "slug": "unknown", "role": "owner", "contentMode": "future" },
+                { "id": "ws_retained" },
+                { "id": "ws_null", "contentMode": null },
+                { "id": "ws_empty", "contentMode": "" },
+                { "id": "ws_partial", "contentModeVersion": 1 },
+                { "id": "ws_crypto", "cryptoOrgId": "bound" }
             ]
         }),
         _ => json!(null),
@@ -1379,6 +1386,16 @@ async fn cloud_bridge_retries_bootstrap_preserves_sse_offset_on_import_error_and
     };
     let bridge = CloudSyncBridge::from_env_and_data_dir(env, temp.path()).expect("bridge");
     let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+    {
+        use sha2::{Digest, Sha256};
+        let retained = temp
+            .path()
+            .join("e2ee")
+            .join(hex::encode(Sha256::digest(b"user_h_1")))
+            .join("ws_retained");
+        std::fs::create_dir_all(&retained).unwrap();
+        std::fs::write(retained.join("binding.json"), b"{}").unwrap();
+    }
     let bootstrap = tokio::task::spawn_blocking({
         let b = Arc::clone(&bridge);
         let p = temp.path().to_path_buf();
@@ -1417,6 +1434,8 @@ async fn cloud_bridge_retries_bootstrap_preserves_sse_offset_on_import_error_and
 
     let handle = bridge
         .start(RemoteSyncContext {
+            provider_check: None,
+            data_dir: Default::default(),
             machine_id: "m_h_1".to_string(),
             default_machine_name: "HarnessMac".to_string(),
             os: "macos".to_string(),

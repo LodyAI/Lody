@@ -647,14 +647,14 @@ fn run_stderr_reader(
                     lody_telemetry::tracing::warn!(
                         adapter_id = %adapter_id,
                         pid = pid,
-                        stderr = %line,
+                        stderr_bytes = line.len(),
                         "acp process stderr error"
                     );
                 } else {
                     lody_telemetry::tracing::debug!(
                         adapter_id = %adapter_id,
                         pid = pid,
-                        stderr = %line,
+                        stderr_bytes = line.len(),
                         "acp process stderr"
                     );
                 }

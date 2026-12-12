@@ -246,7 +246,12 @@ pub(crate) fn probe_acp_capabilities(
     read_model_options: bool,
     on_progress: &(dyn Fn(AcpBinaryProgress) + Send + Sync),
 ) -> Result<AcpCapabilityRefreshOutcome, AcpFailure> {
-    let base_env = BTreeMap::new();
+    let base_env: BTreeMap<_, _> = config
+        .env
+        .iter()
+        .filter(|(key, _)| matches!(key.as_str(), "HOME" | "USERPROFILE" | "PATH" | "SystemRoot"))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
     let launch_req = LaunchRequest::new(
         registry,
         source,
@@ -265,6 +270,78 @@ pub(crate) fn probe_acp_capabilities(
             operation: "probe_tempdir".to_string(),
             detail: e.to_string(),
         })?;
+
+    if config.cli_type == "builtin"
+        && config.agent_type == "claude"
+        && ![
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "ANTHROPIC_BASE_URL",
+        ]
+        .iter()
+        .any(|k| config.env.get(*k).is_some_and(|v| !v.trim().is_empty()))
+    {
+        use std::process::{Command, Stdio};
+        if let Some(spec) = crate::launch::builtin::find_builtin_spec("claude")
+            && let Some(args) = spec.auth_args.as_ref().and_then(|a| a.status.as_ref())
+            && let Some(exe) = spec
+                .exe_env_key
+                .as_ref()
+                .and_then(|key| launch.env.get(key))
+        {
+            let mut command = Command::new(exe);
+            command
+                .args(args)
+                .envs(&launch.env)
+                .current_dir(probe_workdir.path())
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                command.process_group(0);
+            }
+            let mut child = command.spawn().map_err(|e| AcpFailure::ProcessSpawn {
+                command: "claude".into(),
+                detail: e.to_string(),
+            })?;
+            let status = crate::authentication::wait_auth_child_exit_bounded(
+                &mut child,
+                std::time::Duration::from_secs(15),
+            );
+            if !matches!(status, Ok(Some(_))) {
+                crate::session::process::graceful_shutdown_standalone_child(child, None)
+            }
+            if status?.is_some_and(|s| !s.success()) {
+                return Ok(AcpCapabilityRefreshOutcome {
+                    config_id: config.id.clone(),
+                    cli_type: config.cli_type.clone(),
+                    agent_type: config.agent_type.clone(),
+                    success: false,
+                    modes: vec![],
+                    models: vec![],
+                    config_options: vec![],
+                    observed_model_config_options: BTreeMap::new(),
+                    available_commands: vec![],
+                    session_fork: false,
+                    acknowledged_steer: false,
+                    session_title: false,
+                    goal_actions: vec![],
+                    source_version: launch.source_version,
+                    auth_required: true,
+                    auth_methods: vec![lody_ports::AcpAuthMethodSummary {
+                        id: "claude-ai-login".into(),
+                        name: "Claude subscription".into(),
+                        method_type: Some("terminal".into()),
+                        description: None,
+                        args: spec.auth_args.as_ref().and_then(|a| a.login.clone()),
+                    }],
+                    error: None,
+                });
+            }
+        }
+    }
 
     let (supervisor, stdout) = ProcessSupervisor::spawn(
         &launch.command,
@@ -297,11 +374,10 @@ pub(crate) fn probe_acp_capabilities(
         Ok(n) => n,
         Err(err) => {
             rpc.shutdown();
-            let stderr_tail = rpc.supervisor.finish_stderr_and_summary();
+            let _ = rpc.supervisor.finish_stderr_and_summary();
             lody_telemetry::tracing::warn!(
                 adapter_id = %launch.agent_identity_key,
-                error = %err,
-                stderr_tail = %stderr_tail,
+                error_kind = ?err.port_kind(),
                 "acp capabilities probe initialize failed"
             );
             return Err(err);
@@ -352,10 +428,15 @@ pub(crate) fn probe_acp_capabilities(
             });
         }
         Err(AcpFailure::AgentRpc {
-            code: -32000,
+            code,
             message,
+            ref data,
             ..
-        }) => {
+        }) if code == -32000
+            || (config.cli_type == "builtin"
+                && config.agent_type == "pi"
+                && crate::quirks::kimi_pi::missing_pi_credentials(code, data.as_ref())) =>
+        {
             rpc.shutdown();
             return Ok(AcpCapabilityRefreshOutcome {
                 config_id: config.id.clone(),
@@ -379,12 +460,10 @@ pub(crate) fn probe_acp_capabilities(
         }
         Err(AcpFailure::AgentRpc { code, message, .. }) => {
             rpc.shutdown();
-            let stderr_tail = rpc.supervisor.finish_stderr_and_summary();
+            let _ = rpc.supervisor.finish_stderr_and_summary();
             lody_telemetry::tracing::warn!(
                 adapter_id = %launch.agent_identity_key,
                 code = code,
-                message = %message,
-                stderr_tail = %stderr_tail,
                 "acp capabilities probe rpc failed"
             );
             return Ok(AcpCapabilityRefreshOutcome {
@@ -409,11 +488,10 @@ pub(crate) fn probe_acp_capabilities(
         }
         Err(err) => {
             rpc.shutdown();
-            let stderr_tail = rpc.supervisor.finish_stderr_and_summary();
+            let _ = rpc.supervisor.finish_stderr_and_summary();
             lody_telemetry::tracing::warn!(
                 adapter_id = %launch.agent_identity_key,
-                error = %err,
-                stderr_tail = %stderr_tail,
+                error_kind = ?err.port_kind(),
                 "acp capabilities probe failed"
             );
             return Err(err);
@@ -434,6 +512,17 @@ pub(crate) fn probe_acp_capabilities(
     let config_options = normalize_config_options(session_resp.get("configOptions"));
     let modes = normalize_modes(&session_resp, &config_options);
     let models = normalize_models(&session_resp, &config_options);
+    // Devin can return a session with an empty selector before sign-in.
+    // Such a session cannot populate the provider editor's model picker.
+    let needs_login = config.cli_type == "builtin"
+        && config.agent_type == "devin"
+        && models.is_empty()
+        && !negotiated.auth_methods.is_empty()
+        && config_options.iter().any(|o| {
+            o.category.as_deref() == Some("model")
+                && o.option_type == "select"
+                && o.options.is_empty()
+        });
     let mut available_commands = normalize_commands(session_resp.get("availableCommands"));
     if available_commands.is_empty() {
         let obs_cmds = rpc.state.lock().router_obs.available_commands.clone();
@@ -514,7 +603,7 @@ pub(crate) fn probe_acp_capabilities(
         config_id: config.id.clone(),
         cli_type: config.cli_type.clone(),
         agent_type: config.agent_type.clone(),
-        success: true,
+        success: !needs_login,
         modes,
         models,
         config_options,
@@ -525,7 +614,7 @@ pub(crate) fn probe_acp_capabilities(
         session_title: negotiated.session_set_title,
         goal_actions: negotiated.goal_actions,
         source_version: launch.source_version,
-        auth_required: false,
+        auth_required: needs_login,
         auth_methods: negotiated.auth_methods,
         error: None,
     })

@@ -999,7 +999,7 @@ impl StdioAcpSession {
                     adapter_id = %rpc.supervisor.adapter_id(),
                     pid = rpc.supervisor.pid(),
                     error = %err,
-                    stderr_tail = %stderr_tail,
+                    stderr_bytes = stderr_tail.len(),
                     "acp session handshake failed"
                 );
                 rpc.shutdown();

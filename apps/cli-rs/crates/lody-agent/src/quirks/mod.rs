@@ -125,7 +125,8 @@ impl ProviderQuirks {
         include_auth_elicitation: bool,
         session_hint: Option<&str>,
     ) -> Value {
-        let terminal = self.default_terminal_enabled();
+        // Probe and login RPCs support elicitation, but have no interactive terminal.
+        let terminal = !include_auth_elicitation && self.default_terminal_enabled();
         let mut client_caps = serde_json::Map::new();
         client_caps.insert("terminal".to_string(), json!(terminal));
         client_caps.insert("plan".to_string(), json!({}));
@@ -188,7 +189,8 @@ impl ProviderQuirks {
         include_auth_elicitation: bool,
         session_hint: Option<&str>,
     ) -> Value {
-        let terminal = self.default_terminal_enabled();
+        // Probe and login RPCs support elicitation, but have no interactive terminal.
+        let terminal = !include_auth_elicitation && self.default_terminal_enabled();
         let mut caps = serde_json::Map::new();
         let mut auth = serde_json::Map::new();
         if terminal {
@@ -401,9 +403,16 @@ mod tests {
         assert_eq!(v2["clientCapabilities"]["terminal"], false);
 
         let claude = ProviderQuirks::from_adapter_id("builtin:claude");
-        let claude_v2 = claude.v2_initialize_params(true, None);
+        let claude_v2 = claude.v2_initialize_params(false, None);
         assert!(claude_v2["capabilities"]["auth"]["terminal"].is_object());
         assert_eq!(claude_v2["clientCapabilities"]["terminal"], true);
+
+        let mini = ProviderQuirks::from_adapter_id("builtin:minimax");
+        let probe = mini.v2_initialize_params(true, None);
+        assert!(probe["capabilities"]["auth"].get("terminal").is_none());
+        assert_eq!(probe["clientCapabilities"]["auth"]["terminal"], false);
+        assert_eq!(probe["clientCapabilities"]["terminal"], false);
+        assert!(probe["capabilities"]["elicitation"]["url"].is_object());
     }
 
     #[test]

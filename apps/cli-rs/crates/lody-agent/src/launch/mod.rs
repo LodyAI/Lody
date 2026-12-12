@@ -480,7 +480,9 @@ mod tests {
         seed_bundled_adapters(&dist_dir);
         seed_managed_pi_runtime(&data_dir);
 
-        let base_env = base_test_env(&home, &data_dir);
+        let installer = crate::ManagedArtifactInstaller::new(ManagedArtifactSource::Disabled)
+            .with_launch_paths(base_test_env(&home, &data_dir));
+        let base_env = installer.launch_paths;
         let in_flight = InFlightRegistry::default();
         let source = ManagedArtifactSource::Disabled;
         let noop_progress = |_p: AcpBinaryProgress| {};
@@ -559,6 +561,12 @@ mod tests {
                     assert!(resolved.is_npx);
                     assert_eq!(resolved.handshake_timeout, ACP_COLD_NPX_INIT_TIMEOUT);
                     assert!(resolved.env.contains_key("DSH_HOME"));
+                    let sessions = home.join(".dsh/sessions");
+                    assert!(sessions.is_dir());
+                    assert_eq!(
+                        Path::new(&resolved.env[deepseek::ACP_EXTENSION_DSH_SESSION_ROOT_ENV]),
+                        sessions
+                    );
                     assert_eq!(
                         resolved
                             .env
