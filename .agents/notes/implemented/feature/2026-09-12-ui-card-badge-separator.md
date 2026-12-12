@@ -164,8 +164,8 @@ the consequence — a clamp on a *box around* a badge does nothing, because
 `flex-shrink: 0` means the chip keeps its content's width and overflows that box
 instead of ellipsing inside it. The board's sample was wrong in exactly that way
 and now clamps the badge, where the ellipsis appears (96px box, 138px of text).
-The one product caller that caps a badge, `machine-quota-compact.tsx`, had
-already put its `max-w-[180px]` in the right place.
+The one product caller that capped a badge at the time (`machine-quota-compact.tsx`,
+since removed) had already put its `max-w-[180px]` in the right place.
 
 ### Separator
 
