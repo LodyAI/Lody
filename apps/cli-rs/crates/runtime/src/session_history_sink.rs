@@ -188,9 +188,19 @@ pub(crate) struct LoroHistorySink {
     pub workspace_id: WorkspaceId,
     pub session_id: String,
     pub is_roost: bool,
+    pub writer: Option<Arc<lody_ports::LoroSessionWriter>>,
 }
 
 impl LoroHistorySink {
+    /// Own the replica for this turn only. Idle sessions retain no writer.
+    pub(crate) fn for_streaming_turn(mut self, workspace_encrypted: bool) -> Self {
+        if !self.is_roost && !workspace_encrypted {
+            self.writer = Arc::clone(&self.data_plane)
+                .session_doc_writer(&self.workspace_id, &self.session_id);
+        }
+        self
+    }
+
     fn notify_doc_room(&self) {
         if let Some(sink) = self.push_sink.read().clone() {
             sink.notify_room_updated(
@@ -219,14 +229,18 @@ impl LoroHistorySink {
     }
 
     async fn mutate_doc_checked(&self, mutation: LoroSessionDocMutation) -> bool {
-        let dp = Arc::clone(&self.data_plane);
-        let ws = self.workspace_id.clone();
-        let sid = self.session_id.clone();
-        let is_roost = self.is_roost;
-        let res = tokio::task::spawn_blocking(move || {
-            dp.mutate_loro_session_doc(&ws, &sid, is_roost, &mutation)
-        })
-        .await;
+        let task = if let Some(write) = self.writer.clone() {
+            tokio::task::spawn_blocking(move || write(&mutation))
+        } else {
+            let dp = Arc::clone(&self.data_plane);
+            let ws = self.workspace_id.clone();
+            let sid = self.session_id.clone();
+            let is_roost = self.is_roost;
+            tokio::task::spawn_blocking(move || {
+                dp.mutate_loro_session_doc(&ws, &sid, is_roost, &mutation)
+            })
+        };
+        let res = task.await;
         match res {
             Ok(Ok(_)) => {
                 if self.is_roost
@@ -2049,6 +2063,7 @@ rl.on("line", (line) => {
                 workspace_id: ws.clone(),
                 session_id: sid.to_string(),
                 is_roost,
+                writer: None,
             };
             sink.mark_turn_processing(turn_id, assistant_id, 2_000, "2026-12-12T00:00:00Z", None)
                 .await;

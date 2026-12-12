@@ -774,12 +774,12 @@ mod tests {
         // non-mockable binary cmd paths and real downloader for binary install unit check below.
         let platform = binary::map_platform_arch().expect("supported test host platform");
         for agent in &all {
-            if let Some(ref bin_map) = agent.distribution.binary
-                && agent.distribution.npx.is_none()
-                && agent.distribution.uvx.is_none()
-                && agent.distribution.local.is_none()
-                && let Some(entry) = bin_map.get(platform)
-            {
+            let binary_only = agent.distribution.binary.as_ref().filter(|_| {
+                agent.distribution.npx.is_none()
+                    && agent.distribution.uvx.is_none()
+                    && agent.distribution.local.is_none()
+            });
+            if let Some(entry) = binary_only.and_then(|map| map.get(platform)) {
                 let target_dir =
                     binary::binary_target_dir(&data_dir, &agent.id, &agent.version, platform);
                 fs::create_dir_all(&target_dir).unwrap();
@@ -805,7 +805,20 @@ mod tests {
             req.data_dir = Some(&data_dir);
             req.binary_downloader = Some(&downloader);
 
-            let resolved = resolve(&req)
+            // Some binary-only agents publish builds for a subset of platforms.
+            // A missing target must give the precise unsupported-platform error.
+            let result = resolve(&req);
+            if binary_only.is_some_and(|map| !map.contains_key(platform)) {
+                assert_eq!(
+                    result.expect_err("unpublished binary target must not launch"),
+                    AcpFailure::Unsupported(AcpOp::BinaryPlatform {
+                        agent_id: agent.id.clone(),
+                        platform_arch: platform.to_owned(),
+                    })
+                );
+                continue;
+            }
+            let resolved = result
                 .unwrap_or_else(|e| panic!("registry agent '{}' failed to resolve: {e}", agent.id));
             if agent.distribution.local.is_some() {
                 assert_ne!(resolved.command, PathBuf::from("npx"));

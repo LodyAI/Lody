@@ -374,7 +374,7 @@ pub(crate) fn probe_acp_capabilities(
         Ok(n) => n,
         Err(err) => {
             rpc.shutdown();
-            let _ = rpc.supervisor.finish_stderr_and_summary();
+            rpc.supervisor.finish_stderr();
             lody_telemetry::tracing::warn!(
                 adapter_id = %launch.agent_identity_key,
                 error_kind = ?err.port_kind(),
@@ -460,7 +460,7 @@ pub(crate) fn probe_acp_capabilities(
         }
         Err(AcpFailure::AgentRpc { code, message, .. }) => {
             rpc.shutdown();
-            let _ = rpc.supervisor.finish_stderr_and_summary();
+            rpc.supervisor.finish_stderr();
             lody_telemetry::tracing::warn!(
                 adapter_id = %launch.agent_identity_key,
                 code = code,
@@ -488,7 +488,7 @@ pub(crate) fn probe_acp_capabilities(
         }
         Err(err) => {
             rpc.shutdown();
-            let _ = rpc.supervisor.finish_stderr_and_summary();
+            rpc.supervisor.finish_stderr();
             lody_telemetry::tracing::warn!(
                 adapter_id = %launch.agent_identity_key,
                 error_kind = ?err.port_kind(),

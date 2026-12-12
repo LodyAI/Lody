@@ -1151,11 +1151,10 @@ impl SessionActor {
                 reply,
             } => {
                 let active_turn_id = self.active_or_retained_turn_id();
-                let (next_state, actions) = self.step_with_trace(
+                let actions = self.step_with_trace(
                     KernelEvent::RequestChildSessionCreate { child_session_id },
                     "admit_child_delegation",
                 );
-                self.state = next_state;
 
                 let mut result = Err(ChildRejectReason::MaxDepthExceeded);
                 for action in actions {
@@ -1255,23 +1254,12 @@ impl SessionActor {
         &mut self,
         event: KernelEvent,
         stage_label: &'static str,
-    ) -> (SessionState, Vec<KernelAction>) {
+    ) -> Vec<KernelAction> {
         let phase_before = self.state.phase.name();
         let turn_id_before = active_turn_id_of_state(&self.state).map(ToOwned::to_owned);
         let t0 = self.deps.clock.now_monotonic_ms().as_u64();
-        let cur = std::mem::replace(
-            &mut self.state,
-            SessionState::new(
-                self.opts.session_id.0.clone(),
-                self.opts.workspace_encrypted,
-                self.opts.depth,
-            ),
-        );
-        let (next_state, actions) = step(cur, event);
-        let phase_after = next_state.phase.name();
-        let turn_id_after = active_turn_id_of_state(&next_state)
-            .map(ToOwned::to_owned)
-            .or(turn_id_before);
+        let (_, actions) = step(&mut self.state, event);
+        let phase_after = self.state.phase.name();
         let duration_ms = self
             .deps
             .clock
@@ -1280,14 +1268,14 @@ impl SessionActor {
             .saturating_sub(t0);
         trace_kernel_step(
             &self.opts.session_id.0,
-            turn_id_after.as_deref(),
+            active_turn_id_of_state(&self.state).or(turn_id_before.as_deref()),
             phase_before,
             phase_after,
             stage_label,
             "ok",
             duration_ms,
         );
-        (next_state, actions)
+        actions
     }
 
     async fn execute_steer(
@@ -1295,9 +1283,8 @@ impl SessionActor {
         invocation: FrozenTurnInvocation,
         reply: oneshot::Sender<PortResult<SteerVerdict>>,
     ) {
-        let (next_state, actions) =
+        let actions =
             self.step_with_trace(KernelEvent::RequestSteer { invocation }, "request_steer");
-        self.state = next_state;
 
         let mut verdict = SteerVerdict::NotApplied;
         let mut follow_ups = VecDeque::new();
@@ -1422,8 +1409,7 @@ impl SessionActor {
             );
             let prev_phase_was_preparing =
                 matches!(self.state.phase, SessionPhase::Preparing { .. });
-            let (next_state, actions) = self.step_with_trace(event, "kernel_event");
-            self.state = next_state;
+            let actions = self.step_with_trace(event, "kernel_event");
 
             if is_cancel_or_stop && (!actions.is_empty() || self.state.is_cancelling()) {
                 self.turn_cancel.cancel();

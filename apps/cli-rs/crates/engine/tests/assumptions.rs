@@ -373,6 +373,9 @@ fn encrypted_workspace_signs_machine_intents_and_enforces_schedule_authorization
     let _pubkey = hub
         .configure_workspace_e2ee(&ws, genesis, seed, &[])
         .unwrap();
+    assert!(
+        lody_ports::DataPlaneSyncPort::session_doc_writer(Arc::clone(&hub), &ws, &sid.0).is_none()
+    );
     let engine = RepoEngineClient::new(Arc::clone(&hub)).with_intent_authority(Arc::new(
         TestV2IntentAuthority {
             signer_device_id: "dev_p384_1".to_string(),
@@ -892,16 +895,12 @@ fn session_doc_mutations_use_deterministic_peer_id_without_unbounded_vv_growth()
         )
         .expect("ensure turn");
 
+        let write = hub.clone().session_doc_writer(&ws, "s_vv").unwrap();
         for i in 0..25 {
-            hub.mutate_loro_session_doc(
-                &ws,
-                "s_vv",
-                false,
-                &LoroSessionDocMutation::AppendAssistantText {
-                    assistant_id: "a1".to_string(),
-                    text: format!("chunk-{i} "),
-                },
-            )
+            write(&LoroSessionDocMutation::AppendAssistantText {
+                assistant_id: "a1".to_string(),
+                text: format!("chunk-{i} "),
+            })
             .expect("append chunk");
         }
     }
@@ -930,6 +929,21 @@ fn session_doc_mutations_use_deterministic_peer_id_without_unbounded_vv_growth()
         }
     });
 
+    let entries = hub2.read_loro_session_history_entries(&ws, "s_vv").unwrap();
+    let chunks: Vec<_> = entries[0]["items"][0]["text"]
+        .as_str()
+        .unwrap()
+        .split_whitespace()
+        .collect();
+    assert_eq!(chunks.len(), 45);
+    for (i, chunk) in chunks.iter().take(25).enumerate() {
+        assert_eq!(*chunk, format!("chunk-{i}"));
+    }
+    for t in 0..4 {
+        for j in 0..5 {
+            assert!(chunks.contains(&format!("t{t}-{j}").as_str()));
+        }
+    }
     let exported = hub2
         .export_room_delta(&ws, &doc_room, None)
         .expect("export room");
@@ -944,6 +958,81 @@ fn session_doc_mutations_use_deterministic_peer_id_without_unbounded_vv_growth()
         1,
         "session doc version vector must contain 1 deterministic peer ID across restarts & 45+ writes, got: {vv:?}"
     );
+}
+
+#[test]
+fn streaming_writer_observes_remote_history_and_interleaved_local_writes() {
+    use lody_ports::{DataPlaneRoom, DataPlaneSyncPort, LoroSessionDocMutation as Mutation};
+    let ws = WorkspaceId("ws_stream".into());
+    let sid = "s_stream";
+    let room = DataPlaneRoom::Doc {
+        doc_id: format!("session-{sid}"),
+    };
+    let hub = LoroEngineHub::in_memory(MachineId("local".into()));
+    let peer = LoroEngineHub::in_memory(MachineId("remote".into()));
+    let write = hub.clone().session_doc_writer(&ws, sid).unwrap();
+    let other = hub.clone().session_doc_writer(&ws, sid).unwrap();
+    let text = |chunk: &str| Mutation::AppendAssistantText {
+        assistant_id: "a".into(),
+        text: chunk.into(),
+    };
+    write(&Mutation::EnsureAssistantTurn {
+        assistant_id: "a".into(),
+        user_turn_id: "u".into(),
+        timestamp: "2026-01-01T00:00:00.000Z".into(),
+        started_at: 1,
+        model_info: None,
+    })
+    .unwrap();
+    write(&text("one")).unwrap();
+    write(&text(" 🌊")).unwrap();
+
+    // A peer can see each flush before the local turn ends and start a new item.
+    let base = hub.export_room_delta(&ws, &room, None).unwrap();
+    peer.import_room_delta(&ws, &room, base.payload.unwrap())
+        .unwrap();
+    peer.mutate_loro_session_doc(
+        &ws,
+        sid,
+        false,
+        &Mutation::AppendAssistantThought {
+            assistant_id: "a".into(),
+            text: "thinking".into(),
+        },
+    )
+    .unwrap();
+    let update = peer
+        .export_room_delta(&ws, &room, base.server_version.as_deref())
+        .unwrap();
+    hub.import_room_delta(&ws, &room, update.payload.unwrap())
+        .unwrap();
+    write(&text("two")).unwrap();
+    other(&text(" + three")).unwrap();
+    write(&text(" + four")).unwrap();
+    let delta = hub
+        .export_room_delta(&ws, &room, update.server_version.as_deref())
+        .unwrap();
+    let received = peer
+        .import_room_delta(&ws, &room, delta.payload.unwrap())
+        .unwrap();
+    assert_eq!(received, delta.server_version);
+    assert!(
+        peer.export_room_delta(&ws, &room, received.as_deref())
+            .unwrap()
+            .payload
+            .is_none()
+    );
+    for replica in [&hub, &peer] {
+        let entries = replica.read_loro_session_history_entries(&ws, sid).unwrap();
+        assert_eq!(
+            entries[0]["items"],
+            json!([
+                {"type":"text","text":"one 🌊"},
+                {"type":"thought","text":"thinking"},
+                {"type":"text","text":"two + three + four"}
+            ])
+        );
+    }
 }
 
 #[test]

@@ -541,17 +541,23 @@ impl ConnState {
                     ConnPhase::Closed { .. } => {}
                     _ => {
                         self.pending_permissions.insert(request_id.clone(), raw_id);
-                        effects.push(ConnEffect::EmitEvent(AcpInboundEvent::PermissionRequest {
-                            request_id: request_id.clone(),
-                            tool_call_id: tool_call_id.clone(),
-                            title: title.clone(),
-                        }));
-                        effects.push(ConnEffect::EmitEvent(AcpInboundEvent::PermissionOptions {
-                            request_id,
-                            tool_call_id,
-                            title,
-                            options,
-                        }));
+                        // Both event forms publish a prompt. Never write a placeholder
+                        // that can race the user's reply to the same request.
+                        let prompt = if options.is_empty() {
+                            AcpInboundEvent::PermissionRequest {
+                                request_id,
+                                tool_call_id,
+                                title,
+                            }
+                        } else {
+                            AcpInboundEvent::PermissionOptions {
+                                request_id,
+                                tool_call_id,
+                                title,
+                                options,
+                            }
+                        };
+                        effects.push(ConnEffect::EmitEvent(prompt));
                     }
                 }
                 Ok(effects)
@@ -1491,16 +1497,46 @@ mod tests {
             .expect("concurrent prompt must fail I1");
         assert_eq!(err_second.from, "in_turn");
 
-        // Register pending permission and pending RPC.
-        let _ = st
+        let without_options = st
+            .apply(ConnEvent::PermissionRequested {
+                request_id: "7".to_string(),
+                raw_id: json!(7),
+                tool_call_id: "tc-0".to_string(),
+                title: "Approve".to_string(),
+                options: vec![],
+            })
+            .unwrap();
+        assert!(matches!(without_options.as_slice(), [
+            ConnEffect::EmitEvent(AcpInboundEvent::PermissionRequest { request_id, .. })
+        ] if request_id == "7"));
+        let replied = st
+            .apply(ConnEvent::ReplyPermission {
+                request_id: "7".to_string(),
+                outcome_json: json!({"outcome": "cancelled"}),
+            })
+            .unwrap();
+        assert!(matches!(replied.as_slice(), [ConnEffect::WriteJson(reply)]
+            if reply["id"] == json!(7) && reply["result"]["outcome"]["outcome"] == "cancelled"));
+        assert!(st.pending_permissions.is_empty());
+
+        // A client can reply to the very first prompt it sees. A second
+        // publication for the same request would race that reply in history.
+        let options = vec![json!({"optionId": "once", "kind": "allow_once"})];
+        let permission = st
             .apply(ConnEvent::PermissionRequested {
                 request_id: "perm-1".to_string(),
                 raw_id: json!("perm-1"),
                 tool_call_id: "tc-1".to_string(),
                 title: "Approve".to_string(),
-                options: vec![],
+                options: options.clone(),
             })
             .unwrap();
+        assert!(matches!(
+            permission.as_slice(),
+            [ConnEffect::EmitEvent(AcpInboundEvent::PermissionOptions {
+                request_id, tool_call_id, options: published, ..
+            })] if request_id == "perm-1" && tool_call_id == "tc-1" && published == &options
+        ));
         assert_eq!(st.pending_permissions.len(), 1);
 
         // I3: entering Cancelling auto-replies all pending permissions as cancelled.

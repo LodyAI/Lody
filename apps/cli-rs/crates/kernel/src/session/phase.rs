@@ -3,7 +3,7 @@
 use crate::inbox::{InboxAdmitOutcome, InboxState};
 use crate::session::dispatch::QueuePromotionAllocator;
 use crate::session::finalize::{FinalizationContext, TurnOutcome};
-use crate::session::output::{AcpOutputObservation, is_visible_acp_update};
+use crate::session::output::{AcpOutputObservation, is_visible_acp_update, is_visible_text};
 use crate::session::policy::{
     DEFAULT_PERMISSION_TIMEOUT_MS, can_accept_steer, effective_permission_timeout_ms,
 };
@@ -807,8 +807,17 @@ fn warm_generation_matches(phase: &SessionPhase, generation: Generation) -> bool
     }
 }
 
-/// Pure deterministic session state transition function.
-pub fn step(mut state: SessionState, event: KernelEvent) -> (SessionState, Vec<KernelAction>) {
+/// Pure deterministic session transition. Accept either an owned state or an
+/// exclusive borrow so a streaming runner need not copy the prompt and inbox.
+pub fn step<S: std::borrow::BorrowMut<SessionState>>(
+    mut state: S,
+    event: KernelEvent,
+) -> (S, Vec<KernelAction>) {
+    let actions = apply_event(state.borrow_mut(), event);
+    (state, actions)
+}
+
+fn apply_event(state: &mut SessionState, event: KernelEvent) -> Vec<KernelAction> {
     let mut actions = Vec::new();
 
     if matches!(state.phase, SessionPhase::Archived) {
@@ -833,7 +842,7 @@ pub fn step(mut state: SessionState, event: KernelEvent) -> (SessionState, Vec<K
             }
             _ => {}
         }
-        return (state, actions);
+        return actions;
     }
 
     match event {
@@ -846,13 +855,13 @@ pub fn step(mut state: SessionState, event: KernelEvent) -> (SessionState, Vec<K
                     | InboxAdmitOutcome::RejectedUnsignedEncryptedInput
             ) {
                 actions.push(KernelAction::InputRejected { turn_id, outcome });
-                return (state, actions);
+                return actions;
             }
-            maybe_dispatch_when_idle(&mut state, &mut actions);
+            maybe_dispatch_when_idle(state, &mut actions);
         }
         KernelEvent::EnqueueDelegationReceipt { receipt } => {
             if state.inbox.push_receipt(&state.session_id, receipt) {
-                maybe_dispatch_when_idle(&mut state, &mut actions);
+                maybe_dispatch_when_idle(state, &mut actions);
             }
         }
         KernelEvent::ReconcileEndedInboxClaim { turn_id } => {
@@ -862,7 +871,7 @@ pub fn step(mut state: SessionState, event: KernelEvent) -> (SessionState, Vec<K
                     reason: TurnTerminalReason::StartupInterruptedUnknown,
                     outcome: TurnOutcome::Interrupted,
                 });
-                maybe_dispatch_when_idle(&mut state, &mut actions);
+                maybe_dispatch_when_idle(state, &mut actions);
             }
         }
         KernelEvent::UserTurnBecameDurable { turn_id } => {
@@ -949,7 +958,7 @@ pub fn step(mut state: SessionState, event: KernelEvent) -> (SessionState, Vec<K
                         outcome: TurnOutcome::Failed,
                     });
                     actions.push(KernelAction::ClearRunningPresence);
-                    maybe_dispatch_when_idle(&mut state, &mut actions);
+                    maybe_dispatch_when_idle(state, &mut actions);
                 }
                 other => state.phase = other,
             }
@@ -967,7 +976,7 @@ pub fn step(mut state: SessionState, event: KernelEvent) -> (SessionState, Vec<K
                             steer_flight,
                             ..
                         } = *running;
-                        retire_in_flight_steer(&mut state, steer_flight);
+                        retire_in_flight_steer(state, steer_flight);
                         state.native_activity = NativeSessionActivity::Unsupported;
                         actions.push(KernelAction::DetachAgentBackgroundCleanup {
                             agent_instance_id: agent.agent_instance_id,
@@ -1003,7 +1012,7 @@ pub fn step(mut state: SessionState, event: KernelEvent) -> (SessionState, Vec<K
                             )
                         };
                         finish_running(
-                            &mut state,
+                            state,
                             *running,
                             FinishRunningDisposition {
                                 detach_agent: true,
@@ -1025,8 +1034,7 @@ pub fn step(mut state: SessionState, event: KernelEvent) -> (SessionState, Vec<K
             observed_at_ms,
         } => {
             state.last_observed_clock_ms = state.last_observed_clock_ms.max(observed_at_ms);
-            let visible =
-                is_visible_acp_update(&AcpOutputObservation::MessageText { text: text.clone() });
+            let visible = is_visible_text(&text);
             match &mut state.phase {
                 SessionPhase::Running(running) if running.generation == generation => {
                     running.any_events_observed = true;
@@ -1076,8 +1084,7 @@ pub fn step(mut state: SessionState, event: KernelEvent) -> (SessionState, Vec<K
             observed_at_ms,
         } => {
             state.last_observed_clock_ms = state.last_observed_clock_ms.max(observed_at_ms);
-            let visible =
-                is_visible_acp_update(&AcpOutputObservation::ThoughtText { text: text.clone() });
+            let visible = is_visible_text(&text);
             match &mut state.phase {
                 SessionPhase::Running(running) if running.generation == generation => {
                     running.any_events_observed = true;
@@ -1168,7 +1175,7 @@ pub fn step(mut state: SessionState, event: KernelEvent) -> (SessionState, Vec<K
                                 });
                             }
                             actions.push(KernelAction::ClearRunningPresence);
-                            maybe_dispatch_when_idle(&mut state, &mut actions);
+                            maybe_dispatch_when_idle(state, &mut actions);
                         }
                         NativeSessionActivity::Unsupported => {}
                     }
@@ -1202,7 +1209,7 @@ pub fn step(mut state: SessionState, event: KernelEvent) -> (SessionState, Vec<K
                     });
                 }
                 actions.push(KernelAction::ClearRunningPresence);
-                maybe_dispatch_when_idle(&mut state, &mut actions);
+                maybe_dispatch_when_idle(state, &mut actions);
             }
         }
         KernelEvent::AgentAvailableCommandsUpdated {
@@ -1272,7 +1279,7 @@ pub fn step(mut state: SessionState, event: KernelEvent) -> (SessionState, Vec<K
                 if !state.has_live_out_of_turn_work(state.last_observed_clock_ms) {
                     actions.push(KernelAction::ClearRunningPresence);
                 }
-                maybe_dispatch_when_idle(&mut state, &mut actions);
+                maybe_dispatch_when_idle(state, &mut actions);
             }
         }
         KernelEvent::AgentToolStatus {
@@ -1486,7 +1493,7 @@ pub fn step(mut state: SessionState, event: KernelEvent) -> (SessionState, Vec<K
                         request_id,
                         generation,
                     });
-                    return (state, actions);
+                    return actions;
                 }
                 let deadline_ms = requested_at_ms.saturating_add(timeout_ms);
                 running.pending_permissions.insert(
@@ -1548,12 +1555,12 @@ pub fn step(mut state: SessionState, event: KernelEvent) -> (SessionState, Vec<K
                         reason,
                     });
                 }
-                return (state, actions);
+                return actions;
             }
             if let SessionPhase::Running(running) = &mut state.phase {
                 if invocation.mcp_selection_digest != running.invocation.mcp_selection_digest {
                     state.inbox.admit(invocation, state.workspace_encrypted);
-                    return (state, actions);
+                    return actions;
                 }
                 let steer_turn_id = invocation.turn_id.clone();
                 let prompt_text = invocation.prompt_text.clone();
@@ -1611,7 +1618,7 @@ pub fn step(mut state: SessionState, event: KernelEvent) -> (SessionState, Vec<K
                     )
                 };
                 finish_running(
-                    &mut state,
+                    state,
                     *running,
                     FinishRunningDisposition {
                         detach_agent: false,
@@ -1637,7 +1644,7 @@ pub fn step(mut state: SessionState, event: KernelEvent) -> (SessionState, Vec<K
                     )
                 };
                 finish_running(
-                    &mut state,
+                    state,
                     *running,
                     FinishRunningDisposition {
                         detach_agent: true,
@@ -1656,7 +1663,7 @@ pub fn step(mut state: SessionState, event: KernelEvent) -> (SessionState, Vec<K
                 if running.generation == generation && running.cancelling =>
             {
                 finish_running(
-                    &mut state,
+                    state,
                     *running,
                     FinishRunningDisposition {
                         detach_agent: true,
@@ -1677,7 +1684,7 @@ pub fn step(mut state: SessionState, event: KernelEvent) -> (SessionState, Vec<K
             if let Some(m) = marker {
                 let trimmed = m.trim();
                 if trimmed.is_empty() || !state.seen_cancel_markers.insert(trimmed.to_string()) {
-                    return (state, actions);
+                    return actions;
                 }
             }
             state.inbox.paused |= pause_inbox;
@@ -1720,7 +1727,7 @@ pub fn step(mut state: SessionState, event: KernelEvent) -> (SessionState, Vec<K
                         pause_inbox,
                     });
                     let ctx = build_finalization_ctx(
-                        &state,
+                        state,
                         false,
                         false,
                         false,
@@ -1807,7 +1814,7 @@ pub fn step(mut state: SessionState, event: KernelEvent) -> (SessionState, Vec<K
                 } else {
                     actions.push(KernelAction::ClearRunningPresence);
                 }
-                maybe_dispatch_when_idle(&mut state, &mut actions);
+                maybe_dispatch_when_idle(state, &mut actions);
             }
             other => state.phase = other,
         },
@@ -1833,7 +1840,7 @@ pub fn step(mut state: SessionState, event: KernelEvent) -> (SessionState, Vec<K
                     outcome,
                 });
                 actions.push(KernelAction::ClearRunningPresence);
-                maybe_dispatch_when_idle(&mut state, &mut actions);
+                maybe_dispatch_when_idle(state, &mut actions);
             }
             other => state.phase = other,
         },
@@ -1890,7 +1897,7 @@ pub fn step(mut state: SessionState, event: KernelEvent) -> (SessionState, Vec<K
                     cancel_all_pending_permissions(&mut running, &mut actions);
                     let steer_flight =
                         std::mem::replace(&mut running.steer_flight, SteerFlightState::None);
-                    retire_in_flight_steer(&mut state, steer_flight);
+                    retire_in_flight_steer(state, steer_flight);
                     actions.push(KernelAction::InterruptAgent {
                         generation: running.generation,
                     });
@@ -1945,7 +1952,7 @@ pub fn step(mut state: SessionState, event: KernelEvent) -> (SessionState, Vec<K
                     cancel_all_pending_permissions(&mut running, &mut actions);
                     let steer_flight =
                         std::mem::replace(&mut running.steer_flight, SteerFlightState::None);
-                    retire_in_flight_steer(&mut state, steer_flight);
+                    retire_in_flight_steer(state, steer_flight);
                     actions.push(KernelAction::InterruptAgent {
                         generation: running.generation,
                     });
@@ -1980,9 +1987,9 @@ pub fn step(mut state: SessionState, event: KernelEvent) -> (SessionState, Vec<K
                 retained_turn: None,
                 warm_agent: None,
             };
-            maybe_dispatch_when_idle(&mut state, &mut actions);
+            maybe_dispatch_when_idle(state, &mut actions);
         }
     }
 
-    (state, actions)
+    actions
 }

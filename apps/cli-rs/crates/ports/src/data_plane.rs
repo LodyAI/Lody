@@ -738,7 +738,21 @@ pub trait DataPlanePushSink: Send + Sync {
     fn push_session_presence(&self, workspace_id: &str, session_id: &str, status: Option<Value>);
 }
 
+/// A writer owned by one active turn. Dropping it releases any private replica.
+pub type LoroSessionWriter =
+    dyn Fn(&LoroSessionDocMutation) -> PortResult<Option<String>> + Send + Sync;
+
 pub trait DataPlaneSyncPort: Send + Sync {
+    /// Optionally reuse a replica across appends within a single plaintext Loro turn.
+    /// Writes must be durable on return, even if the writer is never called again.
+    fn session_doc_writer(
+        self: Arc<Self>,
+        _workspace_id: &WorkspaceId,
+        _session_id: &str,
+    ) -> Option<Arc<LoroSessionWriter>> {
+        None
+    }
+
     fn export_room_delta(
         &self,
         workspace_id: &WorkspaceId,
