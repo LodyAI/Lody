@@ -18,10 +18,11 @@ let running: NativeEngineSwitch | undefined
 let launchEnv: NodeJS.ProcessEnv = {}
 
 const statePath = () => nativeEngineSwitchPath(mainPlatformKind)
-const isNightlyChannel = () => desktopInstallationProfile.releaseChannel === 'nightly'
+const NIGHTLY_NATIVE_ENGINE_ENABLED = false
 const switchOptions = (): Required<NativeEngineSwitchOptions> => {
-  const nightly = isNightlyChannel()
-  return { settingEnables: nightly, defaultEnabled: nightly }
+  const enabled =
+    NIGHTLY_NATIVE_ENGINE_ENABLED && desktopInstallationProfile.releaseChannel === 'nightly'
+  return { settingEnables: enabled, defaultEnabled: enabled }
 }
 
 /**
@@ -63,7 +64,7 @@ export function nativeEngineSwitchView(): NativeEngineSwitchView {
 }
 
 export function setNativeEngineSetting(enabled: boolean): NativeEngineSwitchView {
-  if (!isNightlyChannel()) return nativeEngineSwitchView()
+  if (!switchOptions().settingEnables) return nativeEngineSwitchView()
   writeNativeEngineSetting(statePath(), enabled)
   return nativeEngineSwitchView()
 }
