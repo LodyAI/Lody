@@ -11,11 +11,18 @@ import {
   transientGatewayRetryDelayMs,
 } from '@lody/shared/transient-gateway';
 import type {
+  LoroJsonLiveAutoCreateOptions,
   LoroJsonStreamState,
   LoroStreamsJsonStreamClient,
   LoroJsonLiveBatchHandler,
 } from './rpc';
 import { e2eeRpcRequestStream, e2eeRpcResponseStream } from './e2ee-resource';
+
+const E2EE_RPC_RETENTION_SECONDS = 86400;
+const E2EE_RPC_AUTO_CREATE: LoroJsonLiveAutoCreateOptions = {
+  contentType: 'application/json',
+  ttlSeconds: E2EE_RPC_RETENTION_SECONDS,
+};
 
 const envelopeSchema = z.object({
   id: z.string().regex(/^[0-9a-f]{32}$/),
@@ -81,8 +88,9 @@ export const retryTransientGateway = <A, E, R>(effect: Effect.Effect<A, E, R>) =
  */
 export const makeEncryptedStreamsEnvelopeDelivery = (client: LoroStreamsJsonStreamClient) => {
   const ensured = new Set<string>();
+  const skipUpfrontEnsure = client.webSocketEnabled === true;
   const ensureOnce = async (stream: string) => {
-    await client.ensureJsonStream(stream, 86400);
+    await client.ensureJsonStream(stream, E2EE_RPC_RETENTION_SECONDS);
     if (ensured.size >= 128) ensured.clear();
     ensured.add(stream);
   };
@@ -91,18 +99,18 @@ export const makeEncryptedStreamsEnvelopeDelivery = (client: LoroStreamsJsonStre
   return {
     ensure: (stream: string) =>
       attempt(async () => {
-        if (!ensured.has(stream)) await ensureOnce(stream);
+        if (!skipUpfrontEnsure && !ensured.has(stream)) await ensureOnce(stream);
       }),
     deliver: (stream: string, envelope: { id: string; frame: string }, admit?: () => void) =>
       attempt(async () => {
         const value = e2eeRpcEnvelope(envelope);
-        if (!ensured.has(stream)) await ensureOnce(stream);
+        if (!skipUpfrontEnsure && !ensured.has(stream)) await ensureOnce(stream);
         admit?.();
         try {
           await client.appendJson(stream, value);
         } catch (cause) {
           ensured.delete(stream);
-          if (gatewayStatus(cause) !== 404) throw cause;
+          if (!isStreamNotFound(cause)) throw cause;
           await ensureOnce(stream);
           admit?.();
           await client.appendJson(stream, value);
@@ -117,7 +125,8 @@ const readOwned = (
   client: LoroStreamsJsonStreamClient,
   stream: string,
   state: LoroJsonStreamState,
-  onBatch: LoroJsonLiveBatchHandler
+  onBatch: LoroJsonLiveBatchHandler,
+  autoCreate?: LoroJsonLiveAutoCreateOptions
 ) =>
   Effect.acquireUseRelease(
     Effect.sync(() => ({
@@ -129,6 +138,7 @@ const readOwned = (
         try: () => {
           owner.raw = client.readJsonLive(stream, state, onBatch, {
             signal: owner.controller.signal,
+            ...(autoCreate ? { autoCreate } : {}),
           });
           return owner.raw;
         },
@@ -170,8 +180,9 @@ export const makeEncryptedStreamsChannel = Effect.fnUntraced(function* <Input, O
     }
   >();
   const state: LoroJsonStreamState = { nextOffset: '0' };
+  const useWsAutoCreate = options.client.webSocketEnabled === true;
   let closed = false;
-  let responseNeedsEnsure = true;
+  let responseNeedsEnsure = !useWsAutoCreate;
   const replies = yield* Queue.dropping<{
     envelope: z.infer<typeof envelopeSchema>;
     call: NonNullable<ReturnType<typeof pending.get>>;
@@ -212,17 +223,23 @@ export const makeEncryptedStreamsChannel = Effect.fnUntraced(function* <Input, O
     }
   };
   let reconnectAttempt = 0;
-  const read = readOwned(options.client, responseStream, state, (batch) => {
-    reconnectAttempt = 0;
-    for (const message of batch.messages) {
-      if (closed) return;
-      const parsed = envelopeSchema.safeParse(message);
-      if (!parsed.success) continue;
-      const call = pending.get(parsed.data.id);
-      if (!call) continue;
-      Queue.offerUnsafe(replies, { envelope: parsed.data, call });
-    }
-  }).pipe(
+  const read = readOwned(
+    options.client,
+    responseStream,
+    state,
+    (batch) => {
+      reconnectAttempt = 0;
+      for (const message of batch.messages) {
+        if (closed) return;
+        const parsed = envelopeSchema.safeParse(message);
+        if (!parsed.success) continue;
+        const call = pending.get(parsed.data.id);
+        if (!call) continue;
+        Queue.offerUnsafe(replies, { envelope: parsed.data, call });
+      }
+    },
+    useWsAutoCreate ? E2EE_RPC_AUTO_CREATE : undefined
+  ).pipe(
     Effect.catch((cause) => {
       if (isStreamNotFound(cause)) responseNeedsEnsure = true;
       return Effect.sleep(nextReconnectDelayMs(reconnectAttempt++));
@@ -236,7 +253,8 @@ export const makeEncryptedStreamsChannel = Effect.fnUntraced(function* <Input, O
           while (!closed) {
             const ensured = yield* Effect.result(
               Effect.tryPromise({
-                try: () => options.client.ensureJsonStream(responseStream, 86400),
+                try: () =>
+                  options.client.ensureJsonStream(responseStream, E2EE_RPC_RETENTION_SECONDS),
                 catch: (cause) => cause,
               })
             );
@@ -345,8 +363,9 @@ export const makeEncryptedRpcListener = Effect.fnUntraced(function* (options: {
   const queue = yield* Queue.dropping<z.infer<typeof envelopeSchema>>(128);
   const stream = e2eeRpcRequestStream(options.workspaceId, options.machineId);
   const state: LoroJsonStreamState = { nextOffset: '0' };
+  const useWsAutoCreate = options.client.webSocketEnabled === true;
   let closed = false;
-  let needsEnsure = true;
+  let needsEnsure = !useWsAutoCreate;
   for (let worker = 0; worker < 4; worker++)
     yield* Effect.forkIn(
       Effect.gen(function* () {
@@ -380,7 +399,7 @@ export const makeEncryptedRpcListener = Effect.fnUntraced(function* (options: {
           while (!closed) {
             const ensured = yield* Effect.result(
               Effect.tryPromise({
-                try: () => options.client.ensureJsonStream(stream, 86400),
+                try: () => options.client.ensureJsonStream(stream, E2EE_RPC_RETENTION_SECONDS),
                 catch: (cause) => cause,
               })
             );
@@ -392,25 +411,31 @@ export const makeEncryptedRpcListener = Effect.fnUntraced(function* (options: {
           }
           if (closed) return;
         }
-        yield* readOwned(options.client, stream, state, (batch) => {
-          reconnectAttempt = 0;
-          if (closed) return;
-          for (const message of batch.messages) {
-            const parsed = envelopeSchema.safeParse(message);
-            if (parsed.success) {
-              try {
-                options.trace?.({
-                  stage: 'target-receive',
-                  requestId: parsed.data.id,
-                  at: Date.now(),
-                });
-              } catch {
-                /* Observation only. */
+        yield* readOwned(
+          options.client,
+          stream,
+          state,
+          (batch) => {
+            reconnectAttempt = 0;
+            if (closed) return;
+            for (const message of batch.messages) {
+              const parsed = envelopeSchema.safeParse(message);
+              if (parsed.success) {
+                try {
+                  options.trace?.({
+                    stage: 'target-receive',
+                    requestId: parsed.data.id,
+                    at: Date.now(),
+                  });
+                } catch {
+                  /* Observation only. */
+                }
+                Queue.offerUnsafe(queue, parsed.data);
               }
-              Queue.offerUnsafe(queue, parsed.data);
             }
-          }
-        }).pipe(
+          },
+          useWsAutoCreate ? E2EE_RPC_AUTO_CREATE : undefined
+        ).pipe(
           Effect.catch((cause) => {
             if (isStreamNotFound(cause)) needsEnsure = true;
             return Effect.sleep(nextReconnectDelayMs(reconnectAttempt++));

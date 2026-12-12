@@ -164,4 +164,36 @@ describe('mobile new-chat default target', () => {
       )
     ).toEqual({ kind: 'none' });
   });
+  it('ranks GitLab repositories via shared builder and restores remembered GitLab targets while loading', () => {
+    const gitlabRepo = {
+      id: 'gitlab:git.corp.internal:org/api',
+      name: 'api',
+      remoteRepo: {
+        provider: 'gitlab' as const,
+        baseUrl: 'https://git.corp.internal',
+        repoPath: 'org/api',
+      },
+      defaultBranch: 'master',
+      lastActivityAt: new Date(10).toISOString(),
+    };
+    const withGitLab = getMobileProjectOptions({
+      folders,
+      repositories,
+      groups,
+      gitlabRepositories: [gitlabRepo],
+      gitlabMachineId: spikes,
+      machineId: spikes,
+      query: 'git.corp.internal',
+    });
+    expect(withGitLab.map((o) => o.label)).toEqual(['org/api']);
+    expect(withGitLab[0]?.description).toBe('git.corp.internal');
+
+    const remembered = {
+      kind: 'gitlab' as const,
+      machineId: spikes,
+      remoteRepo: gitlabRepo.remoteRepo,
+      defaultBranch: 'master',
+    };
+    expect(resolveMobileNewChatDefaultProject(remembered, [])).toEqual(remembered);
+  });
 });

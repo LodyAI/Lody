@@ -162,6 +162,47 @@ it.each([
   }
 );
 
+it('reads the recovery status in two round trips, each sent as one concurrent group', async () => {
+  const f = fixture();
+  await f.seedVault('https://lody.ai');
+  f.paths.length = 0;
+  const unexpected = async () => {
+    throw new Error('unexpected command');
+  };
+  const workspaces = makeRecoveryWorkspaces({
+    ...f.options,
+    commands: {
+      restore: unexpected,
+      setup: unexpected,
+      revokeOtherRecoveryDevices: unexpected,
+      ledgerDevices: async () => [],
+      abandonRecovery: unexpected,
+    },
+  });
+  const groups = [
+    ['e2eeRecoveryVault:replacementState', 'e2eeMembers:workspaces'],
+    ['e2eeRecoveryVault:readEntry', 'e2eeRecoveryVault:readEntries', 'e2eeRecoveryVault:readIndex'],
+  ].map((paths) => ({ waiting: new Set(paths), all: Promise.withResolvers<void>(), paths }));
+  const replies: Record<string, () => unknown> = {
+    'e2eeRecoveryVault:replacementState': () => ({ current: f.vaultId(), replacing: null }),
+    'e2eeMembers:workspaces': () => [{ id: 'w1', name: 'Alpha', genesisHash: 'a'.repeat(64) }],
+    'e2eeRecoveryVault:readEntry': () => f.entries.get(f.vaultId()!) ?? null,
+    'e2eeRecoveryVault:readEntries': () => Array(8).fill(null),
+    'e2eeRecoveryVault:readIndex': () => null,
+  };
+  f.setIntercept((path) => {
+    const group = groups.find(({ paths }) => paths.includes(path))!;
+    group.waiting.delete(path);
+    if (group.waiting.size === 0) group.all.resolve();
+    return group.all.promise.then(replies[path]);
+  });
+  await expect(Effect.runPromise(workspaces.plan())).resolves.toMatchObject({
+    hasVault: true,
+    methods: { hasFile: true, hasPassword: false },
+    uncovered: [{ id: 'w1', name: 'Alpha' }],
+  });
+});
+
 for (const surface of ['vault', 'workspaces'] as const) {
   it.each([
     ['transient', null, undefined],
@@ -190,6 +231,7 @@ for (const surface of ['vault', 'workspaces'] as const) {
         revokeOtherRecoveryDevices: async () => {
           throw new Error('unexpected revoke');
         },
+        ledgerDevices: async () => [],
         abandonRecovery: async () => {
           throw new Error('unexpected abandon');
         },
@@ -341,6 +383,7 @@ it('bounds hung vault and workspace recovery RPCs at 90s while preserving 30s Un
         },
         setup: async () => ({ outcome: 'Committed', recoverable: true }),
         revokeOtherRecoveryDevices: async () => ({ outcome: 'Committed' }),
+        ledgerDevices: async () => [],
         abandonRecovery: async () => ({ outcome: 'Committed' }),
       },
     });
@@ -716,6 +759,7 @@ it('one-step replaces vaults across file->password->passkey->file and resumes mi
         calls.push(`revoke:${input.vault.vaultId}`);
         return { outcome: 'Committed' };
       },
+      ledgerDevices: async () => [],
       abandonRecovery: async (_ws, input) => {
         calls.push(`abandon:${input.vaultId}`);
         return { outcome: 'Committed' };
@@ -849,6 +893,7 @@ it('reports shell-vault replacingMethods all-false for abandon, infers passkey r
         return { outcome: 'Committed', recoverable: true };
       },
       revokeOtherRecoveryDevices: async () => ({ outcome: 'Committed' }),
+      ledgerDevices: async () => [],
       abandonRecovery: async (_ws, input) => {
         abandonedVaults.push(input.vaultId);
         return { outcome: 'Committed' };
@@ -946,6 +991,7 @@ it('commits an empty rev-0 index on 0-covered-workspaces file replacement so Con
       },
       setup: async () => ({ outcome: 'Committed', recoverable: true }),
       revokeOtherRecoveryDevices: async () => ({ outcome: 'Committed' }),
+      ledgerDevices: async () => [],
       abandonRecovery: async () => ({ outcome: 'Committed' }),
     },
   });

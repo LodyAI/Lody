@@ -1,0 +1,729 @@
+import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
+import { readFile } from 'node:fs/promises'
+import { createRequire } from 'node:module'
+import { PassThrough } from 'node:stream'
+import { runInNewContext } from 'node:vm'
+import test from 'node:test'
+import ts from 'typescript'
+import {
+  APP_SERVER_BRIDGE_ACQUIRE_CHANNEL,
+  APP_SERVER_BRIDGE_PORT_CHANNEL,
+  APP_SERVER_BRIDGE_REISSUE_CHANNEL
+} from '../../shared/app-server-wire.ts'
+
+const require = createRequire(import.meta.url)
+
+async function loadBridgeManagerModule() {
+  const source = await readFile(new URL('./app-server-bridge-manager.ts', import.meta.url), 'utf8')
+  const exports = {}
+  const electronMock = {
+    app: new EventEmitter(),
+    ipcMain: new EventEmitter(),
+    MessageChannelMain: class {},
+    utilityProcess: { fork() {} }
+  }
+  const deps = {
+    electron: electronMock,
+    '@lody/shared/node/process': { nodeProcessLive: { kill() {} } },
+    '../desktop-log': {
+      getDesktopLog: () => ({ debug() {}, info() {}, warn() {}, error() {}, flushSync() {} })
+    },
+    '../desktop-log-core': {
+      redactDesktopLogText: (s) => s
+    },
+    '../ipc/product-renderer-url': await import('../ipc/product-renderer-url.ts'),
+    '../window-state': { productWindows: new Set() },
+    '../../shared/app-server-wire': await import('../../shared/app-server-wire.ts')
+  }
+  runInNewContext(
+    ts.transpileModule(
+      source.replaceAll(
+        'import.meta.url',
+        "'file:///app/src/main/services/app-server-bridge-manager.ts'"
+      ),
+      {
+        compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS }
+      }
+    ).outputText,
+    {
+      exports,
+      __dirname: '/app/out/main/services',
+      process,
+      Buffer,
+      URL,
+      setTimeout: (...args) => globalThis.setTimeout(...args),
+      clearTimeout: (id) => globalThis.clearTimeout(id),
+      setInterval: (...args) => globalThis.setInterval(...args),
+      clearInterval: (id) => globalThis.clearInterval(id),
+      require: (id) => (Object.hasOwn(deps, id) ? deps[id] : require(id))
+    }
+  )
+  return { ...exports, electronMock }
+}
+
+class FakeUtilityChild extends EventEmitter {
+  constructor(pid) {
+    super()
+    this.pid = pid
+    this.stdout = new PassThrough()
+    this.stderr = new PassThrough()
+    this.posted = []
+    this.terminated = false
+  }
+
+  postMessage(message, transfer) {
+    this.posted.push({ message, transfer })
+  }
+
+  terminate() {
+    this.terminated = true
+    return true
+  }
+}
+
+function makeSender(id, options = {}) {
+  const emitter = new EventEmitter()
+  let destroyed = Boolean(options.destroyed)
+  const sentMessages = []
+  const mainFrame = options.mainFrame ?? {
+    parent: null,
+    url: options.url ?? 'http://127.0.0.1:5173/'
+  }
+  return {
+    id,
+    mainFrame,
+    isDestroyed: () => destroyed,
+    destroyNow: () => {
+      destroyed = true
+      emitter.emit('destroyed')
+    },
+    postMessage: (channel, message, transfer) => {
+      sentMessages.push({ channel, message, transfer })
+    },
+    on: (ev, fn) => emitter.on(ev, fn),
+    emit: (ev, ...args) => emitter.emit(ev, ...args),
+    sentMessages
+  }
+}
+
+function makeFakePortPair() {
+  const closed = { port1: false, port2: false }
+  return {
+    port1: {
+      close: () => {
+        closed.port1 = true
+      }
+    },
+    port2: {
+      close: () => {
+        closed.port2 = true
+      }
+    },
+    closed
+  }
+}
+
+void test('createSanitizedBridgeEnv strips dangerous variables case-insensitively, coerces all values to string, and excludes secrets', async () => {
+  const { createSanitizedBridgeEnv } = await loadBridgeManagerModule()
+  const env = createSanitizedBridgeEnv({
+    baseEnv: {
+      PATH: '/usr/bin',
+      DEBUG: '*',
+      debug: 'app:*',
+      NODE_OPTIONS: '--inspect',
+      node_options: '--max-old-space-size=4096',
+      LD_PRELOAD: '/tmp/evil.so',
+      ld_preload: '/tmp/evil2.so',
+      DYLD_INSERT_LIBRARIES: '/tmp/evil.dylib',
+      dyld_insert_libraries: '/tmp/evil2.dylib',
+      UNDEFINED_VAR: undefined
+    },
+    parentPid: 12345,
+    serviceName: 'lody-app-server-bridge-1',
+    dataDir: '/tmp/lody-data',
+    extra: {
+      NUMERIC_FLAG: 42,
+      BOOL_FLAG: true,
+      Debug: 'sneaky',
+      MISSING: undefined
+    }
+  })
+
+  for (const key of Object.keys(env)) {
+    assert.equal(typeof env[key], 'string')
+    assert.equal(
+      ['DEBUG', 'NODE_OPTIONS', 'LD_PRELOAD', 'DYLD_INSERT_LIBRARIES'].includes(key.toUpperCase()),
+      false
+    )
+  }
+  assert.equal(env.LODY_BRIDGE_PARENT_PID, '12345')
+  assert.equal(env.LODY_BRIDGE_SERVICE_NAME, 'lody-app-server-bridge-1')
+  assert.equal(env.LODY_BRIDGE_DATA_DIR, '/tmp/lody-data')
+  assert.equal(env.NUMERIC_FLAG, '42')
+  assert.equal(env.BOOL_FLAG, 'true')
+  assert.equal('UNDEFINED_VAR' in env, false)
+  assert.equal('MISSING' in env, false)
+})
+
+const plain = (value) => JSON.parse(JSON.stringify(value))
+
+void test('validateBridgeSenderFrame blocks null frames, subframes/iframes, spoofing substrings, and allows exact main frame origin', async () => {
+  const { validateBridgeSenderFrame } = await loadBridgeManagerModule()
+  const allowOrigins = new Set(['http://127.0.0.1:5173', 'https://app.lody.ai'])
+  const sender = makeSender(1, { url: 'http://127.0.0.1:5173/' })
+
+  assert.deepEqual(
+    plain(
+      validateBridgeSenderFrame({ sender, senderFrame: null }, { allowedOrigins: allowOrigins })
+    ),
+    {
+      ok: false,
+      reason: 'missing_sender_frame'
+    }
+  )
+  assert.deepEqual(
+    plain(
+      validateBridgeSenderFrame(
+        { sender, senderFrame: { parent: {}, url: 'http://127.0.0.1:5173/' } },
+        { allowedOrigins: allowOrigins }
+      )
+    ),
+    { ok: false, reason: 'subframe_forbidden' }
+  )
+  assert.deepEqual(
+    plain(
+      validateBridgeSenderFrame(
+        { sender, senderFrame: { parent: null, url: 'http://127.0.0.1:5173/' } },
+        { allowedOrigins: allowOrigins }
+      )
+    ),
+    { ok: false, reason: 'non_main_frame_forbidden' }
+  )
+
+  const evilSender = makeSender(2, { url: 'https://app.lody.ai.evil.com/' })
+  assert.deepEqual(
+    plain(
+      validateBridgeSenderFrame(
+        { sender: evilSender, senderFrame: evilSender.mainFrame },
+        { allowedOrigins: allowOrigins }
+      )
+    ),
+    { ok: false, reason: 'origin_not_allowlisted' }
+  )
+
+  const portMismatchSender = makeSender(4, { url: 'http://127.0.0.1:51730/' })
+  assert.deepEqual(
+    plain(
+      validateBridgeSenderFrame(
+        { sender: portMismatchSender, senderFrame: portMismatchSender.mainFrame },
+        { allowedOrigins: allowOrigins }
+      )
+    ),
+    { ok: false, reason: 'origin_not_allowlisted' }
+  )
+
+  assert.deepEqual(
+    plain(
+      validateBridgeSenderFrame(
+        { sender, senderFrame: sender.mainFrame },
+        { allowedOrigins: allowOrigins }
+      )
+    ),
+    { ok: true, origin: 'http://127.0.0.1:5173' }
+  )
+
+  const prodSender = makeSender(3, { url: 'file:///app/out/renderer/index.html' })
+  assert.equal(
+    validateBridgeSenderFrame(
+      { sender: prodSender, senderFrame: prodSender.mainFrame },
+      { mainDirectory: '/app/out/main', platform: 'linux' }
+    ).ok,
+    true
+  )
+})
+
+void test('two-stage readiness barrier, destroyed-window port1.close() race guard, and webContents teardown', async () => {
+  const { AppServerBridgeManager } = await loadBridgeManagerModule()
+  const spawned = []
+  const portPairs = []
+  const goneEmitter = new EventEmitter()
+  const logs = []
+
+  const manager = new AppServerBridgeManager({
+    bridgeEntryPath: '/app/out/main/app-server-bridge.js',
+    shutdownGraceMs: 50,
+    zombieProbeDelayMs: 0,
+    resolveConfig: () => ({
+      endpoint: '/tmp/lody-test.sock',
+      uiToken: 'super-secret-ui-token',
+      accountEpoch: 2,
+      workspaceEpoch: 4
+    }),
+    senderValidation: { allowedOrigins: new Set(['http://127.0.0.1:5173']) },
+    forkUtilityProcess: (spec) => {
+      assert.equal(spec.allowLoadingUnsignedLibraries, false)
+      assert.equal(spec.env.LODY_BRIDGE_SERVICE_NAME, spec.serviceName)
+      assert.equal(JSON.stringify(spec.env).includes('super-secret-ui-token'), false)
+      const child = new FakeUtilityChild(4001)
+      spawned.push({ spec, child })
+      return child
+    },
+    createMessageChannel: () => {
+      const pair = makeFakePortPair()
+      portPairs.push(pair)
+      return pair
+    },
+    subscribeChildProcessGone: (listener) => {
+      goneEmitter.on('gone', listener)
+      return () => goneEmitter.off('gone', listener)
+    },
+    getLog: () => ({
+      debug: (s, m) => logs.push({ level: 'debug', s, m }),
+      info: (s, m) => logs.push({ level: 'info', s, m }),
+      warn: (s, m) => logs.push({ level: 'warn', s, m }),
+      error: (s, m) => logs.push({ level: 'error', s, m }),
+      flushSync() {}
+    })
+  })
+
+  const liveSender = makeSender(10)
+  const doomedSender = makeSender(11)
+
+  const liveAcquire = manager.acquireWindowPort(
+    { sender: liveSender, senderFrame: liveSender.mainFrame },
+    'nonce-live',
+    { accountId: 'acc', workspaceIds: ['ws-1'], accountEpoch: 2, workspaceEpoch: 4 }
+  )
+  const doomedAcquire = manager.acquireWindowPort(
+    { sender: doomedSender, senderFrame: doomedSender.mainFrame },
+    'nonce-doomed',
+    { accountId: 'acc', workspaceIds: ['ws-1'], accountEpoch: 2, workspaceEpoch: 4 }
+  )
+
+  assert.equal(spawned.length, 1)
+  const child = spawned[0].child
+  assert.equal(child.posted.length, 0)
+
+  const utf8Chunk = Buffer.from('hello 中文', 'utf8')
+  child.stdout.write(utf8Chunk.subarray(0, 7))
+  child.stdout.write(Buffer.concat([utf8Chunk.subarray(7), Buffer.from('\n')]))
+  await new Promise((r) => setImmediate(r))
+  assert.equal(
+    logs.some((entry) => entry.level === 'info' && entry.m.includes('hello 中文')),
+    true
+  )
+
+  child.emit('message', { type: 'bridge:ipc-ready' })
+  await new Promise((r) => setImmediate(r))
+  assert.equal(child.posted.length, 1)
+  assert.equal(child.posted[0].message.type, 'bridge:configure')
+  assert.equal(child.posted[0].message.uiToken, 'super-secret-ui-token')
+
+  doomedSender.destroyNow()
+
+  child.emit('message', {
+    type: 'bridge:ready',
+    connectionEpoch: 99,
+    assignedConnectionId: 'conn-99'
+  })
+
+  const [liveRes, doomedRes] = await Promise.all([liveAcquire, doomedAcquire])
+  assert.deepEqual(plain(liveRes), { ok: true, windowId: 10 })
+  assert.deepEqual(plain(doomedRes), { ok: false, reason: 'sender_destroyed' })
+  assert.equal(liveSender.sentMessages.length, 1)
+  assert.equal(doomedSender.sentMessages.length, 0)
+
+  const raceSender = makeSender(12)
+  const origPost = child.postMessage.bind(child)
+  child.postMessage = (message, transfer) => {
+    origPost(message, transfer)
+    if (message.type === 'attach-window' && message.windowId === 12) {
+      raceSender.destroyNow()
+    }
+  }
+  const raceRes = await manager.acquireWindowPort(
+    { sender: raceSender, senderFrame: raceSender.mainFrame },
+    'nonce-race',
+    { accountId: 'acc', workspaceIds: ['ws-1'], accountEpoch: 2, workspaceEpoch: 4 }
+  )
+  assert.deepEqual(plain(raceRes), { ok: false, reason: 'sender_destroyed' })
+  assert.equal(portPairs[1].closed.port1, true)
+  assert.equal(
+    child.posted.some((p) => p.message.type === 'detach-window' && p.message.windowId === 12),
+    true
+  )
+
+  const detachAfterNav = child.posted.filter(
+    (p) => p.message.type === 'detach-window' && p.message.windowId === 10
+  )
+  assert.equal(detachAfterNav.length, 0)
+  liveSender.emit('did-navigate')
+  const detachMsgs = child.posted.filter(
+    (p) => p.message.type === 'detach-window' && p.message.windowId === 10
+  )
+  assert.equal(detachMsgs.length, 1)
+
+  await manager.shutdown()
+  assert.equal(child.terminated, true)
+})
+
+void test('5-minute 3-crash sliding-window circuit breaker, dual crash correlation, shutdown 6000ms kill & 1000ms zombie probe', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+  const { AppServerBridgeManager, BridgeCrashTracker } = await loadBridgeManagerModule()
+
+  let clock = 1_000_000
+  const tracker = new BridgeCrashTracker({ now: () => clock })
+  assert.deepEqual(plain(tracker.recordCrash('crashed')), {
+    action: 'restart',
+    delayMs: 250,
+    crashCount: 1
+  })
+  clock += 1000
+  assert.deepEqual(plain(tracker.recordCrash('oom')), {
+    action: 'restart',
+    delayMs: 1000,
+    crashCount: 2
+  })
+  clock += 5 * 60 * 1000 + 1
+  assert.deepEqual(plain(tracker.recordCrash('crashed')), {
+    action: 'restart',
+    delayMs: 250,
+    crashCount: 1
+  })
+  assert.deepEqual(plain(tracker.recordCrash('crashed')), {
+    action: 'restart',
+    delayMs: 1000,
+    crashCount: 2
+  })
+  const tripped = plain(tracker.recordCrash('crashed'))
+  assert.deepEqual(tripped, { action: 'stop', reason: 'crashed', fatal: false, crashCount: 3 })
+  assert.equal(tracker.isTripped, true)
+
+  const fatalTracker = new BridgeCrashTracker({ now: () => 0 })
+  assert.deepEqual(plain(fatalTracker.recordCrash('ENOSPC')), {
+    action: 'stop',
+    reason: 'ENOSPC',
+    fatal: true,
+    crashCount: 1
+  })
+
+  const children = []
+  const goneEmitter = new EventEmitter()
+  const recoveryEvents = []
+  const probedPids = []
+  const killedPids = []
+  let wedgedPid = null
+
+  const manager = new AppServerBridgeManager({
+    resolveConfig: () => ({
+      endpoint: '/tmp/lody-crash.sock',
+      uiToken: 'tok',
+      accountEpoch: 1,
+      workspaceEpoch: 1
+    }),
+    forkUtilityProcess: () => {
+      const child = new FakeUtilityChild(5000 + children.length)
+      children.push(child)
+      return child
+    },
+    subscribeChildProcessGone: (listener) => {
+      goneEmitter.on('gone', listener)
+      return () => goneEmitter.off('gone', listener)
+    },
+    probePid: (pid) => {
+      probedPids.push(pid)
+      if (pid !== wedgedPid) {
+        const err = new Error('ESRCH')
+        err.code = 'ESRCH'
+        throw err
+      }
+    },
+    killPid: (pid, signal) => {
+      killedPids.push({ pid, signal })
+      wedgedPid = null
+    },
+    now: () => clock,
+    onRecoveryRequired: (ev) => recoveryEvents.push(ev)
+  })
+
+  const startPromise = manager.start()
+  assert.equal(children.length, 1)
+  children[0].emit('message', { type: 'bridge:ipc-ready' })
+  await Promise.resolve()
+  children[0].emit('message', {
+    type: 'bridge:ready',
+    connectionEpoch: 1,
+    assignedConnectionId: 'c1'
+  })
+  await startPromise
+
+  goneEmitter.emit('gone', {
+    type: 'Utility',
+    reason: 'oom',
+    exitCode: 137,
+    serviceName: 'lody-app-server-bridge-1'
+  })
+  children[0].emit('exit', 137)
+  assert.equal(children.length, 1)
+  t.mock.timers.tick(250)
+  assert.equal(children.length, 2)
+
+  wedgedPid = children[1].pid
+  children[1].emit('exit', 1)
+  t.mock.timers.tick(1000)
+  assert.equal(probedPids.includes(5001), true)
+  assert.deepEqual(killedPids, [{ pid: 5001, signal: 'SIGKILL' }])
+  assert.equal(children.length, 3)
+
+  children[2].emit('exit', 1)
+  assert.equal(recoveryEvents.length, 1)
+  assert.equal(recoveryEvents[0].reason, 'abnormal-exit')
+  assert.equal(recoveryEvents[0].crashCount, 3)
+  assert.equal(manager.isCircuitBreakerTripped, true)
+  t.mock.timers.tick(5000)
+  assert.equal(children.length, 3)
+
+  const children2 = []
+  const manager2 = new AppServerBridgeManager({
+    resolveConfig: () => ({
+      endpoint: '/tmp/lody-shutdown.sock',
+      uiToken: 'tok',
+      accountEpoch: 1,
+      workspaceEpoch: 1
+    }),
+    forkUtilityProcess: () => {
+      const child = new FakeUtilityChild(7000)
+      children2.push(child)
+      return child
+    },
+    subscribeChildProcessGone: () => () => {}
+  })
+  const p2 = manager2.start()
+  children2[0].emit('message', { type: 'bridge:ipc-ready' })
+  await Promise.resolve()
+  children2[0].emit('message', {
+    type: 'bridge:ready',
+    connectionEpoch: 2,
+    assignedConnectionId: 'c2'
+  })
+  await p2
+
+  const shutdownPromise = manager2.shutdown(6000)
+  assert.equal(
+    children2[0].posted.some((p) => p.message.type === 'bridge:shutdown'),
+    true
+  )
+  t.mock.timers.tick(6000)
+  for (let i = 0; i < 4; i += 1) {
+    await Promise.resolve()
+  }
+  t.mock.timers.tick(500)
+  await shutdownPromise
+  assert.equal(children2[0].terminated, true)
+})
+
+void test('createSanitizedBridgeEnv strips LODY_APP_SERVER_HOST_SECRET and runner/invocation/ui tokens', async () => {
+  const { createSanitizedBridgeEnv } = await loadBridgeManagerModule()
+  const env = createSanitizedBridgeEnv({
+    baseEnv: {
+      PATH: '/usr/bin',
+      LODY_APP_SERVER_HOST_SECRET: 'host-secret-value',
+      LODY_APP_SERVER_RUNNER_TOKEN: 'runner-secret',
+      LODY_APP_SERVER_INVOCATION_TOKEN: 'invocation-secret',
+      LODY_APP_SERVER_UI_TOKEN: 'ui-secret',
+      CUSTOM_HOST_SECRET: 'other-secret'
+    },
+    parentPid: 100,
+    serviceName: 'lody-app-server-bridge',
+    dataDir: '/tmp/lody-data'
+  })
+  assert.equal('LODY_APP_SERVER_HOST_SECRET' in env, false)
+  assert.equal('LODY_APP_SERVER_RUNNER_TOKEN' in env, false)
+  assert.equal('LODY_APP_SERVER_INVOCATION_TOKEN' in env, false)
+  assert.equal('LODY_APP_SERVER_UI_TOKEN' in env, false)
+  assert.equal('CUSTOM_HOST_SECRET' in env, false)
+  assert.equal(env.PATH, '/usr/bin')
+})
+
+void test('bridge:disconnected marks isReady false, triggers reconnect, fires onBridgeRestarted, and reissues active window ports', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] })
+  const restartedEpochs = []
+  const children = []
+  const portPairs = []
+
+  class FakeMessageChannelMain {
+    constructor() {
+      const pair = makeFakePortPair()
+      portPairs.push(pair)
+      this.port1 = pair.port1
+      this.port2 = pair.port2
+    }
+  }
+
+  const loaded = await loadBridgeManagerModule()
+  loaded.electronMock.MessageChannelMain = FakeMessageChannelMain
+
+  let activeEpoch = 1
+  const manager = new loaded.AppServerBridgeManager({
+    reconnectDelayMs: 50,
+    shutdownGraceMs: 20,
+    senderValidation: { allowedOrigins: new Set(['http://127.0.0.1:5173']) },
+    resolveConfig: () => ({
+      endpoint: '/tmp/lody-reconnect.sock',
+      uiToken: 'tok-reconnect',
+      accountEpoch: 1,
+      workspaceEpoch: 1
+    }),
+    forkUtilityProcess: () => {
+      const child = new FakeUtilityChild(8000 + children.length)
+      children.push(child)
+      return child
+    },
+    subscribeChildProcessGone: () => () => {},
+    onBridgeRestarted: () => {
+      restartedEpochs.push(activeEpoch)
+    }
+  })
+
+  const unregisterBroker = loaded.registerBridgePortBroker(
+    manager,
+    async () => ({
+      accountId: 'acc-1',
+      workspaceIds: ['ws-1'],
+      accountEpoch: 1,
+      workspaceEpoch: 1
+    }),
+    {
+      allowedOrigins: new Set(['http://127.0.0.1:5173']),
+      revalidateAcquire: ({ currentScope }) => currentScope.accountId === 'acc-1'
+    }
+  )
+
+  try {
+    const startPromise = manager.start()
+    children[0].emit('message', { type: 'bridge:ipc-ready' })
+    await Promise.resolve()
+    children[0].emit('message', {
+      type: 'bridge:ready',
+      connectionEpoch: activeEpoch,
+      assignedConnectionId: 'c-initial'
+    })
+    await startPromise
+    assert.equal(manager.isReady, true)
+
+    const sender = makeSender(55, { url: 'http://127.0.0.1:5173/' })
+    const acquireListener = loaded.electronMock.ipcMain.listeners(
+      APP_SERVER_BRIDGE_ACQUIRE_CHANNEL
+    )[0]
+    assert.ok(acquireListener)
+    acquireListener({ sender, senderFrame: sender.mainFrame }, 'nonce-55')
+    for (let i = 0; i < 16 && sender.sentMessages.length === 0; i += 1) {
+      await Promise.resolve()
+    }
+    assert.equal(sender.sentMessages.length, 1)
+    assert.equal(sender.sentMessages[0].channel, APP_SERVER_BRIDGE_PORT_CHANNEL)
+
+    children[0].emit('message', { type: 'bridge:disconnected', reason: 'uds_eof' })
+    assert.equal(manager.isReady, false)
+
+    t.mock.timers.tick(50)
+    await Promise.resolve()
+    await Promise.resolve()
+    assert.equal(
+      children[0].posted.some((p) => p.message.type === 'bridge:configure'),
+      true
+    )
+
+    activeEpoch = 2
+    children[0].emit('message', {
+      type: 'bridge:ready',
+      connectionEpoch: 2,
+      assignedConnectionId: 'c-restarted'
+    })
+    assert.equal(manager.isReady, true)
+    assert.deepEqual(restartedEpochs, [2])
+
+    const reissued = await manager.reissueActiveWindowPorts()
+    assert.equal(reissued, 1)
+    assert.equal(sender.sentMessages.length, 2)
+    assert.equal(sender.sentMessages[1].channel, APP_SERVER_BRIDGE_REISSUE_CHANNEL)
+    const attachMessages = children[0].posted.filter((p) => p.message.type === 'attach-window')
+    assert.equal(attachMessages.length, 2)
+    assert.notEqual(attachMessages[1].message.portLeaseId, attachMessages[0].message.portLeaseId)
+  } finally {
+    unregisterBroker()
+    t.mock.timers.reset()
+    await manager.shutdown()
+  }
+})
+
+void test('acquireWindowPort aborts and invalidates when account or renderer state changes mid-waitUntilReady', async () => {
+  const loaded = await loadBridgeManagerModule()
+  const pairHolder = []
+  loaded.electronMock.MessageChannelMain = class {
+    constructor() {
+      const p = makeFakePortPair()
+      pairHolder.push(p)
+      this.port1 = p.port1
+      this.port2 = p.port2
+    }
+  }
+  const child = new FakeUtilityChild(9100)
+  const manager = new loaded.AppServerBridgeManager({
+    shutdownGraceMs: 20,
+    senderValidation: { allowedOrigins: new Set(['http://127.0.0.1:5173']) },
+    resolveConfig: () => ({
+      endpoint: '/tmp/lody-race.sock',
+      uiToken: 'tok-race',
+      accountEpoch: 1,
+      workspaceEpoch: 1
+    }),
+    forkUtilityProcess: () => child,
+    subscribeChildProcessGone: () => () => {}
+  })
+
+  let currentAccount = 'acc-1'
+  const unregister = loaded.registerBridgePortBroker(
+    manager,
+    async () => ({
+      accountId: currentAccount,
+      workspaceIds: ['ws-1'],
+      accountEpoch: currentAccount === 'acc-1' ? 1 : 2,
+      workspaceEpoch: 1
+    }),
+    {
+      allowedOrigins: new Set(['http://127.0.0.1:5173']),
+      revalidateAcquire: ({ initialScope, currentScope }) =>
+        initialScope.accountEpoch === currentScope.accountEpoch
+    }
+  )
+
+  try {
+    const startPromise = manager.start()
+    child.emit('message', { type: 'bridge:ipc-ready' })
+
+    const sender = makeSender(88, { url: 'http://127.0.0.1:5173/' })
+    const acquireListener = loaded.electronMock.ipcMain.listeners(
+      APP_SERVER_BRIDGE_ACQUIRE_CHANNEL
+    )[0]
+    assert.ok(acquireListener)
+    acquireListener({ sender, senderFrame: sender.mainFrame }, 'nonce-88')
+
+    currentAccount = 'acc-2'
+    child.emit('message', {
+      type: 'bridge:ready',
+      connectionEpoch: 1,
+      assignedConnectionId: 'c-late'
+    })
+    await startPromise
+    await Promise.resolve()
+    await Promise.resolve()
+    await Promise.resolve()
+
+    assert.equal(sender.sentMessages.length, 0)
+  } finally {
+    unregister()
+    await manager.shutdown()
+  }
+})

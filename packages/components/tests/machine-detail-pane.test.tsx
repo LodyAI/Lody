@@ -22,6 +22,7 @@ import {
   settingsDialogOpenAtom,
 } from '../src/atoms/settings';
 import { setWorkspaceCloudMachinesAtom } from '../src/atoms/cloud-machines';
+import { localProbeResultAtom } from '../src/atoms/local-probe';
 import { setLodyPresenceStatesAtom } from '../src/atoms/presence';
 import { workspaceContentModeAtom } from '../src/atoms/workspace-content-mode';
 import {
@@ -75,9 +76,6 @@ vi.mock('../src/hooks/use-authenticated-convex', () => ({
   useOptionalAuthenticatedConvex: () => ({ isAuthenticated: true, isLoading: false }),
 }));
 
-vi.mock('../src/hooks/use-open-settings', () => ({
-  useOpenSettings: () => ({ openSettings: vi.fn() }),
-}));
 vi.mock('../src/components/settings/settings-tabs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/components/settings/settings-tabs')>();
   return { ...actual, useVisibleSettingsTabs: () => [] };
@@ -497,6 +495,9 @@ describe('provider setup rows beside published configs', () => {
     env: {},
     prompt: '',
   });
+  const store = createStore();
+  store.set(localProbeResultAtom, { ok: true, machineId: machine.id });
+  const current = { ...machine, protocolCapabilities: { machineAgentConfig: 1 } };
   // A setup publishes its config under the setup's own id.
   const setup: ProviderSetupTask = {
     v: 1,
@@ -517,17 +518,19 @@ describe('provider setup rows beside published configs', () => {
       const render = (configs: AgentConfigMeta[], setups: ProviderSetupTask[]) =>
         act(async () =>
           root.render(
-            <Tooltip.Provider>
-              <MachineProvidersSection
-                machine={machine}
-                configs={configs}
-                setups={setups}
-                bare={view === 'card'}
-                variant={view === 'mobile-list' ? 'mobile-list' : 'default'}
-                onAddConfig={vi.fn()}
-                onEditConfig={vi.fn()}
-              />
-            </Tooltip.Provider>
+            <Provider store={store}>
+              <Tooltip.Provider>
+                <MachineProvidersSection
+                  machine={current}
+                  configs={configs}
+                  setups={setups}
+                  bare={view === 'card'}
+                  variant={view === 'mobile-list' ? 'mobile-list' : 'default'}
+                  onAddConfig={vi.fn()}
+                  onEditConfig={vi.fn()}
+                />
+              </Tooltip.Provider>
+            </Provider>
           )
         );
       const published = config('devin-setup', 'Devin');
@@ -1609,6 +1612,13 @@ describe('useEnsureCloudMachineAwake & useFlushPendingCloudMachineSendWakes', ()
         machines: [{ ...cloudSummary, powerState: 'awake' }],
       });
     });
+
+    const initialEnsureAwake = capturedCallbacks[0]!;
+    await act(async () => {
+      await initialEnsureAwake(machineId, { reason: 'send', skipIfRealOnline: true });
+    });
+    expect(actionCalls).toHaveLength(0);
+
     await act(async () => {
       vi.advanceTimersByTime(10_000);
       store.set(setWorkspaceCloudMachinesAtom, {
@@ -1619,7 +1629,6 @@ describe('useEnsureCloudMachineAwake & useFlushPendingCloudMachineSendWakes', ()
     });
     expect(actionCalls).toHaveLength(0);
 
-    const initialEnsureAwake = capturedCallbacks[0]!;
     expect(capturedCallbacks[capturedCallbacks.length - 1]).toBe(initialEnsureAwake);
     await act(async () => {
       await initialEnsureAwake(machineId, { reason: 'send' });

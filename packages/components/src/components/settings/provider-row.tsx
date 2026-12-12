@@ -7,6 +7,8 @@ import { useAtomValue } from 'jotai';
 import { MoreHorizontal, RefreshCw, Trash2 } from 'lucide-react';
 import { Spinner } from '@lody/ui/spinner';
 import {
+  resolveAgentAccountKind,
+  isManagedAccountProfileAgentType,
   REGISTRY_ACP_AGENTS,
   type AgentConfigCliType,
   type AgentConfigMeta,
@@ -30,7 +32,6 @@ import { useAcpSelectorOptions } from '@/hooks/use-acp-selector-options';
 import { formatLocalizedRelativeTime } from '@/lib/format-relative-time';
 import { Menu } from '@lody/ui/menu';
 import { ProviderUsageSummary } from './provider-usage-summary';
-import { canShowCodexResetForecast } from '@/lib/codex-reset-forecast';
 import {
   canShowSubscriptionRateLimits,
   getAgentRateLimitEntries,
@@ -109,7 +110,8 @@ const styles = stylex.create({
 export type ProviderRowProps = {
   config: AgentConfigMeta;
   machine: MachineViewMeta | undefined;
-  onEdit: (config: AgentConfigMeta) => void;
+  /** The row shows progress while a returned promise is pending. */
+  onEdit: (config: AgentConfigMeta) => void | Promise<void>;
   onDelete?: (config: AgentConfigMeta) => Promise<void>;
   onRefresh?: ProviderRefreshHandler;
   /**
@@ -192,9 +194,6 @@ export function ProviderRow({
     return [];
   }, [showRateLimits, machine?.raceLimits, agentType, config.id]);
 
-  // Codex-only: the third-party reset forecast for OpenAI's own usage limits.
-  const showResetForecast = canShowCodexResetForecast({ cliType, agentType, config });
-
   // What kind of provider this is, when it is not one Lody ships: a fact of the
   // meta line, in words, not a pill on every row.
   const kind =
@@ -203,10 +202,29 @@ export function ProviderRow({
       : cliType === 'custom'
         ? t('settings.agent.dialog.group.custom', 'Custom')
         : t('settings.agent.dialog.group.registry', 'ACP Provider');
+  const accountKind = resolveAgentAccountKind(config);
+  const isolatedAccount = accountKind !== undefined && accountKind !== 'gateway';
+  const accountModeFact =
+    cliType === 'builtin' &&
+    !config.brandId &&
+    accountKind !== 'gateway' &&
+    (agentType === 'codex' || isManagedAccountProfileAgentType(agentType))
+      ? accountKind === 'custom-api'
+        ? t('settings.agent.codex.customApi', 'Custom API')
+        : isolatedAccount
+          ? accountKind === 'isolated-shared'
+            ? t(
+                'settings.agent.provider.isolatedSharedAssets',
+                'Isolated account · Shared host assets'
+              )
+            : t('settings.agent.provider.isolatedAccount', 'Isolated account')
+          : t('settings.agent.provider.machineDefaultAccount', 'Machine default')
+      : null;
 
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  const [opening, setOpening] = useState(false);
   const [modelProgress, setModelProgress] = useState<AcpModelOptionsRefreshProgress | null>(null);
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const binaryProgress = useMachineAcpBinaryProgress(
@@ -228,6 +246,18 @@ export function ProviderRow({
       });
     } finally {
       setDeleting(false);
+    }
+  };
+
+  const handleEdit = async () => {
+    if (opening) return;
+    const opened = onEdit(config);
+    if (!opened) return;
+    setOpening(true);
+    try {
+      await opened;
+    } finally {
+      setOpening(false);
     }
   };
 
@@ -253,10 +283,15 @@ export function ProviderRow({
   };
 
   const compact = variant === 'card';
-  const hasUsageSummary = rateLimitWindows.length > 0 || showResetForecast;
+  const hasUsageSummary = rateLimitWindows.length > 0;
+  const review = config.needsReview
+    ? t('settings.agent.machineOwned.needsReview', 'Needs your review before it can run')
+    : null;
   const facts = compact
     ? [
+        review,
         kind,
+        accountModeFact,
         defaultModel,
         usage && usage.conversations > 0
           ? t('settings.agent.provider.conversationCount', '{{count}} conversations', {
@@ -270,7 +305,7 @@ export function ProviderRow({
           : null,
         envCount > 0 ? t('settings.agent.provider.envCount', { count: envCount }) : null,
       ].filter((fact): fact is string => fact != null)
-    : [kind].filter((fact): fact is string => fact != null);
+    : [review, kind, accountModeFact].filter((fact): fact is string => fact != null);
   return (
     <div
       data-testid="agent-provider"
@@ -281,7 +316,8 @@ export function ProviderRow({
       <div {...stylex.props(styles.row, surface.pressableLine)}>
         <button
           type="button"
-          onClick={() => onEdit(config)}
+          onClick={() => void handleEdit()}
+          aria-busy={opening || undefined}
           {...stylex.props(
             catalog.rowMain,
             compact ? styles.main : styles.mainList,
@@ -313,18 +349,14 @@ export function ProviderRow({
         </button>
         {hasUsageSummary ? (
           <div {...stylex.props(styles.usage, !compact && styles.usageList)}>
-            <ProviderUsageSummary
-              name={config.name}
-              windows={rateLimitWindows}
-              showResetForecast={showResetForecast}
-            />
+            <ProviderUsageSummary name={config.name} windows={rateLimitWindows} />
           </div>
         ) : null}
         <div {...stylex.props(styles.trailing)}>
           {envCount > 0 && !compact ? (
             <span>{t('settings.agent.provider.envCount', { count: envCount })}</span>
           ) : null}
-          {onRefresh || onDelete ? (
+          {(onRefresh && !review) || onDelete ? (
             <Menu.Root>
               <Menu.Trigger
                 render={
@@ -332,12 +364,12 @@ export function ProviderRow({
                     variant="ghost"
                     size="small"
                     icon
-                    disabled={refreshing}
+                    disabled={refreshing || opening}
                     aria-label={t('settings.agent.provider.manage', 'Manage {{name}}', {
                       name: config.name,
                     })}
                   >
-                    {refreshing ? (
+                    {refreshing || opening ? (
                       <Spinner size="small" />
                     ) : (
                       <MoreHorizontal {...stylex.props(catalog.icon)} />
@@ -346,7 +378,7 @@ export function ProviderRow({
                 }
               />
               <Menu.Content align="end" width="compact">
-                {onRefresh ? (
+                {onRefresh && !review ? (
                   <Menu.Item
                     icon={RefreshCw}
                     onClick={() => {
@@ -356,7 +388,7 @@ export function ProviderRow({
                     {t('agents.acpCapabilities.refreshModelsAndModes', 'Refresh models and modes')}
                   </Menu.Item>
                 ) : null}
-                {onRefresh && onDelete ? <Menu.Separator /> : null}
+                {onRefresh && !review && onDelete ? <Menu.Separator /> : null}
                 {onDelete ? (
                   <Menu.Item icon={Trash2} tone="destructive" onClick={() => setDeleteOpen(true)}>
                     {t('common.delete', 'Delete')}
@@ -379,11 +411,17 @@ export function ProviderRow({
               {t('agents.deleteConfigConfirm', 'Delete Configuration')}
             </AlertDialog.Title>
             <AlertDialog.Description>
-              {t('agents.deleteConfigConfirmDescription', {
-                name: config.name,
-                defaultValue:
-                  'Are you sure you want to delete "{{name}}"? This action cannot be undone.',
-              })}
+              {isolatedAccount
+                ? t('settings.agent.provider.deleteIsolatedDescription', {
+                    name: config.name,
+                    defaultValue:
+                      'Delete "{{name}}"? Its isolated account credentials on this machine will be cleared, while existing conversation history is kept.',
+                  })
+                : t('agents.deleteConfigConfirmDescription', {
+                    name: config.name,
+                    defaultValue:
+                      'Are you sure you want to delete "{{name}}"? This action cannot be undone.',
+                  })}
             </AlertDialog.Description>
           </AlertDialog.Header>
           <AlertDialog.Footer>

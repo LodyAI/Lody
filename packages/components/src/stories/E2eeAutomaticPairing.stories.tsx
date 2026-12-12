@@ -62,7 +62,7 @@ function Preview({
       id: 'synthetic-only',
       workspaceId: 'preview',
       workspaceName: 'Lody Design',
-      deviceName: 'Zixuan 的 iPhone',
+      deviceName: 'iPhone 16 Pro · iOS 26.1',
       requestId: 'synthetic-request',
       pairingString: mode === 'awaiting' ? null : SYNTHETIC_PAIRING,
       phase:
@@ -142,6 +142,7 @@ function Preview({
       const { pairingString: _approverNeverSeesIt, ...announced } = state;
       return {
         ...announced,
+        deviceName: verified ? 'iPhone 16 Pro · iOS 26.1' : 'Lody iOS',
         ...(verified
           ? {
               workspaces: severalWorkspaces
@@ -304,7 +305,7 @@ export const DeviceApprovalSeveralWorkspacesOnPhone: Story = {
 };
 /** A phone browser: confirm this is your own device, then request access. */
 export const PhoneBrowserConsent: Story = { args: { mode: 'awaiting', browser: true } };
-/** The console's Devices tab entry. */
+/** The add-device card of Settings > Encryption. */
 export const AddDeviceCard: Story = { args: { mode: 'addDevice', form: 'desktop' } };
 
 const themeStyles = stylex.create({

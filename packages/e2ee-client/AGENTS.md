@@ -111,9 +111,9 @@ and [platform rules](../platform/AGENTS.md) before changing these boundaries.
   after its own verified admission. An admitted or still-live join keeps refusing.
 - Automatic pairing approval signs only the ticked workspaces of a request the host
   verified under the entered 128-bit code; the relay never carries that code, and a
-  wrong code ends nothing. An approver-shown QR signs every listed
-  workspace without another confirmation; showing it as a request arrives is an
-  owner decision. Approvers publish only once every admitted workspace has its
+  wrong code ends nothing. Under an approver-shown code, scanning
+  only submits a request: it signs the ticked workspaces after an explicit click.
+  Approvers publish only once every admitted workspace has its
   invitation, so `omitted` coverage is exact. Offline account pairing stays
   `waiting` until all requested workspaces join (supporting multiple approvers);
   single-approver automatic pairing releases its underlying request once every

@@ -1,4 +1,7 @@
+import { mkdir } from 'node:fs/promises';
+import { join } from 'node:path';
 import { z } from 'zod';
+import { getLodyDataDir } from '@lody/shared/node/installation-profile';
 import { runCommandTextLegacy } from '@lody/shared/node/process';
 import { getLoginShellEnvLegacy } from '@/agent/login-shell-env';
 import { toShared } from '@/platform/process-options';
@@ -27,15 +30,18 @@ const createCommandRunner =
   (
     command: string,
     timeout: number,
-    prepareEnv?: (env: Record<string, string | undefined>) => Record<string, string | undefined>
+    prepareEnv?: (env: Record<string, string | undefined>) => Record<string, string | undefined>,
+    workingDirectory?: () => Promise<string>
   ): MemoryCommandRunner =>
   async (args) => {
     try {
+      const cwd = await workingDirectory?.();
       const inherited = { ...process.env, ...(await getLoginShellEnvLegacy()) };
       const result = await runCommandTextLegacy(
         {
           command,
           args,
+          ...(cwd ? { cwd } : {}),
           check: 'none',
           env: prepareEnv ? prepareEnv(inherited) : inherited,
           timeout,
@@ -75,4 +81,46 @@ export const runEvercli = createCommandRunner('evercli', 20_000, (env) =>
  */
 export const runNpm = createCommandRunner('npm', 10 * 60_000, (env) =>
   withEverMeNode(withoutInheritedPackageManagerConfig(env))
+);
+/**
+ * PowerContext's setup reads `.env` from its working directory and Kimi's
+ * doctor resolves its workspace from it, so both run in an empty directory
+ * Lody owns rather than wherever the daemon started. `--env-file` would not
+ * do: setup refuses it beside `--remove`.
+ */
+const powercontextDirectory = async () => {
+  const directory = join(getLodyDataDir(), 'powercontext');
+  await mkdir(directory, { recursive: true });
+  return directory;
+};
+/**
+ * The provider reads Typer's usage errors from stderr, and Rich colours the
+ * option names in them whenever FORCE_COLOR reaches it.
+ */
+const withPlainPowercontextOutput = (
+  env: Record<string, string | undefined>
+): Record<string, string | undefined> => {
+  const plain: Record<string, string | undefined> = {
+    ...withoutInheritedPackageManagerConfig(env),
+    NO_COLOR: '1',
+  };
+  delete plain.FORCE_COLOR;
+  return plain;
+};
+/**
+ * Doctor runs each host's own command, and OpenCode's check alone may wait 15s
+ * for the server it starts, so a five-host read gets more than EverCLI's budget.
+ */
+export const runPowercontext = createCommandRunner(
+  'powercontext',
+  60_000,
+  withPlainPowercontextOutput,
+  powercontextDirectory
+);
+/** Setup may fetch the plugin sources and build their runtimes before it answers. */
+export const runPowercontextSetup = createCommandRunner(
+  'powercontext',
+  10 * 60_000,
+  withPlainPowercontextOutput,
+  powercontextDirectory
 );

@@ -4,6 +4,7 @@ import { LoroRepo } from 'loro-repo';
 import { Flock } from '@loro-dev/flock-wasm';
 import {
   getSessionRoomId,
+  githubRemoteRepoRef,
   planPullRequestLifecycle,
   resolveSessionPullRequests,
   type MachineId,
@@ -73,6 +74,7 @@ describe('enumeratePrPollTargets', () => {
       {
         memberId: 'api',
         repoFullName: 'owner/api',
+        remoteRepo: { provider: 'github', baseUrl: 'https://github.com', repoPath: 'owner/api' },
         branch: 'feature/task',
         nativeCredentials: true,
       },
@@ -129,7 +131,11 @@ describe('enumeratePrPollTargets', () => {
     ]);
 
     expect(entry?.statusTargets).toHaveLength(1);
-    expect(entry?.discoveryTarget).toEqual({ repoFullName: 'owner/repo', branch: 'feat/x' });
+    expect(entry?.discoveryTarget).toEqual({
+      repoFullName: 'owner/repo',
+      remoteRepo: { provider: 'github', baseUrl: 'https://github.com', repoPath: 'owner/repo' },
+      branch: 'feat/x',
+    });
   });
 
   it('invalidates legacy checkpoints and folds child activity independently of enumeration order', () => {
@@ -184,7 +190,13 @@ it('keeps one terminal refresh until the compatibility status is projected', () 
   const meta = makeMeta({ pullRequests: [{ url, status: 'open' }], [write.field]: write.value });
   const [entry] = enumeratePrPollTargets([alive('s1', meta)]);
   expect(entry?.statusTargets).toEqual([
-    { url, repoFullName: 'owner/repo', prNumber: 42, status: 'merged' },
+    {
+      url,
+      repoFullName: 'owner/repo',
+      remoteRepo: { provider: 'github', baseUrl: 'https://github.com', repoPath: 'owner/repo' },
+      prNumber: 42,
+      status: 'merged',
+    },
   ]);
   const projected = { ...meta, pullRequests: [{ url, status: 'merged' as const }] };
   expect(computePrPollMetaSignature(projected)).not.toBe(computePrPollMetaSignature(meta));
@@ -228,42 +240,55 @@ describe('selectHighOwners', () => {
 describe('pr-poll-select', () => {
   const T0 = 1_720_000_000_000;
 
-  function target(overrides: Partial<SchedulableTarget> = {}): SchedulableTarget {
+  function discoveryTarget(overrides: {
+    ownerSessionId?: SessionId;
+    repoFullName?: string;
+    branch: string;
+    nativeCredentials?: boolean;
+  }): SchedulableTarget {
     const ownerSessionId = overrides.ownerSessionId ?? sid('s1');
     const repoFullName = overrides.repoFullName ?? 'owner/repo';
-    const kind = overrides.kind ?? 'status';
+    const remoteRepo = githubRemoteRepoRef(repoFullName);
     return {
-      key: prPollTargetKey(overrides.workspaceId ?? 'ws1', ownerSessionId, repoFullName, kind, 'q'),
-      kind,
+      key: prPollTargetKey(
+        'ws1',
+        ownerSessionId,
+        repoFullName,
+        'discovery',
+        overrides.branch,
+        remoteRepo
+      ),
+      kind: 'discovery',
       workspaceId: 'ws1',
       ownerSessionId,
       repoFullName,
+      remoteRepo,
       lane: 'low',
       desiredIntervalMs: 300_000,
       minIntervalMs: 60_000,
       lastSuccessAtMs: null,
       lastAttemptAtMs: null,
-      ...overrides,
+      discovery: {
+        repoFullName,
+        remoteRepo,
+        branch: overrides.branch,
+        ...(overrides.nativeCredentials ? { nativeCredentials: true } : {}),
+      },
     };
   }
 
   it('keeps native and managed queries for the same repository in separate batches', () => {
     const batches = planDueBatches(
       [
-        target({
-          discovery: { repoFullName: 'owner/repo', branch: 'local', nativeCredentials: true },
-        }),
-        target({
-          ownerSessionId: sid('managed'),
-          discovery: { repoFullName: 'owner/repo', branch: 'managed' },
-        }),
+        discoveryTarget({ branch: 'local', nativeCredentials: true }),
+        discoveryTarget({ ownerSessionId: sid('managed'), branch: 'managed' }),
       ],
       T0
     );
     expect(
       batches.map((batch) => [
         batch.nativeCredentials,
-        batch.targets.map((t) => t.discovery?.branch),
+        batch.targets.map((t) => (t.kind === 'discovery' ? t.discovery.branch : null)),
       ])
     ).toEqual([
       [true, ['local']],
@@ -275,6 +300,7 @@ describe('pr-poll-select', () => {
     const high = (repo: string, oldestDueAtMs: number): PrPollBatchPlan => ({
       workspaceId: 'ws1',
       repoFullName: repo,
+      remoteRepo: githubRemoteRepoRef(repo),
       lane: 'high',
       oldestDueAtMs,
       targets: [],
@@ -282,6 +308,7 @@ describe('pr-poll-select', () => {
     const low = (repo: string, oldestDueAtMs: number): PrPollBatchPlan => ({
       workspaceId: 'ws1',
       repoFullName: repo,
+      remoteRepo: githubRemoteRepoRef(repo),
       lane: 'low',
       oldestDueAtMs,
       targets: [],

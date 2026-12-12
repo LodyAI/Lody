@@ -56,6 +56,8 @@ type LodyIpcBridge = {
   invoke: (channel: string, ...args: unknown[]) => Promise<unknown>
   on: (channel: string, listener: (payload: unknown) => void) => () => void
   send: (channel: string, payload?: unknown) => void
+  acquireBridgePort?: (nonce: string) => void
+  subscribeBridgePortReissue?: () => () => void
 }
 
 declare global {

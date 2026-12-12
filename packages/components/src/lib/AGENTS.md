@@ -8,6 +8,7 @@ Rules bind callers too. [Background](../../../../.agents/docs/components-package
 - Retry immutable Roost input; absent receipts stay unknown. Direct browser Roost writes follow [conversation-view rules](conversation-view/AGENTS.md).
 - Remote Roost uses Streams exclusively. Refusal ends access and preserves encrypted replicas and pending writes.
 
+- A sign-out or account switch in any tab withholds this tab's session from every consumer, never the stored login. Store the account snapshot before its token. [Flow](../../../../.agents/docs/e2ee-workspace-bootstrap.md).
 - Markdown caches hold bounded raw ASTs per grammar; clone per use; skip streams.
 
 Organization queries require matching authenticated sessions.
@@ -141,5 +142,11 @@ shells supply `window.__LODY_CLIPBOARD__` (Android WebView denies the web API).
   `formatAgentRateLimitWindowLabel`, even when duration/utilization/reset match.
 - Before creating top-level or child sessions, call `filterAcpSessionConfigOptionValues()`
   so cached values outside the current selector schema are neither dispatched nor persisted.
+
+## Machine access and Cloud Machine permissions
+
+- `lib/machine-access.ts` owns Cloud Machine privilege resolution across four tiers: signed-in members in a verified plaintext workspace manage folders, default MCP, worktree scripts, workflows, connected resources, wake, schedules, and plaintext plugins on shared `svc_ws_<workspaceId>` Cloud Machines; admins/owners manage Cloud Machine compute (`sleep`, `updateSpec`, `remove`); personal daemon controls and share toggles remain owner-only; E2EE and `unverified` boot contexts fail closed.
+- Client guards are not security boundaries: Workspace Machine RPC does not authenticate caller user IDs, so Convex and the CLI daemon must enforce exact `svc_ws_<workspaceId>` matching (never `startsWith`) in sync with this module.
+- `visible-local-project-index.ts` passes `requireRegistered: true` (`updatedAt > 0 && sharedWithTeam === true`) for non-owner Cloud Machine visibility, separate from `updatedAt === 0` owner fallbacks.
 
 Attachment lifetime: [workspace ownership](../providers/AGENTS.md#attachment-transfer-ownership).

@@ -53,6 +53,25 @@ export function messageSubmitted(workspaceId: string, s: SessionIdentity) {
   const { workspace, session, project } = eventRefs(workspaceId, s);
   clientPluginEvents.publish('ui.message.submitted', { workspace, session, project });
 }
+
+/**
+ * Draft emptiness per Session. Keystrokes stay out of the plugin bus; only the two
+ * transitions that change what a listener would do are published.
+ */
+const draftHasTextBySession = new Map<string, boolean>();
+
+export function composerDraftChanged(
+  workspaceId: string,
+  s: SessionIdentity,
+  hasText: boolean
+): void {
+  const key = workspaceId + ':' + String(s.id);
+  if ((draftHasTextBySession.get(key) ?? false) === hasText) return;
+  if (hasText) draftHasTextBySession.set(key, true);
+  else draftHasTextBySession.delete(key);
+  const { workspace, session } = eventRefs(workspaceId, s);
+  clientPluginEvents.publish('ui.composer.draft', { workspace, session, hasText });
+}
 interface SeenTurn {
   source: SessionHistory;
   done: boolean;

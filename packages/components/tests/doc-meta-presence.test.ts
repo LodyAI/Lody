@@ -1,7 +1,9 @@
 import { createStore } from 'jotai';
 import { describe, expect, it } from 'vitest';
 import {
+  getLodyDesktopForegroundPresenceKey,
   getLodyMachinePresenceKey,
+  getLodySessionViewingPresenceKey,
   getLodySessionPresenceKey,
   LODY_PRESENCE_TTL_MS,
   getMachineRoomId,
@@ -35,10 +37,12 @@ import {
   lodyPresenceSyncStateAtom,
   MACHINE_RECENTLY_ONLINE_MS,
   machineOnlineStatusAtomFamily,
+  machinePresenceResourcesAtomFamily,
   onlineMachineIdsAtom,
   presumedOnlineMachineIdsAtom,
   realOnlineMachineIdsAtom,
   sessionLiveStatusAtomFamily,
+  sessionLiveStatusesAtom,
   setLodyPresenceNowMsAtom,
   setLodyPresenceStatesAtom,
   wakingCloudMachineIdsAtom,
@@ -159,6 +163,79 @@ describe('doc meta presence overlay', () => {
     store.set(setLodyPresenceNowMsAtom, now + LODY_PRESENCE_TTL_MS + 1);
 
     expect(store.get(sessionLiveStatusAtomFamily(sessionId))).toBeNull();
+  });
+});
+
+describe('workspace live session statuses', () => {
+  const machineId = 'statuses-machine' as MachineId;
+  const sessionId = 'statuses-session' as SessionId;
+  const instanceId = 'statuses-instance' as LodyPresenceInstanceId;
+  const snapshot = (
+    updatedAt: number,
+    status: { type: 'running' } | { type: 'requestPermission' }
+  ) => ({
+    [getLodyMachinePresenceKey(machineId, instanceId)]: {
+      kind: 'machine' as const,
+      machineId,
+      instanceId,
+      updatedAt,
+    },
+    [getLodySessionPresenceKey(sessionId, instanceId)]: {
+      kind: 'session' as const,
+      sessionId,
+      machineId,
+      instanceId,
+      status,
+      updatedAt,
+    },
+    [getLodySessionViewingPresenceKey('user-1', instanceId)]: {
+      kind: 'session-viewing' as const,
+      userId: 'user-1',
+      instanceId,
+      sessionId,
+      since: updatedAt,
+      updatedAt,
+    },
+  });
+
+  it('notifies subscribers only when a session status changes, not on heartbeats', () => {
+    const store = createStore();
+    const now = getServerNow();
+    store.set(setLodyPresenceStatesAtom, snapshot(now, { type: 'running' }));
+    const initial = store.get(sessionLiveStatusesAtom);
+    expect(initial.get(sessionId)).toEqual({ type: 'running' });
+
+    let rawNotifications = 0;
+    let statusNotifications = 0;
+    store.sub(lodyPresenceStatesAtom, () => rawNotifications++);
+    store.sub(sessionLiveStatusesAtom, () => statusNotifications++);
+
+    // Heartbeats, a viewer re-assert and a desktop-foreground entry: no status changes.
+    store.set(setLodyPresenceStatesAtom, snapshot(now + 1_000, { type: 'running' }));
+    store.set(setLodyPresenceStatesAtom, {
+      ...snapshot(now + 2_000, { type: 'running' }),
+      [getLodyDesktopForegroundPresenceKey('user-1', instanceId)]: {
+        kind: 'desktop-foreground',
+        userId: 'user-1',
+        instanceId,
+        updatedAt: now + 2_000,
+      },
+    });
+    store.set(setLodyPresenceNowMsAtom, now + 3_000);
+
+    expect(rawNotifications).toBe(2);
+    expect(statusNotifications).toBe(0);
+    expect(store.get(sessionLiveStatusesAtom)).toBe(initial);
+
+    store.set(setLodyPresenceStatesAtom, snapshot(now + 4_000, { type: 'requestPermission' }));
+    expect(statusNotifications).toBe(1);
+    expect(store.get(sessionLiveStatusesAtom).get(sessionId)).toEqual({
+      type: 'requestPermission',
+    });
+
+    store.set(setLodyPresenceNowMsAtom, now + 4_000 + LODY_PRESENCE_TTL_MS + 1);
+    expect(statusNotifications).toBe(2);
+    expect(store.get(sessionLiveStatusesAtom).has(sessionId)).toBe(false);
   });
 });
 
@@ -295,5 +372,75 @@ describe('cloud machine always-online union vs real presence separation', () => 
 
     expect(store.get(realOnlineMachineIdsAtom).has(cloudId)).toBe(true);
     expect(store.get(wakingCloudMachineIdsAtom).has(cloudId)).toBe(false);
+  });
+
+  it('selects per-machine presence resources stably and expires past TTL', () => {
+    const store = createStore();
+    const now = getServerNow();
+    const machineA = 'res-machine-a' as MachineId;
+    const machineB = 'res-machine-b' as MachineId;
+    const instanceA = 'res-inst-a' as LodyPresenceInstanceId;
+    const instanceB = 'res-inst-b' as LodyPresenceInstanceId;
+    const resourcesA = { cp: 340, cc: 14, mu: 184, mt: 360, df: 4120, dt: 10240 };
+
+    expect(store.get(machinePresenceResourcesAtomFamily(undefined))).toBeUndefined();
+    expect(store.get(machinePresenceResourcesAtomFamily(machineA))).toBeUndefined();
+
+    store.set(setLodyPresenceStatesAtom, {
+      [getLodyMachinePresenceKey(machineA, instanceA)]: {
+        kind: 'machine',
+        machineId: machineA,
+        instanceId: instanceA,
+        updatedAt: now,
+        r: resourcesA,
+      },
+    });
+
+    const firstA = store.get(machinePresenceResourcesAtomFamily(machineA));
+    expect(firstA).toEqual(resourcesA);
+    expect(store.get(machinePresenceResourcesAtomFamily(machineB))).toBeUndefined();
+
+    // Another machine updating or the same machine repeating identical metrics preserves identity.
+    store.set(setLodyPresenceStatesAtom, {
+      [getLodyMachinePresenceKey(machineA, instanceA)]: {
+        kind: 'machine',
+        machineId: machineA,
+        instanceId: instanceA,
+        updatedAt: now + 1000,
+        r: { ...resourcesA },
+      },
+      [getLodyMachinePresenceKey(machineB, instanceB)]: {
+        kind: 'machine',
+        machineId: machineB,
+        instanceId: instanceB,
+        updatedAt: now + 1000,
+        r: { cp: 100, cc: 8, mu: 80, mt: 160 },
+      },
+    });
+
+    expect(store.get(machinePresenceResourcesAtomFamily(machineA))).toBe(firstA);
+    expect(store.get(machinePresenceResourcesAtomFamily(machineB))).toEqual({
+      cp: 100,
+      cc: 8,
+      mu: 80,
+      mt: 160,
+    });
+
+    // Updating machine A's own telemetry emits the new values.
+    const nextA = { ...resourcesA, cp: 680 };
+    store.set(setLodyPresenceStatesAtom, {
+      [getLodyMachinePresenceKey(machineA, instanceA)]: {
+        kind: 'machine',
+        machineId: machineA,
+        instanceId: instanceA,
+        updatedAt: now + 2000,
+        r: nextA,
+      },
+    });
+    expect(store.get(machinePresenceResourcesAtomFamily(machineA))).toEqual(nextA);
+
+    // Advancing the clock past TTL clears stale resources.
+    store.set(setLodyPresenceNowMsAtom, now + 2000 + LODY_PRESENCE_TTL_MS + 1);
+    expect(store.get(machinePresenceResourcesAtomFamily(machineA))).toBeUndefined();
   });
 });

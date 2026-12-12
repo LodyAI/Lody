@@ -11,6 +11,8 @@ import { createPortal } from 'react-dom';
 import { Maximize, X, ZoomIn, ZoomOut } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { Button } from '@lody/ui/button';
+import { isDomNode } from '@lody/ui/dom-realm';
+import { useModalContainerElement } from '@lody/ui/popup-container';
 import * as stylex from '@stylexjs/stylex';
 import { cn } from '@/lib/utils';
 import { themeSpace } from '../../style/theme-scale.stylex';
@@ -233,10 +235,14 @@ export function computeAnchoredScrollCorrection({
 }
 
 /** Falls back to the window while the scroll surface is still unmeasured. */
-const measureViewport = (surface: HTMLElement | null) => ({
-  containerWidth: surface && surface.clientWidth > 0 ? surface.clientWidth : window.innerWidth,
-  containerHeight: surface && surface.clientHeight > 0 ? surface.clientHeight : window.innerHeight,
-});
+const measureViewport = (surface: HTMLElement | null) => {
+  const ownerWindow = surface?.ownerDocument?.defaultView ?? window;
+  return {
+    containerWidth: surface && surface.clientWidth > 0 ? surface.clientWidth : ownerWindow.innerWidth,
+    containerHeight:
+      surface && surface.clientHeight > 0 ? surface.clientHeight : ownerWindow.innerHeight,
+  };
+};
 
 /**
  * Opening zoom for a diagram of `natural*` size inside a `container*` viewport.
@@ -284,22 +290,30 @@ export function MermaidDiagramViewer({
   readonly selection: MermaidDiagramSelection | null;
   readonly onClose: () => void;
 }) {
+  const modalContainer = useModalContainerElement();
   if (!selection || typeof document === 'undefined') {
     return null;
   }
 
+  const portalTarget = modalContainer ?? document.body;
   return createPortal(
-    <OpenMermaidDiagramViewer selection={selection} onClose={onClose} />,
-    document.body
+    <OpenMermaidDiagramViewer
+      selection={selection}
+      onClose={onClose}
+      ownerDocument={portalTarget.ownerDocument}
+    />,
+    portalTarget
   );
 }
 
 function OpenMermaidDiagramViewer({
   selection,
   onClose,
+  ownerDocument,
 }: {
   readonly selection: MermaidDiagramSelection;
   readonly onClose: () => void;
+  readonly ownerDocument: Document;
 }) {
   const { t } = useTranslation();
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -393,7 +407,11 @@ function OpenMermaidDiagramViewer({
     surface.scrollTop += correction.top;
   }, [selection, zoom]);
 
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
   useEffect(() => {
+    const controller = new AbortController();
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key !== 'Escape') {
         return;
@@ -403,23 +421,21 @@ function OpenMermaidDiagramViewer({
       // listens on `document` too, and would otherwise close underneath it.
       event.stopImmediatePropagation();
       event.preventDefault();
-      onClose();
+      onCloseRef.current();
     };
-    document.addEventListener('keydown', handleKeyDown, true);
+    ownerDocument.addEventListener('keydown', handleKeyDown, {
+      capture: true,
+      signal: controller.signal,
+    });
+    // The conversation behind must not scroll under the viewer; a phone otherwise
+    // scrolls the page when a pan reaches the end of the diagram.
+    const previousOverflow = ownerDocument.body.style.overflow;
+    ownerDocument.body.style.overflow = 'hidden';
     return () => {
-      document.removeEventListener('keydown', handleKeyDown, true);
+      controller.abort();
+      ownerDocument.body.style.overflow = previousOverflow;
     };
-  }, [onClose]);
-
-  // The conversation behind must not scroll under the viewer; a phone otherwise
-  // scrolls the page when a pan reaches the end of the diagram.
-  useEffect(() => {
-    const previous = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
-    return () => {
-      document.body.style.overflow = previous;
-    };
-  }, []);
+  }, [ownerDocument]);
 
   useEffect(() => {
     closeRef.current?.focus();
@@ -440,7 +456,7 @@ function OpenMermaidDiagramViewer({
         return;
       }
       const target = event.target;
-      if (target instanceof Node && hostRef.current?.contains(target)) {
+      if (isDomNode(target) && hostRef.current?.contains(target)) {
         return;
       }
       if (panned) {
@@ -495,7 +511,7 @@ function OpenMermaidDiagramViewer({
   const handlePointerDown = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
     const surface = scrollRef.current;
     const target = event.target;
-    const onDiagram = target instanceof Node && Boolean(hostRef.current?.contains(target));
+    const onDiagram = isDomNode(target) && Boolean(hostRef.current?.contains(target));
 
     if (event.pointerType === 'touch') {
       if (touchPointsRef.current.size === 0) {

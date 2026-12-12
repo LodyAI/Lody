@@ -160,13 +160,14 @@ jobs:
           set -euo pipefail
           xvfb-run -a node .github/scripts/cloud-electron-smoke.mjs
 
-  mobile-smoke-web:
-    name: Mobile smoke web bundle
+  mobile-ios-check:
+    name: Native iOS checks
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 25
     env:
       NODE_VERSION: '22.23.4'
       COREPACK_ENABLE_DOWNLOAD_PROMPT: '0'
+      LODY_LORO_STREAMS_WS_ENABLED: '1'
     steps:
       - name: Checkout LodyAI/Lody
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -176,131 +177,35 @@ jobs:
           submodules: recursive
 
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          package_json_file: apps/mobile/ios/package.json
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: pnpm
+          cache-dependency-path: apps/mobile/ios/pnpm-lock.yaml
 
-      - name: Install mobile dependencies
-        env:
-          LODY_SKIP_ELECTRON_POSTINSTALL: '1'
-        run: corepack pnpm --filter '{./apps/mobile-capacitor}...' --fail-if-no-match install --frozen-lockfile --prefer-offline
+      - name: Install native iOS dependencies
+        working-directory: apps/mobile/ios
+        run: corepack pnpm install --frozen-lockfile
 
-      - name: Build placeholder mobile smoke web bundle
-        shell: bash
+      - name: Run native iOS checks, tests, and bundle
+        working-directory: apps/mobile/ios
         run: |
           set -euo pipefail
-          corepack pnpm --filter @lody/mobile-capacitor run build:smoke:web
-          tar -czf "${RUNNER_TEMP}/mobile-smoke-web.tar.gz" -C apps/mobile-capacitor/dist .
+          corepack pnpm check
+          corepack pnpm test
+          corepack pnpm bundle
 
-      - name: Upload mobile smoke web bundle
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: release-gate-mobile-smoke-web-${{ github.run_id }}
-          path: ${{ runner.temp }}/mobile-smoke-web.tar.gz
-          overwrite: true
-          compression-level: 0
-          if-no-files-found: error
-          retention-days: 1
-
-  mobile-ios-smoke:
-    name: Mobile iOS Simulator startup smoke
-    needs:
-      - mobile-smoke-web
-    runs-on: xcode-27
-    timeout-minutes: 60
-    env:
-      DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
-      NODE_VERSION: '22.23.4'
-      COREPACK_ENABLE_DOWNLOAD_PROMPT: '0'
-    steps:
-      - name: Checkout LodyAI/Lody
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          ref: ${{ inputs.source-sha }}
-          persist-credentials: false
-          submodules: recursive
-
-      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
-
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-          cache: pnpm
-
-      - name: Install mobile dependencies
-        env:
-          LODY_SKIP_ELECTRON_POSTINSTALL: '1'
-        run: corepack pnpm --filter '{./apps/mobile-capacitor}...' --fail-if-no-match install --frozen-lockfile --prefer-offline
-
-      - name: Download prebuilt mobile smoke web bundle
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: release-gate-mobile-smoke-web-${{ github.run_id }}
-          path: ${{ runner.temp }}/mobile-smoke-web
-
-      - name: Extract prebuilt mobile smoke web bundle
-        shell: bash
-        run: |
-          set -euo pipefail
-          rm -rf apps/mobile-capacitor/dist
-          mkdir -p apps/mobile-capacitor/dist
-          tar -xzf "${RUNNER_TEMP}/mobile-smoke-web/mobile-smoke-web.tar.gz" -C apps/mobile-capacitor/dist
-
-      - name: Ensure CocoaPods
-        shell: bash
-        run: |
-          set -euo pipefail
-          command -v pod >/dev/null 2>&1 || brew install cocoapods
-
-      - name: Cache CocoaPods
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: |
-            ~/Library/Caches/CocoaPods
-            ~/.cocoapods/repos/trunk
-          key: ${{ runner.os }}-cocoapods-${{ hashFiles('apps/mobile-capacitor/ios/App/Podfile.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cocoapods-
-
-      - name: Cache iOS Simulator DerivedData
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: ${{ runner.temp }}/ios-smoke-derived-data
-          key: ${{ runner.os }}-ios-smoke-dd-xcode27.1-${{ hashFiles('apps/mobile-capacitor/ios/App/Podfile.lock') }}-${{ hashFiles('apps/mobile-capacitor/ios/App/App.xcodeproj/project.pbxproj', 'apps/mobile-capacitor/ios/App/App/**/*.swift') }}
-          restore-keys: |
-            ${{ runner.os }}-ios-smoke-dd-xcode27.1-${{ hashFiles('apps/mobile-capacitor/ios/App/Podfile.lock') }}-
-            ${{ runner.os }}-ios-smoke-dd-xcode27.1-
-
-      - name: Run iOS Simulator startup smoke test
-        shell: bash
-        run: |
-          set -euo pipefail
-          corepack pnpm --filter @lody/mobile-capacitor run test:smoke:ios -- \
-            --skip-build \
-            --derived-data "${RUNNER_TEMP}/ios-smoke-derived-data" \
-            --timeout 120000 \
-            --artifact-dir "${RUNNER_TEMP}/ios-simulator-smoke"
-
-      - name: Upload iOS Simulator smoke diagnostics on failure
-        if: failure()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: release-gate-ios-smoke-diagnostics-${{ github.run_id }}
-          path: ${{ runner.temp }}/ios-simulator-smoke
-          if-no-files-found: ignore
-
-  mobile-android-smoke:
-    name: Mobile Android Emulator startup smoke
-    needs:
-      - mobile-smoke-web
-    if: inputs.target-environment != 'cloud-nightly'
+  mobile-android-check:
+    name: Native Android checks
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 30
     env:
       NODE_VERSION: '22.23.4'
       COREPACK_ENABLE_DOWNLOAD_PROMPT: '0'
+      LODY_LORO_STREAMS_WS_ENABLED: '1'
     steps:
       - name: Checkout LodyAI/Lody
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -309,12 +214,11 @@ jobs:
           persist-credentials: false
           submodules: recursive
 
-      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
-
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: ${{ env.NODE_VERSION }}
-          cache: pnpm
+          cache: npm
+          cache-dependency-path: apps/mobile/android/runtime/package-lock.json
 
       - name: Setup Android SDK
         uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3
@@ -328,64 +232,58 @@ jobs:
           java-version: '21'
           cache: gradle
           cache-dependency-path: |
-            apps/mobile-capacitor/android/**/*.gradle*
-            apps/mobile-capacitor/android/gradle/wrapper/gradle-wrapper.properties
+            apps/mobile/android/**/*.gradle*
+            apps/mobile/android/gradle/libs.versions.toml
+            apps/mobile/android/gradle/wrapper/gradle-wrapper.properties
 
-      - name: Install mobile dependencies
-        env:
-          LODY_SKIP_ELECTRON_POSTINSTALL: '1'
-        run: corepack pnpm --filter '{./apps/mobile-capacitor}...' --fail-if-no-match install --frozen-lockfile --prefer-offline
-
-      - name: Download prebuilt mobile smoke web bundle
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - name: Cache Robolectric runtime SDKs
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
-          name: release-gate-mobile-smoke-web-${{ github.run_id }}
-          path: ${{ runner.temp }}/mobile-smoke-web
+          path: ~/.m2/repository/org/robolectric
+          key: robolectric-m2-${{ runner.os }}-${{ hashFiles('apps/mobile/android/gradle/libs.versions.toml') }}
+          restore-keys: |
+            robolectric-m2-${{ runner.os }}-
 
-      - name: Extract prebuilt mobile smoke web bundle
+      - name: Pre-fetch Robolectric SDK with retry on cache miss
         shell: bash
         run: |
           set -euo pipefail
-          rm -rf apps/mobile-capacitor/dist
-          mkdir -p apps/mobile-capacitor/dist
-          tar -xzf "${RUNNER_TEMP}/mobile-smoke-web/mobile-smoke-web.tar.gz" -C apps/mobile-capacitor/dist
-
-      - name: Prepare Android Emulator AVD
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [[ -e /dev/kvm ]]; then
-            sudo chmod 666 /dev/kvm
+          if ! grep -q 'module = "org.robolectric:robolectric", version = "4.15.1"' apps/mobile/android/gradle/libs.versions.toml; then
+            exit 0
           fi
-          yes | sdkmanager --licenses >/dev/null || true
-          sdkmanager "platform-tools" "emulator" "system-images;android-35;google_apis;x86_64"
-          emulator="$ANDROID_HOME/emulator/emulator"
-          "$emulator" -accel-check
-          export ANDROID_AVD_HOME="$RUNNER_TEMP/lody-android-avds"
-          mkdir -p "$ANDROID_AVD_HOME"
-          avdmanager create avd --force --name lody-smoke --device pixel_6 \
-            --path "$ANDROID_AVD_HOME/lody-smoke.avd" \
-            --package "system-images;android-35;google_apis;x86_64"
-          test -f "$ANDROID_AVD_HOME/lody-smoke.ini"
-          "$emulator" -list-avds | grep -Fx lody-smoke
-          echo "ANDROID_AVD_HOME=$ANDROID_AVD_HOME" >> "$GITHUB_ENV"
+          ver="14-robolectric-10818077-i7"
+          dest="${HOME}/.m2/repository/org/robolectric/android-all-instrumented/${ver}"
+          base="https://repo1.maven.org/maven2/org/robolectric/android-all-instrumented/${ver}"
+          if [[ -f "${dest}/android-all-instrumented-${ver}.jar" && -f "${dest}/android-all-instrumented-${ver}.pom" ]]; then
+            echo "Robolectric SDK ${ver} present in cache."
+            exit 0
+          fi
+          staging="$(mktemp -d)"
+          trap 'rm -rf "${staging}"' EXIT
+          for ext in pom pom.sha512 jar jar.sha512; do
+            file="android-all-instrumented-${ver}.${ext}"
+            curl --fail --silent --show-error --location \
+              --retry 5 --retry-delay 5 --retry-all-errors \
+              --connect-timeout 20 --max-time 180 \
+              "${base}/${file}" -o "${staging}/${file}"
+          done
+          for ext in pom jar; do
+            file="android-all-instrumented-${ver}.${ext}"
+            echo "$(cat "${staging}/${file}.sha512")  ${staging}/${file}" | sha512sum -c -
+          done
+          mkdir -p "${dest}"
+          mv "${staging}"/* "${dest}/"
 
-      - name: Run Android Emulator startup smoke test
-        shell: bash
+      - name: Install and test native Android runtime
+        working-directory: apps/mobile/android/runtime
         run: |
           set -euo pipefail
-          corepack pnpm --filter @lody/mobile-capacitor run test:smoke:android -- \
-            --skip-build \
-            --avd lody-smoke \
-            --artifact-dir "${RUNNER_TEMP}/android-emulator-smoke"
+          npm ci
+          npm test
 
-      - name: Upload Android Emulator smoke diagnostics on failure
-        if: failure()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: release-gate-android-smoke-diagnostics-${{ github.run_id }}
-          path: ${{ runner.temp }}/android-emulator-smoke
-          if-no-files-found: ignore
+      - name: Run native Android unit tests and lint
+        working-directory: apps/mobile/android
+        run: ./gradlew --no-daemon :app:testDebugUnitTest :app:lintDebug
 
   selfhost-tonbo-gate:
     name: Self-host E2EE & Cloud E2E (Tonbo)

@@ -4,7 +4,16 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Effect } from 'effect';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { ACP_CAPABILITY_CACHE_VERSION } from '@lody/shared';
+import { Flock } from '@loro-dev/flock-wasm';
+import {
+  ACP_CAPABILITY_CACHE_VERSION,
+  writeAgentConfigToFlock,
+  getAgentConfigRoomId,
+  type AgentConfigId,
+  type MachineFlockWritableFlock,
+  type MachineId,
+} from '@lody/shared';
+import { MachineAgentStore } from '../src/lib/machine-agent-store';
 import { getAcpCapabilitySourceVersion } from '../src/agent/setting';
 import { LoroDocumentManager } from '../src/lib/loro/doc';
 import * as encryptedWorkspace from '../src/lib/e2ee/workspace-legacy';
@@ -155,6 +164,7 @@ describe('Lody.registerAgent', () => {
     const hasAgentConfig = vi.fn(async () => false);
     const createAgentConfig = vi.fn(async () => 'agent-config-id');
     const documentManager = {
+      getMachineAgentStore: () => undefined,
       hasCompletedInitialMetaSync: vi.fn(() => false),
       onMetaRoomSynced: vi.fn(() => () => {}),
       onStreamsOnline: vi.fn(() => () => {}),
@@ -208,6 +218,7 @@ describe('Lody.registerAgent', () => {
   it('skips deferred builtin registration when initial meta sync never completes', async () => {
     const createAgentConfig = vi.fn(async () => 'agent-config-id');
     const documentManager = {
+      getMachineAgentStore: () => undefined,
       hasCompletedInitialMetaSync: vi.fn(() => false),
       onMetaRoomSynced: vi.fn(() => () => {}),
       onStreamsOnline: vi.fn(() => () => {}),
@@ -257,6 +268,7 @@ describe('Lody.registerAgent', () => {
     const hasAgentConfig = vi.fn(async () => false);
     const createAgentConfig = vi.fn(async () => 'agent-config-id');
     const documentManager = {
+      getMachineAgentStore: () => undefined,
       hasCompletedInitialMetaSync: vi.fn(() => true),
       waitForInitialMetaSync: vi.fn(async () => true),
       syncMachineFlockDoc,
@@ -325,6 +337,7 @@ describe('Lody.registerAgent', () => {
     const rows = new Set<string>();
     let fail = true;
     const documentManager = {
+      getMachineAgentStore: () => undefined,
       hasCompletedInitialMetaSync: () => true,
       syncMachineFlockDoc: async () => true,
       getBuiltinAgentOptOuts: async () => new Set(),
@@ -375,6 +388,7 @@ describe('Lody.registerAgent', () => {
       fetchedAt: 0,
     }));
     const documentManager = {
+      getMachineAgentStore: () => undefined,
       hasCompletedInitialMetaSync: vi.fn(() => true),
       waitForInitialMetaSync: vi.fn(async () => true),
       syncMachineFlockDoc: vi.fn(async () => true),
@@ -441,6 +455,7 @@ describe('Lody.registerAgent', () => {
       const existing = { id: 'existing', cliType, agentType, machineId, name: 'My provider' };
       const rows = [{ ...existing }];
       const documentManager = {
+        getMachineAgentStore: () => undefined,
         hasCompletedInitialMetaSync: () => true,
         syncMachineFlockDoc: async () => true,
         getBuiltinAgentOptOuts: async () => new Set(),
@@ -501,6 +516,7 @@ describe('Lody.registerAgent', () => {
     const hasAgentConfig = vi.fn(async () => false);
     const createAgentConfig = vi.fn(async () => 'agent-config-id');
     const documentManager = {
+      getMachineAgentStore: () => undefined,
       hasCompletedInitialMetaSync: vi.fn(() => true),
       waitForInitialMetaSync: vi.fn(async () => true),
       syncMachineFlockDoc: vi.fn(async () => true),
@@ -541,12 +557,132 @@ describe('Lody.registerAgent', () => {
 });
 
 describe('Lody workspace cloud-port composition', () => {
+  let dataDirectory: string;
+  beforeEach(() => {
+    dataDirectory = mkdtempSync(join(tmpdir(), 'lody-composition-data-'));
+    vi.stubEnv('LODY_DATA_DIR', dataDirectory);
+  });
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    rmSync(dataDirectory, { recursive: true, force: true });
+  });
+
+  it('takes over its Agents at startup when there is no cloud to synchronize with', async () => {
+    const shared = new Flock() as unknown as MachineFlockWritableFlock;
+    const id = 'saved-earlier' as AgentConfigId;
+    writeAgentConfigToFlock(shared, {
+      id,
+      machineId: 'm' as MachineId,
+      name: 'Saved earlier',
+      description: undefined,
+      cliType: 'custom',
+      agentType: 'custom-earlier',
+      customAcp: { command: 'earlier-agent' },
+      env: { API_KEY: 'synthetic-key' },
+    });
+    const manager = Object.assign(Object.create(LoroDocumentManager.prototype), {
+      workspaceId: 'workspace',
+      logger: createSilentLogger(),
+      repo: {
+        openFlockDoc: async () => ({ flock: shared }),
+        getMeta: () => ({ scan: async () => [] }),
+        flush: async () => {},
+      },
+      markMachineFlockDocDirty: () => {},
+    }) as LoroDocumentManager;
+    const docs = vi.spyOn(LoroDocumentManager, 'create').mockResolvedValue(manager);
+    try {
+      const { Lody } = await import('../src/lib/lody');
+      await Lody.create({
+        logger: createSilentLogger(),
+        workspaceId: 'workspace',
+        userId: 'user-1',
+        machineId: 'm',
+        machineName: 'Machine',
+        token: 'test',
+        memoryPressure: {} as never,
+        machineLifecycleCapability: {
+          launchMode: 'foreground',
+          canRemoteRestart: false,
+          canRemoteUpgrade: false,
+          reason: 'not_daemon',
+        },
+        cloudPort: createTestCloudPort(),
+      });
+      expect(manager.getMachineAgentStore()?.control({ action: 'list' })).toMatchObject({
+        ok: true,
+        configs: [{ id, customAcp: { command: 'earlier-agent' } }],
+      });
+      expect(JSON.stringify([...shared.scan()])).not.toContain('synthetic-key');
+    } finally {
+      docs.mockRestore();
+    }
+  });
+
+  it('finishes removing imported Agent records after an interrupted start', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'lody-imported-records-'));
+    const shared = new Flock() as unknown as MachineFlockWritableFlock;
+    const record = (id: string, machineId: string) =>
+      [
+        getAgentConfigRoomId(id as AgentConfigId),
+        { id, machineId, name: id, cliType: 'builtin', agentType: 'codex', env: { KEY: 'x' } },
+      ] as const;
+    const records = new Map<string, unknown>([record('own', 'machine-1'), record('other', 'm-2')]);
+    const manager = Object.assign(Object.create(LoroDocumentManager.prototype), {
+      workspaceId: 'workspace-1',
+      logger: createSilentLogger(),
+      repo: {
+        openFlockDoc: async () => ({ flock: shared }),
+        getMeta: () => ({
+          scan: async () => [...records.keys()].map((id) => ({ key: ['m', id] })),
+        }),
+        getDocMeta: async (id: string) => (records.has(id) ? { meta: records.get(id) } : undefined),
+        deleteDoc: async (id: string) => void records.delete(id),
+        flush: async () => {},
+      },
+      hasCompletedInitialMetaSync: () => true,
+      onMetaRoomSynced: () => () => {},
+      onStreamsOnline: () => () => {},
+      syncMachineFlockDoc: async () => true,
+      markMachineFlockDocDirty: () => {},
+    }) as LoroDocumentManager;
+    const store = new MachineAgentStore({
+      file: join(directory, 'agents.json'),
+      machineId: 'machine-1' as MachineId,
+      now: () => 1,
+    });
+    store.completeMigration(shared, { localAgentTypes: [], legacyConfigs: [] });
+    manager.attachMachineAgentStore(store);
+    try {
+      const { Lody } = await import('../src/lib/lody');
+      const lody = new Lody(
+        {
+          logger: createSilentLogger(),
+          workspaceId: 'workspace-1',
+          token: 'token',
+          userId: 'user-1',
+          machineId: 'machine-1',
+          machineName: 'machine-name',
+        },
+        manager
+      );
+      await lody.registerAgent([]);
+      await vi.waitFor(() =>
+        expect([...records.keys()]).toEqual([getAgentConfigRoomId('other' as AgentConfigId)])
+      );
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
   it('keeps ordinary catalog reads available when the encrypted plugin host cannot start', async () => {
     const directory = mkdtempSync(join(tmpdir(), 'lody-plugin-start-failure-'));
     const manager = {
       pluginWorkflows: LoroDocumentManager.prototype.pluginWorkflows,
       workflowProviders: LoroDocumentManager.prototype.workflowProviders,
       ensureMachineFlockDocJoined: () => {},
+      attachMachineAgentStore: () => {},
+      getMachineAgentStore: () => undefined,
     } as unknown as LoroDocumentManager;
     const docs = vi.spyOn(LoroDocumentManager, 'create').mockResolvedValue(manager);
     const repositoryDirectory = join(directory, 'blocked');
@@ -600,6 +736,8 @@ describe('Lody workspace cloud-port composition', () => {
     const docs = vi.spyOn(LoroDocumentManager, 'create').mockResolvedValue({
       sessions: new Map(),
       ensureMachineFlockDocJoined: () => {},
+      attachMachineAgentStore: () => {},
+      getMachineAgentStore: () => undefined,
     } as unknown as LoroDocumentManager);
     let repositoryDirectory = join(directory, 'identity-a', 'genesis-a', 'device-a');
     const native = vi.spyOn(encryptedWorkspace, 'openCliE2eeWorkspaceLegacy').mockImplementation(
@@ -666,9 +804,14 @@ describe('Lody workspace cloud-port composition', () => {
               },
               { machineOwner: true, userId: id }
             );
-          expect(await catalog()).toMatchObject({
-            installations: [{ manifest: { id: 'test-extension' }, enabled: index !== 1 }],
-          });
+          const catalogInstallations = (
+            (await catalog()) as {
+              installations: { manifest: { id: string }; enabled: boolean }[];
+            }
+          ).installations;
+          expect(
+            catalogInstallations.find((entry) => entry.manifest.id === 'test-extension')
+          ).toMatchObject({ enabled: index !== 1 });
           if (index === 2) {
             controller.abort();
             await expect(catalog()).rejects.toThrow('unavailable');
@@ -706,12 +849,11 @@ describe('Lody workspace cloud-port composition', () => {
           if (contentMode !== 'e2ee') throw new Error('ordinary workspace opened E2EE custody');
           return { close: async () => {}, repositoryDirectory: directory } as never;
         });
-      const documents = vi
-        .spyOn(LoroDocumentManager, 'create')
-        .mockResolvedValue({
-          sessions: new Map(),
-          enableRoostCloudHistory: vi.fn(),
-        } as unknown as LoroDocumentManager);
+      const documents = vi.spyOn(LoroDocumentManager, 'create').mockResolvedValue({
+        sessions: new Map(),
+        enableRoostCloudHistory: vi.fn(),
+        attachMachineAgentStore: () => {},
+      } as unknown as LoroDocumentManager);
       try {
         const { Lody } = await import('../src/lib/lody');
         const lody = await Lody.create({
@@ -749,6 +891,7 @@ describe('Lody workspace cloud-port composition', () => {
           ).toEqual({ state: 'denied' });
         } else {
           expect(gate).toBeUndefined();
+          expect(readdirSync(dataDirectory)).toContain('agent-configs');
           expect(readdirSync(directory)).toEqual([]);
         }
 

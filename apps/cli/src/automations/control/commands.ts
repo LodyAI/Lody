@@ -5,7 +5,7 @@ import {
   LODY_MAX_CHAIN_DEPTH,
   normalizeSessionTurnInputConfig,
   type MachineId,
-  type AnyRpcSecretPublicKey,
+  type RpcSecretPublicKeyV2,
   type SessionId,
   type SessionMeta,
 } from '@lody/shared';
@@ -359,7 +359,7 @@ export function createAutomationController(deps: AutomationControlDeps) {
       requesterUserId: string;
       operation: RemoteAutomationOperation;
       proof: RemoteAutomationProof;
-      responseKey: AnyRpcSecretPublicKey;
+      responseKey: RpcSecretPublicKeyV2;
     }) =>
       deps.ownedCall(async () => {
         const verify = deps.verifyRemoteControl;

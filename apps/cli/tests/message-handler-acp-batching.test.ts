@@ -2,6 +2,7 @@ import { getContextWindowUsageData } from '../../../packages/components/src/lib/
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import crypto from 'crypto';
 import { RequestError } from '@agentclientprotocol/sdk';
+import * as v2 from '@agentclientprotocol/sdk/experimental/v2/unstable';
 import { LoroRepo } from 'loro-repo';
 import { getSessionRoomId, type ACPSessionId, type MachineId } from '@lody/shared';
 
@@ -15,7 +16,7 @@ import type {
   WorkspaceId,
 } from '@lody/shared';
 
-import type { SessionUsageUpdate } from 'acp-extension-core';
+import { LODY_EXTENSION_METHODS, type SessionUsageUpdate } from 'acp-extension-core';
 import type { TurnOutcomeFact } from '@lody/shared/notifications';
 import { MessageHandler } from '../src/lib/message-handler';
 import { SessionDocument } from '../src/lib/loro/doc';
@@ -908,6 +909,160 @@ describe('MessageHandler ACP batching', () => {
       }
     }
   );
+
+  it('keeps first ACP v2 turn open across _lody/session/activity_update idle before output and attributes final reply to turn 1', async () => {
+    vi.useRealTimers();
+    const h = await createRecoveryHarness();
+    const clientToAgent = new TransformStream<v2.AnyMessage, v2.AnyMessage>();
+    const agentToClient = new TransformStream<v2.AnyMessage, v2.AnyMessage>();
+    const clientStream = {
+      readable: agentToClient.readable,
+      writable: clientToAgent.writable,
+    };
+    const agentStream = {
+      readable: clientToAgent.readable,
+      writable: agentToClient.writable,
+    };
+    const promptAccepted = Promise.withResolvers<void>();
+    let extActivityProcessed = Promise.withResolvers<void>();
+
+    const fakeV2Agent = v2
+      .agent({ name: 'kao-v2-fake', version: '1.0.0' })
+      .onRequest(v2.methods.agent.initialize, async () => ({
+        protocolVersion: 2,
+        info: { name: 'kao-v2-fake', version: '1.0.0' },
+        capabilities: {
+          session: {},
+          _meta: {
+            'ai.lody/session_activity': { version: 1 },
+            lody: { sessionActivity: { version: 1 } },
+          },
+        },
+      }))
+      .onRequest(v2.methods.agent.session.new, async () => ({ sessionId: 'acp-v2-1' }))
+      .onRequest(v2.methods.agent.session.prompt, async () => {
+        promptAccepted.resolve();
+        return { messageId: 'u-v2-1' };
+      })
+      .onNotification(v2.methods.agent.session.cancel, async () => {});
+
+    const agentConn = fakeV2Agent.connect(agentStream);
+    const realAgentClient = new AgentClient({
+      sessionId: h.sessionId,
+      logger: createSilentLogger(),
+      terminalManager: {} as never,
+      agentConfig: { cliType: 'builtin', agentType: 'codex' },
+      onUpdateMessage: (update) => {
+        h.manager.emit('onACPUpdateMessage', h.sessionId, update);
+      },
+      onNativeWorkChanged: (work) => {
+        h.manager.emit('onNativeWorkChanged', h.sessionId, work);
+      },
+      onRequestPermission: async () => ({ outcome: { outcome: 'cancelled' } }),
+    });
+    const originalExtNotification = realAgentClient.extNotification?.bind(realAgentClient);
+    realAgentClient.extNotification = async (method, params) => {
+      await originalExtNotification?.(method, params);
+      if (method === LODY_EXTENSION_METHODS.sessionActivityUpdate) {
+        extActivityProcessed.resolve();
+      }
+    };
+
+    try {
+      await realAgentClient.startSession(
+        clientStream as unknown as Parameters<AgentClient['startSession']>[0],
+        '/tmp'
+      );
+      h.originalSession.agentClient = realAgentClient;
+      h.originalSession.acpSessionId = 'acp-v2-1' as ACPSessionId;
+      h.originalSession.hasLiveAgentProcess = () => true;
+
+      let turn1Settled = false;
+      const running = h.service.continueSession(h.message).finally(() => {
+        turn1Settled = true;
+      });
+      await promptAccepted.promise;
+
+      await (
+        agentConn.client.notify as (
+          method: string,
+          params: Record<string, unknown>
+        ) => Promise<void>
+      )(LODY_EXTENSION_METHODS.sessionActivityUpdate, {
+        version: 1,
+        sessionId: 'acp-v2-1',
+        state: 'idle',
+        backgroundTaskCount: 0,
+      });
+      await extActivityProcessed.promise;
+      await Promise.resolve();
+      await Promise.resolve();
+
+      expect(realAgentClient.getSessionRuntime().getActivitySnapshotSync()).toEqual({
+        state: 'idle',
+        background: [],
+      });
+      expect(h.handler.getNativeWork(h.sessionId)).toBeNull();
+      expect(turn1Settled).toBe(false);
+      expect(h.service.getExecutionSnapshot(h.sessionId).hasActiveTurn).toBe(true);
+      expect(h.outcomes).toEqual([]);
+
+      extActivityProcessed = Promise.withResolvers<void>();
+      await (
+        agentConn.client.notify as (
+          method: string,
+          params: Record<string, unknown>
+        ) => Promise<void>
+      )(LODY_EXTENSION_METHODS.sessionActivityUpdate, {
+        version: 1,
+        sessionId: 'acp-v2-1',
+        state: 'idle',
+        backgroundTaskCount: 1,
+      });
+      await extActivityProcessed.promise;
+      await Promise.resolve();
+      await Promise.resolve();
+
+      expect(h.handler.getNativeWork(h.sessionId)).toBe('background');
+      expect(turn1Settled).toBe(false);
+      expect(h.service.getExecutionSnapshot(h.sessionId).hasActiveTurn).toBe(true);
+
+      await agentConn.client.notify(v2.methods.client.session.update, {
+        sessionId: 'acp-v2-1',
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          messageId: 'a-v2-1',
+          content: { type: 'text', text: 'First turn final report' },
+        },
+      });
+      await agentConn.client.notify(v2.methods.client.session.update, {
+        sessionId: 'acp-v2-1',
+        update: { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' },
+      });
+
+      await running;
+      await h.service.drainInboxExecutions();
+
+      expect(h.handler.getNativeWork(h.sessionId)).toBeNull();
+
+      const history = await h.doc.sessionData.history.readAll();
+      expect(history.find((entry) => entry.id === h.message.userTurnId)?.status).toBe('handled');
+      expect(readItems(history.find((entry) => entry.id === h.turnId))).toContainEqual(
+        expect.objectContaining({ type: 'text', text: 'First turn final report' })
+      );
+      expect(
+        history
+          .flatMap(readItems)
+          .some((item) => item.type === 'system_notice' && item.meta?.reason === 'agent_no_output')
+      ).toBe(false);
+      expect(h.outcomes.map((fact) => fact.outcome)).toEqual([{ kind: 'succeeded' }]);
+      expect(h.service.getExecutionSnapshot(h.sessionId).hasActiveTurn).toBe(false);
+    } finally {
+      await realAgentClient.shutdownRuntime();
+      agentConn.close();
+      await h.close();
+    }
+  });
 
   it.each<{ name: string; updates: AcpSessionNotification['update'][]; visible: boolean }>([
     { name: 'no events', updates: [], visible: false },
@@ -3231,9 +3386,9 @@ describe('MessageHandler ACP batching', () => {
       });
 
       reportsActivity = true;
-      nativeWork = 'background';
+      nativeWork = 'running';
       for (const listener of listeners.get('onNativeWorkChanged') ?? []) {
-        listener(sessionId, 'background');
+        listener(sessionId, 'running');
       }
       expect(woken).toEqual([]);
       expect(await authority.settled(sessionId, 'u-1')).toEqual({
@@ -3241,11 +3396,20 @@ describe('MessageHandler ACP batching', () => {
         reason: 'native_work_active',
       });
 
+      nativeWork = 'background';
+      for (const listener of listeners.get('onNativeWorkChanged') ?? []) {
+        listener(sessionId, 'background');
+      }
+      expect(woken).toEqual([sessionId]);
+      expect(await authority.settled(sessionId, 'u-1')).toEqual({
+        value: 'yes',
+        reason: 'group_settled',
+      });
+
       nativeWork = null;
       for (const listener of listeners.get('onNativeWorkChanged') ?? []) {
         listener(sessionId, null);
       }
-      expect(woken).toEqual([sessionId]);
       expect(await authority.settled(sessionId, 'u-1')).toEqual({
         value: 'yes',
         reason: 'group_settled',

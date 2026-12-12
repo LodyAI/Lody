@@ -4,6 +4,7 @@ import {
   ManagedDaemonUpgradeOptionsSchema,
 } from './daemon-update';
 import { EncryptedAttachmentSchema } from './encrypted-attachment';
+import { GitLabRepoRefSchema, RemoteRepoRefSchema } from './git-host';
 import { ProjectLocalMemberProbeSchema, SessionProjectRunSchema } from './workspace-project';
 import { automationOriginSchema } from './automations/contracts';
 import { AgentRoleProposalMetaSchema } from './agent-role-proposal';
@@ -36,7 +37,7 @@ import { SESSION_GOAL_ACTIONS } from './goal';
 import type { AgentConfigId, AgentRoleId, SessionId } from './ids';
 import type { ProjectRef } from './project';
 import { MAX_MESSAGE_TEXT_SPAN_MARK_LENGTH, MESSAGE_TEXT_SPAN_KINDS } from './message-text-spans';
-import { AnyRpcSecretPublicKeySchema } from './rpc-secret';
+import { RpcSecretPublicKeyV2Schema } from './rpc-secret';
 import { LodyOperationIdSchema, LodyOperationCompletionSchema } from './session-orchestration';
 import { normalizeMcpServerIdSelection } from './workspace-mcp';
 import {
@@ -630,6 +631,8 @@ export const normalizeSessionTurnInputConfig = (
   return Object.keys(normalized).length > 0 ? normalized : undefined;
 };
 
+export { RemoteRepoRefSchema };
+
 export const ProjectRefSchema = z.discriminatedUnion('kind', [
   z
     .object({
@@ -640,10 +643,18 @@ export const ProjectRefSchema = z.discriminatedUnion('kind', [
     .strict(),
   z
     .object({
+      kind: z.literal('gitlab'),
+      remoteRepo: GitLabRepoRefSchema,
+      branch: SharedTrimmedNonEmptyStringSchema,
+    })
+    .strict(),
+  z
+    .object({
       kind: z.literal('local'),
       localProjectId: LocalProjectIdSchema,
       branch: z.string().trim().min(1).optional(),
       githubRepoFullName: z.string().trim().min(1).optional(),
+      remoteRepo: RemoteRepoRefSchema.optional(),
       useWorktree: z.boolean().optional(),
     })
     .strict(),
@@ -1597,8 +1608,8 @@ export const MachineAcpAuthenticationProgressMessageSchema = z
       .optional(),
     userCode: z.string().trim().min(1).max(128).optional(),
     acceptsAuthorizationCode: z.boolean().optional(),
-    authorizationCodePublicKey: AnyRpcSecretPublicKeySchema.optional(),
-    authenticationInputPublicKey: AnyRpcSecretPublicKeySchema.optional(),
+    authorizationCodePublicKey: RpcSecretPublicKeyV2Schema.optional(),
+    authenticationInputPublicKey: RpcSecretPublicKeyV2Schema.optional(),
     requiresAuthorizationConsent: z.boolean().optional(),
     expiresInSeconds: z.number().int().positive().optional(),
     stream: z.enum(['stdout', 'stderr']).optional(),
@@ -3038,6 +3049,8 @@ export const LocalProjectGitStateSchema = z.discriminatedUnion('git', [
       currentBranch: z.string().nullable(),
       defaultBranch: z.string().nullable(),
       githubRepoFullName: z.string().nullable(),
+      remoteRepo: RemoteRepoRefSchema.nullable().optional(),
+      unmatchedRemoteHost: z.string().nullable().optional(),
       workingTree: z
         .object({
           upstream: z
@@ -3787,6 +3800,7 @@ export const ResumeFromExternalChatHistoryMetaSchema = z.object({
 export const AgentWarningMetaSchema = z.object({
   message: SharedStringSchema,
   source: SharedOptionalStringSchema,
+  branch: SharedOptionalStringSchema,
 });
 
 export const MessageItemActorSchema = z.object({
@@ -4492,6 +4506,7 @@ function normalizeLegacySessionProject(message: UnknownRecord): UnknownRecord {
   const localGitHubRepoFullName = projectRecord
     ? getTrimmedString(projectRecord.githubRepoFullName)
     : undefined;
+  const localRemoteRepo = projectRecord?.remoteRepo;
   const localUseWorktree = projectRecord?.useWorktree;
   const branch = explicitBranch ?? (repoFullName ? LEGACY_DEFAULT_BRANCH : undefined);
 
@@ -4503,6 +4518,7 @@ function normalizeLegacySessionProject(message: UnknownRecord): UnknownRecord {
       localProjectId,
       ...(branch ? { branch } : {}),
       ...(localGitHubRepoFullName ? { githubRepoFullName: localGitHubRepoFullName } : {}),
+      ...(localRemoteRepo !== undefined ? { remoteRepo: localRemoteRepo } : {}),
       ...(typeof localUseWorktree === 'boolean' ? { useWorktree: localUseWorktree } : {}),
     };
   }

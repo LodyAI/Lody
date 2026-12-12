@@ -13,6 +13,7 @@ import {
   removeWakingCloudMachineIdAtom,
   workspaceCloudMachinesByIdAtom,
 } from '@/atoms/cloud-machines';
+import { realOnlineMachineIdsAtom } from '@/atoms/presence';
 import { currentWorkspaceIdAtom } from '@/atoms/workspace-context';
 import { isCloudMachineWakeable } from '@/lib/cloud-machines';
 
@@ -287,6 +288,7 @@ const sharedWakeCoordinator = createCloudMachineWakeCoordinator();
 export type EnsureCloudMachineAwakeOptions = {
   reason?: CloudMachineWakeReason;
   force?: boolean;
+  skipIfRealOnline?: boolean;
 };
 
 /** Debounced, non-blocking wake trigger for ready cloud machines on explicit user actions. */
@@ -313,6 +315,9 @@ export function useEnsureCloudMachineAwake() {
       if (!workspaceId) return;
 
       const typedMachineId = machineId as MachineId;
+      if (options?.skipIfRealOnline && store.get(realOnlineMachineIdsAtom).has(typedMachineId)) {
+        return;
+      }
       const cloudMachine = cloudMachinesByIdRef.current.get(typedMachineId);
       const isWakeable = isCloudMachineWakeable(cloudMachine);
 

@@ -24,6 +24,7 @@
     "./dialog": "./src/dialog/dialog.tsx",
     "./dialog/dialog.tokens.stylex": "./src/dialog/dialog.tokens.stylex.ts",
     "./disclosure/disclosure.tokens.stylex": "./src/disclosure/disclosure.tokens.stylex.ts",
+    "./dom-realm": "./src/dom/realm.ts",
     "./drawer": "./src/drawer/drawer.tsx",
     "./feedback/feedback.tokens.stylex": "./src/feedback/feedback.tokens.stylex.ts",
     "./field": "./src/field/field.tsx",

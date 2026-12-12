@@ -1,7 +1,8 @@
 import { useSyncExternalStore } from 'react';
 import type { TFunction } from 'i18next';
-import type { GitHubMergeMethod } from '@lody/shared';
+import type { GitHostKind, GitHubMergeMethod } from '@lody/shared';
 import type { PrAutoMergeOutcome } from '@/hooks/use-github-pr-details';
+import { getGitHostPresentation } from '@/lib/git-host-presentation';
 import { toast } from '@/lib/toast';
 
 const MERGE_METHOD_STORAGE_KEY = 'lody:pr-tab:last-merge-method';
@@ -64,4 +65,26 @@ export function notifyPrAutoMergeOutcome(
         : t('sessions.prTab.standardAutoMergeEnabledToast', 'Auto-merge enabled')
     );
   }
+}
+
+export function notifyPrMergeError(
+  provider: GitHostKind,
+  prNumber: number | null | undefined,
+  err: unknown,
+  t: TFunction
+): void {
+  const message = err instanceof Error ? err.message : String(err);
+  const presentation = getGitHostPresentation(provider);
+  toast.error(
+    prNumber
+      ? provider === 'gitlab'
+        ? t('sessions.prMergeStatus.failedNumberGitLab', 'Failed to merge {{ref}}', {
+            ref: presentation.formatShortRef(prNumber),
+          })
+        : t('sessions.prMergeStatus.failedNumber', 'Failed to merge PR #{{number}}', {
+            number: prNumber,
+          })
+      : t('sessions.prTab.mergeError', 'Failed to merge'),
+    { description: message }
+  );
 }

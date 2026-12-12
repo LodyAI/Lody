@@ -336,7 +336,7 @@ export async function materializeProjectGroup(
             }
             if (info.localBase) {
               member.base = info.localBase.baseRef;
-              const notice = describeLocalWorktreeBaseRefresh(info.localBase.refresh, member.path);
+              const notice = describeLocalWorktreeBaseRefresh(info.localBase, member.path);
               if (notice) options.onAgentWarning?.(notice);
             }
             member.branch = info.branch;

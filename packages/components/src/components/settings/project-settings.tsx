@@ -109,6 +109,7 @@ import {
   AddLocalProjectDialogContainer,
   useAddLocalProjectMachines,
 } from '@/components/local-projects/add-local-project-dialog-container';
+import { canAddProjectsToPickerMachine } from '@/components/local-projects/use-remote-directory-picker';
 import { ProjectSkillsTab } from './project-skills-tab';
 import { ProjectDefaultMcpTab } from './project-default-mcp-tab';
 import type {
@@ -117,10 +118,37 @@ import type {
 } from '@/lib/workspace-catalog-write';
 import type { ProjectSkillsSource } from '@/hooks/use-project-skills';
 import { useAppCapability } from '@/lib/app-platform';
-import { useLegacyWorkspaceQueriesEnabled } from '@/hooks/use-workspace-feature';
+import { useWorkspaceSecurityContext } from '@/hooks/use-machine-access';
 import { getVisibleLocalProjectHistoryFailures } from '@/lib/local-project-history-catalog';
 import { settingsType as type } from './type.stylex';
 import { copyTextToClipboard } from '@/lib/clipboard';
+
+export type LocalProjectSharingState =
+  | { readonly kind: 'workspace_cloud_shared' }
+  | {
+      readonly kind: 'preparing';
+      readonly sharedWithTeam: boolean;
+      readonly machineSharedWithTeam: boolean;
+    }
+  | {
+      readonly kind: 'toggleable';
+      readonly sharedWithTeam: boolean;
+      readonly machineSharedWithTeam: boolean;
+      readonly isUpdating: boolean;
+    };
+
+export function isLocalProjectSharingEnabled(sharing: LocalProjectSharingState): boolean {
+  return sharing.kind === 'workspace_cloud_shared' ? true : sharing.sharedWithTeam;
+}
+
+export function CloudMachineSharedBadge() {
+  const { t } = useTranslation();
+  return (
+    <Badge tone="success" icon={<Users {...stylex.props(styles.glyph)} aria-hidden="true" />}>
+      {t('workspace.projects.shareState.shared', 'Shared')}
+    </Badge>
+  );
+}
 
 export type ProjectSettingsRow = {
   key: string;
@@ -132,12 +160,8 @@ export type ProjectSettingsRow = {
      projects only edit this shell; the value drives which textarea we show. */
   shell: WorktreeSetupShell;
   project: LocalProjectMeta;
-  sharedWithTeam: boolean;
-  /** Sharing status of the machine that owns this project, if known. */
-  machineSharedWithTeam?: boolean;
+  sharing: LocalProjectSharingState;
   conversationCount: number;
-  isUpdating: boolean;
-  canUpdateSharing: boolean;
   worktreeSetup: WorktreeSetupScriptConfig;
   isWorktreeSetupLoading: boolean;
   isWorktreeSetupSaving: boolean;
@@ -979,7 +1003,7 @@ export function ProjectSettingsComponent({
   const addableMachines = useMemo<AddableProjectMachine[]>(
     () =>
       pickerMachines
-        .filter((machine) => machine.canAddProjects)
+        .filter((machine) => canAddProjectsToPickerMachine(machine))
         .map((machine) => ({
           machineId: machine.id,
           machineName: machine.name,
@@ -1275,18 +1299,8 @@ function ProjectSettingsDesktop({
       setEditingProjectKey(initialProjectKey ?? null);
     }
   }, [initialProjectKey]);
-  const rawEditingProject =
+  const editingProject =
     allSelections.find((selection) => selection.key === editingProjectKey) ?? null;
-  const editingProject = useMemo<ProjectSettingsSelection | null>(() => {
-    if (!rawEditingProject || rawEditingProject.kind !== 'local') return rawEditingProject;
-    if (rawEditingProject.row.machineSharedWithTeam !== undefined) return rawEditingProject;
-    const section = sections.find((entry) => entry.machineId === rawEditingProject.row.machineId);
-    if (!section) return rawEditingProject;
-    return {
-      ...rawEditingProject,
-      row: { ...rawEditingProject.row, machineSharedWithTeam: section.sharedWithTeam },
-    };
-  }, [rawEditingProject, sections]);
 
   const inSettingsPane = useInSettingsPane();
   const githubSubpage = useAvailableSettingsSubpages(['github']);
@@ -1462,7 +1476,7 @@ function ProjectSettingsDesktop({
                           title={row.project.name}
                           icon={Folder}
                           caption={projectPathTail(row.project.rootPath)}
-                          shared={row.sharedWithTeam}
+                          shared={isLocalProjectSharingEnabled(row.sharing)}
                           conversationCount={row.conversationCount}
                           removalState={localProjectRemovalStateByKey?.get(row.key) ?? null}
                           canRemove={canRemoveLocalProject?.(row) === true}
@@ -1524,7 +1538,7 @@ function ProjectSettingsDesktop({
         {/* Once GitHub repositories are listed, their section's own button leads
             to the connection, so the row would only repeat it. */}
         {githubSubpage.length > 0 && githubSections.length === 0 ? (
-          <CompactSection title={t('chat.contextSwitch.github', 'GitHub')}>
+          <CompactSection title={t('settings.subpages.gitIntegrations', 'Git integrations')}>
             <SettingsSubpageRow tabId="github" />
           </CompactSection>
         ) : null}
@@ -1780,7 +1794,8 @@ function ProjectWindow({
   }) {
   const { t } = useTranslation();
   const workspaceId = useAtomValue(currentWorkspaceIdAtom);
-  const legacyQueriesEnabled = useLegacyWorkspaceQueriesEnabled(workspaceId);
+  const workspaceSecurity = useWorkspaceSecurityContext(workspaceId);
+  const legacyQueriesEnabled = workspaceSecurity.mode === 'plaintext';
   const currentUserId = useAtomValue(userAtom)?.id ?? null;
   const isLocal = selection.kind === 'local';
   const localRow = selection.kind === 'local' ? selection.row : null;
@@ -1920,11 +1935,12 @@ function ProjectWindow({
             kind: 'local',
             currentUserId,
             machineOwnerUserId: localRow.machineOwnerUserId ?? null,
+            workspaceMode: workspaceSecurity.mode,
           }
         : // A GitHub project is listed here only while its repository is
           // connected to the workspace.
           { kind: 'github', currentUserId, repoInWorkspace: githubRow != null },
-    [currentUserId, githubRow, localRow]
+    [currentUserId, githubRow, localRow, workspaceSecurity.mode]
   );
 
   return (
@@ -2869,15 +2885,33 @@ export function ProjectShareControl({
   }
 
   const toggleLabel = t('workspace.projects.shareToggle', 'Share project with team');
+  if (row.sharing.kind === 'workspace_cloud_shared') {
+    return (
+      <CompactSection>
+        <CompactRow
+          label={toggleLabel}
+          helper={t(
+            'workspace.projects.shareCloudMachineAlwaysShared',
+            'Folders on a workspace cloud machine are open to all workspace members.'
+          )}
+        >
+          <CloudMachineSharedBadge />
+        </CompactRow>
+      </CompactSection>
+    );
+  }
+  const { sharing } = row;
+  const isToggleable = sharing.kind === 'toggleable';
+  const isUpdating = isToggleable && sharing.isUpdating;
   const machineName = row.machineName;
-  const machinePrivate = row.machineSharedWithTeam === false;
-  const blockedByPrivateMachine = row.canUpdateSharing && row.sharedWithTeam && machinePrivate;
+  const machinePrivate = !sharing.machineSharedWithTeam;
+  const blockedByPrivateMachine = isToggleable && sharing.sharedWithTeam && machinePrivate;
 
-  const statusBadge = !row.canUpdateSharing ? null : blockedByPrivateMachine ? (
+  const statusBadge = !isToggleable ? null : blockedByPrivateMachine ? (
     <Badge tone="warning" icon={<AlertCircle {...stylex.props(styles.glyph)} aria-hidden="true" />}>
       {t('workspace.projects.shareState.machinePrivate', 'Machine private')}
     </Badge>
-  ) : row.sharedWithTeam ? (
+  ) : sharing.sharedWithTeam ? (
     <Badge tone="success" icon={<Users {...stylex.props(styles.glyph)} aria-hidden="true" />}>
       {t('workspace.projects.shareState.shared', 'Shared')}
     </Badge>
@@ -2887,7 +2921,7 @@ export function ProjectShareControl({
     </Badge>
   );
 
-  const helper = !row.canUpdateSharing ? (
+  const helper = !isToggleable ? (
     t(
       'workspace.projects.sharePreparing',
       'Sharing will be available when this machine finishes connecting.'
@@ -2914,7 +2948,7 @@ export function ProjectShareControl({
         </Button>
       ) : null}
     </div>
-  ) : row.sharedWithTeam ? (
+  ) : sharing.sharedWithTeam ? (
     t(
       'workspace.projects.shareEnabledSummary',
       'Teammates can open and continue conversations in this project.'
@@ -2945,13 +2979,13 @@ export function ProjectShareControl({
         info={info}
         helper={helper}
         helperBlock={blockedByPrivateMachine}
-        disabled={!row.canUpdateSharing}
+        disabled={!isToggleable}
       >
-        {row.isUpdating ? <Spinner size="small" /> : null}
+        {isUpdating ? <Spinner size="small" /> : null}
         {statusBadge}
         <Switch
-          checked={row.sharedWithTeam}
-          disabled={row.isUpdating || !row.canUpdateSharing || !onSharedWithTeamChange}
+          checked={sharing.sharedWithTeam}
+          disabled={isUpdating || !isToggleable || !onSharedWithTeamChange}
           aria-label={toggleLabel}
           onCheckedChange={(checked) => {
             void onSharedWithTeamChange?.(row, checked);

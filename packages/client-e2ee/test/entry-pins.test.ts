@@ -136,6 +136,184 @@ it.each(['authenticated', 'unauthenticated', 'switched'] as const)(
   }
 );
 
+const offlineOwner = (name: string) => {
+  const session = createStore<PlatformSessionState>({
+    status: 'loading',
+    localAccountId: 'account-A',
+  });
+  const pins = personalEntryPins(name);
+  const hosts: Parameters<Parameters<typeof personalEntry>[0]['ports']>[0][] = [];
+  const closed: string[] = [];
+  const dialed: string[] = [];
+  vi.mocked(makePersonalWorkspaceRuntime).mockImplementation((options) =>
+    Effect.acquireRelease(
+      Effect.succeed({
+        open: async (id: string, _observed: unknown, _account: unknown, readerOwner: string) => {
+          if ((await Effect.runPromise(options.account()))?.userId !== options.accountId)
+            throw new Error('synthetic runtime refused its account');
+          return {
+            workspaceId: id,
+            deviceKind: 'personal',
+            memberRole: 'owner',
+            hasCurrentKey: true,
+            readerOwner,
+          };
+        },
+        openContent: async () => new Uint8Array([7]),
+        irohReady: async () => Boolean(dialed.push('ready')),
+        irohCall: async () => void dialed.push('call'),
+        close: async () => {},
+      } as unknown as Effect.Success<ReturnType<typeof makePersonalWorkspaceRuntime>>),
+      () => Effect.sync(() => void closed.push(options.workspaceId))
+    )
+  );
+  const owner = personalEntry({
+    run: Effect.runPromise,
+    pins,
+    ports: (input) => {
+      hosts.push(input);
+      return Layer.effectContext(Effect.die('synthetic runtime owns the device'));
+    },
+    ledgerRecords: () => () => Effect.succeed([]),
+    iroh: true,
+  });
+  return {
+    session,
+    pins,
+    hosts,
+    closed,
+    dialed,
+    owner,
+    runtime: owner.createRuntime({ session })!,
+  };
+};
+const sealedInput = {
+  room: {},
+  context: {},
+  header: new Uint8Array(),
+  additionalData: new Uint8Array(),
+  sealed: new Uint8Array(),
+} as never;
+
+it('opens a paired workspace from the retained account while every network call waits for the live login', async () => {
+  const { session, pins, hosts, owner, runtime } = offlineOwner('offline-open-pins');
+  const offer = await offerFor('workspace-A', 10);
+  await Effect.runPromise(pins.prepare('account-A', offer));
+  await Effect.runPromise(pins.finish('account-A', offer, 'ready'));
+  try {
+    const status = await runtime.open(offer.workspaceId, undefined, 'account-A', 'reader');
+    expect(status.readerOwner).toBe('reader');
+    expect(await runtime.openContent(offer.workspaceId, sealedInput)).toEqual(new Uint8Array([7]));
+    expect(await runtime.account!()).toEqual({ userId: 'account-A', source: 'offline' });
+    expect(hosts).toHaveLength(1);
+    expect(hosts[0]!.mode).toBe('open-existing');
+    expect(await Effect.runPromise(hosts[0]!.localAccount())).toBe('account-A');
+    const observed: (string | null)[] = [];
+    const network = Effect.runPromise(hosts[0]!.currentAccount()).then((id) => observed.push(id));
+    expect(await runtime.openContent(offer.workspaceId, sealedInput)).toEqual(new Uint8Array([7]));
+    expect(observed).toEqual([]);
+    session.set(signedIn('account-A'));
+    await network;
+    expect(observed).toEqual(['account-A']);
+  } finally {
+    await owner.close();
+  }
+});
+
+it('dials a machine directly only under the live login, and gives up after a bounded wait', async () => {
+  const { session, pins, dialed, owner, runtime } = offlineOwner('offline-iroh-pins');
+  const offer = await offerFor('workspace-A', 10);
+  await Effect.runPromise(pins.prepare('account-A', offer));
+  await Effect.runPromise(pins.finish('account-A', offer, 'ready'));
+  const call = () => runtime.irohCall!(offer.workspaceId, 'machine', {} as never, 1_000);
+  try {
+    await runtime.open(offer.workspaceId, undefined, 'account-A', 'reader');
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const ready = runtime.irohReady!(offer.workspaceId, 'machine');
+    const refused = expect(call()).rejects.toMatchObject({ code: 'network' });
+    await vi.waitUntil(() => vi.getTimerCount() === 2);
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(await ready).toBe(false);
+    await refused;
+    expect(dialed).toEqual([]);
+
+    const resumed = call();
+    session.set(signedIn('account-A'));
+    await resumed;
+    expect(await runtime.irohReady!(offer.workspaceId, 'machine')).toBe(true);
+    expect(dialed).toEqual(['call', 'ready']);
+  } finally {
+    vi.useRealTimers();
+    await owner.close();
+  }
+});
+
+it.each([
+  ['another account', signedIn('account-B')],
+  ['a confirmed sign-out', { status: 'unauthenticated' }],
+  ['a retained login of another account', { status: 'loading', localAccountId: 'account-B' }],
+] as const)('stops serving the retained account after %s', async (_name, next) => {
+  const { session, pins, hosts, owner, runtime } = offlineOwner('offline-switch-pins');
+  const offer = await offerFor('workspace-A', 10);
+  await Effect.runPromise(pins.prepare('account-A', offer));
+  await Effect.runPromise(pins.finish('account-A', offer, 'ready'));
+  try {
+    await runtime.open(offer.workspaceId, undefined, 'account-A', 'reader');
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    session.set(next);
+    const refused = Promise.all(
+      [
+        runtime.openContent(offer.workspaceId, sealedInput),
+        runtime.open(offer.workspaceId, undefined, 'account-A', 'again'),
+      ].map((work) => expect(work).rejects.toMatchObject({ _tag: 'PersonalHostError' }))
+    );
+    if (next.status === 'loading') {
+      await vi.waitUntil(() => vi.getTimerCount() === 2);
+      await vi.advanceTimersByTimeAsync(15_000);
+    }
+    await refused;
+    expect(hosts).toHaveLength(1);
+  } finally {
+    vi.useRealTimers();
+    await owner.close();
+  }
+});
+
+it.each(['never paired', 'cancelled', 'pending'] as const)(
+  'keeps a %s device locked offline for a bounded time, then follows the live login',
+  async (phase) => {
+    const { session, pins, hosts, owner, runtime } = offlineOwner(`offline-${phase}-pins`);
+    const offer = await offerFor('workspace-A', 10);
+    if (phase !== 'never paired') await Effect.runPromise(pins.prepare('account-A', offer));
+    if (phase === 'cancelled') {
+      await Effect.runPromise(pins.finish('account-A', offer, 'ready'));
+      await Effect.runPromise(pins.retire('account-A', offer));
+    }
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const refused = expect(
+        runtime.open(offer.workspaceId, undefined, 'account-A', 'reader')
+      ).rejects.toMatchObject({ code: 'network' });
+      await vi.waitUntil(() => vi.getTimerCount() > 0);
+      await vi.advanceTimersByTimeAsync(15_000);
+      await refused;
+      expect(hosts).toEqual([]);
+      const resumed = runtime.open(offer.workspaceId, undefined, 'account-A', 'reader');
+      session.set(signedIn('account-A'));
+      if (phase === 'never paired') {
+        await expect(resumed).rejects.toMatchObject({ code: 'approval-required' });
+        expect(hosts).toEqual([]);
+        return;
+      }
+      expect((await resumed).readerOwner).toBe('reader');
+      expect(hosts).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+      await owner.close();
+    }
+  }
+);
+
 it('forwards recovery-only confirmation to the runtime before removing the last device', async () => {
   const session = createStore<PlatformSessionState>(signedIn('account-A'));
   const pins = personalEntryPins('revoke-pins');

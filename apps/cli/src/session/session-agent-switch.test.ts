@@ -135,7 +135,6 @@ const makePreparePorts = (options: {
   return {
     sessionId,
     machineId,
-    workspaceId,
     workspaceDocument: {
       repo: {
         async openFlockDoc() {

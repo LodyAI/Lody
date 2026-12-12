@@ -116,6 +116,8 @@ type SharedListProps = Omit<
   | 'toggleBucketLabel'
   | 'headerAction'
   | 'headerMenu'
+  | 'onSettleItem'
+  | 'showStatusActions'
   | 'pinSectionMenu'
   | 'pinSectionId'
   | 'onDropPinnedSession'
@@ -150,6 +152,12 @@ export type SidebarPinnedSectionsProps = {
   actions?: SidebarPinSectionActions;
   /** Status view: a pinned row released over Focus is unpinned into Focus at `toIndex`. */
   onDropIntoFocus?: (sessionId: string, toIndex: number) => void;
+  /**
+   * Status view: custom pin sections (`section.id !== null`) replace the desktop
+   * hover Archive button with one-click Settle and include Settle in the row menu.
+   * The default "Pinned" section keeps Archive.
+   */
+  onSettleSectionItem?: (sessionId: string) => void;
   listProps: SharedListProps;
   emptyTitle: string;
   emptyDescription: string;
@@ -177,6 +185,7 @@ export const SidebarPinnedSections = memo(function SidebarPinnedSections({
   headerAction,
   actions,
   onDropIntoFocus,
+  onSettleSectionItem,
   listProps,
   emptyTitle,
   emptyDescription,
@@ -562,6 +571,7 @@ export const SidebarPinnedSections = memo(function SidebarPinnedSections({
             const menu = sectionMenuFor(section);
             const action = index === 0 ? headerAction : undefined;
             const hiddenCount = collapsed ? 0 : (hiddenCounts?.[sectionKey] ?? 0);
+            const settleSectionItem = !isDefault ? onSettleSectionItem : undefined;
             const list = (renderHeader?: (header: ReactElement) => ReactNode) => (
               <SidebarUpdatedSessionList
                 {...listProps}
@@ -580,6 +590,8 @@ export const SidebarPinnedSections = memo(function SidebarPinnedSections({
                 grouping="manual"
                 pinSectionId={headerOnly ? undefined : sectionId}
                 pinSectionMenu={menuBySection.get(sectionId)}
+                onSettleItem={settleSectionItem}
+                showStatusActions={Boolean(settleSectionItem)}
                 showPinnedIcon={false}
                 labels={{ heading: label, emptyTitle, emptyDescription }}
                 collapsedBuckets={collapsed ? COLLAPSED : undefined}

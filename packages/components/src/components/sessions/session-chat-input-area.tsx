@@ -30,7 +30,7 @@ import {
 } from '@/components/mentions/mention-attachment-source';
 import { PluginComposerActions } from '../../plugins/shell-surfaces';
 import { eventRefs } from '../../plugins/session-events';
-import { messageSubmitted } from '../../plugins/session-events';
+import { composerDraftChanged, messageSubmitted } from '../../plugins/session-events';
 import { registerPluginDraftComposer } from '../../plugins/workspace-navigation';
 import { SessionMetaIdentityMarker } from './automation/session-meta-identity-marker';
 import { setSessionChatInputTextDraft } from '../../lib/session-text-draft-cache';
@@ -789,16 +789,6 @@ export interface SessionChatInputAreaProps {
   /** Subscription limits already resolved from this session's machine Flock data. */
   rateLimits?: MachineRateLimits;
   quotaConfig?: AgentConfigMeta;
-  /**
-   * Whether to offer the third-party Codex reset forecast, resolved by the
-   * container from `canShowCodexResetForecast` with the session's full
-   * `AgentConfigMeta`. It must be decided there, not here: this component only
-   * sees `cliType`/`agentType`, which cannot tell a first-party Codex provider
-   * from a Codex-compatible one pointed at another vendor via env or brand.
-   * Defaults to hidden, so a container that has not resolved its config yet
-   * never shows an OpenAI forecast beside someone else's quota.
-   */
-  showCodexResetForecast?: boolean;
   isContextCompacting?: boolean;
   /** Dynamic config option selectors from the agent's configOptions. */
   configOptionSelectors?: AcpConfigOptionSelector[];
@@ -941,7 +931,6 @@ export const SessionChatInputArea = memo(
       modelOptions,
       rateLimits,
       quotaConfig,
-      showCodexResetForecast = false,
       isContextCompacting = false,
       configOptionSelectors,
       configOptionValues,
@@ -1258,9 +1247,11 @@ export const SessionChatInputArea = memo(
     const sessionProjectKind =
       session.project?.kind === 'local'
         ? 'local'
-        : session.project?.kind === 'github' || session.repoFullName
-          ? 'github'
-          : null;
+        : session.project?.kind === 'gitlab'
+          ? 'gitlab'
+          : session.project?.kind === 'github' || session.repoFullName
+            ? 'github'
+            : null;
     const sessionLocalProjectId =
       session.project?.kind === 'local' ? session.project.localProjectId : null;
 
@@ -1268,6 +1259,10 @@ export const SessionChatInputArea = memo(
     const [userInput, setUserInputState] = useState(
       () => sessionDraftsCache.get(session.id) ?? initialInputText ?? ''
     );
+    useEffect(() => {
+      if (!workspaceId) return;
+      composerDraftChanged(workspaceId, session, userInput.trim().length > 0);
+    }, [session, userInput, workspaceId]);
     // The visible draft can move into an in-flight submission immediately while
     // its actual state stays intact until the durable writer accepts it. A
     // rejected send simply reveals the preserved draft again.
@@ -1641,10 +1636,7 @@ export const SessionChatInputArea = memo(
             localId: createLocalImageId(),
             previewUrl: URL.createObjectURL(file),
             file,
-            source:
-              source === 'paste' || source === 'drop'
-                ? source
-                : 'picker',
+            source: source === 'paste' || source === 'drop' ? source : 'picker',
             status: 'draft',
             progress: 0,
           };
@@ -2913,8 +2905,7 @@ export const SessionChatInputArea = memo(
         }
         const attachmentIndex = items.length;
         const isImage =
-          block.type === 'image' ||
-          (block.type === 'local_attachment' && block.kind === 'image');
+          block.type === 'image' || (block.type === 'local_attachment' && block.kind === 'image');
         items.push({
           id: getKeptAttachmentMentionId(block),
           kind: isImage ? 'image' : 'file',
@@ -3180,7 +3171,6 @@ export const SessionChatInputArea = memo(
           modelLabel={selectedModelLabel}
           isContextCompacting={isContextCompacting}
           showRateLimitWithoutContext
-          showCodexResetForecast={showCodexResetForecast}
           xstyle={isMobile && styles.mobileUsage}
         />
       </div>

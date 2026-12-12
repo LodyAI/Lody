@@ -36,6 +36,7 @@ import {
   SlidersHorizontal,
   Terminal,
   X,
+  ScanLine,
 } from 'lucide-react';
 import { Spinner } from '@lody/ui/spinner';
 import * as stylex from '@stylexjs/stylex';
@@ -1471,6 +1472,8 @@ export type MobileHomeRecentProject =
   | ({ kind: 'github' } & MobileHomeRecentRepo);
 
 export type MobileHomeScreenLabels = {
+  /** Header action that scans the QR code shown on a computer. */
+  scanToJoin?: string;
   switchWorkspace?: string;
   /** Copy shown by the inline connection-status indicator in the home
      header's middle slot when the workspace's control connection is
@@ -1688,6 +1691,8 @@ export type MobileHomeScreenProps = {
      action. */
   onChatPermanentDelete?: (chatIds: string[]) => void | Promise<void>;
   onTodayOpen?: () => void;
+  /** Scan the QR code a computer shows to join encrypted workspaces on this phone. */
+  onScanToJoin?: () => void;
   /** Fires when the gear chip in the top header is tapped. Navigates to
      the settings surface. */
   onSettingsOpen?: () => void;
@@ -2500,6 +2505,7 @@ export function MobileHomeScreen({
   onChatRestore,
   onChatPermanentDelete,
   onTodayOpen,
+  onScanToJoin,
   onSettingsOpen,
   onNewChat,
   onboardingDownloadUrl,
@@ -2636,6 +2642,7 @@ export function MobileHomeScreen({
     connectionUiState === 'offline';
   /* Keep search mounted for the exit transition; opacity/transform are
      driven by `searchOpaque`. Pill only mounts once `statusRevealed`. */
+  const [searchFocused, setSearchFocused] = useState(false);
   const [searchOpaque, setSearchOpaque] = useState(() => !wantStatusSlot);
   const [statusRevealed, setStatusRevealed] = useState(() => wantStatusSlot);
   useEffect(() => {
@@ -2716,6 +2723,8 @@ export function MobileHomeScreen({
                 searchOpaque ? styles.searchSlotOpaque : styles.searchSlotHidden
               )}
               aria-hidden={!searchOpaque}
+              onFocus={() => setSearchFocused(true)}
+              onBlur={() => setSearchFocused(false)}
             >
               <HeaderSearchInput
                 value={searchQuery}
@@ -2729,6 +2738,21 @@ export function MobileHomeScreen({
             {/* Trailing header actions — same canvas liquid-glass discs as
                the in-session mobile header (`GlassIconButton`). */}
             <div {...stylex.props(styles.headerTrailing)}>
+              {/* Leftmost, and gone while searching: typing gets its width back and no
+                 other disc moves. */}
+              {onScanToJoin && !searchFocused && !searchQuery ? (
+                <GlassIconButton
+                  label={labels.scanToJoin ?? 'Scan the QR code on your computer'}
+                  onClick={onScanToJoin}
+                >
+                  <ScanLine
+                    className={stylex.props(styles.icon5).className}
+                    aria-hidden="true"
+                    strokeWidth={1.75}
+                  />
+                </GlassIconButton>
+              ) : null}
+
               {selectedTab === 'chat' && onShowArchivedToggle ? (
                 <GlassIconButton
                   label={labels.archiveToggleLabel ?? '归档'}

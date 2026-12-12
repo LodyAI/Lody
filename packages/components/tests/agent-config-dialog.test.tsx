@@ -3,6 +3,9 @@
 import { developerModeEnabledAtom, lodyAgentBetaEnabledAtom } from '@/atoms/settings';
 
 import { act, type ComponentProps } from 'react';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createRoot, type Root } from 'react-dom/client';
 import { createStore, Provider } from 'jotai';
@@ -18,15 +21,18 @@ import {
   type AgentConfigMeta,
   type MachineId,
   type MachineViewMeta,
-  type MachineFlockScanRow,
+  type AgentConfigControlOperation,
+  type MachineFlockRow,
   type WorkspaceId,
 } from '@lody/shared';
 import {
   cmdCreateProviderSetupAtom,
   cmdCreateAgentConfigAtom,
+  cmdSubmitAgentConfigAtom,
   getAllProviderSetupsAtom,
   getAllAgentConfigAtom,
 } from '../src/atoms/agents';
+import { userAtom } from '../src/atoms';
 import { setMachineFlockRowsForMachineAtom } from '../src/atoms/machine-flock';
 import { runtimeAtom, type WorkspaceRuntime } from '../src/atoms/runtime';
 import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom } from '../src/atoms/workspace-context';
@@ -45,13 +51,14 @@ import { initI18n } from '../src/i18n';
 import { workspaceContentModeAtom } from '../src/atoms/workspace-content-mode';
 import { localProbeResultAtom } from '../src/atoms/local-probe';
 import { Tooltip } from '@lody/ui/tooltip';
+import { MachineAgentStore } from '../../../apps/cli/src/lib/machine-agent-store';
 
 const machineId = 'machine-test' as MachineId;
 const claudeConfigId = 'claude-config' as AgentConfigId;
 const kimiConfigId = 'kimi-config' as AgentConfigId;
 type RefreshCapabilities = ComponentProps<typeof AgentConfigDialog>['onRefreshCapabilities'];
 
-/** Omits `protocolCapabilities` by default, so the machine reads as legacy. */
+/** Owns its Agents; every other capability is absent unless named. */
 const createMachine = (
   name: string,
   protocolCapabilities?: MachineViewMeta['protocolCapabilities']
@@ -62,7 +69,7 @@ const createMachine = (
   os: 'macOS',
   sessions: [],
   raceLimits: {},
-  ...(protocolCapabilities ? { protocolCapabilities } : {}),
+  protocolCapabilities: { machineAgentConfig: 1, ...protocolCapabilities },
   acpCapabilities: {
     [getAcpCapabilityCacheKey(claudeConfigId)]: {
       cliType: 'builtin',
@@ -183,6 +190,22 @@ const setNativeInputValue = (element: HTMLInputElement, value: string): void => 
   element.dispatchEvent(new Event('input', { bubbles: true }));
 };
 
+const agentDirectories: string[] = [];
+const createAgentStore = () => {
+  const directory = mkdtempSync(join(tmpdir(), 'lody-dialog-store-'));
+  agentDirectories.push(directory);
+  return new MachineAgentStore({ file: join(directory, 'agents.json'), machineId, now: () => 1 });
+};
+/** What the machine does once the new Agent's runtime answered. */
+const finishSetup = (
+  agents: MachineAgentStore,
+  setup: { id: AgentConfigId; config: AgentConfigMeta }
+) => {
+  agents.flock.set(machineFlockKeys.agentConfig(setup.id), setup.config);
+  agents.flock.delete(machineFlockKeys.providerSetup(setup.id));
+  agents.flock.commit();
+};
+
 describe('AgentConfigDialog', () => {
   let root: Root | undefined;
   let container: HTMLDivElement | undefined;
@@ -190,6 +213,7 @@ describe('AgentConfigDialog', () => {
 
   beforeEach(async () => {
     store = createStore();
+    store.set(localProbeResultAtom, { ok: true, machineId });
     (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
     vi.stubGlobal(
       'ResizeObserver',
@@ -228,6 +252,8 @@ describe('AgentConfigDialog', () => {
     container?.remove();
     container = undefined;
     document.body.innerHTML = '';
+    for (const directory of agentDirectories.splice(0))
+      rmSync(directory, { recursive: true, force: true });
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
@@ -235,7 +261,7 @@ describe('AgentConfigDialog', () => {
   const renderDialog = async (
     mode: AgentConfigDialogMode,
     machine: MachineViewMeta,
-    onSubmit = vi.fn(async () => {}),
+    onSubmit: ComponentProps<typeof AgentConfigDialog>['onSubmit'] = vi.fn(async () => undefined),
     onCheckBinaryStatus = vi.fn(async () => ({ status: 'installed' as const })),
     onRefreshCapabilities: RefreshCapabilities = async (args) => ({
       type: 'machine/acp-capabilities-refresh_response' as const,
@@ -247,7 +273,8 @@ describe('AgentConfigDialog', () => {
     }),
     onManagedRuntimeSelected?: ComponentProps<typeof AgentConfigDialog>['onManagedRuntimeSelected'],
     onScanPiExtensions?: ComponentProps<typeof AgentConfigDialog>['onScanPiExtensions'],
-    onOpenChange = vi.fn()
+    onOpenChange = vi.fn(),
+    existingConfigs?: AgentConfigMeta[]
   ) => {
     await act(async () => {
       root?.render(
@@ -258,6 +285,7 @@ describe('AgentConfigDialog', () => {
               onOpenChange={onOpenChange}
               mode={mode}
               machine={machine}
+              existingConfigs={existingConfigs}
               onSubmit={onSubmit}
               onRefreshCapabilities={onRefreshCapabilities}
               onCheckBinaryStatus={onCheckBinaryStatus}
@@ -270,18 +298,27 @@ describe('AgentConfigDialog', () => {
     });
   };
 
-  it.each([false, true])(
-    'explains unsupported encrypted remote provider forms before any write or probe (signed RPC: %s)',
-    async (protectedRpcAvailable) => {
+  const owned = { machineAgentConfig: 1 } as MachineViewMeta['protocolCapabilities'];
+  it.each([
+    ['e2ee', 'another member', 'fixture-member', owned, 'Only the owner of Remote fixture'],
+    ['e2ee', 'an older machine', 'fixture-owner', undefined, 'Update Lody on Remote fixture'],
+    ['e2ee', 'an offline machine', 'fixture-owner', owned, 'Remote fixture is offline'],
+    ['plaintext', 'another member', 'fixture-member', owned, 'Only the owner of Remote fixture'],
+    ['plaintext', 'an older machine', 'fixture-owner', undefined, 'Update Lody on Remote fixture'],
+    ['plaintext', 'an offline machine', 'fixture-owner', owned, 'Remote fixture is offline'],
+  ] as const)(
+    'explains in a workspace (%s) why %s cannot be managed before any write or probe',
+    async (contentMode, _name, accountId, protocolCapabilities, reason) => {
+      store.set(userAtom, { id: accountId } as never);
       store.set(workspaceContentModeAtom, {
         accountId: 'fixture-owner',
         workspaceSlug: 'encrypted-fixture',
         workspaceId: 'encrypted-fixture',
-        descriptor: { contentMode: 'e2ee', contentModeVersion: 1 },
+        descriptor: { contentMode, contentModeVersion: 1 },
       } as never);
       store.set(runtimeAtom, {
-        contentMode: 'e2ee',
-        protectedRpcAvailable,
+        contentMode,
+        protectedRpcAvailable: contentMode === 'e2ee',
         accountId: 'fixture-owner',
         workspaceId: 'encrypted-fixture',
         workspaceSlug: 'encrypted-fixture',
@@ -298,7 +335,7 @@ describe('AgentConfigDialog', () => {
             customCommandLine: 'fixture-agent --acp',
           },
         },
-        createMachine('Remote fixture'),
+        { ...createMachine('Remote fixture'), protocolCapabilities, ownerUserId: 'fixture-owner' },
         async () => {
           effects.push('write');
         },
@@ -311,9 +348,7 @@ describe('AgentConfigDialog', () => {
           throw new Error('unexpected probe');
         }
       );
-      expect(document.body.textContent).toContain(
-        'Encrypted workspaces do not yet support remote machine operations.'
-      );
+      expect(document.body.textContent).toContain(reason);
       expect(document.querySelector('#custom-acp-command')).toBeNull();
       expect(
         Array.from(document.querySelectorAll('button')).some(
@@ -336,7 +371,7 @@ describe('AgentConfigDialog', () => {
     const transitions: boolean[] = [];
     await renderDialog(
       { kind: 'edit', config: createBuiltinConfig() },
-      createTitleConfigMachine(),
+      { ...createTitleConfigMachine(), protocolCapabilities: owned },
       async (payload) => {
         saved.push(payload);
       },
@@ -354,6 +389,177 @@ describe('AgentConfigDialog', () => {
     expect(saved.map((payload) => payload.id)).toEqual([kimiConfigId]);
     expect(transitions).toEqual([false]);
     expect(document.body.textContent).not.toContain('Encrypted workspaces do not yet support');
+  });
+
+  describe('an Agent stored on its machine', () => {
+    const customConfig: AgentConfigMeta = {
+      id: claudeConfigId,
+      machineId,
+      name: 'Stored agent',
+      description: undefined,
+      cliType: 'custom',
+      agentType: 'custom-stored',
+      customAcp: { command: 'fixture-agent' },
+      env: { SERVICE_BASE_URL: 'https://example.com' },
+    };
+    const buttonNamed = (label: string) =>
+      Array.from(document.querySelectorAll('button')).find(
+        (button) => button.getAttribute('aria-label') === label
+      );
+    const testedMachine = (): MachineViewMeta => {
+      const machine = createMachine('Stored');
+      const key = getAcpCapabilityCacheKey(claudeConfigId);
+      return {
+        ...machine,
+        acpCapabilities: {
+          [key]: {
+            ...machine.acpCapabilities![key]!,
+            cliType: 'custom',
+            agentType: 'custom-stored',
+            sourceVersion: 'custom:',
+          },
+        },
+      };
+    };
+
+    it.each(['unfinished', 'finished'] as const)(
+      'saves a correction made after testing a new builtin whose setup is %s',
+      async (progress) => {
+        const agents = createAgentStore();
+        const workspaceId = 'workspace-owned' as WorkspaceId;
+        store.set(runtimeAtom, {
+          contentMode: 'e2ee',
+          workspaceId,
+          workspaceSlug: 'workspace-owned',
+          requestMachineAgentConfig: async (
+            _machineId: MachineId,
+            operation: AgentConfigControlOperation
+          ) => agents.control(structuredClone(operation)),
+          getMachineAcpBinaryProgress: () => null,
+          subscribeMachineAcpBinaryProgress: () => () => {},
+        } as unknown as WorkspaceRuntime);
+        store.set(currentWorkspaceIdAtom, workspaceId);
+        store.set(currentWorkspaceSlugAtom, 'workspace-owned');
+        const closed: boolean[] = [];
+        await renderDialog(
+          {
+            kind: 'create',
+            initialForm: { name: 'First name', cliType: 'builtin', agentType: 'codex' },
+          },
+          createMachine('Workstation', { providerSetup: PROVIDER_SETUP_PROTOCOL_VERSION }),
+          ({ backgroundSetup, edit, ...config }) =>
+            store.set(cmdSubmitAgentConfigAtom, {
+              config: { ...config, machineId } as AgentConfigMeta,
+              isNew: true,
+              setup: backgroundSetup,
+              edit,
+            }),
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          (open: boolean) => closed.push(open)
+        );
+        const rename = async (name: string) =>
+          act(async () => {
+            setNativeInputValue(
+              document.querySelector<HTMLInputElement>('#agent-config-name')!,
+              name
+            );
+          });
+        await act(async () => buttonNamed('Test agent capabilities')!.click());
+        const [prepared] = [...agents.flock.scan({ prefix: ['providerSetup'] })];
+        const setup = prepared!.value as { id: AgentConfigId; config: AgentConfigMeta };
+        expect(setup.config.name).toBe('First name');
+        if (progress === 'finished') finishSetup(agents, setup);
+        await rename('Second name');
+        await rename('Corrected name');
+        await act(async () => getPrimaryAction('Create').click());
+        expect(closed).toEqual([false]);
+        const family = progress === 'finished' ? 'agentConfig' : 'providerSetup';
+        const rows = [...agents.flock.scan()].filter((row) => row.value !== undefined);
+        expect(rows.map((row) => row.key)).toEqual([[family, setup.id]]);
+        expect(JSON.stringify(rows[0]!.value)).toContain('Corrected name');
+        expect(store.get(getAllAgentConfigAtom).map((config) => config.name)).toEqual(
+          progress === 'finished' ? ['Corrected name'] : []
+        );
+      }
+    );
+
+    it('keeps stored values it cannot show until the owner removes them', async () => {
+      const saved: AgentConfigSubmitPayload[] = [];
+      await renderDialog(
+        {
+          kind: 'edit',
+          config: customConfig,
+          edit: { revision: 3, keepEnv: ['API_KEY', 'OLD_TOKEN'] },
+        },
+        testedMachine(),
+        async (payload) => {
+          saved.push(payload);
+        }
+      );
+      const section = Array.from(document.querySelectorAll('button')).find((button) =>
+        button.textContent?.includes('Environment variables')
+      )!;
+      expect(section.textContent).toContain('3');
+      await act(async () => section.click());
+      expect(document.body.textContent).toContain('API_KEY');
+      await act(async () => buttonNamed('Remove OLD_TOKEN')!.click());
+      await act(async () => getPrimaryAction('Save').click());
+      expect(saved).toHaveLength(1);
+      expect(saved[0]).toMatchObject({
+        env: { SERVICE_BASE_URL: 'https://example.com' },
+        edit: { revision: 3, keepEnv: ['API_KEY'] },
+      });
+    });
+
+    it('continues from the revision its own earlier save produced', async () => {
+      const saved: AgentConfigSubmitPayload[] = [];
+      await renderDialog(
+        { kind: 'edit', config: customConfig, edit: { revision: 3, keepEnv: [] } },
+        testedMachine(),
+        async (payload) => {
+          saved.push(payload);
+          return 4;
+        }
+      );
+      await act(async () => buttonNamed('Ready')!.click());
+      const name = Array.from(document.querySelectorAll('input')).find(
+        (input) => input.value === 'Stored agent'
+      )!;
+      await act(async () => setNativeInputValue(name, 'Renamed'));
+      await act(async () => getPrimaryAction('Save').click());
+      expect(saved.map((payload) => [payload.name, payload.edit?.revision])).toEqual([
+        ['Stored agent', 3],
+        ['Renamed', 4],
+      ]);
+    });
+
+    it('accepts a stored DeepSeek key without asking for it again', async () => {
+      const saved: AgentConfigSubmitPayload[] = [];
+      await renderDialog(
+        {
+          kind: 'edit',
+          config: {
+            ...customConfig,
+            cliType: 'builtin',
+            agentType: 'deepseek',
+            customAcp: undefined,
+            env: { DEEPSEEK_BASE_URL: 'https://api.deepseek.com/anthropic' },
+          },
+          edit: { revision: 1, keepEnv: ['DEEPSEEK_API_KEY'] },
+        },
+        createMachine('Stored'),
+        async (payload) => {
+          saved.push(payload);
+        }
+      );
+      expect(document.querySelector<HTMLInputElement>('#deepseek-api-key')?.value).toBe('');
+      await act(async () => getPrimaryAction('Save').click());
+      expect(saved[0]?.edit?.keepEnv).toEqual(['DEEPSEEK_API_KEY']);
+      expect(saved[0]?.env).not.toHaveProperty('DEEPSEEK_API_KEY');
+    });
   });
 
   it('preserves managed Codex identity and disables editing on a downgraded machine', async () => {
@@ -386,7 +592,7 @@ describe('AgentConfigDialog', () => {
     expect(saved).toEqual([]);
   });
 
-  it('shows the immutable account binding without a sign-in action for managed ChatGPT', async () => {
+  it('allows in-place re-authentication for managed ChatGPT while keeping account mode locked', async () => {
     await renderDialog(
       {
         kind: 'edit',
@@ -400,13 +606,22 @@ describe('AgentConfigDialog', () => {
           codexAuth: { mode: 'chatgpt', profileId: '937c8a40-0e27-4d44-9716-0eb60b26a195' },
         },
       },
-      createMachine('Workstation', { codexAuthProfiles: 1 })
+      createMachine('Workstation', { codexAuthProfiles: 1, acpAuthenticationInteractions: 2 })
     );
 
     expect(document.body.textContent).toContain(
-      'This provider is bound to its ChatGPT account. Add a new provider to use another account.'
+      'This provider is bound to an isolated account. Sign in again below to refresh its credentials, or add a new provider to switch account modes.'
     );
-    expect(document.body.textContent).not.toContain('Sign in again');
+    expect(findSignInAgainButton()).toBeDefined();
+    const defaultTab = Array.from(document.querySelectorAll('[role=tab]')).find(
+      (tab) => tab.textContent === 'Machine default'
+    ) as HTMLElement | undefined;
+    expect(
+      defaultTab?.getAttribute('aria-disabled') === 'true' ||
+        defaultTab?.hasAttribute('data-disabled') ||
+        (defaultTab as HTMLButtonElement | undefined)?.disabled === true
+    ).toBe(true);
+    expect(document.querySelector('#builtin-runtime-path')).toBeNull();
   });
 
   it('shows managed Codex endpoint choices only for capable machines and never saves a key in the form', async () => {
@@ -1002,29 +1217,24 @@ describe('AgentConfigDialog', () => {
   it.each(['bub', 'dimcode', 'sorbet'])('%s setup retry and refresh', async (agentType) => {
     const workspaceId = 'workspace-bub-test' as WorkspaceId;
     const workspaceSlug = 'workspace-bub-test';
-    const mirrorRows = new Map<string, MachineFlockScanRow>();
+    const agents = createAgentStore();
     store.set(runtimeAtom, {
       workspaceId,
       workspaceSlug,
-      repo: { openFlockDoc: async () => ({ flock: { scan: () => mirrorRows.values() } }) },
-      writer: {
-        flockRowPut: async (_docId: string, key: MachineFlockScanRow['key'], value: unknown) => {
-          mirrorRows.set(serializeMachineFlockKey(key), { key, value } as MachineFlockScanRow);
-        },
-        flockRowDelete: async (_docId: string, key: MachineFlockScanRow['key']) => {
-          mirrorRows.delete(serializeMachineFlockKey(key));
-        },
-      },
+      requestMachineAgentConfig: async (
+        _machineId: MachineId,
+        operation: AgentConfigControlOperation
+      ) => agents.control(structuredClone(operation)),
       getMachineAcpBinaryProgress: () => null,
       subscribeMachineAcpBinaryProgress: () => () => {},
     } as unknown as WorkspaceRuntime);
     store.set(currentWorkspaceIdAtom, workspaceId);
     store.set(currentWorkspaceSlugAtom, workspaceSlug);
-    const publishRows = () =>
+    const publishRow = (key: MachineFlockRow['key'], value: unknown) =>
       store.set(setMachineFlockRowsForMachineAtom, {
         workspaceId,
         machineId,
-        rows: Object.fromEntries(mirrorRows),
+        rows: { [serializeMachineFlockKey(key)]: { key, value } as MachineFlockRow },
       });
     const onSubmit = async (payload: AgentConfigSubmitPayload) => {
       const { backgroundSetup, ...fields } = payload;
@@ -1065,11 +1275,7 @@ describe('AgentConfigDialog', () => {
       document.body.querySelector<HTMLButtonElement>('button[aria-label="Delete"]')!.click();
     });
     expect(store.get(getAllProviderSetupsAtom)).toEqual([]);
-    expect(
-      mirrorRows.has(
-        serializeMachineFlockKey(machineFlockKeys.providerSetupCancellation(cancelledId))
-      )
-    ).toBe(true);
+    expect([...agents.flock.scan({ prefix: ['providerSetup'] })]).toEqual([]);
     expect(getOptionByText('Claude').disabled).toBe(false);
     await act(async () => {
       document.body
@@ -1080,16 +1286,11 @@ describe('AgentConfigDialog', () => {
     expect(setup.id).not.toBe(cancelledId);
 
     await act(async () => {
-      const key = machineFlockKeys.providerSetup(setup.id);
-      mirrorRows.set(serializeMachineFlockKey(key), {
-        key,
-        value: {
-          ...setup,
-          status: 'failed',
-          failureCode: agentType === 'sorbet' ? 'verification-failed' : 'runtime-unavailable',
-        },
+      publishRow(machineFlockKeys.providerSetup(setup.id), {
+        ...setup,
+        status: 'failed',
+        failureCode: agentType === 'sorbet' ? 'verification-failed' : 'runtime-unavailable',
       });
-      publishRows();
     });
     if (agentType === 'bub') {
       expect(document.body.textContent).toContain('Bub or its ACP server is not installed');
@@ -1113,10 +1314,8 @@ describe('AgentConfigDialog', () => {
     expect(document.body.textContent).not.toContain('Install it in one step:');
 
     await act(async () => {
-      mirrorRows.delete(serializeMachineFlockKey(machineFlockKeys.providerSetup(setup.id)));
-      const key = machineFlockKeys.agentConfig(setup.id);
-      mirrorRows.set(serializeMachineFlockKey(key), { key, value: setup.config });
-      publishRows();
+      finishSetup(agents, setup);
+      publishRow(machineFlockKeys.agentConfig(setup.id), setup.config);
     });
     expect(getPrimaryAction('Save').disabled).toBe(false);
     expect(document.body.querySelector('#agent-config-name')?.closest('[hidden]')).toBeNull();
@@ -1899,7 +2098,7 @@ describe('AgentConfigDialog', () => {
           agentType: 'kimi',
         },
       },
-      { ...createMachine('Cloud Box'), hostType: 'cloud' },
+      { ...createMachine('Cloud Box'), protocolCapabilities: undefined, hostType: 'cloud' },
       onSubmit,
       onCheckBinaryStatus
     );
@@ -1974,5 +2173,114 @@ describe('AgentConfigDialog', () => {
       machineId,
       agentType: 'kimi',
     });
+  });
+
+  it('defaults first Claude provider to Machine default, second to New isolated account, hides binary override, and saves profileSharedAssets', async () => {
+    const firstSaved: AgentConfigSubmitPayload[] = [];
+    const capableMachine = createMachine('Workstation', {
+      agentAccountProfiles: 1,
+      providerSetup: 1,
+    });
+    await renderDialog(
+      {
+        kind: 'create',
+        initialForm: { name: 'Claude 1', cliType: 'builtin', agentType: 'claude' },
+      },
+      capableMachine,
+      async (payload) => {
+        firstSaved.push(payload);
+      },
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      []
+    );
+
+    const defaultTabFirst = Array.from(document.querySelectorAll('[role=tab]')).find(
+      (tab) => tab.textContent === 'Machine default'
+    );
+    const isolatedTabFirst = Array.from(document.querySelectorAll('[role=tab]')).find(
+      (tab) => tab.textContent === 'New isolated account'
+    );
+    expect(defaultTabFirst?.getAttribute('aria-selected')).toBe('true');
+    expect(isolatedTabFirst?.getAttribute('aria-selected')).toBe('false');
+    expect(document.querySelector('#builtin-runtime-path')).not.toBeNull();
+    expect(document.querySelector('#profile-shared-assets')).toBeNull();
+
+    await act(async () => {
+      getPrimaryAction('Create').click();
+    });
+    await vi.waitFor(() => expect(firstSaved).toHaveLength(1));
+    expect(firstSaved[0]?.accountProfile).toBeUndefined();
+    expect(firstSaved[0]?.profileSharedAssets).toBeUndefined();
+
+    // When another Claude config already exists, create defaults to New isolated account.
+    act(() => root?.unmount());
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const secondSaved: AgentConfigSubmitPayload[] = [];
+    const existingClaude: AgentConfigMeta = {
+      id: claudeConfigId,
+      machineId,
+      name: 'Claude 1',
+      cliType: 'builtin',
+      agentType: 'claude',
+      env: {},
+    };
+    await renderDialog(
+      {
+        kind: 'create',
+        initialForm: { name: 'Claude 2', cliType: 'builtin', agentType: 'claude' },
+      },
+      capableMachine,
+      async (payload) => {
+        secondSaved.push(payload);
+      },
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      [existingClaude]
+    );
+
+    const isolatedTabSecond = Array.from(document.querySelectorAll('[role=tab]')).find(
+      (tab) => tab.textContent === 'New isolated account'
+    );
+    expect(isolatedTabSecond?.getAttribute('aria-selected')).toBe('true');
+    expect(document.querySelector('#builtin-runtime-path')).toBeNull();
+
+    // Switching back to Machine default warns about shared global login.
+    const defaultTabSecond = Array.from(document.querySelectorAll('[role=tab]')).find(
+      (tab) => tab.textContent === 'Machine default'
+    ) as HTMLElement | undefined;
+    await act(async () => {
+      defaultTabSecond?.click();
+    });
+    expect(document.body.textContent).toContain('shares its global CLI login');
+
+    await act(async () => {
+      (isolatedTabSecond as HTMLElement | undefined)?.click();
+    });
+    const sharedAssetsSwitch = document.querySelector(
+      '#profile-shared-assets'
+    ) as HTMLElement | null;
+    expect(sharedAssetsSwitch).not.toBeNull();
+    await act(async () => {
+      sharedAssetsSwitch?.click();
+    });
+
+    // Switching to New isolated account emits accountProfile and profileSharedAssets without overrides.
+    await act(async () => {
+      getPrimaryAction('Create').click();
+    });
+    await vi.waitFor(() => expect(secondSaved).toHaveLength(1));
+    expect(secondSaved[0]?.accountProfile).toMatchObject({ mode: 'oauth' });
+    expect(secondSaved[0]?.profileSharedAssets).toBe(true);
+    expect(secondSaved[0]?.runtimeOverrides).toBeUndefined();
   });
 });

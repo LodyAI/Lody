@@ -11,10 +11,22 @@ import {
   type JsonObject,
   type StorageAdapter,
 } from 'loro-repo';
+import { StoreError } from '@loro-dev/roost';
+import {
+  IncrementalSha256,
+  RoostCloudHistoryTransportError,
+  SESSION_DOC_PREFIX,
+  SESSION_HISTORY_READ_MAX_PAGE,
+  type PermissionOutcome,
+  type RoostHistorySyncState,
+  type SessionId,
+  type WorkspaceId,
+} from '@lody/shared';
 import {
   NATIVE_DOC_PATHS_CHANNEL,
   NATIVE_DOC_CHANNEL,
   NATIVE_FLOCK_CHANNEL,
+  NATIVE_ROOST_CHANNEL,
   isNativeDocId,
   NATIVE_META_CHANNEL,
   isNativeFlockDocId,
@@ -24,21 +36,61 @@ import {
 } from '@lody/shared/native-workspace-meta-ipc';
 import { registersToBundle } from '@lody/shared/native-flock-bundle';
 import {
+  LEGACY_BACKLOG_DONE,
   legacyConfirmedVersions,
   replayLegacyBacklog,
   replayLegacyBacklogUntilDone,
+  type LegacyBacklogPorts,
+  type LegacyBacklogProgress,
   type LegacyBacklogReplay,
   type LegacyBacklogScope,
 } from '@lody/shared/native-legacy-backlog';
-import { getIpcServices, onIpcEvent } from '@/lib/electron-ipc-client';
+import { replayLegacyRoostBacklog } from './native-roost-legacy-backlog';
+import { getIpcServices, hasNativeWorkspaceMetaBridge, onIpcEvent } from '@/lib/electron-ipc-client';
 import {
   RemoteWriteConflictError,
   RemoteWriteIndeterminateError,
   type RemoteSessionDocPort,
+  type SessionDataChange,
+  type SessionEntry,
+  type SessionHistoryDirectoryPage,
+  type SessionHistoryMetadata,
+  type SessionTurn,
+  type SessionTurnRead,
 } from '@lody/shared/session-data';
 
 /** A receipt's revision normally arrives before the IPC reply; bound the gap. */
 const RECEIPT_VISIBILITY_MS = 10_000;
+const MAX_RENDERER_SOURCE_BODY = 128;
+const RENDERER_SOURCE_HASH_PREFIX = 60;
+
+function sha256Text(value: string): string {
+  const hasher = new IncrementalSha256();
+  hasher.update(new TextEncoder().encode(value));
+  return hasher.digestHex();
+}
+
+/**
+ * Formats a renderer replica identifier into a valid `RendererSource`
+ * (`/^renderer:[\w.-]{1,128}$/`). Names within 128 characters keep their legacy
+ * sanitized form; longer names (such as encrypted `repoDbName`s carrying a
+ * signing key and window id) keep a 60-character prefix plus a full SHA-256
+ * digest of the raw `replicaName` so truncation cannot collide across windows.
+ */
+export function formatRendererSource(replicaName: string): string {
+  const safe = replicaName.replace(/[^\w.-]/g, '_');
+  if (safe.length <= MAX_RENDERER_SOURCE_BODY) return `renderer:${safe}`;
+  return `renderer:${safe.slice(0, RENDERER_SOURCE_HASH_PREFIX)}.${sha256Text(replicaName)}`;
+}
+
+/**
+ * Formats a workspace-shared browser Roost IndexedDB name into a fixed-length
+ * `RendererSource` (`/^renderer:[\w.-]{1,128}$/`), independent of per-window
+ * Loro replica names so concurrent windows serialize on one claim key.
+ */
+export function formatRendererRoostSource(roostDbName: string): string {
+  return `renderer:roost.${sha256Text(roostDbName)}`;
+}
 
 /**
  * Native Workspace Meta for an Electron local renderer, through main's domain
@@ -52,11 +104,11 @@ export async function openRendererNativeWorkspaceMeta(
   /** Encrypted: main refuses a renderer replica; the daemon imports its own. */
   encrypted = false
 ): Promise<IncrementalExternalMetadataAdapter<JsonObject> | null> {
-  if (typeof window === 'undefined' || !window.ipc?.nativeWorkspaceMeta) return null;
+  if (!hasNativeWorkspaceMetaBridge()) return null;
   const api = getIpcServices()?.nativeWorkspaceMeta;
   if (!api || !(await api.available({ workspaceId }))) return null;
 
-  const source = `renderer:${replicaName.replace(/[^\w.-]/g, '_').slice(0, 128)}`;
+  const source = formatRendererSource(replicaName);
   if (!encrypted && (await api.needsLegacy({ workspaceId, source }))) {
     const empty = { version: 0, entries: {} };
     const stored = (await legacyStorage.inventory?.())?.flockDocIds ?? [];
@@ -178,7 +230,7 @@ export async function migrateRendererLegacyDoc(
 ) {
   const api = getIpcServices()?.nativeWorkspaceMeta;
   if (!api) throw new Error('native_meta_ipc_unavailable');
-  const source = `renderer:${replicaName.replace(/[^\w.-]/g, '_').slice(0, 128)}`;
+  const source = formatRendererSource(replicaName);
   if (!(await api.needsLegacyDoc({ workspaceId, docId, source }))) return;
   const legacy = (await legacyStorage.loadDoc(docId)) ?? new LoroDoc();
   await api.importLegacyDoc({
@@ -347,6 +399,291 @@ export function createRendererRemoteSessionPort(
   };
 }
 
+export interface RendererNativeRoostPort {
+  readPage(input: {
+    readonly direction: 'latest' | 'older' | 'oldest' | 'newer';
+    readonly cursor?: string;
+    readonly limit: number;
+  }): Promise<SessionHistoryDirectoryPage>;
+  readTurns(turnIds: readonly string[]): Promise<readonly SessionTurnRead[]>;
+  readSnapshot(): Promise<SessionEntry[]>;
+  readMetadata(): Promise<readonly SessionHistoryMetadata[]>;
+  count(): Promise<number>;
+  compareTurnOrder(leftTurnId: string, rightTurnId: string): Promise<-1 | 0 | 1 | null>;
+  readTurnOutput(userTurnId: string): Promise<SessionEntry[]>;
+  acceptUserTurn(
+    entry: SessionTurn
+  ): Promise<{ readonly turnId: string; readonly active: boolean }>;
+  lookupUserTurn(
+    entry: SessionTurn
+  ): Promise<
+    | { readonly status: 'accepted'; readonly turnId: string; readonly active: boolean }
+    | { readonly status: 'unobserved' }
+  >;
+  replaceTurn(turnId: string, turn: SessionTurn): Promise<void>;
+  respondPermission(
+    requestId: string,
+    outcome: PermissionOutcome,
+    options?: { readonly turnId?: string }
+  ): Promise<boolean>;
+  sync(options?: { readonly pullOnly?: boolean; readonly timeoutMs?: number }): Promise<boolean>;
+  syncState(): Promise<RoostHistorySyncState>;
+  observe(
+    listener: (change: SessionDataChange) => void,
+    onInvalidated?: () => void
+  ): {
+    readonly ready: Promise<void>;
+    close(): void;
+  };
+}
+
+/** Whether main's native engine host supports Roost streams for this workspace. */
+export async function isRendererNativeRoostSupported(workspaceId: string): Promise<boolean> {
+  if (!hasNativeWorkspaceMetaBridge()) return false;
+  const api = getIpcServices()?.nativeWorkspaceMeta;
+  if (!api) return false;
+  return await api.roostSupported({ workspaceId });
+}
+
+function rethrowRendererRoostError(error: unknown): never {
+  const message = String((error as Error | undefined)?.message ?? error);
+  if (message.includes('native_roost_conflict')) {
+    throw new StoreError('conflict', message);
+  }
+  if (message.includes('native_roost_transport_unavailable')) {
+    throw new RoostCloudHistoryTransportError({ cause: error });
+  }
+  throw error;
+}
+
+const ROOST_READ_TURNS_CHUNK = 256;
+
+/**
+ * A remote Roost Session history port for this renderer, backed by Electron Main's
+ * local `loro-repo-rs` host process. No browser IndexedDB replica or JS crypto.
+ */
+export function createRendererNativeRoostPort(
+  workspaceId: string,
+  sessionId: SessionId
+): RendererNativeRoostPort {
+  const api = getIpcServices()?.nativeWorkspaceMeta;
+  if (!api) throw new Error('native_meta_ipc_unavailable');
+  return {
+    readPage: async (input) => {
+      const limit = Number.isFinite(input.limit)
+        ? Math.max(1, Math.min(Math.trunc(input.limit), SESSION_HISTORY_READ_MAX_PAGE))
+        : SESSION_HISTORY_READ_MAX_PAGE;
+      try {
+        return await api.roostReadPage({
+          workspaceId,
+          sessionId,
+          direction: input.direction,
+          ...(input.cursor ? { cursor: input.cursor } : {}),
+          limit,
+        });
+      } catch (error) {
+        rethrowRendererRoostError(error);
+      }
+    },
+    readTurns: async (turnIds) => {
+      if (turnIds.length === 0) return [];
+      try {
+        if (turnIds.length <= ROOST_READ_TURNS_CHUNK) {
+          return await api.roostReadTurns({ workspaceId, sessionId, turnIds: [...turnIds] });
+        }
+        const out: SessionTurnRead[] = [];
+        for (let offset = 0; offset < turnIds.length; offset += ROOST_READ_TURNS_CHUNK) {
+          const chunk = await api.roostReadTurns({
+            workspaceId,
+            sessionId,
+            turnIds: turnIds.slice(offset, offset + ROOST_READ_TURNS_CHUNK),
+          });
+          out.push(...chunk);
+        }
+        return out;
+      } catch (error) {
+        rethrowRendererRoostError(error);
+      }
+    },
+    readSnapshot: async () => {
+      try {
+        return await api.roostReadSnapshot({ workspaceId, sessionId });
+      } catch (error) {
+        rethrowRendererRoostError(error);
+      }
+    },
+    readMetadata: async () => {
+      try {
+        return await api.roostReadMetadata({ workspaceId, sessionId });
+      } catch (error) {
+        rethrowRendererRoostError(error);
+      }
+    },
+    count: async () => {
+      try {
+        return await api.roostCount({ workspaceId, sessionId });
+      } catch (error) {
+        rethrowRendererRoostError(error);
+      }
+    },
+    compareTurnOrder: async (leftTurnId, rightTurnId) => {
+      try {
+        return await api.roostCompareTurnOrder({ workspaceId, sessionId, leftTurnId, rightTurnId });
+      } catch (error) {
+        rethrowRendererRoostError(error);
+      }
+    },
+    readTurnOutput: async (userTurnId) => {
+      try {
+        return await api.roostReadTurnOutput({ workspaceId, sessionId, userTurnId });
+      } catch (error) {
+        rethrowRendererRoostError(error);
+      }
+    },
+    acceptUserTurn: async (entry) => {
+      try {
+        return await api.roostAcceptUserTurn({
+          workspaceId,
+          sessionId,
+          entry: entry as unknown as Record<string, unknown>,
+        });
+      } catch (error) {
+        rethrowRendererRoostError(error);
+      }
+    },
+    lookupUserTurn: async (entry) => {
+      try {
+        return await api.roostLookupUserTurn({
+          workspaceId,
+          sessionId,
+          entry: entry as unknown as Record<string, unknown>,
+        });
+      } catch (error) {
+        rethrowRendererRoostError(error);
+      }
+    },
+    replaceTurn: async (turnId, turn) => {
+      try {
+        await api.roostReplaceTurn({
+          workspaceId,
+          sessionId,
+          turnId,
+          turn: turn as unknown as Record<string, unknown>,
+        });
+      } catch (error) {
+        rethrowRendererRoostError(error);
+      }
+    },
+    respondPermission: async (requestId, outcome, options) => {
+      try {
+        return await api.roostRespondPermission({
+          workspaceId,
+          sessionId,
+          requestId,
+          outcome: outcome as unknown as Record<string, unknown>,
+          ...(options?.turnId ? { turnId: options.turnId } : {}),
+        });
+      } catch (error) {
+        rethrowRendererRoostError(error);
+      }
+    },
+    sync: async (options) => {
+      try {
+        return await api.roostSync({
+          workspaceId,
+          sessionId,
+          ...(options?.pullOnly !== undefined ? { pullOnly: options.pullOnly } : {}),
+          ...(options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+        });
+      } catch (error) {
+        rethrowRendererRoostError(error);
+      }
+    },
+    syncState: async () => {
+      try {
+        return await api.roostSyncState({ workspaceId, sessionId });
+      } catch (error) {
+        rethrowRendererRoostError(error);
+      }
+    },
+    observe(listener, onInvalidated) {
+      const observationId = crypto.randomUUID();
+      let closed = false;
+      let established = false;
+      let invalidatedBeforeReady = false;
+      let readySettled = false;
+      let resolveReady!: () => void;
+      let rejectReady!: (error: unknown) => void;
+      const ready = new Promise<void>((resolve, reject) => {
+        resolveReady = () => {
+          if (readySettled) return;
+          readySettled = true;
+          resolve();
+        };
+        rejectReady = (error) => {
+          if (readySettled) return;
+          readySettled = true;
+          reject(error);
+        };
+      });
+      const stop = onIpcEvent(NATIVE_ROOST_CHANNEL, (event) => {
+        if (closed || event.observationId !== observationId) return;
+        if (event.invalidated) {
+          closed = true;
+          stop();
+          if (established) onInvalidated?.();
+          else invalidatedBeforeReady = true;
+          return;
+        }
+        listener(event.change);
+      });
+      void api.roostObserve({ workspaceId, sessionId, observationId }).then(
+        () => {
+          if (invalidatedBeforeReady) {
+            invalidatedBeforeReady = false;
+            if (!readySettled) {
+              void ready.catch(() => {});
+              rejectReady(new Error('native_roost_observation_invalidated'));
+            }
+            onInvalidated?.();
+            return;
+          }
+          if (closed) {
+            void api.release({ observationId }).catch(() => {});
+            if (!readySettled) {
+              void ready.catch(() => {});
+              rejectReady(new Error('native_roost_observation_closed'));
+            }
+            return;
+          }
+          established = true;
+          resolveReady();
+        },
+        (error) => {
+          closed = true;
+          invalidatedBeforeReady = false;
+          stop();
+          rejectReady(error);
+        }
+      );
+      return {
+        ready,
+        close() {
+          invalidatedBeforeReady = false;
+          if (!readySettled) {
+            void ready.catch(() => {});
+            rejectReady(new Error('native_roost_observation_closed'));
+          }
+          if (closed) return;
+          closed = true;
+          stop();
+          void api.release({ observationId }).catch(() => {});
+        },
+      };
+    },
+  };
+}
+
 /**
  * An encrypted workspace's legacy replica on the native engine: what it holds
  * beyond what its remote confirmed (written offline, or refused) is replayed
@@ -358,6 +695,13 @@ export function createRendererRemoteSessionPort(
  * again once the content remote replicates, or after a bounded backoff.
  */
 const legacyUseKey = (replicaName: string) => `lody.native-backlog.legacy-used.${replicaName}`;
+const legacyRoostUseKey = (roostDbName: string) =>
+  `lody.native-backlog.legacy-roost-used.${roostDbName}`;
+let legacyRoostUseSeq = 0;
+const legacyRoostUseInstance =
+  typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+    ? crypto.randomUUID().slice(0, 8)
+    : Math.random().toString(36).slice(2, 10);
 
 /**
  * Records that this window runs `replicaName` on the legacy path, before it can
@@ -380,9 +724,42 @@ const readLegacyUse = (replicaName: string) => {
   }
 };
 
+/**
+ * Records that a window opened `roostDbName` on the legacy browser Roost path.
+ * Shared across all windows of the workspace so a toggle-back from any window
+ * restarts Roost replay when native mode is re-enabled.
+ */
+export function markLegacyRoostUse(roostDbName: string): void {
+  try {
+    legacyRoostUseSeq += 1;
+    globalThis.localStorage?.setItem(
+      legacyRoostUseKey(roostDbName),
+      `${Date.now()}:${legacyRoostUseInstance}:${legacyRoostUseSeq}`
+    );
+  } catch {}
+}
+
+/** Reads the recorded legacy Roost usage token for `roostDbName`, if any. */
+export function readLegacyRoostUse(roostDbName: string): string | null {
+  try {
+    return globalThis.localStorage?.getItem(legacyRoostUseKey(roostDbName)) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/** Clears the legacy Roost usage token for `roostDbName`, optionally guarding against concurrent updates. */
+export function clearLegacyRoostUse(roostDbName: string, expected?: string): void {
+  try {
+    if (expected !== undefined && readLegacyRoostUse(roostDbName) !== expected) return;
+    globalThis.localStorage?.removeItem(legacyRoostUseKey(roostDbName));
+  } catch {}
+}
+
 export async function replayRendererLegacyBacklog(input: {
   workspaceId: string;
   replicaName: string;
+  roostDbName?: string;
   bucketId: () => string | undefined;
   gatewayOrigins: readonly string[];
   storage: StorageAdapter;
@@ -392,14 +769,18 @@ export async function replayRendererLegacyBacklog(input: {
   isReplicaDoc?: (docId: string) => boolean;
   signal: AbortSignal;
   onRound?: (replay: LegacyBacklogReplay) => void;
+  roostDatabaseExists?: (name: string) => Promise<boolean | undefined>;
 }) {
   const api = getIpcServices()?.nativeWorkspaceMeta;
   if (!api) throw new Error('native_meta_ipc_unavailable');
   const { workspaceId, storage, signal } = input;
-  const source = `renderer:${input.replicaName.replace(/[^\w.-]/g, '_').slice(0, 128)}`;
+  const source = formatRendererSource(input.replicaName);
+  const roostSource = input.roostDbName ? formatRendererRoostSource(input.roostDbName) : undefined;
   const legacyUse = readLegacyUse(input.replicaName);
   let restart = legacyUse !== null;
-  const once = async (scope?: LegacyBacklogScope) => {
+
+  const once = async (scope?: LegacyBacklogScope): Promise<LegacyBacklogReplay | undefined> => {
+    if (signal.aborted) return undefined;
     const settled = await api.beginLegacyBacklog({
       workspaceId,
       source,
@@ -407,47 +788,256 @@ export async function replayRendererLegacyBacklog(input: {
     });
     if (!settled) return undefined;
     restart = false;
+    const loroSettled = new Set(settled);
+    const loroWasDone = loroSettled.has(LEGACY_BACKLOG_DONE);
+    const loroProgress: LegacyBacklogProgress = {
+      settled: loroSettled,
+      settle: async (key, outcome) => {
+        await api.settleLegacyBacklog({ workspaceId, source, key, outcome });
+        loroSettled.add(key);
+      },
+    };
+    const confirmed = legacyConfirmedVersions({
+      workspaceId,
+      bucketId: input.bucketId,
+      storage,
+      docCursors: input.docCursors,
+      docStreamUrls: async (docId) => (await storage.docCursorIndex?.load(docId)) ?? [],
+      gatewayOrigins: () => input.gatewayOrigins,
+    });
+    const roostPulledDocs = new Map<string, 'pulled' | 'non-roost'>();
+    let roostSupportedPromise: Promise<boolean> | undefined;
+    const checkRoostSupported = (): Promise<boolean> => {
+      if (typeof api.roostSupported !== 'function') return Promise.resolve(false);
+      if (!roostSupportedPromise) {
+        const pending = api.roostSupported({ workspaceId }).catch((error) => {
+          if (roostSupportedPromise === pending) roostSupportedPromise = undefined;
+          throw error;
+        });
+        roostSupportedPromise = pending;
+      }
+      return roostSupportedPromise;
+    };
+    const ports: LegacyBacklogPorts = {
+      commitMeta: (command) => input.meta.commit(command),
+      commitFlock: (flockDocId, bundle) =>
+        api.commitFlockDoc({ workspaceId, flockDocId, payloads: [bundle] }),
+      commitReplicaDoc: (docId, update) => api.commitDoc({ workspaceId, docId, updates: [update] }),
+      sessionPort: (docId) => createRendererRemoteSessionPort(workspaceId, docId),
+      sessionVersion: (docId) => api.sessionVersion({ workspaceId, docId }),
+      ...(typeof api.roostSync === 'function' && typeof api.roostReadTurns === 'function'
+        ? {
+            hasTurn: async (docId: string, turnId: string) => {
+              if (signal.aborted || !isNativeSessionDocId(docId)) return undefined;
+              let supported = false;
+              try {
+                supported = await checkRoostSupported();
+              } catch {
+                if (signal.aborted) return undefined;
+                throw new Error('native_roost_pull_incomplete');
+              }
+              if (signal.aborted || !supported) return undefined;
+              const cached = roostPulledDocs.get(docId);
+              if (cached === 'non-roost') return undefined;
+              const sessionId = docId.slice(SESSION_DOC_PREFIX.length) as SessionId;
+              const port = createRendererNativeRoostPort(workspaceId, sessionId);
+              if (cached !== 'pulled') {
+                let pulled = false;
+                try {
+                  pulled = await port.sync({ pullOnly: true });
+                } catch (error) {
+                  if (signal.aborted) return undefined;
+                  const message = String((error as Error | undefined)?.message ?? error);
+                  if (message.includes('native_roost_session_mismatch')) {
+                    roostPulledDocs.set(docId, 'non-roost');
+                    return undefined;
+                  }
+                  throw new Error('native_roost_pull_incomplete');
+                }
+                if (signal.aborted) return undefined;
+                if (!pulled) throw new Error('native_roost_pull_incomplete');
+                roostPulledDocs.set(docId, 'pulled');
+              }
+              if (signal.aborted) return undefined;
+              try {
+                const [read] = await port.readTurns([turnId]);
+                if (signal.aborted) return undefined;
+                if (read?.state === 'unavailable') {
+                  roostPulledDocs.delete(docId);
+                  throw new Error('native_roost_pull_incomplete');
+                }
+                return read?.state === 'ready';
+              } catch (error) {
+                if (signal.aborted) return undefined;
+                const message = String((error as Error | undefined)?.message ?? error);
+                if (message.includes('native_roost_session_mismatch')) {
+                  roostPulledDocs.set(docId, 'non-roost');
+                  return undefined;
+                }
+                roostPulledDocs.delete(docId);
+                throw new Error('native_roost_pull_incomplete');
+              }
+            },
+          }
+        : {}),
+    };
+
     try {
-      return await replayLegacyBacklog({
+      if (signal.aborted) return undefined;
+      const phase1 = await replayLegacyBacklog({
         storage,
-        confirmed: legacyConfirmedVersions({
-          workspaceId,
-          bucketId: input.bucketId,
-          storage,
-          docCursors: input.docCursors,
-          docStreamUrls: async (docId) => (await storage.docCursorIndex?.load(docId)) ?? [],
-          gatewayOrigins: () => input.gatewayOrigins,
-        }),
-        progress: {
-          settled: new Set(settled),
-          settle: (key, outcome) => api.settleLegacyBacklog({ workspaceId, source, key, outcome }),
-        },
+        confirmed,
+        progress: loroProgress,
         ownsFlock: (id) => isNativeFlockDocId(workspaceId, id),
         isSessionDoc: isNativeSessionDocId,
         isReplicaDoc: input.isReplicaDoc ?? isNativeReplicaDocId,
         ...(scope ? { scope } : {}),
-        ports: {
-          commitMeta: (command) => input.meta.commit(command),
-          commitFlock: (flockDocId, bundle) =>
-            api.commitFlockDoc({ workspaceId, flockDocId, payloads: [bundle] }),
-          commitReplicaDoc: (docId, update) =>
-            api.commitDoc({ workspaceId, docId, updates: [update] }),
-          sessionPort: (docId) => createRendererRemoteSessionPort(workspaceId, docId),
-          sessionVersion: (docId) => api.sessionVersion({ workspaceId, docId }),
-        },
+        phase: 'non-session',
+        settleDone: false,
+        signal,
+        ports,
       });
+      if (signal.aborted) return undefined;
+
+      const deferredMetaDocs = new Set<string>();
+      for (const key of phase1.deferred) {
+        if (key.startsWith('meta:')) {
+          deferredMetaDocs.add(key.slice('meta:'.length));
+        }
+      }
+
+      let phase2: LegacyBacklogReplay = {
+        written: 0,
+        refused: [],
+        deferred: [],
+        unrecognized: [],
+      };
+      let roostLockDeferred = false;
+      let roostGloballyDeferred = false;
+      const deferredSessionDocIds = new Set<string>();
+      for (const docId of deferredMetaDocs) {
+        if (isNativeSessionDocId(docId)) deferredSessionDocIds.add(docId);
+      }
+      const currentRoostUse = input.roostDbName ? readLegacyRoostUse(input.roostDbName) : null;
+      const shouldRestartRoost = currentRoostUse !== null;
+      const shouldRunRoost =
+        Boolean(input.roostDbName && roostSource) &&
+        (shouldRestartRoost ||
+          !scope ||
+          Boolean(scope.roostAll) ||
+          Boolean(scope.roostSessions?.size));
+
+      if (shouldRunRoost && input.roostDbName && roostSource) {
+        const roostDbName = input.roostDbName;
+        const roostSettledList = await api.beginLegacyBacklog({
+          workspaceId,
+          source: roostSource,
+          ...(shouldRestartRoost ? { restart: true } : {}),
+        });
+        if (roostSettledList === null) {
+          if (signal.aborted) return undefined;
+          roostLockDeferred = true;
+          roostGloballyDeferred = true;
+          phase2.deferred.push('roost-lock');
+        } else {
+          if (currentRoostUse !== null) {
+            clearLegacyRoostUse(roostDbName, currentRoostUse);
+          }
+          const roostSettled = new Set(roostSettledList);
+          const roostProgress: LegacyBacklogProgress = {
+            settled: roostSettled,
+            settle: async (key, outcome) => {
+              await api.settleLegacyBacklog({ workspaceId, source: roostSource, key, outcome });
+              roostSettled.add(key);
+            },
+          };
+          try {
+            if (signal.aborted) return undefined;
+            phase2 = await replayLegacyRoostBacklog({
+              workspaceId: workspaceId as WorkspaceId,
+              dbName: roostDbName,
+              bucketId: input.bucketId,
+              progress: roostProgress,
+              roostSupported: () => checkRoostSupported(),
+              roostPort: (sessionId) => createRendererNativeRoostPort(workspaceId, sessionId),
+              sessionVersion: (docId) => api.sessionVersion({ workspaceId, docId }),
+              ...(deferredMetaDocs.size ? { deferredMetaDocs } : {}),
+              ...(input.roostDatabaseExists ? { databaseExists: input.roostDatabaseExists } : {}),
+              signal,
+              canSettleDone: () => !signal.aborted && readLegacyRoostUse(roostDbName) === null,
+            });
+          } finally {
+            await api.endLegacyBacklog({ workspaceId, source: roostSource }).catch(() => {});
+          }
+          if (signal.aborted) return undefined;
+          for (const key of phase2.deferred) {
+            if (
+              key === 'roost-lock' ||
+              key === 'roost-restart' ||
+              key.startsWith('roost-bucket:') ||
+              key.startsWith('roost-unsupported:')
+            ) {
+              roostGloballyDeferred = true;
+            } else if (key.startsWith('roost-session:')) {
+              deferredSessionDocIds.add(
+                `${SESSION_DOC_PREFIX}${key.slice('roost-session:'.length)}`
+              );
+            } else if (key.startsWith('roost-turn:')) {
+              const rest = key.slice('roost-turn:'.length);
+              const sep = rest.indexOf(':');
+              const sessionId = sep >= 0 ? rest.slice(0, sep) : rest;
+              if (sessionId) deferredSessionDocIds.add(`${SESSION_DOC_PREFIX}${sessionId}`);
+            }
+          }
+        }
+      }
+
+      if (signal.aborted) return undefined;
+      const phase3 = await replayLegacyBacklog({
+        storage,
+        confirmed,
+        progress: loroProgress,
+        ownsFlock: (id) => isNativeFlockDocId(workspaceId, id),
+        isSessionDoc: isNativeSessionDocId,
+        isReplicaDoc: input.isReplicaDoc ?? isNativeReplicaDocId,
+        ...(scope ? { scope } : {}),
+        phase: 'sessions',
+        settleDone: false,
+        ...(roostLockDeferred || roostGloballyDeferred ? { deferAllSessions: true } : {}),
+        ...(deferredSessionDocIds.size ? { deferSessionDocIds: deferredSessionDocIds } : {}),
+        signal,
+        ports,
+      });
+      if (signal.aborted) return undefined;
+
+      const loroDeferredCount = phase1.deferred.length + phase3.deferred.length;
+      if (loroDeferredCount === 0 && !loroWasDone && !loroSettled.has(LEGACY_BACKLOG_DONE)) {
+        await loroProgress.settle(LEGACY_BACKLOG_DONE, 'written');
+      }
+      if (
+        !signal.aborted &&
+        loroDeferredCount === 0 &&
+        !restart &&
+        legacyUse !== null &&
+        readLegacyUse(input.replicaName) === legacyUse
+      ) {
+        globalThis.localStorage?.removeItem(legacyUseKey(input.replicaName));
+      }
+
+      return {
+        written: phase1.written + phase2.written + phase3.written,
+        refused: [...phase1.refused, ...phase2.refused, ...phase3.refused],
+        deferred: [...phase1.deferred, ...phase2.deferred, ...phase3.deferred],
+        unrecognized: [...phase1.unrecognized, ...phase2.unrecognized, ...phase3.unrecognized],
+      };
     } finally {
       await api.endLegacyBacklog({ workspaceId, source }).catch(() => {});
     }
   };
-  const done = await replayLegacyBacklogUntilDone({
+  return await replayLegacyBacklogUntilDone({
     round: once,
     waitForRemote: (timeoutMs) => api.waitForContentRemote({ workspaceId, timeoutMs }),
     signal,
     ...(input.onRound ? { onRound: input.onRound } : {}),
   });
-  // Cleared only if no window used the replica on the legacy path meanwhile.
-  if (done && !done.deferred.length && !restart && readLegacyUse(input.replicaName) === legacyUse)
-    globalThis.localStorage?.removeItem(legacyUseKey(input.replicaName));
-  return done;
 }

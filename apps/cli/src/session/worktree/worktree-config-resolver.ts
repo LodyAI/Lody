@@ -1,17 +1,15 @@
 import {
   resolveProjectGitHubRepo,
-  type MachineId,
-  type SessionId,
+  type ExecutionApprovalItem,
   type SessionMeta,
   type WorktreeCleanupScriptConfig,
   type WorktreeSetupScriptConfig,
   type WorkspaceId,
 } from '@lody/shared';
-import type { LoroDocumentManager } from '@/lib/loro/doc';
 import { listWorkspaceGitHubRepositoriesForCliToken } from '@/lib/workspace';
+import { needsOwnerApproval, scriptApprovalItem } from '@/lib/execution-approval';
 import { formatErrorMessage } from '@/utils/format-error';
 import type { Logger } from '@/utils/logger';
-import { readLegacySessionLaunchConfig } from '../session-launch-config-resolver';
 import { readLocalProjectWorktreeCleanup } from './worktree-setup-config-store';
 
 export type GitHubRepoWorktreeConfig = {
@@ -48,11 +46,10 @@ export async function resolveGitHubRepoWorktreeConfig(input: {
 export async function resolveSessionWorktreeCleanupConfig(input: {
   token: string;
   workspaceId: WorkspaceId;
-  machineId: MachineId;
-  sessionId: SessionId;
   sessionMeta: SessionMeta | undefined;
-  workspaceDocument: LoroDocumentManager;
   logger: Logger;
+  /** Decides whether this machine may run a script that came from shared storage. */
+  mayRun?: (item: ExecutionApprovalItem) => boolean;
 }): Promise<WorktreeCleanupScriptConfig | null> {
   const { sessionMeta } = input;
   if (sessionMeta?.project?.kind === 'local' && sessionMeta.isWorktree === true) {
@@ -63,7 +60,7 @@ export async function resolveSessionWorktreeCleanupConfig(input: {
   }
 
   const repoFullName = resolveProjectGitHubRepo(sessionMeta?.project) ?? sessionMeta?.repoFullName;
-  return (
+  const script =
     (
       await resolveGitHubRepoWorktreeConfig({
         token: input.token,
@@ -71,17 +68,10 @@ export async function resolveSessionWorktreeCleanupConfig(input: {
         repoFullName,
         logger: input.logger,
       })
-    )?.worktreeCleanup ??
-    (
-      await readLegacySessionLaunchConfig({
-        repo: input.workspaceDocument.repo,
-        workspaceId: input.workspaceId,
-        machineId: input.machineId,
-        sessionId: input.sessionId,
-        sessionMeta,
-        logger: input.logger,
-      })
-    )?.worktreeCleanup ??
-    null
-  );
+    )?.worktreeCleanup ?? null;
+  if (!script || !input.mayRun) return script;
+  const item = scriptApprovalItem('cleanup', repoFullName ?? '', script);
+  if (input.mayRun(item)) return script;
+  input.logger.debug(`[worktree] ${needsOwnerApproval(item)}`);
+  return null;
 }

@@ -96,6 +96,7 @@ const mounted = vi.hoisted(() => ({
   selected: '',
   create: async (_config: unknown) => {},
   retry: async (_id: string) => {},
+  removeSetup: async (_id: string) => {},
   probe: async () => ({ success: true }),
   authTargets: [] as MachineAcpAuthenticationArgs[],
   /** The rows a machine published into its Machine Flock, keyed by machine id. */
@@ -229,11 +230,11 @@ vi.mock('@/atoms/agents', async () => {
   return {
     getAgentConfigsByMachineAtomFamily: () => configs,
     getAllAgentConfigAtom: configs,
-    cmdUpdateAgentConfigAtom: atom(null),
+    cmdPatchAgentConfigAtom: atom(null),
     getAllProviderSetupsAtom: atom([]),
     cmdCreateProviderSetupAtom: atom(null, (_get, _set, config) => mounted.create(config)),
     cmdRetryProviderSetupAtom: atom(null, (_get, _set, id) => mounted.retry(id)),
-    deleteProviderSetupAtom: atom(null),
+    deleteProviderSetupAtom: atom(null, (_get, _set, id: string) => mounted.removeSetup(id)),
   };
 });
 
@@ -789,6 +790,9 @@ describe('original provider onboarding', () => {
     });
     mounted.configs = [];
     mounted.authTargets = [];
+    mounted.create = async () => {};
+    mounted.retry = async () => {};
+    mounted.removeSetup = async () => {};
     mounted.probe = async () => ({ success: true });
     harness.reset();
     harness.select(machineId);
@@ -897,7 +901,8 @@ describe('original provider onboarding', () => {
         (button) => button.textContent?.trim() === 'Sign in'
       );
     await act(async () => signIn()?.click());
-    expect(container.textContent).toContain('Try again');
+    expect(container.textContent).toContain('MyMac');
+    expect(container.textContent).toContain('try again');
     expect(signIn()?.disabled).toBe(false);
     mounted.retry = async (id) => {
       retried.push(id);
@@ -908,6 +913,85 @@ describe('original provider onboarding', () => {
     expect(mounted.authTargets.map(({ configId }) => configId)).toEqual([pending.id]);
   });
 
+  it('explains a runtime-unavailable failure on its machine and removes setup here', async () => {
+    const pending: ProviderSetupTask = {
+      v: 1,
+      id: lodyAgent.id,
+      machineId,
+      config: lodyAgent,
+      status: 'failed',
+      attempt: 1,
+      createdAt: 1,
+      updatedAt: 1,
+      failureCode: 'runtime-unavailable',
+    };
+    store.set(setupsAtom, [pending]);
+    const removed: string[] = [];
+    mounted.removeSetup = async (id) => {
+      removed.push(id);
+      store.set(setupsAtom, []);
+    };
+    await act(async () =>
+      root.render(
+        <Provider store={store}>
+          <Harness />
+        </Provider>
+      )
+    );
+    expect(container.textContent).toContain('Lody Agent on MyMac');
+    expect(container.textContent).toContain('bubblewrap');
+    expect(container.textContent?.split('bubblewrap').length).toBe(2);
+    expect(container.textContent).toContain('Failure code: runtime-unavailable');
+    expect(container.textContent).toContain('Retry after fixing MyMac');
+    const remove = Array.from(container.querySelectorAll('button')).find(
+      (button) => button.textContent?.trim() === 'Remove setup'
+    );
+    expect(remove).toBeDefined();
+    await act(async () => remove?.click());
+    expect(removed).toEqual([pending.id]);
+    expect(container.textContent).not.toContain('bubblewrap');
+  });
+
+  it('lets rows retarget while setup is queued instead of spinning every row', async () => {
+    const pending: ProviderSetupTask = {
+      v: 1,
+      id: lodyAgent.id,
+      machineId,
+      config: lodyAgent,
+      status: 'queued',
+      attempt: 1,
+      createdAt: 1,
+      updatedAt: 1,
+    };
+    store.set(setupsAtom, [pending]);
+    let created = 0;
+    mounted.create = async () => {
+      created += 1;
+    };
+    mounted.retry = async () => {
+      throw new Error('must not retry a running setup');
+    };
+    await act(async () =>
+      root.render(
+        <Provider store={store}>
+          <Harness />
+        </Provider>
+      )
+    );
+    expect(container.textContent).toContain('Lody Agent on MyMac');
+    expect(container.textContent).toContain('Waiting for the target machine');
+    const signIn = () =>
+      Array.from(container.querySelectorAll('button')).find(
+        (button) => button.textContent?.trim() === 'Sign in'
+      );
+    expect(signIn()?.disabled).toBe(false);
+    await act(async () => signIn()?.click());
+    expect(created).toBe(0);
+    await act(async () =>
+      store.set(setupsAtom, [{ ...pending, status: 'awaiting-auth', attempt: 2 }])
+    );
+    expect(mounted.authTargets.map(({ configId }) => configId)).toEqual([pending.id]);
+  });
   it('does not continue the old sign-in when preparation settles after a machine switch', async () => {
     let created: AgentConfigMeta | undefined;
     let finish!: () => void;

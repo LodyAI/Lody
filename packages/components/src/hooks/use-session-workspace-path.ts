@@ -37,6 +37,7 @@ export function useSessionWorkspacePath(
       ownerSessionId: session.parentSessionId,
       isWorktree: session.isWorktree,
       dotlodyPath: resolveMachineDotlodyPath(rows, homeDir),
+      project: session.project,
       localProjectRootPath: projectRoot,
       repoFullName: resolveSessionRepoFullName(session),
       legacyWorkspacePath: machine?.workspacePaths?.[session.id],

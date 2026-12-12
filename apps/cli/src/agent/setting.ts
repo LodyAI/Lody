@@ -187,7 +187,7 @@ export const MINIMAX_ACP_ADAPTER_VERSION = minimaxPackageJson.version;
 const BUILTIN_MINIMAX_CAPABILITY_SOURCE_VERSION = `builtin-minimax-acp:${MINIMAX_ACP_ADAPTER_VERSION}+local-mcode`;
 // This identifies the delivered connector; ACP initialize identifies the running service.
 const SORBET_ACP_PACKAGE_NAME = '@sorbetai/acp';
-const SORBET_ACP_VERSION = '0.1.0-alpha.41';
+const SORBET_ACP_VERSION = '0.1.0-alpha.43';
 
 // Serve npx launches from the local cache when the package is already
 // installed; go to the registry only on a cache miss. Registry agent specs are
@@ -338,7 +338,7 @@ function resolveSorbetStdioEntry(): string {
     // Report the installation failure below; never download a substitute runtime.
   }
   throw new Error(
-    'Bundled Sorbet runtime is missing. Reinstall this Lody version to restore @sorbetai/acp@0.1.0-alpha.41.'
+    'Bundled Sorbet runtime is missing. Reinstall this Lody version to restore @sorbetai/acp@0.1.0-alpha.43.'
   );
 }
 
@@ -626,7 +626,11 @@ const AGENT_HOME_PATH_ENV_KEYS = [
   'CODEX_HOME',
   'GROK_HOME',
   'GROK_CONFIG',
+  'KIMI_CODE_HOME',
+  'PI_CODING_AGENT_DIR',
+  'MINIMAX_DATA_DIR',
   'XDG_CONFIG_HOME',
+  'XDG_DATA_HOME',
 ] as const;
 
 /**
@@ -654,9 +658,10 @@ export function normalizeAgentProcessEnv(
       continue;
     }
     const expanded = expandHomePath(trimmed, homeDir);
-    if (expanded !== raw) {
+    const normalized = key === 'CLAUDE_CONFIG_DIR' ? resolve(expanded) : expanded;
+    if (normalized !== raw) {
       out ??= { ...env };
-      out[key] = expanded;
+      out[key] = normalized;
     }
   }
   return out ?? env;

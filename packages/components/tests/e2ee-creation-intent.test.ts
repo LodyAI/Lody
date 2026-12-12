@@ -1,3 +1,4 @@
+import { addPhonePromptOffered } from '../src/lib/e2ee-add-phone-prompt';
 import { describe, expect, it } from 'vitest';
 import {
   createPreparedE2eeWorkspace,
@@ -219,6 +220,7 @@ describe('archiving saved creation requests', () => {
     const created = await createPreparedE2eeWorkspace(port, localStorage, first);
     expect(created.workspaceId).toBe('workspace-1');
     expect(readE2eeGenesisPin(localStorage, 'account-A', 'workspace-1')).toBe(hash);
+    expect(addPhonePromptOffered(localStorage, 'account-A', 'workspace-1')).toBe(true);
     // The completed request leaves both lists; the other archived request is untouched.
     expect(listPendingE2eeWorkspacesByArchive(localStorage, 'account-A')).toEqual({
       active: [],

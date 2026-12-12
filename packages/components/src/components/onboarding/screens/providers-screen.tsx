@@ -37,10 +37,8 @@ import {
 import { AlertDialog } from '@/ui/dialog';
 import { withClassName } from '@/lib/stylex';
 import {
-  cmdCreateAgentConfigAtom,
-  cmdCreateProviderSetupAtom,
   cmdRetryProviderSetupAtom,
-  cmdUpdateAgentConfigAtom,
+  cmdSubmitAgentConfigAtom,
   deleteAgentConfigAtom,
   deleteProviderSetupAtom,
   getAllAgentConfigAtom,
@@ -67,6 +65,8 @@ import {
   type AgentConfigDialogMode,
   type AgentConfigSubmitPayload,
 } from '@/components/settings/agent-config-dialog';
+import { useAgentEditor } from '@/components/settings/use-agent-editor';
+import { machineAgentErrorMessage } from '@/lib/machine-agent-control';
 import { labelForAgent } from '@/components/settings/provider-row';
 import { getIpcServices } from '@/lib/electron-ipc-client';
 import { ProviderSetupRow } from '@/components/settings/provider-setup-row';
@@ -777,10 +777,8 @@ export function ProvidersScreen({
   useMachineFlockAgentConfigsForMachineIds(localMachineIdsForAgentConfigs);
   const allConfigs = useAtomValue(getAllAgentConfigAtom);
   const allSetups = useAtomValue(getAllProviderSetupsAtom);
-  const createConfig = useSetAtom(cmdCreateAgentConfigAtom);
-  const createSetup = useSetAtom(cmdCreateProviderSetupAtom);
+  const submitConfig = useSetAtom(cmdSubmitAgentConfigAtom);
   const retrySetup = useSetAtom(cmdRetryProviderSetupAtom);
-  const updateConfig = useSetAtom(cmdUpdateAgentConfigAtom);
   const deleteConfig = useSetAtom(deleteAgentConfigAtom);
   const deleteSetup = useSetAtom(deleteProviderSetupAtom);
 
@@ -808,6 +806,11 @@ export function ProvidersScreen({
 
   const [dialogMode, setDialogMode] = useState<AgentConfigDialogMode | null>(null);
   const dialogOpen = dialogMode !== null;
+  const showEditDialog = useCallback(
+    (_machine: MachineViewMeta, mode: AgentConfigDialogMode) => setDialogMode(mode),
+    []
+  );
+  const { openEditor, reviewDialog } = useAgentEditor(showEditDialog);
 
   const [testStatuses, setTestStatuses] = useState<Record<string, ProviderTestStatus>>({});
   const [testActivities, setTestActivities] = useState<Record<string, ProviderTestActivity>>({});
@@ -1124,7 +1127,8 @@ export function ProvidersScreen({
 
   const handleDialogSubmit = useCallback(
     async (payload: AgentConfigSubmitPayload) => {
-      if (!localMachineId || !dialogMode) return;
+      if (!localMachineId || !dialogMode) return undefined;
+      let revision: number | undefined;
       const operation =
         dialogMode.kind === 'edit'
           ? 'agent_config_update'
@@ -1149,28 +1153,33 @@ export function ProvidersScreen({
             brandId: payload.brandId,
             machineId: localMachineId,
           };
-          if (payload.backgroundSetup) {
-            await createSetup(config);
-          } else {
-            await createConfig(config);
-          }
+          revision = await submitConfig({
+            config,
+            isNew: true,
+            setup: payload.backgroundSetup,
+            edit: payload.edit,
+          });
           setSelectedProviderId(config.id);
         } else {
           invalidateTestRun(dialogMode.config.id);
-          await updateConfig({
-            id: dialogMode.config.id,
-            machineId: dialogMode.config.machineId,
-            name: payload.name,
-            description: payload.description,
-            cliType: payload.cliType,
-            agentType: payload.agentType,
-            customAcp: payload.customAcp,
-            runtimeOverrides: payload.runtimeOverrides,
-            env: payload.env,
-            prompt: payload.prompt,
-            titleGeneration: payload.titleGeneration,
-            brandId: payload.brandId,
-            sessionDefaults: payload.sessionDefaults ?? dialogMode.config.sessionDefaults,
+          revision = await submitConfig({
+            isNew: false,
+            edit: payload.edit,
+            config: {
+              id: dialogMode.config.id,
+              machineId: dialogMode.config.machineId,
+              name: payload.name,
+              description: payload.description,
+              cliType: payload.cliType,
+              agentType: payload.agentType,
+              customAcp: payload.customAcp,
+              runtimeOverrides: payload.runtimeOverrides,
+              env: payload.env,
+              prompt: payload.prompt,
+              titleGeneration: payload.titleGeneration,
+              brandId: payload.brandId,
+              sessionDefaults: payload.sessionDefaults ?? dialogMode.config.sessionDefaults,
+            },
           });
           // Editing can change credentials or the launch command; keep Test as
           // an explicit optional action instead of treating save as verification.
@@ -1182,6 +1191,7 @@ export function ProvidersScreen({
           operation,
           duration_ms: analytics.durationSince(startedAtMs),
         });
+        return revision;
       } catch (error) {
         console.error('[onboarding] Failed to save Agent configuration:', error);
         analytics.capture('onboarding/operation_failed', {
@@ -1194,22 +1204,13 @@ export function ProvidersScreen({
         toast.error(
           dialogMode.kind === 'create'
             ? t('agents.createConfigError', 'Failed to create configuration')
-            : t('agents.updateConfigError', 'Failed to update configuration')
+            : t('agents.updateConfigError', 'Failed to update configuration'),
+          { description: machineAgentErrorMessage(error, t) }
         );
         throw error;
       }
     },
-    [
-      analytics,
-      clearFailureReason,
-      createConfig,
-      createSetup,
-      dialogMode,
-      invalidateTestRun,
-      localMachineId,
-      t,
-      updateConfig,
-    ]
+    [analytics, clearFailureReason, dialogMode, invalidateTestRun, localMachineId, t, submitConfig]
   );
 
   const handleRetrySetup = useCallback(
@@ -1331,7 +1332,7 @@ export function ProvidersScreen({
         noLocalMachine={!localMachine}
         localMachineId={localMachineId}
         localMachine={localMachine}
-        onEdit={(config) => setDialogMode({ kind: 'edit', config })}
+        onEdit={(config) => localMachine && void openEditor(localMachine, config)}
         onSelect={(config) => setSelectedProviderId(config.id)}
         onTest={handleTest}
         onAuthenticated={(config) => {
@@ -1380,6 +1381,7 @@ export function ProvidersScreen({
         onNext={onNext}
       />
 
+      {reviewDialog}
       {dialogMode && localMachine ? (
         <AgentConfigDialog
           open={dialogOpen}

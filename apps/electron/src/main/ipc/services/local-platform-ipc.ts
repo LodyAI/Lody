@@ -1,7 +1,11 @@
 import { ProductWindowIpcService } from '../product-window-ipc-service'
 import { IpcMethod } from 'electron-ipc-decorator'
 import { getLoroRepoStorageBaseDir } from '@lody/shared/node/installation-profile'
-import { readNativeMetaWriteBackMarker } from '@lody/shared/node/native-repo'
+import {
+  assertLegacyWorkspaceWriteBackSafe,
+  initAppServerCutoverSwitch
+} from '../../app-server-cutover-switch'
+import { getIpcServiceDeps } from '../ipc-service-deps'
 import {
   isLocalPlatform,
   nativeWorkspaceMetaEnabled,
@@ -15,12 +19,25 @@ export class LocalPlatformIpc extends ProductWindowIpcService {
   async getSnapshot() {
     if (!isLocalPlatform()) return null
     const snapshot = await readLocalPlatformSnapshot()
-    if (!snapshot || nativeWorkspaceMetaEnabled) return snapshot
+    if (!snapshot) return snapshot
+
+    const cutover = initAppServerCutoverSwitch()
+    const appServerRuntime = (() => {
+      try {
+        return getIpcServiceDeps().appServerRuntime
+      } catch {
+        return undefined
+      }
+    })()
 
     const directory = getLoroRepoStorageBaseDir(snapshot.workspace.workspaceId, 'local')
-    if ((await readNativeMetaWriteBackMarker(directory)) !== null) {
-      throw new Error('native_meta_write_back_pending')
-    }
+    await assertLegacyWorkspaceWriteBackSafe({
+      directory,
+      workspaceId: snapshot.workspace.workspaceId,
+      nativeMetaEnabled: nativeWorkspaceMetaEnabled(),
+      cutoverWorkspaceMetaEnabled: cutover.enabled && cutover.modules.workspaceMeta,
+      appServerReady: Boolean(appServerRuntime?.isBridgeReady)
+    })
     return snapshot
   }
 }

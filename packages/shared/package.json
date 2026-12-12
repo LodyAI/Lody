@@ -20,6 +20,7 @@
     },
     "./node/e2ee-clock": "./src/node/e2ee-clock.ts",
     "./node/e2ee-identity": "./src/node/e2ee-identity.ts",
+    "./e2ee-device-notes": "./src/e2ee-device-notes.ts",
     "./e2ee-ipc-error": "./src/e2ee-ipc-error.ts",
     "./e2ee-local-pairing": "./src/e2ee-local-pairing.ts",
     "./workspace-streams-persistence": "./src/workspace-streams-persistence.ts",
@@ -86,6 +87,10 @@
     "./acp-startup-budget": {
       "types": "./src/acp-startup-budget.ts",
       "import": "./src/acp-startup-budget.ts"
+    },
+    "./app-server-wire": {
+      "types": "./src/app-server-wire.ts",
+      "import": "./src/app-server-wire.ts"
     },
     "./visual-annotation-inspector": {
       "types": "./src/visual-annotation-inspector.ts",
@@ -168,6 +173,10 @@
       "types": "./src/local-file-preview.ts",
       "import": "./src/local-file-preview.ts"
     },
+    "./plugins/instabox": {
+      "types": "./src/plugins/instabox.ts",
+      "import": "./src/plugins/instabox.ts"
+    },
     "./local-machine-rpc": {
       "types": "./src/local-machine-rpc.ts",
       "import": "./src/local-machine-rpc.ts"
@@ -195,6 +204,10 @@
     "./platform-kind": {
       "types": "./src/platform-kind.ts",
       "import": "./src/platform-kind.ts"
+    },
+    "./sync-diagnostics": {
+      "types": "./src/sync-diagnostics.ts",
+      "import": "./src/sync-diagnostics.ts"
     },
     "./deepseek-harness": {
       "types": "./src/deepseek-harness.ts",
@@ -311,6 +324,7 @@
     "effect": "catalog:",
     "loro-mirror": "catalog:",
     "@loro-dev/loro-repo-client": "catalog:",
+    "@loro-dev/roost": "catalog:",
     "@agentclientprotocol/sdk": "catalog:",
     "acp-extension-core": "workspace:*",
     "zod": "catalog:",

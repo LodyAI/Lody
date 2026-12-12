@@ -29,6 +29,18 @@ const PAIRING_ERROR_MESSAGES: Record<FatalPairingCode | RetryablePairingCode, st
     'Pairing has not completed due to a temporary connection or service error. Retry the same command to resume.',
 };
 
+const PAIRING_STEPS: Record<string, string> = {
+  connecting: 'Contacting Lody.',
+  retrying:
+    'The pairing request did not go through. Retrying automatically; this command stops by itself if it keeps failing.',
+  claimed:
+    'Next: in the Lody app, compare the summary above with the one shown there, and authorize this machine only if they match. If the app does not show this machine yet, check the connection there.',
+  admitting: 'The Lody app is recording your approval.',
+  admitted: 'Approved. Installing the workspace key.',
+  'waiting-for-key':
+    'Approved. Waiting for the workspace key. Keep the encrypted workspace open in the Lody app.',
+};
+
 function formatMachinePairingError(code: string): string {
   return (
     PAIRING_ERROR_MESSAGES[code as keyof typeof PAIRING_ERROR_MESSAGES] ??
@@ -56,7 +68,9 @@ export const machinePairCommand = new Command('pair')
       const { createCloudE2eePort, createCloudRemoteMachinePairingClaim } =
         await import('@/lib/cloud-cli-port');
       const logger = getLogger('e2ee-machine-pairing');
-      let displayed = '';
+      let detailsShown = false;
+      let shownLocation = '';
+      let shownStatus = '';
       result = await pairRemoteMachineLegacy({
         encodedOffer: args.offer,
         machineId: getOrCreateMachineId(),
@@ -68,13 +82,23 @@ export const machinePairCommand = new Command('pair')
         signal: controller.signal,
         claim: createCloudRemoteMachinePairingClaim({ ingressUrl: offer.ingressUrl, logger }),
         show: (value) => {
-          const location =
-            [value.location?.city, value.location?.country].filter(Boolean).join(', ') || 'Unknown';
-          const line = `Workspace: ${offer.workspaceId}\nSummary: ${value.summary}\nKey protection: ${value.protection}\nLocation (estimated; VPN may differ): ${location}\nPairing: ${value.status}`;
-          if (line !== displayed) {
-            console.log(line);
-            displayed = line;
+          if (!detailsShown) {
+            detailsShown = true;
+            console.log(
+              `Workspace: ${offer.workspaceId}\nSummary: ${value.summary}\nKey protection: ${value.protection}`
+            );
           }
+          const location = [value.location?.city, value.location?.country]
+            .filter(Boolean)
+            .join(', ');
+          if (location && location !== shownLocation) {
+            shownLocation = location;
+            console.log(`Location (estimated; VPN may differ): ${location}`);
+          }
+          if (value.status === shownStatus) return;
+          shownStatus = value.status;
+          const step = PAIRING_STEPS[value.status];
+          console.log(`Pairing: ${value.status}${step ? `\n${step}` : ''}`);
         },
       });
       console.log(

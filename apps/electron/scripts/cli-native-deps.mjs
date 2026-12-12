@@ -401,7 +401,7 @@ function loadEsbuild(sourceRoot) {
 }
 
 function collectSorbetEntryPoints(sorbetDir, sorbetPkg) {
-  const required = ['stdio-cli.js', 'acp-service.js', 'managed-worker.js', 'index.js']
+  const required = ['stdio-cli.js', 'acp-service.js', 'index.js']
   const entryPoints = {}
   for (const file of required) {
     const fullPath = path.join(sorbetDir, 'dist', file)
@@ -431,13 +431,7 @@ function collectSorbetEntryPoints(sorbetDir, sorbetPkg) {
     }
   }
 
-  const picaDir = resolveInstalledPackageDir('@earendil-works/pi-coding-agent', sorbetDir)
-  const resizeWorkerPath = picaDir && path.join(picaDir, 'dist', 'utils', 'image-resize-worker.js')
-  if (resizeWorkerPath && fs.existsSync(resizeWorkerPath)) {
-    entryPoints['image-resize-worker'] = resizeWorkerPath
-  }
-
-  return { entryPoints, picaDir }
+  return { entryPoints }
 }
 
 const JS_IDENTIFIER_PATTERN = /^[A-Za-z_$][A-Za-z0-9_$]*$/u
@@ -585,8 +579,8 @@ function assertSorbetBundleMetafile(metafile, outDistDir) {
 
 /**
  * Bundles `@sorbetai/acp` entrypoints with esbuild and stages only the minimal
- * external packages (`effect`, bundled `@anthropic-ai/sandbox-runtime`,
- * `@silvia-odwyer/photon-node`, and `quickjs-wasi`) as dereferenced real files.
+ * external packages (`effect`, bundled `@anthropic-ai/sandbox-runtime`, and
+ * `@silvia-odwyer/photon-node`) as dereferenced real files.
  */
 export async function stageSorbetRuntimePackage(
   sourceRoot = cliAppRoot,
@@ -616,6 +610,8 @@ export async function stageSorbetRuntimePackage(
       fs.copyFileSync(path.join(srcDistDir, entry.name), path.join(outDistDir, entry.name))
     }
   }
+
+  copyFileIfPresent(path.join(srcDistDir, 'build-id'), path.join(outDistDir, 'build-id'))
 
   // Standalone `node:*` worker with a dead `./koffi-ZW8Bi2Jc.js` dynamic import that fails bundling.
   const fsWorkerSrc = path.join(srcDistDir, 'filesystem-worker.js')
@@ -649,7 +645,7 @@ export async function stageSorbetRuntimePackage(
     throw new Error('@sorbetai/acp staged plugin/codemode.js is missing')
   }
 
-  const { entryPoints, picaDir } = collectSorbetEntryPoints(sorbetDir, sorbetPkg)
+  const { entryPoints } = collectSorbetEntryPoints(sorbetDir, sorbetPkg)
   const buildResult = await esbuild.build({
     entryPoints,
     outdir: outDistDir,
@@ -665,12 +661,14 @@ export async function stageSorbetRuntimePackage(
       'effect',
       'effect/*',
       'typescript',
+      '@earendil-works/pi-coding-agent',
+      '@earendil-works/pi-coding-agent/*',
+      '@earendil-works/pi-tui',
+      '@earendil-works/pi-tui/*',
       'esbuild',
       '@esbuild/*',
       '@anthropic-ai/sandbox-runtime',
       '@silvia-odwyer/photon-node',
-      'quickjs-wasi',
-      'quickjs-wasi/*',
       '@sorbetai/acp-*',
       '@koromix/*',
       'koffi',
@@ -686,21 +684,6 @@ export async function stageSorbetRuntimePackage(
     logLevel: 'warning'
   })
   assertSorbetBundleMetafile(buildResult.metafile, outDistDir)
-
-  const codemodeWorkerSrc =
-    picaDir && path.join(picaDir, 'dist', 'extensions', 'codemode', 'worker.js')
-  if (codemodeWorkerSrc && fs.existsSync(codemodeWorkerSrc)) {
-    esbuild.buildSync({
-      entryPoints: [codemodeWorkerSrc],
-      outfile: path.join(outDistDir, 'codemode-worker.js'),
-      bundle: true,
-      format: 'esm',
-      platform: 'node',
-      target: 'node22',
-      minify: true,
-      logLevel: 'warning'
-    })
-  }
 
   // Keep `effect` external so NodePluginPackageLoader resolves one shared plugin instance.
   const effectDir = resolveInstalledPackageDir('effect', sorbetDir)
@@ -751,31 +734,6 @@ export async function stageSorbetRuntimePackage(
     fs.copyFileSync(path.join(photonDir, file), path.join(outPhotonDir, file))
   }
   copyFileIfPresent(path.join(photonDir, 'LICENSE'), path.join(outPhotonDir, 'LICENSE'))
-
-  const qjsDir =
-    (picaDir ? resolveInstalledPackageDir('quickjs-wasi', picaDir) : undefined) ??
-    resolveInstalledPackageDir('quickjs-wasi', sorbetDir)
-  if (qjsDir) {
-    const qjsWasm = path.join(qjsDir, 'quickjs.wasm')
-    if (!fs.existsSync(qjsWasm)) {
-      throw new Error(`Missing quickjs.wasm in ${qjsDir}`)
-    }
-    const outQjsDir = path.join(outNmDir, 'quickjs-wasi')
-    fs.mkdirSync(outQjsDir, { recursive: true })
-    fs.copyFileSync(path.join(qjsDir, 'package.json'), path.join(outQjsDir, 'package.json'))
-    fs.copyFileSync(qjsWasm, path.join(outQjsDir, 'quickjs.wasm'))
-    copyFileIfPresent(path.join(qjsDir, 'LICENSE'), path.join(outQjsDir, 'LICENSE'))
-    for (const subDir of ['dist', 'extensions']) {
-      const subSrc = path.join(qjsDir, subDir)
-      if (fs.existsSync(subSrc)) {
-        copyDirDereferenced(
-          subSrc,
-          path.join(outQjsDir, subDir),
-          (file) => !PRUNED_CLOSURE_FILE_PATTERN.test(path.basename(file))
-        )
-      }
-    }
-  }
 }
 
 function clearStagedSorbetConnectors(scopeDir, keepName) {

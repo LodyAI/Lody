@@ -25,8 +25,8 @@ Translation: current
 
 - 侧栏右键菜单与对话页顶部「…」菜单（对有写权限且未归档的会话）均提供：
   - **稍后（Later）** 子菜单：快捷预设（1 小时后、3 小时后、明天上午 9:00、下周一 9:00、自定义时间）；已延后时提供 **移回进行中（Move to Focus）**。
-  - **标记为已完成（Settle）**（处于进行中或稍后时）或 **移回进行中（Move to Focus）**（处于已完成时）。
-- 桌面端「进行中」与「稍后」的行在 hover 槽位提供一键 **标记为已完成**（取代其它视图在该位置的归档按钮）；「已完成」的行在该位置保持归档。「稍后」行的唤醒倒计时位于行最右侧，使用中性配色。
+  - **标记为已完成（Settle）**（处于进行中、稍后或自定义置顶分组时）或 **移回进行中（Move to Focus）**（处于已完成时）。
+- 桌面端「进行中」、「稍后」以及自定义置顶分组中的置顶行在 hover 槽位提供一键 **标记为已完成**（取代其它视图在该位置的归档按钮）；「已完成」与默认「已置顶」分组的行在该位置保持归档。对置顶对话执行标记为已完成会取消置顶（清除 `pinSectionId` 并保留 `orderKey`）并移入「已完成」。「稍后」行的唤醒倒计时位于行最右侧，使用中性配色。
 - 暂缓、标记为已完成或移回进行中时，若对话存在活跃 opened-by 子对话，会先询问是否对子对话执行相同操作——仅作用于当前对话，或整棵 opened-session 树。包含的 Tab 跟随其拥有者所在分区，不会被单独写入，与归档确认展示的子对话统计一致。将行拖入「进行中」时其 opened-by 子对话默认一并恢复、不再询问；仅被拖拽的行写入 `orderKey`。
 - 向「稍后」或「已完成」的对话发送消息时，自动清除 `snoozedUntil` / `settledAt` 并回到「进行中」。
 - 在「进行中」拖拽重排时，会为顶部已到期的稍后条目落地真实 `orderKey`，保证用户显式拖拽后的顺序稳定生效。把「稍后」「已完成」或置顶区（会取消 pin）的行拖入「进行中」时，它被恢复并落在松手位置的 `orderKey` 处；「移回进行中」则原地恢复；选择包含时，opened-by 子对话一起恢复。放置和恢复都不会消耗唤醒，只有打开对话、在其中发送消息或标记为已完成才会。被放置或恢复的行记下 `focusRestoredAt`，并保留已过期的 `snoozedUntil`，因此它停在被放置的位置，并保持未读直到被阅读；恢复时仍在未来的稍后时间会被清除。被唤醒的行只在已过期的 `snoozedUntil` 晚于 `focusRestoredAt` 时浮到「进行中」最前面，所以再次稍后的对话到期时会重新浮上来。
@@ -80,8 +80,9 @@ Translation: current
 - 手机：`packages/components/src/components/mobile/`（WebView）；原生共享 runtime 和列表在
   `apps/mobile/ios`、`apps/mobile/android` 子模块里。
 
-已执行的验证：测试样例（13 个布局用例、38 个命令用例）在 `packages/shared/tests/status-view.test.ts`
-里运行，也在 `packages/components` 的桌面和手机适配层、iOS 和 Android 的 runtime 测试里运行；Storybook
+已执行的验证：测试样例（13 个布局用例、39 个命令用例）在 `packages/shared/tests/status-view.test.ts`
+和 `packages/components` 的桌面与手机适配层里运行（此前的 38 个命令用例也在已固定的 iOS 和 Android
+runtime 测试里运行）；Storybook
 端到端测试 `packages/components/tests/e2e/sidebar-status-focus-drop.spec.ts`（5 个用例）；手机
 WebView 在 iOS 模拟器和 Android 模拟器上的 Storybook，以及在 Chromium 里用真实触摸输入操作；原生列表
 用离线测试数据，在 iOS 26.5 和 27.0 模拟器以及 Pixel 8 / Android 16 模拟器上验证。没有验证：真机、

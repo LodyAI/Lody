@@ -1,7 +1,7 @@
 import { AndroidEmulatorCommandSchema } from './android-emulator';
 import { IosSimulatorCommandSchema } from './ios-simulator';
 import { z } from 'zod';
-import { AnyRpcSecretPublicKeySchema } from './rpc-secret';
+import { RpcSecretPublicKeyV2Schema } from './rpc-secret';
 import { PreviewTargetSchema } from './message-schemas';
 
 const identifier = z.string().min(1).max(200);
@@ -11,14 +11,14 @@ export const PreviewControlOperationSchema = z.discriminatedUnion('action', [
     .object({
       action: z.literal('ios-simulator'),
       command: IosSimulatorCommandSchema,
-      responseKey: AnyRpcSecretPublicKeySchema,
+      responseKey: RpcSecretPublicKeyV2Schema,
     })
     .strict(),
   z
     .object({
       action: z.literal('android-emulator'),
       command: AndroidEmulatorCommandSchema,
-      responseKey: AnyRpcSecretPublicKeySchema,
+      responseKey: RpcSecretPublicKeyV2Schema,
     })
     .strict(),
   z

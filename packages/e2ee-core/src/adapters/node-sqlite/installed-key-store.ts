@@ -1,4 +1,5 @@
 import { Effect, Layer } from 'effect';
+import * as Bytes from '../../internal/foundation/bytes';
 import { keyId } from '../../internal/foundation/identifiers';
 import { MAX_PROTECTED_EPOCH_BYTES } from '../../internal/keys/installed-keys';
 import { LocalStoreError } from '../../services/errors';
@@ -21,7 +22,10 @@ export const sqliteInstalledKeyStore = (options: SqliteFileOptions) =>
     InstalledKeyStore,
     Effect.gen(function* () {
       const genesis = keyId((yield* WorkspaceScope).genesis.toBytes());
-      const recipient = keyId((yield* DeviceIdentity).signer.publicKey.toBytes());
+      const deviceId = yield* Effect.fromResult(
+        Bytes.deviceId((yield* DeviceIdentity).ledgerSigner?.deviceId)
+      ).pipe(Effect.mapError(() => fail('corrupt')));
+      const recipient = keyId(deviceId.toBytes());
       const db = yield* openSqliteStore({
         ...options,
         applicationId: APPLICATION_ID,

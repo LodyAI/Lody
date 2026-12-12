@@ -12,9 +12,10 @@ group with no visible entry is not drawn. Settings opens on Preferences.
 
 A tab with `parent` is a sub-page: it keeps its route, tab id and deep-link name,
 is not a nav entry, and is opened from a `SettingsSubpageRow` on its parent page
-(Keyboard shortcuts from Preferences, GitHub connection from Projects, Shared
-links and Import & export from workspace General). While it is open the nav
-highlights the parent, the desktop pane title names the parent as a way back,
+(Keyboard shortcuts from Preferences, Shared links and Import & export from
+workspace General). Git integrations (`github`) is a top-level entry under
+Workspace covering both GitHub and machine-scoped GitLab hosts. While a sub-page
+is open the nav highlights the parent, the desktop pane title names the parent as a way back,
 and mobile Back returns to the parent page. The row is absent wherever the
 sub-page could not open. Appearance is no longer a tab: its rows live in
 Preferences, and `/settings/appearance` and `lody://settings/appearance` open
@@ -95,6 +96,21 @@ device code for the browser. Claude Code can accept a code returned by the
 browser if the automatic handoff fails. Antigravity signs in with Google and
 waits for the code or final browser URL to be pasted back into the panel.
 **Submitted** confirms receipt of that result, not a completed sign-in.
+
+Authorization panels also expose a **Copy link** action (including
+**Authorize and copy link** when URL consent is pending, accepting consent without
+launching the browser) alongside opening the browser, and suppress automatic browser
+launch for isolated account profiles (`accountProfile` or `codexAuth`) so users can
+sign in with a separate browser profile or private window; both actions perform their
+popup-window preparation or clipboard copy synchronously before awaiting consent RPCs.
+Account-mode defaults, ToS notices, and `runtimeOverrides` clearing on isolated mode live in
+[`agent-account-mode.ts`](agent-account-mode.ts): on creation, the
+first builtin provider for an agent type defaults to the machine default home,
+subsequent providers default to a new isolated account profile (or `ChatGPT` for
+Codex), and all isolated profiles permit in-place re-authentication in edit mode.
+Antigravity and Kimi Code stay on machine-default auth per vendor Terms of Service
+and surface explicit notices in Settings via exhaustive agent matching; supported isolated
+profiles display a lightweight ToS compliance reminder.
 
 ## Lody Agent setup
 

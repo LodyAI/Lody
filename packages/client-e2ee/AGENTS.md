@@ -36,6 +36,8 @@
   the same device/epoch material into the real workspace binding, writes the
   initial request and approval originals, and only then marks the entry pin ready.
   Retrying the same intent never signs a second genesis.
+- A retained, unconfirmed login opens only `ready` pins. Network calls await the live login,
+  bounded ([offline open](README.md#offline-open)).
 - Entry pins route an exact desktop offer; they grant no approval. Never clear a
   ready/pending pin to bypass replacement or missing native protection.
   Only `seal` and `openContent` may use `reuse-active`; all other entry calls
@@ -57,8 +59,8 @@
 - Account pairing maps a named `workspace` to its `workspaceId` only after it matches the
   requester list's ID and genesis (`pairing-tampered` otherwise), and cancellation keeps
   its `expectedLookupId`. The relay parses the backend's exact reply DTOs; as on desktop, only
-  `e2ee_account_pairing_{disabled,rate_limited}` become typed `pairing-*` codes; all else
-  stays retryable. The approver offers every `ready` pin of the account (`listReady`),
+  `e2ee_account_pairing_{disabled,rate_limited}` become typed `pairing-*` codes, and
+  `_conflict` for an approver-shown code becomes `pairing-used`; all else stays retryable. The approver offers every `ready` pin of the account (`listReady`),
   opening unopened ones on demand; display names are best effort. Requester methods
   exist only when the host passes `requester`.
 - Every approval session comes from `approvalSession`: acquisition and operations

@@ -1,8 +1,14 @@
-import type { CSSProperties, ReactNode } from 'react';
+import { Fragment, type CSSProperties, type ReactNode } from 'react';
 import * as stylex from '@stylexjs/stylex';
+import { readMessageQuote, sanitizeMessageTextSpans, type MessageTextSpan } from '@lody/shared';
 import { cn } from '@/lib/utils';
 import { MarkdownRenderer } from '@/components/ai-gui/markdown-renderer';
 import { scopedConversationTheme } from '@/components/ai-gui/conversation.tokens.stylex';
+import {
+  getMentionKindIcon,
+  MENTION_CHIP_CLASS_NAME,
+  MENTION_ICON_CLASS_NAME,
+} from '@/components/mentions/mention-chips';
 import { productDarkPalette, productLightPalette } from '@/lib/vscode-theme/lody-ui-palette.stylex';
 import { ensureShareThemeScopes } from '@/components/share-theme-scope';
 import { scopedThemeColors, themeColors } from '../../style/theme-colors.stylex';
@@ -30,6 +36,7 @@ export interface ChatShareCardMessage {
   /** Already-resolved image data URLs, in message order. Unresolved or
    * failed references are absent — the card never renders a placeholder. */
   images?: ChatShareCardImage[];
+  spans?: MessageTextSpan[];
 }
 
 /**
@@ -308,7 +315,178 @@ const CODE_CSS = [
   `.${CODE_SCOPE} .markdown-renderer [data-streamdown=code-block][data-language]:not([data-language=''])` +
     ` [data-streamdown=code-block-body] pre{padding-block-start:${CODE_LABEL_CLEARANCE};}`,
   `.${CODE_SCOPE} .markdown-renderer [data-streamdown=code-block-actions]{display:none;}`,
+  `.${CODE_SCOPE} .markdown-renderer [data-markdown-table-frame] > button{display:none;}`,
+  `.${CODE_SCOPE} [data-share-quote-block] .markdown-renderer > :first-child{margin-block-start:0;}`,
+  `.${CODE_SCOPE} [data-share-quote-block] .markdown-renderer > :last-child{margin-block-end:0;}`,
 ].join('');
+
+type SharePromptSegment =
+  | { kind: 'quote'; snapshot: string }
+  | { kind: 'text'; text: string; spans: MessageTextSpan[]; followsQuote: boolean };
+
+function splitSharePromptSegments(
+  text: string,
+  spans: readonly MessageTextSpan[] | undefined
+): SharePromptSegment[] | null {
+  const valid = sanitizeMessageTextSpans(text, spans);
+  if (!valid?.length) return null;
+
+  const quoteSpans = valid.filter((span) => span.kind === 'message_quote');
+  const mentionSpans = valid.filter(
+    (span) => span.kind !== 'message_quote' && span.kind !== 'pasted_text'
+  );
+
+  if (quoteSpans.length === 0) {
+    if (mentionSpans.length === 0) return null;
+    return [{ kind: 'text', text, spans: mentionSpans, followsQuote: false }];
+  }
+
+  const segments: SharePromptSegment[] = [];
+  const pushTextSlice = (from: number, to: number, followsQuote: boolean) => {
+    let start = from;
+    let end = to;
+    const minStart = mentionSpans.reduce(
+      (acc, span) => (span.start >= from && span.end <= to ? Math.min(acc, span.start) : acc),
+      to
+    );
+    const maxEnd = mentionSpans.reduce(
+      (acc, span) => (span.start >= from && span.end <= to ? Math.max(acc, span.end) : acc),
+      from
+    );
+    while (start < minStart && /\s/.test(text[start]!)) start += 1;
+    while (end > maxEnd && /\s/.test(text[end - 1]!)) end -= 1;
+    if (start >= end) return;
+    const sliceSpans = mentionSpans
+      .filter((span) => span.start >= start && span.end <= end)
+      .map((span) => ({
+        ...span,
+        start: span.start - start,
+        end: span.end - start,
+      }));
+    segments.push({
+      kind: 'text',
+      text: text.slice(start, end),
+      spans: sliceSpans,
+      followsQuote,
+    });
+  };
+
+  let cursor = 0;
+  for (const quote of quoteSpans) {
+    const snapshot = readMessageQuote(text.slice(quote.start, quote.end), quote.quoteVersion);
+    if (snapshot === undefined) continue;
+    pushTextSlice(cursor, quote.start, segments.at(-1)?.kind === 'quote');
+    segments.push({ kind: 'quote', snapshot });
+    cursor = quote.end;
+  }
+  pushTextSlice(cursor, text.length, segments.at(-1)?.kind === 'quote');
+
+  return segments.length > 0 ? segments : null;
+}
+
+function SharePromptTextWithMentions({
+  text,
+  spans,
+}: {
+  text: string;
+  spans: readonly MessageTextSpan[];
+}) {
+  if (spans.length === 0) return <>{text}</>;
+  const nodes: ReactNode[] = [];
+  let cursor = 0;
+  for (const span of spans) {
+    if (span.start > cursor) {
+      nodes.push(<Fragment key={`t-${cursor}`}>{text.slice(cursor, span.start)}</Fragment>);
+    }
+    const icon = span.mark ? (
+      <span
+        aria-hidden="true"
+        className={stylex.props(styles.mentionMark, styles.mentionIcon).className}
+      >
+        {span.mark}
+      </span>
+    ) : (
+      getMentionKindIcon(span.kind, {
+        path: span.kind === 'attachment' ? span.label : span.target,
+        className: cn(MENTION_ICON_CLASS_NAME, stylex.props(styles.mentionIcon).className),
+      })
+    );
+    const displayLabel =
+      span.kind === 'attachment'
+        ? span.label.replace(/^\u2007?\[(.*)\]\u2007?$/, '$1')
+        : span.label;
+    nodes.push(
+      <span
+        key={`m-${span.start}`}
+        data-share-mention-kind={span.kind}
+        className={cn(stylex.props(styles.mentionChip).className, MENTION_CHIP_CLASS_NAME)}
+      >
+        {icon}
+        {displayLabel}
+      </span>
+    );
+    cursor = span.end;
+  }
+  if (cursor < text.length) {
+    nodes.push(<Fragment key="t-end">{text.slice(cursor)}</Fragment>);
+  }
+  return <>{nodes}</>;
+}
+
+function SharePromptContent({ text, spans }: { text: string; spans?: readonly MessageTextSpan[] }) {
+  const segments = splitSharePromptSegments(text, spans);
+  if (!segments) {
+    return (
+      <div
+        className={stylex.props(styles.promptText).className}
+        style={{ fontSize: BODY_FONT_SIZE }}
+      >
+        {text}
+      </div>
+    );
+  }
+  return (
+    <div {...stylex.props(styles.promptSegments)}>
+      {segments.map((segment, index) => {
+        const gapStyle =
+          index === 0
+            ? undefined
+            : segment.kind === 'text' && segment.followsQuote
+              ? styles.segmentCommentGap
+              : styles.segmentBlockGap;
+        if (segment.kind === 'quote') {
+          return (
+            <div
+              key={`q-${index}`}
+              data-share-quote-block=""
+              {...stylex.props(styles.quoteBlock, gapStyle)}
+            >
+              <div aria-hidden="true" {...stylex.props(styles.quoteBar)} />
+              <div {...stylex.props(styles.quoteBody)}>
+                <MarkdownRenderer
+                  text={segment.snapshot}
+                  size={BODY_FONT_SIZE}
+                  isStreaming={false}
+                  muted
+                  flush
+                />
+              </div>
+            </div>
+          );
+        }
+        return (
+          <div
+            key={`p-${index}`}
+            className={stylex.props(styles.promptText, gapStyle).className}
+            style={{ fontSize: BODY_FONT_SIZE }}
+          >
+            <SharePromptTextWithMentions text={segment.text} spans={segment.spans} />
+          </div>
+        );
+      })}
+    </div>
+  );
+}
 
 /**
  * Static, full-height conversation card for capturing a chat as one shareable
@@ -397,12 +575,7 @@ export function ChatShareCard({
                 {hasText ? (
                   message.role === 'user' ? (
                     <div {...stylex.props(styles.prompt, layout.promptRadius, layout.promptPad)}>
-                      <div
-                        className={stylex.props(styles.promptText).className}
-                        style={{ fontSize: BODY_FONT_SIZE }}
-                      >
-                        {message.text}
-                      </div>
+                      <SharePromptContent text={message.text} spans={message.spans} />
                     </div>
                   ) : (
                     <MarkdownRenderer
@@ -577,6 +750,48 @@ const styles = stylex.create({
       '@supports (color: color-mix(in lab, red, red))':
         'color-mix(in oklab, hsl(var(--foreground) / 1) 8%, transparent)',
     },
+  },
+  promptSegments: {
+    display: 'flex',
+    flexDirection: 'column',
+  },
+  segmentCommentGap: {
+    marginTop: themeSpace[1.5],
+  },
+  segmentBlockGap: {
+    marginTop: themeSpace[3],
+  },
+  quoteBlock: {
+    display: 'flex',
+    alignItems: 'stretch',
+    gap: themeSpace[2.5],
+  },
+  quoteBar: {
+    width: '3px',
+    flexShrink: 0,
+    borderRadius: themeRadius.full,
+    backgroundColor: {
+      default: 'hsl(var(--foreground) / 0.22)',
+      '@supports (color: color-mix(in lab, red, red))':
+        'color-mix(in oklab, hsl(var(--foreground) / 1) 24%, transparent)',
+    },
+  },
+  quoteBody: {
+    minWidth: 0,
+    flexGrow: 1,
+    flexShrink: 1,
+  },
+  mentionChip: {
+    overflowWrap: 'anywhere',
+  },
+  mentionIcon: {
+    marginRight: 'calc(var(--spacing) * 1)',
+    display: 'inline-block',
+    verticalAlign: 'middle',
+  },
+  mentionMark: {
+    fontSize: '1.05em',
+    lineHeight: 1,
   },
   /** The caption band, camera-style: the runtime on the left, its parameters
       and the capture date on the right. */

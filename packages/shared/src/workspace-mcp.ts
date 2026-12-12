@@ -1,3 +1,4 @@
+import { remoteRepoKey } from './git-host';
 import type { McpServerId } from './ids';
 import type { ProjectRef } from './project';
 
@@ -415,6 +416,11 @@ export const getProjectMcpKey = (
     const repo = project.repoFullName.trim().toLowerCase();
     return repo ? JSON.stringify(['v1', 'github', repo]) : undefined;
   }
+  if (project.kind === 'gitlab') {
+    const machine = machineId?.trim();
+    const key = remoteRepoKey(project.remoteRepo);
+    return machine && key ? JSON.stringify(['v1', 'gitlab', machine, key]) : undefined;
+  }
   const machine = machineId?.trim();
   const id = project.localProjectId.trim();
   return machine && id ? JSON.stringify(['v1', 'local', machine, id]) : undefined;
@@ -427,7 +433,7 @@ export const isProjectMcpKey = (value: string): boolean => {
       Array.isArray(parts) &&
       parts[0] === 'v1' &&
       ((parts[1] === 'github' && parts.length === 3) ||
-        (parts[1] === 'local' && parts.length === 4)) &&
+        ((parts[1] === 'local' || parts[1] === 'gitlab') && parts.length === 4)) &&
       parts.slice(2).every((part) => typeof part === 'string' && part.trim().length > 0) &&
       JSON.stringify(parts) === value
     );

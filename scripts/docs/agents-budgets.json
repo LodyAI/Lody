@@ -3,7 +3,7 @@
   "files": {
     "AGENTS.md": 1320,
     ".agents/notes/AGENTS.md": 1400,
-    "apps/cli/src/lib/AGENTS.md": 1450,
+    "apps/cli/src/lib/AGENTS.md": 1500,
     "apps/cli/src/lib/e2ee/AGENTS.md": 1660,
     "apps/mobile-capacitor/AGENTS.md": 1240,
     "packages/components/src/providers/AGENTS.md": 1310,
@@ -22,7 +22,7 @@
     "apps/electron/AGENTS.md": 1250,
     "apps/electron/src/AGENTS.md": 1260,
     ".github/AGENTS.md": 1250,
-    "packages/components/src/lib/AGENTS.md": 1240,
+    "packages/components/src/lib/AGENTS.md": 1400,
     "packages/components/src/components/AGENTS.md": 1300,
     "packages/components/src/components/mobile/AGENTS.md": 1225,
     "packages/components/AGENTS.md": 1260,

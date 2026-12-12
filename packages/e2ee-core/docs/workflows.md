@@ -206,6 +206,11 @@ resumePendingDeliveries()   outbox original, or encrypt once and save it
 results() / acknowledge()   finished tasks until acknowledged
 ```
 
+By default a sender schedules every device it has not served itself at the current
+revision. `reconcileCurrentEpoch(…, missingOnly)`, or `runWorkspaceKeyRound` with
+`missingOnly`, starts new tasks only where the mailbox reports `NeedsEnvelope`. That
+hint can only narrow the ledger's recipients. Already pending tasks still resume.
+
 The first ciphertext per recipient and epoch is kept forever and re-sent on
 every retry. A revision only triggers a retry, never a new ciphertext. Recovery
 devices receive keys but never send them. `Observed` means the mailbox returned
@@ -324,8 +329,15 @@ authentication with user verification and a 32-byte `results.first`; WebAuthn ne
 `enabled` at authentication. Every ceremony uses `vaultPrfInput()`, and `user.id` is
 `passkeyUserHandle(vaultId)`, so a new device without the file learns the vault from the
 ceremony. The encrypted index lists each passkey, and CAS references its wrap so the
-service cannot delete it as unreferenced. `makeWorkspaceRecovery` keeps one workspace's recovery entry
-current (setup, test, replace, skip) and performs a restore. `revokeOtherRecoveryDevices`
+service cannot delete it as unreferenced. Removing a passkey or the password wrap fails
+with `last-method` when the index it replaces would leave no file, passkey or password; the
+check reads the index the CAS replaces, so two devices that each remove one method cannot
+both succeed. `makeWorkspaceRecovery` keeps one workspace's recovery entry
+current (setup, test, replace, skip) and performs a restore. A setup whose envelope test
+is overtaken by a record that revokes R or replaces the key returns `Pending`; only the
+caller's own membership check reports lost access. `readWorkspaceRecoveryProgress` returns
+R's transport key once setup saw R admitted, and a host counts the backup only while that
+device is active in its verified ledger. `revokeOtherRecoveryDevices`
 revokes every other recovery device of the membership from the verified ledger, for
 whole-vault replacement. A restore stops unless the
 ledger contains the package's `head` and `length` checkpoint. A recovery device

@@ -203,6 +203,9 @@ import {
   machineSupportsInlineAttachments,
   machineSupportsScheduledMessagesProtocol,
   machineSupportsMessageQuotes,
+  formatPullRequestUrl,
+  parsePullRequestUrl,
+  DEFAULT_GITLAB_BASE_URL,
   normalizeSessionInputBlocks,
   normalizeSessionTurnInputConfig,
   resolveSessionAcpRuntimeConfig,
@@ -213,6 +216,7 @@ import {
   resolveActiveAssistantTurnId,
   resolveBaseBranchPreference,
   resolveProjectGitHubRepo,
+  resolveProjectRepoLabel,
   decodeProjectPreparationProgress,
   type McpServerId,
   type ScheduleDocument,
@@ -221,6 +225,8 @@ import {
   type SessionPullRequestLinkListItem,
   isHumanOrLegacyMessageAuthor,
   readMessageAuthor,
+  buildCreateDraftPrBasePrompt,
+  buildCreatePrBasePrompt,
   resolveSessionPullRequestLinkList,
 } from '@lody/shared';
 import { encryptedRemoteEditAndResendAvailable } from '../../lib/encrypted-machine-controls';
@@ -274,6 +280,7 @@ import { cloudOperations } from '@/lib/cloud-api-operations';
 import { useCloudQuery, usePlatformCapability } from '@lody/platform/react';
 import { openExternalUrl } from '@/lib/native-browser';
 import { ReadyForReviewStillDraftError, useGitHubPrDetails } from '@/hooks/use-github-pr-details';
+import { useGitLabMrDetails } from '@/hooks/use-gitlab-mr-details';
 import { useAwaitedPrStatus } from '@/hooks/use-awaited-pr-status';
 import SessionChatStream, {
   type AssistantMessageAction,
@@ -394,12 +401,20 @@ import { buildFixCiErrorsPrompt, buildResolvePrConflictsPrompt } from './session
 import { resolveConflictsActionAtomFamily } from './session-pr-agent-action';
 import {
   notifyPrAutoMergeOutcome,
+  notifyPrMergeError,
   setPreferredPrMergeMethod,
   usePreferredPrMergeMethod,
 } from './pr-merge-method';
 import {
+  canMachineHandleGitLabMrRpc,
+  canOpenPrTargetInApp,
+  prTabKey,
+  prViewToSelectedTab,
+  type SelectedPrTab,
+} from './pr-tab-target';
+import {
   PrLinkProvider,
-  parseGitHubPrLinkTarget,
+  parsePrLinkTarget,
   type PrLinkTarget,
 } from '@/components/ai-gui/pr-link-context';
 import { SessionLinkProvider } from '@/components/ai-gui/session-link-context';
@@ -1016,11 +1031,12 @@ import {
   resolveMachineDotlodyPath,
   resolveSessionWorkspacePath,
 } from '@/lib/session-workspace-path';
+import { GitLabIcon } from '@/lib/git-host-presentation';
+import { getSessionProjectAnalytics } from '@/lib/session-repo';
 import { isNativeAppShell } from '@/lib/native-platform';
 import { shouldShowCodexProposedPlanDecision } from '@/lib/codex-plan-decision';
 import { buildExecutionTurnConfigOverrides } from '@/lib/execution-turn-config';
 import { canShowSubscriptionRateLimits } from '@/lib/session-usage';
-import { canShowCodexResetForecast } from '@/lib/codex-reset-forecast';
 import { copyTextToClipboard } from '@/lib/clipboard';
 
 type ActionId = 'copy-path';
@@ -1071,39 +1087,6 @@ const summarizeInputBlocksForAnalytics = (inputBlocks: readonly SessionInputBloc
     has_images: imageCount > 0,
     has_comment_references: commentReferenceCount > 0,
     has_visual_annotation_references: visualAnnotationReferenceCount > 0,
-  };
-};
-
-const getSessionAnalyticsProject = (project: {
-  kind: ProjectRef['kind'] | null;
-  repoFullName: string | null;
-  githubRepoFullName: string | null;
-  localProjectId: LocalProjectId | null;
-  sessionRepoFullName: string | undefined;
-}) => {
-  const trimRepoFullName = (repoFullName: string | null | undefined): string | undefined => {
-    const trimmed = repoFullName?.trim();
-    return trimmed ? trimmed : undefined;
-  };
-  const resolvedProjectRepo =
-    project.kind === 'github'
-      ? project.repoFullName
-      : project.kind === 'local'
-        ? project.githubRepoFullName
-        : null;
-  const repoFullName =
-    trimRepoFullName(resolvedProjectRepo) ?? trimRepoFullName(project.sessionRepoFullName) ?? null;
-  const projectKind =
-    project.kind === 'local'
-      ? 'local'
-      : project.kind === 'github' || repoFullName
-        ? 'github'
-        : 'chat';
-
-  return {
-    project_kind: projectKind,
-    repo_full_name: repoFullName,
-    local_project_id: project.kind === 'local' ? project.localProjectId : null,
   };
 };
 
@@ -1444,15 +1427,13 @@ export function SessionProjectInfo({
   t: (key: string, fallback: string) => string;
   localProjectMeta?: { name?: string; rootPath?: string } | null;
 }) {
-  const project = session.project as
-    | { kind: 'github'; repoFullName?: string; branch?: string }
-    | { kind: 'local'; localProjectId?: string; branch?: string; githubRepoFullName?: string }
-    | undefined;
-  const repoFullName = (resolveProjectGitHubRepo(project) ?? session.repoFullName)?.trim() ?? '';
+  const project = session.project;
+  const repoLabel = resolveProjectRepoLabel(project, session.repoFullName) ?? '';
   const branch =
     session.branchName?.trim() || getProjectRefBranch(project) || session.baseBranch?.trim() || '';
-  const isGitHub = project?.kind === 'github' || !!repoFullName;
-  const projectLabel = repoFullName || '';
+  const isGitLab = project?.kind === 'gitlab';
+  const isGitHub = !isGitLab && (project?.kind === 'github' || !!repoLabel);
+  const projectLabel = repoLabel;
   // Local projects: resolve name/path from machine metadata
   const localProjectName = localProjectMeta?.name ?? '';
 
@@ -1488,7 +1469,9 @@ export function SessionProjectInfo({
       <div {...stylex.props(styles.projectLine)}>
         {(projectLabel || localProjectName) && (
           <span {...stylex.props(styles.projectIcon)}>
-            {isGitHub ? (
+            {isGitLab ? (
+              <GitLabIcon {...stylex.props(styles.projectIconGlyph)} />
+            ) : isGitHub ? (
               <Github {...stylex.props(styles.projectIconGlyph)} />
             ) : (
               <Folder {...stylex.props(styles.projectIconGlyph)} />
@@ -1674,12 +1657,9 @@ export function SessionHeaderMenu({
     },
     statusNow.getTime()
   );
-  const project = session.project as
-    | { kind: 'github'; repoFullName?: string; branch?: string }
-    | { kind: 'local'; localProjectId?: string; branch?: string; githubRepoFullName?: string }
-    | undefined;
-  const repoFullName = (resolveProjectGitHubRepo(project) ?? session.repoFullName)?.trim() ?? '';
-  const isGitHub = project?.kind === 'github' || !!repoFullName;
+  const project = session.project;
+  const repoFullName = resolveProjectRepoLabel(project, session.repoFullName) ?? '';
+  const isRemoteRepo = project?.kind === 'github' || project?.kind === 'gitlab' || !!repoFullName;
   const baseBranch = session.baseBranch?.trim() || getProjectRefBranch(project) || '';
   const currentBranch = session.branchName?.trim() || '';
   const localPath = localProjectMeta?.rootPath ?? '';
@@ -1704,7 +1684,7 @@ export function SessionHeaderMenu({
         : ('local' as const)
       : undefined;
   const hasSessionInfo = Boolean(
-    (isGitHub && repoFullName) ||
+    (isRemoteRepo && repoFullName) ||
     currentBranch ||
     baseBranch ||
     pullRequest ||
@@ -2382,7 +2362,7 @@ export function SessionHeaderMenu({
       <SessionInfoDialog
         open={infoOpen}
         onOpenChange={setInfoOpen}
-        repoFullName={isGitHub ? repoFullName || undefined : undefined}
+        repoFullName={isRemoteRepo ? repoFullName || undefined : undefined}
         currentBranch={currentBranch || undefined}
         baseBranch={baseBranch || undefined}
         pullRequest={pullRequest}
@@ -2651,7 +2631,7 @@ export interface SessionChatInterfaceProps {
   /** Opens the parent-owned share-as-image preview dialog. */
   onShareAsImage?: () => void;
   /** Called when the user clicks the PR badge and wants to open the in-app PR tab. */
-  onOpenPrTab?: (args: { prNumber: number; repoFullName: string; headCommitSha?: string }) => void;
+  onOpenPrTab?: (args: SelectedPrTab) => void;
   /** Session associated with the header Browser button. Defaults to `session`. */
   browserActionSession?: SessionMeta | null;
   /** Called when the user wants to open the Browser panel. */
@@ -2875,34 +2855,13 @@ export const SessionChatInterface = memo(
       workspaceId ? { workspaceId } : 'skip'
     );
     const conversationFontSize = useAtomValue(conversationFontSizeAtom);
-    const analyticsSessionProject = session.project;
-    const analyticsSessionProjectKind = analyticsSessionProject?.kind ?? null;
-    const analyticsSessionProjectRepoFullName =
-      analyticsSessionProject?.kind === 'github' ? analyticsSessionProject.repoFullName : null;
-    const analyticsSessionProjectGithubRepoFullName =
-      analyticsSessionProject?.kind === 'local'
-        ? (analyticsSessionProject.githubRepoFullName ?? null)
-        : null;
-    const analyticsSessionProjectLocalProjectId =
-      analyticsSessionProject?.kind === 'local'
-        ? (analyticsSessionProject.localProjectId ?? null)
-        : null;
     const sessionAnalyticsProject = useMemo(
       () =>
-        getSessionAnalyticsProject({
-          kind: analyticsSessionProjectKind,
-          repoFullName: analyticsSessionProjectRepoFullName,
-          githubRepoFullName: analyticsSessionProjectGithubRepoFullName,
-          localProjectId: analyticsSessionProjectLocalProjectId,
-          sessionRepoFullName: session.repoFullName,
+        getSessionProjectAnalytics({
+          project: session.project,
+          repoFullName: session.repoFullName,
         }),
-      [
-        analyticsSessionProjectGithubRepoFullName,
-        analyticsSessionProjectKind,
-        analyticsSessionProjectLocalProjectId,
-        analyticsSessionProjectRepoFullName,
-        session.repoFullName,
-      ]
+      [session.project, session.repoFullName]
     );
     const sessionAnalyticsProperties = useMemo(
       () => ({
@@ -3160,16 +3119,17 @@ export const SessionChatInterface = memo(
       preferenceRevision: sessionConversationConfigRevision,
       preferences: agentSwitch.preferences,
       runtimePreferences: agentSwitch.runtimePreferences,
-      preserveUnsentUserEdits: true,
-      draftScope:
-        runtime?.accountId && runtime.workspaceId
-          ? {
-              accountId: runtime.accountId,
-              workspaceId: runtime.workspaceId,
-              sessionId: session.id,
-              targetKey: sessionRunConfigTargetKey,
-            }
-          : undefined,
+      storage: {
+        kind: 'session-draft',
+        scope:
+          runtime?.accountId && runtime.workspaceId
+            ? {
+                accountId: runtime.accountId,
+                workspaceId: runtime.workspaceId,
+                sessionId: session.id,
+              }
+            : undefined,
+      },
     });
     const {
       availableCommands,
@@ -3247,8 +3207,7 @@ export const SessionChatInterface = memo(
       preferenceRevision: `queue-edit:${queuedEdit?.cid ?? ''}`,
       preferences: queuedEditPreferences,
       runtimePreferences: null,
-      preserveUnsentUserEdits: true,
-      draftScope: queuedEditDraftScope,
+      storage: { kind: 'session-draft', scope: queuedEditDraftScope },
     });
     const queuedEditSelector = useSessionAcpSelectorContext({
       machineId: queuedEdit ? session.machineId : null,
@@ -3327,6 +3286,7 @@ export const SessionChatInterface = memo(
         ownerSessionId: session.parentSessionId,
         isWorktree: session.isWorktree,
         dotlodyPath: machineDotlodyPath,
+        project: session.project,
         localProjectRootPath: resolvedLocalProjectMeta?.rootPath,
         repoFullName: resolveProjectGitHubRepo(session.project) ?? session.repoFullName,
         legacyWorkspacePath: sessionMachine?.workspacePaths?.[session.id],
@@ -3346,16 +3306,6 @@ export const SessionChatInterface = memo(
       [agentSwitch.resolveComposerAgent, queuedEdit]
     );
     const composerTarget = composerAgent.target;
-    // Same guard as the rate limits below: wait for the config to resolve, then
-    // judge on the full provider identity. `cliType`/`agentType` alone would let
-    // a Codex-compatible provider behind a custom key show OpenAI's forecast.
-    const showCodexResetForecast =
-      (!composerTarget.agentConfigId || !!composerTarget.agentConfig) &&
-      canShowCodexResetForecast({
-        cliType: composerTarget.cliType,
-        agentType: composerTarget.agentType,
-        config: composerTarget.agentConfig,
-      });
     const sessionRateLimits =
       (!composerTarget.agentConfigId || composerTarget.agentConfig) &&
       canShowSubscriptionRateLimits({
@@ -3414,6 +3364,8 @@ export const SessionChatInterface = memo(
     const {
       sourceSessionId: prSessionId,
       repoFullName,
+      provider: gitHostProvider,
+      latestPrView,
       latestPr,
       latestPrState,
       pullRequestHistory,
@@ -3427,87 +3379,142 @@ export const SessionChatInterface = memo(
       [activeProjectRepository, session, workspaceSession]
     );
     const hasHostedGitHub = usePlatformCapability('githubIntegration');
+    const canUseGitLabMrRpc = canMachineHandleGitLabMrRpc(
+      session.machineId,
+      sessionMachineOnlineStatus,
+      sessionMachine
+    );
     const latestPrNumber = getPullRequestNumber(latestPr);
     const latestPrRepoFullName = getPullRequestRepoFullName(latestPr) ?? repoFullName;
+    const latestPrIsGitLab = latestPrView?.provider === 'gitlab';
+    const latestPrBaseUrl = latestPrIsGitLab
+      ? ((latestPr?.url ? parsePullRequestUrl(latestPr.url)?.baseUrl : undefined) ??
+        DEFAULT_GITLAB_BASE_URL)
+      : undefined;
+    const isGitLabContext = gitHostProvider === 'gitlab';
+    const canOpenTargetInApp = useCallback(
+      (target: PrLinkTarget) =>
+        Boolean(
+          onOpenPrTab &&
+            canOpenPrTargetInApp(target, { hasHostedGitHub, canUseGitLabMrRpc })
+        ),
+      [canUseGitLabMrRpc, hasHostedGitHub, onOpenPrTab]
+    );
     const openLatestPr = useStableCallback(() => {
       if (!latestPr) return;
-      if (hasHostedGitHub && onOpenPrTab && latestPrRepoFullName && latestPrNumber) {
-        onOpenPrTab({
-          prNumber: latestPrNumber,
-          repoFullName: latestPrRepoFullName,
-          headCommitSha: getSessionPullRequestLegacyFields(latestPr).headCommitSha,
-        });
+      const target = latestPrView ? prViewToSelectedTab(latestPrView) : null;
+      if (target && canOpenTargetInApp(target) && onOpenPrTab) {
+        onOpenPrTab(target);
         return;
+      }
+      if (!target && latestPrRepoFullName && latestPrNumber && onOpenPrTab) {
+        const fallbackTarget: SelectedPrTab = latestPrIsGitLab
+          ? {
+              provider: 'gitlab',
+              baseUrl: latestPrBaseUrl ?? DEFAULT_GITLAB_BASE_URL,
+              prNumber: latestPrNumber,
+              repoFullName: latestPrRepoFullName,
+              headCommitSha: getSessionPullRequestLegacyFields(latestPr).headCommitSha,
+            }
+          : {
+              provider: 'github',
+              prNumber: latestPrNumber,
+              repoFullName: latestPrRepoFullName,
+              headCommitSha: getSessionPullRequestLegacyFields(latestPr).headCommitSha,
+            };
+        if (canOpenTargetInApp(fallbackTarget)) {
+          onOpenPrTab(fallbackTarget);
+          return;
+        }
       }
       void openExternalUrl(latestPr.url);
     });
     const prLinkHandler = latestPr ? openLatestPr : undefined;
     // Stable identity: it is the PrLinkProvider value over the whole
     // conversation, and a new function per render re-propagated that context
-    // through every row. Any valid GitHub PR link opens in the PR panel when
-    // hosted GitHub integration is available.
+    // through every row. Opens GitHub PRs via hosted integration or GitLab MRs
+    // via machine RPC when available.
     const openAnyPrTarget = useStableCallback((target: PrLinkTarget) => {
-      if (!hasHostedGitHub || !onOpenPrTab) {
-        void openExternalUrl(`https://github.com/${target.repoFullName}/pull/${target.prNumber}`);
+      const fallbackExternalUrl = formatPullRequestUrl(
+        target.provider === 'gitlab'
+          ? {
+              provider: 'gitlab',
+              baseUrl: target.baseUrl,
+              repoFullName: target.repoFullName,
+              number: target.prNumber,
+            }
+          : {
+              provider: 'github',
+              repoFullName: target.repoFullName,
+              number: target.prNumber,
+            }
+      );
+      if (!canOpenTargetInApp(target) || !onOpenPrTab) {
+        void openExternalUrl(fallbackExternalUrl);
         return;
       }
-      const normalizedRepo = target.repoFullName.toLowerCase();
-      const matchedLatest =
-        latestPr &&
-        latestPrNumber === target.prNumber &&
-        latestPrRepoFullName?.toLowerCase() === normalizedRepo
-          ? latestPr
-          : null;
+      const targetKey = prTabKey(target);
+      const latestTab = latestPrView ? prViewToSelectedTab(latestPrView) : null;
+      const matchedLatest = latestTab && prTabKey(latestTab) === targetKey ? latestTab : null;
       const matchedHistory = !matchedLatest
-        ? pullRequestHistory.find(
-            (view) =>
-              view.number === target.prNumber && view.repoFullName?.toLowerCase() === normalizedRepo
-          )
+        ? pullRequestHistory
+            .map(prViewToSelectedTab)
+            .find((tab): tab is SelectedPrTab => tab !== null && prTabKey(tab) === targetKey)
         : undefined;
+      const matched = matchedLatest ?? matchedHistory;
       onOpenPrTab({
-        prNumber: target.prNumber,
-        repoFullName: matchedHistory?.repoFullName ?? target.repoFullName,
-        headCommitSha: matchedLatest
-          ? getSessionPullRequestLegacyFields(matchedLatest).headCommitSha
-          : matchedHistory
-            ? getSessionPullRequestLegacyFields(matchedHistory.pr).headCommitSha
-            : undefined,
+        ...target,
+        repoFullName: matched?.repoFullName ?? target.repoFullName,
+        ...(matched?.headCommitSha ? { headCommitSha: matched.headCommitSha } : {}),
       });
     });
-    const markdownPrLinkHandler = hasHostedGitHub && onOpenPrTab ? openAnyPrTarget : undefined;
+    const markdownPrLinkHandler =
+      (hasHostedGitHub || canUseGitLabMrRpc) && onOpenPrTab ? openAnyPrTarget : undefined;
     const launcherPillRef = useRef<HTMLDivElement>(null);
-    // Open any associated PR in the in-app PR tab when hosted GitHub is available;
-    // otherwise fall back to opening on GitHub.
+    // Open any associated PR/MR in the in-app tab when its host integration is available;
+    // otherwise fall back to opening externally.
     const openHistoryPr = useStableCallback((view: SessionPullRequestView) => {
-      if (hasHostedGitHub && onOpenPrTab && view.repoFullName && view.number != null) {
-        onOpenPrTab({
-          prNumber: view.number,
-          repoFullName: view.repoFullName,
-          headCommitSha: getSessionPullRequestLegacyFields(view.pr).headCommitSha,
-        });
+      const target = prViewToSelectedTab(view);
+      if (target && canOpenTargetInApp(target) && onOpenPrTab) {
+        onOpenPrTab(target);
         return;
       }
       void openExternalUrl(view.url);
     });
     const preferredMergeMethod = usePreferredPrMergeMethod();
-    const activePrDetails = useGitHubPrDetails({
+    const activeGitHubPrDetails = useGitHubPrDetails({
       sessionId: prSessionId,
       workspaceId,
-      repoFullName: latestPrRepoFullName,
-      prNumber: latestPrNumber,
+      repoFullName: latestPrIsGitLab ? null : latestPrRepoFullName,
+      prNumber: latestPrIsGitLab ? null : latestPrNumber,
       headCommitSha: getSessionPullRequestLegacyFields(latestPr).headCommitSha,
-      enabled: hasHostedGitHub && Boolean(latestPrRepoFullName && latestPrNumber),
+      enabled:
+        hasHostedGitHub && !latestPrIsGitLab && Boolean(latestPrRepoFullName && latestPrNumber),
     });
+    const activeGitLabMrDetails = useGitLabMrDetails({
+      sessionId: prSessionId,
+      machineId: latestPrIsGitLab ? session.machineId : null,
+      baseUrl: latestPrBaseUrl,
+      repoPath: latestPrIsGitLab ? latestPrRepoFullName : null,
+      mrNumber: latestPrIsGitLab ? latestPrNumber : null,
+      enabled:
+        canUseGitLabMrRpc && latestPrIsGitLab && Boolean(latestPrRepoFullName && latestPrNumber),
+    });
+    const activePrDetails = latestPrIsGitLab ? activeGitLabMrDetails : activeGitHubPrDetails;
     const {
       data: activePrData,
       state: activePrState,
       mergePullRequest: mergeActivePullRequest,
       isMerging: isActivePrMerging,
-      enableAutoMerge: enableActivePrAutoMerge,
-      isUpdatingMergeQueue: isActivePrUpdatingMergeQueue,
       markReadyForReview: markActivePrReadyForReview,
       isMarkingReady: isActivePrMarkingReady,
     } = activePrDetails;
+    const enableActivePrAutoMerge = latestPrIsGitLab
+      ? undefined
+      : activeGitHubPrDetails.enableAutoMerge;
+    const isActivePrUpdatingMergeQueue = latestPrIsGitLab
+      ? false
+      : activeGitHubPrDetails.isUpdatingMergeQueue;
     const [prActionPendingSessionId, setPrActionPendingSessionId] = useState<SessionId | null>(
       null
     );
@@ -3524,17 +3531,20 @@ export const SessionChatInterface = memo(
       workspaceId ? { workspaceId } : 'skip'
     );
     const linkedRepo = useMemo(
-      () => resolveLinkedWorkspaceGitHubRepo(repoFullName, repositories),
-      [repoFullName, repositories]
+      () => (isGitLabContext ? null : resolveLinkedWorkspaceGitHubRepo(repoFullName, repositories)),
+      [isGitLabContext, repoFullName, repositories]
     );
     const isRepoPublic = linkedRepo?.isPublic;
     const isRepoLinked = useMemo(() => {
-      if (!repoFullName || !hasHostedGitHub || legacyQueryStatus === 'blocked') return false;
+      if (isGitLabContext || !repoFullName || !hasHostedGitHub || legacyQueryStatus === 'blocked') {
+        return false;
+      }
       if (session.project?.kind === 'local') return Boolean(linkedRepo);
       if (repositories !== undefined) return Boolean(linkedRepo);
       return undefined;
     }, [
       hasHostedGitHub,
+      isGitLabContext,
       legacyQueryStatus,
       linkedRepo,
       repoFullName,
@@ -3684,17 +3694,16 @@ export const SessionChatInterface = memo(
       );
     });
     const openLinkedPr = useStableCallback((item: SessionPullRequestLinkListItem) => {
-      if (hasHostedGitHub && onOpenPrTab) {
-        if (item.kind === 'associated' && item.view.repoFullName && item.view.number != null) {
-          onOpenPrTab({
-            prNumber: item.view.number,
-            repoFullName: item.view.repoFullName,
-            headCommitSha: getSessionPullRequestLegacyFields(item.view.pr).headCommitSha,
-          });
-          return;
+      if (onOpenPrTab) {
+        if (item.kind === 'associated') {
+          const target = prViewToSelectedTab(item.view);
+          if (target && canOpenTargetInApp(target)) {
+            onOpenPrTab(target);
+            return;
+          }
         }
-        const parsed = parseGitHubPrLinkTarget(item.url);
-        if (parsed) {
+        const parsed = parsePrLinkTarget(item.url);
+        if (parsed && canOpenTargetInApp(parsed)) {
           onOpenPrTab(parsed);
           return;
         }
@@ -6413,20 +6422,23 @@ export const SessionChatInterface = memo(
     const scopeToProjectGroup = (prompt: string) =>
       session.projectRun ? withProjectGroupPrScope(prompt) : prompt;
     const prBranchUpkeep = t('sessions.prompts.prBranchUpkeep', PR_BRANCH_UPKEEP_PROMPT);
+    const createPrBasePrompt = isGitLabContext
+      ? t('sessions.prompts.createMr', buildCreatePrBasePrompt('gitlab'))
+      : t('sessions.prompts.createPr', CREATE_PR_BASE_PROMPT);
+    const createDraftPrBasePrompt = isGitLabContext
+      ? t('sessions.prompts.createDraftMr', buildCreateDraftPrBasePrompt('gitlab'))
+      : t('sessions.prompts.createDraftPr', CREATE_DRAFT_PR_BASE_PROMPT);
     const createPrPrompt = withQuickActionOrigin(
-      t('sessions.prompts.createPrOrigin', CREATE_PR_ORIGIN_PROMPT),
-      scopeToProjectGroup(
-        withPrBranchUpkeep(t('sessions.prompts.createPr', CREATE_PR_BASE_PROMPT), prBranchUpkeep)
-      )
+      isGitLabContext
+        ? t('sessions.prompts.createMrOrigin', 'The user clicked "Create MR".')
+        : t('sessions.prompts.createPrOrigin', CREATE_PR_ORIGIN_PROMPT),
+      scopeToProjectGroup(withPrBranchUpkeep(createPrBasePrompt, prBranchUpkeep))
     );
     const createDraftPrPrompt = withQuickActionOrigin(
-      t('sessions.prompts.createDraftPrOrigin', CREATE_DRAFT_PR_ORIGIN_PROMPT),
-      scopeToProjectGroup(
-        withPrBranchUpkeep(
-          t('sessions.prompts.createDraftPr', CREATE_DRAFT_PR_BASE_PROMPT),
-          prBranchUpkeep
-        )
-      )
+      isGitLabContext
+        ? t('sessions.prompts.createDraftMrOrigin', 'The user clicked "Create Draft MR".')
+        : t('sessions.prompts.createDraftPrOrigin', CREATE_DRAFT_PR_ORIGIN_PROMPT),
+      scopeToProjectGroup(withPrBranchUpkeep(createDraftPrBasePrompt, prBranchUpkeep))
     );
     const commitAndPushPrompt = scopeToProjectGroup(
       t('sessions.prompts.commitAndPush', COMMIT_AND_PUSH_PROMPT)
@@ -6606,24 +6618,25 @@ export const SessionChatInterface = memo(
             toast.success(t('sessions.prTab.mergeEnqueued', 'Added to the merge queue'));
             return;
           }
-          if (result) awaitPrStatus(['merged']);
+          if (result) {
+            awaitPrStatus(['merged']);
+          } else if (latestPrIsGitLab && method === 'rebase') {
+            toast.info(t('sessions.prTab.rebaseScheduled', 'Rebase scheduled on GitLab'));
+          }
         } catch (error) {
-          if (isGitHubOperationTokenConnectionLostError(error)) return;
-          toast.error(
-            targetPrNumber
-              ? t('sessions.prMergeStatus.failedNumber', 'Failed to merge PR #{{number}}', {
-                  number: targetPrNumber,
-                })
-              : t('sessions.prTab.mergeError', 'Failed to merge'),
-            {
-              description: getErrorMessage(error),
-            }
+          if (!latestPrIsGitLab && isGitHubOperationTokenConnectionLostError(error)) return;
+          notifyPrMergeError(
+            latestPrIsGitLab ? 'gitlab' : 'github',
+            targetPrNumber,
+            error,
+            t
           );
         }
       },
       [
         awaitPrStatus,
         captureSessionEvent,
+        latestPrIsGitLab,
         latestPrNumber,
         mergeActivePullRequest,
         t,
@@ -6633,13 +6646,18 @@ export const SessionChatInterface = memo(
 
     const handleEnableAutoMerge = useCallback(
       async (method: GitHubMergeMethod) => {
+        if (!enableActivePrAutoMerge) return;
         try {
           const result = await enableActivePrAutoMerge(method);
           if (result === 'merged') {
             awaitPrStatus(['merged']);
             return;
           }
-          notifyPrAutoMergeOutcome(result, Boolean(activePrData?.pullRequest.mergeQueue?.enabled), t);
+          notifyPrAutoMergeOutcome(
+            result,
+            Boolean(activePrData?.pullRequest.mergeQueue?.enabled),
+            t
+          );
         } catch (error) {
           if (isGitHubOperationTokenConnectionLostError(error)) return;
           toast.error(t('sessions.prTab.autoMergeError', 'Failed to enable auto-merge'), {
@@ -7073,7 +7091,11 @@ export const SessionChatInterface = memo(
       if (sessionProjectRun && selectedProjectMemberRow) {
         const base = sessionWorkspacePath?.replace(/[\\/]+$/, '');
         return {
-          kind: selectedMemberInPlace ? 'folder' : repoFullName ? 'github-worktree' : 'worktree',
+          kind: selectedMemberInPlace
+            ? 'folder'
+            : repoFullName && !isGitLabContext
+              ? 'github-worktree'
+              : 'worktree',
           // A Member used in place lives outside the conversation's main
           // directory; the snapshot does not carry its host path, so do not
           // pretend the mount path is copyable.
@@ -7082,12 +7104,13 @@ export const SessionChatInterface = memo(
       }
       if (session.isWorktree) {
         return {
-          kind: repoFullName ? 'github-worktree' : 'worktree',
+          kind: repoFullName && !isGitLabContext ? 'github-worktree' : 'worktree',
           path: sessionWorkspacePath,
         };
       }
       return resolvedLocalProjectMeta ? { kind: 'folder', path: sessionWorkspacePath } : null;
     }, [
+      isGitLabContext,
       repoFullName,
       resolvedLocalProjectMeta,
       selectedMemberInPlace,
@@ -7110,7 +7133,9 @@ export const SessionChatInterface = memo(
     const infoBarContextActions = useMemo<ContextChipAction[]>(() => {
       return resolveSessionInfoBarGitHubActionIds({
         canShowGitHubActions,
-        canMutatePr: hasHostedGitHub,
+        canMutatePr:
+          (hasHostedGitHub && !latestPrIsGitLab && !isGitLabContext) ||
+          (canUseGitLabMrRpc && latestPrIsGitLab),
         hasExistingPr,
         workspaceDirty,
         workspaceUnpushed,
@@ -7133,14 +7158,18 @@ export const SessionChatInterface = memo(
           case 'create-pr':
             return {
               id: actionId,
-              label: t('sessions.createPr', 'Create PR'),
+              label: isGitLabContext
+                ? t('sessions.createMr', 'Create MR')
+                : t('sessions.createPr', 'Create PR'),
               onClick: handleCreatePr,
               disabled: disabledForHydration,
             };
           case 'create-draft-pr':
             return {
               id: actionId,
-              label: t('sessions.createDraftPr', 'Create Draft PR'),
+              label: isGitLabContext
+                ? t('sessions.createDraftMr', 'Create Draft MR')
+                : t('sessions.createDraftPr', 'Create Draft PR'),
               onClick: handleCreateDraftPr,
               disabled: disabledForHydration,
             };
@@ -7231,8 +7260,10 @@ export const SessionChatInterface = memo(
       effectivePrStatus,
       isActivePrUpdatingMergeQueue,
       isAgentBusy,
+      isGitLabContext,
       isPrActionPending,
       isResolvingConflicts,
+      latestPrIsGitLab,
       latestPrState,
       activePrState,
       isReadySettling,
@@ -7783,6 +7814,7 @@ export const SessionChatInterface = memo(
         ownerSessionId: session.parentSessionId,
         isWorktree: true,
         dotlodyPath: machineDotlodyPath,
+        project: session.project,
         localProjectRootPath,
         repoFullName,
       });
@@ -7794,6 +7826,7 @@ export const SessionChatInterface = memo(
       session.id,
       session.isWorktree,
       session.parentSessionId,
+      session.project,
     ]);
     const handleFilePathClick = useStableCallback((filePath: string) => {
       onFilePathClick?.(filePath);
@@ -8359,7 +8392,12 @@ export const SessionChatInterface = memo(
         isLauncherPillVisible={isLauncherPillVisible}
         pullRequest={
           latestPr
-            ? { number: latestPrNumber ?? null, status: latestPr.status, onOpen: openLatestPr }
+            ? {
+                url: latestPr.url,
+                number: latestPrNumber ?? null,
+                status: latestPr.status,
+                onOpen: openLatestPr,
+              }
             : undefined
         }
         openInIde={
@@ -8452,7 +8490,10 @@ export const SessionChatInterface = memo(
     );
 
     return (
-      <PrLinkProvider onOpenPrTab={markdownPrLinkHandler}>
+      <PrLinkProvider
+        onOpenPrTab={markdownPrLinkHandler}
+        canOpenPrTab={canOpenTargetInApp}
+      >
         <SessionLinkProvider enabled={!!onNavigateSession}>
           {plaintextCopyConfirmation}
           {autoDeliveryDialogOpen ? (
@@ -8896,8 +8937,8 @@ export const SessionChatInterface = memo(
                               selectedMemberId={selectedProjectMemberRow?.id}
                               onSelectMember={setSelectedProjectMemberId}
                               onOpenPullRequest={(url) => {
-                                const parsed = parseGitHubPrLinkTarget(url);
-                                if (parsed && hasHostedGitHub && onOpenPrTab) {
+                                const parsed = parsePrLinkTarget(url);
+                                if (parsed && canOpenTargetInApp(parsed)) {
                                   openAnyPrTarget(parsed);
                                   return;
                                 }
@@ -9121,7 +9162,6 @@ export const SessionChatInterface = memo(
                                 })}
                             rateLimits={sessionRateLimits}
                             quotaConfig={composerTarget.agentConfig}
-                            showCodexResetForecast={showCodexResetForecast}
                             isContextCompacting={isContextCompacting}
                             configOptionSelectors={
                               queuedEdit

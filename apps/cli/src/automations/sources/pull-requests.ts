@@ -4,7 +4,7 @@ import type {
   SessionPullRequestCiState,
   SessionPullRequestMergeState,
 } from '@lody/shared';
-import type { PrObservation } from '@/lib/pr-poller/github-graphql-client';
+import type { PrObservation } from '@/lib/pr-poller/pr-poll-provider';
 import { AutomationLedger, automationIdentity } from '../storage/ledger';
 
 export type PullRequestCheckStatus = 'passed' | 'failed' | 'pending' | 'none';
@@ -140,7 +140,17 @@ export function observeNormalizedPullRequest(
               previous && observation.observedAt - previous.observedAt > 10 * 60_000
                 ? 'gap'
                 : 'observed',
-            correlationId: `${observation.provider}/repo/${repoFullName}/pr/${prNumber}`,
+            correlationId: (() => {
+              if (observation.provider === 'gitlab') {
+                try {
+                  const host = new URL(observation.url).host.toLowerCase();
+                  return `${observation.provider}/${host}/repo/${repoFullName}/pr/${prNumber}`;
+                } catch {
+                  // Fall back to provider-scoped key when URL is non-standard.
+                }
+              }
+              return `${observation.provider}/repo/${repoFullName}/pr/${prNumber}`;
+            })(),
             depth: 0,
           },
         ]
@@ -165,7 +175,7 @@ export function observePullRequests(
         ledger,
         target,
         {
-          provider: 'github',
+          provider: inferPullRequestProvider(observation.url),
           url: observation.url,
           repoFullName,
           number: observation.number,

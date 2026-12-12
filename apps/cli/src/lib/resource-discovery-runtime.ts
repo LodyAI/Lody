@@ -1,4 +1,5 @@
 import {
+  ACP_CAPABILITY_ROW_FAMILIES,
   getMachineFlockAcpCapabilities,
   getMachineFlockRateLimits,
   MACHINE_PROTOCOL_CAPABILITIES,
@@ -23,6 +24,7 @@ import {
 import type { LoroDocumentManager } from './loro/doc';
 import { readSessionMachineAccess, type DelegatedSessionRequester } from '@/commands/session';
 import { listMergedAgentConfigs } from './agent-config-machine-flock';
+import { openMachineAgentRows } from './machine-agent-rows';
 import { readMachineLocalProjects } from './local-project-meta';
 import { listWorkspaceGitHubRepositoriesForCliToken } from './workspace';
 import { listWorkspaceMcpCatalog } from './workspace-mcp-store';
@@ -168,7 +170,9 @@ export async function createResourceDiscovery(args: {
       ];
     },
     capabilities: async (machineId: MachineId) => {
-      const rows = await readMachineFlockRows(machineId);
+      await sync(getMachineFlockDocId(workspaceId, machineId));
+      const { flock } = await openMachineAgentRows(manager.repo, workspaceId, machineId);
+      const rows = readMachineFlockRowsFromFlock(flock, { families: ACP_CAPABILITY_ROW_FAMILIES });
       machineBaselines.set(
         machineId,
         baselines.get(getMachineFlockDocId(workspaceId, machineId)) !== false

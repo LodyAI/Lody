@@ -1441,12 +1441,13 @@ for (const damaged of [false, true, 'header'])
               ),
               true
             )
-            const key = visible.devices.find((entry) => entry.self).key
+            const selfDevice = visible.devices.find((entry) => entry.self)
+            const key = selfDevice.key
             const db = new DatabaseSync(
               join(directory, 'workspaces', workspaceId, `epoch-candidates-${key}.sqlite`)
             )
             try {
-              db.prepare('UPDATE epoch_rotation_meta SET publisher=?').run(key)
+              db.prepare('UPDATE epoch_rotation_meta SET publisher=?').run(selfDevice.deviceId)
             } finally {
               db.close()
             }

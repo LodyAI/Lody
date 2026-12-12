@@ -4,7 +4,7 @@ import type {
   CodeCollabV2RpcContentEnvelope,
   LocalProjectId,
   MachineId,
-  RpcSecretEnvelope,
+  RpcSecretEnvelopeV2,
   SessionId,
   WorkspaceId,
 } from '@lody/shared';
@@ -1535,7 +1535,12 @@ describe('LoroStreamsMachineRpcClient', () => {
         configId,
       })
     );
-    expect(request.params).toEqual({ requestId: 'auth-1', action: 'start', configId });
+    expect(request.params).toEqual({
+      requestId: 'auth-1',
+      action: 'start',
+      configId,
+      rpcSecretVersion: 2,
+    });
 
     fake.pushBatch({
       messages: [
@@ -1661,7 +1666,7 @@ describe('LoroStreamsMachineRpcClient', () => {
 
     const request = fake.appended[1]?.value as {
       id: string;
-      params?: { authorizationCodeEnvelope?: RpcSecretEnvelope };
+      params?: { authorizationCodeEnvelope?: RpcSecretEnvelopeV2 };
     };
     expect(JSON.stringify(request)).not.toContain('browser-returned-code');
     expect(request.params).toEqual(
@@ -1670,8 +1675,8 @@ describe('LoroStreamsMachineRpcClient', () => {
         action: 'submit-code',
         authenticationRequestId: 'auth-claude',
         authorizationCodeEnvelope: expect.objectContaining({
-          type: 'rpc-secret-envelope-v1',
-          algorithm: 'ECDH-P256-AES-256-GCM',
+          type: 'rpc-secret-envelope-v2',
+          algorithm: 'XWING-HPKE-CHACHA20POLY1305',
         }),
       })
     );
@@ -1807,7 +1812,7 @@ describe('LoroStreamsMachineRpcClient', () => {
     await fake.waitForAppendedCount(2);
     const inputRequest = fake.appended[1]?.value as {
       id: string;
-      params?: { authenticationInputEnvelope?: RpcSecretEnvelope };
+      params?: { authenticationInputEnvelope?: RpcSecretEnvelopeV2 };
     };
     expect(JSON.stringify(inputRequest)).not.toContain('secret-code');
     await expect(

@@ -28,7 +28,12 @@ import '@lody/components/style/index.css'
 import { jotaiStore } from '@lody/components/lib'
 import { collectBootDiagnostics, renderBootFailure } from '@lody/components/lib/boot-failure'
 import { installResizeObserverLoopErrorHandler } from '@lody/components/lib/resize-observer'
-import { getIpcServices, onIpcEvent, sendIpc } from '@lody/components/lib/electron-ipc-client'
+import {
+  getIpcServices,
+  onIpcEvent,
+  sendIpc,
+  setElectronIpcBridgeOverride
+} from '@lody/components/lib/electron-ipc-client'
 import { Provider } from 'jotai'
 
 import { ErrorBoundary } from '@/components/error-boundary'
@@ -37,6 +42,7 @@ import { authClient } from './auth'
 import { installNativeTabBehavior } from './native-tab-behavior'
 import { createRendererErrorReporting, type RendererFatalScope } from './renderer-error-reporting'
 import { installAppIconBridge } from './app-icon'
+import { initRendererAppServerBridge } from './app-server-doc-bridge'
 import { markTodayWindowBoot } from '@lody/components/lib/today/today-window-boot-timeline'
 
 const DesktopDevbar = lazy(() =>
@@ -265,12 +271,22 @@ try {
       console.warn('[Lody] Workspace layout preload failed', error)
     })
   }
-  const [, devbar] = await Promise.all([
+  const [, devbar, appServerSession] = await Promise.all([
     initI18n(bootLanguage),
     getIpcServices()
       ?.app.getDevbarConfig()
-      .catch(() => null)
+      .catch(() => null),
+    initRendererAppServerBridge().catch(() => null)
   ])
+  if (appServerSession) {
+    setElectronIpcBridgeOverride(appServerSession.router)
+    const disposeSession = (): void => {
+      setElectronIpcBridgeOverride(null)
+      appServerSession.dispose()
+    }
+    window.addEventListener('beforeunload', disposeSession, { once: true })
+    import.meta.hot?.dispose(disposeSession)
+  }
   markTodayWindowBoot('i18n-ready')
   if (!storedLanguage && detectedLanguage) {
     jotaiStore.set(languageAtom, detectedLanguage)

@@ -21,13 +21,23 @@ import {
 } from '@lody/shared';
 import { getAndroidEmulatorViewerSecretContext } from './rpc-secret';
 import { LoroStreamsRpcResponseSchema } from './rpc';
+import { AgentConfigExchanges } from './agent-config-exchange';
 import {
   SorbetRemoteControlOperationSchema,
   SorbetRemoteResultEnvelopeSchema,
   type SessionWithdrawInputResponse,
   type SorbetRemoteControlOperation,
 } from '@lody/shared/local-machine-rpc';
-import type { SorbetRemoteControlResponse } from '@lody/shared';
+import type {
+  AgentConfigControlOperation,
+  AgentConfigControlResult,
+  AgentConfigRpcResult,
+  MachineGitHostControlOperation,
+  MachineGitHostControlResult,
+  MachineGitHostRemoteControlResponse,
+  SorbetRemoteControlResponse,
+} from '@lody/shared';
+import { MachineGitHostControlOperationSchema } from '@lody/shared';
 import { isE2eeReadQuery, type E2eeQueryInput, type E2eeQueryResult } from '@lody/shared/e2ee-rpc';
 import {
   FileDownloadRequestSchema,
@@ -53,7 +63,9 @@ import type {
 } from '@lody/shared';
 import {
   IosSimulatorRemoteResponseSchema,
-  type AnyRpcSecretPublicKey,
+  MachineGitHostRequestSecretEnvelopeSchema,
+  MachineGitHostResultSecretEnvelopeSchema,
+  type RpcSecretPublicKeyV2,
   type IosSimulatorRequest,
   type IosSimulatorResponse,
   type PreviewControlProof,
@@ -184,6 +196,7 @@ import {
   getAutomationResponseSecretContext,
   getMachineAcpAuthenticationInputSecretContext,
   getMachineAcpAuthorizationCodeSecretContext,
+  requireRpcSecretRequestVersion,
   type RpcSecretRecipient,
 } from './rpc-secret';
 
@@ -275,6 +288,12 @@ const redactRpcRequestForLog = (raw: unknown): unknown => {
   }
   if (request.method === 'machine/sorbet-control') {
     return { method: request.method, params: '[REDACTED SORBET CONTROL]' };
+  }
+  if (request.method === 'machine/git-host-control') {
+    return { method: request.method, params: '[REDACTED GIT HOST CONTROL]' };
+  }
+  if (request.method === 'machine/agent-config') {
+    return { method: request.method, params: '[REDACTED AGENT CONFIG]' };
   }
   if (
     (request.method !== 'machine/acp-authenticate' &&
@@ -436,6 +455,13 @@ type RpcServerDeps = {
   /** Required for history writes; retain a refusal until the original request expires. */
   historyRequestRejections?: SessionHistoryRpcRejectionStore;
   controlSorbet?: (operation: SorbetRemoteControlOperation) => Promise<unknown>;
+  controlGitHost?: (
+    operation: MachineGitHostControlOperation
+  ) => Promise<MachineGitHostControlResult>;
+  /** Absent in an encrypted workspace, whose signed channel is the only remote route. */
+  controlAgentConfig?: (
+    operation: AgentConfigControlOperation
+  ) => Promise<AgentConfigControlResult>;
   getMachineStatus: (args?: {
     includeDisk?: boolean;
     includeDaemonUpdate?: boolean;
@@ -447,7 +473,7 @@ type RpcServerDeps = {
     requesterUserId: string;
     operation: RemoteAutomationOperation;
     proof: RemoteAutomationProof;
-    responseKey: AnyRpcSecretPublicKey;
+    responseKey: RpcSecretPublicKeyV2;
   }) => Promise<RemoteAutomationRpcResult>;
   pingMachine?: (args: { requestId: string }) => Promise<MachinePingResponse>;
   restartMachine?: (args: {
@@ -658,12 +684,12 @@ type RpcServerDeps = {
     character?: number;
   }) => Promise<CodeCollabV2LspUnsupported>;
   controlIosSimulator?: (
-    args: IosSimulatorRequest & { proof: PreviewControlProof; responseKey: AnyRpcSecretPublicKey }
+    args: IosSimulatorRequest & { proof: PreviewControlProof; responseKey: RpcSecretPublicKeyV2 }
   ) => Promise<IosSimulatorResponse>;
   controlAndroidEmulator?: (
     args: AndroidEmulatorRequest & {
       proof: PreviewControlProof;
-      responseKey: AnyRpcSecretPublicKey;
+      responseKey: RpcSecretPublicKeyV2;
     }
   ) => Promise<AndroidEmulatorResponse>;
   getSessionPreviewStatus?: (args: {
@@ -741,10 +767,11 @@ export class LoroStreamsMachineRpcServer {
   private readonly inFlightRequests = new Set<Promise<void>>();
   private readonly historyRequests = new Map<string, { identity: string; task: Promise<void> }>();
   private readonly acpAuthorizationCodeRecipients = new Map<string, RpcSecretRecipient>();
-  private readonly sorbetRecipients = new Map<
+  private readonly sealedControlRecipients = new Map<
     string,
     { recipient: RpcSecretRecipient; nonce: string; expiresAt: number }
   >();
+  private readonly agentConfigExchanges?: AgentConfigExchanges;
   private readonly acpCapabilitiesRefreshControllers = new Map<string, AbortController>();
   private requestLoopFailure: {
     message: string;
@@ -761,6 +788,13 @@ export class LoroStreamsMachineRpcServer {
     this.requestConcurrency = new Semaphore(
       deps.maxConcurrentRequests ?? DEFAULT_MAX_CONCURRENT_REQUESTS
     );
+    if (deps.controlAgentConfig)
+      this.agentConfigExchanges = new AgentConfigExchanges({
+        workspaceId: deps.workspaceId,
+        machineId: deps.machineId,
+        now: () => this.now(),
+        control: deps.controlAgentConfig,
+      });
   }
 
   async start(): Promise<void> {
@@ -801,13 +835,123 @@ export class LoroStreamsMachineRpcServer {
     this.stopped = true;
     for (const recipient of this.acpAuthorizationCodeRecipients.values()) recipient.dispose();
     this.acpAuthorizationCodeRecipients.clear();
-    for (const entry of this.sorbetRecipients.values()) entry.recipient.dispose();
-    this.sorbetRecipients.clear();
+    for (const entry of this.sealedControlRecipients.values()) entry.recipient.dispose();
+    this.sealedControlRecipients.clear();
+    this.agentConfigExchanges?.close();
     for (const controller of this.acpCapabilitiesRefreshControllers.values()) {
       controller.abort();
     }
     this.acpCapabilitiesRefreshControllers.clear();
     this.stopController.abort();
+  }
+
+  private async handleSealedControlRequest<
+    TOp,
+    TRes,
+    TResponseType extends 'machine/sorbet-control_response' | 'machine/git-host-control_response',
+  >(args: {
+    method: 'machine/sorbet-control' | 'machine/git-host-control';
+    responseType: TResponseType;
+    label: string;
+    params:
+      | { action: 'prepare'; requestId: string; rpcSecretVersion?: 2 }
+      | {
+          action: 'execute';
+          requestId: string;
+          runtimeNonce: string;
+          operationEnvelope: Parameters<RpcSecretRecipient['decrypt']>[0];
+          responseKey: Parameters<typeof encryptRpcSecret>[0];
+        };
+    parseOperation: (raw: unknown) => TOp;
+    execute: (operation: TOp) => Promise<TRes>;
+    requestEnvelopeSchema?: Parameters<RpcSecretRecipient['decrypt']>[2];
+    responseEnvelopeSchema?: Parameters<typeof encryptRpcSecret>[3];
+  }): Promise<SorbetRemoteControlResponse | MachineGitHostRemoteControlResponse> {
+    const {
+      method,
+      responseType,
+      label,
+      params,
+      parseOperation,
+      execute,
+      requestEnvelopeSchema,
+      responseEnvelopeSchema,
+    } = args;
+    const recipientKey = `${method}:${params.requestId}`;
+    if (params.action === 'prepare') {
+      for (const [id, entry] of this.sealedControlRecipients) {
+        if (entry.expiresAt <= this.now()) {
+          entry.recipient.dispose();
+          this.sealedControlRecipients.delete(id);
+        }
+      }
+      if (
+        this.sealedControlRecipients.size >= 256 ||
+        this.sealedControlRecipients.has(recipientKey)
+      ) {
+        throw new Error(`${label} remote request could not be prepared.`);
+      }
+      requireRpcSecretRequestVersion(params.rpcSecretVersion);
+      const recipient = await createRpcSecretRecipient();
+      if (this.stopped) {
+        recipient.dispose();
+        throw new Error('RPC server stopped.');
+      }
+      const runtimeNonce = crypto.randomUUID();
+      const expiresAt = this.now() + 60_000;
+      this.sealedControlRecipients.set(recipientKey, { recipient, nonce: runtimeNonce, expiresAt });
+      return {
+        type: responseType,
+        machineId: this.deps.machineId,
+        success: true,
+        action: 'prepare',
+        requestId: params.requestId,
+        runtimeNonce,
+        operationPublicKey: recipient.publicKey,
+        expiresAt,
+      };
+    }
+
+    const pending = this.sealedControlRecipients.get(recipientKey);
+    this.sealedControlRecipients.delete(recipientKey);
+    if (!pending || pending.expiresAt < this.now() || pending.nonce !== params.runtimeNonce) {
+      pending?.recipient.dispose();
+      throw new Error(`${label} remote request expired.`);
+    }
+    const context = JSON.stringify([
+      method,
+      this.deps.workspaceId,
+      this.deps.machineId,
+      params.requestId,
+      params.runtimeNonce,
+    ]);
+    let plaintext: string;
+    try {
+      plaintext = await pending.recipient.decrypt(
+        params.operationEnvelope,
+        context,
+        requestEnvelopeSchema
+      );
+    } finally {
+      pending.recipient.dispose();
+    }
+    const operation = parseOperation(JSON.parse(plaintext));
+    const result = await execute(operation);
+    const resultEnvelope = await encryptRpcSecret(
+      params.responseKey,
+      JSON.stringify({ result }),
+      context,
+      responseEnvelopeSchema
+    );
+    return {
+      type: responseType,
+      machineId: this.deps.machineId,
+      success: true,
+      action: 'execute',
+      requestId: params.requestId,
+      runtimeNonce: params.runtimeNonce,
+      resultEnvelope,
+    };
   }
 
   private async runLoop(): Promise<void> {
@@ -1314,73 +1458,42 @@ export class LoroStreamsMachineRpcServer {
       }
       switch (request.method) {
         case 'machine/sorbet-control': {
-          const params = request.params;
           if (!this.deps.controlSorbet) throw new Error('Sorbet remote control unavailable.');
-          if (params.action === 'prepare') {
-            for (const [id, entry] of this.sorbetRecipients) {
-              if (entry.expiresAt <= this.now()) {
-                entry.recipient.dispose();
-                this.sorbetRecipients.delete(id);
-              }
-            }
-            if (this.sorbetRecipients.size >= 128 || this.sorbetRecipients.has(params.requestId))
-              throw new Error('Sorbet remote request could not be prepared.');
-            const recipient = await createRpcSecretRecipient(params.rpcSecretVersion ?? 1);
-            const runtimeNonce = crypto.randomUUID();
-            const expiresAt = this.now() + 60_000;
-            this.sorbetRecipients.set(params.requestId, {
-              recipient,
-              nonce: runtimeNonce,
-              expiresAt,
-            });
-            await appendResultResponse(request.replyTo, request.id, request.method, {
-              type: 'machine/sorbet-control_response',
-              machineId: this.deps.machineId,
-              success: true,
-              action: 'prepare',
-              requestId: params.requestId,
-              runtimeNonce,
-              operationPublicKey: recipient.publicKey,
-              expiresAt,
-            });
-            return;
-          }
-          const pending = this.sorbetRecipients.get(params.requestId);
-          this.sorbetRecipients.delete(params.requestId);
-          if (!pending || pending.expiresAt < this.now() || pending.nonce !== params.runtimeNonce) {
-            pending?.recipient.dispose();
-            throw new Error('Sorbet remote request expired.');
-          }
-          const context = JSON.stringify([
-            'machine/sorbet-control',
-            this.deps.workspaceId,
-            this.deps.machineId,
-            params.requestId,
-            params.runtimeNonce,
-          ]);
-          let plaintext: string;
-          try {
-            plaintext = await pending.recipient.decrypt(params.operationEnvelope, context);
-          } finally {
-            pending.recipient.dispose();
-          }
-          const operation = SorbetRemoteControlOperationSchema.parse(JSON.parse(plaintext));
-          const result = await this.deps.controlSorbet(operation);
-          const resultEnvelope = await encryptRpcSecret(
-            params.responseKey,
-            JSON.stringify({ result }),
-            context,
-            SorbetRemoteResultEnvelopeSchema
-          );
-          await appendResultResponse(request.replyTo, request.id, request.method, {
-            type: 'machine/sorbet-control_response',
-            machineId: this.deps.machineId,
-            success: true,
-            action: 'execute',
-            requestId: params.requestId,
-            runtimeNonce: params.runtimeNonce,
-            resultEnvelope,
+          const response = await this.handleSealedControlRequest({
+            method: 'machine/sorbet-control',
+            responseType: 'machine/sorbet-control_response',
+            label: 'Sorbet',
+            params: request.params,
+            parseOperation: (raw) => SorbetRemoteControlOperationSchema.parse(raw),
+            execute: this.deps.controlSorbet,
+            responseEnvelopeSchema: SorbetRemoteResultEnvelopeSchema,
           });
+          await appendResultResponse(request.replyTo, request.id, request.method, response);
+          return;
+        }
+        case 'machine/git-host-control': {
+          if (!this.deps.controlGitHost) throw new Error('Git host remote control unavailable.');
+          const response = await this.handleSealedControlRequest({
+            method: 'machine/git-host-control',
+            responseType: 'machine/git-host-control_response',
+            label: 'Git host',
+            params: request.params,
+            parseOperation: (raw) => MachineGitHostControlOperationSchema.parse(raw),
+            execute: this.deps.controlGitHost,
+            requestEnvelopeSchema: MachineGitHostRequestSecretEnvelopeSchema,
+            responseEnvelopeSchema: MachineGitHostResultSecretEnvelopeSchema,
+          });
+          await appendResultResponse(request.replyTo, request.id, request.method, response);
+          return;
+        }
+        case 'machine/agent-config': {
+          if (!this.agentConfigExchanges) throw new Error('Agent configuration is unavailable.');
+          const response = await this.agentConfigExchanges
+            .handle(request.params, { requesterDevice: '', isCurrent: () => !this.stopped })
+            .catch(() => {
+              throw new Error('Agent configuration request failed.');
+            });
+          await appendResultResponse(request.replyTo, request.id, request.method, response);
           return;
         }
         case 'machine/status': {
@@ -1548,10 +1661,11 @@ export class LoroStreamsMachineRpcServer {
             return;
           }
           const isStart = request.params.action === 'start';
+          if (request.params.action === 'start') {
+            requireRpcSecretRequestVersion(request.params.rpcSecretVersion);
+          }
           const recipient =
-            request.params.action === 'start'
-              ? await createRpcSecretRecipient(request.params.rpcSecretVersion ?? 1)
-              : undefined;
+            request.params.action === 'start' ? await createRpcSecretRecipient() : undefined;
           if (recipient) {
             this.acpAuthorizationCodeRecipients.get(request.params.requestId)?.dispose();
             this.acpAuthorizationCodeRecipients.set(request.params.requestId, recipient);
@@ -2886,6 +3000,8 @@ export class LoroStreamsMachineRpcServer {
       | MachineAcpAuthenticateResponse
       | MachineAcpAuthenticationProgressMessage
       | SorbetRemoteControlResponse
+      | MachineGitHostRemoteControlResponse
+      | AgentConfigRpcResult
       | MachineRestartResponse
       | MachineUpgradeResponse
       | MachineAcpBinaryStatusResponse
