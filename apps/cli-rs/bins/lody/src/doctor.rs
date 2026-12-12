@@ -216,6 +216,7 @@ fn collect_doctor_report(data_dir: &Path, app_env: &AppServerEnv, clock: &dyn Cl
 
     let online = probe.reachable || daemon_meta_live.is_some();
     let status = if online { "online" } else { "offline" };
+    let workspaces = summarize_workspaces(data_dir, probe.snapshot.as_ref(), online, &logs);
 
     json!({
         "status": status,
@@ -241,8 +242,72 @@ fn collect_doctor_report(data_dir: &Path, app_env: &AppServerEnv, clock: &dyn Cl
         "snapshotStatus": probe.snapshot_status,
         "snapshotHint": probe.snapshot_hint,
         "snapshot": probe.snapshot,
+        "workspaces": workspaces,
         "logs": logs,
         "syncLogs": sync_logs,
+    })
+}
+
+fn summarize_workspaces(
+    data_dir: &Path,
+    snapshot: Option<&Value>,
+    online: bool,
+    logs: &Value,
+) -> Value {
+    let mounted_count = snapshot
+        .and_then(|snapshot| snapshot.pointer("/state/mountedWorkspaces"))
+        .and_then(Value::as_array)
+        .map(Vec::len);
+    let cloud_configured = data_dir.join("credentials.json").is_file();
+    let catalog_count = match std::fs::read(data_dir.join("workspace-catalog.json")) {
+        Ok(raw) => serde_json::from_slice::<Value>(&raw)
+            .ok()
+            .and_then(|catalog| catalog["workspaces"].as_array().map(Vec::len)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some(0),
+        Err(_) => None,
+    };
+
+    let mut warnings = Vec::new();
+    if online && cloud_configured {
+        match mounted_count {
+            Some(0) => warnings.push(json!({
+                "code": "no_workspaces_mounted",
+                "message": "The daemon is online with no workspaces mounted. The cloud catalog may have filtered workspaces, or the first sync may still be pending.",
+            })),
+            None => warnings.push(json!({
+                "code": "workspace_mount_count_unavailable",
+                "message": "The daemon is online, but the state snapshot does not report how many workspaces are mounted.",
+            })),
+            Some(_) => {}
+        }
+    }
+
+    let recent_errors = logs["recentErrors"].as_array().into_iter().flatten();
+    for (log_message, code, message) in [
+        (
+            "skipping workspace that is not safe for plaintext cloud mount",
+            "workspace_mount_skipped",
+            "Recent daemon logs report a workspace skipped by the plaintext mount safety check.",
+        ),
+        (
+            "workspace remote sync degraded",
+            "workspace_sync_degraded",
+            "Recent daemon logs report degraded remote sync for a workspace.",
+        ),
+    ] {
+        if recent_errors
+            .clone()
+            .any(|entry| entry["message"] == log_message)
+        {
+            warnings.push(json!({"code": code, "message": message}));
+        }
+    }
+
+    json!({
+        "mountedCount": mounted_count,
+        "catalogCount": catalog_count,
+        "cloudConfigured": cloud_configured,
+        "warnings": warnings,
     })
 }
 
