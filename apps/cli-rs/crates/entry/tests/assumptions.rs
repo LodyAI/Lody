@@ -942,6 +942,216 @@ async fn mcp_dispatcher_supports_targeted_help_preview_candidate_queue_and_opera
     assert_eq!(op_payload["operation"]["operation_id"], "op_9");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_dispatcher_routes_session_read_tools_and_enforces_input_contracts() {
+    use lody_app::{
+        AppCommand, AppQuery, AppResponse, ApplicationService, McpSessionReadOutcome,
+        McpStructuredError, PortError, PortErrorKind, PortResult, SessionId, VerifiedPrincipal,
+        WorkspaceId,
+    };
+    use lody_entry::{McpDispatcher, McpRequestContext};
+    use std::sync::{Arc, Mutex};
+
+    struct SessionReadStub {
+        captured: Mutex<Vec<String>>,
+    }
+
+    impl ApplicationService for SessionReadStub {
+        fn execute(
+            &self,
+            _caller: &VerifiedPrincipal,
+            _cmd: AppCommand,
+        ) -> PortResult<AppResponse> {
+            Err(PortError::new(PortErrorKind::Unavailable, "stub"))
+        }
+
+        fn query(&self, _caller: &VerifiedPrincipal, query: AppQuery) -> PortResult<AppResponse> {
+            match query {
+                AppQuery::McpListSessions { params, .. } => {
+                    self.captured
+                        .lock()
+                        .unwrap()
+                        .push(format!("list:{:?}", params.execution_state));
+                    Ok(AppResponse::McpSessionRead(McpSessionReadOutcome::Json {
+                        payload: json!({ "workspaceId": "ws_1", "sessions": [], "totalReturned": 0, "hasMore": false }),
+                    }))
+                }
+                AppQuery::McpGetSessionStatuses { session_ids, .. } => {
+                    self.captured
+                        .lock()
+                        .unwrap()
+                        .push(format!("status:{}", session_ids.join(",")));
+                    Ok(AppResponse::McpSessionRead(McpSessionReadOutcome::Json {
+                        payload: json!({ "items": [{ "sessionId": session_ids[0], "ok": true, "value": { "execution": { "executionState": "busy" } } }] }),
+                    }))
+                }
+                AppQuery::McpGetSessionHistory { params, .. } => {
+                    let sid = params.session_id.clone().unwrap_or_default();
+                    self.captured
+                        .lock()
+                        .unwrap()
+                        .push(format!("history:{sid}:{:?}", params.format));
+                    if params.format.as_deref() == Some("compact") {
+                        Ok(AppResponse::McpSessionRead(McpSessionReadOutcome::Text {
+                            text: format!("# Session {sid}\n\n## User\nhi"),
+                        }))
+                    } else {
+                        Ok(AppResponse::McpSessionRead(McpSessionReadOutcome::Error {
+                            error: McpStructuredError::new(
+                                "SESSION_HISTORY_DENIED",
+                                "denied",
+                                false,
+                            ),
+                        }))
+                    }
+                }
+                _ => Err(PortError::new(PortErrorKind::Unavailable, "stub")),
+            }
+        }
+    }
+
+    let stub = Arc::new(SessionReadStub {
+        captured: Mutex::new(Vec::new()),
+    });
+    let dispatcher = McpDispatcher::new(Arc::clone(&stub) as Arc<dyn ApplicationService>, "0.1.0");
+    let ctx = McpRequestContext {
+        session_id: SessionId("sess_cur".to_string()),
+        workspace_id: WorkspaceId("ws_1".to_string()),
+        machine_id: "m_1".to_string(),
+        workdir: "/tmp".to_string(),
+    };
+
+    // tools/list advertises TS schemas
+    let list_tools = dispatcher
+        .dispatch_jsonrpc(
+            &ctx,
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
+        )
+        .await
+        .unwrap();
+    let tools = list_tools["result"]["tools"].as_array().unwrap();
+    let list_schema = tools
+        .iter()
+        .find(|t| t["name"] == "lody_session_list")
+        .unwrap();
+    assert!(list_schema["inputSchema"]["properties"]["executionState"].is_object());
+    assert!(list_schema["inputSchema"]["properties"]["pullRequest"].is_object());
+    let hist_schema = tools
+        .iter()
+        .find(|t| t["name"] == "lody_session_history")
+        .unwrap();
+    assert!(hist_schema["inputSchema"]["properties"]["turnId"].is_object());
+    assert!(hist_schema["inputSchema"]["properties"]["maxTokens"].is_object());
+
+    // Valid list, status, compact history, and denied error mapping
+    let r_list = dispatcher
+        .dispatch_jsonrpc(
+            &ctx,
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": "lody_session_list", "arguments": { "executionState": "busy", "limit": 10 } }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_list["result"]["isError"], false);
+
+    let r_status = dispatcher
+        .dispatch_jsonrpc(
+            &ctx,
+            json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": { "name": "lody_session_status_many", "arguments": { "sessionIds": ["sess_cur"] } }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_status["result"]["isError"], false);
+
+    let r_compact = dispatcher
+        .dispatch_jsonrpc(
+            &ctx,
+            json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": { "name": "lody_session_history", "arguments": { "format": "compact" } }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_compact["result"]["isError"], false);
+    assert_eq!(
+        r_compact["result"]["content"][0]["text"],
+        "# Session sess_cur\n\n## User\nhi"
+    );
+
+    let r_denied = dispatcher
+        .dispatch_jsonrpc(
+            &ctx,
+            json!({
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": { "name": "lody_session_history", "arguments": { "sessionId": "other" } }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_denied["result"]["isError"], true);
+    let err_env: Value =
+        serde_json::from_str(r_denied["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(err_env["ok"], false);
+    assert_eq!(err_env["error"]["code"], "SESSION_HISTORY_DENIED");
+
+    // Validation rejections: empty sessionIds, >50 sessionIds, unknown field
+    let r_empty = dispatcher
+        .dispatch_jsonrpc(
+            &ctx,
+            json!({
+                "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                "params": { "name": "lody_session_status_many", "arguments": { "sessionIds": [] } }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_empty["result"]["isError"], true);
+    let empty_env: Value =
+        serde_json::from_str(r_empty["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(empty_env["error"]["code"], "INVALID_INPUT");
+
+    let too_many: Vec<String> = (0..51).map(|i| format!("s_{i}")).collect();
+    let r_many = dispatcher
+        .dispatch_jsonrpc(
+            &ctx,
+            json!({
+                "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                "params": { "name": "lody_session_status_many", "arguments": { "sessionIds": too_many } }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_many["result"]["isError"], true);
+
+    let r_unknown = dispatcher
+        .dispatch_jsonrpc(
+            &ctx,
+            json!({
+                "jsonrpc": "2.0", "id": 8, "method": "tools/call",
+                "params": { "name": "lody_session_list", "arguments": { "bogusField": 1 } }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_unknown["result"]["isError"], true);
+
+    assert_eq!(
+        stub.captured.lock().unwrap().as_slice(),
+        &[
+            "list:Some(\"busy\")",
+            "status:sess_cur",
+            "history:sess_cur:Some(\"compact\")",
+            "history:other:None",
+        ]
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn live_daemon_status_and_doctor_authenticate_with_local_token_and_reject_unauth_healthz() {

@@ -1801,6 +1801,8 @@ async fn stuck_workspace_supervisor_shutdown_respects_budget_and_closes_sibling(
 mod e2ee_sorbet;
 #[path = "assumptions/inv_fix_2.rs"]
 mod inv_fix_2;
+#[path = "assumptions/mcp_session_read.rs"]
+mod mcp_session_read;
 #[path = "assumptions/schedulers.rs"]
 mod schedulers;
 #[path = "assumptions/session_orchestration.rs"]

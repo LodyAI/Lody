@@ -698,6 +698,14 @@ pub struct LoroSessionControlSnapshot {
     pub queued_count: usize,
 }
 
+/// Read-only snapshot of a session Loro document's history and unpromoted queue.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionDocReadSnapshot {
+    pub history: Vec<Value>,
+    pub queued_count: usize,
+}
+
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum LoroSessionDocMutation {
@@ -985,6 +993,29 @@ pub trait DataPlaneSyncPort: Send + Sync {
             .into_iter()
             .rev()
             .find(|entry| entry["id"] == turn_id))
+    }
+
+    fn list_workspace_session_meta_fields(
+        &self,
+        _workspace_id: &WorkspaceId,
+    ) -> PortResult<Vec<(String, serde_json::Map<String, Value>)>> {
+        Ok(Vec::new())
+    }
+
+    fn read_session_meta_fields_map(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _session_id: &str,
+    ) -> PortResult<Option<serde_json::Map<String, Value>>> {
+        Ok(None)
+    }
+
+    fn read_session_doc_snapshot_fields(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _session_id: &str,
+    ) -> PortResult<Option<SessionDocReadSnapshot>> {
+        Ok(None)
     }
 
     fn roost_read_raw_entries(

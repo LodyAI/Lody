@@ -16,6 +16,8 @@ mod loro_runner_tests;
 mod loro_session_runner;
 pub mod machine_monitor;
 mod mcp_mounts;
+mod mcp_session_read;
+mod mcp_session_read_helpers;
 pub mod pr_poller_runner;
 mod project_ops;
 pub mod pty;
@@ -1858,6 +1860,24 @@ impl DaemonRuntime {
                             phase: phase_str.to_string(),
                             active_turn_id,
                         });
+                    } else if let Some(runner) = &self.loro_runner {
+                        let live = runner.live_status(&workspace_id, &sid.0, false);
+                        let (exec_state, phase_str) = match live.state.as_str() {
+                            "initializing" => ("busy", "initializing"),
+                            "running" => ("busy", "running"),
+                            "waiting" => ("busy", "waiting_permission"),
+                            "settling" => ("busy", "settling"),
+                            _ if runner.is_session_archived(&workspace_id, &sid.0) => {
+                                ("idle", "archived")
+                            }
+                            _ => ("idle", "idle"),
+                        };
+                        statuses.push(SessionRuntimeStatus {
+                            session_id: sid,
+                            execution_state: exec_state.to_string(),
+                            phase: phase_str.to_string(),
+                            active_turn_id: None,
+                        });
                     } else {
                         statuses.push(SessionRuntimeStatus {
                             session_id: sid,
@@ -1868,6 +1888,24 @@ impl DaemonRuntime {
                     }
                 }
                 Ok(AppResponse::SessionStatuses { statuses })
+            }
+            AppQuery::McpListSessions {
+                workspace_id,
+                params,
+            } => self.mcp_list_sessions(caller, workspace_id, params).await,
+            AppQuery::McpGetSessionStatuses {
+                workspace_id,
+                session_ids,
+            } => {
+                self.mcp_get_session_statuses(caller, workspace_id, session_ids)
+                    .await
+            }
+            AppQuery::McpGetSessionHistory {
+                workspace_id,
+                params,
+            } => {
+                self.mcp_get_session_history(caller, workspace_id, params)
+                    .await
             }
             AppQuery::ListSchedules {
                 workspace_id,
@@ -2505,9 +2543,12 @@ impl DaemonRuntime {
             AppQuery::AutomationSettings { .. }
             | AppQuery::AutomationList { .. }
             | AppQuery::AutomationShow { .. }
-            | AppQuery::AutomationActivities { .. } => Err(PortError::new(
+            | AppQuery::AutomationActivities { .. }
+            | AppQuery::McpListSessions { .. }
+            | AppQuery::McpGetSessionStatuses { .. }
+            | AppQuery::McpGetSessionHistory { .. } => Err(PortError::new(
                 PortErrorKind::Internal,
-                "automation queries require async runtime execution",
+                "async query requires async runtime execution",
             )),
             AppQuery::ListTerminals { session_id } => {
                 let terminals = self.deps.pty.list_session_terminals(&session_id);

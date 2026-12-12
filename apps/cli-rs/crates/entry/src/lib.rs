@@ -11,6 +11,7 @@ pub mod ipc;
 mod machine_monitor_plane;
 mod machine_rpc_ipc;
 pub mod mcp_http;
+mod mcp_session_read;
 mod preview_ipc;
 mod project_ipc;
 pub mod runner;
