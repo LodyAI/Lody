@@ -810,6 +810,7 @@ mod tests {
             &LoroSessionDocMutation::PromoteFirstQueuedMessage {
                 new_turn_id: turn_id.clone(),
                 timestamp: "2026-11-19T00:00:00.000Z".to_string(),
+                now_ms: Some(1_795_046_400_000),
             },
         )
         .expect("promote turn");
@@ -1599,6 +1600,7 @@ mod tests {
             &LoroSessionDocMutation::PromoteFirstQueuedMessage {
                 new_turn_id: "u-file-1".to_string(),
                 timestamp: "2026-11-19T00:00:00.000Z".to_string(),
+                now_ms: Some(1_795_046_400_000),
             },
         )
         .expect("promote");
