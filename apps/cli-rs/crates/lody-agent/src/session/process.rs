@@ -269,6 +269,11 @@ impl ProcessSupervisor {
     }
 
     pub(crate) fn finish_stderr_and_summary(&self) -> String {
+        self.finish_stderr();
+        self.stderr_summary()
+    }
+
+    pub(crate) fn finish_stderr(&self) {
         if wait_done_signal(&self.stderr_done, STDERR_JOIN_TIMEOUT) {
             if let Some(handle) = self.stderr_join.lock().take()
                 && handle.join().is_err()
@@ -286,7 +291,6 @@ impl ProcessSupervisor {
                 "timed out waiting for acp stderr EOF; pipe may be inherited by descendant"
             );
         }
-        self.stderr_summary()
     }
 
     pub(crate) fn stderr_summary(&self) -> String {
@@ -647,14 +651,14 @@ fn run_stderr_reader(
                     lody_telemetry::tracing::warn!(
                         adapter_id = %adapter_id,
                         pid = pid,
-                        stderr = %line,
+                        stderr_bytes = line.len(),
                         "acp process stderr error"
                     );
                 } else {
                     lody_telemetry::tracing::debug!(
                         adapter_id = %adapter_id,
                         pid = pid,
-                        stderr = %line,
+                        stderr_bytes = line.len(),
                         "acp process stderr"
                     );
                 }

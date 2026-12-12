@@ -432,6 +432,10 @@ pub(super) fn promote_first_queued_message(
 ) -> PortResult<Option<String>> {
     let doc_lock = hub.session_doc_lock(workspace_id, session_id);
     let _doc_guard = doc_lock.lock();
+    let key = RoomKey::doc(format!("session-{session_id}"));
+    if !super::needs_full_read(hub, workspace_id, &key, super::DrainList::Queue)? {
+        return Ok(None);
+    }
     let (room, doc) = load_session_doc(hub, workspace_id, session_id)?;
     let before_vv = doc.oplog_vv();
     let mq = doc.get_movable_list("mq");
@@ -827,6 +831,7 @@ mod tests {
                 timestamp: ts.to_string(),
                 now_ms,
             },
+            None,
         )
         .expect("promote queued message")
     }

@@ -868,7 +868,21 @@ pub trait DataPlanePushSink: Send + Sync {
     fn push_session_presence(&self, workspace_id: &str, session_id: &str, status: Option<Value>);
 }
 
+/// A writer owned by one active turn. Dropping it releases any private replica.
+pub type LoroSessionWriter =
+    dyn Fn(&LoroSessionDocMutation) -> PortResult<Option<String>> + Send + Sync;
+
 pub trait DataPlaneSyncPort: Send + Sync {
+    /// Optionally reuse a replica across appends within a single plaintext Loro turn.
+    /// Writes must be durable on return, even if the writer is never called again.
+    fn session_doc_writer(
+        self: Arc<Self>,
+        _workspace_id: &WorkspaceId,
+        _session_id: &str,
+    ) -> Option<Arc<LoroSessionWriter>> {
+        None
+    }
+
     fn export_room_delta(
         &self,
         workspace_id: &WorkspaceId,
@@ -918,6 +932,16 @@ pub trait DataPlaneSyncPort: Send + Sync {
         Ok(())
     }
 
+    fn encode_cloud_machine_presence(
+        &self,
+        mid: &str,
+        instance: &str,
+        now: u64,
+        _resources: Option<&Value>,
+    ) -> PortResult<Option<String>> {
+        self.encode_local_machine_presence(mid, instance, now)
+    }
+
     fn encode_local_machine_presence(
         &self,
         _machine_id: &str,
@@ -925,6 +949,28 @@ pub trait DataPlaneSyncPort: Send + Sync {
         _now_ms: u64,
     ) -> PortResult<Option<String>> {
         Ok(None)
+    }
+
+    /// Ordinary cloud workspaces only, after the first machine Flock bootstrap.
+    fn control_machine_agents(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _operation: Value,
+    ) -> PortResult<Value> {
+        Err(PortError::new(
+            PortErrorKind::CapabilityUnavailable,
+            "Machine agents unavailable",
+        ))
+    }
+
+    /// Preparation may read a queued configuration. Session launch must not.
+    fn read_provider_config(
+        &self,
+        ws: &WorkspaceId,
+        mid: &str,
+        id: &str,
+    ) -> PortResult<Option<Value>> {
+        self.read_agent_config(ws, mid, id)
     }
 
     fn read_agent_config(
@@ -1251,7 +1297,16 @@ pub struct RemoteCatalogBootstrap {
 
 pub type RoomChangedNotifier = Arc<dyn Fn(&WorkspaceId, &DataPlaneRoom) + Send + Sync>;
 
+/// Handles only workspace-scoped provider checks, never general local IPC.
+pub type ProviderCheck = Arc<
+    dyn Fn(&WorkspaceId, &str, &Value, &(dyn Fn(Value) + Send + Sync)) -> PortResult<Value>
+        + Send
+        + Sync,
+>;
+
 pub struct RemoteSyncContext {
+    pub provider_check: Option<ProviderCheck>,
+    pub data_dir: std::path::PathBuf,
     pub machine_id: String,
     pub default_machine_name: String,
     pub cli_version: String,

@@ -509,6 +509,21 @@ fn check_host_node_compat(min_node: Option<&str>) -> Option<(String, String)> {
 }
 
 pub(crate) fn query_acp_binary_status(install_root: &Path, agent_type: &str) -> AcpBinaryStatus {
+    if crate::launch::builtin::find_builtin_spec(agent_type)
+        .is_some_and(|s| s.runtime_name.is_none())
+    {
+        return AcpBinaryStatus {
+            agent_type: agent_type.to_owned(),
+            status: "not-applicable".into(),
+            command: None,
+            install_path: None,
+            platform_arch: None,
+            version: None,
+            current: None,
+            required: None,
+            error: None,
+        };
+    }
     let archive = match resolve_archive_for_agent(agent_type) {
         Ok(Ok(a)) => a,
         Ok(Err(platform_arch)) => {

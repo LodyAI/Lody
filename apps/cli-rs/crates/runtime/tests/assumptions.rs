@@ -143,6 +143,7 @@ impl ScheduleRepoPort for RecordingScheduleRepo {
 #[derive(Default)]
 struct MemoryHistory {
     upsert_calls: AtomicUsize,
+    terminal_written: tokio::sync::Notify,
     turns: Mutex<HashMap<(WorkspaceId, SessionId), Vec<HistoryTurnRecord>>>,
 }
 impl HistoryPort for MemoryHistory {
@@ -192,6 +193,9 @@ impl HistoryPort for MemoryHistory {
         } else {
             self.upsert_calls.fetch_add(1, Ordering::SeqCst);
             list.push(record.clone());
+        }
+        if record.outcome.is_some() {
+            self.terminal_written.notify_one();
         }
         Ok(())
     }
@@ -611,18 +615,25 @@ fn build_test_runtime(
 }
 
 async fn wait_for_running_or_idle(handle: &lody_runtime::SessionHandle, want_running: bool) {
-    for _ in 0..200 {
-        let phase = handle.inspect_phase().await.expect("inspect phase");
-        let ok = if want_running {
-            matches!(phase, SessionPhase::Running(_))
-        } else {
-            matches!(phase, SessionPhase::Idle { .. })
-        };
-        if ok {
-            return;
+    // A launch can still be in flight after any fixed number of yields.
+    // Only a reply from the actor in the requested phase satisfies this wait.
+    let wanted = if want_running { "running" } else { "idle" };
+    let mut last = "unobserved";
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let phase = handle.inspect_phase().await.expect("inspect phase");
+            last = phase.name();
+            if matches!(
+                (want_running, phase),
+                (true, SessionPhase::Running(_)) | (false, SessionPhase::Idle { .. })
+            ) {
+                return;
+            }
+            tokio::task::yield_now().await;
         }
-        tokio::task::yield_now().await;
-    }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("expected {wanted} session, last observed {last}"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -658,6 +669,10 @@ async fn control_cancel_preempts_backlog_coalesces_writes_and_isolates_sibling_f
     let broken_handle = runtime
         .session_handle(&ws, &broken_sid)
         .expect("broken handle");
+    // The initial idle phase is not proof that the failed attempt has settled.
+    tokio::time::timeout(Duration::from_secs(2), history.terminal_written.notified())
+        .await
+        .expect("broken turn must finish before starting the sibling");
     wait_for_running_or_idle(&broken_handle, false).await;
 
     let healthy_sid = SessionId("s_healthy".to_string());
@@ -1707,8 +1722,16 @@ async fn panicked_session_actor_is_evicted_and_respawned_on_next_dispatch() {
         .await
         .expect("panicked actor must unwind and drop session")
         .expect("watch ok");
-    // Yield once so control_rx drop finishes settling.
-    tokio::task::yield_now().await;
+    // The ACP session can drop before the actor's receiver. A control
+    // request queued during unwinding must observe the channel closing.
+    if let Some(actor) = runtime.session_handle(&ws, &sid) {
+        let err = tokio::time::timeout(Duration::from_secs(2), actor.inspect_phase())
+            .await
+            .expect("panicked actor must close its control channel")
+            .expect_err("panicked actor must not answer control requests");
+        assert_eq!(err.kind, PortErrorKind::Unavailable);
+        assert!(actor.is_closed());
+    }
     assert!(
         runtime.session_handle(&ws, &sid).is_none(),
         "zombie closed actor must be evicted by session_handle"

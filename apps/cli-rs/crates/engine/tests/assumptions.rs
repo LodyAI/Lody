@@ -373,6 +373,9 @@ fn encrypted_workspace_signs_machine_intents_and_enforces_schedule_authorization
     let _pubkey = hub
         .configure_workspace_e2ee(&ws, genesis, seed, &[])
         .unwrap();
+    assert!(
+        lody_ports::DataPlaneSyncPort::session_doc_writer(Arc::clone(&hub), &ws, &sid.0).is_none()
+    );
     let engine = RepoEngineClient::new(Arc::clone(&hub)).with_intent_authority(Arc::new(
         TestV2IntentAuthority {
             signer_device_id: "dev_p384_1".to_string(),
@@ -658,8 +661,9 @@ fn data_plane_registers_local_machine_meta_and_presence_snapshot() {
     assert_eq!(still_name, Some(serde_json::json!("Test-Studio.local")));
 
     let instance_id = "11111111-2222-4333-8444-555555555555";
+    let resources = serde_json::json!({"cc":2,"cp":37,"mu":11,"mt":38,"df":590,"dt":640});
     let presence_b64 = hub
-        .encode_local_machine_presence(&mid.0, instance_id, 1_785_933_073_799)
+        .encode_cloud_machine_presence(&mid.0, instance_id, 1_785_933_073_799, Some(&resources))
         .unwrap()
         .expect("presence payload");
     let raw = STANDARD.decode(&presence_b64).unwrap();
@@ -670,6 +674,15 @@ fn data_plane_registers_local_machine_meta_and_presence_snapshot() {
     let loro::LoroValue::Map(map) = state else {
         panic!("expected LoroValue::Map for presence state");
     };
+    let Some(loro::LoroValue::Map(counters)) = map.get("r") else {
+        panic!("expected machine resources")
+    };
+    for (key, value) in resources.as_object().unwrap() {
+        assert_eq!(
+            counters.get(key),
+            Some(&loro::LoroValue::I64(value.as_i64().unwrap()))
+        );
+    }
     assert_eq!(
         map.get("kind"),
         Some(&loro::LoroValue::String("machine".into()))
@@ -882,16 +895,12 @@ fn session_doc_mutations_use_deterministic_peer_id_without_unbounded_vv_growth()
         )
         .expect("ensure turn");
 
+        let write = hub.clone().session_doc_writer(&ws, "s_vv").unwrap();
         for i in 0..25 {
-            hub.mutate_loro_session_doc(
-                &ws,
-                "s_vv",
-                false,
-                &LoroSessionDocMutation::AppendAssistantText {
-                    assistant_id: "a1".to_string(),
-                    text: format!("chunk-{i} "),
-                },
-            )
+            write(&LoroSessionDocMutation::AppendAssistantText {
+                assistant_id: "a1".to_string(),
+                text: format!("chunk-{i} "),
+            })
             .expect("append chunk");
         }
     }
@@ -920,6 +929,21 @@ fn session_doc_mutations_use_deterministic_peer_id_without_unbounded_vv_growth()
         }
     });
 
+    let entries = hub2.read_loro_session_history_entries(&ws, "s_vv").unwrap();
+    let chunks: Vec<_> = entries[0]["items"][0]["text"]
+        .as_str()
+        .unwrap()
+        .split_whitespace()
+        .collect();
+    assert_eq!(chunks.len(), 45);
+    for (i, chunk) in chunks.iter().take(25).enumerate() {
+        assert_eq!(*chunk, format!("chunk-{i}"));
+    }
+    for t in 0..4 {
+        for j in 0..5 {
+            assert!(chunks.contains(&format!("t{t}-{j}").as_str()));
+        }
+    }
     let exported = hub2
         .export_room_delta(&ws, &doc_room, None)
         .expect("export room");
@@ -934,6 +958,81 @@ fn session_doc_mutations_use_deterministic_peer_id_without_unbounded_vv_growth()
         1,
         "session doc version vector must contain 1 deterministic peer ID across restarts & 45+ writes, got: {vv:?}"
     );
+}
+
+#[test]
+fn streaming_writer_observes_remote_history_and_interleaved_local_writes() {
+    use lody_ports::{DataPlaneRoom, DataPlaneSyncPort, LoroSessionDocMutation as Mutation};
+    let ws = WorkspaceId("ws_stream".into());
+    let sid = "s_stream";
+    let room = DataPlaneRoom::Doc {
+        doc_id: format!("session-{sid}"),
+    };
+    let hub = LoroEngineHub::in_memory(MachineId("local".into()));
+    let peer = LoroEngineHub::in_memory(MachineId("remote".into()));
+    let write = hub.clone().session_doc_writer(&ws, sid).unwrap();
+    let other = hub.clone().session_doc_writer(&ws, sid).unwrap();
+    let text = |chunk: &str| Mutation::AppendAssistantText {
+        assistant_id: "a".into(),
+        text: chunk.into(),
+    };
+    write(&Mutation::EnsureAssistantTurn {
+        assistant_id: "a".into(),
+        user_turn_id: "u".into(),
+        timestamp: "2026-01-01T00:00:00.000Z".into(),
+        started_at: 1,
+        model_info: None,
+    })
+    .unwrap();
+    write(&text("one")).unwrap();
+    write(&text(" 🌊")).unwrap();
+
+    // A peer can see each flush before the local turn ends and start a new item.
+    let base = hub.export_room_delta(&ws, &room, None).unwrap();
+    peer.import_room_delta(&ws, &room, base.payload.unwrap())
+        .unwrap();
+    peer.mutate_loro_session_doc(
+        &ws,
+        sid,
+        false,
+        &Mutation::AppendAssistantThought {
+            assistant_id: "a".into(),
+            text: "thinking".into(),
+        },
+    )
+    .unwrap();
+    let update = peer
+        .export_room_delta(&ws, &room, base.server_version.as_deref())
+        .unwrap();
+    hub.import_room_delta(&ws, &room, update.payload.unwrap())
+        .unwrap();
+    write(&text("two")).unwrap();
+    other(&text(" + three")).unwrap();
+    write(&text(" + four")).unwrap();
+    let delta = hub
+        .export_room_delta(&ws, &room, update.server_version.as_deref())
+        .unwrap();
+    let received = peer
+        .import_room_delta(&ws, &room, delta.payload.unwrap())
+        .unwrap();
+    assert_eq!(received, delta.server_version);
+    assert!(
+        peer.export_room_delta(&ws, &room, received.as_deref())
+            .unwrap()
+            .payload
+            .is_none()
+    );
+    for replica in [&hub, &peer] {
+        let entries = replica.read_loro_session_history_entries(&ws, sid).unwrap();
+        assert_eq!(
+            entries[0]["items"],
+            json!([
+                {"type":"text","text":"one 🌊"},
+                {"type":"thought","text":"thinking"},
+                {"type":"text","text":"two + three + four"}
+            ])
+        );
+    }
 }
 
 #[test]
@@ -2454,5 +2553,153 @@ fn legacy_machine_flock_session_commands_are_discarded_without_archiving_or_dele
         )
         .unwrap(),
         Some(json!({}))
+    );
+}
+
+#[test]
+fn machine_owned_agent_survives_reopen_without_publishing_launch_secrets() {
+    use lody_ports::DataPlaneSyncPort;
+    use loro_repo_engine::RoomKey;
+    let temp = tempfile::tempdir().unwrap();
+    let ws = WorkspaceId("ordinary".into());
+    let mid = MachineId("agent-host".into());
+    let room = RoomKey::flock("ordinary:mf:agent-host".to_owned());
+    let create = json!({
+        "action":"save","expectedRevision":null,
+        "operationId":"e25899c9-4900-4943-8abc-340be18a79ff",
+        "config":{"id":"a","machineId":"agent-host","name":"Test","agentType":"custom",
+            "cliType":"custom","customAcp":{"command":"test-only"},
+            "env":{"EXAMPLE":"synthetic-value"}}
+    });
+    let open = || LoroEngineHub::open_dir(temp.path(), mid.clone()).unwrap();
+    let hub = open();
+    let claim = json!({"action":"_claim_provider_request","id":"auth","expiresAt":123,"_now":1});
+    assert_eq!(
+        hub.control_machine_agents(&ws, claim.clone()).unwrap(),
+        true
+    );
+    let saved = hub.control_machine_agents(&ws, create.clone()).unwrap();
+    assert_eq!(saved["ok"], true);
+    let public = hub
+        .flock_get_optional(&ws, &room, &["agentConfig", "a"])
+        .unwrap()
+        .unwrap();
+    assert_eq!(public["env"], json!({}));
+    assert!(public.get("customAcp").is_none());
+    drop(hub);
+    let hub = open();
+    assert_eq!(
+        hub.read_agent_config(&ws, &mid.0, "a").unwrap().unwrap()["env"]["EXAMPLE"],
+        "synthetic-value"
+    );
+    assert_eq!(
+        hub.control_machine_agents(&ws, create.clone()).unwrap(),
+        saved
+    );
+    assert_eq!(hub.control_machine_agents(&ws, claim).unwrap(), false);
+    let listed = hub
+        .control_machine_agents(&ws, json!({"action":"list"}))
+        .unwrap();
+    assert_eq!(listed["configs"][0]["env"]["EXAMPLE"], json!({"set":true}));
+    let mut change = create;
+    change["operationId"] = json!("195856e1-8a10-4504-87d6-fbcd58d00f17");
+    change["expectedRevision"] = saved["revision"].clone();
+    change["config"]["env"]["EXAMPLE"] = Value::Null;
+    change["config"]["name"] = json!("Edited");
+    let edited = hub.control_machine_agents(&ws, change.clone()).unwrap();
+    assert_eq!(edited["ok"], true);
+    let private = hub.read_agent_config(&ws, &mid.0, "a").unwrap().unwrap();
+    assert_eq!(private["env"]["EXAMPLE"], "synthetic-value");
+    assert_eq!(private["name"], "Edited");
+    change["operationId"] = json!("b5591b13-388d-47d3-84ce-ca775dbd4c9a");
+    assert_eq!(
+        hub.control_machine_agents(&ws, change).unwrap()["code"],
+        "conflict"
+    );
+    let deleted=hub.control_machine_agents(&ws,json!({"action":"delete","id":"a","expectedRevision":edited["revision"],"operationId":"e95386fa-e840-47a4-8d7c-caf24ffa66cb"})).unwrap();
+    assert_eq!(deleted["ok"], true);
+    assert!(
+        hub.flock_get_optional(&ws, &room, &["agentConfig", "a"])
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn machine_owned_agent_setup_survives_restart_and_rejects_stale_publication() {
+    use lody_ports::DataPlaneSyncPort;
+    use sha2::{Digest, Sha256};
+    let temp = tempfile::tempdir().unwrap();
+    let ws = WorkspaceId("ordinary".into());
+    let mid = MachineId("agent-host".into());
+    let open = || LoroEngineHub::open_dir(temp.path(), mid.clone()).unwrap();
+    let hub = open();
+    let save = json!({"action":"save","setup":true,"expectedRevision":null,
+        "config":{"id":"a","machineId":"agent-host","name":"Test","agentType":"deepseek","cliType":"builtin",
+        "env":{"DEEPSEEK_BASE_URL":"https://example.org/v1","PRIVATE_BASE_URL":"https://example.org/?private=1","API_KEY":"synthetic"}}});
+    let op = |mut v: Value, n: u32| {
+        v["operationId"] = json!(format!("00000000-0000-4000-8000-{n:012}"));
+        v
+    };
+    assert_eq!(
+        hub.control_machine_agents(&ws, op(save.clone(), 1))
+            .unwrap()["ok"],
+        true
+    );
+    assert!(hub.read_agent_config(&ws, &mid.0, "a").unwrap().is_none());
+    drop(hub);
+    let path = temp.path().join("agent-configs").join(format!(
+        "{}.json",
+        hex::encode(Sha256::digest(br#"["ordinary","agent-host"]"#))
+    ));
+    let mut store: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let hash = "a".repeat(64);
+    store["awaiting"][&hash] = json!({"kind":"mcp","id":"server","hash":hash});
+    std::fs::write(path, serde_json::to_vec(&store).unwrap()).unwrap();
+    let hub = open();
+    let run = |v| hub.control_machine_agents(&ws, v).unwrap();
+    assert_eq!(
+        run(json!({"action":"_jobs"})),
+        json!([{"id":"a","attempt":1}])
+    );
+    assert_eq!(
+        run(op(json!({"action":"setup-retry","id":"a"}), 2))["ok"],
+        true
+    );
+    let settle = |attempt: u32| {
+        run(json!({"action":"_settle","id":"a","status":"verified","attempt":attempt}))
+    };
+    assert_eq!(settle(1)["code"], "conflict");
+    let list = || run(json!({"action":"list"}));
+    let l = list();
+    assert_eq!(l["configs"], json!([]));
+    let env = &l["preparing"][0]["config"]["env"];
+    assert_eq!(env["DEEPSEEK_BASE_URL"]["value"], "https://example.org/v1");
+    for k in ["PRIVATE_BASE_URL", "API_KEY"] {
+        assert_eq!(env[k], json!({"set":true}));
+    }
+    assert_eq!(settle(2)["ok"], true);
+    assert_eq!(list()["configs"][0]["id"], "a");
+    assert_eq!(
+        run(op(json!({"action":"setup-cancel","id":"a"}), 3))["ok"],
+        true
+    );
+    assert_eq!(run(op(save, 4))["code"], "conflict");
+    assert_eq!(list()["configs"], json!([]));
+    assert_eq!(
+        run(op(json!({"action":"approve","hash":hash}), 5))["ok"],
+        true
+    );
+    assert_eq!(
+        run(json!({"action":"approvals"}))["approvals"]["approved"][0]["hash"],
+        hash
+    );
+    assert_eq!(
+        run(op(json!({"action":"revoke","hash":hash}), 6))["ok"],
+        true
+    );
+    assert_eq!(
+        run(json!({"action":"approvals"}))["approvals"]["approved"],
+        json!([])
     );
 }

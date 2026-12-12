@@ -617,6 +617,7 @@ async fn prepare_workdir_archive_race_preserves_worktree_and_ignored_files() {
     });
 
     let sink = LoroHistorySink {
+        writer: None,
         data_plane: Arc::clone(&dp) as Arc<dyn DataPlaneSyncPort>,
         push_sink: Arc::new(RwLock::new(None)),
         roost_mutated: Arc::new(RwLock::new(None)),

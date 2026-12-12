@@ -256,6 +256,7 @@ impl LoroSessionRunner {
             workspace_id: workspace_id.clone(),
             session_id: session_id.to_string(),
             is_roost,
+            writer: None,
         }
     }
 
@@ -282,11 +283,8 @@ impl LoroSessionRunner {
         guard.state.last_observed_clock_ms = now_ms;
         let phase_before = guard.state.phase.name();
         let turn_id_before = active_turn_id(&guard.state).map(ToOwned::to_owned);
-        let state_snapshot = guard.state.clone();
-        let (next_state, actions) = step(state_snapshot, event);
-        let phase_after = next_state.phase.name();
-        let turn_id_after = active_turn_id(&next_state).map(ToOwned::to_owned);
-        guard.state = next_state;
+        let (_, actions) = step(&mut guard.state, event);
+        let phase_after = guard.state.phase.name();
         let duration_ms = self
             .deps
             .clock
@@ -295,7 +293,9 @@ impl LoroSessionRunner {
             .saturating_sub(started_mono);
         trace_kernel_step(
             session_id,
-            turn_id_before.as_deref().or(turn_id_after.as_deref()),
+            turn_id_before
+                .as_deref()
+                .or_else(|| active_turn_id(&guard.state)),
             phase_before,
             phase_after,
             stage,
@@ -515,16 +515,16 @@ impl LoroSessionRunner {
                 let started_mono = self.deps.clock.now_monotonic_ms().as_u64();
                 let phase_before = guard.state.phase.name();
                 let turn_before = active_turn_id(&guard.state).map(ToOwned::to_owned);
-                let (next_state, actions) = step(
-                    guard.state.clone(),
+                guard.state.last_observed_clock_ms = now_ms;
+                let (_, actions) = step(
+                    &mut guard.state,
                     KernelEvent::CancelRequested {
                         target_turn_id: target_turn_id.map(ToOwned::to_owned),
                         pause_inbox,
                         marker: marker.clone(),
                     },
                 );
-                let phase_after = next_state.phase.name();
-                guard.state = next_state;
+                let phase_after = guard.state.phase.name();
                 let dur = self
                     .deps
                     .clock
@@ -1661,6 +1661,7 @@ impl LoroSessionRunner {
                 "name": m,
             })
         });
+        let sink = sink.for_streaming_turn(workspace_encrypted);
         if sink
             .mark_turn_processing_checked(
                 &turn_id,
@@ -2169,7 +2170,7 @@ impl LoroSessionRunner {
                         }
                     }
                     maybe_ev = ev_rx.recv() => {
-                        let Some(TaggedAcpEvent { generation: ev_gen, event: ev }) = maybe_ev else {
+                        let Some((ev_gen, ev)) = maybe_ev.map(TaggedAcpEvent::into_parts) else {
                             self.flush_text_thought(sink, turn_id, assistant_id, &mut thought_buf, &mut text_buf).await;
                             self.drop_warm_agent(slot).await;
                             if slot.lock().state.is_archived() {
@@ -2668,15 +2669,12 @@ impl LoroSessionRunner {
                 let mut guard = slot_for_release.lock();
                 guard.turn_generation_active = None;
                 let phase_before = guard.state.phase.name();
-                let state_snapshot = guard.state.clone();
-                let (next_state, _actions) = step(
-                    state_snapshot,
-                    KernelEvent::SettlingCompleted {
-                        generation: settle_gen_or(generation, &guard.state.phase),
-                    },
+                let generation = settle_gen_or(generation, &guard.state.phase);
+                let (_, _actions) = step(
+                    &mut guard.state,
+                    KernelEvent::SettlingCompleted { generation },
                 );
-                let phase_after = next_state.phase.name();
-                guard.state = next_state;
+                let phase_after = guard.state.phase.name();
                 guard.resolve_cancel_waiters();
                 let duration_ms = deps_owned
                     .clock
@@ -2803,7 +2801,7 @@ impl LoroSessionRunner {
                 tokio::select! {
                     _ = stop_wait.notified() => break,
                     maybe_ev = rx.recv() => {
-                        let Some(TaggedAcpEvent { generation: ev_gen, event: ev }) = maybe_ev else {
+                        let Some((ev_gen, ev)) = maybe_ev.map(TaggedAcpEvent::into_parts) else {
                             let actions = runner.step_slot(
                                 &slot_for_task,
                                 &session_id,

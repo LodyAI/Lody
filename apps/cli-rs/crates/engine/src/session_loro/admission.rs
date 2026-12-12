@@ -285,6 +285,21 @@ pub(crate) fn read_pending_loro_session_turns(
 ) -> PortResult<Vec<LoroPendingUserTurn>> {
     let meta =
         Value::Object(read_session_meta_fields(hub, workspace_id, session_id)?.unwrap_or_default());
+    // An active legacy input may already have read=true without a status.
+    // Only skip an idle Loro session when neither metadata nor rows can wake it.
+    if meta["historyBackend"].as_str() != Some("roost")
+        && !meta["processingUserMsgId"].is_string()
+        && (!meta["latestUserMsgId"].is_string()
+            || meta["latestUserMsgId"] == meta["lastHandledUserMsgId"])
+        && !super::needs_full_read(
+            hub,
+            workspace_id,
+            &super::RoomKey::doc(format!("session-{session_id}")),
+            super::DrainList::History,
+        )?
+    {
+        return Ok(Vec::new());
+    }
     let history = read_history(hub, workspace_id, session_id, &meta)?;
     Ok(dispatchable_history_inputs(
         &history,

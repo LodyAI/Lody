@@ -16,14 +16,19 @@ pub enum AcpOutputObservation {
     Other,
 }
 
+pub(super) fn is_visible_text(text: &str) -> bool {
+    !text.trim().is_empty()
+}
+
 /// Returns `true` when an ACP update materializes user-visible output in session
 /// history, preventing false `Silent` classification on tool-only, rich-block,
 /// or trimmed-non-empty turns while treating whitespace-only output as invisible.
 pub fn is_visible_acp_update(update: &AcpOutputObservation) -> bool {
     match update {
-        AcpOutputObservation::MessageText { text } => !text.trim().is_empty(),
+        AcpOutputObservation::MessageText { text } | AcpOutputObservation::ThoughtText { text } => {
+            is_visible_text(text)
+        }
         AcpOutputObservation::MessageNonText => true,
-        AcpOutputObservation::ThoughtText { text } => !text.trim().is_empty(),
         AcpOutputObservation::ToolCall { tool_call_id } => !tool_call_id.is_empty(),
         AcpOutputObservation::PlanMarkdown { content } => !content.trim().is_empty(),
         AcpOutputObservation::PlanEntries { count } => *count > 0,
