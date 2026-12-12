@@ -178,13 +178,14 @@ export function SessionFilePdfPreview({ bytes, url, fileActions }: SessionFilePd
   const [searchOpen, setSearchOpen] = useState(false);
   const [matchesCount, setMatchesCount] = useState({ current: 0, total: 0 });
   const [loading, setLoading] = useState(true);
-  const [loadError, setLoadError] = useState(false);
-  const hasSource = url !== undefined || bytes !== undefined;
+  const source = bytes ?? url;
+  const [failedSource, setFailedSource] = useState<Uint8Array | string>();
+  const loadError = source !== undefined && failedSource === source;
 
   useEffect(() => {
     const container = containerRef.current;
     const viewerElement = viewerElementRef.current;
-    if (!container || !viewerElement || !hasSource || loadError) return undefined;
+    if (!container || !viewerElement || source === undefined || loadError) return undefined;
 
     let disposed = false;
     let loadingTask: Pick<PDFDocumentLoadingTask, 'promise' | 'destroy'> | undefined;
@@ -260,6 +261,7 @@ export function SessionFilePdfPreview({ bytes, url, fileActions }: SessionFilePd
     eventBus.on('updatefindmatchescount', handleFindMatchesCount);
     eventBus.on('updatefindcontrolstate', handleFindMatchesCount);
 
+    setFailedSource(undefined);
     setLoading(true);
     setPageNumber(1);
     setPageInput('1');
@@ -272,12 +274,12 @@ export function SessionFilePdfPreview({ bytes, url, fileActions }: SessionFilePd
 
     void (async () => {
       try {
-        if (bytes === undefined && url?.startsWith('lody-resource://')) {
+        if (typeof source === 'string' && source.startsWith('lody-resource://')) {
           const rangeTransport = await createLocalPdfRangeTransport({
-            url,
+            url: source,
             signal: abortController.signal,
             onError: () => {
-              if (!disposed) setLoadError(true);
+              if (!disposed) setFailedSource(source);
             },
           });
           if (disposed) {
@@ -287,7 +289,7 @@ export function SessionFilePdfPreview({ bytes, url, fileActions }: SessionFilePd
           loadingTask = rangeTransport.open(PDF_RANGE_CHUNK_BYTES);
         } else {
           loadingTask = getDocument({
-            ...(bytes !== undefined ? { data: bytes.slice() } : { url }),
+            ...(typeof source === 'string' ? { url: source } : { data: source.slice() }),
             disableStream: true,
             disableAutoFetch: true,
             rangeChunkSize: PDF_RANGE_CHUNK_BYTES,
@@ -304,7 +306,7 @@ export function SessionFilePdfPreview({ bytes, url, fileActions }: SessionFilePd
       } catch {
         if (!disposed) {
           setLoading(false);
-          setLoadError(true);
+          setFailedSource(source);
         }
       }
     })();
@@ -331,7 +333,7 @@ export function SessionFilePdfPreview({ bytes, url, fileActions }: SessionFilePd
       eventBusRef.current = null;
       if (loadingTask) void loadingTask.destroy().catch(() => {});
     };
-  }, [bytes, hasSource, loadError, url]);
+  }, [source, loadError]);
 
   useLayoutEffect(() => {
     const viewer = viewerRef.current;
@@ -398,7 +400,7 @@ export function SessionFilePdfPreview({ bytes, url, fileActions }: SessionFilePd
     setSearchOpen(false);
   };
 
-  if (!hasSource || loadError) {
+  if (source === undefined || loadError) {
     return (
       <SessionFileNoticeCard
         presentation={{
