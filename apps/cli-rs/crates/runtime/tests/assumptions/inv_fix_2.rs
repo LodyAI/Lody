@@ -352,6 +352,7 @@ impl DataPlaneSyncPort for ControlledDataPlane {
                 .unwrap_or("")
                 .to_string();
             out.push(LoroPendingUserTurn {
+                mcp_server_ids: Vec::new(),
                 turn_id: turn_id.to_string(),
                 user_id: e.get("userId").and_then(Value::as_str).map(String::from),
                 prompt,
@@ -818,6 +819,7 @@ async fn l02_actor_steer_applied_persists_assistant_output_to_replacement_turn()
         .execute_async(
             &caller,
             AppCommand::CreateSession {
+                mcp_server_ids: Vec::new(),
                 workspace_id: ws.clone(),
                 session_id: sid.clone(),
                 turn_id: TurnId("t_base".to_string()),
@@ -1055,6 +1057,7 @@ async fn l04_actor_cancel_isolation_does_not_poison_next_inbox_turn() {
         .execute_async(
             &caller,
             AppCommand::CreateSession {
+                mcp_server_ids: Vec::new(),
                 workspace_id: ws.clone(),
                 session_id: sid.clone(),
                 turn_id: TurnId("t_l04_cancel".to_string()),
@@ -1109,6 +1112,7 @@ async fn l04_actor_cancel_isolation_does_not_poison_next_inbox_turn() {
         .execute_async(
             &caller,
             AppCommand::SendChat {
+                mcp_server_ids: Vec::new(),
                 workspace_id: ws.clone(),
                 session_id: sid.clone(),
                 turn_id: TurnId("t_l04_next".to_string()),
@@ -1182,6 +1186,7 @@ async fn l05_archive_tombstone_persists_when_engine_disconnected_and_blocks_revi
         .execute_async(
             &caller,
             AppCommand::CreateSession {
+                mcp_server_ids: Vec::new(),
                 workspace_id: ws.clone(),
                 session_id: sid_active.clone(),
                 turn_id: TurnId("t_l05_1".to_string()),
@@ -1224,6 +1229,7 @@ async fn l05_archive_tombstone_persists_when_engine_disconnected_and_blocks_revi
         .execute_async(
             &caller,
             AppCommand::SendChat {
+                mcp_server_ids: Vec::new(),
                 workspace_id: ws.clone(),
                 session_id: sid_cold.clone(),
                 turn_id: TurnId("t_l05_revive_1".to_string()),
@@ -1240,6 +1246,7 @@ async fn l05_archive_tombstone_persists_when_engine_disconnected_and_blocks_revi
         .execute_async(
             &caller,
             AppCommand::CreateSession {
+                mcp_server_ids: Vec::new(),
                 workspace_id: ws.clone(),
                 session_id: sid_active.clone(),
                 turn_id: TurnId("t_l05_revive_2".to_string()),
@@ -1285,6 +1292,7 @@ async fn l07_failed_history_persistence_does_not_mark_user_turn_durable() {
         .execute_async(
             &caller,
             AppCommand::CreateSession {
+                mcp_server_ids: Vec::new(),
                 workspace_id: ws.clone(),
                 session_id: sid.clone(),
                 turn_id: TurnId("t_l07_fail".to_string()),
@@ -1332,6 +1340,7 @@ async fn l07_failed_history_persistence_does_not_mark_user_turn_durable() {
         .execute_async(
             &caller,
             AppCommand::SendChat {
+                mcp_server_ids: Vec::new(),
                 workspace_id: ws.clone(),
                 session_id: sid.clone(),
                 turn_id: TurnId("t_l07_ok".to_string()),
@@ -1433,6 +1442,7 @@ async fn c01_session_handle_concurrent_evict_preserves_rebuilt_live_actor() {
         .execute_async(
             &caller,
             AppCommand::CreateSession {
+                mcp_server_ids: Vec::new(),
                 workspace_id: ws.clone(),
                 session_id: sid.clone(),
                 turn_id: TurnId("t_c01_panic".to_string()),
@@ -1463,6 +1473,7 @@ async fn c01_session_handle_concurrent_evict_preserves_rebuilt_live_actor() {
         .execute_async(
             &caller,
             AppCommand::SendChat {
+                mcp_server_ids: Vec::new(),
                 workspace_id: ws.clone(),
                 session_id: sid.clone(),
                 turn_id: TurnId("t_c01_live".to_string()),

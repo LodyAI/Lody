@@ -56,6 +56,7 @@ fn duplicate_admission_pause_gate_and_ended_claim_reconciliation_persist_across_
     {
         let store = SqliteStore::open(SqliteDataLayout::new(dir.path())).unwrap();
         let auto = AdmittedTurnInput {
+            mcp_server_ids: Vec::new(),
             workspace_id: ws.clone(),
             session_id: sid.clone(),
             turn_id: TurnId("t_auto".to_string()),
@@ -74,6 +75,7 @@ fn duplicate_admission_pause_gate_and_ended_claim_reconciliation_persist_across_
         );
 
         let ended_orphan = AdmittedTurnInput {
+            mcp_server_ids: Vec::new(),
             workspace_id: ws.clone(),
             session_id: sid.clone(),
             turn_id: TurnId("t_ended_orphan".to_string()),
@@ -107,6 +109,7 @@ fn duplicate_admission_pause_gate_and_ended_claim_reconciliation_persist_across_
         assert!(store.claim_next_runnable(&ws, &sid).unwrap().is_none());
 
         let human = AdmittedTurnInput {
+            mcp_server_ids: Vec::new(),
             workspace_id: ws.clone(),
             session_id: sid.clone(),
             turn_id: TurnId("t_human".to_string()),
@@ -756,6 +759,7 @@ fn inbox_queue_withdrawal_and_delegated_operation_queries_persist_across_reopen(
     let t2 = TurnId("turn_q_2".to_string());
     store
         .admit_turn(&AdmittedTurnInput {
+            mcp_server_ids: Vec::new(),
             workspace_id: ws.clone(),
             session_id: sid.clone(),
             turn_id: t1.clone(),
@@ -770,6 +774,7 @@ fn inbox_queue_withdrawal_and_delegated_operation_queries_persist_across_reopen(
         .unwrap();
     store
         .admit_turn(&AdmittedTurnInput {
+            mcp_server_ids: Vec::new(),
             workspace_id: ws.clone(),
             session_id: sid.clone(),
             turn_id: t2.clone(),
@@ -870,6 +875,7 @@ fn inbox_stage_transitions_are_atomic_guarded_and_recover_submitting_and_submitt
     let uid = UserId("u_p03".to_string());
 
     let make_input = |id: &str| AdmittedTurnInput {
+        mcp_server_ids: Vec::new(),
         workspace_id: ws.clone(),
         session_id: sid.clone(),
         turn_id: TurnId(id.to_string()),
@@ -1015,6 +1021,7 @@ fn inbox_batch_states_and_delegated_completion_json_match_node_zod_schemas() {
 
     store
         .admit_turn(&AdmittedTurnInput {
+            mcp_server_ids: Vec::new(),
             workspace_id: ws.clone(),
             session_id: sid.clone(),
             turn_id: TurnId("t_withdraw".to_string()),
@@ -1210,6 +1217,7 @@ fn operations_sqlite_and_sidecars_enforce_0600_permissions_on_unix() {
     let store = SqliteStore::open(layout.clone()).unwrap();
     store
         .admit_turn(&AdmittedTurnInput {
+            mcp_server_ids: Vec::new(),
             workspace_id: WorkspaceId("ws_p08".to_string()),
             session_id: SessionId("sess_p08".to_string()),
             turn_id: TurnId("t_p08".to_string()),

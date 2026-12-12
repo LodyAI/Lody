@@ -110,6 +110,8 @@ pub enum AppCommand {
         use_worktree: bool,
         adapter_id: String,
         custom_acp: Option<CustomCommandSpec>,
+        #[serde(default)]
+        mcp_server_ids: Vec<String>,
         prompt: String,
     },
     SendChat {
@@ -117,6 +119,8 @@ pub enum AppCommand {
         session_id: SessionId,
         turn_id: TurnId,
         custom_acp: Option<CustomCommandSpec>,
+        #[serde(default)]
+        mcp_server_ids: Vec<String>,
         prompt: String,
     },
     SteerTurn {

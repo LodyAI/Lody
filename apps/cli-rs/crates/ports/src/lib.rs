@@ -41,8 +41,9 @@ pub use data_plane::{
     ScheduleOverlapPolicy, ScheduleProposalInput, ScheduleProposalOutcome, ScheduleRecord,
     ScheduleRepoPort, ScheduleRetryPolicy, SessionMetaSnapshot, SessionPullRequestLink,
     SessionRunStatus, TurnTerminalOutcome, UnavailableScheduleRepo, WorkspaceRemoteSyncConfig,
-    WorkspaceRemoteSyncHealth, WorkspaceRemoteSyncOutcome, validate_schedule_identifier,
-    validate_schedule_prompt, validate_schedule_rule, validate_schedule_title,
+    WorkspaceRemoteSyncHealth, WorkspaceRemoteSyncOutcome, read_turn_mcp_server_ids,
+    validate_schedule_identifier, validate_schedule_prompt, validate_schedule_rule,
+    validate_schedule_title,
 };
 pub use effects::{
     ClockPort, EpochMs, IdGeneratorPort, MonotonicMs, SequentialIdGenerator, VirtualClock,

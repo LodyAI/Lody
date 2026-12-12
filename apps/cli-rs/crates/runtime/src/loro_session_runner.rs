@@ -14,13 +14,14 @@ use crate::kernel_action_exec::{
     launch_loro_acp_session_port, map_idle_acp_event_to_kernel, terminate_port_blocking,
     translate_running_acp_event,
 };
+use crate::mcp_mounts::{build_session_mcp_mounts, external_mcp_digest, resolve_external_mcp};
 use crate::session_history_sink::{
     DiffCaptureScopeFallback, DrainAllPermMeta as _, LoroHistorySink, PendingPermMeta,
     PermissionPromptInput, RoostMutatedCallback, STREAM_FLUSH_BYTES, SessionHistorySink,
-    active_turn_id, build_loro_mcp_mounts, cancel_pending_permission_sink,
-    extract_roost_resolved_permissions, finish_loro_simple_failure, flush_text_thought_buffers,
-    publish_running_presence_sink, reconcile_loro_session_startup_processing,
-    resolve_loro_session_cwd, resolve_loro_turn_config, settle_gen_or,
+    active_turn_id, cancel_pending_permission_sink, extract_roost_resolved_permissions,
+    finish_loro_simple_failure, flush_text_thought_buffers, publish_running_presence_sink,
+    reconcile_loro_session_startup_processing, resolve_loro_session_cwd, resolve_loro_turn_config,
+    settle_gen_or,
 };
 use crate::{DaemonDependencies, McpStdioMountBuilder};
 use futures_util::future::join_all;
@@ -32,9 +33,9 @@ use lody_kernel::{
 };
 use lody_ports::{
     AcpEventSink, AcpSessionPort, AgentConfigRecord, DataPlanePushSink, DataPlaneRoom,
-    DataPlaneSyncPort, LoroMetaSessionInfo, LoroPendingUserTurn, PermissionDecision, PortError,
-    PortErrorKind, PortResult, SessionAttachmentPort, SessionLiveStatus, SteerVerdict, WorkspaceId,
-    WorkspaceSecurityMode,
+    DataPlaneSyncPort, LoroMetaSessionInfo, LoroPendingUserTurn, McpServerMount,
+    PermissionDecision, PortError, PortErrorKind, PortResult, SessionAttachmentPort, SessionId,
+    SessionLiveStatus, SteerVerdict, WorkspaceId, WorkspaceSecurityMode,
 };
 use lody_telemetry::{
     ParityTraceEvent, ResultObserveExt as _, emit_parity_event, session_turn_span,
@@ -1475,6 +1476,24 @@ impl LoroSessionRunner {
             guard.sync_warm_for_turn(&cwd, turn.user_id.as_deref());
         }
 
+        let external_mcp_mounts = if workspace_encrypted && !turn.mcp_server_ids.is_empty() {
+            // The synced turn projection does not carry a verified intent binding these IDs.
+            lody_telemetry::tracing::warn!(
+                session_id,
+                "skipping external MCP selection without a verified encrypted turn intent"
+            );
+            Vec::new()
+        } else {
+            resolve_external_mcp(
+                Some(Arc::clone(&self.data_plane)),
+                workspace_id,
+                &SessionId(session_id.to_owned()),
+                turn.mcp_server_ids.clone(),
+            )
+            .await
+        };
+        let mcp_selection_digest = external_mcp_digest(&external_mcp_mounts);
+
         let invocation = FrozenTurnInvocation {
             turn_id: turn_id.clone(),
             requester_user_id: turn
@@ -1484,7 +1503,7 @@ impl LoroSessionRunner {
             source: TurnSourceKind::Human,
             from_inbox: turn_id.starts_with("queued-") || turn_id.starts_with("inbox-"),
             adapter_id: fingerprint.clone(),
-            mcp_selection_digest: "default".to_string(),
+            mcp_selection_digest: mcp_selection_digest.clone(),
             prompt_text: turn.prompt.clone(),
             signed_intent_verified: true,
         };
@@ -1544,6 +1563,8 @@ impl LoroSessionRunner {
             &cfg,
             &cwd,
             &fingerprint,
+            &external_mcp_mounts,
+            &mcp_selection_digest,
             workspace_encrypted,
             slot,
             &sink,
@@ -1574,6 +1595,8 @@ impl LoroSessionRunner {
         cfg: &AgentConfigRecord,
         cwd: &Path,
         fingerprint: &str,
+        external_mcp_mounts: &[McpServerMount],
+        mcp_selection_digest: &str,
         workspace_encrypted: bool,
         slot: &Arc<Mutex<SessionSlot>>,
         sink: &LoroHistorySink,
@@ -1610,6 +1633,8 @@ impl LoroSessionRunner {
                         let cfg_owned = cfg.clone();
                         let cwd_owned = cwd.to_path_buf();
                         let fp_owned = fingerprint.to_string();
+                        let external_mcp_mounts = external_mcp_mounts.to_vec();
+                        let mcp_selection_digest = mcp_selection_digest.to_owned();
                         let resume_owned = meta.acp_session_id.clone();
                         let slot_owned = Arc::clone(slot);
                         let mut spawn_task = tokio::spawn(async move {
@@ -1620,6 +1645,8 @@ impl LoroSessionRunner {
                                     &cfg_owned,
                                     &cwd_owned,
                                     &fp_owned,
+                                    external_mcp_mounts,
+                                    mcp_selection_digest,
                                     resume_owned.as_deref(),
                                     generation,
                                     &slot_owned,
@@ -1697,7 +1724,7 @@ impl LoroSessionRunner {
                                         WarmAgentHandle {
                                             agent_instance_id: w.instance_id.clone(),
                                             adapter_id: w.fingerprint.clone(),
-                                            mcp_selection_digest: "default".to_string(),
+                                            mcp_selection_digest: w.mcp_selection_digest.clone(),
                                             owner_user_id: owner_uid,
                                             advertises_session_activity: true,
                                         },
@@ -2666,6 +2693,8 @@ impl LoroSessionRunner {
         cfg: &AgentConfigRecord,
         cwd: &Path,
         fingerprint: &str,
+        external_mcp_mounts: Vec<McpServerMount>,
+        mcp_selection_digest: String,
         resume_session_id: Option<&str>,
         generation: Generation,
         slot: &Arc<Mutex<SessionSlot>>,
@@ -2673,13 +2702,14 @@ impl LoroSessionRunner {
         if self.shutdown_token.is_cancelled() {
             return Err("runner is shutting down".to_string());
         }
-        let mcp_mounts = build_loro_mcp_mounts(
+        let mcp_mounts = build_session_mcp_mounts(
             &self.mcp_endpoint,
             self.mcp_stdio_mount_builder.as_ref(),
             &self.deps.machine_id,
             workspace_id,
-            session_id,
+            &SessionId(session_id.to_owned()),
             cwd,
+            &external_mcp_mounts,
         );
         let resume_owned = resume_session_id
             .map(str::trim)
@@ -2713,6 +2743,7 @@ impl LoroSessionRunner {
                 guard.warm = Some(WarmLoroAgent {
                     instance_id: instance_id.clone(),
                     fingerprint: fingerprint.to_string(),
+                    mcp_selection_digest: mcp_selection_digest.clone(),
                     cwd: cwd.to_path_buf(),
                     port: Arc::clone(&port),
                     active_generation: Arc::clone(&active_generation),
@@ -2749,7 +2780,7 @@ impl LoroSessionRunner {
         Ok(WarmAgentHandle {
             agent_instance_id: instance_id,
             adapter_id: fingerprint.to_string(),
-            mcp_selection_digest: "default".to_string(),
+            mcp_selection_digest,
             owner_user_id: requester_uid,
             advertises_session_activity: true,
         })

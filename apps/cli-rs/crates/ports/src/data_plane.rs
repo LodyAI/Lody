@@ -630,12 +630,28 @@ pub struct LoroPendingUserTurn {
     pub prompt: String,
     #[serde(default)]
     pub input_blocks: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_server_ids: Vec<String>,
     pub cli_type: Option<String>,
     pub agent_type: Option<String>,
     pub mode_id: Option<String>,
     pub model_id: Option<String>,
     pub config_option_values: std::collections::BTreeMap<String, Value>,
     pub status: String,
+}
+
+/// Reads the explicit MCP selection from a turn input configuration.
+pub fn read_turn_mcp_server_ids(config: Option<&Value>) -> Vec<String> {
+    config
+        .and_then(|config| config.get("mcpServerIds"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]

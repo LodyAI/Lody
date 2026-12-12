@@ -221,6 +221,7 @@ mod tests {
                 "cliType": "builtin",
                 "agentType": "claude",
                 "modelId": "sonnet",
+                "mcpServerIds": [" docs ", "search"],
             }
         });
         let (sid, turn) = parse_dispatch_turn_payload(&payload).expect("parse dispatch turn");
@@ -228,6 +229,7 @@ mod tests {
         assert_eq!(turn.turn_id, "t-1");
         assert_eq!(turn.prompt, "hi");
         assert_eq!(turn.model_id.as_deref(), Some("sonnet"));
+        assert_eq!(turn.mcp_server_ids, ["docs", "search"]);
 
         let resp = SessionDispatchTurnResponse::with_disposition("s-1", "t-1", "accepted");
         let val = serde_json::to_value(&resp).expect("serialize response");

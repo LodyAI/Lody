@@ -808,18 +808,26 @@ fn extract_recent_jsonl_errors(path: &Path) -> Vec<Value> {
         if let Some(target) = parsed.get("target").and_then(Value::as_str) {
             obj.insert("target".to_string(), Value::String(redact_log_text(target)));
         }
-        if let Some(fields) = parsed.get("fields").and_then(Value::as_object) {
-            if let Some(method) = fields.get("method").and_then(Value::as_str) {
-                obj.insert("method".to_string(), Value::String(redact_log_text(method)));
-            }
-            if let Some(ec) = fields.get("error_class").and_then(Value::as_str) {
-                obj.insert("errorClass".to_string(), Value::String(redact_log_text(ec)));
-            }
-            if let Some(code) = fields.get("error_code") {
-                obj.insert("errorCode".to_string(), code.clone());
-            }
-            if let Some(msg) = fields.get("message").and_then(Value::as_str) {
-                obj.insert("message".to_string(), Value::String(redact_log_text(msg)));
+        let sources = std::iter::once(&parsed).chain(parsed.get("fields"));
+        for (output_key, keys) in [
+            ("message", &["message"][..]),
+            ("method", &["method", "op"][..]),
+            ("errorClass", &["error_class", "errorClass"][..]),
+            ("errorCode", &["error_code", "errorCode"][..]),
+            ("workspaceId", &["workspace_id", "workspaceId"][..]),
+            ("turnId", &["turn_id", "turnId"][..]),
+        ] {
+            let value = sources.clone().find_map(|source| {
+                keys.iter()
+                    .filter_map(|key| source.get(key))
+                    .find_map(|value| match value {
+                        Value::String(text) => Some(Value::String(redact_log_text(text))),
+                        Value::Number(_) if output_key == "errorCode" => Some(value.clone()),
+                        _ => None,
+                    })
+            });
+            if let Some(value) = value {
+                obj.insert(output_key.to_string(), value);
             }
         }
         excerpts.push(Value::Object(obj));

@@ -1431,8 +1431,16 @@ rl.on("line", (line) => {
     return;
   }
   if (msg.method === "session/new") {
-    const mcpTypes = (msg.params?.mcpServers ?? []).map((m) => m.type);
-    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "s-1", mcpTypes } });
+    const mcpServers = msg.params?.mcpServers ?? [];
+    if (mode === "v2-http-and-resume") {
+      const names = mcpServers.map((m) => [m.name, m.type]);
+      const expected = [["lody", "http"], ["docs", "stdio"], ["search", "http"]];
+      if (JSON.stringify(names) !== JSON.stringify(expected)) {
+        send({ jsonrpc: "2.0", id: msg.id, error: { code: -32602, message: "unexpected MCP mounts" } });
+        return;
+      }
+    }
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "s-1" } });
     return;
   }
   if (msg.method === "session/set_config_option") {
@@ -1497,14 +1505,39 @@ rl.on("line", (line) => {
                     args: vec![script_path.to_string_lossy().into_owned()],
                     cwd: temp.path().to_path_buf(),
                     env: env.clone(),
-                    mcp_mounts: vec![McpServerMount {
-                        name: "lody".to_string(),
-                        transport: McpServerTransport::Http {
-                            url: "http://127.0.0.1:9/mcp".to_string(),
-                            bearer_token: None,
-                            headers: Vec::new(),
+                    mcp_mounts: vec![
+                        McpServerMount {
+                            name: "lody".to_string(),
+                            transport: McpServerTransport::Http {
+                                url: "http://127.0.0.1:9/mcp".to_string(),
+                                bearer_token: None,
+                                headers: vec![],
+                            },
                         },
-                    }],
+                        McpServerMount {
+                            name: "docs".to_owned(),
+                            transport: McpServerTransport::Stdio {
+                                command: temp.path().join("docs-mcp"),
+                                args: vec![],
+                                env: vec![],
+                            },
+                        },
+                        McpServerMount {
+                            name: "search".to_owned(),
+                            transport: McpServerTransport::Http {
+                                url: "https://search.example.test/mcp".to_owned(),
+                                bearer_token: None,
+                                headers: vec![],
+                            },
+                        },
+                        McpServerMount {
+                            name: "unsupported".to_owned(),
+                            transport: McpServerTransport::Sse {
+                                url: "https://sse.example.test/mcp".to_owned(),
+                                headers: vec![],
+                            },
+                        },
+                    ],
                     resume_session_id: None,
                 },
                 Arc::new(ChannelSink(tx)),

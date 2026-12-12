@@ -4,13 +4,12 @@ use crate::finalize_runner::{
     run_finalization_pipeline, trace_kernel_step,
 };
 use crate::kernel_action_exec::{execute_shared_sink_action, spawn_background_port_terminate};
+use crate::mcp_mounts::{build_session_mcp_mounts, external_mcp_digest, resolve_external_mcp};
 use crate::session_history_sink::{
     BufferedPortTurn, PermissionPromptInput, PortHistorySink, SessionHistorySink,
 };
 use crate::task_scope::TaskSpawner;
 use crate::{DaemonDependencies, McpStdioMountBuilder};
-use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use lody_app::McpHttpEndpointConfig;
 use lody_kernel::{
     ChildRejectReason, DEFAULT_CANCEL_DRAIN_TIMEOUT_MS, DEFAULT_PERMISSION_TIMEOUT_MS,
@@ -20,9 +19,9 @@ use lody_kernel::{
 };
 use lody_ports::{
     AcpEventSink, AcpInboundEvent, AcpNativeActivity, AcpSessionPort, AcpSpawnSpec,
-    AdmittedTurnInput, ClockPort, CustomCommandSpec, DelegatedResultRecord, DiffCaptureScope,
-    HistoryBlock, HistoryTurnRecord, InboxCategory, LocalProjectId, McpHttpHeader, McpServerMount,
-    McpServerTransport, PermissionDecision, PortError, PortErrorKind, PortResult, SessionId,
+    AdmittedTurnInput, ClockPort, CustomCommandSpec, DataPlaneSyncPort, DelegatedResultRecord,
+    DiffCaptureScope, HistoryBlock, HistoryTurnRecord, InboxCategory, LocalProjectId,
+    McpServerMount, PermissionDecision, PortError, PortErrorKind, PortResult, SessionId,
     SteerVerdict, SubmissionStage, TurnId, TurnTerminalOutcome, UserId, WorkspaceId, WorktreeLease,
 };
 use lody_telemetry::{
@@ -522,6 +521,8 @@ struct SessionActor {
     spawner: TaskSpawner,
     mcp_endpoint: Arc<RwLock<Option<McpHttpEndpointConfig>>>,
     mcp_stdio_mount_builder: Option<Arc<McpStdioMountBuilder>>,
+    data_plane: Option<Arc<dyn DataPlaneSyncPort>>,
+    claimed_mcp_mounts: Option<(String, Vec<McpServerMount>)>,
     acp_start_semaphore: Arc<Semaphore>,
     state: SessionState,
     live_agent: Option<LiveAgentSlot>,
@@ -547,6 +548,7 @@ pub fn spawn_session_actor(
     mcp_endpoint: Arc<RwLock<Option<McpHttpEndpointConfig>>>,
     mcp_stdio_mount_builder: Option<Arc<McpStdioMountBuilder>>,
     acp_start_semaphore: Arc<Semaphore>,
+    data_plane: Option<Arc<dyn DataPlaneSyncPort>>,
 ) -> SessionHandle {
     let (control_tx, control_rx) = mpsc::channel(64);
     let (event_tx, event_rx) = mpsc::channel(512);
@@ -574,6 +576,8 @@ pub fn spawn_session_actor(
         spawner: spawner.clone(),
         mcp_endpoint,
         mcp_stdio_mount_builder,
+        data_plane,
+        claimed_mcp_mounts: None,
         acp_start_semaphore,
         state,
         live_agent: None,
@@ -1056,13 +1060,22 @@ impl SessionActor {
             source,
             TurnSourceKind::Human | TurnSourceKind::AgentDelegationChat
         );
+        let external_mcp_mounts = resolve_external_mcp(
+            self.data_plane.clone(),
+            &self.opts.workspace_id,
+            &self.opts.session_id,
+            admitted.mcp_server_ids,
+        )
+        .await;
+        let mcp_selection_digest = external_mcp_digest(&external_mcp_mounts);
+        self.claimed_mcp_mounts = Some((admitted.turn_id.0.clone(), external_mcp_mounts));
         let invocation = FrozenTurnInvocation {
             turn_id: admitted.turn_id.0,
             requester_user_id: admitted.verified_requester.0,
             prompt_text: admitted.prompt_text,
             source,
             adapter_id: effective_adapter_id,
-            mcp_selection_digest: "default".to_string(),
+            mcp_selection_digest,
             signed_intent_verified: admitted.signed_intent_verified,
             from_inbox,
         };
@@ -1449,6 +1462,7 @@ impl SessionActor {
         self.deps
             .inbox
             .admit_turn(&AdmittedTurnInput {
+                mcp_server_ids: Vec::new(),
                 workspace_id: self.opts.workspace_id.clone(),
                 session_id: self.opts.session_id.clone(),
                 turn_id: TurnId(invocation.turn_id.clone()),
@@ -1517,56 +1531,6 @@ impl SessionActor {
         persisted
     }
 
-    fn build_mcp_mounts(&self, cwd: &std::path::Path) -> Vec<McpServerMount> {
-        let ep_opt = self.mcp_endpoint.read().clone();
-        if let Some(ep) = ep_opt {
-            let workdir_b64 = URL_SAFE_NO_PAD.encode(cwd.to_string_lossy().as_bytes());
-            let headers = vec![
-                McpHttpHeader {
-                    name: "Authorization".to_string(),
-                    value: format!("Bearer {}", ep.token),
-                },
-                McpHttpHeader {
-                    name: "x-lody-mcp-session-id".to_string(),
-                    value: self.opts.session_id.0.clone(),
-                },
-                McpHttpHeader {
-                    name: "x-lody-mcp-workspace-id".to_string(),
-                    value: self.opts.workspace_id.0.clone(),
-                },
-                McpHttpHeader {
-                    name: "x-lody-mcp-machine-id".to_string(),
-                    value: self.deps.machine_id.0.clone(),
-                },
-                McpHttpHeader {
-                    name: "x-lody-mcp-workdir-b64".to_string(),
-                    value: workdir_b64,
-                },
-            ];
-            return vec![McpServerMount {
-                name: "lody".to_string(),
-                transport: McpServerTransport::Http {
-                    url: ep.url,
-                    bearer_token: Some(ep.token),
-                    headers,
-                },
-            }];
-        }
-
-        self.mcp_stdio_mount_builder
-            .as_ref()
-            .and_then(|builder| {
-                builder(
-                    &self.opts.session_id,
-                    &self.opts.workspace_id,
-                    &self.deps.machine_id,
-                    cwd,
-                )
-            })
-            .into_iter()
-            .collect()
-    }
-
     async fn execute_single_action(
         &mut self,
         action: KernelAction,
@@ -1583,10 +1547,10 @@ impl SessionActor {
                 );
             }
             KernelAction::PrepareNewAgent {
+                turn_id,
                 adapter_id,
                 mcp_selection_digest,
                 generation,
-                ..
             } => {
                 self.abort_pending_prepare();
                 let cwd = match self.ensure_working_directory() {
@@ -1604,7 +1568,20 @@ impl SessionActor {
                     None => (PathBuf::from(&adapter_id), Vec::new()),
                 };
                 let env = (self.deps.agent_env_builder)(&command);
-                let mcp_mounts = self.build_mcp_mounts(&cwd);
+                let external_mounts = self
+                    .claimed_mcp_mounts
+                    .as_ref()
+                    .filter(|(id, _)| id == &turn_id)
+                    .map_or(&[][..], |(_, mounts)| mounts.as_slice());
+                let mcp_mounts = build_session_mcp_mounts(
+                    &self.mcp_endpoint,
+                    self.mcp_stdio_mount_builder.as_ref(),
+                    &self.deps.machine_id,
+                    &self.opts.workspace_id,
+                    &self.opts.session_id,
+                    &cwd,
+                    external_mounts,
+                );
                 let spec = AcpSpawnSpec {
                     adapter_id: adapter_id.clone(),
                     command,

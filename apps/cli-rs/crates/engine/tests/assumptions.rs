@@ -634,6 +634,15 @@ fn data_plane_registers_local_machine_meta_and_presence_snapshot() {
         Some(serde_json::json!("local:7e004c78bb984f7d8a63f42a9abe21fa"))
     );
 
+    let capabilities = follower
+        .get(vec![
+            serde_json::json!("m"),
+            serde_json::json!(&room_id),
+            serde_json::json!("protocolCapabilities"),
+        ])
+        .expect("advertised machine capabilities");
+    assert!(capabilities.get("schedules").is_none());
+
     let renamed = LocalMachineRegistration {
         machine_name: "Should-Not-Overwrite".to_string(),
         ..reg

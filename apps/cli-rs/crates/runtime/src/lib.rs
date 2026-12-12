@@ -14,6 +14,7 @@ pub mod lock;
 mod loro_runner_tests;
 mod loro_session_runner;
 pub mod machine_monitor;
+mod mcp_mounts;
 pub mod pr_poller_runner;
 mod project_ops;
 pub mod pty;
@@ -494,6 +495,7 @@ impl DaemonRuntime {
                 "WORKSPACE_SECURITY_MODE_UNKNOWN",
             )),
             WorkspaceSecurityMode::Plaintext => Ok(AdmittedTurnInput {
+                mcp_server_ids: Vec::new(),
                 workspace_id: workspace_id.clone(),
                 session_id: session_id.clone(),
                 turn_id: turn_id.clone(),
@@ -526,6 +528,7 @@ impl DaemonRuntime {
                     ));
                 }
                 Ok(AdmittedTurnInput {
+                    mcp_server_ids: Vec::new(),
                     workspace_id: workspace_id.clone(),
                     session_id: session_id.clone(),
                     turn_id: turn_id.clone(),
@@ -830,6 +833,7 @@ impl DaemonRuntime {
             Arc::clone(&self.mcp_endpoint),
             self.mcp_stdio_mount_builder.clone(),
             Arc::clone(&self.acp_start_semaphore),
+            self.data_plane.clone(),
         );
         mount.insert_session(session_id.clone(), handle.clone());
         drop(guard);
@@ -852,6 +856,7 @@ impl DaemonRuntime {
         adapter_id: String,
         custom_acp: Option<CustomCommandSpec>,
         parent_delegation: Option<ParentDelegationTarget>,
+        mcp_server_ids: Vec<String>,
         prompt: String,
     ) -> PortResult<AppResponse> {
         if self.is_session_archived(&workspace_id, &session_id) {
@@ -878,6 +883,7 @@ impl DaemonRuntime {
             prompt_text: prompt.clone(),
             adapter_id,
             custom_acp: custom_acp.clone(),
+            mcp_server_ids,
             signed_intent_verified,
             signature_hex: None,
         })?;
@@ -1138,6 +1144,7 @@ impl DaemonRuntime {
                 use_worktree,
                 adapter_id,
                 custom_acp,
+                mcp_server_ids,
                 prompt,
             } => {
                 self.admit_turn_and_wake(
@@ -1153,6 +1160,7 @@ impl DaemonRuntime {
                     adapter_id,
                     custom_acp,
                     None,
+                    mcp_server_ids,
                     prompt,
                 )
                 .await
@@ -1162,6 +1170,7 @@ impl DaemonRuntime {
                 session_id,
                 turn_id,
                 custom_acp,
+                mcp_server_ids,
                 prompt,
             } => {
                 let adapter_id = if custom_acp.is_some() {
@@ -1182,6 +1191,7 @@ impl DaemonRuntime {
                     adapter_id,
                     custom_acp,
                     None,
+                    mcp_server_ids,
                     prompt,
                 )
                 .await
@@ -1306,6 +1316,7 @@ impl DaemonRuntime {
                     adapter_id,
                     effective_custom,
                     Some(target),
+                    Vec::new(),
                     prompt,
                 )
                 .await

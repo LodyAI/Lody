@@ -572,6 +572,7 @@ fn pebble_node_to_rust_to_node_sqlite_roundtrip_is_lossless_and_schema_strict() 
         //  - t_rust_crash_submitted: left in 'submitted' across reopen
         //  - t_rust_crash_submitting: left in 'submitting' across reopen
         let make_input = |id: &str, cat: InboxCategory, prompt: &str| AdmittedTurnInput {
+            mcp_server_ids: Vec::new(),
             workspace_id: ws.clone(),
             session_id: sid.clone(),
             turn_id: TurnId(id.to_string()),
@@ -1267,6 +1268,7 @@ fn rust_inbox_batches_members_chain_depth_and_read_turns_match_node_schema() {
         assert_eq!(
             store
                 .admit_turn(&AdmittedTurnInput {
+                    mcp_server_ids: Vec::new(),
                     workspace_id: ws.clone(),
                     session_id: sid.clone(),
                     turn_id: TurnId("t_human_1".to_string()),
@@ -1317,6 +1319,7 @@ fn rust_inbox_batches_members_chain_depth_and_read_turns_match_node_schema() {
         assert_eq!(
             store
                 .admit_turn(&AdmittedTurnInput {
+                    mcp_server_ids: Vec::new(),
                     workspace_id: ws.clone(),
                     session_id: sid.clone(),
                     turn_id: TurnId("t_batch_2".to_string()),

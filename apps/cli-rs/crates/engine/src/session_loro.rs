@@ -933,6 +933,7 @@ fn extract_pending_turns_from_entries(history: &[Value]) -> Vec<LoroPendingUserT
                 .map(ToOwned::to_owned),
             prompt,
             input_blocks,
+            mcp_server_ids: lody_ports::read_turn_mcp_server_ids(input_cfg),
             cli_type: input_cfg
                 .and_then(|c| c.get("cliType"))
                 .and_then(Value::as_str)
@@ -1923,6 +1924,24 @@ pub(crate) fn encode_session_presence(
 mod tests {
     use super::*;
     use lody_ports::MachineId;
+
+    #[test]
+    fn pending_turns_preserve_only_their_own_mcp_selection() {
+        let turns = extract_pending_turns_from_entries(&[
+            json!({ "role": "user", "id": "handled", "status": "handled", "inputConfig": {
+                "mcpServerIds": ["old"],
+            }}),
+            json!({ "role": "user", "id": "selected", "status": "pending", "inputConfig": {
+                "mcpServerIds": ["search", "docs"],
+            }}),
+            json!({ "role": "user", "id": "cleared", "status": "pending", "inputConfig": {
+                "mcpServerIds": [],
+            }}),
+        ]);
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0].mcp_server_ids, ["search", "docs"]);
+        assert!(turns[1].mcp_server_ids.is_empty());
+    }
 
     #[test]
     fn roost_pagination_reads_over_4100_entries_and_upserts_via_edit_turn() {
