@@ -1,5 +1,39 @@
 # Changelog
 
+## [0.121.0](https://github.com/LodyAI/Lody/compare/lody-cli-v0.120.0...lody-cli-v0.121.0) (2026-12-12)
+
+
+### Features
+
+* add machine-scoped GitLab and self-hosted Git host support ([#3789](https://github.com/LodyAI/Lody/issues/3789)) ([f688c1e](https://github.com/LodyAI/Lody/commit/f688c1e9ce1638781a8c25459619f0cb74ccf6e3))
+* **agent:** support isolated multi-account profiles for Claude, Grok, and MiniMax ([#4083](https://github.com/LodyAI/Lody/issues/4083)) ([8abc8f5](https://github.com/LodyAI/Lody/commit/8abc8f5ca5fd6d3d86d66b6c000176c4cd4d1c6b))
+* **cli:** add lody doctor --sync-log, streaming sync_trace_v1 analyzer, and zst log retention ([#4155](https://github.com/LodyAI/Lody/issues/4155)) ([166a374](https://github.com/LodyAI/Lody/commit/166a374d2ce72eb39fe56e12c96004fde5991a21))
+* **cli:** connect AgentRunner to lody-app-server 18B raw pipe and app-server.json discovery ([#4169](https://github.com/LodyAI/Lody/issues/4169)) ([6060a05](https://github.com/LodyAI/Lody/commit/6060a05202bd712faa51df9127cbe3d28b428a13))
+* **e2ee:** [risk:high] let a machine's owner manage its Agents remotely ([#4126](https://github.com/LodyAI/Lody/issues/4126)) ([0189f99](https://github.com/LodyAI/Lody/commit/0189f996e05402ca62184cac87ae47b3e6db4a35))
+* **e2ee:** [risk:high] machine owner approves MCP commands and repository scripts ([#4137](https://github.com/LodyAI/Lody/issues/4137)) ([75115fe](https://github.com/LodyAI/Lody/commit/75115febfd733e328fe72a4d18b4ee3ede78e419))
+* **e2ee:** [risk:high] name devices from encrypted workspace notes ([#4124](https://github.com/LodyAI/Lody/issues/4124)) ([2fc9f2a](https://github.com/LodyAI/Lody/commit/2fc9f2af660abe38c4deb33b651463913bf51eab))
+* **e2ee:** wire isolated WebSocket pool, autoCreate, and pre-warming for E2EE machine RPC ([#4108](https://github.com/LodyAI/Lody/issues/4108)) ([383ebf6](https://github.com/LodyAI/Lody/commit/383ebf6ee29be2e343a6ebdf3cb81925db22d259))
+* keep Agent configuration on its machine in every workspace ([#4128](https://github.com/LodyAI/Lody/issues/4128)) ([bede818](https://github.com/LodyAI/Lody/commit/bede81898d5b8d7a4a863ef78c3b765730fb56bd))
+* **memory:** add PowerContext as a memory provider ([#3699](https://github.com/LodyAI/Lody/issues/3699)) ([e18496a](https://github.com/LodyAI/Lody/commit/e18496a5703087f708c3995b83a9594e321e9b27))
+* **native-engine:** enable Nightly default-on switch, Settings toggle, startup-order fix, and unified Rust spec ([#4143](https://github.com/LodyAI/Lody/issues/4143)) ([57d7cfe](https://github.com/LodyAI/Lody/commit/57d7cfe4f7436072b644f1a2134dde728e1140c3))
+* run Sessions in an cloud sandbox from an internal extension ([#4089](https://github.com/LodyAI/Lody/issues/4089)) ([1eb12a2](https://github.com/LodyAI/Lody/commit/1eb12a2c19b06c305a063574696ada2c66069da5))
+* **shared:** extract RepoRoostNativeClient and add NativeRoostSessionHandle ([#4110](https://github.com/LodyAI/Lody/issues/4110)) ([ef68ace](https://github.com/LodyAI/Lody/commit/ef68acecb1f94661a0749ba65cf3c43b58f338d1))
+* show local worktree base as a conversation origin line ([#4105](https://github.com/LodyAI/Lody/issues/4105)) ([a0ce3fd](https://github.com/LodyAI/Lody/commit/a0ce3fdfcb98fca79f34f52711d5001b5e9b6a1d))
+
+
+### Bug Fixes
+
+* **ci,cli:** unblock Nightly self-host install and ordinary-workspace MCP/E2E gates ([#4170](https://github.com/LodyAI/Lody/issues/4170)) ([c4bd1cd](https://github.com/LodyAI/Lody/commit/c4bd1cd656db4402285edfa2dc7b55b882822c0c))
+* **cli:** classify idle v2 subagents with background terminals as background [risk:medium] ([#4165](https://github.com/LodyAI/Lody/issues/4165)) ([07cc166](https://github.com/LodyAI/Lody/commit/07cc166b6771767bb756803b3d082323818ac549))
+* **cli:** do not treat auxiliary background work as running conversation [risk:medium] ([#4122](https://github.com/LodyAI/Lody/issues/4122)) ([2e69b71](https://github.com/LodyAI/Lody/commit/2e69b71774a20e66a1d5f77bc581ba26c72acd3f))
+* **cli:** ignore _lody/session/activity_update idle for ACP v2 turn settlement ([#4104](https://github.com/LodyAI/Lody/issues/4104)) ([6386a02](https://github.com/LodyAI/Lody/commit/6386a02d81421fa0c2ff6506e35542e8fc1c951e))
+* **cli:** surface pre-insert ACP rejection details and deduplicate structured error extraction ([#4103](https://github.com/LodyAI/Lody/issues/4103)) ([2520548](https://github.com/LodyAI/Lody/commit/2520548658c6128f56249eff65b7d50b7e712344))
+* **e2ee:** [risk:high] follow remote machine pairing without manual refresh ([#4102](https://github.com/LodyAI/Lody/issues/4102)) ([adbc948](https://github.com/LodyAI/Lody/commit/adbc9480fec1e65ca288fc927c76d37c069b6ee2))
+* **e2ee:** [risk:high] remove rpc-secret v1 (P-256), X-Wing only ([#4142](https://github.com/LodyAI/Lody/issues/4142)) ([20bb79e](https://github.com/LodyAI/Lody/commit/20bb79ee1cf56b071f20ac85e23f3e02c02ffe3e))
+* **e2ee:** [risk:high] retire RSA-2048 session share delivery ([#4097](https://github.com/LodyAI/Lody/issues/4097)) ([8a7ece6](https://github.com/LodyAI/Lody/commit/8a7ece6d6ddbc7df54533ef15d3d20481b3cdcad))
+* **harness:** state Lody Agent setup once, on its machine ([#4086](https://github.com/LodyAI/Lody/issues/4086)) ([cbc02ee](https://github.com/LodyAI/Lody/commit/cbc02eec10b531cba3386b7c120278950d3ddc89))
+* **preview:** preserve cloudflared non-JSON stderr errors, log tunnel failures, and bump iOS submodule ([#4080](https://github.com/LodyAI/Lody/issues/4080)) ([869876c](https://github.com/LodyAI/Lody/commit/869876c8ec0c20beb523b614940211d17134e90c))
+
 ## [0.120.0](https://github.com/LodyAI/Lody/compare/lody-cli-v0.119.0...lody-cli-v0.120.0) (2026-12-09)
 
 
