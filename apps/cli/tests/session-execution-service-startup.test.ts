@@ -580,6 +580,47 @@ describe('SessionExecutionService', () => {
     expect(events.slice(0, 3)).toEqual(['notice', 'flush', 'unread']);
   });
 
+  it('a late non-pausing interrupt must preserve the newer turn’s running work and completion', async () => {
+    const sessionId = 'native-running-successor' as SessionId;
+    const published = createDeferred<TurnOutcomeFact>();
+    const turn = await runSilentPromptTurn({
+      sessionId,
+      hasPromptEventsForTurn: true,
+      nativeWork: { current: 'running' },
+      onTurnOutcome: async (fact) => published.resolve(fact),
+    });
+    expect(turn.service.getActiveInvocationContext(sessionId)?.sourceTurnId).toBe('turn-user-1');
+    await turn.service.cancelSession({
+      sessionId,
+      turnId: 'assistant:previous',
+      pauseInbox: false,
+    });
+    expect(turn.service.getActiveInvocationContext(sessionId)?.sourceTurnId).toBe('turn-user-1');
+    turn.changeNativeWork('background');
+    expect((await published.promise).outcome).toEqual({ kind: 'succeeded' });
+    await turn.service.drainInboxExecutions();
+    expect(turn.notificationFacts).toHaveLength(1);
+  });
+
+  it('a matching non-pausing interrupt still withdraws completion for its own released turn', async () => {
+    const sessionId = 'native-running-interrupt' as SessionId;
+    const turn = await runSilentPromptTurn({
+      sessionId,
+      hasPromptEventsForTurn: true,
+      nativeWork: { current: 'running' },
+    });
+    await turn.service.cancelSession({
+      sessionId,
+      turnId: 'assistant:turn-user-1',
+      pauseInbox: false,
+    });
+    expect(turn.service.getActiveInvocationContext(sessionId)).toBeUndefined();
+    turn.endAgentProcess();
+    await turn.service.drainInboxExecutions();
+    expect(turn.interruptedNotices).toEqual([]);
+    expect(turn.notificationFacts).toEqual([]);
+  });
+
   it('withdraws active native completion wait on Stop and release so teardown emits no stale interruption', async () => {
     const stopped = await runSilentPromptTurn({
       sessionId: 'native-running-stopped',
