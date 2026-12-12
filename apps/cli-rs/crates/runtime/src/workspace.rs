@@ -6,13 +6,16 @@ use crate::remote_sync_runner::{WorkspaceRemoteSyncState, tick_workspace_remote_
 use crate::schedule_runner::tick_workspace_schedules;
 use crate::task_scope::{TaskScope, TaskSpawner};
 use futures_util::future::join_all;
-use lody_app::{ApplicationService, AttachedWorkspaceView};
+use lody_app::{ApplicationService, AttachedWorkspaceView, VerifiedPrincipal};
 use lody_kernel::next_supervisor_wake_deadline_ms;
 use lody_ports::{
-    PortError, PortErrorKind, PortResult, SessionId, WorkspaceId, WorkspaceSecurityMode,
+    AutomationWaitRecord, AutomationWorkspaceScope, PortError, PortErrorKind, PortResult,
+    SessionId, SessionMetaSnapshot, SessionRunStatus, UserId, WorkspaceId, WorkspaceSecurityMode,
 };
+use lody_telemetry::ResultObserveExt as _;
 use parking_lot::{Mutex, RwLock};
-use std::collections::{HashMap, HashSet};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Notify, watch};
@@ -36,6 +39,18 @@ impl SessionRegistry {
 
     pub fn remove(&mut self, session_id: &SessionId) -> Option<SessionHandle> {
         self.sessions.remove(session_id)
+    }
+
+    pub fn remove_if_closed(&mut self, session_id: &SessionId) -> Option<SessionHandle> {
+        if self
+            .sessions
+            .get(session_id)
+            .is_some_and(SessionHandle::is_closed)
+        {
+            self.sessions.remove(session_id)
+        } else {
+            None
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -245,6 +260,13 @@ impl WorkspaceMount {
             MountState::Detaching { .. } => None,
         }
     }
+
+    pub fn remove_session_if_closed(&mut self, session_id: &SessionId) -> Option<SessionHandle> {
+        match &mut self.state {
+            MountState::Active { sessions, .. } => sessions.remove_if_closed(session_id),
+            MountState::Detaching { .. } => None,
+        }
+    }
 }
 
 /// Authoritative workspace mount table exposing only explicit state transitions
@@ -400,6 +422,16 @@ impl FleetWorkspaceTable {
         self.mounts
             .get_mut(workspace_id)
             .and_then(|m| m.remove_session(session_id))
+    }
+
+    pub fn remove_session_if_closed(
+        &mut self,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+    ) -> Option<SessionHandle> {
+        self.mounts
+            .get_mut(workspace_id)
+            .and_then(|m| m.remove_session_if_closed(session_id))
     }
 
     pub fn list_views(&self) -> Vec<AttachedWorkspaceView> {
@@ -635,6 +667,325 @@ impl DaemonRuntime {
             session_id,
             verdict,
         })
+    }
+
+    pub(crate) fn is_session_archived(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+    ) -> bool {
+        if self
+            .archived_sessions
+            .read()
+            .contains(&(workspace_id.clone(), session_id.clone()))
+        {
+            return true;
+        }
+        if self
+            .deps
+            .engine
+            .read_session_meta(workspace_id, session_id)
+            .ok()
+            .flatten()
+            .is_some_and(|m| m.deleted || m.status == SessionRunStatus::Archived)
+        {
+            return true;
+        }
+        if self
+            .data_plane_slot
+            .read()
+            .as_ref()
+            .and_then(|dp| {
+                dp.read_session_meta_entry(workspace_id, &session_id.0)
+                    .ok()
+                    .flatten()
+            })
+            .is_some_and(|info| info.is_archived)
+        {
+            return true;
+        }
+        self.loro_runner
+            .as_ref()
+            .is_some_and(|runner| runner.is_session_archived(workspace_id, &session_id.0))
+    }
+
+    pub(crate) fn record_archive_tombstone(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+    ) {
+        self.archived_sessions
+            .write()
+            .insert((workspace_id.clone(), session_id.clone()));
+        crate::ignore_unwired(
+            self.deps
+                .inbox
+                .set_inbox_paused(workspace_id, session_id, true),
+        )
+        .log_warn_if_err("runtime.pause_inbox_on_archive");
+
+        let meta = match self.deps.engine.read_session_meta(workspace_id, session_id) {
+            Ok(Some(mut existing)) => {
+                existing.status = SessionRunStatus::Archived;
+                existing.queue_paused = true;
+                existing
+            }
+            Ok(None) | Err(_) => SessionMetaSnapshot {
+                workspace_id: workspace_id.clone(),
+                session_id: session_id.clone(),
+                root_session_id: session_id.clone(),
+                owner_user_id: UserId("local-host".to_string()),
+                owner_machine_id: self.deps.machine_id.clone(),
+                deleted: false,
+                local_project_id: None,
+                base_branch: None,
+                title: None,
+                status: SessionRunStatus::Archived,
+                queue_paused: true,
+                queued_count: 0,
+                agent_config_id: None,
+                agent_config_fingerprint: None,
+                latest_user_msg_id: None,
+                last_handled_user_msg_id: None,
+                linked_pull_requests: Vec::new(),
+            },
+        };
+        crate::ignore_unwired(self.deps.engine.upsert_session_meta(&meta))
+            .log_warn_if_err("runtime.upsert_archived_session_meta");
+
+        if let Some(dp) = self.data_plane_slot.read().clone() {
+            let mut fields = BTreeMap::new();
+            fields.insert("isArchived".to_string(), json!(true));
+            fields.insert("status".to_string(), json!({ "type": "archived" }));
+            crate::ignore_unwired(dp.update_loro_session_meta_fields(
+                workspace_id,
+                &session_id.0,
+                &fields,
+            ))
+            .log_warn_if_err("runtime.upsert_loro_archived_tombstone");
+        }
+    }
+
+    pub(crate) async fn resolve_session_dispatch_requester(
+        &self,
+        caller: &VerifiedPrincipal,
+    ) -> PortResult<UserId> {
+        match caller {
+            VerifiedPrincipal::AgentSession {
+                workspace_id,
+                session_id,
+                machine_id,
+                account_id,
+            } => {
+                if machine_id != &self.deps.machine_id {
+                    return Err(PortError::new(
+                        PortErrorKind::Forbidden,
+                        "agent session machineId does not match this host",
+                    ));
+                }
+                if let Some(uid) = account_id {
+                    return Ok(uid.clone());
+                }
+                if let Some(handle) = self.session_handle(workspace_id, session_id)
+                    && let Ok(Some(uid)) = handle.inspect_driving_user().await
+                {
+                    return Ok(uid);
+                }
+                if let Ok(Some(meta)) = self.deps.engine.read_session_meta(workspace_id, session_id)
+                    && !meta.deleted
+                    && &meta.workspace_id == workspace_id
+                    && meta.owner_machine_id == self.deps.machine_id
+                {
+                    return Ok(meta.owner_user_id);
+                }
+                Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "invoking agent session is not active on this host",
+                ))
+            }
+            _ => Ok(caller
+                .effective_user_id()
+                .cloned()
+                .unwrap_or_else(|| UserId("local-host".to_string()))),
+        }
+    }
+
+    pub(crate) async fn authorize_schedule_caller(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        invoking_session_id: Option<&SessionId>,
+    ) -> PortResult<UserId> {
+        let effective_session_id = match caller {
+            VerifiedPrincipal::AgentSession {
+                session_id,
+                machine_id,
+                ..
+            } => {
+                if machine_id != &self.deps.machine_id {
+                    return Err(PortError::new(
+                        PortErrorKind::Forbidden,
+                        "Schedule tools require the invoking Session owner",
+                    ));
+                }
+                Some(session_id)
+            }
+            _ => invoking_session_id,
+        };
+
+        if let Some(sid) = effective_session_id {
+            let meta_opt = self.deps.engine.read_session_meta(workspace_id, sid)?;
+            let Some(meta) = meta_opt else {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "Schedule tools require the invoking Session owner",
+                ));
+            };
+            if meta.deleted
+                || &meta.workspace_id != workspace_id
+                || meta.owner_machine_id != self.deps.machine_id
+            {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "Schedule tools require the invoking Session owner",
+                ));
+            }
+            if let Some(caller_uid) = caller.effective_user_id()
+                && caller_uid != &meta.owner_user_id
+            {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "Schedule tools require the invoking Session owner",
+                ));
+            }
+            if let Some(handle) = self.session_handle(workspace_id, sid)
+                && let Ok(Some(driving_uid)) = handle.inspect_driving_user().await
+                && driving_uid != meta.owner_user_id
+            {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "Schedule tools require the invoking Session owner",
+                ));
+            }
+            return Ok(meta.owner_user_id);
+        }
+
+        caller.effective_user_id().cloned().ok_or_else(|| {
+            PortError::new(
+                PortErrorKind::Unauthorized,
+                "Schedule commands require a verified user identity",
+            )
+        })
+    }
+
+    pub(crate) async fn verify_owned_automation_session(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+        principal_uid: &UserId,
+    ) -> PortResult<()> {
+        match self.deps.engine.read_session_meta(workspace_id, session_id) {
+            Ok(Some(meta)) => {
+                if meta.deleted
+                    || &meta.workspace_id != workspace_id
+                    || meta.owner_machine_id != self.deps.machine_id
+                {
+                    return Err(PortError::new(
+                        PortErrorKind::NotFound,
+                        "AUTOMATION_SESSION_UNAVAILABLE",
+                    ));
+                }
+                if meta.status == SessionRunStatus::Archived {
+                    return Err(PortError::new(
+                        PortErrorKind::Conflict,
+                        "AUTOMATION_SESSION_ARCHIVED",
+                    ));
+                }
+                if &meta.owner_user_id != principal_uid {
+                    return Err(PortError::new(
+                        PortErrorKind::Forbidden,
+                        "AUTOMATION_PERMISSION_DENIED",
+                    ));
+                }
+                Ok(())
+            }
+            Ok(None) => {
+                if !self.deps.engine.is_connected()
+                    && self.session_handle(workspace_id, session_id).is_some()
+                {
+                    return Ok(());
+                }
+                Err(PortError::new(
+                    PortErrorKind::NotFound,
+                    "AUTOMATION_SESSION_UNAVAILABLE",
+                ))
+            }
+            Err(err)
+                if err.kind == PortErrorKind::Unavailable && !self.deps.engine.is_connected() =>
+            {
+                if self.session_handle(workspace_id, session_id).is_some() {
+                    Ok(())
+                } else {
+                    Err(PortError::new(
+                        PortErrorKind::NotFound,
+                        "AUTOMATION_SESSION_UNAVAILABLE",
+                    ))
+                }
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub(crate) async fn authorize_automation_context(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        invoking_session_id: Option<&SessionId>,
+        target_session_id: Option<&SessionId>,
+        require_target: bool,
+    ) -> PortResult<(UserId, Option<SessionId>)> {
+        let requester = self.resolve_session_dispatch_requester(caller).await?;
+        let effective_invoking = match caller {
+            VerifiedPrincipal::AgentSession { session_id, .. } => Some(session_id),
+            _ => invoking_session_id,
+        };
+        let resolved_target = target_session_id.or(effective_invoking).cloned();
+        if let Some(ref sid) = resolved_target {
+            self.verify_owned_automation_session(workspace_id, sid, &requester)
+                .await?;
+        } else if require_target {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "AUTOMATION_SESSION_REQUIRED",
+            ));
+        }
+        Ok((requester, resolved_target))
+    }
+
+    pub(crate) fn public_wait_json(
+        &self,
+        scope: &AutomationWorkspaceScope,
+        wait: &AutomationWaitRecord,
+    ) -> PortResult<Value> {
+        let mut val = serde_json::to_value(wait)
+            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+        if let Some(inv_id) = &wait.invocation_id
+            && let Some(receipt) = self.deps.automation_store.get_receipt(scope, inv_id)?
+            && let Some(obj) = val.as_object_mut()
+        {
+            obj.insert(
+                "continuation".to_string(),
+                json!({
+                    "id": receipt.id,
+                    "state": receipt.state,
+                    "reason": receipt.reason,
+                    "turnId": receipt.turn_id,
+                    "attempts": receipt.attempts,
+                    "retryAt": receipt.retry_at,
+                }),
+            );
+        }
+        Ok(val)
     }
 }
 

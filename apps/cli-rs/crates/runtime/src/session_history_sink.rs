@@ -210,6 +210,10 @@ impl LoroHistorySink {
     }
 
     async fn mutate_doc(&self, mutation: LoroSessionDocMutation) {
+        let _ok = self.mutate_doc_checked(mutation).await;
+    }
+
+    async fn mutate_doc_checked(&self, mutation: LoroSessionDocMutation) -> bool {
         let dp = Arc::clone(&self.data_plane);
         let ws = self.workspace_id.clone();
         let sid = self.session_id.clone();
@@ -225,6 +229,7 @@ impl LoroHistorySink {
                 {
                     cb(&self.workspace_id, &self.session_id);
                 }
+                true
             }
             Ok(Err(err)) => {
                 lody_telemetry::tracing::warn!(
@@ -233,6 +238,7 @@ impl LoroHistorySink {
                     error = %err,
                     "loro_history_sink.mutate_doc failed"
                 );
+                false
             }
             Err(err) => {
                 lody_telemetry::tracing::warn!(
@@ -241,8 +247,47 @@ impl LoroHistorySink {
                     error = %err,
                     "loro_history_sink.mutate_doc join failed"
                 );
+                false
             }
         }
+    }
+
+    pub(crate) async fn mark_turn_processing_checked(
+        &self,
+        turn_id: &str,
+        assistant_id: &str,
+        started_ms: u64,
+        started_iso: &str,
+        model_info: Option<Value>,
+    ) -> bool {
+        let user_ok = self
+            .mutate_doc_checked(LoroSessionDocMutation::SetUserTurnStatus {
+                turn_id: turn_id.to_string(),
+                status: "processing".to_string(),
+                mark_read: true,
+            })
+            .await;
+        let init_status = json!({ "type": "initializing", "stage": "acp" });
+        let mut start_meta = BTreeMap::new();
+        start_meta.insert("status".to_string(), init_status.clone());
+        start_meta.insert("processingUserMsgId".to_string(), json!(turn_id));
+        start_meta.insert("lastRunningSeen".to_string(), json!(started_ms));
+        self.update_meta(start_meta).await;
+        self.push_presence(Some(init_status));
+        self.notify_doc_room();
+        self.notify_meta_room();
+
+        let assistant_ok = self
+            .mutate_doc_checked(LoroSessionDocMutation::EnsureAssistantTurn {
+                assistant_id: assistant_id.to_string(),
+                user_turn_id: turn_id.to_string(),
+                timestamp: started_iso.to_string(),
+                started_at: started_ms,
+                model_info,
+            })
+            .await;
+        self.notify_doc_room();
+        user_ok && assistant_ok
     }
 
     async fn update_meta(&self, fields: BTreeMap<String, Value>) {
@@ -273,31 +318,15 @@ impl SessionHistorySink for LoroHistorySink {
         started_iso: &str,
         model_info: Option<Value>,
     ) {
-        self.mutate_doc(LoroSessionDocMutation::SetUserTurnStatus {
-            turn_id: turn_id.to_string(),
-            status: "processing".to_string(),
-            mark_read: true,
-        })
-        .await;
-        let init_status = json!({ "type": "initializing", "stage": "acp" });
-        let mut start_meta = BTreeMap::new();
-        start_meta.insert("status".to_string(), init_status.clone());
-        start_meta.insert("processingUserMsgId".to_string(), json!(turn_id));
-        start_meta.insert("lastRunningSeen".to_string(), json!(started_ms));
-        self.update_meta(start_meta).await;
-        self.push_presence(Some(init_status));
-        self.notify_doc_room();
-        self.notify_meta_room();
-
-        self.mutate_doc(LoroSessionDocMutation::EnsureAssistantTurn {
-            assistant_id: assistant_id.to_string(),
-            user_turn_id: turn_id.to_string(),
-            timestamp: started_iso.to_string(),
-            started_at: started_ms,
-            model_info,
-        })
-        .await;
-        self.notify_doc_room();
+        let _ok = self
+            .mark_turn_processing_checked(
+                turn_id,
+                assistant_id,
+                started_ms,
+                started_iso,
+                model_info,
+            )
+            .await;
     }
 
     async fn append_assistant_text(&self, _turn_id: &str, assistant_id: &str, text: &str) {

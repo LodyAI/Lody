@@ -8,6 +8,7 @@ pub mod automation_runner;
 pub mod e2ee_gateway;
 mod finalize_runner;
 pub mod github_poller;
+mod kernel_action_exec;
 pub mod lock;
 #[cfg(test)]
 mod loro_runner_tests;
@@ -64,12 +65,12 @@ use lody_ports::{
     AcpAuthenticationProgress, AcpBinaryProgress, AcpCapabilityRefreshOutcome,
     AcpCapabilityRefreshRequest, AcpLauncherPort, AdmittedTurnInput, AgentConfigRecord,
     ArtifactRegistryPort, AutomationProgramContext, AutomationSandboxPort, AutomationStorePort,
-    AutomationWaitRecord, AutomationWorkspaceScope, BackendPort, ClockPort, DataPlaneSyncPort,
-    DiffStorePort, EnginePort, GithubPollerClientPort, HistoryPort, IdGeneratorPort, InboxCategory,
-    InboxStorePort, MachineIdentityPort, MachineMonitorSampler, McpServerMount, PrPollerStorePort,
+    AutomationWorkspaceScope, BackendPort, ClockPort, DataPlaneSyncPort, DiffStorePort, EnginePort,
+    GithubPollerClientPort, HistoryPort, IdGeneratorPort, InboxCategory, InboxStorePort,
+    MachineIdentityPort, MachineMonitorSampler, McpServerMount, PrPollerStorePort,
     PreviewCandidateRecord, ProjectStorePort, PtyPort, ScheduleLedgerPort, ScheduleProposalInput,
     ScheduleRepoPort, SessionAttachmentPort, SessionHistoryRpcPort, SessionLiveStatus,
-    SessionRunStatus, StorageLeasePort, TerminalOpenSpec, WorkspaceBundlePort, WorktreePort,
+    StorageLeasePort, TerminalOpenSpec, WorkspaceBundlePort, WorktreePort,
     validate_schedule_identifier, validate_schedule_prompt, validate_schedule_rule,
     validate_schedule_title,
 };
@@ -81,7 +82,7 @@ pub use remote_sync_runner::{
 };
 use schedule_runner::tick_workspace_schedules;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -159,6 +160,7 @@ pub struct DaemonRuntime {
     root_scope: Arc<parking_lot::Mutex<Option<TaskScope>>>,
     root_cancel: CancellationToken,
     workspaces: Arc<RwLock<FleetWorkspaceTable>>,
+    archived_sessions: Arc<RwLock<BTreeSet<(WorkspaceId, SessionId)>>>,
     preview_candidates: Arc<RwLock<BTreeMap<(WorkspaceId, SessionId), PreviewCandidateRecord>>>,
     settling_timeout: Duration,
     permission_timeout: Duration,
@@ -166,7 +168,7 @@ pub struct DaemonRuntime {
     owned_tokio: Option<Arc<tokio::runtime::Runtime>>,
 }
 
-fn ignore_unwired(res: PortResult<()>) -> PortResult<()> {
+pub(crate) fn ignore_unwired(res: PortResult<()>) -> PortResult<()> {
     match res {
         Ok(()) => Ok(()),
         Err(err) if err.kind == PortErrorKind::Unavailable => Ok(()),
@@ -246,6 +248,7 @@ impl DaemonRuntime {
             root_scope: Arc::new(parking_lot::Mutex::new(Some(root_scope))),
             root_cancel,
             workspaces,
+            archived_sessions: Arc::new(RwLock::new(BTreeSet::new())),
             preview_candidates: Arc::new(RwLock::new(BTreeMap::new())),
             settling_timeout,
             permission_timeout: permission_timeout_from_env(),
@@ -394,9 +397,14 @@ impl DaemonRuntime {
                 }
             }
         };
-        self.workspaces
-            .write()
-            .remove_session(&stale_ws, session_id);
+        let mut guard = self.workspaces.write();
+        if let Some(live) = guard
+            .get_session(&stale_ws, session_id)
+            .filter(|h| !h.is_closed())
+        {
+            return Some(live);
+        }
+        guard.remove_session_if_closed(&stale_ws, session_id);
         None
     }
 
@@ -608,6 +616,9 @@ impl DaemonRuntime {
     }
 
     fn erase_local_workspace_stores(&self, workspace_id: &WorkspaceId) -> PortResult<()> {
+        self.archived_sessions
+            .write()
+            .retain(|(ws, _)| ws != workspace_id);
         ignore_unwired(
             self.deps
                 .engine
@@ -709,6 +720,9 @@ impl DaemonRuntime {
         if let Some(existing) = self.session_handle(workspace_id, session_id) {
             return Ok(existing);
         }
+        if self.is_session_archived(workspace_id, session_id) {
+            return Err(PortError::session_archived(&session_id.0));
+        }
 
         let engine_mode = self.resolve_workspace_mode(workspace_id)?;
         let project_root = match explicit_project_root {
@@ -774,6 +788,13 @@ impl DaemonRuntime {
             }
             mount.remove_session(session_id);
         }
+        if self
+            .archived_sessions
+            .read()
+            .contains(&(workspace_id.clone(), session_id.clone()))
+        {
+            return Err(PortError::session_archived(&session_id.0));
+        }
 
         let spawner = mount.spawner().ok_or_else(|| {
             PortError::new(
@@ -816,118 +837,6 @@ impl DaemonRuntime {
         Ok(handle)
     }
 
-    async fn resolve_session_dispatch_requester(
-        &self,
-        caller: &VerifiedPrincipal,
-    ) -> PortResult<UserId> {
-        match caller {
-            VerifiedPrincipal::AgentSession {
-                workspace_id,
-                session_id,
-                machine_id,
-                account_id,
-            } => {
-                if machine_id != &self.deps.machine_id {
-                    return Err(PortError::new(
-                        PortErrorKind::Forbidden,
-                        "agent session machineId does not match this host",
-                    ));
-                }
-                if let Some(uid) = account_id {
-                    return Ok(uid.clone());
-                }
-                if let Some(handle) = self.session_handle(workspace_id, session_id)
-                    && let Ok(Some(uid)) = handle.inspect_driving_user().await
-                {
-                    return Ok(uid);
-                }
-                if let Ok(Some(meta)) = self.deps.engine.read_session_meta(workspace_id, session_id)
-                    && !meta.deleted
-                    && &meta.workspace_id == workspace_id
-                    && meta.owner_machine_id == self.deps.machine_id
-                {
-                    return Ok(meta.owner_user_id);
-                }
-                Err(PortError::new(
-                    PortErrorKind::Forbidden,
-                    "invoking agent session is not active on this host",
-                ))
-            }
-            _ => Ok(caller
-                .effective_user_id()
-                .cloned()
-                .unwrap_or_else(|| UserId("local-host".to_string()))),
-        }
-    }
-
-    async fn authorize_schedule_caller(
-        &self,
-        caller: &VerifiedPrincipal,
-        workspace_id: &WorkspaceId,
-        invoking_session_id: Option<&SessionId>,
-    ) -> PortResult<UserId> {
-        let effective_session_id = match caller {
-            VerifiedPrincipal::AgentSession {
-                session_id,
-                machine_id,
-                ..
-            } => {
-                if machine_id != &self.deps.machine_id {
-                    return Err(PortError::new(
-                        PortErrorKind::Forbidden,
-                        "Schedule tools require the invoking Session owner",
-                    ));
-                }
-                Some(session_id)
-            }
-            _ => invoking_session_id,
-        };
-
-        if let Some(sid) = effective_session_id {
-            let meta_opt = self.deps.engine.read_session_meta(workspace_id, sid)?;
-            let Some(meta) = meta_opt else {
-                return Err(PortError::new(
-                    PortErrorKind::Forbidden,
-                    "Schedule tools require the invoking Session owner",
-                ));
-            };
-            if meta.deleted
-                || &meta.workspace_id != workspace_id
-                || meta.owner_machine_id != self.deps.machine_id
-            {
-                return Err(PortError::new(
-                    PortErrorKind::Forbidden,
-                    "Schedule tools require the invoking Session owner",
-                ));
-            }
-            if let Some(caller_uid) = caller.effective_user_id()
-                && caller_uid != &meta.owner_user_id
-            {
-                return Err(PortError::new(
-                    PortErrorKind::Forbidden,
-                    "Schedule tools require the invoking Session owner",
-                ));
-            }
-            if let Some(handle) = self.session_handle(workspace_id, sid)
-                && let Ok(Some(driving_uid)) = handle.inspect_driving_user().await
-                && driving_uid != meta.owner_user_id
-            {
-                return Err(PortError::new(
-                    PortErrorKind::Forbidden,
-                    "Schedule tools require the invoking Session owner",
-                ));
-            }
-            return Ok(meta.owner_user_id);
-        }
-
-        caller.effective_user_id().cloned().ok_or_else(|| {
-            PortError::new(
-                PortErrorKind::Unauthorized,
-                "Schedule commands require a verified user identity",
-            )
-        })
-    }
-
     #[allow(clippy::too_many_arguments)]
     async fn admit_turn_and_wake(
         &self,
@@ -945,6 +854,14 @@ impl DaemonRuntime {
         parent_delegation: Option<ParentDelegationTarget>,
         prompt: String,
     ) -> PortResult<AppResponse> {
+        if self.is_session_archived(&workspace_id, &session_id) {
+            return Err(PortError::session_archived(&session_id.0));
+        }
+        if let Some(existing) = self.session_handle(&workspace_id, &session_id)
+            && matches!(existing.inspect_phase().await, Ok(SessionPhase::Archived))
+        {
+            return Err(PortError::session_archived(&session_id.0));
+        }
         let requester = self.resolve_session_dispatch_requester(caller).await?;
         let signed_intent_verified = matches!(
             caller,
@@ -1130,116 +1047,6 @@ impl DaemonRuntime {
             "phase": "idle",
             "now": now_ms,
         })
-    }
-
-    async fn verify_owned_automation_session(
-        &self,
-        workspace_id: &WorkspaceId,
-        session_id: &SessionId,
-        principal_uid: &UserId,
-    ) -> PortResult<()> {
-        match self.deps.engine.read_session_meta(workspace_id, session_id) {
-            Ok(Some(meta)) => {
-                if meta.deleted
-                    || &meta.workspace_id != workspace_id
-                    || meta.owner_machine_id != self.deps.machine_id
-                {
-                    return Err(PortError::new(
-                        PortErrorKind::NotFound,
-                        "AUTOMATION_SESSION_UNAVAILABLE",
-                    ));
-                }
-                if meta.status == SessionRunStatus::Archived {
-                    return Err(PortError::new(
-                        PortErrorKind::Conflict,
-                        "AUTOMATION_SESSION_ARCHIVED",
-                    ));
-                }
-                if &meta.owner_user_id != principal_uid {
-                    return Err(PortError::new(
-                        PortErrorKind::Forbidden,
-                        "AUTOMATION_PERMISSION_DENIED",
-                    ));
-                }
-                Ok(())
-            }
-            Ok(None) => {
-                if !self.deps.engine.is_connected()
-                    && self.session_handle(workspace_id, session_id).is_some()
-                {
-                    return Ok(());
-                }
-                Err(PortError::new(
-                    PortErrorKind::NotFound,
-                    "AUTOMATION_SESSION_UNAVAILABLE",
-                ))
-            }
-            Err(err)
-                if err.kind == PortErrorKind::Unavailable && !self.deps.engine.is_connected() =>
-            {
-                if self.session_handle(workspace_id, session_id).is_some() {
-                    Ok(())
-                } else {
-                    Err(PortError::new(
-                        PortErrorKind::NotFound,
-                        "AUTOMATION_SESSION_UNAVAILABLE",
-                    ))
-                }
-            }
-            Err(err) => Err(err),
-        }
-    }
-
-    async fn authorize_automation_context(
-        &self,
-        caller: &VerifiedPrincipal,
-        workspace_id: &WorkspaceId,
-        invoking_session_id: Option<&SessionId>,
-        target_session_id: Option<&SessionId>,
-        require_target: bool,
-    ) -> PortResult<(UserId, Option<SessionId>)> {
-        let requester = self.resolve_session_dispatch_requester(caller).await?;
-        let effective_invoking = match caller {
-            VerifiedPrincipal::AgentSession { session_id, .. } => Some(session_id),
-            _ => invoking_session_id,
-        };
-        let resolved_target = target_session_id.or(effective_invoking).cloned();
-        if let Some(ref sid) = resolved_target {
-            self.verify_owned_automation_session(workspace_id, sid, &requester)
-                .await?;
-        } else if require_target {
-            return Err(PortError::new(
-                PortErrorKind::InvalidInput,
-                "AUTOMATION_SESSION_REQUIRED",
-            ));
-        }
-        Ok((requester, resolved_target))
-    }
-
-    fn public_wait_json(
-        &self,
-        scope: &AutomationWorkspaceScope,
-        wait: &AutomationWaitRecord,
-    ) -> PortResult<Value> {
-        let mut val = serde_json::to_value(wait)
-            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-        if let Some(inv_id) = &wait.invocation_id
-            && let Some(receipt) = self.deps.automation_store.get_receipt(scope, inv_id)?
-            && let Some(obj) = val.as_object_mut()
-        {
-            obj.insert(
-                "continuation".to_string(),
-                json!({
-                    "id": receipt.id,
-                    "state": receipt.state,
-                    "reason": receipt.reason,
-                    "turnId": receipt.turn_id,
-                    "attempts": receipt.attempts,
-                    "retryAt": receipt.retry_at,
-                }),
-            );
-        }
-        Ok(val)
     }
 
     pub async fn execute_async(
@@ -1508,26 +1315,16 @@ impl DaemonRuntime {
                 session_id,
             } => {
                 self.deps.pty.close_session_terminals(&session_id);
+                self.record_archive_tombstone(&workspace_id, &session_id);
                 let removed = self
                     .workspaces
                     .write()
                     .remove_session(&workspace_id, &session_id);
                 if let Some(handle) = removed {
                     handle.archive().await?;
-                } else if let Some(runner) = &self.loro_runner {
-                    runner.archive_session(&workspace_id, &session_id.0).await;
                 }
-                if self.deps.engine.is_connected()
-                    && let Ok(Some(mut meta)) = self
-                        .deps
-                        .engine
-                        .read_session_meta(&workspace_id, &session_id)
-                {
-                    meta.status = lody_ports::SessionRunStatus::Archived;
-                    self.deps
-                        .engine
-                        .upsert_session_meta(&meta)
-                        .log_warn_if_err("runtime.upsert_archived_session_meta");
+                if let Some(runner) = &self.loro_runner {
+                    runner.archive_session(&workspace_id, &session_id.0).await;
                 }
                 Ok(AppResponse::SessionArchived { session_id })
             }
@@ -2222,7 +2019,7 @@ impl DaemonRuntime {
         *self.store_mirror_sub.lock() = None;
         self.e2ee_gateway.stop_machine_sharing();
         if let Some(runner) = &self.loro_runner {
-            runner.shutdown();
+            drop(tokio::time::timeout(budget, runner.shutdown()).await);
         }
         self.deps.pty.close_all_terminals();
         let (drained, in_flight) = self.workspaces.write().drain_all();

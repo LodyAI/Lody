@@ -1169,3 +1169,154 @@ fn policy_and_kernel_step_enforce_retry_exclusions_perm_timeout_and_out_of_turn_
         } if v == &opts_val
     )));
 }
+
+#[test]
+fn l06_finish_running_retires_in_flight_steer_across_prompt_finish_drain_timeout_and_disconnect() {
+    fn running_session_with_waiting_steer(
+        workspace_encrypted: bool,
+        steer_turn_id: &str,
+    ) -> SessionState {
+        let mut s = SessionState::new("s_l06", workspace_encrypted, 0);
+        s.default_requester_user_id = "u_1".to_string();
+        let (s, _) = step(
+            s,
+            KernelEvent::SubmitInput {
+                invocation: human_turn("t_main", "primary"),
+            },
+        );
+        let (s, _) = step(
+            s,
+            KernelEvent::AgentPrepared {
+                generation: Generation(1),
+                agent: agent_handle("a_1"),
+            },
+        );
+        let (s, steer_actions) = step(
+            s,
+            KernelEvent::RequestSteer {
+                invocation: human_turn(steer_turn_id, "steer"),
+            },
+        );
+        assert!(steer_actions.iter().any(|a| matches!(
+            a,
+            KernelAction::SendAgentSteer {
+                generation: Generation(1),
+                steer_turn_id: tid,
+                ..
+            } if tid == steer_turn_id
+        )));
+        assert!(matches!(
+            &s.phase,
+            SessionPhase::Running(r) if !matches!(r.steer_flight, lody_kernel::SteerFlightState::None)
+        ));
+        s
+    }
+
+    // 1. AgentPromptFinished retires in-flight steer replacement turn ID and blocks late verdict/re-admit.
+    {
+        let s = running_session_with_waiting_steer(false, "t_steer_finish");
+        let (s, actions) = step(
+            s,
+            KernelEvent::AgentPromptFinished {
+                generation: Generation(1),
+            },
+        );
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, KernelAction::BeginSettling { .. }))
+        );
+        assert!(matches!(s.phase, SessionPhase::Settling { .. }));
+        assert!(s.inbox.retired_turn_ids.contains("t_steer_finish"));
+        let (s, late_actions) = step(
+            s,
+            KernelEvent::SteerVerdictReceived {
+                generation: Generation(1),
+                outcome: SteerOutcome::Applied,
+            },
+        );
+        assert!(late_actions.is_empty());
+        let (s, _) = step(
+            s,
+            KernelEvent::SettlingCompleted {
+                generation: Generation(1),
+            },
+        );
+        let (_s, dup_actions) = step(
+            s,
+            KernelEvent::SubmitInput {
+                invocation: human_turn("t_steer_finish", "replay"),
+            },
+        );
+        assert!(dup_actions.iter().any(|a| matches!(
+            a,
+            KernelAction::InputRejected {
+                turn_id,
+                ..
+            } if turn_id == "t_steer_finish"
+        )));
+    }
+
+    // 2. CancelDrainTimedOut retires in-flight steer replacement turn ID.
+    {
+        let s = running_session_with_waiting_steer(false, "t_steer_timeout");
+        let (s, _) = step(
+            s,
+            KernelEvent::CancelRequested {
+                pause_inbox: false,
+                marker: None,
+            },
+        );
+        let (s, actions) = step(
+            s,
+            KernelEvent::CancelDrainTimedOut {
+                generation: Generation(1),
+            },
+        );
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, KernelAction::BeginSettling { .. }))
+        );
+        assert!(matches!(s.phase, SessionPhase::Settling { .. }));
+        assert!(s.inbox.retired_turn_ids.contains("t_steer_timeout"));
+    }
+
+    // 3. AgentDisconnectedBeforeEvents (both retryable plaintext and terminal encrypted) retires in-flight steer.
+    {
+        let s_retry = running_session_with_waiting_steer(false, "t_steer_disc_retry");
+        let (s_retry, actions_retry) = step(
+            s_retry,
+            KernelEvent::AgentDisconnectedBeforeEvents {
+                generation: Generation(1),
+            },
+        );
+        assert!(matches!(s_retry.phase, SessionPhase::Preparing { .. }));
+        assert!(
+            actions_retry
+                .iter()
+                .any(|a| matches!(a, KernelAction::PrepareNewAgent { .. }))
+        );
+        assert!(
+            s_retry
+                .inbox
+                .retired_turn_ids
+                .contains("t_steer_disc_retry")
+        );
+
+        let s_fail = running_session_with_waiting_steer(true, "t_steer_disc_fail");
+        let (s_fail, actions_fail) = step(
+            s_fail,
+            KernelEvent::AgentDisconnectedBeforeEvents {
+                generation: Generation(1),
+            },
+        );
+        assert!(matches!(s_fail.phase, SessionPhase::Settling { .. }));
+        assert!(
+            actions_fail
+                .iter()
+                .any(|a| matches!(a, KernelAction::BeginSettling { .. }))
+        );
+        assert!(s_fail.inbox.retired_turn_ids.contains("t_steer_disc_fail"));
+    }
+}
