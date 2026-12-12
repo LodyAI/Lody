@@ -111,11 +111,12 @@ impl<'a> Admission<'a> {
                 .is_some_and(|prefix| id.starts_with(prefix))
             || self.meta["settledActivationUserMsgId"].as_str() == Some(id)
             || self.meta["lastHandledUserMsgId"].as_str() == Some(id)
-            || self.meta["lastCanceledTurn"].as_str() == Some(id)
     }
 
     pub(super) fn retired(&self, id: &str) -> bool {
-        self.imported.contains(id) || self.is_queued_turn_settled_by_meta(id)
+        self.imported.contains(id)
+            || self.is_queued_turn_settled_by_meta(id)
+            || self.meta["lastCanceledTurn"].as_str() == Some(id)
     }
 
     fn ready_status<'b>(&self, entry: &'b Value, id: &str) -> Option<&'b str> {
