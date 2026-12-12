@@ -46,8 +46,7 @@ starts), which used to leave it at the bottom of the conversation.
 - A soft tone well carrying the glyph and label, then the raw error at the
   well's leading edge — always open, never behind a modal or a disclosure. The
   previous `chat_failed` modal put the payload one click away on a surface the
-  reader had no reason to expect; `chat-failed-detail-dialog.tsx` is no longer
-  reached from the conversation.
+  reader had no reason to expect, and has been removed.
 - Failure detail uses the full raw message once, without prepending its extracted
   summary. Prefix stripping and JSON extraction can produce a different string
   with the same information, so exact-string deduplication cannot prevent echoes.
