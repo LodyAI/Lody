@@ -772,6 +772,69 @@ export function createGitFixtureRepo(rootDir: string): string {
   return repoDir;
 }
 
+export async function registerMockAcpV2(
+  daemon: DaemonHandle,
+  dp: DataPlaneTestClient,
+  agents: readonly { id: string; name: string; args: string[] }[] = [
+    { id: 'cfg-parity-v2', name: 'Mock Parity V2', args: [createMockAcpV2Script(daemon.tmpRoot)] },
+  ]
+) {
+  const { machineId, workspaceId } = daemon;
+  const room = { scope: 'flock-doc' as const, flockDocId: `${workspaceId}:mf:${machineId}` };
+  const peer = 'parity-agent-setup';
+  await dp.join(workspaceId, peer, room);
+  const configs = agents.map(({ id, name, args }) => ({
+    id,
+    machineId,
+    cliType: 'custom',
+    agentType: 'mock-parity-v2',
+    name,
+    description: 'Mock Parity V2 Agent',
+    env: {},
+    customAcp: { command: process.execPath, args },
+  }));
+
+  if (daemon.target === 'node') {
+    // Launch commands live in private machine settings. The Flock only projects the catalog.
+    for (const config of configs) {
+      const saved = await daemon.machineRpc({
+        workspaceId,
+        machineId,
+        method: 'machine/agent-config',
+        params: {
+          action: 'save',
+          operationId: crypto.randomUUID(),
+          expectedRevision: null,
+          config,
+        },
+      });
+      if (saved.status !== 200 || !saved.json?.ok || !saved.json?.result?.outcome?.ok) {
+        throw new Error(`Failed to save mock Agent ${config.id}: ${JSON.stringify(saved.json)}`);
+      }
+    }
+  } else {
+    // Rust lacks the save RPC. Seed only this test daemon's synthetic machine catalog.
+    const flock = new Flock(peer);
+    for (const config of configs) flock.set(['agentConfig', config.id], config);
+    dp.sendUpdate(workspaceId, peer, room, { kind: 'flock-json', bundle: flock.exportJson() });
+  }
+
+  const reader = await daemon.connectDataPlane();
+  try {
+    await waitUntil(async () => {
+      const snapshot = await reader.join(workspaceId, 'parity-agent-reader', room);
+      const catalog = new Flock('parity-agent-reader');
+      if (snapshot.payload?.bundle) catalog.importJson(snapshot.payload.bundle);
+      return configs.every(
+        (config) => catalog.get(['agentConfig', config.id])?.agentType === config.agentType
+      );
+    }, 'mock Agents visible in the machine catalog');
+  } finally {
+    reader.close();
+  }
+  return room.flockDocId;
+}
+
 export function createMockAcpV2Script(dir: string): string {
   const scriptPath = path.join(dir, 'mock-acp-v2.mjs');
   const script = `

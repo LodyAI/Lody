@@ -7,7 +7,7 @@ import {
   LoroMap,
   appendSessionUserTurn,
   createGitFixtureRepo,
-  createMockAcpV2Script,
+  registerMockAcpV2,
   localSessionControl,
   startDaemon,
   waitUntil,
@@ -18,7 +18,6 @@ import {
 async function registerMockAgentAndProject(daemon: DaemonHandle, dp: DataPlaneTestClient) {
   const mid = daemon.machineId;
   const wsId = daemon.workspaceId;
-  const mockV2Path = createMockAcpV2Script(daemon.tmpRoot);
   const repoDir = createGitFixtureRepo(daemon.tmpRoot);
 
   const addRes = await daemon.projectControl({
@@ -30,34 +29,8 @@ async function registerMockAgentAndProject(daemon: DaemonHandle, dp: DataPlaneTe
   assert.equal(addRes.status, 200);
   const localProjectId = addRes.json.result.localProjectId as string;
 
-  const mfRoom = { scope: 'flock-doc' as const, flockDocId: `${wsId}:mf:${mid}` };
-  await dp.join(wsId, 'peer-setup', mfRoom);
-  const mfFlock = new Flock('peer-setup');
-  mfFlock.set(['agentConfig', 'cfg-parity-v2'], {
-    id: 'cfg-parity-v2',
-    machineId: mid,
-    cliType: 'custom',
-    agentType: 'mock-parity-v2',
-    name: 'Mock Parity V2',
-    description: 'Mock Parity V2 Agent',
-    env: {},
-    customAcp: { command: process.execPath, args: [mockV2Path] },
-  });
-  dp.sendUpdate(wsId, 'peer-setup', mfRoom, { kind: 'flock-json', bundle: mfFlock.exportJson() });
-
-  const dpCheck = await daemon.connectDataPlane();
-  try {
-    await waitUntil(async () => {
-      const j = await dpCheck.join(wsId, 'peer-setup-chk', mfRoom);
-      const f = new Flock('peer-setup-chk');
-      if (j.payload?.bundle) f.importJson(j.payload.bundle);
-      return Boolean(f.get(['agentConfig', 'cfg-parity-v2']));
-    }, 'agentConfig persisted to machine flock');
-  } finally {
-    dpCheck.close();
-  }
-
-  return { localProjectId, repoDir, mockV2Path, mfRoom };
+  await registerMockAcpV2(daemon, dp);
+  return { localProjectId, repoDir };
 }
 
 function writeUserTurnPlain(
@@ -317,7 +290,7 @@ test('05.3 Mid-turn cancel, message queue (mq) promotion, and cmd/archiveSession
   try {
     const mid = daemon.machineId;
     const wsId = daemon.workspaceId;
-    const { localProjectId, repoDir, mfRoom } = await registerMockAgentAndProject(daemon, dp);
+    const { localProjectId, repoDir } = await registerMockAgentAndProject(daemon, dp);
 
     const sid = crypto.randomUUID();
     const roomId = `session-${sid}`;

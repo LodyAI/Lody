@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   Flock,
-  createMockAcpV2Script,
+  registerMockAcpV2,
   localSessionControl,
   startDaemon,
   waitUntil,
@@ -66,35 +66,7 @@ test('04.2 machine/acp-capabilities-refresh & machine/acp-authenticate (V2 elici
   try {
     const mid = daemon.machineId;
     const wsId = daemon.workspaceId;
-    const mockV2Path = createMockAcpV2Script(daemon.tmpRoot);
-    const mfDocId = `${wsId}:mf:${mid}`;
-    const mfRoom = { scope: 'flock-doc' as const, flockDocId: mfDocId };
-    await dp.join(wsId, 'peer-acp', mfRoom);
-
-    const mfFlock = new Flock('peer-acp');
-    mfFlock.set(['agentConfig', 'cfg-parity-v2'], {
-      id: 'cfg-parity-v2',
-      machineId: mid,
-      cliType: 'custom',
-      agentType: 'mock-parity-v2',
-      name: 'Mock Parity V2',
-      description: 'Mock Parity V2 Agent',
-      env: {},
-      customAcp: { command: process.execPath, args: [mockV2Path] },
-    });
-    dp.sendUpdate(wsId, 'peer-acp', mfRoom, { kind: 'flock-json', bundle: mfFlock.exportJson() });
-
-    const dpCheck = await daemon.connectDataPlane();
-    try {
-      await waitUntil(async () => {
-        const j = await dpCheck.join(wsId, 'peer-check-acp', mfRoom);
-        const f = new Flock('peer-check-acp');
-        if (j.payload?.bundle) f.importJson(j.payload.bundle);
-        return Boolean(f.get(['agentConfig', 'cfg-parity-v2']));
-      }, 'agentConfig persisted to machine flock');
-    } finally {
-      dpCheck.close();
-    }
+    const mfDocId = await registerMockAcpV2(daemon, dp);
 
     const refresh = await daemon.sessionControl(
       {
