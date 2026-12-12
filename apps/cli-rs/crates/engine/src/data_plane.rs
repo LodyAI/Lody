@@ -8,8 +8,8 @@ use flock::{
 };
 use lody_ports::{
     AcpConfigOptionSummary, DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, DataPlaneSyncResult,
-    LocalMachineRegistration, PortError, PortErrorKind, PortResult, WorkspaceId,
-    encode_uri_component,
+    LocalMachineRegistration, PortError, PortErrorKind, PortResult, SessionDocReadSnapshot,
+    WorkspaceId, encode_uri_component,
 };
 use loro::awareness::EphemeralStore;
 use loro::{ExportMode, LoroDoc, LoroValue, VersionVector as LoroVersionVector};
@@ -1129,6 +1129,29 @@ impl DataPlaneSyncPort for LoroEngineHub {
         session_id: &str,
     ) -> PortResult<Vec<Value>> {
         crate::session_loro::read_loro_session_history_entries(self, workspace_id, session_id)
+    }
+
+    fn list_workspace_session_meta_fields(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> PortResult<Vec<(String, serde_json::Map<String, Value>)>> {
+        crate::session_read::list_workspace_session_meta_fields(self, workspace_id)
+    }
+
+    fn read_session_meta_fields_map(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+    ) -> PortResult<Option<serde_json::Map<String, Value>>> {
+        crate::session_read::read_session_meta_fields_map(self, workspace_id, session_id)
+    }
+
+    fn read_session_doc_snapshot_fields(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+    ) -> PortResult<Option<SessionDocReadSnapshot>> {
+        crate::session_read::read_session_doc_snapshot_fields(self, workspace_id, session_id)
     }
 
     fn roost_read_raw_entries(
