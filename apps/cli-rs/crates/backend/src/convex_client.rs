@@ -158,10 +158,10 @@ struct WorkspaceListItem {
     slug: Option<String>,
     #[serde(default)]
     role: Option<String>,
-    #[serde(default)]
-    content_mode: Option<String>,
-    #[serde(default)]
-    genesis_hash: Option<String>,
+    // The legacy CLI directory omits mode entirely. Preserve explicit nulls
+    // and partial descriptors so they cannot enter the legacy path.
+    #[serde(flatten)]
+    metadata: serde_json::Map<String, Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -358,27 +358,47 @@ fn discover_cloud_catalog_blocking_with_local_e2ee(
     } else {
         BTreeSet::new()
     };
+    let retained_dir = local_context.map(|(data_dir, _)| {
+        use sha2::{Digest, Sha256};
+        data_dir
+            .join("e2ee")
+            .join(hex::encode(Sha256::digest(user_id.as_bytes())))
+    });
     let workspaces = parsed
         .workspaces
         .into_iter()
         .filter_map(|workspace| {
-            let content_mode = workspace
-                .content_mode
-                .as_deref()
-                .map(str::trim)
-                .filter(|mode| !mode.is_empty());
-            let has_genesis_binding = workspace
-                .genesis_hash
-                .as_deref()
-                .is_some_and(|hash| !hash.trim().is_empty());
-            let has_local_e2ee_binding = local_e2ee_ids.contains(&workspace.id);
-            let supports_plaintext_mount = content_mode == Some("plaintext")
+            let fields = &workspace.metadata;
+            let mode = fields.get("contentMode");
+            let version = fields.get("contentModeVersion");
+            let ordinary = match mode {
+                None => retained_dir.is_some() && version.is_none(),
+                Some(value) => value == "plaintext" && version.is_none_or(|v| v == 1),
+            };
+            let has_genesis_binding = fields.contains_key("genesisHash");
+            let has_local_e2ee_binding = local_e2ee_ids.contains(&workspace.id)
+                || retained_dir.as_ref().is_some_and(|root| {
+                    // Match retained-binding.ts even before a Rust catalog exists.
+                    let id = &workspace.id;
+                    if !(1..=128).contains(&id.len())
+                        || !id
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+                    {
+                        return true;
+                    }
+                    !matches!(fs::symlink_metadata(root.join(id).join("binding.json")),
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound)
+                });
+            let supports_plaintext_mount = ordinary
                 && !has_genesis_binding
+                && !fields.contains_key("cryptoOrgId")
+                && !fields.contains_key("activation")
                 && !has_local_e2ee_binding;
             if !supports_plaintext_mount {
                 lody_telemetry::tracing::warn!(
                     workspace_id = %workspace.id,
-                    content_mode = content_mode.unwrap_or("missing"),
+                    content_mode = mode.and_then(|v| v.as_str()).unwrap_or("missing"),
                     has_genesis_hash = has_genesis_binding,
                     has_local_e2ee_binding,
                     "skipping workspace that is not safe for plaintext cloud mount"
