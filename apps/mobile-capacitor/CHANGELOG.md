@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.121.0](https://github.com/LodyAI/Lody/compare/lody-mobile-v0.120.0...lody-mobile-v0.121.0) (2026-12-12)
+
+
+### Features
+
+* **e2ee:** [risk:high] name devices from encrypted workspace notes ([#4124](https://github.com/LodyAI/Lody/issues/4124)) ([2fc9f2a](https://github.com/LodyAI/Lody/commit/2fc9f2af660abe38c4deb33b651463913bf51eab))
+* **e2ee:** [risk:medium] manage encryption in Settings instead of a separate console ([#4125](https://github.com/LodyAI/Lody/issues/4125)) ([c5c4336](https://github.com/LodyAI/Lody/commit/c5c4336f6bfef24ff8cf7d2b4b937bf2093b8b87))
+
+
+### Bug Fixes
+
+* **e2ee:** [risk:medium] recovery follow-up for web and desktop ([#4132](https://github.com/LodyAI/Lody/issues/4132)) ([bbbbdd0](https://github.com/LodyAI/Lody/commit/bbbbdd0b94f085d12be97216dfc98a7bbedca23a))
+* **e2ee:** show key replacement progress and clarify encryption settings ([#4116](https://github.com/LodyAI/Lody/issues/4116)) ([6c72966](https://github.com/LodyAI/Lody/commit/6c72966cb4ed34d4ede34d972ccd2930be34915f))
+
 ## [0.120.0](https://github.com/LodyAI/Lody/compare/lody-mobile-v0.119.0...lody-mobile-v0.120.0) (2026-12-09)
 
 
