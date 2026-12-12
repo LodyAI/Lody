@@ -18,7 +18,7 @@ import { jsonValueEqual } from '@/lib/json-value-equal';
 import { usePostHog } from '@/lib/posthog-context';
 import { capturePostHogEvent } from '@/lib/posthog-analytics';
 import { SessionWindowMenuItem } from './session-window-menu-item';
-import { SIDEBAR_ROW_LINE_CLASS } from './sidebar-surface';
+import { SIDEBAR_ROW_LINE_CLASS, sidebarSurface } from './sidebar-surface';
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { startSessionMentionDrag } from '@/lib/session-mention-drag';
 import {
@@ -155,7 +155,6 @@ const appStyles = stylex.create({
     userSelect: 'none',
     alignItems: 'center',
     gap: themeSpace[2],
-    fontWeight: themeFontWeight.normal,
     transitionProperty:
       'color, background-color, border-color, outline-color, text-decoration-color, fill, stroke',
     transitionDuration: themeDuration[150],
@@ -1546,6 +1545,7 @@ export const LocalProjectItem = memo(function LocalProjectItem({
           appStyles.rowBox,
           appStyles.rowNormalPadding,
           appStyles.projectRow,
+          sidebarSurface.heading,
           appStyles.rowInk,
           !showSelectedState && !isMobile && appStyles.rowHover,
           !showSelectedState && !isMobile && appStyles.projectHover,
