@@ -30,6 +30,7 @@ import {
   applyDaemonServiceMode,
   applyDaemonServiceModeToPreviousArgs,
   clearDaemonServiceMode,
+  pairedWorkspacesWaitingForKey,
   readDaemonServiceMode,
   recordPairedWorkspaceService,
   withoutPairedWorkspace,
@@ -454,6 +455,13 @@ export const daemonCommand = new Command('daemon')
         }
         if (runtimeBelongsToDaemon && runtimeState.connectedRoomCount !== undefined) {
           console.log(`  Rooms:        ${runtimeState.connectedRoomCount}`);
+        }
+        if (runtimeBelongsToDaemon) {
+          for (const reference of pairedWorkspacesWaitingForKey()) {
+            console.log(
+              `  Encrypted:    ${reference} approved; waiting for the workspace key from the Lody app`
+            );
+          }
         }
         if (runtimeBelongsToDaemon && runtimeState.issues.length > 0) {
           console.log(`  Issues:`);

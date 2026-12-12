@@ -1,6 +1,6 @@
 import { getLodyDataDir } from '@lody/shared/node/installation-profile';
 import { createHash } from 'node:crypto';
-import { closeSync, constants, fstatSync, openSync, readFileSync } from 'node:fs';
+import { closeSync, constants, existsSync, fstatSync, openSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 // Deliberately free of custody/core imports: ordinary Fleet and command paths
@@ -16,6 +16,26 @@ export const cliE2eeIdentityDirectory = (accountId: string, workspaceId: string)
     workspaceId
   );
 };
+
+/** An admitted remote pairing that the daemon still has to finish; names only the
+ * pairing session, whose signed originals stay in the pairing journal. */
+export const CLI_E2EE_REMOTE_ACTIVATION_FILE = 'remote-activation.json';
+
+/** `account/workspace` references from `daemon-service.json` that were approved
+ * but have not installed the workspace key yet. Reads file presence only. */
+export function remoteActivationPendingReferences(references: readonly string[]): string[] {
+  return references.filter((reference) => {
+    const [accountId, workspaceId, extra] = reference.split('/');
+    if (!accountId || !workspaceId || extra !== undefined) return false;
+    try {
+      return existsSync(
+        join(cliE2eeIdentityDirectory(accountId, workspaceId), CLI_E2EE_REMOTE_ACTIVATION_FILE)
+      );
+    } catch {
+      return false;
+    }
+  });
+}
 
 /** A retained pairing binding was read and contradicts the listed mode or genesis.
  * Local evidence cannot change by retrying; only a consistent listing clears it. */

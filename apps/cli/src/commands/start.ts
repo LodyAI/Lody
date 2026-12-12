@@ -1,3 +1,4 @@
+import type { CliE2eeRemoteActivation } from '@/lib/e2ee/workspace-legacy';
 import { ManagedDaemonUpgradeOptionsSchema } from '@lody/shared';
 import { configureLoroWasmBudget } from '@lody/shared/loro-wasm-budget';
 import { EXIT_CODE_REMOTE_UPGRADE } from '@/lib/machine-lifecycle';
@@ -640,9 +641,11 @@ async function startAgentService(
     null;
 
   let cloudPort: CloudPort;
+  let pendingRemoteActivation: CliE2eeRemoteActivation | undefined;
   if (options.pairedWorkspace) {
     const { loadCliE2eeMachineBootstrapLegacy } = await import('@/lib/e2ee/workspace-legacy');
     const paired = await loadCliE2eeMachineBootstrapLegacy(options.pairedWorkspace, machineId);
+    pendingRemoteActivation = paired.pendingActivation;
     const serverBaseUrl = paired.bootstrap.ingressUrl ?? LODY_SERVER_URL;
     if (!serverBaseUrl) {
       throw new Error('Cloud platform startup requires LODY_SERVER_URL');
@@ -708,6 +711,7 @@ async function startAgentService(
       runtimeStateReporter,
       cloudPort,
       ...(options.pairedWorkspace ? { localFirstBootstrap: false } : {}),
+      ...(pendingRemoteActivation ? { pendingRemoteActivation } : {}),
       startupTimeSync: startupTimeSync?.ready,
       machineLifecycleCapability,
       prepareManagedUpgrade:

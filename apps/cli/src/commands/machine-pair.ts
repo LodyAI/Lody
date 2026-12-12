@@ -6,7 +6,7 @@ import type { FatalPairingCode, RetryablePairingCode } from '@/lib/e2ee/remote-p
 
 const PAIRING_ERROR_MESSAGES: Record<FatalPairingCode | RetryablePairingCode, string> = {
   e2ee_waiting_for_key:
-    'This machine is approved, but no desktop has delivered the current workspace key yet. Open the encrypted workspace on an approved desktop, then retry the same command.',
+    'This machine is approved, but no desktop has delivered the current workspace key yet. Open the encrypted workspace on an approved desktop; Lody keeps waiting for the key in the background.',
   e2ee_pairing_claimed_by_another_machine:
     'This pairing command was already used by another machine. Cancel it in the Lody app if it is still shown, then create a new command there. Retrying this command will not help.',
   e2ee_pairing_expired_create_new_command:
@@ -104,7 +104,11 @@ export async function pairMachineWithOffer(encodedOffer: string): Promise<number
         console.log(`Pairing: ${value.status}${step ? `\n${step}` : ''}`);
       },
     });
-    console.log(`Paired. Current workspace key installed: ${result.workspaceId}`);
+    console.log(
+      result.keyInstalled
+        ? `Paired. Current workspace key installed: ${result.workspaceId}`
+        : `Approved. The workspace key has not arrived yet; Lody keeps waiting for it in the background. Keep the encrypted workspace open in the Lody app.`
+    );
   } catch (error) {
     // Never print SDK errors, the command, credentials, or public proof blobs.
     const code = error instanceof Error ? error.message : '';
@@ -114,5 +118,5 @@ export async function pairMachineWithOffer(encodedOffer: string): Promise<number
     process.removeListener('SIGINT', abort);
   }
   const { startPairedWorkspaceService } = await import('./paired-workspace-service');
-  return startPairedWorkspaceService(result.reference);
+  return startPairedWorkspaceService(result.reference, { waitingForKey: !result.keyInstalled });
 }
