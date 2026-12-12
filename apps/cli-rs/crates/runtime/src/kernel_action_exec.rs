@@ -170,6 +170,14 @@ impl SessionSlot {
         }
     }
 
+    pub(crate) async fn stop_idle_pump_from_slot(slot: &Arc<Mutex<SessionSlot>>) {
+        let pump = slot.lock().idle_pump.take();
+        if let Some(p) = pump {
+            p.stop_notify.notify_one();
+            drop(p.join.await);
+        }
+    }
+
     pub(crate) fn sync_warm_for_turn(&mut self, cwd: &Path, fallback_user_id: Option<&str>) {
         if let Some(warm) = &self.warm
             && (warm.exited.load(Ordering::SeqCst) || warm.cwd != cwd)

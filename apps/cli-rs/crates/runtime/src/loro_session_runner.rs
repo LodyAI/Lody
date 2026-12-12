@@ -18,8 +18,9 @@ use crate::mcp_mounts::{build_session_mcp_mounts, external_mcp_digest, resolve_e
 use crate::session_history_sink::{
     DiffCaptureScopeFallback, DrainAllPermMeta as _, LoroHistorySink, PendingPermMeta,
     PermissionPromptInput, RoostMutatedCallback, STREAM_FLUSH_BYTES, SessionHistorySink,
-    active_turn_id, cancel_pending_permission_sink, extract_roost_resolved_permissions,
-    finish_loro_simple_failure, flush_text_thought_buffers, publish_running_presence_sink,
+    active_turn_id, build_loro_adapter_fingerprint, cancel_pending_permission_sink,
+    extract_roost_resolved_permissions, finish_loro_simple_failure, flush_text_thought_buffers,
+    is_switching_agent_config, publish_running_presence_for_slot,
     reconcile_loro_session_startup_processing, resolve_loro_session_cwd,
     resolve_loro_turn_config_for_start, settle_gen_or,
 };
@@ -27,9 +28,8 @@ use crate::{DaemonDependencies, McpStdioMountBuilder};
 use futures_util::future::join_all;
 use lody_app::McpHttpEndpointConfig;
 use lody_kernel::{
-    FinalizationContext, FrozenTurnInvocation, Generation, KernelAction, KernelEvent,
-    PresencePublishReason, SessionPhase, SteerOutcome, TurnOutcome, TurnSourceKind,
-    TurnTerminalReason, WarmAgentHandle, step,
+    FinalizationContext, FrozenTurnInvocation, Generation, KernelAction, KernelEvent, SessionPhase,
+    SteerOutcome, TurnOutcome, TurnSourceKind, TurnTerminalReason, WarmAgentHandle, step,
 };
 use lody_ports::{
     AcpEventSink, AcpSessionPort, AgentConfigRecord, DataPlanePushSink, DataPlaneRoom,
@@ -706,7 +706,8 @@ impl LoroSessionRunner {
                     }
                 }
                 LoroActionStep::PublishRunningPresence { reason } => {
-                    self.publish_presence_for_reason(sink, slot, reason).await;
+                    publish_running_presence_for_slot(sink, &self.deps.clock, slot, reason, None)
+                        .await;
                 }
                 LoroActionStep::FinalizeTurn {
                     turn_id,
@@ -817,7 +818,14 @@ impl LoroSessionRunner {
                         }
                     }
                     LoroActionStep::PublishRunningPresence { reason } => {
-                        self.publish_presence_for_reason(&sink, &slot, reason).await;
+                        publish_running_presence_for_slot(
+                            &sink,
+                            &self.deps.clock,
+                            &slot,
+                            reason,
+                            None,
+                        )
+                        .await;
                     }
                     LoroActionStep::Done
                     | LoroActionStep::PrepareNewAgent { .. }
@@ -862,7 +870,7 @@ impl LoroSessionRunner {
             KernelEvent::ArchiveRequested,
             "archive_requested",
         );
-        self.stop_idle_pump(&slot).await;
+        SessionSlot::stop_idle_pump_from_slot(&slot).await;
         let sink = self.history_sink_for(workspace_id, session_id, is_roost);
         self.execute_cancel_action_sequence(
             workspace_id,
@@ -1434,7 +1442,7 @@ impl LoroSessionRunner {
         turn: LoroPendingUserTurn,
         slot: &Arc<Mutex<SessionSlot>>,
     ) {
-        self.stop_idle_pump(slot).await;
+        SessionSlot::stop_idle_pump_from_slot(slot).await;
 
         let is_roost = meta.history_backend.as_deref() == Some("roost");
         let turn_id = turn.turn_id.clone();
@@ -1462,13 +1470,8 @@ impl LoroSessionRunner {
             meta,
         )
         .await;
-        let fingerprint = format!(
-            "{}:{}:{}:{}",
-            cfg.id,
-            cfg.cli_type,
-            cfg.agent_type,
-            cwd.display()
-        );
+        let fingerprint = build_loro_adapter_fingerprint(&cfg, &cwd);
+        let switching_agent = is_switching_agent_config(meta, &turn, &cfg);
         let workspace_encrypted = self.is_workspace_encrypted(workspace_id);
 
         {
@@ -1567,6 +1570,7 @@ impl LoroSessionRunner {
             &turn_id,
             &assistant_id,
             &cfg,
+            switching_agent,
             &cwd,
             &fingerprint,
             &external_mcp_mounts,
@@ -1599,6 +1603,7 @@ impl LoroSessionRunner {
         turn_id: &str,
         assistant_id: &str,
         cfg: &AgentConfigRecord,
+        switching_agent: bool,
         cwd: &Path,
         fingerprint: &str,
         external_mcp_mounts: &[McpServerMount],
@@ -1641,7 +1646,9 @@ impl LoroSessionRunner {
                         let fp_owned = fingerprint.to_string();
                         let external_mcp_mounts = external_mcp_mounts.to_vec();
                         let mcp_selection_digest = mcp_selection_digest.to_owned();
-                        let resume_owned = meta.acp_session_id.clone();
+                        let resume_owned = (!switching_agent)
+                            .then(|| meta.acp_session_id.clone())
+                            .flatten();
                         let slot_owned = Arc::clone(slot);
                         let mut spawn_task = tokio::spawn(async move {
                             runner_clone
@@ -1766,7 +1773,15 @@ impl LoroSessionRunner {
                         self.detach_warm_agent_background(slot, &agent_instance_id);
                     }
                     LoroActionStep::PublishRunningPresence { reason } => {
-                        self.publish_presence_for_reason(sink, slot, reason).await;
+                        let switched = switching_agent.then_some(cfg);
+                        publish_running_presence_for_slot(
+                            sink,
+                            &self.deps.clock,
+                            slot,
+                            reason,
+                            switched,
+                        )
+                        .await;
                     }
                     LoroActionStep::StartAgentPrompt { generation } => {
                         let port_opt = slot.lock().warm.as_ref().map(|w| Arc::clone(&w.port));
@@ -2410,7 +2425,7 @@ impl LoroSessionRunner {
                 .await;
             }
             LoroActionStep::PublishRunningPresence { reason } => {
-                self.publish_presence_for_reason(sink, slot, reason).await;
+                publish_running_presence_for_slot(sink, &self.deps.clock, slot, reason, None).await;
             }
             LoroActionStep::RetireAgent { agent_instance_id } => {
                 self.retire_warm_agent(slot, Some(&agent_instance_id)).await;
@@ -2448,7 +2463,7 @@ impl LoroSessionRunner {
                 self.detach_warm_agent_background(slot, &agent_instance_id);
             }
             LoroActionStep::PublishRunningPresence { reason } => {
-                self.publish_presence_for_reason(sink, slot, reason).await;
+                publish_running_presence_for_slot(sink, &self.deps.clock, slot, reason, None).await;
             }
             LoroActionStep::Done
             | LoroActionStep::PrepareNewAgent { .. }
@@ -2465,20 +2480,6 @@ impl LoroSessionRunner {
             | LoroActionStep::BeginSettling { .. }
             | LoroActionStep::FinalizeTurn { .. } => {}
         }
-    }
-
-    async fn publish_presence_for_reason(
-        &self,
-        sink: &LoroHistorySink,
-        slot: &Arc<Mutex<SessionSlot>>,
-        reason: PresencePublishReason,
-    ) {
-        let acp_sid = slot
-            .lock()
-            .warm
-            .as_ref()
-            .map(|w| w.port.acp_session_id().to_string());
-        publish_running_presence_sink(sink, &self.deps.clock, acp_sid.as_deref(), reason).await;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2987,14 +2988,6 @@ impl LoroSessionRunner {
                     .await;
                 }
             }
-        }
-    }
-
-    async fn stop_idle_pump(&self, slot: &Arc<Mutex<SessionSlot>>) {
-        let pump = slot.lock().idle_pump.take();
-        if let Some(p) = pump {
-            p.stop_notify.notify_one();
-            drop(p.join.await);
         }
     }
 }

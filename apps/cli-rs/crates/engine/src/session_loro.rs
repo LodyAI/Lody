@@ -276,6 +276,8 @@ fn parse_meta_session_info(
         agent_config_id: fields
             .get("agentConfigId")
             .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned),
         cli_type: fields
             .get("cliType")
@@ -934,13 +936,18 @@ fn extract_pending_turns_from_entries(history: &[Value]) -> Vec<LoroPendingUserT
             prompt,
             input_blocks,
             mcp_server_ids: lody_ports::read_turn_mcp_server_ids(input_cfg),
+            agent_config_id: lody_ports::read_turn_agent_config_id(input_cfg),
             cli_type: input_cfg
                 .and_then(|c| c.get("cliType"))
                 .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned),
             agent_type: input_cfg
                 .and_then(|c| c.get("agentType"))
                 .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned),
             mode_id: input_cfg
                 .and_then(|c| c.get("modeId"))

@@ -1399,3 +1399,132 @@ fn open_dir_isolates_loro_from_existing_legacy_loro_repo() {
     assert!(data_dir.join("loro").exists());
     assert_eq!(std::fs::read(&sentinel).unwrap(), b"do-not-modify");
 }
+
+#[test]
+fn pending_loro_turns_and_promoted_queue_preserve_agent_config_id() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    use lody_ports::{DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, LoroSessionDocMutation};
+    use serde_json::json;
+
+    let temp = tempfile::tempdir().unwrap();
+    let hub = LoroEngineHub::open_dir(temp.path().join("data"), MachineId("m_cfg_id".to_string()))
+        .expect("open hub");
+    let ws = WorkspaceId("ws_cfg_id".to_string());
+
+    // 1. Loro session doc history + mq promotion.
+    let sid_loro = "s_cfg_loro";
+    let doc = loro::LoroDoc::new();
+    let history = doc.get_list("history");
+    for (tid, cfg_val) in [
+        ("t_explicit", Some("  cfg-b  ")),
+        ("t_blank", Some("   ")),
+        ("t_omitted", None),
+    ] {
+        let u = history.push_container(loro::LoroMap::new()).unwrap();
+        u.insert("id", tid).unwrap();
+        u.insert("role", "user").unwrap();
+        u.insert("status", "pending").unwrap();
+        let cfg = u
+            .insert_container("inputConfig", loro::LoroMap::new())
+            .unwrap();
+        cfg.insert("prompt", tid).unwrap();
+        if let Some(val) = cfg_val {
+            cfg.insert("agentConfigId", val).unwrap();
+        }
+    }
+    let mq = doc.get_movable_list("mq");
+    let mq_item = mq.push_container(loro::LoroMap::new()).unwrap();
+    mq_item.insert("userTurnId", "t_mq").unwrap();
+    mq_item.insert("task", "from queue").unwrap();
+    let mq_cfg = mq_item
+        .insert_container("acpSessionConfig", loro::LoroMap::new())
+        .unwrap();
+    mq_cfg.insert("prompt", "from queue").unwrap();
+    mq_cfg.insert("agentConfigId", "cfg-mq").unwrap();
+    doc.commit();
+    hub.import_room_delta(
+        &ws,
+        &DataPlaneRoom::Doc {
+            doc_id: format!("session-{sid_loro}"),
+        },
+        DataPlaneDelta::DocUpdate {
+            data_base64: STANDARD.encode(doc.export(loro::ExportMode::Snapshot).unwrap()),
+        },
+    )
+    .expect("seed loro doc");
+
+    let pending = hub
+        .read_pending_loro_session_turns(&ws, sid_loro)
+        .expect("read pending loro turns");
+    let by_id: std::collections::BTreeMap<_, _> = pending
+        .into_iter()
+        .map(|t| (t.turn_id.clone(), t.agent_config_id))
+        .collect();
+    assert_eq!(by_id["t_explicit"].as_deref(), Some("cfg-b"));
+    assert_eq!(by_id["t_blank"], None);
+    assert_eq!(by_id["t_omitted"], None);
+
+    let promoted_id = hub
+        .mutate_loro_session_doc(
+            &ws,
+            sid_loro,
+            false,
+            &LoroSessionDocMutation::PromoteFirstQueuedMessage {
+                new_turn_id: "fallback".to_string(),
+                timestamp: "2026-01-01T00:00:00.000Z".to_string(),
+            },
+        )
+        .expect("promote loro mq");
+    assert_eq!(promoted_id.as_deref(), Some("t_mq"));
+    let pending_after = hub
+        .read_pending_loro_session_turns(&ws, sid_loro)
+        .expect("read pending after loro promote");
+    let mq_turn = pending_after
+        .iter()
+        .find(|t| t.turn_id == "t_mq")
+        .expect("promoted loro turn");
+    assert_eq!(mq_turn.agent_config_id.as_deref(), Some("cfg-mq"));
+
+    // 2. Roost session entries + mq promotion.
+    let sid_roost = "s_cfg_roost";
+    let meta_room_id = format!("session-{sid_roost}");
+    let mut meta_flock = flock::Flock::create(flock::FormatConfig::v1(), "seed-peer").unwrap();
+    meta_flock
+        .put(vec![json!("e"), json!(&meta_room_id)], json!(true), None)
+        .unwrap();
+    meta_flock
+        .put(
+            vec![json!("m"), json!(&meta_room_id), json!("historyBackend")],
+            json!("roost"),
+            None,
+        )
+        .unwrap();
+    hub.import_room_delta(
+        &ws,
+        &DataPlaneRoom::Meta,
+        DataPlaneDelta::FlockJson {
+            bundle: serde_json::to_value(meta_flock.export_json(None, None, None)).unwrap(),
+        },
+    )
+    .expect("set roost meta");
+    hub.roost_upsert_raw_entry(
+        &ws,
+        sid_roost,
+        &json!({
+            "id": "r_explicit",
+            "role": "user",
+            "status": "pending",
+            "inputConfig": { "prompt": "hi", "agentConfigId": "  cfg-roost-b  " }
+        }),
+    )
+    .expect("seed roost turn");
+    let roost_pending = hub
+        .read_pending_loro_session_turns(&ws, sid_roost)
+        .expect("read roost pending turns");
+    assert_eq!(roost_pending.len(), 1);
+    assert_eq!(
+        roost_pending[0].agent_config_id.as_deref(),
+        Some("cfg-roost-b")
+    );
+}

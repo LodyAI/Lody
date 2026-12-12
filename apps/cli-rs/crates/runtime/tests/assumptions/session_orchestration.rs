@@ -505,7 +505,8 @@ impl DataPlaneSyncPort for StubDataPlane {
                 .unwrap_or("")
                 .to_string();
             out.push(LoroPendingUserTurn {
-                mcp_server_ids: Vec::new(),
+                mcp_server_ids: lody_ports::read_turn_mcp_server_ids(e.get("inputConfig")),
+                agent_config_id: lody_ports::read_turn_agent_config_id(e.get("inputConfig")),
                 turn_id: turn_id.to_string(),
                 user_id: e
                     .get("userId")
@@ -544,6 +545,18 @@ impl DataPlaneSyncPort for StubDataPlane {
             }
             if let Some(v) = fields.get("latestUserMsgId").and_then(Value::as_str) {
                 meta.latest_user_msg_id = Some(v.to_string());
+            }
+            if let Some(v) = fields.get("agentConfigId").and_then(Value::as_str) {
+                meta.agent_config_id = Some(v.to_string());
+            }
+            if let Some(v) = fields.get("cliType").and_then(Value::as_str) {
+                meta.cli_type = v.to_string();
+            }
+            if let Some(v) = fields.get("agentType").and_then(Value::as_str) {
+                meta.agent_type = v.to_string();
+            }
+            if let Some(v) = fields.get("acpSessionId").and_then(Value::as_str) {
+                meta.acp_session_id = Some(v.to_string());
             }
         }
         self.meta_fields_notify.signal();
@@ -953,6 +966,7 @@ async fn both_execution_paths_mount_only_the_current_turns_selected_mcp_servers(
                     prompt: "hello".to_owned(),
                     input_blocks: vec![],
                     mcp_server_ids,
+                    agent_config_id: None,
                     cli_type: None,
                     agent_type: None,
                     mode_id: None,
@@ -1835,6 +1849,898 @@ async fn blocking_steer_runs_off_worker_and_does_not_block_cancel_session() {
         .expect("steer task finishes once unblocked")
         .expect("steer task join");
     assert!(steer_res.is_ok());
+
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn loro_runner_switches_same_provider_agent_configs_and_enforces_encryption() {
+    use lody_engine::LoroEngineHub;
+    use lody_ports::DataPlanePushSink;
+
+    #[derive(Clone)]
+    struct LaunchRecord {
+        acp_session_id: String,
+        command: PathBuf,
+        args: Vec<String>,
+        env: BTreeMap<String, String>,
+        resume_session_id: Option<String>,
+        mcp_names: Vec<String>,
+    }
+
+    #[derive(Default)]
+    struct SwitchAcpState {
+        seq: AtomicUsize,
+        launches: Mutex<Vec<LaunchRecord>>,
+        prompts: Mutex<Vec<(String, String)>>,
+        terminated: Mutex<Vec<String>>,
+        sinks_by_id: Mutex<BTreeMap<String, Arc<dyn AcpEventSink>>>,
+        prompt_notify: WatchSignal,
+    }
+
+    struct SwitchAcpSession {
+        acp_session_id: String,
+        state: Arc<SwitchAcpState>,
+        sink: Arc<dyn AcpEventSink>,
+    }
+
+    impl AcpSessionPort for SwitchAcpSession {
+        fn acp_session_id(&self) -> &str {
+            &self.acp_session_id
+        }
+        fn send_prompt(&self, prompt: &str) -> PortResult<()> {
+            self.state
+                .prompts
+                .lock()
+                .expect("prompts")
+                .push((self.acp_session_id.clone(), prompt.to_string()));
+            self.state.prompt_notify.signal();
+            Ok(())
+        }
+        fn steer(&self, _: &str) -> PortResult<SteerVerdict> {
+            Ok(SteerVerdict::Applied)
+        }
+        fn reply_permission(&self, _: &PermissionDecision) -> PortResult<()> {
+            Ok(())
+        }
+        fn cancel_turn(&self) -> PortResult<()> {
+            self.sink.on_acp_event(AcpInboundEvent::PromptFinished {
+                stop_reason: "cancelled".to_string(),
+            });
+            Ok(())
+        }
+        fn terminate(&self) -> PortResult<()> {
+            self.state
+                .terminated
+                .lock()
+                .expect("terminated")
+                .push(self.acp_session_id.clone());
+            Ok(())
+        }
+    }
+
+    struct SwitchAcpLauncher {
+        state: Arc<SwitchAcpState>,
+    }
+
+    impl AcpLauncherPort for SwitchAcpLauncher {
+        fn max_concurrent_starts(&self) -> usize {
+            4
+        }
+        fn launch_session(
+            &self,
+            spec: &AcpSpawnSpec,
+            sink: Arc<dyn AcpEventSink>,
+        ) -> PortResult<Box<dyn AcpSessionPort>> {
+            let n = self.state.seq.fetch_add(1, Ordering::SeqCst) + 1;
+            let acp_sid = format!("acp-live-{n}");
+            self.state
+                .launches
+                .lock()
+                .expect("launches")
+                .push(LaunchRecord {
+                    acp_session_id: acp_sid.clone(),
+                    command: spec.command.clone(),
+                    args: spec.args.clone(),
+                    env: spec.env.clone(),
+                    resume_session_id: spec.resume_session_id.clone(),
+                    mcp_names: spec.mcp_mounts.iter().map(|m| m.name.clone()).collect(),
+                });
+            self.state
+                .sinks_by_id
+                .lock()
+                .expect("sinks")
+                .insert(acp_sid.clone(), Arc::clone(&sink));
+            Ok(Box::new(SwitchAcpSession {
+                acp_session_id: acp_sid,
+                state: Arc::clone(&self.state),
+                sink,
+            }))
+        }
+    }
+
+    struct ConfigPreservingArtifacts;
+    impl ArtifactRegistryPort for ConfigPreservingArtifacts {
+        fn source(&self) -> &ManagedArtifactSource {
+            &ManagedArtifactSource::Disabled
+        }
+        fn resolve_acp_launch_spec(
+            &self,
+            cfg: &lody_ports::AgentConfigRecord,
+            cwd: &Path,
+            mcp_mounts: Vec<McpServerMount>,
+        ) -> PortResult<AcpSpawnSpec> {
+            let (command, args) = cfg.custom_acp.as_ref().map_or_else(
+                || {
+                    (
+                        PathBuf::from(format!("/bin/{}", cfg.agent_type)),
+                        Vec::new(),
+                    )
+                },
+                |spec| (spec.command.clone(), spec.args.clone()),
+            );
+            Ok(AcpSpawnSpec {
+                adapter_id: format!("{}:{}:{}", cfg.id, cfg.cli_type, cfg.agent_type),
+                command,
+                args,
+                env: cfg.env.clone(),
+                cwd: cwd.to_path_buf(),
+                mcp_mounts,
+                resume_session_id: None,
+            })
+        }
+        fn ensure_installed(&self, _: &str, _: &str) -> PortResult<InstalledArtifact> {
+            Err(PortError::new(PortErrorKind::Unavailable, "stub"))
+        }
+    }
+
+    struct SignalPushSink(Arc<WatchSignal>);
+    impl DataPlanePushSink for SignalPushSink {
+        fn notify_room_updated(&self, _: &str, _: DataPlaneRoom) {
+            self.0.signal();
+        }
+        fn push_session_presence(&self, _: &str, _: &str, _: Option<Value>) {}
+    }
+
+    fn flock_put_entries(
+        hub: &LoroEngineHub,
+        ws: &WorkspaceId,
+        room: &DataPlaneRoom,
+        entries: &[(&[&str], Value)],
+    ) {
+        let mut flock =
+            flock::Flock::create(flock::FormatConfig::v1(), "peer-test").expect("create flock");
+        for (path, val) in entries {
+            let key = path.iter().map(|s| json!(*s)).collect::<Vec<_>>();
+            flock.put(key, val.clone(), None).expect("flock put");
+        }
+        let bundle = serde_json::to_value(flock.export_json(None, None, None)).expect("export");
+        hub.import_room_delta(ws, room, DataPlaneDelta::FlockJson { bundle })
+            .expect("import flock");
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn seed_session_meta(
+        hub: &LoroEngineHub,
+        ws: &WorkspaceId,
+        sid: &str,
+        mid: &str,
+        agent_config_id: Option<&str>,
+        cli_type: &str,
+        agent_type: &str,
+        acp_session_id: Option<&str>,
+        latest_user_msg_id: Option<&str>,
+    ) {
+        let room_id = format!("session-{sid}");
+        let mut rows: Vec<(&[&str], Value)> = Vec::new();
+        let e_key = ["e", room_id.as_str()];
+        let id_key = ["m", room_id.as_str(), "id"];
+        let mid_key = ["m", room_id.as_str(), "machineId"];
+        let uid_key = ["m", room_id.as_str(), "userId"];
+        let cli_key = ["m", room_id.as_str(), "cliType"];
+        let agent_key = ["m", room_id.as_str(), "agentType"];
+        let arch_key = ["m", room_id.as_str(), "isArchived"];
+        let hist_key = ["m", room_id.as_str(), "historyBackend"];
+        let cfg_key = ["m", room_id.as_str(), "agentConfigId"];
+        let acp_key = ["m", room_id.as_str(), "acpSessionId"];
+        let latest_key = ["m", room_id.as_str(), "latestUserMsgId"];
+        rows.push((&e_key, json!(true)));
+        rows.push((&id_key, json!(sid)));
+        rows.push((&mid_key, json!(mid)));
+        rows.push((&uid_key, json!("u_host")));
+        rows.push((&cli_key, json!(cli_type)));
+        rows.push((&agent_key, json!(agent_type)));
+        rows.push((&arch_key, json!(false)));
+        rows.push((&hist_key, json!("roost")));
+        if let Some(cid) = agent_config_id {
+            rows.push((&cfg_key, json!(cid)));
+        }
+        if let Some(acp) = acp_session_id {
+            rows.push((&acp_key, json!(acp)));
+        }
+        if let Some(tid) = latest_user_msg_id {
+            rows.push((&latest_key, json!(tid)));
+        }
+        flock_put_entries(hub, ws, &DataPlaneRoom::Meta, &rows);
+    }
+
+    fn append_roost_user_turn(
+        hub: &LoroEngineHub,
+        ws: &WorkspaceId,
+        sid: &str,
+        turn_id: &str,
+        prompt: &str,
+        agent_config_id: Option<&str>,
+        mcp_server_ids: &[&str],
+    ) {
+        let mut input_cfg = serde_json::Map::new();
+        input_cfg.insert("prompt".to_string(), json!(prompt));
+        if let Some(cid) = agent_config_id {
+            input_cfg.insert("agentConfigId".to_string(), json!(cid));
+        }
+        if !mcp_server_ids.is_empty() {
+            input_cfg.insert("mcpServerIds".to_string(), json!(mcp_server_ids));
+        }
+        hub.roost_upsert_raw_entry(
+            ws,
+            sid,
+            &json!({
+                "id": turn_id,
+                "role": "user",
+                "userId": "u_host",
+                "status": "pending",
+                "timestamp": "2026-01-01T00:00:00.000Z",
+                "items": [{ "type": "text", "text": prompt }],
+                "inputConfig": Value::Object(input_cfg),
+            }),
+        )
+        .expect("upsert roost user turn");
+    }
+
+    async fn wait_for_turn_settled(
+        hub: &LoroEngineHub,
+        push_sig: &WatchSignal,
+        ws: &WorkspaceId,
+        sid: &str,
+        turn_id: &str,
+    ) {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let mut rx = push_sig.subscribe();
+            loop {
+                let meta_bundle = hub
+                    .export_room_delta(ws, &DataPlaneRoom::Meta, None)
+                    .expect("export meta");
+                let idle_and_handled = match meta_bundle.payload {
+                    Some(DataPlaneDelta::FlockJson { bundle }) => {
+                        let room_id = format!("session-{sid}");
+                        let entries = bundle.get("entries").and_then(Value::as_object);
+                        let handled_key =
+                            serde_json::to_string(&["m", &room_id, "lastHandledUserMsgId"])
+                                .unwrap();
+                        let status_key = serde_json::to_string(&["m", &room_id, "status"]).unwrap();
+                        let handled = entries
+                            .and_then(|e| e.get(&handled_key))
+                            .and_then(|v| v.get("d"))
+                            .and_then(Value::as_str);
+                        let status = entries
+                            .and_then(|e| e.get(&status_key))
+                            .and_then(|v| v.get("d"))
+                            .and_then(|s| s.get("type"))
+                            .and_then(Value::as_str);
+                        handled == Some(turn_id) && status == Some("idle")
+                    }
+                    _ => false,
+                };
+                if idle_and_handled {
+                    return;
+                }
+                if rx.changed().await.is_err() {
+                    return;
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for turn to settle");
+    }
+
+    async fn complete_prompt_n(acp_state: &SwitchAcpState, prompt_index: usize, reply_text: &str) {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let mut rx = acp_state.prompt_notify.subscribe();
+            loop {
+                if acp_state.prompts.lock().expect("prompts").len() >= prompt_index {
+                    break;
+                }
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("wait for prompt send");
+
+        let acp_sid = acp_state.prompts.lock().expect("prompts")[prompt_index - 1]
+            .0
+            .clone();
+        let sink = acp_state
+            .sinks_by_id
+            .lock()
+            .expect("sinks")
+            .get(&acp_sid)
+            .cloned()
+            .expect("sink for acp session");
+        sink.on_acp_event(AcpInboundEvent::MessageChunk {
+            text: reply_text.to_string(),
+        });
+        sink.on_acp_event(AcpInboundEvent::PromptFinished {
+            stop_reason: "end_turn".to_string(),
+        });
+    }
+
+    fn assert_no_launch_secrets_in_shared_data(hub: &LoroEngineHub, ws: &WorkspaceId, sid: &str) {
+        let meta_bundle = hub
+            .export_room_delta(ws, &DataPlaneRoom::Meta, None)
+            .expect("export meta");
+        let room_id = format!("session-{sid}");
+        if let Some(DataPlaneDelta::FlockJson { bundle }) = meta_bundle.payload {
+            let entries = bundle.get("entries").and_then(Value::as_object).unwrap();
+            let session_entries: String = entries
+                .iter()
+                .filter(|(k, _)| k.contains(&room_id))
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            for forbidden in [
+                "API_TOKEN",
+                "secret-a",
+                "secret-b",
+                "customAcp",
+                "runtimeOverrides",
+            ] {
+                assert!(
+                    !session_entries.contains(forbidden),
+                    "shared session meta must not leak launch setting '{forbidden}': {session_entries}"
+                );
+            }
+        }
+        let doc_entries = hub.roost_read_raw_entries(ws, sid).unwrap_or_default();
+        let doc_json = serde_json::to_string(&doc_entries).unwrap();
+        for forbidden in [
+            "API_TOKEN",
+            "secret-a",
+            "secret-b",
+            "customAcp",
+            "runtimeOverrides",
+        ] {
+            assert!(
+                !doc_json.contains(forbidden),
+                "shared session doc must not leak launch setting '{forbidden}': {doc_json}"
+            );
+        }
+    }
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let mid = MachineId("m_switch".to_string());
+    let hub = LoroEngineHub::open_dir(temp.path().join("data"), mid.clone()).expect("open hub");
+    let ws_plain = WorkspaceId("ws_switch_plain".to_string());
+    let ws_enc = WorkspaceId("ws_switch_enc".to_string());
+
+    let acp_state = Arc::new(SwitchAcpState::default());
+    let push_sig = Arc::new(WatchSignal::default());
+    let engine = Arc::new(ConfigurableEngine::new(vec![ws_enc.clone()]));
+    let runtime = DaemonRuntime::with_settling_timeout(
+        DaemonDependencies {
+            machine_id: mid.clone(),
+            identity: Arc::new(StaticMachineIdentity(mid.clone())),
+            default_cwd: temp.path().to_path_buf(),
+            shell_command: ("/bin/sh".to_string(), Vec::new()),
+            agent_env_builder: Arc::new(|_| BTreeMap::new()),
+            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
+            storage_lease_mode: StorageLeaseMode::OnlineHost,
+            storage_lease: None,
+            engine,
+            history: Arc::new(MemoryHistory::default()),
+            inbox: Arc::new(RecordingInbox::default()),
+            projects: Arc::new(FixedProjects),
+            schedule_repo: Arc::new(UnavailableScheduleRepo),
+            schedule_ledger: Arc::new(UnavailableScheduleLedger),
+            automation_store: Arc::new(UnavailableAutomationStore),
+            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
+            pr_poller_store: Arc::new(UnavailablePrPollerStore),
+            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
+            diff_store: Arc::new(RecordingDiff::default()),
+            artifacts: Arc::new(ConfigPreservingArtifacts),
+            acp: Arc::new(SwitchAcpLauncher {
+                state: Arc::clone(&acp_state),
+            }),
+            pty: Arc::new(lody_ports::UnavailablePtyPort),
+            worktree: Arc::new(RecordingWorktree::default()),
+            backend: None,
+            clock: Arc::new(SystemClock::new()),
+            ids: Arc::new(SystemIdGenerator::new()),
+        },
+        Duration::from_millis(50),
+    )
+    .with_data_plane(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>)
+    .with_mcp_stdio_mount_builder(Arc::new(|_, _, _, _| {
+        Some(McpServerMount {
+            name: "lody".to_owned(),
+            transport: McpServerTransport::Stdio {
+                command: PathBuf::from("lody"),
+                args: vec![],
+                env: vec![],
+            },
+        })
+    }));
+    runtime.set_data_plane_push_sink(Arc::new(SignalPushSink(Arc::clone(&push_sig))));
+    let caller = VerifiedPrincipal::LocalHost {
+        caller_pid: Some(1),
+        account_id: None,
+    };
+
+    for ws in [&ws_plain, &ws_enc] {
+        let mf_room = DataPlaneRoom::FlockDoc {
+            flock_doc_id: format!("{}:mf:{}", ws.0, mid.0),
+        };
+        flock_put_entries(
+            &hub,
+            ws,
+            &mf_room,
+            &[
+                (
+                    &["agentConfig", "cfg-a"],
+                    json!({
+                        "id": "cfg-a",
+                        "machineId": mid.0,
+                        "name": "Codex A",
+                        "cliType": "builtin",
+                        "agentType": "codex",
+                        "customAcp": { "command": "/opt/acp-a", "args": ["--profile-a"] },
+                        "runtimeOverrides": { "flag": "a" },
+                        "env": { "API_TOKEN": "secret-a" }
+                    }),
+                ),
+                (
+                    &["agentConfig", "cfg-b"],
+                    json!({
+                        "id": "cfg-b",
+                        "machineId": mid.0,
+                        "name": "Codex B",
+                        "cliType": "builtin",
+                        "agentType": "codex",
+                        "customAcp": { "command": "/opt/acp-b", "args": ["--profile-b"] },
+                        "runtimeOverrides": { "flag": "b" },
+                        "env": { "API_TOKEN": "secret-b" }
+                    }),
+                ),
+                (
+                    &["agentConfig", "cfg-claude-1"],
+                    json!({
+                        "id": "cfg-claude-1",
+                        "machineId": mid.0,
+                        "name": "Claude Only",
+                        "cliType": "builtin",
+                        "agentType": "claude",
+                        "env": { "API_TOKEN": "secret-claude" }
+                    }),
+                ),
+            ],
+        );
+        let wf_room = DataPlaneRoom::FlockDoc {
+            flock_doc_id: format!("{}:wf:workspace", ws.0),
+        };
+        flock_put_entries(
+            &hub,
+            ws,
+            &wf_room,
+            &[(
+                &["mcpServer", "mcp-ext"],
+                json!({
+                    "id": "mcp-ext",
+                    "name": "ext",
+                    "transport": { "type": "http", "url": "https://ext.example.test/mcp" }
+                }),
+            )],
+        );
+    }
+
+    // 1. Hot switch A -> B -> B default -> unavailable B -> B warm reuse still intact.
+    let sid_hot = "s_hot_switch";
+    seed_session_meta(
+        &hub,
+        &ws_plain,
+        sid_hot,
+        &mid.0,
+        Some("cfg-a"),
+        "builtin",
+        "codex",
+        Some("acp-prior-a"),
+        Some("t_hot_1"),
+    );
+    append_roost_user_turn(
+        &hub,
+        &ws_plain,
+        sid_hot,
+        "t_hot_1",
+        "turn 1 on A",
+        None,
+        &[],
+    );
+    runtime.notify_data_plane_room_changed(&ws_plain, &DataPlaneRoom::Meta);
+    complete_prompt_n(&acp_state, 1, "reply 1").await;
+    wait_for_turn_settled(&hub, &push_sig, &ws_plain, sid_hot, "t_hot_1").await;
+
+    {
+        let launches = acp_state.launches.lock().expect("launches");
+        assert_eq!(launches.len(), 1);
+        assert_eq!(launches[0].command, Path::new("/opt/acp-a"));
+        assert_eq!(
+            launches[0].env.get("API_TOKEN").map(String::as_str),
+            Some("secret-a")
+        );
+        assert_eq!(
+            launches[0].resume_session_id.as_deref(),
+            Some("acp-prior-a")
+        );
+    }
+
+    // Turn 2: explicit per-turn switch to cfg-b (retires acp-live-1, starts fresh without resume).
+    append_roost_user_turn(
+        &hub,
+        &ws_plain,
+        sid_hot,
+        "t_hot_2",
+        "turn 2 switch to B",
+        Some("cfg-b"),
+        &[],
+    );
+    hub.update_loro_session_meta_fields(
+        &ws_plain,
+        sid_hot,
+        &BTreeMap::from([("latestUserMsgId".to_string(), json!("t_hot_2"))]),
+    )
+    .expect("update latest");
+    runtime.notify_data_plane_room_changed(&ws_plain, &DataPlaneRoom::Meta);
+    complete_prompt_n(&acp_state, 2, "reply 2").await;
+    wait_for_turn_settled(&hub, &push_sig, &ws_plain, sid_hot, "t_hot_2").await;
+
+    {
+        let launches = acp_state.launches.lock().expect("launches");
+        assert_eq!(launches.len(), 2, "hot switch A->B must launch a new ACP");
+        assert_eq!(launches[1].acp_session_id, "acp-live-2");
+        assert_eq!(launches[1].command, Path::new("/opt/acp-b"));
+        assert_eq!(launches[1].args, vec!["--profile-b"]);
+        assert_eq!(
+            launches[1].env.get("API_TOKEN").map(String::as_str),
+            Some("secret-b")
+        );
+        assert_eq!(
+            launches[1].resume_session_id, None,
+            "hot switch A->B must NOT resume A's acpSessionId"
+        );
+        let terminated = acp_state.terminated.lock().expect("terminated");
+        assert!(terminated.iter().any(|id| id == "acp-live-1"));
+    }
+    let meta_after_switch = hub
+        .read_session_meta_entry(&ws_plain, sid_hot)
+        .expect("read meta")
+        .expect("meta exists");
+    assert_eq!(meta_after_switch.agent_config_id.as_deref(), Some("cfg-b"));
+    assert_eq!(
+        meta_after_switch.acp_session_id.as_deref(),
+        Some("acp-live-2")
+    );
+    assert_no_launch_secrets_in_shared_data(&hub, &ws_plain, sid_hot);
+
+    // Turn 3: no agentConfigId -> inherits updated session default cfg-b and reuses acp-live-2.
+    append_roost_user_turn(
+        &hub,
+        &ws_plain,
+        sid_hot,
+        "t_hot_3",
+        "turn 3 default B",
+        None,
+        &[],
+    );
+    hub.update_loro_session_meta_fields(
+        &ws_plain,
+        sid_hot,
+        &BTreeMap::from([("latestUserMsgId".to_string(), json!("t_hot_3"))]),
+    )
+    .expect("update latest");
+    runtime.notify_data_plane_room_changed(&ws_plain, &DataPlaneRoom::Meta);
+    complete_prompt_n(&acp_state, 3, "reply 3").await;
+    wait_for_turn_settled(&hub, &push_sig, &ws_plain, sid_hot, "t_hot_3").await;
+    assert_eq!(acp_state.launches.lock().expect("launches").len(), 2);
+    assert_eq!(
+        acp_state.prompts.lock().expect("prompts")[2].0,
+        "acp-live-2"
+    );
+
+    // Turn 4: explicit unavailable config -> fails without fallback, preserves cfg-b & acp-live-2.
+    append_roost_user_turn(
+        &hub,
+        &ws_plain,
+        sid_hot,
+        "t_hot_missing",
+        "turn 4 missing",
+        Some("cfg-missing"),
+        &[],
+    );
+    hub.update_loro_session_meta_fields(
+        &ws_plain,
+        sid_hot,
+        &BTreeMap::from([("latestUserMsgId".to_string(), json!("t_hot_missing"))]),
+    )
+    .expect("update latest");
+    runtime.notify_data_plane_room_changed(&ws_plain, &DataPlaneRoom::Meta);
+    wait_for_turn_settled(&hub, &push_sig, &ws_plain, sid_hot, "t_hot_missing").await;
+    assert_eq!(acp_state.launches.lock().expect("launches").len(), 2);
+    assert_eq!(acp_state.prompts.lock().expect("prompts").len(), 3);
+    let meta_after_missing = hub
+        .read_session_meta_entry(&ws_plain, sid_hot)
+        .expect("read meta")
+        .expect("meta exists");
+    assert_eq!(meta_after_missing.agent_config_id.as_deref(), Some("cfg-b"));
+    assert_eq!(
+        meta_after_missing.acp_session_id.as_deref(),
+        Some("acp-live-2")
+    );
+
+    // Turn 5: subsequent turn without agentConfigId still reuses acp-live-2.
+    append_roost_user_turn(
+        &hub,
+        &ws_plain,
+        sid_hot,
+        "t_hot_5",
+        "turn 5 still B",
+        None,
+        &[],
+    );
+    hub.update_loro_session_meta_fields(
+        &ws_plain,
+        sid_hot,
+        &BTreeMap::from([("latestUserMsgId".to_string(), json!("t_hot_5"))]),
+    )
+    .expect("update latest");
+    runtime.notify_data_plane_room_changed(&ws_plain, &DataPlaneRoom::Meta);
+    complete_prompt_n(&acp_state, 4, "reply 5").await;
+    wait_for_turn_settled(&hub, &push_sig, &ws_plain, sid_hot, "t_hot_5").await;
+    assert_eq!(acp_state.launches.lock().expect("launches").len(), 2);
+    assert_eq!(
+        acp_state.prompts.lock().expect("prompts")[3].0,
+        "acp-live-2"
+    );
+
+    // 2. Cold start switch A -> B via dispatch_session_turn (no warm ACP, must not resume A).
+    let sid_cold = "s_cold_switch";
+    seed_session_meta(
+        &hub,
+        &ws_plain,
+        sid_cold,
+        &mid.0,
+        Some("cfg-a"),
+        "builtin",
+        "codex",
+        Some("acp-cold-a"),
+        Some("t_cold_1"),
+    );
+    let disp = runtime
+        .dispatch_session_turn(
+            &caller,
+            &ws_plain,
+            &SessionId(sid_cold.to_string()),
+            LoroPendingUserTurn {
+                turn_id: "t_cold_1".to_string(),
+                user_id: Some("u_host".to_string()),
+                prompt: "cold switch to B".to_string(),
+                input_blocks: Vec::new(),
+                mcp_server_ids: Vec::new(),
+                agent_config_id: Some("cfg-b".to_string()),
+                cli_type: None,
+                agent_type: None,
+                mode_id: None,
+                model_id: None,
+                config_option_values: BTreeMap::new(),
+                status: "pending".to_string(),
+            },
+        )
+        .expect("dispatch cold switch");
+    assert_eq!(disp, "accepted");
+    complete_prompt_n(&acp_state, 5, "cold reply").await;
+    wait_for_turn_settled(&hub, &push_sig, &ws_plain, sid_cold, "t_cold_1").await;
+    {
+        let launches = acp_state.launches.lock().expect("launches");
+        assert_eq!(launches.len(), 3);
+        assert_eq!(launches[2].command, Path::new("/opt/acp-b"));
+        assert_eq!(
+            launches[2].env.get("API_TOKEN").map(String::as_str),
+            Some("secret-b")
+        );
+        assert_eq!(
+            launches[2].resume_session_id, None,
+            "cold switch A->B must NOT resume A's acpSessionId"
+        );
+    }
+    let cold_meta = hub
+        .read_session_meta_entry(&ws_plain, sid_cold)
+        .expect("cold meta")
+        .expect("exists");
+    assert_eq!(cold_meta.agent_config_id.as_deref(), Some("cfg-b"));
+    assert_eq!(cold_meta.acp_session_id.as_deref(), Some("acp-live-3"));
+
+    // 3. Cold start unavailable B fails before launch and preserves cfg-a meta.
+    let sid_cold_missing = "s_cold_missing";
+    seed_session_meta(
+        &hub,
+        &ws_plain,
+        sid_cold_missing,
+        &mid.0,
+        Some("cfg-a"),
+        "builtin",
+        "codex",
+        Some("acp-cold-a"),
+        Some("t_cold_missing"),
+    );
+    append_roost_user_turn(
+        &hub,
+        &ws_plain,
+        sid_cold_missing,
+        "t_cold_missing",
+        "cold missing B",
+        Some("cfg-deleted"),
+        &[],
+    );
+    runtime.notify_data_plane_room_changed(&ws_plain, &DataPlaneRoom::Meta);
+    wait_for_turn_settled(
+        &hub,
+        &push_sig,
+        &ws_plain,
+        sid_cold_missing,
+        "t_cold_missing",
+    )
+    .await;
+    assert_eq!(acp_state.launches.lock().expect("launches").len(), 3);
+    let cold_missing_meta = hub
+        .read_session_meta_entry(&ws_plain, sid_cold_missing)
+        .expect("cold missing meta")
+        .expect("exists");
+    assert_eq!(cold_missing_meta.agent_config_id.as_deref(), Some("cfg-a"));
+    assert_eq!(
+        cold_missing_meta.acp_session_id.as_deref(),
+        Some("acp-cold-a")
+    );
+
+    // 4. No-ID legacy compatibility: resolves single matching config & resumes, conflicts on >1.
+    let sid_legacy = "s_legacy_noid";
+    seed_session_meta(
+        &hub,
+        &ws_plain,
+        sid_legacy,
+        &mid.0,
+        None,
+        "builtin",
+        "claude",
+        Some("acp-legacy-1"),
+        Some("t_leg_1"),
+    );
+    append_roost_user_turn(
+        &hub,
+        &ws_plain,
+        sid_legacy,
+        "t_leg_1",
+        "legacy turn",
+        None,
+        &[],
+    );
+    runtime.notify_data_plane_room_changed(&ws_plain, &DataPlaneRoom::Meta);
+    complete_prompt_n(&acp_state, 6, "legacy reply").await;
+    wait_for_turn_settled(&hub, &push_sig, &ws_plain, sid_legacy, "t_leg_1").await;
+    {
+        let launches = acp_state.launches.lock().expect("launches");
+        assert_eq!(launches.len(), 4);
+        assert_eq!(
+            launches[3].env.get("API_TOKEN").map(String::as_str),
+            Some("secret-claude")
+        );
+        assert_eq!(
+            launches[3].resume_session_id.as_deref(),
+            Some("acp-legacy-1")
+        );
+    }
+    let leg_meta = hub
+        .read_session_meta_entry(&ws_plain, sid_legacy)
+        .expect("leg meta")
+        .expect("exists");
+    assert_eq!(leg_meta.agent_config_id, None);
+
+    // Adding a second builtin/claude config makes a no-ID turn ambiguous and must fail without launching.
+    flock_put_entries(
+        &hub,
+        &ws_plain,
+        &DataPlaneRoom::FlockDoc {
+            flock_doc_id: format!("{}:mf:{}", ws_plain.0, mid.0),
+        },
+        &[(
+            &["agentConfig", "cfg-claude-2"],
+            json!({
+                "id": "cfg-claude-2",
+                "machineId": mid.0,
+                "name": "Claude Two",
+                "cliType": "builtin",
+                "agentType": "claude",
+                "env": { "API_TOKEN": "secret-claude-2" }
+            }),
+        )],
+    );
+    append_roost_user_turn(
+        &hub,
+        &ws_plain,
+        sid_legacy,
+        "t_leg_ambig",
+        "ambiguous legacy turn",
+        None,
+        &[],
+    );
+    hub.update_loro_session_meta_fields(
+        &ws_plain,
+        sid_legacy,
+        &BTreeMap::from([("latestUserMsgId".to_string(), json!("t_leg_ambig"))]),
+    )
+    .expect("update latest leg");
+    runtime.notify_data_plane_room_changed(&ws_plain, &DataPlaneRoom::Meta);
+    wait_for_turn_settled(&hub, &push_sig, &ws_plain, sid_legacy, "t_leg_ambig").await;
+    assert_eq!(acp_state.launches.lock().expect("launches").len(), 4);
+
+    // 5. Encrypted workspace: A -> B switch retires A, starts B fresh, skips unverified MCP, and never leaks secrets.
+    let sid_enc = "s_enc_switch";
+    seed_session_meta(
+        &hub,
+        &ws_enc,
+        sid_enc,
+        &mid.0,
+        Some("cfg-a"),
+        "builtin",
+        "codex",
+        Some("acp-enc-a"),
+        Some("t_enc_1"),
+    );
+    append_roost_user_turn(&hub, &ws_enc, sid_enc, "t_enc_1", "enc 1", None, &[]);
+    runtime.notify_data_plane_room_changed(&ws_enc, &DataPlaneRoom::Meta);
+    complete_prompt_n(&acp_state, 7, "enc reply 1").await;
+    wait_for_turn_settled(&hub, &push_sig, &ws_enc, sid_enc, "t_enc_1").await;
+
+    append_roost_user_turn(
+        &hub,
+        &ws_enc,
+        sid_enc,
+        "t_enc_2",
+        "enc 2 switch B",
+        Some("cfg-b"),
+        &["mcp-ext"],
+    );
+    hub.update_loro_session_meta_fields(
+        &ws_enc,
+        sid_enc,
+        &BTreeMap::from([("latestUserMsgId".to_string(), json!("t_enc_2"))]),
+    )
+    .expect("update latest enc");
+    runtime.notify_data_plane_room_changed(&ws_enc, &DataPlaneRoom::Meta);
+    complete_prompt_n(&acp_state, 8, "enc reply 2").await;
+    wait_for_turn_settled(&hub, &push_sig, &ws_enc, sid_enc, "t_enc_2").await;
+    {
+        let launches = acp_state.launches.lock().expect("launches");
+        assert_eq!(launches.len(), 6);
+        assert_eq!(launches[5].command, Path::new("/opt/acp-b"));
+        assert_eq!(
+            launches[5].env.get("API_TOKEN").map(String::as_str),
+            Some("secret-b")
+        );
+        assert_eq!(launches[5].resume_session_id, None);
+        assert_eq!(launches[5].mcp_names, vec!["lody"]);
+        let terminated = acp_state.terminated.lock().expect("terminated");
+        assert!(terminated.iter().any(|id| id == "acp-live-5"));
+    }
+    assert_no_launch_secrets_in_shared_data(&hub, &ws_enc, sid_enc);
 
     runtime.shutdown().await;
 }

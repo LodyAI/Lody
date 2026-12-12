@@ -311,6 +311,35 @@ impl LoroHistorySink {
             res.log_warn_if_err("loro_history_sink.update_meta");
         }
     }
+
+    pub(crate) async fn set_meta_status_with_agent_identity(
+        &self,
+        status: Value,
+        presence: Option<Value>,
+        acp_session_id: Option<&str>,
+        last_running_seen_ms: Option<u64>,
+        switched_cfg: Option<&AgentConfigRecord>,
+    ) {
+        let mut meta = BTreeMap::new();
+        meta.insert("status".to_string(), status);
+        if let Some(acp_sid) = acp_session_id {
+            meta.insert("acpSessionId".to_string(), json!(acp_sid));
+        }
+        if let Some(seen) = last_running_seen_ms {
+            meta.insert("lastRunningSeen".to_string(), json!(seen));
+        }
+        if presence.is_some() {
+            meta.insert("awaitingUserSince".to_string(), Value::Null);
+        }
+        if let Some(cfg) = switched_cfg {
+            meta.insert("agentConfigId".to_string(), json!(cfg.id));
+            meta.insert("cliType".to_string(), json!(cfg.cli_type));
+            meta.insert("agentType".to_string(), json!(cfg.agent_type));
+        }
+        self.update_meta(meta).await;
+        self.push_presence(presence);
+        self.notify_meta_room();
+    }
 }
 
 #[async_trait]
@@ -596,20 +625,14 @@ impl SessionHistorySink for LoroHistorySink {
         acp_session_id: Option<&str>,
         last_running_seen_ms: Option<u64>,
     ) {
-        let mut meta = BTreeMap::new();
-        meta.insert("status".to_string(), status);
-        if let Some(acp_sid) = acp_session_id {
-            meta.insert("acpSessionId".to_string(), json!(acp_sid));
-        }
-        if let Some(seen) = last_running_seen_ms {
-            meta.insert("lastRunningSeen".to_string(), json!(seen));
-        }
-        if presence.is_some() {
-            meta.insert("awaitingUserSince".to_string(), Value::Null);
-        }
-        self.update_meta(meta).await;
-        self.push_presence(presence);
-        self.notify_meta_room();
+        self.set_meta_status_with_agent_identity(
+            status,
+            presence,
+            acp_session_id,
+            last_running_seen_ms,
+            None,
+        )
+        .await;
     }
 
     async fn set_idle_meta_and_presence(&self, ended_ms: u64, publish_last_message_at: bool) {
@@ -1406,6 +1429,47 @@ pub(crate) async fn reconcile_loro_session_startup_processing(
     }
 }
 
+fn non_empty_trimmed(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|s| !s.is_empty())
+}
+
+pub(crate) fn resolve_explicit_turn_agent_config_id(
+    turn: &LoroPendingUserTurn,
+    meta: &LoroMetaSessionInfo,
+) -> Option<String> {
+    non_empty_trimmed(turn.agent_config_id.as_deref())
+        .or_else(|| non_empty_trimmed(meta.agent_config_id.as_deref()))
+        .map(ToOwned::to_owned)
+}
+
+pub(crate) fn is_switching_agent_config(
+    meta: &LoroMetaSessionInfo,
+    turn: &LoroPendingUserTurn,
+    cfg: &AgentConfigRecord,
+) -> bool {
+    if cfg.cli_type != meta.cli_type || cfg.agent_type != meta.agent_type {
+        return true;
+    }
+    let turn_id = non_empty_trimmed(turn.agent_config_id.as_deref());
+    let meta_id = non_empty_trimmed(meta.agent_config_id.as_deref());
+    match (meta_id, turn_id) {
+        (Some(m), Some(t)) => m != t,
+        (None, Some(_)) => true,
+        (Some(m), None) => m != cfg.id,
+        (None, None) => false,
+    }
+}
+
+pub(crate) fn build_loro_adapter_fingerprint(cfg: &AgentConfigRecord, cwd: &Path) -> String {
+    json!([
+        &cfg.id,
+        &cfg.cli_type,
+        &cfg.agent_type,
+        cwd.to_string_lossy()
+    ])
+    .to_string()
+}
+
 pub(crate) async fn resolve_loro_turn_config(
     data_plane: &Arc<dyn DataPlaneSyncPort>,
     machine_id: &str,
@@ -1413,17 +1477,13 @@ pub(crate) async fn resolve_loro_turn_config(
     meta: &LoroMetaSessionInfo,
     turn: &LoroPendingUserTurn,
 ) -> PortResult<AgentConfigRecord> {
-    let requested_cli_type = turn
-        .cli_type
-        .as_deref()
+    let requested_cli_type = non_empty_trimmed(turn.cli_type.as_deref())
         .unwrap_or(&meta.cli_type)
         .to_string();
-    let requested_agent_type = turn
-        .agent_type
-        .as_deref()
+    let requested_agent_type = non_empty_trimmed(turn.agent_type.as_deref())
         .unwrap_or(&meta.agent_type)
         .to_string();
-    let explicit_config_id = meta.agent_config_id.clone();
+    let explicit_config_id = resolve_explicit_turn_agent_config_id(turn, meta);
     let machine_id = machine_id.to_string();
     let dp = Arc::clone(data_plane);
     let ws = workspace_id.clone();
@@ -1653,11 +1713,27 @@ pub(crate) async fn execute_native_completion_sink(
     }
 }
 
+pub(crate) async fn publish_running_presence_for_slot(
+    sink: &LoroHistorySink,
+    clock: &Arc<dyn ClockPort>,
+    slot: &Arc<Mutex<crate::kernel_action_exec::SessionSlot>>,
+    reason: PresencePublishReason,
+    switched_cfg: Option<&AgentConfigRecord>,
+) {
+    let acp_sid = slot
+        .lock()
+        .warm
+        .as_ref()
+        .map(|w| w.port.acp_session_id().to_string());
+    publish_running_presence_sink(sink, clock, acp_sid.as_deref(), reason, switched_cfg).await;
+}
+
 pub(crate) async fn publish_running_presence_sink(
     sink: &LoroHistorySink,
     clock: &Arc<dyn ClockPort>,
     acp_sid: Option<&str>,
     reason: PresencePublishReason,
+    switched_cfg: Option<&AgentConfigRecord>,
 ) {
     let now_ms = clock.now_epoch_ms().as_u64();
     let status = match reason {
@@ -1667,8 +1743,14 @@ pub(crate) async fn publish_running_presence_sink(
         | PresencePublishReason::LateStreamActivity
         | PresencePublishReason::NativeWorkRunning => json!({ "type": "running" }),
     };
-    sink.set_meta_status(status.clone(), Some(status), acp_sid, Some(now_ms))
-        .await;
+    sink.set_meta_status_with_agent_identity(
+        status.clone(),
+        Some(status),
+        acp_sid,
+        Some(now_ms),
+        switched_cfg,
+    )
+    .await;
 }
 
 pub(crate) async fn apply_turn_config_options(
