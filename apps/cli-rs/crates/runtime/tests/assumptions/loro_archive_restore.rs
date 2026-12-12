@@ -1243,8 +1243,8 @@ async fn compound_child_archive_parent_worktree_lease_restore_permission_and_sta
     });
     wait_until_loro_handled(&hub, &ws, &parent_sid.0, "t_p2", &push_sink).await;
 
-    // Remove `.env` so git worktree stays completely clean, then archive parent and verify OWN worktree release.
-    std::fs::remove_file(expected_wt.join(".env")).unwrap();
+    // Archive parent directly with gitignored `.env` still present; TS parity preserves worktree,
+    // ignored files, and branch across archive/restore rather than deleting immediately.
     let parent_term_wait = acp_state.terminate_notify.subscribe_next();
     set_loro_session_archived(&hub, &ws, &parent_sid.0, true);
     runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
@@ -1253,8 +1253,20 @@ async fn compound_child_archive_parent_worktree_lease_restore_permission_and_sta
         .expect("parent agent terminated on archive");
     wait_until_live_state(&runtime, &caller, &ws, &parent_sid, "unknown", &push_sink).await;
     assert!(
-        !expected_wt.exists(),
-        "archiving parent itself must release its own clean worktree"
+        expected_wt.is_dir(),
+        "archiving parent must preserve its worktree directory"
+    );
+    assert_eq!(
+        std::fs::read_to_string(expected_wt.join(".env")).expect(".env preserved on archive"),
+        "TOKEN=fixture_only\n"
+    );
+    assert!(
+        run_git_cmd(
+            &repo_root,
+            &["branch", "--list", &format!("session/{}", parent_sid.0)]
+        )
+        .contains(&parent_sid.0),
+        "archiving parent must preserve its session branch"
     );
 
     // 3. Restore parent, seed legacy Flock commands + stale cancelRequest for t_p1, run Turn 3 with permission (#4289) + stale D04 cancel.
@@ -1404,17 +1416,13 @@ async fn compound_child_archive_parent_worktree_lease_restore_permission_and_sta
 
     let cwds = acp_state.launch_cwds.lock().expect("launch_cwds").clone();
     assert_eq!(cwds.len(), 3);
+    let expected_wt_canon = std::fs::canonicalize(&expected_wt).unwrap();
+    assert_eq!(std::fs::canonicalize(&cwds[0]).unwrap(), expected_wt_canon);
+    assert_eq!(std::fs::canonicalize(&cwds[1]).unwrap(), expected_wt_canon);
+    assert_eq!(std::fs::canonicalize(&cwds[2]).unwrap(), expected_wt_canon);
     assert_eq!(
-        std::fs::canonicalize(&cwds[0]).unwrap(),
-        std::fs::canonicalize(&expected_wt).unwrap()
-    );
-    assert_eq!(
-        std::fs::canonicalize(&cwds[1]).unwrap(),
-        std::fs::canonicalize(&expected_wt).unwrap()
-    );
-    assert_eq!(
-        std::fs::canonicalize(&cwds[2]).unwrap(),
-        std::fs::canonicalize(&expected_wt).unwrap()
+        std::fs::read_to_string(expected_wt.join(".env")).expect(".env survives restore"),
+        "TOKEN=fixture_only\n"
     );
 
     runtime.shutdown().await;

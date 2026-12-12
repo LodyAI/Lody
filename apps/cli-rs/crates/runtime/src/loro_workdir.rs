@@ -7,7 +7,7 @@ use crate::session_history_sink::{
 use lody_ports::{
     AgentConfigRecord, ClockPort, DataPlaneSyncPort, ErrorCode, LocalProjectId,
     LoroMetaSessionInfo, LoroPendingUserTurn, PortError, PortResult, SessionId, WorkspaceId,
-    WorktreeLease, WorktreePort,
+    WorktreeLease,
 };
 use lody_telemetry::ResultObserveExt as _;
 use parking_lot::Mutex;
@@ -525,10 +525,14 @@ pub(crate) async fn prepare_loro_session_workdir_for_start(
         }
     }
 
-    let lease_to_release = {
+    let archived_during_prepare = {
         let mut guard = slot.lock();
         if guard.state.is_archived() {
-            resolved.worktree_lease
+            // Preserve the existing/created worktree across archive rather than deleting it;
+            // drop any returned lease without calling `release_worktree`.
+            drop(resolved.worktree_lease);
+            guard.resolved_workdir = None;
+            true
         } else {
             if let Some(lease) = resolved.worktree_lease
                 && meta.parent_session_id.is_none()
@@ -537,34 +541,13 @@ pub(crate) async fn prepare_loro_session_workdir_for_start(
                 guard.worktree_lease = Some(lease);
             }
             guard.resolved_workdir = Some(resolved.cwd.clone());
-            None
+            false
         }
     };
-    if lease_to_release.is_some() {
-        release_loro_worktree_lease(&deps.worktree, &meta.session_id, lease_to_release).await;
+    if archived_during_prepare {
         return None;
     }
     Some(resolved.cwd)
-}
-
-pub(crate) async fn release_loro_worktree_lease(
-    worktree: &Arc<dyn WorktreePort>,
-    session_id: &str,
-    lease_opt: Option<WorktreeLease>,
-) {
-    let Some(lease) = lease_opt else {
-        return;
-    };
-    if lease.session_id.0 != session_id {
-        return;
-    }
-    let wt = Arc::clone(worktree);
-    match tokio::task::spawn_blocking(move || wt.release_worktree(&lease)).await {
-        Ok(res) => res.log_warn_if_err("loro.release_worktree"),
-        Err(err) => {
-            lody_telemetry::tracing::warn!(error = %err, "release loro worktree task failed");
-        }
-    }
 }
 
 pub(crate) struct PreparedLoroTurnStart {
