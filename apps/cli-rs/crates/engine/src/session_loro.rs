@@ -9,6 +9,7 @@ use lody_ports::{
 use loro::awareness::EphemeralStore;
 use loro::{ExportMode, LoroDoc, LoroList, LoroMap, LoroText, LoroValue, ValueOrContainer};
 use loro_repo_engine::{ClientRequest, RepoError, RoomKey, RoomKind, RoostWriteOp, RpcResult};
+use loro_repo_types::RoostQuery;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -486,37 +487,90 @@ pub(crate) struct RoostStoredEntry {
     pub(crate) entry: Value,
 }
 
-pub(crate) fn roost_read_stored_entries(
+const ROOST_READ_PAGE_LIMIT: usize = 256;
+
+fn roost_read_query(
     hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,
-    session_id: &str,
-) -> PortResult<Vec<RoostStoredEntry>> {
-    let room = RoomKey::new(RoomKind::RoostStream, format!("session-{session_id}"));
-    let raw = match hub.engine().execute(ClientRequest::RoostReadTurns {
+    room: &RoomKey,
+    query: RoostQuery,
+) -> PortResult<Option<Value>> {
+    match hub.engine().execute(ClientRequest::RoostRead {
         namespace: workspace_id.0.clone(),
-        room,
-        limit: 4096,
+        room: room.clone(),
+        query,
     }) {
-        Ok(RpcResult::RoostTurns { turns, .. }) => wire_to_value(&turns)?,
-        Ok(_) => return Ok(Vec::new()),
-        Err(RepoError::RoomNotFound(_)) => return Ok(Vec::new()),
-        Err(err) => return Err(map_v2_err(err)),
+        Ok(RpcResult::DocSnapshot { value, .. }) => {
+            let val = wire_to_value(&value)?;
+            Ok(Some(val.get("data").cloned().unwrap_or(val)))
+        }
+        Ok(_) => Ok(None),
+        Err(RepoError::RoomNotFound(_)) => Ok(None),
+        Err(err) => Err(map_v2_err(err)),
+    }
+}
+
+fn roost_read_turn_batch(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    room: &RoomKey,
+    turn_ids: &[String],
+    out: &mut Vec<RoostStoredEntry>,
+) -> PortResult<()> {
+    if turn_ids.is_empty() {
+        return Ok(());
+    }
+    let snapshot = match roost_read_query(
+        hub,
+        workspace_id,
+        room,
+        RoostQuery::Turns {
+            turn_ids: turn_ids.to_vec(),
+        },
+    ) {
+        Ok(Some(v)) => v,
+        Ok(None) => return Ok(()),
+        Err(err) if turn_ids.len() > 1 && err.kind == PortErrorKind::InvalidInput => {
+            let mid = turn_ids.len() / 2;
+            roost_read_turn_batch(hub, workspace_id, room, &turn_ids[..mid], out)?;
+            roost_read_turn_batch(hub, workspace_id, room, &turn_ids[mid..], out)?;
+            return Ok(());
+        }
+        Err(err) => return Err(err),
     };
-    let Some(items) = raw.as_array() else {
-        return Ok(Vec::new());
+    let Some(items) = snapshot.get("turns").and_then(Value::as_array) else {
+        return Ok(());
     };
-    let mut stored = Vec::with_capacity(items.len());
     for item in items {
-        let roost_turn_id = item
+        let Some(turn) = item.get("turn").filter(|t| t.is_object()) else {
+            continue;
+        };
+        let roost_turn_id = turn
             .get("turn_id")
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
-        let next_seq = item.get("next_seq").and_then(Value::as_u64).unwrap_or(1);
-        let sealed = item.get("sealed").and_then(Value::as_bool).unwrap_or(false);
-        if let Some(content) = item.get("content") {
+        let next_seq = turn
+            .get("next_seq")
+            .and_then(|v| {
+                v.as_u64()
+                    .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+            })
+            .unwrap_or(1);
+        let sealed = turn.get("sealed").and_then(Value::as_bool).unwrap_or(false);
+        let parsed_content;
+        let content = if let Some(raw_json) = turn.get("content_json").and_then(Value::as_str) {
+            let Ok(val) = serde_json::from_str::<Value>(raw_json) else {
+                continue;
+            };
+            parsed_content = val;
+            Some(&parsed_content)
+        } else {
+            turn.get("content")
+        };
+        if let Some(content) = content {
             if let Some(raw_entry) = content.get("rawEntry") {
-                stored.push(RoostStoredEntry {
+                out.push(RoostStoredEntry {
                     roost_turn_id,
                     next_seq,
                     sealed,
@@ -525,7 +579,7 @@ pub(crate) fn roost_read_stored_entries(
             } else if (content.get("id").is_some() && content.get("role").is_some())
                 || content.get("lodyTurnId").is_some()
             {
-                stored.push(RoostStoredEntry {
+                out.push(RoostStoredEntry {
                     roost_turn_id,
                     next_seq,
                     sealed,
@@ -533,6 +587,70 @@ pub(crate) fn roost_read_stored_entries(
                 });
             }
         }
+    }
+    Ok(())
+}
+
+pub(crate) fn roost_read_stored_entries(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    session_id: &str,
+) -> PortResult<Vec<RoostStoredEntry>> {
+    let room = RoomKey::new(RoomKind::RoostStream, format!("session-{session_id}"));
+    let mut before: Option<String> = None;
+    let mut turn_ids: Vec<String> = Vec::new();
+    loop {
+        let Some(snapshot) = roost_read_query(
+            hub,
+            workspace_id,
+            &room,
+            RoostQuery::Headers {
+                before: before.clone(),
+                after: None,
+                limit: ROOST_READ_PAGE_LIMIT,
+            },
+        )?
+        else {
+            return Ok(Vec::new());
+        };
+        let Some(headers) = snapshot.get("headers").and_then(Value::as_array) else {
+            break;
+        };
+        if headers.is_empty() {
+            break;
+        }
+        let mut last_id: Option<String> = None;
+        for item in headers {
+            if let Some(id) = item
+                .get("header")
+                .and_then(|h| h.get("turn_id"))
+                .or_else(|| item.get("turn_id"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                let id_owned = id.to_string();
+                last_id = Some(id_owned.clone());
+                turn_ids.push(id_owned);
+            }
+        }
+        if headers.len() < ROOST_READ_PAGE_LIMIT {
+            break;
+        }
+        match last_id {
+            Some(next_before) if before.as_deref() != Some(next_before.as_str()) => {
+                before = Some(next_before);
+            }
+            _ => break,
+        }
+    }
+    if turn_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    turn_ids.reverse();
+
+    let mut stored = Vec::with_capacity(turn_ids.len());
+    for chunk in turn_ids.chunks(ROOST_READ_PAGE_LIMIT) {
+        roost_read_turn_batch(hub, workspace_id, &room, chunk, &mut stored)?;
     }
     Ok(stored)
 }
@@ -1798,5 +1916,77 @@ pub(crate) fn encode_session_presence(
             let bytes = store.encode(&key);
             Ok(Some(STANDARD.encode(bytes)))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lody_ports::MachineId;
+
+    #[test]
+    fn roost_pagination_reads_over_4100_entries_and_upserts_via_edit_turn() {
+        let hub = LoroEngineHub::in_memory(MachineId("m_roost_page".to_string()));
+        let ws = WorkspaceId("ws_roost_page".to_string());
+        let sid = "s_roost_page";
+        let total = 4_105usize;
+
+        for i in 0..total {
+            roost_append_raw_entry(
+                &hub,
+                &ws,
+                sid,
+                &json!({
+                    "id": format!("turn-{i:04}"),
+                    "role": "user",
+                    "seq": i,
+                }),
+            )
+            .expect("append roost entry");
+        }
+
+        let stored = roost_read_stored_entries(&hub, &ws, sid).expect("read all roost entries");
+        assert_eq!(
+            stored.len(),
+            total,
+            "roost_read_stored_entries must paginate beyond 4096 without truncation"
+        );
+        let target_idx = 4_100usize;
+        let target_before = stored
+            .iter()
+            .find(|s| s.entry.get("id").and_then(Value::as_str) == Some("turn-4100"))
+            .expect("4100th entry must be present");
+        let original_turn_id = target_before.roost_turn_id.clone();
+        let original_next_seq = target_before.next_seq;
+
+        let updated = roost_upsert_raw_entry_with_seal(
+            &hub,
+            &ws,
+            sid,
+            &json!({
+                "id": "turn-4100",
+                "role": "user",
+                "seq": target_idx,
+                "edited": true,
+            }),
+            false,
+        )
+        .expect("upsert 4100th entry");
+
+        assert_eq!(
+            updated.roost_turn_id, original_turn_id,
+            "upsert of entry beyond 4096 must take RoostEditTurn path, not create a duplicate turn"
+        );
+        assert!(updated.next_seq > original_next_seq);
+
+        let after = roost_read_stored_entries(&hub, &ws, sid).expect("re-read all entries");
+        assert_eq!(after.len(), total, "upsert must not create duplicate entry");
+        let matching: Vec<_> = after
+            .iter()
+            .filter(|s| s.entry.get("id").and_then(Value::as_str) == Some("turn-4100"))
+            .collect();
+        assert_eq!(matching.len(), 1);
+        assert_eq!(matching[0].entry.get("edited"), Some(&json!(true)));
+        assert_eq!(matching[0].roost_turn_id, original_turn_id);
     }
 }

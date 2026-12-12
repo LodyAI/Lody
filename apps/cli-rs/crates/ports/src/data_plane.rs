@@ -746,6 +746,24 @@ pub trait DataPlaneSyncPort: Send + Sync {
         Ok(have_version.map(str::to_string))
     }
 
+    fn flock_get_value(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _room: &DataPlaneRoom,
+        _key: &[&str],
+    ) -> PortResult<Option<Value>> {
+        Ok(None)
+    }
+
+    fn flock_put_batch(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _room: &DataPlaneRoom,
+        _entries: &[(&[&str], &Value)],
+    ) -> PortResult<()> {
+        Ok(())
+    }
+
     fn register_local_machine(
         &self,
         _workspace_id: &WorkspaceId,

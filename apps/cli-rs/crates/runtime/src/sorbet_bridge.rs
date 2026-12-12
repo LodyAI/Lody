@@ -1,5 +1,4 @@
 use crate::workspace::FleetWorkspaceTable;
-use flock::{ExportBundle, Flock};
 use lody_agent::{
     SorbetControlCommand, SorbetControlPort, SorbetControlResult, SorbetCustomProviderEdit,
     SorbetCustomProviderInput, SorbetHostSettingsUpdate, SorbetStoreMirror, StoreMirrorSink,
@@ -8,8 +7,8 @@ use lody_core::{
     RPC_SECRET_V2_INFO, RpcSecretEnvelopeV2, e2ee::build_rpc_secret_v2_aad, open_xwing_sealed_box,
 };
 use lody_ports::{
-    ClockPort, DataPlaneDelta, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort, MachineId,
-    PortError, PortErrorKind, PortResult, WorkspaceId,
+    ClockPort, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort, MachineId, PortError,
+    PortErrorKind, PortResult, WorkspaceId,
 };
 use lody_telemetry::ResultObserveExt as _;
 use parking_lot::{Mutex, RwLock};
@@ -285,22 +284,6 @@ impl DaemonStoreMirrorSink {
         let room = DataPlaneRoom::FlockDoc {
             flock_doc_id: flock_doc_id.clone(),
         };
-        let exported = dp.export_room_delta(workspace_id, &room, None)?;
-        let mut flock = Flock::create_v2_native(self.machine_id.0.clone())
-            .map_err(|err| PortError::new(PortErrorKind::Internal, err.to_string()))?;
-        if let Some(DataPlaneDelta::FlockJson { bundle }) = exported.payload {
-            let parsed: ExportBundle = serde_json::from_value(bundle).map_err(|err| {
-                PortError::new(
-                    PortErrorKind::Internal,
-                    format!("invalid machine flock bundle: {err}"),
-                )
-            })?;
-            if !parsed.entries.is_empty() {
-                flock
-                    .import_json(parsed)
-                    .map_err(|err| PortError::new(PortErrorKind::Internal, err.to_string()))?;
-            }
-        }
 
         let creds_row = json!({
             "v": 1,
@@ -324,30 +307,24 @@ impl DaemonStoreMirrorSink {
             ("models", models_row),
         ];
 
-        let mut changed = false;
-        let now_i64 = i64::try_from(now_ms).unwrap_or(i64::MAX);
+        let mut pending_puts: Vec<([&str; 2], Value)> = Vec::new();
         for (family, row_val) in rows {
             assert_json_has_no_secret_fields(&row_val)?;
-            let key = vec![json!("sorbetStore"), json!(family)];
-            let prev = flock.get(key.clone());
+            let key = ["sorbetStore", family];
+            let prev = dp.flock_get_value(workspace_id, &room, &key)?;
             if existing_row_matches_without_stamp(prev.as_ref(), &row_val, now_ms) {
                 continue;
             }
-            flock
-                .put(key, row_val, Some(now_i64))
-                .map_err(|err| PortError::new(PortErrorKind::Internal, err.to_string()))?;
-            changed = true;
+            pending_puts.push((key, row_val));
         }
 
+        let changed = !pending_puts.is_empty();
         if changed {
-            let bundle = flock.export_json(None, None, None);
-            let bundle_val = serde_json::to_value(&bundle)
-                .map_err(|err| PortError::new(PortErrorKind::Internal, err.to_string()))?;
-            let _ver = dp.import_room_delta(
-                workspace_id,
-                &room,
-                DataPlaneDelta::FlockJson { bundle: bundle_val },
-            )?;
+            let batch_refs: Vec<(&[&str], &Value)> = pending_puts
+                .iter()
+                .map(|(key, val)| (key.as_slice(), val))
+                .collect();
+            dp.flock_put_batch(workspace_id, &room, &batch_refs)?;
             if let Some(sink) = self.push_sink.read().as_ref().map(Arc::clone) {
                 sink.notify_room_updated(&workspace_id.0, room);
             }
@@ -872,6 +849,170 @@ mod tests {
         assert_eq!(
             received_secrets[0].get("apiKey").map(String::as_str),
             Some("sk-synthetic-sorbet-secret-77")
+        );
+    }
+
+    type RecordedBatch = Vec<(Vec<String>, Value)>;
+
+    #[derive(Default)]
+    struct RecordingMachineFlockDataPlane {
+        entries: Mutex<BTreeMap<Vec<String>, Value>>,
+        export_calls: Mutex<usize>,
+        import_calls: Mutex<usize>,
+        get_calls: Mutex<Vec<Vec<String>>>,
+        batch_calls: Mutex<Vec<RecordedBatch>>,
+    }
+
+    impl DataPlaneSyncPort for RecordingMachineFlockDataPlane {
+        fn export_room_delta(
+            &self,
+            _workspace_id: &WorkspaceId,
+            _room: &DataPlaneRoom,
+            _have_version: Option<&str>,
+        ) -> PortResult<lody_ports::DataPlaneSyncResult> {
+            *self.export_calls.lock() += 1;
+            panic!("sync_workspace_mirror must not export entire machine flock room");
+        }
+
+        fn import_room_delta(
+            &self,
+            _workspace_id: &WorkspaceId,
+            _room: &DataPlaneRoom,
+            _payload: lody_ports::DataPlaneDelta,
+        ) -> PortResult<Option<String>> {
+            *self.import_calls.lock() += 1;
+            panic!("sync_workspace_mirror must not import entire machine flock bundle");
+        }
+
+        fn flock_get_value(
+            &self,
+            _workspace_id: &WorkspaceId,
+            _room: &DataPlaneRoom,
+            key: &[&str],
+        ) -> PortResult<Option<Value>> {
+            let owned: Vec<String> = key.iter().map(|s| (*s).to_string()).collect();
+            self.get_calls.lock().push(owned.clone());
+            Ok(self.entries.lock().get(&owned).cloned())
+        }
+
+        fn flock_put_batch(
+            &self,
+            _workspace_id: &WorkspaceId,
+            _room: &DataPlaneRoom,
+            entries: &[(&[&str], &Value)],
+        ) -> PortResult<()> {
+            let mut batch_log = Vec::with_capacity(entries.len());
+            let mut store = self.entries.lock();
+            for (key, val) in entries {
+                let owned: Vec<String> = key.iter().map(|s| (*s).to_string()).collect();
+                batch_log.push((owned.clone(), (*val).clone()));
+                store.insert(owned, (*val).clone());
+            }
+            self.batch_calls.lock().push(batch_log);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn sync_workspace_mirror_writes_only_three_sorbet_keys_without_full_room_roundtrip() {
+        use lody_agent::{
+            SorbetAvailableModel, SorbetCredentialSummary, SorbetCustomProvider,
+            SorbetCustomProviderProtocol,
+        };
+        use lody_ports::VirtualClock;
+
+        let ws = WorkspaceId("ws-mirror-3key".to_string());
+        let machine = MachineId("m-mirror-3key".to_string());
+        let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+        let dp = Arc::new(RecordingMachineFlockDataPlane::default());
+        dp.entries.lock().insert(
+            vec!["localProject".to_string(), "proj-1".to_string()],
+            json!({"id": "proj-1", "rootPath": "/tmp/keep-me"}),
+        );
+
+        let sink = DaemonStoreMirrorSink::new(
+            machine,
+            clock.clone(),
+            Arc::new(RwLock::new(FleetWorkspaceTable::default())),
+            Arc::new(RwLock::new(Some(dp.clone() as Arc<dyn DataPlaneSyncPort>))),
+            Arc::new(RwLock::new(None)),
+        );
+
+        let mirror1 = SorbetStoreMirror {
+            credentials: vec![SorbetCredentialSummary {
+                provider_id: "anthropic".to_string(),
+                credential_type: "oauth".to_string(),
+            }],
+            providers: vec![SorbetCustomProvider {
+                id: "p1".to_string(),
+                name: "P1".to_string(),
+                protocol: SorbetCustomProviderProtocol::AnthropicMessages,
+                base_url: "http://127.0.0.1:4000".to_string(),
+                models: Vec::new(),
+            }],
+            models: vec![SorbetAvailableModel {
+                selector: "p1/m1".to_string(),
+                provider_id: "p1".to_string(),
+                model_id: "m1".to_string(),
+                display_name: "M1".to_string(),
+            }],
+        };
+
+        assert!(
+            sink.sync_workspace_mirror(&ws, &mirror1)
+                .expect("first sync")
+        );
+        assert_eq!(*dp.export_calls.lock(), 0);
+        assert_eq!(*dp.import_calls.lock(), 0);
+        assert_eq!(dp.get_calls.lock().len(), 3);
+        {
+            let batches = dp.batch_calls.lock();
+            assert_eq!(batches.len(), 1);
+            let written_keys: Vec<&[String]> =
+                batches[0].iter().map(|(k, _)| k.as_slice()).collect();
+            assert_eq!(
+                written_keys,
+                vec![
+                    vec!["sorbetStore".to_string(), "credentials".to_string()],
+                    vec!["sorbetStore".to_string(), "providers".to_string()],
+                    vec!["sorbetStore".to_string(), "models".to_string()],
+                ]
+            );
+        }
+        assert_eq!(
+            dp.entries
+                .lock()
+                .get(&vec!["localProject".to_string(), "proj-1".to_string()]),
+            Some(&json!({"id": "proj-1", "rootPath": "/tmp/keep-me"}))
+        );
+
+        // Changing only models within the renewal window updates only the 1 changed key.
+        clock.advance_ms(1_000);
+        let mirror2 = SorbetStoreMirror {
+            models: vec![SorbetAvailableModel {
+                selector: "p1/m2".to_string(),
+                provider_id: "p1".to_string(),
+                model_id: "m2".to_string(),
+                display_name: "M2".to_string(),
+            }],
+            ..mirror1
+        };
+        assert!(
+            sink.sync_workspace_mirror(&ws, &mirror2)
+                .expect("second sync")
+        );
+        let batches = dp.batch_calls.lock();
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[1].len(), 1);
+        assert_eq!(
+            batches[1][0].0,
+            vec!["sorbetStore".to_string(), "models".to_string()]
+        );
+        assert_eq!(
+            dp.entries
+                .lock()
+                .get(&vec!["localProject".to_string(), "proj-1".to_string()]),
+            Some(&json!({"id": "proj-1", "rootPath": "/tmp/keep-me"}))
         );
     }
 }
