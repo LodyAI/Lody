@@ -3596,7 +3596,7 @@
   "sessions.systemNotices.agentWarning.stopRequestFailed": "Ошибка запроса на остановку",
   "sessions.systemNotices.agentWarning.stopRequestFailedGuidance": "Агент не смог обработать запрос на остановку. Lody продолжит попытки завершить задачу.",
   "sessions.systemNotices.agentWarning.stopTimedOut": "Остановка заняла слишком много времени",
-  "sessions.systemNotices.agentWarning.stopTimedOutGuidance": "Задача ещё не остановлена. Lody пытается завершить её принудительно.",
+  "sessions.systemNotices.agentWarning.stopTimedOutGuidance": "Если время ожидания остановки истекло, Lody пытается принудительно завершить задачу. Если после возобновления сессия снова зависает, проверьте, какие действия уже выполнены, и продолжите в новой сессии.",
   "sessions.systemNotices.agentWarning.stopTerminationFailed": "Не удалось остановить задачу",
   "sessions.systemNotices.agentWarning.stopTerminationFailedGuidance": "Задача всё ещё может выполняться. Попробуйте перезапустить фоновый сервис Lody на этой машине.",
   "sessions.systemNotices.agentWarning.nativeWorkInterrupted": "Фоновая работа была прервана",

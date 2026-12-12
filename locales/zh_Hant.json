@@ -3828,7 +3828,7 @@
   "sessions.systemNotices.agentWarning.stopRequestFailed": "停止請求失敗",
   "sessions.systemNotices.agentWarning.stopRequestFailedGuidance": "Agent 無法處理停止請求，Lody 將繼續嘗試結束此任務。",
   "sessions.systemNotices.agentWarning.stopTimedOut": "停止作業耗時過久",
-  "sessions.systemNotices.agentWarning.stopTimedOutGuidance": "任務尚未停止，Lody 正在嘗試強制結束。",
+  "sessions.systemNotices.agentWarning.stopTimedOutGuidance": "停止逾時後，Lody 會嘗試強制結束任務。若恢復工作階段後仍反覆卡住，請先確認哪些操作已執行，再建立新的工作階段繼續。",
   "sessions.systemNotices.agentWarning.stopTerminationFailed": "無法停止此任務",
   "sessions.systemNotices.agentWarning.stopTerminationFailedGuidance": "任務可能仍在執行中。請嘗試重新啟動這台機器上的 Lody 背景服務。",
   "sessions.systemNotices.agentWarning.nativeWorkInterrupted": "背景作業已中斷",

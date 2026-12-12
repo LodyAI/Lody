@@ -5938,7 +5938,7 @@ function agentWarningCopy(
         label: t('sessions.systemNotices.agentWarning.stopTimedOut', 'Stopping took too long'),
         guidance: t(
           'sessions.systemNotices.agentWarning.stopTimedOutGuidance',
-          'The task has not stopped yet. Lody is trying to force it to end.'
+          'When Stop times out, Lody tries to force the task to end. If the session keeps getting stuck after you resume it, check what already ran and continue in a new session.'
         ),
       };
     case 'sessionTerminationFailed':
