@@ -1035,10 +1035,16 @@ rl.on("line", (line) => {
                             .push(serde_json::from_str::<serde_json::Value>(payload).unwrap());
                     }
                 }
-                AcpInboundEvent::PermissionRequest { request_id, .. } => {
+                AcpInboundEvent::PermissionOptions {
+                    request_id,
+                    options,
+                    ..
+                } => {
                     assert_eq!(request_id, "perm-1");
+                    assert_eq!(options[0]["optionId"], "allow-once");
                     got_perm = true;
                 }
+                AcpInboundEvent::PermissionRequest { .. } => panic!("prompt lost its options"),
                 _ => {}
             }
         }
@@ -1336,19 +1342,23 @@ fn scripted_acp_behave_adversarial_matrix_without_sleeps() {
             .expect("launch cancel-with-pending-permission");
         session.send_prompt("run").expect("send prompt");
 
-        // Block on channel until PermissionRequest arrives (zero sleeps).
+        // Cancel as soon as the permission is visible, without awaiting another event.
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut got_perm = false;
         while Instant::now() < deadline {
-            if let Ok(AcpInboundEvent::PermissionRequest { request_id, .. }) =
-                rx.recv_timeout(Duration::from_millis(200))
+            if let Ok(AcpInboundEvent::PermissionOptions {
+                request_id,
+                options,
+                ..
+            }) = rx.recv_timeout(Duration::from_millis(200))
             {
                 assert_eq!(request_id, "perm-cancel-1");
+                assert_eq!(options[0]["optionId"], "allow-once");
                 got_perm = true;
                 break;
             }
         }
-        assert!(got_perm, "did not observe pending PermissionRequest");
+        assert!(got_perm, "did not observe pending permission options");
 
         // Cancel without answering permission -> I3 auto-replies cancelled and unblocks agent.
         session.cancel_turn().expect("cancel_turn");
