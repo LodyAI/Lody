@@ -121,6 +121,40 @@ test(
   }
 );
 test(
+  'an encrypted pairing command installs without sign-in and reaches only the installed pairing step',
+  { skip: process.platform === 'win32' },
+  () => {
+    const f = fixture();
+    const invocation = () =>
+      fs.readFileSync(path.join(f.root, 'invocation')).toString().split('\0').slice(0, -1);
+    try {
+      const offer = 'eyJ2ZXJzaW9uIjoyfQ_synthetic-offer';
+      const paired = f.run(['--e2ee-offer', offer, '--replace']);
+      assert.equal(paired.status, 0, paired.stderr);
+      assert.deepEqual(invocation(), ['daemon', 'install', '--e2ee-offer', offer, '--replace']);
+      assert.equal(fs.readFileSync(path.join(f.root, 'requests'), 'utf8').includes(offer), false);
+      fs.rmSync(path.join(f.root, 'requests'));
+      fs.rmSync(path.join(f.root, 'invocation'));
+      for (const [args, message] of [
+        [['--e2ee-offer', offer, '--auth', 'synthetic'], /--auth/],
+        [['--e2ee-offer', offer, '--no-start'], /--no-start/],
+        [['--e2ee-offer', "offer'$(touch never-evaluate)"], /Invalid encrypted pairing command/],
+        [['--e2ee-offer', 'a'.repeat(32769)], /Invalid encrypted pairing command/],
+        [['--e2ee-offer', ''], /Missing encrypted pairing command/],
+      ]) {
+        const refused = f.run(args);
+        assert.notEqual(refused.status, 0);
+        assert.match(refused.stderr, message);
+      }
+      // Nothing is downloaded or run for a refused command.
+      assert.equal(fs.existsSync(path.join(f.root, 'requests')), false);
+      assert.equal(fs.existsSync(path.join(f.root, 'invocation')), false);
+    } finally {
+      fs.rmSync(f.root, { recursive: true, force: true });
+    }
+  }
+);
+test(
   'archive/raw checksum failures and foreign metadata never execute an installer or replace existing installation',
   { skip: process.platform === 'win32' },
   () => {

@@ -41,12 +41,17 @@ export const daemonInstallCommand = new Command('install')
   .option('--autostart', 'Register this fixed entry for the next login or boot')
   .option('--replace', 'Stop a running Lody (daemon, desktop app or terminal) without asking')
   .option('--no-modify-path', 'Install the lody command without changing PATH or shell profiles')
+  .option(
+    '--e2ee-offer <payload>',
+    'Pair this machine with an encrypted workspace using the command from Lody, then run it in the background'
+  )
   .action(async (options: InstallOptions & { modifyPath?: boolean }) => {
     try {
-      await installManagedDaemon({
+      const code = await installManagedDaemon({
         ...options,
         noModifyPath: options.modifyPath === false,
       });
+      if (code !== 0) process.exitCode = code;
     } catch (error) {
       if (!(error instanceof InstallActionRequiredError)) throw error;
       console.error(error.message);
@@ -60,6 +65,8 @@ type InstallOptions = {
   autostart?: boolean;
   replace?: boolean;
   noModifyPath?: boolean;
+  /** The encoded remote-machine offer; it holds the claim secret, so it is never persisted. */
+  e2eeOffer?: string;
 };
 
 /** Owner interaction and process control; replaceable in tests. */
@@ -147,9 +154,13 @@ async function releaseExistingHost(
   const { name, howToStop } = describeHost(host);
   const running = `${name} is running (PID ${host.pid}).`;
   const manual = `To stop it yourself, ${howToStop}, then rerun the installer.`;
+  const afterwards =
+    options.e2eeOffer === undefined
+      ? ''
+      : ' Afterwards Lody on this machine serves only the encrypted workspace being paired.';
   const agreed =
     options.replace ||
-    (ports.interactive && (await ports.confirm(`${running} Stop it and continue?`)));
+    (ports.interactive && (await ports.confirm(`${running}${afterwards} Stop it and continue?`)));
   if (!agreed)
     throw new InstallActionRequiredError(
       ports.interactive
@@ -178,10 +189,32 @@ async function releaseExistingHost(
     );
 }
 
+/** Refuses an unusable command before anything is stopped or installed. */
+async function checkE2eeOffer(options: InstallOptions & { e2eeOffer: string }): Promise<void> {
+  if (getCliPlatformKind() !== 'cloud')
+    throw new Error('--e2ee-offer is unavailable in the local product');
+  if (options.auth !== undefined || options.start || options.autostart)
+    throw new InstallActionRequiredError(
+      '--e2ee-offer pairs, starts and registers this machine itself; it cannot be combined with --auth, --start or --autostart.'
+    );
+  const [{ decodeRemoteMachineOffer }, { formatMachinePairingError }] = await Promise.all([
+    import('@/lib/e2ee/remote-pairing'),
+    import('./machine-pair'),
+  ]);
+  const offer = await decodeRemoteMachineOffer(options.e2eeOffer).catch(() => null);
+  if (!offer)
+    throw new InstallActionRequiredError(formatMachinePairingError('e2ee_pairing_invalid_command'));
+  if (offer.expiresAt <= Date.now())
+    throw new InstallActionRequiredError(
+      formatMachinePairingError('e2ee_pairing_expired_create_new_command')
+    );
+}
+
+/** Returns the exit code; only encrypted pairing can end non-zero without throwing. */
 export async function installManagedDaemon(
   options: InstallOptions,
   ports: InstallHostPorts = defaultHostPorts
-): Promise<void> {
+): Promise<number> {
   const context = getSeaContext();
   if (!context)
     throw new Error('Run the downloaded SEA installer; npm keeps its JavaScript entry.');
@@ -189,9 +222,12 @@ export async function installManagedDaemon(
     throw new Error('--auth is unavailable in the local product');
   if (options.auth !== undefined && !options.auth.trim())
     throw new Error('Missing --auth credential');
+  const e2eeOffer = options.e2eeOffer;
+  if (e2eeOffer !== undefined) await checkE2eeOffer({ ...options, e2eeOffer });
   let pairedService: ReturnType<typeof readDaemonServiceMode> = null;
   try {
-    if (options.auth === undefined) pairedService = readDaemonServiceMode();
+    if (options.auth === undefined && e2eeOffer === undefined)
+      pairedService = readDaemonServiceMode();
   } catch (error) {
     throw new InstallActionRequiredError(error instanceof Error ? error.message : String(error));
   }
@@ -222,6 +258,11 @@ export async function installManagedDaemon(
       }
     } catch (error) {
       console.warn(`Could not install the lody command shim or update PATH: ${String(error)}`);
+    }
+    if (e2eeOffer !== undefined) {
+      // Pairing records the workspace, registers autostart and starts the managed daemon.
+      const { pairMachineWithOffer } = await import('./machine-pair');
+      return pairMachineWithOffer(e2eeOffer);
     }
     if (options.auth || (options.start && !pairedService && getCliPlatformKind() === 'cloud')) {
       const logger = getLogger('daemon-install');
@@ -260,6 +301,7 @@ export async function installManagedDaemon(
         'Use the installed absolute executable with daemon-runner in your user service; preserve LODY_DATA_DIR.'
       );
   }
+  return 0;
 }
 
 export const daemonUpdateStatusCommand = new Command('update-status')

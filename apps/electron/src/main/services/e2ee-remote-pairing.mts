@@ -73,7 +73,7 @@ export function makeDesktopRemotePairing(input: Parameters<typeof makeDesktopLoc
         pairingSessionId: context.pairingSessionId,
         deploymentUrl: args.deploymentUrl,
         ingressUrl: args.ingressUrl,
-        expiresAt: now + 10 * 60_000,
+        expiresAt: now + 30 * 60_000,
         token: randomBytes(32).toString('hex')
       },
       input.ledgerSigner
