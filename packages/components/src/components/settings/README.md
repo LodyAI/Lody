@@ -89,6 +89,14 @@ remain visible when a capability is missing; display labels never replace stored
 execution values. Multi-machine rows compare raw summaries before displaying a
 shared label, so equal model names do not hide different model IDs.
 
+## Refreshing provider models
+
+The Provider menu requests the model list and each model's options. A sign-in
+request or an explicitly empty model selector is a failed refresh, even when
+the machine answered. A provider without a model selector can still succeed.
+When reporting a failure, show the age of the previous list only for a matching
+machine, configuration and runtime with readable model options.
+
 ## Built-in runtime status
 
 The Provider list shows the launchable version by the name and the download

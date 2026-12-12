@@ -4007,6 +4007,8 @@
   "settings.agent.provider.binaryRequired": "Téléchargement requis",
   "settings.agent.provider.binaryVerifying": "Vérification",
   "settings.agent.provider.refreshFailed": "Échec de l'actualisation de {{agent}}",
+  "settings.agent.provider.refreshSignIn": "Connectez-vous à ce fournisseur sur la machine sélectionnée, puis actualisez la liste.",
+  "settings.agent.provider.previousModelList": "La liste de modèles précédente a été récupérée {{ago}}.",
   "settings.agent.provider.refreshSuccess": "{{name}} actualisé",
   "settings.agent.provider.emptyModelCatalog": "Le fournisseur a répondu mais n'a signalé aucun modèle utilisable — réessayez le test",
   "settings.agent.provider.title": "Fournisseur d'agent",

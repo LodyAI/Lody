@@ -4007,6 +4007,8 @@
   "settings.agent.provider.binaryRequired": "Требуется загрузка",
   "settings.agent.provider.binaryVerifying": "Верификация",
   "settings.agent.provider.refreshFailed": "Не удалось обновить {{agent}}",
+  "settings.agent.provider.refreshSignIn": "Войдите в аккаунт провайдера на выбранном компьютере и обновите список ещё раз.",
+  "settings.agent.provider.previousModelList": "Предыдущий список моделей получен {{ago}}.",
   "settings.agent.provider.refreshSuccess": "Обновлено: {{name}}",
   "settings.agent.provider.emptyModelCatalog": "Провайдер ответил, но не сообщил ни одной доступной модели — попробуйте проверить ещё раз",
   "settings.agent.provider.title": "Провайдер агента",

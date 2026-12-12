@@ -6,6 +6,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { createStore, Provider } from 'jotai';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type {
+  AcpCapabilityCacheEntry,
   AgentConfigId,
   AgentConfigMeta,
   ClientToServer,
@@ -23,6 +24,8 @@ import {
   type AcpModelOptionsRefreshProgress,
 } from '../src/hooks/use-refresh-machine-acp-capabilities';
 import { initI18n } from '../src/i18n';
+import { Toast } from '@lody/ui';
+import { toastManager } from '../src/lib/toast';
 
 const machineId = 'machine-test' as MachineId;
 const machine: MachineViewMeta = {
@@ -100,7 +103,7 @@ describe('ProviderRow reauthentication', () => {
             config={config}
             machine={{ ...quotaMachine }}
             onEdit={() => {}}
-            onRefresh={() => {}}
+            onRefresh={async () => ({ success: true })}
           />
         );
       });
@@ -195,7 +198,89 @@ describe('ProviderRow model option refresh', () => {
   afterEach(() => {
     act(() => root.unmount());
     container.remove();
+    vi.useRealTimers();
   });
+
+  async function refreshModels() {
+    const trigger = container.querySelector<HTMLButtonElement>('button[aria-label^="Manage"]');
+    await act(async () => {
+      trigger?.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
+      trigger?.click();
+    });
+    const item = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((node) =>
+      node.textContent?.includes('Refresh models and modes')
+    );
+    await act(async () => item?.click());
+  }
+
+  it.each([
+    ['sign-in', 'Sign in to this provider on the selected machine'],
+    ['empty', 'no usable models'],
+    ['timeout', 'Previous model list fetched 8m ago.'],
+    ['no cache', 'Refresh timed out, please try again'],
+  ] as const)(
+    'explains the %s result instead of confirming a new model list',
+    async (failure, reason) => {
+      vi.setSystemTime(new Date('2026-09-01T16:00:00Z'));
+      const config = makeConfig({ cliType: 'builtin', agentType: 'codex' });
+      const cached: AcpCapabilityCacheEntry = {
+        cliType: 'builtin',
+        agentType: 'codex',
+        modes: [],
+        models: [],
+        configOptions: [
+          {
+            id: 'model',
+            name: 'Model',
+            type: 'select',
+            category: 'model',
+            currentValue: 'prior',
+            options: [{ value: 'prior', name: 'Prior' }],
+          },
+        ],
+        fetchedAt: Date.now() - 8 * 60_000,
+      };
+      await act(async () => {
+        root.render(
+          <>
+            <ProviderRow
+              config={config}
+              machine={
+                failure === 'no cache'
+                  ? machine
+                  : { ...machine, acpCapabilities: { [config.id]: cached } }
+              }
+              onEdit={vi.fn()}
+              onRefresh={async () => {
+                if (failure === 'timeout' || failure === 'no cache')
+                  throw new Error('Refresh timed out, please try again');
+                if (failure === 'sign-in') return { success: false, authRequired: true };
+                return {
+                  success: true,
+                  capability: {
+                    ...cached,
+                    configOptions: cached.configOptions?.map((option) => ({
+                      ...option,
+                      options: [],
+                    })),
+                  },
+                };
+              }}
+            />
+            <Toast.Provider manager={toastManager} timeout={0} />
+          </>
+        );
+      });
+      await refreshModels();
+      expect(document.body.textContent).not.toContain('Refreshed codex');
+      expect(document.body.textContent).toContain('Failed to refresh codex');
+      expect(document.body.textContent).toContain(reason);
+      if (failure === 'timeout')
+        expect(document.body.textContent).toContain('Refresh timed out, please try again');
+      if (failure === 'no cache')
+        expect(document.body.textContent).not.toContain('Previous model list');
+    }
+  );
 
   it('names each model while the refresh reads its options, then clears', async () => {
     let reportProgress!: (progress: {
@@ -207,30 +292,25 @@ describe('ProviderRow model option refresh', () => {
     let finish!: () => void;
     const onRefresh = vi.fn(
       (_config: AgentConfigMeta, options?: { onModelOptionsProgress?: typeof reportProgress }) =>
-        new Promise<void>((resolve) => {
+        new Promise<{ success: boolean }>((resolve) => {
           reportProgress = (progress) => options?.onModelOptionsProgress?.(progress);
-          finish = resolve;
+          finish = () => resolve({ success: true });
         })
     );
     await act(async () => {
       root.render(
-        <ProviderRow
-          config={makeConfig({ cliType: 'builtin', agentType: 'dimcode' })}
-          machine={machine}
-          onEdit={vi.fn()}
-          onRefresh={onRefresh}
-        />
+        <>
+          <ProviderRow
+            config={makeConfig({ cliType: 'builtin', agentType: 'dimcode' })}
+            machine={machine}
+            onEdit={vi.fn()}
+            onRefresh={onRefresh}
+          />
+          <Toast.Provider manager={toastManager} timeout={0} />
+        </>
       );
     });
-    const trigger = container.querySelector<HTMLButtonElement>('button[aria-label^="Manage"]');
-    await act(async () => {
-      trigger?.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
-      trigger?.click();
-    });
-    const item = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((node) =>
-      node.textContent?.includes('Refresh models and modes')
-    );
-    await act(async () => item?.click());
+    await refreshModels();
 
     await act(async () =>
       reportProgress({
@@ -246,6 +326,7 @@ describe('ProviderRow model option refresh', () => {
 
     await act(async () => finish());
     expect(statusText()).not.toContain('Reading options');
+    expect(document.body.textContent).toContain('Refreshed dimcode');
   });
 
   it('omits readModelOptions by default and opts in only when explicitly requested', async () => {

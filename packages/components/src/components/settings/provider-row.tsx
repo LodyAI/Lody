@@ -9,6 +9,8 @@ import { Spinner } from '@lody/ui/spinner';
 import {
   getBuiltinAgentByAgentType,
   getManagedBuiltinRuntimeByAgentType,
+  getReadableAcpCapabilityCacheEntryForRuntimeOverrides,
+  hasEmptyModelSelectOption,
   resolveAgentAccountKind,
   isManagedAccountProfileAgentType,
   REGISTRY_ACP_AGENTS,
@@ -16,6 +18,7 @@ import {
   type AgentConfigMeta,
   type BuiltinAgentType,
   type MachineAcpBinaryProgressMessage,
+  type MachineAcpCapabilitiesRefreshResponse,
   type MachineViewMeta,
 } from '@lody/shared';
 import { toast } from '@/lib/toast';
@@ -46,7 +49,9 @@ import {
 export type ProviderRefreshHandler = (
   config: AgentConfigMeta,
   options?: { onModelOptionsProgress?: (progress: AcpModelOptionsRefreshProgress) => void }
-) => Promise<void>;
+) => Promise<
+  Pick<MachineAcpCapabilitiesRefreshResponse, 'success' | 'authRequired' | 'error' | 'capability'>
+>;
 
 const WIDE = '@container (min-width: 540px)';
 const NARROW = '@container (width < 540px)';
@@ -310,16 +315,61 @@ export function ProviderRow({
     if (!onRefresh) return;
     try {
       setRefreshing(true);
-      await onRefresh(config, { onModelOptionsProgress: setModelProgress });
+      const result = await onRefresh(config, { onModelOptionsProgress: setModelProgress });
+      if (result.authRequired) {
+        throw new Error(
+          t(
+            'settings.agent.provider.refreshSignIn',
+            'Sign in to this provider on the selected machine, then refresh again.'
+          )
+        );
+      }
+      if (!result.success) {
+        throw new Error(result.error || t('agents.acpCapabilities.refreshError', 'Refresh failed'));
+      }
+      if (hasEmptyModelSelectOption(result.capability?.configOptions)) {
+        throw new Error(
+          t(
+            'settings.agent.provider.emptyModelCatalog',
+            'The provider returned no usable models. Try again.'
+          )
+        );
+      }
       toast.success(
         t('settings.agent.provider.refreshSuccess', 'Refreshed {{name}}', { name: config.name })
       );
     } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      const cached = getReadableAcpCapabilityCacheEntryForRuntimeOverrides(
+        machine?.acpCapabilities?.[config.id],
+        config.runtimeOverrides
+      );
+      const previous =
+        machine?.id === config.machineId &&
+        cached?.cliType === cliType &&
+        cached.agentType === agentType &&
+        cached.fetchedAt > 0 &&
+        Number.isFinite(cached.fetchedAt) &&
+        selector.modelOptions.length > 0
+          ? t('settings.agent.provider.previousModelList', 'Previous model list fetched {{ago}}.', {
+              ago: formatLocalizedRelativeTime(cached.fetchedAt, t),
+            })
+          : null;
       toast.error(
         t('settings.agent.provider.refreshFailed', 'Failed to refresh {{agent}}', {
           agent: config.name,
         }),
-        { description: error instanceof Error ? error.message : String(error) }
+        {
+          description: previous ? (
+            <>
+              {reason}
+              <br />
+              {previous}
+            </>
+          ) : (
+            reason
+          ),
+        }
       );
     } finally {
       setRefreshing(false);
