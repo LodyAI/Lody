@@ -1,0 +1,1702 @@
+mod legacy_json;
+mod manifest;
+mod zip;
+
+use chrono::DateTime;
+use lody_ports::{
+    BUNDLE_META_ROOM_ID, ClockPort, DataPlaneSyncPort, PortError, PortErrorKind, PortResult,
+    WorkspaceBundleApplyRoomRequest, WorkspaceBundleAttachmentRef, WorkspaceBundleExportSummary,
+    WorkspaceBundleGap, WorkspaceBundleImportCounts, WorkspaceBundleImportOutcome,
+    WorkspaceBundleImportPlanRequest, WorkspaceBundleImportRoomInput, WorkspaceBundlePort,
+    WorkspaceBundleRoomModel, WorkspaceId, WorkspaceSecurityMode, bundle_codec_traits,
+    bundle_room_matches_id,
+};
+use manifest::{BundleSource, BundleWriter, OpenBundle, sha256_hex};
+use parking_lot::RwLock;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeSet;
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use uuid::Uuid;
+
+const DEFAULT_ACTOR_USER_ID: &str = "local-oss";
+const MAX_BLOB_FILE_BYTES: u64 = 512 * 1024 * 1024;
+const SESSION_FILE_REF_PREFIX: &str = "session-file:";
+
+pub(crate) struct LocalWorkspaceBundleService {
+    machine_id: String,
+    clock: Arc<dyn ClockPort>,
+    data_plane: RwLock<Option<Arc<dyn DataPlaneSyncPort>>>,
+    data_dir: RwLock<Option<PathBuf>>,
+}
+
+impl LocalWorkspaceBundleService {
+    pub(crate) fn new(machine_id: String, clock: Arc<dyn ClockPort>) -> Self {
+        Self {
+            machine_id,
+            clock,
+            data_plane: RwLock::new(None),
+            data_dir: RwLock::new(None),
+        }
+    }
+
+    pub(crate) fn attach_data_plane(&self, data_plane: Arc<dyn DataPlaneSyncPort>) {
+        *self.data_plane.write() = Some(data_plane);
+    }
+
+    pub(crate) fn set_data_dir(&self, data_dir: PathBuf) {
+        *self.data_dir.write() = Some(data_dir);
+    }
+
+    fn require_dp(&self) -> PortResult<Arc<dyn DataPlaneSyncPort>> {
+        self.data_plane.read().clone().ok_or_else(|| {
+            PortError::new(
+                PortErrorKind::Unavailable,
+                "local data plane is not attached to runtime",
+            )
+        })
+    }
+
+    fn current_iso_timestamp(&self) -> String {
+        let ms = i64::try_from(self.clock.now_epoch_ms().as_u64()).unwrap_or(i64::MAX);
+        DateTime::from_timestamp_millis(ms)
+            .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+            .unwrap_or_else(|| "1970-01-01T00:00:00.000Z".to_string())
+    }
+}
+
+fn effective_actor_user_id(actor_user_id: &str) -> &str {
+    let trimmed = actor_user_id.trim();
+    if trimmed.is_empty() {
+        DEFAULT_ACTOR_USER_ID
+    } else {
+        trimmed
+    }
+}
+
+fn is_safe_blob_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 200
+        && value != "."
+        && value != ".."
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn read_local_session_blob(
+    data_dir: &Path,
+    workspace_id: &str,
+    storage_session_id: &str,
+    file_id: &str,
+) -> Option<Vec<u8>> {
+    let candidates = [
+        data_dir
+            .join("session-files")
+            .join(workspace_id)
+            .join(storage_session_id)
+            .join(file_id),
+        data_dir
+            .join("session-files")
+            .join(storage_session_id)
+            .join("files")
+            .join(file_id),
+    ];
+    for candidate in candidates {
+        let Ok(meta) = fs::metadata(&candidate) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > MAX_BLOB_FILE_BYTES {
+            continue;
+        }
+        if let Ok(bytes) = fs::read(&candidate) {
+            return Some(bytes);
+        }
+    }
+    None
+}
+
+fn export_session_blobs(
+    data_dir: Option<&Path>,
+    workspace_id: &str,
+    room_id: &str,
+    attachments: &[WorkspaceBundleAttachmentRef],
+    writer: &mut BundleWriter,
+) -> PortResult<()> {
+    let mut images = 0usize;
+    for item in attachments {
+        match item {
+            WorkspaceBundleAttachmentRef::Image => {
+                images += 1;
+            }
+            WorkspaceBundleAttachmentRef::File {
+                transport,
+                file_id,
+                storage_session_id,
+                sha256,
+                file_name,
+                mime_type,
+            } => {
+                let blob_ref = format!("{SESSION_FILE_REF_PREFIX}{storage_session_id}/{file_id}");
+                if transport != "local" {
+                    writer.add_gap(WorkspaceBundleGap {
+                        id: blob_ref,
+                        kind: "attachment".to_string(),
+                        reason: "Relay-hosted files are not copied into bundles yet".to_string(),
+                    });
+                    continue;
+                }
+                let Some(root) = data_dir else {
+                    writer.add_gap(WorkspaceBundleGap {
+                        id: blob_ref,
+                        kind: "attachment".to_string(),
+                        reason: "File bytes are not available on this device".to_string(),
+                    });
+                    continue;
+                };
+                let Some(bytes) =
+                    read_local_session_blob(root, workspace_id, storage_session_id, file_id)
+                else {
+                    writer.add_gap(WorkspaceBundleGap {
+                        id: blob_ref,
+                        kind: "attachment".to_string(),
+                        reason: "File bytes are not available on this device".to_string(),
+                    });
+                    continue;
+                };
+                if let Some(expected_sha) = sha256
+                    && sha256_hex(&bytes) != *expected_sha
+                {
+                    writer.add_gap(WorkspaceBundleGap {
+                        id: blob_ref,
+                        kind: "attachment".to_string(),
+                        reason: "Stored file does not match its history record".to_string(),
+                    });
+                    continue;
+                }
+                let name = file_name
+                    .as_deref()
+                    .map(|s| s.chars().take(1024).collect::<String>());
+                let mime = mime_type
+                    .as_deref()
+                    .map(|s| s.chars().take(256).collect::<String>());
+                drop(writer.add_blob("session-file", name, mime, vec![blob_ref], &bytes)?);
+            }
+        }
+    }
+    if images > 0 {
+        writer.add_gap(WorkspaceBundleGap {
+            id: room_id.to_string(),
+            kind: "images".to_string(),
+            reason: format!("{images} image reference(s) are not copied into bundles yet"),
+        });
+    }
+    Ok(())
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct JournalHeader {
+    version: u64,
+    digest: String,
+    target_workspace_id: String,
+}
+
+fn read_or_init_journal(
+    journal_path: &Path,
+    digest: &str,
+    target_workspace_id: &str,
+) -> PortResult<BTreeSet<String>> {
+    match fs::read_to_string(journal_path) {
+        Ok(text) => {
+            let mut lines = text.split('\n');
+            let header_line = lines.next().unwrap_or("");
+            let header: JournalHeader = serde_json::from_str(header_line).map_err(|e| {
+                PortError::new(
+                    PortErrorKind::InvalidInput,
+                    format!("invalid import journal header: {e}"),
+                )
+            })?;
+            if header.version != 2
+                || header.digest != digest
+                || header.target_workspace_id != target_workspace_id
+            {
+                return Err(PortError::new(
+                    PortErrorKind::Conflict,
+                    "Import journal belongs to another bundle or workspace",
+                ));
+            }
+            let mut done = BTreeSet::new();
+            for line in lines {
+                if let Ok(Value::String(id)) = serde_json::from_str::<Value>(line) {
+                    done.insert(id);
+                }
+            }
+            Ok(done)
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            if let Some(parent) = journal_path.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
+                #[cfg(unix)]
+                {
+                    use lody_telemetry::ResultObserveExt as _;
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
+                        .log_debug_if_err("workspace_bundle.chmod_journal_dir");
+                }
+            }
+            let header = serde_json::to_string(&JournalHeader {
+                version: 2,
+                digest: digest.to_string(),
+                target_workspace_id: target_workspace_id.to_string(),
+            })
+            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+            let tmp = journal_path.with_extension(format!("{}.tmp", Uuid::new_v4()));
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut f = opts
+                .open(&tmp)
+                .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
+            f.write_all(header.as_bytes())
+                .and_then(|_| f.sync_all())
+                .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
+            drop(f);
+            fs::rename(&tmp, journal_path)
+                .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
+            Ok(BTreeSet::new())
+        }
+        Err(err) => Err(PortError::new(PortErrorKind::Unavailable, err.to_string())),
+    }
+}
+
+fn append_journal_room(journal_path: &Path, room_id: &str) -> PortResult<()> {
+    let encoded = serde_json::to_string(room_id)
+        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+    let mut file = OpenOptions::new()
+        .append(true)
+        .open(journal_path)
+        .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
+    file.write_all(format!("\n{encoded}").as_bytes())
+        .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
+    Ok(())
+}
+
+fn bundle_has_restorable_blobs(
+    bundle: &OpenBundle,
+    imported_session_ids: &BTreeSet<String>,
+) -> bool {
+    for blob in &bundle.manifest.blobs {
+        for raw_ref in blob.refs.iter().flatten() {
+            let Some(rest) = raw_ref.strip_prefix(SESSION_FILE_REF_PREFIX) else {
+                continue;
+            };
+            let mut parts = rest.split('/');
+            let (Some(sid), Some(fid), None) = (parts.next(), parts.next(), parts.next()) else {
+                continue;
+            };
+            if is_safe_blob_id(sid) && is_safe_blob_id(fid) && imported_session_ids.contains(sid) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn restore_session_file_blobs(
+    bundle: &mut OpenBundle,
+    data_dir: &Path,
+    target_workspace_id: &str,
+    imported_session_ids: &BTreeSet<String>,
+) -> PortResult<()> {
+    if !is_safe_blob_id(target_workspace_id) {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "invalid workspaceId for blob restore",
+        ));
+    }
+    let blobs = bundle.manifest.blobs.clone();
+    for blob in &blobs {
+        let mut cached_bytes: Option<Vec<u8>> = None;
+        for raw_ref in blob.refs.iter().flatten() {
+            let Some(rest) = raw_ref.strip_prefix(SESSION_FILE_REF_PREFIX) else {
+                continue;
+            };
+            let mut parts = rest.split('/');
+            let (Some(sid), Some(fid), None) = (parts.next(), parts.next(), parts.next()) else {
+                continue;
+            };
+            if !is_safe_blob_id(sid) || !is_safe_blob_id(fid) || !imported_session_ids.contains(sid)
+            {
+                continue;
+            }
+            let dest = data_dir
+                .join("session-files")
+                .join(target_workspace_id)
+                .join(sid)
+                .join(fid);
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
+                #[cfg(unix)]
+                {
+                    use lody_telemetry::ResultObserveExt as _;
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
+                        .log_debug_if_err("workspace_bundle.chmod_blob_dir");
+                }
+            }
+            if cached_bytes.is_none() {
+                cached_bytes = Some(bundle.read_blob(blob)?);
+            }
+            let Some(bytes) = cached_bytes.as_deref() else {
+                continue;
+            };
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            match opts.open(&dest) {
+                Ok(mut f) => {
+                    f.write_all(bytes)
+                        .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
+                }
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
+                Err(err) => {
+                    return Err(PortError::new(PortErrorKind::Unavailable, err.to_string()));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_zip_bundle_bytes(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(b"PK\x05\x06")
+}
+
+fn is_json_bundle_bytes(bytes: &[u8]) -> bool {
+    bytes
+        .iter()
+        .find(|b| !b.is_ascii_whitespace())
+        .is_some_and(|b| *b == b'{')
+}
+
+impl WorkspaceBundlePort for LocalWorkspaceBundleService {
+    fn export_bundle(
+        &self,
+        workspace_id: &WorkspaceId,
+        out_path: &Path,
+    ) -> PortResult<WorkspaceBundleExportSummary> {
+        self.export_bundle_with_actor(workspace_id, out_path, DEFAULT_ACTOR_USER_ID)
+    }
+
+    fn export_bundle_with_actor(
+        &self,
+        workspace_id: &WorkspaceId,
+        out_path: &Path,
+        actor_user_id: &str,
+    ) -> PortResult<WorkspaceBundleExportSummary> {
+        if !out_path.is_absolute() {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "export output path must be absolute",
+            ));
+        }
+        let dp = self.require_dp()?;
+        if dp.workspace_bundle_security_mode(workspace_id)? != WorkspaceSecurityMode::Plaintext {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "workspace bundle export is only supported for plaintext workspaces in Rust daemon yet",
+            ));
+        }
+
+        let started_at = self.current_iso_timestamp();
+        let exported = dp.export_workspace_bundle_rooms(workspace_id)?;
+        let mut writer = BundleWriter::create(out_path)?;
+        let data_dir = self.data_dir.read().clone();
+
+        for gap in exported.gaps {
+            writer.add_gap(gap);
+        }
+        for room in exported.rooms {
+            writer.add_room(
+                &room.id,
+                room.model,
+                &room.codec,
+                &room.encoding,
+                &room.bytes,
+            )?;
+            if room.codec == "session/v1" && !room.session_attachments.is_empty() {
+                export_session_blobs(
+                    data_dir.as_deref(),
+                    &workspace_id.0,
+                    &room.id,
+                    &room.session_attachments,
+                    &mut writer,
+                )?;
+            }
+        }
+
+        let finished_at = self.current_iso_timestamp();
+        let manifest = writer.finish(BundleSource {
+            workspace_id: workspace_id.0.clone(),
+            exporter_user_id: effective_actor_user_id(actor_user_id).to_string(),
+            exporter_machine_id: self.machine_id.clone(),
+            lody_version: env!("CARGO_PKG_VERSION").to_string(),
+            started_at,
+            finished_at,
+        })?;
+
+        let canonical = fs::canonicalize(out_path).unwrap_or_else(|_| out_path.to_path_buf());
+        Ok(WorkspaceBundleExportSummary {
+            file: canonical.to_string_lossy().into_owned(),
+            rooms: manifest.rooms.len(),
+            blobs: manifest.blobs.len(),
+            gaps: manifest.gaps,
+            digest: manifest.digest,
+        })
+    }
+
+    fn import_bundle(
+        &self,
+        workspace_id: &WorkspaceId,
+        file_path: &Path,
+        dry_run: bool,
+    ) -> PortResult<WorkspaceBundleImportOutcome> {
+        self.import_bundle_with_actor(workspace_id, file_path, dry_run, DEFAULT_ACTOR_USER_ID)
+    }
+
+    fn import_bundle_with_actor(
+        &self,
+        workspace_id: &WorkspaceId,
+        file_path: &Path,
+        dry_run: bool,
+        actor_user_id: &str,
+    ) -> PortResult<WorkspaceBundleImportOutcome> {
+        if !file_path.is_absolute() {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "import file path must be absolute",
+            ));
+        }
+        let dp = self.require_dp()?;
+        if dp.workspace_bundle_security_mode(workspace_id)? != WorkspaceSecurityMode::Plaintext {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "workspace bundle import is only supported for plaintext workspaces in Rust daemon yet",
+            ));
+        }
+
+        let raw_bytes = fs::read(file_path).map_err(|e| {
+            PortError::new(PortErrorKind::NotFound, format!("cannot read bundle: {e}"))
+        })?;
+
+        if is_json_bundle_bytes(&raw_bytes) && !is_zip_bundle_bytes(&raw_bytes) {
+            return legacy_json::import_legacy_json_bundle(
+                dp.as_ref(),
+                workspace_id,
+                &raw_bytes,
+                dry_run,
+            );
+        }
+        if !is_zip_bundle_bytes(&raw_bytes) {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "Not a Lody workspace bundle",
+            ));
+        }
+
+        let mut bundle = OpenBundle::open(file_path)?;
+        let room_bytes = bundle.verify_all()?;
+
+        let mut unknown_codecs = BTreeSet::new();
+        for room in &bundle.manifest.rooms {
+            if bundle_codec_traits(&room.codec).is_none() {
+                unknown_codecs.insert(room.codec.clone());
+            }
+        }
+        if !unknown_codecs.is_empty() {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                format!(
+                    "This bundle contains data this Lody cannot import: {}",
+                    unknown_codecs.into_iter().collect::<Vec<_>>().join(", ")
+                ),
+            ));
+        }
+
+        let source_ws = &bundle.manifest.source.workspace_id;
+        let mislabelled: Vec<String> = bundle
+            .manifest
+            .rooms
+            .iter()
+            .filter(|room| {
+                !bundle_room_matches_id(
+                    &room.id,
+                    room.model,
+                    &room.codec,
+                    &room.encoding,
+                    source_ws,
+                )
+            })
+            .map(|room| room.id.clone())
+            .collect();
+        if !mislabelled.is_empty() {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                format!(
+                    "This bundle labels rooms inconsistently: {}",
+                    mislabelled.join(", ")
+                ),
+            ));
+        }
+
+        let Some(meta_idx) = bundle
+            .manifest
+            .rooms
+            .iter()
+            .position(|room| room.id == BUNDLE_META_ROOM_ID)
+        else {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "Bundle has no workspace metadata",
+            ));
+        };
+        let source_meta_bytes = room_bytes[meta_idx].clone();
+
+        let rooms_input: Vec<WorkspaceBundleImportRoomInput> = bundle
+            .manifest
+            .rooms
+            .iter()
+            .zip(room_bytes)
+            .map(|(meta, bytes)| WorkspaceBundleImportRoomInput {
+                id: meta.id.clone(),
+                model: meta.model,
+                codec: meta.codec.clone(),
+                encoding: meta.encoding.clone(),
+                bytes,
+            })
+            .collect();
+        let actor = effective_actor_user_id(actor_user_id);
+
+        let mut planned = dp.plan_workspace_bundle_import(
+            workspace_id,
+            &WorkspaceBundleImportPlanRequest {
+                digest: bundle.manifest.digest.clone(),
+                source_workspace_id: source_ws.clone(),
+                actor_user_id: actor.to_string(),
+                rooms: rooms_input.clone(),
+                gaps: bundle.manifest.gaps.clone(),
+            },
+        )?;
+
+        let imported_session_ids: BTreeSet<String> = planned
+            .ordered_rooms
+            .iter()
+            .filter(|room| room.plan.action == "merge" && room.codec == "session/v1")
+            .filter_map(|room| room.target_id.strip_prefix("session-").map(str::to_string))
+            .collect();
+        let data_dir = self.data_dir.read().clone();
+        let needs_unrestorable_blobs =
+            data_dir.is_none() && bundle_has_restorable_blobs(&bundle, &imported_session_ids);
+        if needs_unrestorable_blobs {
+            planned.plan.gaps.push(WorkspaceBundleGap {
+                id: "blobs".to_string(),
+                kind: "attachment".to_string(),
+                reason: "Local data directory is not configured; attachment blobs cannot be restored in Rust"
+                    .to_string(),
+            });
+        }
+
+        if dry_run {
+            return Ok(WorkspaceBundleImportOutcome {
+                plan: planned.plan,
+                result: None,
+                upload_pending: Vec::new(),
+            });
+        }
+
+        if planned.has_unsupported_roost_writes {
+            return Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "cannot import bundle: Roost turn rewrite into Loro history is not supported in Rust daemon yet",
+            ));
+        }
+        if needs_unrestorable_blobs {
+            return Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "cannot import bundle: local data directory is required to restore session file blobs",
+            ));
+        }
+
+        let journal_path = data_dir.as_ref().map(|dir| {
+            dir.join("workspace-imports")
+                .join(format!("{}-{}.json", workspace_id.0, planned.plan.digest))
+        });
+        let mut done = match journal_path.as_deref() {
+            Some(path) => read_or_init_journal(path, &planned.plan.digest, &workspace_id.0)?,
+            None => BTreeSet::new(),
+        };
+
+        let bytes_by_id: std::collections::BTreeMap<&str, &[u8]> = rooms_input
+            .iter()
+            .map(|r| (r.id.as_str(), r.bytes.as_slice()))
+            .collect();
+        let merges: Vec<_> = planned
+            .ordered_rooms
+            .iter()
+            .filter(|room| room.plan.action == "merge")
+            .collect();
+        let skipped = planned.ordered_rooms.len() - merges.len();
+        let mut imported = 0usize;
+        let mut resumed = 0usize;
+
+        for room in merges {
+            if done.contains(&room.plan.id) {
+                resumed += 1;
+                continue;
+            }
+            let bytes = if room.model == WorkspaceBundleRoomModel::Meta {
+                source_meta_bytes.as_slice()
+            } else {
+                bytes_by_id
+                    .get(room.plan.id.as_str())
+                    .copied()
+                    .ok_or_else(|| {
+                        PortError::new(
+                            PortErrorKind::Internal,
+                            format!("Bundle room missing: {}", room.plan.id),
+                        )
+                    })?
+            };
+            dp.apply_workspace_bundle_room(
+                workspace_id,
+                &WorkspaceBundleApplyRoomRequest {
+                    source_room_id: &room.plan.id,
+                    target_id: &room.target_id,
+                    model: room.model,
+                    codec: &room.codec,
+                    state: room.plan.state.as_deref(),
+                    bytes,
+                    source_workspace_id: source_ws,
+                    source_meta_bytes: &source_meta_bytes,
+                    withheld_meta_ids: &planned.withheld_meta_ids,
+                    actor_user_id: actor,
+                },
+            )?;
+            if let Some(path) = journal_path.as_deref() {
+                append_journal_room(path, &room.plan.id)?;
+            }
+            done.insert(room.plan.id.clone());
+            imported += 1;
+        }
+
+        let imported_at = self.current_iso_timestamp();
+        dp.write_workspace_bundle_receipt(
+            workspace_id,
+            source_ws,
+            &planned.plan.digest,
+            actor,
+            &imported_at,
+        )?;
+
+        if let Some(root) = data_dir.as_deref()
+            && !imported_session_ids.is_empty()
+        {
+            restore_session_file_blobs(&mut bundle, root, &workspace_id.0, &imported_session_ids)?;
+        }
+
+        Ok(WorkspaceBundleImportOutcome {
+            plan: planned.plan,
+            result: Some(WorkspaceBundleImportCounts {
+                imported,
+                skipped,
+                resumed,
+            }),
+            upload_pending: Vec::new(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workspace_bundle::manifest::OpenBundle;
+    use crate::workspace_bundle::zip::{ZipStoreReader, ZipStoreWriter};
+    use flock::{Flock, FormatConfig};
+    use lody_engine::{LoroEngineHub, RepoEngineClient};
+    use lody_ports::{
+        DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, EnginePort, LoroSessionDocMutation,
+        MachineId, QueuedDraftItem, SessionId, SessionMetaSnapshot, SessionRunStatus, TurnId,
+        UserId, VirtualClock, WorkspaceId,
+    };
+    use serde_json::{Value, json};
+    use std::fs;
+    use std::sync::Arc;
+    use tempfile::TempDir;
+
+    fn setup_service(
+        dir: &Path,
+        machine_id: &str,
+    ) -> (Arc<LoroEngineHub>, LocalWorkspaceBundleService) {
+        let hub =
+            LoroEngineHub::open_dir(dir, MachineId(machine_id.to_string())).expect("open hub");
+        let clock = Arc::new(VirtualClock::default());
+        clock.set_epoch_ms(1_732_000_000_000);
+        let svc = LocalWorkspaceBundleService::new(machine_id.to_string(), clock);
+        svc.attach_data_plane(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>);
+        svc.set_data_dir(dir.to_path_buf());
+        (hub, svc)
+    }
+
+    fn seed_session(
+        hub: &Arc<LoroEngineHub>,
+        ws: &WorkspaceId,
+        sid: &str,
+        title: &str,
+        prompt: &str,
+    ) {
+        let repo = RepoEngineClient::new(Arc::clone(hub));
+        let session_id = SessionId(sid.to_string());
+        let turn_id = format!("turn-{sid}-1");
+        repo.upsert_session_meta(&SessionMetaSnapshot {
+            workspace_id: ws.clone(),
+            session_id: session_id.clone(),
+            root_session_id: session_id.clone(),
+            owner_user_id: UserId("owner-1".to_string()),
+            owner_machine_id: MachineId(hub.machine_id().0.clone()),
+            deleted: false,
+            local_project_id: None,
+            base_branch: None,
+            title: Some(title.to_string()),
+            status: SessionRunStatus::Idle,
+            queue_paused: false,
+            queued_count: 0,
+            agent_config_id: None,
+            agent_config_fingerprint: None,
+            latest_user_msg_id: Some(TurnId(turn_id.clone())),
+            last_handled_user_msg_id: Some(TurnId(turn_id.clone())),
+            linked_pull_requests: Vec::new(),
+        })
+        .expect("upsert session meta");
+        repo.enqueue_draft(
+            ws,
+            &session_id,
+            &QueuedDraftItem {
+                turn_id: TurnId(turn_id.clone()),
+                author_user_id: UserId("owner-1".to_string()),
+                prompt_text: prompt.to_string(),
+                signature_hex: None,
+            },
+        )
+        .expect("enqueue draft");
+        let dp: &dyn DataPlaneSyncPort = hub.as_ref();
+        dp.mutate_loro_session_doc(
+            ws,
+            sid,
+            false,
+            &LoroSessionDocMutation::PromoteFirstQueuedMessage {
+                new_turn_id: turn_id.clone(),
+                timestamp: "2026-11-19T00:00:00.000Z".to_string(),
+            },
+        )
+        .expect("promote turn");
+        dp.mutate_loro_session_doc(
+            ws,
+            sid,
+            false,
+            &LoroSessionDocMutation::EnsureAssistantTurn {
+                assistant_id: format!("asst-{sid}-1"),
+                user_turn_id: turn_id,
+                timestamp: "2026-11-19T00:00:01.000Z".to_string(),
+                started_at: 1_732_000_001_100,
+                model_info: None,
+            },
+        )
+        .expect("ensure assistant");
+        dp.mutate_loro_session_doc(
+            ws,
+            sid,
+            false,
+            &LoroSessionDocMutation::AppendAssistantText {
+                assistant_id: format!("asst-{sid}-1"),
+                text: format!("reply to {prompt}"),
+            },
+        )
+        .expect("append assistant text");
+    }
+
+    fn seed_workspace_catalog(
+        hub: &Arc<LoroEngineHub>,
+        ws: &WorkspaceId,
+        entries: &[(&[&str], Value)],
+        deleted: &[&[&str]],
+    ) {
+        let dp: &dyn DataPlaneSyncPort = hub.as_ref();
+        let wf_id = format!("{}:wf:workspace", ws.0);
+        let wf_room = DataPlaneRoom::FlockDoc {
+            flock_doc_id: wf_id.clone(),
+        };
+        let meta_room = DataPlaneRoom::Meta;
+        dp.flock_put_batch(ws, &meta_room, &[(&["ef", wf_id.as_str()], &json!(true))])
+            .expect("register wf in meta");
+        let put_refs: Vec<(&[&str], &Value)> = entries.iter().map(|(k, v)| (*k, v)).collect();
+        if !put_refs.is_empty() {
+            dp.flock_put_batch(ws, &wf_room, &put_refs)
+                .expect("put wf entries");
+        }
+        for key in deleted {
+            let segs: Vec<String> = key.iter().map(|s| (*s).to_string()).collect();
+            let key_json: Vec<Value> = segs.into_iter().map(Value::String).collect();
+            let mut temp = Flock::create(FormatConfig::v1(), "deleter").expect("flock");
+            temp.put(key_json.clone(), json!({"tmp": true}), Some(100))
+                .expect("put");
+            temp.delete(key_json, Some(200)).expect("delete");
+            let bundle = serde_json::to_value(temp.export_json(None, None, None)).expect("json");
+            dp.import_room_delta(ws, &wf_room, DataPlaneDelta::FlockJson { bundle })
+                .expect("import tombstone");
+        }
+    }
+
+    #[test]
+    fn zip64_roundtrip_and_canonical_json_key_ordering() {
+        let val = json!({
+            "z": 1,
+            "a": { "d": true, "b": [3, 2, 1] },
+            "m": "hello"
+        });
+        let canonical = manifest::canonical_json(&val).expect("canonical");
+        assert_eq!(
+            canonical,
+            r#"{"a":{"b":[3,2,1],"d":true},"m":"hello","z":1}"#
+        );
+
+        let tmp = TempDir::new().expect("tmp");
+        let zip_path = tmp.path().join("test.zip");
+        {
+            let file = fs::File::create(&zip_path).expect("create");
+            let mut writer = ZipStoreWriter::new(file);
+            writer.add("rooms/meta/0-abc.0", b"hello").expect("add 1");
+            writer
+                .add("manifest.json", br#"{"ok":true}"#)
+                .expect("add 2");
+            writer.finish().expect("finish");
+        }
+
+        let mut reader = ZipStoreReader::open(&zip_path).expect("open");
+        assert_eq!(
+            reader
+                .read_entry("rooms/meta/0-abc.0", 1024)
+                .expect("read 1"),
+            b"hello"
+        );
+        assert_eq!(
+            reader.read_entry("manifest.json", 1024).expect("read 2"),
+            br#"{"ok":true}"#
+        );
+    }
+
+    #[test]
+    fn export_emits_zip64_bundle_records_gaps_and_protects_existing_file() {
+        let src_dir = TempDir::new().expect("src");
+        let out_dir = TempDir::new().expect("out");
+        let (hub, svc) = setup_service(src_dir.path(), "m-src");
+        let ws = WorkspaceId("ws_a".to_string());
+
+        seed_session(&hub, &ws, "s1", "One", "hello from rust");
+        seed_workspace_catalog(
+            &hub,
+            &ws,
+            &[(&["project", "p1"], json!({"name": "Proj 1"}))],
+            &[&["project", "p2"]],
+        );
+
+        let dp: &dyn DataPlaneSyncPort = hub.as_ref();
+        // Machine metadata-only entry (no Loro body -> omitted without gap)
+        dp.flock_put_batch(
+            &ws,
+            &DataPlaneRoom::Meta,
+            &[
+                (&["e", "machine-m-src"], &json!(true)),
+                (&["m", "machine-m-src", "name"], &json!("Dev Box")),
+                // Excluded file-index room -> omitted without gap
+                (&["ef", "ws_a:fi:s1"], &json!(true)),
+                // Unknown doc kind -> gap
+                (&["e", "mystery-1"], &json!(true)),
+                // Roost session -> gap for roost body
+                (&["e", "session-r1"], &json!(true)),
+                (&["m", "session-r1", "historyBackend"], &json!("roost")),
+                (&["m", "session-r1", "title"], &json!("Roost Session")),
+            ],
+        )
+        .expect("seed meta entries");
+        dp.mutate_loro_session_doc(
+            &ws,
+            "r1",
+            false,
+            &LoroSessionDocMutation::EnsureAssistantTurn {
+                assistant_id: "a-r1".to_string(),
+                user_turn_id: "u-r1".to_string(),
+                timestamp: "2026-11-19T00:00:00.000Z".to_string(),
+                started_at: 100,
+                model_info: None,
+            },
+        )
+        .expect("seed r1 shell");
+
+        let bundle_path = out_dir.path().join("ws_a.lodybundle");
+        let summary = svc
+            .export_bundle_with_actor(&ws, &bundle_path, "owner-1")
+            .expect("export bundle");
+        assert!(bundle_path.exists());
+        assert!(
+            summary.rooms >= 3,
+            "expected meta, session-s1, wf:workspace"
+        );
+        assert!(
+            summary
+                .gaps
+                .iter()
+                .any(|g| g.id == "mystery-1" && g.kind == "unknown")
+        );
+        assert!(
+            summary
+                .gaps
+                .iter()
+                .any(|g| g.id == "session-r1" && g.kind == "roost")
+        );
+        assert!(!summary.gaps.iter().any(|g| g.id == "machine-m-src"));
+
+        let raw = fs::read(&bundle_path).expect("read bundle");
+        assert!(raw.starts_with(b"PK\x03\x04"), "must be a ZIP archive");
+
+        let opened = OpenBundle::open(&bundle_path).expect("open bundle");
+        assert_eq!(opened.manifest.source.workspace_id, "ws_a");
+        assert_eq!(opened.manifest.source.exporter_user_id, "owner-1");
+        assert!(opened.manifest.rooms.iter().any(|r| r.id == "meta"));
+        assert!(opened.manifest.rooms.iter().any(|r| r.id == "session-s1"));
+        assert!(
+            opened
+                .manifest
+                .rooms
+                .iter()
+                .any(|r| r.id == "ws_a:wf:workspace")
+        );
+        assert!(
+            !opened
+                .manifest
+                .rooms
+                .iter()
+                .any(|r| r.id == "machine-m-src" || r.id == "ws_a:fi:s1")
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&bundle_path)
+                .expect("stat")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // Re-exporting to existing file must fail instead of overwriting.
+        let err = svc
+            .export_bundle(&ws, &bundle_path)
+            .expect_err("must refuse overwriting existing bundle");
+        assert_eq!(err.kind, lody_ports::PortErrorKind::Conflict);
+    }
+
+    #[test]
+    fn cross_workspace_dry_run_import_fences_receipt_and_idempotency() {
+        let src_dir = TempDir::new().expect("src");
+        let dst_dir = TempDir::new().expect("dst");
+        let out_dir = TempDir::new().expect("out");
+        let (src_hub, src_svc) = setup_service(src_dir.path(), "m-src");
+        let (dst_hub, dst_svc) = setup_service(dst_dir.path(), "m-dst");
+        let ws_a = WorkspaceId("ws_a".to_string());
+        let ws_b = WorkspaceId("ws_b".to_string());
+
+        seed_session(&src_hub, &ws_a, "s1", "Shared Conv", "hi target");
+        seed_workspace_catalog(
+            &src_hub,
+            &ws_a,
+            &[(&["project", "p1"], json!({"name": "Alpha"}))],
+            &[&["project", "p2"]],
+        );
+        let src_dp: &dyn DataPlaneSyncPort = src_hub.as_ref();
+        let mf_a = "ws_a:mf:m-src".to_string();
+        src_dp
+            .flock_put_batch(
+                &ws_a,
+                &DataPlaneRoom::Meta,
+                &[(&["ef", mf_a.as_str()], &json!(true))],
+            )
+            .expect("register mf");
+        src_dp
+            .flock_put_batch(
+                &ws_a,
+                &DataPlaneRoom::FlockDoc {
+                    flock_doc_id: mf_a.clone(),
+                },
+                &[(&["localProject", "lp1"], &json!({"rootPath": "/tmp/a"}))],
+            )
+            .expect("put mf");
+
+        let bundle_path = out_dir.path().join("cross.lodybundle");
+        src_svc
+            .export_bundle_with_actor(&ws_a, &bundle_path, "owner-1")
+            .expect("export");
+
+        // Dry run must leave target completely untouched.
+        let dry = dst_svc
+            .import_bundle_with_actor(&ws_b, &bundle_path, true, "admin-1")
+            .expect("dryRun");
+        assert!(dry.result.is_none());
+        assert_eq!(dry.plan.source_workspace_id, "ws_a");
+        assert_eq!(dry.plan.target_workspace_id, "ws_b");
+        let s1_plan = dry
+            .plan
+            .rooms
+            .iter()
+            .find(|r| r.id == "session-s1")
+            .expect("s1 in plan");
+        assert_eq!(s1_plan.action, "merge");
+        assert_eq!(s1_plan.state.as_deref(), Some("new"));
+        assert_eq!(s1_plan.label.as_deref(), Some("Shared Conv"));
+        let mf_plan = dry
+            .plan
+            .rooms
+            .iter()
+            .find(|r| r.id == mf_a)
+            .expect("mf in plan");
+        assert_eq!(mf_plan.action, "skip");
+        assert_eq!(mf_plan.reason.as_deref(), Some("machine-room"));
+
+        let dst_dp: &dyn DataPlaneSyncPort = dst_hub.as_ref();
+        assert!(
+            dst_dp
+                .read_session_meta_entry(&ws_b, "s1")
+                .expect("read meta")
+                .is_none(),
+            "dryRun must not write session metadata"
+        );
+
+        // Real import writes sessions, catalogs, meta, fences, and receipt.
+        let applied = dst_svc
+            .import_bundle_with_actor(&ws_b, &bundle_path, false, "admin-1")
+            .expect("real import");
+        let counts = applied.result.expect("counts");
+        assert_eq!(counts.imported, 3);
+        assert_eq!(counts.skipped, 1);
+        assert_eq!(counts.resumed, 0);
+
+        let history = dst_dp
+            .read_loro_session_history_entries(&ws_b, "s1")
+            .expect("history");
+        assert_eq!(history.len(), 2);
+
+        let fence = dst_dp
+            .flock_get_value(
+                &ws_b,
+                &DataPlaneRoom::Meta,
+                &["m", "session-s1", "importFence"],
+            )
+            .expect("get fence")
+            .expect("importFence present");
+        assert_eq!(fence["workspaceId"], "ws_b");
+        assert_eq!(fence["importedBy"], "admin-1");
+        assert!(
+            fence["turnIds"]
+                .as_array()
+                .expect("turnIds")
+                .iter()
+                .any(|v| v == "turn-s1-1")
+        );
+
+        let wf_b = DataPlaneRoom::FlockDoc {
+            flock_doc_id: "ws_b:wf:workspace".to_string(),
+        };
+        assert_eq!(
+            dst_dp
+                .flock_get_value(&ws_b, &wf_b, &["project", "p1"])
+                .expect("get p1"),
+            Some(json!({"name": "Alpha"}))
+        );
+        assert!(
+            dst_dp
+                .flock_get_value(&ws_b, &wf_b, &["importReceipt", &applied.plan.digest])
+                .expect("get receipt")
+                .is_some()
+        );
+        // Machine room must stay excluded from target.
+        assert!(
+            dst_dp
+                .flock_get_value(&ws_b, &DataPlaneRoom::Meta, &["ef", "ws_b:mf:m-src"])
+                .expect("get ef")
+                .is_none()
+        );
+
+        // Re-running dryRun sees unchanged; re-running real import resumes from journal.
+        let dry_again = dst_svc
+            .import_bundle_with_actor(&ws_b, &bundle_path, true, "admin-1")
+            .expect("dryRun again");
+        assert!(
+            dry_again
+                .plan
+                .rooms
+                .iter()
+                .filter(|r| r.action == "merge")
+                .all(|r| r.state.as_deref() == Some("unchanged"))
+        );
+        let resumed = dst_svc
+            .import_bundle_with_actor(&ws_b, &bundle_path, false, "admin-1")
+            .expect("resumed import");
+        let r_counts = resumed.result.expect("counts");
+        assert_eq!(r_counts.imported, 0);
+        assert_eq!(r_counts.resumed, 3);
+    }
+
+    #[test]
+    fn protects_unrelated_same_id_deletions_and_unauthorized_role_changes() {
+        let src_dir = TempDir::new().expect("src");
+        let dst_dir = TempDir::new().expect("dst");
+        let out_dir = TempDir::new().expect("out");
+        let (src_hub, src_svc) = setup_service(src_dir.path(), "m-src");
+        let (dst_hub, dst_svc) = setup_service(dst_dir.path(), "m-dst");
+        let ws = WorkspaceId("ws_same".to_string());
+
+        seed_session(&src_hub, &ws, "s1", "Bundle S1", "bundle prompt");
+        seed_session(&src_hub, &ws, "s2", "Bundle S2", "second session");
+
+        // Target has unrelated s1, deleted s2, and existing r1 owned by other-user (at deterministic HLC 1000).
+        seed_session(&dst_hub, &ws, "s1", "Target S1", "target prompt");
+        let dst_dp: &dyn DataPlaneSyncPort = dst_hub.as_ref();
+        let src_dp: &dyn DataPlaneSyncPort = src_hub.as_ref();
+        let wf_room = DataPlaneRoom::FlockDoc {
+            flock_doc_id: "ws_same:wf:workspace".to_string(),
+        };
+        let mut dst_wf = Flock::create(FormatConfig::v1(), "dst-role").expect("flock");
+        dst_wf
+            .put(
+                vec![
+                    Value::String("agentRole".into()),
+                    Value::String("r1".into()),
+                ],
+                json!({"name": "Original", "ownerUserId": "other-user"}),
+                Some(1_000),
+            )
+            .expect("put");
+        dst_dp
+            .flock_put_batch(
+                &ws,
+                &DataPlaneRoom::Meta,
+                &[(&["ef", "ws_same:wf:workspace"], &json!(true))],
+            )
+            .expect("ef dst");
+        dst_dp
+            .import_room_delta(
+                &ws,
+                &wf_room,
+                DataPlaneDelta::FlockJson {
+                    bundle: serde_json::to_value(dst_wf.export_json(None, None, None))
+                        .expect("json"),
+                },
+            )
+            .expect("seed dst role");
+
+        // Source updates agentRole/r1 at a strictly newer deterministic HLC (2000) so merge would overwrite it.
+        let mut src_wf = Flock::create(FormatConfig::v1(), "src-role").expect("flock");
+        src_wf
+            .put(
+                vec![
+                    Value::String("agentRole".into()),
+                    Value::String("r1".into()),
+                ],
+                json!({"name": "Hijacked", "ownerUserId": "other-user"}),
+                Some(2_000),
+            )
+            .expect("put");
+        src_dp
+            .flock_put_batch(
+                &ws,
+                &DataPlaneRoom::Meta,
+                &[(&["ef", "ws_same:wf:workspace"], &json!(true))],
+            )
+            .expect("ef src");
+        src_dp
+            .import_room_delta(
+                &ws,
+                &wf_room,
+                DataPlaneDelta::FlockJson {
+                    bundle: serde_json::to_value(src_wf.export_json(None, None, None))
+                        .expect("json"),
+                },
+            )
+            .expect("seed src role");
+        dst_dp
+            .flock_put_batch(
+                &ws,
+                &DataPlaneRoom::Meta,
+                &[(&["e", "s2_placeholder"], &json!(false))],
+            )
+            .expect("noop");
+        // Delete session-s2 in target Meta with a newer timestamp.
+        let mut del_meta = Flock::create(FormatConfig::v1(), "dst-deleter").expect("flock");
+        del_meta
+            .put(
+                vec![
+                    Value::String("e".into()),
+                    Value::String("session-s2".into()),
+                ],
+                json!(false),
+                Some(9_999_999_999_999),
+            )
+            .expect("put false");
+        let del_bundle =
+            serde_json::to_value(del_meta.export_json(None, None, None)).expect("json");
+        dst_dp
+            .import_room_delta(
+                &ws,
+                &DataPlaneRoom::Meta,
+                DataPlaneDelta::FlockJson { bundle: del_bundle },
+            )
+            .expect("mark s2 deleted");
+
+        let bundle_path = out_dir.path().join("protect.lodybundle");
+        src_svc
+            .export_bundle_with_actor(&ws, &bundle_path, "owner-1")
+            .expect("export");
+
+        let outcome = dst_svc
+            .import_bundle_with_actor(&ws, &bundle_path, false, "admin-1")
+            .expect("import");
+
+        let s1 = outcome
+            .plan
+            .rooms
+            .iter()
+            .find(|r| r.id == "session-s1")
+            .expect("s1");
+        assert_eq!(s1.action, "skip");
+        assert_eq!(s1.reason.as_deref(), Some("unrelated-same-id"));
+        assert_eq!(s1.label.as_deref(), Some("Bundle S1"));
+
+        let s2 = outcome
+            .plan
+            .rooms
+            .iter()
+            .find(|r| r.id == "session-s2")
+            .expect("s2");
+        assert_eq!(s2.action, "skip");
+        assert_eq!(s2.reason.as_deref(), Some("deleted-in-target"));
+
+        let wf = outcome
+            .plan
+            .rooms
+            .iter()
+            .find(|r| r.id == "ws_same:wf:workspace")
+            .expect("wf");
+        assert_eq!(wf.action, "skip");
+        assert_eq!(wf.reason.as_deref(), Some("unauthorized"));
+
+        // Verify target s1 and r1 are completely intact and s2 was not resurrected.
+        let target_s1_meta = dst_dp
+            .read_session_meta_entry(&ws, "s1")
+            .expect("meta s1")
+            .expect("present");
+        assert_eq!(target_s1_meta.session_id, "s1");
+        assert_eq!(
+            dst_dp
+                .flock_get_value(&ws, &DataPlaneRoom::Meta, &["m", "session-s1", "title"])
+                .expect("title"),
+            Some(json!("Target S1"))
+        );
+        assert!(
+            dst_dp
+                .read_session_meta_entry(&ws, "s2")
+                .expect("meta s2")
+                .is_none(),
+            "deleted session-s2 must not be resurrected"
+        );
+        let role = dst_dp
+            .flock_get_value(
+                &ws,
+                &DataPlaneRoom::FlockDoc {
+                    flock_doc_id: "ws_same:wf:workspace".to_string(),
+                },
+                &["agentRole", "r1"],
+            )
+            .expect("role");
+        assert_eq!(
+            role.as_ref().and_then(|v| v.get("name")),
+            Some(&json!("Original"))
+        );
+    }
+
+    #[test]
+    fn rejects_corrupt_bundle_unknown_codec_and_encrypted_workspace() {
+        let src_dir = TempDir::new().expect("src");
+        let dst_dir = TempDir::new().expect("dst");
+        let out_dir = TempDir::new().expect("out");
+        let (src_hub, src_svc) = setup_service(src_dir.path(), "m-src");
+        let (dst_hub, dst_svc) = setup_service(dst_dir.path(), "m-dst");
+        let ws = WorkspaceId("ws_sec".to_string());
+
+        seed_session(&src_hub, &ws, "s1", "One", "hello");
+        let bundle_path = out_dir.path().join("good.lodybundle");
+        src_svc.export_bundle(&ws, &bundle_path).expect("export");
+
+        // Corrupt a byte inside the zip -> must fail verification.
+        let corrupt_path = out_dir.path().join("corrupt.lodybundle");
+        let mut corrupted = fs::read(&bundle_path).expect("read");
+        let len = corrupted.len();
+        corrupted[len / 3] ^= 0xff;
+        fs::write(&corrupt_path, &corrupted).expect("write corrupt");
+        assert!(
+            dst_svc.import_bundle(&ws, &corrupt_path, true).is_err(),
+            "corrupt bundle must fail preflight"
+        );
+
+        // Unknown codec bundle -> must fail before touching target.
+        let odd_path = out_dir.path().join("odd.lodybundle");
+        {
+            let mut w = BundleWriter::create(&odd_path).expect("writer");
+            w.add_room(
+                "odd-1",
+                WorkspaceBundleRoomModel::Loro,
+                "odd/v99",
+                "loro-snapshot/v1",
+                b"abc",
+            )
+            .expect("add odd");
+            w.finish(BundleSource {
+                workspace_id: "ws_sec".to_string(),
+                exporter_user_id: "u".to_string(),
+                exporter_machine_id: "m".to_string(),
+                lody_version: "0.1.0".to_string(),
+                started_at: "2026-11-19T00:00:00.000Z".to_string(),
+                finished_at: "2026-11-19T00:00:01.000Z".to_string(),
+            })
+            .expect("finish");
+        }
+        let odd_err = dst_svc
+            .import_bundle(&ws, &odd_path, true)
+            .expect_err("unknown codec rejected");
+        assert!(odd_err.message().contains("odd/v99"));
+
+        // Encrypted workspace -> conservative refusal.
+        let enc_ws = WorkspaceId("ws_enc".to_string());
+        dst_hub
+            .configure_workspace_e2ee(&enc_ws, [7u8; 32], [9u8; 32], &[])
+            .expect("configure e2ee");
+        let enc_err = dst_svc
+            .import_bundle(&enc_ws, &bundle_path, true)
+            .expect_err("encrypted workspace rejected");
+        assert_eq!(enc_err.kind, lody_ports::PortErrorKind::Forbidden);
+    }
+
+    #[test]
+    fn preserves_legacy_rust_json_read_and_conservatively_handles_unsupported_roost() {
+        let dir = TempDir::new().expect("dir");
+        let out_dir = TempDir::new().expect("out");
+        let (hub, svc) = setup_service(dir.path(), "m-1");
+        let ws = WorkspaceId("ws_leg".to_string());
+
+        // 1. Legacy Rust formatVersion: 1 JSON bundle still reads and imports cleanly.
+        let legacy_path = out_dir.path().join("legacy.json");
+        let legacy_json = json!({
+            "formatVersion": 1,
+            "workspaceId": "ws_leg",
+            "machineId": "m-old",
+            "exportedAtMs": 1000,
+            "rooms": [
+                {
+                    "id": "meta",
+                    "kind": "catalog",
+                    "room": { "scope": "meta" },
+                    "payload": {
+                        "kind": "flock-json",
+                        "bundle": {
+                            "version": 0,
+                            "entries": {
+                                "[\"e\",\"session-leg1\"]": { "c": "1000,0,p1", "d": true },
+                                "[\"m\",\"session-leg1\",\"title\"]": { "c": "1000,1,p1", "d": "Legacy Title" }
+                            }
+                        }
+                    }
+                }
+            ]
+        });
+        fs::write(
+            &legacy_path,
+            serde_json::to_vec_pretty(&legacy_json).expect("json"),
+        )
+        .expect("write legacy");
+        let dry_leg = svc
+            .import_bundle(&ws, &legacy_path, true)
+            .expect("legacy dryRun");
+        assert_eq!(dry_leg.plan.rooms.len(), 1);
+        let real_leg = svc
+            .import_bundle(&ws, &legacy_path, false)
+            .expect("legacy real import");
+        assert_eq!(real_leg.result.expect("counts").imported, 1);
+        let dp: &dyn DataPlaneSyncPort = hub.as_ref();
+        assert!(
+            dp.read_session_meta_entry(&ws, "leg1")
+                .expect("read")
+                .is_some()
+        );
+
+        // 2. Unsupported roost-turns/v1 real write must conservatively refuse without mutating target.
+        let roost_path = out_dir.path().join("roost.lodybundle");
+        let mut meta_flock = Flock::create(FormatConfig::v1(), "p-roost").expect("flock");
+        meta_flock
+            .put(
+                vec![
+                    Value::String("e".into()),
+                    Value::String("session-r99".into()),
+                ],
+                json!(true),
+                Some(1000),
+            )
+            .expect("put");
+        meta_flock
+            .put(
+                vec![
+                    Value::String("m".into()),
+                    Value::String("session-r99".into()),
+                    Value::String("title".into()),
+                ],
+                json!("Roost 99"),
+                Some(1001),
+            )
+            .expect("put title");
+        let meta_bytes = meta_flock.export_file_bytes().expect("export");
+        {
+            let mut w = BundleWriter::create(&roost_path).expect("writer");
+            w.add_room(
+                "meta",
+                WorkspaceBundleRoomModel::Meta,
+                "meta/v1",
+                "flock-file/v1",
+                &meta_bytes,
+            )
+            .expect("add meta");
+            w.add_room(
+                "roost:session-r99",
+                WorkspaceBundleRoomModel::Roost,
+                "roost-turns/v1",
+                "json/v1",
+                br#"[{"id":"u1","role":"user","timestamp":"2026-11-19T00:00:00.000Z","items":[{"type":"text","text":"hi"}]}]"#,
+            )
+            .expect("add roost");
+            w.finish(BundleSource {
+                workspace_id: "ws_leg".to_string(),
+                exporter_user_id: "u".to_string(),
+                exporter_machine_id: "m".to_string(),
+                lody_version: "0.1.0".to_string(),
+                started_at: "2026-11-19T00:00:00.000Z".to_string(),
+                finished_at: "2026-11-19T00:00:01.000Z".to_string(),
+            })
+            .expect("finish");
+        }
+
+        let dry_roost = svc
+            .import_bundle(&ws, &roost_path, true)
+            .expect("roost dryRun succeeds with gap warning");
+        assert!(
+            dry_roost
+                .plan
+                .gaps
+                .iter()
+                .any(|g| g.id == "roost:session-r99" && g.kind == "roost")
+        );
+        let err_roost = svc
+            .import_bundle(&ws, &roost_path, false)
+            .expect_err("roost real import must conservatively refuse");
+        assert_eq!(err_roost.kind, lody_ports::PortErrorKind::Unavailable);
+        assert!(
+            dp.read_session_meta_entry(&ws, "r99")
+                .expect("read r99")
+                .is_none(),
+            "conservative refusal must leave target untouched"
+        );
+    }
+
+    #[test]
+    fn exports_and_restores_local_session_file_blobs() {
+        let src_dir = TempDir::new().expect("src");
+        let dst_dir = TempDir::new().expect("dst");
+        let out_dir = TempDir::new().expect("out");
+        let (src_hub, _src_svc) = setup_service(src_dir.path(), "m-src");
+        let (_dst_hub, dst_svc) = setup_service(dst_dir.path(), "m-dst");
+        let ws_a = WorkspaceId("ws_a".to_string());
+        let ws_b = WorkspaceId("ws_b".to_string());
+
+        let blob_bytes = b"hello attachment bytes\n";
+        let blob_sha = sha256_hex(blob_bytes);
+        let blob_file = src_dir
+            .path()
+            .join("session-files")
+            .join("ws_a")
+            .join("s-blob")
+            .join("file_1");
+        fs::create_dir_all(blob_file.parent().expect("parent")).expect("mkdir");
+        fs::write(&blob_file, blob_bytes).expect("write blob");
+
+        let repo = RepoEngineClient::new(Arc::clone(&src_hub));
+        let sid = SessionId("s-blob".to_string());
+        repo.upsert_session_meta(&SessionMetaSnapshot {
+            workspace_id: ws_a.clone(),
+            session_id: sid.clone(),
+            root_session_id: sid.clone(),
+            owner_user_id: UserId("owner-1".to_string()),
+            owner_machine_id: MachineId("m-src".to_string()),
+            deleted: false,
+            local_project_id: None,
+            base_branch: None,
+            title: Some("With Blob".to_string()),
+            status: SessionRunStatus::Idle,
+            queue_paused: false,
+            queued_count: 0,
+            agent_config_id: None,
+            agent_config_fingerprint: None,
+            latest_user_msg_id: None,
+            last_handled_user_msg_id: None,
+            linked_pull_requests: Vec::new(),
+        })
+        .expect("create");
+        repo.enqueue_draft(
+            &ws_a,
+            &sid,
+            &QueuedDraftItem {
+                turn_id: TurnId("u-file-1".to_string()),
+                author_user_id: UserId("owner-1".to_string()),
+                prompt_text: "see file".to_string(),
+                signature_hex: None,
+            },
+        )
+        .expect("enqueue");
+        let dp: &dyn DataPlaneSyncPort = src_hub.as_ref();
+        dp.mutate_loro_session_doc(
+            &ws_a,
+            "s-blob",
+            false,
+            &LoroSessionDocMutation::PromoteFirstQueuedMessage {
+                new_turn_id: "u-file-1".to_string(),
+                timestamp: "2026-11-19T00:00:00.000Z".to_string(),
+            },
+        )
+        .expect("promote");
+
+        let bundle_path = out_dir.path().join("blobs.lodybundle");
+        let exported = dp
+            .export_workspace_bundle_rooms(&ws_a)
+            .expect("export rooms");
+        let mut writer = BundleWriter::create(&bundle_path).expect("writer");
+        for room in exported.rooms {
+            writer
+                .add_room(
+                    &room.id,
+                    room.model,
+                    &room.codec,
+                    &room.encoding,
+                    &room.bytes,
+                )
+                .expect("add room");
+            if room.id == "session-s-blob" {
+                export_session_blobs(
+                    Some(src_dir.path()),
+                    &ws_a.0,
+                    &room.id,
+                    &[
+                        WorkspaceBundleAttachmentRef::File {
+                            transport: "local".to_string(),
+                            file_id: "file_1".to_string(),
+                            storage_session_id: "s-blob".to_string(),
+                            sha256: Some(blob_sha.clone()),
+                            file_name: Some("note.txt".to_string()),
+                            mime_type: Some("text/plain".to_string()),
+                        },
+                        WorkspaceBundleAttachmentRef::File {
+                            transport: "r2".to_string(),
+                            file_id: "file_r2".to_string(),
+                            storage_session_id: "s-blob".to_string(),
+                            sha256: None,
+                            file_name: None,
+                            mime_type: None,
+                        },
+                        WorkspaceBundleAttachmentRef::Image,
+                    ],
+                    &mut writer,
+                )
+                .expect("export blobs");
+            }
+        }
+        let manifest = writer
+            .finish(BundleSource {
+                workspace_id: "ws_a".to_string(),
+                exporter_user_id: "owner-1".to_string(),
+                exporter_machine_id: "m-src".to_string(),
+                lody_version: "0.1.0".to_string(),
+                started_at: "2026-11-19T00:00:00.000Z".to_string(),
+                finished_at: "2026-11-19T00:00:01.000Z".to_string(),
+            })
+            .expect("finish");
+        assert_eq!(manifest.blobs.len(), 1);
+        assert!(
+            manifest
+                .gaps
+                .iter()
+                .any(|g| g.kind == "attachment" && g.id == "session-file:s-blob/file_r2")
+        );
+        assert!(
+            manifest
+                .gaps
+                .iter()
+                .any(|g| g.kind == "images" && g.id == "session-s-blob")
+        );
+
+        // Without data_dir configured, dryRun warns and real import refuses before writing.
+        let no_dir_svc = LocalWorkspaceBundleService::new(
+            "m-nodir".to_string(),
+            Arc::new(VirtualClock::default()),
+        );
+        no_dir_svc.attach_data_plane(Arc::clone(&_dst_hub) as Arc<dyn DataPlaneSyncPort>);
+        let dry_nodir = no_dir_svc
+            .import_bundle(&ws_b, &bundle_path, true)
+            .expect("dryRun without data_dir");
+        assert!(dry_nodir.plan.gaps.iter().any(|g| g.id == "blobs"));
+        let err_nodir = no_dir_svc
+            .import_bundle(&ws_b, &bundle_path, false)
+            .expect_err("real import without data_dir must refuse blobs");
+        assert_eq!(err_nodir.kind, lody_ports::PortErrorKind::Unavailable);
+
+        // With data_dir configured, real import restores blob and preserves existing files.
+        let outcome = dst_svc
+            .import_bundle(&ws_b, &bundle_path, false)
+            .expect("import");
+        assert!(outcome.result.expect("counts").imported >= 2);
+        let restored = dst_dir
+            .path()
+            .join("session-files")
+            .join("ws_b")
+            .join("s-blob")
+            .join("file_1");
+        assert_eq!(fs::read(&restored).expect("read restored"), blob_bytes);
+    }
+}

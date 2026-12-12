@@ -8,8 +8,9 @@ use flock::{
 };
 use lody_ports::{
     AcpConfigOptionSummary, DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, DataPlaneSyncResult,
-    LocalMachineRegistration, PortError, PortErrorKind, PortResult, WorkspaceId,
-    encode_uri_component,
+    LocalMachineRegistration, PortError, PortErrorKind, PortResult,
+    WorkspaceBundleApplyRoomRequest, WorkspaceBundleEngineExport, WorkspaceBundleImportPlanRequest,
+    WorkspaceBundleImportPlanResult, WorkspaceId, WorkspaceSecurityMode, encode_uri_component,
 };
 use loro::awareness::EphemeralStore;
 use loro::{ExportMode, LoroDoc, LoroValue, VersionVector as LoroVersionVector};
@@ -421,7 +422,7 @@ fn merge_flock_bundle_value_versions(
     Ok(true)
 }
 
-fn build_flock_import_request(
+pub(crate) fn build_flock_import_request(
     namespace: &str,
     room: &RoomKey,
     parsed: ExportBundle,
@@ -1164,6 +1165,53 @@ impl DataPlaneSyncPort for LoroEngineHub {
         entries: &[Value],
     ) -> PortResult<()> {
         crate::session_loro::roost_replace_raw_entries(self, workspace_id, session_id, entries)
+    }
+
+    fn workspace_bundle_security_mode(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> PortResult<WorkspaceSecurityMode> {
+        Ok(self.workspace_security_mode(workspace_id))
+    }
+
+    fn export_workspace_bundle_rooms(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> PortResult<WorkspaceBundleEngineExport> {
+        self.export_workspace_bundle_rooms_impl(workspace_id)
+    }
+
+    fn plan_workspace_bundle_import(
+        &self,
+        workspace_id: &WorkspaceId,
+        request: &WorkspaceBundleImportPlanRequest,
+    ) -> PortResult<WorkspaceBundleImportPlanResult> {
+        self.plan_workspace_bundle_import_impl(workspace_id, request)
+    }
+
+    fn apply_workspace_bundle_room(
+        &self,
+        workspace_id: &WorkspaceId,
+        request: &WorkspaceBundleApplyRoomRequest<'_>,
+    ) -> PortResult<()> {
+        self.apply_workspace_bundle_room_impl(workspace_id, request)
+    }
+
+    fn write_workspace_bundle_receipt(
+        &self,
+        workspace_id: &WorkspaceId,
+        source_workspace_id: &str,
+        digest: &str,
+        actor_user_id: &str,
+        imported_at: &str,
+    ) -> PortResult<()> {
+        self.write_workspace_bundle_receipt_impl(
+            workspace_id,
+            source_workspace_id,
+            digest,
+            actor_user_id,
+            imported_at,
+        )
     }
 }
 

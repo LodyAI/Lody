@@ -108,7 +108,12 @@ pub use storage::{
     UnavailableScheduleLedger,
 };
 pub use workspace_bundle::{
-    WorkspaceBundleExportSummary, WorkspaceBundleGap, WorkspaceBundleImportCounts,
-    WorkspaceBundleImportOutcome, WorkspaceBundlePlan, WorkspaceBundlePlanRoom,
-    WorkspaceBundlePort,
+    BUNDLE_META_ROOM_ID, BUNDLE_ROOST_ROOM_PREFIX, BundleCodecTraits, BundleRoomClass,
+    WorkspaceBundleApplyRoomRequest, WorkspaceBundleAttachmentRef, WorkspaceBundleEngineExport,
+    WorkspaceBundleExportRoom, WorkspaceBundleExportSummary, WorkspaceBundleGap,
+    WorkspaceBundleImportCounts, WorkspaceBundleImportOutcome, WorkspaceBundleImportPlanRequest,
+    WorkspaceBundleImportPlanResult, WorkspaceBundleImportRoomInput, WorkspaceBundlePlan,
+    WorkspaceBundlePlanRoom, WorkspaceBundlePlannedRoom, WorkspaceBundlePort,
+    WorkspaceBundleRoomModel, bundle_codec_traits, bundle_room_matches_id, classify_bundle_room,
+    map_bundle_room_id,
 };

@@ -273,6 +273,7 @@ impl DaemonRuntime {
 
     pub fn with_data_dir(mut self, data_dir: PathBuf) -> Self {
         self.attachments.set_data_dir(data_dir.clone());
+        self.workspace_bundle.set_data_dir(data_dir.clone());
         self.project_catalog_data_dir = Some(data_dir);
         self
     }

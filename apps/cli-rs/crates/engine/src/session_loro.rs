@@ -45,7 +45,7 @@ pub(crate) fn json_to_loro_value(val: &Value) -> LoroValue {
     }
 }
 
-fn loro_to_json(val: &LoroValue) -> Value {
+pub(crate) fn loro_to_json(val: &LoroValue) -> Value {
     match val {
         LoroValue::Null => Value::Null,
         LoroValue::Bool(b) => Value::Bool(*b),

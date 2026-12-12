@@ -382,6 +382,11 @@ test('07.3 /schedule-control, /automation-control, /workspace-bundle & session/p
     assert.equal(exported.status, 200, JSON.stringify(exported.json));
     assert.equal(exported.json?.ok, true, JSON.stringify(exported.json));
     assert.ok(fs.existsSync(bundlePath), 'exported workspace bundle file exists');
+    assert.equal(
+      fs.readFileSync(bundlePath).subarray(0, 4).toString('binary'),
+      'PK\x03\x04',
+      'exported workspace bundle is a ZIP archive'
+    );
 
     const dryImport = await daemon.controlPost('/workspace-bundle', {
       operation: 'import',
@@ -392,6 +397,9 @@ test('07.3 /schedule-control, /automation-control, /workspace-bundle & session/p
     });
     assert.equal(dryImport.status, 200, JSON.stringify(dryImport.json));
     assert.equal(dryImport.json?.ok, true, JSON.stringify(dryImport.json));
+    assert.equal(dryImport.json?.result?.plan?.sourceWorkspaceId, wsId);
+    assert.equal(dryImport.json?.result?.plan?.targetWorkspaceId, wsId);
+    assert.equal(dryImport.json?.result?.result, undefined);
 
     const rep = await daemon.sessionControl({
       type: 'session/preview-candidate-report',
