@@ -1,16 +1,17 @@
-use crate::hub::{LoroEngineHub, value_to_wire};
+use crate::hub::{LoroEngineHub, value_to_wire, wire_to_value};
 use lody_ports::{
-    PortError, PortErrorKind, PortResult, ScheduleEditPatch, ScheduleProposalInput,
-    ScheduleProposalOutcome, ScheduleRecord, ScheduleRepoPort, SessionId, UserId, WorkspaceId,
+    MachineId, PortError, PortErrorKind, PortResult, ScheduleDestination, ScheduleEditPatch,
+    ScheduleMisfirePolicy, ScheduleOverlapPolicy, ScheduleProposalInput, ScheduleProposalOutcome,
+    ScheduleRecord, ScheduleRepoPort, ScheduleRetryPolicy, SessionId, UserId, WorkspaceId,
     validate_schedule_identifier, validate_schedule_prompt, validate_schedule_rule,
     validate_schedule_title,
 };
 use loro_json_patch::{JsonOp, JsonPatch, JsonPath, PathSeg};
-use loro_repo_engine::{ClientRequest, DocRootContainerKind, RoomKey};
-use loro_repo_types::WirePatch;
-use serde_json::json;
+use loro_repo_engine::{ClientRequest, DocRootContainerKind, RepoError, RoomKey, RpcResult};
+use loro_repo_types::{WirePatch, WirePath};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 pub struct EngineScheduleRepo {
@@ -83,17 +84,372 @@ impl EngineScheduleRepo {
             .flock_get_optional(workspace_id, &registry, &["tombstone", schedule_id])?
             .is_some())
     }
+
+    fn resolve_schedule_record(
+        &self,
+        workspace_id: &WorkspaceId,
+        key_id: &str,
+        flock_val: Value,
+        scope: ScheduleScope,
+    ) -> PortResult<Option<ScheduleRecord>> {
+        // Existing Rust-written records serialize the full `ScheduleRecord` directly in Flock.
+        if let Ok(rec) = serde_json::from_value::<ScheduleRecord>(flock_val.clone()) {
+            if rec.schedule_id == key_id && &rec.workspace_id == workspace_id {
+                return Ok(Some(rec));
+            }
+            return Ok(None);
+        }
+
+        if matches!(scope, ScheduleScope::Managed) {
+            return Ok(None);
+        }
+        let Some(row) = parse_ts_registry_row(key_id, &flock_val) else {
+            return Ok(None);
+        };
+        self.read_ts_schedule_doc(workspace_id, key_id, &row)
+    }
+
+    fn read_ts_schedule_doc(
+        &self,
+        workspace_id: &WorkspaceId,
+        schedule_id: &str,
+        row: &TsScheduleRegistryRow,
+    ) -> PortResult<Option<ScheduleRecord>> {
+        let doc_room = schedule_doc_room(schedule_id);
+        let doc_val = match self.hub.engine().execute(ClientRequest::DocRead {
+            namespace: workspace_id.0.clone(),
+            room: doc_room,
+            path: WirePath(JsonPath::default()),
+        }) {
+            Ok(RpcResult::DocSnapshot { value, .. }) => wire_to_value(&value)?,
+            Ok(_) => return Ok(None),
+            Err(RepoError::RoomNotFound(_)) => return Ok(None),
+            Err(err) => return Err(crate::hub::map_v2_err(err)),
+        };
+        Ok(parse_ts_schedule_doc(
+            workspace_id,
+            schedule_id,
+            row,
+            &doc_val,
+        ))
+    }
 }
 
-impl ScheduleRepoPort for EngineScheduleRepo {
-    fn list_schedules(
+struct TsScheduleRegistryRow {
+    owner_id: String,
+    enabled: bool,
+    definition_fingerprint: String,
+}
+
+fn non_empty_str(val: Option<&Value>) -> Option<&str> {
+    val.and_then(Value::as_str).filter(|s| !s.is_empty())
+}
+
+fn trimmed_non_empty_str(val: Option<&Value>) -> Option<&str> {
+    val.and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn json_as_i64(val: &Value) -> Option<i64> {
+    if let Some(i) = val.as_i64() {
+        Some(i)
+    } else if let Some(u) = val.as_u64() {
+        i64::try_from(u).ok()
+    } else {
+        let f = val.as_f64()?;
+        if !f.is_finite()
+            || f.fract() != 0.0
+            || f < (i64::MIN as f64)
+            || f > 9_007_199_254_740_991.0
+        {
+            return None;
+        }
+        Some(f as i64)
+    }
+}
+
+fn json_as_u64(val: &Value) -> Option<u64> {
+    if let Some(u) = val.as_u64() {
+        Some(u)
+    } else if let Some(i) = val.as_i64() {
+        u64::try_from(i).ok()
+    } else {
+        let f = val.as_f64()?;
+        if !f.is_finite() || f.fract() != 0.0 || f < 0.0 || f > 9_007_199_254_740_991.0 {
+            return None;
+        }
+        Some(f as u64)
+    }
+}
+
+fn validate_ts_trigger(val: &Value) -> Option<&Value> {
+    validate_schedule_rule(val).ok()?;
+    let obj = val.as_object()?;
+    match obj.get("kind").and_then(Value::as_str)? {
+        "manual" => Some(val),
+        "once" => {
+            trimmed_non_empty_str(obj.get("at"))?;
+            Some(val)
+        }
+        "interval" => {
+            let every_ms = obj.get("everyMs").and_then(json_as_i64)?;
+            if every_ms < 60_000 {
+                return None;
+            }
+            trimmed_non_empty_str(obj.get("anchorAt"))?;
+            Some(val)
+        }
+        "cron" => {
+            trimmed_non_empty_str(obj.get("expression"))?;
+            trimmed_non_empty_str(obj.get("timeZone"))?;
+            Some(val)
+        }
+        _ => None,
+    }
+}
+
+fn parse_ts_destination(val: Option<&Value>) -> Option<ScheduleDestination> {
+    match val {
+        // Older TS schedule documents predate `destination` and default to `new_session`.
+        None | Some(Value::Null) => Some(ScheduleDestination::NewSession),
+        Some(Value::Object(obj)) => match obj.get("kind").and_then(Value::as_str)? {
+            "new_session" => Some(ScheduleDestination::NewSession),
+            "own_session" => {
+                let epoch = obj.get("epoch").and_then(json_as_u64)?;
+                Some(ScheduleDestination::OwnSession { epoch })
+            }
+            "existing_session" => {
+                let session_id = non_empty_str(obj.get("sessionId"))?;
+                Some(ScheduleDestination::ExistingSession {
+                    session_id: SessionId(session_id.to_string()),
+                })
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn parse_ts_misfire_policy(val: Option<&Value>) -> Option<ScheduleMisfirePolicy> {
+    let kind = match val? {
+        Value::Object(obj) => obj.get("kind").and_then(Value::as_str)?,
+        Value::String(s) => s.as_str(),
+        _ => return None,
+    };
+    match kind {
+        "skip" => Some(ScheduleMisfirePolicy::Skip),
+        "run_once" => Some(ScheduleMisfirePolicy::RunOnce),
+        _ => None,
+    }
+}
+
+fn parse_ts_overlap_policy(val: Option<&Value>) -> Option<ScheduleOverlapPolicy> {
+    match val.and_then(Value::as_str)? {
+        "skip" => Some(ScheduleOverlapPolicy::Skip),
+        "queue_one" => Some(ScheduleOverlapPolicy::QueueOne),
+        _ => None,
+    }
+}
+
+fn parse_ts_retry_policy(val: Option<&Value>) -> Option<ScheduleRetryPolicy> {
+    let obj = val.and_then(Value::as_object)?;
+    let max_attempts = obj
+        .get("dispatchMaxAttempts")
+        .or_else(|| obj.get("maxAttempts"))
+        .and_then(json_as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&v| v >= 1)?;
+    let dispatch_max_age_ms = obj
+        .get("dispatchMaxAgeMs")
+        .and_then(json_as_i64)
+        .filter(|&v| v >= 1)?;
+    Some(ScheduleRetryPolicy {
+        max_attempts,
+        dispatch_max_age_ms,
+    })
+}
+
+fn parse_ts_scheduled_message_prompt(payload: &Value) -> Option<String> {
+    let obj = payload.as_object()?;
+    let blocks = obj
+        .get("inputBlocks")
+        .and_then(Value::as_array)
+        .filter(|b| !b.is_empty())?;
+    let mut has_content = false;
+    let mut text_parts = Vec::new();
+    for block in blocks {
+        let block_obj = block.as_object()?;
+        let kind = non_empty_str(block_obj.get("type"))?;
+        if kind == "text" {
+            let text = block_obj.get("text").and_then(Value::as_str)?;
+            if !text.trim().is_empty() {
+                has_content = true;
+            }
+            text_parts.push(text);
+        } else {
+            has_content = true;
+        }
+    }
+    has_content.then(|| text_parts.join("\n"))
+}
+
+fn parse_ts_registry_row(key_id: &str, val: &Value) -> Option<TsScheduleRegistryRow> {
+    let obj = val.as_object()?;
+    let schedule_id = non_empty_str(obj.get("scheduleId"))?;
+    if schedule_id != key_id {
+        return None;
+    }
+    let owner_id = non_empty_str(obj.get("ownerId"))?;
+    let _machine_id = non_empty_str(obj.get("machineId"))?;
+    let _title = trimmed_non_empty_str(obj.get("title"))?;
+    let enabled = obj.get("enabled").and_then(Value::as_bool)?;
+    let _activation_id = non_empty_str(obj.get("activationId"))?;
+    let _active_from = obj
+        .get("activeFrom")
+        .and_then(json_as_i64)
+        .filter(|v| *v >= 0)?;
+    let _trigger = validate_ts_trigger(obj.get("trigger")?)?;
+    let _destination = parse_ts_destination(obj.get("destination"))?;
+    let _agent_config_id = non_empty_str(obj.get("agentConfigId"))?;
+    let definition_fingerprint = non_empty_str(obj.get("definitionFingerprint"))?;
+    Some(TsScheduleRegistryRow {
+        owner_id: owner_id.to_string(),
+        enabled,
+        definition_fingerprint: definition_fingerprint.to_string(),
+    })
+}
+
+fn parse_ts_schedule_doc(
+    workspace_id: &WorkspaceId,
+    schedule_id: &str,
+    row: &TsScheduleRegistryRow,
+    doc_val: &Value,
+) -> Option<ScheduleRecord> {
+    let doc_obj = doc_val.as_object()?;
+    let def_obj = doc_obj.get("definition").and_then(Value::as_object)?;
+    if non_empty_str(def_obj.get("scheduleId"))? != schedule_id {
+        return None;
+    }
+    let owner_id = non_empty_str(def_obj.get("ownerId"))?;
+    if owner_id != row.owner_id {
+        return None;
+    }
+    let machine_id = non_empty_str(def_obj.get("machineId"))?;
+    let title = trimmed_non_empty_str(def_obj.get("title"))?;
+    let def_enabled = def_obj.get("enabled").and_then(Value::as_bool)?;
+    let activation_id = non_empty_str(def_obj.get("activationId"))?;
+    let active_from = def_obj
+        .get("activeFrom")
+        .and_then(json_as_i64)
+        .filter(|v| *v >= 0)?;
+    let rule = validate_ts_trigger(def_obj.get("trigger")?)?.clone();
+    let misfire_policy = parse_ts_misfire_policy(def_obj.get("misfirePolicy"))?;
+    let overlap_policy = parse_ts_overlap_policy(def_obj.get("overlapPolicy"))?;
+    let destination = parse_ts_destination(def_obj.get("destination"))?;
+    let retry_policy = parse_ts_retry_policy(def_obj.get("retryPolicy"))?;
+    let adapter_id = def_obj
+        .get("agent")
+        .and_then(Value::as_object)
+        .and_then(|agent| non_empty_str(agent.get("agentConfigId")))?;
+
+    let message_version = match def_obj.get("messageVersion") {
+        None | Some(Value::Null) => None,
+        Some(v) => match json_as_u64(v) {
+            Some(1) => Some(1_u64),
+            _ => return None,
+        },
+    };
+    let raw_payload = doc_obj
+        .get("message")
+        .and_then(Value::as_object)
+        .and_then(|m| m.get("payload"))
+        .filter(|v| !v.is_null());
+    let prompt_text = if let Some(payload) = raw_payload {
+        parse_ts_scheduled_message_prompt(payload)?
+    } else if message_version == Some(1) {
+        return None;
+    } else {
+        match doc_obj.get("prompt") {
+            Some(Value::String(s)) => s.clone(),
+            None | Some(Value::Null) => String::new(),
+            _ => return None,
+        }
+    };
+
+    let content_revision = doc_obj
+        .get("timeline")
+        .and_then(Value::as_array)
+        .map(|entries| {
+            let content_writes = entries
+                .iter()
+                .filter(|entry| {
+                    matches!(
+                        entry.get("kind").and_then(Value::as_str),
+                        Some("created" | "edited")
+                    )
+                })
+                .count() as u64;
+            if content_writes > 0 {
+                content_writes
+            } else {
+                entries.len() as u64
+            }
+        })
+        .unwrap_or(0);
+
+    let session_id = match &destination {
+        ScheduleDestination::ExistingSession { session_id } => Some(session_id.clone()),
+        ScheduleDestination::NewSession | ScheduleDestination::OwnSession { .. } => None,
+    };
+
+    Some(ScheduleRecord {
+        schedule_id: schedule_id.to_string(),
+        workspace_id: workspace_id.clone(),
+        session_id,
+        author_user_id: UserId(owner_id.to_string()),
+        machine_id: MachineId(machine_id.to_string()),
+        title: title.to_string(),
+        rule,
+        prompt_text,
+        // Preserve disabled/import guard if either the registry index or doc disables execution.
+        enabled: row.enabled && def_enabled,
+        activation_id: activation_id.to_string(),
+        active_from,
+        misfire_policy,
+        overlap_policy,
+        destination,
+        retry_policy,
+        adapter_id: adapter_id.to_string(),
+        definition_fingerprint: row.definition_fingerprint.clone(),
+        content_revision,
+    })
+}
+
+// The TS document is the source of truth for the full message, import
+// fence and activation. A display projection cannot be written back or run.
+#[derive(Clone, Copy)]
+enum ScheduleScope {
+    Catalog,
+    Managed,
+}
+
+impl EngineScheduleRepo {
+    fn list_records(
         &self,
+        scope: ScheduleScope,
         workspace_id: &WorkspaceId,
         query: Option<&str>,
         limit: usize,
         offset: usize,
     ) -> PortResult<Vec<ScheduleRecord>> {
         let registry = schedule_registry_room(workspace_id);
+        let tombstoned: BTreeSet<String> = self
+            .hub
+            .flock_scan_prefix(workspace_id, &registry, &["tombstone"])?
+            .into_iter()
+            .filter_map(|(key, _)| (key.len() == 2).then(|| key[1].clone()))
+            .collect();
         let rows = self
             .hub
             .flock_scan_prefix(workspace_id, &registry, &["schedule"])?;
@@ -101,14 +457,18 @@ impl ScheduleRepoPort for EngineScheduleRepo {
             .map(str::trim)
             .filter(|q| !q.is_empty())
             .map(str::to_ascii_lowercase);
-        let mut records = Vec::new();
-        for (_key, val) in rows {
-            let Ok(rec) = serde_json::from_value::<ScheduleRecord>(val) else {
-                continue;
-            };
-            if self.is_tombstoned(workspace_id, &rec.schedule_id)? {
+        let mut records: BTreeMap<String, ScheduleRecord> = BTreeMap::new();
+        for (key, val) in rows {
+            if key.len() != 2 || key[0] != "schedule" || key[1].is_empty() {
                 continue;
             }
+            let key_id = &key[1];
+            if tombstoned.contains(key_id) || records.contains_key(key_id) {
+                continue;
+            }
+            let Some(rec) = self.resolve_schedule_record(workspace_id, key_id, val, scope)? else {
+                continue;
+            };
             if let Some(ref q) = needle {
                 let matched = rec.schedule_id.to_ascii_lowercase().contains(q)
                     || rec.title.to_ascii_lowercase().contains(q)
@@ -117,19 +477,19 @@ impl ScheduleRepoPort for EngineScheduleRepo {
                     continue;
                 }
             }
-            records.push(rec);
+            records.insert(rec.schedule_id.clone(), rec);
         }
-        records.sort_by(|a, b| a.schedule_id.cmp(&b.schedule_id));
         let capped_limit = limit.clamp(1, 200);
         Ok(records
-            .into_iter()
+            .into_values()
             .skip(offset)
             .take(capped_limit)
             .collect())
     }
 
-    fn get_schedule(
+    fn get_record(
         &self,
+        scope: ScheduleScope,
         workspace_id: &WorkspaceId,
         schedule_id: &str,
     ) -> PortResult<Option<ScheduleRecord>> {
@@ -143,9 +503,44 @@ impl ScheduleRepoPort for EngineScheduleRepo {
         else {
             return Ok(None);
         };
-        let rec = serde_json::from_value::<ScheduleRecord>(val)
-            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-        Ok(Some(rec))
+        self.resolve_schedule_record(workspace_id, schedule_id, val, scope)
+    }
+}
+
+impl ScheduleRepoPort for EngineScheduleRepo {
+    fn list_schedules(
+        &self,
+        workspace_id: &WorkspaceId,
+        query: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> PortResult<Vec<ScheduleRecord>> {
+        self.list_records(ScheduleScope::Catalog, workspace_id, query, limit, offset)
+    }
+
+    fn get_schedule(
+        &self,
+        workspace_id: &WorkspaceId,
+        schedule_id: &str,
+    ) -> PortResult<Option<ScheduleRecord>> {
+        self.get_record(ScheduleScope::Catalog, workspace_id, schedule_id)
+    }
+
+    fn list_managed_schedules(
+        &self,
+        workspace_id: &WorkspaceId,
+        limit: usize,
+        offset: usize,
+    ) -> PortResult<Vec<ScheduleRecord>> {
+        self.list_records(ScheduleScope::Managed, workspace_id, None, limit, offset)
+    }
+
+    fn get_managed_schedule(
+        &self,
+        workspace_id: &WorkspaceId,
+        schedule_id: &str,
+    ) -> PortResult<Option<ScheduleRecord>> {
+        self.get_record(ScheduleScope::Managed, workspace_id, schedule_id)
     }
 
     fn propose_schedule(
@@ -233,7 +628,7 @@ impl ScheduleRepoPort for EngineScheduleRepo {
         if let Some(ref rule) = patch.rule {
             validate_schedule_rule(rule)?;
         }
-        let Some(existing) = self.get_schedule(workspace_id, &schedule_id)? else {
+        let Some(existing) = self.get_managed_schedule(workspace_id, &schedule_id)? else {
             return Err(PortError::new(
                 PortErrorKind::NotFound,
                 format!("schedule '{schedule_id}' not found"),
@@ -321,6 +716,15 @@ impl ScheduleRepoPort for EngineScheduleRepo {
         }
         if !record.enabled {
             return Ok(false);
+        }
+        if self
+            .get_managed_schedule(workspace_id, &schedule_id)?
+            .is_none()
+        {
+            return Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "This schedule can only be changed by the daemon that manages its definition",
+            ));
         }
         record.enabled = false;
         record.content_revision = record.content_revision.saturating_add(1);

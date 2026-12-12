@@ -469,6 +469,26 @@ pub trait ScheduleRepoPort: Send + Sync {
         workspace_id: &WorkspaceId,
         schedule_id: &str,
     ) -> PortResult<Option<ScheduleRecord>>;
+    /// Only schedules whose complete execution contract the host understands.
+    /// Legacy projections may be visible to list/show without being runnable.
+    fn list_managed_schedules(
+        &self,
+        workspace_id: &WorkspaceId,
+        limit: usize,
+        offset: usize,
+    ) -> PortResult<Vec<ScheduleRecord>> {
+        self.list_schedules(workspace_id, None, limit, offset)
+    }
+
+    /// Returns a definition suitable for execution, editing and run recovery.
+    fn get_managed_schedule(
+        &self,
+        workspace_id: &WorkspaceId,
+        schedule_id: &str,
+    ) -> PortResult<Option<ScheduleRecord>> {
+        self.get_schedule(workspace_id, schedule_id)
+    }
+
     fn propose_schedule(
         &self,
         input: &ScheduleProposalInput,
