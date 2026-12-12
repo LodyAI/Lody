@@ -4,10 +4,10 @@ use crate::cloud_link::{
 };
 use crate::cloud_monitor::CloudMachineMonitor;
 use crate::convex_client::{
-    ConvexAsyncClient, LoroStreamsAuthToken, discover_cloud_catalog_blocking,
+    ConvexAsyncClient, LoroStreamsAuthToken, discover_cloud_catalog_blocking_for_data_dir,
 };
 use crate::loro_streams::{
-    StreamsHttpClient, decode_items, machine_flock_stream_url, meta_stream_url,
+    StreamsHttpClient, decode_items, durable_stream_url, machine_flock_stream_url, meta_stream_url,
     presence_stream_url, session_doc_stream_url,
 };
 use crate::sync_fsm::{CloudSyncEffect, CloudSyncMachine};
@@ -33,6 +33,7 @@ const PRESENCE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 struct RoomSyncEntry {
     stream_url: String,
     is_flock: bool,
+    read_only: AtomicBool,
     last_pushed_version: Mutex<Option<String>>,
     dirty: AtomicBool,
     retry_scheduled: AtomicBool,
@@ -64,10 +65,13 @@ struct CloudCoordinator {
     monitor: Arc<CloudMachineMonitor>,
     presence_instance_id: String,
     root_cancel: CancellationToken,
+    cloud_user_id: Mutex<String>,
     workspace_links: Mutex<BTreeMap<String, Arc<WorkspaceCloudLink>>>,
     sync_machines: Mutex<BTreeMap<String, CloudSyncMachine>>,
     rooms: Mutex<BTreeMap<(String, DataPlaneRoom), Arc<RoomSyncEntry>>>,
     synced_sessions: Mutex<BTreeSet<(String, String)>>,
+    bootstrap_inflight: Mutex<BTreeSet<String>>,
+    known_cloud_workspaces: Mutex<BTreeSet<String>>,
     active_session_presence: Mutex<BTreeMap<(String, String), Value>>,
 }
 
@@ -81,6 +85,97 @@ impl WorkspaceTokenRefresher for CloudCoordinator {
 }
 
 impl CloudCoordinator {
+    fn is_transient_session_bootstrap_error(err: &PortError) -> bool {
+        err.disposition.is_retryable()
+            || matches!(
+                err.kind,
+                PortErrorKind::Unavailable | PortErrorKind::Timeout
+            )
+    }
+
+    fn reserve_workspace_bootstrap(&self, workspace_id: &str) -> bool {
+        self.bootstrap_inflight
+            .lock()
+            .insert(workspace_id.to_string())
+    }
+
+    async fn bootstrap_workspace_reserved(self: Arc<Self>, workspace_id: String) {
+        self.bootstrap_workspace(&workspace_id).await;
+        self.bootstrap_inflight.lock().remove(&workspace_id);
+    }
+
+    async fn session_still_needs_sync(&self, workspace_id: &str, session_id: &str) -> Option<bool> {
+        let sync_port = Arc::clone(&self.ctx.sync_port);
+        let ws = WorkspaceId(workspace_id.to_string());
+        let machine_id = self.ctx.machine_id.clone();
+        tokio::task::spawn_blocking(move || {
+            sync_port.list_machine_sessions_needing_dispatch(&ws, &machine_id)
+        })
+        .await
+        .ok()?
+        .ok()
+        .map(|sessions| {
+            sessions.into_iter().any(|info| {
+                info.session_id == session_id
+                    && !info.is_archived
+                    && ((info.latest_user_msg_id.is_some()
+                        && info.latest_user_msg_id != info.last_handled_user_msg_id)
+                        || info.message_queue_updated_at.is_some())
+            })
+        })
+    }
+
+    fn remove_workspace(&self, workspace_id: &str) {
+        if let Some(link) = self.workspace_links.lock().remove(workspace_id) {
+            link.shutdown();
+        }
+        self.sync_machines.lock().remove(workspace_id);
+        self.rooms.lock().retain(|(ws, _), _| ws != workspace_id);
+        self.synced_sessions
+            .lock()
+            .retain(|(ws, _)| ws != workspace_id);
+        self.active_session_presence
+            .lock()
+            .retain(|(ws, _), _| ws != workspace_id);
+    }
+
+    async fn reconcile_cloud_catalog(self: &Arc<Self>, bootstrap: RemoteCatalogBootstrap) {
+        if !bootstrap.user_id.trim().is_empty() {
+            *self.cloud_user_id.lock() = bootstrap.user_id;
+        }
+        let desired: BTreeSet<String> = bootstrap
+            .workspaces
+            .into_iter()
+            .map(|workspace| workspace.workspace_id)
+            .collect();
+        let removed: Vec<String> = {
+            let mut known = self.known_cloud_workspaces.lock();
+            let removed = known.difference(&desired).cloned().collect();
+            *known = desired.clone();
+            removed
+        };
+        for workspace_id in removed {
+            self.remove_workspace(&workspace_id);
+        }
+        for workspace_id in desired {
+            let existing = self.workspace_link_for(&workspace_id);
+            if existing
+                .as_ref()
+                .is_some_and(|link| link.cancel.is_cancelled() || link.auth.is_revoked())
+            {
+                self.remove_workspace(&workspace_id);
+            }
+            if self.workspace_link_for(&workspace_id).is_none()
+                && self.reserve_workspace_bootstrap(&workspace_id)
+            {
+                let coord = Arc::clone(self);
+                tokio::spawn(async move {
+                    coord.bootstrap_workspace_reserved(workspace_id).await;
+                });
+            }
+        }
+    }
+
     fn workspace_link_for(&self, workspace_id: &str) -> Option<Arc<WorkspaceCloudLink>> {
         self.workspace_links.lock().get(workspace_id).cloned()
     }
@@ -110,21 +205,27 @@ impl CloudCoordinator {
         room: DataPlaneRoom,
         stream_url: String,
         is_flock: bool,
+        read_only: bool,
     ) -> Arc<RoomSyncEntry> {
         let mut map = self.rooms.lock();
-        Arc::clone(
+        let entry = Arc::clone(
             map.entry((workspace_id.to_string(), room))
                 .or_insert_with(|| {
                     Arc::new(RoomSyncEntry {
                         stream_url,
                         is_flock,
+                        read_only: AtomicBool::new(read_only),
                         last_pushed_version: Mutex::new(None),
                         dirty: AtomicBool::new(false),
                         retry_scheduled: AtomicBool::new(false),
                         lock: Arc::new(tokio::sync::Mutex::new(())),
                     })
                 }),
-        )
+        );
+        if read_only {
+            entry.read_only.store(true, Ordering::SeqCst);
+        }
+        entry
     }
 
     fn get_room_entry(
@@ -274,6 +375,10 @@ impl CloudCoordinator {
         entry: &RoomSyncEntry,
         link: &WorkspaceCloudLink,
     ) -> PortResult<()> {
+        if entry.read_only.load(Ordering::SeqCst) {
+            entry.dirty.store(false, Ordering::SeqCst);
+            return Ok(());
+        }
         for _ in 0..4 {
             entry.dirty.store(false, Ordering::SeqCst);
             let have_ver = entry.last_pushed_version.lock().clone();
@@ -505,7 +610,7 @@ impl CloudCoordinator {
                         return;
                     };
                     let url = session_doc_stream_url(&snap.gateway_base_url, workspace_id, sid);
-                    self.register_room_entry(workspace_id, room.clone(), url, false)
+                    self.register_room_entry(workspace_id, room.clone(), url, false, false)
                 }
                 _ => return,
             },
@@ -803,6 +908,94 @@ impl CloudCoordinator {
         });
     }
 
+    fn spawn_workspace_catalog_sync(
+        self: &Arc<Self>,
+        link: Arc<WorkspaceCloudLink>,
+        gateway_base_url: String,
+    ) {
+        let workspace_id = link.workspace_id.clone();
+        let flock_doc_id = format!("{workspace_id}:wf:workspace");
+        let room = DataPlaneRoom::FlockDoc {
+            flock_doc_id: flock_doc_id.clone(),
+        };
+        let stream_url = durable_stream_url(&gateway_base_url, &flock_doc_id);
+        let entry = self.register_room_entry(&workspace_id, room.clone(), stream_url, true, true);
+        let coord = Arc::clone(self);
+        let link_spawn = Arc::clone(&link);
+        let link_task = Arc::clone(&link);
+        link_spawn.spawn(async move {
+            let mut backoff = StreamBackoff::new(StreamBackoff::seed_for(
+                0x5746_4341_5441_4C4F,
+                &[&coord.ctx.machine_id, &workspace_id],
+            ));
+            loop {
+                if link_task.cancel.is_cancelled() || link_task.auth.is_revoked() {
+                    return;
+                }
+                match coord
+                    .bootstrap_room_from_remote(&workspace_id, &room, &entry, &link_task)
+                    .await
+                {
+                    Ok(offset) => {
+                        coord
+                            .ctx
+                            .local_push_sink
+                            .notify_room_updated(&workspace_id, room.clone());
+                        (coord.ctx.room_changed_notifier)(
+                            &WorkspaceId(workspace_id.clone()),
+                            &room,
+                        );
+                        coord.spawn_crdt_sse_loop(
+                            Arc::clone(&link_task),
+                            room.clone(),
+                            entry,
+                            offset,
+                        );
+                        return;
+                    }
+                    Err(err)
+                        if err.disposition.is_auth_revoked()
+                            || err.kind == PortErrorKind::Forbidden =>
+                    {
+                        Err::<(), _>(err).log_warn_if_err("cloud_bridge.workspace_catalog_auth");
+                        return;
+                    }
+                    Err(err)
+                        if err.kind == PortErrorKind::NotFound
+                            || Self::is_transient_session_bootstrap_error(&err) =>
+                    {
+                        let retry_after = if err.kind == PortErrorKind::NotFound {
+                            Some(30_000)
+                        } else {
+                            match err.disposition {
+                                ErrorDisposition::Retryable { retry_after_ms } => retry_after_ms,
+                                _ => err.retry_after_ms(),
+                            }
+                        };
+                        let now_mono = coord.ctx.clock.now_monotonic_ms().as_u64();
+                        let delay = backoff.on_connection_closed(None, now_mono, retry_after);
+                        lody_telemetry::tracing::debug!(
+                            workspace_id = %workspace_id,
+                            delay_ms = delay.as_millis() as u64,
+                            error_code = err.code.as_str(),
+                            error = %err,
+                            "workspace MCP catalog bootstrap failed; retrying independently"
+                        );
+                        tokio::select! {
+                            _ = link_task.cancel.cancelled() => return,
+                            _ = tokio::time::sleep(delay) => {}
+                        }
+                    }
+                    Err(err) => {
+                        Err::<(), _>(err)
+                            .log_warn_if_err("cloud_bridge.workspace_catalog_bootstrap");
+                        return;
+                    }
+                }
+            }
+        });
+    }
+
     async fn ensure_machine_sessions_synced(self: &Arc<Self>, workspace_id: &str) {
         let Some(link) = self.workspace_link_for(workspace_id) else {
             return;
@@ -841,22 +1034,59 @@ impl CloudCoordinator {
             };
             let url =
                 session_doc_stream_url(&snap.gateway_base_url, workspace_id, &info.session_id);
-            let entry = self.register_room_entry(workspace_id, room.clone(), url, false);
+            let entry = self.register_room_entry(workspace_id, room.clone(), url, false, false);
             let coord = Arc::clone(self);
             let ws_owned = workspace_id.to_string();
             let link_spawn = Arc::clone(&link);
             let link_task = Arc::clone(&link);
             link_spawn.spawn(async move {
-                let next_offset = match coord
-                    .bootstrap_room_from_remote(&ws_owned, &room, &entry, &link_task)
-                    .await
-                {
-                    Ok(off) => off,
-                    Err(err) => {
-                        coord.synced_sessions.lock().remove(&key);
-                        Err::<(), _>(err)
-                            .log_warn_if_err("cloud_bridge.session_bootstrap_from_remote");
-                        return;
+                let mut backoff = StreamBackoff::new(StreamBackoff::seed_for(
+                    0x5345_5353_424F_4F54,
+                    &[&coord.ctx.machine_id, &ws_owned, &info.session_id],
+                ));
+                let next_offset = loop {
+                    match coord
+                        .bootstrap_room_from_remote(&ws_owned, &room, &entry, &link_task)
+                        .await
+                    {
+                        Ok(offset) => break offset,
+                        Err(err) if CloudCoordinator::is_transient_session_bootstrap_error(&err) => {
+                            if coord
+                                .session_still_needs_sync(&ws_owned, &info.session_id)
+                                .await
+                                == Some(false)
+                            {
+                                coord.synced_sessions.lock().remove(&key);
+                                return;
+                            }
+                            let retry_after = match err.disposition {
+                                ErrorDisposition::Retryable { retry_after_ms } => retry_after_ms,
+                                _ => err.retry_after_ms(),
+                            };
+                            let now_mono = coord.ctx.clock.now_monotonic_ms().as_u64();
+                            let delay = backoff.on_connection_closed(None, now_mono, retry_after);
+                            lody_telemetry::tracing::debug!(
+                                workspace_id = %ws_owned,
+                                session_id = %info.session_id,
+                                delay_ms = delay.as_millis() as u64,
+                                error_code = err.code.as_str(),
+                                error = %err,
+                                "session document bootstrap failed transiently; retrying while messages remain pending"
+                            );
+                            tokio::select! {
+                                _ = link_task.cancel.cancelled() => {
+                                    coord.synced_sessions.lock().remove(&key);
+                                    return;
+                                }
+                                _ = tokio::time::sleep(delay) => {}
+                            }
+                        }
+                        Err(err) => {
+                            coord.synced_sessions.lock().remove(&key);
+                            Err::<(), _>(err)
+                                .log_warn_if_err("cloud_bridge.session_bootstrap_from_remote");
+                            return;
+                        }
                     }
                 };
                 coord
@@ -1178,7 +1408,7 @@ impl CloudCoordinator {
 
         let meta_url = meta_stream_url(&gateway_base_url, workspace_id);
         let meta_entry =
-            self.register_room_entry(workspace_id, DataPlaneRoom::Meta, meta_url, true);
+            self.register_room_entry(workspace_id, DataPlaneRoom::Meta, meta_url, true, false);
         let meta_offset = match self
             .bootstrap_room_from_remote(workspace_id, &DataPlaneRoom::Meta, &meta_entry, &link)
             .await
@@ -1210,7 +1440,7 @@ impl CloudCoordinator {
                     machine_id: self.ctx.machine_id.clone(),
                     machine_name: preserved_remote_name
                         .unwrap_or_else(|| self.ctx.default_machine_name.clone()),
-                    owner_user_id: self.ctx.bootstrap.user_id.clone(),
+                    owner_user_id: self.cloud_user_id.lock().clone(),
                     cli_version: self.ctx.cli_version.clone(),
                     os: self.ctx.os.clone(),
                 };
@@ -1240,7 +1470,7 @@ impl CloudCoordinator {
         };
         let mf_url =
             machine_flock_stream_url(&gateway_base_url, workspace_id, &self.ctx.machine_id);
-        let mf_entry = self.register_room_entry(workspace_id, mf_room.clone(), mf_url, true);
+        let mf_entry = self.register_room_entry(workspace_id, mf_room.clone(), mf_url, true, false);
         let mf_offset = match self
             .bootstrap_room_from_remote(workspace_id, &mf_room, &mf_entry, &link)
             .await
@@ -1297,6 +1527,7 @@ impl CloudCoordinator {
             meta_offset,
         );
         self.spawn_crdt_sse_loop(Arc::clone(&link), mf_room, mf_entry, mf_offset);
+        self.spawn_workspace_catalog_sync(Arc::clone(&link), gateway_base_url);
         let refresher: Arc<dyn WorkspaceTokenRefresher> =
             Arc::clone(self) as Arc<dyn WorkspaceTokenRefresher>;
         self.monitor
@@ -1374,6 +1605,72 @@ impl CloudCoordinator {
         }
     }
 
+    async fn refresh_catalog_loop(self: Arc<Self>, cfg: CloudSessionConfig, data_dir: PathBuf) {
+        let mut ticker = tokio::time::interval(Duration::from_secs(60));
+        ticker.tick().await;
+        let mut backoff = StreamBackoff::new(StreamBackoff::seed_for(
+            0x4341_5441_4C4F_4752,
+            &[&self.ctx.machine_id],
+        ));
+        loop {
+            tokio::select! {
+                _ = self.root_cancel.cancelled() => return,
+                _ = ticker.tick() => {}
+            }
+            let cfg_for_query = cfg.clone();
+            let data_dir_for_query = data_dir.clone();
+            let machine_id = self.ctx.machine_id.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                discover_cloud_catalog_blocking_for_data_dir(
+                    &cfg_for_query,
+                    &data_dir_for_query,
+                    &machine_id,
+                )
+            })
+            .await;
+            match result {
+                Ok(Ok(bootstrap)) => {
+                    self.reconcile_cloud_catalog(bootstrap).await;
+                }
+                Ok(Err(err))
+                    if err.disposition.is_auth_revoked()
+                        || err.kind == PortErrorKind::Forbidden =>
+                {
+                    lody_telemetry::tracing::warn!(
+                        error_code = err.code.as_str(),
+                        error = %err,
+                        "cloud catalog refresh refused; stopping catalog discovery"
+                    );
+                    return;
+                }
+                Ok(Err(err)) => {
+                    let retry_after = match err.disposition {
+                        ErrorDisposition::Retryable { retry_after_ms } => retry_after_ms,
+                        _ => err.retry_after_ms(),
+                    };
+                    let now_mono = self.ctx.clock.now_monotonic_ms().as_u64();
+                    let delay = backoff.on_connection_closed(None, now_mono, retry_after);
+                    lody_telemetry::tracing::debug!(
+                        error_code = err.code.as_str(),
+                        delay_ms = delay.as_millis() as u64,
+                        error = %err,
+                        "cloud catalog refresh failed; retrying with backoff"
+                    );
+                    tokio::select! {
+                        _ = self.root_cancel.cancelled() => return,
+                        _ = tokio::time::sleep(delay) => {}
+                    }
+                }
+                Err(err) => {
+                    lody_telemetry::tracing::warn!(
+                        error = %err,
+                        "cloud catalog refresh task failed"
+                    );
+                }
+            }
+        }
+    }
+
     async fn bootstrap_all_workspaces(self: &Arc<Self>) {
         let workspace_ids: Vec<String> = self
             .ctx
@@ -1385,9 +1682,12 @@ impl CloudCoordinator {
         let workspace_count = workspace_ids.len();
         let mut join_set = tokio::task::JoinSet::new();
         for ws_id in workspace_ids {
+            if !self.reserve_workspace_bootstrap(&ws_id) {
+                continue;
+            }
             let coord = Arc::clone(self);
             join_set.spawn(async move {
-                coord.bootstrap_workspace(&ws_id).await;
+                coord.bootstrap_workspace_reserved(ws_id).await;
             });
         }
         while let Some(res) = join_set.join_next().await {
@@ -1493,12 +1793,12 @@ impl RemoteSyncBridge for CloudSyncBridge {
     fn bootstrap_catalog(
         &self,
         data_dir: &Path,
-        _machine_id: &str,
+        machine_id: &str,
     ) -> PortResult<Option<RemoteCatalogBootstrap>> {
         let Some(cfg) = CloudSessionConfig::resolve(&self.env, data_dir) else {
             return Ok(None);
         };
-        let bootstrap = discover_cloud_catalog_blocking(&cfg)?;
+        let bootstrap = discover_cloud_catalog_blocking_for_data_dir(&cfg, data_dir, machine_id)?;
         Ok(Some(bootstrap))
     }
 
@@ -1525,6 +1825,18 @@ impl RemoteSyncBridge for CloudSyncBridge {
             streams.clone(),
         );
         let presence_instance_id = ctx.ids.next_uuid();
+        let initial_cloud_user_id = cfg
+            .credentials
+            .user_id
+            .clone()
+            .filter(|user_id| !user_id.trim().is_empty())
+            .unwrap_or_else(|| ctx.bootstrap.user_id.clone());
+        let initial_workspaces = ctx
+            .bootstrap
+            .workspaces
+            .iter()
+            .map(|workspace| workspace.workspace_id.clone())
+            .collect();
         let coordinator = Arc::new(CloudCoordinator {
             ctx,
             convex,
@@ -1532,15 +1844,25 @@ impl RemoteSyncBridge for CloudSyncBridge {
             monitor,
             presence_instance_id,
             root_cancel: root_cancel.clone(),
+            cloud_user_id: Mutex::new(initial_cloud_user_id),
             workspace_links: Mutex::new(BTreeMap::new()),
             sync_machines: Mutex::new(BTreeMap::new()),
             rooms: Mutex::new(BTreeMap::new()),
             synced_sessions: Mutex::new(BTreeSet::new()),
+            bootstrap_inflight: Mutex::new(BTreeSet::new()),
+            known_cloud_workspaces: Mutex::new(initial_workspaces),
             active_session_presence: Mutex::new(BTreeMap::new()),
         });
         let boot_coord = Arc::clone(&coordinator);
         rt.spawn(async move {
             boot_coord.bootstrap_all_workspaces().await;
+        });
+        let refresh_coord = Arc::clone(&coordinator);
+        let refresh_data_dir = self.data_dir.clone();
+        rt.spawn(async move {
+            refresh_coord
+                .refresh_catalog_loop(cfg, refresh_data_dir)
+                .await;
         });
         Ok(Arc::new(CloudSyncHandle {
             coordinator,

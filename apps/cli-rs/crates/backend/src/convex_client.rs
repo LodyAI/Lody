@@ -7,6 +7,9 @@ use lody_ports::{
 use reqwest::StatusCode;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::Path;
 use std::time::Duration;
 
 #[derive(Debug, Clone)]
@@ -146,6 +149,7 @@ fn classify_non_success_convex_response(
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct WorkspaceListItem {
     id: String,
     #[serde(default)]
@@ -154,6 +158,10 @@ struct WorkspaceListItem {
     slug: Option<String>,
     #[serde(default)]
     role: Option<String>,
+    #[serde(default)]
+    content_mode: Option<String>,
+    #[serde(default)]
+    genesis_hash: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -278,13 +286,28 @@ pub fn build_blocking_http_client(
 pub fn discover_cloud_catalog_blocking(
     cfg: &CloudSessionConfig,
 ) -> PortResult<RemoteCatalogBootstrap> {
+    discover_cloud_catalog_blocking_with_local_e2ee(cfg, None)
+}
+
+pub(crate) fn discover_cloud_catalog_blocking_for_data_dir(
+    cfg: &CloudSessionConfig,
+    data_dir: &Path,
+    machine_id: &str,
+) -> PortResult<RemoteCatalogBootstrap> {
+    discover_cloud_catalog_blocking_with_local_e2ee(cfg, Some((data_dir, machine_id)))
+}
+
+fn discover_cloud_catalog_blocking_with_local_e2ee(
+    cfg: &CloudSessionConfig,
+    local_context: Option<(&Path, &str)>,
+) -> PortResult<RemoteCatalogBootstrap> {
     let client = build_blocking_http_client(&cfg.network)?;
     let url = format!("{}/api/query", cfg.convex_base_url);
     let resp = client
         .post(&url)
         .json(&json!({
             "path": "deviceAuth:listMyWorkspacesForCliToken",
-            "args": { "token": cfg.credentials.token },
+            "args": { "token": cfg.credentials.token, "includeEncrypted": true },
             "format": "json",
         }))
         .send()
@@ -323,18 +346,55 @@ pub fn discover_cloud_catalog_blocking(
         .user_id
         .or_else(|| cfg.credentials.user_id.clone())
         .unwrap_or_else(|| "cloud-user".to_string());
+    let local_e2ee_ids = if let Some((data_dir, machine_id)) = local_context {
+        let (ids, unavailable) = local_e2ee_workspace_ids(data_dir, &user_id, machine_id);
+        if unavailable {
+            return Err(PortError::retryable(
+                "local encrypted workspace catalog is unavailable; keeping cached workspaces",
+                None,
+            ));
+        }
+        ids
+    } else {
+        BTreeSet::new()
+    };
     let workspaces = parsed
         .workspaces
         .into_iter()
-        .map(|w| RemoteCatalogWorkspace {
-            slug: w.slug.unwrap_or_else(|| w.id.clone()),
-            role: w.role.unwrap_or_else(|| "member".to_string()),
-            name: if w.name.trim().is_empty() {
-                w.id.clone()
-            } else {
-                w.name
-            },
-            workspace_id: w.id,
+        .filter_map(|workspace| {
+            let content_mode = workspace
+                .content_mode
+                .as_deref()
+                .map(str::trim)
+                .filter(|mode| !mode.is_empty());
+            let has_genesis_binding = workspace
+                .genesis_hash
+                .as_deref()
+                .is_some_and(|hash| !hash.trim().is_empty());
+            let has_local_e2ee_binding = local_e2ee_ids.contains(&workspace.id);
+            let supports_plaintext_mount = content_mode == Some("plaintext")
+                && !has_genesis_binding
+                && !has_local_e2ee_binding;
+            if !supports_plaintext_mount {
+                lody_telemetry::tracing::warn!(
+                    workspace_id = %workspace.id,
+                    content_mode = content_mode.unwrap_or("missing"),
+                    has_genesis_hash = has_genesis_binding,
+                    has_local_e2ee_binding,
+                    "skipping workspace that is not safe for plaintext cloud mount"
+                );
+                return None;
+            }
+            Some(RemoteCatalogWorkspace {
+                slug: workspace.slug.unwrap_or_else(|| workspace.id.clone()),
+                role: workspace.role.unwrap_or_else(|| "member".to_string()),
+                name: if workspace.name.trim().is_empty() {
+                    workspace.id.clone()
+                } else {
+                    workspace.name
+                },
+                workspace_id: workspace.id,
+            })
         })
         .collect();
     Ok(RemoteCatalogBootstrap {
@@ -342,6 +402,129 @@ pub fn discover_cloud_catalog_blocking(
         machine_name: cfg.credentials.machine_name.clone(),
         workspaces,
     })
+}
+
+fn local_e2ee_workspace_ids(
+    data_dir: &Path,
+    user_id: &str,
+    machine_id: &str,
+) -> (BTreeSet<String>, bool) {
+    let ordinary_path = data_dir.join("workspace-catalog.json");
+    let ordinary = fs::read_to_string(&ordinary_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+    let expected_identity_matches = ordinary.as_ref().is_some_and(|catalog| {
+        catalog.pointer("/identity/userId").and_then(Value::as_str) == Some(user_id)
+            && catalog
+                .pointer("/machine/machineId")
+                .and_then(Value::as_str)
+                == Some(machine_id)
+    });
+
+    let encrypted_path = data_dir.join("workspace-catalog.json.e2ee");
+    let invalid_path = data_dir.join("workspace-catalog.json.e2ee-invalid");
+    let mut ids = BTreeSet::new();
+    let mut unavailable = false;
+    match fs::read_to_string(&encrypted_path) {
+        Ok(raw) => match serde_json::from_str::<Value>(&raw) {
+            Ok(catalog)
+                if catalog.pointer("/identity/userId").and_then(Value::as_str) == Some(user_id)
+                    && catalog
+                        .pointer("/machine/machineId")
+                        .and_then(Value::as_str)
+                        == Some(machine_id) =>
+            {
+                ids.extend(
+                    catalog
+                        .get("workspaces")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter(|workspace| {
+                            workspace.get("contentMode").and_then(Value::as_str) == Some("e2ee")
+                                || workspace
+                                    .get("genesisHash")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|hash| !hash.trim().is_empty())
+                        })
+                        .filter_map(|workspace| {
+                            workspace
+                                .get("workspaceId")
+                                .and_then(Value::as_str)
+                                .map(ToOwned::to_owned)
+                        }),
+                );
+            }
+            Ok(_) => {}
+            Err(error) if expected_identity_matches => {
+                lody_telemetry::tracing::warn!(
+                    error = %error,
+                    "bound encrypted workspace catalog is malformed; retaining cached catalog"
+                );
+                unavailable = true;
+            }
+            Err(error) => {
+                lody_telemetry::tracing::debug!(
+                    error = %error,
+                    "ignoring encrypted workspace catalog without matching account and machine identity"
+                );
+            }
+        },
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound && expected_identity_matches => {
+            lody_telemetry::tracing::warn!(
+                error = %err,
+                "bound encrypted workspace catalog cannot be read; retaining cached catalog"
+            );
+            unavailable = true;
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            lody_telemetry::tracing::debug!(
+                error = %err,
+                "ignoring unreadable encrypted workspace catalog without matching account and machine identity"
+            );
+        }
+    }
+    match fs::read_to_string(&invalid_path) {
+        Ok(raw) => match serde_json::from_str::<Value>(&raw) {
+            Ok(marker)
+                if marker.pointer("/identity/userId").and_then(Value::as_str) == Some(user_id)
+                    && marker.pointer("/machine/machineId").and_then(Value::as_str)
+                        == Some(machine_id) =>
+            {
+                unavailable = true;
+            }
+            Ok(_) => {}
+            Err(error) if expected_identity_matches => {
+                lody_telemetry::tracing::warn!(
+                    error = %error,
+                    "bound encrypted workspace invalid marker is malformed; retaining cached catalog"
+                );
+                unavailable = true;
+            }
+            Err(error) => {
+                lody_telemetry::tracing::debug!(
+                    error = %error,
+                    "ignoring encrypted workspace invalid marker without matching account and machine identity"
+                );
+            }
+        },
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound && expected_identity_matches => {
+            lody_telemetry::tracing::warn!(
+                error = %err,
+                "bound encrypted workspace invalid marker cannot be read; retaining cached catalog"
+            );
+            unavailable = true;
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            lody_telemetry::tracing::debug!(
+                error = %err,
+                "ignoring unreadable encrypted workspace invalid marker without matching account and machine identity"
+            );
+        }
+    }
+    (ids, unavailable)
 }
 
 pub struct ConvexAsyncClient {
@@ -559,5 +742,51 @@ mod tests {
             ErrorCode::UpstreamUnavailable,
         );
         assert_eq!(fallback_expired.code, ErrorCode::AuthExpired);
+    }
+
+    #[test]
+    fn local_encrypted_catalog_binding_is_account_and_machine_scoped() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::write(
+            dir.path().join("workspace-catalog.json"),
+            json!({
+                "identity": {"userId": "user-1"},
+                "machine": {"machineId": "machine-1"}
+            })
+            .to_string(),
+        )
+        .expect("write ordinary catalog");
+        fs::write(
+            dir.path().join("workspace-catalog.json.e2ee"),
+            json!({
+                "identity": {"userId": "user-1"},
+                "machine": {"machineId": "machine-1"},
+                "workspaces": [{"workspaceId": "ws-e2ee", "contentMode": "e2ee"}]
+            })
+            .to_string(),
+        )
+        .expect("write encrypted catalog");
+
+        let (same_binding, unavailable) =
+            local_e2ee_workspace_ids(dir.path(), "user-1", "machine-1");
+        assert!(!unavailable);
+        assert!(same_binding.contains("ws-e2ee"));
+        let (other_account, _) = local_e2ee_workspace_ids(dir.path(), "user-2", "machine-1");
+        assert!(other_account.is_empty());
+        let (other_machine, _) = local_e2ee_workspace_ids(dir.path(), "user-1", "machine-2");
+        assert!(other_machine.is_empty());
+
+        fs::write(
+            dir.path().join("workspace-catalog.json.e2ee-invalid"),
+            json!({
+                "identity": {"userId": "user-1"},
+                "machine": {"machineId": "machine-1"},
+                "workspaces": []
+            })
+            .to_string(),
+        )
+        .expect("write invalid marker");
+        let (_, unavailable) = local_e2ee_workspace_ids(dir.path(), "user-1", "machine-1");
+        assert!(unavailable);
     }
 }
