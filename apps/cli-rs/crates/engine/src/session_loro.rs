@@ -71,32 +71,9 @@ fn load_session_doc(
     session_id: &str,
 ) -> PortResult<(RoomKey, LoroDoc)> {
     let room = RoomKey::doc(format!("session-{session_id}"));
-    hub.ensure_room(workspace_id, &room, BTreeMap::new())?;
-    let res = hub
-        .engine()
-        .execute(ClientRequest::LoroExportRaw {
-            namespace: workspace_id.0.clone(),
-            room: room.clone(),
-        })
-        .map_err(map_v2_err)?;
-    let RpcResult::RawBytes { bytes_b64, .. } = res else {
-        return Err(PortError::new(
-            PortErrorKind::Internal,
-            "unexpected rpc result for loro_export_raw",
-        ));
-    };
-    let doc = LoroDoc::new();
+    let doc = hub.load_doc_replica(workspace_id, &room)?;
     doc.set_peer_id(hub.session_peer_id())
         .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-    if !bytes_b64.is_empty() {
-        let bytes = STANDARD
-            .decode(&bytes_b64)
-            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-        if !bytes.is_empty() {
-            doc.import(&bytes)
-                .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-        }
-    }
     Ok((room, doc))
 }
 
@@ -1441,13 +1418,31 @@ pub(crate) fn mutate_loro_session_doc(
     session_id: &str,
     is_roost: bool,
     mutation: &LoroSessionDocMutation,
+    replica: Option<&parking_lot::Mutex<Option<LoroDoc>>>,
 ) -> PortResult<Option<String>> {
     if is_roost {
         return mutate_roost_session_entries(hub, workspace_id, session_id, mutation);
     }
     let doc_lock = hub.session_doc_lock(workspace_id, session_id);
     let _doc_guard = doc_lock.lock();
-    let (room, doc) = load_session_doc(hub, workspace_id, session_id)?;
+    // Never put a partially written document back on error. A different writer
+    // (including sync) may have changed the history between successive chunks.
+    let cached = replica.and_then(|slot| slot.lock().take());
+    let reusable = replica.filter(|_| {
+        matches!(
+            mutation,
+            LoroSessionDocMutation::AppendAssistantText { .. }
+                | LoroSessionDocMutation::AppendAssistantThought { .. }
+        ) && hub.encryption_policy(workspace_id) == loro_repo_engine::EncryptionPolicy::Plaintext
+    });
+    let key = RoomKey::doc(format!("session-{session_id}"));
+    let (room, doc) = if let (Some(_), Some(doc)) = (reusable, cached)
+        && hub.doc_version(workspace_id, &key)?.1 == doc.oplog_vv()
+    {
+        (key, doc)
+    } else {
+        load_session_doc(hub, workspace_id, session_id)?
+    };
     let before_vv = doc.oplog_vv();
     let history = doc.get_list("history");
     let mut returned_id = None;
@@ -1803,6 +1798,9 @@ pub(crate) fn mutate_loro_session_doc(
     }
 
     commit_session_doc_delta(hub, workspace_id, &room, &doc, &before_vv)?;
+    if let Some(slot) = reusable {
+        *slot.lock() = Some(doc);
+    }
     Ok(returned_id)
 }
 

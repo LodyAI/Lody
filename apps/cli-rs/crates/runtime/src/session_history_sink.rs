@@ -183,6 +183,7 @@ pub(crate) struct LoroHistorySink {
     pub workspace_id: WorkspaceId,
     pub session_id: String,
     pub is_roost: bool,
+    pub writer: Option<Arc<lody_ports::LoroSessionWriter>>,
 }
 
 impl LoroHistorySink {
@@ -214,14 +215,18 @@ impl LoroHistorySink {
     }
 
     async fn mutate_doc_checked(&self, mutation: LoroSessionDocMutation) -> bool {
-        let dp = Arc::clone(&self.data_plane);
-        let ws = self.workspace_id.clone();
-        let sid = self.session_id.clone();
-        let is_roost = self.is_roost;
-        let res = tokio::task::spawn_blocking(move || {
-            dp.mutate_loro_session_doc(&ws, &sid, is_roost, &mutation)
-        })
-        .await;
+        let task = if let Some(write) = self.writer.clone() {
+            tokio::task::spawn_blocking(move || write(&mutation))
+        } else {
+            let dp = Arc::clone(&self.data_plane);
+            let ws = self.workspace_id.clone();
+            let sid = self.session_id.clone();
+            let is_roost = self.is_roost;
+            tokio::task::spawn_blocking(move || {
+                dp.mutate_loro_session_doc(&ws, &sid, is_roost, &mutation)
+            })
+        };
+        let res = task.await;
         match res {
             Ok(Ok(_)) => {
                 if self.is_roost
@@ -1919,6 +1924,7 @@ rl.on("line", (line) => {
                 workspace_id: ws.clone(),
                 session_id: sid.to_string(),
                 is_roost,
+                writer: None,
             };
             sink.mark_turn_processing(turn_id, assistant_id, 2_000, "2026-12-12T00:00:00Z", None)
                 .await;

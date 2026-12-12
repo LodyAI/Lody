@@ -215,6 +215,7 @@ impl LoroSessionRunner {
             workspace_id: workspace_id.clone(),
             session_id: session_id.to_string(),
             is_roost,
+            writer: None,
         }
     }
 
@@ -232,11 +233,8 @@ impl LoroSessionRunner {
         guard.state.last_observed_clock_ms = now_ms;
         let phase_before = guard.state.phase.name();
         let turn_id_before = active_turn_id(&guard.state).map(ToOwned::to_owned);
-        let state_snapshot = guard.state.clone();
-        let (next_state, actions) = step(state_snapshot, event);
-        let phase_after = next_state.phase.name();
-        let turn_id_after = active_turn_id(&next_state).map(ToOwned::to_owned);
-        guard.state = next_state;
+        let (_, actions) = step(&mut guard.state, event);
+        let phase_after = guard.state.phase.name();
         let duration_ms = self
             .deps
             .clock
@@ -245,7 +243,9 @@ impl LoroSessionRunner {
             .saturating_sub(started_mono);
         trace_kernel_step(
             session_id,
-            turn_id_before.as_deref().or(turn_id_after.as_deref()),
+            turn_id_before
+                .as_deref()
+                .or_else(|| active_turn_id(&guard.state)),
             phase_before,
             phase_after,
             stage,
@@ -505,16 +505,14 @@ impl LoroSessionRunner {
                 let phase_before = guard.state.phase.name();
                 let turn_before = active_turn_id(&guard.state).map(ToOwned::to_owned);
                 guard.state.last_observed_clock_ms = now_ms;
-                let state_snapshot = guard.state.clone();
-                let (next_state, actions) = step(
-                    state_snapshot,
+                let (_, actions) = step(
+                    &mut guard.state,
                     KernelEvent::CancelRequested {
                         pause_inbox,
                         marker: marker.clone(),
                     },
                 );
-                let phase_after = next_state.phase.name();
-                guard.state = next_state;
+                let phase_after = guard.state.phase.name();
                 let duration_ms = self
                     .deps
                     .clock
@@ -1517,7 +1515,11 @@ impl LoroSessionRunner {
             });
         });
 
-        let sink = self.history_sink_for(workspace_id, session_id, is_roost);
+        let mut sink = self.history_sink_for(workspace_id, session_id, is_roost);
+        if !is_roost && !workspace_encrypted {
+            // Keep the replica on this turn's stack, never in the long-lived session slot.
+            sink.writer = Arc::clone(&self.data_plane).session_doc_writer(workspace_id, session_id);
+        }
         let started_ms = self.deps.clock.now_epoch_ms().as_u64();
         let started_iso = self.deps.clock.now_iso_utc();
         let model_info = turn.model_id.as_ref().map(|m| {
@@ -2606,15 +2608,12 @@ impl LoroSessionRunner {
                 let mut guard = slot_for_release.lock();
                 guard.turn_generation_active = None;
                 let phase_before = guard.state.phase.name();
-                let state_snapshot = guard.state.clone();
-                let (next_state, _actions) = step(
-                    state_snapshot,
-                    KernelEvent::SettlingCompleted {
-                        generation: settle_gen_or(generation, &guard.state.phase),
-                    },
+                let generation = settle_gen_or(generation, &guard.state.phase);
+                let (_, _actions) = step(
+                    &mut guard.state,
+                    KernelEvent::SettlingCompleted { generation },
                 );
-                let phase_after = next_state.phase.name();
-                guard.state = next_state;
+                let phase_after = guard.state.phase.name();
                 guard.resolve_cancel_waiters();
                 let duration_ms = deps_owned
                     .clock
