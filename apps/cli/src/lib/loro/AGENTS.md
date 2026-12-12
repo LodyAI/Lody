@@ -21,9 +21,8 @@ Rules:
 - Renderer metadata is imported into the meta Flock with no transport; the
   metadata live monitor must start at repo init (`ready()`), or
   `getDocMeta` stays stale and dispatch misses `latestUserMsgId`.
-- Never open docs in a loop over `listAliveRoomIds` or any other workspace-wide
-  enumeration. A long-lived workspace holds thousands of historical session
-  rooms; opening them all stalls startup and floods the Streams backend.
+- Never open every workspace doc (e.g. via `listAliveRoomIds`). Thousands of
+  historical rooms would stall startup and flood Streams.
 - Bulk/startup/recovery scans must first filter to candidates through indexes
   that do not join rooms: `repo.getDocMeta(roomId)` meta records, the `e/`
   existence index (`lib/loro/repo-existence.ts`), or a purpose-built local index
@@ -173,8 +172,4 @@ backoff, and keep cloud side effects running. While a room stays `error`, the 30
 watchdog backs off that room alone, up to 5 minutes; other rooms are not delayed. Never
 reconnect the whole transport for one failed room ([rationale](../../../../../.agents/notes/implemented/bug-fix/2026-11-02-cross-machine-read-room-lifetime.md)).
 
-Tonbo snapshot resume probes only the attached Streams Meta binding, allowing 1.5 seconds
-for a response across regions. Its shared
-live socket and existing workspace token provider own reconnect and refresh;
-the hook cannot attach a detached workspace, emit readiness, or restart the
-room sweep.
+[Tonbo resume](../../../../../docker/tonbo-machine/README.md) probes only attached Streams Meta (1.5s).
