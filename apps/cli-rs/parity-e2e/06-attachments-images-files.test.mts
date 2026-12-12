@@ -8,7 +8,7 @@ import {
   LoroDoc,
   appendSessionUserTurn,
   createGitFixtureRepo,
-  createMockAcpV2Script,
+  registerMockAcpV2,
   createTinyPngBuffer,
   localSessionControl,
   startDaemon,
@@ -144,7 +144,6 @@ test('06.2 End-to-end prompt dispatch delivers locally prepared image block to A
   try {
     const mid = daemon.machineId;
     const wsId = daemon.workspaceId;
-    const mockV2Path = createMockAcpV2Script(daemon.tmpRoot);
     const repoDir = createGitFixtureRepo(daemon.tmpRoot);
 
     const addRes = await daemon.projectControl({
@@ -156,32 +155,7 @@ test('06.2 End-to-end prompt dispatch delivers locally prepared image block to A
     assert.equal(addRes.status, 200);
     const localProjectId = addRes.json.result.localProjectId as string;
 
-    const mfRoom = { scope: 'flock-doc' as const, flockDocId: `${wsId}:mf:${mid}` };
-    await dp.join(wsId, 'peer-att', mfRoom);
-    const mfFlock = new Flock('peer-att');
-    mfFlock.set(['agentConfig', 'cfg-parity-v2'], {
-      id: 'cfg-parity-v2',
-      machineId: mid,
-      cliType: 'custom',
-      agentType: 'mock-parity-v2',
-      name: 'Mock Parity V2',
-      description: 'Mock Parity V2 Agent',
-      env: {},
-      customAcp: { command: process.execPath, args: [mockV2Path] },
-    });
-    dp.sendUpdate(wsId, 'peer-att', mfRoom, { kind: 'flock-json', bundle: mfFlock.exportJson() });
-
-    const dpCheck = await daemon.connectDataPlane();
-    try {
-      await waitUntil(async () => {
-        const j = await dpCheck.join(wsId, 'peer-att-chk', mfRoom);
-        const f = new Flock('peer-att-chk');
-        if (j.payload?.bundle) f.importJson(j.payload.bundle);
-        return Boolean(f.get(['agentConfig', 'cfg-parity-v2']));
-      }, 'agentConfig persisted');
-    } finally {
-      dpCheck.close();
-    }
+    await registerMockAcpV2(daemon, dp);
 
     const sid = crypto.randomUUID();
     const imageId = crypto.randomUUID();
