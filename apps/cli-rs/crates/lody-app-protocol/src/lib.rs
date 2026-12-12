@@ -34,10 +34,11 @@ pub use jsonrpc::{
     JsonRpcResponse, RequestId, error_codes,
 };
 pub use methods::{
-    APP_SERVER_UI_FORBIDDEN_METHODS, ActiveConnectionSnapshot, CatalogEventDto, ClientCommandDto,
-    ClientEventDto, ClientEventKindDto, ClientExecuteParams, ClientExecuteResult, ClientReplyDto,
-    ClientStatusDto, ClientSubscribeEventsParams, ClientSubscribeEventsResult,
-    ClientUnsubscribeEventsParams, ClientUnsubscribeEventsResult, DaemonDebugSnapshot,
+    AGENT_RUNNER_ALLOWED_MACHINE_RPC_METHODS, APP_SERVER_UI_FORBIDDEN_METHODS,
+    ActiveConnectionSnapshot, CatalogEventDto, ClientCommandDto, ClientEventDto,
+    ClientEventKindDto, ClientExecuteParams, ClientExecuteResult, ClientReplyDto, ClientStatusDto,
+    ClientSubscribeEventsParams, ClientSubscribeEventsResult, ClientUnsubscribeEventsParams,
+    ClientUnsubscribeEventsResult, DESKTOP_HOST_ALLOWED_E2EE_ACTIONS, DaemonDebugSnapshot,
     DaemonDebugSnapshotParams, DaemonStartParams, DaemonStatusParams, DaemonStatusResult,
     DaemonStopParams, DaemonStopResult, DocBridgeApplyLocalUpdateParams,
     DocBridgeApplyLocalUpdateResult, DocBridgeCloseParams, DocBridgeCloseResult,
@@ -65,9 +66,10 @@ pub use methods::{
     ProfileSwitchParams, ProfileSwitchResult, RecentDiagnosticEvent, RunnerMintTokenParams,
     RunnerMintTokenResult, ServerShutdownDisposition, ServerShutdownParams, ServerShutdownReason,
     ServerShutdownResult, SessionCallToolParams, SessionCallToolResult, SessionEventDto,
-    SyncLogFileEntry, UiMintTokenParams, UiMintTokenResult, authorize_agent_runner_machine_rpc,
-    authorize_role_method, authorize_ui_client_command, authorize_wire_frame,
-    is_app_server_ui_forbidden_method, is_handshake_method,
+    SyncLogFileEntry, UI_CLIENT_ALLOWED_E2EE_ACTIONS, UI_CLIENT_ALLOWED_MACHINE_ACTIONS,
+    UiMintTokenParams, UiMintTokenResult, authorize_agent_runner_machine_rpc,
+    authorize_e2ee_action, authorize_role_method, authorize_ui_client_command,
+    authorize_wire_frame, is_app_server_ui_forbidden_method, is_handshake_method,
 };
 
 #[cfg(test)]
@@ -622,5 +624,112 @@ mod tests {
             payload: vec![1, 2, 3],
         };
         assert!(reassembler.push(orphan_cont).is_err());
+    }
+
+    #[test]
+    fn x03_x08_role_method_catalog_and_e2ee_action_allowlist_matrix() {
+        let all_roles = [
+            ClientRole::DesktopHost,
+            ClientRole::UiClient,
+            ClientRole::AgentRunner,
+        ];
+        // Cross-check every descriptor in METHOD_CATALOG against authorize_role_method (X-08).
+        for desc in METHOD_CATALOG {
+            for role in all_roles {
+                let res = authorize_role_method(role, desc.method);
+                let should_allow = matches!(
+                    desc.direction,
+                    MethodDirection::ClientToServerRequest
+                        | MethodDirection::ClientToServerNotification
+                ) && !is_handshake_method(desc.method)
+                    && desc.allowed_roles.contains(&role);
+                assert_eq!(
+                    res.is_ok(),
+                    should_allow,
+                    "role={} method={} dir={:?} expected_allow={should_allow}",
+                    role.as_str(),
+                    desc.method,
+                    desc.direction
+                );
+            }
+        }
+
+        // X-03: export_notification_keys is strictly DesktopHost-only; UiClient & AgentRunner fail closed.
+        assert!(authorize_e2ee_action(ClientRole::DesktopHost, "export_notification_keys").is_ok());
+        assert_eq!(
+            authorize_e2ee_action(ClientRole::UiClient, "export_notification_keys")
+                .unwrap_err()
+                .kind,
+            PortErrorKind::Forbidden
+        );
+        assert_eq!(
+            authorize_e2ee_action(ClientRole::AgentRunner, "export_notification_keys")
+                .unwrap_err()
+                .kind,
+            PortErrorKind::Forbidden
+        );
+        let ui_export_cmd = ClientCommandDto::E2ee {
+            action: "export_notification_keys".to_string(),
+            workspace_id: WorkspaceId("ws-1".to_string()),
+            payload: serde_json::json!({}),
+        };
+        assert_eq!(
+            authorize_ui_client_command(&ui_export_cmd)
+                .unwrap_err()
+                .kind,
+            PortErrorKind::Forbidden
+        );
+
+        // X-03: unknown / new E2EE or machine actions fail closed on UiClient (allowlist, not blacklist).
+        let ui_unknown_e2ee = ClientCommandDto::E2ee {
+            action: "future_secret_export".to_string(),
+            workspace_id: WorkspaceId("ws-1".to_string()),
+            payload: serde_json::json!({}),
+        };
+        assert_eq!(
+            authorize_ui_client_command(&ui_unknown_e2ee)
+                .unwrap_err()
+                .kind,
+            PortErrorKind::Forbidden
+        );
+        let ui_unknown_machine = ClientCommandDto::Machine {
+            action: "future_admin_op".to_string(),
+            workspace_id: None,
+            machine_id: None,
+            payload: serde_json::json!({}),
+        };
+        assert_eq!(
+            authorize_ui_client_command(&ui_unknown_machine)
+                .unwrap_err()
+                .kind,
+            PortErrorKind::Forbidden
+        );
+        let ui_safe_e2ee = ClientCommandDto::E2ee {
+            action: "get_state".to_string(),
+            workspace_id: WorkspaceId("ws-1".to_string()),
+            payload: serde_json::json!({}),
+        };
+        assert!(authorize_ui_client_command(&ui_safe_e2ee).is_ok());
+
+        // X-01: authorize_agent_runner_machine_rpc is a strict allowlist (unknown sub-methods fail closed).
+        for allowed in AGENT_RUNNER_ALLOWED_MACHINE_RPC_METHODS {
+            assert!(authorize_agent_runner_machine_rpc(allowed).is_ok());
+        }
+        for rejected in [
+            "future/unlisted-op",
+            "session/send-personal-message",
+            "session/history-write",
+            "machine/acp-binary-status",
+            "machine/restore-id",
+            "workspace/attach",
+        ] {
+            assert_eq!(
+                authorize_agent_runner_machine_rpc(rejected)
+                    .unwrap_err()
+                    .kind,
+                PortErrorKind::Forbidden,
+                "unlisted machine/rpc method '{rejected}' must be rejected"
+            );
+        }
     }
 }

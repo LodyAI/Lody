@@ -12,7 +12,8 @@ use lody_app_protocol::{
     McpToolDescriptor, PreviewEndpointInfo, PreviewEndpointReportParams,
     PreviewEndpointReportResult, PreviewEndpointRevokeParams, PreviewEndpointRevokeResult,
     PreviewEndpointStatusParams, PreviewEndpointStatusResult, ProfileSwitchParams,
-    ProfileSwitchResult, SessionCallToolParams, SessionCallToolResult, SessionEventDto,
+    ProfileSwitchResult, RunnerInvocationScope, SessionCallToolParams, SessionCallToolResult,
+    SessionEventDto,
 };
 use lody_client::{
     CatalogEvent, ClientCommand, ClientEvent, ClientEventKind, ClientHostBridge, ClientReply,
@@ -763,7 +764,11 @@ impl HostControlPort for DefaultHostControlPort {
 /// Agent-runner execution port injected by `lody-daemon` / `lody-entry` once wired.
 #[async_trait]
 pub trait AgentRunnerPort: Send + Sync {
-    async fn machine_rpc(&self, params: MachineRpcParams) -> PortResult<MachineRpcResult>;
+    async fn machine_rpc(
+        &self,
+        params: MachineRpcParams,
+        scope: Option<&RunnerInvocationScope>,
+    ) -> PortResult<MachineRpcResult>;
     async fn mcp_list_tools(&self, params: McpListToolsParams) -> PortResult<McpListToolsResult>;
     async fn mcp_call_tool(&self, params: McpCallToolParams) -> PortResult<McpCallToolResult>;
     async fn session_call_tool(
@@ -824,7 +829,25 @@ pub(crate) fn is_loopback_host(host: &str) -> bool {
 
 #[async_trait]
 impl AgentRunnerPort for StubAgentRunnerPort {
-    async fn machine_rpc(&self, params: MachineRpcParams) -> PortResult<MachineRpcResult> {
+    async fn machine_rpc(
+        &self,
+        params: MachineRpcParams,
+        scope: Option<&RunnerInvocationScope>,
+    ) -> PortResult<MachineRpcResult> {
+        let Some(scope) = scope else {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "AgentRunner machine/rpc requires a bound invocation_token scope",
+            ));
+        };
+        if params.workspace_id.as_deref() != Some(scope.workspace_id.as_str())
+            || params.session_id.as_deref() != Some(scope.session_id.as_str())
+        {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "AgentRunner machine/rpc scope mismatch",
+            ));
+        }
         Ok(MachineRpcResult {
             ok: true,
             data: json!({

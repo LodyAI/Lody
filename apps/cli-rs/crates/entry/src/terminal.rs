@@ -91,15 +91,10 @@ struct ConnectionReplayState {
 
 pub fn resolve_terminal_socket_path(data_dir: &Path, namespace: &str) -> io::Result<PathBuf> {
     let run_dir = data_dir.join("run");
-    fs::create_dir_all(&run_dir)?;
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        lody_telemetry::ResultObserveExt::log_debug_if_err(
-            fs::set_permissions(&run_dir, fs::Permissions::from_mode(0o700)),
-            "terminal.chmod_run_dir",
-        );
-    }
+    crate::ipc::ensure_private_dir_entry(&run_dir)?;
+    #[cfg(not(unix))]
+    fs::create_dir_all(&run_dir)?;
     let primary = run_dir.join(format!("{namespace}-terminal.sock"));
     if primary.to_string_lossy().len() <= MAX_UNIX_SOCKET_PATH_BYTES {
         return Ok(primary);
@@ -107,7 +102,12 @@ pub fn resolve_terminal_socket_path(data_dir: &Path, namespace: &str) -> io::Res
     let mut hasher = DefaultHasher::new();
     data_dir.hash(&mut hasher);
     let h = hasher.finish();
-    Ok(std::env::temp_dir().join(format!("lody-{h:x}-t.sock")))
+    let short_dir = std::env::temp_dir().join(format!("lody-{h:x}"));
+    #[cfg(unix)]
+    crate::ipc::ensure_private_dir_entry(&short_dir)?;
+    #[cfg(not(unix))]
+    fs::create_dir_all(&short_dir)?;
+    Ok(short_dir.join("t.sock"))
 }
 
 fn classify_terminal_error(err: &PortError) -> (&'static str, String) {
@@ -703,21 +703,34 @@ pub async fn start_local_terminal_server(
     service: Arc<dyn ApplicationService>,
     shutdown: CancellationToken,
 ) -> PortResult<(PathBuf, tokio::task::JoinHandle<()>)> {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use tokio::net::UnixListener;
 
-    let socket_path = resolve_terminal_socket_path(data_dir, namespace)
-        .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
+    let socket_path = resolve_terminal_socket_path(data_dir, namespace).map_err(|e| {
+        PortError::from_source(PortErrorKind::Unavailable, "resolve terminal UDS", e)
+    })?;
     lody_telemetry::ResultObserveExt::log_trace_if_err(
         fs::remove_file(&socket_path),
         "terminal.remove_stale_socket",
     );
     let listener = UnixListener::bind(&socket_path)
-        .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
-    lody_telemetry::ResultObserveExt::log_debug_if_err(
-        fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600)),
-        "terminal.chmod_socket",
-    );
+        .map_err(|e| PortError::from_source(PortErrorKind::Unavailable, "bind terminal UDS", e))?;
+    fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600)).map_err(|e| {
+        PortError::from_source(
+            PortErrorKind::Unavailable,
+            format!("enforce 0600 permissions on {}", socket_path.display()),
+            e,
+        )
+    })?;
+    let owner_uid = fs::metadata(&socket_path)
+        .map_err(|e| {
+            PortError::from_source(
+                PortErrorKind::Unavailable,
+                format!("stat bound UDS {}", socket_path.display()),
+                e,
+            )
+        })?
+        .uid();
 
     let sock_for_cleanup = socket_path.clone();
     let task = tokio::spawn(async move {
@@ -730,6 +743,24 @@ pub async fn start_local_terminal_server(
                 }
                 accept_res = listener.accept() => {
                     let Ok((stream, _)) = accept_res else { continue };
+                    match stream.peer_cred() {
+                        Ok(cred) if cred.uid() == owner_uid => {}
+                        Ok(cred) => {
+                            lody_telemetry::tracing::warn!(
+                                peer_uid = cred.uid(),
+                                owner_uid,
+                                "rejected terminal UDS connection from foreign UID"
+                            );
+                            continue;
+                        }
+                        Err(err) => {
+                            lody_telemetry::tracing::debug!(
+                                error = %err,
+                                "terminal peer_cred failed; closing connection"
+                            );
+                            continue;
+                        }
+                    }
                     let svc = Arc::clone(&service);
                     let conn_cancel = shutdown.clone();
                     drop(tracker.spawn(async move {

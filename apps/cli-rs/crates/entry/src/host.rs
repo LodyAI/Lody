@@ -572,6 +572,38 @@ pub async fn dispatch_machine_rpc_value(
     session_id_hint: Option<&str>,
     params: &Value,
 ) -> PortResult<Value> {
+    if let Some(hint) = session_id_hint.map(str::trim).filter(|s| !s.is_empty()) {
+        for key in ["sessionId", "session_id"] {
+            if let Some(val) = params.get(key)
+                && !val.is_null()
+            {
+                let Some(raw) = val.as_str().map(str::trim) else {
+                    return Err(PortError::new(
+                        PortErrorKind::InvalidInput,
+                        format!("params.{key} must be a string"),
+                    ));
+                };
+                if raw != hint {
+                    return Err(PortError::new(
+                        PortErrorKind::Forbidden,
+                        format!("params.{key} does not match bound sessionId"),
+                    ));
+                }
+            }
+        }
+    }
+    if let VerifiedPrincipal::AgentSession {
+        workspace_id: caller_ws,
+        ..
+    } = &caller
+        && caller_ws != &workspace_id
+    {
+        return Err(PortError::new(
+            PortErrorKind::Forbidden,
+            "agent session principal workspace mismatch",
+        ));
+    }
+
     match method.trim() {
         "machine/ping" => {
             let request_id = params

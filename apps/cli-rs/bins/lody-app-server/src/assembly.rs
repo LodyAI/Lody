@@ -17,8 +17,8 @@ use lody_app_protocol::{
     MachineRpcResult, McpCallToolParams, McpCallToolResult, McpListToolsParams, McpListToolsResult,
     McpToolDescriptor, PreviewEndpointInfo, PreviewEndpointReportParams,
     PreviewEndpointReportResult, PreviewEndpointRevokeParams, PreviewEndpointRevokeResult,
-    PreviewEndpointStatusParams, PreviewEndpointStatusResult, SessionCallToolParams,
-    SessionCallToolResult,
+    PreviewEndpointStatusParams, PreviewEndpointStatusResult, RunnerInvocationScope,
+    SessionCallToolParams, SessionCallToolResult,
 };
 use lody_client::today::{TodayCommand, TodayManager};
 use lody_client::{
@@ -52,7 +52,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::sync::{Mutex as AsyncMutex, broadcast};
 
@@ -112,7 +112,7 @@ struct EnabledDaemon {
 }
 
 enum SubsystemState {
-    Disabled,
+    Disabled { closed: bool },
     Enabled(EnabledDaemon),
     Draining,
 }
@@ -228,6 +228,7 @@ pub struct AgentSubsystemController {
     state: RwLock<SubsystemState>,
     factory: Option<Arc<dyn DaemonSubsystemFactory>>,
     transition_lock: AsyncMutex<()>,
+    closed: AtomicBool,
     test_active_turns: AtomicU32,
 }
 
@@ -242,12 +243,13 @@ impl AgentSubsystemController {
                 mcp_dispatcher: None,
             })
         } else {
-            SubsystemState::Disabled
+            SubsystemState::Disabled { closed: false }
         };
         Self {
             state: RwLock::new(initial_state),
             factory: None,
             transition_lock: AsyncMutex::new(()),
+            closed: AtomicBool::new(false),
             test_active_turns: AtomicU32::new(0),
         }
     }
@@ -255,9 +257,10 @@ impl AgentSubsystemController {
     /// Creates a controller backed by `factory` in disabled state until `enable` is invoked.
     pub fn with_factory(factory: Arc<dyn DaemonSubsystemFactory>) -> Self {
         Self {
-            state: RwLock::new(SubsystemState::Disabled),
+            state: RwLock::new(SubsystemState::Disabled { closed: false }),
             factory: Some(factory),
             transition_lock: AsyncMutex::new(()),
+            closed: AtomicBool::new(false),
             test_active_turns: AtomicU32::new(0),
         }
     }
@@ -286,7 +289,14 @@ impl AgentSubsystemController {
     pub fn active_runtime(&self) -> Option<Arc<DaemonRuntime>> {
         match &*self.state.read() {
             SubsystemState::Enabled(entry) => entry.runtime.as_ref().map(Arc::clone),
-            SubsystemState::Disabled | SubsystemState::Draining => None,
+            SubsystemState::Disabled { .. } | SubsystemState::Draining => None,
+        }
+    }
+
+    fn active_machine_id(&self) -> Option<String> {
+        match &*self.state.read() {
+            SubsystemState::Enabled(entry) => entry.machine_id.clone(),
+            SubsystemState::Disabled { .. } | SubsystemState::Draining => None,
         }
     }
 
@@ -301,8 +311,16 @@ impl AgentSubsystemController {
                         .unwrap_or_else(|| "local".to_string()),
                 )
             }),
-            SubsystemState::Disabled | SubsystemState::Draining => None,
+            SubsystemState::Disabled { .. } | SubsystemState::Draining => None,
         }
+    }
+
+    fn is_closed_under_lock(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+            || matches!(
+                &*self.state.read(),
+                SubsystemState::Disabled { closed: true }
+            )
     }
 
     /// Enables the local `lody-daemon` subsystem in-place (idempotent if already enabled).
@@ -311,7 +329,19 @@ impl AgentSubsystemController {
         _params: AgentSubsystemEnableParams,
         epoch: u64,
     ) -> PortResult<AgentSubsystemStatusResult> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "agentSubsystem is closed for server shutdown",
+            ));
+        }
         let _guard = self.transition_lock.lock().await;
+        if self.is_closed_under_lock() {
+            return Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "agentSubsystem is closed for server shutdown",
+            ));
+        }
         if self.is_enabled() {
             let active_turns = self.active_agent_turns().await;
             return self.status_snapshot(epoch, active_turns);
@@ -320,6 +350,13 @@ impl AgentSubsystemController {
         let entry = match &self.factory {
             Some(factory) => {
                 let (runtime, sorbet_mirror_active) = factory.start_daemon().await?;
+                if self.is_closed_under_lock() {
+                    runtime.shutdown().await;
+                    return Err(PortError::new(
+                        PortErrorKind::Unavailable,
+                        "agentSubsystem closed while starting daemon",
+                    ));
+                }
                 let machine_id = runtime
                     .query_async(
                         &VerifiedPrincipal::LocalHost {
@@ -365,11 +402,17 @@ impl AgentSubsystemController {
         epoch: u64,
     ) -> PortResult<AgentSubsystemStatusResult> {
         let _guard = self.transition_lock.lock().await;
+        self.disable_locked(false).await;
+        let active_turns = self.active_agent_turns().await;
+        self.status_snapshot(epoch, active_turns)
+    }
+
+    async fn disable_locked(&self, mark_closed: bool) {
         let previous = {
             let mut state_guard = self.state.write();
             match std::mem::replace(&mut *state_guard, SubsystemState::Draining) {
                 SubsystemState::Enabled(entry) => Some(entry),
-                SubsystemState::Disabled | SubsystemState::Draining => None,
+                SubsystemState::Disabled { .. } | SubsystemState::Draining => None,
             }
         };
         if let Some(entry) = previous
@@ -377,9 +420,10 @@ impl AgentSubsystemController {
         {
             runtime.shutdown().await;
         }
-        *self.state.write() = SubsystemState::Disabled;
-        let active_turns = self.active_agent_turns().await;
-        self.status_snapshot(epoch, active_turns)
+        let closed_final = mark_closed || self.closed.load(Ordering::SeqCst);
+        *self.state.write() = SubsystemState::Disabled {
+            closed: closed_final,
+        };
     }
 
     /// Queries the current `agentSubsystem` status.
@@ -403,12 +447,12 @@ impl AgentSubsystemController {
         runtime.execute_remote_e2ee_rpc_async(envelope).await
     }
 
-    /// Shuts down any active `DaemonRuntime` cleanly during server teardown.
+    /// Shuts down any active `DaemonRuntime` cleanly during server teardown and marks the
+    /// subsystem terminally closed so queued `enable` calls cannot start a new daemon (`C-05`).
     pub async fn shutdown(&self) {
-        drop(
-            self.disable(AgentSubsystemDisableParams::default(), 0)
-                .await,
-        );
+        self.closed.store(true, Ordering::SeqCst);
+        let _guard = self.transition_lock.lock().await;
+        self.disable_locked(true).await;
     }
 
     fn status_snapshot(
@@ -427,7 +471,7 @@ impl AgentSubsystemController {
                 entry.runtime.is_some(),
             ),
             SubsystemState::Draining => (false, "draining".to_string(), None, false, false),
-            SubsystemState::Disabled => (false, "stopped".to_string(), None, false, false),
+            SubsystemState::Disabled { .. } => (false, "stopped".to_string(), None, false, false),
         };
         Ok(AgentSubsystemStatusResult {
             enabled,
@@ -480,9 +524,20 @@ impl DaemonAgentRunnerPort {
         })
     }
 
-    fn local_caller() -> VerifiedPrincipal {
-        VerifiedPrincipal::LocalHost {
-            caller_pid: None,
+    fn agent_session_caller(
+        &self,
+        workspace_id: WorkspaceId,
+        session_id: SessionId,
+    ) -> VerifiedPrincipal {
+        let machine_id = self
+            .controller
+            .active_machine_id()
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or_else(|| "local".to_string());
+        VerifiedPrincipal::AgentSession {
+            workspace_id,
+            session_id,
+            machine_id: MachineId(machine_id),
             account_id: None,
         }
     }
@@ -490,19 +545,53 @@ impl DaemonAgentRunnerPort {
 
 #[async_trait]
 impl AgentRunnerPort for DaemonAgentRunnerPort {
-    async fn machine_rpc(&self, params: MachineRpcParams) -> PortResult<MachineRpcResult> {
+    async fn machine_rpc(
+        &self,
+        params: MachineRpcParams,
+        scope: Option<&RunnerInvocationScope>,
+    ) -> PortResult<MachineRpcResult> {
         let runtime = self.require_runtime()?;
-        let caller = Self::local_caller();
-        let status_view = match runtime.query_async(&caller, AppQuery::DaemonStatus).await? {
-            AppResponse::DaemonStatus(v) => v,
+        let scope = scope.ok_or_else(|| {
+            PortError::new(
+                PortErrorKind::Forbidden,
+                "AgentRunner machine/rpc requires a bound invocation_token scope",
+            )
+        })?;
+        if params.workspace_id.as_deref() != Some(scope.workspace_id.as_str())
+            || params.session_id.as_deref() != Some(scope.session_id.as_str())
+        {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "AgentRunner machine/rpc scope mismatch",
+            ));
+        }
+
+        let ws_id = WorkspaceId(scope.workspace_id.clone());
+        let session_id = SessionId(scope.session_id.clone());
+        let machine_id = match self.controller.active_machine_id() {
+            Some(mid) if !mid.trim().is_empty() => mid,
             _ => {
-                return Err(PortError::new(
-                    PortErrorKind::Internal,
-                    "unexpected response to DaemonStatus query",
-                ));
+                let probe_caller = VerifiedPrincipal::AgentSession {
+                    workspace_id: ws_id.clone(),
+                    session_id: session_id.clone(),
+                    machine_id: MachineId("local".to_string()),
+                    account_id: None,
+                };
+                match runtime
+                    .query_async(&probe_caller, AppQuery::DaemonStatus)
+                    .await?
+                {
+                    AppResponse::DaemonStatus(v) => v.machine_id.0,
+                    _ => {
+                        return Err(PortError::new(
+                            PortErrorKind::Internal,
+                            "unexpected response to DaemonStatus query",
+                        ));
+                    }
+                }
             }
         };
-        let machine_id = status_view.machine_id.0;
+
         if let Some(req_mid) = params
             .machine_id
             .as_deref()
@@ -516,15 +605,12 @@ impl AgentRunnerPort for DaemonAgentRunnerPort {
             ));
         }
 
-        let ws_id = WorkspaceId(
-            params
-                .workspace_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("local")
-                .to_string(),
-        );
+        let caller = VerifiedPrincipal::AgentSession {
+            workspace_id: ws_id.clone(),
+            session_id: session_id.clone(),
+            machine_id: MachineId(machine_id.clone()),
+            account_id: None,
+        };
 
         let data = lody_entry::dispatch_machine_rpc_value(
             runtime as Arc<dyn ApplicationService>,
@@ -532,7 +618,7 @@ impl AgentRunnerPort for DaemonAgentRunnerPort {
             caller,
             ws_id,
             &params.method,
-            params.session_id.as_deref(),
+            Some(session_id.0.as_str()),
             &params.params,
         )
         .await?;
@@ -652,7 +738,10 @@ impl AgentRunnerPort for DaemonAgentRunnerPort {
         params: SessionCallToolParams,
     ) -> PortResult<SessionCallToolResult> {
         let runtime = self.require_runtime()?;
-        let caller = Self::local_caller();
+        let caller = self.agent_session_caller(
+            WorkspaceId(params.workspace_id.clone()),
+            SessionId(params.session_id.clone()),
+        );
         let statuses = runtime
             .query_async(
                 &caller,
@@ -764,7 +853,10 @@ impl AgentRunnerPort for DaemonAgentRunnerPort {
             pid: None,
             reported_at_ms: now_ms as i64,
         };
-        let caller = Self::local_caller();
+        let caller = self.agent_session_caller(
+            WorkspaceId(params.workspace_id.clone()),
+            SessionId(params.session_id.clone()),
+        );
         drop(
             runtime
                 .execute_async(
@@ -1576,4 +1668,98 @@ pub async fn build_assembled_server_state(
         cas_bypass_threshold_bytes: CAS_BYPASS_THRESHOLD_BYTES,
         shutdown: ShutdownCoordinator::default(),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lody_ports::{SequentialIdGenerator, VirtualClock};
+    use std::sync::atomic::AtomicUsize;
+
+    struct BarrierDaemonFactory {
+        data_dir: PathBuf,
+        clock: Arc<dyn ClockPort>,
+        ids: Arc<dyn IdGeneratorPort>,
+        start_calls: AtomicUsize,
+        entered_tx: tokio::sync::watch::Sender<bool>,
+        release_rx: tokio::sync::watch::Receiver<bool>,
+    }
+
+    #[async_trait]
+    impl DaemonSubsystemFactory for BarrierDaemonFactory {
+        async fn start_daemon(&self) -> PortResult<(Arc<DaemonRuntime>, bool)> {
+            self.start_calls.fetch_add(1, Ordering::SeqCst);
+            self.entered_tx.send_replace(true);
+            let mut rx = self.release_rx.clone();
+            rx.wait_for(|released| *released)
+                .await
+                .expect("release channel open");
+            let cfg = DaemonSubsystemConfig::new(
+                self.data_dir.clone(),
+                Arc::clone(&self.clock),
+                Arc::clone(&self.ids),
+            );
+            LocalDaemonSubsystemFactory::new(cfg).start_daemon().await
+        }
+    }
+
+    #[tokio::test]
+    async fn c05_closed_subsystem_rejects_queued_and_inflight_enable_without_leaking_daemon() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let clock: Arc<dyn ClockPort> = Arc::new(VirtualClock::new(1_760_000_000_000));
+        let ids: Arc<dyn IdGeneratorPort> = Arc::new(SequentialIdGenerator::new(1));
+        let (entered_tx, mut entered_rx) = tokio::sync::watch::channel(false);
+        let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+        let factory = Arc::new(BarrierDaemonFactory {
+            data_dir: dir.path().to_path_buf(),
+            clock,
+            ids,
+            start_calls: AtomicUsize::new(0),
+            entered_tx,
+            release_rx,
+        });
+        let controller = Arc::new(AgentSubsystemController::with_factory(
+            Arc::clone(&factory) as Arc<dyn DaemonSubsystemFactory>
+        ));
+
+        // 1. In-flight enable interrupted by shutdown() shuts down any started runtime and never publishes Enabled.
+        let c_enable = Arc::clone(&controller);
+        let enable_task = tokio::spawn(async move {
+            c_enable
+                .enable(AgentSubsystemEnableParams::default(), 1)
+                .await
+        });
+        entered_rx
+            .wait_for(|entered| *entered)
+            .await
+            .expect("entered start_daemon");
+
+        let c_shut = Arc::clone(&controller);
+        let shut_task = tokio::spawn(async move {
+            c_shut.shutdown().await;
+        });
+        tokio::task::yield_now().await;
+
+        // Release start_daemon so in-flight enable completes its factory call after shutdown flagged closed.
+        release_tx.send_replace(true);
+        let enable_res = enable_task.await.expect("enable join");
+        assert_eq!(
+            enable_res
+                .expect_err("enable during shutdown must fail")
+                .kind,
+            PortErrorKind::Unavailable
+        );
+        shut_task.await.expect("shutdown join");
+        assert!(controller.active_runtime().is_none());
+        assert_eq!(factory.start_calls.load(Ordering::SeqCst), 1);
+
+        // 2. Subsequent enable after shutdown fails fast without invoking start_daemon again.
+        let post_shut = controller
+            .enable(AgentSubsystemEnableParams::default(), 2)
+            .await
+            .expect_err("post-shutdown enable must reject");
+        assert_eq!(post_shut.kind, PortErrorKind::Unavailable);
+        assert_eq!(factory.start_calls.load(Ordering::SeqCst), 1);
+        assert!(controller.active_runtime().is_none());
+    }
 }

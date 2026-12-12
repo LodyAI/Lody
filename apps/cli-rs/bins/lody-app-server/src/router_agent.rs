@@ -5,7 +5,7 @@ use lody_app_protocol::{
     METHOD_MCP_LIST_TOOLS, METHOD_PREVIEW_ENDPOINT_REPORT, METHOD_PREVIEW_ENDPOINT_REVOKE,
     METHOD_PREVIEW_ENDPOINT_STATUS, METHOD_SESSION_CALL_TOOL, MachineRpcParams, McpCallToolParams,
     McpListToolsParams, PreviewEndpointReportParams, PreviewEndpointRevokeParams,
-    PreviewEndpointStatusParams, RequestId, SessionCallToolParams,
+    PreviewEndpointStatusParams, RequestId, RunnerInvocationScope, SessionCallToolParams,
     authorize_agent_runner_machine_rpc, error_codes,
 };
 use lody_ports::{PortError, PortErrorKind, PortResult};
@@ -62,10 +62,11 @@ impl ConnectionSession {
                     );
                     return;
                 }
-                if let Err(err) = self.enforce_runner_scope(
+                if let Err(err) = self.enforce_runner_scope_with_params(
                     parsed.workspace_id.as_deref(),
                     parsed.session_id.as_deref(),
                     parsed.turn_id.as_deref(),
+                    Some(&parsed.params),
                 ) {
                     self.record_and_send_port_err(
                         Some(ClientRole::AgentRunner),
@@ -85,9 +86,17 @@ impl ConnectionSession {
                     if parsed.session_id.is_none() {
                         parsed.session_id = Some(scope.session_id.clone());
                     }
+                    if parsed.turn_id.is_none() {
+                        parsed.turn_id = scope.turn_id.clone();
+                    }
                 }
                 let ws_eff = parsed.workspace_id.clone();
-                let res = self.server.ports.agent_port.machine_rpc(parsed).await;
+                let res = self
+                    .server
+                    .ports
+                    .agent_port
+                    .machine_rpc(parsed, self.runner_scope.as_ref())
+                    .await;
                 self.finish_rpc_result(
                     ClientRole::AgentRunner,
                     req_id_str,
@@ -451,34 +460,136 @@ impl ConnectionSession {
         session_id: Option<&str>,
         turn_id: Option<&str>,
     ) -> PortResult<()> {
+        self.enforce_runner_scope_with_params(workspace_id, session_id, turn_id, None)
+    }
+
+    fn enforce_runner_scope_with_params(
+        &self,
+        workspace_id: Option<&str>,
+        session_id: Option<&str>,
+        turn_id: Option<&str>,
+        params: Option<&Value>,
+    ) -> PortResult<()> {
         let Some(scope) = &self.runner_scope else {
             return Ok(());
         };
-        if let Some(ws) = workspace_id
-            && ws != scope.workspace_id
-        {
-            return Err(PortError::new(
-                PortErrorKind::Forbidden,
-                "AgentRunner invocation_token workspace mismatch",
-            ));
+        if let Some(ws) = workspace_id {
+            if ws.trim().is_empty() {
+                return Err(PortError::new(
+                    PortErrorKind::InvalidInput,
+                    "AgentRunner workspaceId must not be empty",
+                ));
+            }
+            if ws != scope.workspace_id {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "AgentRunner invocation_token workspace mismatch",
+                ));
+            }
         }
-        if let Some(sid) = session_id
-            && sid != scope.session_id
-        {
-            return Err(PortError::new(
-                PortErrorKind::Forbidden,
-                "AgentRunner invocation_token session mismatch",
-            ));
+        if let Some(sid) = session_id {
+            if sid.trim().is_empty() {
+                return Err(PortError::new(
+                    PortErrorKind::InvalidInput,
+                    "AgentRunner sessionId must not be empty",
+                ));
+            }
+            if sid != scope.session_id {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "AgentRunner invocation_token session mismatch",
+                ));
+            }
         }
-        if let Some(bound_turn) = &scope.turn_id
-            && let Some(tid) = turn_id
-            && tid != bound_turn
-        {
-            return Err(PortError::new(
-                PortErrorKind::Forbidden,
-                "AgentRunner invocation_token turn mismatch",
-            ));
+        if let Some(tid) = turn_id {
+            if tid.trim().is_empty() {
+                return Err(PortError::new(
+                    PortErrorKind::InvalidInput,
+                    "AgentRunner turnId must not be empty",
+                ));
+            }
+            if let Some(bound_turn) = &scope.turn_id
+                && tid != bound_turn
+            {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "AgentRunner invocation_token turn mismatch",
+                ));
+            }
+        }
+        if let Some(val) = params {
+            enforce_params_scope_recursive(scope, val)?;
         }
         Ok(())
+    }
+}
+
+fn check_scope_field(
+    field: &str,
+    expected: &str,
+    val: &Value,
+    mismatch_msg: &'static str,
+) -> PortResult<()> {
+    if val.is_null() {
+        return Ok(());
+    }
+    let Some(raw) = val.as_str() else {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            format!("machine/rpc params.{field} must be a string"),
+        ));
+    };
+    if raw.trim().is_empty() {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            format!("machine/rpc params.{field} must not be empty"),
+        ));
+    }
+    if raw != expected {
+        return Err(PortError::new(PortErrorKind::Forbidden, mismatch_msg));
+    }
+    Ok(())
+}
+
+fn enforce_params_scope_recursive(scope: &RunnerInvocationScope, value: &Value) -> PortResult<()> {
+    match value {
+        Value::Object(map) => {
+            for (k, v) in map {
+                match k.as_str() {
+                    "workspaceId" | "workspace_id" => check_scope_field(
+                        k,
+                        &scope.workspace_id,
+                        v,
+                        "AgentRunner machine/rpc params workspace mismatch",
+                    )?,
+                    "sessionId" | "session_id" => check_scope_field(
+                        k,
+                        &scope.session_id,
+                        v,
+                        "AgentRunner machine/rpc params session mismatch",
+                    )?,
+                    "turnId" | "turn_id" => {
+                        if let Some(bound_turn) = &scope.turn_id {
+                            check_scope_field(
+                                k,
+                                bound_turn,
+                                v,
+                                "AgentRunner machine/rpc params turn mismatch",
+                            )?;
+                        }
+                    }
+                    _ => {}
+                }
+                enforce_params_scope_recursive(scope, v)?;
+            }
+            Ok(())
+        }
+        Value::Array(items) => {
+            for item in items {
+                enforce_params_scope_recursive(scope, item)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
     }
 }

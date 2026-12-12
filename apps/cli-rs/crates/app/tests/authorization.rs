@@ -122,3 +122,57 @@ fn remote_principal_cannot_register_local_projects_or_mutate_backend_profile() {
         PortErrorKind::Forbidden
     );
 }
+
+#[test]
+fn x10_requires_local_host_authority_uses_explicit_allowlist_and_blocks_remote_sensitive_ops() {
+    let local_only_cmds = [
+        AppCommand::ClearBackendProfile,
+        AppCommand::RestoreMachineId {
+            target_machine_id: "m_1".to_string(),
+            active_host_pid: None,
+        },
+        AppCommand::AttachWorkspace {
+            workspace_id: WorkspaceId("ws_1".to_string()),
+            security_mode: None,
+        },
+        AppCommand::DetachWorkspace {
+            workspace_id: WorkspaceId("ws_1".to_string()),
+            erase_local_state: true,
+        },
+        AppCommand::DeleteProject {
+            workspace_id: WorkspaceId("ws_1".to_string()),
+            local_project_id: lody_app::LocalProjectId("p_1".to_string()),
+        },
+        AppCommand::TerminalClose {
+            terminal_id: "t_1".to_string(),
+        },
+    ];
+    for cmd in &local_only_cmds {
+        assert!(
+            cmd.requires_local_host_authority(),
+            "{cmd:?} must require local host authority"
+        );
+    }
+
+    let remote_caller = VerifiedPrincipal::ConnectedMember {
+        profile_id: ProfileId("corp".to_string()),
+        user_id: UserId("u_remote".to_string()),
+    };
+    let detach = AppCommand::DetachWorkspace {
+        workspace_id: WorkspaceId("ws_1".to_string()),
+        erase_local_state: true,
+    };
+    assert_eq!(
+        enforce_command_policy(&remote_caller, &detach, None)
+            .unwrap_err()
+            .kind,
+        PortErrorKind::Forbidden
+    );
+
+    let agent_allowed = AppCommand::CancelSession {
+        workspace_id: WorkspaceId("ws_1".to_string()),
+        session_id: SessionId("s_1".to_string()),
+        pause_inbox: false,
+    };
+    assert!(!agent_allowed.requires_local_host_authority());
+}

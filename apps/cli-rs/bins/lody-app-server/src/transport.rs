@@ -823,7 +823,15 @@ where
                             buf.drain(..consumed);
                             match reassembler.push(frame) {
                                 Ok(Some(msg)) => {
-                                    match session.handle_wire_message(msg).await {
+                                    let directive = tokio::select! {
+                                        _ = state.shutdown.wait_stopped() => {
+                                            outbound.close_now();
+                                            graceful_or_silent_close = true;
+                                            break 'read_loop;
+                                        }
+                                        directive = session.handle_wire_message(msg) => directive,
+                                    };
+                                    match directive {
                                         ConnectionDirective::Continue => {}
                                         ConnectionDirective::CloseSilently => {
                                             outbound.close_now();
@@ -977,7 +985,14 @@ where
                         if trimmed.is_empty() {
                             continue;
                         }
-                        match session.handle_text(trimmed).await {
+                        let directive = tokio::select! {
+                            _ = shutdown_state.shutdown.wait_stopped() => {
+                                outbound.close_now();
+                                break;
+                            }
+                            directive = session.handle_text(trimmed) => directive,
+                        };
+                        match directive {
                             ConnectionDirective::Continue => {}
                             ConnectionDirective::CloseSilently
                             | ConnectionDirective::CloseGracefully => break,

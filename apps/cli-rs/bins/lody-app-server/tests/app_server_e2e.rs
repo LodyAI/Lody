@@ -6261,3 +6261,522 @@ async fn port_error_not_found_and_retry_after_ms_propagate_through_router() {
     assert_eq!(err12.code, error_codes::CONFLICT);
     assert_eq!(err12.data, Some(json!({ "code": "session_archived" })));
 }
+
+#[tokio::test]
+async fn x01_agent_runner_machine_rpc_blocks_params_session_spoof_and_unlisted_methods() {
+    use lody_app_server::{AppServerAssemblyConfig, build_assembled_server_state};
+    use lody_ports::SessionId;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sock_path = dir.path().join("run").join("x01.sock");
+    let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let ids = Arc::new(SequentialIdGenerator::new(1));
+    let mut cfg = AppServerAssemblyConfig::new(
+        dir.path().to_path_buf(),
+        "host-x01".to_string(),
+        None,
+        clock,
+        ids,
+    );
+    cfg.initial_agent_subsystem_enabled = true;
+    cfg.daemon_config.use_storage_lease = false;
+    let state = build_assembled_server_state(cfg)
+        .await
+        .expect("build assembled server");
+    let server = start_uds_server(&sock_path, Arc::clone(&state)).expect("start uds");
+
+    let mut host = RawPipeClient::connect(&sock_path).await;
+    pipe_handshake(
+        &mut host,
+        ClientRole::DesktopHost,
+        "host-x01",
+        None,
+        "desktop-x01",
+    )
+    .await;
+    host.send_json(&JsonRpcRequest::new(
+        RequestId::Number(1),
+        METHOD_RUNNER_MINT_TOKEN,
+        Some(
+            serde_json::to_value(RunnerMintTokenParams {
+                workspace_id: Some("ws-1".to_string()),
+                session_id: Some("sess-1".to_string()),
+                turn_id: Some("turn-1".to_string()),
+                ttl_ms: Some(60_000),
+            })
+            .expect("ser"),
+        ),
+    ))
+    .await;
+    let minted: RunnerMintTokenResult = serde_json::from_value(
+        serde_json::from_value::<JsonRpcResponse>(host.recv_text_json().await)
+            .expect("mint")
+            .result
+            .expect("mint result"),
+    )
+    .expect("decode mint");
+
+    let mut runner = RawPipeClient::connect(&sock_path).await;
+    pipe_handshake(
+        &mut runner,
+        ClientRole::AgentRunner,
+        &minted.runner_token,
+        minted.invocation_token.as_deref(),
+        "runner-x01",
+    )
+    .await;
+
+    // 1. P0 counterexample: omit top-level sessionId and put params.sessionId = "sess-2" -> FORBIDDEN.
+    let spoof_cases = vec![
+        (
+            "session/cancel",
+            json!({
+                "method": "session/cancel",
+                "params": { "sessionId": "sess-2" }
+            }),
+        ),
+        (
+            "session/steer",
+            json!({
+                "sessionId": "sess-1",
+                "method": "session/steer",
+                "params": { "nested": { "sessionId": "sess-2" } }
+            }),
+        ),
+        (
+            "session/dispatch-turn",
+            json!({
+                "method": "session/dispatch-turn",
+                "params": { "workspaceId": "ws-other", "sessionId": "sess-1" }
+            }),
+        ),
+        (
+            "session/live-status",
+            json!({
+                "method": "session/live-status",
+                "params": { "sessionId": "sess-1", "turnId": "turn-other" }
+            }),
+        ),
+        (
+            "unlisted sub-method",
+            json!({
+                "method": "session/send-personal-message",
+                "params": { "sessionId": "sess-1" }
+            }),
+        ),
+    ];
+    for (idx, (label, params)) in spoof_cases.into_iter().enumerate() {
+        runner
+            .send_json(&JsonRpcRequest::new(
+                RequestId::Number(10 + idx as i64),
+                METHOD_MACHINE_RPC,
+                Some(params),
+            ))
+            .await;
+        let resp: JsonRpcResponse =
+            serde_json::from_value(runner.recv_text_json().await).expect("resp");
+        assert_eq!(
+            resp.error.as_ref().map(|e| e.code),
+            Some(error_codes::FORBIDDEN),
+            "X-01 counterexample '{label}' must fail closed with FORBIDDEN"
+        );
+    }
+
+    // 2. Direct DaemonAgentRunnerPort::machine_rpc rejects unscoped calls (never falls back to LocalHost).
+    let unscoped_err = state
+        .ports
+        .agent_port
+        .machine_rpc(
+            MachineRpcParams {
+                machine_id: None,
+                workspace_id: Some("ws-1".to_string()),
+                session_id: Some("sess-1".to_string()),
+                turn_id: None,
+                method: "machine/ping".to_string(),
+                params: json!({}),
+            },
+            None,
+        )
+        .await
+        .expect_err("unscoped machine_rpc must fail closed");
+    assert_eq!(unscoped_err.kind, PortErrorKind::Forbidden);
+
+    // 3. entry::dispatch_machine_rpc_value rejects params.sessionId mismatch against bound hint.
+    let runtime = state.agent_subsystem.active_runtime().expect("runtime");
+    let caller = lody_app::VerifiedPrincipal::AgentSession {
+        workspace_id: WorkspaceId("ws-1".to_string()),
+        session_id: SessionId("sess-1".to_string()),
+        machine_id: lody_app::MachineId("m-1".to_string()),
+        account_id: None,
+    };
+    let entry_err = lody_entry::dispatch_machine_rpc_value(
+        runtime,
+        "m-1",
+        caller,
+        WorkspaceId("ws-1".to_string()),
+        "session/cancel",
+        Some("sess-1"),
+        &json!({ "sessionId": "sess-2" }),
+    )
+    .await
+    .expect_err("dispatch_machine_rpc_value must reject params.sessionId mismatch");
+    assert_eq!(entry_err.kind, PortErrorKind::Forbidden);
+
+    server.shutdown().await;
+    state.agent_subsystem.shutdown().await;
+}
+
+#[tokio::test]
+async fn x03_ui_client_cannot_export_notification_keys_via_client_execute() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sock_path = dir.path().join("run").join("x03.sock");
+    let (state, _clock) = test_server_state(dir.path(), "host-x03", None);
+    let server = start_uds_server(&sock_path, Arc::clone(&state)).expect("start uds");
+
+    let mut host = RawPipeClient::connect(&sock_path).await;
+    pipe_handshake(
+        &mut host,
+        ClientRole::DesktopHost,
+        "host-x03",
+        None,
+        "desktop-x03",
+    )
+    .await;
+    host.send_json(&JsonRpcRequest::new(
+        RequestId::Number(1),
+        METHOD_UI_MINT_TOKEN,
+        Some(
+            serde_json::to_value(UiMintTokenParams {
+                window_label: Some("main".to_string()),
+                ttl_ms: Some(60_000),
+            })
+            .expect("ser"),
+        ),
+    ))
+    .await;
+    let ui_mint: UiMintTokenResult = serde_json::from_value(
+        serde_json::from_value::<JsonRpcResponse>(host.recv_text_json().await)
+            .expect("mint")
+            .result
+            .expect("mint result"),
+    )
+    .expect("decode ui mint");
+
+    let mut ui = RawPipeClient::connect(&sock_path).await;
+    pipe_handshake(
+        &mut ui,
+        ClientRole::UiClient,
+        &ui_mint.ui_token,
+        None,
+        "ui-x03",
+    )
+    .await;
+
+    ui.send_json(&JsonRpcRequest::new(
+        RequestId::Number(2),
+        METHOD_CLIENT_EXECUTE,
+        Some(
+            serde_json::to_value(ClientExecuteParams {
+                command: ClientCommandDto::E2ee {
+                    action: "export_notification_keys".to_string(),
+                    workspace_id: WorkspaceId("ws-1".to_string()),
+                    payload: json!({}),
+                },
+            })
+            .expect("ser"),
+        ),
+    ))
+    .await;
+    let resp: JsonRpcResponse = serde_json::from_value(ui.recv_text_json().await).expect("resp");
+    assert_eq!(
+        resp.error.as_ref().map(|e| e.code),
+        Some(error_codes::FORBIDDEN),
+        "X-03: UiClient export_notification_keys must be rejected with FORBIDDEN"
+    );
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn c04_draining_phase_rejects_new_requests_with_busy_and_allows_diagnostics() {
+    use lody_app_protocol::METHOD_DAEMON_DEBUG_SNAPSHOT;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sock_path = dir.path().join("run").join("c04.sock");
+    let (state, _clock) = test_server_state(dir.path(), "host-c04", None);
+    let server = start_uds_server(&sock_path, Arc::clone(&state)).expect("start uds");
+
+    let mut host = RawPipeClient::connect(&sock_path).await;
+    pipe_handshake(
+        &mut host,
+        ClientRole::DesktopHost,
+        "host-c04",
+        None,
+        "desktop-c04",
+    )
+    .await;
+    host.send_json(&JsonRpcRequest::new(
+        RequestId::Number(1),
+        METHOD_UI_MINT_TOKEN,
+        Some(
+            serde_json::to_value(UiMintTokenParams {
+                window_label: Some("main".to_string()),
+                ttl_ms: Some(60_000),
+            })
+            .expect("ser"),
+        ),
+    ))
+    .await;
+    let ui_mint: UiMintTokenResult = serde_json::from_value(
+        serde_json::from_value::<JsonRpcResponse>(host.recv_text_json().await)
+            .expect("mint")
+            .result
+            .expect("mint result"),
+    )
+    .expect("decode");
+
+    let mut ui = RawPipeClient::connect(&sock_path).await;
+    pipe_handshake(
+        &mut ui,
+        ClientRole::UiClient,
+        &ui_mint.ui_token,
+        None,
+        "ui-c04",
+    )
+    .await;
+
+    // Enter Draining with a generous timer budget (do not drive to Stopped yet).
+    assert!(state.shutdown.begin_draining(
+        Duration::from_secs(10),
+        ServerShutdownParams {
+            reason: ServerShutdownReason::UserExit,
+            force: false,
+            drain_timeout_ms: Some(10_000),
+        },
+        None,
+    ));
+
+    // Non-diagnostic RPC during Draining must fail fast with retryable BUSY (-32001).
+    ui.send_json(&JsonRpcRequest::new(
+        RequestId::Number(10),
+        METHOD_CLIENT_EXECUTE,
+        Some(
+            serde_json::to_value(ClientExecuteParams {
+                command: ClientCommandDto::Session {
+                    action: "list".to_string(),
+                    workspace_id: WorkspaceId("ws-1".to_string()),
+                    session_id: None,
+                    turn_id: None,
+                    payload: json!({}),
+                },
+            })
+            .expect("ser"),
+        ),
+    ))
+    .await;
+    let ui_resp: JsonRpcResponse =
+        serde_json::from_value(ui.recv_text_json().await).expect("ui resp");
+    assert_eq!(
+        ui_resp.error.as_ref().map(|e| e.code),
+        Some(error_codes::BUSY),
+        "C-04: non-diagnostic request during Draining must return BUSY"
+    );
+
+    // Read-only diagnostics and idempotent server/shutdown remain permitted during Draining.
+    host.send_json(&JsonRpcRequest::new(
+        RequestId::Number(11),
+        METHOD_DAEMON_DEBUG_SNAPSHOT,
+        Some(json!({})),
+    ))
+    .await;
+    let diag_resp: JsonRpcResponse =
+        serde_json::from_value(host.recv_text_json().await).expect("diag resp");
+    assert!(
+        diag_resp.error.is_none(),
+        "C-04: daemon/debug-snapshot must remain allowed during Draining: {:?}",
+        diag_resp.error
+    );
+
+    host.send_json(&JsonRpcRequest::new(
+        RequestId::Number(12),
+        METHOD_SERVER_SHUTDOWN,
+        Some(json!({ "reason": "user_exit", "force": false })),
+    ))
+    .await;
+    let second_shut: JsonRpcResponse =
+        serde_json::from_value(host.recv_text_json().await).expect("second shut");
+    let shut_res: ServerShutdownResult =
+        serde_json::from_value(second_shut.result.expect("shut result")).expect("decode shut");
+    assert_eq!(shut_res.disposition, ServerShutdownDisposition::Ack);
+
+    state.shutdown.advance_to_stopped();
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn c09_stdio_stream_exits_cleanly_on_shutdown_even_with_blocked_handler() {
+    use async_trait::async_trait;
+    use lody_client::{
+        ClientCommand, ClientEvent, ClientReply, ClientStartConfig, ExternalDocBridgePort,
+    };
+
+    struct BlockingExecutePort {
+        inner: StubLodyClientPort,
+        entered_tx: tokio::sync::watch::Sender<bool>,
+    }
+
+    #[async_trait]
+    impl LodyClientPort for BlockingExecutePort {
+        async fn start(&self, config: ClientStartConfig) -> lody_ports::PortResult<()> {
+            self.inner.start(config).await
+        }
+        async fn set_active(
+            &self,
+            workspace_id: Option<WorkspaceId>,
+        ) -> lody_ports::PortResult<()> {
+            self.inner.set_active(workspace_id).await
+        }
+        async fn stop(&self) -> lody_ports::PortResult<()> {
+            self.inner.stop().await
+        }
+        async fn execute(&self, _command: ClientCommand) -> lody_ports::PortResult<ClientReply> {
+            self.entered_tx.send_replace(true);
+            std::future::pending().await
+        }
+        async fn subscribe_events(
+            &self,
+        ) -> lody_ports::PortResult<tokio::sync::broadcast::Receiver<ClientEvent>> {
+            self.inner.subscribe_events().await
+        }
+        fn doc_bridge(&self) -> &dyn ExternalDocBridgePort {
+            self.inner.doc_bridge()
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let ids = Arc::new(SequentialIdGenerator::new(1));
+    let (entered_tx, mut entered_rx) = tokio::sync::watch::channel(false);
+    let client_port: Arc<dyn LodyClientPort> = Arc::new(BlockingExecutePort {
+        inner: StubLodyClientPort::new(Arc::clone(&clock) as Arc<dyn lody_ports::ClockPort>),
+        entered_tx,
+    });
+    let ports = Arc::new(AppServerPorts {
+        client_port: Arc::clone(&client_port),
+        host_control: Arc::new(DefaultHostControlPort::new(
+            dir.path().to_path_buf(),
+            client_port,
+        )),
+        agent_port: Arc::new(StubAgentRunnerPort::new(dir.path().to_path_buf())),
+        clock,
+        ids,
+    });
+    let state = lody_app_server::build_server_state_with_data_dir_and_ports(
+        dir.path().to_path_buf(),
+        "host-c09".to_string(),
+        None,
+        ports,
+        Duration::from_millis(200),
+    )
+    .expect("build state");
+
+    // Mint a UI token so UiClient can reach client/execute.
+    let (ui_token, _) = state.tokens.mint_ui_token(
+        state.ports.ids.as_ref(),
+        state.ports.clock.as_ref(),
+        Some("main".to_string()),
+        Some(60_000),
+    );
+
+    let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+    let (srv_read, srv_write) = tokio::io::split(server_io);
+    let srv_state = Arc::clone(&state);
+    let srv_task = tokio::spawn(async move {
+        serve_ndjson_stream(srv_read, srv_write, srv_state, "stdio-c09".to_string()).await
+    });
+
+    let (cli_read, mut cli_write) = tokio::io::split(client_io);
+    let mut lines = TokioBufReader::new(cli_read).lines();
+
+    let init_line = serde_json::to_string(&JsonRpcRequest::new(
+        RequestId::Number(1),
+        METHOD_INITIALIZE,
+        Some(
+            serde_json::to_value(InitializeParams {
+                protocol_version: APP_PROTOCOL_VERSION,
+                role: ClientRole::UiClient,
+                token: ui_token,
+                client_instance_id: "ui-c09".to_string(),
+                invocation_token: None,
+                capabilities: Vec::new(),
+                client_name: None,
+                client_version: None,
+                resume_connection_id: None,
+                last_ack_id: None,
+            })
+            .expect("ser init"),
+        ),
+    ))
+    .expect("json");
+    cli_write
+        .write_all(format!("{init_line}\n").as_bytes())
+        .await
+        .expect("write init");
+    let _ = lines.next_line().await.expect("init reply");
+
+    let initialized_line = serde_json::to_string(&JsonRpcNotification::new(
+        METHOD_INITIALIZED,
+        Some(
+            serde_json::to_value(InitializedNotification::new(
+                APP_PROTOCOL_VERSION,
+                ClientRole::UiClient,
+            ))
+            .expect("ser note"),
+        ),
+    ))
+    .expect("json");
+    cli_write
+        .write_all(format!("{initialized_line}\n").as_bytes())
+        .await
+        .expect("write initialized");
+
+    // Send a request whose handler hangs forever in execute().
+    let hang_line = serde_json::to_string(&JsonRpcRequest::new(
+        RequestId::Number(2),
+        METHOD_CLIENT_EXECUTE,
+        Some(
+            serde_json::to_value(ClientExecuteParams {
+                command: ClientCommandDto::Session {
+                    action: "list".to_string(),
+                    workspace_id: WorkspaceId("ws-1".to_string()),
+                    session_id: None,
+                    turn_id: None,
+                    payload: json!({}),
+                },
+            })
+            .expect("ser exec"),
+        ),
+    ))
+    .expect("json");
+    cli_write
+        .write_all(format!("{hang_line}\n").as_bytes())
+        .await
+        .expect("write hang");
+
+    // Wait until handler is actively blocked inside BlockingExecutePort::execute().
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        entered_rx.wait_for(|entered| *entered),
+    )
+    .await
+    .expect("handler wait timeout")
+    .expect("handler must enter execute()");
+
+    // Trigger Stopped without closing stdin/client_io: serve_ndjson_stream must exit promptly!
+    state.shutdown.advance_to_stopped();
+    tokio::time::timeout(Duration::from_secs(1), srv_task)
+        .await
+        .expect("C-09: serve_ndjson_stream must exit when shutdown reaches Stopped")
+        .expect("srv join")
+        .expect("srv ok");
+}
