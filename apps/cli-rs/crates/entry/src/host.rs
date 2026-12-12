@@ -9,9 +9,11 @@ use lody_ports::{
     McpServerMount, McpServerTransport, StorageLeaseMode,
 };
 use lody_wire::{
-    MachineAcpBinaryStatusResponse, MachinePingResponse, MachineStatusResponse,
-    SessionCancelResponse, SessionDispatchTurnResponse, SessionLiveActivityWire,
-    SessionLiveStateWire, SessionLiveStatusErrResponse, SessionLiveStatusOkResponse,
+    MachineAcpBinaryStatusResponse, MachineDiskInfoWire, MachineLifecycleCapabilityWire,
+    MachinePingResponse, MachineResourceInfoWire, MachineStatusResponse,
+    ManagedDaemonUpdateStatusWire, SessionCancelResponse, SessionDispatchTurnResponse,
+    SessionLiveActivityWire, SessionLiveStateWire, SessionLiveStatusErrResponse,
+    SessionLiveStatusOkResponse,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -42,6 +44,7 @@ pub struct DaemonHostConfig {
     pub ids: Arc<dyn IdGeneratorPort>,
     pub default_cwd: Option<PathBuf>,
     pub enable_mcp_stdio_mount: bool,
+    pub launch_mode: Option<String>,
 }
 
 impl DaemonHostConfig {
@@ -62,6 +65,7 @@ impl DaemonHostConfig {
             ids,
             default_cwd: None,
             enable_mcp_stdio_mount: false,
+            launch_mode: None,
         }
     }
 }
@@ -88,6 +92,7 @@ pub struct DaemonHostContext {
     pub agent_env_builder: HostAgentEnvBuilder,
     pub terminal_env_builder: HostTerminalEnvBuilder,
     pub mcp_stdio_mount_builder: Option<HostMcpStdioMountBuilder>,
+    pub launch_mode: Option<String>,
 }
 
 /// Unified composition root wrapper shared by the `lody` daemon CLI and `lody-app-server`.
@@ -283,6 +288,7 @@ pub fn prepare_daemon_host_context(config: DaemonHostConfig) -> PortResult<Daemo
         agent_env_builder,
         terminal_env_builder,
         mcp_stdio_mount_builder,
+        launch_mode: config.launch_mode,
     })
 }
 
@@ -442,6 +448,9 @@ macro_rules! open_standard_daemon_host {
             if let ::std::option::Option::Some(builder) = ctx.mcp_stdio_mount_builder {
                 runtime = runtime.with_mcp_stdio_mount_builder(builder);
             }
+            if let ::std::option::Option::Some(mode) = ctx.launch_mode {
+                runtime = runtime.with_launch_mode(mode);
+            }
 
             let runtime = ::std::sync::Arc::new(runtime);
             let service = ::std::sync::Arc::clone(&runtime)
@@ -463,6 +472,195 @@ fn extract_session_id(params: &Value, hint: Option<&str>) -> Option<String> {
         .filter(|s| !s.is_empty())
         .or_else(|| hint.map(str::trim).filter(|s| !s.is_empty()))
         .map(ToOwned::to_owned)
+}
+
+fn extract_input_blocks_text(blocks: &[Value]) -> String {
+    blocks
+        .iter()
+        .filter(|i| i.get("type").and_then(Value::as_str) == Some("text"))
+        .filter_map(|i| i.get("text").and_then(Value::as_str))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn extract_steer_prompt_text(payload: &Value) -> String {
+    if let Some(prompt) = payload.get("prompt").and_then(Value::as_str)
+        && !prompt.is_empty()
+    {
+        return prompt.to_string();
+    }
+    if let Some(prompt) = payload
+        .pointer("/inputConfig/prompt")
+        .and_then(Value::as_str)
+        && !prompt.is_empty()
+    {
+        return prompt.to_string();
+    }
+    payload
+        .pointer("/inputConfig/inputBlocks")
+        .and_then(Value::as_array)
+        .map(|blocks| extract_input_blocks_text(blocks))
+        .unwrap_or_default()
+}
+
+fn parse_optional_bool_flag(params: &Value, key: &str) -> PortResult<bool> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(v)) => Ok(*v),
+        Some(_) => Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            format!("params.{key} must be a boolean"),
+        )),
+    }
+}
+
+fn read_daemon_update_status(
+    data_dir: &Path,
+    machine_id: &str,
+    cli_version: &str,
+) -> Option<Option<ManagedDaemonUpdateStatusWire>> {
+    let state = match crate::runner::load_runner_state(data_dir) {
+        Ok(Some(state)) => state,
+        Ok(None) => return Some(None),
+        Err(err) => {
+            lody_telemetry::tracing::warn!(
+                error = %err.message,
+                "runner state could not be read for machine/status daemonUpdate"
+            );
+            return None;
+        }
+    };
+    if let Some(op) = state.pending_upgrade {
+        return Some(Some(ManagedDaemonUpdateStatusWire {
+            service_instance_id: machine_id.to_string(),
+            request_id: op.operation_id,
+            phase: "preparing".to_string(),
+            target_version: op.candidate.version,
+            previous_version: state.current_release.version,
+        }));
+    }
+    if let Some(outcome) = state.last_outcome {
+        let phase = match outcome.outcome {
+            crate::runner::UpgradeOutcomeKind::Applied => {
+                if cli_version != outcome.running_version {
+                    "unconfirmed"
+                } else {
+                    "applied"
+                }
+            }
+            crate::runner::UpgradeOutcomeKind::RolledBack => {
+                if cli_version != state.current_release.version {
+                    "unconfirmed"
+                } else {
+                    "rolled-back"
+                }
+            }
+            crate::runner::UpgradeOutcomeKind::PreparationFailed
+            | crate::runner::UpgradeOutcomeKind::DrainFailed
+            | crate::runner::UpgradeOutcomeKind::RollbackFailed => "failed",
+        };
+        let target_version = if outcome.running_version.is_empty() {
+            state.current_release.version.clone()
+        } else {
+            outcome.running_version
+        };
+        let previous_version = state
+            .last_healthy_release
+            .map(|r| r.version)
+            .unwrap_or(state.current_release.version);
+        return Some(Some(ManagedDaemonUpdateStatusWire {
+            service_instance_id: machine_id.to_string(),
+            request_id: outcome.operation_id,
+            phase: phase.to_string(),
+            target_version,
+            previous_version,
+        }));
+    }
+    Some(None)
+}
+
+/// Shared `machine/status` handler across `/machine-rpc`, `/session-control`, and `lody-app-server`.
+pub(crate) async fn execute_machine_status(
+    service: Arc<dyn ApplicationService>,
+    machine_id: &str,
+    caller: VerifiedPrincipal,
+    params: &Value,
+    runner_ctx: Option<(&Path, &str)>,
+) -> PortResult<Value> {
+    let include_disk = parse_optional_bool_flag(params, "includeDisk")?;
+    let include_daemon_update = parse_optional_bool_flag(params, "includeDaemonUpdate")?;
+    let status_res =
+        tokio::task::spawn_blocking(move || service.machine_status(&caller, include_disk))
+            .await
+            .map_err(|e| {
+                PortError::from_source(PortErrorKind::Internal, "machine_status task failed", e)
+            })?;
+    let mut response = match status_res {
+        Ok(snapshot) => MachineStatusResponse::ok(
+            machine_id.to_string(),
+            snapshot.resources.map(MachineResourceInfoWire::from),
+            Some(MachineLifecycleCapabilityWire::from(snapshot.lifecycle)),
+        )
+        .with_disk(snapshot.disk.map(MachineDiskInfoWire::from)),
+        Err(err) if err.kind == PortErrorKind::Forbidden => return Err(err),
+        Err(err) => MachineStatusResponse::err(machine_id.to_string(), None, err.message),
+    };
+    if include_daemon_update {
+        let daemon_update = match runner_ctx {
+            Some((data_dir, cli_version)) => {
+                read_daemon_update_status(data_dir, machine_id, cli_version)
+            }
+            None => Some(None),
+        };
+        response = response.with_daemon_update(daemon_update);
+    }
+    serialize_wire(response)
+}
+
+/// Shared `session/steer` handler aligned with `/session-control` semantics.
+pub(crate) async fn execute_session_steer(
+    service: Arc<dyn ApplicationService>,
+    caller: VerifiedPrincipal,
+    workspace_id: WorkspaceId,
+    session_id_hint: Option<&str>,
+    payload: &Value,
+) -> PortResult<Value> {
+    let sid_str = extract_session_id(payload, session_id_hint)
+        .ok_or_else(|| PortError::new(PortErrorKind::InvalidInput, "missing params.sessionId"))?;
+    let user_turn_id = payload
+        .get("userTurnId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("turn-steer")
+        .to_string();
+    let prompt = extract_steer_prompt_text(payload);
+    let cmd = AppCommand::SteerTurn {
+        workspace_id,
+        session_id: SessionId(sid_str.clone()),
+        turn_id: lody_app::TurnId(user_turn_id.clone()),
+        prompt,
+    };
+    let res = tokio::task::spawn_blocking(move || service.execute(&caller, cmd))
+        .await
+        .map_err(|e| {
+            PortError::from_source(PortErrorKind::Internal, "session_steer task failed", e)
+        })?;
+    match res {
+        Ok(lody_app::AppResponse::TurnSteered { verdict, .. }) => Ok(
+            crate::ipc::steer_response_value(sid_str, user_turn_id, Ok(verdict)),
+        ),
+        Ok(_) => Err(PortError::new(
+            PortErrorKind::Internal,
+            "unexpected steer response",
+        )),
+        Err(err) if err.kind == PortErrorKind::Conflict => Ok(crate::ipc::steer_response_value(
+            sid_str,
+            user_turn_id,
+            Err(("rejected", err.message)),
+        )),
+        Err(err) => Err(err),
+    }
 }
 
 /// Parses a `session/dispatch-turn` params JSON object into `(session_id, LoroPendingUserTurn)`.
@@ -511,12 +709,7 @@ pub fn parse_dispatch_turn_payload_with_hint(
     let prompt = if !prompt_from_cfg.is_empty() {
         prompt_from_cfg
     } else {
-        input_blocks
-            .iter()
-            .filter(|i| i.get("type").and_then(Value::as_str) == Some("text"))
-            .filter_map(|i| i.get("text").and_then(Value::as_str))
-            .collect::<Vec<_>>()
-            .join("\n")
+        extract_input_blocks_text(&input_blocks)
     };
     let mut config_option_values = BTreeMap::new();
     if let Some(obj) = input_cfg
@@ -664,11 +857,7 @@ pub async fn dispatch_machine_rpc_value(
                 request_id,
             ))
         }
-        "machine/status" => serialize_wire(MachineStatusResponse::ok(
-            machine_id.to_string(),
-            None,
-            None,
-        )),
+        "machine/status" => execute_machine_status(service, machine_id, caller, params, None).await,
         "machine/acp-binary-status" => {
             let agent_type = params
                 .get("agentType")
@@ -787,56 +976,7 @@ pub async fn dispatch_machine_rpc_value(
             }
         }
         "session/steer" => {
-            let sid_str = extract_session_id(params, session_id_hint).ok_or_else(|| {
-                PortError::new(PortErrorKind::InvalidInput, "missing params.sessionId")
-            })?;
-            let user_turn_id = params
-                .get("userTurnId")
-                .and_then(Value::as_str)
-                .unwrap_or("turn-steer")
-                .to_string();
-            let prompt = params
-                .get("prompt")
-                .and_then(Value::as_str)
-                .or_else(|| {
-                    params
-                        .pointer("/inputConfig/prompt")
-                        .and_then(Value::as_str)
-                })
-                .unwrap_or("")
-                .to_string();
-            let cmd = AppCommand::SteerTurn {
-                workspace_id,
-                session_id: SessionId(sid_str.clone()),
-                turn_id: lody_app::TurnId(user_turn_id.clone()),
-                prompt,
-            };
-            let res = tokio::task::spawn_blocking(move || service.execute(&caller, cmd))
-                .await
-                .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-            let resp = match res {
-                Ok(lody_app::AppResponse::TurnSteered { verdict, .. }) => {
-                    crate::ipc::steer_response_value(sid_str, user_turn_id, Ok(verdict))
-                }
-                Ok(_) => crate::ipc::steer_response_value(
-                    sid_str,
-                    user_turn_id,
-                    Err(("error", "unexpected steer response".to_string())),
-                ),
-                Err(err) => crate::ipc::steer_response_value(
-                    sid_str,
-                    user_turn_id,
-                    Err((
-                        if err.kind == PortErrorKind::Conflict {
-                            "rejected"
-                        } else {
-                            "error"
-                        },
-                        err.message,
-                    )),
-                ),
-            };
-            Ok(resp)
+            execute_session_steer(service, caller, workspace_id, session_id_hint, params).await
         }
         other => Err(PortError::new(
             PortErrorKind::InvalidInput,

@@ -195,6 +195,7 @@ impl DaemonSubsystemFactory for LocalDaemonSubsystemFactory {
         cfg.use_storage_lease = self.config.use_storage_lease;
         cfg.default_cwd = Some(self.config.data_dir.clone());
         cfg.enable_mcp_stdio_mount = false;
+        cfg.launch_mode = Some("electron".to_string());
 
         let host = lody_entry::open_standard_daemon_host!(
             config: cfg,
@@ -1548,6 +1549,7 @@ pub async fn build_assembled_server_state(
                             ids: Arc::clone(&config.ids),
                             default_cwd: Some(config.data_dir.clone()),
                             enable_mcp_stdio_mount: false,
+                            launch_mode: Some("electron".to_string()),
                         })?;
                     let identity_store = LocalMachineIdentityStore::new(MachineIdentityConfig {
                         data_dir: config.data_dir.clone(),

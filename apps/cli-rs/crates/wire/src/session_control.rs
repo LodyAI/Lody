@@ -2,10 +2,10 @@
 
 use lody_ports::{
     AcpAuthMethodSummary, AcpCommandSummary, AcpConfigOptionSummary, AcpModeSummary,
-    AcpModelSummary, ErrorCode, PreparedAttachmentResult, PreparedSessionImage,
-    SentLocalFileRecord,
+    AcpModelSummary, ErrorCode, MachineDiskInfo, MachineLifecycleCapability, MachineResourceInfo,
+    PreparedAttachmentResult, PreparedSessionImage, SentLocalFileRecord,
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -92,6 +92,38 @@ pub struct MachineResourceInfoWire {
     pub cpu_usage_percent: f64,
 }
 
+impl From<MachineResourceInfo> for MachineResourceInfoWire {
+    fn from(value: MachineResourceInfo) -> Self {
+        Self {
+            total_memory_gb: value.total_memory_gb,
+            used_memory_gb: value.used_memory_gb,
+            free_memory_gb: value.free_memory_gb,
+            total_cpus: value.total_cpus,
+            cpu_usage_percent: value.cpu_usage_percent,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MachineDiskInfoWire {
+    #[serde(rename = "totalGB")]
+    pub total_gb: f64,
+    #[serde(rename = "freeGB")]
+    pub free_gb: f64,
+    pub used_percent: f64,
+}
+
+impl From<MachineDiskInfo> for MachineDiskInfoWire {
+    fn from(value: MachineDiskInfo) -> Self {
+        Self {
+            total_gb: value.total_gb,
+            free_gb: value.free_gb,
+            used_percent: value.used_percent,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MachineLifecycleCapabilityWire {
@@ -100,6 +132,35 @@ pub struct MachineLifecycleCapabilityWire {
     pub can_remote_upgrade: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+}
+
+impl From<MachineLifecycleCapability> for MachineLifecycleCapabilityWire {
+    fn from(value: MachineLifecycleCapability) -> Self {
+        Self {
+            launch_mode: value.launch_mode,
+            can_remote_restart: value.can_remote_restart,
+            can_remote_upgrade: value.can_remote_upgrade,
+            reason: value.reason,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManagedDaemonUpdateStatusWire {
+    pub service_instance_id: String,
+    pub request_id: String,
+    pub phase: String,
+    pub target_version: String,
+    pub previous_version: String,
+}
+
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -122,7 +183,15 @@ pub struct MachineStatusResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resources: Option<MachineResourceInfoWire>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub disk: Option<MachineDiskInfoWire>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub lifecycle: Option<MachineLifecycleCapabilityWire>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub daemon_update: Option<Option<ManagedDaemonUpdateStatusWire>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -138,9 +207,41 @@ impl MachineStatusResponse {
             machine_id: machine_id.into(),
             success: true,
             resources,
+            disk: None,
             lifecycle,
+            daemon_update: None,
             error: None,
         }
+    }
+
+    pub fn err(
+        machine_id: impl Into<String>,
+        lifecycle: Option<MachineLifecycleCapabilityWire>,
+        error: impl Into<String>,
+    ) -> Self {
+        Self {
+            kind: "machine/status_response".to_string(),
+            machine_id: machine_id.into(),
+            success: false,
+            resources: None,
+            disk: None,
+            lifecycle,
+            daemon_update: None,
+            error: Some(error.into()),
+        }
+    }
+
+    pub fn with_disk(mut self, disk: Option<MachineDiskInfoWire>) -> Self {
+        self.disk = disk;
+        self
+    }
+
+    pub fn with_daemon_update(
+        mut self,
+        daemon_update: Option<Option<ManagedDaemonUpdateStatusWire>>,
+    ) -> Self {
+        self.daemon_update = daemon_update;
+        self
     }
 }
 
@@ -778,4 +879,43 @@ pub struct SessionHistorySubscriptionResponse {
     pub publication: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn machine_status_response_serializes_optional_disk_and_nullable_daemon_update() {
+        let base = MachineStatusResponse::ok(
+            "m-wire",
+            None,
+            Some(MachineLifecycleCapabilityWire {
+                launch_mode: "daemon".to_string(),
+                can_remote_restart: false,
+                can_remote_upgrade: false,
+                reason: Some("unsupported_install".to_string()),
+            }),
+        );
+        let base_json = serde_json::to_value(&base).expect("serialize base");
+        assert!(base_json.get("disk").is_none());
+        assert!(base_json.get("daemonUpdate").is_none());
+
+        let with_null_update =
+            base.clone()
+                .with_daemon_update(Some(None))
+                .with_disk(Some(MachineDiskInfoWire {
+                    total_gb: 256.0,
+                    free_gb: 120.5,
+                    used_percent: 52.9,
+                }));
+        let null_json = serde_json::to_value(&with_null_update).expect("serialize null update");
+        assert_eq!(null_json["disk"]["totalGB"], 256.0);
+        assert_eq!(null_json["disk"]["freeGB"], 120.5);
+        assert_eq!(null_json["disk"]["usedPercent"], 52.9);
+        assert_eq!(null_json.get("daemonUpdate"), Some(&Value::Null));
+        let roundtrip: MachineStatusResponse =
+            serde_json::from_value(null_json).expect("deserialize null update");
+        assert_eq!(roundtrip.daemon_update, Some(None));
+    }
 }

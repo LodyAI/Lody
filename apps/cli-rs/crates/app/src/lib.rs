@@ -23,9 +23,10 @@ pub use lody_ports::{
     LocalImageSource, LocalMachineRegistration, LocalProjectGitSummary, LocalProjectId,
     LocalProjectRecord, LocalProjectRemovalPreflight, LocalProjectWorktreeCleanupItem,
     LoroMetaSessionInfo, LoroPendingUserTurn, LoroSessionControlSnapshot, LoroSessionDocMutation,
-    MAX_SCHEDULE_PROMPT_BYTES, MachineFlockSessionCommand, MachineId,
-    MachineIdentityRestoreOutcome, MachineMonitorObserverState, MachineMonitorResourceUsage,
-    MachineMonitorSampler, MachineMonitorSnapshot, McpEnvVar, McpHttpHeader, McpServerMount,
+    MAX_SCHEDULE_PROMPT_BYTES, MachineDiskInfo, MachineFlockSessionCommand, MachineId,
+    MachineIdentityRestoreOutcome, MachineLifecycleCapability, MachineMonitorObserverState,
+    MachineMonitorResourceUsage, MachineMonitorSampler, MachineMonitorSnapshot,
+    MachineResourceInfo, MachineStatusSnapshot, McpEnvVar, McpHttpHeader, McpServerMount,
     McpServerTransport, MonitorLeaseEffect, MonitorLeaseMachine, MonitorLeasePhase, MonotonicMs,
     PendingInboxInputSummary, PermissionDecision, PlatformCapability, PortError, PortErrorKind,
     PortResult, PrepareAttachmentRequest, PrepareLocalImageRequest, PreparedAttachmentResult,
@@ -974,6 +975,23 @@ pub trait ApplicationService: Send + Sync {
     fn notify_data_plane_room_changed(&self, _workspace_id: &WorkspaceId, _room: &DataPlaneRoom) {}
     fn machine_monitor_sampler(&self) -> Option<Arc<dyn MachineMonitorSampler>> {
         None
+    }
+    fn machine_status(
+        &self,
+        caller: &VerifiedPrincipal,
+        _include_disk: bool,
+    ) -> PortResult<MachineStatusSnapshot> {
+        if caller.is_remote() {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "remote principals cannot query local machine status directly",
+            ));
+        }
+        Ok(MachineStatusSnapshot {
+            resources: None,
+            disk: None,
+            lifecycle: MachineLifecycleCapability::unsupported_for_mode("unknown"),
+        })
     }
     fn session_live_status(
         &self,

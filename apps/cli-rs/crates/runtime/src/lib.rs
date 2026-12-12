@@ -173,6 +173,7 @@ pub struct DaemonRuntime {
     settling_timeout: Duration,
     permission_timeout: Duration,
     cancel_drain_timeout: Duration,
+    launch_mode: String,
     owned_tokio: Option<Arc<tokio::runtime::Runtime>>,
 }
 
@@ -265,8 +266,14 @@ impl DaemonRuntime {
                 lody_kernel::DEFAULT_CANCEL_DRAIN_TIMEOUT_MS,
             )
             .min(settling_timeout.max(Duration::from_millis(50))),
+            launch_mode: "unknown".to_string(),
             owned_tokio,
         }
+    }
+
+    pub fn with_launch_mode(mut self, launch_mode: impl Into<String>) -> Self {
+        self.launch_mode = launch_mode.into();
+        self
     }
 
     pub fn with_permission_timeout(mut self, timeout: Duration) -> Self {
@@ -2839,6 +2846,24 @@ impl ApplicationService for DaemonRuntime {
 
     fn machine_monitor_sampler(&self) -> Option<Arc<dyn MachineMonitorSampler>> {
         Some(Arc::clone(&self.machine_monitor))
+    }
+
+    fn machine_status(
+        &self,
+        caller: &VerifiedPrincipal,
+        include_disk: bool,
+    ) -> PortResult<lody_ports::MachineStatusSnapshot> {
+        if caller.is_remote() {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "remote principals cannot query local machine status directly",
+            ));
+        }
+        self.machine_monitor.sample_machine_status(
+            self.project_catalog_data_dir.as_deref(),
+            include_disk,
+            &self.launch_mode,
+        )
     }
 
     fn session_live_status(

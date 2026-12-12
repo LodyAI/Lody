@@ -267,7 +267,7 @@ pub(crate) struct ServerState {
     pub(crate) local_user_id: String,
     pub(crate) data_dir: PathBuf,
     pub(crate) home_dir: String,
-    version: String,
+    pub(crate) version: String,
     pub(crate) token: String,
     pub(crate) shutdown: CancellationToken,
     pub(crate) task_tracker: TaskTracker,
@@ -712,48 +712,11 @@ async fn handle_session_control(
                 .filter(|s| !s.trim().is_empty())
                 .map(|s| WorkspaceId(s.to_string()))
                 .unwrap_or_else(|| WorkspaceId("*".to_string()));
-            let turn_id_str = payload
-                .get("userTurnId")
-                .and_then(Value::as_str)
-                .unwrap_or("turn-steer")
-                .to_string();
-            let prompt = payload
-                .get("prompt")
-                .and_then(Value::as_str)
-                .or_else(|| {
-                    payload
-                        .pointer("/inputConfig/prompt")
-                        .and_then(Value::as_str)
-                })
-                .unwrap_or("")
-                .to_string();
-            let cmd = AppCommand::SteerTurn {
-                workspace_id: steer_ws,
-                session_id,
-                turn_id: TurnId(turn_id_str.clone()),
-                prompt,
-            };
-            let res = tokio::task::spawn_blocking(move || service.execute(&caller, cmd)).await;
-            match res {
-                Ok(Ok(lody_app::AppResponse::TurnSteered { verdict, .. })) => session_control_ok(
-                    &headers,
-                    &[steer_response_value(
-                        session_id_str,
-                        turn_id_str,
-                        Ok(verdict),
-                    )],
-                ),
-                Ok(Ok(_)) => session_control_err(&headers, "unexpected steer response"),
-                Ok(Err(e)) if e.kind == lody_ports::PortErrorKind::Conflict => session_control_ok(
-                    &headers,
-                    &[steer_response_value(
-                        session_id_str,
-                        turn_id_str,
-                        Err(("rejected", e.message)),
-                    )],
-                ),
-                Ok(Err(e)) => session_control_port_err(&headers, &e),
-                Err(e) => session_control_err(&headers, &e.to_string()),
+            match crate::host::execute_session_steer(service, caller, steer_ws, None, &payload)
+                .await
+            {
+                Ok(val) => session_control_ok(&headers, &[val]),
+                Err(e) => session_control_port_err(&headers, &e),
             }
         }
         "session/cancel" => {
@@ -995,7 +958,21 @@ async fn handle_session_control(
         "session/preview-revoke" => {
             crate::preview_ipc::handle_preview_revoke(&headers, session_id).await
         }
-        "machine/ping" | "machine/status" | "machine/acp-binary-status" => {
+        "machine/status" => {
+            match crate::host::execute_machine_status(
+                service,
+                &st.machine_id,
+                caller,
+                &payload,
+                Some((&st.data_dir, &st.version)),
+            )
+            .await
+            {
+                Ok(val) => session_control_ok(&headers, &[val]),
+                Err(err) => session_control_port_err(&headers, &err),
+            }
+        }
+        "machine/ping" | "machine/acp-binary-status" => {
             match crate::host::dispatch_machine_rpc_value(
                 Arc::clone(&st.service),
                 &st.machine_id,
