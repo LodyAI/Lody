@@ -50,6 +50,8 @@ The service credential has no timed expiry; revocation, replacement or membershi
 
 Only the private Worker reads trusted `request.cf` country/city and signs the forwarded body through the existing service-auth channel. Client location fields and IP headers are not accepted as evidence. The backend stores no raw IP and uses no third-party lookup. Location is bounded, marked estimated, and may be unknown or describe a VPN/relay. Completion, cancellation, conflict and scheduled expiry clear it; an admitting write retains settlement evidence after expiry but loses location.
 
+The approval also shows the region and the hostname and operating system the machine reports about itself ([one-line install Spec, #4192](https://github.com/LodyAI/Lody/pull/4192), step 4). The machine sends them as `reported` beside the claim, outside claim MAC v1, bounded to 64 characters with control and bidirectional formatting characters removed; the dialog labels them unverified and they never authorize anything. Status readers parse strictly, so the relay returns `location.region` and `reported` only to a caller that sends `includeDetails: true` (claim and inspect), and must accept both fields before any client sends them. They are cleared with the location.
+
 ## Re-pairing a revoked machine
 
 Core never readmits a key that appears in device history, so a machine revoked while

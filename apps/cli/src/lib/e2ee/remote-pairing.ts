@@ -1,11 +1,14 @@
 import { setTimeout as pause } from 'node:timers/promises';
 import { Data, Effect, Result } from 'effect';
 import {
+  boundRemoteMachineReportedText,
   RemoteMachineStatusV2Schema,
   remoteMachineClaimMacV1,
   remoteMachineSummaryV2,
   verifyRemoteMachineCommandV2,
   type RemoteMachineCommandV2,
+  type RemoteMachineReported,
+  type RemoteMachineStatusV2,
 } from '@lody/shared/e2ee-remote-pairing';
 import { LocalE2eePrepareResponseV2Schema } from '@lody/shared/e2ee-local-pairing';
 import { isTransientHttpStatus, isTransportInterruption } from '../cloud-e2ee-errors';
@@ -16,6 +19,7 @@ import {
 } from './workspace-legacy';
 import type { CloudE2eePort } from '@lody/platform';
 import type { MachineKeyring } from './custody';
+import { machineOsIdentity } from './machine-device-note';
 
 const POLL_MS = 1500;
 const KEY_RETRY_MAX_MS = 15_000;
@@ -149,6 +153,16 @@ export async function decodeRemoteMachineOffer(encoded: string): Promise<RemoteM
   return offer;
 }
 
+/** What this machine says about itself to the approving device, bounded for the relay.
+ * Display only: it is outside the claim MAC and never authorizes anything. */
+export function reportedMachineIdentity(): RemoteMachineReported {
+  const identity = machineOsIdentity();
+  return {
+    hostname: boundRemoteMachineReportedText(identity.name),
+    os: boundRemoteMachineReportedText([identity.os, identity.osVersion].filter(Boolean).join(' ')),
+  };
+}
+
 /** Command-owned facade over the existing custody and activation owners. No account login/key is created. */
 export async function pairRemoteMachineLegacy(options: {
   encodedOffer: string;
@@ -157,10 +171,12 @@ export async function pairRemoteMachineLegacy(options: {
   signal: AbortSignal;
   claim: (originalBody: string, signal: AbortSignal) => Promise<unknown>;
   keyring?: MachineKeyring;
+  /** Hostname and OS sent beside the claim; defaults to this machine's own. */
+  reported?: RemoteMachineReported;
   show: (value: {
     summary: string;
     protection: 'os-keystore' | 'file';
-    location?: { country: string | null; city: string | null } | null;
+    location?: RemoteMachineStatusV2['location'];
     status: string;
   }) => void;
   wait?: (signal: AbortSignal, delayMs: number) => Promise<void>;
@@ -207,6 +223,8 @@ export async function pairRemoteMachineLegacy(options: {
     token: offer.token,
     material,
     ...(claimMac ? { claimMac } : {}),
+    reported: options.reported ?? reportedMachineIdentity(),
+    includeDetails: true,
   });
 
   return Effect.runPromise(

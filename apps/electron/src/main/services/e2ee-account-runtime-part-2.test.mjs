@@ -1197,7 +1197,12 @@ void test('remote commands use workspace custody and never create an account con
                 })
                 return sessions.get(workspaceId)
               }),
-            machineInspect: ({ workspaceId }) => Effect.succeed(sessions.get(workspaceId)),
+            machineInspect: ({ workspaceId, includeDetails }) =>
+              Effect.succeed(
+                includeDetails === true
+                  ? { ...sessions.get(workspaceId), reported: { hostname: 'build-01', os: null } }
+                  : sessions.get(workspaceId)
+              ),
             machineCancel: ({ workspaceId }) =>
               Effect.sync(() => {
                 const next = {
@@ -1257,16 +1262,13 @@ void test('remote commands use workspace custody and never create an account con
       (await ipcBridge.invoke('e2ee.beginRemoteMachinePairing', workspaceId)).command,
       started.command
     )
-    assert.equal(
-      (
-        await ipcBridge.invoke(
-          'e2ee.inspectRemoteMachinePairing',
-          workspaceId,
-          offer.pairingSessionId
-        )
-      ).status,
-      'pending'
+    const pending = await ipcBridge.invoke(
+      'e2ee.inspectRemoteMachinePairing',
+      workspaceId,
+      offer.pairingSessionId
     )
+    assert.equal(pending.status, 'pending')
+    assert.deepEqual(pending.reported, { hostname: 'build-01', os: null })
     sessions.set(workspaceId, {
       ...sessions.get(workspaceId),
       status: 'claimed',

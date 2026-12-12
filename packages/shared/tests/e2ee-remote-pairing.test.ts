@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { Effect } from 'effect';
 import {
+  boundRemoteMachineReportedText,
   encodeRemoteMachineCommandPayload,
   machineBootstrapV2Bytes,
   normalizeHttpsOrigin,
@@ -376,6 +377,75 @@ describe('machine summary v2 and bootstrap record v2 (formats-v1 §15–16)', ()
       [record, other.keyBundle.signingPublicKey],
     ] as const)
       expect(await run(verifyMachineBootstrapV2(value, verifier))).toBeNull();
+  });
+});
+
+describe('machine details shown at approval (one-line install step 4)', () => {
+  const status = {
+    pairingSessionId: '11'.repeat(16),
+    status: 'claimed',
+    expiresAt: 1000,
+    material: null,
+  } as const;
+
+  it('reads a relay reply from before region and reported details existed', () => {
+    const parsed = RemoteMachineStatusV2Schema.parse({
+      ...status,
+      location: { country: 'DE', city: 'Frankfurt' },
+    });
+    expect(parsed.location).toEqual({ country: 'DE', city: 'Frankfurt' });
+    expect(parsed.reported).toBeUndefined();
+  });
+
+  it('reads region and the hostname and OS the machine reported', () => {
+    const parsed = RemoteMachineStatusV2Schema.parse({
+      ...status,
+      location: { country: 'DE', region: 'Hesse', city: 'Frankfurt' },
+      reported: { hostname: 'build-01', os: 'Ubuntu 24.04.1 LTS' },
+    });
+    expect(parsed.location?.region).toBe('Hesse');
+    expect(parsed.reported).toEqual({ hostname: 'build-01', os: 'Ubuntu 24.04.1 LTS' });
+    expect(
+      RemoteMachineStatusV2Schema.parse({
+        ...status,
+        location: null,
+        reported: { hostname: null, os: null },
+      }).reported
+    ).toEqual({ hostname: null, os: null });
+  });
+
+  it('refuses reported details outside the relay bounds', () => {
+    for (const reported of [
+      { hostname: 'h'.repeat(65), os: null },
+      { hostname: 'build\n01', os: null },
+      { hostname: null, os: 'Linux\u009b' },
+      { hostname: '', os: null },
+      { hostname: 'build-01', os: null, ip: '203.0.113.7' },
+    ]) {
+      expect(
+        RemoteMachineStatusV2Schema.safeParse({ ...status, location: null, reported }).success
+      ).toBe(false);
+    }
+  });
+
+  it('bounds what the machine reports before sending it', () => {
+    expect(boundRemoteMachineReportedText('  build-01  ')).toBe('build-01');
+    expect(boundRemoteMachineReportedText('evil\u001b[2Jhost\r\n')).toBe('evil[2Jhost');
+    expect(boundRemoteMachineReportedText('\u202egnp.exe')).toBe('gnp.exe');
+    expect(boundRemoteMachineReportedText('\u0000\u0007 ')).toBeNull();
+    expect(boundRemoteMachineReportedText(undefined)).toBeNull();
+    expect(boundRemoteMachineReportedText('x'.repeat(100))).toBe('x'.repeat(64));
+    // A surrogate pair is never split at the bound.
+    const bounded = boundRemoteMachineReportedText(`${'x'.repeat(63)}😀`);
+    expect(bounded).toBe('x'.repeat(63));
+    for (const value of ['  build-01  ', 'x'.repeat(100), `${'x'.repeat(63)}😀`])
+      expect(
+        RemoteMachineStatusV2Schema.safeParse({
+          ...status,
+          location: null,
+          reported: { hostname: boundRemoteMachineReportedText(value), os: null },
+        }).success
+      ).toBe(true);
   });
 });
 

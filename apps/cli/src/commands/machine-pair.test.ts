@@ -12,7 +12,10 @@ const state = vi.hoisted(() => ({
   ownDaemon: null as { pid: number; instanceId: string } | null,
   publishedService: null as string | null,
   autostart: [] as string[],
-  progress: [] as { status: string; location?: { country: string | null; city: string | null } }[],
+  progress: [] as {
+    status: string;
+    location?: { country: string | null; region?: string | null; city: string | null };
+  }[],
 }));
 
 vi.mock('@/lib/cli-platform', () => ({ getCliPlatformKind: () => 'cloud' }));
@@ -149,7 +152,7 @@ describe('machine pair command', () => {
   });
 
   it('tells the terminal user which step each wait needs, once per change', async () => {
-    const helsinki = { country: 'FI', city: 'Helsinki' };
+    const helsinki = { country: 'FI', region: 'Uusimaa', city: 'Helsinki' };
     state.progress = [
       { status: 'connecting' },
       { status: 'retrying' },
@@ -172,6 +175,6 @@ describe('machine pair command', () => {
     expect(step('claimed')).toMatch(/Lody app.*compare.*summary.*authorize/i);
     expect(step('waiting-for-key')).toMatch(/keep .*open/i);
     expect(output.split('ABCD-1234')).toHaveLength(2);
-    expect(output).toContain('Helsinki, FI');
+    expect(output).toContain('Helsinki, Uusimaa, FI');
   });
 });

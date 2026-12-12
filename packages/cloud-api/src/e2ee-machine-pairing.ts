@@ -1,5 +1,9 @@
 import type { LocalE2eePrepareResponseV2 } from '@lody/shared/e2ee-local-pairing';
-import type { RemoteMachineOfferV2, RemoteMachineStatusV2 } from '@lody/shared/e2ee-remote-pairing';
+import type {
+  RemoteMachineOfferV2,
+  RemoteMachineReported,
+  RemoteMachineStatusV2,
+} from '@lody/shared/e2ee-remote-pairing';
 import type { E2eeDeviceAccess } from './e2ee-device';
 export type E2eeMachineBootstrapAuthorizedReply = {
   status: 'authorized';
@@ -25,8 +29,12 @@ export type E2eeMachinePairingRequests = {
     token: string;
     material: LocalE2eePrepareResponseV2;
     claimMac?: string;
+    /** Self-described hostname and OS, outside the claim MAC; display only. */
+    reported?: RemoteMachineReported;
+    /** The caller reads `location.region` and `reported`; older readers parse statuses strictly. */
+    includeDetails?: true;
   };
-  inspect: E2eeDeviceAccess & { pairingSessionId: string };
+  inspect: E2eeDeviceAccess & { pairingSessionId: string; includeDetails?: true };
   cancel: E2eeDeviceAccess & { pairingSessionId: string };
   complete: E2eeDeviceAccess & { pairingSessionId: string; includeBootstrap?: true };
 };

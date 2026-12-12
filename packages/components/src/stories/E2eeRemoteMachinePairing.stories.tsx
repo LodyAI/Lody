@@ -8,7 +8,8 @@ const summary = Array(8).fill('12345678').join(' ');
 function runtime(
   protection: 'file' | 'os-keystore',
   location: RemoteMachineStatus['location'],
-  status: 'pending' | 'claimed' | 'expired' = 'claimed'
+  status: 'pending' | 'claimed' | 'expired' = 'claimed',
+  reported: RemoteMachineStatus['reported'] = null
 ): Pick<
   E2eeWorkspaceRuntime,
   | 'beginRemoteMachinePairing'
@@ -18,12 +19,14 @@ function runtime(
 > {
   let current: RemoteMachineStatus['status'] = status;
   const expiresAt = status === 'expired' ? Date.now() - 1_000 : Date.now() + 10 * 60_000;
-  const view = (): RemoteMachineStatus & { summary: string | null } => ({
+  const view = (): RemoteMachineStatus & { summary: string | null; macVerified?: boolean } => ({
     pairingSessionId: session,
     expiresAt,
     status: current,
     summary: current === 'pending' || current === 'expired' ? null : summary,
+    macVerified: current === 'claimed',
     location,
+    reported: current === 'pending' || current === 'expired' ? null : reported,
     material:
       current === 'pending' || current === 'expired'
         ? null
@@ -82,6 +85,28 @@ export const CommandExpired: Story = {
 };
 export const CompareFileProtectedMachine: Story = {
   play: async ({ canvasElement }) => connect(canvasElement),
+};
+/** Hostname and OS come from the machine itself and are shown as unverified. */
+export const ReportedMachineDetails: Story = {
+  args: {
+    runtime: runtime(
+      'os-keystore',
+      { country: 'DE', region: 'Hesse', city: 'Frankfurt' },
+      'claimed',
+      { hostname: 'build-01', os: 'Ubuntu 24.04.1 LTS' }
+    ),
+  },
+  play: CompareFileProtectedMachine.play,
+};
+/** A field the machine did not report reads as unknown; the longest allowed name wraps. */
+export const ReportedHostnameOnly: Story = {
+  args: {
+    runtime: runtime('file', { country: 'SG', region: 'Singapore', city: 'Singapore' }, 'claimed', {
+      hostname: `ci-runner-${'x'.repeat(54)}`,
+      os: null,
+    }),
+  },
+  play: CompareFileProtectedMachine.play,
 };
 export const UnknownLocation: Story = {
   args: { runtime: runtime('os-keystore', null) },

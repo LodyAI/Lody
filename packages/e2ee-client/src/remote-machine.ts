@@ -272,7 +272,10 @@ export function makeRemoteMachinePairing(
   });
   const inspect = Effect.fnUntraced(function* (session: string) {
     const row = yield* input.local(required(session));
-    const result = yield* status(session, input.relay.inspect(deviceAccess(session)));
+    const result = yield* status(
+      session,
+      input.relay.inspect({ ...deviceAccess(session), includeDetails: true })
+    );
     if (['cancelled', 'expired', 'conflict', 'ready'].includes(result.status)) {
       clearClaimSecret(session);
     }
