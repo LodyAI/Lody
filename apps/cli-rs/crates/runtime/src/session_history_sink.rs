@@ -1376,18 +1376,38 @@ pub(crate) async fn resolve_loro_turn_config(
     let ws = workspace_id.clone();
 
     tokio::task::spawn_blocking(move || {
+        if let Some(private_configs) = dp.read_private_machine_agent_configs(&ws, &machine_id)? {
+            let configs = private_configs
+                .into_iter()
+                .filter_map(|raw| {
+                    let config_id = raw.get("id").and_then(Value::as_str)?.trim().to_string();
+                    parse_agent_config_for_machine(&config_id, &machine_id, &raw)
+                })
+                .collect::<Vec<_>>();
+            return resolve_loro_session_config(
+                explicit_config_id.as_deref(),
+                &requested_cli_type,
+                &requested_agent_type,
+                &configs,
+            );
+        }
+
         let machine_room = DataPlaneRoom::FlockDoc {
             flock_doc_id: format!("{}:mf:{}", ws.0, machine_id),
         };
         let raw_configs = if let Some(config_id) = explicit_config_id.as_deref() {
-            let machine_config =
-                dp.flock_get_value(&ws, &machine_room, &["agentConfig", config_id])?;
-            if let Some(raw) = machine_config {
+            if let Some(raw) = dp.read_agent_config(&ws, &machine_id, config_id)? {
                 BTreeMap::from([(config_id.to_string(), raw)])
             } else {
-                let legacy_bundle =
-                    export_flock_room_bundle(dp.as_ref(), &ws, &DataPlaneRoom::Meta)?;
-                legacy_meta_agent_configs(&legacy_bundle)?
+                let machine_config =
+                    dp.flock_get_value(&ws, &machine_room, &["agentConfig", config_id])?;
+                if let Some(raw) = machine_config {
+                    BTreeMap::from([(config_id.to_string(), raw)])
+                } else {
+                    let legacy_bundle =
+                        export_flock_room_bundle(dp.as_ref(), &ws, &DataPlaneRoom::Meta)?;
+                    legacy_meta_agent_configs(&legacy_bundle)?
+                }
             }
         } else {
             let machine_bundle = export_flock_room_bundle(dp.as_ref(), &ws, &machine_room)?;
@@ -2222,5 +2242,273 @@ rl.on("line", (line) => {
             }
             other => panic!("expected ToolCall block, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn resolve_loro_turn_config_uses_private_launch_store_and_excludes_deleted_and_setup() {
+        use lody_engine::LoroEngineHub;
+        use lody_ports::{ErrorCode, MachineId};
+
+        let temp = tempfile::tempdir().expect("temp dir");
+        let ws = WorkspaceId("ws_d13".to_string());
+        let mid = MachineId("m_d13".to_string());
+        let open =
+            || LoroEngineHub::open_dir(temp.path(), mid.clone()).expect("open LoroEngineHub");
+        let hub = open();
+
+        let save_op = |op_id: &str, cfg: Value, setup: bool| {
+            let mut req = json!({
+                "action": "save",
+                "expectedRevision": Value::Null,
+                "operationId": op_id,
+                "config": cfg,
+            });
+            if setup {
+                req["setup"] = json!(true);
+            }
+            req
+        };
+
+        assert_eq!(
+            hub.control_machine_agents(
+                &ws,
+                save_op(
+                    "00000000-0000-4000-8000-000000000001",
+                    json!({
+                        "id": "custom-1",
+                        "machineId": mid.0,
+                        "name": "Custom One",
+                        "cliType": "custom",
+                        "agentType": "custom-a",
+                        "customAcp": { "command": "/bin/custom-acp", "args": ["--stdio"] },
+                        "env": { "CUSTOM_TOKEN": "synthetic-secret" },
+                    }),
+                    false,
+                ),
+            )
+            .expect("save custom-1")["ok"],
+            true
+        );
+
+        let shared_row = hub
+            .flock_get_value(
+                &ws,
+                &DataPlaneRoom::FlockDoc {
+                    flock_doc_id: format!("{}:mf:{}", ws.0, mid.0),
+                },
+                &["agentConfig", "custom-1"],
+            )
+            .expect("read shared flock row")
+            .expect("display row exists");
+        assert!(shared_row.get("customAcp").is_none());
+        assert_eq!(shared_row["env"], json!({}));
+
+        let deleted_save = hub
+            .control_machine_agents(
+                &ws,
+                save_op(
+                    "00000000-0000-4000-8000-000000000002",
+                    json!({
+                        "id": "deleted-cfg",
+                        "machineId": mid.0,
+                        "name": "Deleted",
+                        "cliType": "custom",
+                        "agentType": "custom-deleted",
+                        "customAcp": { "command": "/bin/old-acp", "args": [] },
+                        "env": { "OLD": "secret" },
+                    }),
+                    false,
+                ),
+            )
+            .expect("save deleted-cfg");
+        assert_eq!(deleted_save["ok"], true);
+        assert_eq!(
+            hub.control_machine_agents(
+                &ws,
+                json!({
+                    "action": "delete",
+                    "id": "deleted-cfg",
+                    "expectedRevision": deleted_save["revision"],
+                    "operationId": "00000000-0000-4000-8000-000000000003",
+                }),
+            )
+            .expect("delete deleted-cfg")["ok"],
+            true
+        );
+        // Seed legacy Meta and stale Machine Flock entries; deleted ID must never resurrect.
+        hub.flock_put_batch(
+            &ws,
+            &DataPlaneRoom::Meta,
+            &[
+                (&["e", "agent-deleted-cfg"], &json!(true)),
+                (
+                    &["m", "agent-deleted-cfg"],
+                    &json!({
+                        "id": "deleted-cfg",
+                        "machineId": mid.0,
+                        "name": "Deleted Legacy",
+                        "cliType": "custom",
+                        "agentType": "custom-deleted",
+                        "customAcp": { "command": "/bin/resurrected", "args": [] },
+                        "env": {},
+                    }),
+                ),
+            ],
+        )
+        .expect("seed legacy meta row");
+
+        assert_eq!(
+            hub.control_machine_agents(
+                &ws,
+                save_op(
+                    "00000000-0000-4000-8000-000000000004",
+                    json!({
+                        "id": "setup-1",
+                        "machineId": mid.0,
+                        "name": "Pending Setup",
+                        "cliType": "builtin",
+                        "agentType": "deepseek",
+                        "env": { "API_KEY": "synthetic" },
+                    }),
+                    true,
+                ),
+            )
+            .expect("save setup-1")["ok"],
+            true
+        );
+
+        drop(hub);
+        let reopened = open();
+        let dp: Arc<dyn DataPlaneSyncPort> = reopened.clone();
+
+        let make_turn = || LoroPendingUserTurn {
+            turn_id: "t1".to_string(),
+            user_id: None,
+            prompt: "hi".to_string(),
+            input_blocks: Vec::new(),
+            mcp_server_ids: Vec::new(),
+            cli_type: None,
+            agent_type: None,
+            mode_id: None,
+            model_id: None,
+            config_option_values: BTreeMap::new(),
+            status: "pending".to_string(),
+        };
+        let make_meta = |cfg_id: Option<&str>, cli: &str, agent: &str| LoroMetaSessionInfo {
+            session_id: "s1".to_string(),
+            machine_id: mid.0.clone(),
+            owner_user_id: None,
+            agent_config_id: cfg_id.map(ToOwned::to_owned),
+            cli_type: cli.to_string(),
+            agent_type: agent.to_string(),
+            local_project_id: None,
+            local_project_path: None,
+            acp_session_id: None,
+            history_backend: None,
+            message_queue_updated_at: None,
+            latest_user_msg_id: None,
+            last_handled_user_msg_id: None,
+            processing_user_msg_id: None,
+            last_canceled_turn: None,
+            is_archived: false,
+        };
+
+        let resolved = resolve_loro_turn_config(
+            &dp,
+            &mid.0,
+            &ws,
+            &make_meta(Some("custom-1"), "custom", "custom-a"),
+            &make_turn(),
+        )
+        .await
+        .expect("explicit custom-1 resolves after reopen");
+        assert_eq!(
+            resolved.custom_acp.as_ref().map(|c| (&c.command, &c.args)),
+            Some((
+                &PathBuf::from("/bin/custom-acp"),
+                &vec!["--stdio".to_string()]
+            ))
+        );
+        assert_eq!(
+            resolved.env.get("CUSTOM_TOKEN").map(String::as_str),
+            Some("synthetic-secret")
+        );
+
+        let sole = resolve_loro_turn_config(
+            &dp,
+            &mid.0,
+            &ws,
+            &make_meta(None, "custom", "custom-a"),
+            &make_turn(),
+        )
+        .await
+        .expect("sole custom-a candidate resolves when agentConfigId is unset");
+        assert_eq!(sole.id, "custom-1");
+        assert!(sole.custom_acp.is_some());
+
+        let deleted_err = resolve_loro_turn_config(
+            &dp,
+            &mid.0,
+            &ws,
+            &make_meta(Some("deleted-cfg"), "custom", "custom-deleted"),
+            &make_turn(),
+        )
+        .await
+        .expect_err("deleted config must not resurrect from legacy meta");
+        assert_eq!(deleted_err.code(), ErrorCode::NotFound);
+
+        let setup_explicit_err = resolve_loro_turn_config(
+            &dp,
+            &mid.0,
+            &ws,
+            &make_meta(Some("setup-1"), "builtin", "deepseek"),
+            &make_turn(),
+        )
+        .await
+        .expect_err("incomplete providerSetup must not launch");
+        assert_eq!(setup_explicit_err.code(), ErrorCode::NotFound);
+
+        let setup_implicit_err = resolve_loro_turn_config(
+            &dp,
+            &mid.0,
+            &ws,
+            &make_meta(None, "builtin", "deepseek"),
+            &make_turn(),
+        )
+        .await
+        .expect_err("incomplete providerSetup must not satisfy implicit lookup");
+        assert_eq!(setup_implicit_err.code(), ErrorCode::NotFound);
+
+        assert_eq!(
+            reopened
+                .control_machine_agents(
+                    &ws,
+                    save_op(
+                        "00000000-0000-4000-8000-000000000005",
+                        json!({
+                            "id": "custom-2",
+                            "machineId": mid.0,
+                            "name": "Custom Two",
+                            "cliType": "custom",
+                            "agentType": "custom-a",
+                            "customAcp": { "command": "/bin/custom-acp-2", "args": [] },
+                            "env": {},
+                        }),
+                        false,
+                    ),
+                )
+                .expect("save custom-2")["ok"],
+            true
+        );
+        let ambiguous_err = resolve_loro_turn_config(
+            &dp,
+            &mid.0,
+            &ws,
+            &make_meta(None, "custom", "custom-a"),
+            &make_turn(),
+        )
+        .await
+        .expect_err("multiple same-type candidates must fail without explicit agentConfigId");
+        assert_eq!(ambiguous_err.code(), ErrorCode::Conflict);
     }
 }

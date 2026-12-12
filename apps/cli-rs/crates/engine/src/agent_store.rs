@@ -437,12 +437,11 @@ impl LoroEngineHub {
             .join("agent-configs")
             .join(format!("{}.json", hex::encode(Sha256::digest(identity)))))
     }
-    pub(crate) fn owner_read(
+    fn with_migrated_owner_store<T>(
         &self,
         ws: &WorkspaceId,
-        id: &str,
-        setup: bool,
-    ) -> PortResult<Option<Option<Value>>> {
+        f: impl FnOnce(&AgentStore) -> T,
+    ) -> PortResult<Option<T>> {
         let path = self.owner_path(ws)?;
         let mut stores = self.agents.lock();
         if !stores.contains_key(ws) {
@@ -454,14 +453,39 @@ impl LoroEngineHub {
             stores.insert(ws.clone(), store);
         }
         let store = stores.get(ws).ok_or_else(unavailable)?;
-        let config = store.get("agentConfig", id).or_else(|| {
-            if setup {
-                store.get("providerSetup", id).map(|r| &r["config"])
-            } else {
-                None
-            }
-        });
-        Ok(Some(config.cloned()))
+        Ok(Some(f(store)))
+    }
+
+    pub(crate) fn owner_read(
+        &self,
+        ws: &WorkspaceId,
+        id: &str,
+        setup: bool,
+    ) -> PortResult<Option<Option<Value>>> {
+        self.with_migrated_owner_store(ws, |store| {
+            let config = store.get("agentConfig", id).or_else(|| {
+                if setup {
+                    store.get("providerSetup", id).map(|r| &r["config"])
+                } else {
+                    None
+                }
+            });
+            config.cloned()
+        })
+    }
+
+    pub(crate) fn owner_list_agent_configs(
+        &self,
+        ws: &WorkspaceId,
+    ) -> PortResult<Option<Vec<Value>>> {
+        self.with_migrated_owner_store(ws, |store| {
+            store
+                .rows
+                .iter()
+                .filter(|r| r["key"][0] == "agentConfig")
+                .map(|r| r["value"].clone())
+                .collect()
+        })
     }
     pub(crate) fn control_agents(&self, ws: &WorkspaceId, op: Value) -> PortResult<Value> {
         if self.workspace_e2ee_state(ws).is_some() {

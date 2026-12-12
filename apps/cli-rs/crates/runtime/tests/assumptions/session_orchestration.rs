@@ -93,6 +93,7 @@ impl InboxStorePort for RecordingInbox {
 struct RecordingAcpState {
     actions: Mutex<Vec<String>>,
     mcp_mounts: Mutex<Vec<Vec<McpServerMount>>>,
+    launch_specs: Mutex<Vec<AcpSpawnSpec>>,
     reply_notify: WatchSignal,
     cancel_notify: WatchSignal,
     sink_notify: WatchSignal,
@@ -107,6 +108,7 @@ impl Default for RecordingAcpState {
         Self {
             actions: Mutex::new(Vec::new()),
             mcp_mounts: Mutex::new(Vec::new()),
+            launch_specs: Mutex::new(Vec::new()),
             reply_notify: WatchSignal::default(),
             cancel_notify: WatchSignal::default(),
             sink_notify: WatchSignal::default(),
@@ -202,6 +204,11 @@ impl AcpLauncherPort for RecordingAcpLauncher {
             .lock()
             .expect("MCP mounts")
             .push(spec.mcp_mounts.clone());
+        self.state
+            .launch_specs
+            .lock()
+            .expect("launch specs")
+            .push(spec.clone());
         self.state
             .sinks
             .lock()
@@ -738,11 +745,15 @@ impl lody_ports::ArtifactRegistryPort for StubArtifacts {
         cwd: &Path,
         mcp_mounts: Vec<McpServerMount>,
     ) -> PortResult<AcpSpawnSpec> {
+        let (command, args) = match &cfg.custom_acp {
+            Some(custom) => (custom.command.clone(), custom.args.clone()),
+            None => (PathBuf::from("true"), Vec::new()),
+        };
         Ok(AcpSpawnSpec {
             adapter_id: cfg.agent_type.clone(),
-            command: PathBuf::from("true"),
-            args: Vec::new(),
-            env: BTreeMap::new(),
+            command,
+            args,
+            env: cfg.env.clone(),
             cwd: cwd.to_path_buf(),
             mcp_mounts,
             resume_session_id: None,
@@ -2207,5 +2218,126 @@ async fn roost_history_rpc_copy_history_and_cursor_pagination_roundtrip_with_lor
     assert_eq!(page3.result["rows"].as_array().expect("rows3").len(), 1);
     assert_eq!(page3.result["rows"][0]["turnId"], json!("x"));
 
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn saved_custom_acp_launch_config_survives_reopen_through_first_turn_start() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let ws = WorkspaceId("ws_custom_reopen".to_string());
+    let mid = MachineId("m_rec".to_string());
+    let sid = SessionId("sess_custom_reopen".to_string());
+
+    let hub = lody_engine::LoroEngineHub::open_dir(temp.path(), mid.clone()).expect("open hub");
+    let saved = hub
+        .control_machine_agents(
+            &ws,
+            json!({
+                "action": "save",
+                "expectedRevision": Value::Null,
+                "operationId": "11111111-1111-4111-8111-111111111111",
+                "config": {
+                    "id": "cfg-custom-reopen",
+                    "machineId": mid.0,
+                    "name": "Custom Reopen",
+                    "cliType": "custom",
+                    "agentType": "custom-reopen",
+                    "customAcp": {
+                        "command": "/opt/lody-test/custom-acp",
+                        "args": ["--acp", "--stdio"],
+                    },
+                    "env": {
+                        "LODY_TEST_LAUNCH_TOKEN": "private-launch-value",
+                    },
+                },
+            }),
+        )
+        .expect("save custom provider");
+    assert_eq!(saved["ok"], true);
+    let shared_display = hub
+        .flock_get_value(
+            &ws,
+            &DataPlaneRoom::FlockDoc {
+                flock_doc_id: format!("{}:mf:{}", ws.0, mid.0),
+            },
+            &["agentConfig", "cfg-custom-reopen"],
+        )
+        .expect("read shared flock row")
+        .expect("display row published");
+    assert!(shared_display.get("customAcp").is_none());
+    assert_eq!(shared_display["env"], json!({}));
+
+    hub.flock_put_batch(
+        &ws,
+        &DataPlaneRoom::Meta,
+        &[
+            (&["e", "session-sess_custom_reopen"], &json!(true)),
+            (
+                &["m", "session-sess_custom_reopen"],
+                &json!({
+                    "machineId": mid.0,
+                    "cliType": "custom",
+                    "agentType": "custom-reopen",
+                    "agentConfigId": "cfg-custom-reopen",
+                    "historyBackend": "loro",
+                }),
+            ),
+        ],
+    )
+    .expect("seed session meta");
+    drop(hub);
+
+    let reopened = lody_engine::LoroEngineHub::open_dir(temp.path(), mid).expect("reopen hub");
+    let acp = Arc::new(RecordingAcpState::default());
+    let (runtime, _, _) = build_recording_runtime(
+        Arc::clone(&acp),
+        Arc::new(MemoryHistory::default()),
+        vec![],
+        Duration::from_secs(60),
+    );
+    let runtime = runtime.with_data_plane(Arc::clone(&reopened) as Arc<dyn DataPlaneSyncPort>);
+    let prompt_sent = acp.prompt_notify.subscribe_next();
+    let caller = VerifiedPrincipal::LocalHost {
+        caller_pid: None,
+        account_id: None,
+    };
+    runtime
+        .dispatch_session_turn(
+            &caller,
+            &ws,
+            &sid,
+            serde_json::from_value(json!({
+                "turnId": "turn-reopen-1",
+                "prompt": "verify private launch config",
+                "configOptionValues": {},
+                "status": "pending",
+            }))
+            .expect("pending turn"),
+        )
+        .expect("dispatch first turn after reopen");
+
+    let sink = wait_for_acp_sink(&acp).await;
+    tokio::time::timeout(Duration::from_secs(5), prompt_sent)
+        .await
+        .expect("first turn must reach ACP launcher");
+
+    let specs = acp.launch_specs.lock().expect("launch specs").clone();
+    assert_eq!(specs.len(), 1);
+    assert_eq!(specs[0].command, PathBuf::from("/opt/lody-test/custom-acp"));
+    assert_eq!(
+        specs[0].args,
+        vec!["--acp".to_string(), "--stdio".to_string()]
+    );
+    assert_eq!(
+        specs[0]
+            .env
+            .get("LODY_TEST_LAUNCH_TOKEN")
+            .map(String::as_str),
+        Some("private-launch-value")
+    );
+
+    sink.on_acp_event(AcpInboundEvent::PromptFinished {
+        stop_reason: "end_turn".to_string(),
+    });
     runtime.shutdown().await;
 }

@@ -1353,7 +1353,10 @@ fn scripted_acp_behave_adversarial_matrix_without_sleeps() {
             }) = rx.recv_timeout(Duration::from_millis(200))
             {
                 assert_eq!(request_id, "perm-cancel-1");
-                assert!(!options.is_empty(), "did not observe pending permission options");
+                assert!(
+                    !options.is_empty(),
+                    "did not observe pending permission options"
+                );
                 assert_eq!(options[0]["optionId"], "allow-once");
                 got_perm = true;
                 break;
