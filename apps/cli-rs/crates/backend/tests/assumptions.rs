@@ -1120,6 +1120,8 @@ async fn harness_query(Json(body): Json<ConvexCallBody>) -> Json<Value> {
                 { "id": "ws_genesis_only", "name": "Bound WS", "slug": "bound", "role": "owner", "genesisHash": "2222222222222222222222222222222222222222222222222222222222222222" },
                 { "id": "ws_unknown", "name": "Unknown WS", "slug": "unknown", "role": "owner", "contentMode": "future" },
                 { "id": "ws_retained" },
+                { "id": "ws_unreadable" },
+                { "id": "ws_catalog_bound" },
                 { "id": "ws_null", "contentMode": null },
                 { "id": "ws_empty", "contentMode": "" },
                 { "id": "ws_partial", "contentModeVersion": 1 },
@@ -1396,14 +1398,31 @@ async fn cloud_bridge_retries_bootstrap_preserves_sse_offset_on_import_error_and
     let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
     {
         use sha2::{Digest, Sha256};
-        let retained = temp
+        let identities = temp
             .path()
             .join("e2ee")
-            .join(hex::encode(Sha256::digest(b"user_h_1")))
-            .join("ws_retained");
+            .join(hex::encode(Sha256::digest(b"user_h_1")));
+        let retained = identities.join("ws_retained");
         std::fs::create_dir_all(&retained).unwrap();
         std::fs::write(retained.join("binding.json"), b"{}").unwrap();
+
+        let unreadable = identities.join("ws_unreadable");
+        std::fs::create_dir_all(&unreadable).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("missing", unreadable.join("binding.json")).unwrap();
+        #[cfg(not(unix))]
+        std::fs::create_dir(unreadable.join("binding.json")).unwrap();
     }
+    std::fs::write(
+        temp.path().join("workspace-catalog.json.e2ee"),
+        json!({
+            "identity": { "userId": "user_h_1" },
+            "machine": { "machineId": "m_h_1" },
+            "workspaces": [{ "workspaceId": "ws_catalog_bound", "contentMode": "e2ee" }]
+        })
+        .to_string(),
+    )
+    .unwrap();
     let bootstrap = tokio::task::spawn_blocking({
         let b = Arc::clone(&bridge);
         let p = temp.path().to_path_buf();
@@ -1418,7 +1437,7 @@ async fn cloud_bridge_retries_bootstrap_preserves_sse_offset_on_import_error_and
             .map(|workspace| workspace.workspace_id.as_str())
             .collect::<Vec<_>>(),
         ["ws_retry", "ws_revoked"],
-        "E2EE and genesis-bound workspaces must stay out of the plaintext mount list"
+        "Plaintext mounts must exclude encrypted and bound workspaces even when mode is missing"
     );
 
     let sync_port = Arc::new(HarnessSyncPort {
