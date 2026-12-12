@@ -84,12 +84,15 @@ flowchart LR
    - `packages/components/src/hooks/use-gitlab-machine-repos.ts` scopes caches by `workspaceId`,
      deduplicates in-flight RPCs, returns `defaultBranch: string | null` (never pre-filling
      `'main'` while loading), and refetches mounted pickers when `invalidateGitLabMachineCache`
-     runs. Both desktop (`unified-project-selector.tsx`) and mobile
+     runs. Settings queries one instance and page at a time. The device preference
+     `lody-gitlab-projects` stores only enabled repository identities and default branches
+     per user, workspace and machine. It never grants access. Both desktop (`unified-project-selector.tsx`) and mobile
      (`mobile-new-chat-project-options.ts`) share `buildUnifiedGitLabProjectOptions`.
    - `packages/components/src/lib/session-workspace-path.ts` requires the `project` key so callers
      never omit GitLab project identity when computing worktree paths.
-   - `packages/components/src/components/settings/machine-git-hosts.tsx` renders the per-machine
-     **Detected on this machine** auto-discovery list alongside configured GitLab hosts with
+   - `packages/components/src/components/settings/machine-git-hosts.tsx` merges discovery and
+     machine summaries by instance ID. Checked summaries take precedence over discovery probes.
+     Refresh probes saved instances and rescans discovery independently. The hook uses
      separate `loadReqIdRef` and `hostsVersionRef` fencing so fast `discover` responses never
      strand `loading === true`, and clears `testResult` whenever draft inputs change.
 

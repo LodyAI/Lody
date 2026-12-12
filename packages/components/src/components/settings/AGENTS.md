@@ -34,7 +34,9 @@ follow [Lody Agent setup](README.md#lody-agent-setup).
   settings overlay. Rationale:
   [share inventory jump](../../../../../.agents/notes/implemented/feature/2026-09-15-share-inventory-session-jump.md).
 
-- Desktop Settings > Projects stacks every source (each machine, then GitHub
+- Desktop Settings > Projects lists enabled GitLab projects under their machine.
+  GitLab switches are device preferences scoped by user, workspace and machine.
+  The page stacks every source (each machine, then GitHub
   owners) as a `CompactSection` of ruled project rows. Clicking a project opens
   a nested project window (header, page tabs) — never inline the editor beside the list.
   Mobile keeps the previous stacked list. Local-project deletion reuses
