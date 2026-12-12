@@ -113,7 +113,17 @@ fn derive_roost_writer_seed_b64(machine_id: &MachineId) -> String {
 
 impl LoroEngineHub {
     pub fn open_dir(data_dir: impl AsRef<Path>, machine_id: MachineId) -> PortResult<Arc<Self>> {
-        let root = data_dir.as_ref().join("loro");
+        let data_dir = data_dir.as_ref();
+        let root = data_dir.join("loro");
+        let legacy_dir = data_dir.join("loro-repo");
+        if !root.exists() && legacy_dir.exists() {
+            lody_telemetry::tracing::info!(
+                op = "engine.open_dir",
+                isolated_dir = "loro",
+                legacy_dir = "loro-repo",
+                "opening isolated data_dir/loro directory; legacy data_dir/loro-repo is left untouched and connected mode will backfill via cloud sync"
+            );
+        }
         let keyring = Arc::new(LodyKeyringProtector::new());
         let protector: Arc<dyn ContentProtector> = keyring.clone();
         let engine = RepoEngine::open_dir_with_protector(&root, protector).map_err(map_v2_err)?;

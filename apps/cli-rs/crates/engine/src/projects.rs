@@ -66,17 +66,22 @@ impl ProjectStorePort for FlockProjectStore {
         }
         let canonical = canonical_root(root_path);
         let existing = self.list_projects()?;
-        if let Some(found) = existing
+        let record = if let Some(mut found) = existing
             .into_iter()
             .find(|p| canonical_root(&p.root_path) == canonical)
         {
-            return Ok(found);
-        }
-        let record = LocalProjectRecord {
-            project_id: derive_project_id(&canonical),
-            name: trimmed_name.to_string(),
-            root_path: canonical,
-            git_summary: None,
+            if found.name == trimmed_name {
+                return Ok(found);
+            }
+            found.name = trimmed_name.to_string();
+            found
+        } else {
+            LocalProjectRecord {
+                project_id: derive_project_id(&canonical),
+                name: trimmed_name.to_string(),
+                root_path: canonical,
+                git_summary: None,
+            }
         };
         let val = serde_json::to_value(&record)
             .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
