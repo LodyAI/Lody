@@ -1254,47 +1254,149 @@ pub fn authorize_role_method(role: ClientRole, raw_method: &str) -> PortResult<(
     Ok(())
 }
 
+/// Explicit allowlist of non-key-export E2EE actions permitted for `UiClient` via `client/execute`.
+///
+/// Key-exporting (`export_notification_keys`), key-custody (`read_kek`, `unwrap_kek`, `wrap_kek`,
+/// `export_private_key`), and any unknown E2EE actions are strictly forbidden on `UiClient`.
+pub const UI_CLIENT_ALLOWED_E2EE_ACTIONS: &[&str] = &[
+    "pin_security_mode",
+    "status",
+    "get_state",
+    "create_group",
+    "sync_ledger",
+    "sync_envelopes",
+    "pair_initiate",
+    "pair_approve",
+    "pair_complete",
+    "pair_list_pending",
+    "pair_withdraw",
+    "pair_decline",
+    "invite_member",
+    "admit_member",
+    "rotate_epoch",
+    "resume_pending_rotations",
+    "revoke_device",
+    "remove_member",
+    "list_devices",
+    "write_device_note",
+    "rpc_secret_send",
+    "agent_config",
+    "vault_create",
+    "vault_unlock",
+    "vault_add_slot",
+    "vault_remove_slot",
+    "lock",
+    "unlock",
+    "complete_pending_wipe",
+    "security_code",
+];
+
+/// Explicit allowlist of E2EE actions permitted for `DesktopHost` (including `export_notification_keys`).
+pub const DESKTOP_HOST_ALLOWED_E2EE_ACTIONS: &[&str] = &[
+    "pin_security_mode",
+    "status",
+    "get_state",
+    "create_group",
+    "sync_ledger",
+    "sync_envelopes",
+    "pair_initiate",
+    "pair_approve",
+    "pair_complete",
+    "pair_list_pending",
+    "pair_withdraw",
+    "pair_decline",
+    "invite_member",
+    "admit_member",
+    "rotate_epoch",
+    "resume_pending_rotations",
+    "revoke_device",
+    "remove_member",
+    "list_devices",
+    "write_device_note",
+    "export_notification_keys",
+    "rpc_secret_send",
+    "agent_config",
+    "vault_create",
+    "vault_unlock",
+    "vault_add_slot",
+    "vault_remove_slot",
+    "rewrap_kek",
+    "lock",
+    "unlock",
+    "complete_pending_wipe",
+    "security_code",
+];
+
+/// Explicit allowlist of read/presence `machine` actions permitted for `UiClient`.
+pub const UI_CLIENT_ALLOWED_MACHINE_ACTIONS: &[&str] = &[
+    "register",
+    "verify_access",
+    "read_agent_configs",
+    "read_acp_capabilities",
+    "list_state",
+    "read_presence",
+    "set_presence",
+];
+
+/// Explicit allowlist of `machine/rpc` sub-methods permitted for `AgentRunner`.
+pub const AGENT_RUNNER_ALLOWED_MACHINE_RPC_METHODS: &[&str] = &[
+    "machine/ping",
+    "machine/status",
+    "session/live-status",
+    "session/dispatch-turn",
+    "session/cancel",
+    "session/steer",
+];
+
+/// Enforces role-based E2EE action allowlisting (`export_notification_keys` is `DesktopHost`-only).
+pub fn authorize_e2ee_action(role: ClientRole, action: &str) -> PortResult<()> {
+    let normalized = action.trim().to_ascii_lowercase();
+    if normalized.is_empty() {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "e2ee action must not be empty",
+        ));
+    }
+    let allowed = match role {
+        ClientRole::DesktopHost => DESKTOP_HOST_ALLOWED_E2EE_ACTIONS.contains(&normalized.as_str()),
+        ClientRole::UiClient => UI_CLIENT_ALLOWED_E2EE_ACTIONS.contains(&normalized.as_str()),
+        ClientRole::AgentRunner => false,
+    };
+    if !allowed {
+        return Err(PortError::new(
+            PortErrorKind::Forbidden,
+            format!(
+                "role '{}' is zero-key/forbidden from E2EE action '{action}'",
+                role.as_str()
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Enforces `UiClient` zero-key invariants inside `client/execute`.
 ///
 /// Renderer windows may dispatch `lody-client` commands, but may NEVER read private keys,
-/// KEKs, machine credentials, or invoke `E2eeLocalOnlyMethod` / custody actions.
+/// KEKs, notification subkeys (`export_notification_keys`), machine credentials, or invoke
+/// `E2eeLocalOnlyMethod` / custody actions.
 pub fn authorize_ui_client_command(command: &ClientCommandDto) -> PortResult<()> {
     match command {
         ClientCommandDto::E2ee { action, .. } => {
-            let lower = action.trim().to_ascii_lowercase();
-            let forbidden = lower.contains("kek")
-                || lower.contains("private_key")
-                || lower.contains("private-key")
-                || lower.contains("secret")
-                || lower.contains("custody")
-                || lower.contains("credential")
-                || lower.contains("unwrap")
-                || lower.contains("wrap")
-                || lower.contains("passkey")
-                || lower.contains("sign")
-                || lower.starts_with("local_only")
-                || lower.starts_with("local-only");
-            if forbidden {
-                return Err(PortError::new(
-                    PortErrorKind::Forbidden,
-                    format!(
-                        "UiClient is zero-key and forbidden from E2eeLocalOnlyMethod action '{action}'"
-                    ),
-                ));
-            }
-            Ok(())
+            authorize_e2ee_action(ClientRole::UiClient, action)
         }
         ClientCommandDto::Machine { action, .. } => {
-            let lower = action.trim().to_ascii_lowercase();
-            if lower.contains("credential")
-                || lower.contains("secret")
-                || lower.contains("private_key")
-                || lower.contains("kek")
-            {
+            let normalized = action.trim().to_ascii_lowercase();
+            if normalized.is_empty() {
+                return Err(PortError::new(
+                    PortErrorKind::InvalidInput,
+                    "machine action must not be empty",
+                ));
+            }
+            if !UI_CLIENT_ALLOWED_MACHINE_ACTIONS.contains(&normalized.as_str()) {
                 return Err(PortError::new(
                     PortErrorKind::Forbidden,
                     format!(
-                        "UiClient is zero-key and forbidden from reading machine credentials via '{action}'"
+                        "UiClient is zero-key and forbidden from non-allowlisted machine action '{action}'"
                     ),
                 ));
             }
@@ -1314,6 +1416,7 @@ pub fn authorize_ui_client_command(command: &ClientCommandDto) -> PortResult<()>
                     | "daemon"
                     | "server"
                     | "profile"
+                    | "agentsubsystem"
             ) {
                 return Err(PortError::new(
                     PortErrorKind::Forbidden,
@@ -1334,47 +1437,22 @@ pub fn authorize_ui_client_command(command: &ClientCommandDto) -> PortResult<()>
     }
 }
 
-/// Enforces `AgentRunner` restrictions inside `machine/rpc`:
-/// forbids personal-identity write commands, personal E2EE pairing/recovery/approval,
-/// and DesktopHost impersonation.
+/// Enforces `AgentRunner` strict allowlist inside `machine/rpc`:
+/// only admitted machine/session sub-methods are permitted; any unknown or personal/host/E2EE
+/// sub-method fails closed with `Forbidden`.
 pub fn authorize_agent_runner_machine_rpc(sub_method: &str) -> PortResult<()> {
-    let lower = sub_method.trim().to_ascii_lowercase();
-    if lower.is_empty() {
+    let trimmed = sub_method.trim();
+    if trimmed.is_empty() {
         return Err(PortError::new(
             PortErrorKind::InvalidInput,
             "machine/rpc method must not be empty",
         ));
     }
-    let forbidden_prefix = lower.starts_with("e2ee/")
-        || lower.starts_with("pairing/")
-        || lower.starts_with("recovery/")
-        || lower.starts_with("approval/")
-        || lower.starts_with("permission/")
-        || lower.starts_with("host/")
-        || lower.starts_with("profile/")
-        || lower.starts_with("daemon/")
-        || lower.starts_with("daemon.")
-        || lower.starts_with("server/")
-        || lower.starts_with("server.")
-        || lower.starts_with("ui/")
-        || lower.starts_with("client/")
-        || lower.starts_with("doc-bridge/")
-        || lower.starts_with("auth/")
-        || lower.starts_with("account/");
-    let forbidden_personal_write = matches!(
-        lower.as_str(),
-        "session/send-personal-message"
-            | "session/approve-permission"
-            | "session/reply-permission"
-            | "workspace/attach"
-            | "workspace/detach"
-            | "machine/restore-id"
-    );
-    if forbidden_prefix || forbidden_personal_write {
+    if !AGENT_RUNNER_ALLOWED_MACHINE_RPC_METHODS.contains(&trimmed) {
         return Err(PortError::new(
             PortErrorKind::Forbidden,
             format!(
-                "AgentRunner is forbidden from invoking personal/host/E2EE method '{sub_method}' via machine/rpc"
+                "AgentRunner is forbidden from invoking non-allowlisted method '{sub_method}' via machine/rpc"
             ),
         ));
     }

@@ -40,9 +40,10 @@ use lody_app::{
 };
 pub use mcp_http::{
     MCP_HTTP_MACHINE_ID_HEADER, MCP_HTTP_SESSION_ID_HEADER, MCP_HTTP_WORKDIR_B64_HEADER,
-    MCP_HTTP_WORKSPACE_ID_HEADER, McpDispatcher, McpRequestContext, encode_mcp_context_headers,
-    find_peer_uid_in_proc_net_tcp, ip_to_proc_net_hexes, parse_mcp_context_headers,
-    start_mcp_http_server, timing_safe_token_equal,
+    MCP_HTTP_WORKSPACE_ID_HEADER, McpDispatcher, McpHttpTokenRegistry, McpHttpTokenScope,
+    McpRequestContext, encode_mcp_context_headers, find_peer_uid_in_proc_net_tcp,
+    ip_to_proc_net_hexes, parse_mcp_context_headers, start_mcp_http_server,
+    start_mcp_http_server_with_registry, timing_safe_token_equal,
 };
 pub use runner::{
     PendingUpgradeOp, ReleaseSpec, RunnerLaunchConfig, RunnerStateRecord, SwitchPolicy,

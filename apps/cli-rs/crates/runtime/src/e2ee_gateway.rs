@@ -24,7 +24,7 @@ use loro_e2ee_core::ProtocolProfile;
 use loro_e2ee_core::content::P384_PUBLIC_KEY_BYTES;
 use parking_lot::{Mutex, RwLock};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use zeroize::Zeroizing;
@@ -394,6 +394,43 @@ fn session_read_grant_allows(
     })
 }
 
+const REPLAY_CACHE_CAPACITY: usize = 4096;
+
+#[derive(Default)]
+struct SignedRequestReplayCache {
+    order: VecDeque<(WorkspaceId, [u8; 32], String)>,
+    seen: HashSet<(WorkspaceId, [u8; 32], String)>,
+}
+
+impl SignedRequestReplayCache {
+    fn record_or_reject(
+        &mut self,
+        workspace_id: &WorkspaceId,
+        signer_device_id: [u8; 32],
+        request_id: &str,
+    ) -> PortResult<()> {
+        let key = (
+            workspace_id.clone(),
+            signer_device_id,
+            request_id.to_string(),
+        );
+        if self.seen.contains(&key) {
+            return Err(PortError::new(
+                PortErrorKind::Conflict,
+                format!("duplicate signed request_id '{request_id}' rejected"),
+            ));
+        }
+        while self.order.len() >= REPLAY_CACHE_CAPACITY {
+            if let Some(evicted) = self.order.pop_front() {
+                self.seen.remove(&evicted);
+            }
+        }
+        self.seen.insert(key.clone());
+        self.order.push_back(key);
+        Ok(())
+    }
+}
+
 /// Unified daemon-side E2EE remote RPC authorization & `rpc-secret v2` gateway.
 pub struct E2eeRemoteRpcGateway {
     machine_id: MachineId,
@@ -404,6 +441,7 @@ pub struct E2eeRemoteRpcGateway {
     sorbet_control: Arc<RwLock<Arc<dyn SorbetControlPort>>>,
     store_mirror_sink: Arc<DaemonStoreMirrorSink>,
     machine_sharing: Mutex<MachineSharingHostState>,
+    signed_replay_cache: Mutex<SignedRequestReplayCache>,
     e2ee_remote_control_enabled: AtomicBool,
 }
 
@@ -427,6 +465,7 @@ impl E2eeRemoteRpcGateway {
             sorbet_control: Arc::new(RwLock::new(sorbet_control)),
             store_mirror_sink,
             machine_sharing: Mutex::new(MachineSharingHostState::new()),
+            signed_replay_cache: Mutex::new(SignedRequestReplayCache::default()),
             e2ee_remote_control_enabled: AtomicBool::new(true),
         }
     }
@@ -781,6 +820,14 @@ impl E2eeRemoteRpcGateway {
                 ),
             ));
         }
+        if (policy.lane == E2eeRpcLane::Write || request.e2ee_intent.is_some())
+            && request.request_id.trim().is_empty()
+        {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "signed remote E2EE RPC requires a non-empty requestId",
+            ));
+        }
         if let Some(intent_b64) = &request.e2ee_intent {
             let intent = ExecutionIntentV2::decode_base64url(intent_b64)?;
             if intent.signer_device_id != requester_device_id {
@@ -858,6 +905,15 @@ impl E2eeRemoteRpcGateway {
                     request.method
                 ),
             ));
+        }
+
+        // X-04: fail-closed replay protection for verified signed write requests.
+        if policy.lane == E2eeRpcLane::Write || request.e2ee_intent.is_some() {
+            self.signed_replay_cache.lock().record_or_reject(
+                &request.workspace_id,
+                requester_device_id,
+                &request.request_id,
+            )?;
         }
 
         let principal = VerifiedPrincipal::EncryptedMember {
@@ -1341,5 +1397,80 @@ mod tests {
             assert_eq!(ok.sharing_reason, MachineExecutionAllowReason::Owner);
             assert!(ok.caller_is_owner);
         }
+    }
+
+    #[tokio::test]
+    async fn x04_signed_write_request_replay_is_rejected_and_cache_is_bounded() {
+        let ctx = setup_gateway();
+        let profile = ProtocolProfile::lody_v1();
+        let scope = MachineSharingScope {
+            workspace_id: ctx.ws.clone(),
+            genesis_hash: hex::encode(ctx.genesis),
+            machine_id: ctx.machine.clone(),
+            owner_membership_id: ctx.owner_mem.clone(),
+            generation: ctx.generation.clone(),
+        };
+        publish_active_v4(&ctx, &scope, false, true);
+
+        let method = "sorbet/host-settings-update";
+        let params = json!({ "patch": { "foo": "bar" } });
+        let content_digest = canonical_intent_digest(&json!({
+            "v": 1,
+            "method": method,
+            "params": params,
+        }))
+        .expect("digest");
+        let intent = ExecutionIntentSubject {
+            kind: IntentKind::MemberMessage,
+            genesis: ctx.genesis,
+            workspace_id: ctx.ws.0.clone(),
+            target_machine_id: ctx.machine.0.clone(),
+            scope: ctx.machine.0.clone(),
+            message_id: "req-replay-1".to_string(),
+            content_digest,
+            ledger_position: 1,
+            ledger_head: ctx.ledger_head,
+        }
+        .sign_record_with_device_seed(&ctx.owner.seed, ctx.owner.device_id, &profile)
+        .expect("sign intent")
+        .encode_base64url()
+        .expect("encode");
+
+        let env = RemoteE2eeRpcEnvelope {
+            workspace_id: ctx.ws.clone(),
+            machine_id: ctx.machine.clone(),
+            request_id: "req-replay-1".to_string(),
+            method: method.to_string(),
+            params,
+            requester_device_id_hex: hex::encode(ctx.owner.device_id),
+            e2ee_intent: Some(intent),
+        };
+
+        assert!(ctx.gateway.authorize_request_async(&env).await.is_ok());
+        let replay_err = ctx
+            .gateway
+            .authorize_request_async(&env)
+            .await
+            .expect_err("replayed signed write request must fail closed");
+        assert_eq!(replay_err.kind, PortErrorKind::Conflict);
+
+        // Verify replay cache stays bounded at REPLAY_CACHE_CAPACITY (4096) and evicts FIFO.
+        let mut cache = SignedRequestReplayCache::default();
+        for i in 0..(REPLAY_CACHE_CAPACITY + 5) {
+            cache
+                .record_or_reject(&ctx.ws, ctx.owner.device_id, &format!("req-{i}"))
+                .expect("unique request accepted");
+        }
+        assert_eq!(cache.seen.len(), REPLAY_CACHE_CAPACITY);
+        assert_eq!(cache.order.len(), REPLAY_CACHE_CAPACITY);
+        // Most recent entries remain deduplicated.
+        let dup = cache
+            .record_or_reject(
+                &ctx.ws,
+                ctx.owner.device_id,
+                &format!("req-{}", REPLAY_CACHE_CAPACITY + 4),
+            )
+            .expect_err("recent entry must still reject replay");
+        assert_eq!(dup.kind, PortErrorKind::Conflict);
     }
 }

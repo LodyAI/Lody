@@ -129,24 +129,33 @@ pub fn load_runner_state(data_dir: &Path) -> PortResult<Option<RunnerStateRecord
 
 pub fn save_runner_state(data_dir: &Path, state: &RunnerStateRecord) -> PortResult<()> {
     let path = runner_state_path(data_dir);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
-    }
-    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
     let encoded = serde_json::to_string_pretty(state)
-        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-    fs::write(&tmp, encoded)
-        .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
+        .map_err(|e| PortError::from_source(PortErrorKind::Internal, "encode runner state", e))?;
     #[cfg(unix)]
     {
-        use lody_telemetry::ResultObserveExt as _;
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))
-            .log_debug_if_err("runner.chmod_state_tmp");
+        crate::ipc::write_private_file_atomic(&path, encoded.as_bytes()).map_err(|e| {
+            PortError::from_source(
+                PortErrorKind::Unavailable,
+                format!("write private runner state {}", path.display()),
+                e,
+            )
+        })?;
     }
-    fs::rename(&tmp, &path)
-        .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
+    #[cfg(not(unix))]
+    {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| {
+                PortError::from_source(PortErrorKind::Unavailable, "create runner state dir", e)
+            })?;
+        }
+        let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+        fs::write(&tmp, encoded).map_err(|e| {
+            PortError::from_source(PortErrorKind::Unavailable, "write runner state tmp", e)
+        })?;
+        fs::rename(&tmp, &path).map_err(|e| {
+            PortError::from_source(PortErrorKind::Unavailable, "rename runner state", e)
+        })?;
+    }
     Ok(())
 }
 

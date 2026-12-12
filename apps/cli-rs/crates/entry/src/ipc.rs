@@ -69,20 +69,86 @@ fn hash_path(path: &Path) -> u64 {
     hasher.finish()
 }
 
+#[cfg(unix)]
+pub(crate) fn ensure_private_dir_entry(dir: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    if !dir.exists() {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
+    }
+    let meta = fs::symlink_metadata(dir)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "private directory path is not a regular directory: {}",
+                dir.display()
+            ),
+        ));
+    }
+    if meta.permissions().mode() & 0o777 != 0o700 {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(crate) fn write_private_file_atomic(dest: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    if let Some(parent) = dest.parent() {
+        ensure_private_dir_entry(parent)?;
+    }
+    let pid = std::process::id();
+    let file_name = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("private.tmp");
+    let tmp_path = dest.with_file_name(format!(".{file_name}.tmp.{pid}"));
+    if fs::symlink_metadata(&tmp_path).is_ok() {
+        fs::remove_file(&tmp_path)?;
+    }
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp_path)?;
+    if let Err(err) = file
+        .write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .and_then(|()| fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600)))
+    {
+        drop(file);
+        fs::remove_file(&tmp_path).log_trace_if_err("ipc.cleanup_failed_private_tmp");
+        return Err(err);
+    }
+    drop(file);
+    fs::rename(&tmp_path, dest)?;
+    Ok(())
+}
+
 fn resolve_socket_paths(data_dir: &Path) -> io::Result<(PathBuf, PathBuf)> {
     let run_dir = data_dir.join("run");
+    #[cfg(unix)]
+    ensure_private_dir_entry(&run_dir)?;
+    #[cfg(not(unix))]
     fs::create_dir_all(&run_dir)?;
+
     let probe = run_dir.join("p.sock");
     let control = run_dir.join("c.sock");
     if probe.to_string_lossy().len() <= 96 && control.to_string_lossy().len() <= 96 {
         return Ok((probe, control));
     }
     let short_hash = hash_path(data_dir);
-    let tmp = std::env::temp_dir();
-    Ok((
-        tmp.join(format!("lody-{short_hash:x}-p.sock")),
-        tmp.join(format!("lody-{short_hash:x}-c.sock")),
-    ))
+    let short_dir = std::env::temp_dir().join(format!("lody-{short_hash:x}"));
+    #[cfg(unix)]
+    ensure_private_dir_entry(&short_dir)?;
+    #[cfg(not(unix))]
+    fs::create_dir_all(&short_dir)?;
+    Ok((short_dir.join("p.sock"), short_dir.join("c.sock")))
 }
 
 pub(crate) struct ServerState {
@@ -1745,6 +1811,52 @@ impl DaemonCleanupState {
 }
 
 #[cfg(unix)]
+struct PeerCredUnixListener {
+    inner: tokio::net::UnixListener,
+    owner_uid: u32,
+}
+
+#[cfg(unix)]
+impl axum::serve::Listener for PeerCredUnixListener {
+    type Io = tokio::net::UnixStream;
+    type Addr = tokio::net::unix::SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            match self.inner.accept().await {
+                Ok((stream, addr)) => match stream.peer_cred() {
+                    Ok(cred) if cred.uid() == self.owner_uid => return (stream, addr),
+                    Ok(cred) => {
+                        lody_telemetry::tracing::warn!(
+                            peer_uid = cred.uid(),
+                            owner_uid = self.owner_uid,
+                            "rejected local IPC UDS connection from foreign UID"
+                        );
+                    }
+                    Err(err) => {
+                        lody_telemetry::tracing::debug!(
+                            error = %err,
+                            "peer_cred failed on local IPC UDS accept; closing connection"
+                        );
+                    }
+                },
+                Err(err) => {
+                    lody_telemetry::tracing::warn!(
+                        error = %err,
+                        "local IPC UDS listener accept error; backing off"
+                    );
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            }
+        }
+    }
+
+    fn local_addr(&self) -> io::Result<Self::Addr> {
+        self.inner.local_addr()
+    }
+}
+
+#[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 pub async fn serve_local_daemon_with_remote_sync(
     data_dir: &Path,
@@ -1803,7 +1915,7 @@ async fn serve_local_daemon_inner(
     entry_scope: &EntryTaskScope,
     cleanup: &mut DaemonCleanupState,
 ) -> PortResult<()> {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use tokio::net::UnixListener;
 
     let host_caller = VerifiedPrincipal::LocalHost {
@@ -1828,15 +1940,50 @@ async fn serve_local_daemon_inner(
     fs::remove_file(&control_path).log_trace_if_err("ipc.rm_control");
 
     let probe_listener = UnixListener::bind(&probe_path)
-        .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
+        .map_err(|e| PortError::from_source(PortErrorKind::Unavailable, "bind probe UDS", e))?;
     cleanup.probe_path = Some(probe_path.clone());
+    fs::set_permissions(&probe_path, fs::Permissions::from_mode(0o600)).map_err(|e| {
+        PortError::from_source(
+            PortErrorKind::Unavailable,
+            format!(
+                "failed to enforce 0600 permissions on {}",
+                probe_path.display()
+            ),
+            e,
+        )
+    })?;
+    let probe_owner_uid = fs::metadata(&probe_path)
+        .map_err(|e| {
+            PortError::from_source(
+                PortErrorKind::Unavailable,
+                format!("failed to stat bound UDS {}", probe_path.display()),
+                e,
+            )
+        })?
+        .uid();
+
     let control_listener = UnixListener::bind(&control_path)
-        .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
+        .map_err(|e| PortError::from_source(PortErrorKind::Unavailable, "bind control UDS", e))?;
     cleanup.control_path = Some(control_path.clone());
-    fs::set_permissions(&probe_path, fs::Permissions::from_mode(0o600))
-        .log_debug_if_err("ipc.chmod_probe");
-    fs::set_permissions(&control_path, fs::Permissions::from_mode(0o600))
-        .log_debug_if_err("ipc.chmod_control");
+    fs::set_permissions(&control_path, fs::Permissions::from_mode(0o600)).map_err(|e| {
+        PortError::from_source(
+            PortErrorKind::Unavailable,
+            format!(
+                "failed to enforce 0600 permissions on {}",
+                control_path.display()
+            ),
+            e,
+        )
+    })?;
+    let control_owner_uid = fs::metadata(&control_path)
+        .map_err(|e| {
+            PortError::from_source(
+                PortErrorKind::Unavailable,
+                format!("failed to stat bound UDS {}", control_path.display()),
+                e,
+            )
+        })?
+        .uid();
 
     let token = service.ids().next_secret_hex();
 
@@ -2001,15 +2148,15 @@ async fn serve_local_daemon_inner(
         data_plane_socket_path: dp_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
     };
     let run_file = DaemonRunMetadata::file_path(data_dir);
-    let tmp_file = run_file.with_extension("json.tmp");
     let raw_meta = serde_json::to_vec_pretty(&meta)
-        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-    fs::write(&tmp_file, raw_meta)
-        .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
-    fs::set_permissions(&tmp_file, fs::Permissions::from_mode(0o600))
-        .log_debug_if_err("ipc.chmod_meta");
-    fs::rename(&tmp_file, &run_file)
-        .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
+        .map_err(|e| PortError::from_source(PortErrorKind::Internal, "encode daemon.json", e))?;
+    write_private_file_atomic(&run_file, &raw_meta).map_err(|e| {
+        PortError::from_source(
+            PortErrorKind::Unavailable,
+            format!("write private daemon metadata {}", run_file.display()),
+            e,
+        )
+    })?;
     cleanup.run_file = Some(run_file);
     cleanup.run_file_written = true;
     ipc_span("daemon_started", &machine_id).in_scope(|| {
@@ -2100,13 +2247,26 @@ async fn serve_local_daemon_inner(
         }
     }));
 
-    let probe_srv = axum::serve(probe_listener, probe_app).with_graceful_shutdown(async move {
+    let probe_srv = axum::serve(
+        PeerCredUnixListener {
+            inner: probe_listener,
+            owner_uid: probe_owner_uid,
+        },
+        probe_app,
+    )
+    .with_graceful_shutdown(async move {
         probe_shutdown.cancelled().await;
     });
-    let control_srv =
-        axum::serve(control_listener, control_app).with_graceful_shutdown(async move {
-            control_shutdown.cancelled().await;
-        });
+    let control_srv = axum::serve(
+        PeerCredUnixListener {
+            inner: control_listener,
+            owner_uid: control_owner_uid,
+        },
+        control_app,
+    )
+    .with_graceful_shutdown(async move {
+        control_shutdown.cancelled().await;
+    });
 
     let (probe_res, control_res) = tokio::join!(probe_srv, control_srv);
     probe_res.log_warn_if_err("ipc.probe_serve");
@@ -2379,4 +2539,78 @@ pub(crate) fn steer_response_value(
         error,
     })
     .unwrap_or(Value::Null)
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(unix)]
+    use super::*;
+    #[cfg(unix)]
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    #[cfg(unix)]
+    #[test]
+    fn x05_private_dir_and_atomic_token_file_enforce_0700_and_0600_modes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let run_dir = dir.path().join("run");
+        let daemon_file = run_dir.join("daemon.json");
+
+        write_private_file_atomic(&daemon_file, br#"{"token":"secret"}"#)
+            .expect("write private daemon.json");
+
+        let dir_mode = fs::metadata(&run_dir)
+            .expect("stat run_dir")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700, "run dir must be 0700");
+
+        let file_mode = fs::metadata(&daemon_file)
+            .expect("stat daemon.json")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(file_mode, 0o600, "daemon.json must be 0600");
+
+        // Symlinked run directory must fail closed.
+        let real_target = dir.path().join("real-target");
+        fs::create_dir_all(&real_target).expect("create target");
+        let symlink_run = dir.path().join("sym-run");
+        std::os::unix::fs::symlink(&real_target, &symlink_run).expect("symlink");
+        let err = ensure_private_dir_entry(&symlink_run).expect_err("symlink dir must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn x05_peer_cred_unix_listener_accepts_same_uid_and_enforces_0600_socket() {
+        use axum::serve::Listener as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock_path = dir.path().join("run").join("c.sock");
+        ensure_private_dir_entry(sock_path.parent().expect("parent")).expect("0700 dir");
+        let listener = tokio::net::UnixListener::bind(&sock_path).expect("bind uds");
+        fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600)).expect("0600 sock");
+        let meta = fs::metadata(&sock_path).expect("stat sock");
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        let owner_uid = meta.uid();
+
+        let mut peer_listener = PeerCredUnixListener {
+            inner: listener,
+            owner_uid,
+        };
+        let connect_path = sock_path.clone();
+        let client_task =
+            tokio::spawn(async move { tokio::net::UnixStream::connect(&connect_path).await });
+        let (server_stream, _) =
+            tokio::time::timeout(Duration::from_secs(2), peer_listener.accept())
+                .await
+                .expect("accept same-uid uds");
+        let cred = server_stream.peer_cred().expect("peer_cred");
+        assert_eq!(cred.uid(), owner_uid);
+        client_task
+            .await
+            .expect("client join")
+            .expect("client connect");
+    }
 }

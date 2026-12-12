@@ -1398,16 +1398,37 @@ pub async fn start_local_loro_data_plane_server_with_broadcaster(
     local_machine: Option<LocalMachineDataPlaneConfig>,
     shutdown: CancellationToken,
 ) -> PortResult<(PathBuf, DataPlaneBroadcaster, tokio::task::JoinHandle<()>)> {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use tokio::net::UnixListener;
 
-    let socket_path = resolve_data_plane_socket_path(data_dir, namespace)
-        .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
+    let socket_path = resolve_data_plane_socket_path(data_dir, namespace).map_err(|e| {
+        PortError::from_source(PortErrorKind::Unavailable, "resolve data_plane UDS", e)
+    })?;
+    if let Some(parent) = socket_path.parent() {
+        crate::ipc::ensure_private_dir_entry(parent).map_err(|e| {
+            PortError::from_source(PortErrorKind::Unavailable, "ensure data_plane dir 0700", e)
+        })?;
+    }
     fs::remove_file(&socket_path).log_trace_if_err("data_plane.rm_stale_socket");
-    let listener = UnixListener::bind(&socket_path)
-        .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
-    fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600))
-        .log_debug_if_err("data_plane.chmod_socket");
+    let listener = UnixListener::bind(&socket_path).map_err(|e| {
+        PortError::from_source(PortErrorKind::Unavailable, "bind data_plane UDS", e)
+    })?;
+    fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600)).map_err(|e| {
+        PortError::from_source(
+            PortErrorKind::Unavailable,
+            format!("enforce 0600 permissions on {}", socket_path.display()),
+            e,
+        )
+    })?;
+    let owner_uid = fs::metadata(&socket_path)
+        .map_err(|e| {
+            PortError::from_source(
+                PortErrorKind::Unavailable,
+                format!("stat bound data_plane UDS {}", socket_path.display()),
+                e,
+            )
+        })?
+        .uid();
 
     let defer_initial_reg = local_machine
         .as_ref()
@@ -1451,6 +1472,24 @@ pub async fn start_local_loro_data_plane_server_with_broadcaster(
                 _ = shutdown.cancelled() => break,
                 accepted = listener.accept() => {
                     let Ok((stream, _)) = accepted else { break; };
+                    match stream.peer_cred() {
+                        Ok(cred) if cred.uid() == owner_uid => {}
+                        Ok(cred) => {
+                            lody_telemetry::tracing::warn!(
+                                peer_uid = cred.uid(),
+                                owner_uid,
+                                "rejected data_plane UDS connection from foreign UID"
+                            );
+                            continue;
+                        }
+                        Err(err) => {
+                            lody_telemetry::tracing::debug!(
+                                error = %err,
+                                "data_plane peer_cred failed; closing connection"
+                            );
+                            continue;
+                        }
+                    }
                     let conn_id = conn_seq.fetch_add(1, Ordering::Relaxed);
                     let hub = Arc::clone(&hub);
                     let expected_token = token.clone();

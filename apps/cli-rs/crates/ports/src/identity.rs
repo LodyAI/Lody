@@ -151,7 +151,10 @@ impl WorkspaceSecurityMode {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Authenticated caller principal constructed exclusively after boundary verification.
+///
+/// Intentionally omits `Deserialize` so untrusted wire/JSON payloads can never forge a principal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum VerifiedPrincipal {
     LocalHost {

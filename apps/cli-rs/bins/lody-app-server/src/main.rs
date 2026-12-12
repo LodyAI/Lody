@@ -316,7 +316,20 @@ async fn main() -> ExitCode {
                             _ = driver_state.shutdown.wait_stopped() => {}
                         }
                     };
-                    let (res, ()) = tokio::join!(stdio_fut, driver_fut);
+                    tokio::pin!(stdio_fut);
+                    tokio::pin!(driver_fut);
+                    let res = tokio::select! {
+                        out = &mut stdio_fut => {
+                            driver_fut.await;
+                            out
+                        }
+                        () = &mut driver_fut => {
+                            let budget = configured_drain_timeout(&state).min(Duration::from_millis(250));
+                            tokio::time::timeout(budget, &mut stdio_fut)
+                                .await
+                                .unwrap_or(Ok(()))
+                        }
+                    };
                     shutdown_agent_subsystem_with_timeout(&state).await;
                     drop(data_dir_lock);
                     if let Err(err) = res {

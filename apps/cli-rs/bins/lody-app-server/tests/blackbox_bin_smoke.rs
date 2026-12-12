@@ -115,7 +115,25 @@ impl BlackboxPipeClient {
 
     async fn send_close(&mut self) {
         let frame = WireFrame::control(WireFrameKind::Close, self.last_ack, None).expect("close");
-        self.send_frame(&frame).await;
+        let encoded = frame.encode().expect("encode close frame");
+        match self.stream.write_all(&encoded).await {
+            Ok(()) => {
+                if let Err(err) = self.stream.flush().await
+                    && !matches!(
+                        err.kind(),
+                        std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                    )
+                {
+                    panic!("flush close wire frame: {err}");
+                }
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                ) => {}
+            Err(err) => panic!("write close wire frame: {err}"),
+        }
     }
 
     async fn recv_raw_frame(&mut self) -> Option<WireFrame> {

@@ -14,6 +14,7 @@ pub mod ports;
 pub mod queue;
 pub mod router;
 mod router_agent;
+mod router_helpers;
 pub mod transport;
 
 /// Compile-time server version string aligned with `CARGO_PKG_VERSION` or optional build env override.

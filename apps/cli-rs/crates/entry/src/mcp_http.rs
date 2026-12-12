@@ -8,12 +8,14 @@ use base64::Engine as _;
 use base64::engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD};
 use lody_app::{
     AppCommand, AppQuery, AppResponse, ApplicationService, AutomationActivityCursor,
-    AutomationRegistrationInput, AutomationRunInput, MachineId, McpHttpEndpointConfig, PortError,
-    PortErrorKind, PortResult, PreviewCandidateRecord, ScheduleEditPatch, SessionId, TurnId,
-    VerifiedPrincipal, WorkspaceId,
+    AutomationRegistrationInput, AutomationRunInput, IdGeneratorPort, MachineId,
+    McpHttpEndpointConfig, PortError, PortErrorKind, PortResult, PreviewCandidateRecord,
+    ScheduleEditPatch, SessionId, TurnId, VerifiedPrincipal, WorkspaceId,
 };
+use parking_lot::Mutex;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -43,10 +45,26 @@ impl McpDispatcher {
     }
 
     pub async fn dispatch_jsonrpc(&self, ctx: &McpRequestContext, parsed: Value) -> Option<Value> {
+        let principal = VerifiedPrincipal::AgentSession {
+            workspace_id: ctx.workspace_id.clone(),
+            session_id: ctx.session_id.clone(),
+            machine_id: MachineId(ctx.machine_id.clone()),
+            account_id: None,
+        };
+        self.dispatch_jsonrpc_with_principal(ctx, &principal, parsed)
+            .await
+    }
+
+    pub async fn dispatch_jsonrpc_with_principal(
+        &self,
+        ctx: &McpRequestContext,
+        principal: &VerifiedPrincipal,
+        parsed: Value,
+    ) -> Option<Value> {
         if let Some(batch) = parsed.as_array() {
             let mut replies = Vec::new();
             for item in batch {
-                if let Some(r) = process_single_jsonrpc(self, ctx, item.clone()).await {
+                if let Some(r) = process_single_jsonrpc(self, ctx, principal, item.clone()).await {
                     replies.push(r);
                 }
             }
@@ -55,13 +73,96 @@ impl McpDispatcher {
             }
             return Some(Value::Array(replies));
         }
-        process_single_jsonrpc(self, ctx, parsed).await
+        process_single_jsonrpc(self, ctx, principal, parsed).await
     }
+}
+
+/// Verified identity and workspace/session/turn scope bound to a minted MCP HTTP bearer token.
+#[derive(Debug, Clone)]
+pub struct McpHttpTokenScope {
+    pub workspace_id: WorkspaceId,
+    pub session_id: SessionId,
+    pub turn_id: Option<TurnId>,
+    pub principal: VerifiedPrincipal,
+    pub machine_id: String,
+    pub workdir: String,
+}
+
+#[derive(Debug, Clone)]
+struct RegisteredMcpToken {
+    raw_token: String,
+    scope: McpHttpTokenScope,
+}
+
+/// Registry of per-session / per-turn scoped MCP HTTP bearer tokens (`X-02`).
+#[derive(Default)]
+pub struct McpHttpTokenRegistry {
+    tokens: Mutex<HashMap<[u8; 32], RegisteredMcpToken>>,
+    bound_sessions: Mutex<HashSet<(WorkspaceId, SessionId)>>,
+}
+
+impl McpHttpTokenRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Mints and registers a scoped bearer token bound to `(workspace_id, session_id, turn_id, principal)`.
+    pub fn mint_scoped_token(&self, ids: &dyn IdGeneratorPort, scope: McpHttpTokenScope) -> String {
+        let raw_token = format!("mcp_{}", ids.next_secret_hex());
+        let key = sha256_token_key(&raw_token);
+        let session_key = (scope.workspace_id.clone(), scope.session_id.clone());
+        self.tokens.lock().insert(
+            key,
+            RegisteredMcpToken {
+                raw_token: raw_token.clone(),
+                scope,
+            },
+        );
+        self.bound_sessions.lock().insert(session_key);
+        raw_token
+    }
+
+    /// Resolves a presented bearer token into its registered [`McpHttpTokenScope`].
+    pub fn resolve_token(&self, presented: &str) -> Option<McpHttpTokenScope> {
+        let key = sha256_token_key(presented);
+        let guard = self.tokens.lock();
+        let entry = guard.get(&key)?;
+        if !timing_safe_token_equal(presented, &entry.raw_token) {
+            return None;
+        }
+        Some(entry.scope.clone())
+    }
+
+    /// Revokes a specific scoped token.
+    pub fn revoke_token(&self, token: &str) -> bool {
+        let key = sha256_token_key(token);
+        self.tokens.lock().remove(&key).is_some()
+    }
+
+    /// Returns `true` when `(workspace_id, session_id)` has registered scoped tokens.
+    pub fn has_scoped_token_for_session(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+    ) -> bool {
+        self.bound_sessions
+            .lock()
+            .contains(&(workspace_id.clone(), session_id.clone()))
+    }
+}
+
+fn sha256_token_key(raw: &str) -> [u8; 32] {
+    let digest = Sha256::digest(raw.as_bytes());
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
 }
 
 struct McpHttpServerState {
     dispatcher: Arc<McpDispatcher>,
-    token: String,
+    server_machine_id: String,
+    legacy_token: Option<String>,
+    token_registry: Arc<McpHttpTokenRegistry>,
 }
 
 #[derive(Debug, Clone)]
@@ -472,15 +573,28 @@ fn mcp_error_code(err: &PortError) -> &'static str {
 async fn execute_tool_call(
     st: &McpDispatcher,
     ctx: &McpRequestContext,
+    principal: &VerifiedPrincipal,
     tool_name: &str,
     args: &Value,
 ) -> Value {
-    let caller = VerifiedPrincipal::AgentSession {
-        workspace_id: ctx.workspace_id.clone(),
-        session_id: ctx.session_id.clone(),
-        machine_id: MachineId(ctx.machine_id.clone()),
-        account_id: None,
-    };
+    if let VerifiedPrincipal::AgentSession {
+        workspace_id: p_ws,
+        session_id: p_sid,
+        machine_id: p_mid,
+        ..
+    } = principal
+        && (p_ws != &ctx.workspace_id || p_sid != &ctx.session_id || p_mid.0 != ctx.machine_id)
+    {
+        return mcp_tool_result(
+            &json!({
+                "ok": false,
+                "code": "FORBIDDEN",
+                "error": "MCP principal does not match request context",
+            }),
+            true,
+        );
+    }
+    let caller = principal.clone();
     let service = Arc::clone(&st.service);
 
     match tool_name {
@@ -1604,6 +1718,7 @@ pub async fn dispatch_automation_command(
 async fn process_single_jsonrpc(
     st: &McpDispatcher,
     ctx: &McpRequestContext,
+    principal: &VerifiedPrincipal,
     req: Value,
 ) -> Option<Value> {
     let id_opt = req.get("id").cloned();
@@ -1656,7 +1771,7 @@ async fn process_single_jsonrpc(
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            let tool_res = execute_tool_call(st, ctx, name, &args).await;
+            let tool_res = execute_tool_call(st, ctx, principal, name, &args).await;
             Some(json!({
                 "jsonrpc": "2.0",
                 "id": id,
@@ -1671,6 +1786,21 @@ async fn process_single_jsonrpc(
             ),
         )),
     }
+}
+
+fn header_matches_scope_if_present(headers: &HeaderMap, key: &str, expected: &str) -> bool {
+    match single_header(headers, key) {
+        Some(actual) => actual == expected,
+        None => true,
+    }
+}
+
+fn is_valid_legacy_scope_segment(raw: &str) -> bool {
+    !raw.is_empty()
+        && !raw.contains("..")
+        && !raw.contains('/')
+        && !raw.contains('\\')
+        && !raw.contains('\0')
 }
 
 async fn handle_mcp_endpoint(
@@ -1701,9 +1831,6 @@ async fn handle_mcp_endpoint(
     let Some(bearer) = auth.strip_prefix("Bearer ") else {
         return jsonrpc_http_error(StatusCode::UNAUTHORIZED, -32000, "Unauthorized", false);
     };
-    if !timing_safe_token_equal(bearer, &st.token) {
-        return jsonrpc_http_error(StatusCode::UNAUTHORIZED, -32000, "Unauthorized", false);
-    }
 
     #[cfg(target_os = "linux")]
     if !verify_linux_loopback_peer_uid(peer_addr, local_addr) {
@@ -1716,20 +1843,89 @@ async fn handle_mcp_endpoint(
         "accepted local MCP HTTP request"
     );
 
-    let Some(ctx) = parse_mcp_context_headers(&headers) else {
-        return jsonrpc_http_error(
-            StatusCode::BAD_REQUEST,
-            -32000,
-            "Missing or invalid Lody MCP session context headers",
-            false,
-        );
+    let (ctx, principal) = if let Some(scope) = st.token_registry.resolve_token(bearer) {
+        // Scoped per-session/per-turn tokens always establish identity from the registry.
+        // Any supplied context headers that disagree with the token scope fail closed.
+        if !header_matches_scope_if_present(
+            &headers,
+            MCP_HTTP_SESSION_ID_HEADER,
+            &scope.session_id.0,
+        ) || !header_matches_scope_if_present(
+            &headers,
+            MCP_HTTP_WORKSPACE_ID_HEADER,
+            &scope.workspace_id.0,
+        ) || !header_matches_scope_if_present(
+            &headers,
+            MCP_HTTP_MACHINE_ID_HEADER,
+            &scope.machine_id,
+        ) {
+            return jsonrpc_http_error(
+                StatusCode::FORBIDDEN,
+                -32002,
+                "MCP context headers do not match scoped bearer token",
+                false,
+            );
+        }
+        let ctx = McpRequestContext {
+            session_id: scope.session_id,
+            workspace_id: scope.workspace_id,
+            machine_id: scope.machine_id,
+            workdir: scope.workdir,
+        };
+        (ctx, scope.principal)
+    } else if let Some(legacy) = st.legacy_token.as_deref()
+        && timing_safe_token_equal(bearer, legacy)
+    {
+        let Some(ctx) = parse_mcp_context_headers(&headers) else {
+            return jsonrpc_http_error(
+                StatusCode::BAD_REQUEST,
+                -32000,
+                "Missing or invalid Lody MCP session context headers",
+                false,
+            );
+        };
+        if ctx.machine_id != st.server_machine_id
+            || !is_valid_legacy_scope_segment(&ctx.session_id.0)
+            || !is_valid_legacy_scope_segment(&ctx.workspace_id.0)
+        {
+            return jsonrpc_http_error(
+                StatusCode::FORBIDDEN,
+                -32002,
+                "Legacy MCP token rejected invalid or cross-machine context",
+                false,
+            );
+        }
+        if st
+            .token_registry
+            .has_scoped_token_for_session(&ctx.workspace_id, &ctx.session_id)
+        {
+            return jsonrpc_http_error(
+                StatusCode::FORBIDDEN,
+                -32002,
+                "Session has minted scoped MCP token; legacy shared token rejected",
+                false,
+            );
+        }
+        let principal = VerifiedPrincipal::AgentSession {
+            workspace_id: ctx.workspace_id.clone(),
+            session_id: ctx.session_id.clone(),
+            machine_id: MachineId(st.server_machine_id.clone()),
+            account_id: None,
+        };
+        (ctx, principal)
+    } else {
+        return jsonrpc_http_error(StatusCode::UNAUTHORIZED, -32000, "Unauthorized", false);
     };
 
     let Ok(parsed) = serde_json::from_str::<Value>(&body) else {
         return jsonrpc_http_error(StatusCode::BAD_REQUEST, -32700, "Parse error", false);
     };
 
-    match st.dispatcher.dispatch_jsonrpc(&ctx, parsed).await {
+    match st
+        .dispatcher
+        .dispatch_jsonrpc_with_principal(&ctx, &principal, parsed)
+        .await
+    {
         Some(reply) => (StatusCode::OK, Json(reply)).into_response(),
         None => StatusCode::ACCEPTED.into_response(),
     }
@@ -1741,6 +1937,24 @@ pub async fn start_mcp_http_server(
     version: &str,
     shutdown: CancellationToken,
 ) -> PortResult<(McpHttpEndpointConfig, tokio::task::JoinHandle<()>)> {
+    let (endpoint, _registry, task) =
+        start_mcp_http_server_with_registry(service, machine_id, version, true, shutdown).await?;
+    Ok((endpoint, task))
+}
+
+/// Starts the local MCP HTTP server with an explicit [`McpHttpTokenRegistry`] handle for minting
+/// per-session/per-turn scoped tokens.
+pub async fn start_mcp_http_server_with_registry(
+    service: Arc<dyn ApplicationService>,
+    machine_id: &str,
+    version: &str,
+    allow_legacy_shared_token: bool,
+    shutdown: CancellationToken,
+) -> PortResult<(
+    McpHttpEndpointConfig,
+    Arc<McpHttpTokenRegistry>,
+    tokio::task::JoinHandle<()>,
+)> {
     #[cfg(target_os = "linux")]
     if std::fs::File::open("/proc/net/tcp").is_err() {
         return Err(PortError::new(
@@ -1759,6 +1973,7 @@ pub async fn start_mcp_http_server(
     lody_telemetry::tracing::info!(
         machine_id = machine_id,
         port = local_addr.port(),
+        allow_legacy_shared_token,
         "started local MCP HTTP server"
     );
     let token = service.ids().next_secret_hex();
@@ -1768,9 +1983,12 @@ pub async fn start_mcp_http_server(
     };
     service.set_mcp_http_endpoint(endpoint.clone());
 
+    let token_registry = Arc::new(McpHttpTokenRegistry::new());
     let state = Arc::new(McpHttpServerState {
         dispatcher: Arc::new(McpDispatcher::new(service, version)),
-        token,
+        server_machine_id: machine_id.to_string(),
+        legacy_token: allow_legacy_shared_token.then_some(token),
+        token_registry: Arc::clone(&token_registry),
     });
 
     let app = Router::new()
@@ -1789,5 +2007,225 @@ pub async fn start_mcp_http_server(
         );
     });
 
-    Ok((endpoint, task))
+    Ok((endpoint, token_registry, task))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lody_app::{ClockPort, SequentialIdGenerator, VirtualClock};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    struct RecordingMcpAppService {
+        ids: Arc<SequentialIdGenerator>,
+        clock: Arc<VirtualClock>,
+        recorded_calls: Mutex<Vec<(VerifiedPrincipal, String)>>,
+    }
+
+    impl RecordingMcpAppService {
+        fn new() -> Self {
+            Self {
+                ids: Arc::new(SequentialIdGenerator::new(1)),
+                clock: Arc::new(VirtualClock::new(1_760_000_000_000)),
+                recorded_calls: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl ApplicationService for RecordingMcpAppService {
+        fn execute(&self, caller: &VerifiedPrincipal, cmd: AppCommand) -> PortResult<AppResponse> {
+            self.recorded_calls
+                .lock()
+                .push((caller.clone(), format!("{cmd:?}")));
+            match cmd {
+                AppCommand::ReportPreviewCandidate { candidate, .. } => {
+                    Ok(AppResponse::PreviewCandidateReported(candidate))
+                }
+                _ => Ok(AppResponse::QueuedInputWithdrawn {
+                    session_id: SessionId("s".to_string()),
+                    turn_id: TurnId("t".to_string()),
+                    withdrawn: true,
+                }),
+            }
+        }
+
+        fn query(&self, caller: &VerifiedPrincipal, query: AppQuery) -> PortResult<AppResponse> {
+            self.recorded_calls
+                .lock()
+                .push((caller.clone(), format!("{query:?}")));
+            Ok(AppResponse::OperationsListed {
+                operations: Vec::new(),
+            })
+        }
+
+        fn clock(&self) -> Arc<dyn ClockPort> {
+            Arc::clone(&self.clock) as Arc<dyn ClockPort>
+        }
+
+        fn ids(&self) -> Arc<dyn IdGeneratorPort> {
+            Arc::clone(&self.ids) as Arc<dyn IdGeneratorPort>
+        }
+    }
+
+    async fn post_mcp_http(
+        addr: &str,
+        bearer: &str,
+        extra_headers: &[(&str, &str)],
+        body: &str,
+    ) -> (u16, String) {
+        let host_port = addr
+            .strip_prefix("http://")
+            .and_then(|s| s.strip_suffix("/mcp"))
+            .expect("http url");
+        let mut stream = tokio::net::TcpStream::connect(host_port)
+            .await
+            .expect("connect mcp http");
+        let mut req = format!(
+            "POST /mcp HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\nAuthorization: Bearer {bearer}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
+            body.len()
+        );
+        for (k, v) in extra_headers {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+        req.push_str("\r\n");
+        req.push_str(body);
+        stream.write_all(req.as_bytes()).await.expect("write req");
+        stream.flush().await.expect("flush req");
+        let mut resp_bytes = Vec::new();
+        stream
+            .read_to_end(&mut resp_bytes)
+            .await
+            .expect("read resp");
+        let resp_str = String::from_utf8_lossy(&resp_bytes).into_owned();
+        let (head, body_part) = resp_str.split_once("\r\n\r\n").unwrap_or((&resp_str, ""));
+        let status = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+        (status, body_part.to_string())
+    }
+
+    #[tokio::test]
+    async fn x02_scoped_tokens_derive_trusted_principal_and_block_header_spoofing() {
+        let svc = Arc::new(RecordingMcpAppService::new());
+        let shutdown = CancellationToken::new();
+        let (endpoint, registry, task) = start_mcp_http_server_with_registry(
+            Arc::clone(&svc) as Arc<dyn ApplicationService>,
+            "m-local",
+            "0.1.0",
+            true,
+            shutdown.clone(),
+        )
+        .await
+        .expect("start mcp http");
+
+        let token_a = registry.mint_scoped_token(
+            svc.ids().as_ref(),
+            McpHttpTokenScope {
+                workspace_id: WorkspaceId("ws-a".to_string()),
+                session_id: SessionId("sess-a".to_string()),
+                turn_id: Some(TurnId("turn-a1".to_string())),
+                principal: VerifiedPrincipal::AgentSession {
+                    workspace_id: WorkspaceId("ws-a".to_string()),
+                    session_id: SessionId("sess-a".to_string()),
+                    machine_id: MachineId("m-local".to_string()),
+                    account_id: None,
+                },
+                machine_id: "m-local".to_string(),
+                workdir: "/tmp/ws-a".to_string(),
+            },
+        );
+        let _token_b = registry.mint_scoped_token(
+            svc.ids().as_ref(),
+            McpHttpTokenScope {
+                workspace_id: WorkspaceId("ws-b".to_string()),
+                session_id: SessionId("sess-b".to_string()),
+                turn_id: Some(TurnId("turn-b1".to_string())),
+                principal: VerifiedPrincipal::AgentSession {
+                    workspace_id: WorkspaceId("ws-b".to_string()),
+                    session_id: SessionId("sess-b".to_string()),
+                    machine_id: MachineId("m-local".to_string()),
+                    account_id: None,
+                },
+                machine_id: "m-local".to_string(),
+                workdir: "/tmp/ws-b".to_string(),
+            },
+        );
+
+        let call_body = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "lody_operation",
+                "arguments": { "action": "list" }
+            }
+        })
+        .to_string();
+
+        // 1. Token A with NO context headers derives (ws-a, sess-a) directly from token registry.
+        let (status_ok, _) = post_mcp_http(&endpoint.url, &token_a, &[], &call_body).await;
+        assert_eq!(status_ok, 200);
+        {
+            let calls = svc.recorded_calls.lock();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(
+                calls[0].0,
+                VerifiedPrincipal::AgentSession {
+                    workspace_id: WorkspaceId("ws-a".to_string()),
+                    session_id: SessionId("sess-a".to_string()),
+                    machine_id: MachineId("m-local".to_string()),
+                    account_id: None,
+                }
+            );
+        }
+
+        // 2. Token A with spoofed session/workspace headers is rejected with 403 Forbidden.
+        let (status_spoof_sid, _) = post_mcp_http(
+            &endpoint.url,
+            &token_a,
+            &[
+                (MCP_HTTP_SESSION_ID_HEADER, "sess-b"),
+                (MCP_HTTP_WORKSPACE_ID_HEADER, "ws-a"),
+                (MCP_HTTP_MACHINE_ID_HEADER, "m-local"),
+            ],
+            &call_body,
+        )
+        .await;
+        assert_eq!(status_spoof_sid, 403);
+
+        let (status_spoof_ws, _) = post_mcp_http(
+            &endpoint.url,
+            &token_a,
+            &[
+                (MCP_HTTP_SESSION_ID_HEADER, "sess-a"),
+                (MCP_HTTP_WORKSPACE_ID_HEADER, "ws-b"),
+                (MCP_HTTP_MACHINE_ID_HEADER, "m-local"),
+            ],
+            &call_body,
+        )
+        .await;
+        assert_eq!(status_spoof_ws, 403);
+
+        // 3. Legacy shared token cannot impersonate a session that has minted scoped tokens.
+        let legacy_headers = encode_mcp_context_headers(&McpRequestContext {
+            session_id: SessionId("sess-a".to_string()),
+            workspace_id: WorkspaceId("ws-a".to_string()),
+            machine_id: "m-local".to_string(),
+            workdir: "/tmp/ws-a".to_string(),
+        });
+        let legacy_hdr_refs: Vec<(&str, &str)> = legacy_headers
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let (status_legacy_blocked, _) =
+            post_mcp_http(&endpoint.url, &endpoint.token, &legacy_hdr_refs, &call_body).await;
+        assert_eq!(status_legacy_blocked, 403);
+        assert_eq!(svc.recorded_calls.lock().len(), 1);
+
+        shutdown.cancel();
+        task.await.expect("mcp task join");
+    }
 }

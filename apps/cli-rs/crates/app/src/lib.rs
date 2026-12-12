@@ -271,25 +271,29 @@ impl AppCommand {
         }
     }
 
+    /// Returns `true` unless the command is explicitly allowlisted for non-local-host principals.
+    ///
+    /// Fail-closed: any newly added `AppCommand` variant defaults to requiring `LocalHost`
+    /// authority until intentionally admitted here.
     pub fn requires_local_host_authority(&self) -> bool {
-        matches!(
+        !matches!(
             self,
-            Self::ConfigureBackendProfile { .. }
-                | Self::ClearBackendProfile
-                | Self::RestoreMachineId { .. }
-                | Self::AttachWorkspace { .. }
-                | Self::DetachWorkspace { .. }
-                | Self::RegisterProject { .. }
-                | Self::DeleteProject { .. }
-                | Self::CreateLocalDirectory { .. }
-                | Self::CheckoutProjectBranch { .. }
-                | Self::TickWorkspaceSchedulers { .. }
-                | Self::TerminalOpen { .. }
-                | Self::TerminalAttach { .. }
-                | Self::TerminalInput { .. }
-                | Self::TerminalResize { .. }
-                | Self::TerminalClose { .. }
-                | Self::TerminalCloseSession { .. }
+            Self::CreateSession { .. }
+                | Self::SendChat { .. }
+                | Self::SteerTurn { .. }
+                | Self::CancelSession { .. }
+                | Self::ReplyPermission { .. }
+                | Self::DelegateChildSession { .. }
+                | Self::ArchiveSession { .. }
+                | Self::ProposeSchedule { .. }
+                | Self::ProposeScheduleEdit { .. }
+                | Self::PauseSchedule { .. }
+                | Self::AutomationRegister { .. }
+                | Self::AutomationRun { .. }
+                | Self::AutomationConfigure { .. }
+                | Self::AutomationCancel { .. }
+                | Self::WithdrawQueuedInput { .. }
+                | Self::ReportPreviewCandidate { .. }
         )
     }
 
