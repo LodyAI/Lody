@@ -90,6 +90,7 @@ pub struct LoroEngineHub {
     roost_writer_seed_b64: String,
     created_rooms: RwLock<BTreeSet<(String, RoomKind, String)>>,
     workspace_e2ee: RwLock<BTreeMap<WorkspaceId, WorkspaceE2eeState>>,
+    pub(crate) agents: Mutex<BTreeMap<WorkspaceId, crate::agent_store::AgentStore>>,
     session_doc_locks: SessionDocLockMap,
 }
 
@@ -138,6 +139,7 @@ impl LoroEngineHub {
             roost_writer_seed_b64,
             created_rooms: RwLock::new(BTreeSet::new()),
             workspace_e2ee: RwLock::new(BTreeMap::new()),
+            agents: Mutex::new(BTreeMap::new()),
             session_doc_locks: Mutex::new(BTreeMap::new()),
         }))
     }
@@ -157,6 +159,7 @@ impl LoroEngineHub {
             roost_writer_seed_b64,
             created_rooms: RwLock::new(BTreeSet::new()),
             workspace_e2ee: RwLock::new(BTreeMap::new()),
+            agents: Mutex::new(BTreeMap::new()),
             session_doc_locks: Mutex::new(BTreeMap::new()),
         })
     }

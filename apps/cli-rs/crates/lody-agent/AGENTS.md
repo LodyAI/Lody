@@ -20,6 +20,8 @@ authentication flows, and launch resolution for Rust Lody.
 
 ## Launch and quirks invariants
 
+- Emit a single prompt for each ACP permission request. Include the supplied
+  options in that event so a second publication cannot race the user's reply.
 - All builtin and registry launch metadata must come from the shared JSON
   single source of truth (`packages/shared/src/acp/builtin-acp-launch.json` and
   `packages/shared/src/acp/registry-generated.json`), never duplicated in ad-hoc

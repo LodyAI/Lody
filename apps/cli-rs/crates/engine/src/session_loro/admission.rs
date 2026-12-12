@@ -91,6 +91,33 @@ impl<'a> Admission<'a> {
             || self.meta["lastCanceledTurn"].as_str() == Some(id)
     }
 
+    pub(super) fn may_dispatch_projected(
+        &self,
+        id: &str,
+        status: Option<&str>,
+        read: Option<bool>,
+    ) -> bool {
+        if self.retired(id) {
+            return false;
+        }
+        match status {
+            Some("pending" | "seen") => true,
+            Some("prepared") => self.activation == Some(id),
+            Some("pending_apply") => {
+                self.meta["steerTurnStatuses"][id].as_str() == Some("pending")
+                    || self.is_unhandled_latest(id)
+            }
+            None => {
+                read == Some(false)
+                    || self.is_unhandled_latest(id)
+                    || self.meta["processingUserMsgId"].as_str() == Some(id)
+            }
+            // Explicit processing rows belong to startup recovery. Replaying their
+            // payload here would send the original command a second time.
+            _ => false,
+        }
+    }
+
     fn ready_status<'b>(&self, entry: &'b Value, id: &str) -> Option<&'b str> {
         if entry["role"].as_str() != Some("user")
             || self.retired(id)
@@ -98,25 +125,10 @@ impl<'a> Admission<'a> {
         {
             return None;
         }
-        match entry["status"].as_str() {
-            Some(status @ ("pending" | "seen")) => Some(status),
-            Some("prepared") if self.activation == Some(id) => Some("prepared"),
-            Some("pending_apply")
-                if self.meta["steerTurnStatuses"][id].as_str() == Some("pending")
-                    || self.is_unhandled_latest(id) =>
-            {
-                Some("pending_apply")
-            }
-            None if entry["read"].as_bool() == Some(false)
-                || self.is_unhandled_latest(id)
-                || self.meta["processingUserMsgId"].as_str() == Some(id) =>
-            {
-                Some("pending")
-            }
-            // Explicit processing rows belong to startup recovery. Replaying their
-            // payload here would send the original command a second time.
-            _ => None,
-        }
+        let status = entry["status"].as_str();
+        let read = entry["read"].as_bool();
+        self.may_dispatch_projected(id, status, read)
+            .then_some(status.unwrap_or("pending"))
     }
 }
 
@@ -238,6 +250,13 @@ pub(crate) fn read_pending_loro_session_turns(
 ) -> PortResult<Vec<LoroPendingUserTurn>> {
     let meta =
         Value::Object(read_session_meta_fields(hub, workspace_id, session_id)?.unwrap_or_default());
+    if meta["historyBackend"].as_str() != Some("roost") {
+        let gate = Admission::new(&meta, &workspace_id.0);
+        let room = super::RoomKey::doc(format!("session-{session_id}"));
+        if !super::needs_full_read(hub, workspace_id, &room, super::DrainList::History(&gate))? {
+            return Ok(Vec::new());
+        }
+    }
     let history = read_history(hub, workspace_id, session_id, &meta)?;
     Ok(dispatchable_history_inputs(
         &history,

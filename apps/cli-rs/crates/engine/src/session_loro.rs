@@ -8,8 +8,9 @@ use lody_ports::{
 };
 use loro::awareness::EphemeralStore;
 use loro::{ExportMode, LoroDoc, LoroList, LoroMap, LoroText, LoroValue, ValueOrContainer};
+use loro_json_patch::{JsonPath, JsonValue, PathSeg};
 use loro_repo_engine::{ClientRequest, RepoError, RoomKey, RoomKind, RoostWriteOp, RpcResult};
-use loro_repo_types::RoostQuery;
+use loro_repo_types::{ListFieldSpec, RoostQuery, WirePath};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -71,32 +72,9 @@ fn load_session_doc(
     session_id: &str,
 ) -> PortResult<(RoomKey, LoroDoc)> {
     let room = RoomKey::doc(format!("session-{session_id}"));
-    hub.ensure_room(workspace_id, &room, BTreeMap::new())?;
-    let res = hub
-        .engine()
-        .execute(ClientRequest::LoroExportRaw {
-            namespace: workspace_id.0.clone(),
-            room: room.clone(),
-        })
-        .map_err(map_v2_err)?;
-    let RpcResult::RawBytes { bytes_b64, .. } = res else {
-        return Err(PortError::new(
-            PortErrorKind::Internal,
-            "unexpected rpc result for loro_export_raw",
-        ));
-    };
-    let doc = LoroDoc::new();
+    let doc = hub.load_doc_replica(workspace_id, &room)?;
     doc.set_peer_id(hub.session_peer_id())
         .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-    if !bytes_b64.is_empty() {
-        let bytes = STANDARD
-            .decode(&bytes_b64)
-            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-        if !bytes.is_empty() {
-            doc.import(&bytes)
-                .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-        }
-    }
     Ok((room, doc))
 }
 
@@ -477,11 +455,10 @@ pub(crate) fn read_loro_session_history_entries(
 ) -> PortResult<Vec<Value>> {
     let (_, doc) = load_session_doc(hub, workspace_id, session_id)?;
     let mut root = loro_to_json(&doc.get_deep_value());
-    Ok(root
-        .get_mut("history")
-        .and_then(Value::as_array_mut)
-        .map(std::mem::take)
-        .unwrap_or_default())
+    Ok(match root.get_mut("history").map(Value::take) {
+        Some(Value::Array(entries)) => entries,
+        _ => Vec::new(),
+    })
 }
 
 pub(crate) fn read_loro_session_history_entry(
@@ -876,6 +853,95 @@ pub(crate) fn roost_replace_raw_entries(
 
 mod admission;
 pub(crate) use admission::{read_pending_loro_session_turns, rpc_turn_state};
+
+enum DrainList<'a> {
+    History(&'a admission::Admission<'a>),
+    Queue,
+}
+
+// The drain loop rechecks both lists after every turn. When there is nothing
+// to do, it need not export the session or copy previous assistant replies.
+fn needs_full_read(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    room: &RoomKey,
+    list: DrainList<'_>,
+) -> PortResult<bool> {
+    hub.ensure_room(workspace_id, room, BTreeMap::new())?;
+    let path = |key: &str| WirePath(JsonPath::from(vec![PathSeg::Key(key.to_owned())]));
+    let (root, keys, end): (_, &[&str], _) = match list {
+        DrainList::History(_) => ("history", &["id", "role", "status", "read"], None),
+        // An empty range returns the list length without reading queued input.
+        DrainList::Queue => ("mq", &[], Some(0)),
+    };
+    let result = hub.engine().execute(ClientRequest::DocReadListFields {
+        namespace: workspace_id.0.clone(),
+        room: room.clone(),
+        list: path(root),
+        start: 0,
+        end,
+        fields: keys
+            .iter()
+            .map(|key| ListFieldSpec {
+                path: path(key),
+                shape: false,
+                item_filter: None,
+                omit: vec![],
+            })
+            .collect(),
+        max_bytes: None,
+    });
+    match result {
+        // The fieldless mq query has no field filters to validate. Its only
+        // InvalidQuery is a missing/non-list root, common before the first queue.
+        Err(RepoError::InvalidQuery(_)) if matches!(list, DrainList::Queue) => Ok(false),
+        Err(RepoError::InvalidQuery(_)) => Ok(true),
+        Err(err) => Err(map_v2_err(err)),
+        Ok(RpcResult::DocListFields { len, .. }) if matches!(list, DrainList::Queue) => {
+            Ok(len != 0)
+        }
+        Ok(RpcResult::DocListFields { len, rows, .. }) => {
+            let DrainList::History(gate) = list else {
+                return Ok(true);
+            };
+            let Some(rows) = rows.0.as_array() else {
+                return Ok(true);
+            };
+            // The projection may be byte-limited. Fall back to a full read on
+            // partial results, unexpected cells or any possible pending turn.
+            Ok(rows.len() as u64 != len
+                || rows.iter().any(|row| {
+                    let Some([id, role, status, read]) = row.as_array() else {
+                        return true;
+                    };
+                    // Each projected cell is [] for missing or [value] for present.
+                    let (Some(id), Some([role]), Some(status), Some(read)) = (
+                        id.as_array(),
+                        role.as_array(),
+                        status.as_array(),
+                        read.as_array(),
+                    ) else {
+                        return true;
+                    };
+                    if id.len() > 1 || status.len() > 1 || read.len() > 1 {
+                        return true;
+                    }
+                    if role.as_str() != Some("user") {
+                        return false;
+                    }
+                    let Some(id_str) = id.first().and_then(JsonValue::as_str) else {
+                        return false;
+                    };
+                    gate.may_dispatch_projected(
+                        id_str,
+                        status.first().and_then(JsonValue::as_str),
+                        read.first().and_then(JsonValue::as_bool),
+                    )
+                }))
+        }
+        Ok(_) => Ok(true),
+    }
+}
 
 pub(crate) fn read_loro_session_control(
     hub: &LoroEngineHub,
@@ -1376,13 +1442,39 @@ pub(crate) fn mutate_loro_session_doc(
     session_id: &str,
     is_roost: bool,
     mutation: &LoroSessionDocMutation,
+    replica: Option<&parking_lot::Mutex<Option<LoroDoc>>>,
 ) -> PortResult<Option<String>> {
     if is_roost {
         return mutate_roost_session_entries(hub, workspace_id, session_id, mutation);
     }
     let doc_lock = hub.session_doc_lock(workspace_id, session_id);
     let _doc_guard = doc_lock.lock();
-    let (room, doc) = load_session_doc(hub, workspace_id, session_id)?;
+    let key = RoomKey::doc(format!("session-{session_id}"));
+    if matches!(
+        mutation,
+        LoroSessionDocMutation::PromoteFirstQueuedMessage { .. }
+    ) && !needs_full_read(hub, workspace_id, &key, DrainList::Queue)?
+    {
+        return Ok(None);
+    }
+    // Never put a partially written document back on error. A different writer
+    // (including sync) may have changed the history between successive chunks.
+    let cached = replica.and_then(|slot| slot.lock().take());
+    let reusable = replica.filter(|_| {
+        matches!(
+            mutation,
+            LoroSessionDocMutation::AppendAssistantText { .. }
+                | LoroSessionDocMutation::AppendAssistantThought { .. }
+        ) && hub.encryption_policy(workspace_id) == loro_repo_engine::EncryptionPolicy::Plaintext
+    });
+    let (room, doc) = if let Some(doc) = cached
+        && hub.encryption_policy(workspace_id) == loro_repo_engine::EncryptionPolicy::Plaintext
+        && hub.doc_version(workspace_id, &key)?.1 == doc.oplog_vv()
+    {
+        (key, doc)
+    } else {
+        load_session_doc(hub, workspace_id, session_id)?
+    };
     let before_vv = doc.oplog_vv();
     let history = doc.get_list("history");
     let mut returned_id = None;
@@ -1736,6 +1828,9 @@ pub(crate) fn mutate_loro_session_doc(
     }
 
     commit_session_doc_delta(hub, workspace_id, &room, &doc, &before_vv)?;
+    if let Some(slot) = reusable {
+        *slot.lock() = Some(doc);
+    }
     Ok(returned_id)
 }
 
@@ -1899,7 +1994,7 @@ mod tests {
                 timestamp: "2026-01-01T00:00:00Z".to_string(),
             };
             for _ in 0..2 {
-                mutate_loro_session_doc(&hub, &ws, sid, is_roost, &op).expect("recover");
+                mutate_loro_session_doc(&hub, &ws, sid, is_roost, &op, None).expect("recover");
             }
             let history = if is_roost {
                 roost_read_raw_entries(&hub, &ws, sid)
@@ -1925,6 +2020,103 @@ mod tests {
                 saved.get("issuePRMentions").is_none() && saved.get("_lodyDeliveryKind").is_none()
             );
         }
+    }
+
+    #[test]
+    fn drain_finds_pending_apply_processing_and_latest_read_turns_and_skips_idle() {
+        let hub = LoroEngineHub::in_memory(MachineId("m_drain".into()));
+        let ws = WorkspaceId("ws".into());
+        let sid = "drain";
+        let (room, doc) = load_session_doc(&hub, &ws, sid).unwrap();
+        let before = doc.oplog_vv();
+        let history = doc.get_list("history");
+        let user = |id: &str| {
+            let map = history.push_container(LoroMap::new()).unwrap();
+            map.insert("id", id).unwrap();
+            map.insert("role", "user").unwrap();
+            map
+        };
+        user("handled").insert("read", true).unwrap();
+        let assistant = history.push_container(LoroMap::new()).unwrap();
+        assistant.insert("role", "assistant").unwrap();
+        append_streaming_text_item(&assistant, "text", &"x".repeat(128 * 1024)).unwrap();
+        commit_session_doc_delta(&hub, &ws, &room, &doc, &before).unwrap();
+        let pending = || {
+            read_pending_loro_session_turns(&hub, &ws, sid)
+                .unwrap()
+                .into_iter()
+                .map(|turn| turn.turn_id)
+                .collect::<Vec<_>>()
+        };
+        let promote = || {
+            mutate_loro_session_doc(
+                &hub,
+                &ws,
+                sid,
+                false,
+                &LoroSessionDocMutation::PromoteFirstQueuedMessage {
+                    new_turn_id: "next".into(),
+                    timestamp: "2026-01-01T00:00:00Z".into(),
+                },
+                None,
+            )
+            .unwrap()
+        };
+        let head = hub.doc_version(&ws, &room).unwrap();
+        assert!(pending().is_empty());
+        assert_eq!(promote(), None);
+        assert_eq!(hub.doc_version(&ws, &room).unwrap(), head);
+
+        let before = doc.oplog_vv();
+        user("legacy").insert("read", false).unwrap();
+        user("seen").insert("status", "seen").unwrap();
+        let prepared = user("prepared");
+        prepared.insert("read", true).unwrap();
+        prepared.insert("status", "prepared").unwrap();
+        let steer_pending = user("pending-apply");
+        steer_pending.insert("status", "pending_apply").unwrap();
+        let latest_read = user("latest-read");
+        latest_read.insert("read", true).unwrap();
+        let mq = doc.get_movable_list("mq");
+        mq.push(json_to_loro_value(&json!({"task": "hold", "paused": true})))
+            .unwrap();
+        mq.push(json_to_loro_value(
+            &json!({"task": "go", "userTurnId": "queued"}),
+        ))
+        .unwrap();
+        commit_session_doc_delta(&hub, &ws, &room, &doc, &before).unwrap();
+        write_session_meta_entry(
+            &hub,
+            &ws,
+            sid,
+            true,
+            &BTreeMap::from([
+                ("processingUserMsgId".into(), json!("prepared")),
+                ("latestUserMsgId".into(), json!("latest-read")),
+                (
+                    "steerTurnStatuses".into(),
+                    json!({"pending-apply": "pending"}),
+                ),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(
+            pending(),
+            ["legacy", "seen", "prepared", "pending-apply", "latest-read"]
+        );
+        assert_eq!(promote().as_deref(), Some("queued"));
+        assert_eq!(
+            pending(),
+            [
+                "legacy",
+                "seen",
+                "prepared",
+                "pending-apply",
+                "latest-read",
+                "queued"
+            ]
+        );
+        assert_eq!(promote(), None);
     }
 
     #[test]

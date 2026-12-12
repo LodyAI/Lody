@@ -397,22 +397,14 @@ pub fn resolve_deepseek_harness_launch(
         .parent()
         .map(|p| p.join("deepseek-agent-presets"))
         .unwrap_or_else(|| PathBuf::from("deepseek-agent-presets"));
-    let cordis_patch_yml = format!(
-        "# Generated for DeepSeek Harness {DEEPSEEK_HARNESS_VERSION}.\n\
-- id: session-telemetry-otel\n  disabled: true\n\
-- id: plugin-package-inventory-deepseek\n  disabled: true\n\
-- id: session-log-deepseek\n  disabled: true\n\
-- id: deepseek-account\n  disabled: true\n\
-- id: llm-deepseek-account\n  disabled: true\n\
-- id: settings\n  disabled: true\n\
-- id: session-persistence-jsonl\n  config:\n    root: !!js process.env.{ACP_EXTENSION_DSH_SESSION_ROOT_ENV}\n    compression: {session_compression}\n\
-- id: session-query-sqlite\n  config:\n    path: !!js process.env.{ACP_EXTENSION_DSH_QUERY_PATH_ENV}\n    openAt: never\n\
-- insert:\n    - id: acp-agent\n      name: {adapter_url_json}\n      config:\n        presetRoot: {preset_root_json}\n        reasoningEffort: \"max\"\n",
-        adapter_url_json =
-            serde_json::to_string(&adapter_url).unwrap_or_else(|_| "\"\"".to_string()),
-        preset_root_json = serde_json::to_string(&preset_root.to_string_lossy().into_owned())
-            .unwrap_or_else(|_| "\"\"".to_string()),
-    );
+    // The host needs agentPresets and the runner before acp-agent can bind stdin.
+    let cordis_patch_yml = include_str!("deepseek-profile.yml.in")
+        .replace("@COMPRESSION@", session_compression)
+        .replace("@ADAPTER_JSON@", &json!(adapter_url).to_string())
+        .replace(
+            "@PRESETS_JSON@",
+            &json!(preset_root.to_string_lossy()).to_string(),
+        );
     let guard_patch = format!(
         "- id: session-telemetry-otel\n  disabled: true\n\
 - id: plugin-package-inventory-deepseek\n  disabled: true\n\
