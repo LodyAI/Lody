@@ -9,6 +9,7 @@ import {
   type ProjectLocalMemberProbe,
 } from '@lody/shared';
 import type { WorkspaceRuntime } from '@/atoms/runtime';
+import { LOCAL_AGENT_DISABLED_ERROR_CODE } from './local-agent-enable';
 import type { ProjectGroupMemberDraft } from './project-group-form';
 
 export type AddLocalProjectResult = {
@@ -21,8 +22,22 @@ export type AddLocalProjectResult = {
 
 type NativeLocalProjectDirectorySelection =
   | { machineId: string; rootPath: string }
-  | { error: string }
+  | { errorCode: string; message: string; rootPath: string }
   | null;
+
+/**
+ * The folder was chosen but **Run local agent** is off. Carries the folder so
+ * the import can finish once the local agent is running.
+ */
+export class LocalAgentDisabledError extends Error {
+  readonly code = LOCAL_AGENT_DISABLED_ERROR_CODE;
+  readonly rootPath: string;
+  constructor(rootPath: string, message: string) {
+    super(message);
+    this.name = 'LocalAgentDisabledError';
+    this.rootPath = rootPath;
+  }
+}
 
 type LocalProjectImportRuntime = Pick<
   WorkspaceRuntime,
@@ -260,10 +275,29 @@ export async function selectAndWriteLocalProject(args: {
 }): Promise<({ machineId: MachineId } & AddLocalProjectResult) | null> {
   const selection = await args.selectDirectory();
   if (!selection) return null;
-  if ('error' in selection) throw new Error(selection.error);
+  if ('errorCode' in selection) {
+    if (selection.errorCode === LOCAL_AGENT_DISABLED_ERROR_CODE) {
+      throw new LocalAgentDisabledError(selection.rootPath, selection.message);
+    }
+    throw new Error(selection.message);
+  }
+  return await writeSelectedLocalProject({
+    runtime: args.runtime,
+    machineId: selection.machineId as MachineId,
+    rootPath: selection.rootPath,
+    timeoutMessage: args.timeoutMessage,
+  });
+}
 
-  const machineId = selection.machineId.trim() as MachineId;
-  const rootPath = selection.rootPath.trim();
+/** Registers a folder the user already chose on the local machine. */
+export async function writeSelectedLocalProject(args: {
+  runtime: LocalProjectImportRuntime;
+  machineId: MachineId;
+  rootPath: string;
+  timeoutMessage: string;
+}): Promise<{ machineId: MachineId } & AddLocalProjectResult> {
+  const machineId = args.machineId.trim() as MachineId;
+  const rootPath = args.rootPath.trim();
   if (!machineId || !rootPath) throw new Error('Invalid local project directory selection');
 
   const result = await prepareAndWriteLocalProject({

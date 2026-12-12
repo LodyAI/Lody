@@ -1429,6 +1429,8 @@ export type LocalProjectControlErrorCode =
   | 'workspace_required'
   | 'workspace_not_found'
   | 'daemon_unavailable'
+  /** Desktop only: **Run local agent** is off, so there is no local machine to address. */
+  | 'local_agent_disabled'
   | 'access_denied'
   | 'local_project_not_found'
   | 'path_invalid'

@@ -51,12 +51,14 @@ import {
   splitBreadcrumbs,
   splitPathForTailPriority,
   useRemoteDirectoryPicker,
+  type RemoteDirectoryBrowseErrorView,
   type RemoteDirectoryBrowseStatus,
   type RemoteDirectoryOps,
   type RemoteDirectoryPickerArgs,
   type RemoteDirectoryPickerMachine,
 } from './use-remote-directory-picker';
 import { formatLocalProjectMachineSubtitle } from './local-project-machine-options';
+import { LocalAgentDisabledActions } from './local-agent-disabled-actions';
 import { MobileAddLocalProjectFlow } from './mobile-add-local-project-flow';
 import {
   RemoteDirectoryNewFolderAction,
@@ -200,6 +202,7 @@ const styles = stylex.create({
   machineOnline: { fontSize: text.footnoteSize, color: colors.success },
   machineOffline: { fontSize: text.footnoteSize, color: colors.secondaryLabel },
   ownerOnly: { fontSize: text.captionSize, color: colors.secondaryLabel },
+  machineAgentActions: { paddingInline: space[3], paddingBlock: space[1.5] },
 
   /** A message is a tint and a mark, never a bordered box. */
   message: {
@@ -451,6 +454,7 @@ export function RemoteDirectoryPicker(props: RemoteDirectoryPickerArgs) {
           machinesLoading={c.machinesLoading}
           blockedMachine={c.blockedMachine}
           onSelect={c.selectMachine}
+          onSelectWhenOnline={c.selectMachineWhenOnline}
         />
       ) : (
         <BrowseStep
@@ -495,11 +499,13 @@ function MachineStep({
   machinesLoading,
   blockedMachine,
   onSelect,
+  onSelectWhenOnline,
 }: {
   machines: RemoteDirectoryPickerMachine[];
   machinesLoading: boolean;
   blockedMachine: RemoteDirectoryPickerMachine | null;
   onSelect: (machineId: RemoteDirectoryPickerMachine['id']) => void;
+  onSelectWhenOnline: (machineId: RemoteDirectoryPickerMachine['id']) => void;
 }) {
   const { t } = useTranslation();
   if (machinesLoading) {
@@ -556,7 +562,9 @@ function MachineStep({
                   >
                     {machine.online
                       ? t('localProjects.add.online', 'Online')
-                      : t('localProjects.add.offline', 'Offline')}
+                      : machine.localAgentOff
+                        ? t('localAgent.disabled.title', 'Local agent is off')
+                        : t('localProjects.add.offline', 'Offline')}
                   </span>
                   {!canAddProjects ? (
                     <span {...stylex.props(styles.ownerOnly)}>
@@ -577,6 +585,11 @@ function MachineStep({
                   <Lock {...stylex.props(styles.icon16, styles.hint)} aria-hidden />
                 )}
               </button>
+              {machine.localAgentOff ? (
+                <div {...stylex.props(styles.machineAgentActions)}>
+                  <LocalAgentDisabledActions onReady={() => onSelectWhenOnline(machine.id)} />
+                </div>
+              ) : null}
             </li>
           );
         })}
@@ -646,7 +659,7 @@ function BrowseStep({
   visibleEntries: readonly LocalProjectBrowseDirectoryEntry[];
   onEntryQueryChange: (query: string) => void;
   status: RemoteDirectoryBrowseStatus;
-  errorView: { icon: LucideIcon; title: string; description: string } | null;
+  errorView: RemoteDirectoryBrowseErrorView | null;
   loadingMore: boolean;
   editingPath: boolean;
   pathDraft: string;
@@ -818,10 +831,14 @@ function BrowseStep({
             title={errorView.title}
             description={errorView.description}
             action={
-              <Button type="button" variant="secondary" size="small" onClick={onRetry}>
-                <RefreshCw {...stylex.props(styles.icon14)} />
-                {t('common.retry', 'Retry')}
-              </Button>
+              errorView.localAgentDisabled ? (
+                <LocalAgentDisabledActions onReady={onRetry} />
+              ) : (
+                <Button type="button" variant="secondary" size="small" onClick={onRetry}>
+                  <RefreshCw {...stylex.props(styles.icon14)} />
+                  {t('common.retry', 'Retry')}
+                </Button>
+              )
             }
           />
         ) : current ? (

@@ -51,6 +51,11 @@ export class CliIpc extends ProductWindowIpcService {
   }
 
   @IpcMethod()
+  async getDisabledLocalMachineId() {
+    return getIpcServiceDeps().cliService.getDisabledLocalMachineId()
+  }
+
+  @IpcMethod()
   async setAutoStartEnabled(enabledRaw: boolean) {
     const { event } = getIpcContext()
     const { cliService, loroDataPlaneRelay, appServerRuntime } = getIpcServiceDeps()
