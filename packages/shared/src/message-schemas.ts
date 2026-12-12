@@ -1676,6 +1676,7 @@ export const MachineAcpBinaryStatusRequestSchema = z
     machineId: MachineIdSchema,
     workspaceId: WorkspaceIdSchema,
     agentType: SharedTrimmedNonEmptyStringSchema,
+    includeRuntimeUpdate: z.literal(true).optional(),
   })
   .strict();
 
@@ -1697,6 +1698,21 @@ export const MachineAcpBinaryStatusResponseSchema = z
     platformArch: SharedOptionalStringSchema,
     installPath: SharedOptionalStringSchema,
     version: SharedOptionalStringSchema,
+    runtimeUpdate: z
+      .object({
+        targetVersion: SharedTrimmedNonEmptyStringSchema,
+        phase: z.enum([
+          'available',
+          'downloading',
+          'verifying',
+          'extracting',
+          'publishing',
+          'failed',
+        ]),
+        percent: z.number().min(0).max(100).optional(),
+      })
+      .strict()
+      .optional(),
     current: SharedOptionalStringSchema,
     required: SharedOptionalStringSchema,
     error: SharedOptionalStringSchema,

@@ -262,7 +262,12 @@ describe('AgentConfigDialog', () => {
     mode: AgentConfigDialogMode,
     machine: MachineViewMeta,
     onSubmit: ComponentProps<typeof AgentConfigDialog>['onSubmit'] = vi.fn(async () => undefined),
-    onCheckBinaryStatus = vi.fn(async () => ({ status: 'installed' as const })),
+    binary:
+      | ComponentProps<typeof AgentConfigDialog>['onCheckBinaryStatus']
+      | Pick<
+          ComponentProps<typeof AgentConfigDialog>,
+          'onCheckBinaryStatus' | 'onInstallBinary'
+        > = vi.fn(async () => ({ status: 'installed' as const })),
     onRefreshCapabilities: RefreshCapabilities = async (args) => ({
       type: 'machine/acp-capabilities-refresh_response' as const,
       machineId: args.machineId,
@@ -288,7 +293,7 @@ describe('AgentConfigDialog', () => {
               existingConfigs={existingConfigs}
               onSubmit={onSubmit}
               onRefreshCapabilities={onRefreshCapabilities}
-              onCheckBinaryStatus={onCheckBinaryStatus}
+              {...(typeof binary === 'function' ? { onCheckBinaryStatus: binary } : binary)}
               onManagedRuntimeSelected={onManagedRuntimeSelected}
               onScanPiExtensions={onScanPiExtensions}
             />
@@ -1748,6 +1753,176 @@ describe('AgentConfigDialog', () => {
       createButton?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
     });
     expect(onSubmit).not.toHaveBeenCalled();
+  });
+
+  const runtimeButton = (text: string) =>
+    Array.from(document.querySelectorAll('button')).find(
+      (button) => button.textContent?.trim() === text
+    );
+  const showRuntime = (
+    check: NonNullable<ComponentProps<typeof AgentConfigDialog>['onCheckBinaryStatus']>,
+    install: NonNullable<ComponentProps<typeof AgentConfigDialog>['onInstallBinary']>
+  ) =>
+    renderDialog(
+      { kind: 'edit', config: createBuiltinConfig() },
+      createMachine('Test', { managedRuntimeUpdates: 1 }),
+      undefined,
+      { onCheckBinaryStatus: check, onInstallBinary: install }
+    );
+
+  it('keeps the installed version while updating and retries a failed update from the same dialog', async () => {
+    const transfer = Promise.withResolvers<void>();
+    let phase: 'available' | 'failed' | 'done' = 'available';
+    await showRuntime(
+      async ({ includeRuntimeUpdate }) => ({
+        status: 'installed',
+        version: phase === 'done' ? '1.1' : '1.0',
+        runtimeUpdate:
+          includeRuntimeUpdate && phase !== 'done' ? { targetVersion: '1.1', phase } : undefined,
+      }),
+      async (args) => {
+        if (args.machineId !== machineId || args.agentType !== 'kimi')
+          throw new Error('wrong runtime');
+        if (phase === 'available') {
+          await transfer.promise;
+          phase = 'failed';
+          throw new Error('offline');
+        }
+        phase = 'done';
+      }
+    );
+    expect(document.body.textContent).toContain('Kimi Code 1.0 is installed');
+    await act(async () => runtimeButton('Update to 1.1')?.click());
+    expect(document.body.textContent).toContain('Kimi Code 1.1');
+    expect(document.body.textContent).toContain('Downloading…');
+    expect(runtimeButton('Update to 1.1')).toBeUndefined();
+    await act(async () => transfer.resolve());
+    expect(document.body.textContent).toContain('Kimi Code 1.0 is installed');
+    expect(document.body.textContent).toContain('download failed');
+    await act(async () => runtimeButton('Retry download')?.click());
+    expect(document.body.textContent).toContain('Kimi Code 1.1 is installed');
+    expect(document.body.textContent).not.toContain('Kimi Code 1.0');
+    expect(runtimeButton('Retry download')).toBeUndefined();
+  });
+
+  it('follows background progress while visible and reads the published version on return', async () => {
+    vi.useFakeTimers();
+    try {
+      const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false);
+      let percent = 41;
+      let published = false;
+      await showRuntime(
+        async () =>
+          published
+            ? { status: 'installed', version: '2.0' }
+            : {
+                status: 'installed',
+                version: '1.9',
+                runtimeUpdate: { targetVersion: '2.0', phase: 'downloading', percent },
+              },
+        async () => {
+          throw new Error('unexpected install');
+        }
+      );
+      expect(document.body.textContent).toContain('Kimi Code 1.9 is installed');
+      expect(document.body.textContent).toContain('Kimi Code 2.0');
+      expect(document.body.textContent).toContain('Downloading… 41%');
+      expect(runtimeButton('Update to 2.0')).toBeUndefined();
+      percent = 62;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1500);
+      });
+      expect(document.body.textContent).toContain('Downloading… 62%');
+      hidden.mockReturnValue(true);
+      document.dispatchEvent(new Event('visibilitychange'));
+      published = true;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1500);
+      });
+      expect(document.body.textContent).toContain('Downloading… 62%');
+      hidden.mockReturnValue(false);
+      await act(async () => {
+        document.dispatchEvent(new Event('visibilitychange'));
+      });
+      expect(document.body.textContent).toContain('Kimi Code 2.0 is installed');
+      expect(document.body.textContent).not.toContain('Downloading…');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('rechecks a failed status read before offering a first download and hides it for a custom path', async () => {
+    let unavailable = true;
+    await showRuntime(
+      async () => {
+        if (unavailable) throw new Error('status unavailable');
+        return {
+          status: 'not-installed',
+          version: '3.0',
+          runtimeUpdate: { targetVersion: '3.0', phase: 'available' },
+        };
+      },
+      async () => {}
+    );
+    expect(document.body.textContent).toContain('Could not check the agent download');
+    expect(runtimeButton('Retry download')).toBeUndefined();
+    unavailable = false;
+    await act(async () => runtimeButton('Retry')?.click());
+    expect(runtimeButton('Download 3.0')).toBeDefined();
+    expect(document.body.textContent).not.toContain('3.0 is installed');
+    const input = document.querySelector<HTMLInputElement>('#builtin-runtime-path');
+    if (!input) throw new Error('Expected a runtime path');
+    await act(async () => setNativeInputValue(input, '/fixture/kimi'));
+    expect(runtimeButton('Download 3.0')).toBeUndefined();
+  });
+
+  it('continues showing verification after the update request times out', async () => {
+    let verifying = false;
+    await showRuntime(
+      async () => ({
+        status: 'installed',
+        version: '1.0',
+        runtimeUpdate: { targetVersion: '1.1', phase: verifying ? 'verifying' : 'available' },
+      }),
+      async () => {
+        verifying = true;
+        throw new Error('RPC timed out');
+      }
+    );
+    await act(async () => runtimeButton('Update to 1.1')?.click());
+    expect(document.body.textContent).toContain('Kimi Code 1.0 is installed');
+    expect(document.body.textContent).toContain('Verifying download…');
+    expect(runtimeButton('Retry download')).toBeUndefined();
+  });
+
+  it('ignores late install failures after switching to a provider on a legacy machine', async () => {
+    const transfer = Promise.withResolvers<void>();
+    await showRuntime(
+      async () => ({
+        status: 'not-installed',
+        version: '1.1',
+        runtimeUpdate: { targetVersion: '1.1', phase: 'available' },
+      }),
+      () => transfer.promise
+    );
+    await act(async () => runtimeButton('Download 1.1')?.click());
+    expect(document.body.textContent).toContain('Downloading…');
+    await renderDialog(
+      {
+        kind: 'edit',
+        config: createBuiltinConfig({ id: claudeConfigId, name: 'Claude', agentType: 'claude' }),
+      },
+      createMachine('Legacy'),
+      undefined,
+      async (args) => {
+        if ('includeRuntimeUpdate' in args) throw new Error('unsupported request');
+        return { status: 'installed', version: '4.0' };
+      }
+    );
+    await act(async () => transfer.reject(new Error('offline')));
+    expect(document.body.textContent).toContain('Claude Code 4.0 is installed');
+    expect(document.body.textContent).not.toContain('download failed');
+    expect(document.body.textContent).not.toContain('Downloading…');
   });
 
   it('persists a managed builtin setup without waiting for its runtime download', async () => {

@@ -527,6 +527,7 @@ type RpcServerDeps = {
   ) => Promise<MachineAcpAuthenticateResponse>;
   getMachineAcpBinaryStatus?: (args: {
     agentType: string;
+    includeRuntimeUpdate?: true;
   }) => Promise<MachineAcpBinaryStatusResponse>;
   installMachineAcpBinary?: (args: {
     agentType: string;
@@ -1811,9 +1812,7 @@ export class LoroStreamsMachineRpcServer {
             });
             return;
           }
-          const response = await this.deps.getMachineAcpBinaryStatus({
-            agentType: request.params.agentType,
-          });
+          const response = await this.deps.getMachineAcpBinaryStatus(request.params);
           await appendResultResponse(request.replyTo, request.id, request.method, response);
           return;
         }

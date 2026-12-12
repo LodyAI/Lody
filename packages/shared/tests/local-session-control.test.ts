@@ -20,6 +20,39 @@ const {
 };
 
 describe('local session control node validators', () => {
+  it('keeps the launchable version and a separate update across desktop control guards', () => {
+    const scope = { machineId: 'machine-1', agentType: 'codex' };
+    const request = { type: 'machine/acp-binary-status', ...scope, workspaceId: 'workspace-1' };
+    const response = {
+      type: 'machine/acp-binary-status_response',
+      ...scope,
+      success: true,
+      status: 'installed',
+      version: '1.0',
+    };
+    const runtimeUpdate = { targetVersion: '1.1', phase: 'downloading', percent: 42 };
+    for (const check of [
+      isLocalSessionControlRequest,
+      isLocalSessionControlRequestCjs,
+      (value: unknown) => LocalSessionControlRequestSchema.safeParse(value).success,
+    ]) {
+      expect(check(request)).toBe(true);
+      expect(check({ ...request, includeRuntimeUpdate: true })).toBe(true);
+      expect(check({ ...request, includeRuntimeUpdate: '1.1' })).toBe(false);
+    }
+    for (const check of [
+      isLocalSessionControlResponse,
+      isLocalSessionControlResponseCjs,
+      (value: unknown) => LocalSessionControlResponseSchema.safeParse(value).success,
+    ]) {
+      expect(check(response)).toBe(true);
+      expect(check({ ...response, runtimeUpdate })).toBe(true);
+      for (const invalid of [{ percent: 102 }, { targetVersion: '' }, { phase: 'installed' }]) {
+        expect(check({ ...response, runtimeUpdate: { ...runtimeUpdate, ...invalid } })).toBe(false);
+      }
+    }
+  });
+
   it('lets desktop prepare and resolve local images across both IPC guards', () => {
     const scope = { machineId: 'machine-1', workspaceId: 'workspace-1', sessionId: 'session-1' };
     const image = {

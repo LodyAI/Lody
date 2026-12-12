@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   AgentConfigControlOperationSchema,
+  acceptSharedAgentConfig,
   applyAgentConfigDraft,
   projectMachineAgentRow,
   toOwnerAgentConfigView,
@@ -24,6 +25,32 @@ const config: AgentConfigMeta = {
 };
 
 describe('published Agent rows', () => {
+  it('identifies managed runtimes without publishing the executable or trusting an imported flag', () => {
+    for (const [agentType, runtimeOverrides, managed] of [
+      ['codex', undefined, true],
+      ['claude', { claudeCodeExecutable: '/private/claude' }, undefined],
+      ['pi', { piExtensions: ['/private/extension'] }, true],
+      ['pi', { piPath: '/private/pi' }, undefined],
+      ['antigravity', { antigravitySkipPermissions: true }, true],
+      ['deepseek', undefined, undefined],
+    ] as const) {
+      const row = parseMachineFlockRow(machineFlockKeys.agentConfig(id), {
+        ...config,
+        cliType: 'builtin',
+        agentType,
+        customAcp: undefined,
+        runtimeOverrides,
+        usesManagedRuntime: true,
+      });
+      if (!row) throw new Error('Missing agent configuration');
+      const published = projectMachineAgentRow(row)?.value as AgentConfigMeta;
+      expect(published.usesManagedRuntime).toBe(managed);
+      expect(JSON.stringify(published)).not.toContain('/private/');
+      expect(acceptSharedAgentConfig(published)).toMatchObject({ agentType });
+      expect(acceptSharedAgentConfig(published)?.usesManagedRuntime).toBeUndefined();
+    }
+  });
+
   it('keeps what a member needs to pick an Agent and nothing that launches it', () => {
     const row = parseMachineFlockRow(machineFlockKeys.agentConfig(id), config);
     const published = row && projectMachineAgentRow(row);

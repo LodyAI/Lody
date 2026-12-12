@@ -10941,11 +10941,15 @@ export class SessionExecutionService {
     }
     try {
       if (resolved.kind === 'managed-runtime') {
-        const status = await getManagedAgentRuntimeManager().getRuntimeStatus(resolved.runtimeName);
+        const manager = getManagedAgentRuntimeManager();
+        const status = await manager.getRuntimeStatus(resolved.runtimeName);
+        const runtimeUpdate =
+          message.includeRuntimeUpdate && manager.getRuntimeUpdate(resolved.runtimeName, status);
         return {
           ...base,
           success: true,
           status: status.kind,
+          ...(runtimeUpdate && { runtimeUpdate }),
           command: status.kind === 'installed' ? status.command : undefined,
           installPath: status.kind === 'installed' ? status.command : undefined,
           platformArch: 'platformArch' in status ? status.platformArch : undefined,

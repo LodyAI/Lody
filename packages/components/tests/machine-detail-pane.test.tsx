@@ -22,7 +22,8 @@ import {
   settingsDialogOpenAtom,
 } from '../src/atoms/settings';
 import { setWorkspaceCloudMachinesAtom } from '../src/atoms/cloud-machines';
-import { localProbeResultAtom } from '../src/atoms/local-probe';
+import { localCliStartingAtom, localProbeResultAtom } from '../src/atoms/local-probe';
+import { runtimeAtom, type WorkspaceRuntime } from '../src/atoms/runtime';
 import { setLodyPresenceStatesAtom } from '../src/atoms/presence';
 import { workspaceContentModeAtom } from '../src/atoms/workspace-content-mode';
 import {
@@ -511,6 +512,107 @@ describe('provider setup rows beside published configs', () => {
   };
   const setupRowCount = () =>
     (container.textContent ?? '').split('to finish this provider setup.').length - 1;
+
+  it('updates a shared harness from the list without opening the editor or including path overrides', async () => {
+    const scoped = createStore();
+    const workspaceId = 'ws-runtime' as WorkspaceId;
+    const transfer = Promise.withResolvers<void>();
+    const requests: string[] = [];
+    let reachable = false;
+    let installed = false;
+    scoped.set(localProbeResultAtom, { ok: true, machineId: machine.id });
+    scoped.set(currentWorkspaceIdAtom, workspaceId);
+    scoped.set(runtimeAtom, {
+      workspaceId,
+      getMachineAcpBinaryProgress: () => null,
+      subscribeMachineAcpBinaryProgress: () => () => {},
+      sendControl: (request: {
+        type: string;
+        agentType: string;
+        machineId: string;
+        includeRuntimeUpdate?: true;
+      }) => {
+        expect(request.machineId).toBe(machine.id);
+        expect(request.agentType).toBe('devin');
+        if (request.type === 'machine/acp-binary-status')
+          expect(request.includeRuntimeUpdate).toBe(true);
+        requests.push(request.type);
+      },
+      waitForMachineAcpBinaryStatusResponse: async () =>
+        reachable
+          ? {
+              success: true,
+              status: 'installed',
+              version: installed ? '1.2.0' : '1.1.0',
+              runtimeUpdate: installed ? undefined : { phase: 'available', targetVersion: '1.2.0' },
+            }
+          : null,
+      waitForMachineAcpBinaryInstallResponse: async () => {
+        await transfer.promise;
+        installed = true;
+        return { success: true };
+      },
+    } as unknown as WorkspaceRuntime);
+    const rows: AgentConfigMeta[] = [
+      { ...config('a', 'Work'), usesManagedRuntime: true },
+      { ...config('b', 'Personal'), usesManagedRuntime: true },
+      config('override', 'Custom binary'),
+      { ...config('review', 'Unconfirmed'), usesManagedRuntime: true, needsReview: true },
+    ];
+    let editorOpened = false;
+    await act(async () => {
+      root.render(
+        <Provider store={scoped}>
+          <Tooltip.Provider>
+            <MachineProvidersSection
+              bare
+              machine={{
+                ...current,
+                protocolCapabilities: { machineAgentConfig: 1, managedRuntimeUpdates: 1 },
+              }}
+              configs={rows}
+              onAddConfig={() => {}}
+              onEditConfig={() => {
+                editorOpened = true;
+              }}
+            />
+          </Tooltip.Provider>
+        </Provider>
+      );
+    });
+    expect(requests).toEqual([]);
+    await act(async () => scoped.set(localCliStartingAtom, false));
+    const row = (id: string) =>
+      container.querySelector<HTMLElement>(`[data-agent-config-id="${id}"]`)!;
+    expect(requests).toEqual(['machine/acp-binary-status']);
+    for (const id of ['a', 'b']) expect(row(id).textContent).toContain('Could not check');
+    const retry = [...row('b').querySelectorAll('button')].find(
+      (button) => button.textContent === 'Retry'
+    );
+    if (!retry) throw new Error('Expected a status retry in the list');
+    reachable = true;
+    await click(retry);
+    for (const id of ['a', 'b']) expect(row(id).textContent).toContain('Devin 1.1.0');
+    for (const id of ['override', 'review']) expect(row(id).textContent).not.toContain('1.1.0');
+    const update = [...row('a').querySelectorAll('button')].find((button) =>
+      button.textContent?.includes('Update to 1.2.0')
+    );
+    if (!update) throw new Error('Expected an update action in the list');
+    await click(update);
+    expect(editorOpened).toBe(false);
+    for (const id of ['a', 'b']) expect(row(id).textContent).toContain('1.2.0 · Downloading');
+    await act(async () => transfer.resolve());
+    for (const id of ['a', 'b']) {
+      expect(row(id).textContent).toContain('Devin 1.2.0');
+      expect(row(id).textContent).not.toContain('Downloading');
+    }
+    expect(requests).toEqual([
+      'machine/acp-binary-status',
+      'machine/acp-binary-status',
+      'machine/acp-binary-install',
+      'machine/acp-binary-status',
+    ]);
+  });
 
   it.each(['list', 'card', 'mobile-list'] as const)(
     'removes a setup row that briefly coexisted with its published config (%s)',
