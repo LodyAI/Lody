@@ -165,7 +165,12 @@ describe('skill detail fragment navigation', () => {
               registration: 'registered',
               truncated: false,
               skills: [
-                { ...SKILL, displayName: '锚点演示', description: '阅读章节' },
+                {
+                  ...SKILL,
+                  displayName: '锚点演示',
+                  description: '阅读章节',
+                  relativePath: '.agents/skills/demo',
+                },
                 { ...SKILL, id: 'other', name: 'other', relativePath: '.agents/skills/other' },
               ],
             },
@@ -195,6 +200,7 @@ describe('skill detail fragment navigation', () => {
     const panel = document.querySelector('[role="dialog"]')!;
     expect(panel).not.toBeNull();
     expect(panel.textContent).toContain('锚点演示');
+    expect(panel.textContent).toContain('anchor-demo');
     await click(panel.querySelector<HTMLAnchorElement>('a[href^="#"]')!);
     expect(panel.contains(document.activeElement)).toBe(true);
     await act(async () => {

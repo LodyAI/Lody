@@ -110,6 +110,9 @@ export function SkillDetailContent({
               {skill.author}
             </span>
           ) : null}
+          {skill.displayName && skill.displayName !== skill.name ? (
+            <code {...stylex.props(styles.path)}>{skill.name}</code>
+          ) : null}
           <span {...stylex.props(styles.path)}>{skill.relativePath}</span>
         </div>
       </div>
