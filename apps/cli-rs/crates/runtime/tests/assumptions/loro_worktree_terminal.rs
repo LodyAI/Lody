@@ -1952,7 +1952,8 @@ async fn p1_archiving_child_or_grandchild_preserves_parent_worktree_branch_conte
         expected_wt_canon
     );
 
-    // Archiving the parent session itself still cleans up its own owned worktree and branch.
+    // Archiving the parent session itself also preserves its worktree, ignored files, and branch
+    // (deferred to TS-parity worktree GC rather than immediate deletion on archive).
     runtime
         .execute_async(
             &caller,
@@ -1964,18 +1965,22 @@ async fn p1_archiving_child_or_grandchild_preserves_parent_worktree_branch_conte
         .await
         .expect("archive parent");
     assert!(
-        !expected_wt.exists(),
-        "archiving parent itself must clean up its own owned worktree"
+        expected_wt.is_dir(),
+        "archiving parent itself must preserve its worktree directory"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&env_path).expect("read .env after parent archive"),
+        "DUMMY_TOKEN=temp_fixture_only\n"
     );
     assert!(
-        !Command::new("git")
+        Command::new("git")
             .args(["rev-parse", "--verify", &parent_branch])
             .current_dir(&repo_root)
             .output()
             .unwrap()
             .status
             .success(),
-        "archiving parent itself must clean up its own session branch"
+        "archiving parent itself must preserve its session branch"
     );
 
     runtime.shutdown().await;

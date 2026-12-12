@@ -26,7 +26,7 @@ use crate::loro_session_lifecycle::{
     execute_background_or_config_loro_action, execute_running_loro_action,
     promote_first_queued_loro, wait_for_slot_drain_finish, workspace_slot_session_ids,
 };
-use crate::loro_workdir::{prepare_loro_turn_start, release_loro_worktree_lease};
+use crate::loro_workdir::prepare_loro_turn_start;
 use crate::mcp_mounts::{external_mcp_digest, resolve_external_mcp};
 use crate::session_history_sink::{
     DiffCaptureScopeFallback, DrainAllPermMeta as _, LoroHistorySink, PendingPermMeta,
@@ -944,12 +944,13 @@ impl LoroSessionRunner {
             let drain_wait =
                 self.cancel_drain_timeout + self.settling_timeout + Duration::from_secs(2);
             wait_for_slot_drain_finish(&slot, drain_wait).await;
-            let lease_opt = {
+            {
                 let mut guard = slot.lock();
                 guard.resolved_workdir = None;
-                guard.worktree_lease.take()
-            };
-            release_loro_worktree_lease(&self.deps.worktree, session_id, lease_opt).await;
+                // TS preserves session worktrees on archive (deferred to grace-window GC);
+                // drop the lease handle without calling `release_worktree`.
+                drop(guard.worktree_lease.take());
+            }
             evict_slot_if_same(&self.slots, workspace_id, session_id, &slot);
         }
         self.push_presence(&workspace_id.0, session_id, None);
