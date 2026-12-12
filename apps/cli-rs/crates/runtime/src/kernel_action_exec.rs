@@ -347,26 +347,26 @@ pub(crate) fn compute_pending_exit(slot: &Arc<Mutex<SessionSlot>>) -> LoroPendin
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn forward_loro_permission_reply(
     sink: &LoroHistorySink,
-    slot: &Arc<Mutex<SessionSlot>>,
+    perm_meta: Option<&PendingPermMeta>,
     port: Option<&Arc<dyn AcpSessionPort>>,
     ws: &WorkspaceId,
     session_id: &str,
-    active_tid: Option<&str>,
+    persist_to_turn: Option<&str>,
     request_id: String,
     selected_option_id: Option<String>,
     cancelled: bool,
     notes: Option<String>,
     now_ms: u64,
 ) -> bool {
-    let perm_meta = slot.lock().pending_perm_meta.remove(&request_id);
-    if let Some(tid) = active_tid {
+    // A history reply is already durable. Replacing it would erase client metadata.
+    if let Some(tid) = persist_to_turn {
         let assistant_id = format!("assistant-{tid}");
         sink.resolve_permission_outcome(
             tid,
             &assistant_id,
             &request_id,
-            perm_meta.as_ref().map(|m| m.tool_call_id.as_str()),
-            perm_meta.as_ref().map_or(&[][..], |m| m.options.as_slice()),
+            perm_meta.map(|m| m.tool_call_id.as_str()),
+            perm_meta.map_or(&[][..], |m| m.options.as_slice()),
             selected_option_id.as_deref(),
             cancelled,
             now_ms,
@@ -615,18 +615,6 @@ pub(crate) fn translate_running_acp_event(
             request_id,
             tool_call_id,
             title,
-        } => {
-            return RunningAcpEventStep::Permission {
-                request_id,
-                tool_call_id,
-                title,
-                options: Vec::new(),
-            };
-        }
-        AcpInboundEvent::PermissionOptions {
-            request_id,
-            tool_call_id,
-            title,
             options,
         } => {
             return RunningAcpEventStep::Permission {
@@ -762,7 +750,6 @@ pub(crate) fn is_turn_scoped_acp_event(event: &AcpInboundEvent) -> bool {
             | AcpInboundEvent::ToolCallDetail { .. }
             | AcpInboundEvent::PlanUpdated { .. }
             | AcpInboundEvent::PermissionRequest { .. }
-            | AcpInboundEvent::PermissionOptions { .. }
             | AcpInboundEvent::PromptFinished { .. }
             | AcpInboundEvent::PromptFailed { .. }
     )
@@ -1136,7 +1123,6 @@ pub(crate) fn map_idle_acp_event_to_kernel(
         | AcpInboundEvent::ToolCallDetail { .. }
         | AcpInboundEvent::PlanUpdated { .. }
         | AcpInboundEvent::PermissionRequest { .. }
-        | AcpInboundEvent::PermissionOptions { .. }
         | AcpInboundEvent::PromptFinished { .. }
         | AcpInboundEvent::PromptFailed { .. } => None,
     }
@@ -1265,17 +1251,6 @@ pub(crate) async fn dp_read_session_control(
     sid: String,
 ) -> Option<LoroSessionControlSnapshot> {
     tokio::task::spawn_blocking(move || dp.read_loro_session_control(&ws, &sid))
-        .await
-        .ok()
-        .and_then(Result::ok)
-}
-
-pub(crate) async fn dp_roost_read_raw_entries(
-    dp: Arc<dyn DataPlaneSyncPort>,
-    ws: WorkspaceId,
-    sid: String,
-) -> Option<Vec<Value>> {
-    tokio::task::spawn_blocking(move || dp.roost_read_raw_entries(&ws, &sid))
         .await
         .ok()
         .and_then(Result::ok)

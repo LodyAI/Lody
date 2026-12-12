@@ -542,11 +542,6 @@ impl ConnState {
                     _ => {
                         self.pending_permissions.insert(request_id.clone(), raw_id);
                         effects.push(ConnEffect::EmitEvent(AcpInboundEvent::PermissionRequest {
-                            request_id: request_id.clone(),
-                            tool_call_id: tool_call_id.clone(),
-                            title: title.clone(),
-                        }));
-                        effects.push(ConnEffect::EmitEvent(AcpInboundEvent::PermissionOptions {
                             request_id,
                             tool_call_id,
                             title,
@@ -1475,6 +1470,49 @@ impl AcpSessionPort for StdioAcpSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_permission_prompt_can_be_rejected_immediately_and_replied_to_only_once() {
+        let mut st = ConnState::new("custom:test");
+        let options = vec![
+            json!({"optionId": "allow-once", "name": "Allow", "kind": "allow_once"}),
+            json!({"optionId": "reject-once", "name": "Reject", "kind": "reject_once"}),
+        ];
+        let emitted = st
+            .apply(ConnEvent::PermissionRequested {
+                request_id: "41".into(),
+                raw_id: json!(41),
+                tool_call_id: "tc".into(),
+                title: "Approve".into(),
+                options: options.clone(),
+            })
+            .unwrap();
+        assert!(
+            matches!(emitted.as_slice(), [
+            ConnEffect::EmitEvent(AcpInboundEvent::PermissionRequest {
+                request_id, tool_call_id, options: published, ..
+            })
+        ] if request_id == "41" && tool_call_id == "tc" && published == &options),
+            "the first observable request must be the only prompt and contain both choices"
+        );
+        let rejection = json!({"outcome": "selected", "optionId": "reject-once"});
+        let reply = st
+            .apply(ConnEvent::ReplyPermission {
+                request_id: "41".into(),
+                outcome_json: rejection.clone(),
+            })
+            .unwrap();
+        assert!(matches!(reply.as_slice(), [ConnEffect::WriteJson(message)]
+            if message["id"] == 41 && message["result"]["outcome"] == rejection));
+        assert!(
+            st.apply(ConnEvent::ReplyPermission {
+                request_id: "41".into(),
+                outcome_json: json!({"outcome": "cancelled"}),
+            })
+            .unwrap()
+            .is_empty()
+        );
+    }
 
     #[test]
     fn conn_phase_enforces_i1_i2_and_i3_invariants() {

@@ -365,17 +365,6 @@ impl AcpEventSink for ActorAcpSink {
             AcpInboundEvent::PermissionRequest {
                 request_id,
                 tool_call_id,
-                ..
-            } => Some(KernelEvent::AgentRequestedPermission {
-                generation,
-                request_id,
-                tool_call_id,
-                requested_at_ms: now_ms,
-                auto_resolve_at_ms: None,
-            }),
-            AcpInboundEvent::PermissionOptions {
-                request_id,
-                tool_call_id,
                 options,
                 ..
             } => Some(KernelEvent::AgentRequestedPermission {

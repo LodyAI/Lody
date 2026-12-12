@@ -458,15 +458,13 @@ pub enum AcpInboundEvent {
     PlanUpdated {
         entries: Vec<Value>,
     },
+    /// A prompt is immediately actionable. Its options travel in the same event.
+    #[serde(alias = "PermissionOptions")]
     PermissionRequest {
         request_id: String,
         tool_call_id: String,
         title: String,
-    },
-    PermissionOptions {
-        request_id: String,
-        tool_call_id: String,
-        title: String,
+        #[serde(default)]
         options: Vec<Value>,
     },
     SessionActivity {

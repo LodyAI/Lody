@@ -484,6 +484,17 @@ pub(crate) fn read_loro_session_history_entries(
         .unwrap_or_default())
 }
 
+pub(crate) fn read_loro_session_history_entry(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    session_id: &str,
+    turn_id: &str,
+) -> PortResult<Option<Value>> {
+    let (_, doc) = load_session_doc(hub, workspace_id, session_id)?;
+    Ok(find_history_entry_map(&doc.get_list("history"), turn_id)
+        .map(|entry| loro_to_json(&entry.get_deep_value())))
+}
+
 pub(crate) struct RoostStoredEntry {
     pub(crate) roost_turn_id: String,
     pub(crate) next_seq: u64,
@@ -872,37 +883,27 @@ pub(crate) fn read_loro_session_control(
     session_id: &str,
 ) -> PortResult<LoroSessionControlSnapshot> {
     let (_, doc) = load_session_doc(hub, workspace_id, session_id)?;
-    let root = loro_to_json(&doc.get_deep_value());
-    let cancel_request_id = root
-        .pointer("/cancelRequest/id")
+    // The permission reader looks up the current assistant turn separately.
+    // Control changes must not collect replies from the entire transcript.
+    let cancel = doc
+        .get_by_str_path("cancelRequest")
+        .map(|value| loro_to_json(&value.get_deep_value()))
+        .unwrap_or_default();
+    let cancel_request_id = cancel
+        .get("id")
         .and_then(Value::as_str)
         .map(ToOwned::to_owned);
-    let cancel_turn_id = root
-        .pointer("/cancelRequest/turnId")
+    let cancel_turn_id = cancel
+        .get("turnId")
         .and_then(Value::as_str)
         .map(ToOwned::to_owned);
-    let cancel_pause_inbox = root
-        .pointer("/cancelRequest/pauseInbox")
-        .and_then(Value::as_bool);
-    let mut resolved_permissions = BTreeMap::new();
-    if let Some(history) = root.get("history").and_then(Value::as_array) {
-        for entry in history {
-            if let Some(items) = entry.get("items").and_then(Value::as_array) {
-                for item in items {
-                    if let Some(pr) = item.get("permissionRequest")
-                        && let Some(req_id) = pr.get("requestId").and_then(Value::as_str)
-                        && let Some(outcome) = pr.get("outcome")
-                        && !outcome.is_null()
-                    {
-                        resolved_permissions.insert(req_id.to_string(), outcome.clone());
-                    }
-                }
-            }
-        }
-    }
-    let queued_count = root
-        .get("mq")
-        .and_then(Value::as_array)
+    let cancel_pause_inbox = cancel.get("pauseInbox").and_then(Value::as_bool);
+    let queue = doc
+        .get_by_str_path("mq")
+        .map(|value| loro_to_json(&value.get_deep_value()))
+        .unwrap_or_default();
+    let queued_count = queue
+        .as_array()
         .map(|arr| {
             arr.iter()
                 .filter(|item| {
@@ -916,8 +917,7 @@ pub(crate) fn read_loro_session_control(
         cancel_request_id,
         cancel_turn_id,
         cancel_pause_inbox,
-        resolved_permissions,
-        has_queued_drafts: root["mq"].as_array().is_some_and(|rows| !rows.is_empty()),
+        has_queued_drafts: queue.as_array().is_some_and(|rows| !rows.is_empty()),
         queued_count,
     })
 }
@@ -961,6 +961,21 @@ fn merge_json_objects(existing: &mut Value, incoming: &Value) {
     } else {
         *existing = incoming.clone();
     }
+}
+
+// A replay can refresh the options after the client has already replied.
+// Only the same request on this tool and assistant row owns that reply.
+fn permission_for_write(previous: Option<Value>, incoming: &Value) -> Value {
+    if let Some(mut stored) = previous
+        && stored["requestId"].is_string()
+        && stored["requestId"] == incoming["requestId"]
+        && incoming.get("outcome").is_none()
+        && !stored["outcome"].is_null()
+    {
+        merge_json_objects(&mut stored, incoming);
+        return stored;
+    }
+    incoming.clone()
 }
 
 fn append_json_streaming_text(entry: &mut Value, item_type: &str, text: &str) {
@@ -1189,7 +1204,9 @@ fn mutate_roost_session_entries(
                                 item_obj.insert("toolName".to_string(), json!(tn));
                             }
                             if let Some(pr) = permission_request {
-                                item_obj.insert("permissionRequest".to_string(), pr.clone());
+                                let request =
+                                    permission_for_write(item_obj.remove("permissionRequest"), pr);
+                                item_obj.insert("permissionRequest".to_string(), request);
                             }
                         }
                     }
@@ -1553,8 +1570,12 @@ pub(crate) fn mutate_loro_session_doc(
                         .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
                 }
                 if let Some(pr) = permission_request {
+                    let previous = item_map
+                        .get("permissionRequest")
+                        .map(|value| loro_to_json(&value.get_deep_value()));
+                    let request = permission_for_write(previous, pr);
                     item_map
-                        .insert("permissionRequest", json_to_loro_value(pr))
+                        .insert("permissionRequest", json_to_loro_value(&request))
                         .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
                 }
             }

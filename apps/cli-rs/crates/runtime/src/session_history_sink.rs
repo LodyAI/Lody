@@ -1164,27 +1164,72 @@ pub(crate) fn terminal_outcome_from_kernel(reason: &TurnTerminalReason) -> TurnT
     }
 }
 
-pub(crate) fn extract_roost_resolved_permissions(entries: &[Value]) -> Vec<(String, Value)> {
-    let mut out = Vec::new();
-    for entry in entries {
-        let Some(items) = entry.get("items").and_then(Value::as_array) else {
-            continue;
-        };
-        for item in items {
-            let Some(pr) = item.get("permissionRequest") else {
-                continue;
-            };
-            let Some(req_id) = pr.get("requestId").and_then(Value::as_str) else {
-                continue;
-            };
-            if let Some(outcome) = pr.get("outcome")
-                && outcome.is_object()
-            {
-                out.push((req_id.to_string(), outcome.clone()));
+impl LoroHistorySink {
+    /// A room notification can race the initial prompt write. Both that notification
+    /// and the post-publish check read the same turn and only fully formed replies.
+    pub(crate) async fn permission_replies(
+        &self,
+        turn_id: &str,
+    ) -> Vec<(String, PermissionDecision)> {
+        let dp = Arc::clone(&self.data_plane);
+        let ws = self.workspace_id.clone();
+        let sid = self.session_id.clone();
+        let is_roost = self.is_roost;
+        let assistant_id = format!("assistant-{turn_id}");
+        let read = tokio::task::spawn_blocking(move || {
+            if is_roost {
+                Ok(dp
+                    .roost_read_raw_entries(&ws, &sid)?
+                    .into_iter()
+                    .rev()
+                    .find(|entry| entry["id"] == assistant_id))
+            } else {
+                dp.read_loro_session_history_entry(&ws, &sid, &assistant_id)
             }
+        })
+        .await;
+        let Some(Some(entry)) = read
+            .warn_on_err("loro_history_sink.permission_read_join")
+            .and_then(|res| res.warn_on_err("loro_history_sink.permission_read"))
+        else {
+            return Vec::new();
+        };
+        if entry["role"] != "assistant" || entry["userTurnId"] != turn_id {
+            return Vec::new();
         }
+        entry["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|item| {
+                if item["type"] != "tool_call" {
+                    return None;
+                }
+                let tool_call_id = item["toolCallId"].as_str()?;
+                let request = &item["permissionRequest"];
+                let outcome = &request["outcome"];
+                let selected_option_id = match outcome["outcome"].as_str()? {
+                    "cancelled" => None,
+                    "selected" => Some(
+                        outcome["optionId"]
+                            .as_str()
+                            .filter(|id| !id.trim().is_empty())?
+                            .to_owned(),
+                    ),
+                    _ => return None,
+                };
+                Some((
+                    tool_call_id.to_owned(),
+                    PermissionDecision {
+                        request_id: request["requestId"].as_str()?.to_owned(),
+                        cancelled: selected_option_id.is_none(),
+                        selected_option_id,
+                        notes: None,
+                    },
+                ))
+            })
+            .collect()
     }
-    out
 }
 
 pub(crate) async fn reconcile_loro_session_startup_processing(

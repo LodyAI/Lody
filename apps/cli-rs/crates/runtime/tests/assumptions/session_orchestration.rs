@@ -1009,6 +1009,200 @@ async fn both_execution_paths_mount_only_the_current_turns_selected_mcp_servers(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn permission_replies_survive_early_writes_and_replays_only_on_the_matching_turn_and_tool() {
+    struct DocChanges(WatchSignal);
+    impl lody_ports::DataPlanePushSink for DocChanges {
+        fn notify_room_updated(&self, _: &str, room: DataPlaneRoom) {
+            if matches!(room, DataPlaneRoom::Doc { .. }) {
+                self.0.signal();
+            }
+        }
+        fn push_session_presence(&self, _: &str, _: &str, _: Option<Value>) {}
+    }
+    for is_roost in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let dp =
+            lody_engine::LoroEngineHub::open_dir(temp.path(), MachineId("m_rec".into())).unwrap();
+        let ws = WorkspaceId("local".into());
+        let sid = SessionId("permission".into());
+        let room = DataPlaneRoom::Doc {
+            doc_id: "session-permission".into(),
+        };
+        dp.flock_put_batch(
+            &ws,
+            &DataPlaneRoom::Meta,
+            &[
+                (&["e", "session-permission"], &json!(true)),
+                (
+                    &["m", "session-permission"],
+                    &json!({
+                        "machineId": "m_rec", "cliType": "builtin", "agentType": "ok",
+                        "historyBackend": if is_roost { "roost" } else { "loro" },
+                    }),
+                ),
+            ],
+        )
+        .unwrap();
+        dp.flock_put_batch(
+            &ws,
+            &DataPlaneRoom::FlockDoc {
+                flock_doc_id: "local:mf:m_rec".into(),
+            },
+            &[(
+                &["agentConfig", "test"],
+                &json!({
+                    "id": "test", "machineId": "m_rec", "cliType": "builtin",
+                    "agentType": "ok", "name": "test", "env": {}
+                }),
+            )],
+        )
+        .unwrap();
+        let acp = Arc::new(RecordingAcpState::default());
+        let (runtime, _, _) = build_recording_runtime(
+            Arc::clone(&acp),
+            Arc::new(MemoryHistory::default()),
+            vec![],
+            Duration::from_secs(60),
+        );
+        let runtime = runtime.with_data_plane(Arc::clone(&dp) as Arc<dyn DataPlaneSyncPort>);
+        let changes = Arc::new(DocChanges(WatchSignal::default()));
+        runtime.set_data_plane_push_sink(changes.clone());
+        let prompt = acp.prompt_notify.subscribe_next();
+        let caller = VerifiedPrincipal::LocalHost {
+            caller_pid: None,
+            account_id: None,
+        };
+        runtime.dispatch_session_turn(&caller, &ws, &sid, serde_json::from_value(json!({
+            "turnId": "active", "prompt": "ask", "configOptionValues": {}, "status": "pending",
+        })).unwrap()).unwrap();
+        let sink = wait_for_acp_sink(&acp).await;
+        tokio::time::timeout(Duration::from_secs(5), prompt)
+            .await
+            .unwrap();
+
+        let options = vec![
+            json!({"optionId":"allow", "kind":"allow_once", "name":"Allow"}),
+            json!({"optionId":"deny", "kind":"reject_once", "name":"Deny"}),
+        ];
+        let ask = |id: &str| {
+            sink.on_acp_event(AcpInboundEvent::PermissionRequest {
+                request_id: id.into(),
+                tool_call_id: id.into(),
+                title: "Apply?".into(),
+                options: options.clone(),
+            })
+        };
+        let answer = |assistant: &str, tool: &str, req: &str, choice: &str| {
+            dp.mutate_loro_session_doc(
+                &ws,
+                &sid.0,
+                is_roost,
+                &LoroSessionDocMutation::UpsertAssistantToolCall {
+                    assistant_id: assistant.into(),
+                    tool_call_id: tool.into(),
+                    title: None,
+                    status: "pending".into(),
+                    kind: None,
+                    raw_input: None,
+                    raw_output: None,
+                    content: None,
+                    meta: None,
+                    locations: vec![],
+                    tool_name: None,
+                    now_ms: 1000,
+                    permission_request: Some(json!({
+                        "requestId": req, "options": options,
+                        "outcome": {"outcome":"selected", "optionId":choice, "_meta":{"kept":true}}
+                    })),
+                },
+            )
+            .unwrap();
+        };
+        let read_active = || {
+            if is_roost {
+                dp.roost_read_raw_entries(&ws, &sid.0)
+                    .unwrap()
+                    .into_iter()
+                    .find(|row| row["id"] == "assistant-active")
+                    .unwrap()
+            } else {
+                dp.read_loro_session_history_entry(&ws, &sid.0, "assistant-active")
+                    .unwrap()
+                    .unwrap()
+            }
+        };
+        // A reconnect can replay a request after the client has already answered.
+        // No notification follows the early write.
+        answer("assistant-active", "early", "early", "deny");
+        let early = acp.reply_notify.subscribe_next();
+        ask("early");
+        tokio::time::timeout(Duration::from_secs(5), early)
+            .await
+            .expect("adopt early rejection");
+        assert_eq!(
+            read_active()["items"][0]["permissionRequest"]["outcome"]["_meta"]["kept"],
+            true
+        );
+
+        // Neither an old turn nor a different tool on the active turn owns this prompt.
+        dp.mutate_loro_session_doc(
+            &ws,
+            &sid.0,
+            is_roost,
+            &LoroSessionDocMutation::EnsureAssistantTurn {
+                assistant_id: "assistant-old".into(),
+                user_turn_id: "old".into(),
+                timestamp: "2026-01-01T00:00:00Z".into(),
+                started_at: 1,
+                model_info: None,
+            },
+        )
+        .unwrap();
+        answer("assistant-old", "late", "late", "deny");
+        answer("assistant-active", "other-tool", "late", "deny");
+        let mut rx = changes.0.subscribe();
+        ask("late");
+        // The next ACP update is a barrier after the post-publication history check.
+        sink.on_acp_event(AcpInboundEvent::ToolStatus {
+            tool_call_id: "barrier".into(),
+            title: "Ready".into(),
+            status: "pending".into(),
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !read_active()["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["toolCallId"] == "barrier")
+            {
+                rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        let late = acp.reply_notify.subscribe_next();
+        answer("assistant-active", "late", "late", "allow");
+        runtime.notify_data_plane_room_changed(&ws, &room);
+        runtime.notify_data_plane_room_changed(&ws, &room);
+        tokio::time::timeout(Duration::from_secs(5), late)
+            .await
+            .expect("forward late approval");
+        sink.on_acp_event(AcpInboundEvent::PromptFinished {
+            stop_reason: "end_turn".into(),
+        });
+        runtime.shutdown().await;
+        let actions = acp.actions.lock().unwrap();
+        assert_eq!(
+            actions
+                .iter()
+                .filter(|a| a.starts_with("reply_permission:"))
+                .collect::<Vec<_>>(),
+            ["reply_permission:early:deny", "reply_permission:late:allow"]
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancel_replies_permission_cancelled_strictly_before_cancel_turn() {
     let acp_state = Arc::new(RecordingAcpState::default());
     let history = Arc::new(MemoryHistory::default());
@@ -1047,7 +1241,7 @@ async fn cancel_replies_permission_cancelled_strictly_before_cancel_turn() {
     let handle = runtime.session_handle(&ws, &sid).expect("actor handle");
     wait_for_running_or_idle(&handle, true).await;
     let acp_sink = wait_for_acp_sink(&acp_state).await;
-    acp_sink.on_acp_event(AcpInboundEvent::PermissionOptions {
+    acp_sink.on_acp_event(AcpInboundEvent::PermissionRequest {
         request_id: "perm_1".to_string(),
         tool_call_id: "tc_1".to_string(),
         title: "Execute?".to_string(),
@@ -1156,7 +1350,7 @@ async fn permission_timeout_auto_cancels_via_configured_deadline_and_auto_resolv
 
     // autoResolveAt already in the past relative to wall clock -> fires immediately without waiting 60s.
     let notified = acp_state.reply_notify.subscribe_next();
-    acp_sink.on_acp_event(AcpInboundEvent::PermissionOptions {
+    acp_sink.on_acp_event(AcpInboundEvent::PermissionRequest {
         request_id: "perm_auto".to_string(),
         tool_call_id: "tc_auto".to_string(),
         title: "Confirm?".to_string(),
@@ -1697,7 +1891,7 @@ async fn loro_runner_handles_crash_recovery_silent_no_output_and_permission_canc
         }
         tokio::task::yield_now().await;
     }
-    acp_sink.on_acp_event(AcpInboundEvent::PermissionOptions {
+    acp_sink.on_acp_event(AcpInboundEvent::PermissionRequest {
         request_id: "perm_loro".to_string(),
         tool_call_id: "tc_loro".to_string(),
         title: "Allow?".to_string(),

@@ -9,7 +9,7 @@ use crate::kernel_action_exec::{
     WarmLoroAgent, build_live_status_from_slot, cancel_pending_permissions_for_settling,
     compute_pending_exit, dispatch_loro_prompt_to_port, dp_drain_flock_commands,
     dp_list_machine_sessions, dp_lookup_owned_session_meta, dp_promote_first_queued,
-    dp_read_pending_turns, dp_read_session_control, dp_roost_read_raw_entries, drain_loro_acp_turn,
+    dp_read_pending_turns, dp_read_session_control, drain_loro_acp_turn,
     execute_or_classify_loro_action, forward_loro_permission_reply, is_turn_scoped_acp_event,
     launch_loro_acp_session_port, map_idle_acp_event_to_kernel, terminate_port_blocking,
     translate_running_acp_event,
@@ -18,8 +18,8 @@ use crate::mcp_mounts::{build_session_mcp_mounts, external_mcp_digest, resolve_e
 use crate::session_history_sink::{
     DiffCaptureScopeFallback, DrainAllPermMeta as _, LoroHistorySink, PendingPermMeta,
     PermissionPromptInput, RoostMutatedCallback, STREAM_FLUSH_BYTES, SessionHistorySink,
-    active_turn_id, cancel_pending_permission_sink, extract_roost_resolved_permissions,
-    finish_loro_simple_failure, flush_text_thought_buffers, publish_running_presence_sink,
+    active_turn_id, cancel_pending_permission_sink, finish_loro_simple_failure,
+    flush_text_thought_buffers, publish_running_presence_sink,
     reconcile_loro_session_startup_processing, resolve_loro_session_cwd,
     resolve_loro_turn_config_for_start, settle_gen_or,
 };
@@ -226,9 +226,18 @@ impl LoroSessionRunner {
         event: KernelEvent,
         stage: &'static str,
     ) -> Vec<KernelAction> {
+        self.step_locked(&mut slot.lock(), session_id, event, stage)
+    }
+
+    fn step_locked(
+        &self,
+        guard: &mut SessionSlot,
+        session_id: &str,
+        event: KernelEvent,
+        stage: &'static str,
+    ) -> Vec<KernelAction> {
         let started_mono = self.deps.clock.now_monotonic_ms().as_u64();
         let now_ms = self.deps.clock.now_epoch_ms().as_u64();
-        let mut guard = slot.lock();
         guard.state.permission_timeout_ms = self.current_permission_timeout_ms();
         guard.state.last_observed_clock_ms = now_ms;
         let phase_before = guard.state.phase.name();
@@ -668,27 +677,50 @@ impl LoroSessionRunner {
         session_id: &str,
         decision: &PermissionDecision,
     ) -> bool {
+        self.apply_permission_reply(workspace_id, session_id, decision, None)
+            .await
+    }
+
+    async fn apply_permission_reply(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        decision: &PermissionDecision,
+        stored: Option<(Generation, &str)>,
+    ) -> bool {
         let targets = self.existing_targets(workspace_id, session_id);
         for (ws, slot) in targets {
-            let actions = self.step_slot(
-                &slot,
-                session_id,
-                KernelEvent::UserRepliedPermission {
-                    request_id: decision.request_id.clone(),
-                    selected_option_id: decision.selected_option_id.clone(),
-                    cancelled: decision.cancelled,
-                },
-                "user_replied_permission",
-            );
-            if actions.is_empty() {
-                continue;
-            }
-            let (is_roost, port, active_tid) = {
-                let guard = slot.lock();
+            let (actions, is_roost, port, active_tid, perm_meta) = {
+                let mut guard = slot.lock();
+                // Claim the reply in the same critical section as the ownership
+                // check. A later turn may reuse both the request and tool IDs.
+                let SessionPhase::Running(running) = &guard.state.phase else {
+                    continue;
+                };
+                let Some(pending) = running.pending_permissions.get(&decision.request_id) else {
+                    continue;
+                };
+                if let Some((generation, tool)) = stored
+                    && (generation != running.generation || tool != pending.tool_call_id)
+                {
+                    continue;
+                }
+                let actions = self.step_locked(
+                    &mut guard,
+                    session_id,
+                    KernelEvent::UserRepliedPermission {
+                        request_id: decision.request_id.clone(),
+                        selected_option_id: decision.selected_option_id.clone(),
+                        cancelled: decision.cancelled,
+                    },
+                    "user_replied_permission",
+                );
                 (
+                    actions,
                     guard.is_roost,
                     guard.warm.as_ref().map(|w| Arc::clone(&w.port)),
                     active_turn_id(&guard.state).map(ToOwned::to_owned),
+                    guard.pending_perm_meta.remove(&decision.request_id),
                 )
             };
             let sink = self.history_sink_for(&ws, session_id, is_roost);
@@ -711,11 +743,11 @@ impl LoroSessionRunner {
                         let now_ms = self.deps.clock.now_epoch_ms().as_u64();
                         if forward_loro_permission_reply(
                             &sink,
-                            &slot,
+                            perm_meta.as_ref(),
                             port.as_ref(),
                             &ws,
                             session_id,
-                            active_tid.as_deref(),
+                            active_tid.as_deref().filter(|_| stored.is_none()),
                             request_id,
                             selected_option_id,
                             cancelled,
@@ -995,78 +1027,43 @@ impl LoroSessionRunner {
                         )
                         .await;
                     }
-                    for (req_id, outcome) in ctrl.resolved_permissions {
-                        self.maybe_forward_doc_resolved_permission(
-                            &workspace_id,
-                            &session_id,
-                            &req_id,
-                            &outcome,
-                        )
-                        .await;
-                    }
                 }
-
-                // Also inspect Roost raw entries for resolved permissions when running with Roost history.
-                let is_roost = self
-                    .slots
-                    .lock()
-                    .get(&(workspace_id.0.clone(), session_id.clone()))
-                    .is_some_and(|s| s.lock().is_roost);
-                if is_roost
-                    && let Some(entries) = dp_roost_read_raw_entries(
-                        Arc::clone(&self.data_plane),
-                        workspace_id.clone(),
-                        session_id.clone(),
-                    )
-                    .await
-                {
-                    for (req_id, outcome) in extract_roost_resolved_permissions(&entries) {
-                        self.maybe_forward_doc_resolved_permission(
-                            &workspace_id,
-                            &session_id,
-                            &req_id,
-                            &outcome,
-                        )
-                        .await;
-                    }
-                }
-
+                self.check_permission_replies(&workspace_id, &session_id)
+                    .await;
                 self.schedule_session_drain(workspace_id, session_id);
             }
         }
     }
 
-    async fn maybe_forward_doc_resolved_permission(
-        &self,
-        workspace_id: &WorkspaceId,
-        session_id: &str,
-        req_id: &str,
-        outcome: &Value,
-    ) {
-        let pending = self
-            .slots
-            .lock()
-            .get(&(workspace_id.0.clone(), session_id.to_string()))
-            .is_some_and(|slot| slot.lock().state.has_pending_permission(req_id));
-        if !pending {
-            return;
+    async fn check_permission_replies(&self, workspace_id: &WorkspaceId, session_id: &str) {
+        let (turn_id, generation, is_roost) = {
+            let slots = self.slots.lock();
+            let Some(slot) = slots.get(&(workspace_id.0.clone(), session_id.to_string())) else {
+                return;
+            };
+            let guard = slot.lock();
+            let SessionPhase::Running(running) = &guard.state.phase else {
+                return;
+            };
+            if running.pending_permissions.is_empty() {
+                return;
+            }
+            (
+                running.invocation.turn_id.clone(),
+                running.generation,
+                guard.is_roost,
+            )
+        };
+        let sink = self.history_sink_for(workspace_id, session_id, is_roost);
+        for (tool, decision) in sink.permission_replies(&turn_id).await {
+            self.apply_permission_reply(
+                workspace_id,
+                session_id,
+                &decision,
+                Some((generation, &tool)),
+            )
+            .await;
         }
-        let cancelled = outcome.get("outcome").and_then(Value::as_str) == Some("cancelled");
-        let option_id = outcome
-            .get("optionId")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned);
-        self.reply_permission(
-            workspace_id,
-            session_id,
-            &PermissionDecision {
-                request_id: req_id.to_string(),
-                selected_option_id: option_id,
-                cancelled,
-                notes: None,
-            },
-        )
-        .await;
     }
 
     async fn maybe_apply_cancel_marker(
@@ -2852,14 +2849,14 @@ impl LoroSessionRunner {
                         },
                     )
                     .await;
-                    sink.set_meta_status(
-                        json!({ "type": "requestPermission" }),
-                        Some(json!({ "type": "requestPermission" })),
-                        None,
-                        None,
-                    )
-                    .await;
+                    self.check_permission_replies(workspace_id, session_id)
+                        .await;
                 }
+                // The prompt sink already published the waiting state. Do not
+                // overwrite a user's immediate reply with another waiting status.
+                KernelAction::PublishRunningPresence {
+                    reason: PresencePublishReason::WaitingPermission,
+                } => {}
                 other => {
                     self.execute_running_action(
                         workspace_id,

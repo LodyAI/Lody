@@ -692,7 +692,6 @@ pub struct LoroSessionControlSnapshot {
     pub cancel_request_id: Option<String>,
     pub cancel_turn_id: Option<String>,
     pub cancel_pause_inbox: Option<bool>,
-    pub resolved_permissions: std::collections::BTreeMap<String, Value>,
     /// Paused and edited drafts still represent a user's newer intent.
     #[serde(default)]
     pub has_queued_drafts: bool,
@@ -972,6 +971,20 @@ pub trait DataPlaneSyncPort: Send + Sync {
         _session_id: &str,
     ) -> PortResult<Vec<Value>> {
         Ok(Vec::new())
+    }
+
+    /// Read only the requested turn. A permission request ID can be reused in other turns.
+    fn read_loro_session_history_entry(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        turn_id: &str,
+    ) -> PortResult<Option<Value>> {
+        Ok(self
+            .read_loro_session_history_entries(workspace_id, session_id)?
+            .into_iter()
+            .rev()
+            .find(|entry| entry["id"] == turn_id))
     }
 
     fn roost_read_raw_entries(
