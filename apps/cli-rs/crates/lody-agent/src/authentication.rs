@@ -713,7 +713,7 @@ impl AcpAuthCoordinator {
             request_id,
             requested_method_id,
             handle,
-            self.clock.as_ref(),
+            Arc::clone(&self.clock),
             self.ids.as_ref(),
             &bin_progress,
             on_progress,
@@ -990,7 +990,7 @@ fn run_protocol_auth(
     request_id: &str,
     requested_method_id: Option<&str>,
     handle: &Arc<ActiveAuthHandle>,
-    clock: &dyn ClockPort,
+    clock: Arc<dyn ClockPort>,
     ids: &dyn IdGeneratorPort,
     bin_progress: &(dyn Fn(AcpBinaryProgress) + Send + Sync),
     on_progress: &(dyn Fn(AcpAuthenticationProgress) + Send + Sync),
@@ -1026,12 +1026,12 @@ fn run_protocol_auth(
     let ids_prefix_hint = ids.next_prefixed("auth-int");
     let elicit_seq = std::sync::atomic::AtomicU64::new(1);
 
+    let elicitation_clock = Arc::clone(&clock);
     let on_elicitation: crate::session::reader::ElicitationHandler =
         Arc::new(move |rpc_id, params, rpc_chan| {
             let mode = params.get("mode").and_then(Value::as_str).unwrap_or("form");
             let seq = elicit_seq.fetch_add(1, Ordering::SeqCst);
             let int_id = format!("{ids_prefix_hint}-{seq}");
-            let elicitation_clock = VirtualClock::default();
 
             if mode == "url" {
                 let url = params.get("url").and_then(Value::as_str).unwrap_or("");
@@ -1061,7 +1061,7 @@ fn run_protocol_auth(
                 let reply = match handle_for_elicit.wait_for_interaction(
                     &int_id,
                     Duration::from_secs(280),
-                    &elicitation_clock,
+                    elicitation_clock.as_ref(),
                 ) {
                     InteractionReply::Accept { .. } => json!({ "action": "accept" }),
                     InteractionReply::Cancel => json!({ "action": "cancel" }),
@@ -1092,7 +1092,7 @@ fn run_protocol_auth(
             let reply = match handle_for_elicit.wait_for_interaction(
                 &int_id,
                 Duration::from_secs(280),
-                &elicitation_clock,
+                elicitation_clock.as_ref(),
             ) {
                 InteractionReply::Accept { content, .. } => {
                     json!({ "action": "accept", "content": content.unwrap_or_else(|| json!({})) })
@@ -1179,7 +1179,7 @@ fn run_protocol_auth(
         ev.interaction_id = Some(int_id.clone());
         ev.auth_methods = Some(methods.clone());
         on_progress(ev);
-        match handle.wait_for_interaction(&int_id, Duration::from_secs(280), clock) {
+        match handle.wait_for_interaction(&int_id, Duration::from_secs(280), clock.as_ref()) {
             InteractionReply::Accept {
                 method_id: Some(mid),
                 ..
@@ -1213,7 +1213,7 @@ fn run_protocol_auth(
     let rpc_for_login = Arc::clone(&rpc);
     let login_method_owned = login_method.to_string();
     let method_id_for_call = selected_method_id.clone();
-    let login_timeout = launch.handshake_timeout.max(Duration::from_secs(300));
+    let login_timeout = Duration::from_secs(285);
     let (login_tx, login_rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let res = rpc_for_login.call_blocking(

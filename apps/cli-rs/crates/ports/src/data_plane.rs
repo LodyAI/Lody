@@ -819,6 +819,16 @@ pub trait DataPlaneSyncPort: Send + Sync {
         ))
     }
 
+    /// Preparation may read a queued configuration. Session launch must not.
+    fn read_provider_config(
+        &self,
+        ws: &WorkspaceId,
+        mid: &str,
+        id: &str,
+    ) -> PortResult<Option<Value>> {
+        self.read_agent_config(ws, mid, id)
+    }
+
     fn read_agent_config(
         &self,
         _workspace_id: &WorkspaceId,

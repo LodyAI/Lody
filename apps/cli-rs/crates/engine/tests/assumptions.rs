@@ -1427,6 +1427,11 @@ fn machine_owned_agent_survives_reopen_without_publishing_launch_secrets() {
     });
     let open = || LoroEngineHub::open_dir(temp.path(), mid.clone()).unwrap();
     let hub = open();
+    let claim = json!({"action":"_claim_provider_request","id":"auth","expiresAt":123,"_now":1});
+    assert_eq!(
+        hub.control_machine_agents(&ws, claim.clone()).unwrap(),
+        true
+    );
     let saved = hub.control_machine_agents(&ws, create.clone()).unwrap();
     assert_eq!(saved["ok"], true);
     let public = hub
@@ -1438,9 +1443,14 @@ fn machine_owned_agent_survives_reopen_without_publishing_launch_secrets() {
     drop(hub);
     let hub = open();
     assert_eq!(
+        hub.read_agent_config(&ws, &mid.0, "a").unwrap().unwrap()["env"]["EXAMPLE"],
+        "synthetic-value"
+    );
+    assert_eq!(
         hub.control_machine_agents(&ws, create.clone()).unwrap(),
         saved
     );
+    assert_eq!(hub.control_machine_agents(&ws, claim).unwrap(), false);
     let listed = hub
         .control_machine_agents(&ws, json!({"action":"list"}))
         .unwrap();
@@ -1466,5 +1476,84 @@ fn machine_owned_agent_survives_reopen_without_publishing_launch_secrets() {
         hub.flock_get_optional(&ws, &room, &["agentConfig", "a"])
             .unwrap()
             .is_none()
+    );
+}
+
+#[test]
+fn machine_owned_agent_setup_survives_restart_and_rejects_stale_publication() {
+    use lody_ports::DataPlaneSyncPort;
+    use sha2::{Digest, Sha256};
+    let temp = tempfile::tempdir().unwrap();
+    let ws = WorkspaceId("ordinary".into());
+    let mid = MachineId("agent-host".into());
+    let open = || LoroEngineHub::open_dir(temp.path(), mid.clone()).unwrap();
+    let hub = open();
+    let save = json!({"action":"save","setup":true,"expectedRevision":null,
+        "config":{"id":"a","machineId":"agent-host","name":"Test","agentType":"deepseek","cliType":"builtin",
+        "env":{"DEEPSEEK_BASE_URL":"https://example.org/v1","PRIVATE_BASE_URL":"https://example.org/?private=1","API_KEY":"synthetic"}}});
+    let op = |mut v: Value, n: u32| {
+        v["operationId"] = json!(format!("00000000-0000-4000-8000-{n:012}"));
+        v
+    };
+    assert_eq!(
+        hub.control_machine_agents(&ws, op(save.clone(), 1))
+            .unwrap()["ok"],
+        true
+    );
+    assert!(hub.read_agent_config(&ws, &mid.0, "a").unwrap().is_none());
+    drop(hub);
+    let path = temp.path().join("agent-configs").join(format!(
+        "{}.json",
+        hex::encode(Sha256::digest(br#"["ordinary","agent-host"]"#))
+    ));
+    let mut store: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let hash = "a".repeat(64);
+    store["awaiting"][&hash] = json!({"kind":"mcp","id":"server","hash":hash});
+    std::fs::write(path, serde_json::to_vec(&store).unwrap()).unwrap();
+    let hub = open();
+    let run = |v| hub.control_machine_agents(&ws, v).unwrap();
+    assert_eq!(
+        run(json!({"action":"_jobs"})),
+        json!([{"id":"a","attempt":1}])
+    );
+    assert_eq!(
+        run(op(json!({"action":"setup-retry","id":"a"}), 2))["ok"],
+        true
+    );
+    let settle = |attempt: u32| {
+        run(json!({"action":"_settle","id":"a","status":"verified","attempt":attempt}))
+    };
+    assert_eq!(settle(1)["code"], "conflict");
+    let list = || run(json!({"action":"list"}));
+    let l = list();
+    assert_eq!(l["configs"], json!([]));
+    let env = &l["preparing"][0]["config"]["env"];
+    assert_eq!(env["DEEPSEEK_BASE_URL"]["value"], "https://example.org/v1");
+    for k in ["PRIVATE_BASE_URL", "API_KEY"] {
+        assert_eq!(env[k], json!({"set":true}));
+    }
+    assert_eq!(settle(2)["ok"], true);
+    assert_eq!(list()["configs"][0]["id"], "a");
+    assert_eq!(
+        run(op(json!({"action":"setup-cancel","id":"a"}), 3))["ok"],
+        true
+    );
+    assert_eq!(run(op(save, 4))["code"], "conflict");
+    assert_eq!(list()["configs"], json!([]));
+    assert_eq!(
+        run(op(json!({"action":"approve","hash":hash}), 5))["ok"],
+        true
+    );
+    assert_eq!(
+        run(json!({"action":"approvals"}))["approvals"]["approved"][0]["hash"],
+        hash
+    );
+    assert_eq!(
+        run(op(json!({"action":"revoke","hash":hash}), 6))["ok"],
+        true
+    );
+    assert_eq!(
+        run(json!({"action":"approvals"}))["approvals"]["approved"],
+        json!([])
     );
 }

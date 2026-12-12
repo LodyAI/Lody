@@ -631,6 +631,18 @@ impl DataPlaneSyncPort for LoroEngineHub {
         self.control_agents(workspace_id, operation)
     }
 
+    fn read_provider_config(
+        &self,
+        ws: &WorkspaceId,
+        mid: &str,
+        id: &str,
+    ) -> PortResult<Option<Value>> {
+        if mid != self.machine_id().0 || self.workspace_e2ee_state(ws).is_some() {
+            return Ok(None);
+        }
+        Ok(self.owner_read(ws, id, true)?.flatten())
+    }
+
     fn read_agent_config(
         &self,
         workspace_id: &WorkspaceId,
@@ -638,9 +650,11 @@ impl DataPlaneSyncPort for LoroEngineHub {
         config_id: &str,
     ) -> PortResult<Option<Value>> {
         if machine_id == self.machine_id().0
-            && let Some(store) = self.agents.lock().get(workspace_id)
+            && self.data_dir().is_some()
+            && self.workspace_e2ee_state(workspace_id).is_none()
+            && let Some(config) = self.owner_read(workspace_id, config_id, false)?
         {
-            return Ok(store.configs.get(config_id).cloned());
+            return Ok(config);
         }
         let machine_flock_id = format!("{}:mf:{machine_id}", workspace_id.0);
         let machine_flock = RoomKey::flock(machine_flock_id);

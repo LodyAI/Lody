@@ -88,31 +88,43 @@ impl Logins {
 }
 
 impl CloudCoordinator {
-    async fn send_provider_result(
+    pub(super) async fn send_provider_result(
         self: &Arc<Self>,
         link: &WorkspaceCloudLink,
         reply: &str,
         body: &Value,
     ) {
-        let Ok(current) = link.auth.current_or_proactive_refresh(self.as_ref()).await else {
-            return;
-        };
-        let target = durable_stream_url(&current.gateway_base_url, reply);
-        if !self
-            .convex
-            .http_client()
-            .post(target)
-            .bearer_auth(current.token.expose_secret())
-            .json(body)
-            .send()
-            .await
-            .is_ok_and(|r| r.status().is_success())
-        {
-            lody_telemetry::tracing::warn!(
-                op = "cloud_provider.reply",
-                "Provider response unavailable"
-            );
+        for delay in [0, 150, 500] {
+            tokio::select! {_=link.cancel.cancelled()=>return, _=tokio::time::sleep(std::time::Duration::from_millis(delay))=>{}}
+            let Ok(current) = link.auth.current_or_proactive_refresh(self.as_ref()).await else {
+                return;
+            };
+            if link.cancel.is_cancelled() || link.auth.is_revoked() {
+                return;
+            }
+            let target = durable_stream_url(&current.gateway_base_url, reply);
+            let response = self
+                .convex
+                .http_client()
+                .post(target)
+                .timeout(std::time::Duration::from_secs(8))
+                .bearer_auth(current.token.expose_secret())
+                .json(body)
+                .send()
+                .await;
+            if let Ok(r) = response {
+                if r.status().is_success() {
+                    return;
+                }
+                if r.status().is_client_error() && r.status().as_u16() != 429 {
+                    break;
+                }
+            }
         }
+        lody_telemetry::tracing::warn!(
+            op = "cloud_provider.reply",
+            "Provider response unavailable"
+        );
     }
 
     pub(super) fn start_provider(
@@ -162,9 +174,19 @@ impl CloudCoordinator {
             .to_owned();
         let owner = Arc::clone(self);
         let provider_link = Arc::clone(link);
+        let config_id = params["configId"].clone();
+        let auth_start = is_auth && !followup;
+        let local_login = login.as_ref().map(|l| l.local_id.clone());
         let task = async move {
             let ws = &provider_link.workspace_id;
             let workspace = WorkspaceId(ws.clone());
+            let attempt = if auth_start {
+                owner
+                    .setup_control(&provider_link, json!({"action":"_attempt","id":config_id}))
+                    .await
+            } else {
+                None
+            };
             let (tx, mut rx) = mpsc::channel::<Value>(32);
             let work = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
@@ -176,7 +198,49 @@ impl CloudCoordinator {
                     }
                 })
             });
-            while let Some(mut event) = rx.recv().await {
+            let deadline = tokio::time::sleep(std::time::Duration::from_secs(if auth_start {
+                295
+            } else {
+                180
+            }));
+            tokio::pin!(deadline);
+            loop {
+                let ev = tokio::select! {
+                    _=provider_link.cancel.cancelled()=>None,
+                    _=&mut deadline=>None,
+                    v=rx.recv()=>{if v.is_none(){break}v}
+                };
+                let Some(mut event) = ev else {
+                    drop(rx);
+                    if auth_start
+                        && let (Some(check), Some(id)) =
+                            (owner.ctx.provider_check.clone(), local_login)
+                    {
+                        let ws = WorkspaceId(ws.clone());
+                        let _cancel = tokio::task::spawn_blocking(move || {
+                            check(
+                                &ws,
+                                AUTH,
+                                &json!({"action":"cancel","authenticationRequestId":id,"requestId":"cancel"}),
+                                &|_| {},
+                            )
+                        });
+                    }
+                    if !provider_link.cancel.is_cancelled() {
+                        response.as_object_mut().expect("RPC").remove("result");
+                        response["error"] = json!({"code":"request_failed","message":"Provider operation timed out"});
+                        owner
+                            .send_provider_result(&provider_link, &reply, &response)
+                            .await;
+                    }
+                    return;
+                };
+                if auth_start && event["status"] == "authenticated" {
+                    let refresh_limit =
+                        tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+                    let end = deadline.deadline().min(refresh_limit);
+                    deadline.as_mut().reset(end);
+                }
                 if let Some(active) = &login {
                     event["requestId"] = request_id.clone();
                     let key = active.recipient.public_key();
@@ -205,6 +269,25 @@ impl CloudCoordinator {
                 }
                 let publish = result["type"] == "machine/acp-capabilities-refresh_response"
                     || result["capabilitiesRefreshed"] == true;
+                if auth_start
+                    && result["disposition"] == "authenticated"
+                    && let Some(attempt) = attempt.filter(Value::is_number)
+                {
+                    let status = if result["capabilitiesRefreshed"] == true {
+                        "verified"
+                    } else if result["authRequired"] == true {
+                        "awaiting-auth"
+                    } else {
+                        "failed"
+                    };
+                    owner
+                        .settle_setup(
+                            &provider_link,
+                            &json!({"id":config_id,"attempt":attempt}),
+                            status,
+                        )
+                        .await;
+                }
                 response["result"] = result;
                 if publish {
                     let room = DataPlaneRoom::FlockDoc {

@@ -28,9 +28,10 @@ runtime installation, capability refresh and sign-in. The local build does not
 start this listener. Sign-in may still require the provider CLI on the host.
 
 Use an isolated test account and data directory. The experimental Agent store
-uses private files under `loro/` and publishes display fields to the machine
-Flock. It does not migrate the TypeScript owner's Agent store, implement the
-background setup queue, or provide per-account isolation. A successful probe
+reads migrated TypeScript v1 files under `agent-configs/` and imports older
+Rust files from `loro/` on first use. Run one owner per data directory.
+Background setup keeps launch settings private and publishes the display
+projection after verification. Per-account isolation is not implemented. A successful probe
 alone does not establish that an Agent can complete a turn.
 
 ## Build and verification

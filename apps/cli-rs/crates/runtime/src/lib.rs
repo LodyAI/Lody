@@ -2490,7 +2490,18 @@ impl DaemonRuntime {
             on_progress,
         )?;
         if let Some(saved) = saved
-            && self.resolve_agent_config(&request.workspace_id, &request.config_id)? != saved
+            && self
+                .data_plane
+                .as_ref()
+                .ok_or_else(|| PortError::capability_unavailable("provider"))?
+                .read_provider_config(
+                    &request.workspace_id,
+                    &self.deps.machine_id.0,
+                    &request.config_id,
+                )?
+                .map(|v| parse_agent_config_record(&request.config_id, &v))
+                .as_ref()
+                != Some(&saved)
         {
             return Err(PortError::new(
                 PortErrorKind::Conflict,

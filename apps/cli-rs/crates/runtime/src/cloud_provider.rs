@@ -19,6 +19,9 @@ fn provider_variable(agent: &str, key: &str) -> bool {
                 | "ANTHROPIC_DEFAULT_SONNET_MODEL"
                 | "ANTHROPIC_DEFAULT_OPUS_MODEL"
                 | "API_TIMEOUT_MS"
+                | "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"
+                | "CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK"
+                | "CLAUDE_CODE_AUTO_COMPACT_WINDOW"
         ),
         "minimax" => matches!(
             key,
@@ -68,13 +71,14 @@ impl DaemonRuntime {
             .data_plane
             .as_ref()
             .ok_or_else(invalid)?
-            .read_agent_config(ws, &self.deps.machine_id.0, id)?
+            .read_provider_config(ws, &self.deps.machine_id.0, id)?
             .ok_or_else(invalid)?;
         if raw["id"] != id
             || raw["cliType"] != "builtin"
             || raw["machineId"] != self.deps.machine_id.0
             || raw.get("customAcp").is_some()
             || raw.get("codexAuth").is_some()
+            || raw.get("accountProfile").is_some()
             || raw.get("magpieGatewayUrl").is_some()
             || raw
                 .get("runtimeOverrides")
@@ -244,10 +248,23 @@ impl DaemonRuntime {
                         force: true,
                         read_model_options: false,
                     };
-                    out.capabilities_refreshed = Some(
-                        self.probe_config(&refresh, &|_| {}, cfg, Some(saved))
-                            .is_ok_and(|v| v.success),
-                    );
+                    out.capabilities_refreshed = Some(false);
+                    match self.probe_config(&refresh, &|_| {}, cfg, Some(saved)) {
+                        Ok(probe) => {
+                            out.auth_required = Some(probe.auth_required);
+                            out.auth_methods = Some(probe.auth_methods);
+                            out.capabilities_refreshed = Some(
+                                probe.success
+                                    && !probe.auth_required
+                                    && !probe.config_options.iter().any(|o| {
+                                        o.category.as_deref() == Some("model")
+                                            && o.option_type == "select"
+                                            && o.options.is_empty()
+                                    }),
+                            );
+                        }
+                        Err(_) => out.auth_required = None,
+                    }
                 }
                 out.error = out.error.map(|_| {
                     if out.agent_type == "devin" {
@@ -261,6 +278,9 @@ impl DaemonRuntime {
                         "Provider authentication failed. Check the sign-in method and try again."
                     }.to_owned()
                 });
+                if out.capabilities_refreshed == Some(false) {
+                    out.error=Some(if out.auth_required==Some(true){"Sign-in completed but the provider still requires authentication."}else{"Sign-in completed but no usable capabilities were verified. Retry verification."}.into());
+                }
                 if let Some(methods) = &mut out.auth_methods {
                     for method in methods {
                         *method = method.normalized();

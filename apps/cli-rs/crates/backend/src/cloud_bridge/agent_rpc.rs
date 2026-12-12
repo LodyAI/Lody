@@ -11,6 +11,13 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use zeroize::Zeroizing;
 
 const METHOD: &str = "machine/agent-config";
+#[derive(Default)]
+struct Receiver {
+    offset: Option<String>,
+    open: Exchanges,
+    seen: BTreeMap<String, u64>,
+    wake: Arc<tokio::sync::Notify>,
+}
 type Exchanges = BTreeMap<String, (u64, RpcSecretRecipientV2)>;
 
 fn response_target<'a>(req: &'a Value, ws: &str, mid: &str, now: u64) -> Option<&'a str> {
@@ -63,6 +70,113 @@ fn response_target<'a>(req: &'a Value, ws: &str, mid: &str, now: u64) -> Option<
 }
 
 impl CloudCoordinator {
+    pub(super) async fn setup_control(
+        self: &Arc<Self>,
+        link: &WorkspaceCloudLink,
+        mut op: Value,
+    ) -> Option<Value> {
+        let sync = Arc::clone(&self.ctx.sync_port);
+        let ws = WorkspaceId(link.workspace_id.clone());
+        let cancel = link.cancel.clone();
+        op["_now"] = json!(self.ctx.clock.now_epoch_ms().as_u64());
+        tokio::task::spawn_blocking(move || {
+            if cancel.is_cancelled() {
+                return None;
+            }
+            sync.control_machine_agents(&ws, op).ok()
+        })
+        .await
+        .ok()?
+    }
+
+    pub(super) async fn settle_setup(
+        self: &Arc<Self>,
+        link: &WorkspaceCloudLink,
+        job: &Value,
+        status: &str,
+    ) {
+        if self
+            .setup_control(
+                link,
+                json!({"action":"_settle","id":job["id"],"attempt":job["attempt"],"status":status}),
+            )
+            .await
+            .is_some_and(|v| v["ok"] == true)
+        {
+            let ws = &link.workspace_id;
+            let room = DataPlaneRoom::FlockDoc {
+                flock_doc_id: format!("{ws}:mf:{}", self.ctx.machine_id),
+            };
+            self.ctx
+                .local_push_sink
+                .notify_room_updated(ws, room.clone());
+            self.push_room_delta(ws, room).await;
+        }
+    }
+
+    fn spawn_setup_worker(
+        self: &Arc<Self>,
+        link: &Arc<WorkspaceCloudLink>,
+        wake: Arc<tokio::sync::Notify>,
+    ) {
+        let Some(check) = self.ctx.provider_check.clone() else {
+            return;
+        };
+        let owner = Arc::clone(self);
+        let active = Arc::clone(link);
+        let worker = async move {
+            loop {
+                tokio::select! {_=active.cancel.cancelled()=>return,_=wake.notified()=>{}}
+                let Some(Value::Array(jobs)) = owner
+                    .setup_control(&active, json!({"action":"_jobs"}))
+                    .await
+                else {
+                    continue;
+                };
+                for job in jobs {
+                    if active.cancel.is_cancelled() {
+                        return;
+                    }
+                    let check = check.clone();
+                    let workspace = WorkspaceId(active.workspace_id.clone());
+                    let params = json!({"configId":job["id"],"force":true});
+                    let task = tokio::task::spawn_blocking(move || {
+                        check(
+                            &workspace,
+                            "machine/acp-capabilities-refresh",
+                            &params,
+                            &|_| {},
+                        )
+                    });
+                    let outcome = tokio::select! {
+                        _=active.cancel.cancelled()=>return,
+                        v=tokio::time::timeout(Duration::from_secs(180),task)=>v.ok().and_then(Result::ok).and_then(Result::ok)
+                    };
+                    let status = match outcome {
+                        Some(v) if v["authRequired"] == true => "awaiting-auth",
+                        Some(v)
+                            if v["success"] == true
+                                && !v["capability"]["configOptions"].as_array().is_some_and(
+                                    |opts| {
+                                        opts.iter().any(|o| {
+                                            o["category"] == "model"
+                                                && o["type"] == "select"
+                                                && o["options"].as_array().is_none_or(Vec::is_empty)
+                                        })
+                                    },
+                                ) =>
+                        {
+                            "verified"
+                        }
+                        _ => "failed",
+                    };
+                    owner.settle_setup(&active, &job, status).await;
+                }
+            }
+        };
+        link.spawn(worker);
+    }
+
     async fn agent_exchange(
         self: &Arc<Self>,
         link: &WorkspaceCloudLink,
@@ -98,7 +212,26 @@ impl CloudCoordinator {
                         .decrypt_with_max_chars(&envelope, &context("operation")?, LIMIT)
                         .ok()?,
                 );
-                let operation: Value = serde_json::from_str(&plain).ok()?;
+                let mut operation: Value = serde_json::from_str(&plain).ok()?;
+                // Ordinary machine RPC has no signed requester field. Keep TS route
+                // authorization, and never forward worker-only operations from the wire.
+                if !matches!(
+                    operation["action"].as_str(),
+                    Some(
+                        "list"
+                            | "approvals"
+                            | "approve"
+                            | "revoke"
+                            | "save"
+                            | "delete"
+                            | "review"
+                            | "setup-retry"
+                            | "setup-cancel"
+                    )
+                ) {
+                    return None;
+                }
+                operation["_now"] = json!(now);
                 let write = operation["action"] != "list" && operation["action"] != "approvals";
                 let sync = Arc::clone(&self.ctx.sync_port);
                 let workspace = WorkspaceId(ws.clone());
@@ -140,8 +273,7 @@ impl CloudCoordinator {
         link: &Arc<WorkspaceCloudLink>,
         probes: &Arc<tokio::sync::Semaphore>,
         logins: &mut super::provider::Logins,
-        offset: &mut Option<String>,
-        open: &mut Exchanges,
+        receiver: &mut Receiver,
     ) -> Option<()> {
         let ws = &link.workspace_id;
         let mid = &self.ctx.machine_id;
@@ -153,6 +285,12 @@ impl CloudCoordinator {
         let stream = durable_stream_url(&snap.gateway_base_url, &format!("{ws}:rpc:req:{mid}"));
         let client = self.convex.http_client();
         let token = snap.token.expose_secret();
+        let Receiver {
+            offset,
+            open,
+            seen,
+            wake,
+        } = receiver;
         if offset.is_none() {
             let made = client
                 .put(&stream)
@@ -165,21 +303,6 @@ impl CloudCoordinator {
             if !made.status().is_success() && made.status() != reqwest::StatusCode::CONFLICT {
                 return None;
             }
-            let head = client
-                .head(&stream)
-                .bearer_auth(token)
-                .send()
-                .await
-                .ok()?
-                .error_for_status()
-                .ok()?;
-            *offset = Some(
-                head.headers()
-                    .get("Stream-Next-Offset")?
-                    .to_str()
-                    .ok()?
-                    .to_string(),
-            );
             let sync = Arc::clone(&self.ctx.sync_port);
             let workspace = WorkspaceId(ws.clone());
             tokio::task::spawn_blocking(move || {
@@ -188,6 +311,8 @@ impl CloudCoordinator {
             .await
             .ok()?
             .ok()?;
+            *offset = Some("-1".into());
+            wake.notify_one();
             self.push_room_delta(ws, DataPlaneRoom::Meta).await;
             self.push_room_delta(
                 ws,
@@ -207,7 +332,10 @@ impl CloudCoordinator {
             .send()
             .await
             .ok()?;
-        if res.status() == reqwest::StatusCode::NOT_FOUND {
+        if matches!(
+            res.status(),
+            reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::GONE
+        ) {
             *offset = None;
             return None;
         }
@@ -233,16 +361,46 @@ impl CloudCoordinator {
             return Some(());
         }
         let requests: Vec<Value> = serde_json::from_slice(&body).ok()?;
+        seen.retain(|_, exp| *exp > self.ctx.clock.now_epoch_ms().as_u64());
+        open.retain(|_, (exp, _)| *exp > self.ctx.clock.now_epoch_ms().as_u64());
         for req in requests {
+            if link.cancel.is_cancelled() || link.auth.is_revoked() {
+                return None;
+            }
             let Some(reply) =
                 response_target(&req, ws, mid, self.ctx.clock.now_epoch_ms().as_u64())
             else {
                 continue;
             };
+            let id = req["id"].as_str()?;
+            if id.is_empty() || seen.contains_key(id) {
+                continue;
+            }
+            seen.insert(id.to_owned(), req["expiresAt"].as_u64()?);
             let method = req["method"].as_str()?;
+            if matches!(
+                method,
+                "machine/acp-authenticate"
+                    | "machine/acp-binary-install"
+                    | "machine/acp-capabilities-refresh"
+            ) {
+                let claim = json!({"action":"_claim_provider_request","id":id,"expiresAt":req["expiresAt"]});
+                if self.setup_control(link, claim).await != Some(Value::Bool(true)) {
+                    continue;
+                }
+            }
+            if link.cancel.is_cancelled() || link.auth.is_revoked() {
+                return None;
+            }
             let mut response = json!({"jsonrpc":"2.0","method":method,"id":req["id"],"rpcVersion":"1","machineId":mid});
             let result = match method {
-                METHOD => self.agent_exchange(link, open, &req["params"]).await,
+                METHOD => {
+                    let result = self.agent_exchange(link, open, &req["params"]).await;
+                    if req["params"]["action"] == "execute" {
+                        wake.notify_one();
+                    }
+                    result
+                }
                 "machine/status" => {
                     let mut status =
                         json!({"type":"machine/status_response","machineId":mid,"success":true});
@@ -267,20 +425,7 @@ impl CloudCoordinator {
             } else if response.get("error").is_none() {
                 response["error"] = json!({"code":"request_failed","message":"Agent configuration request failed."});
             }
-            let target = durable_stream_url(&snap.gateway_base_url, reply);
-            if !client
-                .post(target)
-                .bearer_auth(token)
-                .json(&response)
-                .send()
-                .await
-                .is_ok_and(|r| r.status().is_success())
-            {
-                lody_telemetry::tracing::warn!(
-                    op = "agent_config.reply",
-                    "Agent configuration response unavailable"
-                );
-            }
+            self.send_provider_result(link, reply, &response).await;
         }
         Some(())
     }
@@ -291,13 +436,13 @@ impl CloudCoordinator {
         scope.spawn(async move {
             let probes=Arc::new(tokio::sync::Semaphore::new(6));
             let mut logins=super::provider::Logins::default();
-            let mut open = Exchanges::new();
-            let mut offset = None;
+            let mut receiver=Receiver::default();
+            owner.spawn_setup_worker(&link,Arc::clone(&receiver.wake));
             let mut delay = 1;
             loop {
                 tokio::select! {
                     _=link.cancel.cancelled()=>return,
-                    result=owner.agent_poll(&link,&probes,&mut logins,&mut offset,&mut open)=>{
+                    result=owner.agent_poll(&link,&probes,&mut logins,&mut receiver)=>{
                         if result.is_some(){delay=1;continue}
                         if link.auth.is_revoked(){return}
                         lody_telemetry::tracing::warn!(op="agent_config.listen","Agent configuration channel unavailable");
