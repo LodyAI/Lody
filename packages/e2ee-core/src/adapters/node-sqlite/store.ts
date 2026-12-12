@@ -13,7 +13,6 @@ export interface SqliteFileOptions {
   readonly mode: 'create' | 'open' | 'create-or-open';
 }
 
-/** Borrowed/foreign SQLite observers use the same connection constructor without claiming a store format. */
 /**
  * Failure reason for a binding row that does not match this device. A row for the
  * same workspace whose device slot differs was written by an older format that bound
@@ -32,6 +31,7 @@ export const deviceBindingKey = <E>(
     Effect.mapError(error)
   );
 
+/** Borrowed/foreign SQLite observers use the same connection constructor without claiming a store format. */
 export const openSqliteConnection = (path: string, options?: Database.Options) =>
   new Database(path, options);
 
