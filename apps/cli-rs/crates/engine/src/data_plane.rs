@@ -1,21 +1,249 @@
-use crate::hub::{LoroEngineHub, flock_key, map_v2_err, value_to_wire};
+use crate::hub::{
+    LoroEngineHub, flock_key, flock_key_strings, map_v2_err, value_to_wire, wire_to_value,
+};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use flock::{
     ChangeReport, ExportBundle, Flock, FormatConfig, Hlc, VersionVector as FlockVersionVector,
 };
 use lody_ports::{
-    DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, DataPlaneSyncResult,
+    AcpConfigOptionSummary, DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, DataPlaneSyncResult,
     LocalMachineRegistration, PortError, PortErrorKind, PortResult, WorkspaceId,
     encode_uri_component,
 };
 use loro::awareness::EphemeralStore;
 use loro::{ExportMode, LoroDoc, LoroValue, VersionVector as LoroVersionVector};
 use loro_repo_engine::{ClientRequest, RoomKey, RpcResult};
-use loro_repo_types::FlockOp;
+use loro_repo_types::{FlockOp, FlockScanQuery, TxId, WritePrecondition};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+const ACP_CAPABILITY: &str = "acpCapability";
+const ACP_OPTION_POINTER: &str = "acpModelConfigOptions";
+const ACP_OPTION_SHAPE: &str = "acpModelConfigOptionsShape";
+
+fn acp_option_shape_id(options: &[AcpConfigOptionSummary]) -> PortResult<String> {
+    // The summary struct follows the property order of TS normalizeConfigOptions.
+    // Its two FNV-1a passes use JavaScript string lengths and UTF-16 code units.
+    let text = serde_json::to_string(options)
+        .map_err(|err| PortError::new(PortErrorKind::Internal, err.to_string()))?;
+    let units = text.encode_utf16();
+    let mut a = 0x811c_9dc5_u32;
+    let mut b = 0x0100_0193_u32 ^ units.clone().count() as u32;
+    for unit in units {
+        a = (a ^ u32::from(unit)).wrapping_mul(0x0100_0193);
+        b = (b ^ u32::from(unit)).wrapping_mul(0x5bd1_e995);
+    }
+    Ok(format!("{a:08x}{b:08x}"))
+}
+
+fn acp_option_structure(options: &[AcpConfigOptionSummary]) -> Vec<Value> {
+    options
+        .iter()
+        .map(|option| {
+            let choices: Vec<_> = option
+                .options
+                .iter()
+                .map(|choice| json!([choice.value, choice.name, choice.description, choice.group]))
+                .collect();
+            json!([
+                option.id,
+                option.name,
+                option.description,
+                option.category,
+                option.option_type,
+                choices
+            ])
+        })
+        .collect()
+}
+
+fn acp_flock_put(key: &[&str], value: &Value) -> PortResult<FlockOp> {
+    Ok(FlockOp::Put {
+        key: flock_key(key),
+        value: value_to_wire(value)?,
+    })
+}
+
+impl LoroEngineHub {
+    fn read_acp_capability_row(
+        &self,
+        workspace_id: &WorkspaceId,
+        room: &RoomKey,
+        config_id: &str,
+    ) -> PortResult<(TxId, Option<Value>)> {
+        let RpcResult::FlockValue {
+            room_tx_id,
+            found,
+            value,
+            ..
+        } = self.execute(ClientRequest::FlockGet {
+            namespace: workspace_id.0.clone(),
+            room: room.clone(),
+            key: flock_key(&[ACP_CAPABILITY, config_id]),
+        })?
+        else {
+            return Err(PortError::new(
+                PortErrorKind::Internal,
+                "unexpected ACP Flock read result",
+            ));
+        };
+        Ok((
+            room_tx_id,
+            found.then(|| wire_to_value(&value)).transpose()?,
+        ))
+    }
+
+    fn read_acp_rows(
+        &self,
+        workspace_id: &WorkspaceId,
+        room: &RoomKey,
+        prefix: &[&str],
+    ) -> PortResult<(TxId, BTreeMap<String, Value>)> {
+        let RpcResult::FlockEntries {
+            room_tx_id,
+            entries,
+            ..
+        } = self.execute(ClientRequest::FlockScan {
+            namespace: workspace_id.0.clone(),
+            room: room.clone(),
+            query: FlockScanQuery {
+                prefix: Some(flock_key(prefix)),
+                start: None,
+                end: None,
+                limit: None,
+            },
+        })?
+        else {
+            return Err(PortError::new(
+                PortErrorKind::Internal,
+                "unexpected ACP Flock scan result",
+            ));
+        };
+        let rows = entries
+            .into_iter()
+            .filter_map(|entry| {
+                let mut key = flock_key_strings(&entry.key);
+                let id = key.pop().filter(|_| key.len() == prefix.len())?;
+                Some(wire_to_value(&entry.value).map(|value| (id, value)))
+            })
+            .collect::<PortResult<_>>()?;
+        Ok((room_tx_id, rows))
+    }
+
+    fn update_acp_rows(
+        &self,
+        workspace_id: &WorkspaceId,
+        room: &RoomKey,
+        plan: impl Fn() -> PortResult<(TxId, Vec<FlockOp>)>,
+    ) -> PortResult<()> {
+        self.ensure_room(workspace_id, room, BTreeMap::new())?;
+        let mut retries = 3;
+        loop {
+            let (room_tx_id, ops) = plan()?;
+            if ops.is_empty() {
+                return Ok(());
+            }
+            match self.execute(ClientRequest::FlockBatch {
+                namespace: workspace_id.0.clone(),
+                room: room.clone(),
+                ops,
+                precondition: Some(WritePrecondition::Cas {
+                    expected_room_tx_id: room_tx_id,
+                }),
+                writer: None,
+            }) {
+                Ok(_) => return Ok(()),
+                Err(err) if err.kind == PortErrorKind::Conflict && retries > 0 => retries -= 1,
+                Err(err) => return Err(err),
+            }
+        }
+    }
+}
+
+fn is_acp_identity(cli_type: &Value, agent_type: &Value) -> bool {
+    matches!(cli_type.as_str(), Some("builtin" | "registry" | "custom"))
+        && agent_type
+            .as_str()
+            .is_some_and(|value| !value.trim().is_empty())
+}
+
+fn plan_acp_option_writes(
+    config_id: &str,
+    source_version: &str,
+    per_model: &BTreeMap<String, Vec<AcpConfigOptionSummary>>,
+    mut pointers: BTreeMap<String, Value>,
+    mut shapes: BTreeMap<String, Value>,
+) -> PortResult<Vec<FlockOp>> {
+    let mut by_structure = BTreeMap::new();
+    for pointer in pointers.values() {
+        let Some(shape_id) = pointer["shape"].as_str() else {
+            continue;
+        };
+        // Re-probes must replace legacy positional references, whose content
+        // could already have been overwritten by an unrelated model.
+        if pointer["sourceVersion"] != source_version || shape_id.starts_with('s') {
+            continue;
+        }
+        if let Some(shape) = shapes.get(shape_id)
+            && let Ok(options) = serde_json::from_value::<Vec<AcpConfigOptionSummary>>(
+                shape["configOptions"].clone(),
+            )
+        {
+            by_structure
+                .entry(Value::Array(acp_option_structure(&options)).to_string())
+                .or_insert_with(|| shape_id.to_owned());
+        }
+    }
+
+    let mut ops = Vec::new();
+    for (model_id, options) in per_model {
+        let structure = Value::Array(acp_option_structure(options)).to_string();
+        let shape_id = if let Some(shared) = by_structure.get(&structure) {
+            shared.clone()
+        } else {
+            let shape_value = json!({ "version": 1, "configOptions": options });
+            let base_id = acp_option_shape_id(options)?;
+            let mut shape_id = base_id.clone();
+            let mut suffix = 1_u64;
+            while shapes
+                .get(&shape_id)
+                .is_some_and(|existing| *existing != shape_value)
+            {
+                shape_id = format!("{base_id}-{suffix}");
+                suffix += 1;
+            }
+            if !shapes.contains_key(&shape_id) {
+                ops.push(acp_flock_put(
+                    &[ACP_OPTION_SHAPE, config_id, &shape_id],
+                    &shape_value,
+                )?);
+                shapes.insert(shape_id.clone(), shape_value);
+            }
+            by_structure.insert(structure, shape_id.clone());
+            shape_id
+        };
+        let pointer = json!({ "version": 1, "sourceVersion": source_version, "shape": shape_id });
+        if pointers.get(model_id) != Some(&pointer) {
+            ops.push(acp_flock_put(
+                &[ACP_OPTION_POINTER, config_id, model_id],
+                &pointer,
+            )?);
+            pointers.insert(model_id.clone(), pointer);
+        }
+    }
+    let referenced: BTreeSet<_> = pointers
+        .values()
+        .filter_map(|pointer| pointer["shape"].as_str())
+        .collect();
+    for shape_id in shapes.keys().filter(|id| !referenced.contains(id.as_str())) {
+        ops.push(FlockOp::Delete {
+            key: flock_key(&[ACP_OPTION_SHAPE, config_id, shape_id]),
+        });
+    }
+    Ok(ops)
+}
 
 const LODY_PRESENCE_TTL_MS: i64 = 90_000;
 
@@ -680,14 +908,26 @@ impl DataPlaneSyncPort for LoroEngineHub {
         config_id: &str,
         entry: &Value,
     ) -> PortResult<()> {
-        let machine_flock_id = format!("{}:mf:{machine_id}", workspace_id.0);
-        let machine_flock = RoomKey::flock(machine_flock_id);
-        self.flock_put(
-            workspace_id,
-            &machine_flock,
-            &["acpCapability", config_id],
-            entry,
-        )
+        if !entry.is_object() {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "ACP capabilities must be an object",
+            ));
+        }
+        let room = RoomKey::flock(format!("{}:mf:{machine_id}", workspace_id.0));
+        self.update_acp_rows(workspace_id, &room, || {
+            let (tx, previous) = self.read_acp_capability_row(workspace_id, &room, config_id)?;
+            let mut next = entry.clone();
+            if let Some(previous) = previous
+                && next.get("authMethods").is_none()
+                && previous.get("sourceVersion") == next.get("sourceVersion")
+                && let Some(methods) = previous.get("authMethods").filter(|value| value.is_array())
+            {
+                next["authMethods"] = methods.clone();
+            }
+            let op = acp_flock_put(&[ACP_CAPABILITY, config_id], &next)?;
+            Ok((tx, vec![op]))
+        })
     }
 
     fn write_acp_auth_methods(
@@ -697,19 +937,48 @@ impl DataPlaneSyncPort for LoroEngineHub {
         config_id: &str,
         auth_methods: &Value,
     ) -> PortResult<()> {
-        let machine_flock_id = format!("{}:mf:{machine_id}", workspace_id.0);
-        let machine_flock = RoomKey::flock(machine_flock_id);
-        let mut next = self
-            .flock_get_optional(workspace_id, &machine_flock, &["acpCapability", config_id])?
-            .and_then(|v| v.as_object().cloned())
-            .unwrap_or_default();
-        next.insert("authMethods".to_string(), auth_methods.clone());
-        self.flock_put(
-            workspace_id,
-            &machine_flock,
-            &["acpCapability", config_id],
-            &Value::Object(next),
-        )
+        if auth_methods.is_null() {
+            return Ok(());
+        }
+        if !auth_methods.is_array() {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "authMethods must be an array",
+            ));
+        }
+        let room = RoomKey::flock(format!("{}:mf:{machine_id}", workspace_id.0));
+        self.update_acp_rows(workspace_id, &room, || {
+            let (tx, previous) = self.read_acp_capability_row(workspace_id, &room, config_id)?;
+            let mut next = previous
+                .filter(Value::is_object)
+                .unwrap_or_else(|| json!({}));
+            if !is_acp_identity(&next["cliType"], &next["agentType"]) {
+                let config = self
+                    .read_agent_config(workspace_id, machine_id, config_id)?
+                    .filter(|config| is_acp_identity(&config["cliType"], &config["agentType"]))
+                    .ok_or_else(|| {
+                        PortError::new(
+                            PortErrorKind::InvalidInput,
+                            "ACP auth methods require an agent config with cliType and agentType",
+                        )
+                    })?;
+                next["cliType"] = config["cliType"].clone();
+                next["agentType"] = config["agentType"].clone();
+            }
+            for field in ["modes", "models"] {
+                if !next[field].is_array() {
+                    next[field] = json!([]);
+                }
+            }
+            if !next["fetchedAt"].is_number() {
+                // This probe did not reach capability discovery. Leave the row
+                // readable as sign-in metadata without implying a fresh full probe.
+                next["fetchedAt"] = json!(0);
+            }
+            next["authMethods"] = auth_methods.clone();
+            let op = acp_flock_put(&[ACP_CAPABILITY, config_id], &next)?;
+            Ok((tx, vec![op]))
+        })
     }
 
     fn write_acp_model_config_options(
@@ -718,41 +987,44 @@ impl DataPlaneSyncPort for LoroEngineHub {
         machine_id: &str,
         config_id: &str,
         source_version: &str,
-        per_model: &std::collections::BTreeMap<String, Value>,
+        per_model: &BTreeMap<String, Value>,
     ) -> PortResult<()> {
+        let per_model = per_model
+            .iter()
+            .filter(|(id, _)| !id.trim().is_empty())
+            .map(|(id, value)| {
+                let mut options: Vec<AcpConfigOptionSummary> =
+                    serde_json::from_value(value.clone()).map_err(|err| {
+                        PortError::new(PortErrorKind::InvalidInput, err.to_string())
+                    })?;
+                if options.iter().any(|option| {
+                    !matches!(option.option_type.as_str(), "select" | "boolean")
+                        || !(option.current_value.is_string() || option.current_value.is_boolean())
+                }) {
+                    return Err(PortError::new(
+                        PortErrorKind::InvalidInput,
+                        "unsupported ACP config option",
+                    ));
+                }
+                options.retain(|option| {
+                    !(option.category.as_deref() == Some("model") && option.option_type == "select")
+                });
+                Ok((id.clone(), options))
+            })
+            .collect::<PortResult<BTreeMap<_, _>>>()?;
         if per_model.is_empty() {
             return Ok(());
         }
-        let machine_flock_id = format!("{}:mf:{machine_id}", workspace_id.0);
-        let machine_flock = RoomKey::flock(machine_flock_id);
-        for (idx, (model_id, config_options)) in per_model.iter().enumerate() {
-            if model_id.trim().is_empty() {
-                continue;
-            }
-            let shape_id = format!("s{idx}");
-            let shape_val = json!({
-                "version": 1,
-                "configOptions": config_options,
-            });
-            self.flock_put(
-                workspace_id,
-                &machine_flock,
-                &["acpModelConfigOptionsShape", config_id, &shape_id],
-                &shape_val,
-            )?;
-            let pointer_val = json!({
-                "version": 1,
-                "sourceVersion": source_version,
-                "shape": shape_id,
-            });
-            self.flock_put(
-                workspace_id,
-                &machine_flock,
-                &["acpModelConfigOptions", config_id, model_id],
-                &pointer_val,
-            )?;
-        }
-        Ok(())
+        let room = RoomKey::flock(format!("{}:mf:{machine_id}", workspace_id.0));
+        self.update_acp_rows(workspace_id, &room, || {
+            let (tx, pointers) =
+                self.read_acp_rows(workspace_id, &room, &[ACP_OPTION_POINTER, config_id])?;
+            let (_, shapes) =
+                self.read_acp_rows(workspace_id, &room, &[ACP_OPTION_SHAPE, config_id])?;
+            let ops =
+                plan_acp_option_writes(config_id, source_version, &per_model, pointers, shapes)?;
+            Ok((tx, ops))
+        })
     }
 
     fn list_machine_sessions_needing_dispatch(
