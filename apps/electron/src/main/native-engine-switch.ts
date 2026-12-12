@@ -28,7 +28,7 @@ const switchOptions = (): Required<NativeEngineSwitchOptions> => {
 /**
  * Resolves the native engine switch once, before anything reads its flags. Main
  * and every daemon it launches keep this value until the app restarts; a change
- * takes effect on the next start, where turning it off takes the write-back path.
+ * takes effect on the next start. Cloud workspaces resume legacy sync directly.
  */
 export function initNativeEngineSwitch(): NativeEngineSwitch {
   if (!running) {
