@@ -336,6 +336,155 @@ fn doctor_daemon_online_queries_debug_snapshot_without_exposing_secrets() {
     assert_eq!(parsed["syncLogs"]["fileCount"], 1);
 }
 
+#[cfg(unix)]
+fn doctor_daemon_workspace_report(state: Value, messages: &[&str]) -> Value {
+    use lody_entry::DaemonRunMetadata;
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    let dir = TempDirGuard::new("ws");
+    let socket = dir.path.join("probe.sock");
+    let listener = UnixListener::bind(&socket).expect("bind daemon probe");
+    let metadata_path = DaemonRunMetadata::file_path(&dir.path);
+    std::fs::create_dir_all(metadata_path.parent().expect("run directory")).expect("mkdir run");
+    let ipc_token = "synthetic-doctor-ipc-secret";
+    let credentials = "synthetic-doctor-cloud-secret";
+    std::fs::write(
+        metadata_path,
+        serde_json::to_vec(&DaemonRunMetadata {
+            pid: std::process::id(),
+            socket_path: socket.display().to_string(),
+            control_socket_path: String::new(),
+            version: "test".into(),
+            started_at: "2026-12-12T00:00:00Z".into(),
+            token: Some(ipc_token.into()),
+            data_plane_socket_path: None,
+        })
+        .expect("serialize metadata"),
+    )
+    .expect("write daemon metadata");
+    std::fs::write(
+        dir.path.join("credentials.json"),
+        json!({"token": credentials}).to_string(),
+    )
+    .expect("write credentials");
+    std::fs::write(
+        dir.path.join("workspace-catalog.json"),
+        json!({"workspaces": [{"workspaceId": "ws-1"}, {"workspaceId": "ws-2"}]}).to_string(),
+    )
+    .expect("write catalog");
+    let log_dir = dir.path.join("logs");
+    std::fs::create_dir(&log_dir).expect("mkdir logs");
+    let mut log = std::fs::File::create(log_dir.join("daemon-test.jsonl")).expect("create log");
+    for message in messages {
+        writeln!(
+            log,
+            "{}",
+            json!({"level": "WARN", "fields": {"message": message}})
+        )
+        .expect("write warning");
+    }
+
+    let server = std::thread::spawn(move || {
+        let state = state.to_string();
+        loop {
+            let (mut stream, _) = listener.accept().expect("accept daemon probe");
+            let mut reader = BufReader::new(&mut stream);
+            let mut request = String::new();
+            if reader.read_line(&mut request).expect("read request") == 0 {
+                break;
+            }
+            let body = match request.split_whitespace().nth(1) {
+                Some("/healthz") => r#"{"ok":true}"#,
+                Some("/state") => &state,
+                _ => panic!("unexpected daemon probe: {request}"),
+            };
+            loop {
+                let mut header = String::new();
+                if reader.read_line(&mut header).expect("read header") == 0 || header == "\r\n" {
+                    break;
+                }
+            }
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .expect("write daemon response");
+        }
+    });
+
+    let out = Command::new(env!("CARGO_BIN_EXE_lody"))
+        .args(["doctor", "--daemon", "--json"])
+        .env("HOME", &dir.path)
+        .env("LODY_DATA_DIR", &dir.path)
+        .env_remove("LODY_APP_SERVER_SOCKET")
+        .output()
+        .expect("run doctor");
+    drop(UnixStream::connect(socket).expect("stop probe server"));
+    server.join().expect("join probe server");
+
+    let stderr = String::from_utf8(out.stderr).expect("utf8 stderr");
+    assert!(out.status.success(), "{stderr}");
+    let stdout = String::from_utf8(out.stdout).expect("utf8 stdout");
+    for secret in [credentials, ipc_token] {
+        assert!(!stdout.contains(secret) && !stderr.contains(secret));
+    }
+    let report: Value = serde_json::from_str(&stdout).expect("json report");
+    assert_eq!(report["status"], "online");
+    assert_eq!(report["snapshotStatus"], "ok");
+    let summary = &report["workspaces"];
+    assert_eq!(summary["cloudConfigured"], true);
+    assert_eq!(summary["catalogCount"], 2);
+    summary.clone()
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_daemon_warns_when_cloud_is_configured_with_no_mounted_workspaces() {
+    let summary = doctor_daemon_workspace_report(
+        json!({"mountedWorkspaces": []}),
+        &[
+            "skipping workspace that is not safe for plaintext cloud mount",
+            "workspace remote sync degraded",
+        ],
+    );
+    assert_eq!(summary["mountedCount"], 0);
+    let codes: Vec<_> = summary["warnings"]
+        .as_array()
+        .expect("warnings array")
+        .iter()
+        .map(|warning| warning["code"].as_str().expect("warning code"))
+        .collect();
+    assert_eq!(
+        codes,
+        [
+            "no_workspaces_mounted",
+            "workspace_mount_skipped",
+            "workspace_sync_degraded",
+        ]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_daemon_reports_mounted_workspaces_without_a_zero_mount_warning() {
+    let summary = doctor_daemon_workspace_report(json!({"mountedWorkspaces": ["ws-1"]}), &[]);
+    assert_eq!(summary["mountedCount"], 1);
+    assert_eq!(summary["warnings"], json!([]));
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_daemon_warns_when_cloud_mount_count_is_unavailable() {
+    let summary = doctor_daemon_workspace_report(json!({"phase": "running"}), &[]);
+    assert_eq!(summary["mountedCount"], Value::Null);
+    assert_eq!(
+        summary["warnings"][0]["code"],
+        "workspace_mount_count_unavailable"
+    );
+}
+
 #[test]
 fn doctor_daemon_human_output_renders_offline_summary() {
     let dir = TempDirGuard::new("human-offline");
