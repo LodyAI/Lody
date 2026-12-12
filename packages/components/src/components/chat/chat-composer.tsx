@@ -77,7 +77,9 @@ import { Dialog } from '@/ui/dialog';
 import { dialog as dialogTokens } from '@lody/ui/dialog/dialog.tokens.stylex';
 import { Drawer } from '@lody/ui/drawer';
 import { Textarea, type TextareaProps } from '@lody/ui/textarea';
-import { hasFileTransfer, readDroppedTransfer } from '@/lib/file-drop';
+import { hasFileTransfer, partitionReadableFiles, readDroppedTransfer } from '@/lib/file-drop';
+import { reportUnreadableDroppedFiles } from '@/lib/dropped-file-access-hint';
+import { isElectronRenderer } from '@/lib/electron';
 import {
   COMPOSER_COMPACT_PLACEHOLDER_MAX_PX,
   getChatComposerCompactPlaceholder,
@@ -1531,7 +1533,12 @@ export function ChatComposer({
         pendingExternalDropOffsetRef.current = null;
       }
       const { files, directories } = readDroppedTransfer(event.dataTransfer);
-      if (files.length > 0) {
+      if (files.length > 0 && isElectronRenderer()) {
+        void partitionReadableFiles(files).then(({ readable, unreadable }) => {
+          if (readable.length > 0) onImageDrop?.(readable);
+          reportUnreadableDroppedFiles(unreadable);
+        });
+      } else if (files.length > 0) {
         onImageDrop?.(files);
       }
       if (directories.length > 0) {

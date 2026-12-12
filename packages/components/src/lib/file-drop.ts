@@ -68,6 +68,33 @@ export const readDroppedTransfer = (
   return { files: toArray<File>(dataTransfer.files), directories: [] };
 };
 
+const UNREADABLE_FILE_ERRORS = new Set(['NotReadableError', 'NotFoundError']);
+
+/**
+ * Splits files the OS lets this page read from those it refuses. macOS keeps
+ * another app's sandboxed data (WeChat, WeCom) behind a per-app consent, so a
+ * drop can hand over a `File` whose first read fails; attaching it only fails
+ * later, at send. Other read failures do not decide access and stay readable.
+ */
+export async function partitionReadableFiles(
+  files: readonly File[]
+): Promise<{ readable: File[]; unreadable: File[] }> {
+  const verdicts = await Promise.all(
+    files.map(async (file) => {
+      try {
+        await file.slice(0, 1).arrayBuffer();
+        return true;
+      } catch (error) {
+        return !UNREADABLE_FILE_ERRORS.has((error as { name?: unknown } | null)?.name as string);
+      }
+    })
+  );
+  return {
+    readable: files.filter((_, index) => verdicts[index]),
+    unreadable: files.filter((_, index) => !verdicts[index]),
+  };
+}
+
 export const splitImageAndFileAttachments = (
   files: File[]
 ): { images: File[]; attachments: File[] } => {
