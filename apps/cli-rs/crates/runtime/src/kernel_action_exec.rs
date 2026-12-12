@@ -1311,6 +1311,7 @@ pub(crate) async fn dp_promote_first_queued(
     is_roost: bool,
     new_turn_id: String,
     ts: String,
+    now_ms: Option<u64>,
 ) -> Option<String> {
     match tokio::task::spawn_blocking(move || {
         dp.mutate_loro_session_doc(
@@ -1320,6 +1321,7 @@ pub(crate) async fn dp_promote_first_queued(
             &LoroSessionDocMutation::PromoteFirstQueuedMessage {
                 new_turn_id,
                 timestamp: ts,
+                now_ms,
             },
         )
     })

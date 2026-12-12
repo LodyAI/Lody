@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 pub(super) struct Admission<'a> {
     meta: &'a Value,
     imported: HashSet<&'a str>,
+    imported_queue_items: HashSet<&'a str>,
     replay_prefix: Option<String>,
     activation: Option<&'a str>,
 }
@@ -18,11 +19,18 @@ pub(super) struct Admission<'a> {
 impl<'a> Admission<'a> {
     pub(super) fn new(meta: &'a Value, workspace_id: &str) -> Self {
         let fence = &meta["importFence"];
+        let fence_matches =
+            !workspace_id.is_empty() && fence["workspaceId"].as_str() == Some(workspace_id);
         let imported = fence["turnIds"]
             .as_array()
-            .filter(|_| {
-                !workspace_id.is_empty() && fence["workspaceId"].as_str() == Some(workspace_id)
-            })
+            .filter(|_| fence_matches)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        let imported_queue_items = fence["queueItemIds"]
+            .as_array()
+            .filter(|_| fence_matches)
             .into_iter()
             .flatten()
             .filter_map(Value::as_str)
@@ -42,6 +50,7 @@ impl<'a> Admission<'a> {
         let mut gate = Self {
             meta,
             imported,
+            imported_queue_items,
             replay_prefix,
             activation: None,
         };
@@ -78,10 +87,24 @@ impl<'a> Admission<'a> {
             && self.meta["lastHandledUserMsgId"].as_str() != Some(id)
     }
 
-    pub(super) fn retired(&self, id: &str) -> bool {
+    pub(super) fn pending_activation(&self) -> Option<&'a str> {
+        self.activation
+    }
+
+    pub(super) fn is_queue_item_fenced(
+        &self,
+        cid: Option<&str>,
+        user_turn_id: Option<&str>,
+        resolved_turn_id: &str,
+    ) -> bool {
+        cid.is_some_and(|id| self.imported_queue_items.contains(id))
+            || user_turn_id.is_some_and(|id| self.imported.contains(id))
+            || self.imported.contains(resolved_turn_id)
+    }
+
+    pub(super) fn is_queued_turn_settled_by_meta(&self, id: &str) -> bool {
         id.trim().is_empty()
             || self.missing(id)
-            || self.imported.contains(id)
             || self
                 .replay_prefix
                 .as_ref()
@@ -89,6 +112,10 @@ impl<'a> Admission<'a> {
             || self.meta["settledActivationUserMsgId"].as_str() == Some(id)
             || self.meta["lastHandledUserMsgId"].as_str() == Some(id)
             || self.meta["lastCanceledTurn"].as_str() == Some(id)
+    }
+
+    pub(super) fn retired(&self, id: &str) -> bool {
+        self.imported.contains(id) || self.is_queued_turn_settled_by_meta(id)
     }
 
     fn ready_status<'b>(&self, entry: &'b Value, id: &str) -> Option<&'b str> {

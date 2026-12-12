@@ -522,9 +522,9 @@ pub(crate) struct RoostStoredEntry {
     pub(crate) entry: Value,
 }
 
-const ROOST_READ_PAGE_LIMIT: usize = 256;
+pub(super) const ROOST_READ_PAGE_LIMIT: usize = 256;
 
-fn roost_read_query(
+pub(super) fn roost_read_query(
     hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,
     room: &RoomKey,
@@ -545,7 +545,7 @@ fn roost_read_query(
     }
 }
 
-fn roost_read_turn_batch(
+pub(super) fn roost_read_turn_batch(
     hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,
     room: &RoomKey,
@@ -895,6 +895,7 @@ pub(crate) fn roost_replace_raw_entries(
 }
 
 mod admission;
+mod queue;
 pub(crate) use admission::{read_pending_loro_session_turns, rpc_turn_state};
 
 pub(crate) fn read_loro_session_control(
@@ -1298,54 +1299,16 @@ fn mutate_roost_session_entries(
         LoroSessionDocMutation::PromoteFirstQueuedMessage {
             new_turn_id,
             timestamp,
-        } => {
-            let doc_lock = hub.session_doc_lock(workspace_id, session_id);
-            let _doc_guard = doc_lock.lock();
-            let (room, doc) = load_session_doc(hub, workspace_id, session_id)?;
-            let before_vv = doc.oplog_vv();
-            let mq = doc.get_movable_list("mq");
-            let mq_json = loro_to_json(&mq.get_deep_value());
-            let mut returned_id = None;
-            if let Some(arr) = mq_json.as_array()
-                && let Some((idx, item)) = arr.iter().enumerate().find(|(_, it)| {
-                    it.get("isEditing").and_then(Value::as_bool) != Some(true)
-                        && it.get("paused").and_then(Value::as_bool) != Some(true)
-                })
-            {
-                let turn_id = item
-                    .get("userTurnId")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or(new_turn_id.as_str())
-                    .to_string();
-                let task = item.get("task").and_then(Value::as_str).unwrap_or("");
-                let user_id = item.get("userId").and_then(Value::as_str).unwrap_or("");
-                let mut map = serde_json::Map::new();
-                map.insert("id".to_string(), json!(turn_id));
-                map.insert("role".to_string(), json!("user"));
-                map.insert("status".to_string(), json!("pending"));
-                map.insert("finished".to_string(), json!(true));
-                map.insert("read".to_string(), json!(false));
-                map.insert("timestamp".to_string(), json!(timestamp));
-                if !user_id.is_empty() {
-                    map.insert("userId".to_string(), json!(user_id));
-                }
-                if let Some(cfg) = item.get("acpSessionConfig")
-                    && !cfg.is_null()
-                {
-                    map.insert("inputConfig".to_string(), cfg.clone());
-                }
-                map.insert("fileDiff".to_string(), json!([]));
-                let mut entry = Value::Object(map);
-                append_json_streaming_text(&mut entry, "text", task);
-                roost_upsert_raw_entry(hub, workspace_id, session_id, &entry)?;
-                mq.delete(idx, 1)
-                    .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-                commit_session_doc_delta(hub, workspace_id, &room, &doc, &before_vv)?;
-                returned_id = Some(turn_id);
-            }
-            Ok(returned_id)
-        }
+            now_ms,
+        } => queue::promote_first_queued_message(
+            hub,
+            workspace_id,
+            session_id,
+            true,
+            new_turn_id,
+            timestamp,
+            *now_ms,
+        ),
         LoroSessionDocMutation::AppendInterruptedContinuation {
             interrupted_turn_id,
             continuation_turn_id,
@@ -1399,6 +1362,22 @@ pub(crate) fn mutate_loro_session_doc(
 ) -> PortResult<Option<String>> {
     if is_roost {
         return mutate_roost_session_entries(hub, workspace_id, session_id, mutation);
+    }
+    if let LoroSessionDocMutation::PromoteFirstQueuedMessage {
+        new_turn_id,
+        timestamp,
+        now_ms,
+    } = mutation
+    {
+        return queue::promote_first_queued_message(
+            hub,
+            workspace_id,
+            session_id,
+            false,
+            new_turn_id,
+            timestamp,
+            *now_ms,
+        );
     }
     let doc_lock = hub.session_doc_lock(workspace_id, session_id);
     let _doc_guard = doc_lock.lock();
@@ -1654,58 +1633,8 @@ pub(crate) fn mutate_loro_session_doc(
                     .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
             }
         }
-        LoroSessionDocMutation::PromoteFirstQueuedMessage {
-            new_turn_id,
-            timestamp,
-        } => {
-            let mq = doc.get_movable_list("mq");
-            let mq_json = loro_to_json(&mq.get_deep_value());
-            if let Some(arr) = mq_json.as_array()
-                && let Some((idx, item)) = arr.iter().enumerate().find(|(_, it)| {
-                    it.get("isEditing").and_then(Value::as_bool) != Some(true)
-                        && it.get("paused").and_then(Value::as_bool) != Some(true)
-                })
-            {
-                let turn_id = item
-                    .get("userTurnId")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or(new_turn_id.as_str())
-                    .to_string();
-                let task = item.get("task").and_then(Value::as_str).unwrap_or("");
-                let user_id = item.get("userId").and_then(Value::as_str).unwrap_or("");
-                let map = history
-                    .push_container(LoroMap::new())
-                    .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-                map.insert("id", turn_id.as_str())
-                    .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-                map.insert("role", "user")
-                    .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-                map.insert("status", "pending")
-                    .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-                map.insert("finished", true)
-                    .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-                map.insert("read", false)
-                    .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-                map.insert("timestamp", timestamp.as_str())
-                    .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-                if !user_id.is_empty() {
-                    map.insert("userId", user_id)
-                        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-                }
-                if let Some(cfg) = item.get("acpSessionConfig")
-                    && !cfg.is_null()
-                {
-                    map.insert("inputConfig", json_to_loro_value(cfg))
-                        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-                }
-                map.insert_container("fileDiff", LoroList::new())
-                    .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-                append_streaming_text_item(&map, "text", task)?;
-                mq.delete(idx, 1)
-                    .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-                returned_id = Some(turn_id);
-            }
+        LoroSessionDocMutation::PromoteFirstQueuedMessage { .. } => {
+            unreachable!("PromoteFirstQueuedMessage handled above")
         }
         LoroSessionDocMutation::AppendInterruptedContinuation {
             interrupted_turn_id,
