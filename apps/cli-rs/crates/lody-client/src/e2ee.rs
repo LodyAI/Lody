@@ -4,6 +4,7 @@ use lody_ports::{PortError, PortErrorKind, PortResult, WorkspaceId, WorkspaceSec
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::{Arc, RwLock};
 
 /// Canonical `E2eeState::PinRejected.reason` prefix for Red Line 3 (`upgrade_required`).
@@ -64,6 +65,12 @@ pub enum E2eeStateV2 {
         workspace_id: WorkspaceId,
         upgrade_required: String,
     },
+    /// This installation has legacy TS state and needs new Rust device custody.
+    #[serde(rename = "local-data-incompatible")]
+    LocalDataIncompatible {
+        workspace_id: WorkspaceId,
+        reason: String,
+    },
 }
 
 /// Client-side E2EE content engine contract with workspace security-mode pinning.
@@ -71,6 +78,14 @@ pub enum E2eeStateV2 {
 pub trait ClientE2eeEngine: Send + Sync {
     /// Returns the pinned [`WorkspaceSecurityMode`] for `workspace_id`, if known.
     fn pinned_mode(&self, workspace_id: &WorkspaceId) -> Option<WorkspaceSecurityMode>;
+
+    /// Sets the installation data directory used for read-only legacy E2EE detection.
+    fn set_legacy_ts_data_dir(&self, _base_data_dir: &Path) {}
+
+    /// Supplies a workspace-scoped legacy TS marker observed by the host.
+    fn mark_legacy_ts_e2ee_workspace(&self, _workspace_id: WorkspaceId) -> PortResult<()> {
+        Err(PortError::capability_unavailable("legacy_ts_e2ee_marker"))
+    }
 
     /// Returns the effective [`WorkspaceSecurityMode`] for `workspace_id`,
     /// defaulting to [`WorkspaceSecurityMode::Unknown`] when unpinned.

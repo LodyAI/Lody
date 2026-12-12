@@ -824,10 +824,21 @@ async fn full_e2ee_lifecycle_genesis_pairing_grace_rotation_upgrade_wipe_lock_un
     let mut admin_events = admin.subscribe_events().await.expect("admin events");
     let mut peer_events = peer.subscribe_events().await.expect("peer events");
 
-    for rt in [&admin, &peer] {
+    let legacy_fixture =
+        std::env::temp_dir().join(format!("lody-e2ee-cutover-{}", std::process::id()));
+    let legacy_dir = test_profile()
+        .scoped_data_dir(&legacy_fixture)
+        .join("e2ee")
+        .join("a".repeat(64))
+        .join(&ws.0);
+
+    for (rt, base_data_dir) in [
+        (&admin, legacy_fixture.join("fresh-install")),
+        (&peer, legacy_fixture.clone()),
+    ] {
         rt.start(ClientStartConfig {
             server_profile: test_profile(),
-            base_data_dir: PathBuf::from("/tmp/lody-e2ee-full"),
+            base_data_dir,
             initial_workspace_id: None,
             read_only_offline: false,
         })
@@ -853,6 +864,7 @@ async fn full_e2ee_lifecycle_genesis_pairing_grace_rotation_upgrade_wipe_lock_un
         .expect("genesisHash")
         .to_string();
     assert_eq!(genesis_res["epoch"], 0);
+    assert_eq!(genesis_res["state"]["phase"], "unlocked");
     assert!(
         admin_wire
             .lock()
@@ -888,6 +900,32 @@ async fn full_e2ee_lifecycle_genesis_pairing_grace_rotation_upgrade_wipe_lock_un
         .await
         .expect_err("downgrade rejected");
     assert_eq!(downgrade.kind, PortErrorKind::Forbidden);
+
+    peer.execute(ClientCommand::Workspace {
+        action: "pin_security_mode".to_string(),
+        workspace_id: Some(ws.clone()),
+        payload: json!({ "mode": "encrypted", "genesis_hash": genesis_hash }),
+    })
+    .await
+    .expect("pin peer's encrypted workspace");
+    std::fs::create_dir_all(&legacy_dir).expect("legacy identity directory");
+    let binding = legacy_dir.join("binding.json");
+    let marker = b"synthetic marker; detection must work without parsing";
+    std::fs::write(&binding, marker).expect("legacy binding");
+
+    let incompatible = exec_e2ee(&peer, &ws, "status", json!({}))
+        .await
+        .expect("legacy status");
+    assert_eq!(incompatible["phase"], "local-data-incompatible");
+    assert_eq!(incompatible["initialized"], false);
+    assert_eq!(incompatible["locked"], true);
+    assert_eq!(incompatible["canSealWrites"], false);
+    for action in ["unlock", "sync_ledger", "sync_envelopes"] {
+        let blocked = exec_e2ee(&peer, &ws, action, json!({}))
+            .await
+            .expect("explicit cutover state");
+        assert_eq!(blocked["state"], incompatible);
+    }
 
     // 2. Device Pairing: Peer initiates -> Admin approves -> Peer completes.
     let pair_init = exec_e2ee(
@@ -932,6 +970,9 @@ async fn full_e2ee_lifecycle_genesis_pairing_grace_rotation_upgrade_wipe_lock_un
     .expect("pair_complete");
     assert_eq!(completed["genesisHash"], genesis_hash);
     assert_eq!(completed["epoch"], 0);
+    assert_eq!(completed["state"]["phase"], "unlocked");
+    assert_eq!(std::fs::read(&binding).expect("preserved binding"), marker);
+    std::fs::remove_dir_all(&legacy_fixture).expect("remove test fixture");
 
     // 3. Security code verification across Admin and Peer.
     let admin_code = exec_e2ee(&admin, &ws, "security_code", json!({}))

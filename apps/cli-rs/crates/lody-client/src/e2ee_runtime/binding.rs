@@ -259,6 +259,16 @@ async fn enforce_snapshot_read_gate(
             format!("{E2EE_REASON_REVOKED}{}", reason.as_str()),
         ));
     }
+    if engine.local_data_incompatible(workspace_id, snap) {
+        engine.emit_state_v2(crate::e2ee::E2eeStateV2::LocalDataIncompatible {
+            workspace_id: workspace_id.clone(),
+            reason: super::legacy::REASON.to_string(),
+        });
+        return Err(PortError::new(
+            PortErrorKind::Unavailable,
+            super::legacy::REASON,
+        ));
+    }
     if snap.locked {
         return Err(PortError::new(
             PortErrorKind::Unavailable,
@@ -292,6 +302,31 @@ impl LoroE2eeRuntimeEngine {
             self.pinned_mode(workspace_id)
         {
             return Ok(Some(decode_hex_32(&genesis_hash, "genesis_hash")?));
+        }
+        Ok(None)
+    }
+
+    async fn legacy_cutover_reply(
+        &self,
+        workspace_id: &WorkspaceId,
+        rt: &E2eeRuntime,
+    ) -> PortResult<Option<Value>> {
+        if self.has_legacy_ts_marker(workspace_id)
+            && rt
+                .status_snapshot()
+                .await
+                .map_err(|e| map_runtime_err(&e))?
+                .persisted_revision
+                .is_none()
+        {
+            let state = self.refresh_and_emit_status(workspace_id).await?;
+            if state["phase"] == super::legacy::PHASE || state["phase"] == "awaiting_approval" {
+                return Ok(Some(json!({
+                    "workspaceId": workspace_id.0,
+                    "locked": true,
+                    "state": state,
+                })));
+            }
         }
         Ok(None)
     }
@@ -335,6 +370,9 @@ impl LoroE2eeRuntimeEngine {
         let rt = self
             .resolve_runtime_for_command(workspace_id, maybe_gid)
             .await?;
+        if let Some(state) = self.legacy_cutover_reply(workspace_id, &rt).await? {
+            return Ok(state);
+        }
         match rt.sync_ledger().await {
             Ok(snap) => {
                 let genesis_hash = hex::encode(snap.genesis);
@@ -364,6 +402,9 @@ impl LoroE2eeRuntimeEngine {
         workspace_id: &WorkspaceId,
     ) -> PortResult<Value> {
         let rt = self.resolve_runtime_for_command(workspace_id, None).await?;
+        if let Some(state) = self.legacy_cutover_reply(workspace_id, &rt).await? {
+            return Ok(state);
+        }
         match rt.sync_envelopes().await {
             Ok(report) => {
                 let state = self.refresh_and_emit_status(workspace_id).await?;
@@ -536,6 +577,9 @@ impl LoroE2eeRuntimeEngine {
         let rt = self
             .resolve_runtime_for_command(workspace_id, maybe_gid)
             .await?;
+        if let Some(state) = self.legacy_cutover_reply(workspace_id, &rt).await? {
+            return Ok(state);
+        }
         match rt.unlock().await {
             Ok(()) => {
                 if let Some(scope) = rt.scope().await {

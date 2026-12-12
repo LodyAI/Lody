@@ -1,5 +1,5 @@
 use super::binding::{decode_hex_32, map_runtime_err, optional_str, require_str};
-use super::{DEFAULT_KEK_ID, LoroE2eeRuntimeEngine};
+use super::{DEFAULT_KEK_ID, LoroE2eeRuntimeEngine, legacy};
 use crate::e2ee::{
     ClientE2eeEngine, E2EE_REASON_AWAITING_APPROVAL, E2EE_REASON_AWAITING_KEYS,
     E2EE_REASON_PENDING_WIPE, E2EE_REASON_REVOKED, E2EE_REASON_SEALING_HELD,
@@ -16,7 +16,7 @@ use lody_ports::{
     MachineId, PortError, PortErrorKind, PortResult, WorkspaceId, WorkspaceSecurityMode,
 };
 use loro_e2ee::loro_e2ee_core::protocol::ledger::types::Role;
-use loro_e2ee::{LedgerCheckpointPayload, RuntimeError, RuntimeStatusSnapshot, WipeReason};
+use loro_e2ee::{LedgerCheckpointPayload, RuntimeStatusSnapshot, WipeReason};
 use loro_repo_client::loro_repo_types::{EncryptionPolicy, FlockOp, FlockScanQuery};
 use loro_repo_client::{NamespaceConfig, ReadMode};
 use serde_json::{Map, Value, json};
@@ -323,14 +323,17 @@ async fn sample_runtime_and_project(
             _ => None,
         });
 
-    let ledger_snap = match rt.inspect_verified_ledger().await {
-        Ok(s) => Some(s),
-        Err(RuntimeError::PendingWipe { .. }) | Err(_) => None,
+    let local_data_incompatible = engine.local_data_incompatible(workspace_id, &snap);
+    let ledger_snap = if local_data_incompatible {
+        None
+    } else {
+        rt.inspect_verified_ledger().await.ok()
     };
 
     let mut persisted_ckpt: Option<LedgerCheckpointPayload> = None;
     let mut pending_rotations: Vec<u32> = Vec::new();
-    if let Some(ref sc) = snap.scope
+    if snap.persisted_revision.is_some()
+        && let Some(ref sc) = snap.scope
         && let Ok(Some(stored)) = engine.store.load(sc).await
     {
         pending_rotations = stored
@@ -344,9 +347,10 @@ async fn sample_runtime_and_project(
         }
     }
 
-    let initialized = snap.persisted_revision.is_some()
-        || (!snap.locked && snap.scope.is_some())
-        || persisted_ckpt.is_some();
+    let initialized = !local_data_incompatible
+        && (snap.persisted_revision.is_some()
+            || (!snap.locked && snap.scope.is_some())
+            || persisted_ckpt.is_some());
     let effective_revoked = snap.wiped_reason.or(entry_revoked_reason);
     let upgrade_detail = snap.upgrade_required.as_ref().map(|halt| {
         format!(
@@ -359,7 +363,8 @@ async fn sample_runtime_and_project(
     let ledger_epoch = ledger_snap.as_ref().map(|s| s.epoch).or(snap.active_epoch);
     let awaiting_keys = ledger_epoch.is_some_and(|e| !snap.installed_epochs.contains(&e));
     let sealing_held = !snap.can_seal_writes;
-    let receiving_held = snap.locked
+    let receiving_held = local_data_incompatible
+        || snap.locked
         || snap.pending_wipe.is_some()
         || effective_revoked.is_some()
         || snap.upgrade_required.is_some();
@@ -368,10 +373,12 @@ async fn sample_runtime_and_project(
         "pending_wipe"
     } else if effective_revoked.is_some() {
         "revoked"
-    } else if has_pending_pairing && snap.locked {
+    } else if has_pending_pairing && (snap.locked || local_data_incompatible) {
         "awaiting_approval"
     } else if snap.upgrade_required.is_some() {
         "upgrade_required"
+    } else if local_data_incompatible {
+        legacy::PHASE
     } else if !initialized && genesis_hash.is_none() {
         "uninitialized"
     } else if !initialized || snap.locked {
@@ -483,6 +490,16 @@ async fn sample_runtime_and_project(
                 false,
             )
         }
+        legacy::PHASE => (
+            E2eeState::Locked {
+                workspace_id: workspace_id.clone(),
+            },
+            E2eeStateV2::LocalDataIncompatible {
+                workspace_id: workspace_id.clone(),
+                reason: legacy::REASON.to_string(),
+            },
+            false,
+        ),
         "unlocked" => {
             let gh = genesis_hash.clone().unwrap_or_default();
             (
@@ -595,13 +612,13 @@ async fn sample_runtime_and_project(
         None
     };
 
-    let json_state = json!({
+    let mut json_state = json!({
         "workspaceId": workspace_id.0,
         "e2eeMode": "loro_e2ee",
         "securityMode": mode,
         "phase": phase,
         "initialized": initialized,
-        "locked": phase == "locked" || snap.locked,
+        "locked": phase == "locked" || phase == legacy::PHASE || snap.locked,
         "upgradeRequired": snap.upgrade_required.is_some(),
         "upgradeDetail": upgrade_detail,
         "pendingWipe": snap.pending_wipe.is_some(),
@@ -632,6 +649,10 @@ async fn sample_runtime_and_project(
         "activeDevices": active_devices,
         "securityCode": security_code,
     });
+
+    if phase == legacy::PHASE {
+        json_state["reason"] = json!(legacy::REASON);
+    }
 
     Ok(ProjectedSnapshot {
         v1_state,
