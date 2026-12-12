@@ -22,6 +22,7 @@ use session_config_resolution::{
     legacy_meta_agent_configs, machine_flock_agent_configs, resolve_loro_session_config,
 };
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::Arc;
 
 pub(crate) const STREAM_FLUSH_BYTES: usize = 4096;

@@ -33,8 +33,9 @@ use crate::{DaemonDependencies, McpStdioMountBuilder};
 use futures_util::future::join_all;
 use lody_app::McpHttpEndpointConfig;
 use lody_kernel::{
-    FinalizationContext, FrozenTurnInvocation, Generation, KernelAction, KernelEvent, SessionPhase,
-    SteerOutcome, TurnOutcome, TurnSourceKind, TurnTerminalReason, WarmAgentHandle, step,
+    FinalizationContext, FrozenTurnInvocation, Generation, KernelAction, KernelEvent,
+    PresencePublishReason, SessionPhase, SteerOutcome, TurnOutcome, TurnSourceKind,
+    TurnTerminalReason, WarmAgentHandle, step,
 };
 use lody_ports::{
     AcpSessionPort, AgentConfigRecord, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort,
