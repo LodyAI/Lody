@@ -6,10 +6,10 @@ use lody_app::{
 };
 use lody_engine::{LoroEngineHub, RepoEngineClient};
 use lody_ports::{
-    AcpEventSink, AcpInboundEvent, AcpLauncherPort, AcpSessionPort, AcpSpawnSpec, DataPlaneRoom,
-    DataPlaneSyncPort, LocalProjectId, LocalProjectRecord, LoroSessionDocMutation, MachineId,
-    PermissionDecision, PortResult, ProjectStorePort, QueuedDraftItem, SequentialIdGenerator,
-    SteerVerdict, StorageLeaseMode, TurnId, UserId, VirtualClock,
+    AcpEventSink, AcpInboundEvent, AcpLauncherPort, AcpSessionPort, AcpSpawnSpec, DataPlaneDelta,
+    DataPlaneRoom, DataPlaneSyncPort, LocalProjectId, LocalProjectRecord, LoroSessionDocMutation,
+    MachineId, PermissionDecision, PortResult, ProjectStorePort, SequentialIdGenerator,
+    SteerVerdict, StorageLeaseMode, UserId, VirtualClock,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -297,26 +297,34 @@ fn seed_loro_assistant_turn(
 }
 
 fn seed_loro_mq_draft(
-    hub: &Arc<LoroEngineHub>,
+    hub: &LoroEngineHub,
     ws: &WorkspaceId,
     sid: &str,
     turn_id: &str,
     uid: &str,
     prompt_text: &str,
 ) {
-    let client = RepoEngineClient::new(Arc::clone(hub));
-    client
-        .enqueue_draft(
-            ws,
-            &SessionId(sid.to_string()),
-            &QueuedDraftItem {
-                turn_id: TurnId(turn_id.to_string()),
-                author_user_id: UserId(uid.to_string()),
-                prompt_text: prompt_text.to_string(),
-                signature_hex: None,
-            },
-        )
-        .expect("enqueue draft into loro mq");
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    let doc = loro::LoroDoc::new();
+    let draft = doc
+        .get_movable_list("mq")
+        .push_container(loro::LoroMap::new())
+        .expect("queue row");
+    draft.insert("userTurnId", turn_id).expect("turn id");
+    draft.insert("userId", uid).expect("author");
+    draft.insert("task", prompt_text).expect("prompt");
+    doc.commit();
+    hub.import_room_delta(
+        ws,
+        &DataPlaneRoom::Doc {
+            doc_id: format!("session-{sid}"),
+        },
+        DataPlaneDelta::DocUpdate {
+            data_base64: STANDARD.encode(doc.export(loro::ExportMode::Snapshot).expect("snapshot")),
+        },
+    )
+    .expect("seed session queue");
 }
 
 fn seed_machine_agent_config(
@@ -612,11 +620,31 @@ async fn mcp_read_empty_workspace_and_live_loro_runner_turn_lifecycle() {
         "live history must contain in-progress assistant reply: {turns:?}"
     );
 
-    // 6. Finish the turn and verify status returns to idle and compact history renders properly.
+    // 6. The runner promotes the queued draft after the first prompt. Only
+    // finishing both prompts gives the session a stable idle state.
+    let follow_up = acp_state.prompt_notify.subscribe_next();
     sink.on_acp_event(AcpInboundEvent::PromptFinished {
         stop_reason: "end_turn".to_string(),
     });
     tokio::time::timeout(Duration::from_secs(2), async {
+        follow_up.await;
+        assert_eq!(
+            acp_state.prompts_sent.lock().expect("prompts").as_slice(),
+            ["investigate daemon read bug", "queued follow-up"]
+        );
+        let follow_up_sink = acp_state
+            .sinks
+            .lock()
+            .expect("sinks")
+            .last()
+            .expect("follow-up ACP session")
+            .clone();
+        follow_up_sink.on_acp_event(AcpInboundEvent::MessageChunk {
+            text: "answered follow-up".to_string(),
+        });
+        follow_up_sink.on_acp_event(AcpInboundEvent::PromptFinished {
+            stop_reason: "end_turn".to_string(),
+        });
         loop {
             let s = unwrap_mcp_json(
                 runtime
@@ -630,14 +658,16 @@ async fn mcp_read_empty_workspace_and_live_loro_runner_turn_lifecycle() {
                     .await
                     .expect("poll status"),
             );
-            if s["items"][0]["value"]["execution"]["executionState"] == "idle" {
+            let execution = &s["items"][0]["value"]["execution"];
+            if execution["executionState"] == "idle" {
+                assert_eq!(execution["queuedTurnCount"], 0);
                 break;
             }
             tokio::task::yield_now().await;
         }
     })
     .await
-    .expect("session must return to idle after PromptFinished");
+    .expect("session must run its queued follow-up and return to idle after PromptFinished");
 
     let compact = unwrap_mcp_text(
         runtime
@@ -657,6 +687,8 @@ async fn mcp_read_empty_workspace_and_live_loro_runner_turn_lifecycle() {
     );
     assert!(compact.contains("investigate daemon read bug"));
     assert!(compact.contains("inspecting runtime runner"));
+    assert!(compact.contains("queued follow-up"));
+    assert!(compact.contains("answered follow-up"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
