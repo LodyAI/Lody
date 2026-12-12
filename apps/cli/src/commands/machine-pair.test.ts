@@ -117,23 +117,32 @@ describe('machine pair command', () => {
     expect(process.exitCode).toBe(0);
   });
 
-  it('never stops a running Host: it keeps the pairing and says how to switch', async () => {
+  it('switches nothing while a Host runs: no mode record, no autostart, only the explicit command', async () => {
+    state.publishedService = '/managed/service';
     state.host = { mode: 'daemon', pid: 77, instanceId: 'old' } as LocalCliHostRecord;
     state.ownDaemon = { pid: 77, instanceId: 'old' };
     const { machinePairCommand } = await import('./machine-pair');
 
     await machinePairCommand.parseAsync(['--offer', 'synthetic-offer'], { from: 'user' });
 
-    expect(recordedMode()).toEqual({ version: 1, pairedWorkspaces: ['acct-1/ws-1'] });
+    // A later reboot, crash restart or upgrade must keep running the account daemon.
+    expect(fs.existsSync(path.join(dataDir, 'daemon-service.json'))).toBe(false);
+    expect(state.autostart).toEqual([]);
     expect(state.runnerArgs).toEqual([]);
-    expect(output()).toContain("Run 'lody daemon restart'");
-    expect(output()).toMatch(/does not start automatically after a restart/);
+    expect(output()).toContain(
+      'To switch it, run: lody daemon restart --paired-workspace acct-1/ws-1'
+    );
+    expect(output()).toContain('serves only this encrypted workspace');
     expect(process.exitCode).toBe(1);
 
     state.host = { mode: 'electron', pid: 78, instanceId: 'app' } as LocalCliHostRecord;
     await machinePairCommand.parseAsync(['--offer', 'synthetic-offer'], { from: 'user' });
+    expect(fs.existsSync(path.join(dataDir, 'daemon-service.json'))).toBe(false);
+    expect(state.autostart).toEqual([]);
     expect(state.runnerArgs).toEqual([]);
-    expect(output()).toContain('first quit it, then run: lody daemon start');
+    expect(output()).toContain(
+      'first quit it, then run: lody daemon start --paired-workspace acct-1/ws-1'
+    );
   });
 
   it('reports a service that did not become ready, with the command that retries it', async () => {

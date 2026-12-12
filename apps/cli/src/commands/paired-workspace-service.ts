@@ -66,8 +66,9 @@ function describeStartFailure(result: Exclude<SpawnDaemonRunnerResult, { status:
  * Runs a newly paired encrypted workspace as this profile's background daemon
  * service instead of a foreground process. The recorded mode makes later
  * flag-less starts and login/boot launches reopen the same workspace with its
- * existing device identity and activation. A running Host is never stopped
- * here. Returns the command's exit code.
+ * existing device identity and activation. While any Host runs, nothing is
+ * recorded or registered: switching away from it needs the explicit command
+ * printed here. Returns the command's exit code.
  */
 export async function startPairedWorkspaceService(
   reference: string,
@@ -75,6 +76,22 @@ export async function startPairedWorkspaceService(
 ): Promise<number> {
   const ports = { ...defaultPorts, ...overrides };
   const manualStart = `lody daemon start --paired-workspace ${reference}`;
+  const servesOnly = 'Lody on this machine then serves only this encrypted workspace.';
+  const host = await ports.inspectHost();
+  if (host) {
+    if (ports.ownsDaemon(host)) {
+      ports.error(
+        `Paired, but the Lody daemon is already running (PID ${host.pid}), so nothing was switched. To switch it, run: lody daemon restart --paired-workspace ${reference}\n${servesOnly}`
+      );
+    } else {
+      const { name, howToStop } = describeHost(host);
+      ports.error(
+        `Paired, but ${name} is already running (PID ${host.pid}), so nothing was switched. To switch, first ${howToStop}, then run: ${manualStart}\n${servesOnly}`
+      );
+    }
+    return 1;
+  }
+
   try {
     ports.record(reference);
   } catch (error) {
@@ -97,21 +114,6 @@ export async function startPairedWorkspaceService(
     ports.log(
       'This Lody was not installed with the official installer, so it does not start automatically after a restart. Then run: lody daemon start'
     );
-  }
-
-  const host = await ports.inspectHost();
-  if (host) {
-    if (ports.ownsDaemon(host)) {
-      ports.error(
-        `The Lody daemon is already running (PID ${host.pid}). Run 'lody daemon restart' to serve this encrypted workspace.`
-      );
-    } else {
-      const { name, howToStop } = describeHost(host);
-      ports.error(
-        `${name} is already running (PID ${host.pid}), so this workspace was not started. To start it, first ${howToStop}, then run: lody daemon start`
-      );
-    }
-    return 1;
   }
 
   let result: SpawnDaemonRunnerResult;
