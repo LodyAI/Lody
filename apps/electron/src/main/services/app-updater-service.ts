@@ -30,6 +30,7 @@ import {
 } from './app-updater-sparkle-policy'
 
 const UPDATE_CHECK_INTERVAL_MS = 30 * 60 * 1000
+const SPARKLE_CHECK_TIMEOUT_MS = 60_000
 const LODY_UPDATER_STATE_EVENT = IPC_PUSH_CHANNELS.updaterState
 
 function readNonEmptyString(value: unknown): string | undefined {
@@ -89,6 +90,7 @@ export class AppUpdaterService {
   private listenersAttached = false
   private checkInFlight = false
   private intervalRef: NodeJS.Timeout | null = null
+  private sparkleCheckTimer: NodeJS.Timeout | undefined
   private sparkleBridge: SparkleBridge | null = null
   /** Package electron-updater has on disk, cleared when a newer one supersedes it. */
   private downloadedFile: string | undefined
@@ -603,6 +605,16 @@ export class AppUpdaterService {
       ...this.state,
       ...nextPartialState,
       currentVersion: app.getVersion()
+    }
+    if (this.sparkleBridge && this.state.phase === 'checking') {
+      this.sparkleCheckTimer ??= setTimeout(() => {
+        const message = 'Sparkle update check timed out'
+        createUpdaterLogger().warn(message)
+        this.recordError(message)
+      }, SPARKLE_CHECK_TIMEOUT_MS)
+    } else if (this.sparkleCheckTimer) {
+      clearTimeout(this.sparkleCheckTimer)
+      this.sparkleCheckTimer = undefined
     }
     this.emitState()
   }
