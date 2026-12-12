@@ -31,12 +31,13 @@ export const toSendOptions = (
   signal ? { cancellationSignal: signal, stopWaitingOnCancel: true } : undefined;
 
 /** Serialize async tasks strictly in arrival order without letting one failure stall the queue. */
-export const createSerialQueue = (): ((task: () => Promise<void>) => Promise<void>) => {
+export const createSerialQueue = (onQueued?: (kind: string, delivery: Promise<void>) => void) => {
   let chain: Promise<void> = Promise.resolve();
-  return async (task) => {
+  return (kind: string, task: () => Promise<void>) => {
     const next = chain.then(task);
     chain = next.catch(() => {});
-    await next;
+    onQueued?.(kind, next);
+    return next;
   };
 };
 

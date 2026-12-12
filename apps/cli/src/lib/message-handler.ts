@@ -484,6 +484,7 @@ import { TurnPostProcessingService } from '@/session/turn-post-processing-servic
 import {
   applyAcpSessionRunConfig,
   type AcpSessionRunConfig,
+  type AcpSessionRunConfigApplyResult,
 } from '@/session/acp-session-config-applier';
 import type { MachineAccessVerification } from '@/session/session-access-retry';
 import {
@@ -2166,16 +2167,31 @@ export class MessageHandler {
         : typeof session.getAgentIdentity === 'function'
           ? (session.getAgentIdentity().agentConfigId ?? null)
           : undefined;
-    const { runtimeConfigPatch, warningSelections } = await applyAcpSessionRunConfig({
-      session,
-      config: await this.withProviderSessionDefaults(
-        config,
-        context.sessionDoc,
-        targetAgentConfigId
-      ),
-      logger: this.logger,
-      signal: context.signal,
-    });
+    const resolvedConfig = await this.withProviderSessionDefaults(
+      config,
+      context.sessionDoc,
+      targetAgentConfigId
+    );
+    const state = this.store.get(session.sessionId);
+    state.applyingConfigDepth++;
+    const client = session.agentClient;
+    let result: AcpSessionRunConfigApplyResult;
+    try {
+      await client?.pendingConfigUpdateCompletion;
+      try {
+        result = await applyAcpSessionRunConfig({
+          session,
+          config: resolvedConfig,
+          logger: this.logger,
+          signal: context.signal,
+        });
+      } finally {
+        await client?.pendingConfigUpdateCompletion;
+      }
+    } finally {
+      state.applyingConfigDepth--;
+    }
+    const { runtimeConfigPatch, warningSelections } = result;
     this.recordSessionObservedModelConfigOptions(
       session.sessionId,
       normalizeConfigOptions(session.agentClient?.getConfigOptions?.()),
@@ -2185,6 +2201,11 @@ export class MessageHandler {
 
     if (runtimeConfigPatch && context.basedOnUserTurnId) {
       const basedOnUserTurnId = context.basedOnUserTurnId;
+      if (
+        this.store.getCurrentACPUpdateTarget(session.sessionId)?.userTurnId === basedOnUserTurnId
+      ) {
+        state.configGeneration++;
+      }
       const persistRuntimeConfig = async (): Promise<void> => {
         await this.awaitTurnHistoryGate(session.sessionId);
         if (context.signal?.aborted) return;
@@ -6340,18 +6361,26 @@ export class MessageHandler {
     if (this.store.recordSuppressedAcpReplay(sessionId)) {
       return;
     }
+    const state = this.store.get(sessionId);
     const target = this.store.getCurrentACPUpdateTarget(sessionId);
+    const { update: event } = update;
+    const isSelection =
+      event.sessionUpdate === 'config_option_update' ||
+      event.sessionUpdate === 'current_mode_update';
+    if (
+      event.sessionUpdate === 'config_option_update' &&
+      (!target || state.applyingConfigDepth > 0)
+    ) {
+      this.recordSessionObservedModelConfigOptions(
+        sessionId,
+        normalizeConfigOptions(event.configOptions)
+      );
+      return;
+    }
+    if (state.applyingConfigDepth > 0 && isSelection) return;
     if (target) this.recordLiveActivity(sessionId, update);
     if (!target && update.update.sessionUpdate === 'available_commands_update') {
       // Standard agents advertise commands right after session/new, before any assistant entry.
-      this.persistOutOfTurnAvailableCommands(sessionId, update);
-      return;
-    }
-    if (!target && update.update.sessionUpdate === 'config_option_update') {
-      this.recordSessionObservedModelConfigOptions(
-        sessionId,
-        normalizeConfigOptions(update.update.configOptions)
-      );
       this.persistOutOfTurnAvailableCommands(sessionId, update);
       return;
     }
@@ -6382,11 +6411,11 @@ export class MessageHandler {
         }
       );
     }
-    const state = this.store.get(sessionId);
     this.recordTurnEvent(sessionId, target.turnEpoch, isVisible);
     state.acpUpdateBuffer.push({
       operationId: uuidV4(),
       notification: update,
+      ...(isSelection ? { configGeneration: state.configGeneration } : {}),
       target,
     });
     this.scheduleFlushACPUpdates(sessionId);
@@ -7122,7 +7151,12 @@ export class MessageHandler {
             }
           }
           const runtimeConfigPatch = mergeAcpRuntimeConfigUpdates(
-            group.updates.map((update) => update.notification)
+            group.updates
+              .filter(
+                ({ configGeneration }) =>
+                  configGeneration === undefined || configGeneration === state.configGeneration
+              )
+              .map((update) => update.notification)
           );
           if (runtimeConfigPatch && group.target.userTurnId) {
             await backend.applyAcpRuntimeConfigPatch(group.target.userTurnId, runtimeConfigPatch);

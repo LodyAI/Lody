@@ -39,6 +39,7 @@ export type V1ConnectTarget = acp.Stream | acp.AgentApp;
 
 /** Client-side callbacks implemented by the V1 host adapter. */
 export interface V1ClientHostCallbacks {
+  onUpdateQueued?(kind: string, delivery: Promise<void>): void;
   sessionUpdate(params: acp.SessionNotification): Promise<void>;
   requestPermission(
     params: acp.RequestPermissionRequest,
@@ -129,12 +130,12 @@ export const connectV1WireDriver = (
   target: V1ConnectTarget,
   callbacks: V1ClientHostCallbacks
 ): V1WireConnection => {
-  const enqueueUpdate = createSerialQueue();
+  const enqueueUpdate = createSerialQueue(callbacks.onUpdateQueued);
 
   let app = acp
     .client({ name: 'lody-cli' })
     .onNotification(acp.methods.client.session.update, ({ params }) =>
-      enqueueUpdate(() => callbacks.sessionUpdate(params))
+      enqueueUpdate(params.update.sessionUpdate, () => callbacks.sessionUpdate(params))
     )
     .onRequest(acp.methods.client.session.requestPermission, async ({ params, signal }) => {
       if (signal.aborted) return { outcome: { outcome: 'cancelled' } };
