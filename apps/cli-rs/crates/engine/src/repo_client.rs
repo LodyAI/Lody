@@ -224,10 +224,8 @@ fn meta_fields_to_snapshot(
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned)
     };
-    let is_archived = fields
-        .get("isArchived")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let is_archived_field = fields.get("isArchived").and_then(Value::as_bool);
+    let is_archived = is_archived_field.unwrap_or(false);
     let status = if is_archived {
         SessionRunStatus::Archived
     } else {
@@ -239,7 +237,7 @@ fn meta_fields_to_snapshot(
             Some("preparing") => SessionRunStatus::Preparing,
             Some("running") => SessionRunStatus::Running,
             Some("settling") => SessionRunStatus::Settling,
-            Some("archived") => SessionRunStatus::Archived,
+            Some("archived") if is_archived_field != Some(false) => SessionRunStatus::Archived,
             _ => SessionRunStatus::Idle,
         }
     };

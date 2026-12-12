@@ -31,6 +31,12 @@ impl LoroSessionRunner {
         }
     }
 
+    pub(super) fn clear_all_rpc_pending_turns(&self, workspace_id: &str, session_id: &str) {
+        self.rpc_pending_turns
+            .lock()
+            .remove(&(workspace_id.to_string(), session_id.to_string()));
+    }
+
     pub(super) fn has_rpc_pending_turn(&self, workspace_id: &str, session_id: &str) -> bool {
         self.rpc_pending_turns
             .lock()

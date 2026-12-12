@@ -33,7 +33,8 @@ impl DaemonRuntime {
                 |ws| {
                     self.archived_sessions
                         .read()
-                        .contains(&(ws.clone(), session_id.clone()))
+                        .get(&(ws.clone(), session_id.clone()))
+                        == Some(&false)
                 },
             )
             .await
@@ -42,11 +43,7 @@ impl DaemonRuntime {
         }
         let handle_opt = self.workspaces.read().find_session_by_id(session_id);
         if let Some((ws, handle)) = handle_opt {
-            if self
-                .archived_sessions
-                .read()
-                .contains(&(ws, session_id.clone()))
-            {
+            if self.is_session_archived(&ws, session_id) {
                 return Err(PortError::with_code(
                     ErrorCode::SessionArchived,
                     format!("Session '{}' is archived", session_id.0),
@@ -70,11 +67,7 @@ impl DaemonRuntime {
             self.project_catalog_data_dir.as_deref(),
             &candidates,
             session_id,
-            |ws| {
-                self.archived_sessions
-                    .read()
-                    .contains(&(ws.clone(), session_id.clone()))
-            },
+            |ws| self.is_session_archived(ws, session_id),
         )
         .await
         {

@@ -2309,3 +2309,150 @@ fn pending_loro_turns_and_promoted_queue_preserve_agent_config_id() {
         Some("cfg-roost-b")
     );
 }
+
+#[test]
+fn legacy_machine_flock_session_commands_are_discarded_without_archiving_or_deleting() {
+    use lody_ports::{DataPlaneRoom, DataPlaneSyncPort, SessionId, SessionRunStatus};
+    use serde_json::json;
+    use std::collections::BTreeMap;
+
+    let temp = tempfile::tempdir().unwrap();
+    let ws = WorkspaceId("lw_stale_cmd_test".to_string());
+    let mid = MachineId("m_stale_cmd".to_string());
+    let hub = Arc::new(LoroEngineHub::open_dir(temp.path(), mid.clone()).unwrap());
+    let repo = RepoEngineClient::new(Arc::clone(&hub));
+
+    let sid_active = "sess-active-1";
+    let sid_restored = "sess-restored-2";
+
+    hub.update_loro_session_meta_fields(
+        &ws,
+        sid_active,
+        &BTreeMap::from([
+            ("id".to_string(), json!(sid_active)),
+            ("machineId".to_string(), json!(mid.0)),
+            ("isArchived".to_string(), json!(false)),
+            ("status".to_string(), json!({ "type": "idle" })),
+        ]),
+    )
+    .unwrap();
+    hub.flock_put(
+        &ws,
+        &loro_repo_engine::RoomKey::meta(),
+        &["e", &format!("session-{sid_active}")],
+        &json!(true),
+    )
+    .unwrap();
+
+    // Restored session whose legacy status field still says "archived" while isArchived is false.
+    hub.update_loro_session_meta_fields(
+        &ws,
+        sid_restored,
+        &BTreeMap::from([
+            ("id".to_string(), json!(sid_restored)),
+            ("machineId".to_string(), json!(mid.0)),
+            ("isArchived".to_string(), json!(false)),
+            ("status".to_string(), json!({ "type": "archived" })),
+        ]),
+    )
+    .unwrap();
+    hub.flock_put(
+        &ws,
+        &loro_repo_engine::RoomKey::meta(),
+        &["e", &format!("session-{sid_restored}")],
+        &json!(true),
+    )
+    .unwrap();
+
+    // Seed stale machine flock commands and legacy machine meta queues.
+    let mf_room = loro_repo_engine::RoomKey::flock(format!("{}:mf:{}", ws.0, mid.0));
+    let meta_room = loro_repo_engine::RoomKey::meta();
+    let machine_room_id = format!("machine-{}", mid.0);
+    hub.flock_put(
+        &ws,
+        &mf_room,
+        &["cmd", "archiveSession", sid_active],
+        &json!({ "v": 1, "requestedAt": 100 }),
+    )
+    .unwrap();
+    hub.flock_put(
+        &ws,
+        &mf_room,
+        &["cmd", "deleteSession", sid_restored],
+        &json!({ "v": 1, "requestedAt": 100 }),
+    )
+    .unwrap();
+    hub.flock_put(
+        &ws,
+        &meta_room,
+        &["m", &machine_room_id, "needToArchiveSessions"],
+        &json!({ (sid_active): true }),
+    )
+    .unwrap();
+    hub.flock_put(
+        &ws,
+        &meta_room,
+        &["m", &machine_room_id, "needToDeleteSessions"],
+        &json!({ (sid_restored): true }),
+    )
+    .unwrap();
+
+    let cmds = hub
+        .drain_machine_flock_session_commands(&ws, &mid.0)
+        .unwrap();
+    assert!(
+        cmds.is_empty(),
+        "legacy archiveSession/deleteSession commands must not emit execution commands"
+    );
+
+    // Neither active nor restored session is archived or deleted.
+    let active_info = hub
+        .read_session_meta_entry(&ws, sid_active)
+        .unwrap()
+        .expect("active session must still exist");
+    assert!(!active_info.is_archived);
+    let restored_info = hub
+        .read_session_meta_entry(&ws, sid_restored)
+        .unwrap()
+        .expect("restored session must still exist");
+    assert!(!restored_info.is_archived);
+
+    let restored_snapshot = repo
+        .read_session_meta(&ws, &SessionId(sid_restored.to_string()))
+        .unwrap()
+        .expect("restored snapshot present");
+    assert_eq!(restored_snapshot.status, SessionRunStatus::Idle);
+
+    // Legacy flock command rows and legacy machine meta queues were discarded.
+    let mf_room_dp = DataPlaneRoom::FlockDoc {
+        flock_doc_id: format!("{}:mf:{}", ws.0, mid.0),
+    };
+    assert_eq!(
+        hub.flock_get_value(&ws, &mf_room_dp, &["cmd", "archiveSession", sid_active])
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        hub.flock_get_value(&ws, &mf_room_dp, &["cmd", "deleteSession", sid_restored])
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        hub.flock_get_optional(
+            &ws,
+            &meta_room,
+            &["m", &machine_room_id, "needToArchiveSessions"]
+        )
+        .unwrap(),
+        Some(json!({}))
+    );
+    assert_eq!(
+        hub.flock_get_optional(
+            &ws,
+            &meta_room,
+            &["m", &machine_room_id, "needToDeleteSessions"]
+        )
+        .unwrap(),
+        Some(json!({}))
+    );
+}

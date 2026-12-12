@@ -1108,6 +1108,18 @@ impl DataPlaneSyncPort for LoroEngineHub {
         crate::session_loro::drain_machine_flock_session_commands(self, workspace_id, machine_id)
     }
 
+    fn discard_legacy_machine_flock_session_commands(
+        &self,
+        workspace_id: &WorkspaceId,
+        machine_id: &str,
+    ) -> PortResult<usize> {
+        crate::session_loro::discard_legacy_machine_flock_session_commands(
+            self,
+            workspace_id,
+            machine_id,
+        )
+    }
+
     fn encode_session_presence(
         &self,
         machine_id: &str,

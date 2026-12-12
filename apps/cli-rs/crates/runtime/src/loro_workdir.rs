@@ -525,15 +525,24 @@ pub(crate) async fn prepare_loro_session_workdir_for_start(
         }
     }
 
-    {
+    let lease_to_release = {
         let mut guard = slot.lock();
-        if let Some(lease) = resolved.worktree_lease
-            && meta.parent_session_id.is_none()
-            && lease.session_id.0 == meta.session_id
-        {
-            guard.worktree_lease = Some(lease);
+        if guard.state.is_archived() {
+            resolved.worktree_lease
+        } else {
+            if let Some(lease) = resolved.worktree_lease
+                && meta.parent_session_id.is_none()
+                && lease.session_id.0 == meta.session_id
+            {
+                guard.worktree_lease = Some(lease);
+            }
+            guard.resolved_workdir = Some(resolved.cwd.clone());
+            None
         }
-        guard.resolved_workdir = Some(resolved.cwd.clone());
+    };
+    if lease_to_release.is_some() {
+        release_loro_worktree_lease(&deps.worktree, &meta.session_id, lease_to_release).await;
+        return None;
     }
     Some(resolved.cwd)
 }
