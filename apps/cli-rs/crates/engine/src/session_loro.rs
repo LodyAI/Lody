@@ -85,6 +85,8 @@ fn load_session_doc(
         ));
     };
     let doc = LoroDoc::new();
+    doc.set_peer_id(hub.session_peer_id())
+        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
     if !bytes_b64.is_empty() {
         let bytes = STANDARD
             .decode(&bytes_b64)
@@ -1221,6 +1223,8 @@ fn mutate_roost_session_entries(
             new_turn_id,
             timestamp,
         } => {
+            let doc_lock = hub.session_doc_lock(workspace_id, session_id);
+            let _doc_guard = doc_lock.lock();
             let (room, doc) = load_session_doc(hub, workspace_id, session_id)?;
             let before_vv = doc.oplog_vv();
             let mq = doc.get_movable_list("mq");
@@ -1322,6 +1326,8 @@ pub(crate) fn mutate_loro_session_doc(
     if is_roost {
         return mutate_roost_session_entries(hub, workspace_id, session_id, mutation);
     }
+    let doc_lock = hub.session_doc_lock(workspace_id, session_id);
+    let _doc_guard = doc_lock.lock();
     let (room, doc) = load_session_doc(hub, workspace_id, session_id)?;
     let before_vv = doc.oplog_vv();
     let history = doc.get_list("history");

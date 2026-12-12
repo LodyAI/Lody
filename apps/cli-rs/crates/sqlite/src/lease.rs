@@ -111,8 +111,24 @@ impl Drop for HeldFdLock {
     }
 }
 
+fn online_host_owns_or_requests_lease(online_lock_path: &Path, yield_signal_path: &Path) -> bool {
+    if HeldFdLock::is_currently_locked(online_lock_path) {
+        return true;
+    }
+    if yield_signal_path.exists() {
+        // `OnlineHost` acquires `online-host.lock` before creating `storage-yield.signal`.
+        // Re-check once before removing so a concurrent startup is never mistaken for stale.
+        if HeldFdLock::is_currently_locked(online_lock_path) {
+            return true;
+        }
+        fs::remove_file(yield_signal_path).log_debug_if_err("lease.remove_stale_yield_signal");
+    }
+    false
+}
+
 pub struct FileStorageLease {
     mode: StorageLeaseMode,
+    online_lock_path: PathBuf,
     yield_signal_path: PathBuf,
     _online_host_guard: Option<HeldFdLock>,
     _storage_guard: HeldFdLock,
@@ -152,6 +168,7 @@ impl FileStorageLease {
                             .log_trace_if_err("lease.remove_yield_signal");
                         return Ok(Self {
                             mode,
+                            online_lock_path,
                             yield_signal_path,
                             _online_host_guard: Some(online_guard),
                             _storage_guard: storage_guard,
@@ -169,17 +186,14 @@ impl FileStorageLease {
                 }
             }
             StorageLeaseMode::StorageOnly => loop {
-                if yield_signal_path.exists() || HeldFdLock::is_currently_locked(&online_lock_path)
-                {
+                if online_host_owns_or_requests_lease(&online_lock_path, &yield_signal_path) {
                     return Err(PortError::new(
                         PortErrorKind::Conflict,
                         "online lody daemon owns or requested the storage lease",
                     ));
                 }
                 if let Some(storage_guard) = HeldFdLock::try_acquire(&storage_lock_path)? {
-                    if yield_signal_path.exists()
-                        || HeldFdLock::is_currently_locked(&online_lock_path)
-                    {
+                    if online_host_owns_or_requests_lease(&online_lock_path, &yield_signal_path) {
                         drop(storage_guard);
                         return Err(PortError::new(
                             PortErrorKind::Conflict,
@@ -188,6 +202,7 @@ impl FileStorageLease {
                     }
                     return Ok(Self {
                         mode,
+                        online_lock_path,
                         yield_signal_path,
                         _online_host_guard: None,
                         _storage_guard: storage_guard,
@@ -211,6 +226,7 @@ impl StorageLeasePort for FileStorageLease {
     }
 
     fn yield_requested(&self) -> bool {
-        self.mode == StorageLeaseMode::StorageOnly && self.yield_signal_path.exists()
+        self.mode == StorageLeaseMode::StorageOnly
+            && online_host_owns_or_requests_lease(&self.online_lock_path, &self.yield_signal_path)
     }
 }

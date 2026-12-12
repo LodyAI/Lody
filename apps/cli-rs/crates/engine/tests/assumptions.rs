@@ -840,3 +840,86 @@ fn append_interrupted_continuation_persists_pending_turn_with_cloned_config() {
         Some("Continue interrupted turn")
     );
 }
+
+#[test]
+fn session_doc_mutations_use_deterministic_peer_id_without_unbounded_vv_growth() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    use lody_ports::{DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, LoroSessionDocMutation};
+
+    let temp = tempfile::tempdir().unwrap();
+    let ws = WorkspaceId("ws_peer_id".to_string());
+    let mid = MachineId("m_peer_stable_1".to_string());
+    let doc_room = DataPlaneRoom::Doc {
+        doc_id: "session-s_vv".to_string(),
+    };
+
+    {
+        let hub = LoroEngineHub::open_dir(temp.path().join("data"), mid.clone()).expect("open hub");
+        hub.mutate_loro_session_doc(
+            &ws,
+            "s_vv",
+            false,
+            &LoroSessionDocMutation::EnsureAssistantTurn {
+                assistant_id: "a1".to_string(),
+                user_turn_id: "u1".to_string(),
+                timestamp: "2026-01-01T00:00:00.000Z".to_string(),
+                started_at: 1,
+                model_info: None,
+            },
+        )
+        .expect("ensure turn");
+
+        for i in 0..25 {
+            hub.mutate_loro_session_doc(
+                &ws,
+                "s_vv",
+                false,
+                &LoroSessionDocMutation::AppendAssistantText {
+                    assistant_id: "a1".to_string(),
+                    text: format!("chunk-{i} "),
+                },
+            )
+            .expect("append chunk");
+        }
+    }
+
+    // Reopen and also run concurrent mutations from multiple threads on the same session doc.
+    let hub2 = LoroEngineHub::open_dir(temp.path().join("data"), mid).expect("reopen hub");
+    std::thread::scope(|s| {
+        for t in 0..4 {
+            let hub_ref = Arc::clone(&hub2);
+            let ws_ref = ws.clone();
+            s.spawn(move || {
+                for j in 0..5 {
+                    hub_ref
+                        .mutate_loro_session_doc(
+                            &ws_ref,
+                            "s_vv",
+                            false,
+                            &LoroSessionDocMutation::AppendAssistantText {
+                                assistant_id: "a1".to_string(),
+                                text: format!("t{t}-{j} "),
+                            },
+                        )
+                        .expect("concurrent serialized append");
+                }
+            });
+        }
+    });
+
+    let exported = hub2
+        .export_room_delta(&ws, &doc_room, None)
+        .expect("export room");
+    let Some(DataPlaneDelta::DocUpdate { data_base64 }) = exported.payload else {
+        panic!("expected doc update payload");
+    };
+    let doc = loro::LoroDoc::new();
+    doc.import(&STANDARD.decode(&data_base64).unwrap()).unwrap();
+    let vv = doc.oplog_vv();
+    assert_eq!(
+        vv.len(),
+        1,
+        "session doc version vector must contain 1 deterministic peer ID across restarts & 45+ writes, got: {vv:?}"
+    );
+}

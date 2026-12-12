@@ -11,7 +11,7 @@ use loro_repo_engine::{
     LodyKeyringProtector, RemoteConfig, RepoEngine, RepoError, RoomKey, RoomKind, RpcResult,
 };
 use loro_repo_types::{FlockKey, FlockOp, FlockScanQuery, RemoteHealthState, WireValue};
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -79,14 +79,28 @@ pub struct WorkspaceE2eeState {
     pub admitted_pubkeys: BTreeSet<[u8; 32]>,
 }
 
+type SessionDocLockMap = Mutex<BTreeMap<(String, String), Arc<Mutex<()>>>>;
+
 pub struct LoroEngineHub {
     engine: Arc<RepoEngine>,
     keyring: Arc<LodyKeyringProtector>,
     data_dir: Option<PathBuf>,
     machine_id: MachineId,
+    session_peer_id: u64,
     roost_writer_seed_b64: String,
     created_rooms: RwLock<BTreeSet<(String, RoomKind, String)>>,
     workspace_e2ee: RwLock<BTreeMap<WorkspaceId, WorkspaceE2eeState>>,
+    session_doc_locks: SessionDocLockMap,
+}
+
+fn derive_session_peer_id(machine_id: &MachineId) -> u64 {
+    let mut hasher = Sha256::new();
+    hasher.update(b"lody/loro-session-peer/v1\0");
+    hasher.update(machine_id.0.as_bytes());
+    let digest = hasher.finalize();
+    let mut bytes = [0u8; 8];
+    bytes.copy_from_slice(&digest[..8]);
+    u64::from_le_bytes(bytes).max(1)
 }
 
 fn derive_roost_writer_seed_b64(machine_id: &MachineId) -> String {
@@ -104,15 +118,18 @@ impl LoroEngineHub {
         let keyring = Arc::new(LodyKeyringProtector::new());
         let protector: Arc<dyn ContentProtector> = keyring.clone();
         let engine = RepoEngine::open_dir_with_protector(&root, protector).map_err(map_v2_err)?;
+        let session_peer_id = derive_session_peer_id(&machine_id);
         let roost_writer_seed_b64 = derive_roost_writer_seed_b64(&machine_id);
         Ok(Arc::new(Self {
             engine,
             keyring,
             data_dir: Some(root),
             machine_id,
+            session_peer_id,
             roost_writer_seed_b64,
             created_rooms: RwLock::new(BTreeSet::new()),
             workspace_e2ee: RwLock::new(BTreeMap::new()),
+            session_doc_locks: Mutex::new(BTreeMap::new()),
         }))
     }
 
@@ -120,20 +137,39 @@ impl LoroEngineHub {
         let keyring = Arc::new(LodyKeyringProtector::new());
         let protector: Arc<dyn ContentProtector> = keyring.clone();
         let engine = RepoEngine::new_in_memory_with_protector(Some(protector));
+        let session_peer_id = derive_session_peer_id(&machine_id);
         let roost_writer_seed_b64 = derive_roost_writer_seed_b64(&machine_id);
         Arc::new(Self {
             engine,
             keyring,
             data_dir: None,
             machine_id,
+            session_peer_id,
             roost_writer_seed_b64,
             created_rooms: RwLock::new(BTreeSet::new()),
             workspace_e2ee: RwLock::new(BTreeMap::new()),
+            session_doc_locks: Mutex::new(BTreeMap::new()),
         })
     }
 
     pub fn machine_id(&self) -> &MachineId {
         &self.machine_id
+    }
+
+    pub(crate) fn session_peer_id(&self) -> u64 {
+        self.session_peer_id
+    }
+
+    pub(crate) fn session_doc_lock(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+    ) -> Arc<Mutex<()>> {
+        let mut map = self.session_doc_locks.lock();
+        Arc::clone(
+            map.entry((workspace_id.0.clone(), session_id.to_string()))
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
     }
 
     pub fn data_dir(&self) -> Option<&Path> {
@@ -501,6 +537,9 @@ impl LoroEngineHub {
         self.created_rooms
             .write()
             .retain(|(ns, _, _)| ns != &workspace_id.0);
+        self.session_doc_locks
+            .lock()
+            .retain(|(ns, _), _| ns != &workspace_id.0);
         self.workspace_e2ee.write().remove(workspace_id);
         self.keyring.clear_namespace(&workspace_id.0);
         lody_telemetry::ResultObserveExt::log_warn_if_err(

@@ -554,3 +554,138 @@ fn worktree_creation_and_resolution_preserve_underscore_session_ids() {
 
     mgr.release_worktree(&lease).unwrap();
 }
+
+#[test]
+fn worktree_archive_and_restore_preserves_committed_work_without_resetting_branch() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("archive-restore-repo");
+    init_git_repo(&repo);
+    let repos_root = temp.path().join("repos");
+    let mgr = GitWorktreeManager::new(&repos_root);
+    let pid = LocalProjectId("local-project-p06".to_string());
+    let sid = SessionId("00000000-0000-4000-8000-000000000p06".to_string());
+
+    let lease1 = mgr
+        .acquire_worktree(&pid, &repo, &sid, Some("main"))
+        .unwrap();
+    fs::write(
+        lease1.worktree_path.join("session_commit.txt"),
+        "committed work\n",
+    )
+    .unwrap();
+    run_git(&lease1.worktree_path, &["add", "session_commit.txt"]);
+    run_git(
+        &lease1.worktree_path,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@lody.invalid",
+            "-c",
+            "commit.gpgSign=false",
+            "commit",
+            "-m",
+            "feat: session commit before archive",
+        ],
+    );
+    let expected_head = Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(&lease1.worktree_path)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let expected_sha = String::from_utf8_lossy(&expected_head.stdout)
+        .trim()
+        .to_string();
+
+    // Archive release removes clean worktree dir while preserving branch with unmerged commit.
+    mgr.release_worktree(&lease1).unwrap();
+    assert!(!lease1.worktree_path.exists());
+    let branch_check = Command::new("git")
+        .args([
+            "show-ref",
+            "--verify",
+            "--quiet",
+            &format!("refs/heads/{}", lease1.branch_name),
+        ])
+        .current_dir(&repo)
+        .stdin(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(
+        branch_check.success(),
+        "release_worktree must preserve session branch with unmerged commits"
+    );
+
+    // Restore session: re-acquiring worktree must check out existing branch without `-B` reset!
+    let lease2 = mgr
+        .acquire_worktree(&pid, &repo, &sid, Some("main"))
+        .unwrap();
+    assert!(lease2.worktree_path.exists());
+    assert_eq!(
+        fs::read_to_string(lease2.worktree_path.join("session_commit.txt")).unwrap(),
+        "committed work\n"
+    );
+    let restored_head = Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(&lease2.worktree_path)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let restored_sha = String::from_utf8_lossy(&restored_head.stdout)
+        .trim()
+        .to_string();
+    assert_eq!(
+        restored_sha, expected_sha,
+        "restoring archived session must preserve existing branch commits"
+    );
+}
+
+#[test]
+fn worktree_rejects_traversal_and_option_injection_and_prunes_stale_registrations() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("security-prune-repo");
+    init_git_repo(&repo);
+    let repos_root = temp.path().join("repos");
+    let mgr = GitWorktreeManager::new(&repos_root);
+    let sid = SessionId("00000000-0000-4000-8000-000000000p05".to_string());
+
+    // P-05a: reject path traversal / separators / empty project_id.
+    for bad_pid in ["", ".", "..", "../escape", "a/b", "a\\b", "proj..sub"] {
+        let err = mgr
+            .acquire_worktree(&LocalProjectId(bad_pid.to_string()), &repo, &sid, None)
+            .unwrap_err();
+        assert_eq!(
+            err.kind,
+            PortErrorKind::InvalidInput,
+            "project_id '{bad_pid}' must be rejected"
+        );
+    }
+
+    // P-05b: reject git option injection via `base_branch`.
+    let pid = LocalProjectId("local-project-safe".to_string());
+    for bad_base in ["--orphan=hacked", "-f", "--detach"] {
+        let err = mgr
+            .acquire_worktree(&pid, &repo, &sid, Some(bad_base))
+            .unwrap_err();
+        assert_eq!(
+            err.kind,
+            PortErrorKind::InvalidInput,
+            "base_branch '{bad_base}' must be rejected"
+        );
+    }
+
+    // P-07: simulate crash leaving `.git/worktrees/<sid>` registration after directory deletion.
+    let lease1 = mgr
+        .acquire_worktree(&pid, &repo, &sid, Some("main"))
+        .unwrap();
+    fs::remove_dir_all(&lease1.worktree_path).unwrap();
+    assert!(!lease1.worktree_path.exists());
+
+    // Without `git worktree prune`, re-acquiring the same session would fail permanently.
+    let lease2 = mgr
+        .acquire_worktree(&pid, &repo, &sid, Some("main"))
+        .unwrap();
+    assert!(lease2.worktree_path.exists());
+    mgr.release_worktree(&lease2).unwrap();
+}

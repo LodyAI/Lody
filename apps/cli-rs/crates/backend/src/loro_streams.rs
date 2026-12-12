@@ -368,7 +368,7 @@ impl StreamsHttpClient {
     where
         O: FnOnce(),
         F: FnMut(SseEvent) -> Fut,
-        Fut: std::future::Future<Output = ()>,
+        Fut: std::future::Future<Output = PortResult<()>>,
     {
         let req = self
             .sse_http
@@ -424,7 +424,7 @@ impl StreamsHttpClient {
                             data: current_data.join("\n"),
                         };
                         current_data.clear();
-                        on_event(ev).await;
+                        on_event(ev).await?;
                     }
                     continue;
                 }

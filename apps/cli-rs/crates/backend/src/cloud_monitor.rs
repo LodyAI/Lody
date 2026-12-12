@@ -128,7 +128,10 @@ impl CloudMachineMonitor {
         let ws = link.workspace_id.clone();
         let spawn_link = Arc::clone(&link);
         spawn_link.spawn(async move {
-            let mut backoff = StreamBackoff::new(0x4D4F_4E5F_5353_4531);
+            let mut backoff = StreamBackoff::new(StreamBackoff::seed_for(
+                0x4D4F_4E5F_5353_4531,
+                &[&monitor.machine_id, &ws],
+            ));
             loop {
                 if link.cancel.is_cancelled() || link.auth.is_revoked() {
                     return;
@@ -199,6 +202,7 @@ impl CloudMachineMonitor {
                                 {
                                     m.handle_incoming_bytes(&ws_ev, &bytes, link_ev, ref_ev);
                                 }
+                                Ok(())
                             }
                         },
                     )
@@ -224,7 +228,11 @@ impl CloudMachineMonitor {
                     Err(err) if err.kind == PortErrorKind::Unauthorized => {
                         match link
                             .auth
-                            .on_unauthorized(snap.generation, &err.message, refresher.as_ref())
+                            .on_gateway_unauthorized(
+                                snap.generation,
+                                &err.message,
+                                refresher.as_ref(),
+                            )
                             .await
                         {
                             Ok(_) => Duration::ZERO,
@@ -353,63 +361,54 @@ impl CloudMachineMonitor {
         let Some(bytes) = self.encode_snapshot(workspace_id, &key, &val) else {
             return true;
         };
-        let Ok(snap) = link.auth.current_or_proactive_refresh(refresher).await else {
-            return !link.auth.is_revoked();
+        let mut snap = match link.auth.current_or_proactive_refresh(refresher).await {
+            Ok(s) => s,
+            Err(_) => return !link.auth.is_revoked(),
         };
-        let post_url = machine_monitor_stream_url(&snap.gateway_base_url, workspace_id);
-        match self
-            .streams
-            .post_raw(&post_url, snap.token.expose_secret(), bytes.clone())
-            .await
-        {
-            Ok(()) => {
-                link.auth.mark_auth_healthy(snap.generation);
-                lody_telemetry::emit_parity_event(
-                    &lody_telemetry::ParityTraceEvent::MonitorSnapshotPublished {
-                        workspace_id: workspace_id.to_string(),
-                        machine_id: self.machine_id.clone(),
-                        source: "cloud".to_string(),
-                    },
-                );
-                true
-            }
-            Err(err) if err.kind == PortErrorKind::Forbidden => {
-                lody_telemetry::tracing::warn!(
-                    workspace_id = %workspace_id,
-                    error = %err,
-                    "cloud monitor post forbidden; stopping sampler"
-                );
-                false
-            }
-            Err(err) if err.kind == PortErrorKind::Unauthorized => {
-                match link
-                    .auth
-                    .on_unauthorized(snap.generation, &err.message, refresher)
-                    .await
-                {
-                    Ok(fresh) => {
-                        let retry_url =
-                            machine_monitor_stream_url(&fresh.gateway_base_url, workspace_id);
-                        if self
-                            .streams
-                            .post_raw(&retry_url, fresh.token.expose_secret(), bytes)
-                            .await
-                            .warn_on_err("cloud_monitor.post_snapshot_retry")
-                            .is_some()
-                        {
-                            link.auth.mark_auth_healthy(fresh.generation);
-                        }
-                        true
+        for _attempt in 0..3 {
+            let post_url = machine_monitor_stream_url(&snap.gateway_base_url, workspace_id);
+            match self
+                .streams
+                .post_raw(&post_url, snap.token.expose_secret(), bytes.clone())
+                .await
+            {
+                Ok(()) => {
+                    link.auth.mark_auth_healthy(snap.generation);
+                    lody_telemetry::emit_parity_event(
+                        &lody_telemetry::ParityTraceEvent::MonitorSnapshotPublished {
+                            workspace_id: workspace_id.to_string(),
+                            machine_id: self.machine_id.clone(),
+                            source: "cloud".to_string(),
+                        },
+                    );
+                    return true;
+                }
+                Err(err) if err.kind == PortErrorKind::Forbidden => {
+                    lody_telemetry::tracing::warn!(
+                        workspace_id = %workspace_id,
+                        error = %err,
+                        "cloud monitor post forbidden; stopping sampler"
+                    );
+                    return false;
+                }
+                Err(err) if err.kind == PortErrorKind::Unauthorized => {
+                    match link
+                        .auth
+                        .on_gateway_unauthorized(snap.generation, &err.message, refresher)
+                        .await
+                    {
+                        Ok(fresh) => snap = fresh,
+                        Err(auth_err) if auth_err.disposition.is_auth_revoked() => return false,
+                        Err(_) => return true,
                     }
-                    Err(auth_err) if auth_err.disposition.is_auth_revoked() => false,
-                    Err(_) => true,
+                }
+                Err(err) => {
+                    Err::<(), _>(err).warn_on_err("cloud_monitor.post_snapshot");
+                    return true;
                 }
             }
-            Err(err) => {
-                Err::<(), _>(err).warn_on_err("cloud_monitor.post_snapshot");
-                true
-            }
         }
+        !link.auth.is_revoked()
     }
 
     async fn run_sampling_loop(

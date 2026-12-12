@@ -87,6 +87,8 @@ pub(crate) fn build_http_client(network: &BackendNetworkPolicy) -> PortResult<Cl
         .map_err(|e| PortError::new(PortErrorKind::Unavailable, format!("http client: {e}")))
 }
 
+pub const MAX_RETRY_AFTER_MS: u64 = 300_000;
+
 pub(crate) fn parse_retry_after_ms(headers: &reqwest::header::HeaderMap) -> Option<u64> {
     let raw = headers
         .get(reqwest::header::RETRY_AFTER)
@@ -94,7 +96,7 @@ pub(crate) fn parse_retry_after_ms(headers: &reqwest::header::HeaderMap) -> Opti
         .map(str::trim)?;
     raw.parse::<u64>()
         .ok()
-        .map(|secs| secs.saturating_mul(1000))
+        .map(|secs| secs.saturating_mul(1000).min(MAX_RETRY_AFTER_MS))
 }
 
 pub(crate) fn classify_http_status_error(

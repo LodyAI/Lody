@@ -105,6 +105,100 @@ pub struct SqliteStore {
     conn: Mutex<Connection>,
 }
 
+pub(crate) fn restrict_private_db_files(db_path: &Path) {
+    #[cfg(unix)]
+    {
+        use lody_telemetry::ResultObserveExt as _;
+        use std::os::unix::fs::PermissionsExt;
+        if let Some(parent) = db_path.parent() {
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
+                .log_debug_if_err("sqlite_db.chmod_dir");
+        }
+        fs::set_permissions(db_path, fs::Permissions::from_mode(0o600))
+            .log_debug_if_err("sqlite_db.chmod_file");
+        let base = db_path.as_os_str();
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let mut sidecar = base.to_os_string();
+            sidecar.push(suffix);
+            let sidecar_path = PathBuf::from(sidecar);
+            if sidecar_path.exists() {
+                fs::set_permissions(&sidecar_path, fs::Permissions::from_mode(0o600))
+                    .log_debug_if_err("sqlite_db.chmod_sidecar");
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        drop(db_path);
+    }
+}
+
+fn recover_interrupted_inbox_batches(conn: &mut Connection) -> PortResult<()> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(map_sql_err)?;
+    let interrupted: Vec<(String, String, String, String, String)> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT b.batch_id, b.workspace_id, b.session_id, b.input_id, b.state
+                 FROM inbox_batches b
+                 JOIN inbox_inputs i
+                   ON i.workspace_id = b.workspace_id
+                  AND i.session_id = b.session_id
+                  AND i.input_id = b.input_id
+                 WHERE b.state IN ('submitting', 'submitted')
+                   AND i.canceled = 0
+                   AND i.finished = 0",
+            )
+            .map_err(map_sql_err)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            })
+            .map_err(map_sql_err)?;
+        let mut collected = Vec::new();
+        for row in rows {
+            collected.push(row.map_err(map_sql_err)?);
+        }
+        collected
+    };
+
+    for (batch_id, workspace_id, session_id, input_id, state) in interrupted {
+        if state == "submitting" {
+            tx.execute(
+                "UPDATE inbox_batches SET state = 'prepared'
+                 WHERE batch_id = ?1 AND state = 'submitting'",
+                params![&batch_id],
+            )
+            .map_err(map_sql_err)?;
+        } else if state == "submitted" {
+            tx.execute(
+                "UPDATE inbox_batches
+                 SET state = 'unknown',
+                     cause = COALESCE(cause, 'Previous owner exited without a final receipt')
+                 WHERE batch_id = ?1 AND state = 'submitted'",
+                params![&batch_id],
+            )
+            .map_err(map_sql_err)?;
+            tx.execute(
+                "UPDATE inbox_inputs SET finished = 1
+                 WHERE workspace_id = ?1 AND session_id = ?2 AND input_id = ?3 AND finished = 0",
+                params![&workspace_id, &session_id, &input_id],
+            )
+            .map_err(map_sql_err)?;
+        }
+    }
+
+    tx.commit().map_err(map_sql_err)?;
+    Ok(())
+}
+
 impl SqliteStore {
     pub fn open(layout: SqliteDataLayout) -> PortResult<Self> {
         let db_path = layout.operations_db();
@@ -112,7 +206,8 @@ impl SqliteStore {
             fs::create_dir_all(parent)
                 .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
         }
-        let conn = Connection::open(&db_path).map_err(map_sql_err)?;
+        let mut conn = Connection::open(&db_path).map_err(map_sql_err)?;
+        restrict_private_db_files(&db_path);
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
@@ -175,6 +270,8 @@ impl SqliteStore {
                  PRIMARY KEY(batch_id,sequence));",
         )
         .map_err(map_sql_err)?;
+        restrict_private_db_files(&db_path);
+        recover_interrupted_inbox_batches(&mut conn)?;
 
         Ok(Self {
             layout,
@@ -220,6 +317,59 @@ fn stage_to_wire(stage: SubmissionStage) -> &'static str {
         SubmissionStage::Settled => "settled",
         SubmissionStage::Retired => "superseded",
     }
+}
+
+fn decode_delegated_completion_json(comp_json: &str) -> (String, bool, String) {
+    let val: serde_json::Value =
+        serde_json::from_str(comp_json).unwrap_or_else(|_| serde_json::json!({}));
+    if val.get("type").and_then(serde_json::Value::as_str) == Some("result")
+        && let Some(item) = val
+            .get("value")
+            .and_then(|v| v.get("items"))
+            .and_then(serde_json::Value::as_array)
+            .and_then(|items| items.first())
+    {
+        let child_sid = item
+            .get("target")
+            .and_then(|t| t.get("sessionId"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let status = item
+            .get("status")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let succeeded = status == "succeeded";
+        let summary_preview = if succeeded {
+            item.get("output")
+                .and_then(|o| o.get("text"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_string()
+        } else {
+            item.get("error")
+                .and_then(|e| e.get("message"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_string()
+        };
+        return (child_sid, succeeded, summary_preview);
+    }
+    let child_sid = val
+        .get("childSessionId")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let succeeded = val
+        .get("succeeded")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let summary_preview = val
+        .get("summaryPreview")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    (child_sid, succeeded, summary_preview)
 }
 
 impl InboxStorePort for SqliteStore {
@@ -394,26 +544,78 @@ impl InboxStorePort for SqliteStore {
         turn_id: &TurnId,
         stage: SubmissionStage,
     ) -> PortResult<()> {
-        let conn = self.conn.lock();
-        conn.execute(
-            "UPDATE inbox_batches SET state = ?1
-             WHERE workspace_id = ?2 AND session_id = ?3 AND input_id = ?4",
-            params![
-                stage_to_wire(stage),
-                &workspace_id.0,
-                &session_id.0,
-                &turn_id.0
-            ],
-        )
-        .map_err(map_sql_err)?;
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        let current_state: Option<String> = tx
+            .query_row(
+                "SELECT state FROM inbox_batches
+                 WHERE workspace_id = ?1 AND session_id = ?2 AND input_id = ?3
+                 ORDER BY rowid DESC LIMIT 1",
+                params![&workspace_id.0, &session_id.0, &turn_id.0],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(map_sql_err)?;
+
+        let Some(prev) = current_state else {
+            tx.commit().map_err(map_sql_err)?;
+            return Ok(());
+        };
+        let target = stage_to_wire(stage);
+        if prev == target {
+            if matches!(stage, SubmissionStage::Settled) {
+                tx.execute(
+                    "UPDATE inbox_inputs SET finished = 1
+                     WHERE workspace_id = ?1 AND session_id = ?2 AND input_id = ?3",
+                    params![&workspace_id.0, &session_id.0, &turn_id.0],
+                )
+                .map_err(map_sql_err)?;
+            }
+            tx.commit().map_err(map_sql_err)?;
+            return Ok(());
+        }
+
+        let allowed = match stage {
+            SubmissionStage::Prepared => prev == "submitting",
+            SubmissionStage::Submitting => prev == "prepared",
+            SubmissionStage::Submitted => prev == "submitting",
+            SubmissionStage::Unknown => matches!(prev.as_str(), "submitting" | "submitted"),
+            SubmissionStage::Settled => {
+                matches!(prev.as_str(), "prepared" | "submitting" | "submitted")
+            }
+            SubmissionStage::Retired => matches!(prev.as_str(), "prepared" | "submitting"),
+        };
+        if !allowed {
+            return Err(PortError::new(
+                PortErrorKind::Conflict,
+                format!("invalid inbox batch stage transition from '{prev}' to '{target}'"),
+            ));
+        }
+
+        let updated = tx
+            .execute(
+                "UPDATE inbox_batches SET state = ?1
+                 WHERE workspace_id = ?2 AND session_id = ?3 AND input_id = ?4 AND state = ?5",
+                params![target, &workspace_id.0, &session_id.0, &turn_id.0, &prev],
+            )
+            .map_err(map_sql_err)?;
+        if updated != 1 {
+            return Err(PortError::new(
+                PortErrorKind::Conflict,
+                format!("concurrent inbox batch stage transition away from '{prev}'"),
+            ));
+        }
         if matches!(stage, SubmissionStage::Settled) {
-            conn.execute(
+            tx.execute(
                 "UPDATE inbox_inputs SET finished = 1
                  WHERE workspace_id = ?1 AND session_id = ?2 AND input_id = ?3",
                 params![&workspace_id.0, &session_id.0, &turn_id.0],
             )
             .map_err(map_sql_err)?;
         }
+        tx.commit().map_err(map_sql_err)?;
         Ok(())
     }
 
@@ -503,10 +705,42 @@ impl InboxStorePort for SqliteStore {
     }
 
     fn record_delegated_result(&self, record: &DelegatedResultRecord) -> PortResult<bool> {
+        let user_turn_id = record
+            .source_turn_id
+            .as_ref()
+            .map(|t| t.0.as_str())
+            .unwrap_or("");
+        let item_json = if record.succeeded {
+            serde_json::json!({
+                "status": "succeeded",
+                "target": {
+                    "sessionId": record.child_session_id.0,
+                    "userTurnId": user_turn_id,
+                },
+                "assistantTurnId": "",
+                "output": {
+                    "text": record.summary_preview,
+                },
+            })
+        } else {
+            serde_json::json!({
+                "status": "failed",
+                "target": {
+                    "sessionId": record.child_session_id.0,
+                    "userTurnId": user_turn_id,
+                },
+                "error": {
+                    "code": "DELEGATED_TURN_FAILED",
+                    "message": record.summary_preview,
+                    "retryable": false,
+                },
+            })
+        };
         let completion_json = serde_json::to_string(&serde_json::json!({
-            "childSessionId": record.child_session_id.0,
-            "succeeded": record.succeeded,
-            "summaryPreview": record.summary_preview,
+            "type": "result",
+            "value": {
+                "items": [item_json],
+            },
         }))
         .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
 
@@ -598,7 +832,7 @@ impl InboxStorePort for SqliteStore {
             .map_err(map_sql_err)?;
         let updated = tx
             .execute(
-                "UPDATE inbox_batches SET state = 'retired', cause = 'withdrawn'
+                "UPDATE inbox_batches SET state = 'superseded', cause = 'withdrawn'
                  WHERE workspace_id = ?1 AND session_id = ?2 AND input_id = ?3 AND state = 'prepared'",
                 params![&workspace_id.0, &session_id.0, &turn_id.0],
             )
@@ -631,22 +865,8 @@ impl InboxStorePort for SqliteStore {
                                src_turn: Option<String>,
                                depth: i64,
                                comp_json: String| {
-            let val: serde_json::Value =
-                serde_json::from_str(&comp_json).unwrap_or_else(|_| serde_json::json!({}));
-            let child_sid = val
-                .get("childSessionId")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let succeeded = val
-                .get("succeeded")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false);
-            let summary_preview = val
-                .get("summaryPreview")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("")
-                .to_string();
+            let (child_sid, succeeded, summary_preview) =
+                decode_delegated_completion_json(&comp_json);
             out.push(DelegatedResultRecord {
                 workspace_id: WorkspaceId(ws),
                 parent_session_id: SessionId(parent_sid),
@@ -744,30 +964,17 @@ impl InboxStorePort for SqliteStore {
             .optional()
             .map_err(map_sql_err)?;
         Ok(row.map(|(ws, ps, u, op, st, d, cj)| {
-            let val: serde_json::Value =
-                serde_json::from_str(&cj).unwrap_or_else(|_| serde_json::json!({}));
+            let (child_sid, succeeded, summary_preview) = decode_delegated_completion_json(&cj);
             DelegatedResultRecord {
                 workspace_id: WorkspaceId(ws),
                 parent_session_id: SessionId(ps),
                 user_id: UserId(u),
                 operation_id: op,
-                child_session_id: SessionId(
-                    val.get("childSessionId")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("")
-                        .to_string(),
-                ),
+                child_session_id: SessionId(child_sid),
                 source_turn_id: st.map(TurnId),
                 chain_depth: u8::try_from(d.max(0)).unwrap_or(u8::MAX),
-                succeeded: val
-                    .get("succeeded")
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(false),
-                summary_preview: val
-                    .get("summaryPreview")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("")
-                    .to_string(),
+                succeeded,
+                summary_preview,
             }
         }))
     }
