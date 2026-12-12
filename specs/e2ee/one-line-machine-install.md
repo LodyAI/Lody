@@ -120,6 +120,17 @@ never leave its custody.
   states). It ends with "running in the background, waiting for the key",
   "running in the background", or the exact retry command with no service started.
 
+**Switching from a running Lody.** An OS user may already run Lody signed in to an
+account, or the desktop app. The installer asks before stopping it and replaces it only
+on that consent, or with `--replace` when nobody can answer. The question says that,
+afterwards, Lody under this OS user serves only the paired encrypted workspace. Declining
+stops nothing and pairs nothing. `lody machine pair` on its own never switches while any
+Lody runs. It then records no mode and registers no autostart, because a recorded mode
+would switch the machine silently at the next reboot, crash restart or upgrade. It prints
+the explicit command instead: `lody daemon restart --paired-workspace <account/workspace>`
+for this profile's daemon, or stopping the other Lody and then
+`lody daemon start --paired-workspace <account/workspace>`.
+
 ## The generating device is the approver
 
 The offer pins `approverDeviceId`, membership and checkpoint, and the machine verifies
@@ -131,8 +142,14 @@ admission of a `kind = 1` machine device of the approver's own membership
 epoch key to the machine. Any other approved desktop that holds the key resumes
 an interrupted delivery on its next ledger refresh.
 
-`claimSecret` is never persisted. If the generating app reloads or quits before
-approving, that pending pairing cannot be approved and the person creates a new command.
+`claimSecret` is never persisted. After a reload, creating the command again shows the
+same pending pairing session, with its original expiry and a fresh `claimSecret`. If no
+machine has claimed yet, that re-shown command works and any earlier copy can no longer be
+approved. If a machine already claimed with the earlier secret, its claim no longer
+verifies and approval stays blocked: the person cancels the pairing in the dialog, or
+waits for it to expire, and then creates a new command. The desktop app keeps the secret
+in its main process, so only quitting the app loses it; a web or mobile page loses it on
+reload. This is a known limitation, not a guarantee that a reload always needs a new command.
 
 ## What the approval shows
 
@@ -178,7 +195,7 @@ ordinary dialog's pending, claimed and registered states.
 | Moment                                   | Behaviour                                                                                                                                                                                                                                                  |
 | ---------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Before the claim                         | The installer and claim still run. The session waits until approval or expiry, then the terminal says to create a new command.                                                                                                                             |
-| The app reloads or quits before approval | The in-memory `claimSecret` is lost, so the claim cannot be verified and approval fails closed. The person creates a new command.                                                                                                                          |
+| The app reloads or quits before approval | The in-memory `claimSecret` is lost. A claim already made with it cannot be verified and approval fails closed; the person cancels or waits for expiry, then creates a new command (see above).                                                            |
 | After approval, before key delivery      | The machine is admitted, so its managed daemon starts and keeps waiting for the key with bounded retries; the wait never stops the service. Any approved desktop holding the current key delivers it on its next refresh. The app shows _waiting for key_. |
 | After key installation                   | The machine runs alone. Later restarts need no personal device. Execution freshness follows the [outage Spec](execution-freshness-outage.md).                                                                                                              |
 
@@ -252,7 +269,7 @@ credential and activation marker, so the crypto side is per workspace.
   would become a standing capability to receive the workspace key, and key
   exposure cannot be undone.
 - **Mint the command on the server.** The service would then choose the approver's pins.
-- **Persist the approval secret.** A reload costing a new command is accepted instead.
+- **Persist the approval secret.** Losing a pending claim on reload is accepted instead.
 - **Show or store the raw IP.** The approximate location is enough to recognize a machine.
 - **Non-goal: detecting cloned identities**, such as warning when one device credential
   is used from two places at once.
@@ -288,6 +305,26 @@ Answers given on 2026-12-11 to this draft's review questions:
    run their own Lody with a different owner, and that is supported.
 8. An account-signed-in daemon never merges or takes over paired encrypted workspaces,
    even of the same account.
+
+Further decisions on 2026-12-12, during implementation:
+
+9. The installer replaces a running Lody only on explicit consent, or with `--replace`
+   when non-interactive; afterwards the OS user serves only the paired workspace.
+   `lody machine pair` alone never switches while a Lody runs (see
+   [Installer behaviour](#installer-behaviour)).
+10. Key wait: the terminal waits at most 30 seconds, then the managed daemon keeps
+    waiting. Its activation rounds last at most 2 minutes, back off from 1 second to
+    5 minutes, and never give up. A permanent activation failure shows in the daemon log
+    and `lody daemon status`; reporting it to the app is a follow-up.
+11. The new approval details (region, hostname, OS) are returned only to a caller that
+    asks with `includeDetails: true`, so released clients never see them. There is no
+    new status version.
+12. The approval shows the time since the command was created, computed from the
+    approving device's own signed `expiresAt`, together with the warning text.
+13. Before claiming, the terminal names the account email and workspace through a
+    `describe` call authorized by the command's one-time token. The names are not
+    signed and are labelled as reported by the Lody server. If they cannot be confirmed,
+    it prints the IDs with a warning. In both cases it continues without a prompt.
 
 No questions remain open.
 
