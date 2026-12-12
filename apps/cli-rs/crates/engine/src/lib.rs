@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod agent_store;
 pub mod data_plane;
 pub mod history;
 pub mod hub;
