@@ -201,7 +201,7 @@ impl DaemonRuntime {
             let archived = self
                 .archived_sessions
                 .read()
-                .contains(&(workspace_id.clone(), sid.clone()))
+                .contains_key(&(workspace_id.clone(), sid.clone()))
                 || matches!(handle.inspect_phase().await, Ok(SessionPhase::Archived));
             by_id.insert(
                 sid.0.clone(),
