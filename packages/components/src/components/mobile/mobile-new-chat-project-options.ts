@@ -81,15 +81,6 @@ export function resolveMobileNewChatDefaultProject(
         .sort(compareUnifiedProjectOptions)
         .find((option) => option.lastUsedAt !== undefined);
   if (match) return match.selection;
-  if (remembered?.kind === 'gitlab') {
-    // Allow restoring a remembered GitLab repo even while the machine's repo list is still loading.
-    return {
-      kind: 'gitlab',
-      machineId: remembered.machineId as MachineId,
-      remoteRepo: remembered.remoteRepo,
-      defaultBranch: remembered.defaultBranch,
-    };
-  }
   return { kind: 'none' };
 }
 

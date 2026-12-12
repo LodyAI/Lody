@@ -195,6 +195,7 @@ const HOME_SENSITIVE_SUBPATHS: readonly PathSegments[] = [
   ['.grok', 'config.toml'],
   ['.pi', 'agent', 'auth.json'],
   ['.pi', 'agent', 'models.json'],
+  ['.sorbet'],
   ['.minimax', 'auth'],
   ['.minimax', 'config.yaml'],
   ['Library', 'Application Support', 'Lody'],

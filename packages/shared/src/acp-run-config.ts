@@ -32,6 +32,9 @@ export const ACP_COLLABORATION_MODE_CONFIG_ID = 'collaboration_mode';
 export const ACP_COLLABORATION_MODE_DEFAULT_VALUE = 'default';
 export const ACP_COLLABORATION_MODE_PLAN_VALUE = 'plan';
 
+/** Sorbet behavior-backed Plan toggle (`on` / `off`) when boolean options are not advertised. */
+export const ACP_BEHAVIOR_PLAN_CONFIG_ID = 'behavior:plan';
+
 /** Legacy config option id that carries reasoning effort without a category. */
 export const ACP_REASONING_EFFORT_CONFIG_ID = 'reasoning_effort';
 
@@ -106,6 +109,7 @@ export const isAcpThoughtLevelConfigOption = (option: ConfigOptionIdentity): boo
  */
 export const isAcpPlanModeConfigOption = (option: ConfigOptionIdentity): boolean =>
   option.id === LODY_PLAN_MODE_CONFIG_ID ||
+  option.id === ACP_BEHAVIOR_PLAN_CONFIG_ID ||
   option.id === ACP_COLLABORATION_MODE_CONFIG_ID ||
   option.category === ACP_COLLABORATION_MODE_CONFIG_ID;
 
@@ -132,6 +136,7 @@ export type AgentRunConfigCapabilities = {
   models: Array<{
     id: string;
     name: string;
+    description?: string;
     reasoningEffortValues?: string[];
     speedTiers?: string[];
   }>;
@@ -295,8 +300,13 @@ const findPlanModeOption = (
   ) ??
   findConfigOption(
     capability,
+    (option) => option.id === ACP_BEHAVIOR_PLAN_CONFIG_ID && isOnOffSelect(option)
+  ) ??
+  findConfigOption(
+    capability,
     (option) =>
       option.id !== LODY_PLAN_MODE_CONFIG_ID &&
+      option.id !== ACP_BEHAVIOR_PLAN_CONFIG_ID &&
       isAcpPlanModeConfigOption(option) &&
       isCollaborationModeSelect(option)
   );
@@ -304,9 +314,11 @@ const findPlanModeOption = (
 const planModeValue = (option: AcpConfigOptionSummary, enabled: boolean): AcpConfigOptionValue =>
   option.type === 'boolean'
     ? enabled
-    : enabled
-      ? ACP_COLLABORATION_MODE_PLAN_VALUE
-      : ACP_COLLABORATION_MODE_DEFAULT_VALUE;
+    : isOnOffSelect(option)
+      ? toggleValue(option, enabled)
+      : enabled
+        ? ACP_COLLABORATION_MODE_PLAN_VALUE
+        : ACP_COLLABORATION_MODE_DEFAULT_VALUE;
 
 /**
  * Permission mode that means "plan only", for agents (Claude Code, Kimi) that
@@ -441,15 +453,23 @@ const findCurrentModelId = (
 
 const listModels = (
   capability: RunConfigCapabilitySource | undefined
-): Array<{ id: string; name: string }> => {
+): Array<{ id: string; name: string; description?: string }> => {
   const modelOption = findConfigOption(
     capability,
     (option) => option.category === 'model' && option.type === 'select'
   );
   if (modelOption) {
-    return modelOption.options.map((value) => ({ id: value.value, name: value.name }));
+    return modelOption.options.map((value) => ({
+      id: value.value,
+      name: value.name,
+      ...(value.description ? { description: value.description } : {}),
+    }));
   }
-  return (capability?.models ?? []).map((model) => ({ id: model.modelId, name: model.name }));
+  return (capability?.models ?? []).map((model) => ({
+    id: model.modelId,
+    name: model.name,
+    ...(model.description ? { description: model.description } : {}),
+  }));
 };
 
 export const findAcpCapabilityModelName = (

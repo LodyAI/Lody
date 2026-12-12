@@ -527,7 +527,7 @@ export interface UnifiedProjectSelectorViewProps extends Omit<
   gitlabRepositories?: ReadonlyArray<GitHostRepositorySummary>;
   gitlabMachineId?: MachineId | null;
   latestMessageAtByGitLabRepo?: ReadonlyMap<string, number>;
-  onGitLabQueryChange?: (query: string) => void;
+  onAddGitLabProject?: () => void;
   /** Project groups; omitted by surfaces that cannot start multi-repository work. */
   projectGroups?: ReadonlyArray<UnifiedProjectGroupOption>;
   onShareLocalProjectWithTeam?: (selection: LocalProjectSelection) => Promise<void>;
@@ -637,9 +637,7 @@ function ProjectAccessStatus({
   );
 }
 
-export function getUnifiedProjectSelectionValue(
-  selection: UnifiedProjectSelection
-): string | null {
+export function getUnifiedProjectSelectionValue(selection: UnifiedProjectSelection): string | null {
   switch (selection.kind) {
     case 'local':
       return `local:${selection.machineId}:${selection.localProjectId}`;
@@ -753,7 +751,7 @@ export function UnifiedProjectSelectorView({
   gitlabRepositories,
   gitlabMachineId,
   latestMessageAtByGitLabRepo,
-  onGitLabQueryChange,
+  onAddGitLabProject,
   projectGroups,
   repositories,
   className,
@@ -777,10 +775,6 @@ export function UnifiedProjectSelectorView({
   const [pendingProjectShare, setPendingProjectShare] = useState<UnifiedProjectOption | null>(null);
   const [isSharingProject, setIsSharingProject] = useState(false);
   const deferredQuery = useDeferredValue(query);
-  const handleQueryChange = (next: string) => {
-    setQuery(next);
-    onGitLabQueryChange?.(next);
-  };
 
   const options = useMemo<UnifiedProjectOption[]>(() => {
     const combined: UnifiedProjectOption[] = [];
@@ -944,7 +938,7 @@ export function UnifiedProjectSelectorView({
         open={open}
         onOpenChange={(nextOpen) => {
           setOpen(nextOpen);
-          if (!nextOpen) handleQueryChange('');
+          if (!nextOpen) setQuery('');
         }}
       >
         <Menu.Trigger
@@ -1027,7 +1021,7 @@ export function UnifiedProjectSelectorView({
         >
           <MenuSearchInput
             value={query}
-            onValueChange={handleQueryChange}
+            onValueChange={setQuery}
             placeholder={t('chat.projectPicker.searchPlaceholder', 'Search projects')}
             xstyle={styles.search}
           />
@@ -1151,6 +1145,11 @@ export function UnifiedProjectSelectorView({
           <Menu.Item icon={ArrowUpRight} onClick={onConnectGitRepo}>
             {t('repos.connectMore', 'Connect more GitHub projects')}
           </Menu.Item>
+          {onAddGitLabProject ? (
+            <Menu.Item icon={ArrowUpRight} onClick={onAddGitLabProject}>
+              {t('settings.gitHosts.addProject', 'Add a GitLab project')}
+            </Menu.Item>
+          ) : null}
         </Menu.Content>
       </Menu.Root>
       {selectedPrivateSharing ? (

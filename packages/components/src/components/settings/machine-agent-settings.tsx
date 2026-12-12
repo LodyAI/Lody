@@ -33,7 +33,11 @@ import { Spinner } from '@lody/ui/spinner';
 import { Input } from '@lody/ui/input';
 import { toast } from '@/lib/toast';
 import { activeWorkspaceRuntimeAtom, authTokenAtom, type WorkspaceRuntime } from '@/atoms/runtime';
-import { settingsActionIntentAtom, settingsDialogOpenAtom } from '@/atoms/settings';
+import {
+  lodyAgentFeatureEnabledAtom,
+  settingsActionIntentAtom,
+  settingsDialogOpenAtom,
+} from '@/atoms/settings';
 import { sessionMetaCacheAtom } from '@/atoms/doc-meta';
 import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom } from '@/atoms/workspace-context';
 import { localMachineIdAtom } from '@/atoms/local-probe';
@@ -118,6 +122,7 @@ import {
   buildWorkspaceMachineSelectionPool,
   getMachineIdentityRestoreCandidates,
   resolveDesktopMachineSelection,
+  resolveMachineListFilter,
 } from './machine-selection';
 import { MachinePills } from './machine-pills';
 import {
@@ -520,6 +525,7 @@ function MachineAgentSettingsView({
   const isMobile = useIsMobile();
   const settingsFold = useMobileSettingsFold();
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
+  const lodyAgentEnabled = useAtomValue(lodyAgentFeatureEnabledAtom);
   const authToken = useAtomValue(authTokenAtom);
   const setSettingsDialogOpen = useSetAtom(settingsDialogOpenAtom);
   const sessionMetaCache = useAtomValue(sessionMetaCacheAtom);
@@ -634,12 +640,14 @@ function MachineAgentSettingsView({
   const [fleetPreset, setFleetPreset] = useState<MachineFleetFilterPreset>('all');
   const [pingLatencyByMachineId, setPingLatencyByMachineId] = useState<Record<string, number>>({});
   const [pingingMachineIds, setPingingMachineIds] = useState<ReadonlySet<string>>(() => new Set());
-  const effectiveFilter = filter;
+  const usesDesktopMachineAccordion = !isMobile && mode === 'machines' && remoteMachinesAvailable;
+  const effectiveFilter = resolveMachineListFilter(filter, {
+    usesDesktopFleet: usesDesktopMachineAccordion,
+  });
   const [desktopExpandedMachineId, setDesktopExpandedMachineId] = useState<MachineId | null>(
     selectedMachineId
   );
   const selectionFramesRef = useRef<{ first: number; second: number | null } | null>(null);
-  const usesDesktopMachineAccordion = !isMobile && mode === 'machines' && remoteMachinesAvailable;
   const visibleSelectedMachineId = usesDesktopMachineAccordion
     ? desktopExpandedMachineId
     : selectedMachineId;
@@ -1579,11 +1587,20 @@ function MachineAgentSettingsView({
   }, []);
   const { openEditor, reviewDialog } = useAgentEditor(showEditDialog);
   const openEditDialog = useCallback(
-    (machine: MachineViewMeta, config: AgentConfigMeta) => {
+    async (machine: MachineViewMeta, config: AgentConfigMeta) => {
       void ensureCloudMachineAwake(machine.id, { reason: 'send', skipIfRealOnline: true });
-      return openEditor(machine, config);
+      if (
+        lodyAgentEnabled &&
+        config.cliType === 'builtin' &&
+        config.agentType === 'sorbet' &&
+        !config.needsReview
+      ) {
+        openSettings('lody-agent', { machineId: machine.id });
+        return;
+      }
+      await openEditor(machine, config);
     },
-    [ensureCloudMachineAwake, openEditor]
+    [ensureCloudMachineAwake, lodyAgentEnabled, openEditor, openSettings]
   );
 
   const [actionIntent, setActionIntent] = useAtom(settingsActionIntentAtom);

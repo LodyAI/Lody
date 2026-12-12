@@ -13,6 +13,24 @@ export interface SqliteFileOptions {
   readonly mode: 'create' | 'open' | 'create-or-open';
 }
 
+/**
+ * Failure reason for a binding row that does not match this device. A row for the
+ * same workspace whose device slot differs was written by an older format that bound
+ * the transport key, so it is reported as `incompatible`; any other mismatch stays `corrupt`.
+ */
+export const bindingFault = (meta: { genesis?: unknown } | undefined, genesis: string) =>
+  meta?.genesis === genesis ? ('incompatible' as const) : ('corrupt' as const);
+
+/** Device-local sqlite bindings use `deviceId(32)` (formats-v1 §3.2), never the transport public key. */
+export const deviceBindingKey = <E>(
+  identity: { readonly ledgerSigner?: { readonly deviceId?: unknown } },
+  error: () => E
+) =>
+  Effect.fromResult(Bytes.deviceId(identity.ledgerSigner?.deviceId as Uint8Array)).pipe(
+    Effect.map((id) => keyId(id.toBytes())),
+    Effect.mapError(error)
+  );
+
 /** Borrowed/foreign SQLite observers use the same connection constructor without claiming a store format. */
 export const openSqliteConnection = (path: string, options?: Database.Options) =>
   new Database(path, options);

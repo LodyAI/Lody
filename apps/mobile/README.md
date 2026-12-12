@@ -9,6 +9,11 @@ permission requests, failures, and unread replies remain visible from the list.
 Tabs stay inside their conversation; independently opened child conversations
 retain their own status.
 
+In Archived, choose Select in the Chats view menu or long-press a row and choose
+Select to start with that conversation checked. iOS also supports two-finger
+selection. Select All skips collapsed rows. Deleting the selection includes each
+conversation’s direct Tabs and requires confirmation.
+
 In Chats’ project grouping, scrolling reveals a project icon index over the
 full-width list. Tap or slide through its icons to jump between visible groups;
 it hides after scrolling and interaction stop. An opaque capsule keeps the icons

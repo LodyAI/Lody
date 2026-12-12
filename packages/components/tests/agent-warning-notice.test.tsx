@@ -1,9 +1,8 @@
 // @vitest-environment jsdom
 import { act, createElement } from 'react';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createRoot, type Root } from 'react-dom/client';
 
-import { ChatFailedDetailDialog } from '../src/components/ai-gui/chat-failed-detail-dialog';
 import { MessageRowView } from '../src/components/ai-gui/view';
 import type { SessionId } from '@lody/shared';
 import { initI18n } from '../src/i18n';
@@ -17,42 +16,9 @@ const RAW_MESSAGE =
 
 let container: HTMLDivElement;
 let root: Root;
-let writeText: ReturnType<typeof vi.fn>;
-
-const render = (props: Partial<Parameters<typeof ChatFailedDetailDialog>[0]> = {}) => {
-  act(() => {
-    root.render(
-      createElement(ChatFailedDetailDialog, {
-        open: true,
-        onOpenChange: () => {},
-        title: 'Upstream API error',
-        reason: 'acp_upstream_api_error',
-        sessionId: 'session-1',
-        summary: 'Overloaded',
-        message: RAW_MESSAGE,
-        ...props,
-      })
-    );
-  });
-};
-
-const findButtonByText = (text: string): HTMLButtonElement => {
-  const button = Array.from(document.body.querySelectorAll('button')).find((element) =>
-    element.textContent?.includes(text)
-  );
-  if (!button) {
-    throw new Error(`No button containing "${text}"`);
-  }
-  return button as HTMLButtonElement;
-};
 
 beforeEach(async () => {
   await initI18n();
-  writeText = vi.fn(() => Promise.resolve());
-  Object.defineProperty(globalThis.navigator, 'clipboard', {
-    configurable: true,
-    value: { writeText },
-  });
   container = document.createElement('div');
   document.body.appendChild(container);
   root = createRoot(container);
@@ -64,7 +30,7 @@ afterEach(() => {
   document.body.innerHTML = '';
 });
 
-describe('ChatFailedDetailDialog', () => {
+describe('AgentWarningNotice', () => {
   it.each([
     ['sessionCancelFailed', 'Stop request failed', 'Lody will keep trying to end the task.'],
     ['sessionStopTimedOut', 'Stopping took too long', 'Lody is trying to force it to end.'],

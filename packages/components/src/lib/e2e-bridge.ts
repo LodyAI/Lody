@@ -3,6 +3,7 @@ import { useStore } from 'jotai';
 import { useNavigate } from '@tanstack/react-router';
 import {
   getMachineFlockLocalProjects,
+  machineOwnsAgentConfig,
   type AgentConfigId,
   type AgentConfigMeta,
   type AgentType,
@@ -15,6 +16,7 @@ import {
   getAllAgentConfigAtom,
 } from '@/atoms/agents';
 import { localMachineIdAtom } from '@/atoms/local-probe';
+import { getMachineMetaByIdAtomFamily } from '@/atoms/machines';
 import { machineFlockRowsByWorkspaceAtom } from '@/atoms/machine-flock';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { settingsDialogOpenAtom } from '@/atoms';
@@ -42,6 +44,7 @@ export type E2eBridgeState = {
 
 export type LodyE2eBridge = {
   getState: () => E2eBridgeState;
+  isAgentStoreReady: () => Promise<boolean>;
   seedCustomAgent: (
     input: SeedCustomAgentInput
   ) => Promise<{ id: string; machineId: string; name: string }>;
@@ -95,6 +98,7 @@ export function E2eBridgeMount() {
       getState() {
         const runtime = store.get(activeWorkspaceRuntimeAtom);
         const machineId = store.get(localMachineIdAtom);
+        const machineMeta = machineId ? store.get(getMachineMetaByIdAtomFamily(machineId)) : null;
         const configs = store.get(getAllAgentConfigAtom);
         const localProjects: E2eBridgeState['localProjects'] = [];
         if (runtime) {
@@ -114,7 +118,7 @@ export function E2eBridgeMount() {
         return {
           workspaceId: runtime ? String(runtime.workspaceId) : null,
           machineId: machineId ? String(machineId) : null,
-          runtimeReady: Boolean(runtime && machineId),
+          runtimeReady: Boolean(runtime && machineId && machineOwnsAgentConfig(machineMeta)),
           pathname: window.location.hash || window.location.pathname,
           agentConfigs: configs.map((c) => ({
             id: c.id,
@@ -124,6 +128,14 @@ export function E2eBridgeMount() {
           })),
           localProjects,
         };
+      },
+
+      async isAgentStoreReady() {
+        const runtime = store.get(activeWorkspaceRuntimeAtom);
+        const machineId = store.get(localMachineIdAtom);
+        if (!runtime || !machineId) return false;
+        const outcome = await runtime.requestMachineAgentConfig(machineId, { action: 'list' });
+        return outcome.ok;
       },
 
       async seedCustomAgent(input) {

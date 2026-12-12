@@ -215,11 +215,11 @@ export const SorbetCustomProviderProtocolSchema = z.enum([
   'openai-responses',
   'openai-completions',
 ]);
-export const SORBET_CUSTOM_PROVIDER_MODELS_MAX_COUNT = 200;
+export const SORBET_CUSTOM_PROVIDER_MODELS_MAX_COUNT = 10_000;
 const SorbetCustomProviderModelSchema = z
   .object({
-    id: z.string().trim().min(1).max(200),
-    name: z.string().trim().min(1).max(200).optional(),
+    id: z.string().trim().min(1).max(1024),
+    name: z.string().trim().min(1).max(1024).optional(),
   })
   .strict();
 export const SorbetCustomProviderInputSchema = z

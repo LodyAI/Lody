@@ -48,6 +48,9 @@ const tints: Record<string, string> = {
   zai: '#0ea5a4',
   'zai-coding-cn': '#0ea5a4',
   ollama: '#71717a',
+  google: '#4285f4',
+  'google-gemini-cli': '#4285f4',
+  'github-copilot': '#24292f',
   'kimi-coding': '#0f172a',
   meta: '#0467df',
   openrouter: '#475569',
@@ -56,7 +59,8 @@ const tints: Record<string, string> = {
 
 /** Brand colour only; this lookup never selects or rewrites a provider identity. */
 export function sorbetProviderTint(providerId: string): string | undefined {
-  return Object.hasOwn(tints, providerId) ? tints[providerId] : undefined;
+  const key = providerId.toLowerCase();
+  return Object.hasOwn(tints, key) ? tints[key] : undefined;
 }
 
 /** Provider ids are identities; compatible endpoint protocols are not brands. */

@@ -1,0 +1,21 @@
+{
+  "source": "loro-dev/loro-repo rust/crates/loro-e2ee-core/tests/vectors/ @ 8ba733947730131b6e018c2024e7044c74900469 (device-local-binding-vector.json lands with the paired loro-repo PR)",
+  "files": {
+    "client-custody-vector.json": "661155be3759d9d0ab29d38697f36df72965b646f44a499094933fef60c914e7",
+    "cloud-machines-v1-vector.json": "d56bbe7f28fe259786d0de7d043230b8d6c9740a38a905df1c0b3fc41bf3de2e",
+    "content-v1-vector.json": "c0210590f6e7ab159730c867f0f1971ea4c5ed94fd6a96eed1608e7e6d71badf",
+    "device-local-binding-vector.json": "82546971eb860bc0787a636da4ab529087bf950278169c279fb273bcb518319c",
+    "epoch-envelope-v3-vector.json": "aaed14fc411a0892ddca5658c398618edb1f1fd240191af2ece1f11ee8daff95",
+    "epoch-history-vector.json": "4536ad58b84348cd9b53166c56b749c78a2d93fb424a89efdd7d884d0ef04a68",
+    "hpke-vector.json": "62d7358cf4b00479759b971ce93618eff29d5e5e4dcb73d1140633bf3bc84918",
+    "ledger-v2-vector.json": "68ed30af04051cc45166c2d3d703f72fa1bb4ea6770ad7e921bc0467ac4d23d0",
+    "machine-pairing-v2-vector.json": "afdebf701eb1bb8c09be538e435fe17cf0c5928eaf27100333f9d0dbaec6a339",
+    "notification-v1-vector.json": "e04ec61dca51a4e0bf136a8a559512e5586545b4b56133e38c3b6f05e405d9c8",
+    "pairing-v2-vector.json": "103f0815b87f1f5bb8b8f7d7ce5ceaad90e04a27d50078c0a62bc3bd33199212",
+    "policy-offer-v2-vector.json": "1a8e704c4ba91c476b996e0cd6bb9057c59e2b8a1df91d2919e753e887c38e65",
+    "pq-signature-vector.json": "88dc01b20811112646deb34de119ad0103f94450d406395623881b31187cd0dc",
+    "recovery-vault-vector.json": "ec3be0ef50859078366ba45adeaaacfc8019ac381d84c542aa60a89a7703510a",
+    "rfc10073-composite-vector.json": "f500f001d07dec324b002725afbfc611e1cd01780dc119a3d4dbcf23ba4132d8",
+    "session-share-delivery-v2-vector.json": "b9811b009834e5df2d6a71520015c40b251d48fd36790059f35f3dcf326559cd"
+  }
+}

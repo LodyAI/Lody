@@ -169,10 +169,17 @@ const LEGACY_BUILTIN_AGENT_TYPES = new Set([
   'dimcode',
   'minimax',
   'sorbet',
+  'lody-agent',
   'antigravity',
   'pi',
   'deepseek',
 ]);
+
+export function normalizeBuiltinAgentTypeAlias(agentType: string): string {
+  const normalized = normalizeCliValue(agentType)?.toLowerCase();
+  if (normalized === 'lody-agent') return 'sorbet';
+  return normalizeCliValue(agentType) ?? agentType;
+}
 
 export function inferAgentConfigCliType(agentType: string): AgentConfigCliType {
   const normalized = normalizeCliValue(agentType)?.toLowerCase();
@@ -631,11 +638,13 @@ const agentConfigCreateCommand = new Command('create')
       const auth = getAuthContextOrThrow('agent-config');
       const workspace = await resolveWorkspaceOrThrow(auth, options.workspace);
 
-      const agentType = normalizeCliValue(options.agentType);
-      if (!agentType) {
+      const rawAgentType = normalizeCliValue(options.agentType);
+      if (!rawAgentType) {
         throw new Error('Missing --agent-type.');
       }
-      const cliType = inferAgentConfigCliType(agentType);
+      const cliType = inferAgentConfigCliType(rawAgentType);
+      const agentType =
+        cliType === 'builtin' ? normalizeBuiltinAgentTypeAlias(rawAgentType) : rawAgentType;
 
       const fileEnv = options.envFile
         ? parseEnvFileText(await fs.readFile(options.envFile, 'utf8'))
@@ -659,7 +668,9 @@ const agentConfigCreateCommand = new Command('create')
         const config: AgentConfigMeta = {
           id: configId,
           machineId: machine.id,
-          name: normalizeCliValue(options.name) ?? agentType,
+          name:
+            normalizeCliValue(options.name) ??
+            (cliType === 'builtin' && agentType === 'sorbet' ? 'Lody Agent' : agentType),
           description: normalizeCliValue(options.description),
           cliType,
           agentType,

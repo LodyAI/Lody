@@ -164,7 +164,7 @@ describe('mobile new-chat default target', () => {
       )
     ).toEqual({ kind: 'none' });
   });
-  it('ranks GitLab repositories via shared builder and restores remembered GitLab targets while loading', () => {
+  it('ranks GitLab repositories via shared builder and restores only enabled GitLab projects', () => {
     const gitlabRepo = {
       id: 'gitlab:git.corp.internal:org/api',
       name: 'api',
@@ -194,6 +194,10 @@ describe('mobile new-chat default target', () => {
       remoteRepo: gitlabRepo.remoteRepo,
       defaultBranch: 'master',
     };
-    expect(resolveMobileNewChatDefaultProject(remembered, [])).toEqual(remembered);
+    expect(resolveMobileNewChatDefaultProject(remembered, withGitLab)).toMatchObject({
+      kind: 'gitlab',
+      remoteRepo: gitlabRepo.remoteRepo,
+    });
+    expect(resolveMobileNewChatDefaultProject(remembered, [])).toEqual({ kind: 'none' });
   });
 });

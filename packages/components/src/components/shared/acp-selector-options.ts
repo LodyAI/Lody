@@ -6,6 +6,7 @@ import {
   ACP_COLLABORATION_MODE_CONFIG_ID,
   ACP_COLLABORATION_MODE_DEFAULT_VALUE,
   ACP_COLLABORATION_MODE_PLAN_VALUE,
+  formatAgentModelIdFallback,
   getReadableAcpCapabilityCacheEntryForRuntimeOverrides,
   isAcpFastModeConfigId,
   isAcpNormalSpeedAlias,
@@ -71,10 +72,14 @@ export const CODEX_COLLABORATION_MODE_PLAN_VALUE = ACP_COLLABORATION_MODE_PLAN_V
 export const CONFIG_OPTION_ON_VALUE = ACP_CONFIG_OPTION_ON_VALUE;
 export const CONFIG_OPTION_OFF_VALUE = ACP_CONFIG_OPTION_OFF_VALUE;
 
-const isOnOffSelectSelector = (selector: AcpSelectConfigOptionSelector): boolean => {
+export const isOnOffSelectSelector = (selector: AcpSelectConfigOptionSelector): boolean => {
   const values = new Set(selector.options.map((option) => option.value));
   return values.has(CONFIG_OPTION_ON_VALUE) && values.has(CONFIG_OPTION_OFF_VALUE);
 };
+
+export const isBehaviorToggleSelector = (selector: AcpConfigOptionSelector): boolean =>
+  selector.type === 'boolean' ||
+  (selector.configId.startsWith('behavior:') && isOnOffSelectSelector(selector));
 
 /**
  * Classifies a selector as a "fast mode" toggle so it renders in the dedicated
@@ -184,25 +189,30 @@ export const toggleFastModeSelectorValue = (
 ): AcpConfigOptionValue => toggleOnOffConfigOptionValue(selector, value);
 
 /**
- * Core plan_mode uses booleans. Legacy collaboration_mode uses default/plan;
- * preserve the advertised value shape when reading or toggling either option.
+ * Core plan_mode uses booleans, behavior:plan uses on/off selects, and legacy
+ * collaboration_mode uses default/plan; preserve the advertised value shape.
  */
 export const resolvePlanModeSelectorEnabled = (
   selector: AcpConfigOptionSelector,
   value: AcpConfigOptionValue | undefined
-): boolean =>
-  resolveConfigOptionValue(selector, value) ===
-  (selector.type === 'boolean' ? true : CODEX_COLLABORATION_MODE_PLAN_VALUE);
+): boolean => {
+  const resolved = resolveConfigOptionValue(selector, value);
+  if (selector.type === 'boolean') return resolved === true;
+  if (isOnOffSelectSelector(selector)) return resolved === CONFIG_OPTION_ON_VALUE;
+  return resolved === CODEX_COLLABORATION_MODE_PLAN_VALUE;
+};
 
 export const togglePlanModeSelectorValue = (
   selector: AcpConfigOptionSelector,
   value: AcpConfigOptionValue | undefined
-): AcpConfigOptionValue =>
-  selector.type === 'boolean'
-    ? !resolvePlanModeSelectorEnabled(selector, value)
-    : resolvePlanModeSelectorEnabled(selector, value)
-      ? CODEX_COLLABORATION_MODE_DEFAULT_VALUE
-      : CODEX_COLLABORATION_MODE_PLAN_VALUE;
+): AcpConfigOptionValue => {
+  const enabled = resolvePlanModeSelectorEnabled(selector, value);
+  if (selector.type === 'boolean') return !enabled;
+  if (isOnOffSelectSelector(selector)) {
+    return enabled ? CONFIG_OPTION_OFF_VALUE : CONFIG_OPTION_ON_VALUE;
+  }
+  return enabled ? CODEX_COLLABORATION_MODE_DEFAULT_VALUE : CODEX_COLLABORATION_MODE_PLAN_VALUE;
+};
 
 /**
  * Classifies a selector as a "thought level" (reasoning effort) control. Registry agents
@@ -372,9 +382,97 @@ const resolveConfigOptions = (target?: AcpSelectorTarget): ResolvedConfigOptions
 
 export const stripRecommended = (text: string): string => text.replace(/\s*\(recommended\)/gi, '');
 
+const isSorbetTarget = (target?: AcpSelectorTarget): boolean =>
+  target?.cliType === 'builtin' && target.agentType?.toLowerCase() === 'sorbet';
+
 const formatModelLabel = (text: string, target?: AcpSelectorTarget): string => {
   const label = stripRecommended(text);
   return target?.agentType?.toLowerCase() === 'codex' ? label.replace(/^gpt-/i, '') : label;
+};
+
+const SORBET_PROVIDER_BRAND_LABELS: Record<string, string> = {
+  anthropic: 'Anthropic',
+  openai: 'OpenAI',
+  'openai-codex': 'OpenAI',
+  google: 'Google',
+  gemini: 'Google',
+  openrouter: 'OpenRouter',
+  xiaomi: 'Xiaomi',
+  deepseek: 'DeepSeek',
+  xai: 'xAI',
+  'github-copilot': 'GitHub Copilot',
+  minimax: 'MiniMax',
+  kimi: 'Kimi',
+  'kimi-coding': 'Kimi',
+  qwen: 'Qwen',
+  zhipu: 'GLM',
+  glm: 'GLM',
+};
+
+const SORBET_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+const formatSorbetProviderBrand = (raw: string | undefined): string | undefined => {
+  const trimmed = raw?.trim();
+  if (!trimmed) return undefined;
+  const known = SORBET_PROVIDER_BRAND_LABELS[trimmed.toLowerCase()];
+  if (known) return known;
+  if (SORBET_UUID_RE.test(trimmed)) return 'Custom';
+  return /^[a-z0-9_-]+$/.test(trimmed)
+    ? trimmed
+        .split(/[-_]+/)
+        .filter(Boolean)
+        .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+        .join(' ')
+    : trimmed;
+};
+
+const formatModelSelectOptions = (
+  rawOptions: AcpConfigOptionSummary['options'],
+  target?: AcpSelectorTarget
+): AcpSessionSelectOption[] => {
+  if (!isSorbetTarget(target)) {
+    return rawOptions.map((opt) => ({
+      value: opt.value,
+      label: formatModelLabel(opt.name, target),
+      description: opt.description,
+    }));
+  }
+  const displayNameCounts = new Map<string, number>();
+  for (const opt of rawOptions) {
+    const desc = opt.description?.trim();
+    if (desc && opt.name.includes('/')) {
+      const clean = stripRecommended(desc);
+      displayNameCounts.set(clean, (displayNameCounts.get(clean) ?? 0) + 1);
+    }
+  }
+  return rawOptions.map((opt) => {
+    const desc = opt.description?.trim();
+    if (desc && opt.name.includes('/')) {
+      const displayName = stripRecommended(desc);
+      const duplicate = (displayNameCounts.get(displayName) ?? 0) > 1;
+      const providerLabel =
+        opt.group?.trim() || formatSorbetProviderBrand(opt.name.split('/')[0]);
+      return {
+        value: opt.value,
+        label: duplicate && providerLabel ? `${displayName} (${providerLabel})` : displayName,
+        description: formatAgentModelIdFallback(opt.name),
+      };
+    }
+    return {
+      value: opt.value,
+      label: formatModelLabel(opt.name, target),
+      description: opt.description,
+    };
+  });
+};
+
+const formatThoughtLevelLabel = (value: string, text: string): string => {
+  const cleaned = stripRecommended(text).trim();
+  const rawValue = value.trim();
+  if (cleaned === rawValue && /^[a-z0-9_-]+$/.test(cleaned)) {
+    return reasoningEffortOptionLabel(cleaned);
+  }
+  return stripRecommended(text);
 };
 
 const formatModeLabel = (value: string, text: string, target?: AcpSelectorTarget): string => {
@@ -429,16 +527,19 @@ const buildConfigOptionSelectors = (
       category: opt.category,
       type: 'select' as const,
       currentValue,
-      options: optionValues.map((v) => ({
-        value: v.value,
-        label:
-          opt.category === 'model'
-            ? formatModelLabel(v.name, target)
-            : opt.category === 'mode'
-              ? formatModeLabel(v.value, v.name, target)
-              : stripRecommended(v.name),
-        description: v.description,
-      })),
+      options:
+        opt.category === 'model'
+          ? formatModelSelectOptions(optionValues, target)
+          : optionValues.map((v) => ({
+              value: v.value,
+              label:
+                opt.category === 'mode'
+                  ? formatModeLabel(v.value, v.name, target)
+                  : isAcpThoughtLevelConfigOption({ id: opt.id, category: opt.category })
+                    ? formatThoughtLevelLabel(v.value, v.name)
+                    : stripRecommended(v.name),
+              description: v.description,
+            })),
     };
   });
 };
@@ -724,11 +825,7 @@ const buildModelOptions = (
   if (!modelOption) {
     return [];
   }
-  const options = modelOption.options.map((opt) => ({
-    value: opt.value,
-    label: formatModelLabel(opt.name, target),
-    description: opt.description,
-  }));
+  const options = formatModelSelectOptions(modelOption.options, target);
   if (
     authority !== 'authoritative' &&
     target?.selectedModelId &&

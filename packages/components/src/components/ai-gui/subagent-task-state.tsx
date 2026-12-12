@@ -1,7 +1,7 @@
 import type { SubagentRunHistorySource } from '@/lib/conversation-view/types';
 import { useTranslation } from 'react-i18next';
 import type { TFunction } from 'i18next';
-import type { MessageContent } from '@lody/shared';
+import { formatAgentModelIdFallback, type MessageContent } from '@lody/shared';
 import { formatDurationCompact, getDurationUnitLabels } from '@/lib/format-duration';
 import { formatCompactNumber } from '@/lib/format-compact-number';
 import { toIntlLocaleOrEn } from '@/lib/intl-locale';
@@ -171,7 +171,7 @@ export const actorOf = (task: SubagentTask, t: TFunction): string =>
 export const configurationLabelOf = (task: SubagentTask, t: TFunction): string => {
   const snapshot = task.run?.snapshot;
   const modelId = snapshot ? snapshot.modelId : task.modelId;
-  const model = typeof modelId === 'string' ? modelId.trim() : '';
+  const model = typeof modelId === 'string' ? formatAgentModelIdFallback(modelId.trim()) : '';
   const effort =
     typeof snapshot?.reasoningEffort === 'string' ? snapshot.reasoningEffort.trim() : '';
   const labels: string[] = [];

@@ -13,7 +13,7 @@
  * the machine speaks the control protocols, then credentials, Providers, and
  * the available model catalog from the shared Sorbet data directory.
  */
-import { useAtomValue } from 'jotai';
+import { useAtomValue, useSetAtom } from 'jotai';
 import {
   createContext,
   useCallback,
@@ -44,7 +44,11 @@ import {
 } from '@lody/shared';
 import type { SorbetHostSettingsUpdate } from '@lody/shared/local-machine-rpc';
 
-import { getAllProviderSetupsAtom, getAgentConfigsByMachineAtomFamily } from '@/atoms/agents';
+import {
+  cmdPatchAgentConfigAtom,
+  getAllProviderSetupsAtom,
+  getAgentConfigsByMachineAtomFamily,
+} from '@/atoms/agents';
 import { localMachineIdAtom, localProbeAttemptedAtom } from '@/atoms/local-probe';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { useMachineFlockAgentConfigsForMachineIds } from '@/hooks/use-machine-flock-agent-configs';
@@ -336,6 +340,7 @@ export interface SorbetActions {
     name: string;
     protocol: EndpointProtocol;
     baseUrl: string;
+    models?: { id: string; name?: string }[];
   }) => Promise<string>;
   /** Name, protocol and base URL; Sorbet keeps the endpoint's models. */
   updateEndpoint: (
@@ -405,6 +410,7 @@ export function SorbetBridge({ children }: { children: ReactNode }) {
   useMachineFlockAgentConfigsForMachineIds(machineIds);
   const configs = useAtomValue(getAgentConfigsByMachineAtomFamily(machineId ?? undefined));
   const setups = useAtomValue(getAllProviderSetupsAtom);
+  const patchAgentConfig = useSetAtom(cmdPatchAgentConfigAtom);
   const mirrorRows = useMachineFlockRows(machineId, { families: ['sorbetStore'] });
   const mirror = useMemo(() => getMachineFlockSorbetStore(mirrorRows), [mirrorRows]);
   /**
@@ -602,17 +608,19 @@ export function SorbetBridge({ children }: { children: ReactNode }) {
           .catch(() => null),
       ]);
       if (generation.current !== current) return;
-      const ready = Boolean(credentials && customs && models);
-      if (!ready && !hasPaintedData) paintedTargetKey = null;
+      const storeReady = Boolean(credentials && customs);
+      if (!storeReady && !hasPaintedData) paintedTargetKey = null;
       harness.applyRemote({
         // Cold reads that fail show nothing rather than another target's stale
         // connections; in-place refreshes on an already-painted target keep its
         // rows mounted so a transient error never collapses the page scroll.
+        // A models-list failure alone keeps the store ready so broken custom
+        // endpoints remain editable and removable.
         credentials: credentials ?? (hasPaintedData ? previous.credentials : {}),
         customs: customs ?? (hasPaintedData ? previous.customs : []),
         models: models ?? (hasPaintedData ? previous.models : []),
         mirroredAt: null,
-        status: ready ? 'ready' : 'error',
+        status: storeReady ? 'ready' : 'error',
       });
     })();
     return () => {
@@ -739,15 +747,91 @@ export function SorbetBridge({ children }: { children: ReactNode }) {
     };
   }, [updateHostSettings, rereadHostSettings]);
 
+  const refreshCapabilitiesRef = useRef(refreshCapabilities);
+  refreshCapabilitiesRef.current = refreshCapabilities;
+  const publishedTargetRef = useRef(publishedTarget);
+  publishedTargetRef.current = publishedTarget;
+  const hostClearRef = useRef({ hostSettingsCapable, hostClearCapable, updateHostSettings });
+  hostClearRef.current = { hostSettingsCapable, hostClearCapable, updateHostSettings };
+
   const reprobe = useCallback(async () => {
-    if (!runtime || !machineIdRef || !configIdRef) return;
-    const response = await refreshCapabilities({ machineId: machineIdRef, configId: configIdRef });
+    const published = publishedTargetRef.current;
+    if (!runtime || !published) return;
+    const response = await refreshCapabilitiesRef.current({
+      machineId: published.machineId,
+      configId: published.configId,
+    });
     // A Provider without credentials makes the agent ask for sign-in: that
     // is the expected next step after adding an endpoint, not a failure.
     if (!response.success && !response.authRequired) {
       throw new Error(response.error ?? 'Capability refresh failed');
     }
-  }, [runtime, machineIdRef, configIdRef, refreshCapabilities]);
+  }, [runtime]);
+  const clearOrphanedProviderModels = useCallback(
+    async (providerId: string) => {
+      const prefix = `${providerId}/`;
+      const matchesProvider = (selector: unknown): selector is string =>
+        typeof selector === 'string' && (selector === providerId || selector.startsWith(prefix));
+      const published = publishedTargetRef.current;
+      if (published) {
+        const currentDefaults = published.config.sessionDefaults;
+        const currentValues = currentDefaults?.configOptionValues ?? {};
+        const hasOrphanModel =
+          matchesProvider(currentDefaults?.modelId) ||
+          Object.entries(currentValues).some(([k, v]) => k === 'model' && matchesProvider(v)) ||
+          Object.keys(currentDefaults?.modelConfigOptionValues ?? {}).some((k) =>
+            matchesProvider(k)
+          );
+        if (hasOrphanModel) {
+          await patchAgentConfig({
+            config: published.config,
+            patch: (latest) => {
+              const defaults = latest.sessionDefaults;
+              if (!defaults) return {};
+              const nextConfigValues = { ...defaults.configOptionValues };
+              if (matchesProvider(nextConfigValues.model)) {
+                delete nextConfigValues.model;
+              }
+              const nextModelConfigValues = defaults.modelConfigOptionValues
+                ? Object.fromEntries(
+                    Object.entries(defaults.modelConfigOptionValues).filter(
+                      ([k]) => !matchesProvider(k)
+                    )
+                  )
+                : undefined;
+              const nextDefaults = { ...defaults };
+              if (matchesProvider(nextDefaults.modelId)) delete nextDefaults.modelId;
+              nextDefaults.configOptionValues = nextConfigValues;
+              if (nextModelConfigValues && Object.keys(nextModelConfigValues).length > 0) {
+                nextDefaults.modelConfigOptionValues = nextModelConfigValues;
+              } else {
+                delete nextDefaults.modelConfigOptionValues;
+              }
+              return { sessionDefaults: nextDefaults };
+            },
+          }).catch(() => {});
+        }
+      }
+      const {
+        hostSettingsCapable: canHost,
+        hostClearCapable: canClear,
+        updateHostSettings: writeHost,
+      } = hostClearRef.current;
+      if (canHost && canClear) {
+        const currentHost = getHarness().hostSettings;
+        const clearChild = currentHost?.defaultChildModel?.providerId === providerId;
+        const clearReviewer = currentHost?.approvalReviewer?.providerId === providerId;
+        if (clearChild || clearReviewer) {
+          await writeHost({
+            ...(clearChild ? { defaultChildModel: null } : {}),
+            ...(clearReviewer ? { approvalReviewer: null } : {}),
+          }).catch(() => {});
+        }
+      }
+    },
+    [patchAgentConfig]
+  );
+
   const actions = useMemo<SorbetActions>(() => {
     if (!runtime) return noopActions;
     if (!machineIdRef || !configIdRef) {
@@ -758,21 +842,28 @@ export function SorbetBridge({ children }: { children: ReactNode }) {
     const configId = configIdRef;
     return {
       disconnect: async (providerId) => {
+        let disconnected = false;
         try {
           await runtime.requestLocalSorbetCredentials(machineId, {
             method: 'sorbet/credentials-logout',
             params: { configId, providerId },
           });
+          disconnected = true;
         } finally {
           // An interrupted logout may still have happened on the machine; a
           // re-read settles the row either way.
           reread();
         }
+        if (disconnected) {
+          await clearOrphanedProviderModels(providerId);
+          await reprobe().catch(() => {});
+        }
       },
       createEndpoint: async (endpoint) => {
+        const { models = [], ...rest } = endpoint;
         const result = await runtime.requestLocalSorbetProviders(machineId, {
           method: 'sorbet/providers-create',
-          params: { configId, provider: { ...endpoint, models: [] } },
+          params: { configId, provider: { ...rest, models } },
         });
         if (result.type !== 'sorbet/providers-create') throw new Error('Unexpected response');
         reloadEndpoints((v) => v + 1);
@@ -798,14 +889,19 @@ export function SorbetBridge({ children }: { children: ReactNode }) {
           throw new Error('Endpoint sign-in method unavailable');
       },
       updateEndpoint: async (providerId, endpoint) => {
+        let updated = false;
         try {
           const result = await runtime.requestLocalSorbetProviders(machineId, {
             method: 'sorbet/providers-update',
             params: { configId, providerId, provider: endpoint },
           });
           if (result.type !== 'sorbet/providers-update') throw new Error('Unexpected response');
+          updated = true;
         } finally {
           rereadStore();
+        }
+        if (updated) {
+          await reprobe().catch(() => {});
         }
       },
       deleteEndpoint: async (providerId) => {
@@ -824,29 +920,40 @@ export function SorbetBridge({ children }: { children: ReactNode }) {
         // capability probe runs again — a stale method would offer sign-in to
         // an endpoint that no longer exists.
         if (deleted) {
-          try {
-            await reprobe();
-          } catch {
-            // The list is right; the method simply lands on the next probe.
-          }
+          await clearOrphanedProviderModels(providerId);
+          await reprobe().catch(() => {});
         }
       },
       refresh: async (providerId) => {
+        let refreshed = false;
         try {
           await runtime.requestLocalSorbetProviders(machineId, {
             method: 'sorbet/providers-refresh',
             params: providerId ? { configId, providerId } : { configId },
           });
+          refreshed = true;
         } finally {
           if (providerId) rereadStore();
           else reread();
+        }
+        if (refreshed && publishedTargetRef.current) {
+          await reprobe().catch(() => {});
         }
       },
       // Kept on the interface for shape; `sorbet.updateHostSettings` calls
       // `currentHostSettingsUpdate` directly so it works without a config.
       updateHostSettings: (patch) => currentHostSettingsUpdate.current(patch),
     };
-  }, [runtime, machineIdRef, configIdRef, reread, rereadStore, reprobe, readCatalog]);
+  }, [
+    runtime,
+    machineIdRef,
+    configIdRef,
+    reread,
+    rereadStore,
+    reprobe,
+    readCatalog,
+    clearOrphanedProviderModels,
+  ]);
 
   // Rows call the actions through this ref so an in-flight click never holds a
   // stale machineId after a machine switch.

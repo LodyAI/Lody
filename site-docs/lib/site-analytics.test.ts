@@ -266,7 +266,19 @@ await test('classifyConversionHref covers stable/nightly installers, mobile stor
   assert.equal(classifyConversionHref('https://github.com/LodyAI/lody'), null);
 });
 
-await test('classifyInstallCommand detects npx lody and homebrew cask commands without leaking other text', () => {
+await test('classifyInstallCommand detects the official installers, npx lody and homebrew cask commands without leaking other text', () => {
+  assert.deepEqual(
+    classifyInstallCommand(
+      "curl -fsSL 'https://api.lody.ai/install.sh' | sh -s -- --channel 'stable'"
+    ),
+    { event: 'copy_install_command', install_method: 'official_installer' }
+  );
+  assert.deepEqual(
+    classifyInstallCommand(
+      "& ([scriptblock]::Create((irm 'https://api.lody.ai/install.ps1'))) -Channel 'stable'"
+    ),
+    { event: 'copy_install_command', install_method: 'official_installer' }
+  );
   assert.deepEqual(classifyInstallCommand('npx lody daemon start'), {
     event: 'copy_install_command',
     install_method: 'npx_lody',

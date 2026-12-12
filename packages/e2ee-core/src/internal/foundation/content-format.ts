@@ -15,7 +15,8 @@ export type ContentPurpose =
   | 'presence'
   | 'rpc-request'
   | 'rpc-response'
-  | 'roost-update';
+  | 'roost-update'
+  | 'notification';
 
 /** Trusted identity of one document: workspace genesis, epoch, logical resource id and document generation. */
 export interface DocumentScope {
@@ -80,6 +81,7 @@ const PURPOSES: readonly ContentPurpose[] = [
   'rpc-request',
   'rpc-response',
   'roost-update',
+  'notification',
 ];
 const fail = (code: string) => Result.fail(new ContentError({ code }));
 const domain = (name: string) => encoder.encode(`lody-content-${name}/v1\0`);

@@ -1,14 +1,17 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { useAtomValue } from 'jotai';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useAtom, useAtomValue } from 'jotai';
+import { atomWithStorage } from 'jotai/utils';
 import {
   machineSupportsGitHostControl,
+  GitLabRepoRefSchema,
+  remoteRepoKey,
   type GitHostBranchListResult,
   type GitHostRepositorySummary,
   type GitLabRepoRef,
   type MachineId,
   type MachineViewMeta,
 } from '@lody/shared';
-import { currentWorkspaceIdAtom } from '@/atoms';
+import { currentWorkspaceIdAtom, userAtom } from '@/atoms';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 
 const REPOS_CACHE_TTL_MS = 60_000;
@@ -28,7 +31,8 @@ function createQueryCache<T>(): QueryCache<T> {
   return { entries: new Map(), inFlight: new Map() };
 }
 
-const reposCache = createQueryCache<GitHostRepositorySummary[]>();
+type RepoPage = { repos: GitHostRepositorySummary[]; nextPage?: number };
+const reposCache = createQueryCache<RepoPage>();
 const branchesCache = createQueryCache<GitHostBranchListResult>();
 const invalidationListeners = new Set<(machineId: MachineId) => void>();
 
@@ -195,14 +199,87 @@ function useCachedMachineGitHostQuery<T>(args: {
   return { data, isLoading, error, refresh };
 }
 
+// A device preference, not a credential or an authorization grant. Only persist
+// the identity explicitly chosen by the user, never the discovery response.
+type Project = Pick<GitHostRepositorySummary, 'instanceId' | 'remoteRepo' | 'defaultBranch'>;
+const projectsAtom = atomWithStorage<Record<string, Project[]>>(
+  'lody-gitlab-projects',
+  {},
+  undefined,
+  { getOnInit: true }
+);
+
+export function useGitLabProjects() {
+  const workspace = useAtomValue(currentWorkspaceIdAtom);
+  const user = useAtomValue(userAtom);
+  const [stored, setStored] = useAtom(projectsAtom);
+  const scope = useCallback(
+    (machineId: MachineId) => JSON.stringify([user?.id, workspace, machineId]),
+    [user?.id, workspace]
+  );
+  const forMachine = useCallback(
+    (machineId: MachineId | null | undefined): GitHostRepositorySummary[] => {
+      if (!machineId) return [];
+      const projects = stored?.[scope(machineId)];
+      if (!Array.isArray(projects)) return [];
+      return projects.flatMap((project) => {
+        const parsed = GitLabRepoRefSchema.safeParse(project?.remoteRepo);
+        if (!parsed.success || typeof project.instanceId !== 'string') return [];
+        return [
+          {
+            instanceId: project.instanceId,
+            remoteRepo: parsed.data,
+            name: parsed.data.repoPath,
+            defaultBranch: typeof project.defaultBranch === 'string' ? project.defaultBranch : null,
+          },
+        ];
+      });
+    },
+    [scope, stored]
+  );
+  const update = useCallback(
+    (
+      machineId: MachineId,
+      change: { project: Project; enabled: boolean } | { removeInstance: string }
+    ) => {
+      const key = scope(machineId);
+      setStored((previous) => {
+        const items = previous?.[key];
+        const next = Array.isArray(items)
+          ? items.filter((item) => {
+              if (!GitLabRepoRefSchema.safeParse(item?.remoteRepo).success) return false;
+              if ('removeInstance' in change) return item.instanceId !== change.removeInstance;
+              return remoteRepoKey(item.remoteRepo) !== remoteRepoKey(change.project.remoteRepo);
+            })
+          : [];
+        if ('project' in change && change.enabled) {
+          const { instanceId, remoteRepo, defaultBranch } = change.project;
+          next.push({ instanceId, remoteRepo, defaultBranch });
+        }
+        return { ...previous, [key]: next };
+      });
+    },
+    [scope, setStored]
+  );
+  return { forMachine, update };
+}
+
+export function useSelectedGitLabProjects(machineId: MachineId | null | undefined) {
+  const { forMachine } = useGitLabProjects();
+  return useMemo(() => forMachine(machineId), [forMachine, machineId]);
+}
+
 export function useGitLabMachineRepos(input: {
   machineId?: MachineId | null;
   machineMeta?: MachineViewMeta | null;
   isMachineOnline?: boolean;
+  instanceId: string;
+  page: number;
   query?: string;
   enabled?: boolean;
 }): {
   repos: GitHostRepositorySummary[];
+  nextPage?: number;
   isLoading: boolean;
   error: string | null;
   supported: boolean;
@@ -210,20 +287,19 @@ export function useGitLabMachineRepos(input: {
 } {
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const workspaceId = useAtomValue(currentWorkspaceIdAtom) ?? 'local';
+  const userId = useAtomValue(userAtom)?.id;
   const supported = Boolean(
     input.machineId &&
-      input.isMachineOnline !== false &&
-      machineSupportsGitHostControl(input.machineMeta, 2)
+    input.isMachineOnline !== false &&
+    machineSupportsGitHostControl(input.machineMeta, 2)
   );
   const active = Boolean((input.enabled ?? true) && runtime && supported && input.machineId);
   const trimmedQuery = input.query?.trim() ?? '';
   const cacheKey = active
-    ? `${workspaceId}::${input.machineId}::${trimmedQuery.toLowerCase()}`
+    ? `${workspaceId}::${input.machineId}::${JSON.stringify([userId, input.instanceId, input.page, trimmedQuery.toLowerCase()])}`
     : null;
 
-  const { data, isLoading, error, refresh } = useCachedMachineGitHostQuery<
-    GitHostRepositorySummary[]
-  >({
+  const { data, isLoading, error, refresh } = useCachedMachineGitHostQuery<RepoPage>({
     cache: reposCache,
     machineId: input.machineId,
     ttlMs: REPOS_CACHE_TTL_MS,
@@ -235,15 +311,30 @@ export function useGitLabMachineRepos(input: {
       }
       const res = await runtime.requestMachineGitHostControl(input.machineId, {
         action: 'list-repos',
+        instanceId: input.instanceId,
+        page: input.page,
         ...(trimmedQuery ? { query: trimmedQuery } : {}),
         perPage: 50,
       });
       if (!res.ok) return { ok: false, error: res.error };
-      return { ok: true, value: res.repos ?? [] };
+      return {
+        ok: true,
+        value: {
+          repos: (res.repos ?? []).filter((repo) => repo.instanceId === input.instanceId),
+          nextPage: res.nextPage,
+        },
+      };
     },
   });
 
-  return { repos: data ?? [], isLoading, error, supported, refresh };
+  return {
+    repos: data?.repos ?? [],
+    nextPage: data?.nextPage,
+    isLoading,
+    error,
+    supported,
+    refresh,
+  };
 }
 
 export function useGitLabRepoBranches(input: {
@@ -260,9 +351,7 @@ export function useGitLabRepoBranches(input: {
 } {
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const workspaceId = useAtomValue(currentWorkspaceIdAtom) ?? 'local';
-  const active = Boolean(
-    (input.enabled ?? true) && runtime && input.machineId && input.remoteRepo
-  );
+  const active = Boolean((input.enabled ?? true) && runtime && input.machineId && input.remoteRepo);
   const trimmedQuery = input.query?.trim() ?? '';
   const cacheKey =
     active && input.remoteRepo

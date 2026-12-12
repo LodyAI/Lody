@@ -3,6 +3,7 @@ import { createPlanModeConfigOption } from 'acp-extension-core';
 
 import {
   deriveModelReasoningEffortsFromLegacyModelIds,
+  formatAgentAuthorModelDisplayName,
   getStaticBuiltinAcpCapabilities,
   resolveAcpConfigOptionsForModel,
   resolveAgentRunConfigSelection,
@@ -756,5 +757,74 @@ describe('multi-tier speed options', () => {
       { id: 'gpt-6.2-astra', name: '6.2 Astra', speedTiers: ['fast'] },
       { id: 'slow-model', name: 'Slow', speedTiers: [] },
     ]);
+  });
+});
+
+describe('Lody Agent (sorbet) run config & author display helpers', () => {
+  it('maps semantic planMode onto behavior:plan select options and preserves model descriptions', () => {
+    const capability: AcpCapabilityCacheEntry = {
+      cliType: 'builtin',
+      agentType: 'sorbet',
+      modes: [],
+      models: [],
+      configOptions: [
+        {
+          id: 'model',
+          name: 'Model',
+          category: 'model',
+          type: 'select',
+          currentValue: 'xiaomi/mimo-v2.6-flash',
+          options: [
+            {
+              value: 'xiaomi/mimo-v2.6-flash',
+              name: 'xiaomi/mimo-v2.6-flash',
+              description: 'MiMo-V2.6-Flash Free',
+            },
+          ],
+        },
+        {
+          id: 'behavior:plan',
+          name: 'Plan mode',
+          type: 'select',
+          currentValue: 'off',
+          options: [
+            { value: 'off', name: 'Off' },
+            { value: 'on', name: 'On' },
+          ],
+        },
+      ],
+      fetchedAt: 1,
+    };
+
+    const summary = summarizeAgentRunConfigCapabilities(capability);
+    expect(summary.planMode).toBe(true);
+    expect(summary.models).toEqual([
+      {
+        id: 'xiaomi/mimo-v2.6-flash',
+        name: 'xiaomi/mimo-v2.6-flash',
+        description: 'MiMo-V2.6-Flash Free',
+      },
+    ]);
+    expect(resolveAgentRunConfigSelection({ planMode: true }, capability)).toEqual({
+      configOptionValues: { 'behavior:plan': 'on' },
+    });
+    expect(resolveAgentRunConfigSelection({ planMode: false }, capability)).toEqual({
+      configOptionValues: { 'behavior:plan': 'off' },
+    });
+  });
+
+  it('strips custom provider UUID prefixes and decodes %2F in message author model display names', () => {
+    expect(
+      formatAgentAuthorModelDisplayName({
+        id: 'e6a9c4b0-1234-4abc-8def-0123456789ab/openai%2Fgpt-5.4-mini',
+        name: 'e6a9c4b0-1234-4abc-8def-0123456789ab/openai%2Fgpt-5.4-mini',
+      })
+    ).toBe('openai/gpt-5.4-mini');
+    expect(
+      formatAgentAuthorModelDisplayName({
+        id: 'anthropic/claude-sonnet-4-6',
+        name: 'Claude Sonnet 4.6',
+      })
+    ).toBe('Claude Sonnet 4.6');
   });
 });

@@ -13,12 +13,34 @@ const attached = new Map<
 const halted = new Set<string>()
 const accessLost = new Set<(workspaceId: string) => void>()
 const senderWorkspaceClosed = new Set<(senderId: number, workspaceId: string) => void>()
+const bridgeEpochListeners = new Set<
+  (event: {
+    kind: 'account' | 'workspace'
+    workspaceId?: string
+    accountId?: string
+    reason: string
+  }) => void
+>()
 const workspaceEpochs = new Map<string, number>()
 const wipingWorkspaces = new Map<string, number>()
 let accountEpoch = 0
 
-function bumpWorkspaceEpoch(workspaceId: string) {
+function emitBridgeEpochEvent(event: {
+  kind: 'account' | 'workspace'
+  workspaceId?: string
+  accountId?: string
+  reason: string
+}) {
+  for (const listener of [...bridgeEpochListeners]) {
+    try {
+      listener(event)
+    } catch {}
+  }
+}
+
+function bumpWorkspaceEpoch(workspaceId: string, reason = 'workspace_epoch_bumped') {
   workspaceEpochs.set(workspaceId, (workspaceEpochs.get(workspaceId) ?? 0) + 1)
+  emitBridgeEpochEvent({ kind: 'workspace', workspaceId, reason })
 }
 
 export function nativeWorkspaceEpoch(workspaceId: string): string {
@@ -115,6 +137,7 @@ export function detachNativeWorkspace(workspaceId: string) {
 
 export function detachNativeAccount(accountId: string) {
   accountEpoch += 1
+  emitBridgeEpochEvent({ kind: 'account', accountId, reason: 'account_detached' })
   for (const [workspaceId, entry] of [...attached]) {
     if (entry.accountId === accountId) detachNativeWorkspace(workspaceId)
   }
@@ -122,6 +145,11 @@ export function detachNativeAccount(accountId: string) {
 
 export function detachNativeAccountsExcept(accountId: string | null) {
   accountEpoch += 1
+  emitBridgeEpochEvent({
+    kind: 'account',
+    ...(accountId ? { accountId } : {}),
+    reason: accountId === null ? 'account_signed_out' : 'account_switched'
+  })
   for (const [workspaceId, entry] of [...attached]) {
     if (entry.accountId !== accountId) detachNativeWorkspace(workspaceId)
   }
@@ -167,4 +195,20 @@ export function catchUpNativeWorkspace(workspaceId: string) {
 export function onNativeAccessLost(listener: (workspaceId: string) => void) {
   accessLost.add(listener)
   return () => accessLost.delete(listener)
+}
+
+/**
+ * Subscribes synchronously to monotonic account and workspace access-fence
+ * epoch bumps (sign-out, account switch, member removal, device revocation).
+ */
+export function onNativeBridgeEpochEvent(
+  listener: (event: {
+    kind: 'account' | 'workspace'
+    workspaceId?: string
+    accountId?: string
+    reason: string
+  }) => void
+) {
+  bridgeEpochListeners.add(listener)
+  return () => bridgeEpochListeners.delete(listener)
 }

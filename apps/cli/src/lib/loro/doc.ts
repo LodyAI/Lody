@@ -450,7 +450,7 @@ import {
 import {
   openNativeSessionReader,
   openNativeWorkspaceMeta,
-  usesNativeWorkspaceMetaFor,
+  usesNativeWorkspaceMeta,
   writeBackNativeWorkspaceMeta,
 } from './native-workspace-meta';
 import { mentionsSqliteBusy, sqliteLockReporterLegacy } from './sqlite-lock-diagnostics';
@@ -2385,11 +2385,7 @@ export class LoroDocumentManager {
           }
         : undefined;
       let nativeDeferred = false;
-      const native = (await usesNativeWorkspaceMetaFor(
-        workspaceId,
-        !!options.encryptedWorkspace,
-        logger
-      ))
+      const native = usesNativeWorkspaceMeta(!!encryptedWorkspace)
         ? await openNativeWorkspaceMeta(
             workspaceId,
             cliSqliteRepoStore.storageAdapter,
@@ -2450,7 +2446,10 @@ export class LoroDocumentManager {
           )
       );
       const createdRepo = repo;
-      if (!externalMeta && !nativeDeferred)
+      // Cloud replicas catch up through their own Streams cursors. During the
+      // rollout pause leave the native outbox and markers intact for recovery.
+      // Only local-only workspaces depend on write-back for their latest data.
+      if (!externalMeta && !nativeDeferred && getCliPlatformKind() === 'local')
         await writeBackNativeWorkspaceMeta(
           workspaceId,
           createdRepo,

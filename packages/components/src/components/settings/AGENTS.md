@@ -34,7 +34,9 @@ follow [Lody Agent setup](README.md#lody-agent-setup).
   settings overlay. Rationale:
   [share inventory jump](../../../../../.agents/notes/implemented/feature/2026-09-15-share-inventory-session-jump.md).
 
-- Desktop Settings > Projects stacks every source (each machine, then GitHub
+- Desktop Settings > Projects lists enabled GitLab projects under their machine.
+  GitLab switches are device preferences scoped by user, workspace and machine.
+  The page stacks every source (each machine, then GitHub
   owners) as a `CompactSection` of ruled project rows. Clicking a project opens
   a nested project window (header, page tabs) — never inline the editor beside the list.
   Mobile keeps the previous stacked list. Local-project deletion reuses
@@ -49,9 +51,9 @@ follow [Lody Agent setup](README.md#lody-agent-setup).
   content width. Never size columns from viewport breakpoints: the panel
   clips controls. Desktop Settings nav follows panel width; keep categories/drafts,
   reveal the selection and wrap actions.
-- Add machine (Machines, new-chat menu) shares one pairing request per account and
-  workspace, owned by `MachinePairingHost`; entries call `useMachinePairingEntry`.
-  Closing a surface never cancels it; only pending or claimed requests resume.
+- Every Add machine entry shares one pairing request per account and workspace
+  ([how](README.md#adding-machines)). Closing a surface never cancels it; only
+  pending or claimed requests resume.
 - Agent configuration lives in `agent-config-dialog.tsx` plus `env-vars-textarea.tsx`.
   DeepSeek Harness official vs custom endpoint is dialog form state only: persist
   `DEEPSEEK_API_KEY` / `DEEPSEEK_BASE_URL` (official always writes
