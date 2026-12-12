@@ -493,4 +493,213 @@ mod moved_tests {
         cancel.cancel();
         serve_task.await.expect("daemon join").expect("daemon stop");
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn session_control_history_read_emits_page_turns_and_cursor_pagination() {
+        use lody_app::{
+            ClockPort, HistoryBlock, HistoryTurnRecord, IdGeneratorPort, SequentialIdGenerator,
+            TurnId, TurnTerminalOutcome, VirtualClock,
+        };
+        use std::os::unix::fs::MetadataExt;
+
+        struct HistoryFallbackService {
+            ids: Arc<SequentialIdGenerator>,
+            clock: Arc<VirtualClock>,
+            turns: Vec<HistoryTurnRecord>,
+        }
+
+        impl ApplicationService for HistoryFallbackService {
+            fn execute(
+                &self,
+                _caller: &VerifiedPrincipal,
+                _cmd: AppCommand,
+            ) -> PortResult<AppResponse> {
+                Err(PortError::new(
+                    PortErrorKind::Unavailable,
+                    "unused test command",
+                ))
+            }
+
+            fn query(
+                &self,
+                _caller: &VerifiedPrincipal,
+                query: AppQuery,
+            ) -> PortResult<AppResponse> {
+                match query {
+                    AppQuery::GetSessionHistory { .. } => Ok(AppResponse::SessionHistory {
+                        turns: self.turns.clone(),
+                    }),
+                    _ => Err(PortError::new(
+                        PortErrorKind::Unavailable,
+                        "unused test query",
+                    )),
+                }
+            }
+
+            fn clock(&self) -> Arc<dyn ClockPort> {
+                Arc::clone(&self.clock) as Arc<dyn ClockPort>
+            }
+
+            fn ids(&self) -> Arc<dyn IdGeneratorPort> {
+                Arc::clone(&self.ids) as Arc<dyn IdGeneratorPort>
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock_path = dir.path().join("run").join("h.sock");
+        ensure_private_dir_entry(sock_path.parent().expect("parent")).expect("0700 dir");
+        let listener = tokio::net::UnixListener::bind(&sock_path).expect("bind uds");
+        fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600)).expect("0600 sock");
+        let owner_uid = fs::metadata(&sock_path).expect("stat sock").uid();
+
+        let svc = Arc::new(HistoryFallbackService {
+            ids: Arc::new(SequentialIdGenerator::new(1)),
+            clock: Arc::new(VirtualClock::new(1_760_000_000_000)),
+            turns: vec![
+                HistoryTurnRecord {
+                    turn_id: TurnId("t-1".to_string()),
+                    author_user_id: None,
+                    user_prompt: "first".to_string(),
+                    assistant_blocks: vec![HistoryBlock::Text {
+                        text: "reply 1".to_string(),
+                    }],
+                    outcome: Some(TurnTerminalOutcome::Finished),
+                },
+                HistoryTurnRecord {
+                    turn_id: TurnId("t-2".to_string()),
+                    author_user_id: None,
+                    user_prompt: "second".to_string(),
+                    assistant_blocks: vec![HistoryBlock::Text {
+                        text: "reply 2".to_string(),
+                    }],
+                    outcome: Some(TurnTerminalOutcome::Finished),
+                },
+            ],
+        });
+        let shutdown = CancellationToken::new();
+        let tracker = TaskTracker::new();
+        let token = "tok-history-ipc".to_string();
+        let shared = Arc::new(ServerState {
+            service: Arc::clone(&svc) as Arc<dyn ApplicationService>,
+            mcp_dispatcher: Arc::new(crate::mcp_http::McpDispatcher::new(
+                Arc::clone(&svc) as Arc<dyn ApplicationService>,
+                "0.1.0",
+            )),
+            data_plane: None,
+            machine_id: "m-local".to_string(),
+            local_user_id: "u-local".to_string(),
+            data_dir: dir.path().to_path_buf(),
+            home_dir: dir.path().to_string_lossy().into_owned(),
+            version: "0.1.0".to_string(),
+            token: token.clone(),
+            shutdown: shutdown.clone(),
+            task_tracker: tracker.clone(),
+        });
+
+        let server_shutdown = shutdown.clone();
+        let server_task = tokio::spawn(async move {
+            axum::serve(
+                PeerCredUnixListener {
+                    inner: listener,
+                    owner_uid,
+                },
+                build_control_router(shared),
+            )
+            .with_graceful_shutdown(async move {
+                server_shutdown.cancelled().await;
+            })
+            .await
+            .expect("serve control");
+        });
+
+        let sock_for_req = sock_path.clone();
+        let tok_for_req = token.clone();
+        let (status, resp_body) = tokio::task::spawn_blocking(move || {
+            send_unix_http(
+                &sock_for_req,
+                "POST",
+                "/session-control",
+                Some(&tok_for_req),
+                Some(&json!({
+                    "type": "session/history-read",
+                    "machineId": "m-local",
+                    "workspaceId": "local",
+                    "sessionId": "sess-h",
+                    "query": {
+                        "kind": "readLatestPage",
+                        "limit": 2,
+                        "withCheckpoint": true,
+                        "cursorAddressed": true,
+                    },
+                })),
+            )
+        })
+        .await
+        .expect("join client")
+        .expect("send request");
+        assert_eq!(status, 200, "body: {resp_body}");
+        let envelope: Value = serde_json::from_str(&resp_body).expect("parse read response");
+        assert_eq!(envelope["ok"], true);
+        let page_resp = &envelope["responses"][0];
+        assert_eq!(page_resp["type"], "session/history-read_response");
+        assert_eq!(page_resp["success"], true);
+        assert_eq!(page_resp["historyRevision"], 4);
+        assert_eq!(page_resp["historyCount"], 4);
+        assert_eq!(page_resp["result"]["checkpoint"], "rev:4");
+        assert_eq!(page_resp["result"]["hasMoreOlder"], true);
+        assert!(page_resp["result"].get("startPosition").is_none());
+        assert!(page_resp["result"].get("totalCount").is_none());
+        assert_eq!(
+            page_resp["result"]["rows"].as_array().expect("rows").len(),
+            2
+        );
+        let cursor = page_resp["result"]["cursor"]
+            .as_str()
+            .expect("older cursor")
+            .to_string();
+        let page_turns = page_resp["pageTurns"].as_array().expect("pageTurns");
+        assert_eq!(page_turns.len(), 2);
+        assert_eq!(page_turns[0]["id"], "t-2");
+        assert_eq!(page_turns[1]["id"], "assistant:t-2");
+
+        let sock_for_older = sock_path.clone();
+        let tok_for_older = token.clone();
+        let (older_status, older_body) = tokio::task::spawn_blocking(move || {
+            send_unix_http(
+                &sock_for_older,
+                "POST",
+                "/session-control",
+                Some(&tok_for_older),
+                Some(&json!({
+                    "type": "session/history-read",
+                    "machineId": "m-local",
+                    "workspaceId": "local",
+                    "sessionId": "sess-h",
+                    "query": {
+                        "kind": "readOlderPage",
+                        "cursor": cursor,
+                        "limit": 2,
+                        "withCheckpoint": true,
+                        "cursorAddressed": true,
+                    },
+                })),
+            )
+        })
+        .await
+        .expect("join older client")
+        .expect("send older request");
+        assert_eq!(older_status, 200, "body: {older_body}");
+        let older_env: Value = serde_json::from_str(&older_body).expect("parse older response");
+        let older_resp = &older_env["responses"][0];
+        assert_eq!(older_resp["success"], true);
+        assert_eq!(older_resp["result"]["hasMoreOlder"], false);
+        assert_eq!(older_resp["result"]["cursor"], Value::Null);
+        assert_eq!(older_resp["pageTurns"][0]["id"], "t-1");
+        assert_eq!(older_resp["pageTurns"][1]["id"], "assistant:t-1");
+
+        shutdown.cancel();
+        tracker.close();
+        server_task.await.expect("server join");
+    }
 }

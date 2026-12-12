@@ -37,7 +37,7 @@ pub use data_plane::{
     LoroSessionDocMutation, MAX_SCHEDULE_PROMPT_BYTES, MachineFlockSessionCommand,
     MachineSignTurnRequest, MachineSignedTurnIntent, QueuedDraftItem, RemoteCatalogBootstrap,
     RemoteCatalogWorkspace, RemoteSyncBridge, RemoteSyncContext, RemoteSyncHandle,
-    RoomChangedNotifier, RpcTurnState, ScheduleDestination, ScheduleEditPatch,
+    RoomChangedNotifier, RoostRawEntryRecord, RpcTurnState, ScheduleDestination, ScheduleEditPatch,
     ScheduleMisfirePolicy, ScheduleOverlapPolicy, ScheduleProposalInput, ScheduleProposalOutcome,
     ScheduleRecord, ScheduleRepoPort, ScheduleRetryPolicy, SessionMetaSnapshot,
     SessionPullRequestLink, SessionRunStatus, TurnTerminalOutcome, UnavailableScheduleRepo,

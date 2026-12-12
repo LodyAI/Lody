@@ -1148,6 +1148,14 @@ impl DataPlaneSyncPort for LoroEngineHub {
         crate::session_loro::roost_read_raw_entries(self, workspace_id, session_id)
     }
 
+    fn roost_read_raw_entry_records(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+    ) -> PortResult<Vec<lody_ports::RoostRawEntryRecord>> {
+        crate::session_loro::roost_read_raw_entry_records(self, workspace_id, session_id)
+    }
+
     fn roost_append_raw_entry(
         &self,
         workspace_id: &WorkspaceId,

@@ -670,6 +670,20 @@ pub(crate) fn roost_read_raw_entries(
         .collect())
 }
 
+pub(crate) fn roost_read_raw_entry_records(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    session_id: &str,
+) -> PortResult<Vec<lody_ports::RoostRawEntryRecord>> {
+    Ok(roost_read_stored_entries(hub, workspace_id, session_id)?
+        .into_iter()
+        .map(|s| lody_ports::RoostRawEntryRecord {
+            roost_turn_id: s.roost_turn_id,
+            entry: s.entry,
+        })
+        .collect())
+}
+
 fn roost_append_raw_entry_with_seal(
     hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,

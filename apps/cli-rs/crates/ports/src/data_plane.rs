@@ -962,6 +962,21 @@ pub trait DataPlaneSyncPort: Send + Sync {
         Ok(Vec::new())
     }
 
+    fn roost_read_raw_entry_records(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+    ) -> PortResult<Vec<RoostRawEntryRecord>> {
+        Ok(self
+            .roost_read_raw_entries(workspace_id, session_id)?
+            .into_iter()
+            .map(|entry| RoostRawEntryRecord {
+                roost_turn_id: String::new(),
+                entry,
+            })
+            .collect())
+    }
+
     fn roost_append_raw_entry(
         &self,
         _workspace_id: &WorkspaceId,
@@ -988,6 +1003,13 @@ pub trait DataPlaneSyncPort: Send + Sync {
     ) -> PortResult<()> {
         Ok(())
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoostRawEntryRecord {
+    pub roost_turn_id: String,
+    pub entry: Value,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

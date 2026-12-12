@@ -6,13 +6,13 @@ use axum::body::Body;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use lody_app::{
-    AppQuery, AppResponse, ErrorCode, PortError, PortErrorKind, SessionId, VerifiedPrincipal,
-    WorkspaceId,
+    AppQuery, AppResponse, ErrorCode, PortError, PortErrorKind, RoostRawEntryRecord, SessionId,
+    VerifiedPrincipal, WorkspaceId, history_query::evaluate_history_query,
 };
 use lody_wire::{
     SessionHistoryReadResponse, SessionHistorySubscriptionResponse, SessionHistoryWriteResponse,
 };
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::io;
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -105,81 +105,32 @@ pub(crate) async fn execute_history_read_value(
                 .cloned()
                 .unwrap_or_default();
             let count = entries.len();
-            let query_kind = query_obj
-                .get("kind")
-                .and_then(Value::as_str)
-                .unwrap_or("readAll");
-            let result_val = match query_kind {
-                "count" => {
-                    if query_obj
-                        .get("withCheckpoint")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false)
-                    {
-                        json!({ "count": count, "checkpoint": format!("rev:{count}") })
-                    } else {
-                        Value::from(count)
-                    }
+            let records: Vec<RoostRawEntryRecord> = entries
+                .into_iter()
+                .map(|entry| RoostRawEntryRecord {
+                    roost_turn_id: String::new(),
+                    entry,
+                })
+                .collect();
+            let eval = match evaluate_history_query(&records, &query_obj, count as u64, None) {
+                Ok(eval) => eval,
+                Err(err) => {
+                    return Ok(crate::error_map::session_control_err_envelope(
+                        "session/history-read_response",
+                        &session_id_str,
+                        &err,
+                    ));
                 }
-                "readAt" => {
-                    let pos = query_obj
-                        .get("position")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0) as usize;
-                    entries.get(pos).cloned().unwrap_or(Value::Null)
-                }
-                "readRange" => {
-                    let from = query_obj.get("from").and_then(Value::as_u64).unwrap_or(0) as usize;
-                    let to = query_obj
-                        .get("to")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(count as u64) as usize;
-                    Value::Array(
-                        entries
-                            .iter()
-                            .skip(from)
-                            .take(to.saturating_sub(from))
-                            .cloned()
-                            .collect(),
-                    )
-                }
-                "readTurn" => {
-                    let target_id = query_obj
-                        .get("turnId")
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    entries
-                        .iter()
-                        .find(|e| e.get("id").and_then(Value::as_str) == Some(target_id))
-                        .cloned()
-                        .unwrap_or(Value::Null)
-                }
-                "readTurnOutput" => {
-                    let target_user = query_obj
-                        .get("userTurnId")
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    let target_asst = format!("assistant:{target_user}");
-                    entries
-                        .iter()
-                        .find(|e| {
-                            e.get("userTurnId").and_then(Value::as_str) == Some(target_user)
-                                || e.get("id").and_then(Value::as_str) == Some(target_asst.as_str())
-                        })
-                        .cloned()
-                        .unwrap_or(Value::Null)
-                }
-                _ => Value::Array(entries),
             };
             Ok(wire_value(&SessionHistoryReadResponse {
                 kind: "session/history-read_response".to_string(),
                 session_id: session_id_str,
                 success: true,
-                result: Some(result_val),
+                result: Some(eval.result),
                 history_revision: Some(count as u64),
                 history_count: Some(count as u64),
                 history_change: None,
-                page_turns: None,
+                page_turns: eval.page_turns,
                 code: None,
                 error: None,
             }))

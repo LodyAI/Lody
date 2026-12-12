@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod error;
+pub mod history_query;
 
 pub use error::{IntoPortError, kernel_error_to_port_error};
 pub use lody_kernel::KernelError;
@@ -31,7 +32,7 @@ pub use lody_ports::{
     ProjectFileReadResult, ProjectLocalMemberProbe, ProjectSkillEntry, ProjectSkillGroupEntry,
     ProjectSkillsListing, ProjectSubmoduleProbe, RemoteCatalogBootstrap, RemoteCatalogWorkspace,
     RemoteSyncBridge, RemoteSyncContext, RemoteSyncHandle, ResolveLocalImageRequest,
-    RoomChangedNotifier, SESSION_FILE_MAX_COUNT, SESSION_FILE_MAX_SIZE_BYTES,
+    RoomChangedNotifier, RoostRawEntryRecord, SESSION_FILE_MAX_COUNT, SESSION_FILE_MAX_SIZE_BYTES,
     SESSION_IMAGE_MAX_SIZE_BYTES, ScannedFileEntry, ScannedFileIndex, ScheduleEditPatch,
     ScheduleProposalOutcome, ScheduleRecord, SendLocalFilesRequest, SentLocalFileRecord,
     SequentialIdGenerator, SessionAttachmentPort, SessionHistoryReadResult, SessionHistoryRpcPort,

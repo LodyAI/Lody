@@ -1842,3 +1842,172 @@ async fn blocking_steer_runs_off_worker_and_does_not_block_cancel_session() {
 
     runtime.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn roost_history_rpc_copy_history_and_cursor_pagination_roundtrip_with_loro_engine() {
+    use lody_engine::{LoroEngineHub, RepoEngineClient};
+    use lody_ports::SessionRunStatus;
+
+    let acp_state = Arc::new(RecordingAcpState::default());
+    let history = Arc::new(MemoryHistory::default());
+    let (runtime_base, _, _) =
+        build_recording_runtime(acp_state, history, Vec::new(), Duration::from_secs(60));
+    let hub = LoroEngineHub::in_memory(MachineId("m_roost_rpc".to_string()));
+    let engine = RepoEngineClient::new(Arc::clone(&hub));
+    let ws = WorkspaceId("ws_roost_rpc".to_string());
+    let sid = SessionId("sess_roost_rpc".to_string());
+
+    engine
+        .upsert_session_meta(&SessionMetaSnapshot {
+            workspace_id: ws.clone(),
+            session_id: sid.clone(),
+            root_session_id: sid.clone(),
+            owner_user_id: UserId("u_roost".to_string()),
+            owner_machine_id: MachineId("m_roost_rpc".to_string()),
+            deleted: false,
+            local_project_id: None,
+            base_branch: None,
+            title: None,
+            status: SessionRunStatus::Idle,
+            queue_paused: false,
+            queued_count: 0,
+            agent_config_id: None,
+            agent_config_fingerprint: None,
+            latest_user_msg_id: None,
+            last_handled_user_msg_id: None,
+            linked_pull_requests: Vec::new(),
+        })
+        .expect("seed session existence in meta");
+    let mut meta_fields = BTreeMap::new();
+    meta_fields.insert("historyBackend".to_string(), json!("roost"));
+    hub.update_loro_session_meta_fields(&ws, &sid.0, &meta_fields)
+        .expect("seed roost historyBackend");
+
+    let runtime = runtime_base.with_data_plane(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>);
+    let rpc = runtime
+        .session_history_rpc()
+        .expect("runtime exposes session_history_rpc");
+
+    let x = json!({
+        "id": "x",
+        "role": "user",
+        "timestamp": "2026-12-13T00:00:00Z",
+        "status": "handled",
+        "items": [{ "type": "text", "text": "entry x" }],
+    });
+    let y = json!({
+        "id": "y",
+        "role": "assistant",
+        "userTurnId": "x",
+        "timestamp": "2026-12-13T00:00:01Z",
+        "finished": true,
+        "items": [{ "type": "text", "text": "entry y" }],
+    });
+
+    // D06: append x, then copy_history { history: [y] } returns { copied: 1 } and reads back [x, y].
+    let app_res = rpc
+        .write_history(&ws, &sid, "append", &json!({ "entry": x }))
+        .expect("append x");
+    assert_eq!(app_res.history_revision, 1);
+
+    let copy_res = rpc
+        .write_history(&ws, &sid, "copy_history", &json!({ "history": [y] }))
+        .expect("copy_history [y]");
+    assert_eq!(copy_res.result, Some(json!({ "copied": 1 })));
+    assert_eq!(copy_res.history_revision, 2);
+    assert_eq!(copy_res.history_count, 2);
+
+    // Colliding copy_history must fail without bumping revision or modifying stored history.
+    let dup_err = rpc
+        .write_history(&ws, &sid, "copy_history", &json!({ "history": [x] }))
+        .expect_err("duplicate copy_history must fail");
+    assert_eq!(dup_err.kind, PortErrorKind::InvalidInput);
+
+    let after_dup = rpc
+        .read_history(&ws, &sid, &json!({ "kind": "readAll" }))
+        .expect("readAll after failed copy");
+    assert_eq!(after_dup.history_revision, 2);
+    assert_eq!(after_dup.result, json!([x, y]));
+
+    // Append 3 more entries to verify cursor-addressed Roost hex cursors & pagination.
+    for idx in 1..=3 {
+        let entry = json!({
+            "id": format!("z-{idx}"),
+            "role": "user",
+            "timestamp": format!("2026-12-13T00:00:0{}Z", idx + 1),
+            "items": [{ "type": "text", "text": format!("msg z-{idx}") }],
+        });
+        rpc.write_history(&ws, &sid, "append", &json!({ "entry": entry }))
+            .expect("append z entry");
+    }
+
+    // D07: readLatestPage with limit/withCheckpoint/cursorAddressed emits rows/cursor/checkpoint/hasMoreOlder + page_turns.
+    let page1 = rpc
+        .read_history(
+            &ws,
+            &sid,
+            &json!({
+                "kind": "readLatestPage",
+                "limit": 2,
+                "withCheckpoint": true,
+                "cursorAddressed": true,
+            }),
+        )
+        .expect("readLatestPage");
+    assert_eq!(page1.history_revision, 5);
+    assert_eq!(page1.history_count, 5);
+    assert_eq!(page1.result["checkpoint"], json!("rev:5"));
+    assert_eq!(page1.result["hasMoreOlder"], json!(true));
+    assert!(page1.result.get("startPosition").is_none());
+    assert!(page1.result.get("totalCount").is_none());
+    let rows1 = page1.result["rows"].as_array().expect("rows1");
+    assert_eq!(rows1.len(), 2);
+    assert_eq!(rows1[0]["turnId"], json!("z-2"));
+    assert_eq!(rows1[1]["turnId"], json!("z-3"));
+    let cursor1 = page1.result["cursor"].as_str().expect("cursor1");
+    assert!(!cursor1.is_empty());
+    assert_eq!(rows1[0]["cursor"].as_str(), Some(cursor1));
+    let turns1 = page1.page_turns.expect("page_turns1");
+    assert_eq!(turns1.len(), 2);
+    assert_eq!(turns1[0]["id"], json!("z-2"));
+    assert_eq!(turns1[1]["id"], json!("z-3"));
+
+    // Subsequent readOlderPage via real Roost physical cursor.
+    let page2 = rpc
+        .read_history(
+            &ws,
+            &sid,
+            &json!({
+                "kind": "readOlderPage",
+                "cursor": cursor1,
+                "limit": 2,
+                "withCheckpoint": true,
+                "cursorAddressed": true,
+            }),
+        )
+        .expect("readOlderPage page2");
+    assert_eq!(page2.result["hasMoreOlder"], json!(true));
+    assert_eq!(page2.result["rows"][0]["turnId"], json!("y"));
+    assert_eq!(page2.result["rows"][1]["turnId"], json!("z-1"));
+    let cursor2 = page2.result["cursor"].as_str().expect("cursor2");
+
+    let page3 = rpc
+        .read_history(
+            &ws,
+            &sid,
+            &json!({
+                "kind": "readOlderPage",
+                "cursor": cursor2,
+                "limit": 2,
+                "withCheckpoint": true,
+                "cursorAddressed": true,
+            }),
+        )
+        .expect("readOlderPage page3");
+    assert_eq!(page3.result["hasMoreOlder"], json!(false));
+    assert_eq!(page3.result["cursor"], Value::Null);
+    assert_eq!(page3.result["rows"].as_array().expect("rows3").len(), 1);
+    assert_eq!(page3.result["rows"][0]["turnId"], json!("x"));
+
+    runtime.shutdown().await;
+}
