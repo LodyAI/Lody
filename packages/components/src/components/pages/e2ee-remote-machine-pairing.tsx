@@ -4,18 +4,21 @@ import {
   isRequestUnavailable,
   requestFailureCode,
 } from '@/lib/e2ee-actionable-failure';
-import { useEffect, useReducer, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useReducer, useRef, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
 import type { E2eeWorkspaceRuntime } from '@lody/platform';
 import { Button } from '@lody/ui/button';
 import { Card } from '@lody/ui/card';
 import { Collapsible } from '@lody/ui/collapsible';
+import { Toggle } from '@lody/ui/toggle';
+import { ToggleGroup } from '@lody/ui/toggle-group';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { Check, ChevronDown, Copy, Server } from 'lucide-react';
 import { usePoll } from '@/hooks/use-poll';
 import { copyTextToClipboard } from '@/lib/clipboard';
+import { buildDaemonInstallCommands } from '@/lib/daemon-installation';
 import { Dialog } from '@/ui/dialog';
 type Runtime = Pick<
   E2eeWorkspaceRuntime,
@@ -41,6 +44,7 @@ export function hasE2eeRemoteMachinePairing(
 const REFRESH_MS = 2_000;
 /** Consecutive failed refreshes before the view says so; a single one is routine. */
 const REFRESH_FAILURES_SHOWN = 3;
+type CommandForm = 'unix' | 'windows' | 'installed';
 const isTerminal = (status: Preview['status']) =>
   ['cancelled', 'expired', 'conflict', 'ready'].includes(status);
 const MONO = 'ui-monospace, SFMono-Regular, Menlo, monospace';
@@ -106,8 +110,16 @@ function useE2eeRemoteMachinePairing(workspaceId: string, runtime: Runtime, visi
   const [session, setSession] = useState<{
     pairingSessionId: string;
     command: string;
+    payload: string;
     expiresAt: number;
   } | null>(null);
+  const [form, setForm] = useState<CommandForm>('unix');
+  /** The installer installs Lody and pairs in one line; `command` is for an existing install. */
+  const commands = useMemo(() => {
+    if (!session) return null;
+    const install = buildDaemonInstallCommands({ e2eeOffer: session.payload });
+    return { unix: install.command, windows: install.windowsCommand, installed: session.command };
+  }, [session]);
   const [preview, setPreview] = useState<Preview | null>(null);
   const [busy, setBusy] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -200,9 +212,9 @@ function useE2eeRemoteMachinePairing(workspaceId: string, runtime: Runtime, visi
     if (generation.current === currentGen) setPreview(next);
   };
   const copyCommand = () => {
-    if (!session) return;
+    if (!commands) return;
     const currentGen = generation.current;
-    void copyTextToClipboard(session.command).then(
+    void copyTextToClipboard(commands[form]).then(
       () => {
         if (generation.current === currentGen) setCopied(true);
       },
@@ -254,8 +266,15 @@ function useE2eeRemoteMachinePairing(workspaceId: string, runtime: Runtime, visi
       await retire(currentGen);
       if (generation.current === currentGen) await start(currentGen);
     });
+  const chooseForm = (next: CommandForm) => {
+    setForm(next);
+    setCopied(false);
+  };
   return {
     session,
+    commands,
+    form,
+    chooseForm,
     preview,
     busy,
     copied,
@@ -277,6 +296,9 @@ function E2eeRemoteMachinePairingBody({ controller }: { controller: PairingContr
   const { t } = useTranslation();
   const {
     session,
+    commands,
+    form,
+    chooseForm,
     preview,
     busy,
     copied,
@@ -298,10 +320,31 @@ function E2eeRemoteMachinePairingBody({ controller }: { controller: PairingContr
   return (
     <div {...stylex.props(styles.body)}>
       {error && <p role="alert">{t(error)}</p>}
-      {commandUsable && (
+      {commandUsable && commands && (
         <>
+          <ToggleGroup<CommandForm>
+            size="small"
+            value={[form]}
+            onValueChange={(next) => {
+              const [chosen] = next;
+              if (chosen) chooseForm(chosen);
+            }}
+          >
+            <Toggle value="unix">{t('machinePairing.unixShell', 'macOS / Linux')}</Toggle>
+            <Toggle value="windows">
+              {t('machinePairing.windowsShell', 'Windows (PowerShell)')}
+            </Toggle>
+            <Toggle value="installed">{t('e2ee.remoteMachine.alreadyInstalled')}</Toggle>
+          </ToggleGroup>
+          <p {...stylex.props(styles.message)}>
+            {t(
+              form === 'installed'
+                ? 'e2ee.remoteMachine.installedHint'
+                : 'e2ee.remoteMachine.installHint'
+            )}
+          </p>
           <div aria-label={t('e2ee.remoteMachine.command')} {...stylex.props(styles.command)}>
-            {session.command}
+            {commands[form]}
           </div>
           {secondsLeft !== null && secondsLeft > 0 && (
             <p role="timer" {...stylex.props(styles.message, styles.countdown)}>

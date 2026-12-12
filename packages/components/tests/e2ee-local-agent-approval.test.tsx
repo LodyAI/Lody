@@ -511,6 +511,7 @@ describe('remote encrypted machine approval', () => {
       beginRemoteMachinePairing: async () => ({
         ...view(),
         command: 'lody machine pair --offer synthetic-command',
+        payload: 'synthetic-command',
       }),
       inspectRemoteMachinePairing: async () => view(),
       approveRemoteMachinePairing: async (_workspace: string, session: string, shown: string) => {
@@ -537,9 +538,16 @@ describe('remote encrypted machine approval', () => {
         )
       );
       await click('e2ee.remoteMachine.create');
-      expect(
-        container.querySelector('[aria-label="e2ee.remoteMachine.command"]')?.textContent
-      ).toContain('synthetic-command');
+      const shown = () =>
+        container.querySelector('[aria-label="e2ee.remoteMachine.command"]')?.textContent;
+      // The one-line installer comes first; an existing install pairs with the bare command.
+      expect(shown()).toMatch(
+        /^curl -fsSL '.+\/install\.sh' \| sh -s -- .*--e2ee-offer 'synthetic-command'$/
+      );
+      await click('machinePairing.windowsShell');
+      expect(shown()).toContain(" -E2eeOffer 'synthetic-command'");
+      await click('e2ee.remoteMachine.alreadyInstalled');
+      expect(shown()).toBe('lody machine pair --offer synthetic-command');
       await click('e2ee.remoteMachine.check');
       expect(state).toBe('claimed');
       expect(
@@ -605,6 +613,7 @@ describe('remote encrypted machine approval', () => {
       beginRemoteMachinePairing: async () => ({
         ...view(),
         command: 'lody machine pair --offer x',
+        payload: 'x',
       }),
       inspectRemoteMachinePairing: async () => view(),
       // The host rechecks the session before signing and refuses the cancelled command.
@@ -674,6 +683,7 @@ describe('remote encrypted machine approval', () => {
         material: null,
         location: null,
         command: 'lody machine pair --offer x',
+        payload: 'x',
       }),
       inspectRemoteMachinePairing: async () => ({
         pairingSessionId,
@@ -782,6 +792,7 @@ describe('remote encrypted machine approval', () => {
           return {
             ...view(relay.status),
             command: `lody machine pair --offer ${relay.commands}`,
+            payload: String(relay.commands),
           };
         },
         inspectRemoteMachinePairing: async () => {
@@ -890,7 +901,7 @@ describe('remote encrypted machine approval', () => {
 
         page.relay.failure = null;
         await act(async () => page.button('e2ee.remoteMachine.renew')!.click());
-        expect(page.command()).toContain('--offer 2');
+        expect(page.command()).toContain("--e2ee-offer '2'");
         expect(page.status()).toBe('e2ee.remoteMachine.status.pending');
         expect(page.countdown()).toContain('10:00');
       } finally {

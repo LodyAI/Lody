@@ -401,11 +401,16 @@ it('runs the portable command, fingerprint, admission and key delivery lifecycle
   const f = await fixture();
   try {
     const workflow = f.make();
+    const before = Date.now();
     const begin = await run(workflow.begin());
+    const after = Date.now();
     expect(begin.status).toBe('pending');
-    const encoded = begin.command.split('--offer ')[1]!;
-    const offer = JSON.parse(atob(encoded.replace(/-/g, '+').replace(/_/g, '/')));
+    expect(begin.command).toBe(`lody machine pair --offer ${begin.payload}`);
+    const offer = JSON.parse(atob(begin.payload.replace(/-/g, '+').replace(/_/g, '/')));
     expect(offer.workspaceId).toBe('workspace-A');
+    expect(offer.claimSecret).toMatch(/^[0-9a-f]{64}$/);
+    expect(offer.expiresAt).toBeGreaterThanOrEqual(before + 30 * 60_000);
+    expect(offer.expiresAt).toBeLessThanOrEqual(after + 30 * 60_000);
     await f.claim();
     const preview = await run(workflow.inspect(begin.pairingSessionId));
     expect(preview.summary).toMatch(/^[0-9a-f]{8}( [0-9a-f]{8}){7}$/);

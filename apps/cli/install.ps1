@@ -1,11 +1,18 @@
 param(
   [ValidateSet('stable','next','nightly')][string]$Channel='stable',
   [string]$Auth='',
+  [string]$E2eeOffer='',
   [switch]$NoStart,
   [switch]$Replace,
   [switch]$NoModifyPath
 )
 $ErrorActionPreference='Stop'
+if($PSBoundParameters.ContainsKey('E2eeOffer')){
+  if(-not $E2eeOffer){throw 'Missing encrypted pairing command'}
+  if($Auth){throw '-E2eeOffer cannot be combined with -Auth.'}
+  if($NoStart){throw '-E2eeOffer pairs and starts this machine; it cannot be combined with -NoStart.'}
+  if($E2eeOffer.Length -gt 32768 -or $E2eeOffer -notmatch '^[A-Za-z0-9_-]+$'){throw 'Invalid encrypted pairing command; copy it again from Lody.'}
+}
 $base=if($env:LODY_INSTALL_BASE_URL){$env:LODY_INSTALL_BASE_URL.TrimEnd('/')}else{'__LODY_INSTALL_ORIGIN__'}
 $origin=[Uri]$base
 if($origin.Scheme -ne 'https' -and -not($origin.Scheme -eq 'http' -and $origin.IsLoopback)){throw 'Installer origin must use HTTPS'}
@@ -35,11 +42,11 @@ try {
   & $exe __sea-install-node $node
   if($LASTEXITCODE -ne 0){throw 'Managed Node verification/installation failed'}
   if($NoStart -and $Auth){throw '-Auth connects and starts this machine; it cannot be combined with -NoStart.'}
-  $installArgs=if($NoStart){@('daemon','install')}elseif($Auth){@('daemon','install','--start','--autostart','--auth',$Auth)}else{@('daemon','install','--start','--autostart')}
+  $installArgs=if($E2eeOffer){@('daemon','install','--e2ee-offer',$E2eeOffer)}elseif($NoStart){@('daemon','install')}elseif($Auth){@('daemon','install','--start','--autostart','--auth',$Auth)}else{@('daemon','install','--start','--autostart')}
   if($Replace){$installArgs+='--replace'}
   if($NoModifyPath){$installArgs+='--no-modify-path'}
   & $exe @installArgs
-  if($LASTEXITCODE -ne 0){throw 'Daemon installation/start failed'}
+  if($LASTEXITCODE -ne 0){throw $(if($E2eeOffer){'Encrypted pairing did not finish; see the message above.'}else{'Daemon installation/start failed'})}
 } finally {
   Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
 }

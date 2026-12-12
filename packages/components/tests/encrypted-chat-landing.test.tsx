@@ -1283,7 +1283,8 @@ it('routes Add machine in an E2EE workspace to E2EE remote machine pairing and p
       beginCalls.push(workspaceId);
       return {
         pairingSessionId: 'pair-1',
-        command: 'lody join --synthetic-e2ee-token',
+        command: 'lody machine pair --offer synthetic-e2ee-token',
+        payload: 'synthetic-e2ee-token',
       };
     },
     inspectRemoteMachinePairing: async () => ({
@@ -1340,9 +1341,9 @@ it('routes Add machine in an E2EE workspace to E2EE remote machine pairing and p
 
     expect(beginCalls).toEqual([TOUR_WORKSPACE_ID]);
     expect(createMachinePairingSpy).not.toHaveBeenCalled();
-    expect(dialog()!.querySelector('[aria-label="One-time connection command"]')?.textContent).toBe(
-      'lody join --synthetic-e2ee-token'
-    );
+    expect(
+      dialog()!.querySelector('[aria-label="One-time connection command"]')?.textContent
+    ).toContain("--e2ee-offer 'synthetic-e2ee-token'");
 
     const closeButton = dialog()!.querySelector<HTMLButtonElement>('button[aria-label="Close"]');
     expect(closeButton).not.toBeNull();
@@ -1351,9 +1352,9 @@ it('routes Add machine in an E2EE workspace to E2EE remote machine pairing and p
 
     await openAddMachine();
     expect(dialog()).not.toBeNull();
-    expect(dialog()!.querySelector('[aria-label="One-time connection command"]')?.textContent).toBe(
-      'lody join --synthetic-e2ee-token'
-    );
+    expect(
+      dialog()!.querySelector('[aria-label="One-time connection command"]')?.textContent
+    ).toContain("--e2ee-offer 'synthetic-e2ee-token'");
     expect(createMachinePairingSpy).not.toHaveBeenCalled();
   } finally {
     createMachinePairingSpy.mockRestore();
