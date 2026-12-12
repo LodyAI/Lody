@@ -4,14 +4,15 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Effect } from 'effect';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { Flock } from '@loro-dev/flock-wasm';
 import {
   ACP_CAPABILITY_CACHE_VERSION,
+  writeAgentConfigToFlock,
   getAgentConfigRoomId,
   type AgentConfigId,
   type MachineFlockWritableFlock,
   type MachineId,
 } from '@lody/shared';
-import { Flock } from '@loro-dev/flock-wasm';
 import { MachineAgentStore } from '../src/lib/machine-agent-store';
 import { getAcpCapabilitySourceVersion } from '../src/agent/setting';
 import { LoroDocumentManager } from '../src/lib/loro/doc';
@@ -556,6 +557,68 @@ describe('Lody.registerAgent', () => {
 });
 
 describe('Lody workspace cloud-port composition', () => {
+  let dataDirectory: string;
+  beforeEach(() => {
+    dataDirectory = mkdtempSync(join(tmpdir(), 'lody-composition-data-'));
+    vi.stubEnv('LODY_DATA_DIR', dataDirectory);
+  });
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    rmSync(dataDirectory, { recursive: true, force: true });
+  });
+
+  it('takes over its Agents at startup when there is no cloud to synchronize with', async () => {
+    const shared = new Flock() as unknown as MachineFlockWritableFlock;
+    const id = 'saved-earlier' as AgentConfigId;
+    writeAgentConfigToFlock(shared, {
+      id,
+      machineId: 'm' as MachineId,
+      name: 'Saved earlier',
+      description: undefined,
+      cliType: 'custom',
+      agentType: 'custom-earlier',
+      customAcp: { command: 'earlier-agent' },
+      env: { API_KEY: 'synthetic-key' },
+    });
+    const manager = Object.assign(Object.create(LoroDocumentManager.prototype), {
+      workspaceId: 'workspace',
+      logger: createSilentLogger(),
+      repo: {
+        openFlockDoc: async () => ({ flock: shared }),
+        getMeta: () => ({ scan: async () => [] }),
+        flush: async () => {},
+      },
+      markMachineFlockDocDirty: () => {},
+    }) as LoroDocumentManager;
+    const docs = vi.spyOn(LoroDocumentManager, 'create').mockResolvedValue(manager);
+    try {
+      const { Lody } = await import('../src/lib/lody');
+      await Lody.create({
+        logger: createSilentLogger(),
+        workspaceId: 'workspace',
+        userId: 'user-1',
+        machineId: 'm',
+        machineName: 'Machine',
+        token: 'test',
+        memoryPressure: {} as never,
+        machineLifecycleCapability: {
+          launchMode: 'foreground',
+          canRemoteRestart: false,
+          canRemoteUpgrade: false,
+          reason: 'not_daemon',
+        },
+        cloudPort: createTestCloudPort(),
+      });
+      expect(manager.getMachineAgentStore()?.control({ action: 'list' })).toMatchObject({
+        ok: true,
+        configs: [{ id, customAcp: { command: 'earlier-agent' } }],
+      });
+      expect(JSON.stringify([...shared.scan()])).not.toContain('synthetic-key');
+    } finally {
+      docs.mockRestore();
+    }
+  });
+
   it('finishes removing imported Agent records after an interrupted start', async () => {
     const directory = mkdtempSync(join(tmpdir(), 'lody-imported-records-'));
     const shared = new Flock() as unknown as MachineFlockWritableFlock;
@@ -828,6 +891,7 @@ describe('Lody workspace cloud-port composition', () => {
           ).toEqual({ state: 'denied' });
         } else {
           expect(gate).toBeUndefined();
+          expect(readdirSync(dataDirectory)).toContain('agent-configs');
           expect(readdirSync(directory)).toEqual([]);
         }
 

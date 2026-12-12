@@ -7,11 +7,7 @@ import { Button } from '@lody/ui/button';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { space, text } from '@lody/ui/tokens/scales.stylex';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
-import {
-  agentsLiveOnMachine,
-  controlMachineAgents,
-  machineAgentErrorMessage,
-} from '@/lib/machine-agent-control';
+import { controlMachineAgents, machineAgentErrorMessage } from '@/lib/machine-agent-control';
 
 const styles = stylex.create({
   list: { listStyle: 'none', margin: 0, padding: 0, display: 'grid', rowGap: space[3] },
@@ -27,7 +23,10 @@ export function MachineExecutionApprovals({ machineId }: { machineId: MachineId 
   const [state, setState] = useState<ExecutionApprovals | null>(null);
   const [error, setError] = useState<string | null>(null);
   const load = useCallback(async () => {
-    if (!runtime || !agentsLiveOnMachine(runtime)) return;
+    if (!runtime || runtime.contentMode !== 'e2ee') {
+      setState(null);
+      return;
+    }
     try {
       const { approvals } = await controlMachineAgents(runtime, machineId, { action: 'approvals' });
       setState(approvals ?? { awaiting: [], approved: [] });

@@ -5,24 +5,27 @@ import { workspaceFeatureUnavailableMessage } from './workspace-feature';
 export type AgentManagementBlock = 'not-owner' | 'outdated' | 'offline' | 'no-channel';
 
 /**
- * Why this device cannot add, change or sign in to a machine's Agents in an encrypted
- * workspace. A display verdict only: the machine authorizes every request itself.
+ * Why this device cannot add, change or sign in to a machine's Agents. A display verdict only;
+ * it grants nothing.
  */
 export function resolveAgentManagementBlock(input: {
-  encrypted: boolean;
   isLocal: boolean;
   online: boolean;
   channelAvailable: boolean;
   accountId: string | null | undefined;
+  /** A cloud machine of this workspace, which its members manage together. */
+  sharedCloud: boolean;
   machine:
     | { ownerUserId?: string; protocolCapabilities?: MachineProtocolCapabilities }
     | null
     | undefined;
 }): AgentManagementBlock | undefined {
-  if (!input.encrypted) return undefined;
-  if (!input.isLocal && (!input.accountId || input.machine?.ownerUserId !== input.accountId))
-    return 'not-owner';
+  const owner = input.machine?.ownerUserId;
+  const owned =
+    input.isLocal || input.sharedCloud || (!!input.accountId && owner === input.accountId);
+  if (owner && !owned) return 'not-owner';
   if (!machineOwnsAgentConfig(input.machine)) return 'outdated';
+  if (!owned) return 'not-owner';
   if (input.isLocal) return undefined;
   if (!input.online) return 'offline';
   return input.channelAvailable ? undefined : 'no-channel';

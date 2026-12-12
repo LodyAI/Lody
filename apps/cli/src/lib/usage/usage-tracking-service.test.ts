@@ -311,6 +311,27 @@ describe('usage delivery', () => {
     expect(persisted.map((p) => p.usage.inputTokens)).toEqual([100, 200]);
   });
 
+  it('prices Codex gpt-6.3-astra usage including effort suffixes and leaves cache-write unpriced', async () => {
+    const usage = {
+      inputTokens: 1_000_000,
+      outputTokens: 400_000,
+      cacheReadInputTokens: 2_000_000,
+      reasoningOutputTokens: 600_000,
+    };
+    const report = input(0, 'codex');
+    report.update.usage = { ...usage };
+    report.update.modelUsage = {
+      'gpt-6.3-astra': { ...usage },
+      'gpt-6.3-astra/high': { ...usage },
+      'gpt-6.3-astra/max': { ...usage, cacheCreationInputTokens: 10 },
+    };
+    service.recordSessionUsageUpdate(report);
+    await service.flushSessionUsage('s');
+    expect(persisted[0]?.modelUsage?.['gpt-6.3-astra'].costUSD).toBeCloseTo(48.8, 10);
+    expect(persisted[0]?.modelUsage?.['gpt-6.3-astra/high'].costUSD).toBeCloseTo(48.8, 10);
+    expect(persisted[0]?.modelUsage?.['gpt-6.3-astra/max'].costUSD).toBeUndefined();
+  });
+
   it('forwards native Codex resets after acknowledgement without inventing history or cost', async () => {
     service.recordSessionUsageUpdate(input(1000, 'codex'));
     await service.flushSessionUsage('s');

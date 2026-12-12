@@ -13,6 +13,25 @@ description: Use the Lody CLI command reference for login, daemon mode, workspac
 If you are new to Lody, read [Quick Start](/docs/quickstart), [Sessions](/docs/session),
 [Agent Config](/docs/quickstart), and [CLI Runtime Types](/docs/cli-runtimes) first.
 
+## Installing the CLI
+
+Install `lody` on a machine with the official installer. It bundles Node.js, verifies its
+downloads, signs the machine in, starts the daemon with autostart, and on macOS and Linux lets Lody update it:
+
+```bash tab="macOS / Linux"
+curl -fsSL 'https://api.lody.ai/install.sh' | sh -s -- --channel 'stable'
+```
+
+```powershell tab="Windows (PowerShell)"
+& ([scriptblock]::Create((irm 'https://api.lody.ai/install.ps1'))) -Channel 'stable'
+```
+
+**Add machine** in the app gives the same command with a one-time pairing token, so the machine
+connects without an interactive sign-in. See [Quick Start](/docs/quickstart#start-from-the-cli)
+for the installer options. The npm package (`npm install -g lody`, or `npx lody` for one-off runs)
+remains an alternative; npm installs are only updated locally, and `npx` runs cannot be updated by
+Lody.
+
 ## Help and Parameter Discovery
 
 The built-in help output is the source of truth for exact flags and positional arguments.
@@ -102,9 +121,9 @@ Local builds disable PostHog. When a cloud CLI has analytics enabled, it sends p
 ## Daemon Mode
 
 `lody daemon start` runs the Lody CLI in the background and keeps it available for desktop, web,
-and mobile clients without leaving a terminal window open. This is also the command that connects a
-remote machine: run it over SSH on a server or another workstation and that machine joins your
-workspace.
+and mobile clients without leaving a terminal window open. The [official installer](#installing-the-cli)
+starts the daemon and registers it to start at login, so you only need `lody daemon start` after
+stopping it or when you installed the CLI from npm.
 
 Before it goes into the background, `lody daemon start` verifies that it can reach Lody and that
 this machine is signed in:
@@ -813,7 +832,7 @@ LODY_AGENT_CONFIG_ID=<id> lody agent-config show
 
 Shows the config fields in a human-readable form or JSON.
 
-In an [end-to-end encrypted workspace](/docs/encrypted-workspaces), configs are stored on their machine. `create`, `update` and `delete` work only for the machine's owner and need the machine to be online. `show` lists which environment variables are set but cannot print their values.
+Configs are stored on their machine. `create`, `update` and `delete` work only for the machine's owner and need the machine to be online. `show` lists which environment variables are set but cannot print their values.
 
 ### agent-config create
 

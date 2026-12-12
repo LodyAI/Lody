@@ -950,11 +950,6 @@ const isMachineFlockBuiltinAgentOptOutRow = (
 ): row is Extract<MachineFlockRow, { key: MachineFlockBuiltinAgentOptOutKey }> =>
   row.key[0] === 'builtinAgentOptOut';
 
-const isMachineFlockSessionLaunchConfigRow = (
-  row: MachineFlockRow
-): row is Extract<MachineFlockRow, { key: MachineFlockSessionLaunchConfigKey }> =>
-  row.key[0] === 'sessionLaunchConfig';
-
 export function getMachineFlockLocalProjects(
   rows: MachineFlockRowMap
 ): Record<LocalProjectId, LocalProjectMeta> {
@@ -1358,17 +1353,6 @@ export function clearProviderRateLimitsFromFlock(
   return true;
 }
 
-export function getMachineFlockSessionLaunchConfig(
-  rows: MachineFlockRowMap,
-  sessionId: SessionId
-): SessionLaunchConfig | undefined {
-  const row = rows[serializeMachineFlockKey(machineFlockKeys.sessionLaunchConfig(sessionId))];
-  if (!row || !isMachineFlockSessionLaunchConfigRow(row)) {
-    return undefined;
-  }
-  return row.value;
-}
-
 export function buildSessionLaunchConfig(
   input: Partial<SessionLaunchConfig> | null | undefined
 ): SessionLaunchConfig | undefined {
@@ -1401,23 +1385,6 @@ export function buildSessionLaunchConfig(
     config.worktreeCleanup = input.worktreeCleanup;
   }
   return Object.keys(config).length > 0 ? config : undefined;
-}
-
-export function mergeSessionLaunchConfig(
-  primary: SessionLaunchConfig | undefined,
-  fallback: SessionLaunchConfig | undefined
-): SessionLaunchConfig | undefined {
-  return buildSessionLaunchConfig({
-    codexAuth: primary?.codexAuth ?? fallback?.codexAuth,
-    accountProfile: primary?.accountProfile ?? fallback?.accountProfile,
-    profileSharedAssets: primary?.profileSharedAssets ?? fallback?.profileSharedAssets,
-    magpieGatewayUrl: primary?.magpieGatewayUrl ?? fallback?.magpieGatewayUrl,
-    customAcp: primary?.customAcp ?? fallback?.customAcp,
-    runtimeOverrides: primary?.runtimeOverrides ?? fallback?.runtimeOverrides,
-    env: primary?.env ?? fallback?.env,
-    worktreeSetup: primary?.worktreeSetup ?? fallback?.worktreeSetup,
-    worktreeCleanup: primary?.worktreeCleanup ?? fallback?.worktreeCleanup,
-  });
 }
 
 export function getSessionLaunchConfigLegacyFields(

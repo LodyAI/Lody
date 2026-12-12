@@ -78,7 +78,9 @@ rows; Tab navigation retains both the root and exact Tab ids.
 
 `session-machine-info.tsx` shows a monitor icon and machine name on desktop,
 or a compact icon button on mobile. Tap/click (also hover on desktop) opens its
-owner, device and connection details. A machine-only info bar has no raised
+owner, device, connection, and (when online/awake with fresh presence telemetry,
+subscribed lazily while open) CPU, memory, and available disk usage details via
+`MachineResourceSummary`. A machine-only info bar has no raised
 background. The
 [draft Spec](../../../../../specs/composer-machine-owner.md) and
 [decision note](../../../../../.agents/notes/implemented/feature/2026-10-11-composer-machine-info-card.md)

@@ -22,6 +22,7 @@ import { useLegacyWorkspaceQueryStatus } from '@/hooks/use-workspace-feature';
 import { E2eeLocalAgentApproval, localAgentRunsWorkspace } from '../e2ee-local-agent-approval';
 import { E2eeRecoveryNotice } from '../e2ee-recovery-notice';
 import { E2eeAddPhoneNotice } from '../e2ee-add-phone-notice';
+import { E2eeNewDeviceNotice } from '../e2ee-new-device-notice';
 import { useScanToJoinEntry } from '../e2ee-scan-to-join-entry';
 import { useElectronCliDaemon } from '@/hooks/use-electron-cli-daemon';
 import { useProviderQuotaRefresh } from '@/hooks/use-provider-quota-refresh';
@@ -54,11 +55,9 @@ import {
   FREE_SESSION_LIMIT_PER_WORKSPACE,
   getServerNow,
   isLegacyPiProvider,
-  migratePiProvider,
+  machineOwnsAgentConfig,
   machineSupportsProtocolCapability,
   MACHINE_PROTOCOL_CAPABILITIES,
-  getMachineFlockDocId,
-  machineFlockKeys,
   hashAnalyticsId,
   type SessionStartFailureReason,
   InFlightDedupe,
@@ -112,13 +111,13 @@ import {
   type WorkdirMode,
 } from '@/components/shared';
 import { getIpcServices, onIpcEvent, sendIpc } from '@/lib/electron-ipc-client';
-import { agentsLiveOnMachine } from '@/lib/machine-agent-control';
 import {
   bugReportDialogOpenAtom,
   chatLandingSessionStateAtomFamily,
   cmdPatchAgentConfigAtom,
   getRunnableAgentConfigsAtom,
   inboxFeatureEnabledAtom,
+  lodyAgentFeatureEnabledAtom,
   mobileKeyboardActionAtom,
   runtimeInitializingAtom,
   setMobileDrawerOpenAtom,
@@ -571,7 +570,8 @@ import {
 import { ProjectGroupMemberList } from './project-group-member-list';
 import { MobileProjectEditSection } from '@/components/mobile/mobile-project-edit-section';
 import { useWorkspaceProjects } from '@/hooks/use-workspace-projects';
-import { useGitLabMachineRepos, useGitLabRepoBranches } from '@/hooks/use-gitlab-machine-repos';
+import { machineSupportsGitHostControl, remoteReposEqual } from '@lody/shared';
+import { useSelectedGitLabProjects, useGitLabRepoBranches } from '@/hooks/use-gitlab-machine-repos';
 import { GitLabIcon } from '@/lib/git-host-presentation';
 import type { GitLabRepoRef } from '@lody/shared';
 import {
@@ -1614,7 +1614,6 @@ function WorkspaceChatLanding({
     defaultBranch?: string;
   } | null>(null);
   const [selectedGitLabBranch, setSelectedGitLabBranch] = useState<string | null>(null);
-  const [gitlabRepoQuery, setGitLabRepoQuery] = useState('');
   const [gitlabBranchQuery, setGitLabBranchQuery] = useState('');
   const [localGitState, setLocalGitState] = useState<LocalProjectGitStateEntry | null>(null);
   const [localGitStateError, setLocalGitStateError] = useState<string | null>(null);
@@ -4410,13 +4409,24 @@ function WorkspaceChatLanding({
   );
   const gitlabMachineMeta = scopedMachineId ? (machines.get(scopedMachineId) ?? null) : null;
   const scopedMachineOnlineStatus = useMachineOnlineStatus(scopedMachineId);
-  const gitlabMachineRepos = useGitLabMachineRepos({
-    machineId: scopedMachineId,
-    machineMeta: gitlabMachineMeta,
-    isMachineOnline: scopedMachineOnlineStatus !== 'offline',
-    query: gitlabRepoQuery,
-    enabled: Boolean(scopedMachineId),
-  });
+  const gitlabSupported =
+    machineSupportsGitHostControl(gitlabMachineMeta, 2) && scopedMachineOnlineStatus !== 'offline';
+  const gitlabProjects = useSelectedGitLabProjects(scopedMachineId);
+  const addGitLabProject = () =>
+    openSettings('github', { machineId: scopedMachineId ?? undefined, projectKey: 'gitlab:' });
+  useEffect(() => {
+    if (
+      selectedGitLabRepo &&
+      selectedGitLabRepo.machineId === scopedMachineId &&
+      !gitlabProjects.some((repo) =>
+        remoteReposEqual(repo.remoteRepo, selectedGitLabRepo.remoteRepo)
+      )
+    ) {
+      setSelectedGitLabRepo(null);
+      setSelectedGitLabBranch(null);
+      setGitLabBranchQuery('');
+    }
+  }, [gitlabProjects, selectedGitLabRepo, scopedMachineId]);
   const activeGitLabRepo =
     contextType === 'chat' &&
     !selectedProjectGroupId &&
@@ -4434,13 +4444,18 @@ function WorkspaceChatLanding({
   useEffect(() => {
     if (isMobile || !workspaceId || !defaultsReady) return;
     if (desktopGitLabRestoredWorkspaceRef.current === workspaceId) return;
+    if (!scopedMachineId) return;
     desktopGitLabRestoredWorkspaceRef.current = workspaceId;
     if (preSelectionKey || contextType !== 'chat' || selectedProjectGroupId || selectedGitLabRepo) {
       return;
     }
     const remembered = readChatLandingDefaults(workspaceId)?.lastUsedProject;
     if (remembered?.kind !== 'gitlab') return;
-    if (scopedMachineId && remembered.machineId !== scopedMachineId) return;
+    if (
+      remembered.machineId !== scopedMachineId ||
+      !gitlabProjects.some((repo) => remoteReposEqual(repo.remoteRepo, remembered.remoteRepo))
+    )
+      return;
     setSelectedGitLabRepo({
       machineId: remembered.machineId as MachineId,
       remoteRepo: remembered.remoteRepo,
@@ -4451,6 +4466,7 @@ function WorkspaceChatLanding({
   }, [
     contextType,
     defaultsReady,
+    gitlabProjects,
     isMobile,
     preSelectionKey,
     scopedMachineId,
@@ -5235,10 +5251,10 @@ function WorkspaceChatLanding({
             value={desktopProjectSelection}
             onChange={handleDesktopProjectChange}
             localProjects={desktopLocalProjectOptions}
-            gitlabRepositories={gitlabMachineRepos.repos}
-            gitlabMachineId={gitlabMachineRepos.supported ? scopedMachineId : null}
+            gitlabRepositories={gitlabProjects}
+            gitlabMachineId={gitlabSupported ? scopedMachineId : null}
             latestMessageAtByGitLabRepo={mobileSheetRecency.byGitLabRepo}
-            onGitLabQueryChange={setGitLabRepoQuery}
+            onAddGitLabProject={addGitLabProject}
             projectGroups={desktopProjectGroupOptions}
             repositories={repositories}
             latestMessageAtByRepo={mobileSheetRecency.byRepo}
@@ -5442,8 +5458,11 @@ function WorkspaceChatLanding({
       folders: mobileProjectFolders,
       repositories: mobileProjectRepos,
       groups: mobileProjectGroups,
-      gitlabRepositories: gitlabMachineRepos.supported ? gitlabMachineRepos.repos : [],
-      gitlabMachineId: gitlabMachineRepos.supported ? mobileProjectSelectedMachineId : null,
+      gitlabRepositories: gitlabSupported ? gitlabProjects : [],
+      gitlabMachineId:
+        gitlabSupported && scopedMachineId === mobileProjectSelectedMachineId
+          ? scopedMachineId
+          : null,
       latestMessageAtByGitLabRepo: mobileSheetRecency.byGitLabRepo,
       machineId:
         remembered?.kind === 'local'
@@ -5475,8 +5494,9 @@ function WorkspaceChatLanding({
     mobileProjectFolders,
     mobileProjectRepos,
     mobileProjectGroups,
-    gitlabMachineRepos.supported,
-    gitlabMachineRepos.repos,
+    gitlabSupported,
+    scopedMachineId,
+    gitlabProjects,
     mobileSheetRecency.byGitLabRepo,
     mobileProjectSelectedMachineId,
     handleDesktopProjectChange,
@@ -5607,6 +5627,12 @@ function WorkspaceChatLanding({
     const ownMachineId = [...reachableMachines.keys()].find(isOwnVisibleMachine);
     openSettings('agents', { machineId: defaultMcpMachineId ?? ownMachineId });
   };
+
+  const handleSetupLodyAgent = () => {
+    const ownMachineId = [...reachableMachines.keys()].find(isOwnVisibleMachine);
+    openSettings('lody-agent', { machineId: defaultMcpMachineId ?? ownMachineId });
+  };
+  const lodyAgentEnabled = useAtomValue(lodyAgentFeatureEnabledAtom);
 
   const linkedSelectedRepo = useMemo(
     () => resolveLinkedWorkspaceGitHubRepo(selectedRepo, freshRepositories),
@@ -7580,12 +7606,13 @@ function WorkspaceChatLanding({
   const patchAgentConfig = useSetAtom(cmdPatchAgentConfigAtom);
   const [piMigrationBusy, setPiMigrationBusy] = useState(false);
   const [piMigrationError, setPiMigrationError] = useState(false);
-  const migratablePiProviders = legacyPiProviders.filter((config) =>
-    machineSupportsProtocolCapability(
-      machines.get(config.machineId),
-      MACHINE_PROTOCOL_CAPABILITIES.builtinPi
-    )
-  );
+  const migratablePiProviders = legacyPiProviders.filter(({ machineId }) => {
+    const machine = machines.get(machineId);
+    return (
+      machineOwnsAgentConfig(machine) &&
+      machineSupportsProtocolCapability(machine, MACHINE_PROTOCOL_CAPABILITIES.builtinPi)
+    );
+  });
   const canMigratePi = migratablePiProviders.length > 0;
   const confirmPiMigration = async () => {
     if (!runtime || piMigrationBusy || !canMigratePi) return;
@@ -7593,23 +7620,10 @@ function WorkspaceChatLanding({
     setPiMigrationError(false);
     try {
       for (const config of migratablePiProviders) {
-        if (agentsLiveOnMachine(runtime)) {
-          await patchAgentConfig({
-            config,
-            patch: () => ({ cliType: 'builtin', agentType: 'pi' }),
-          });
-          continue;
-        }
-        await runtime.writer.flockRowUpdate(
-          getMachineFlockDocId(runtime.workspaceId, config.machineId),
-          machineFlockKeys.agentConfig(config.id),
-          (current) =>
-            isLegacyPiProvider(current) &&
-            current.id === config.id &&
-            current.machineId === config.machineId
-              ? migratePiProvider(current)
-              : undefined
-        );
+        await patchAgentConfig({
+          config,
+          patch: () => ({ cliType: 'builtin', agentType: 'pi' }),
+        });
       }
     } catch {
       setPiMigrationError(true);
@@ -7635,6 +7649,14 @@ function WorkspaceChatLanding({
         accountId={runtime.accountId}
         onSetup={() => openSettings('encryption', { encryptionSection: 'recovery' })}
       >
+        {runtime.accountId ? (
+          <E2eeNewDeviceNotice
+            workspaceId={runtime.workspaceId}
+            accountId={runtime.accountId}
+            runtime={nativeE2ee}
+            onReview={() => openSettings('encryption', { encryptionSection: 'devices' })}
+          />
+        ) : null}
         {runtime.accountId ? (
           <E2eeAddPhoneNotice
             workspaceId={runtime.workspaceId}
@@ -7684,8 +7706,11 @@ function WorkspaceChatLanding({
           folders: mobileProjectFolders,
           repositories: mobileProjectRepos,
           groups: mobileProjectGroups,
-          gitlabRepositories: gitlabMachineRepos.supported ? gitlabMachineRepos.repos : [],
-          gitlabMachineId: gitlabMachineRepos.supported ? mobileProjectSelectedMachineId : null,
+          gitlabRepositories: gitlabSupported ? gitlabProjects : [],
+          gitlabMachineId:
+            gitlabSupported && scopedMachineId === mobileProjectSelectedMachineId
+              ? scopedMachineId
+              : null,
           latestMessageAtByGitLabRepo: mobileSheetRecency.byGitLabRepo,
           machineId: mobileProjectSelectedMachineId,
           query: '',
@@ -7722,6 +7747,12 @@ function WorkspaceChatLanding({
             value: '__connect_github__',
             icon: <ArrowUpRight {...stylex.props(landingStyles.glyph16)} />,
             label: t('repos.connectMore', 'Connect more GitHub projects'),
+            selection: null,
+          },
+          {
+            value: '__connect_gitlab__',
+            icon: <GitLabIcon {...stylex.props(landingStyles.glyph16)} />,
+            label: t('settings.gitHosts.addProject', 'Add a GitLab project'),
             selection: null,
           },
         ];
@@ -7842,6 +7873,7 @@ function WorkspaceChatLanding({
                   const item = mobileInlineProjects.find((entry) => entry.value === value);
                   if (value === '__add_local__') handleAddLocalProject();
                   else if (value === '__connect_github__') handleConnectGitRepo();
+                  else if (value === '__connect_gitlab__') addGitLabProject();
                   else if (item?.selection) handleDesktopProjectChange(item.selection);
                 }}
                 ariaLabel={t('chat.projectPicker.title', 'Project')}
@@ -8624,6 +8656,7 @@ function WorkspaceChatLanding({
             hintDaemonStartingMessage={t('chat.cliHint.daemonStarting')}
             hintReportBugLabel={t('chat.cliHint.reportBug')}
             hintNoAgentConfigMessage={t('chat.cliHint.noAgentConfig')}
+            hintSetupLodyAgentLabel={t('chat.cliHint.setupLodyAgent', 'Set up Lody Agent')}
             hintGoToSettingsLabel={t('chat.cliHint.goToSettings')}
             hintDiscordMessage={t(
               'chat.cliHint.discordMessage',
@@ -8632,6 +8665,7 @@ function WorkspaceChatLanding({
             hintDiscordLabel={t('chat.cliHint.discordLink', 'Discord')}
             onDownloadClient={handleDownloadClient}
             onReportBug={handleReportBug}
+            onSetupLodyAgent={lodyAgentEnabled ? handleSetupLodyAgent : undefined}
             onGoToAgentSettings={handleGoToAgentSettings}
             onOpenMobileDrawer={() => openMobileDrawer(true)}
             leftSidebarExpandSlot={

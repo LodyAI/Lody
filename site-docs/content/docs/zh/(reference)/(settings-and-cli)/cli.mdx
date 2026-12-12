@@ -13,6 +13,20 @@ description: 查看 Lody CLI 的登录、daemon、workspace、GitHub、project�
 如果你刚开始使用 Lody，建议先阅读[快速开始](/zh/docs/quickstart)、[会话](/zh/docs/session)、
 [代理配置](/zh/docs/quickstart) 和 [CLI 类型支持](/zh/docs/cli-runtimes)。
 
+## 安装 CLI
+
+用官方安装脚本在机器上安装 `lody`。它自带 Node.js、会校验下载内容、登录这台机器、启动 daemon 并注册自启；在 macOS 和 Linux 上，之后 Lody 可以更新它：
+
+```bash tab="macOS / Linux"
+curl -fsSL 'https://api.lody.ai/install.sh' | sh -s -- --channel 'stable'
+```
+
+```powershell tab="Windows（PowerShell）"
+& ([scriptblock]::Create((irm 'https://api.lody.ai/install.ps1'))) -Channel 'stable'
+```
+
+App 中的 **添加机器** 会给出带一次性配对令牌的同一条命令，机器无需交互式登录即可接入。安装脚本的选项见[快速开始](/zh/docs/quickstart#cli-%E6%96%B9%E5%BC%8F%E5%90%AF%E5%8A%A8)。npm 包（`npm install -g lody`，或用 `npx lody` 临时运行）仍可作为替代方式；npm 安装只能在本机更新，`npx` 运行则无法由 Lody 更新。
+
 ## 如何查看参数
 
 CLI 内置的 `--help` 是参数列表和位置参数的权威来源。
@@ -95,7 +109,7 @@ workspace 访问权限。
 
 ## Daemon 模式
 
-`lody daemon start` 会在后台启动 Lody CLI，并由 daemon 维护运行状态。它适合长期连接桌面端、Web 端和移动端，不需要一直保留一个终端窗口。接入远端机器也用这条命令：通过 SSH 在服务器或另一台电脑上执行，那台机器就会加入你的工作区。
+`lody daemon start` 会在后台启动 Lody CLI，并由 daemon 维护运行状态。它适合长期连接桌面端、Web 端和移动端，不需要一直保留一个终端窗口。[官方安装脚本](#%E5%AE%89%E8%A3%85-cli)会替你启动 daemon 并注册登录自启，所以只有在你停止过 daemon、或通过 npm 安装 CLI 时，才需要手动运行 `lody daemon start`。
 
 进入后台之前，`lody daemon start` 会先确认能连上 Lody、并且这台机器已登录：
 
@@ -765,7 +779,7 @@ LODY_AGENT_CONFIG_ID=<id> lody agent-config show
 
 可以以易读文本或 JSON 的方式查看完整配置。
 
-在[端到端加密工作区](/zh/docs/encrypted-workspaces)中，配置保存在所属机器上。只有机器的所有者能使用 `create`、`update` 和 `delete`，并且机器必须在线。`show` 会列出已设置哪些环境变量，但无法显示它们的值。
+配置保存在所属机器上。只有机器的所有者能使用 `create`、`update` 和 `delete`，并且机器必须在线。`show` 会列出已设置哪些环境变量，但无法显示它们的值。
 
 ### agent-config create
 

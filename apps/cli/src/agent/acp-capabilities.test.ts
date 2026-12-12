@@ -789,4 +789,43 @@ describe('fetchAcpCapabilities model option read', () => {
     expect(switched).toEqual([]);
     expect(result.modelConfigOptions).toBeUndefined();
   });
+
+  it('consumes inline _meta.lody.modelConfigOptions in O(1) without sequential model switches', async () => {
+    const switched: string[] = [];
+    const startup = createSuccessfulStartupResult({
+      sessionId: 'acp-session-1',
+      configOptions: [model('mimo'), effort(['low', 'high'])],
+      _meta: {
+        lody: {
+          modelConfigOptions: {
+            mimo: [model('mimo'), effort(['low', 'high'])],
+            qwen: [model('qwen'), effort(['high'])],
+          },
+        },
+      },
+    });
+    Object.assign(startup.client, {
+      setSessionConfigOption: async (_session: unknown, _configId: string, value: string) => {
+        switched.push(value);
+        return answers[value];
+      },
+    });
+    mocks.startLocalAcpAgent.mockResolvedValue(startup);
+
+    const result = await fetchAcpCapabilities(
+      'builtin',
+      'sorbet',
+      createSilentLogger(),
+      undefined,
+      undefined,
+      undefined,
+      { readModelOptions: {} }
+    );
+
+    expect(switched).toEqual([]);
+    expect(result.modelConfigOptions).toEqual({
+      mimo: [model('mimo'), effort(['low', 'high'])],
+      qwen: [model('qwen'), effort(['high'])],
+    });
+  });
 });

@@ -100,16 +100,24 @@ Teams can invite members, adjust permissions, view shared sessions, see token us
 
 ## Quick Start Summary
 
-Prerequisites include Node.js 22.23.4+ (22.x), 24.22.1+ (24.x), or 26.12.1+ (26.x), with Node-API 10+, Git, GitHub CLI, and access to the user's coding agent and package registries. Users can start the local CLI with:
+Install Lody on a machine with the official installer. It bundles Node.js, verifies SHA-256 checksums, installs the `lody` command in `~/.local/bin`, signs the machine in, starts the daemon with login autostart, and on macOS and Linux lets Lody update it remotely:
 
 ```bash
-npx lody daemon start
+# macOS / Linux
+curl -fsSL 'https://api.lody.ai/install.sh' | sh -s -- --channel 'stable'
 ```
+
+```powershell
+# Windows (PowerShell)
+& ([scriptblock]::Create((irm 'https://api.lody.ai/install.ps1'))) -Channel 'stable'
+```
+
+The app's Add machine dialog gives the same command with a one-time pairing token, so a server needs no interactive sign-in. The npm package (`npm install -g lody`, which needs Node.js 22.23.4+ (22.x), 24.22.1+ (24.x), or 26.12.1+ (26.x) with Node-API 10+) is an alternative; npx runs cannot be updated remotely. Agents also need Git, GitHub CLI, and access to the user's coding agent and package registries.
 
 For foreground debugging:
 
 ```bash
-npx lody start
+lody start
 ```
 
 The CLI detects installed agents such as Claude Code and Codex, creates default agent configs, and enables the web UI to start sessions on the current machine. GitHub access is configured in Settings -> GitHub.

@@ -34,7 +34,9 @@ follow [Lody Agent setup](README.md#lody-agent-setup).
   settings overlay. Rationale:
   [share inventory jump](../../../../../.agents/notes/implemented/feature/2026-09-15-share-inventory-session-jump.md).
 
-- Desktop Settings > Projects stacks every source (each machine, then GitHub
+- Desktop Settings > Projects lists enabled GitLab projects under their machine.
+  GitLab switches are device preferences scoped by user, workspace and machine.
+  The page stacks every source (each machine, then GitHub
   owners) as a `CompactSection` of ruled project rows. Clicking a project opens
   a nested project window (header, page tabs) — never inline the editor beside the list.
   Mobile keeps the previous stacked list. Local-project deletion reuses
@@ -96,9 +98,10 @@ follow [Lody Agent setup](README.md#lody-agent-setup).
   and `agent-config-dialog` to its captured machine through `data-machine-id`.
   Preserve these identities when selection falls back or a dialog remains open.
   Add actions and the dialog itself must honor `useAgentManagementReason` before
-  mounting probes or persisting a draft. In an encrypted workspace it requires an owned,
-  online machine with `machineAgentConfig` and the encrypted channel or same-machine IPC;
-  never enable the general `rpc` feature there. Edits start from the machine's copy and
+  mounting probes or persisting a draft. It requires an owned, online machine
+  with `machineAgentConfig`, or the workspace's own cloud machine in an ordinary workspace.
+  An encrypted workspace also needs the encrypted channel or same-machine IPC; never enable
+  the general `rpc` feature there. Edits start from the machine's copy and
   go through `machine-agent-control.ts`, never the shared document
   ([Spec](../../../../../specs/machine-owned-agent-config.md)).
 - A settings record that names another configurable entity (machine, project, provider config, MCP server, Role, memory) opens that entity's own settings through `useOpenSettings().openSettings(tab, { machineId, projectKey, machineOwnerUserId, action })`, carrying the machine and item it names. Never land on a generic tab when the target accepts that context, never nest the control inside another interactive row, and leave an editor that holds a draft only through its discard confirmation.

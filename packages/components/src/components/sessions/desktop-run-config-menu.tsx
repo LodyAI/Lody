@@ -12,6 +12,7 @@ import {
   PinOff,
   Plus,
   ShieldAlert,
+  Sparkles,
   Zap,
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
@@ -759,6 +760,7 @@ export function DesktopRunConfigMenu({
     speedTierSelectors,
     planModeSelectors,
     fastModeSelectors,
+    toggleSelectors,
     otherSelectors,
   } = useMemo(() => orderAcpConfigOptionSelectors(configOptionSelectors), [configOptionSelectors]);
   const extraSelectSelectors = useMemo(
@@ -984,7 +986,8 @@ export function DesktopRunConfigMenu({
     thinkingSelector != null ||
     speedTierSelector != null ||
     planSelector != null ||
-    fastSelector != null;
+    fastSelector != null ||
+    toggleSelectors.length > 0;
   if (!hasAnyRow) return null;
 
   const runConfigButtonAriaLabel = t('chat.runConfig.buttonAriaLabel', 'Run configuration');
@@ -1349,7 +1352,7 @@ export function DesktopRunConfigMenu({
             </Menu.Submenu>
           ) : null}
 
-          {planSelector || fastSelector ? <Menu.Separator /> : null}
+          {planSelector || fastSelector || toggleSelectors.length > 0 ? <Menu.Separator /> : null}
           {planSelector ? (
             <ToggleItem
               icon={
@@ -1388,6 +1391,32 @@ export function DesktopRunConfigMenu({
               }
             />
           ) : null}
+          {toggleSelectors.map((selector) => {
+            const checked = resolveOnOffConfigOptionEnabled(
+              selector,
+              configOptionValues?.[selector.configId]
+            );
+            return (
+              <ToggleItem
+                key={selector.configId}
+                icon={
+                  <Sparkles
+                    {...stylex.props(surface.glyph16)}
+                    strokeWidth={1.8}
+                    aria-hidden="true"
+                  />
+                }
+                label={selector.label}
+                checked={checked}
+                onToggle={() =>
+                  onConfigOptionChange?.(
+                    selector.configId,
+                    toggleOnOffConfigOptionValue(selector, configOptionValues?.[selector.configId])
+                  )
+                }
+              />
+            );
+          })}
         </div>
       </Menu.Content>
     </Menu.Root>

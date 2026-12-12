@@ -19,6 +19,8 @@ void test('invoke policy allows methods only within renderer-facing service grou
   ])
     assert.equal(isIpcInvokeChannel(`e2ee.${method}`), false)
   assert.equal(isIpcInvokeChannel('cli.methodAddedWithoutASecondAllowlist'), true)
+  assert.equal(isIpcInvokeChannel('syncLogs.listRecent'), true)
+  assert.equal(isIpcInvokeChannel('syncLogs.exportLog'), true)
   assert.equal(isIpcInvokeChannel('lodyAuth:getSession'), false)
   assert.equal(isIpcInvokeChannel('unknown.getState'), false)
   assert.equal(isIpcInvokeChannel('cli.restart.extra'), false)
@@ -195,7 +197,7 @@ void test('privileged IPC rejects browser views, iframes and unknown windows bef
     '../product-window-ipc-service': service,
     '../../platform': {
       isLocalPlatform: () => true,
-      nativeWorkspaceMetaEnabled: true,
+      nativeWorkspaceMetaEnabled: () => true,
       readLocalPlatformSnapshot: async () => ({
         userId: 'local:me',
         workspace: { workspaceId: 'lw_test' }
@@ -256,6 +258,7 @@ void test('privileged IPC rejects browser views, iframes and unknown windows bef
     ['public-browser', 'PublicBrowserIpc'],
     ['session-control', 'SessionControlIpc'],
     ['storage-guard', 'StorageGuardIpc'],
+    ['sync-logs', 'SyncLogsIpc'],
     ['terminal', 'TerminalIpc'],
     ['updater', 'UpdaterIpc'],
     ['workspace-bundle', 'WorkspaceBundleIpc']
@@ -266,8 +269,27 @@ void test('privileged IPC rejects browser views, iframes and unknown windows bef
     const localPlatform = await load('./services/local-platform-ipc.ts', {
       'electron-ipc-decorator': decoratorExports,
       '../product-window-ipc-service': service,
+      '../ipc-service-deps': { getIpcServiceDeps: () => ({}) },
+      '../../app-server-cutover-switch': {
+        initAppServerCutoverSwitch: () => ({
+          enabled: false,
+          source: 'default',
+          modules: {
+            workspaceMeta: false,
+            roostSessions: false,
+            todayBridge: false,
+            e2eeRuntime: false
+          }
+        }),
+        assertLegacyWorkspaceWriteBackSafe: async ({ directory, nativeMetaEnabled }) => {
+          if (nativeMetaEnabled) return
+          if ((await nativeRepo.readNativeMetaWriteBackMarker(directory)) !== null) {
+            throw new Error('native_meta_write_back_pending')
+          }
+        }
+      },
       '../../platform': {
-        nativeWorkspaceMetaEnabled,
+        nativeWorkspaceMetaEnabled: () => nativeWorkspaceMetaEnabled,
         isLocalPlatform: () => true,
         readLocalPlatformSnapshot: async () => localSnapshot
       },
@@ -276,7 +298,7 @@ void test('privileged IPC rejects browser views, iframes and unknown windows bef
     })
     const registry = await load('./register-services.ts', {
       'electron-ipc-decorator': decoratorExports,
-      '../platform': { nativeWorkspaceMetaEnabled },
+      '../platform': { nativeWorkspaceMetaEnabled: () => nativeWorkspaceMetaEnabled },
       '../services/e2ee-client-loss-probe': { registerClientLossProbe: () => {} },
       './ipc-service-deps': { setIpcServiceDeps: () => {} },
       './product-window-ipc-service': service,
@@ -313,6 +335,38 @@ void test('privileged IPC rejects browser views, iframes and unknown windows bef
     await assert.rejects(localBootstrap(primary), /native_meta_write_back_pending/)
     await rm(marker)
     assert.deepEqual(await localBootstrap(primary), localSnapshot)
+    const syncLogsDir = join(fixtureDir, 'sync-logs')
+    await mkdir(syncLogsDir, { recursive: true })
+    const syncLogExports = await load('./services/sync-logs-ipc.ts', {
+      electron: {
+        ...electron,
+        dialog: {
+          showSaveDialog: async () => ({
+            canceled: false,
+            filePath: join(fixtureDir, 'exported-sync-log.jsonl.zst')
+          })
+        }
+      },
+      'electron-ipc-decorator': decoratorExports,
+      zod: await import('zod'),
+      '@lody/shared/node/installation-profile': { getLodyDataDir: () => fixtureDir },
+      '../../platform': { mainPlatformKind: 'local' },
+      '../product-window-ipc-service': service,
+      '../../services/sync-logs-export': await import('../services/sync-logs-export.ts')
+    })
+    new syncLogExports.SyncLogsIpc()
+    await assert.rejects(handlers.get('syncLogs.listRecent')(unknown), /untrusted renderer/)
+    await assert.rejects(
+      handlers.get('syncLogs.exportLog')(primary, { date: '../2026-12-11' }),
+      (error) => error?.name === 'ZodError'
+    )
+    assert.deepEqual(
+      JSON.parse(JSON.stringify(await handlers.get('syncLogs.listRecent')(primary))),
+      {
+        logs: []
+      }
+    )
+
     await register(true)
     await assert.rejects(
       handlers.get('nativeWorkspaceMeta.available')(unknown, scope),
@@ -1099,7 +1153,7 @@ void test('privileged IPC rejects browser views, iframes and unknown windows bef
   assert.throws(() => windowsGuard.assertProductWindowSender(windowsProduct), /untrusted renderer/)
 })
 
-void test('preload exposes only the filtered IPC bridge and no raw Electron process environment', async () => {
+void test('preload exposes only the filtered IPC bridge, the dropped-file path bridge, and no raw Electron process environment', async () => {
   const { readFile } = await import('node:fs/promises')
   const { runInNewContext } = await import('node:vm')
   const { createRequire } = await import('node:module')
@@ -1130,6 +1184,9 @@ void test('preload exposes only the filtered IPC bridge and no raw Electron proc
         send: (channel) => {
           transmitted.push(channel)
         }
+      },
+      webUtils: {
+        getPathForFile: (file) => `/synthetic/${file.name}`
       }
     }
     const load = async (file, deps) => {
@@ -1163,10 +1220,15 @@ void test('preload exposes only the filtered IPC bridge and no raw Electron proc
       )
       return exports
     }
+    const wire = await import('../../shared/app-server-wire.ts')
+    const preloadBridge = await load('../../preload/app-server-bridge.ts', {
+      '../shared/app-server-wire': wire
+    })
     const bridge = await load('../../preload/ipc-bridge.ts', {
       electron,
       '@lody/shared/electron-ipc': shared,
-      './ipc-invoke-policy': policy
+      './ipc-invoke-policy': policy,
+      './app-server-bridge': preloadBridge
     })
     await load('../../preload/index.ts', {
       electron,
@@ -1186,6 +1248,11 @@ void test('preload exposes only the filtered IPC bridge and no raw Electron proc
     assert.equal(exposed.electron, undefined)
     assert.equal(exposed.process, undefined)
     assert.equal(exposed.__LODY_ELECTRON__, true)
+    assert.deepEqual(Object.keys(exposed.__LODY_WEB_UTILS__), ['getPathForFile'])
+    assert.equal(
+      exposed.__LODY_WEB_UTILS__.getPathForFile({ name: 'dropped.txt' }),
+      '/synthetic/dropped.txt'
+    )
     assert.equal(await exposed.ipc.invoke('cli.getState'), 'state')
     await assert.rejects(exposed.ipc.invoke('arbitrary.channel'), /Blocked IPC invoke/)
     assert.throws(() => exposed.ipc.send('arbitrary.channel'), /Blocked IPC send/)
@@ -1402,7 +1469,7 @@ void test('cloud and encrypted NativeWorkspaceMetaIpc enforces write guards, adm
     '../product-window-ipc-service': service,
     '../../platform': {
       isLocalPlatform: () => false,
-      nativeWorkspaceMetaEnabled: true,
+      nativeWorkspaceMetaEnabled: () => true,
       readLocalPlatformSnapshot: async () => null
     },
     '../../services/cli-service': {

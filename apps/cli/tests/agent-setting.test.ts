@@ -378,7 +378,7 @@ describe('resolveBuiltinACPSetting', () => {
       });
       expect(launch).toEqual({
         command: process.execPath,
-        args: [expect.stringContaining('stdio-cli.js'), '--no-session-title', '--example'],
+        args: [expect.stringContaining('stdio-cli.js'), '--example'],
         env: {
           SORBET_DATA_DIR: join(getLodyDataDir(), 'sorbet'),
           SORBET_OBSERVABILITY_RECORDING: 'false',
@@ -420,7 +420,7 @@ describe('resolveBuiltinACPSetting', () => {
     try {
       await expect(
         resolveACPProcessLaunchAsync({ cliType: 'builtin', agentType: 'sorbet' })
-      ).rejects.toThrow('Bundled Sorbet runtime is missing. Reinstall this Lody version');
+      ).rejects.toThrow('Bundled Lody Agent runtime is missing (@sorbetai/acp@0.1.0-alpha.43).');
     } finally {
       probe.mockRestore();
     }

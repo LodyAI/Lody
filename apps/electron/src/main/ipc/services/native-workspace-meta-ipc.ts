@@ -25,7 +25,6 @@ import type { PermissionOutcome, SessionId, WorkspaceId } from '@lody/shared'
 import type { SessionTurn } from '@lody/shared/session-data'
 import {
   finishPendingNativeWipes,
-  nativeEncryptedPendingUpload,
   nativeLocalIdentities,
   nativeWriterSigningKey
 } from '@lody/shared/node/native-encrypted-workspace'
@@ -161,18 +160,11 @@ class NotCommitted extends Error {}
  * Cloud builds serve plaintext cloud workspaces behind `LODY_NATIVE_WORKSPACE_META=1`
  * (phase 2) and encrypted workspaces behind `LODY_NATIVE_E2EE=1` (phase 1).
  */
-/** Encrypted workspaces kept native with the switch off until their rows upload. */
-const uploading = new Set<string>()
-const encryptedMode = (workspaceId?: string) =>
-  !isLocalPlatform() &&
-  (isNativeEncryptedWorkspaceEnabled() || (!!workspaceId && uploading.has(workspaceId)))
-const enabled = (workspaceId?: string) =>
-  nativeWorkspaceMetaEnabled ||
-  isNativeWorkspaceMetaEnabled() ||
-  (!isLocalPlatform() && !!workspaceId && uploading.has(workspaceId))
+const encryptedMode = () => !isLocalPlatform() && isNativeEncryptedWorkspaceEnabled()
+const enabled = () => nativeWorkspaceMetaEnabled() || isNativeWorkspaceMetaEnabled()
 
 async function canFallbackToPlaintextCloud(workspaceId: string, error: unknown): Promise<boolean> {
-  if (!isNativeWorkspaceMetaEnabled() && !nativeWorkspaceMetaEnabled) return false
+  if (!enabled()) return false
   if (isNativeWorkspaceWiping(workspaceId)) return false
   const message = (error as Error | null)?.message
   if (!message) return false
@@ -205,21 +197,20 @@ async function admit(
   workspaceId: string,
   flockDocId?: string
 ): Promise<NativeSessionAccess | undefined> {
-  if (!enabled(workspaceId)) throw new Error('native_meta_disabled')
+  if (!enabled()) throw new Error('native_meta_disabled')
   if (flockDocId !== undefined && !isNativeFlockDocId(workspaceId, flockDocId))
     throw new Error('native_meta_scope_denied')
   if (!isLocalPlatform()) {
     if (isNativeWorkspaceWiping(workspaceId)) throw new Error('native_access_lost')
     const senderId = getIpcContext().event.sender.id
-    if (encryptedMode(workspaceId)) {
+    if (encryptedMode()) {
       try {
         return await admitNativeEncryptedReader(senderId, workspaceId, await connect())
       } catch (error) {
         if (!(await canFallbackToPlaintextCloud(workspaceId, error))) throw error
       }
     }
-    if (!isNativeWorkspaceMetaEnabled() && !nativeWorkspaceMetaEnabled)
-      throw new Error('native_meta_disabled')
+    if (!enabled()) throw new Error('native_meta_disabled')
     if (isNativeWorkspaceWiping(workspaceId)) throw new Error('native_access_lost')
     return admitNativeCloudReader(workspaceId, await connect())
   }
@@ -438,11 +429,11 @@ const connect = async () => {
  */
 export async function dropWorkspaceConversationSearch(workspaceId: string): Promise<void> {
   if (!workspaceId) return
-  if (!enabled(workspaceId)) searchDropSwept = undefined
+  if (!enabled()) searchDropSwept = undefined
   await scheduleConversationSearchDrop(
     nativeDataDir(),
     workspaceId,
-    enabled(workspaceId) ? connect : undefined
+    enabled() ? connect : undefined
   )
 }
 
@@ -473,9 +464,9 @@ export async function removeNativeWorkspace(
   await scheduleConversationSearchDrop(
     nativeDataDir(),
     workspaceId,
-    enabled(workspaceId) ? connect : undefined
+    enabled() ? connect : undefined
   )
-  if (!enabled(workspaceId) || !encryptedMode(workspaceId)) return
+  if (!enabled() || !encryptedMode()) return
   await removeNativeEncryptedWorkspace(workspaceId, reason, {
     ...revoked,
     connect,
@@ -485,7 +476,7 @@ export async function removeNativeWorkspace(
 
 /** The other identities of this installation recorded for the namespace (candidates only). */
 export async function nativeLocalIdentityCandidates(workspaceId: string, writer: string) {
-  if (!enabled(workspaceId) || !encryptedMode(workspaceId)) return []
+  if (!enabled() || !encryptedMode()) return []
   const writers = await nativeLocalIdentities(nativeDataDir(), workspaceId).list()
   return writers
     .filter((other) => other !== writer)
@@ -642,20 +633,7 @@ export class NativeWorkspaceMetaIpc extends ProductWindowIpcService {
   @IpcMethod()
   async available(input: unknown) {
     const { workspaceId } = NativeMetaOpenSchema.pick({ workspaceId: true }).parse(input)
-    if (!enabled(workspaceId) && !isLocalPlatform() && !uploading.has(workspaceId)) {
-      const pending = await nativeEncryptedPendingUpload(
-        nativeRepoDataDir('cloud'),
-        workspaceId,
-        connect
-      ).catch(() => 0)
-      if (pending > 0) {
-        uploading.add(workspaceId)
-        console.warn('[native-meta] switch is off; the workspace stays native until it uploads', {
-          pending
-        })
-      }
-    }
-    if (!enabled(workspaceId)) return false
+    if (!enabled()) return false
     if (!isLocalPlatform())
       return admit(workspaceId).then(
         () => true,

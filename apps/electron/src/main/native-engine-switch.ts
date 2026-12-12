@@ -4,25 +4,31 @@ import {
   nativeEngineSwitchPath,
   readNativeEngineSwitchState,
   resolveNativeEngineSwitch,
-  writeNativeEngineRemote,
   writeNativeEngineSetting,
-  type NativeEngineSwitch
+  type NativeEngineSwitch,
+  type NativeEngineSwitchOptions
 } from '@lody/shared/node/native-engine-switch'
 import { collectNativeEngineDiagnostics } from '@lody/shared/node/native-diagnostics'
 import { existingNativeRepoConnection, nativeRepoDataDir } from '@lody/shared/node/native-repo'
 import type { NativeEngineSwitchView } from '@lody/shared/electron-ipc'
-import { isLocalPlatform, mainPlatformKind } from './platform'
+import { desktopInstallationProfile, isLocalPlatform, mainPlatformKind } from './platform'
 
 let running: NativeEngineSwitch | undefined
 /** The environment variables this launch started with; the next start sees the same. */
 let launchEnv: NodeJS.ProcessEnv = {}
 
 const statePath = () => nativeEngineSwitchPath(mainPlatformKind)
+const NIGHTLY_NATIVE_ENGINE_ENABLED = false
+const switchOptions = (): Required<NativeEngineSwitchOptions> => {
+  const enabled =
+    NIGHTLY_NATIVE_ENGINE_ENABLED && desktopInstallationProfile.releaseChannel === 'nightly'
+  return { settingEnables: enabled, defaultEnabled: enabled }
+}
 
 /**
  * Resolves the native engine switch once, before anything reads its flags. Main
  * and every daemon it launches keep this value until the app restarts; a change
- * takes effect on the next start, where turning it off takes the write-back path.
+ * takes effect on the next start. Cloud workspaces resume legacy sync directly.
  */
 export function initNativeEngineSwitch(): NativeEngineSwitch {
   if (!running) {
@@ -32,7 +38,7 @@ export function initNativeEngineSwitch(): NativeEngineSwitch {
     }
     for (const name of Object.keys(launchEnv))
       if (launchEnv[name] === undefined) delete launchEnv[name]
-    running = applyNativeEngineSwitch(process.env, statePath())
+    running = applyNativeEngineSwitch(process.env, statePath(), switchOptions())
   }
   return running
 }
@@ -44,12 +50,13 @@ export const nativeEngineDaemonEnv = (): NodeJS.ProcessEnv =>
 export function nativeEngineSwitchView(): NativeEngineSwitchView {
   const current = initNativeEngineSwitch()
   const state = readNativeEngineSwitchState(statePath())
-  const next = resolveNativeEngineSwitch(launchEnv, state)
+  const options = switchOptions()
+  const next = resolveNativeEngineSwitch(launchEnv, state, options)
   return {
     enabled: current.workspaceMeta || current.encrypted,
     source: current.source,
     setting: state.setting ?? null,
-    remoteDisabled: state.remote?.disabled ?? null,
+    settingAvailable: options.settingEnables,
     nextSource: next.source,
     restartRequired:
       next.workspaceMeta !== current.workspaceMeta || next.encrypted !== current.encrypted
@@ -57,19 +64,8 @@ export function nativeEngineSwitchView(): NativeEngineSwitchView {
 }
 
 export function setNativeEngineSetting(enabled: boolean): NativeEngineSwitchView {
+  if (!switchOptions().settingEnables) return nativeEngineSwitchView()
   writeNativeEngineSetting(statePath(), enabled)
-  return nativeEngineSwitchView()
-}
-
-/**
- * Caches the remote switch a signed-in cloud window received, for this and
- * offline starts. It applies on the next start like the setting. Local builds
- * make no product-cloud requests and have no remote switch.
- */
-export function recordNativeEngineRemote(disabled: boolean): NativeEngineSwitchView {
-  if (isLocalPlatform()) return nativeEngineSwitchView()
-  const cached = readNativeEngineSwitchState(statePath()).remote
-  if (cached?.disabled !== disabled) writeNativeEngineRemote(statePath(), disabled)
   return nativeEngineSwitchView()
 }
 

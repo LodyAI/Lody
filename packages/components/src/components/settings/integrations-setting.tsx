@@ -13,7 +13,7 @@ import { Spinner } from '@lody/ui/spinner';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { radius, space } from '@lody/ui/tokens/scales.stylex';
 import { useAtomValue } from 'jotai';
-import { currentWorkspaceSlugAtom } from '@/atoms';
+import { currentWorkspaceSlugAtom, settingsSelectedProjectKeyAtom } from '@/atoms';
 import { cloudOperations } from '@/lib/cloud-api-operations';
 import { useAppCapability } from '@/lib/app-platform';
 import { useCallback, useEffect, useMemo, useState } from 'react';
@@ -235,8 +235,9 @@ export function IntegrationsSettingsComponent() {
   const { t } = useTranslation();
   const inSettingsPane = useInSettingsPane();
   const githubIntegrationAvailable = useAppCapability('githubIntegration');
+  const target = useAtomValue(settingsSelectedProjectKeyAtom);
   const [activeProvider, setActiveProvider] = useState<GitIntegrationProviderTab>(() =>
-    githubIntegrationAvailable ? 'github' : 'gitlab'
+    githubIntegrationAvailable && !target?.startsWith('gitlab:') ? 'github' : 'gitlab'
   );
 
   const GitHubBrandIcon = getGitHostPresentation('github').BrandIcon;

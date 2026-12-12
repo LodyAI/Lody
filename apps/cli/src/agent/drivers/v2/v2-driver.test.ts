@@ -1908,10 +1908,11 @@ describe('V2 event mapper & legacy compat pure unit invariants', () => {
     );
   });
 
-  it('preserves V2 request_permission toolCall content, locations, and tool name in legacy projection', () => {
+  it('preserves V2 request_permission toolCall content, locations, description, and tool name in legacy projection', () => {
     const legacy = toLegacyRequestPermission('req-perm-1', {
       sessionId: 'v2-sess',
       title: 'Edit file',
+      description: 'Apply schema migration outside workspace root',
       subject: {
         type: 'tool_call',
         toolCall: {
@@ -1951,5 +1952,176 @@ describe('V2 event mapper & legacy compat pure unit invariants', () => {
         lody: { toolName: 'Edit' },
       },
     });
+    expect(legacy._meta).toEqual({
+      permission: { description: 'Apply schema migration outside workspace root' },
+    });
+  });
+
+  it('suppresses duplicate message_snapshot transitions when message_upserted repeats streamed delta text', () => {
+    const store = createAcpEntityStore();
+    const wireId = asAgentWireSessionId('v2-sess-dedup');
+    setRootWireSession(store, wireId);
+    const scope = resolveEntitySessionScope(store, wireId);
+
+    const first = applyDomainEventToEntityStore(store, {
+      kind: 'message_chunk',
+      scope,
+      role: 'assistant',
+      phase: 'message',
+      messageId: 'msg-1',
+      block: { type: 'text', text: 'Hello ' },
+    });
+    const second = applyDomainEventToEntityStore(store, {
+      kind: 'message_chunk',
+      scope,
+      role: 'assistant',
+      phase: 'message',
+      messageId: 'msg-1',
+      block: { type: 'text', text: 'world' },
+    });
+    const duplicateUpsert = applyDomainEventToEntityStore(store, {
+      kind: 'message_upserted',
+      scope,
+      messageId: 'msg-1',
+      role: 'assistant',
+      phase: 'message',
+      content: [{ type: 'text', text: 'Hello world' }],
+    });
+
+    const notifications = projectEntityTransitionsToLegacyNotifications(
+      [first, second, duplicateUpsert],
+      'v2-sess-dedup'
+    );
+    const history = applyNotificationOnHistory([], notifications);
+    expect(duplicateUpsert).toEqual({ kind: 'none' });
+    expect(history).toMatchObject([
+      {
+        role: 'assistant',
+        items: [{ type: 'text', text: 'Hello world' }],
+      },
+    ]);
+  });
+
+  it('treats an idle background subagent that only retains a background terminal as background native work, while keeping running nested subagents as running', async () => {
+    const v2Agent = v2
+      .agent({ name: 'v2-subagent-bg', version: '1.0.0' })
+      .onRequest(v2.methods.agent.initialize, async () => ({
+        protocolVersion: 2,
+        info: { name: 'v2-subagent-bg', version: '1.0.0' },
+        capabilities: { session: {} },
+      }))
+      .onRequest(v2.methods.agent.session.new, async () => ({
+        sessionId: 'v2-root',
+      }))
+      .onRequest(v2.methods.agent.session.prompt, async () => ({ messageId: 'u-1' }))
+      .onNotification(v2.methods.agent.session.cancel, async () => {});
+
+    const nativeWorkLog: NativeAgentWork[] = [];
+    const waiters: Array<{
+      expected: NativeAgentWork;
+      deferred: ReturnType<typeof createDeferred<void>>;
+    }> = [];
+    const waitForWork = (expected: NativeAgentWork) => {
+      const deferred = createDeferred<void>();
+      waiters.push({ expected, deferred });
+      return deferred.promise;
+    };
+
+    await withTestClient(
+      v2Agent,
+      {
+        sessionId: 'lody-v2-subagent-bg' as SessionId,
+        onNativeWorkChanged: (work) => {
+          nativeWorkLog.push(work);
+          const next = waiters[0];
+          if (next && next.expected === work) {
+            waiters.shift();
+            next.deferred.resolve();
+          }
+        },
+      },
+      async ({ client, clientStream, agentConn }) => {
+        await client.startSession(clientStream, '/workspace');
+
+        const childRunning = waitForWork('running');
+        await agentConn.client.notify(v2.methods.client.session.update, {
+          sessionId: 'v2-root',
+          update: {
+            sessionUpdate: 'subagent_update',
+            sessionId: 'child-1',
+            title: 'Worker',
+            state: { state: 'running', background: [] },
+          },
+        });
+        await agentConn.client.notify(v2.methods.client.session.update, {
+          sessionId: 'v2-root',
+          update: {
+            sessionUpdate: 'state_update',
+            state: 'idle',
+            background: [{ type: 'subagent', sessionId: 'child-1' }],
+          },
+        });
+        await childRunning;
+        expect(client.getNativeWork()).toBe('running');
+
+        const childIdleWithTerminal = waitForWork('background');
+        await agentConn.client.notify(v2.methods.client.session.update, {
+          sessionId: 'child-1',
+          update: {
+            sessionUpdate: 'state_update',
+            state: 'idle',
+            stopReason: 'end_turn',
+            background: [{ type: 'terminal', terminalId: 'dev-server-1' }],
+          },
+        });
+        await childIdleWithTerminal;
+        expect(client.getNativeWork()).toBe('background');
+
+        const grandchildRunning = waitForWork('running');
+        await agentConn.client.notify(v2.methods.client.session.update, {
+          sessionId: 'child-1',
+          update: {
+            sessionUpdate: 'subagent_update',
+            sessionId: 'grandchild-1',
+            title: 'Nested Worker',
+            state: { state: 'running', background: [] },
+          },
+        });
+        await agentConn.client.notify(v2.methods.client.session.update, {
+          sessionId: 'child-1',
+          update: {
+            sessionUpdate: 'state_update',
+            state: 'idle',
+            background: [{ type: 'subagent', sessionId: 'grandchild-1' }],
+          },
+        });
+        await grandchildRunning;
+        expect(client.getNativeWork()).toBe('running');
+
+        const grandchildIdleWithTerminal = waitForWork('background');
+        await agentConn.client.notify(v2.methods.client.session.update, {
+          sessionId: 'child-1',
+          update: {
+            sessionUpdate: 'subagent_update',
+            sessionId: 'grandchild-1',
+            state: {
+              state: 'idle',
+              stopReason: 'end_turn',
+              background: [{ type: 'terminal', terminalId: 'dev-server-2' }],
+            },
+          },
+        });
+        await grandchildIdleWithTerminal;
+        expect(client.getNativeWork()).toBe('background');
+
+        const cleared = waitForWork(null);
+        await agentConn.client.notify(v2.methods.client.session.update, {
+          sessionId: 'v2-root',
+          update: { sessionUpdate: 'state_update', state: 'idle', background: [] },
+        });
+        await cleared;
+        expect(nativeWorkLog).toEqual(['running', 'background', 'running', 'background', null]);
+      }
+    );
   });
 });

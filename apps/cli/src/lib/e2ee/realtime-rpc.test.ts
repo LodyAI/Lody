@@ -1799,8 +1799,8 @@ it('protects interaction progress from another workspace member and binds both d
   const { e2eeAcpInteractionInputContext, e2eeAcpInteractionResponseContext } =
     await import('@lody/shared/e2ee-rpc');
   const { E2eeAcpInteractionResultSchema } = await import('@lody/shared/local-machine-rpc');
-  const initiator = await createRpcSecretRecipient(2);
-  const other = await createRpcSecretRecipient(2);
+  const initiator = await createRpcSecretRecipient();
+  const other = await createRpcSecretRecipient();
   const identity = {
     workspaceId: 'workspace',
     machineId: 'machine',
@@ -1831,7 +1831,7 @@ it('protects interaction progress from another workspace member and binds both d
   expect(E2eeAcpInteractionResultSchema.safeParse(result).success).toBe(true);
   expect(E2eeAcpInteractionResultSchema.safeParse({ ...result, progress }).success).toBe(false);
   expect(JSON.stringify(result)).not.toContain('SYNTHETIC-CODE');
-  const target = await createRpcSecretRecipient(2);
+  const target = await createRpcSecretRecipient();
   const inputContext = e2eeAcpInteractionInputContext({
     ...identity,
     interactionId: 'interaction',

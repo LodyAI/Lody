@@ -79,6 +79,11 @@ const request = <T>(req: IDBRequest<T>) =>
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error ?? new Error('Input storage request failed'));
   });
+const isInvalidStateError = (error: unknown): boolean =>
+  typeof error === 'object' &&
+  error !== null &&
+  'name' in error &&
+  (error as { name?: unknown }).name === 'InvalidStateError';
 
 export function createSessionInputStorage(
   accountId: string,
@@ -94,51 +99,84 @@ export function createSessionInputStorage(
   const scope = [accountId, workspaceId];
   let opening: Promise<IDBDatabase> | undefined;
   let closed = false;
-  const open = () =>
-    (opening ??= new Promise<IDBDatabase>((resolve, reject) => {
-      if (closed) {
-        reject(new Error('Input storage is closed'));
-        return;
-      }
-      const req = (factory ?? indexedDB).open(database, 1);
-      req.onupgradeneeded = () => {
-        const rows = req.result.createObjectStore(INPUTS, {
-          keyPath: ['accountId', 'workspaceId', 'id'],
-        });
-        rows.createIndex('scope', ['accountId', 'workspaceId']);
-        req.result.createObjectStore(ORDER);
-      };
-      req.onerror = () => reject(req.error ?? new Error('Input storage could not open'));
-      req.onblocked = () => reject(new Error('Input storage upgrade is blocked'));
-      req.onsuccess = () => {
-        const db = req.result;
-        if (closed) {
-          db.close();
-          reject(new Error('Input storage is closed'));
-          return;
-        }
-        db.onversionchange = () => {
-          db.close();
-          opening = undefined;
+  const open = () => {
+    if (closed) return Promise.reject(new Error('Input storage is closed'));
+    if (!opening) {
+      const currentOpen = new Promise<IDBDatabase>((resolve, reject) => {
+        let blocked = false;
+        const req = (factory ?? indexedDB).open(database, 1);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          if (!db.objectStoreNames.contains(INPUTS)) {
+            const rows = db.createObjectStore(INPUTS, {
+              keyPath: ['accountId', 'workspaceId', 'id'],
+            });
+            rows.createIndex('scope', ['accountId', 'workspaceId']);
+          }
+          if (!db.objectStoreNames.contains(ORDER)) {
+            db.createObjectStore(ORDER);
+          }
         };
-        resolve(db);
-      };
-    }).catch((error) => {
-      opening = undefined;
-      throw error;
-    }));
+        req.onerror = () => reject(req.error ?? new Error('Input storage could not open'));
+        req.onblocked = () => {
+          blocked = true;
+          reject(new Error('Input storage upgrade is blocked'));
+        };
+        req.onsuccess = () => {
+          const db = req.result;
+          if (closed || blocked) {
+            db.close();
+            reject(new Error('Input storage is closed'));
+            return;
+          }
+          db.onversionchange = () => {
+            db.close();
+            if (opening === currentOpen) opening = undefined;
+          };
+          db.onclose = () => {
+            if (opening === currentOpen) opening = undefined;
+          };
+          resolve(db);
+        };
+      }).catch((error) => {
+        if (opening === currentOpen) opening = undefined;
+        throw error;
+      });
+      opening = currentOpen;
+    }
+    return opening;
+  };
   const transact = async <T>(
     mode: IDBTransactionMode,
     fn: (tx: IDBTransaction) => Promise<T>
   ): Promise<T> => {
-    if (closed) throw new Error('Input storage is closed');
-    const db = await open();
-    // A pending input can be the only copy. Wait for disk before acknowledging a write.
-    const tx = db.transaction(
-      [INPUTS, ORDER],
-      mode,
-      mode === 'readwrite' ? { durability: 'strict' } : undefined
-    );
+    let tx!: IDBTransaction;
+    let openedForTx: Promise<IDBDatabase> | undefined;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (closed) throw new Error('Input storage is closed');
+      const currentOpen = open();
+      const db = await currentOpen;
+      if (closed) throw new Error('Input storage is closed');
+      try {
+        // A pending input can be the only copy. Wait for disk before acknowledging a write.
+        tx = db.transaction(
+          [INPUTS, ORDER],
+          mode,
+          mode === 'readwrite' ? { durability: 'strict' } : undefined
+        );
+        openedForTx = currentOpen;
+        break;
+      } catch (error) {
+        if (isInvalidStateError(error)) {
+          if (opening === currentOpen) opening = undefined;
+          try {
+            db.close();
+          } catch {}
+          if (attempt === 0 && !closed) continue;
+        }
+        throw error;
+      }
+    }
     const done = new Promise<void>((resolve, reject) => {
       tx.oncomplete = () => resolve();
       tx.onabort = () => reject(tx.error ?? new Error('Input storage transaction aborted'));
@@ -149,6 +187,9 @@ export function createSessionInputStorage(
       await done;
       return result;
     } catch (error) {
+      if (isInvalidStateError(error) && opening === openedForTx) {
+        opening = undefined;
+      }
       try {
         tx.abort();
       } catch {}
@@ -251,7 +292,9 @@ export function createSessionInputStorage(
       }),
     close: async () => {
       closed = true;
-      const db = await opening?.catch(() => undefined);
+      const currentOpen = opening;
+      opening = undefined;
+      const db = await currentOpen?.catch(() => undefined);
       db?.close();
     },
   };

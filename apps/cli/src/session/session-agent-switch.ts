@@ -112,7 +112,6 @@ export function isActiveHandoverPlan(plan: TurnHandoverPlan): plan is ActiveHand
 export type TurnHandoverPreparePorts = {
   readonly sessionId: SessionId;
   readonly machineId: MachineId;
-  readonly workspaceId: SessionConfig['workspaceId'];
   readonly workspaceDocument: Parameters<
     typeof resolveSessionLaunchSnapshot
   >[0]['workspaceDocument'] & {
@@ -544,7 +543,6 @@ export const prepareTurnHandover = Effect.fnUntraced(function* (args: {
       Promise.all([
         resolveSessionLaunchSnapshot({
           workspaceDocument: ports.workspaceDocument,
-          workspaceId: ports.workspaceId,
           machineId: ports.machineId,
           sessionId: ports.sessionId,
           sessionMeta: meta,

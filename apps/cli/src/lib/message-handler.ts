@@ -112,7 +112,9 @@ import {
 import {
   handleMemoryProviderRequest,
   handleRelayedMemoryProviderRequest,
+  type MemoryProviderHost,
 } from './memory-providers';
+import { readPiExtensionSelections, unselectPiExtensions } from './agent-config-machine-flock';
 import { formatAgentSenderHeader, formatHumanSenderHeader, readMessageAuthor } from '@lody/shared';
 import { HumanSpeakerTracker } from '@/session/human-speaker-tracker';
 import { resolveSessionMessageAuthor } from '@/session/message-author';
@@ -335,7 +337,7 @@ import type {
 } from '@lody/platform';
 import { Logger } from '@/utils/logger';
 import { ProviderSetupManager } from './provider-setup-manager';
-import { getMachineAgentStore } from './machine-agent-rows';
+import { getBoundMachineAgentStore, getMachineAgentStore } from './machine-agent-rows';
 import { mayRunShared, needsOwnerApproval, stdioApprovalItem } from './execution-approval';
 import { isMachineOwnedSharedFamily } from './machine-agent-store';
 import { MachineFlockCommandWatcher } from './loro/machine-flock-command-watcher';
@@ -833,7 +835,7 @@ export interface MessageHandlerConfig {
       requesterUserId: string;
       operation: import('@lody/shared/automations').RemoteAutomationOperation;
       proof: import('@lody/shared/automations').RemoteAutomationProof;
-      responseKey: import('@lody/shared').AnyRpcSecretPublicKey;
+      responseKey: import('@lody/shared').RpcSecretPublicKeyV2;
     }) => Promise<import('@lody/shared/automations').RemoteAutomationRpcResult>;
   };
   encryptedWorkspace?: boolean;
@@ -997,7 +999,7 @@ export class MessageHandler {
     ReturnType<typeof import('./e2ee/acp-interaction-owner').createAcpInteractionOwner>
   >;
   private acpInteractionStopping = false;
-  private agentConfigExchanges?: import('./e2ee/agent-config-exchange').AgentConfigExchanges;
+  private agentConfigExchanges?: import('@lody/loro-streams-rpc').AgentConfigExchanges;
 
   private readonly pluginTurnEvents: PluginTurnEvents;
   private machineId: MachineId;
@@ -2234,6 +2236,20 @@ export class MessageHandler {
         ? { token: () => this.workspaceDocument.getEncryptedAttachmentToken() }
         : undefined
     );
+  }
+
+  /** This workspace's settings for this machine, as a memory provider's job sees them. */
+  private memoryProviderHost(): MemoryProviderHost {
+    const { repo } = this.workspaceDocument;
+    return {
+      piExtensionSelections: () =>
+        readPiExtensionSelections(repo, this.workspaceId, this.machineId),
+      unselectPiExtensions: (paths) =>
+        unselectPiExtensions(repo, this.workspaceId, this.machineId, paths, {
+          sync: this.workspaceDocument,
+          reason: 'memory-provider-disconnect',
+        }),
+    };
   }
 
   private validateSessionImageUploadPath(filePath: string) {
@@ -4648,6 +4664,9 @@ export class MessageHandler {
                 await handleMachineGitHostControl(operation, undefined, {
                   listLocalProjects: () => this.listRegisteredLocalProjectsForGitHostDiscovery(),
                 }),
+          controlAgentConfig: this.encryptedAttachments
+            ? undefined
+            : async (operation) => this.controlMachineAgents(operation),
           getMachineStatus: async (args) =>
             await this.readMachineStatus({
               type: 'machine/status',
@@ -4764,7 +4783,8 @@ export class MessageHandler {
               workspaceId: this.workspaceId,
               agentType,
             }),
-          memoryProvider: handleRelayedMemoryProviderRequest,
+          memoryProvider: (request) =>
+            handleRelayedMemoryProviderRequest(request, undefined, this.memoryProviderHost()),
           listMachinePiExtensions: async ({ configId }) =>
             await this.executionService.listMachinePiExtensions(configId),
           installMachineAcpBinary: async ({ agentType, onAcpBinaryProgress }) =>
@@ -5251,7 +5271,7 @@ export class MessageHandler {
                 e2eeRoostStreams: E2EE_ROOST_STREAMS_PROTOCOL_VERSION,
               }
             : {}),
-          ...(getMachineAgentStore(this.workspaceDocument.repo, this.machineId)
+          ...(getBoundMachineAgentStore(this.workspaceDocument.repo, this.machineId)
             ? { machineAgentConfig: MACHINE_AGENT_CONFIG_PROTOCOL_VERSION }
             : {}),
           ...(this.sorbetCredentials
@@ -5756,10 +5776,7 @@ export class MessageHandler {
     const config = await resolveSessionWorktreeCleanupConfig({
       token: this.token,
       workspaceId: this.workspaceId,
-      machineId: this.machineId,
-      sessionId,
       sessionMeta: meta,
-      workspaceDocument: this.workspaceDocument,
       logger: this.logger,
       mayRun: (item) =>
         mayRunShared(getMachineAgentStore(this.workspaceDocument.repo, this.machineId), item),
@@ -8133,7 +8150,7 @@ export class MessageHandler {
                 e2eeRoostStreams: E2EE_ROOST_STREAMS_PROTOCOL_VERSION,
               }
             : {}),
-          ...(getMachineAgentStore(this.workspaceDocument.repo, this.machineId)
+          ...(getBoundMachineAgentStore(this.workspaceDocument.repo, this.machineId)
             ? { machineAgentConfig: MACHINE_AGENT_CONFIG_PROTOCOL_VERSION }
             : {}),
           ...(this.sorbetCredentials
@@ -9016,7 +9033,7 @@ export class MessageHandler {
                 machineId: this.machineId,
                 // Encrypted workspaces refuse rpc-secret v1 on both sides.
                 createRecipient: async () => {
-                  const recipient = await createRpcSecretRecipient(2);
+                  const recipient = await createRpcSecretRecipient();
                   return {
                     publicKey: shared.RpcSecretPublicKeyV2Schema.parse(recipient.publicKey),
                     decrypt: (envelope, context) =>
@@ -9131,9 +9148,9 @@ export class MessageHandler {
     );
   }
 
-  /** The one place that changes this machine's Agents, for local and encrypted requests alike. */
+  /** The one place that changes this machine's Agents, whichever route a request took. */
   private controlMachineAgents(operation: AgentConfigControlOperation): AgentConfigControlResult {
-    const store = getMachineAgentStore(this.workspaceDocument.repo, this.machineId);
+    const store = getBoundMachineAgentStore(this.workspaceDocument.repo, this.machineId);
     if (!store) throw new Error('This machine does not own its Agents in this workspace');
     const outcome = store.control(operation);
     if (outcome.ok && operation.action !== 'list') void this.providerSetupManager.kick();
@@ -9156,7 +9173,7 @@ export class MessageHandler {
           (params.action !== 'prepare' && params.action !== 'execute')
         )
           return { ok: false, error: 'Agent configuration request refused.' };
-        const { AgentConfigExchanges } = await import('./e2ee/agent-config-exchange');
+        const { AgentConfigExchanges } = await import('@lody/loro-streams-rpc');
         this.agentConfigExchanges ??= new AgentConfigExchanges({
           workspaceId: this.workspaceId,
           machineId: this.machineId,
@@ -10293,7 +10310,11 @@ export class MessageHandler {
       case 'session/terminate':
         return await this.terminateAcpSession(request.params.sessionId as SessionId);
       case 'machine/memory':
-        return await handleMemoryProviderRequest(request.params);
+        return await handleMemoryProviderRequest(
+          request.params,
+          undefined,
+          this.memoryProviderHost()
+        );
       case 'machine/git-host-control':
         return await handleMachineGitHostControl(request.params, undefined, {
           listLocalProjects: () => this.listRegisteredLocalProjectsForGitHostDiscovery(),
@@ -12999,6 +13020,9 @@ export class MessageHandler {
       response.success &&
       response.disposition === 'authenticated'
     ) {
+      if (response.agentType === 'sorbet') {
+        this.mirrorSorbetStoreAfterWrite();
+      }
       try {
         // Re-read and probe the durable task's own config. Never publish based
         // on caller-supplied launch fields from this unauthenticated RPC.

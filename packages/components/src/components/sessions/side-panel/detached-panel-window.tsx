@@ -177,13 +177,13 @@ export const DetachedPanelWindowPortal = memo(function DetachedPanelWindowPortal
 }: DetachedPanelWindowPortalProps) {
   const { t } = useTranslation();
   const [pinned, setPinned] = useState(false);
-  const shownRef = useRef(false);
+  const shownPopupRef = useRef<Window | null>(null);
   const { popup } = target;
   const electronWindowName = target.host === 'electron' ? target.windowName : null;
 
   const handleStylesReady = useCallback(() => {
-    if (shownRef.current || popup.closed) return;
-    shownRef.current = true;
+    if (shownPopupRef.current === popup || popup.closed) return;
+    shownPopupRef.current = popup;
     if (electronWindowName) {
       void getIpcServices()
         ?.app.updateDetachedPanelWindow(electronWindowName, { type: 'show' })

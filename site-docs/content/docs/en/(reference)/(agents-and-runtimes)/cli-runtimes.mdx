@@ -11,21 +11,21 @@ static list of vendors or commands.
 
 <CliRuntimePreview locale="en" />
 
-## Built-in Lody Agent
+## Built-in Lody Agent (Beta)
 
-Lody Agent uses the Sorbet runtime delivered with the Lody CLI. Opening its settings
-or starting a conversation does not download a separate Sorbet package from npm.
-Upgrade the CLI on the selected machine to upgrade that runtime.
+Lody Agent is currently available behind **Settings → Preferences → Developer mode → Beta features → Lody Agent** and runs on the native agent runtime delivered directly with the Lody CLI. Opening its settings
+or starting a conversation does not download a separate runtime package from npm.
+Upgrade the CLI on the selected machine to upgrade Lody Agent.
 
 In **Settings → Lody Agent**, select the machine and connect a model provider.
-The provider list and available sign-in methods come from that machine’s Sorbet
+The provider list and available sign-in methods come from that machine’s Lody Agent
 runtime, including providers you have not connected yet. Clicking a provider’s
 sign-in or API-key action prepares its agent configuration when needed. An unfinished setup remains on this page so you can
 complete authentication or retry a failed attempt. Choose an available model before
 finishing setup; optional MCP servers and plugins are not required.
 
 Your first connection can also be a custom gateway: choose **Add endpoint**, enter
-its name, protocol and base URL, then add its API key on the saved row. You do not
+its name, protocol and base URL (and optional manual model IDs if the gateway does not serve `/models`), then add its API key on the saved row. You do not
 need to sign in to a built-in provider first. If Lody cannot confirm the save,
 choose **Check connection list** before adding it again. If it was saved but the API
 key action is missing, choose **Reload sign-in methods**. If model discovery fails,
@@ -41,7 +41,7 @@ machine and Agent selected for this draft. If you already have a draft with cont
 a Role, or a conflicting target, Lody keeps it instead. Nothing is sent, and your
 usual Agent selection does not change.
 
-In **Settings → Lody Agent → Support**, you can let the agent report problems with its tools through `harness_feedback`. The switch is off by default and applies only to the selected machine. Open a new session after changing it; existing sessions keep their tool lists.
+In **Settings → Lody Agent → Support**, you can turn on **Lody Agent tool feedback** so the agent can report tool or runtime issues from conversations to Lody engineering. The switch is off by default and applies only to the selected machine. Open a new session after changing it; existing sessions keep their tool lists.
 
 ## Registry Runtimes
 
@@ -53,6 +53,10 @@ In **Settings → Lody Agent → Support**, you can let the agent report problem
 6. Click **Test** when the button is shown. This verifies that Lody can launch the runtime and read
    its capabilities, including supported models and runtime modes.
 7. Save the config, then select it when creating a conversation.
+
+Configs and their keys are stored on the machine that runs them. The machine must be online and run a
+current version of Lody when you add, change or remove one, and only its owner can do so. Saved keys
+can be replaced but not displayed.
 
 Registry support means Lody can follow new ACP runtime entries as they are added upstream. The host
 machine still needs the selected runtime's command, login, credentials, and dependencies installed

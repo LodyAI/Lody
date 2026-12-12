@@ -11,9 +11,7 @@ function readWakeGeneration(): number | undefined {
       if (typeof generation === 'number' && Number.isSafeInteger(generation) && generation >= 0)
         return generation;
     }
-  } catch {
-    // A fresh boot has no marker. A failed read must not discard our watermark.
-  }
+  } catch {}
   return undefined;
 }
 
@@ -33,7 +31,6 @@ export function watchTonboResume(
     watchNotification: typeof watchNotification;
   }> = {}
 ): () => void {
-  // On a fresh daemon process, an existing marker describes a past activation.
   const read = source.readWakeGeneration ?? readWakeGeneration;
   let handled = read() ?? -1;
   let closed = false;
@@ -51,7 +48,6 @@ export function watchTonboResume(
   } catch {
     return () => {};
   }
-  // Cover a resume between reading the baseline and arming the watcher.
   onNotify();
   return () => {
     closed = true;

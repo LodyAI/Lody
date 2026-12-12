@@ -221,7 +221,7 @@ import {
 } from '@/lib/agent-config-machine-flock';
 import {
   bindMachineAgentStore,
-  getMachineAgentStore,
+  getBoundMachineAgentStore,
   openMachineAgentRows,
 } from '@/lib/machine-agent-rows';
 import type { MachineAgentStore } from '@/lib/machine-agent-store';
@@ -450,7 +450,7 @@ import {
 import {
   openNativeSessionReader,
   openNativeWorkspaceMeta,
-  usesNativeWorkspaceMetaFor,
+  usesNativeWorkspaceMeta,
   writeBackNativeWorkspaceMeta,
 } from './native-workspace-meta';
 import { mentionsSqliteBusy, sqliteLockReporterLegacy } from './sqlite-lock-diagnostics';
@@ -2385,11 +2385,7 @@ export class LoroDocumentManager {
           }
         : undefined;
       let nativeDeferred = false;
-      const native = (await usesNativeWorkspaceMetaFor(
-        workspaceId,
-        !!options.encryptedWorkspace,
-        logger
-      ))
+      const native = usesNativeWorkspaceMeta(!!encryptedWorkspace)
         ? await openNativeWorkspaceMeta(
             workspaceId,
             cliSqliteRepoStore.storageAdapter,
@@ -2450,7 +2446,10 @@ export class LoroDocumentManager {
           )
       );
       const createdRepo = repo;
-      if (!externalMeta && !nativeDeferred)
+      // Cloud replicas catch up through their own Streams cursors. During the
+      // rollout pause leave the native outbox and markers intact for recovery.
+      // Only local-only workspaces depend on write-back for their latest data.
+      if (!externalMeta && !nativeDeferred && getCliPlatformKind() === 'local')
         await writeBackNativeWorkspaceMeta(
           workspaceId,
           createdRepo,
@@ -3121,8 +3120,6 @@ export class LoroDocumentManager {
   resumeTonboStreams(): void {
     if (this.cleaningUp || !this.remoteStreamsAttached) return;
     if (!this.connectionRecovery.resumeMetaStream()) return;
-    // Reuse the same provider as the WS. A cache hit is local; an expired
-    // token can begin refreshing while the old socket is still being probed.
     void this.remoteStreamsTokens?.legacy.getToken().catch(() => {});
   }
 
@@ -4554,7 +4551,7 @@ export class LoroDocumentManager {
   }
 
   getMachineAgentStore(): MachineAgentStore | undefined {
-    return getMachineAgentStore(this.repo);
+    return getBoundMachineAgentStore(this.repo);
   }
 
   /** Runs after every store change and whenever someone else changed the published rows. */
@@ -4575,10 +4572,17 @@ export class LoroDocumentManager {
     }
   }
 
-  /** One import of Agents saved before this machine owned them; needs a synchronized document. */
+  /**
+   * One import of Agents saved before this machine owned them; needs a synchronized document.
+   * Returns those whose model list did not come along and has to be read again.
+   */
   async migrateMachineAgents(localAgentTypes: readonly string[]): Promise<AgentConfigId[]> {
     const store = this.getMachineAgentStore();
-    if (!store || store.migrated) return [];
+    if (!store) return [];
+    if (store.migrated) {
+      await this.removeImportedAgentRecords();
+      return [];
+    }
     const handle = await this.repo.openFlockDoc(
       getMachineFlockDocId(this.workspaceId, store.machineId)
     );
@@ -4586,6 +4590,7 @@ export class LoroDocumentManager {
     store.completeMigration(handle.flock, { localAgentTypes, legacyConfigs });
     await this.publishMachineAgents();
     await this.removeImportedAgentRecords();
+    if (store.importsSharedAgents) return [];
     return Object.values(
       await readMachineAgentConfigs(this.repo, this.workspaceId, store.machineId)
     ).map((config) => config.id);

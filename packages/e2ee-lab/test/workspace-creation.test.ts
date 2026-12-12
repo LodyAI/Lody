@@ -340,7 +340,7 @@ describe('current signed-genesis workspace publication', () => {
             path: keysPath,
             mode: 'create',
             genesis: f.anchor,
-            recipient: device.publicKey,
+            recipient: device.deviceId,
             ledger: () => Effect.succeed(initialView),
             protector: labSyntheticProtector,
           });
@@ -559,7 +559,7 @@ describe('current signed-genesis workspace publication', () => {
               path: keysPath,
               mode: 'open',
               genesis: f.anchor,
-              recipient: device.publicKey,
+              recipient: device.deviceId,
               ledger: () => workspace.control.current().pipe(Effect.map((value) => value.view)),
               protector: labSyntheticProtector,
             });

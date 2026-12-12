@@ -48,6 +48,7 @@ import {
   rootSessionScope,
   type AgentProtocolVersion,
   type AgentSessionPorts,
+  type BackgroundEntityRef,
   type DomainAvailableCommand,
   type DomainContentBlock,
   type DomainMcpServerConfig,
@@ -589,11 +590,33 @@ export interface AgentClientOptions {
 /** See {@link AgentClient.getNativeWork}. */
 export type NativeAgentWork = 'running' | 'background' | null;
 
-const deriveNativeWork = (snapshot: SessionActivitySnapshot): NativeAgentWork => {
+const hasRunningBackgroundSubagent = (
+  background: readonly BackgroundEntityRef[],
+  childSnapshots: ReadonlyMap<string, SessionActivitySnapshot>,
+  visited: Set<string>
+): boolean => {
+  for (const entry of background) {
+    if (entry.kind !== 'subagent' || visited.has(entry.id)) continue;
+    visited.add(entry.id);
+    const child = childSnapshots.get(entry.id);
+    if (!child || child.state === 'running' || child.state === 'requires_action') {
+      return true;
+    }
+    if (hasRunningBackgroundSubagent(child.background, childSnapshots, visited)) {
+      return true;
+    }
+  }
+  return false;
+};
+
+const deriveNativeWork = (
+  snapshot: SessionActivitySnapshot,
+  childSnapshots: ReadonlyMap<string, SessionActivitySnapshot>
+): NativeAgentWork => {
   if (
     snapshot.state === 'running' ||
     snapshot.state === 'requires_action' ||
-    snapshot.background.some((entry) => entry.kind === 'subagent')
+    hasRunningBackgroundSubagent(snapshot.background, childSnapshots, new Set())
   ) {
     return 'running';
   }
@@ -1312,12 +1335,16 @@ export class AgentClient {
     const transitions =
       domainEvents.length > 0 ? await this.sessionRuntime.ingestEvents(domainEvents) : [];
 
-    if (isRootSession) {
-      if (update.sessionUpdate === 'state_update') {
-        this.syncNativeWorkNotification();
-        return;
-      }
+    if (update.sessionUpdate === 'state_update') {
+      this.syncNativeWorkNotification();
+      return;
+    }
 
+    if (update.sessionUpdate === 'subagent_update' && update.state !== undefined) {
+      this.syncNativeWorkNotification();
+    }
+
+    if (isRootSession) {
       if (update.sessionUpdate === 'usage_update') {
         this.handleUsageUpdate(update);
         return;
@@ -2278,6 +2305,7 @@ export class AgentClient {
         | null
         | undefined;
       const lodyCapabilities = parseLodyExtensionCapabilities(extensionMeta);
+      const v2AcknowledgedSteer = parseAcknowledgedSteerCapability(extensionMeta);
       const capabilities = mapV2NegotiatedCapabilities({
         initResponse,
         lodyCapabilities,
@@ -2307,7 +2335,7 @@ export class AgentClient {
           transport: 'prompt',
           appliedNotificationMethod: '',
           upstreamTurn: 'same',
-          configPolicy: 'apply',
+          configPolicy: v2AcknowledgedSteer?.configPolicy ?? 'apply',
         },
         mcpBridgeRegistration: null,
         closeListener,
@@ -3065,7 +3093,10 @@ export class AgentClient {
    */
   getNativeWork(): NativeAgentWork {
     if (this.transport.kind === 'disconnected' || this.acpSessionId === null) return null;
-    return deriveNativeWork(this.sessionRuntime.getActivitySnapshotSync());
+    return deriveNativeWork(
+      this.sessionRuntime.getActivitySnapshotSync(),
+      this.sessionRuntime.getChildActivitySnapshotsSync()
+    );
   }
 
   /** True while authoritative native work is active. */

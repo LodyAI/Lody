@@ -4,12 +4,13 @@ import { useTranslation } from 'react-i18next';
 import type { AgentConfigMeta, AgentSessionDefaults, MachineId } from '@lody/shared';
 
 import { cmdPatchAgentConfigAtom, getAllAgentConfigAtom } from '@/atoms/agents';
+import { getMachineMetaMapAtom } from '@/atoms/machines';
 import { useRefreshMachineAcpCapabilities } from '@/hooks/use-refresh-machine-acp-capabilities';
 
 import type { Autonomy } from './catalog';
-import { useDeviceCapabilities } from './device-capabilities';
+import { capabilityModels, useDeviceCapabilities } from './device-capabilities';
 import { useActiveDevice } from './machines';
-import { harness, useHarness, type Scope } from './store';
+import { getHarness, harness, useHarness, type Scope } from './store';
 
 /** The harness keys that map onto a real Sorbet session setting. */
 export type SessionDefaultKey = 'mainModel' | 'effort' | 'autonomy';
@@ -165,6 +166,7 @@ export function useSessionDefaults(scope: Scope): SessionDefaults {
   const { device } = useActiveDevice();
   const capabilities = useDeviceCapabilities();
   const allConfigs = useAtomValue(getAllAgentConfigAtom);
+  const machines = useAtomValue(getMachineMetaMapAtom);
   const patchConfig = useSetAtom(cmdPatchAgentConfigAtom);
   const refreshCapabilities = useRefreshMachineAcpCapabilities();
   const [saving, setSaving] = useState(0);
@@ -276,12 +278,24 @@ export function useSessionDefaults(scope: Scope): SessionDefaults {
     async (key: SessionDefaultKey, value: string) => {
       if (scope === 'profile') {
         harness.setProfileDefault(key, value);
-        await write([...configs.values()], key, value);
+        const providerPrefix =
+          key === 'mainModel' && value.includes('/') ? value.split('/')[0] : '';
+        const isLocalCustomModel = Boolean(
+          providerPrefix && getHarness().customs.some((custom) => custom.id === providerPrefix)
+        );
+        const targets = [...configs.values()].filter((config) => {
+          if (!isLocalCustomModel || config.machineId === device?.id) return true;
+          const peerEntry = machines.get(config.machineId)?.acpCapabilities?.[config.id];
+          if (!peerEntry) return true;
+          const peerModels = capabilityModels(peerEntry);
+          return peerModels.length === 0 || peerModels.some((model) => model.id === value);
+        });
+        await write(targets, key, value);
         return;
       }
       if (deviceConfig) await write([deviceConfig], key, value);
     },
-    [configs, deviceConfig, scope, write]
+    [configs, device?.id, deviceConfig, machines, scope, write]
   );
 
   const reset = useCallback(

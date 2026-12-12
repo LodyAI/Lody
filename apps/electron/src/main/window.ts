@@ -424,7 +424,7 @@ export function createMainWindow(options: CreateMainWindowOptions): BrowserWindo
         serializePreferredSystemLanguagesArgument(app.getPreferredSystemLanguages()),
         // Preload admits the probe channels only when main registered them.
         ...(clientLossProbeEnabled() ? [E2EE_CLIENT_LOSS_PROBE.argument] : []),
-        ...(nativeWorkspaceMetaEnabled ? [NATIVE_WORKSPACE_META_IPC_ARGUMENT] : [])
+        ...(nativeWorkspaceMetaEnabled() ? [NATIVE_WORKSPACE_META_IPC_ARGUMENT] : [])
       ],
       sandbox: false,
       nodeIntegration: false,

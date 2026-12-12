@@ -10,17 +10,10 @@ import {
 import type { TFunction } from 'i18next';
 import type { WorkspaceRuntime } from '@/atoms/runtime';
 
-type AgentRuntime = Pick<WorkspaceRuntime, 'contentMode' | 'requestMachineAgentConfig'>;
+type AgentRuntime = Pick<WorkspaceRuntime, 'requestMachineAgentConfig'>;
 type ControlFailure = Extract<AgentConfigControlResult, { ok: false }>;
 type ControlSuccess = Extract<AgentConfigControlResult, { ok: true }>;
 type SaveOperation = Extract<AgentConfigControlOperation, { action: 'save' }>;
-
-/**
- * Encrypted workspaces keep Agent configuration on its machine. Shared rows only display it
- * there, so nothing may be saved from them.
- */
-export const agentsLiveOnMachine = (runtime: Pick<WorkspaceRuntime, 'contentMode'>): boolean =>
-  runtime.contentMode === 'e2ee';
 
 export class MachineAgentError extends Error {
   constructor(

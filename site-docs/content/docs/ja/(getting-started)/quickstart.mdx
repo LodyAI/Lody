@@ -26,8 +26,12 @@ Lody は作業するあらゆる環境で動作します。macOS、Windows、Lin
 
 サーバー上で次のコマンドを実行します。
 
-```bash
-npx lody daemon start
+```bash tab="macOS / Linux"
+curl -fsSL 'https://api.lody.ai/install.sh' | sh -s -- --channel 'stable'
+```
+
+```powershell tab="Windows（PowerShell）"
+& ([scriptblock]::Create((irm 'https://api.lody.ai/install.ps1'))) -Channel 'stable'
 ```
 
 ## デスクトップアプリから始める
@@ -42,14 +46,48 @@ npx lody daemon start
 
 ## CLI から始める
 
-### 前提条件
+### 公式インストーラーでインストール（推奨）
 
-- Node.js 22.23.4+（22.x）、24.22.1+（24.x）、または 26.12.1+（26.x）（Node-API 10+ 対応）
+```bash tab="macOS / Linux"
+curl -fsSL 'https://api.lody.ai/install.sh' | sh -s -- --channel 'stable'
+```
 
-### 起動
+```powershell tab="Windows（PowerShell）"
+& ([scriptblock]::Create((irm 'https://api.lody.ai/install.ps1'))) -Channel 'stable'
+```
 
-```bash tab="デーモン（推奨）"
-npx lody daemon start
+マシンに Node.js は必要ありません。インストーラーは次の処理を行います。
+
+- この OS と CPU 向けの Lody ランタイム（Node.js 同梱）をダウンロードし、実行前に SHA-256 を検証します。
+- `lody` コマンドを `~/.local/bin` にインストールし、そのディレクトリを PATH に追加します（新しいターミナルを開くと使えます）。
+- マシンをサインインさせ、デーモンをバックグラウンドで起動します。
+- デーモンをログイン時に自動起動するよう登録します（macOS は launchd、Linux は systemd ユーザーサービス、Windows はスケジュールされたタスク）。ヘッドレスの Linux サーバーでログアウト後も動かし続けるには `loginctl enable-linger` を実行してください。
+
+マシンがサインインしていない場合、インストーラーはデバイスコードフローを開始します。ブラウザーでサインインページを開き、ヘッドレス環境ではリンクを表示するので、任意のデバイスで開けます。リモートマシンを接続する方法も同じです。サーバー、クラウド VM、または別のワークステーション上で SSH 経由で実行すると、そのマシンがワークスペースに表示されます。
+
+<Callout type="idea" title="サーバー上でサインインせずに接続する">
+アプリでマシンメニューを開き、**マシンを追加** -> **コマンドライン** を選びます。Lody が 1 回限りのペアリングトークン（`--auth`）付きの同じインストールコマンドを表示するので、サーバーは対話的なサインインなしでワークスペースに接続できます。使われなかったトークンは期限切れになります。
+</Callout>
+
+インストーラーのオプション（PowerShell では `-Channel`、`-Auth`、`-Replace`、`-NoStart`、`-NoModifyPath`）:
+
+| オプション | 効果 |
+| --- | --- |
+| `--channel <stable\|next\|nightly>` | インストールするリリースチャンネル。既定は `stable`。 |
+| `--auth <token>` | **マシンを追加** のペアリングトークンまたは CLI トークンで接続します。 |
+| `--replace` | このマシンで既に動いている Lody を確認なしで停止します。 |
+| `--no-start` | インストールのみ行い、サインイン・起動・自動起動登録をしません。 |
+| `--no-modify-path` | PATH やシェルのプロファイルを変更せずに `lody` コマンドをインストールします。 |
+
+macOS と Linux では、マシンのオーナーが Lody アプリからインストール済みのデーモンを更新できます。マシン上で [`lody upgrade`](/ja/docs/cli) を実行しても更新できます。Windows ではインストーラーを再実行して更新してください。
+
+### 別の方法: npm または npx
+
+CLI は npm でも公開されています。この方法には Node.js 22.23.4+（22.x）、24.22.1+（24.x）、または 26.12.1+（26.x）（Node-API 10+ 対応）が必要です。
+
+```bash tab="デーモン"
+npm install -g lody
+lody daemon start
 ```
 
 ```bash tab="フォアグラウンド"
@@ -57,9 +95,9 @@ npx lody login
 npx lody start
 ```
 
-`npx lody daemon start` は最初に Lody へ接続できるかと、このマシンがサインイン済みかを確認します。サインインされていない場合は、その場でデバイスコードフローを開始し、ブラウザーでサインインページを開いて（ヘッドレス環境では代わりにリンクを表示します）完了するまで待機した後、バックグラウンドで実行を続けます。リモートマシンを接続する方法も同じです。サーバー、クラウド VM、または別のワークステーション上で SSH 経由で実行すると、そのマシンがワークスペースに表示されます。
+npm のグローバルインストールは、そのマシンで `lody upgrade` を実行したときにしか更新されず、`npx` で起動した CLI は Lody から一切更新できません。`npx` は一度きりの実行に使い、常時接続したいマシンにはインストーラーを使ってください。
 
-CLI が予期せず終了した場合でも、デーモンが自動的に再起動します。ブラウザーにまったくアクセスできない環境では、`npx lody daemon start --auth <cli_token>` で直接起動してください。`cli_token` はデスクトップアプリの **Settings** -> **Account** -> **CLI Token** で確認・生成できます。サインインを別ステップとして行いたい場合は、引き続き `npx lody login` も利用できます。
+CLI が予期せず終了した場合でも、デーモンが自動的に再起動します。ブラウザーにまったくアクセスできない環境では、`lody daemon start --auth <cli_token>` で直接起動してください。`cli_token` はデスクトップアプリの **Settings** -> **Account** -> **CLI Token** で確認・生成できます。サインインを別ステップとして行いたい場合は、引き続き `lody login` も利用できます。
 
 <Callout title="デスクトップアプリを純粋なリモコンとして使う場合">
 デスクトップアプリは、このコンピューター上でエージェントを実行できるよう、デフォルトで同梱のローカル CLI を起動します。他のマシン上のエージェントのみを操作したい場合は、**Settings** -> **Preferences** -> **This computer** を開き、**Run local agent** をオフにしてください。
@@ -80,7 +118,7 @@ CLI が予期せず終了した場合でも、デーモンが自動的に再起�
 **Projects** の右上にあるボタンを使用します。対象のマシンを選択するとディレクトリ一覧が表示されるので、プロジェクトのルートディレクトリとなるものを選択してください。
 </Tab>
 <Tab value="CLI">
-`npx lody project add <path>` を実行します。`<path>` にはプロジェクトのルートディレクトリを指定してください。
+`lody project add <path>` を実行します。`<path>` にはプロジェクトのルートディレクトリを指定してください。
 </Tab>
 </Tabs>
 

@@ -84,7 +84,7 @@ JSON 中的 `providers` 列出每个目标的 `agentConfigId` 和 `status`：
 在 Lody 的 **Providers** 页面查看准备进度。配置就绪后，在对应服务器上选择该 Provider 创建会话。
 导入成功不代表上游模型请求成功；还需要实际发送一条消息验证。
 
-`synced: false` 表示配置已保存在本机，但尚未确认同步到工作区。恢复连接后重新运行导入命令即可。
+配置由本机的 Lody daemon 保存，因此导入时 daemon 必须正在运行。
 
 重复导入不会覆盖已有配置；失败的准备任务会使用原配置重试。
 如果提示不支持 Pi，请更新服务器上的 Lody 并重启 daemon，或用 `--targets` 排除 `pi`。

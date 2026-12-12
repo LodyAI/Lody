@@ -7,18 +7,12 @@ legacy Meta Flock replicas. Binding rules live in
 the decisions and rejected alternatives are in the
 [decision note](../notes/implemented/architecture/2026-11-19-native-workspace-meta.md).
 
-The mode is opt-in and, by the owner's decision of 2026-12-04, reachable only
-through the environment variables `LODY_NATIVE_WORKSPACE_META` and (cloud builds)
-`LODY_NATIVE_E2EE`, for development and tests. The "Experimental: native engine"
-row in Settings > General > Advanced is shown to nobody
-(`NATIVE_ENGINE_SETTING_AUDIENCE`), and a value it stored earlier in
-`<data dir>/native-engine.json` no longer turns the engine on
-(`NATIVE_ENGINE_SETTING_ENABLES`), so nobody runs the engine without seeing it.
-Desktop main resolves the switch once at startup (`native-engine-switch.ts`). A
-remote "disabled" wins over everything: a signed-in cloud window reads
-`nativeEngine:getSwitch` (capability `cloudSync`) and main caches the last value
-in the same file, so offline starts keep it. Local builds make no such request. A remote "disabled" that reaches a running
-native engine asks the user to restart. The machine bug report carries a
+During the Nightly rollout pause, desktop channels ignore saved opt-ins and
+hide the native engine setting. The environment variables
+`LODY_NATIVE_WORKSPACE_META` and (cloud builds) `LODY_NATIVE_E2EE` remain
+available for development and tests.
+Desktop main resolves the switch once at startup (`native-engine-switch.ts`).
+Stale remote fields in the settings file are ignored. The machine bug report carries a
 `native-engine.json` section (`native-diagnostics.ts`, the v1 shape in
 `@lody/cloud-api/native-engine-diagnostics`): the switch and its source, engine
 version and connection state, this process's host lifecycle counts and
@@ -38,8 +32,7 @@ times, key material, plaintext, tokens, URLs or the engine's free-text errors.
 An encrypted workspace's desktop report attaches desktop main's copy alone,
 after the user previews it (`app.collectNativeDiagnostics`). Main hands the result, with its source, to
 every CLI process it launches, so the daemon never disagrees with main until the
-next start. A change therefore applies after a restart; turning the switch off
-takes the write-back path below on that start. A standalone CLI reads only the
+next start. Switch-off recovery depends on the platform as described below. A standalone CLI reads only the
 environment variables. The mode applies to the local platform's unencrypted workspaces, and, in
 the cloud composition, to encrypted workspaces as phase 1 of the
 [native engine cloud/E2EE Spec](../../specs/native-engine-cloud-e2ee.md) wires
@@ -543,7 +536,7 @@ This is the room-level step a workspace import also needs (merge an exported roo
 into an existing workspace), so the general export/import feature can call
 `importLegacyMeta` per room rather than adding another framework.
 
-Turning the flag off writes native state back. Native mode leaves a
+On the local-only platform, turning the flag off writes native state back. Native mode leaves a
 `native-meta-published` file beside the CLI SQLite store. A legacy-mode daemon that
 finds it merges the native room's complete export (`exportFlockRaw`, with clocks
 and tombstones) into its legacy Meta Flock and named Flock documents, and every
@@ -564,23 +557,20 @@ clear before opening its legacy replica. Missing engine storage or a write-back
 error retains the marker and refuses the stale workspace, so the next start can
 retry.
 
-An encrypted workspace switched off runs legacy at once. If its namespace still
-holds rows not yet uploaded (`nativeEncryptedPendingUpload`), or the CLI imported
-its replica (the marker file), the daemon writes the engine's state back into
-its legacy replica. The engine counts pending rows per remote, so a namespace
-whose content remote was never configured (a first native start offline) would
-read as empty: the attachment keeps a local row in the never-synced migrations
-room until the first configuration, and while it is there the namespace counts
-as holding unuploaded rows. A missing Meta room is skipped. Meta and owned Flocks merge by clock, and a document is
-written only when the engine holds operations the replica lacks. The legacy
-client then uploads them. The rows also stay in the namespace, so a later start
-repeats the check without growing the replica. The start-up log names the
-backlog per remote (counts, health, last error with URL queries removed, and
-blocked rooms as a hash of their id). Limit, approved by the owner on
-2026-12-03 ([Spec](../../specs/native-engine-cloud-e2ee.md)): the backlog may
-hold rows the desktop's writer wrote, which the daemon's legacy client then
-uploads under the machine's signature. Nothing is started where the engine was
-never used.
+During the rollout pause, cloud workspaces (plaintext and encrypted) open
+their existing legacy replicas directly with the switch off. The daemon skips
+both the native outbox probe and automatic write-back, even when the marker
+exists. Desktop availability follows the switch alone. An unavailable engine
+therefore cannot block normal cloud startup. Membership checks, encryption
+and pending access-loss wipes still apply.
+
+The legacy transport resumes from its own persisted cursors. It can recover
+uploaded data from Streams. Edits held only by the engine and device-local
+Shortcut changes remain in native storage and are unavailable to the legacy
+replica until separately recovered. Keep the outbox and migration markers
+intact. Before resuming the rollout, reconcile both replicas, including
+legacy edits made after this switch-off. The automatic cloud write-back in the
+[Spec](../../specs/native-engine-cloud-e2ee.md) is suspended during this pause.
 
 ## Encrypted workspaces
 

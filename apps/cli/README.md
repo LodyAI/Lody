@@ -2,17 +2,29 @@
 
 [lody.ai](https://lody.ai)
 
-Orchestrate your coding agents, together:
+Orchestrate your coding agents, together. Install Lody on a machine with the official
+installer, which bundles Node.js, verifies its downloads with SHA-256, signs the machine in,
+starts the daemon with login/boot autostart, and (on macOS and Linux) lets Lody update it
+remotely:
 
-```
-npx lody start
+```sh
+# macOS / Linux
+curl -fsSL 'https://api.lody.ai/install.sh' | sh -s -- --channel 'stable'
 ```
 
-Install the CLI package:
+```powershell
+# Windows (PowerShell)
+& ([scriptblock]::Create((irm 'https://api.lody.ai/install.ps1'))) -Channel 'stable'
+```
 
-```
-npm install -g lody@next
-```
+**Add machine** in the app gives the same command with a one-time pairing token, so the
+machine needs no interactive sign-in. The commands come from
+`packages/components/src/lib/daemon-installation.ts`; the scripts are
+[`install.sh`](install.sh) and [`install.ps1`](install.ps1).
+
+The npm package remains an alternative (`npm install -g lody`, or `npx lody` for a one-off
+run). npm installs are upgraded only locally with `lody upgrade`, and npx runs cannot be
+upgraded by Lody.
 
 ## Agent session identity
 
@@ -361,24 +373,24 @@ IDs for the same gateway/runtime, and requeue failed setups with their existing
 configuration. Managed runtimes and Bub enter the normal daemon setup queue;
 DSH is saved directly. Bub still needs a user-installed `bub acp` and ACP plugin.
 JSON lists each target, `agentConfigId`, and status (`existing`, `created`, or a
-setup status). `queued` is not ready: follow progress in Providers. `synced: false`
-means saved locally but publication is unconfirmed; rerun after connectivity recovers.
+setup status). `queued` is not ready: follow progress in Providers. The daemon stores the
+configurations itself, so it must be running, and `synced` is always `true`.
 Import does not verify upstream inference. Startup generates native configuration
 from the gateway's live catalog as described in the [Magpie contract](../../specs/magpie-provider-import.md).
 
 ## Agent configuration output
 
 `agent-config show [id] [--json]` returns sorted `envKeys`, not environment values.
-Text output marks every key `[configured]`, including empty values. For deliberate
-inspection, `show --show-secrets` includes the original values (`env` in JSON).
-That output may contain credentials: use it only where the output is trusted.
-The flag is only available on `show`; list/get remain safe discovery summaries.
+Text output marks every key `[configured]`, including empty values. Values are stored only
+on the Agent's machine and cannot be read back; `--show-secrets` now fails with that
+explanation. Create, update and delete need the machine to be online and are for its owner
+([Spec](../../specs/machine-owned-agent-config.md)).
 
 JSON create/update responses contain `ok`, `workspaceId`, `agentConfigId` and
 `changedFields` (initialized/requested field names, not values), rather than `agentConfig`.
 Scripts should read `agentConfigId` for the saved id and use a separate `show`
-when inspection is needed. Scripts reading `show.agentConfig.env` must explicitly
-opt in to secret output, or migrate to `envKeys`. The output is a presentation
+when inspection is needed. Scripts reading `show.agentConfig.env` must migrate to
+`envKeys`. The output is a presentation
 contract, not a full configuration backup; runtime/auth/custom-launch fields are
 not exported. No masked placeholder is stored or returned as an environment value.
 Assignment errors report entry/line numbers without echoing their contents.
@@ -396,7 +408,7 @@ Encrypted targets require an approved paired CLI machine with the current epoch 
 all uploaded content and attachments use its encrypted transports.
 Roost and unsupported formats fail before record uploads. Source data is retained;
 rerunning resumes the frozen snapshot. It does not copy code directories or native
-agent credentials. See [migration and recovery](src/lib/oss-migration/README.md).
+agent credentials. Agents are added to this computer through its running daemon. See [migration and recovery](src/lib/oss-migration/README.md).
 
 ## Local export
 

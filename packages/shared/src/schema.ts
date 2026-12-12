@@ -198,10 +198,7 @@ export type AgentConfigMeta = {
   /**
    * Parent machine this config belongs to. Configs are scoped per-machine because
    * each machine has its own binaries, auth state, env, and rate-limit context.
-   *
-   * Legacy configs written before this field existed are normalized by the one-time
-   * `useAgentConfigMigration` hook in `@lody/components`. Consumers should filter
-   * out configs without a resolved machineId while the migration is running.
+   * Records written before this field existed are ignored.
    */
   machineId: MachineId;
   name: string;

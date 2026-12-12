@@ -22,6 +22,7 @@ import {
   settingsDialogOpenAtom,
 } from '../src/atoms/settings';
 import { setWorkspaceCloudMachinesAtom } from '../src/atoms/cloud-machines';
+import { localProbeResultAtom } from '../src/atoms/local-probe';
 import { setLodyPresenceStatesAtom } from '../src/atoms/presence';
 import { workspaceContentModeAtom } from '../src/atoms/workspace-content-mode';
 import {
@@ -494,6 +495,9 @@ describe('provider setup rows beside published configs', () => {
     env: {},
     prompt: '',
   });
+  const store = createStore();
+  store.set(localProbeResultAtom, { ok: true, machineId: machine.id });
+  const current = { ...machine, protocolCapabilities: { machineAgentConfig: 1 } };
   // A setup publishes its config under the setup's own id.
   const setup: ProviderSetupTask = {
     v: 1,
@@ -514,17 +518,19 @@ describe('provider setup rows beside published configs', () => {
       const render = (configs: AgentConfigMeta[], setups: ProviderSetupTask[]) =>
         act(async () =>
           root.render(
-            <Tooltip.Provider>
-              <MachineProvidersSection
-                machine={machine}
-                configs={configs}
-                setups={setups}
-                bare={view === 'card'}
-                variant={view === 'mobile-list' ? 'mobile-list' : 'default'}
-                onAddConfig={vi.fn()}
-                onEditConfig={vi.fn()}
-              />
-            </Tooltip.Provider>
+            <Provider store={store}>
+              <Tooltip.Provider>
+                <MachineProvidersSection
+                  machine={current}
+                  configs={configs}
+                  setups={setups}
+                  bare={view === 'card'}
+                  variant={view === 'mobile-list' ? 'mobile-list' : 'default'}
+                  onAddConfig={vi.fn()}
+                  onEditConfig={vi.fn()}
+                />
+              </Tooltip.Provider>
+            </Provider>
           )
         );
       const published = config('devin-setup', 'Devin');

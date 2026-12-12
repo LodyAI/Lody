@@ -119,9 +119,13 @@ export const MACHINE_AGENT_CONFIG_PROTOCOL_VERSION = 1;
 export const SESSION_DIRECTORY_LISTING_PROTOCOL_VERSION = 1;
 
 export const OPERATION_INBOX_PROTOCOL_VERSION = 2;
-// v1 serves identity providers (Nowledge Mem). v2 adds account providers
-// (EverMe): sign-in, install, connect/disconnect; v3 adds uninstall.
-export const MEMORY_PROVIDERS_PROTOCOL_VERSION = 3;
+/**
+ * v1 serves identity providers (Nowledge Mem). v2 adds account providers
+ * (EverMe): sign-in, install, connect/disconnect; v3 adds uninstall; v4 lets
+ * an explicit refresh ask a provider that caches its probe for a fresh read.
+ */
+export const MEMORY_PROVIDERS_PROTOCOL_VERSION = 4;
+const MEMORY_PROVIDER_UNINSTALL_PROTOCOL_VERSION = 3;
 const ACCOUNT_MEMORY_PROVIDERS_PROTOCOL_VERSION = 2;
 const MEMORY_IDENTITY_PROVIDERS_PROTOCOL_VERSION = 1;
 export const MCP_TOOL_DISCOVERY_PROTOCOL_VERSION = 1;
@@ -154,8 +158,7 @@ export const LOCAL_PROJECT_HISTORY_PROVIDER_PROTOCOL_VERSION = 1;
 
 /**
  * Encrypted `machine/acp-interaction`. v2: its secret keys and envelopes are
- * `rpc-secret` v2 (X-Wing) only. Clients require exactly this version, so a
- * v1 peer on either side refuses instead of falling back to P-256.
+ * `rpc-secret` (X-Wing). Clients require exactly this version.
  */
 export const E2EE_ACP_INTERACTION_PROTOCOL_VERSION = 2;
 export const ACP_AUTHENTICATION_INTERACTIONS_PROTOCOL_VERSION = 2;
@@ -288,6 +291,17 @@ export function machineSupportsAccountMemoryProviders(
 
 /** Whether the daemon can remove an installable provider's global package again. */
 export function machineSupportsMemoryProviderUninstall(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return machineSupportsProtocolCapability(
+    machine,
+    MACHINE_PROTOCOL_CAPABILITIES.memoryProviders,
+    MEMORY_PROVIDER_UNINSTALL_PROTOCOL_VERSION
+  );
+}
+
+/** Whether the daemon accepts `fresh` on a `list` request; older ones reject the field. */
+export function machineSupportsFreshMemoryRead(
   machine: MachineProtocolCapabilityCarrier | null | undefined
 ): boolean {
   return machineSupportsProtocolCapability(
@@ -429,9 +443,8 @@ export const CURRENT_MACHINE_PROTOCOL_CAPABILITIES: MachineProtocolCapabilities 
 };
 
 /**
- * Whether the daemon accepts `rpc-secret` v2. Released daemons drop requests they
- * cannot parse without replying, so a client may send v2 only after this returns
- * true, and never retries a business request under the other version.
+ * Whether the daemon takes part in `rpc-secret`. Released daemons drop requests they
+ * cannot parse without replying, so a client sends only after this returns true.
  */
 export function machineSupportsRpcSecretV2(
   machine: MachineProtocolCapabilityCarrier | null | undefined

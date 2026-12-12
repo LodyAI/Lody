@@ -105,6 +105,22 @@ export const toLegacyRequestPermission = (
     };
   }
 
+  const rawParamsMeta = isPlainRecord(params._meta) ? params._meta : undefined;
+  const description = typeof params.description === 'string' ? params.description.trim() : '';
+  const existingPermissionMeta = isPlainRecord(rawParamsMeta?.permission)
+    ? rawParamsMeta.permission
+    : undefined;
+  const mergedParamsMeta =
+    description.length > 0 && typeof existingPermissionMeta?.description !== 'string'
+      ? {
+          ...rawParamsMeta,
+          permission: {
+            ...existingPermissionMeta,
+            description,
+          },
+        }
+      : rawParamsMeta;
+
   return {
     sessionId: params.sessionId,
     toolCall,
@@ -114,7 +130,7 @@ export const toLegacyRequestPermission = (
       kind: opt.kind,
       ...(isPlainRecord(opt._meta) ? { _meta: opt._meta } : {}),
     })),
-    ...(isPlainRecord(params._meta) ? { _meta: params._meta } : {}),
+    ...(mergedParamsMeta ? { _meta: mergedParamsMeta } : {}),
   };
 };
 

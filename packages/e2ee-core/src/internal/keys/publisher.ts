@@ -143,6 +143,22 @@ const purpose = new TextEncoder().encode('lody-e2ee/local-epoch-candidate/v1\0')
 const HEADER = purpose.length + 32 * 6 + 4 * 3;
 const publication = isEpochPublication;
 /**
+ * The `RotationCandidateBody` binding prefix `purpose ‖ genesis ‖ deviceId`; the device
+ * slot is `deviceId(32)` (formats-v1 §10.1). Pinned by `test/device-local-binding-vector.json`.
+ *
+ * @internal
+ */
+export const rotationCandidateBindingPrefix = (
+  genesis: Bytes.GenesisHash,
+  deviceId: Bytes.DeviceId
+) => {
+  const out = new Uint8Array(purpose.length + 64);
+  out.set(purpose);
+  out.set(genesis.toBytes(), purpose.length);
+  out.set(deviceId.toBytes(), purpose.length + 32);
+  return out;
+};
+/**
  * Upper bound of one wait for candidate protection (for example a browser's IndexedDB
  * custody). It is separate from any remote deadline. On expiry the publication fails as
  * `native-failed`; the native call keeps the plaintext and wipes it only once it settles.
@@ -251,8 +267,6 @@ export class EpochPublisher extends Context.Service<
     Effect.gen(function* () {
       const anchor = (yield* WorkspaceScope).genesis;
       const identity = ownIdentity(yield* DeviceIdentity);
-      const signer = identity.signer;
-      const publicKey = signer.publicKey;
       const ledgerSigner = identity.ledgerSigner;
       const deviceId = Result.getOrThrow(Bytes.deviceId(ledgerSigner.deviceId));
       const ledger = yield* VerifiedLedger;
@@ -268,7 +282,7 @@ export class EpochPublisher extends Context.Service<
       const gate = yield* makeAdmissionGate(() => fail('closed'));
       const serial = yield* Semaphore.make(1);
       const org = keyId(anchor.toBytes()),
-        publisher = keyId(publicKey.toBytes());
+        publisher = keyId(deviceId.toBytes());
       const store = <A>(effect: Effect.Effect<A, LocalStoreError>) =>
         gate.guard.pipe(Effect.flatMap(() => effect.pipe(Effect.mapError(fromStore))));
       const submit = <A, E>(effect: Effect.Effect<A, E>) =>
@@ -283,7 +297,7 @@ export class EpochPublisher extends Context.Service<
       const manager = (view: LedgerView, target?: Target) => {
         const state = internalViewState(view);
         if (!state) return Effect.fail(fail('unauthorized'));
-        const device = Option.getOrUndefined(HashMap.get(state.devices, publisher)),
+        const device = activeDevice(state, publisher),
           member =
             device &&
             Option.getOrUndefined(HashMap.get(state.members, keyId(device.membershipId.toBytes())));
@@ -397,11 +411,10 @@ export class EpochPublisher extends Context.Service<
         const body = new Uint8Array(HEADER + row.record.length + 32),
           cursor = new DataView(body.buffer);
         let at = 0;
-        body.set(purpose, at);
-        at += purpose.length;
+        const binding = rotationCandidateBindingPrefix(anchor, deviceId);
+        body.set(binding, at);
+        at += binding.length;
         for (const bytes of [
-          anchor.toBytes(),
-          publicKey.toBytes(),
           row.parent,
           row.commitment,
           hashRecordBytes(row.record).toBytes(),
@@ -897,7 +910,7 @@ export class EpochPublisher extends Context.Service<
         const viewState = internalViewState(view);
         if (!viewState) return yield* fail('unauthorized');
         if (baseEpoch !== undefined) {
-          const device = Option.getOrUndefined(HashMap.get(viewState.devices, publisher));
+          const device = activeDevice(viewState, publisher);
           if (
             !device?.membershipId.equals(viewState.owner) ||
             !HashSet.has(viewState.capabilities, 2) ||

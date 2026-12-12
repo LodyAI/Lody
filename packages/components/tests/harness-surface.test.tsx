@@ -960,4 +960,91 @@ describe('harness permissions and plugins pages', () => {
     expect(configured).toBe(1);
     expect(opened).toBe(false);
   });
+
+  it('defaults PermissionsPanel sandbox to workspace-write + open and edits allowedDomains and approvalReviewer', async () => {
+    await initI18n('en');
+    machine.hostPatches.length = 0;
+    capabilities.current = {
+      status: 'ready',
+      models: [
+        {
+          id: 'anthropic/claude-haiku-4-5',
+          name: 'Claude Haiku 4.5',
+          providerId: 'anthropic',
+          modelId: 'claude-haiku-4-5',
+        },
+      ],
+    };
+    harness.select('machine-a');
+    harness.applyHostSettings(
+      {
+        approvalReviewer: { providerId: 'anthropic', modelId: 'claude-haiku-4-5' },
+      },
+      true
+    );
+
+    await act(async () => {
+      root.render(<PermissionsPanel />);
+    });
+
+    const text = container.textContent ?? '';
+    expect(text).toContain('Read & write');
+    expect(text).toContain('Open');
+    expect(text).toContain('Reviewer model');
+    expect(text).toContain('Claude Haiku 4.5');
+
+    const allowlistButton = Array.from(container.querySelectorAll('button')).find(
+      (button) => button.textContent?.trim() === 'Allowlist'
+    );
+    expect(allowlistButton).toBeDefined();
+    await act(async () => {
+      allowlistButton?.click();
+    });
+    expect(machine.hostPatches.at(-1)).toEqual({
+      network: { mode: 'allowlist', allowLocalBinding: true },
+    });
+
+    await act(async () => {
+      harness.applyHostSettings(
+        {
+          sandboxMode: 'workspace-write',
+          network: { mode: 'allowlist', allowedDomains: ['api.github.com'], allowLocalBinding: true },
+        },
+        true
+      );
+    });
+    expect(container.textContent).toContain('Allowed domains');
+    expect(container.textContent).toContain('api.github.com');
+
+    const openAddDomainButton = Array.from(container.querySelectorAll('button')).find((button) =>
+      button.textContent?.includes('Add domain')
+    );
+    expect(openAddDomainButton).toBeDefined();
+    await act(async () => {
+      openAddDomainButton?.click();
+    });
+
+    const domainInput = container.querySelector<HTMLInputElement>(
+      'input[placeholder="api.example.com"]'
+    );
+    expect(domainInput).not.toBeNull();
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')
+        ?.set;
+      setter?.call(domainInput, 'https://Registry.npmjs.org/packages');
+      domainInput?.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => {
+      domainInput?.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
+      );
+    });
+    expect(machine.hostPatches.at(-1)).toEqual({
+      network: {
+        mode: 'allowlist',
+        allowLocalBinding: true,
+        allowedDomains: ['api.github.com', 'registry.npmjs.org'],
+      },
+    });
+  });
 });

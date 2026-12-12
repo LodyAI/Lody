@@ -1,3 +1,5 @@
+import { isDomElement, isEditableFormControl } from '../dom/realm';
+
 /** Set while the person scrolls the element; native thumbs are transparent otherwise. */
 export const SCROLLBAR_SCROLLING_ATTRIBUTE = 'data-scrollbar-scrolling';
 /** Set while the pointer is over the element's own scrollbar gutter; the thumb widens. */
@@ -19,11 +21,7 @@ const SCROLL_KEYS = new Set([
 ]);
 
 const isTextEntry = (target: EventTarget | null): boolean =>
-  target instanceof HTMLElement &&
-  (target.isContentEditable ||
-    target instanceof HTMLTextAreaElement ||
-    target instanceof HTMLInputElement ||
-    target instanceof HTMLSelectElement);
+  isEditableFormControl(target, { includeNonTextInputs: true });
 
 /** Whether a pointer event lands on `element`'s own scrollbar rather than its content. */
 const isOverScrollbar = (element: Element, event: PointerEvent): boolean => {
@@ -72,7 +70,7 @@ export function installScrollbarPresence(doc: Document = document): () => void {
   const onScroll = (event: Event) => {
     if (!pressed && event.timeStamp > intentUntil) return;
     const target = event.target === doc ? doc.scrollingElement : event.target;
-    if (!(target instanceof Element)) return;
+    if (!isDomElement(target)) return;
     view.clearTimeout(pauses.get(target));
     target.setAttribute(SCROLLBAR_SCROLLING_ATTRIBUTE, '');
     pauses.set(
@@ -90,7 +88,7 @@ export function installScrollbarPresence(doc: Document = document): () => void {
   };
   const onPointerMove = (event: PointerEvent) => {
     const target = event.target;
-    setHovered(target instanceof Element && isOverScrollbar(target, event) ? target : null);
+    setHovered(isDomElement(target) && isOverScrollbar(target, event) ? target : null);
   };
   const onPointerDown = (event: PointerEvent) => {
     onPointerMove(event);
