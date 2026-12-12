@@ -6757,6 +6757,8 @@
   "e2ee.remoteMachine.reportedUnverified": "Indiqué par la machine, non vérifié. Servez-vous-en uniquement pour reconnaître votre propre machine.",
   "e2ee.remoteMachine.hostname": "Nom d’hôte",
   "e2ee.remoteMachine.operatingSystem": "Système d’exploitation",
+  "e2ee.remoteMachine.createdAgo": "Commande créée {{ago}}.",
+  "e2ee.remoteMachine.approveWarning": "N’approuvez qu’une machine que vous venez de configurer. Lody ne vous demande jamais d’envoyer cette commande à qui que ce soit.",
   "e2ee.remoteMachine.osProtection": "Les clés sont protégées par le trousseau de clés du système d’exploitation de la machine.",
   "e2ee.remoteMachine.machine": "{{id}} connecté",
   "e2ee.remoteMachine.error": "L’appairage n’a pas pu se terminer. Vérifiez la connexion et réessayez. L’approbation existante est conservée.",

@@ -512,6 +512,7 @@ describe('remote encrypted machine approval', () => {
         ...view(),
         command: 'lody machine pair --offer synthetic-command',
         payload: 'synthetic-command',
+        createdAt: Date.now(),
       }),
       inspectRemoteMachinePairing: async () => view(),
       approveRemoteMachinePairing: async (_workspace: string, session: string, shown: string) => {
@@ -607,6 +608,7 @@ describe('remote encrypted machine approval', () => {
         ...view(),
         command: 'lody machine pair --offer synthetic-command',
         payload: 'synthetic-command',
+        createdAt: Date.now() - 3 * 60_000 - 5_000,
       }),
       inspectRemoteMachinePairing: async () => view(),
       approveRemoteMachinePairing: async () => ({ admitted: true, ready: false }),
@@ -633,6 +635,11 @@ describe('remote encrypted machine approval', () => {
       expect(container.textContent).toContain(
         'e2ee.remoteMachine.location {"location":"Frankfurt, Hesse, Germany"}'
       );
+      // Elapsed time comes from this device's own command, never from the machine or relay.
+      expect(container.textContent).toContain(
+        'e2ee.remoteMachine.createdAgo {"ago":"3 minutes ago"}'
+      );
+      expect(container.textContent).toContain('e2ee.remoteMachine.approveWarning');
       const reported = container.querySelector('[data-testid="e2ee-remote-machine-reported"]');
       expect(reported?.textContent).toContain('e2ee.remoteMachine.reportedUnverified');
       expect(reported?.textContent).toContain('build-01');

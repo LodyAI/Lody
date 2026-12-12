@@ -6986,6 +6986,8 @@
   "e2ee.remoteMachine.reportedUnverified": "Reported by the machine, unverified. Use these only to recognize your own machine.",
   "e2ee.remoteMachine.hostname": "Hostname",
   "e2ee.remoteMachine.operatingSystem": "Operating system",
+  "e2ee.remoteMachine.createdAgo": "Command created {{ago}}.",
+  "e2ee.remoteMachine.approveWarning": "Approve only a machine you just set up. Lody never asks you to send this command to anyone.",
   "e2ee.remoteMachine.osProtection": "Keys are protected by the machine’s operating system key store.",
   "e2ee.remoteMachine.machine": "{{id}} connected",
   "e2ee.remoteMachine.error": "Pairing could not finish. Check the connection and retry. Existing approval is preserved.",

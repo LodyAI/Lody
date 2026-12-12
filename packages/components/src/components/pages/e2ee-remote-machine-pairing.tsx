@@ -19,6 +19,7 @@ import { Check, ChevronDown, Copy, Server } from 'lucide-react';
 import { usePoll } from '@/hooks/use-poll';
 import { copyTextToClipboard } from '@/lib/clipboard';
 import { buildDaemonInstallCommands } from '@/lib/daemon-installation';
+import { toIntlLocaleOrEn } from '@/lib/intl-locale';
 import { Dialog } from '@/ui/dialog';
 type Runtime = Pick<
   E2eeWorkspaceRuntime,
@@ -97,14 +98,26 @@ function formatApproximateLocation(location: Preview['location'], language: stri
   let country = location?.country ?? null;
   if (country && /^[A-Z]{2}$/.test(country)) {
     try {
-      country = new Intl.DisplayNames([language], { type: 'region' }).of(country) ?? country;
+      country =
+        new Intl.DisplayNames(toIntlLocaleOrEn(language), { type: 'region' }).of(country) ??
+        country;
     } catch {
-      // An unsupported language tag keeps the code itself.
+      // A runtime without region names keeps the code itself.
     }
   }
   return [location?.city, location?.region, country]
     .filter((part, index, parts): part is string => !!part && parts.indexOf(part) === index)
     .join(', ');
+}
+/** "3 minutes ago" in the interface language, for the time since this device made the command. */
+function formatElapsed(since: number, language: string) {
+  const seconds = Math.max(0, Math.floor((Date.now() - since) / 1_000));
+  const format = new Intl.RelativeTimeFormat(toIntlLocaleOrEn(language), { numeric: 'always' });
+  if (seconds < 60) return format.format(-seconds, 'second');
+  const minutes = Math.floor(seconds / 60);
+  return minutes < 60
+    ? format.format(-minutes, 'minute')
+    : format.format(-Math.floor(minutes / 60), 'hour');
 }
 function remotePairingFailureKey(cause: unknown) {
   const code = requestFailureCode(cause);
@@ -138,6 +151,7 @@ function useE2eeRemoteMachinePairing(workspaceId: string, runtime: Runtime, visi
     command: string;
     payload: string;
     expiresAt: number;
+    createdAt: number;
   } | null>(null);
   const [form, setForm] = useState<CommandForm>('unix');
   /** The installer installs Lody and pairs in one line; `command` is for an existing install. */
@@ -432,6 +446,18 @@ function E2eeRemoteMachinePairingBody({ controller }: { controller: PairingContr
                 </dd>
               </dl>
             </div>
+          )}
+          {preview.status === 'claimed' && (
+            <>
+              {session && Number.isFinite(session.createdAt) && (
+                <p {...stylex.props(styles.message)}>
+                  {t('e2ee.remoteMachine.createdAgo', {
+                    ago: formatElapsed(session.createdAt, i18n.language),
+                  })}
+                </p>
+              )}
+              <p role="note">{t('e2ee.remoteMachine.approveWarning')}</p>
+            </>
           )}
           {preview.status === 'claimed' && <p>{t('e2ee.remoteMachine.compare')}</p>}
           <p data-testid="e2ee-remote-machine-summary" {...stylex.props(styles.code)}>

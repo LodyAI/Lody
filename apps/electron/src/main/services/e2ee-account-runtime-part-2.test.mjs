@@ -1246,6 +1246,7 @@ void test('remote commands use workspace custody and never create an account con
     assert.equal(started.command, `lody machine pair --offer ${started.payload}`)
     const offer = JSON.parse(Buffer.from(started.payload, 'base64url').toString())
     assert.ok(offer.expiresAt >= before + 30 * 60_000 && offer.expiresAt <= after + 30 * 60_000)
+    assert.equal(started.createdAt, offer.expiresAt - 30 * 60_000)
     assert.equal(offer.approverDeviceId, expected.deviceId)
     assert.equal(offer.genesisHash, expected.creation.genesisHashHex)
     assert.match(offer.claimSecret, /^[0-9a-f]{64}$/)

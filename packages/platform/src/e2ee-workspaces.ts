@@ -345,11 +345,13 @@ export interface E2eeWorkspaceRuntime
     token?: string;
   }): Promise<{ userId: string; source: 'network' | 'offline' } | null>;
   /** `payload` is the encoded command for `lody machine pair --offer` or the installer's
-   * `--e2ee-offer`; it holds the in-memory claim secret, so it is shown, never stored. */
+   * `--e2ee-offer`; it holds the in-memory claim secret, so it is shown, never stored.
+   * `createdAt` comes from the command this device signed, never from the relay or machine. */
   beginRemoteMachinePairing?(workspaceId: string): Promise<
     import('@lody/shared/e2ee-remote-pairing').RemoteMachineStatusV2 & {
       command: string;
       payload: string;
+      createdAt: number;
     }
   >;
   inspectRemoteMachinePairing?(

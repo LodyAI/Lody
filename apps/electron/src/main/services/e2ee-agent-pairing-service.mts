@@ -5,6 +5,7 @@ import { LocalE2eeRecoveryFailureSchema } from '@lody/shared/e2ee-local-pairing'
 import {
   encodeRemoteMachineCommandPayload,
   normalizeHttpsOrigin,
+  REMOTE_MACHINE_OFFER_LIFETIME_MS,
   verifyRemoteMachineClaimMacV1
 } from '@lody/shared/e2ee-remote-pairing'
 import type { E2eeRefreshOptions } from '@lody/platform'
@@ -202,7 +203,8 @@ export function makeDesktopAgentPairing(ports: DesktopAgentPairingPorts) {
       return {
         ...status,
         payload: encoded,
-        command: `lody machine pair --offer ${encoded}`
+        command: `lody machine pair --offer ${encoded}`,
+        createdAt: state.offer.expiresAt - REMOTE_MACHINE_OFFER_LIFETIME_MS
       }
     })
   const inspectRemoteMachineEffect = (workspaceId: string, pairingSessionId: string, id: number) =>

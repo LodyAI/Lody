@@ -414,6 +414,7 @@ it('runs the portable command, fingerprint, admission and key delivery lifecycle
     expect(offer.claimSecret).toMatch(/^[0-9a-f]{64}$/);
     expect(offer.expiresAt).toBeGreaterThanOrEqual(before + 30 * 60_000);
     expect(offer.expiresAt).toBeLessThanOrEqual(after + 30 * 60_000);
+    expect(begin.createdAt).toBe(offer.expiresAt - 30 * 60_000);
     await f.claim();
     const preview = await run(workflow.inspect(begin.pairingSessionId));
     expect(preview.summary).toMatch(/^[0-9a-f]{8}( [0-9a-f]{8}){7}$/);
