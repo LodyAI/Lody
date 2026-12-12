@@ -65,7 +65,7 @@ function StoryWrapper({ config, machine, showActions, narrow, usage }: StoryProp
         config={config}
         machine={machine}
         onEdit={() => {}}
-        onRefresh={showActions ? async () => {} : undefined}
+        onRefresh={showActions ? async () => ({ success: true }) : undefined}
         onDelete={showActions ? async () => {} : undefined}
         usage={usage}
       />
@@ -424,7 +424,7 @@ function CrowdedListWrapper({ width = 760 }: { width?: number }) {
               config={config}
               machine={crowdedMachine}
               onEdit={() => {}}
-              onRefresh={async () => {}}
+              onRefresh={async () => ({ success: true })}
               onDelete={async () => {}}
               usage={usage}
             />
@@ -493,7 +493,7 @@ function RuntimeList({ width = 680 }: { width?: number }) {
               machine={{ ...crowdedMachine, protocolCapabilities: { managedRuntimeUpdates: 1 } }}
               variant={width < 400 ? 'list' : 'card'}
               onEdit={() => {}}
-              onRefresh={async () => {}}
+              onRefresh={async () => ({ success: true })}
               onDelete={async () => {}}
               {...actions}
             />
