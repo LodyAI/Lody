@@ -176,6 +176,33 @@ export type ProviderRowProps = BinaryActions & {
   className?: string;
 };
 
+function previousModelListTime(machine: MachineViewMeta | undefined, config: AgentConfigMeta) {
+  if (!machine || machine.id !== config.machineId) return;
+  const cached = getReadableAcpCapabilityCacheEntryForRuntimeOverrides(
+    machine.acpCapabilities?.[config.id],
+    config.runtimeOverrides
+  );
+  if (
+    !cached ||
+    cached.cliType !== config.cliType ||
+    cached.agentType !== config.agentType ||
+    !Number.isFinite(cached.fetchedAt) ||
+    cached.fetchedAt <= 0 ||
+    hasEmptyModelSelectOption(cached.configOptions)
+  )
+    return;
+  // Registry and custom providers expose their models through config options.
+  // Builtin picker defaults can also exist without a cached model list.
+  if (
+    cached.models.length ||
+    cached.configOptions?.some(
+      (option) =>
+        option.type === 'select' && option.category === 'model' && option.options.length > 0
+    )
+  )
+    return cached.fetchedAt;
+}
+
 /** One provider entry, as a line of its machine's provider card. Signing in
  *  again lives in the provider's detail dialog (`AgentConfigDialog`), not here:
  *  only some providers can sign in at all. */
@@ -330,7 +357,7 @@ export function ProviderRow({
       if (hasEmptyModelSelectOption(result.capability?.configOptions)) {
         throw new Error(
           t(
-            'settings.agent.provider.emptyModelCatalog',
+            'settings.agent.provider.refreshEmptyCatalog',
             'The provider returned no usable models. Try again.'
           )
         );
@@ -340,21 +367,13 @@ export function ProviderRow({
       );
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
-      const cached = getReadableAcpCapabilityCacheEntryForRuntimeOverrides(
-        machine?.acpCapabilities?.[config.id],
-        config.runtimeOverrides
-      );
+      const previousTime = previousModelListTime(machine, config);
       const previous =
-        machine?.id === config.machineId &&
-        cached?.cliType === cliType &&
-        cached.agentType === agentType &&
-        cached.fetchedAt > 0 &&
-        Number.isFinite(cached.fetchedAt) &&
-        selector.modelOptions.length > 0
-          ? t('settings.agent.provider.previousModelList', 'Previous model list fetched {{ago}}.', {
-              ago: formatLocalizedRelativeTime(cached.fetchedAt, t),
-            })
-          : null;
+        previousTime === undefined
+          ? null
+          : t('settings.agent.provider.previousModelList', 'Previous model list cached {{ago}}.', {
+              ago: formatLocalizedRelativeTime(previousTime, t),
+            });
       toast.error(
         t('settings.agent.provider.refreshFailed', 'Failed to refresh {{agent}}', {
           agent: config.name,

@@ -94,8 +94,11 @@ shared label, so equal model names do not hide different model IDs.
 The Provider menu requests the model list and each model's options. A sign-in
 request or an explicitly empty model selector is a failed refresh, even when
 the machine answered. A provider without a model selector can still succeed.
-When reporting a failure, show the age of the previous list only for a matching
-machine, configuration and runtime with readable model options.
+On failure, show when the previous list was cached for this machine, provider
+and runtime. Check the saved model choices directly, including registry and
+custom providers. An empty model selector overrides any legacy model array.
+The timestamp can predate a successful check that returned unchanged data.
+It describes the previous list even if the refresh replaced it with an empty one.
 
 ## Built-in runtime status
 

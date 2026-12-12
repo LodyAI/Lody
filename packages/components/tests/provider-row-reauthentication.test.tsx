@@ -214,30 +214,37 @@ describe('ProviderRow model option refresh', () => {
   }
 
   it.each([
-    ['sign-in', 'Sign in to this provider on the selected machine'],
-    ['empty', 'no usable models'],
-    ['timeout', 'Previous model list fetched 8m ago.'],
-    ['no cache', 'Refresh timed out, please try again'],
+    ['builtin', 'sign-in', 'select'],
+    ['builtin', 'empty', 'select'],
+    ['builtin', 'timeout', 'select'],
+    ['custom', 'timeout', 'select'],
+    ['registry', 'timeout', 'models'],
+    ['builtin', 'timeout', 'empty select'],
+    ['builtin', 'timeout', 'none'],
   ] as const)(
-    'explains the %s result instead of confirming a new model list',
-    async (failure, reason) => {
+    'explains a %s refresh failure (%s) and dates only a usable previous catalog (%s)',
+    async (cliType, failure, catalog) => {
       vi.setSystemTime(new Date('2026-09-01T16:00:00Z'));
-      const config = makeConfig({ cliType: 'builtin', agentType: 'codex' });
+      const agentType = cliType === 'builtin' ? 'codex' : 'example';
+      const config = makeConfig({ cliType, agentType });
       const cached: AcpCapabilityCacheEntry = {
-        cliType: 'builtin',
-        agentType: 'codex',
+        cliType,
+        agentType,
         modes: [],
-        models: [],
-        configOptions: [
-          {
-            id: 'model',
-            name: 'Model',
-            type: 'select',
-            category: 'model',
-            currentValue: 'prior',
-            options: [{ value: 'prior', name: 'Prior' }],
-          },
-        ],
+        models: catalog === 'select' ? [] : [{ modelId: 'prior', name: 'Prior' }],
+        configOptions:
+          catalog === 'models'
+            ? undefined
+            : [
+                {
+                  id: 'model',
+                  name: 'Model',
+                  type: 'select',
+                  category: 'model',
+                  currentValue: 'prior',
+                  options: catalog === 'empty select' ? [] : [{ value: 'prior', name: 'Prior' }],
+                },
+              ],
         fetchedAt: Date.now() - 8 * 60_000,
       };
       await act(async () => {
@@ -246,14 +253,13 @@ describe('ProviderRow model option refresh', () => {
             <ProviderRow
               config={config}
               machine={
-                failure === 'no cache'
+                catalog === 'none'
                   ? machine
                   : { ...machine, acpCapabilities: { [config.id]: cached } }
               }
               onEdit={vi.fn()}
               onRefresh={async () => {
-                if (failure === 'timeout' || failure === 'no cache')
-                  throw new Error('Refresh timed out, please try again');
+                if (failure === 'timeout') throw new Error('Refresh timed out, please try again');
                 if (failure === 'sign-in') return { success: false, authRequired: true };
                 return {
                   success: true,
@@ -272,13 +278,21 @@ describe('ProviderRow model option refresh', () => {
         );
       });
       await refreshModels();
-      expect(document.body.textContent).not.toContain('Refreshed codex');
-      expect(document.body.textContent).toContain('Failed to refresh codex');
-      expect(document.body.textContent).toContain(reason);
-      if (failure === 'timeout')
-        expect(document.body.textContent).toContain('Refresh timed out, please try again');
-      if (failure === 'no cache')
-        expect(document.body.textContent).not.toContain('Previous model list');
+      const message = document.body.textContent;
+      expect(message).not.toContain(`Refreshed ${agentType}`);
+      expect(message).toContain(`Failed to refresh ${agentType}`);
+      expect(message).toContain(
+        {
+          'sign-in': 'Sign in to this provider on the selected machine',
+          empty: 'no usable models',
+          timeout: 'Refresh timed out, please try again',
+        }[failure]
+      );
+      if (catalog === 'none' || catalog === 'empty select') {
+        expect(message).not.toContain('Previous model list');
+      } else {
+        expect(message).toContain('Previous model list cached 8m ago.');
+      }
     }
   );
 
