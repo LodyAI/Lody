@@ -77,6 +77,8 @@ Ces exemples décrivent des workflows que vous pouvez demander, et non des pipel
 - Lody préserve le lien avec la conversation demandeuse, afin que l'agent puisse poursuivre une fois le travail délégué terminé.
 - Les conversations temporaires peuvent être archivées depuis la liste des sessions une fois leur travail terminé.
 
+Par défaut, `lody_session_chat` met les messages en file d’attente. `deliveryMode: "steer"` demande à l’Agent de changer de cap, avec une mise en file possible. Si vous avez l’autorisation d’arrêter une tâche dans une autre session qui vous appartient, indiquez `deliveryMode: "interrupt"` sur un message ou un élément d’un lot. Lody place d’abord le message dans la file, dans l’ordre d’arrivée, puis demande l’arrêt du seul tour observé. Avec `interrupt_requested`, le tour peut encore être en train de se terminer. `queued` confirme uniquement la mise en file.
+
 ## Limites
 
 Le contrôle de session est volontairement encadré : un agent ne peut inspecter que les données de conversation gérées par Lody et ne peut pas l'utiliser comme un planificateur d'arrière-plan sans limite. Une tâche déléguée peut se terminer après l'échéance demandée ; sa sortie reste dans cette conversation même lorsque le demandeur a déjà reçu un résultat de dépassement de délai.

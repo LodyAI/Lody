@@ -20,6 +20,8 @@ Sur mobile, ouvrez le projet, passez à **Paramètres**, puis choisissez **Skill
 La liste est regroupée par chemin source et affiche les métadonnées disponibles telles que le nom, la description, la version,
 l'auteur, la portée et l'état du lien symbolique. Ouvrez un Skill pour lire le contenu mis en forme de son `SKILL.md`.
 
+Vous pouvez ajouter `display_name: Revue de code` au même niveau que `name: code-review` dans l’en-tête de `SKILL.md`. Si la machine prend en charge les noms d’affichage, la liste indique « Revue de code ». La mention reste `$code-review`.
+
 ## Skills de projet et Skills globaux
 
 - Les **Skills de projet** proviennent des répertoires de Skills reconnus dans un projet local ou sur la branche
@@ -34,7 +36,7 @@ peut également proposer les Skills globaux compatibles provenant de la machine 
 
 1. Sélectionnez un projet et une configuration d'agent pour la conversation.
 2. Saisissez `$` dans le composeur.
-3. Continuez à saisir pour filtrer par nom de Skill.
+3. Saisissez une partie du nom du Skill ou de son nom d’affichage pour filtrer la liste.
 4. Utilisez les touches fléchées et appuyez sur `Enter`, ou cliquez sur le Skill.
 
 Le composeur conserve un jeton `$skill-name` lisible. Lors de l'envoi du message, Lody développe la

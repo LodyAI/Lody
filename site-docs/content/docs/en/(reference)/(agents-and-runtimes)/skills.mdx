@@ -20,6 +20,8 @@ On mobile, open the project, switch to **Settings**, and choose **Project skills
 The list is grouped by source path and shows available metadata such as name, description, version,
 author, scope, and symlink status. Open a Skill to read the rendered body of its `SKILL.md`.
 
+Authors can add `display_name: Code review` next to `name: code-review` at the top level of the `SKILL.md` frontmatter. On machines that support display names, the list shows “Code review”. To mention the skill, keep using `$code-review`.
+
 ## Project and global Skills
 
 - **Project Skills** come from recognized Skill directories inside a local project or the default
@@ -34,7 +36,7 @@ can also offer compatible global Skills from the machine selected for that sessi
 
 1. Select a project and Agent Config for the conversation.
 2. Type `$` in the composer.
-3. Continue typing to filter by Skill name.
+3. Type part of the Skill name or display name to filter the list.
 4. Use the arrow keys and press `Enter`, or click the Skill.
 
 The composer keeps a readable `$skill-name` token. When the message is sent, Lody expands the
