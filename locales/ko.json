@@ -3594,7 +3594,7 @@
   "sessions.systemNotices.agentWarning.stopRequestFailed": "중지 요청 실패",
   "sessions.systemNotices.agentWarning.stopRequestFailedGuidance": "에이전트가 중지 요청을 처리하지 못했습니다. Lody가 작업 종료를 계속 시도합니다.",
   "sessions.systemNotices.agentWarning.stopTimedOut": "중지하는 데 시간이 너무 오래 걸립니다",
-  "sessions.systemNotices.agentWarning.stopTimedOutGuidance": "작업이 아직 중지되지 않았습니다. Lody가 강제 종료를 시도하고 있습니다.",
+  "sessions.systemNotices.agentWarning.stopTimedOutGuidance": "중지 요청이 시간 초과되면 Lody가 작업 강제 종료를 시도합니다. 세션을 재개한 뒤에도 계속 멈춘다면 이미 실행된 작업을 확인하고 새 세션에서 계속하세요.",
   "sessions.systemNotices.agentWarning.stopTerminationFailed": "작업을 중지할 수 없습니다",
   "sessions.systemNotices.agentWarning.stopTerminationFailedGuidance": "작업이 아직 실행 중일 수 있습니다. 이 머신에서 Lody의 백그라운드 서비스를 다시 시작해 보세요.",
   "sessions.systemNotices.agentWarning.nativeWorkInterrupted": "백그라운드 작업이 중단되었습니다",

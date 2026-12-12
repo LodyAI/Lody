@@ -3594,7 +3594,7 @@
   "sessions.systemNotices.agentWarning.stopRequestFailed": "停止リクエストに失敗しました",
   "sessions.systemNotices.agentWarning.stopRequestFailedGuidance": "エージェントが停止リクエストを処理できませんでした。Lody はタスクの終了を引き続き試行します。",
   "sessions.systemNotices.agentWarning.stopTimedOut": "停止に時間がかかりすぎています",
-  "sessions.systemNotices.agentWarning.stopTimedOutGuidance": "タスクがまだ停止していません。Lody が強制終了を試みています。",
+  "sessions.systemNotices.agentWarning.stopTimedOutGuidance": "停止がタイムアウトすると、Lody はタスクの強制終了を試みます。再開後も繰り返し止まる場合は、実行済みの操作を確認してから新しいセッションで続けてください。",
   "sessions.systemNotices.agentWarning.stopTerminationFailed": "タスクを停止できませんでした",
   "sessions.systemNotices.agentWarning.stopTerminationFailedGuidance": "タスクがまだ実行中の可能性があります。このマシン上の Lody バックグラウンドサービスの再起動をお試しください。",
   "sessions.systemNotices.agentWarning.nativeWorkInterrupted": "バックグラウンド処理が中断されました",

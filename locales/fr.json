@@ -3594,7 +3594,7 @@
   "sessions.systemNotices.agentWarning.stopRequestFailed": "Échec de la demande d’arrêt",
   "sessions.systemNotices.agentWarning.stopRequestFailedGuidance": "L’agent n’a pas pu traiter la demande d’arrêt. Lody va continuer d’essayer de terminer la tâche.",
   "sessions.systemNotices.agentWarning.stopTimedOut": "L’arrêt a pris trop de temps",
-  "sessions.systemNotices.agentWarning.stopTimedOutGuidance": "La tâche ne s’est pas encore arrêtée. Lody tente de forcer son arrêt.",
+  "sessions.systemNotices.agentWarning.stopTimedOutGuidance": "Si le délai d’arrêt est dépassé, Lody tente de forcer l’arrêt de la tâche. Si la session se bloque de nouveau à la reprise, vérifiez les actions déjà effectuées et poursuivez dans une nouvelle session.",
   "sessions.systemNotices.agentWarning.stopTerminationFailed": "Impossible d’arrêter la tâche",
   "sessions.systemNotices.agentWarning.stopTerminationFailedGuidance": "La tâche est peut-être toujours en cours d’exécution. Essayez de redémarrer le service d’arrière-plan de Lody sur cette machine.",
   "sessions.systemNotices.agentWarning.nativeWorkInterrupted": "Le travail en arrière-plan a été interrompu",

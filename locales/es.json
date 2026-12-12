@@ -3594,7 +3594,7 @@
   "sessions.systemNotices.agentWarning.stopRequestFailed": "Falló la solicitud de detención",
   "sessions.systemNotices.agentWarning.stopRequestFailedGuidance": "El agente no pudo procesar la solicitud de detención. Lody seguirá intentando finalizar la tarea.",
   "sessions.systemNotices.agentWarning.stopTimedOut": "La detención tardó demasiado",
-  "sessions.systemNotices.agentWarning.stopTimedOutGuidance": "La tarea aún no se ha detenido. Lody está intentando forzar su finalización.",
+  "sessions.systemNotices.agentWarning.stopTimedOutGuidance": "Si se agota el tiempo de espera, Lody intenta forzar la detención de la tarea. Si la sesión vuelve a bloquearse al reanudarla, comprueba qué se ejecutó y continúa en una sesión nueva.",
   "sessions.systemNotices.agentWarning.stopTerminationFailed": "No se pudo detener la tarea",
   "sessions.systemNotices.agentWarning.stopTerminationFailedGuidance": "Es posible que la tarea siga ejecutándose. Prueba reiniciar el servicio en segundo plano de Lody en esta máquina.",
   "sessions.systemNotices.agentWarning.nativeWorkInterrupted": "Se interrumpió el trabajo en segundo plano",

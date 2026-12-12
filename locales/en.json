@@ -3717,7 +3717,7 @@
   "sessions.systemNotices.agentWarning.stopRequestFailed": "Stop request failed",
   "sessions.systemNotices.agentWarning.stopRequestFailedGuidance": "The agent could not process the Stop request. Lody will keep trying to end the task.",
   "sessions.systemNotices.agentWarning.stopTimedOut": "Stopping took too long",
-  "sessions.systemNotices.agentWarning.stopTimedOutGuidance": "The task has not stopped yet. Lody is trying to force it to end.",
+  "sessions.systemNotices.agentWarning.stopTimedOutGuidance": "When Stop times out, Lody tries to force the task to end. If the session keeps getting stuck after you resume it, check what already ran and continue in a new session.",
   "sessions.systemNotices.agentWarning.stopTerminationFailed": "Could not stop the task",
   "sessions.systemNotices.agentWarning.stopTerminationFailedGuidance": "The task may still be running. Try restarting Lody’s background service on this machine.",
   "sessions.systemNotices.agentWarning.nativeWorkInterrupted": "Background work was interrupted",
