@@ -1,41 +1,24 @@
 import { useMemo, useSyncExternalStore } from 'react';
 import { useAtomValue } from 'jotai';
-import type { TFunction } from 'i18next';
+import { useTranslation } from 'react-i18next';
 import {
   machineSupportsProtocolCapability,
   MACHINE_PROTOCOL_CAPABILITIES,
   type MachineAcpBinaryProgressMessage,
-  type MachineAcpBinaryStatusResponse,
-  type MachineId,
   type MachineViewMeta,
 } from '@lody/shared';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { useMachineAcpBinaryProgress } from '@/hooks/use-machine-acp-binary-progress';
+import type {
+  BinaryStatus,
+  MachineAcpBinaryActionArgs,
+  MachineAcpBinaryStatusArgs,
+} from '@/hooks/use-machine-acp-binary-actions';
 
-type BinaryStatus = Pick<
-  MachineAcpBinaryStatusResponse,
-  'status' | 'version' | 'runtimeUpdate' | 'current' | 'required' | 'command'
->;
-export type BinaryActionArgs = { machineId: MachineId; agentType: string };
 export type BinaryActions = {
-  onCheckBinaryStatus?: (
-    args: BinaryActionArgs & { includeRuntimeUpdate?: true }
-  ) => Promise<BinaryStatus>;
-  onInstallBinary?: (args: BinaryActionArgs) => Promise<void>;
+  onCheckBinaryStatus?: (args: MachineAcpBinaryStatusArgs) => Promise<BinaryStatus>;
+  onInstallBinary?: (args: MachineAcpBinaryActionArgs) => Promise<void>;
 };
-
-export function binaryDownloadLabel(
-  t: TFunction,
-  failed: boolean,
-  installedVersion?: string,
-  version?: string
-) {
-  if (failed) return t('settings.agent.dialog.binaryRetryDownload', 'Retry download');
-  if (!version) return t('settings.agent.dialog.binaryDownload', 'Download agent');
-  return installedVersion
-    ? t('settings.agent.dialog.runtimeUpdate', 'Update to {{version}}', { version })
-    : t('settings.agent.dialog.runtimeDownload', 'Download {{version}}', { version });
-}
 
 function isInstallPhase(phase: string | undefined) {
   return (
@@ -48,9 +31,7 @@ function isInstallPhase(phase: string | undefined) {
 
 type Snapshot = {
   result?: BinaryStatus;
-  checkFailed?: boolean;
-  installing?: boolean;
-  rechecking?: boolean;
+  phase?: 'installing' | 'rechecking' | 'check-failed';
   installError?: string;
 };
 
@@ -58,7 +39,7 @@ const observations = new WeakMap<object, Map<string, ReturnType<typeof observeBi
 
 /** One status read and timer per workspace runtime, machine and harness, across rows and editors. */
 function observeBinary(
-  args: BinaryActionArgs & { includeRuntimeUpdate?: true },
+  args: MachineAcpBinaryStatusArgs,
   check: NonNullable<BinaryActions['onCheckBinaryStatus']>
 ) {
   const listeners = new Set<() => void>();
@@ -70,7 +51,7 @@ function observeBinary(
     for (const notify of listeners) notify();
   }
   async function read() {
-    if (!listeners.size || reading || snapshot.installing || document.hidden) return;
+    if (!listeners.size || reading || snapshot.phase === 'installing' || document.hidden) return;
     clearTimeout(timer);
     reading = true;
     const before = snapshot;
@@ -82,10 +63,10 @@ function observeBinary(
         timer = setTimeout(read, isInstallPhase(result.runtimeUpdate.phase) ? 1500 : 10000);
       }
     } catch {
-      if (snapshot === before) publish({ ...before, rechecking: false, checkFailed: true });
+      if (snapshot === before) publish({ ...before, phase: 'check-failed' });
     } finally {
       reading = false;
-      if (snapshot.rechecking) void read();
+      if (snapshot.phase === 'rechecking') void read();
     }
   }
   function visibilityChanged() {
@@ -93,9 +74,9 @@ function observeBinary(
     else void read();
   }
   async function download(install: NonNullable<BinaryActions['onInstallBinary']>) {
-    if (!listeners.size || snapshot.installing || snapshot.rechecking) return;
+    if (!listeners.size || snapshot.phase) return;
     clearTimeout(timer);
-    publish({ result: snapshot.result, installing: true });
+    publish({ result: snapshot.result, phase: 'installing' });
     let installError: string | undefined;
     try {
       await install({ machineId: args.machineId, agentType: args.agentType });
@@ -103,7 +84,7 @@ function observeBinary(
       installError = error instanceof Error ? error.message : String(error);
     }
     // Even a timed-out RPC can leave a download running on the target machine.
-    publish({ result: snapshot.result, rechecking: true, installError });
+    publish({ result: snapshot.result, phase: 'rechecking', installError });
     void read();
   }
   return {
@@ -144,6 +125,7 @@ export function useAgentBinaryStatus({
   enabled: boolean;
   managed: boolean;
 }) {
+  const { t } = useTranslation();
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const machineId = machine?.id;
   const includeRuntimeUpdate =
@@ -185,16 +167,19 @@ export function useAgentBinaryStatus({
     target ? (machineId ?? null) : null,
     target ? agentType : null
   );
-  const result = snapshot?.result;
+  const { result, phase, installError } = snapshot ?? {};
+  const checkFailed = phase === 'check-failed';
   const update = result?.runtimeUpdate;
   const state = includeRuntimeUpdate ? result : (live ?? result);
+  const status = !target ? 'unknown' : (state?.status ?? (checkFailed ? 'error' : 'checking'));
+  const installedVersion = managed && status === 'installed' ? state?.version : undefined;
   const targetVersion =
     update?.targetVersion ??
     (state?.status === 'not-installed' || isInstallPhase(state?.status)
       ? state?.version
       : undefined);
   let progress: Pick<MachineAcpBinaryProgressMessage, 'status' | 'percent'> | undefined;
-  if (snapshot?.rechecking) {
+  if (phase === 'rechecking') {
     progress = { status: 'checking' };
   } else if (
     live &&
@@ -202,26 +187,48 @@ export function useAgentBinaryStatus({
     (!includeRuntimeUpdate || (targetVersion && live.version === targetVersion))
   ) {
     progress = live;
-  } else if (snapshot?.installing) {
+  } else if (phase === 'installing') {
     progress = { status: 'downloading' };
   } else if (update && isInstallPhase(update.phase)) {
     progress = { status: update.phase, percent: update.percent };
   }
 
+  const canDownload =
+    !checkFailed &&
+    !progress &&
+    (status === 'not-installed' || status === 'error' || (status === 'installed' && !!update));
+  const failed =
+    canDownload && (status === 'error' || update?.phase === 'failed' || installError !== undefined);
+
+  // Both surfaces offer a status retry after an inconclusive read. Only a
+  // confirmed missing runtime or pending update should start a download.
+  let action: { label: string; onClick: () => void } | undefined;
+  if (checkFailed) {
+    action = { label: t('common.retry', 'Retry'), onClick: () => void target?.current()?.read() };
+  } else if (target && onInstallBinary && canDownload) {
+    let label: string;
+    if (failed) label = t('settings.agent.dialog.binaryRetryDownload', 'Retry download');
+    else if (!managed || !targetVersion)
+      label = t('settings.agent.dialog.binaryDownload', 'Download agent');
+    else if (installedVersion)
+      label = t('settings.agent.dialog.runtimeUpdate', 'Update to {{version}}', {
+        version: targetVersion,
+      });
+    else
+      label = t('settings.agent.dialog.runtimeDownload', 'Download {{version}}', {
+        version: targetVersion,
+      });
+    action = { label, onClick: () => void target.current()?.download(onInstallBinary) };
+  }
   return {
     state,
-    status: !target
-      ? ('unknown' as const)
-      : (state?.status ?? (snapshot?.checkFailed ? ('error' as const) : ('checking' as const))),
+    status,
+    installedVersion,
     progress,
     targetVersion,
-    checkFailed: snapshot?.checkFailed,
-    retryCheck: () => void target?.current()?.read(),
-    failed:
-      update?.phase === 'failed' ||
-      (snapshot?.installError !== undefined && (result?.status === 'not-installed' || !!update)),
-    installError: snapshot?.installError,
-    download:
-      target && onInstallBinary ? () => target.current()?.download(onInstallBinary) : undefined,
-  };
+    checkFailed,
+    failed,
+    installError,
+    action,
+  } as const;
 }

@@ -17,7 +17,6 @@ import {
   type BuiltinAgentType,
   type MachineAcpBinaryProgressMessage,
   type MachineViewMeta,
-  parseRateLimitEntryKey,
 } from '@lody/shared';
 import { toast } from '@/lib/toast';
 import { Button } from '@lody/ui/button';
@@ -36,11 +35,7 @@ import { formatLocalizedRelativeTime } from '@/lib/format-relative-time';
 import { Menu } from '@lody/ui/menu';
 import { ProviderUsageSummary } from './provider-usage-summary';
 import { ProviderProgressButton } from './provider-progress-button';
-import {
-  binaryDownloadLabel,
-  useAgentBinaryStatus,
-  type BinaryActions,
-} from './use-agent-binary-status';
+import { useAgentBinaryStatus, type BinaryActions } from './use-agent-binary-status';
 import {
   canShowSubscriptionRateLimits,
   getAgentRateLimitEntries,
@@ -208,29 +203,9 @@ export function ProviderRow({
       ? (selector.modelOptions.find((option) => option.value === selector.defaultModelId)?.label ??
         null)
       : null;
-  useProviderQuotaRefresh(
-    machine?.id,
-    config.id,
-    machine?.acpCapabilities?.[config.id]?.rateLimits?.query === true &&
-      canShowSubscriptionRateLimits({
-        cliType,
-        agentType,
-        config,
-        capability: machine?.acpCapabilities?.[config.id]?.rateLimits,
-      })
-  );
-  const showRateLimits =
-    canShowSubscriptionRateLimits({
-      cliType,
-      agentType,
-      config,
-      capability: machine?.acpCapabilities?.[config.id]?.rateLimits,
-    }) &&
-    !!machine?.raceLimits &&
-    Object.keys(machine.raceLimits).some((key) => {
-      const parsed = parseRateLimitEntryKey(key);
-      return parsed.cliType === agentType && parsed.agentConfigId === config.id;
-    });
+  const capability = machine?.acpCapabilities?.[config.id]?.rateLimits;
+  const showRateLimits = canShowSubscriptionRateLimits({ cliType, agentType, config, capability });
+  useProviderQuotaRefresh(machine?.id, config.id, showRateLimits && capability?.query === true);
 
   // Reported subscription windows for this exact provider configuration.
   const rateLimitWindows = useMemo(() => {
@@ -290,14 +265,13 @@ export function ProviderRow({
     onCheckBinaryStatus,
     onInstallBinary,
   });
-  const installed = binary.status === 'installed' ? binary.state?.version : undefined;
+  const { installedVersion, targetVersion, progress, failed, checkFailed, action } = binary;
   const versionId = useId();
   const versionLabel =
-    installed && managed
-      ? [config.name === managed.displayName ? null : managed.displayName, installed]
-          .filter(Boolean)
-          .join(' ')
-      : undefined;
+    installedVersion && managed && config.name !== managed.displayName
+      ? `${managed.displayName} ${installedVersion}`
+      : installedVersion;
+  const ActionIcon = failed ? RefreshCw : Download;
   const binaryProgress = useMachineAcpBinaryProgress(
     runtime,
     refreshing && !managed ? (machine?.id ?? null) : null,
@@ -421,17 +395,38 @@ export function ProviderRow({
             ) : null}
           </div>
         </button>
-        {managed && (
-          <ProviderRuntimeAction
-            binary={binary}
-            installed={installed}
+        {managed && (action || progress) && (
+          <div
             {...stylex.props(
               styles.runtime,
               inset,
               !compact && styles.runtimeList,
               hasUsageSummary ? styles.runtimeBelowWithUsage : styles.runtimeBelow
             )}
-          />
+          >
+            {checkFailed ? (
+              <span {...stylex.props(styles.failure)}>
+                {t('agents.acpBinary.statusError', 'Could not check the agent download')}
+              </span>
+            ) : progress ? (
+              <span role="status" {...stylex.props(styles.transfer)}>
+                <Spinner size="small" />
+                {[targetVersion, formatBinaryProgressText(t, progress)].filter(Boolean).join(' · ')}
+              </span>
+            ) : failed ? (
+              <span {...stylex.props(styles.failure)}>
+                {[targetVersion, t('settings.agent.provider.binaryFailed', 'Download failed')]
+                  .filter(Boolean)
+                  .join(' · ')}
+              </span>
+            ) : null}
+            {action && (
+              <ProviderProgressButton
+                {...action}
+                icon={checkFailed ? undefined : <ActionIcon {...stylex.props(catalog.icon)} />}
+              />
+            )}
+          </div>
         )}
         {hasUsageSummary ? (
           <div {...stylex.props(styles.usage, !compact && styles.usageList)}>
@@ -527,65 +522,6 @@ export function ProviderRow({
           </AlertDialog.Footer>
         </AlertDialog.Content>
       </AlertDialog.Root>
-    </div>
-  );
-}
-
-function ProviderRuntimeAction({
-  binary,
-  installed,
-  className,
-}: {
-  binary: ReturnType<typeof useAgentBinaryStatus>;
-  installed?: string;
-  className?: string;
-}) {
-  const { t } = useTranslation();
-  const { checkFailed, download, failed, progress, targetVersion } = binary;
-  if (
-    !checkFailed &&
-    !progress &&
-    !(download && (targetVersion || binary.status === 'not-installed'))
-  )
-    return null;
-  return (
-    <div className={className}>
-      {checkFailed ? (
-        <>
-          <span {...stylex.props(styles.failure)}>
-            {t('agents.acpBinary.statusError', 'Could not check the agent download')}
-          </span>
-          <Button type="button" variant="secondary" size="small" onClick={binary.retryCheck}>
-            {t('common.retry', 'Retry')}
-          </Button>
-        </>
-      ) : progress ? (
-        <span role="status" {...stylex.props(styles.transfer)}>
-          <Spinner size="small" />
-          {[targetVersion, formatBinaryProgressText(t, progress)].filter(Boolean).join(' · ')}
-        </span>
-      ) : (
-        <>
-          {failed && (
-            <span {...stylex.props(styles.failure)}>
-              {[targetVersion, t('settings.agent.provider.binaryFailed', 'Download failed')]
-                .filter(Boolean)
-                .join(' · ')}
-            </span>
-          )}
-          <ProviderProgressButton
-            label={binaryDownloadLabel(t, failed, installed, targetVersion)}
-            icon={
-              failed ? (
-                <RefreshCw {...stylex.props(catalog.icon)} />
-              ) : (
-                <Download {...stylex.props(catalog.icon)} />
-              )
-            }
-            onClick={() => void download?.()}
-          />
-        </>
-      )}
     </div>
   );
 }

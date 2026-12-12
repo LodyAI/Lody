@@ -518,6 +518,7 @@ describe('provider setup rows beside published configs', () => {
     const workspaceId = 'ws-runtime' as WorkspaceId;
     const transfer = Promise.withResolvers<void>();
     const requests: string[] = [];
+    let reachable = false;
     let installed = false;
     scoped.set(localProbeResultAtom, { ok: true, machineId: machine.id });
     scoped.set(currentWorkspaceIdAtom, workspaceId);
@@ -537,12 +538,15 @@ describe('provider setup rows beside published configs', () => {
           expect(request.includeRuntimeUpdate).toBe(true);
         requests.push(request.type);
       },
-      waitForMachineAcpBinaryStatusResponse: async () => ({
-        success: true,
-        status: 'installed',
-        version: installed ? '1.2.0' : '1.1.0',
-        runtimeUpdate: installed ? undefined : { phase: 'available', targetVersion: '1.2.0' },
-      }),
+      waitForMachineAcpBinaryStatusResponse: async () =>
+        reachable
+          ? {
+              success: true,
+              status: 'installed',
+              version: installed ? '1.2.0' : '1.1.0',
+              runtimeUpdate: installed ? undefined : { phase: 'available', targetVersion: '1.2.0' },
+            }
+          : null,
       waitForMachineAcpBinaryInstallResponse: async () => {
         await transfer.promise;
         installed = true;
@@ -581,6 +585,13 @@ describe('provider setup rows beside published configs', () => {
     const row = (id: string) =>
       container.querySelector<HTMLElement>(`[data-agent-config-id="${id}"]`)!;
     expect(requests).toEqual(['machine/acp-binary-status']);
+    for (const id of ['a', 'b']) expect(row(id).textContent).toContain('Could not check');
+    const retry = [...row('b').querySelectorAll('button')].find(
+      (button) => button.textContent === 'Retry'
+    );
+    if (!retry) throw new Error('Expected a status retry in the list');
+    reachable = true;
+    await click(retry);
     for (const id of ['a', 'b']) expect(row(id).textContent).toContain('Devin 1.1.0');
     for (const id of ['override', 'review']) expect(row(id).textContent).not.toContain('1.1.0');
     const update = [...row('a').querySelectorAll('button')].find((button) =>
@@ -596,6 +607,7 @@ describe('provider setup rows beside published configs', () => {
       expect(row(id).textContent).not.toContain('Downloading');
     }
     expect(requests).toEqual([
+      'machine/acp-binary-status',
       'machine/acp-binary-status',
       'machine/acp-binary-install',
       'machine/acp-binary-status',
