@@ -19,6 +19,7 @@ import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { Box, Copy, Download, FileText, MousePointerClick, X } from 'lucide-react';
 import i18next from 'i18next';
 import { useTranslation } from 'react-i18next';
+import { costLabelKey, noCostEstimate, UsageCostLabel } from './usage-cost-label';
 import { toast } from '@/lib/toast';
 import { Avatar } from '@lody/ui/avatar';
 import { CachedAvatarImage } from '@/components/cached-avatar-img';
@@ -2357,7 +2358,7 @@ function UsageDayDetailPanel({
             <p {...stylex.props(styles.detailCost)}>
               {day
                 ? [
-                    formatCost(day.totals.costUSD, locale),
+                    noCostEstimate(day.totals) ? null : formatCost(day.totals.costUSD, locale),
                     day.totals.webSearchRequests > 0
                       ? t('workspace.usage.skyline.webSearches', {
                           count: day.totals.webSearchRequests,
@@ -2367,6 +2368,12 @@ function UsageDayDetailPanel({
                     .filter(Boolean)
                     .join(' · ')
                 : ''}
+              {day?.totals.unpricedModels?.length ? (
+                <>
+                  {' '}
+                  <UsageCostLabel totals={day.totals} />
+                </>
+              ) : null}
             </p>
 
             {hasUsage ? (
@@ -2806,6 +2813,9 @@ export function UsageCalendarVisualization({
   // metric toggle.
   const tokenModel = useMemo(() => createUsageCalendarModel(calendar, 'tokens'), [calendar]);
   const costModel = useMemo(() => createUsageCalendarModel(calendar, 'costUSD'), [calendar]);
+  const costLabel = t(
+    costLabelKey(timeline?.totals.costUSD ?? 0, Boolean(timeline?.totals.unpricedModels?.length))
+  );
   const model = metric === 'tokens' ? tokenModel : costModel;
   const reduced = useReducedMotion() ?? false;
   /**
@@ -2891,7 +2901,7 @@ export function UsageCalendarVisualization({
             onChange={setMetric}
             options={[
               { value: 'tokens', label: t('workspace.usage.tokens') },
-              { value: 'costUSD', label: t('workspace.usage.cost') },
+              { value: 'costUSD', label: costLabel },
             ]}
           />
         </div>
@@ -2931,9 +2941,7 @@ export function UsageCalendarVisualization({
                       ? hourlyTimeline.totals.tokens
                       : hourlyTimeline.totals.costUSD
                   }
-                  totalLabel={
-                    metric === 'tokens' ? t('workspace.usage.tokens') : t('workspace.usage.cost')
-                  }
+                  totalLabel={metric === 'tokens' ? t('workspace.usage.tokens') : costLabel}
                   metric={metric}
                   reduced={reduced}
                 />

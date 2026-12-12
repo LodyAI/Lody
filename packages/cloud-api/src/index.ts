@@ -283,7 +283,12 @@ export type UsageTimeline = {
   startMs: number;
   endMs: number;
   bucketSizeMs: number;
-  totals: { tokens: number; costUSD: number; breakdown?: UsageTokenBreakdown };
+  totals: {
+    tokens: number;
+    costUSD: number;
+    unpricedModels?: string[];
+    breakdown?: UsageTokenBreakdown;
+  };
   users: Record<string, { name?: string; email?: string; image?: string | null }>;
   buckets: UsageTimelineBucket[];
 };
@@ -309,6 +314,7 @@ export type UsageDay = {
   totals: {
     tokens: number;
     costUSD: number;
+    unpricedModels?: string[];
     inputTokens: number;
     outputTokens: number;
     cacheReadInputTokens: number;

@@ -3,6 +3,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { act, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { StatsSettingsView } from '../src/components/settings/stats-setting-pure';
 import { UsageCalendarVisualization } from '../src/components/settings/usage-calendar-visualization';
 import type { SettingsUsageTimelineData } from '../src/components/settings/settings-data-cache';
 import {
@@ -70,6 +71,29 @@ function render(data: SettingsUsageTimelineData): HTMLDivElement {
 
 describe('usage timeline presentation', () => {
   const localTime = createUsageTimelineFormatter('en');
+
+  it('distinguishes incomplete cost from an explicit zero or a legacy response', () => {
+    const summary = (costUSD: number, unpricedModels?: string[]) =>
+      renderToStaticMarkup(
+        withTestI18n(
+          <StatsSettingsView
+            range="day"
+            onRangeChange={() => {}}
+            ready
+            totals={{ tokens: 500, costUSD, unpricedModels }}
+            byModelBuckets={[]}
+            byMemberBuckets={[]}
+            workspaceId={null}
+            loading={false}
+          />,
+          testI18n
+        )
+      );
+    expect(summary(2, ['new-model'])).toContain('workspace.usage.partialCost');
+    expect(summary(0, ['new-model'])).toContain('workspace.usage.noEstimate');
+    expect(summary(0, [])).toContain('workspace.usage.cost');
+    expect(summary(0)).not.toContain('workspace.usage.noEstimate');
+  });
 
   it('renders the actual local window and bucket-aligned skyline axis', () => {
     const data = timeline('day');
@@ -187,6 +211,7 @@ function SelectionHarness({ data }: { data: SettingsUsageTimelineData }) {
                 totals: {
                   tokens: 500,
                   costUSD: 1,
+                  unpricedModels: ['partial-day-model'],
                   inputTokens: 500,
                   outputTokens: 0,
                   cacheReadInputTokens: 0,
@@ -302,6 +327,13 @@ describe('usage day selection across ranges', () => {
     expect(
       container.querySelector('[aria-label="workspace.usage.skyline.dayDetail"] p')?.textContent
     ).toBe('Wed, Sep 30, 2026 · UTC');
+  });
+
+  it('marks an incomplete day even when the displayed range has no missing-price signal', async () => {
+    await show(timeline('month'));
+    await selectRangeCell('month');
+    const detail = container.querySelector('[aria-label="workspace.usage.skyline.dayDetail"]')!;
+    expect(detail.textContent).toContain('workspace.usage.partialCost');
   });
 
   it('retains a selected day across 30d ↔ All and rejects a callback for another day', async () => {
