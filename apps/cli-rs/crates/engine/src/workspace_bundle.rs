@@ -677,10 +677,31 @@ impl LoroEngineHub {
         let meta_bytes = self.export_flock_bytes_or_empty(workspace_id, &RoomKey::meta())?;
         let mut meta_flock = open_flock_from_bytes(Some(&meta_bytes), &self.machine_id().0)?;
         let live_meta = scan_live_flock_rows(&mut meta_flock)?;
+        let raw_meta_bundle = meta_flock.export_json(None, None, None);
+
+        let mut known_doc_ids = BTreeSet::new();
+        let mut known_flock_ids = BTreeSet::new();
+        for encoded_key in raw_meta_bundle.entries.keys() {
+            if let Ok(key) = serde_json::from_str::<Vec<Value>>(encoded_key)
+                && key.len() == 2
+                && let Some(room_id) = key.get(1).and_then(Value::as_str)
+            {
+                match key.first().and_then(Value::as_str) {
+                    Some("e") => {
+                        known_doc_ids.insert(room_id.to_string());
+                    }
+                    Some("ef") => {
+                        known_flock_ids.insert(room_id.to_string());
+                    }
+                    _ => {}
+                }
+            }
+        }
 
         let mut active_docs = BTreeSet::new();
         let mut active_flocks = BTreeSet::new();
         let mut history_backends: BTreeMap<String, String> = BTreeMap::new();
+        let mut known_machine_ids = BTreeSet::from([self.machine_id().0.clone()]);
 
         for (key, val) in live_meta.values() {
             let family = key.first().and_then(Value::as_str);
@@ -690,6 +711,11 @@ impl LoroEngineHub {
                 && val.as_bool() == Some(true)
             {
                 active_docs.insert(doc_id.to_string());
+                if let Some(mid) = doc_id.strip_prefix("machine-")
+                    && !mid.is_empty()
+                {
+                    known_machine_ids.insert(mid.to_string());
+                }
             } else if family == Some("ef")
                 && key.len() == 2
                 && let Some(flock_id) = key.get(1).and_then(Value::as_str)
@@ -697,20 +723,25 @@ impl LoroEngineHub {
             {
                 active_flocks.insert(flock_id.to_string());
             } else if family == Some("m")
-                && key.len() == 3
-                && key.get(2).and_then(Value::as_str) == Some("historyBackend")
                 && let Some(doc_id) = key.get(1).and_then(Value::as_str)
-                && let Some(backend) = val.as_str()
             {
-                history_backends.insert(doc_id.to_string(), backend.to_string());
-            } else if family == Some("m")
-                && key.len() == 2
-                && let Some(doc_id) = key.get(1).and_then(Value::as_str)
-                && let Some(backend) = val.get("historyBackend").and_then(Value::as_str)
-            {
-                history_backends
-                    .entry(doc_id.to_string())
-                    .or_insert_with(|| backend.to_string());
+                if let Some(mid) = doc_id.strip_prefix("machine-")
+                    && !mid.is_empty()
+                {
+                    known_machine_ids.insert(mid.to_string());
+                }
+                if key.len() == 3
+                    && key.get(2).and_then(Value::as_str) == Some("historyBackend")
+                    && let Some(backend) = val.as_str()
+                {
+                    history_backends.insert(doc_id.to_string(), backend.to_string());
+                } else if key.len() == 2
+                    && let Some(backend) = val.get("historyBackend").and_then(Value::as_str)
+                {
+                    history_backends
+                        .entry(doc_id.to_string())
+                        .or_insert_with(|| backend.to_string());
+                }
             }
         }
 
@@ -833,6 +864,80 @@ impl LoroEngineHub {
                         session_attachments: Vec::new(),
                     });
                 }
+            }
+        }
+
+        // Report non-empty local rooms written directly by Rust subsystems without Meta e/ef rows
+        // as gaps instead of silently omitting them or mutating shared Meta.
+        let sr_id = format!("{}:sr", workspace_id.0);
+        let mut probed_flocks = vec![
+            (format!("{}:wf:workspace", workspace_id.0), "catalog"),
+            (sr_id.clone(), "schedules"),
+            (format!("{}:ti", workspace_id.0), "other"),
+        ];
+        for mid in known_machine_ids {
+            probed_flocks.push((format!("{}:mf:{mid}", workspace_id.0), "machines"));
+        }
+        let mut schedule_doc_candidates = BTreeSet::new();
+        for (flock_id, kind_label) in probed_flocks {
+            let is_sr = flock_id == sr_id;
+            let Some(raw_bytes) = self.export_raw_bytes_if_exists(
+                workspace_id,
+                &RoomKey::flock(flock_id.clone()),
+                true,
+            )?
+            else {
+                continue;
+            };
+            let mut flock = open_flock_from_bytes(Some(&raw_bytes), &self.machine_id().0)?;
+            let flock_bundle = flock.export_json(None, None, None);
+            if is_sr {
+                for (key, _) in scan_live_flock_rows(&mut flock)?.into_values() {
+                    if key.first().and_then(Value::as_str) == Some("schedule")
+                        && key.len() == 2
+                        && let Some(sid) = key.get(1).and_then(Value::as_str)
+                        && !sid.is_empty()
+                    {
+                        schedule_doc_candidates.insert(format!("schedule-{sid}"));
+                    }
+                }
+            }
+            if !known_flock_ids.contains(&flock_id) && !flock_bundle.entries.is_empty() {
+                gaps.push(WorkspaceBundleGap {
+                    id: flock_id,
+                    kind: kind_label.to_string(),
+                    reason: "Room exists in local engine without a Meta existence record (ef); not exported"
+                        .to_string(),
+                });
+            }
+        }
+
+        for sched_doc_id in schedule_doc_candidates {
+            if known_doc_ids.contains(&sched_doc_id) {
+                continue;
+            }
+            let Some(raw_bytes) = self.export_raw_bytes_if_exists(
+                workspace_id,
+                &RoomKey::doc(sched_doc_id.clone()),
+                false,
+            )?
+            else {
+                continue;
+            };
+            let doc = LoroDoc::new();
+            doc.import(&raw_bytes).map_err(|e| {
+                PortError::new(
+                    PortErrorKind::Internal,
+                    format!("failed to decode unregistered LoroDoc {sched_doc_id}: {e}"),
+                )
+            })?;
+            if !doc.oplog_vv().is_empty() {
+                gaps.push(WorkspaceBundleGap {
+                    id: sched_doc_id,
+                    kind: "schedules".to_string(),
+                    reason: "Schedule document exists in local engine without a Meta existence record (e); not exported"
+                        .to_string(),
+                });
             }
         }
 
@@ -1318,6 +1423,7 @@ mod tests {
     use super::*;
     use lody_ports::{DataPlaneRoom, MachineId, WorkspaceBundleImportRoomInput};
     use loro::{LoroList, LoroMap};
+    use std::sync::Arc;
 
     #[test]
     fn inspects_session_attachments_and_builds_session_and_schedule_import_fences() {
@@ -1502,6 +1608,104 @@ mod tests {
             dp.flock_get_value(&ws_b, &target_sr, &["runtime", "x", "m1"])
                 .expect("read runtime"),
             None
+        );
+    }
+
+    #[test]
+    fn export_reports_unregistered_rust_schedule_and_machine_rooms_as_gaps_without_mutating_meta() {
+        use crate::{EngineScheduleRepo, FlockProjectStore};
+        use lody_ports::{
+            ProjectStorePort, ScheduleDestination, ScheduleMisfirePolicy, ScheduleOverlapPolicy,
+            ScheduleRecord, ScheduleRetryPolicy, UserId,
+        };
+
+        let dir = tempfile::TempDir::new().expect("tmp");
+        let hub = LoroEngineHub::open_dir(dir.path(), MachineId("m-sched".to_string()))
+            .expect("open hub");
+        let ws = WorkspaceId("local".to_string());
+        let sched_repo = EngineScheduleRepo::new(Arc::clone(&hub));
+        sched_repo
+            .upsert_schedule(&ScheduleRecord {
+                schedule_id: "daily_check".to_string(),
+                workspace_id: ws.clone(),
+                session_id: None,
+                author_user_id: UserId("owner-1".to_string()),
+                machine_id: MachineId("m-sched".to_string()),
+                title: "Daily Check".to_string(),
+                rule: json!({ "kind": "interval", "seconds": 3600 }),
+                prompt_text: "check status".to_string(),
+                enabled: true,
+                activation_id: "act-1".to_string(),
+                active_from: 1_732_000_000_000,
+                misfire_policy: ScheduleMisfirePolicy::RunOnce,
+                overlap_policy: ScheduleOverlapPolicy::Skip,
+                destination: ScheduleDestination::NewSession,
+                retry_policy: ScheduleRetryPolicy::default(),
+                adapter_id: "codex".to_string(),
+                definition_fingerprint: "fp-1".to_string(),
+                content_revision: 1,
+            })
+            .expect("upsert schedule");
+
+        let proj_store = FlockProjectStore::new(Arc::clone(&hub), ws.clone());
+        let proj_dir = dir.path().join("repo-proj");
+        std::fs::create_dir_all(&proj_dir).expect("mkdir");
+        proj_store
+            .register_project("proj-a", &proj_dir)
+            .expect("register project");
+
+        // Confirm Meta has no ef/e rows before export.
+        assert!(
+            hub.flock_get_optional(&ws, &RoomKey::meta(), &["ef", "local:sr"])
+                .expect("meta")
+                .is_none()
+        );
+        assert!(
+            hub.flock_get_optional(&ws, &RoomKey::meta(), &["e", "schedule-daily_check"])
+                .expect("meta")
+                .is_none()
+        );
+
+        let exported = hub
+            .export_workspace_bundle_rooms_impl(&ws)
+            .expect("export rooms");
+
+        // Must never silently drop unregistered schedule registry, schedule doc, or machine catalog.
+        assert!(
+            exported
+                .gaps
+                .iter()
+                .any(|g| g.id == "local:sr" && g.kind == "schedules"),
+            "missing local:sr gap: {:?}",
+            exported.gaps
+        );
+        assert!(
+            exported
+                .gaps
+                .iter()
+                .any(|g| g.id == "schedule-daily_check" && g.kind == "schedules"),
+            "missing schedule-daily_check gap: {:?}",
+            exported.gaps
+        );
+        assert!(
+            exported
+                .gaps
+                .iter()
+                .any(|g| g.id == "local:mf:m-sched" && g.kind == "machines"),
+            "missing local:mf:m-sched gap: {:?}",
+            exported.gaps
+        );
+
+        // Must never mutate shared Meta during export.
+        assert!(
+            hub.flock_get_optional(&ws, &RoomKey::meta(), &["ef", "local:sr"])
+                .expect("meta after")
+                .is_none()
+        );
+        assert!(
+            hub.flock_get_optional(&ws, &RoomKey::meta(), &["e", "schedule-daily_check"])
+                .expect("meta after")
+                .is_none()
         );
     }
 }

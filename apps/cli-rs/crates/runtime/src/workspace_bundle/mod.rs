@@ -591,7 +591,7 @@ impl WorkspaceBundlePort for LocalWorkspaceBundleService {
             .collect();
         let actor = effective_actor_user_id(actor_user_id);
 
-        let mut planned = dp.plan_workspace_bundle_import(
+        let planned = dp.plan_workspace_bundle_import(
             workspace_id,
             &WorkspaceBundleImportPlanRequest {
                 digest: bundle.manifest.digest.clone(),
@@ -611,23 +611,6 @@ impl WorkspaceBundlePort for LocalWorkspaceBundleService {
         let data_dir = self.data_dir.read().clone();
         let needs_unrestorable_blobs =
             data_dir.is_none() && bundle_has_restorable_blobs(&bundle, &imported_session_ids);
-        if needs_unrestorable_blobs {
-            planned.plan.gaps.push(WorkspaceBundleGap {
-                id: "blobs".to_string(),
-                kind: "attachment".to_string(),
-                reason: "Local data directory is not configured; attachment blobs cannot be restored in Rust"
-                    .to_string(),
-            });
-        }
-
-        if dry_run {
-            return Ok(WorkspaceBundleImportOutcome {
-                plan: planned.plan,
-                result: None,
-                upload_pending: Vec::new(),
-            });
-        }
-
         if planned.has_unsupported_roost_writes {
             return Err(PortError::new(
                 PortErrorKind::Unavailable,
@@ -639,6 +622,14 @@ impl WorkspaceBundlePort for LocalWorkspaceBundleService {
                 PortErrorKind::Unavailable,
                 "cannot import bundle: local data directory is required to restore session file blobs",
             ));
+        }
+
+        if dry_run {
+            return Ok(WorkspaceBundleImportOutcome {
+                plan: planned.plan,
+                result: None,
+                upload_pending: Vec::new(),
+            });
         }
 
         let journal_path = data_dir.as_ref().map(|dir| {
@@ -1515,16 +1506,12 @@ mod tests {
             .expect("finish");
         }
 
+        // Both dryRun and real import must consistently refuse unsupported Roost rewrites
+        // before mutating target state.
         let dry_roost = svc
             .import_bundle(&ws, &roost_path, true)
-            .expect("roost dryRun succeeds with gap warning");
-        assert!(
-            dry_roost
-                .plan
-                .gaps
-                .iter()
-                .any(|g| g.id == "roost:session-r99" && g.kind == "roost")
-        );
+            .expect_err("roost dryRun must match real import refusal");
+        assert_eq!(dry_roost.kind, lody_ports::PortErrorKind::Unavailable);
         let err_roost = svc
             .import_bundle(&ws, &roost_path, false)
             .expect_err("roost real import must conservatively refuse");
@@ -1535,6 +1522,43 @@ mod tests {
                 .is_none(),
             "conservative refusal must leave target untouched"
         );
+
+        // When target already has session-r99, both dryRun and real import succeed and skip it as roost-exists.
+        let mut existing_r99 = Flock::create(FormatConfig::v1(), "dst-roost").expect("flock");
+        existing_r99
+            .put(
+                vec![
+                    Value::String("e".into()),
+                    Value::String("session-r99".into()),
+                ],
+                json!(true),
+                Some(2000),
+            )
+            .expect("put");
+        dp.import_room_delta(
+            &ws,
+            &DataPlaneRoom::Meta,
+            DataPlaneDelta::FlockJson {
+                bundle: serde_json::to_value(existing_r99.export_json(None, None, None))
+                    .expect("json"),
+            },
+        )
+        .expect("seed existing r99");
+        let dry_existing = svc
+            .import_bundle(&ws, &roost_path, true)
+            .expect("dryRun succeeds when roost already exists");
+        let roost_room = dry_existing
+            .plan
+            .rooms
+            .iter()
+            .find(|r| r.id == "roost:session-r99")
+            .expect("roost room");
+        assert_eq!(roost_room.action, "skip");
+        assert_eq!(roost_room.reason.as_deref(), Some("roost-exists"));
+        let real_existing = svc
+            .import_bundle(&ws, &roost_path, false)
+            .expect("real import succeeds when roost already exists");
+        assert_eq!(real_existing.result.expect("counts").skipped, 1);
     }
 
     #[test]
@@ -1671,7 +1695,8 @@ mod tests {
                 .any(|g| g.kind == "images" && g.id == "session-s-blob")
         );
 
-        // Without data_dir configured, dryRun warns and real import refuses before writing.
+        // Without data_dir configured, both dryRun and real import must consistently refuse
+        // when blobs need restoring.
         let no_dir_svc = LocalWorkspaceBundleService::new(
             "m-nodir".to_string(),
             Arc::new(VirtualClock::default()),
@@ -1679,8 +1704,8 @@ mod tests {
         no_dir_svc.attach_data_plane(Arc::clone(&_dst_hub) as Arc<dyn DataPlaneSyncPort>);
         let dry_nodir = no_dir_svc
             .import_bundle(&ws_b, &bundle_path, true)
-            .expect("dryRun without data_dir");
-        assert!(dry_nodir.plan.gaps.iter().any(|g| g.id == "blobs"));
+            .expect_err("dryRun without data_dir must match real import refusal");
+        assert_eq!(dry_nodir.kind, lody_ports::PortErrorKind::Unavailable);
         let err_nodir = no_dir_svc
             .import_bundle(&ws_b, &bundle_path, false)
             .expect_err("real import without data_dir must refuse blobs");
