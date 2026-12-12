@@ -777,8 +777,8 @@ mod tests {
             queued_count: 0,
             agent_config_id: None,
             agent_config_fingerprint: None,
-            latest_user_msg_id: Some(TurnId(turn_id.clone())),
-            last_handled_user_msg_id: Some(TurnId(turn_id.clone())),
+            latest_user_msg_id: None,
+            last_handled_user_msg_id: None,
             linked_pull_requests: Vec::new(),
         })
         .expect("upsert session meta");
@@ -794,17 +794,25 @@ mod tests {
         )
         .expect("enqueue draft");
         let dp: &dyn DataPlaneSyncPort = hub.as_ref();
-        dp.mutate_loro_session_doc(
+        let promoted = dp
+            .mutate_loro_session_doc(
+                ws,
+                sid,
+                false,
+                &LoroSessionDocMutation::PromoteFirstQueuedMessage {
+                    new_turn_id: turn_id.clone(),
+                    timestamp: "2026-11-19T00:00:00.000Z".to_string(),
+                    now_ms: Some(1_795_046_400_000),
+                },
+            )
+            .expect("promote turn");
+        assert_eq!(promoted.as_deref(), Some(turn_id.as_str()));
+        dp.update_loro_session_meta_fields(
             ws,
             sid,
-            false,
-            &LoroSessionDocMutation::PromoteFirstQueuedMessage {
-                new_turn_id: turn_id.clone(),
-                timestamp: "2026-11-19T00:00:00.000Z".to_string(),
-                now_ms: Some(1_795_046_400_000),
-            },
+            &std::collections::BTreeMap::from([("lastHandledUserMsgId".into(), json!(turn_id))]),
         )
-        .expect("promote turn");
+        .expect("mark promoted turn handled");
         dp.mutate_loro_session_doc(
             ws,
             sid,

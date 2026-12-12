@@ -146,14 +146,6 @@ pub(crate) trait SessionHistorySink: Send + Sync {
         error_text: Option<String>,
     );
 
-    async fn set_meta_status(
-        &self,
-        status: Value,
-        presence: Option<Value>,
-        acp_session_id: Option<&str>,
-        last_running_seen_ms: Option<u64>,
-    );
-
     async fn set_idle_meta_and_presence(&self, ended_ms: u64, publish_last_message_at: bool);
 
     async fn publish_last_message_at(&self, completed_ms: u64);
@@ -622,23 +614,6 @@ impl SessionHistorySink for LoroHistorySink {
         self.notify_doc_room();
     }
 
-    async fn set_meta_status(
-        &self,
-        status: Value,
-        presence: Option<Value>,
-        acp_session_id: Option<&str>,
-        last_running_seen_ms: Option<u64>,
-    ) {
-        self.set_meta_status_with_agent_identity(
-            status,
-            presence,
-            acp_session_id,
-            last_running_seen_ms,
-            None,
-        )
-        .await;
-    }
-
     async fn set_idle_meta_and_presence(&self, ended_ms: u64, publish_last_message_at: bool) {
         let mut meta = BTreeMap::new();
         meta.insert("status".to_string(), json!({ "type": "idle" }));
@@ -1051,15 +1026,6 @@ impl SessionHistorySink for PortHistorySink {
             }
         }
         self.flush_sync();
-    }
-
-    async fn set_meta_status(
-        &self,
-        _status: Value,
-        _presence: Option<Value>,
-        _acp_session_id: Option<&str>,
-        _last_running_seen_ms: Option<u64>,
-    ) {
     }
 
     async fn set_idle_meta_and_presence(&self, _ended_ms: u64, _publish_last_message_at: bool) {
