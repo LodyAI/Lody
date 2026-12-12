@@ -42,15 +42,57 @@ impl ArtifactRegistryPort for TestWorkdirArtifacts {
     }
 }
 
-#[derive(Default)]
 struct ScriptedWorkdirAcpState {
     spawn_cwds: Mutex<Vec<PathBuf>>,
     child_pwds: Mutex<Vec<PathBuf>>,
+    prompts: Mutex<Vec<String>>,
+    prompt_seq_tx: watch::Sender<u64>,
+    cancel_count: std::sync::atomic::AtomicUsize,
+    hold_queue: Mutex<std::collections::VecDeque<tokio::sync::oneshot::Receiver<()>>>,
+}
+
+impl Default for ScriptedWorkdirAcpState {
+    fn default() -> Self {
+        Self {
+            spawn_cwds: Mutex::new(Vec::new()),
+            child_pwds: Mutex::new(Vec::new()),
+            prompts: Mutex::new(Vec::new()),
+            prompt_seq_tx: watch::channel(0).0,
+            cancel_count: std::sync::atomic::AtomicUsize::new(0),
+            hold_queue: Mutex::new(std::collections::VecDeque::new()),
+        }
+    }
+}
+
+impl ScriptedWorkdirAcpState {
+    fn queue_hold(&self) -> tokio::sync::oneshot::Sender<()> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.hold_queue.lock().expect("hold_queue").push_back(rx);
+        tx
+    }
+
+    async fn wait_for_prompt_count(&self, expected: usize) {
+        let mut rx = self.prompt_seq_tx.subscribe();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if self.prompts.lock().expect("prompts").len() >= expected {
+                    return;
+                }
+                if rx.changed().await.is_err() {
+                    return;
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for scripted prompt");
+    }
 }
 
 struct ScriptedWorkdirAcpSession {
     acp_sid: String,
+    state: Arc<ScriptedWorkdirAcpState>,
     sink: Arc<dyn AcpEventSink>,
+    active_cancel_tx: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
 }
 
 impl AcpSessionPort for ScriptedWorkdirAcpSession {
@@ -59,14 +101,42 @@ impl AcpSessionPort for ScriptedWorkdirAcpSession {
     }
 
     fn send_prompt(&self, prompt: &str) -> PortResult<()> {
+        self.state
+            .prompts
+            .lock()
+            .expect("prompts")
+            .push(prompt.to_string());
+        self.state.prompt_seq_tx.send_modify(|n| *n += 1);
+        let maybe_gate = self
+            .state
+            .hold_queue
+            .lock()
+            .expect("hold_queue")
+            .pop_front();
         let sink = Arc::clone(&self.sink);
         let reply = format!("ok:{prompt}");
-        tokio::spawn(async move {
-            sink.on_acp_event(AcpInboundEvent::MessageChunk { text: reply });
-            sink.on_acp_event(AcpInboundEvent::PromptFinished {
-                stop_reason: "end_turn".to_string(),
+        if let Some(gate_rx) = maybe_gate {
+            let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+            *self.active_cancel_tx.lock().expect("active_cancel_tx") = Some(cancel_tx);
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = gate_rx => {
+                        sink.on_acp_event(AcpInboundEvent::MessageChunk { text: reply });
+                        sink.on_acp_event(AcpInboundEvent::PromptFinished {
+                            stop_reason: "end_turn".to_string(),
+                        });
+                    }
+                    _ = cancel_rx => {}
+                }
             });
-        });
+        } else {
+            tokio::spawn(async move {
+                sink.on_acp_event(AcpInboundEvent::MessageChunk { text: reply });
+                sink.on_acp_event(AcpInboundEvent::PromptFinished {
+                    stop_reason: "end_turn".to_string(),
+                });
+            });
+        }
         Ok(())
     }
 
@@ -79,6 +149,20 @@ impl AcpSessionPort for ScriptedWorkdirAcpSession {
     }
 
     fn cancel_turn(&self) -> PortResult<()> {
+        self.state
+            .cancel_count
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some(tx) = self
+            .active_cancel_tx
+            .lock()
+            .expect("active_cancel_tx")
+            .take()
+        {
+            let _sent = tx.send(());
+        }
+        self.sink.on_acp_event(AcpInboundEvent::PromptFinished {
+            stop_reason: "cancelled".to_string(),
+        });
         Ok(())
     }
 
@@ -128,7 +212,9 @@ impl AcpLauncherPort for ScriptedWorkdirAcpLauncher {
                 .resume_session_id
                 .clone()
                 .unwrap_or_else(|| "acp-wt-1".to_string()),
+            state: Arc::clone(&self.state),
             sink,
+            active_cancel_tx: Mutex::new(None),
         }))
     }
 }
@@ -294,13 +380,13 @@ async fn wait_for_roost_turn_settled(
                     .iter()
                     .find(|e| e.get("id").and_then(Value::as_str) == Some(turn_id))
                 && let Some(status) = turn_entry.get("status").and_then(Value::as_str)
-                && (status == "handled" || status == "failed")
+                && matches!(status, "handled" | "failed" | "canceled")
             {
-                let settled = if status == "handled" {
+                let settled = if status == "handled" || status == "canceled" {
                     entries.iter().any(|e| {
                         e.get("userTurnId").and_then(Value::as_str) == Some(turn_id)
                             && e.get("finished").and_then(Value::as_bool) == Some(true)
-                    })
+                    }) || status == "canceled"
                 } else {
                     entries.iter().any(|e| {
                         (e.get("userTurnId").and_then(Value::as_str) == Some(turn_id)
@@ -317,7 +403,13 @@ async fn wait_for_roost_turn_settled(
         }
     })
     .await
-    .expect("timed out waiting for roost turn to settle")
+    .unwrap_or_else(|_| {
+        let meta = hub.read_session_meta_entry(ws, session_id);
+        let entries = hub.roost_read_raw_entries(ws, session_id);
+        panic!(
+            "timed out waiting for roost turn '{turn_id}' in '{session_id}' to settle; meta={meta:?}, entries={entries:?}"
+        )
+    })
 }
 
 fn build_real_loro_runtime(
@@ -1222,4 +1314,339 @@ rl.on("line", (line) => {
     );
 
     runtime.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn integrated_worktree_explicit_cwd_stale_cancel_new_turn_and_restart() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let fake_home = temp.path().join("home");
+    let data_dir = temp.path().join("data");
+    let repos_root = temp.path().join("repos");
+    let explicit_cwd = temp.path().join("explicit_project_cwd");
+    let wt_repo = temp.path().join("wt_project_repo");
+    std::fs::create_dir_all(&fake_home).unwrap();
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&repos_root).unwrap();
+    std::fs::create_dir_all(&explicit_cwd).unwrap();
+    init_git_repo_on_main(&wt_repo);
+
+    let explicit_canon = std::fs::canonicalize(&explicit_cwd).unwrap();
+    let wt_repo_canon = std::fs::canonicalize(&wt_repo).unwrap();
+    let ws = WorkspaceId("local".to_string());
+    let mid = "m-int";
+    let hub =
+        LoroEngineHub::open_dir(data_dir.join("engine"), MachineId(mid.to_string())).expect("hub");
+    let projects = FlockProjectStore::local(Arc::clone(&hub));
+
+    let explicit_project = projects
+        .register_project("explicit-proj", &explicit_canon)
+        .expect("register explicit project");
+    let wt_project = projects
+        .register_project("wt-git-proj", &wt_repo_canon)
+        .expect("register worktree git project");
+
+    let acp_state_1 = Arc::new(ScriptedWorkdirAcpState::default());
+    let term_sink_1 = Arc::new(RecordingTerminalSink::default());
+    let runtime_1 = build_real_loro_runtime(
+        &hub,
+        &data_dir,
+        &fake_home,
+        &repos_root,
+        mid,
+        Arc::clone(&acp_state_1),
+        term_sink_1,
+    );
+    let caller = VerifiedPrincipal::LocalHost {
+        caller_pid: Some(1),
+        account_id: None,
+    };
+
+    // 1. Explicit cwd session (non-worktree): runs turn & opens terminal in exact configured cwd.
+    let sid_explicit = "s-explicit-cwd";
+    seed_loro_session_and_config(
+        &hub,
+        &ws,
+        mid,
+        sid_explicit,
+        json!({
+            "kind": "local",
+            "localProjectId": explicit_project.project_id.0,
+            "localProjectPath": explicit_canon.to_string_lossy().to_string(),
+            "useWorktree": false,
+        }),
+        vec![("latestUserMsgId", json!("t-exp-1"))],
+    );
+    hub.roost_append_raw_entry(
+        &ws,
+        sid_explicit,
+        &json!({
+            "id": "t-exp-1",
+            "role": "user",
+            "userId": "user-local",
+            "status": "pending",
+            "timestamp": "2026-12-13T00:00:00Z",
+            "items": [{ "type": "text", "text": "explicit cwd prompt" }],
+        }),
+    )
+    .unwrap();
+    runtime_1.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
+    assert_eq!(
+        wait_for_roost_turn_settled(&hub, &ws, sid_explicit, "t-exp-1").await,
+        "handled"
+    );
+    assert_eq!(
+        std::fs::canonicalize(&acp_state_1.child_pwds.lock().expect("pwds")[0]).unwrap(),
+        explicit_canon
+    );
+    let AppResponse::TerminalOpened(exp_term) = runtime_1
+        .execute_async(
+            &caller,
+            AppCommand::TerminalOpen {
+                session_id: SessionId(sid_explicit.to_string()),
+                cols: 80,
+                rows: 24,
+            },
+        )
+        .await
+        .expect("open terminal explicit cwd")
+    else {
+        panic!("expected TerminalOpened");
+    };
+    assert_eq!(
+        std::fs::canonicalize(&exp_term.cwd).unwrap(),
+        explicit_canon
+    );
+
+    // 2. Real temporary git worktree + D04 stale cancel while B runs + matching cancel + new turn.
+    let sid_wt = "s-int-wt";
+    seed_loro_session_and_config(
+        &hub,
+        &ws,
+        mid,
+        sid_wt,
+        json!({
+            "kind": "local",
+            "localProjectId": wt_project.project_id.0,
+            "useWorktree": true,
+            "branch": "main",
+        }),
+        vec![("latestUserMsgId", json!("t-wt-b"))],
+    );
+    let release_b = acp_state_1.queue_hold();
+    hub.roost_append_raw_entry(
+        &ws,
+        sid_wt,
+        &json!({
+            "id": "t-wt-b",
+            "role": "user",
+            "userId": "user-local",
+            "status": "pending",
+            "timestamp": "2026-12-13T00:00:01Z",
+            "items": [{ "type": "text", "text": "worktree turn B" }],
+        }),
+    )
+    .unwrap();
+    runtime_1.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
+    acp_state_1.wait_for_prompt_count(2).await;
+
+    let wt_mgr = GitWorktreeManager::new(&repos_root);
+    let expected_wt = wt_mgr
+        .resolve_session_worktree_path(&wt_project.project_id.0, &SessionId(sid_wt.to_string()))
+        .expect("worktree path");
+    assert!(expected_wt.is_dir(), "real worktree dir must exist on disk");
+    let expected_wt_canon = std::fs::canonicalize(&expected_wt).unwrap();
+    assert_eq!(
+        std::fs::canonicalize(&acp_state_1.child_pwds.lock().expect("pwds")[1]).unwrap(),
+        expected_wt_canon
+    );
+
+    // Stale turnId (`t-wt-a`) via RPC must NOT interrupt active worktree turn B!
+    runtime_1
+        .execute_async(
+            &caller,
+            AppCommand::CancelSession {
+                workspace_id: ws.clone(),
+                session_id: SessionId(sid_wt.to_string()),
+                turn_id: Some(TurnId("t-wt-a".to_string())),
+                subagent_task_id: None,
+                cancel_id: Some("cid-stale-wt".to_string()),
+                pause_inbox: true,
+            },
+        )
+        .await
+        .expect("stale cancel returns ok");
+    assert_eq!(
+        acp_state_1
+            .cancel_count
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "stale turnId must not cancel running worktree turn B"
+    );
+
+    // Release B -> finishes cleanly.
+    release_b.send(()).expect("release B");
+    assert_eq!(
+        wait_for_roost_turn_settled(&hub, &ws, sid_wt, "t-wt-b").await,
+        "handled"
+    );
+
+    // Start t-wt-match, cancel via matching `assistant:t-wt-match` with `pause_inbox: false`,
+    // then submit a brand new turn `t-wt-new` (proving inbox was NOT paused & worktree re-entered).
+    let _release_match = acp_state_1.queue_hold();
+    let mut upd_match = BTreeMap::new();
+    upd_match.insert("latestUserMsgId".to_string(), json!("t-wt-match"));
+    hub.update_loro_session_meta_fields(&ws, sid_wt, &upd_match)
+        .unwrap();
+    hub.roost_append_raw_entry(
+        &ws,
+        sid_wt,
+        &json!({
+            "id": "t-wt-match",
+            "role": "user",
+            "userId": "user-local",
+            "status": "pending",
+            "timestamp": "2026-12-13T00:00:02Z",
+            "items": [{ "type": "text", "text": "worktree match cancel" }],
+        }),
+    )
+    .unwrap();
+    runtime_1.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
+    acp_state_1.wait_for_prompt_count(3).await;
+
+    runtime_1
+        .execute_async(
+            &caller,
+            AppCommand::CancelSession {
+                workspace_id: ws.clone(),
+                session_id: SessionId(sid_wt.to_string()),
+                turn_id: Some(TurnId("assistant:t-wt-match".to_string())),
+                subagent_task_id: None,
+                cancel_id: Some("cid-match-wt".to_string()),
+                pause_inbox: false,
+            },
+        )
+        .await
+        .expect("matching cancel");
+    assert_eq!(
+        acp_state_1
+            .cancel_count
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+    let settled_match = wait_for_roost_turn_settled(&hub, &ws, sid_wt, "t-wt-match").await;
+    assert!(
+        matches!(settled_match.as_str(), "handled" | "failed" | "canceled"),
+        "unexpected settled status after cancel: {settled_match}"
+    );
+
+    let mut upd_new = BTreeMap::new();
+    upd_new.insert("latestUserMsgId".to_string(), json!("t-wt-new"));
+    hub.update_loro_session_meta_fields(&ws, sid_wt, &upd_new)
+        .unwrap();
+    hub.roost_append_raw_entry(
+        &ws,
+        sid_wt,
+        &json!({
+            "id": "t-wt-new",
+            "role": "user",
+            "userId": "user-local",
+            "status": "pending",
+            "timestamp": "2026-12-13T00:00:03Z",
+            "items": [{ "type": "text", "text": "new turn after cancel" }],
+        }),
+    )
+    .unwrap();
+    runtime_1.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
+    assert_eq!(
+        wait_for_roost_turn_settled(&hub, &ws, sid_wt, "t-wt-new").await,
+        "handled"
+    );
+
+    // 3. Simulate daemon restart with an interrupted `processing` turn in the worktree session,
+    // verify startup recovery settles it + post-restart turn re-enters the exact same worktree!
+    runtime_1.shutdown().await;
+    let mut crash_meta = BTreeMap::new();
+    crash_meta.insert("latestUserMsgId".to_string(), json!("t-wt-crash"));
+    crash_meta.insert("processingUserMsgId".to_string(), json!("t-wt-crash"));
+    hub.update_loro_session_meta_fields(&ws, sid_wt, &crash_meta)
+        .unwrap();
+    hub.roost_append_raw_entry(
+        &ws,
+        sid_wt,
+        &json!({
+            "id": "t-wt-crash",
+            "role": "user",
+            "userId": "user-local",
+            "status": "processing",
+            "timestamp": "2026-12-13T00:00:04Z",
+            "items": [{ "type": "text", "text": "interrupted before restart" }],
+        }),
+    )
+    .unwrap();
+
+    let acp_state_2 = Arc::new(ScriptedWorkdirAcpState::default());
+    let term_sink_2 = Arc::new(RecordingTerminalSink::default());
+    let runtime_2 = build_real_loro_runtime(
+        &hub,
+        &data_dir,
+        &fake_home,
+        &repos_root,
+        mid,
+        Arc::clone(&acp_state_2),
+        term_sink_2,
+    );
+    runtime_2.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
+    assert_eq!(
+        wait_for_roost_turn_settled(&hub, &ws, sid_wt, "lody-continue-t-wt-crash").await,
+        "handled"
+    );
+    assert_eq!(
+        std::fs::canonicalize(&acp_state_2.child_pwds.lock().expect("pwds")[0]).unwrap(),
+        expected_wt_canon,
+        "restarted daemon must re-enter the exact persisted worktree"
+    );
+
+    let mut upd_after_restart = BTreeMap::new();
+    upd_after_restart.insert("latestUserMsgId".to_string(), json!("t-wt-after-restart"));
+    hub.update_loro_session_meta_fields(&ws, sid_wt, &upd_after_restart)
+        .unwrap();
+    hub.roost_append_raw_entry(
+        &ws,
+        sid_wt,
+        &json!({
+            "id": "t-wt-after-restart",
+            "role": "user",
+            "userId": "user-local",
+            "status": "pending",
+            "timestamp": "2026-12-13T00:00:05Z",
+            "items": [{ "type": "text", "text": "post restart turn" }],
+        }),
+    )
+    .unwrap();
+    runtime_2.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
+    assert_eq!(
+        wait_for_roost_turn_settled(&hub, &ws, sid_wt, "t-wt-after-restart").await,
+        "handled"
+    );
+    let AppResponse::TerminalOpened(restarted_term) = runtime_2
+        .execute_async(
+            &caller,
+            AppCommand::TerminalOpen {
+                session_id: SessionId(sid_wt.to_string()),
+                cols: 80,
+                rows: 24,
+            },
+        )
+        .await
+        .expect("open terminal after restart")
+    else {
+        panic!("expected TerminalOpened");
+    };
+    assert_eq!(
+        std::fs::canonicalize(&restarted_term.cwd).unwrap(),
+        expected_wt_canon
+    );
+
+    runtime_2.shutdown().await;
 }
