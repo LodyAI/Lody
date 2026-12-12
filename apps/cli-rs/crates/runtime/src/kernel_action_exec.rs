@@ -1,9 +1,9 @@
 use crate::DaemonDependencies;
 use crate::acp_helpers::{PromptFailureDisposition, prompt_failure_kernel_events};
+use crate::loro_prompt_blocks::build_loro_prompt_blocks;
 use crate::session_history_sink::{
     LoroHistorySink, PendingPermMeta, SessionHistorySink, ToolCallDetailInput,
-    apply_turn_config_options, build_loro_prompt_blocks, execute_native_completion_sink,
-    map_native_activity,
+    apply_turn_config_options, execute_native_completion_sink, map_native_activity,
 };
 use lody_kernel::{
     FinalizationContext, Generation, KernelAction, KernelEvent, NativeSessionActivity,
@@ -11,10 +11,11 @@ use lody_kernel::{
     WarmAgentHandle,
 };
 use lody_ports::{
-    AcpEventSink, AcpInboundEvent, AcpSessionPort, AgentConfigRecord, ClockPort, DataPlaneSyncPort,
-    LoroMetaSessionInfo, LoroPendingUserTurn, LoroSessionControlSnapshot, LoroSessionDocMutation,
-    MachineFlockSessionCommand, McpServerMount, PermissionDecision, PortError, PortErrorKind,
-    SessionAttachmentPort, SessionLiveActivity, SessionLiveStatus, WorkspaceId,
+    AcpEventSink, AcpInboundEvent, AcpSessionPort, AgentConfigRecord, ClockPort, DataPlaneRoom,
+    DataPlaneSyncPort, LoroMetaSessionInfo, LoroPendingUserTurn, LoroSessionControlSnapshot,
+    LoroSessionDocMutation, MachineFlockSessionCommand, McpServerMount, PermissionDecision,
+    PortError, PortErrorKind, SessionAttachmentPort, SessionLiveActivity, SessionLiveStatus,
+    WorkspaceId,
 };
 use lody_telemetry::{ParityTraceEvent, ResultObserveExt as _, emit_parity_event};
 use parking_lot::Mutex;
@@ -403,24 +404,68 @@ pub(crate) enum DispatchPromptOutcome {
     FailedDropWarm(&'static str, Vec<KernelEvent>),
 }
 
+async fn resolve_prompt_machine_owner(
+    sink: &LoroHistorySink,
+    meta: &LoroMetaSessionInfo,
+    turn: &LoroPendingUserTurn,
+    workspace_encrypted: bool,
+) -> Option<String> {
+    if workspace_encrypted
+        || !turn
+            .input_blocks
+            .iter()
+            .any(|b| b["type"] == "local_attachment")
+    {
+        return None;
+    }
+    // The session creator need not be the owner of the machine holding the file.
+    let dp = Arc::clone(&sink.data_plane);
+    let ws = sink.workspace_id.clone();
+    let key = format!("machine-{}", meta.machine_id);
+    tokio::task::spawn_blocking(move || {
+        dp.flock_get_value(&ws, &DataPlaneRoom::Meta, &["m", &key, "ownerUserId"])
+    })
+    .await
+    .warn_on_err("loro_runner.attachment_owner_join")?
+    .warn_on_err("loro_runner.attachment_owner")??
+    .as_str()
+    .map(ToOwned::to_owned)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn dispatch_loro_prompt_to_port(
     port: Arc<dyn AcpSessionPort>,
     attachments: &Arc<dyn SessionAttachmentPort>,
-    workspace_id: &WorkspaceId,
-    session_id: &str,
+    sink: &LoroHistorySink,
+    meta: &LoroMetaSessionInfo,
     turn: &LoroPendingUserTurn,
     slot: &Arc<Mutex<SessionSlot>>,
     generation: Generation,
     workspace_encrypted: bool,
 ) -> DispatchPromptOutcome {
-    apply_turn_config_options(&port, turn).await;
-    let prompt_blocks = build_loro_prompt_blocks(attachments, workspace_id, session_id, turn).await;
-    let port_send = Arc::clone(&port);
-    let send_res =
-        tokio::task::spawn_blocking(move || port_send.send_prompt_blocks(&prompt_blocks))
-            .await
-            .unwrap_or_else(|e| Err(PortError::new(PortErrorKind::Internal, format!("{e}"))));
+    let workspace_id = &sink.workspace_id;
+    let session_id = sink.session_id.as_str();
+    let machine_owner_user_id =
+        resolve_prompt_machine_owner(sink, meta, turn, workspace_encrypted).await;
+    let send_res = match build_loro_prompt_blocks(
+        attachments,
+        workspace_id,
+        session_id,
+        turn,
+        workspace_encrypted,
+        machine_owner_user_id.as_deref(),
+    )
+    .await
+    {
+        Ok(prompt_blocks) => {
+            apply_turn_config_options(&port, turn).await;
+            let port_send = Arc::clone(&port);
+            tokio::task::spawn_blocking(move || port_send.send_prompt_blocks(&prompt_blocks))
+                .await
+                .unwrap_or_else(|e| Err(PortError::new(PortErrorKind::Internal, format!("{e}"))))
+        }
+        Err(err) => Err(err),
+    };
     let Err(err) = send_res else {
         slot.lock().turn_generation_active = Some(generation);
         return DispatchPromptOutcome::Started;

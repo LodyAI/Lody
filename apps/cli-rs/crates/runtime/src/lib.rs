@@ -10,6 +10,7 @@ mod finalize_runner;
 pub mod github_poller;
 mod kernel_action_exec;
 pub mod lock;
+mod loro_prompt_blocks;
 #[cfg(test)]
 mod loro_runner_tests;
 mod loro_session_runner;

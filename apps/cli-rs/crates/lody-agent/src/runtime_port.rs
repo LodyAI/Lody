@@ -34,13 +34,13 @@ pub trait AgentSessionHandle: Send + Sync {
     /// Sends a plain-text user prompt to start or continue a turn.
     fn send_prompt(&self, prompt_text: &str) -> PortResult<()>;
 
-    /// Sends structured prompt content blocks (text and images) to start or continue a turn.
+    /// Sends structured prompt content blocks (text, images, and resource links) to start or continue a turn.
     fn send_prompt_blocks(&self, blocks: &[AcpPromptBlock]) -> PortResult<()> {
         let combined = blocks
             .iter()
             .filter_map(|b| match b {
                 AcpPromptBlock::Text { text } => Some(text.as_str()),
-                AcpPromptBlock::Image { .. } => None,
+                AcpPromptBlock::Image { .. } | AcpPromptBlock::ResourceLink { .. } => None,
             })
             .collect::<Vec<_>>()
             .join("\n");

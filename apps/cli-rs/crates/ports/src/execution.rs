@@ -503,6 +503,18 @@ pub enum AcpPromptBlock {
         #[serde(rename = "mimeType")]
         mime_type: String,
     },
+    ResourceLink {
+        uri: String,
+        name: String,
+        #[serde(rename = "mimeType", skip_serializing_if = "Option::is_none")]
+        mime_type: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        size: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+    },
 }
 
 pub trait AcpEventSink: Send + Sync {
@@ -523,7 +535,7 @@ pub trait AcpSessionPort: Send + Sync {
             .iter()
             .filter_map(|b| match b {
                 AcpPromptBlock::Text { text } => Some(text.as_str()),
-                AcpPromptBlock::Image { .. } => None,
+                AcpPromptBlock::Image { .. } | AcpPromptBlock::ResourceLink { .. } => None,
             })
             .collect::<Vec<_>>()
             .join("\n");

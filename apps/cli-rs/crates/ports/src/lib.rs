@@ -18,8 +18,9 @@ pub mod workspace_bundle;
 pub use acp_failure::{AcpFailure, AcpOp, AcpPhase, AcpUserAction, MissingRuntime};
 pub use attachments::{
     LocalImageSource, PrepareAttachmentRequest, PrepareLocalImageRequest, PreparedAttachmentResult,
-    PreparedSessionImage, ResolveLocalImageRequest, SESSION_FILE_MAX_COUNT,
-    SESSION_FILE_MAX_SIZE_BYTES, SESSION_IMAGE_MAX_SIZE_BYTES, SendLocalFilesRequest,
+    PreparedSessionImage, ResolveLocalAttachmentRequest, ResolveLocalImageRequest,
+    ResolvedLocalAttachment, SESSION_FILE_MAX_COUNT, SESSION_FILE_MAX_SIZE_BYTES,
+    SESSION_IMAGE_MAX_SIZE_BYTES, SESSION_LOCAL_IMAGE_MAX_SIZE_BYTES, SendLocalFilesRequest,
     SentLocalFileRecord, SessionAttachmentPort,
 };
 pub use backend::{

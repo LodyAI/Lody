@@ -3,8 +3,9 @@ use base64::engine::general_purpose::STANDARD;
 use lody_ports::{
     ClockPort, IdGeneratorPort, LocalImageSource, PortError, PortErrorKind, PortResult,
     PrepareAttachmentRequest, PrepareLocalImageRequest, PreparedAttachmentResult,
-    PreparedSessionImage, ResolveLocalImageRequest, SESSION_FILE_MAX_COUNT,
-    SESSION_FILE_MAX_SIZE_BYTES, SESSION_IMAGE_MAX_SIZE_BYTES, SendLocalFilesRequest,
+    PreparedSessionImage, ResolveLocalAttachmentRequest, ResolveLocalImageRequest,
+    ResolvedLocalAttachment, SESSION_FILE_MAX_COUNT, SESSION_FILE_MAX_SIZE_BYTES,
+    SESSION_IMAGE_MAX_SIZE_BYTES, SESSION_LOCAL_IMAGE_MAX_SIZE_BYTES, SendLocalFilesRequest,
     SentLocalFileRecord, SessionAttachmentPort,
 };
 use parking_lot::RwLock;
@@ -182,11 +183,7 @@ fn write_file_atomic(dest: &Path, bytes: &[u8], ids: &dyn IdGeneratorPort) -> Po
     Ok(())
 }
 
-fn read_regular_file(
-    path: &Path,
-    max_bytes: u64,
-    allow_empty: bool,
-) -> PortResult<(PathBuf, Vec<u8>)> {
+fn stat_regular_file(path: &Path, max_bytes: u64, allow_empty: bool) -> PortResult<(PathBuf, u64)> {
     if !path.is_absolute() {
         return Err(PortError::new(
             PortErrorKind::InvalidInput,
@@ -210,6 +207,15 @@ fn read_regular_file(
             format!("attachment size {size} exceeds allowed bounds"),
         ));
     }
+    Ok((canonical, size))
+}
+
+fn read_regular_file(
+    path: &Path,
+    max_bytes: u64,
+    allow_empty: bool,
+) -> PortResult<(PathBuf, Vec<u8>)> {
+    let (canonical, _) = stat_regular_file(path, max_bytes, allow_empty)?;
     let bytes = fs::read(&canonical)
         .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
     Ok((canonical, bytes))
@@ -371,6 +377,61 @@ impl SessionAttachmentPort for LocalSessionAttachmentStore {
             kind: kind.to_string(),
             file_name: sanitize_file_name(&request.file_name),
             mime_type: request.mime_type.trim().to_string(),
+            size_bytes,
+        })
+    }
+
+    fn resolve_local_attachment(
+        &self,
+        request: &ResolveLocalAttachmentRequest,
+    ) -> PortResult<ResolvedLocalAttachment> {
+        let req_mid = request.machine_id.trim();
+        if req_mid.is_empty() {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "local attachment missing machineId",
+            ));
+        }
+        if req_mid != self.machine_id {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "local attachment belongs to another machine",
+            ));
+        }
+        let kind = request.kind.trim();
+        let (max_bytes, allow_empty) = match kind {
+            "file" => (SESSION_FILE_MAX_SIZE_BYTES, true),
+            "image" => (SESSION_LOCAL_IMAGE_MAX_SIZE_BYTES, false),
+            _ => {
+                return Err(PortError::new(
+                    PortErrorKind::InvalidInput,
+                    format!("unsupported attachment kind '{kind}'"),
+                ));
+            }
+        };
+        if request.file_name.trim().is_empty() {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "local attachment missing fileName",
+            ));
+        }
+        if request.mime_type.trim().is_empty() {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "local attachment missing mimeType",
+            ));
+        }
+        let (canonical, size_bytes) = stat_regular_file(&request.path, max_bytes, allow_empty)?;
+        fs::File::open(&canonical).map_err(|e| {
+            let kind = match e.kind() {
+                std::io::ErrorKind::NotFound => PortErrorKind::NotFound,
+                std::io::ErrorKind::PermissionDenied => PortErrorKind::Forbidden,
+                _ => PortErrorKind::Unavailable,
+            };
+            PortError::new(kind, format!("cannot read local attachment: {e}"))
+        })?;
+        Ok(ResolvedLocalAttachment {
+            path: canonical,
             size_bytes,
         })
     }

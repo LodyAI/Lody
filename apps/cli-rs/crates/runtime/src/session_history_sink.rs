@@ -2,8 +2,6 @@ use crate::parse_agent_config_record;
 #[path = "session_config_resolution.rs"]
 mod session_config_resolution;
 use async_trait::async_trait;
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD;
 use lody_app::HistoryTurnRecord;
 use lody_kernel::{
     Generation, INTERRUPTED_TURN_CONTINUATION_ID_PREFIX, INTERRUPTED_TURN_CONTINUATION_TEXT,
@@ -12,11 +10,10 @@ use lody_kernel::{
     TurnTerminalReason, plan_startup_processing_recovery,
 };
 use lody_ports::{
-    AcpNativeActivity, AcpPromptBlock, AcpSessionPort, AgentConfigRecord, ClockPort,
-    DataPlaneDelta, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort, HistoryBlock,
-    LoroMetaSessionInfo, LoroPendingUserTurn, LoroSessionDocMutation, PermissionDecision,
-    PortError, PortErrorKind, PortResult, ResolveLocalImageRequest, SessionAttachmentPort,
-    SessionId, TurnId, TurnTerminalOutcome, UserId, WorkspaceId,
+    AcpNativeActivity, AcpSessionPort, AgentConfigRecord, ClockPort, DataPlaneDelta,
+    DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort, HistoryBlock, LoroMetaSessionInfo,
+    LoroPendingUserTurn, LoroSessionDocMutation, PermissionDecision, PortError, PortErrorKind,
+    PortResult, SessionId, TurnId, TurnTerminalOutcome, UserId, WorkspaceId,
 };
 use lody_telemetry::ResultObserveExt as _;
 use parking_lot::{Mutex, RwLock};
@@ -1165,107 +1162,6 @@ pub(crate) fn terminal_outcome_from_kernel(reason: &TurnTerminalReason) -> TurnT
             TurnTerminalOutcome::Failed
         }
     }
-}
-
-pub(crate) async fn build_loro_prompt_blocks(
-    attachments: &Arc<dyn SessionAttachmentPort>,
-    workspace_id: &WorkspaceId,
-    session_id: &str,
-    turn: &LoroPendingUserTurn,
-) -> Vec<AcpPromptBlock> {
-    if turn.input_blocks.is_empty() {
-        return vec![AcpPromptBlock::Text {
-            text: turn.prompt.clone(),
-        }];
-    }
-    let attachments = Arc::clone(attachments);
-    let ws = workspace_id.clone();
-    let sid = SessionId(session_id.to_string());
-    let raw_blocks = turn.input_blocks.clone();
-    let fallback_text = turn.prompt.clone();
-    tokio::task::spawn_blocking(move || {
-        let mut out = Vec::new();
-        for block in raw_blocks {
-            let kind = block.get("type").and_then(Value::as_str).unwrap_or("");
-            match kind {
-                "text" => {
-                    if let Some(text) = block.get("text").and_then(Value::as_str) {
-                        out.push(AcpPromptBlock::Text {
-                            text: text.to_string(),
-                        });
-                    }
-                }
-                "image" => {
-                    let mime_type = block
-                        .get("mimeType")
-                        .and_then(Value::as_str)
-                        .unwrap_or("image/png")
-                        .to_string();
-                    if let Some(inline_data) = block
-                        .get("data")
-                        .or_else(|| block.get("base64"))
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.trim().is_empty())
-                    {
-                        out.push(AcpPromptBlock::Image {
-                            data: inline_data.to_string(),
-                            mime_type,
-                        });
-                        continue;
-                    }
-                    let image_id = block
-                        .get("imageId")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string();
-                    let local_image_id = block
-                        .get("localImageId")
-                        .and_then(Value::as_str)
-                        .map(ToOwned::to_owned);
-                    let storage_session_id = block
-                        .get("storageSessionId")
-                        .and_then(Value::as_str)
-                        .map(ToOwned::to_owned);
-                    let machine_id = block
-                        .get("machineId")
-                        .and_then(Value::as_str)
-                        .map(ToOwned::to_owned);
-                    if !image_id.is_empty() || local_image_id.is_some() {
-                        let req = ResolveLocalImageRequest {
-                            workspace_id: ws.clone(),
-                            session_id: sid.clone(),
-                            image_id,
-                            local_image_id,
-                            storage_session_id,
-                            machine_id,
-                        };
-                        if let Ok(path) = attachments.resolve_local_image(&req)
-                            && let Ok(bytes) = std::fs::read(&path)
-                            && !bytes.is_empty()
-                        {
-                            out.push(AcpPromptBlock::Image {
-                                data: STANDARD.encode(&bytes),
-                                mime_type,
-                            });
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        if out.is_empty() {
-            out.push(AcpPromptBlock::Text {
-                text: fallback_text,
-            });
-        }
-        out
-    })
-    .await
-    .unwrap_or_else(|_| {
-        vec![AcpPromptBlock::Text {
-            text: turn.prompt.clone(),
-        }]
-    })
 }
 
 pub(crate) fn extract_roost_resolved_permissions(entries: &[Value]) -> Vec<(String, Value)> {

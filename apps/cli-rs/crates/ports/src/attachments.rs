@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 pub const SESSION_IMAGE_MAX_SIZE_BYTES: u64 = 5 * 1024 * 1024;
+pub const SESSION_LOCAL_IMAGE_MAX_SIZE_BYTES: u64 = 20 * 1024 * 1024;
 pub const SESSION_FILE_MAX_SIZE_BYTES: u64 = 100 * 1024 * 1024;
 pub const SESSION_FILE_MAX_COUNT: usize = 8;
 
@@ -83,6 +84,24 @@ pub struct PreparedAttachmentResult {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ResolveLocalAttachmentRequest {
+    pub workspace_id: WorkspaceId,
+    pub session_id: SessionId,
+    pub machine_id: String,
+    pub path: PathBuf,
+    pub kind: String,
+    pub file_name: String,
+    pub mime_type: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedLocalAttachment {
+    pub path: PathBuf,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SendLocalFilesRequest {
     pub workspace_id: WorkspaceId,
     pub session_id: SessionId,
@@ -117,6 +136,12 @@ pub trait SessionAttachmentPort: Send + Sync {
         &self,
         request: &PrepareAttachmentRequest,
     ) -> PortResult<PreparedAttachmentResult>;
+
+    /// Validates and resolves a `local_attachment` reference on this machine at prompt use time.
+    fn resolve_local_attachment(
+        &self,
+        request: &ResolveLocalAttachmentRequest,
+    ) -> PortResult<ResolvedLocalAttachment>;
 
     fn send_local_files(
         &self,

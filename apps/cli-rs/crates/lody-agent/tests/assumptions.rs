@@ -1693,3 +1693,153 @@ fn offline_local_cli_binaries_version_and_launch_resolve_smoke() {
         }
     }
 }
+
+#[test]
+fn stdio_acp_send_prompt_blocks_forwards_resource_link_image_and_text_in_order() {
+    let temp = tempfile::tempdir().unwrap();
+    let script_path = temp.path().join("mock-acp-prompt-blocks.mjs");
+    let captured_path = temp.path().join("captured-prompts.json");
+    let script = format!(
+        r#"import fs from 'node:fs';
+import readline from 'node:readline';
+
+const capturedPath = {captured_path};
+const rl = readline.createInterface({{ input: process.stdin, crlfDelay: Infinity }});
+function send(obj) {{
+  process.stdout.write(JSON.stringify(obj) + '\n');
+}}
+
+rl.on('line', (line) => {{
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  const msg = JSON.parse(trimmed);
+  if (msg.method === 'initialize') {{
+    send({{
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {{
+        protocolVersion: 2,
+        agentCapabilities: {{}},
+      }},
+    }});
+    return;
+  }}
+  if (msg.method === 'session/new') {{
+    send({{ jsonrpc: '2.0', id: msg.id, result: {{ sessionId: 'v2-blocks-sess' }} }});
+    return;
+  }}
+  if (msg.method === 'session/prompt') {{
+    const prompts = fs.existsSync(capturedPath)
+      ? JSON.parse(fs.readFileSync(capturedPath, 'utf8'))
+      : [];
+    prompts.push(msg.params?.prompt ?? null);
+    fs.writeFileSync(capturedPath, JSON.stringify(prompts));
+    send({{
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {{
+        sessionId: 'v2-blocks-sess',
+        update: {{ sessionUpdate: 'state_update', state: 'running' }},
+      }},
+    }});
+    send({{ jsonrpc: '2.0', id: msg.id, result: {{ messageId: 'm-1' }} }});
+    send({{
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {{
+        sessionId: 'v2-blocks-sess',
+        update: {{
+          sessionUpdate: 'agent_message_chunk',
+          messageId: 'a-1',
+          content: {{ type: 'text', text: 'blocks-ok' }},
+        }},
+      }},
+    }});
+    send({{
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {{
+        sessionId: 'v2-blocks-sess',
+        update: {{ sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' }},
+      }},
+    }});
+  }}
+}});
+"#,
+        captured_path =
+            serde_json::to_string(&captured_path.to_string_lossy().into_owned()).unwrap()
+    );
+    fs::write(&script_path, script).unwrap();
+
+    let launcher = StdioAcpLauncher::default();
+    let (tx, rx) = mpsc::channel();
+    let session = launcher
+        .launch_session(
+            &AcpSpawnSpec {
+                adapter_id: "custom".to_string(),
+                command: PathBuf::from("node"),
+                args: vec![script_path.to_string_lossy().into_owned()],
+                cwd: temp.path().to_path_buf(),
+                env: BTreeMap::new(),
+                mcp_mounts: Vec::new(),
+                resume_session_id: None,
+            },
+            Arc::new(ChannelSink(tx)),
+        )
+        .expect("launch stdio mock ACP session");
+
+    let blocks = vec![
+        lody_ports::AcpPromptBlock::Image {
+            data: "AQID".to_string(),
+            mime_type: "image/png".to_string(),
+        },
+        lody_ports::AcpPromptBlock::ResourceLink {
+            uri: "file:///tmp/demo%20%231.png".to_string(),
+            name: "demo #1.png".to_string(),
+            mime_type: Some("image/png".to_string()),
+            size: Some(3),
+            title: None,
+            description: None,
+        },
+        lody_ports::AcpPromptBlock::Text {
+            text: "Inspect attachment".to_string(),
+        },
+    ];
+    session
+        .send_prompt_blocks(&blocks)
+        .expect("send structured prompt blocks");
+
+    let mut finished = false;
+    while let Ok(ev) = rx.recv_timeout(Duration::from_secs(5)) {
+        if matches!(ev, AcpInboundEvent::PromptFinished { .. }) {
+            finished = true;
+            break;
+        }
+    }
+    assert!(finished, "ACP prompt turn must finish");
+    session.terminate().expect("terminate session");
+
+    let captured: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&captured_path).unwrap()).unwrap();
+    assert_eq!(
+        captured,
+        serde_json::json!([[
+            {
+                "type": "image",
+                "data": "AQID",
+                "mimeType": "image/png"
+            },
+            {
+                "type": "resource_link",
+                "uri": "file:///tmp/demo%20%231.png",
+                "name": "demo #1.png",
+                "mimeType": "image/png",
+                "size": 3
+            },
+            {
+                "type": "text",
+                "text": "Inspect attachment"
+            }
+        ]])
+    );
+}

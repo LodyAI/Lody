@@ -1350,6 +1350,32 @@ impl AcpSessionPort for StdioAcpSession {
                         "data": data,
                         "mimeType": mime_type,
                     }),
+                    AcpPromptBlock::ResourceLink {
+                        uri,
+                        name,
+                        mime_type,
+                        size,
+                        title,
+                        description,
+                    } => {
+                        let mut obj = serde_json::Map::new();
+                        obj.insert("type".to_string(), json!("resource_link"));
+                        obj.insert("uri".to_string(), json!(uri));
+                        obj.insert("name".to_string(), json!(name));
+                        if let Some(mime_type) = mime_type {
+                            obj.insert("mimeType".to_string(), json!(mime_type));
+                        }
+                        if let Some(size) = size {
+                            obj.insert("size".to_string(), json!(size));
+                        }
+                        if let Some(title) = title {
+                            obj.insert("title".to_string(), json!(title));
+                        }
+                        if let Some(description) = description {
+                            obj.insert("description".to_string(), json!(description));
+                        }
+                        Value::Object(obj)
+                    }
                 })
                 .collect()
         };

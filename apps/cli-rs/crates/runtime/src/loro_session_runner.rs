@@ -1673,8 +1673,8 @@ impl LoroSessionRunner {
                         match dispatch_loro_prompt_to_port(
                             port,
                             &self.attachments,
-                            workspace_id,
-                            session_id,
+                            sink,
+                            meta,
                             turn,
                             slot,
                             generation,
