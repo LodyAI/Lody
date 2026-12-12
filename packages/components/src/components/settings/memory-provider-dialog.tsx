@@ -425,7 +425,8 @@ export function MemoryProviderDialog({
       <Dialog.Content
         data-testid="memory-provider-dialog"
         data-machine-id={machineId}
-        centerOn={centerOn}
+        centerOn={isNarrow ? undefined : centerOn}
+        width={isNarrow ? undefined : PANEL_STYLE.width}
         closeButton={false}
         style={isNarrow ? PANEL_STYLE_NARROW : PANEL_STYLE}
       >

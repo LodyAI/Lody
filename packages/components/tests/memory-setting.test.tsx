@@ -25,6 +25,7 @@ const mocks = vi.hoisted(() => ({
   beforeLink: async (_entry: MemoryAssociation) => {},
   remote: true,
   inPane: false,
+  pane: null as HTMLElement | null,
   online: 'online' as 'online' | 'offline' | 'unknown',
   machines: new Map<MachineId, MachineViewMeta>(),
   accessByMachineId: new Map<
@@ -100,7 +101,7 @@ vi.mock('../src/components/settings/settings-page-header', async (importOriginal
   return {
     ...actual,
     useInSettingsPane: () => mocks.inPane,
-    useSettingsPane: () => null,
+    useSettingsPane: () => mocks.pane,
   };
 });
 
@@ -132,6 +133,24 @@ function stubResizeObserver() {
 
 let container: HTMLDivElement;
 let root: Root;
+const originalMatchMedia = Object.getOwnPropertyDescriptor(window, 'matchMedia');
+
+function useDialogViewport(narrow: boolean) {
+  Object.defineProperty(window, 'matchMedia', {
+    configurable: true,
+    writable: true,
+    value: (query: string) => ({
+      matches: narrow && query === '(max-width: 767px)',
+      media: query,
+      onchange: null,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      addListener: () => {},
+      removeListener: () => {},
+      dispatchEvent: () => true,
+    }),
+  });
+}
 
 beforeEach(async () => {
   await initI18n('en');
@@ -167,6 +186,8 @@ beforeEach(async () => {
 afterEach(async () => {
   await act(async () => root.unmount());
   container.remove();
+  if (originalMatchMedia) Object.defineProperty(window, 'matchMedia', originalMatchMedia);
+  else Reflect.deleteProperty(window, 'matchMedia');
   vi.unstubAllGlobals();
   vi.useRealTimers();
 });
@@ -267,6 +288,48 @@ it('shows an empty state with supported provider brands and opens the two-column
 
   await selectRailProvider('PowerContext');
   expect(dialog?.textContent).toContain('Get PowerContext');
+});
+
+it('centres the wide provider dialog using its declared width, not the dialog default', async () => {
+  // jsdom lays nothing out, so the desktop settings pane's box is stated. The
+  // dialog must hand its real panel width to `centerOn`; otherwise the 900px
+  // panel is positioned as though it were the 512px default and runs past the
+  // 900px window.
+  const pane = document.createElement('div');
+  pane.getBoundingClientRect = () => new DOMRect(138, 0, 864, 622);
+  document.body.append(pane);
+  mocks.pane = pane;
+  useDialogViewport(false);
+  try {
+    await renderSetting();
+    await click('Add memory');
+    const dialog = document.querySelector<HTMLElement>('[data-testid="memory-provider-dialog"]');
+    expect(dialog).not.toBeNull();
+    expect(dialog!.style.width).toBe('min(900px, 96dvw)');
+    expect(dialog!.style.insetInlineStart).toContain('min(900px, 96dvw)');
+  } finally {
+    pane.remove();
+    mocks.pane = null;
+  }
+});
+
+it('keeps the narrow provider sheet anchored to the window instead of the settings pane', async () => {
+  const pane = document.createElement('div');
+  pane.getBoundingClientRect = () => new DOMRect(324, 0, 276, 800);
+  document.body.append(pane);
+  mocks.pane = pane;
+  useDialogViewport(true);
+  try {
+    await renderSetting();
+    await click('Add memory');
+    const dialog = document.querySelector<HTMLElement>('[data-testid="memory-provider-dialog"]');
+    expect(dialog).not.toBeNull();
+    expect(dialog!.style.insetInlineStart).toBe('0');
+    expect(dialog!.style.width).toBe('100vw');
+  } finally {
+    pane.remove();
+    mocks.pane = null;
+  }
 });
 
 it('opens the dialog preselected when clicking a supported provider chip in the empty state', async () => {
