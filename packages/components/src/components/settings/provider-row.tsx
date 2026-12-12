@@ -54,26 +54,23 @@ export type ProviderRefreshHandler = (
 ) => Promise<void>;
 
 const WIDE = '@container (min-width: 540px)';
+const NARROW = '@container (width < 540px)';
 const styles = stylex.create({
   root: { minWidth: 0, containerType: 'inline-size' },
   row: {
     display: 'grid',
-    gridTemplateColumns: 'minmax(0, 1fr) auto auto',
+    gridTemplateColumns: 'minmax(0, 1fr) fit-content(55%) auto',
     alignItems: 'center',
     minWidth: 0,
     paddingInlineEnd: space[4],
   },
-  main: { gridColumn: 1, gridRow: 1, gap: '10px', paddingInline: space[4], paddingBlock: space[2] },
-  // When quota follows on the next grid row, the main button's bottom padding
-  // becomes the inter-line gap instead of the row's edge — hand it to `usage`.
-  mainWithUsage: { paddingBlockEnd: 0 },
-  mainList: {
-    gridColumn: 1,
-    gridRow: 1,
-    gap: space[3],
-    paddingInline: space[4],
-    paddingBlock: space[3],
-  },
+  main: { gridColumn: 1, gridRow: 1, gap: '10px', paddingInline: space[4] },
+  mainList: { gap: space[3] },
+  // The identity, runtime and menu share a center line. Quota owns the bottom
+  // inset when present, even if a translated runtime message wraps.
+  inset: { paddingBlock: space[2] },
+  insetList: { paddingBlock: space[3] },
+  withUsage: { paddingBlockEnd: 0 },
   icon: {
     display: 'flex',
     flexShrink: 0,
@@ -87,8 +84,10 @@ const styles = stylex.create({
   glyph: { width: '16px', height: '16px' },
   glyphList: { width: '20px', height: '20px' },
   body: { flexGrow: 1, minWidth: 0 },
+  title: { alignItems: 'baseline' },
   version: {
     fontSize: uiText.captionSize,
+    lineHeight: uiText.captionLeading,
     color: colors.secondaryLabel,
     fontVariantNumeric: 'tabular-nums',
     overflowWrap: 'anywhere',
@@ -98,29 +97,32 @@ const styles = stylex.create({
     gridRow: { default: '2', [WIDE]: '1' },
     display: 'flex',
     alignItems: 'center',
+    justifyContent: { default: 'flex-start', [WIDE]: 'flex-end' },
     flexWrap: 'wrap',
-    gap: space[2],
+    columnGap: { default: space[2], [WIDE]: space[3] },
+    rowGap: space[1.5],
     paddingInlineStart: { default: '50px', [WIDE]: 0 },
     paddingInlineEnd: { default: 0, [WIDE]: space[2] },
-    paddingBlockEnd: { default: space[2], [WIDE]: 0 },
-    maxWidth: { default: '100%', [WIDE]: '260px' },
-    fontSize: uiText.captionSize,
+    minWidth: 0,
+    fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
+    fontVariantNumeric: 'tabular-nums',
     color: colors.secondaryLabel,
   },
   runtimeList: { paddingInlineStart: { default: '60px', [WIDE]: 0 } },
-  runtimeWithUsage: {
-    paddingBlockStart: { default: space[1.5], [WIDE]: 0 },
-    paddingBlockEnd: 0,
-  },
+  runtimeBelow: { paddingBlockStart: { [NARROW]: 0 } },
+  runtimeBelowWithUsage: { paddingBlockStart: { [NARROW]: space[1.5] } },
   transfer: {
     display: 'inline-flex',
     alignItems: 'center',
     gap: space[1.5],
-    fontSize: uiText.footnoteSize,
-    fontVariantNumeric: 'tabular-nums',
     overflowWrap: 'anywhere',
   },
-  failure: { color: colors.warning },
+  failure: {
+    color: colors.warning,
+    overflowWrap: 'anywhere',
+    textAlign: { default: 'start', [WIDE]: 'end' },
+  },
   // Quota is never worth the name it would squeeze: it takes the line under
   // the identity, aligned with the name text, and wraps at full row width.
   usage: {
@@ -353,6 +355,7 @@ export function ProviderRow({
 
   const compact = variant === 'card';
   const hasUsageSummary = rateLimitWindows.length > 0;
+  const inset = [compact ? styles.inset : styles.insetList, hasUsageSummary && styles.withUsage];
   const review = config.needsReview
     ? t('settings.agent.machineOwned.needsReview', 'Needs your review before it can run')
     : null;
@@ -387,11 +390,7 @@ export function ProviderRow({
           type="button"
           onClick={() => void handleEdit()}
           aria-busy={opening || undefined}
-          {...stylex.props(
-            catalog.rowMain,
-            compact ? styles.main : styles.mainList,
-            hasUsageSummary && styles.mainWithUsage
-          )}
+          {...stylex.props(catalog.rowMain, styles.main, !compact && styles.mainList, inset)}
           aria-label={t('agents.editConfig', 'Edit config')}
           aria-describedby={versionLabel ? versionId : undefined}
         >
@@ -405,7 +404,7 @@ export function ProviderRow({
             />
           </div>
           <div {...stylex.props(styles.body)}>
-            <div {...stylex.props(catalog.titleLine)}>
+            <div {...stylex.props(catalog.titleLine, styles.title)}>
               <span data-testid="agent-provider-name" {...stylex.props(catalog.name)}>
                 {config.name}
               </span>
@@ -426,8 +425,12 @@ export function ProviderRow({
           <ProviderRuntimeAction
             binary={binary}
             installed={installed}
-            compact={compact}
-            hasUsage={hasUsageSummary}
+            {...stylex.props(
+              styles.runtime,
+              inset,
+              !compact && styles.runtimeList,
+              hasUsageSummary ? styles.runtimeBelowWithUsage : styles.runtimeBelow
+            )}
           />
         )}
         {hasUsageSummary ? (
@@ -435,7 +438,7 @@ export function ProviderRow({
             <ProviderUsageSummary name={config.name} windows={rateLimitWindows} />
           </div>
         ) : null}
-        <div {...stylex.props(styles.trailing)}>
+        <div {...stylex.props(styles.trailing, inset)}>
           {envCount > 0 && !compact ? (
             <span>{t('settings.agent.provider.envCount', { count: envCount })}</span>
           ) : null}
@@ -531,13 +534,11 @@ export function ProviderRow({
 function ProviderRuntimeAction({
   binary,
   installed,
-  compact,
-  hasUsage,
+  className,
 }: {
   binary: ReturnType<typeof useAgentBinaryStatus>;
   installed?: string;
-  compact: boolean;
-  hasUsage: boolean;
+  className?: string;
 }) {
   const { t } = useTranslation();
   const { checkFailed, download, failed, progress, targetVersion } = binary;
@@ -548,13 +549,7 @@ function ProviderRuntimeAction({
   )
     return null;
   return (
-    <div
-      {...stylex.props(
-        styles.runtime,
-        !compact && styles.runtimeList,
-        hasUsage && styles.runtimeWithUsage
-      )}
-    >
+    <div className={className}>
       {checkFailed ? (
         <>
           <span {...stylex.props(styles.failure)}>
