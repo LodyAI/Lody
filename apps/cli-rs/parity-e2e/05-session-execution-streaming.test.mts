@@ -641,7 +641,6 @@ test('05.6 Roost pages preserve edited messages and Unicode text across a daemon
       assert.equal(final?.success, true, final?.error);
       return final;
     };
-    // Cross the 256-turn history boundary with multibyte text spanning socket reads.
     const turns = Array.from({ length: 257 }, (_, index) => {
       const time = Date.UTC(2026, 0, 1, 0, 0, index);
       return {

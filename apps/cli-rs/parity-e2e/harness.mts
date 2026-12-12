@@ -795,7 +795,6 @@ export async function registerMockAcpV2(
   }));
 
   if (daemon.target === 'node') {
-    // Launch commands live in private machine settings. The Flock only projects the catalog.
     for (const config of configs) {
       const saved = await daemon.machineRpc({
         workspaceId,
@@ -813,7 +812,6 @@ export async function registerMockAcpV2(
       }
     }
   } else {
-    // Rust lacks the save RPC. Seed only this test daemon's synthetic machine catalog.
     const flock = new Flock(peer);
     for (const config of configs) flock.set(['agentConfig', config.id], config);
     dp.sendUpdate(workspaceId, peer, room, { kind: 'flock-json', bundle: flock.exportJson() });
