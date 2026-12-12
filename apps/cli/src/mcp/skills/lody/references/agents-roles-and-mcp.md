@@ -1,10 +1,11 @@
 # Agent Configs, Runtimes, Roles, Memory & MCP
 
-## Agent Configs and Runtimes (`Settings -> Agents`)
+## Agent Configs and Runtimes (`Settings -> Lody Agent` & `Settings -> Agents`)
 
-An **Agent Config** binds a coding-agent runtime, credentials, environment variables, and optional system prompt on a specific machine. When guiding a user in Lody, include a direct action link such as `[Configure Codex](lody://settings/agents?create=codex)` (or `&machine=<machineId>` when the target machine ID is known):
+An **Agent Config** binds a coding-agent runtime, credentials, environment variables, and optional system prompt on a specific machine. When guiding a user in Lody, include a direct action link such as `[Set up Lody Agent](lody://settings/lody-agent)` or `[Configure Codex](lody://settings/agents?create=codex)` (append `&machine=<machineId>` when the target machine ID is known):
 
 - **Supported runtime families**:
+  - **Lody Agent (Beta)** (`Settings -> Lody Agent` after enabling `Settings -> Preferences -> Developer mode -> Beta features -> Lody Agent`, `lody://settings/lody-agent[?machine=<id>]`, CLI `--cli-type builtin --agent-type lody-agent`) — Lody's native built-in agent harness shipped with the Lody CLI (no external CLI required). Connects model subscriptions, API keys, and custom OpenAI- or Anthropic-compatible gateways per machine, with built-in Plan mode, CodeMode, web search, automatic sandbox review, and subagent/reviewer model controls
   - **Claude Code** (`create=claude`) and Claude-compatible presets (`create=glm-over-claude-code`, `create=mimo-over-claude-code`, `create=minimax-over-claude-code`) or custom env endpoints
   - **Codex** (`create=codex`; supports multi-account profiles)
   - **Built-in & managed ACP providers**: **Kimi Code** (`create=kimi`), **DeepSeek Harness** (`create=deepseek`; official `https://api.deepseek.com/anthropic` or custom endpoint with live OpenAI-compatible `/models` discovery via `DEEPSEEK_API_KEY` / `DEEPSEEK_BASE_URL`), **Devin** (`create=devin`), **Pi** (`create=pi`, with read-only Pi Extensions discovery), **Grok** (`create=grok`), **Antigravity** (`create=antigravity`), **DSH** (supports `lody dsh plugin <args...> --agent-config <id>`), **Bub** (`create=bub`, requires host `bub acp` + ACP plugin), **Dimcode** (`create=dimcode`), and **MiniMax Code** (`create=minimax`, requires host `mcode` CLI with bundled Lody compatibility adapter and ACP protocol auth)
