@@ -160,13 +160,19 @@ impl EncryptedRemoteCoordinator {
 
     pub(crate) fn namespace_config_for(
         &self,
+        workspace_id: &WorkspaceId,
         mode: &WorkspaceSecurityMode,
     ) -> PortResult<NamespaceConfig> {
         let encryption = encryption_policy_for(mode)?;
+        let writer = if matches!(mode, WorkspaceSecurityMode::Encrypted { .. }) {
+            self.e2ee_engine.writer_id_for_workspace(workspace_id)
+        } else {
+            None
+        };
         let remote_id = self.remote_id_for(self.is_read_only_offline(), mode);
         Ok(NamespaceConfig {
             encryption,
-            writer: None,
+            writer,
             remote_id,
             ..NamespaceConfig::default()
         })
@@ -183,7 +189,8 @@ impl EncryptedRemoteCoordinator {
         strict_network: bool,
     ) -> PortResult<Namespace> {
         let offline = self.is_read_only_offline();
-        let initial_config = self.namespace_config_for(mode)?;
+        let initial_config = self.namespace_config_for(workspace_id, mode)?;
+        let writer = initial_config.writer.clone();
         let ns = repo_client.namespace(&workspace_id.0, initial_config);
 
         if offline {
@@ -222,7 +229,7 @@ impl EncryptedRemoteCoordinator {
                 &workspace_id.0,
                 NamespaceConfig {
                     encryption: encryption_policy_for(mode)?,
-                    writer: None,
+                    writer,
                     remote_id: None,
                     ..NamespaceConfig::default()
                 },

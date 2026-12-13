@@ -143,6 +143,11 @@ pub trait ClientE2eeEngine: Send + Sync {
             .unwrap_or(WorkspaceSecurityMode::Unknown)
     }
 
+    /// Returns the keyring-bound writer ID for `workspace_id` when encrypted writes are unlocked.
+    fn writer_id_for_workspace(&self, _workspace_id: &WorkspaceId) -> Option<String> {
+        None
+    }
+
     /// Pins or verifies a transition to `next_mode` for `workspace_id`, rejecting downgrades.
     fn verify_and_pin_mode(
         &self,

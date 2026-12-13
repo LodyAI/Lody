@@ -136,8 +136,11 @@ mod cases {
     }
 
     #[cfg(feature = "connected")]
+    type SharedKekMap = HashMap<(String, String), Vec<u8>>;
+
+    #[cfg(feature = "connected")]
     #[derive(Clone, Default)]
-    struct SharedKekPort(Arc<Mutex<HashMap<(String, String), Vec<u8>>>>);
+    struct SharedKekPort(Arc<Mutex<SharedKekMap>>);
 
     #[cfg(feature = "connected")]
     #[async_trait]
@@ -538,7 +541,7 @@ mod cases {
                             };
                             if verify {
                                 let got = loro_e2ee::to_lower_hex(&Sha256::digest(
-                                    &loro_e2ee::from_hex(cred).expect("cred hex"),
+                                    loro_e2ee::from_hex(cred).expect("cred hex"),
                                 ));
                                 assert_eq!(Some(got), exp_hash, "fetch credential hash mismatch");
                             }
