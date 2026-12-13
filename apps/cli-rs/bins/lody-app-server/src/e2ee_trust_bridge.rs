@@ -1,14 +1,13 @@
 use crate::assembly::{AgentSubsystemController, DaemonSubsystemConfig};
 use crate::router::AppServerState;
 use lody_client::{
-    ClientE2eeEngine, ClientEvent, ClientEventKind, E2EE_REASON_PENDING_WIPE, E2EE_REASON_REVOKED,
+    ClientEvent, ClientEventKind, E2EE_REASON_PENDING_WIPE, E2EE_REASON_REVOKED,
     E2EE_REASON_UPGRADE_REQUIRED, E2eeState, E2eeStateV2, LodyClientPort,
 };
 use lody_entry::{DaemonHostConfig, prepare_daemon_host_context};
 use lody_env::HostEnv;
 use lody_ports::{
-    ClockPort, IdGeneratorPort, MachineId, MachineIdentityPort, PortError, PortErrorKind,
-    PortResult, WorkspaceId,
+    ClockPort, IdGeneratorPort, MachineId, MachineIdentityPort, PortResult, WorkspaceId,
 };
 use lody_runtime::{
     E2eeWorkspaceTrustPort, E2eeWorkspaceTrustState, LedgerE2eeWorkspaceTrust,
@@ -572,17 +571,19 @@ mod tests {
     use crate::ports::StubLodyClientPort;
     use async_trait::async_trait;
     use lody_app::RemoteE2eeRpcEnvelope;
-    use lody_client::{ClientCommand, ClientReply, ClientStartConfig, ExternalDocBridgePort};
+    use lody_client::{
+        ClientCommand, ClientE2eeEngine, ClientReply, ClientStartConfig, ExternalDocBridgePort,
+    };
     use lody_engine::LoroEngineHub;
     use lody_ports::{
-        SequentialIdGenerator, StorageLeaseMode, VirtualClock, WorkspaceSecurityMode,
+        PortErrorKind, SequentialIdGenerator, StorageLeaseMode, VirtualClock, WorkspaceSecurityMode,
     };
     use loro_e2ee::loro_e2ee_core::pq_sig::RND_LEN;
     use loro_e2ee::loro_e2ee_core::protocol::ledger::{
         DeviceKeySet, DeviceKind, LedgerTip, Operation, derive_device_key_set,
         sign_genesis_record_with_rnd, sign_ordinary_record_with_rnd,
     };
-    use serde_json::{Value, json};
+    use serde_json::json;
     use std::sync::atomic::{AtomicU8, Ordering};
 
     struct TestE2eeEngine {

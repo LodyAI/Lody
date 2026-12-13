@@ -675,8 +675,8 @@ impl E2eeWorkspaceTrustPort for LedgerE2eeWorkspaceTrust {
 mod tests {
     use super::*;
     use crate::e2ee_gateway::E2eeRemoteRpcGateway;
-    use crate::machine_agent_config::FleetWorkspaceTable;
     use crate::sorbet_bridge::DaemonStoreMirrorSink;
+    use crate::workspace::FleetWorkspaceTable;
     use lody_agent::UnavailableSorbetControl;
     use lody_app::RemoteE2eeRpcEnvelope;
     use lody_core::{
