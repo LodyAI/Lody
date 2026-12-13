@@ -994,7 +994,7 @@ async function handleInit(params: {
                 const feedCtx = yield* Layer.build(
                   sqliteLedgerFeedStore({
                     path: path.join(sqliteDir, 'ledger-feed.sqlite'),
-                    mode: 'open-existing',
+                    mode: 'open',
                   }).pipe(Layer.provide(wsScopeLayer))
                 );
                 const stored = yield* Context.get(feedCtx, LedgerFeedStore).load(16384);
@@ -1093,7 +1093,7 @@ async function handleInit(params: {
             const feedCtx = yield* Layer.build(
               sqliteLedgerFeedStore({
                 path: path.join(sqliteDir, 'ledger-feed.sqlite'),
-                mode: 'open-existing',
+                mode: 'open',
               }).pipe(Layer.provide(wsScopeLayer))
             );
             const contents = yield* Context.get(feedCtx, LedgerFeedStore).load(16384);
