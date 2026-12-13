@@ -1143,12 +1143,7 @@ impl lody_ports::DataPlanePushSink for HandoffPresenceSink {
     }
 }
 
-fn setup_handoff_runner_with_dp(
-    data_dir: &Path,
-    mid_a: &MachineId,
-    sid: &str,
-    wrap_dp: impl FnOnce(&Arc<lody_engine::LoroEngineHub>) -> Arc<dyn DataPlaneSyncPort>,
-) -> (
+type HandoffRunnerHarness = (
     Arc<lody_engine::LoroEngineHub>,
     LoroSessionRunner,
     Arc<HandoffAcpState>,
@@ -1157,7 +1152,14 @@ fn setup_handoff_runner_with_dp(
     Arc<HandoffPresenceSink>,
     tokio::sync::watch::Receiver<usize>,
     WorkspaceId,
-) {
+);
+
+fn setup_handoff_runner_with_dp(
+    data_dir: &Path,
+    mid_a: &MachineId,
+    sid: &str,
+    wrap_dp: impl FnOnce(&Arc<lody_engine::LoroEngineHub>) -> Arc<dyn DataPlaneSyncPort>,
+) -> HandoffRunnerHarness {
     let ws = WorkspaceId("ws_handoff".to_string());
     let hub =
         lody_engine::LoroEngineHub::open_dir(data_dir, mid_a.clone()).expect("open LoroEngineHub");
@@ -1249,20 +1251,7 @@ fn setup_handoff_runner_with_dp(
     )
 }
 
-fn setup_handoff_runner(
-    data_dir: &Path,
-    mid_a: &MachineId,
-    sid: &str,
-) -> (
-    Arc<lody_engine::LoroEngineHub>,
-    LoroSessionRunner,
-    Arc<HandoffAcpState>,
-    tokio::sync::watch::Receiver<usize>,
-    tokio::sync::watch::Receiver<usize>,
-    Arc<HandoffPresenceSink>,
-    tokio::sync::watch::Receiver<usize>,
-    WorkspaceId,
-) {
+fn setup_handoff_runner(data_dir: &Path, mid_a: &MachineId, sid: &str) -> HandoffRunnerHarness {
     setup_handoff_runner_with_dp(data_dir, mid_a, sid, |hub| {
         Arc::clone(hub) as Arc<dyn DataPlaneSyncPort>
     })
