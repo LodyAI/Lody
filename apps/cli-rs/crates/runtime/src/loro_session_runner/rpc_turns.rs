@@ -157,15 +157,17 @@ impl LoroSessionRunner {
             return false;
         }
         let recheck_seq = self.rpc_offer_seq.load(std::sync::atomic::Ordering::SeqCst);
-        let still_owned_now = self
-            .data_plane
-            .read_session_meta_entry(workspace_id, session_id)
-            .ok()
-            .flatten()
-            .is_some_and(|info| {
-                info.machine_id == self.deps.machine_id.0 && !info.is_archived && !info.is_deleted
-            });
-        if still_owned_now {
+        // Only clear newer offers when current Meta explicitly reports loss, archive, or deletion;
+        // transient read errors or missing rows keep post-return offers for the rescan re-check.
+        let explicitly_unowned_now = matches!(
+            self.data_plane
+                .read_session_meta_entry(workspace_id, session_id),
+            Ok(Some(info))
+                if info.machine_id != self.deps.machine_id.0
+                    || info.is_archived
+                    || info.is_deleted
+        );
+        if !explicitly_unowned_now {
             return true;
         }
         let mut map = self.rpc_pending_turns.lock();
