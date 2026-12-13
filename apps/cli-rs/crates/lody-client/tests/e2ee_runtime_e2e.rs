@@ -12,9 +12,10 @@ use lody_client::{
 };
 use lody_core::{
     AuthAndAccessPort, BackendCapabilities, BackendNetworkPolicy, E2eeControlPort,
-    LodyControlBackend, RPC_SECRET_AGENT_CONFIG_MAX_SEALED_CHARS, RpcSecretEnvelopeV2,
-    RpcSecretPublicKeyV2, RpcSecretRecipientV2, ServerId, ServerProfile, StreamsTokenPort,
-    WellKnownDiscoveryDoc, agent_config_exchange_context, encrypt_rpc_secret_v2_with_max_chars,
+    EncryptedContentTokenGrant, LodyControlBackend, RPC_SECRET_AGENT_CONFIG_MAX_SEALED_CHARS,
+    RpcSecretEnvelopeV2, RpcSecretPublicKeyV2, RpcSecretRecipientV2, ServerId, ServerProfile,
+    StreamsTokenPort, WellKnownDiscoveryDoc, agent_config_exchange_context,
+    encrypt_rpc_secret_v2_with_max_chars,
 };
 use lody_ports::{
     AuthMethodDescriptor, CapabilitySet, ClockPort, IrohRelaySet, MachineAccessCheck,
@@ -37,9 +38,9 @@ use loro_e2ee::{
     MemE2eeStore, PendingWipe, SimControlCloud, WipeReason,
 };
 use loro_repo_client::loro_repo_types::{
-    ClientEnvelope, ClientRequest, FlockEntry, FlockOp, FlockReadPage, FlockStateEntry,
-    KEYRING_SECRET_FRAME_TAG, KeyringSecretRequest, RpcResult, ServerMessage, TxId,
-    decode_json_body, decode_keyring_secret_frame, encode_length_prefixed,
+    ClientEnvelope, ClientRequest, EngineIdentity, FlockEntry, FlockOp, FlockReadPage,
+    FlockStateEntry, KEYRING_SECRET_FRAME_TAG, KeyringSecretRequest, RemoteConfig, RpcResult,
+    ServerMessage, TxId, decode_json_body, decode_keyring_secret_frame, encode_length_prefixed,
 };
 use loro_repo_client::{ClientOptions, FramedStreamTransport, RepoClient};
 use parking_lot::Mutex;
@@ -250,6 +251,7 @@ impl StreamsTokenPort for MockStreamsTokens {
 
 struct MockE2eeControl {
     relays: IrohRelaySet,
+    clock: Option<Arc<dyn ClockPort>>,
 }
 
 #[async_trait]
@@ -259,10 +261,31 @@ impl E2eeControlPort for MockE2eeControl {
         workspace_id: &WorkspaceId,
         credential: &str,
     ) -> PortResult<StreamsSyncToken> {
+        let now_ms = self
+            .clock
+            .as_ref()
+            .map_or(1_760_000_000_000, |c| c.now_epoch_ms().as_u64());
         Ok(StreamsSyncToken {
             token: format!("enc-tok:{}:{credential}", workspace_id.0),
             sync_url: "https://streams.invalid".to_string(),
-            expires_at_epoch_ms: 1_760_000_120_000,
+            expires_at_epoch_ms: now_ms.saturating_add(120_000),
+        })
+    }
+
+    async fn mint_encrypted_content_grant(
+        &self,
+        workspace_id: &WorkspaceId,
+        credential: &str,
+        _rejected_token: Option<&str>,
+    ) -> PortResult<EncryptedContentTokenGrant> {
+        let tok = self
+            .mint_encrypted_content_token(workspace_id, credential)
+            .await?;
+        Ok(EncryptedContentTokenGrant {
+            token: tok.token,
+            gateway_base_url: tok.sync_url,
+            bucket_id: Some(format!("e2ee-bucket-{}", workspace_id.0)),
+            expires_at_epoch_ms: tok.expires_at_epoch_ms,
         })
     }
 
@@ -293,6 +316,27 @@ impl LodyControlBackend for MockControlBackend {
 
     fn e2ee_control(&self) -> Option<&dyn E2eeControlPort> {
         Some(&self.e2ee_control)
+    }
+}
+
+struct DynamicControlBackend {
+    profile: ServerProfile,
+    auth: Arc<dyn AuthAndAccessPort>,
+    e2ee_control: Arc<dyn E2eeControlPort>,
+}
+
+impl LodyControlBackend for DynamicControlBackend {
+    fn profile(&self) -> &ServerProfile {
+        &self.profile
+    }
+    fn auth_and_access(&self) -> &dyn AuthAndAccessPort {
+        self.auth.as_ref()
+    }
+    fn streams_tokens(&self) -> &dyn StreamsTokenPort {
+        &MockStreamsTokens
+    }
+    fn e2ee_control(&self) -> Option<&dyn E2eeControlPort> {
+        Some(self.e2ee_control.as_ref())
     }
 }
 
@@ -334,6 +378,8 @@ struct WireServerLog {
     tx: u64,
     keyring_ops: Vec<String>,
     dropped_namespaces: Vec<String>,
+    configured_remotes: Vec<(String, RemoteConfig)>,
+    sync_requests: Vec<(String, Option<String>)>,
     docs_raw: BTreeMap<(String, String), Vec<u8>>,
     flocks: BTreeMap<(String, String), FlockRowList>,
 }
@@ -575,6 +621,33 @@ fn spawn_keyring_repo_server() -> (Arc<RepoClient>, Arc<Mutex<WireServerLog>>) {
                         room_tx_id: TxId(0),
                         snapshot: loro_repo_client::loro_repo_types::WireValue::default(),
                     },
+                    ClientRequest::EngineInfo => RpcResult::EngineInfo {
+                        identity: EngineIdentity {
+                            protocol_version: 1,
+                            version: "test".to_string(),
+                            build: "test".to_string(),
+                            capabilities: Vec::new(),
+                        },
+                    },
+                    ClientRequest::ConfigureRemote { namespace, remote } => {
+                        g.configured_remotes.push((namespace, remote));
+                        RpcResult::Ack {
+                            tx_id: tx,
+                            room_tx_id: tx,
+                        }
+                    }
+                    ClientRequest::SyncNamespace {
+                        namespace,
+                        remote_id,
+                    } => {
+                        g.sync_requests.push((namespace, remote_id));
+                        RpcResult::SyncReport {
+                            tx_id: tx,
+                            pushed_frames: 1,
+                            pulled_frames: 1,
+                            blocked_rooms: 0,
+                        }
+                    }
                     _ => RpcResult::Ack {
                         tx_id: tx,
                         room_tx_id: tx,
@@ -598,6 +671,10 @@ fn spawn_keyring_repo_server() -> (Arc<RepoClient>, Arc<Mutex<WireServerLog>>) {
 }
 
 fn make_backend() -> Arc<MockControlBackend> {
+    make_backend_with_clock(None)
+}
+
+fn make_backend_with_clock(clock: Option<Arc<dyn ClockPort>>) -> Arc<MockControlBackend> {
     Arc::new(MockControlBackend {
         profile: test_profile(),
         auth: MockAuthAccess,
@@ -607,6 +684,7 @@ fn make_backend() -> Arc<MockControlBackend> {
                 urls: vec!["https://relay.lody.ai".to_string()],
                 bearer_token: None,
             },
+            clock,
         },
     })
 }
@@ -622,7 +700,7 @@ fn make_client_with_store_and_kek(
     Arc<LoroE2eeRuntimeEngine>,
 ) {
     let (repo_client, wire_log) = spawn_keyring_repo_server();
-    let backend = make_backend();
+    let backend = make_backend_with_clock(Some(Arc::clone(&clock) as Arc<dyn ClockPort>));
     let host_bridge = Arc::new(TestHostBridge {
         token: Some("auth-token-1".to_string()),
         kek,
@@ -666,6 +744,61 @@ fn make_client_with_cloud(
     let (runtime, wire_log, engine) =
         make_client_with_store_and_kek(cloud, clock, Arc::clone(&kek), store);
     (runtime, wire_log, kek, engine)
+}
+
+async fn start_client_with_backend(
+    backend: Arc<dyn LodyControlBackend>,
+    cloud: Arc<SimControlCloud>,
+    clock: Arc<VirtualClock>,
+    base_data_dir: PathBuf,
+    token: &str,
+) -> (Arc<LodyClientRuntime>, Arc<Mutex<WireServerLog>>) {
+    let (repo_client, wire_log) = spawn_keyring_repo_server();
+    let host_bridge: Arc<dyn ClientHostBridge> = Arc::new(TestHostBridge {
+        token: Some(token.to_string()),
+        kek: Arc::new(InMemoryKekCustody::default()),
+        passkey: MockPasskeyPort,
+    });
+    let engine = Arc::new(
+        LoroE2eeRuntimeEngine::new(
+            Arc::clone(&repo_client),
+            Arc::clone(&backend),
+            Arc::clone(&host_bridge),
+            Arc::new(MemE2eeStore::new()),
+            Arc::clone(&clock) as Arc<dyn ClockPort>,
+        )
+        .with_blind_backend(cloud),
+    );
+    let rt = Arc::new(LodyClientRuntime::new(
+        repo_client,
+        backend,
+        host_bridge,
+        Arc::clone(&engine) as Arc<dyn ClientE2eeEngine>,
+        clock,
+    ));
+    rt.start(ClientStartConfig {
+        server_profile: test_profile(),
+        base_data_dir,
+        initial_workspace_id: None,
+        read_only_offline: false,
+    })
+    .await
+    .expect("start client runtime");
+    (rt, wire_log)
+}
+
+async fn exec_ws_sync(runtime: &LodyClientRuntime, ws: &WorkspaceId) -> PortResult<Value> {
+    let reply = runtime
+        .execute(ClientCommand::Workspace {
+            action: "sync".to_string(),
+            workspace_id: Some(ws.clone()),
+            payload: json!({}),
+        })
+        .await?;
+    match reply {
+        ClientReply::Json { data, .. } => Ok(data),
+        ClientReply::Accepted => Ok(Value::Null),
+    }
 }
 
 async fn exec_e2ee(
@@ -1876,6 +2009,7 @@ async fn new_e2ee_capabilities_notification_keys_rpc_secret_v2_agent_config_note
                 urls: vec!["https://relay.lody.ai".to_string()],
                 bearer_token: None,
             },
+            clock: None,
         },
     });
     let (repo_admin, _wire_admin) = spawn_keyring_repo_server();
@@ -2007,6 +2141,7 @@ async fn new_e2ee_capabilities_notification_keys_rpc_secret_v2_agent_config_note
                         urls: vec![],
                         bearer_token: None,
                     },
+                    clock: None,
                 },
             }) as Arc<dyn LodyControlBackend>,
             Arc::new(TestHostBridge {
@@ -2233,4 +2368,627 @@ async fn new_e2ee_capabilities_notification_keys_rpc_secret_v2_agent_config_note
     .await
     .expect("pair_decline");
     assert_eq!(declined["requestId"], decline_req_id);
+}
+
+#[tokio::test]
+async fn first_time_personal_device_discovers_e2ee_workspaces_and_pairs_without_manual_genesis_or_member_id()
+ {
+    use lody_core::{E2eeDiscoveredWorkspace, E2eeWorkspaceAdmissionDescriptor};
+    use lody_ports::WorkspaceSecurityMode;
+
+    struct DiscoveryE2eeControl {
+        relays: IrohRelaySet,
+        listed: Mutex<Vec<E2eeDiscoveredWorkspace>>,
+        describes: Mutex<BTreeMap<String, PortResult<E2eeWorkspaceAdmissionDescriptor>>>,
+    }
+
+    #[async_trait]
+    impl E2eeControlPort for DiscoveryE2eeControl {
+        async fn mint_encrypted_content_token(
+            &self,
+            workspace_id: &WorkspaceId,
+            credential: &str,
+        ) -> PortResult<StreamsSyncToken> {
+            Ok(StreamsSyncToken {
+                token: format!("enc-tok:{}:{credential}", workspace_id.0),
+                sync_url: "https://streams.invalid".to_string(),
+                expires_at_epoch_ms: 1_760_000_120_000,
+            })
+        }
+
+        async fn mint_encrypted_content_grant(
+            &self,
+            workspace_id: &WorkspaceId,
+            credential: &str,
+            _rejected_token: Option<&str>,
+        ) -> PortResult<EncryptedContentTokenGrant> {
+            let tok = self
+                .mint_encrypted_content_token(workspace_id, credential)
+                .await?;
+            Ok(EncryptedContentTokenGrant {
+                token: tok.token,
+                gateway_base_url: tok.sync_url,
+                bucket_id: Some(format!("e2ee-bucket-{}", workspace_id.0)),
+                expires_at_epoch_ms: tok.expires_at_epoch_ms,
+            })
+        }
+
+        async fn list_e2ee_workspaces(&self) -> PortResult<Vec<E2eeDiscoveredWorkspace>> {
+            Ok(self.listed.lock().clone())
+        }
+
+        async fn describe_workspace_admission(
+            &self,
+            workspace_id: &WorkspaceId,
+        ) -> PortResult<E2eeWorkspaceAdmissionDescriptor> {
+            self.describes
+                .lock()
+                .get(&workspace_id.0)
+                .cloned()
+                .unwrap_or_else(|| {
+                    Err(PortError::new(
+                        PortErrorKind::NotFound,
+                        format!("missing describe for {}", workspace_id.0),
+                    ))
+                })
+        }
+
+        fn iroh_relays(&self) -> Option<&IrohRelaySet> {
+            Some(&self.relays)
+        }
+    }
+
+    let cloud = Arc::new(SimControlCloud::new(ProtocolProfile::LODY_V1));
+    let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let (admin, _admin_wire, _admin_kek, _admin_engine) =
+        make_client_with_cloud(Arc::clone(&cloud), Arc::clone(&clock), false);
+
+    let ws_a = WorkspaceId("ws-discover-pair-a".to_string());
+    let ws_plain_desc = WorkspaceId("ws-discover-plain-desc".to_string());
+    let ws_mismatch_desc = WorkspaceId("ws-discover-mismatch-desc".to_string());
+    let ws_conflict_local = WorkspaceId("ws-discover-local-conflict".to_string());
+    let ws_corrupt_local = WorkspaceId("ws-discover-local-corrupt".to_string());
+    let ws_transient_desc = WorkspaceId("ws-discover-transient-desc".to_string());
+
+    let disc_fixture =
+        std::env::temp_dir().join(format!("lody-e2ee-pair-disc-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&disc_fixture));
+
+    admin
+        .start(ClientStartConfig {
+            server_profile: test_profile(),
+            base_data_dir: disc_fixture.join("admin"),
+            initial_workspace_id: None,
+            read_only_offline: false,
+        })
+        .await
+        .expect("start admin");
+
+    let member_id_hex = "42".repeat(16);
+    let genesis_res = exec_e2ee(
+        &admin,
+        &ws_a,
+        "create_group",
+        json!({
+            "userId": "alice@lody",
+            "membershipId": member_id_hex,
+        }),
+    )
+    .await
+    .expect("create_group");
+    let genesis_hash = genesis_res["genesisHash"]
+        .as_str()
+        .expect("genesisHash")
+        .to_string();
+
+    use sha2::{Digest, Sha256};
+
+    let wrong_gid = "99".repeat(32);
+    let local_conflict_gid = "88".repeat(32);
+    let other_acct_gid = "77".repeat(32);
+    let mk_listed = |ws: &WorkspaceId, name: &str, gid: &str| E2eeDiscoveredWorkspace {
+        workspace_id: ws.clone(),
+        name: name.to_string(),
+        slug: ws.0.clone(),
+        content_mode: "e2ee".to_string(),
+        content_mode_version: 1,
+        crypto_org_id: gid.to_string(),
+        genesis_hash: gid.to_string(),
+        membership_id: Some(member_id_hex.clone()),
+        role: "owner".to_string(),
+    };
+    let mk_desc_enc = |ws: &WorkspaceId, gid: &str| {
+        (
+            ws.0.clone(),
+            Ok(E2eeWorkspaceAdmissionDescriptor::Encrypted {
+                workspace_id: ws.clone(),
+                crypto_org_id: gid.to_string(),
+                genesis_hash: gid.to_string(),
+                activation: "control-only".to_string(),
+            }),
+        )
+    };
+    let disc_ctrl = Arc::new(DiscoveryE2eeControl {
+        relays: IrohRelaySet {
+            urls: vec!["https://relay.lody.invalid".to_string()],
+            bearer_token: None,
+        },
+        listed: Mutex::new(vec![
+            mk_listed(&ws_a, "Alpha E2EE", &genesis_hash),
+            mk_listed(&ws_plain_desc, "Plain Describe Conflict", &wrong_gid),
+            mk_listed(&ws_mismatch_desc, "Genesis Mismatch", &genesis_hash),
+            mk_listed(&ws_conflict_local, "Local Conflict", &genesis_hash),
+            mk_listed(&ws_corrupt_local, "Corrupt Binding", &genesis_hash),
+            mk_listed(
+                &ws_transient_desc,
+                "Transient Describe Error",
+                &genesis_hash,
+            ),
+        ]),
+        describes: Mutex::new(BTreeMap::from([
+            mk_desc_enc(&ws_a, &genesis_hash),
+            (
+                ws_plain_desc.0.clone(),
+                Ok(E2eeWorkspaceAdmissionDescriptor::Plaintext {
+                    workspace_id: ws_plain_desc.clone(),
+                }),
+            ),
+            mk_desc_enc(&ws_mismatch_desc, &wrong_gid),
+            mk_desc_enc(&ws_conflict_local, &genesis_hash),
+            mk_desc_enc(&ws_corrupt_local, &genesis_hash),
+            (
+                ws_transient_desc.0.clone(),
+                Err(PortError::retryable("describe transient timeout", None)),
+            ),
+        ])),
+    });
+
+    let peer_base_dir = disc_fixture.join("peer");
+    let e2ee_root = test_profile().scoped_data_dir(&peer_base_dir).join("e2ee");
+    let current_acct_hash = hex::encode(Sha256::digest(b"user-admin"));
+    let other_acct_hash = hex::encode(Sha256::digest(b"other-user"));
+
+    // Current account binding conflict on ws_conflict_local.
+    let local_binding_dir = e2ee_root
+        .join(&current_acct_hash)
+        .join(&ws_conflict_local.0);
+    std::fs::create_dir_all(&local_binding_dir).expect("create binding dir");
+    std::fs::write(
+        local_binding_dir.join("binding.json"),
+        json!({
+            "workspaceId": ws_conflict_local.0,
+            "genesisHash": local_conflict_gid,
+        })
+        .to_string(),
+    )
+    .expect("write conflicting binding.json");
+
+    // Current account corrupt binding on ws_corrupt_local must not break discovery.
+    let corrupt_binding_dir = e2ee_root.join(&current_acct_hash).join(&ws_corrupt_local.0);
+    std::fs::create_dir_all(&corrupt_binding_dir).expect("create corrupt dir");
+    std::fs::write(
+        corrupt_binding_dir.join("binding.json"),
+        r#"{ "genesisHash": "not-hex" }"#,
+    )
+    .expect("write corrupt binding.json");
+
+    // Different account's binding for ws_a must be isolated from current account user-admin.
+    let other_binding_dir = e2ee_root.join(&other_acct_hash).join(&ws_a.0);
+    std::fs::create_dir_all(&other_binding_dir).expect("create other acct dir");
+    std::fs::write(
+        other_binding_dir.join("binding.json"),
+        json!({
+            "workspaceId": ws_a.0,
+            "genesisHash": other_acct_gid,
+        })
+        .to_string(),
+    )
+    .expect("write other account binding.json");
+
+    let peer_backend: Arc<dyn LodyControlBackend> = Arc::new(DynamicControlBackend {
+        profile: test_profile(),
+        auth: Arc::new(MockAuthAccess),
+        e2ee_control: disc_ctrl,
+    });
+    let (peer, peer_wire) = start_client_with_backend(
+        peer_backend,
+        Arc::clone(&cloud),
+        Arc::clone(&clock),
+        peer_base_dir,
+        "auth-token-peer",
+    )
+    .await;
+
+    // 1. Discover encrypted workspaces without local binding; verify candidates stay untrusted.
+    let discovered = exec_e2ee(&peer, &ws_a, "pair_discover_workspaces", json!({}))
+        .await
+        .expect("pair_discover_workspaces");
+    let candidates = discovered["workspaces"]
+        .as_array()
+        .expect("workspaces array");
+    let ws_candidate_ids: Vec<&str> = candidates
+        .iter()
+        .filter_map(|c| c["workspaceId"].as_str())
+        .collect();
+    assert_eq!(
+        ws_candidate_ids,
+        vec![ws_a.0.as_str(), ws_corrupt_local.0.as_str()]
+    );
+    assert_eq!(candidates[0]["workspaceId"], ws_a.0);
+    assert_eq!(candidates[0]["genesisHash"], genesis_hash);
+    assert_eq!(candidates[0]["membershipId"], member_id_hex);
+    assert_eq!(candidates[0]["hasLocalBinding"], false);
+    assert_eq!(candidates[0]["trusted"], false);
+    assert_eq!(candidates[0]["admitted"], false);
+    assert_eq!(candidates[0]["readable"], false);
+    assert_eq!(candidates[0]["executable"], false);
+
+    let conflict_ids: Vec<&str> = discovered["conflicts"]
+        .as_array()
+        .expect("conflicts array")
+        .iter()
+        .filter_map(|c| c["workspaceId"].as_str())
+        .collect();
+    assert!(conflict_ids.contains(&ws_plain_desc.0.as_str()));
+    assert!(conflict_ids.contains(&ws_mismatch_desc.0.as_str()));
+    assert!(conflict_ids.contains(&ws_conflict_local.0.as_str()));
+    assert!(conflict_ids.contains(&ws_transient_desc.0.as_str()));
+
+    // Discovered candidate MUST NOT become trusted, pinned, readable, or executable.
+    assert_eq!(
+        peer.e2ee_engine().workspace_security_mode(&ws_a),
+        WorkspaceSecurityMode::Unknown
+    );
+    let blocked_read = peer
+        .e2ee_engine()
+        .open_inbound_bytes(&ws_a, b"ciphertext")
+        .await
+        .expect_err("unpaired discovered workspace cannot decrypt/read inbound bytes");
+    assert_eq!(blocked_read.kind, PortErrorKind::Forbidden);
+    let blocked_write = peer
+        .doc_bridge()
+        .apply_local_update(
+            &format!("ws::{}::today-alice-2026-12-13", ws_a.0),
+            vec![1, 2, 3],
+        )
+        .await
+        .expect_err("unpaired discovered workspace cannot execute/write docs");
+    assert_eq!(blocked_write.kind, PortErrorKind::Forbidden);
+    let pre_pair_auth = peer
+        .e2ee_engine()
+        .authorize_encrypted_content(&ws_a, &genesis_hash)
+        .await
+        .expect_err("discovered unpaired workspace cannot authorize encrypted content");
+    assert_eq!(pre_pair_auth.kind, PortErrorKind::NotFound);
+    let pre_pair_sync = exec_ws_sync(&peer, &ws_a)
+        .await
+        .expect_err("discovered unpaired workspace cannot sync encrypted streams");
+    assert_eq!(pre_pair_sync.kind, PortErrorKind::Forbidden);
+    assert!(peer_wire.lock().configured_remotes.is_empty());
+    assert!(peer_wire.lock().sync_requests.is_empty());
+
+    // 2. Conflict & mismatch refusals on pair_initiate.
+    for conflicted in [&ws_plain_desc, &ws_mismatch_desc, &ws_conflict_local] {
+        let err = exec_e2ee(
+            &peer,
+            conflicted,
+            "pair_initiate",
+            json!({ "deviceName": "New Mac" }),
+        )
+        .await
+        .expect_err("conflicted or plaintext workspace must refuse pair_initiate");
+        assert_eq!(err.kind, PortErrorKind::Forbidden);
+    }
+
+    let wrong_member_err = exec_e2ee(
+        &peer,
+        &ws_a,
+        "pair_initiate",
+        json!({
+            "memberId": "77".repeat(16),
+            "deviceName": "New Mac",
+        }),
+    )
+    .await
+    .expect_err("explicit memberId disagreeing with directory must fail closed");
+    assert_eq!(wrong_member_err.kind, PortErrorKind::Forbidden);
+
+    // Wrong explicit genesisHash must fail BEFORE binding a runtime, so retrying with omitted
+    // parameters binds cleanly to the server's true genesisHash.
+    let wrong_gid_err = exec_e2ee(
+        &peer,
+        &ws_a,
+        "pair_initiate",
+        json!({
+            "genesisHash": wrong_gid,
+            "deviceName": "Discovered Mac",
+        }),
+    )
+    .await
+    .expect_err("wrong explicit genesisHash must fail before binding runtime");
+    assert_eq!(wrong_gid_err.kind, PortErrorKind::Forbidden);
+
+    // 3. Initiate pairing WITHOUT manual genesisHash or memberId; complete only after real approve.
+    let pair_init = exec_e2ee(
+        &peer,
+        &ws_a,
+        "pair_initiate",
+        json!({ "deviceName": "Discovered Mac" }),
+    )
+    .await
+    .expect("pair_initiate without manual genesisHash/memberId");
+    assert_eq!(pair_init["genesisHash"], genesis_hash);
+    assert_eq!(pair_init["memberId"], member_id_hex);
+    assert_eq!(pair_init["account"], "user-admin");
+    let pairing_code = pair_init["pairingCode"]
+        .as_str()
+        .expect("pairingCode")
+        .to_string();
+    let peer_device_id = pair_init["deviceId"]
+        .as_str()
+        .expect("deviceId")
+        .to_string();
+
+    // Before approval, workspace stays unpinned and pair_complete + encrypted stream sync fail closed.
+    assert_eq!(
+        peer.e2ee_engine().workspace_security_mode(&ws_a),
+        WorkspaceSecurityMode::Unknown
+    );
+    exec_ws_sync(&peer, &ws_a)
+        .await
+        .expect_err("pending pairing workspace cannot sync encrypted streams before approval");
+    assert!(peer_wire.lock().configured_remotes.is_empty());
+    assert!(peer_wire.lock().sync_requests.is_empty());
+    exec_e2ee(&peer, &ws_a, "pair_complete", json!({}))
+        .await
+        .expect_err("pair_complete without approval must fail");
+
+    let approved = exec_e2ee(
+        &admin,
+        &ws_a,
+        "pair_approve",
+        json!({ "pairingCode": pairing_code }),
+    )
+    .await
+    .expect("pair_approve");
+    assert_eq!(approved["approvedDeviceId"], peer_device_id);
+
+    let completed = exec_e2ee(&peer, &ws_a, "pair_complete", json!({}))
+        .await
+        .expect("pair_complete using pairing-resolved memberId");
+    assert_eq!(completed["genesisHash"], genesis_hash);
+    assert_eq!(completed["memberId"], member_id_hex);
+    assert_eq!(completed["state"]["phase"], "unlocked");
+    assert_eq!(
+        peer.e2ee_engine().workspace_security_mode(&ws_a),
+        WorkspaceSecurityMode::Encrypted {
+            genesis_hash: genesis_hash.clone(),
+        }
+    );
+
+    let rot = exec_e2ee(
+        &admin,
+        &ws_a,
+        "rotate_epoch",
+        json!({ "kind": "publish_epoch" }),
+    )
+    .await
+    .expect("rotate_epoch");
+    assert_eq!(rot["epoch"], 1);
+
+    let synced = exec_e2ee(&peer, &ws_a, "sync_envelopes", json!({}))
+        .await
+        .expect("sync_envelopes after completion");
+    assert_eq!(synced["installedEpochs"], json!([1]));
+    assert_eq!(synced["state"]["phase"], "unlocked");
+
+    // Only after approval + completion + key installation does authorized encrypted stream sync succeed.
+    let stream_sync = exec_ws_sync(&peer, &ws_a)
+        .await
+        .expect("encrypted stream sync succeeds via authorized runtime entry");
+    assert_eq!(stream_sync["workspaceId"], ws_a.0);
+    assert_eq!(stream_sync["pushedFrames"], 1);
+    {
+        let wire = peer_wire.lock();
+        let (_, cfg) = wire
+            .configured_remotes
+            .iter()
+            .find(|(ns, _)| ns == &ws_a.0)
+            .expect("configured encrypted remote");
+        assert!(cfg.encrypted);
+        assert_eq!(
+            cfg.bucket.as_deref(),
+            Some(format!("e2ee-bucket-{}", ws_a.0).as_str())
+        );
+        assert_eq!(
+            cfg.aad_domain.as_deref(),
+            Some(format!("lody-e2ee:{genesis_hash}").as_str())
+        );
+        assert!(wire.sync_requests.iter().any(|(ns, _)| ns == &ws_a.0));
+    }
+
+    // Revoking peer invalidates ledger/keys and blocks subsequent encrypted stream sync.
+    exec_e2ee(
+        &admin,
+        &ws_a,
+        "revoke_device",
+        json!({ "targetDeviceId": peer_device_id }),
+    )
+    .await
+    .expect("revoke discovered peer");
+    drop(
+        exec_e2ee(&peer, &ws_a, "sync_ledger", json!({}))
+            .await
+            .expect_err("revoked peer observes pending wipe on sync_ledger"),
+    );
+    let post_revoke_sync = exec_ws_sync(&peer, &ws_a)
+        .await
+        .expect_err("revoked peer must not sync encrypted streams");
+    assert_eq!(post_revoke_sync.kind, PortErrorKind::Forbidden);
+
+    // 4. Legacy explicit caller remains compatible even when discovery port is unsupported.
+    let (legacy_peer, _, _, _) =
+        make_client_with_cloud(Arc::clone(&cloud), Arc::clone(&clock), false);
+    legacy_peer
+        .start(ClientStartConfig {
+            server_profile: test_profile(),
+            base_data_dir: disc_fixture.join("legacy-peer"),
+            initial_workspace_id: None,
+            read_only_offline: false,
+        })
+        .await
+        .expect("start legacy peer");
+    let legacy_missing = exec_e2ee(&legacy_peer, &ws_a, "pair_initiate", json!({}))
+        .await
+        .expect_err("legacy mock without discovery still rejects missing genesisHash");
+    assert_eq!(legacy_missing.kind, PortErrorKind::InvalidInput);
+    let legacy_ok = exec_e2ee(
+        &legacy_peer,
+        &ws_a,
+        "pair_initiate",
+        json!({
+            "genesisHash": genesis_hash,
+            "memberId": member_id_hex,
+        }),
+    )
+    .await
+    .expect("legacy explicit pair_initiate remains compatible");
+    assert_eq!(legacy_ok["genesisHash"], genesis_hash);
+
+    drop(std::fs::remove_dir_all(&disc_fixture));
+}
+
+#[tokio::test]
+async fn pair_initiate_requires_authenticated_account_and_reflects_account_switch() {
+    struct SwitchableAuthAccess {
+        current: Mutex<PortResult<Option<UserId>>>,
+    }
+
+    #[async_trait]
+    impl AuthAndAccessPort for SwitchableAuthAccess {
+        async fn verify_machine_access(
+            &self,
+            _check: &MachineAccessCheck,
+        ) -> PortResult<MachineAccessDecision> {
+            Ok(MachineAccessDecision::Allowed)
+        }
+
+        async fn register_machine(
+            &self,
+            _workspace_id: &WorkspaceId,
+            _machine_id: &MachineId,
+        ) -> PortResult<()> {
+            Ok(())
+        }
+
+        async fn current_user_id(&self) -> PortResult<Option<UserId>> {
+            self.current.lock().clone()
+        }
+    }
+
+    let cloud = Arc::new(SimControlCloud::new(ProtocolProfile::LODY_V1));
+    let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let auth = Arc::new(SwitchableAuthAccess {
+        current: Mutex::new(Ok(Some(UserId("acct-one".to_string())))),
+    });
+    let acct_backend = |auth_ref: &Arc<SwitchableAuthAccess>| -> Arc<dyn LodyControlBackend> {
+        Arc::new(DynamicControlBackend {
+            profile: test_profile(),
+            auth: Arc::clone(auth_ref) as Arc<dyn AuthAndAccessPort>,
+            e2ee_control: Arc::new(MockE2eeControl {
+                relays: IrohRelaySet {
+                    urls: vec![],
+                    bearer_token: None,
+                },
+                clock: None,
+            }),
+        })
+    };
+    let tmp = std::env::temp_dir().join(format!("lody-e2ee-acct-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&tmp));
+    let (rt, _) = start_client_with_backend(
+        acct_backend(&auth),
+        cloud,
+        Arc::clone(&clock),
+        tmp.clone(),
+        "tok-switch",
+    )
+    .await;
+
+    let ws_1 = WorkspaceId("ws-acct-1".to_string());
+    let ws_2 = WorkspaceId("ws-acct-2".to_string());
+    let gid = "55".repeat(32);
+    let mid = "66".repeat(16);
+
+    // 1. Explicit genesisHash + memberId still uses authenticated account and ignores spoofed fields.
+    let init_1 = exec_e2ee(
+        &rt,
+        &ws_1,
+        "pair_initiate",
+        json!({ "genesisHash": gid, "memberId": mid, "account": "spoofed@evil", "userId": "spoofed@evil" }),
+    )
+    .await
+    .expect("explicit pair_initiate under acct-one");
+    assert_eq!(init_1["account"], "acct-one");
+
+    // 2. Transient auth errors fail Unavailable on active runtime; Ok(None) fences Unauthorized.
+    *auth.current.lock() = Err(PortError::retryable("auth service unavailable", None));
+    for (act, pl) in [
+        (
+            "pair_initiate",
+            json!({ "genesisHash": gid, "memberId": mid, "userId": "forged@evil" }),
+        ),
+        ("pair_initiate", json!({ "userId": "forged@evil" })),
+        ("pair_discover_workspaces", json!({})),
+    ] {
+        assert_eq!(
+            exec_e2ee(&rt, &ws_1, act, pl)
+                .await
+                .expect_err("Unavailable auth fails")
+                .kind,
+            PortErrorKind::Unavailable
+        );
+    }
+    *auth.current.lock() = Ok(None);
+    assert_eq!(
+        exec_e2ee(&rt, &ws_1, "pair_initiate", json!({ "genesisHash": gid, "memberId": mid, "account": "forged@evil", "userId": "forged@evil" }))
+            .await
+            .expect_err("Ok(None) must fail Unauthorized")
+            .kind,
+        PortErrorKind::Unauthorized
+    );
+
+    // 3. Same-process verified account switch fences the bound runtime; rebuilt rt_2 uses acct-two.
+    *auth.current.lock() = Ok(Some(UserId("acct-two".to_string())));
+    assert_eq!(
+        exec_e2ee(
+            &rt,
+            &ws_2,
+            "pair_initiate",
+            json!({ "genesisHash": gid, "memberId": mid })
+        )
+        .await
+        .expect_err("stale runtime must fence on verified account switch")
+        .kind,
+        PortErrorKind::Unauthorized
+    );
+    let (rt_2, _) = start_client_with_backend(
+        acct_backend(&auth),
+        Arc::new(SimControlCloud::new(ProtocolProfile::LODY_V1)),
+        clock,
+        tmp.clone(),
+        "tok-switch-2",
+    )
+    .await;
+    let init_2 = exec_e2ee(
+        &rt_2,
+        &ws_2,
+        "pair_initiate",
+        json!({ "genesisHash": gid, "memberId": mid }),
+    )
+    .await
+    .expect("rebuilt runtime under acct-two");
+    assert_eq!(init_2["account"], "acct-two");
+
+    drop(std::fs::remove_dir_all(&tmp));
 }

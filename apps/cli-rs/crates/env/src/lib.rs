@@ -53,6 +53,8 @@ pub mod keys {
     pub const LODY_APP_SERVER_HOST_SECRET: &str = "LODY_APP_SERVER_HOST_SECRET";
     pub const LODY_APP_SERVER_RUNNER_TOKEN: &str = "LODY_APP_SERVER_RUNNER_TOKEN";
     pub const LODY_APP_SERVER_SOCKET: &str = "LODY_APP_SERVER_SOCKET";
+    pub const LODY_TEST_NODE_BIN: &str = "LODY_TEST_NODE_BIN";
+    pub const E2EE_INTEROP_TS_WORKTREE: &str = "E2EE_INTEROP_TS_WORKTREE";
 }
 
 pub const LOOPBACK_NO_PROXY_HOSTS: [&str; 3] = ["localhost", "127.0.0.1", "::1"];
@@ -592,6 +594,30 @@ impl ConformanceEnv {
             single_bin: trimmed(keys::LODY_CONFORMANCE_BIN),
             baseline_bin: trimmed(keys::LODY_CONFORMANCE_BASELINE_BIN),
             candidate_bin: trimmed(keys::LODY_CONFORMANCE_CANDIDATE_BIN),
+        }
+    }
+}
+
+/// Test-only environment overrides for the TS/Rust E2EE interop harness.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct E2eeInteropTestEnv {
+    pub node_bin: Option<std::ffi::OsString>,
+    pub ts_worktree: Option<PathBuf>,
+}
+
+impl E2eeInteropTestEnv {
+    pub fn from_process() -> Self {
+        Self::from_lookup(|key| std::env::var_os(key))
+    }
+
+    pub fn from_lookup<F>(lookup: F) -> Self
+    where
+        F: Fn(&str) -> Option<std::ffi::OsString>,
+    {
+        let non_empty = |key: &str| lookup(key).filter(|v| !v.is_empty());
+        Self {
+            node_bin: non_empty(keys::LODY_TEST_NODE_BIN),
+            ts_worktree: non_empty(keys::E2EE_INTEROP_TS_WORKTREE).map(PathBuf::from),
         }
     }
 }

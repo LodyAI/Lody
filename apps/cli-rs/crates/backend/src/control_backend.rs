@@ -1,13 +1,15 @@
 use crate::cloud_config::{CloudCredentials, CloudSessionConfig};
+use crate::cloud_link::{SecretString, SharedBearerToken};
 use crate::convex_client::{ConvexAsyncClient, build_async_http_client};
 use crate::{classify_http_status_error, classify_transport_error, parse_retry_after_ms};
 use async_trait::async_trait;
 use lody_core::{
-    AuthAndAccessPort, BackendCapabilities, BlobStorePort, E2eeControlPort, EntitlementControlPort,
-    LodyControlBackend, NotificationPort, PreviewTunnelPort, PushDeviceRegistration,
-    ScmControlPort, ServerId, ServerProfile, SessionSharePublishRequest, SessionShareRecord,
-    SessionSharingPort, StreamsTokenPort, WELL_KNOWN_CONFIGURATION_PATH, WellKnownDiscoveryDoc,
-    normalize_server_origin,
+    AuthAndAccessPort, BackendCapabilities, BlobStorePort, E2eeControlPort,
+    E2eeDiscoveredWorkspace, E2eeWorkspaceAdmissionDescriptor, EncryptedContentTokenGrant,
+    EntitlementControlPort, LodyControlBackend, NotificationPort, PreviewTunnelPort,
+    PushDeviceRegistration, ScmControlPort, ServerId, ServerProfile, SessionSharePublishRequest,
+    SessionShareRecord, SessionSharingPort, StreamsTokenPort, WELL_KNOWN_CONFIGURATION_PATH,
+    WellKnownDiscoveryDoc, normalize_server_origin,
 };
 use lody_ports::{
     AuthMethodDescriptor, BackendNetworkPolicy, BackendPort, BackendProfile, BlobUploadRequest,
@@ -21,6 +23,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -63,6 +66,8 @@ struct ConvexWorkspaceListReply {
 #[serde(rename_all = "camelCase")]
 struct ConvexE2eeContentTokenReply {
     token: String,
+    #[serde(default)]
+    bucket_id: Option<String>,
     #[serde(default)]
     gateway_base_url: String,
     #[serde(default)]
@@ -163,6 +168,7 @@ pub fn discover_server_profile_blocking(
 pub struct ConvexControlBackend {
     profile: ServerProfile,
     convex: Arc<ConvexAsyncClient>,
+    live_bearer: Option<SharedBearerToken>,
     clock: Arc<dyn ClockPort>,
     auth_revoked: Option<Arc<std::sync::atomic::AtomicBool>>,
     scm_provider_kind: ScmProviderKind,
@@ -201,6 +207,15 @@ impl ConvexControlBackend {
         session: CloudSessionConfig,
         clock: Arc<dyn ClockPort>,
     ) -> PortResult<Self> {
+        Self::new_with_live_bearer(profile, session, None, clock)
+    }
+
+    fn new_with_live_bearer(
+        profile: ServerProfile,
+        session: CloudSessionConfig,
+        live_bearer: Option<SharedBearerToken>,
+        clock: Arc<dyn ClockPort>,
+    ) -> PortResult<Self> {
         profile.validate()?;
         let scm_provider_kind = if profile.server_id.is_official_cloud() {
             ScmProviderKind::GitHubCloud
@@ -211,6 +226,7 @@ impl ConvexControlBackend {
         Ok(Self {
             profile,
             convex,
+            live_bearer,
             clock,
             auth_revoked: None,
             scm_provider_kind,
@@ -271,6 +287,26 @@ impl ConvexControlBackend {
         bearer_token: Option<String>,
         clock: Arc<dyn ClockPort>,
     ) -> PortResult<Self> {
+        Self::from_profile_inner(profile, bearer_token, None, clock)
+    }
+
+    /// Constructs a [`ConvexControlBackend`] reading dynamic host-verified bearer updates from
+    /// `shared_bearer` while keeping `startup_bearer` as fallback baseline for reset.
+    pub fn from_profile_with_shared_token(
+        profile: ServerProfile,
+        shared_bearer: SharedBearerToken,
+        startup_bearer: Option<String>,
+        clock: Arc<dyn ClockPort>,
+    ) -> PortResult<Self> {
+        Self::from_profile_inner(profile, startup_bearer, Some(shared_bearer), clock)
+    }
+
+    fn from_profile_inner(
+        profile: ServerProfile,
+        bearer_token: Option<String>,
+        live_bearer: Option<SharedBearerToken>,
+        clock: Arc<dyn ClockPort>,
+    ) -> PortResult<Self> {
         profile.validate()?;
         let control_api = profile
             .discovery
@@ -300,7 +336,7 @@ impl ConvexControlBackend {
             },
             network: profile.network.clone(),
         };
-        Self::new(profile, session, clock)
+        Self::new_with_live_bearer(profile, session, live_bearer, clock)
     }
 
     /// Overrides the advertised [`ScmProviderKind`] (e.g., GitHub Enterprise or GitLab).
@@ -322,7 +358,7 @@ impl ConvexControlBackend {
         self
     }
 
-    fn optional_token(&self) -> Option<&str> {
+    fn optional_token(&self) -> Option<String> {
         if self
             .auth_revoked
             .as_ref()
@@ -330,13 +366,50 @@ impl ConvexControlBackend {
         {
             return None;
         }
+        if let Some(ref shared) = self.live_bearer {
+            return shared
+                .read()
+                .as_ref()
+                .map(|s| s.expose_secret().trim().to_string())
+                .filter(|s| !s.is_empty());
+        }
         let trimmed = self.convex.config().credentials.token.trim();
-        (!trimmed.is_empty()).then_some(trimmed)
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
     }
 
-    fn require_token(&self) -> PortResult<&str> {
+    fn require_token(&self) -> PortResult<String> {
         self.optional_token()
             .ok_or_else(|| PortError::auth_revoked("missing backend auth token"))
+    }
+
+    async fn verify_token_user_id(&self, token: &str) -> PortResult<Option<UserId>> {
+        let trimmed = token.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let val = self
+            .convex
+            .call_convex(
+                "query",
+                "deviceAuth:listMyWorkspacesForCliToken",
+                json!({ "token": trimmed }),
+            )
+            .await?;
+        let reply: ConvexWorkspaceListReply = serde_json::from_value(val).map_err(|e| {
+            PortError::from_source(
+                PortErrorKind::Internal,
+                format!("listMyWorkspacesForCliToken decode: {e}"),
+                e,
+            )
+        })?;
+        if !reply.valid {
+            return Ok(None);
+        }
+        Ok(reply
+            .user_id
+            .map(|id| id.trim().to_string())
+            .filter(|id| !id.is_empty())
+            .map(UserId))
     }
 
     async fn post_service_json<Req: Serialize + Sync, Resp: DeserializeOwned>(
@@ -537,33 +610,43 @@ impl AuthAndAccessPort for ConvexControlBackend {
         let Some(token) = self.optional_token() else {
             return Ok(None);
         };
-        let val = self
-            .convex
-            .call_convex(
-                "query",
-                "deviceAuth:listMyWorkspacesForCliToken",
-                json!({ "token": token }),
-            )
-            .await?;
-        let reply: ConvexWorkspaceListReply = serde_json::from_value(val).map_err(|e| {
-            PortError::from_source(
-                PortErrorKind::Internal,
-                format!("listMyWorkspacesForCliToken decode: {e}"),
-                e,
-            )
-        })?;
-        if !reply.valid {
-            return Ok(None);
-        }
-        Ok(reply
-            .user_id
-            .map(|id| id.trim().to_string())
-            .filter(|id| !id.is_empty())
-            .map(UserId))
+        self.verify_token_user_id(&token).await
     }
 
     fn has_local_auth_credential(&self) -> Option<bool> {
         Some(self.optional_token().is_some())
+    }
+
+    async fn verify_bearer_user_id(&self, bearer_token: &str) -> PortResult<Option<UserId>> {
+        self.verify_token_user_id(bearer_token).await
+    }
+
+    fn local_auth_credential_digest(&self) -> Option<Option<[u8; 32]>> {
+        Some(
+            self.optional_token()
+                .map(|tok| Sha256::digest(tok.as_bytes()).into()),
+        )
+    }
+
+    fn sync_bearer_token(&self, bearer_token: Option<&str>) -> bool {
+        let Some(ref shared) = self.live_bearer else {
+            return false;
+        };
+        let next = bearer_token
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(SecretString::new);
+        *shared.write() = next;
+        true
+    }
+
+    fn restore_startup_bearer_token(&self) {
+        let Some(ref shared) = self.live_bearer else {
+            return;
+        };
+        let startup = self.convex.config().credentials.token.trim();
+        let next = (!startup.is_empty()).then(|| SecretString::new(startup));
+        *shared.write() = next;
     }
 }
 
@@ -573,12 +656,36 @@ impl StreamsTokenPort for ConvexControlBackend {
         &self,
         workspace_id: &WorkspaceId,
     ) -> PortResult<StreamsSyncToken> {
+        let token = self.require_token()?;
+        self.mint_streams_sync_token_inner(workspace_id, &token)
+            .await
+    }
+
+    async fn mint_streams_sync_token_with_bearer(
+        &self,
+        workspace_id: &WorkspaceId,
+        bearer_token: &str,
+    ) -> PortResult<StreamsSyncToken> {
+        let trimmed = bearer_token.trim();
+        if trimmed.is_empty() {
+            return Err(PortError::auth_revoked("missing backend auth token"));
+        }
+        self.mint_streams_sync_token_inner(workspace_id, trimmed)
+            .await
+    }
+}
+
+impl ConvexControlBackend {
+    async fn mint_streams_sync_token_inner(
+        &self,
+        workspace_id: &WorkspaceId,
+        token: &str,
+    ) -> PortResult<StreamsSyncToken> {
         if !self.profile.supports(PlatformCapability::CloudSync)
             && self.profile.streams_sync_url().is_none()
         {
             return Err(PortError::capability_unavailable("cloud_sync"));
         }
-        self.require_token()?;
         let machine_id = self
             .convex
             .config()
@@ -588,7 +695,7 @@ impl StreamsTokenPort for ConvexControlBackend {
             .unwrap_or("");
         let tok = self
             .convex
-            .fetch_loro_streams_token(&workspace_id.0, machine_id)
+            .fetch_loro_streams_token_with_bearer(&workspace_id.0, machine_id, Some(token))
             .await?;
         let sync_url = if tok.gateway_base_url.trim().is_empty() {
             self.profile
@@ -611,13 +718,16 @@ impl StreamsTokenPort for ConvexControlBackend {
     }
 }
 
-#[async_trait]
-impl E2eeControlPort for ConvexControlBackend {
-    async fn mint_encrypted_content_token(
+const MAX_ENCRYPTED_CONTENT_TTL_SECS: u64 = 900;
+const MAX_ENCRYPTED_CONTENT_TTL_MS: u64 = MAX_ENCRYPTED_CONTENT_TTL_SECS * 1_000;
+
+impl ConvexControlBackend {
+    async fn mint_encrypted_content_grant_inner(
         &self,
         workspace_id: &WorkspaceId,
         credential: &str,
-    ) -> PortResult<StreamsSyncToken> {
+        rejected_token: Option<&str>,
+    ) -> PortResult<EncryptedContentTokenGrant> {
         if !self.profile.supports(PlatformCapability::CloudSync) {
             return Err(PortError::capability_unavailable("cloud_sync"));
         }
@@ -635,7 +745,15 @@ impl E2eeControlPort for ConvexControlBackend {
         if let Some(tok) = self.optional_token()
             && let Some(obj) = args.as_object_mut()
         {
-            obj.insert("cliToken".to_string(), Value::String(tok.to_string()));
+            obj.insert("cliToken".to_string(), Value::String(tok));
+        }
+        if let Some(rejected) = rejected_token.map(str::trim).filter(|s| !s.is_empty())
+            && let Some(obj) = args.as_object_mut()
+        {
+            obj.insert(
+                "rejectedToken".to_string(),
+                Value::String(rejected.to_string()),
+            );
         }
         let val = self
             .convex
@@ -648,33 +766,106 @@ impl E2eeControlPort for ConvexControlBackend {
                 e,
             )
         })?;
-        let sync_url = {
-            let trimmed = reply.gateway_base_url.trim().trim_end_matches('/');
-            if !trimmed.is_empty() {
-                trimmed.to_string()
-            } else {
-                self.profile
-                    .streams_sync_url()
-                    .ok_or_else(|| {
-                        PortError::new(
-                            PortErrorKind::Internal,
-                            "e2ee content token missing gatewayBaseUrl",
-                        )
-                    })?
-                    .to_string()
+        // Fail closed rather than falling back to plaintext streams_sync_url.
+        let gateway_base_url = reply
+            .gateway_base_url
+            .trim()
+            .trim_end_matches('/')
+            .to_string();
+        if gateway_base_url.is_empty() {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "e2ee_content_configuration: e2ee content token missing gatewayBaseUrl",
+            ));
+        }
+        let bucket_id = reply
+            .bucket_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let now_ms = self.clock.now_epoch_ms().as_u64();
+        if let Some(secs) = reply.expires_in
+            && (secs == 0 || secs > MAX_ENCRYPTED_CONTENT_TTL_SECS)
+        {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "e2ee_content_configuration: e2ee content token TTL out of bounds (1..=900s)",
+            ));
+        }
+        let expires_at_epoch_ms = match (reply.expires_at, reply.expires_in) {
+            (Some(exp), _) => {
+                if exp <= now_ms || exp - now_ms > MAX_ENCRYPTED_CONTENT_TTL_MS {
+                    return Err(PortError::new(
+                        PortErrorKind::Forbidden,
+                        "e2ee_content_configuration: e2ee content token expiration out of bounds (1..=900s)",
+                    ));
+                }
+                exp
+            }
+            (None, Some(secs)) => now_ms.saturating_add(secs.saturating_mul(1_000)),
+            (None, None) => {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "e2ee_content_configuration: e2ee content token missing expiration",
+                ));
             }
         };
-        let expires_at_epoch_ms = reply.expires_at.unwrap_or_else(|| {
-            self.clock
-                .now_epoch_ms()
-                .as_u64()
-                .saturating_add(reply.expires_in.unwrap_or(3600).saturating_mul(1_000))
-        });
-        Ok(StreamsSyncToken {
+        Ok(EncryptedContentTokenGrant {
             token: reply.token,
-            sync_url,
+            gateway_base_url,
+            bucket_id,
             expires_at_epoch_ms,
         })
+    }
+}
+
+#[async_trait]
+impl E2eeControlPort for ConvexControlBackend {
+    async fn mint_encrypted_content_token(
+        &self,
+        workspace_id: &WorkspaceId,
+        credential: &str,
+    ) -> PortResult<StreamsSyncToken> {
+        let grant = self
+            .mint_encrypted_content_grant_inner(workspace_id, credential, None)
+            .await?;
+        Ok(StreamsSyncToken {
+            token: grant.token,
+            sync_url: grant.gateway_base_url,
+            expires_at_epoch_ms: grant.expires_at_epoch_ms,
+        })
+    }
+
+    async fn mint_encrypted_content_grant(
+        &self,
+        workspace_id: &WorkspaceId,
+        credential: &str,
+        rejected_token: Option<&str>,
+    ) -> PortResult<EncryptedContentTokenGrant> {
+        self.mint_encrypted_content_grant_inner(workspace_id, credential, rejected_token)
+            .await
+    }
+
+    async fn list_e2ee_workspaces(&self) -> PortResult<Vec<E2eeDiscoveredWorkspace>> {
+        if !self.profile.supports(PlatformCapability::CloudSync) {
+            return Err(PortError::capability_unavailable("cloud_sync"));
+        }
+        let token = self.require_token()?;
+        self.convex.list_e2ee_workspaces_with_bearer(&token).await
+    }
+
+    async fn describe_workspace_admission(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> PortResult<E2eeWorkspaceAdmissionDescriptor> {
+        if !self.profile.supports(PlatformCapability::CloudSync) {
+            return Err(PortError::capability_unavailable("cloud_sync"));
+        }
+        let token = self.require_token()?;
+        self.convex
+            .describe_workspace_admission_with_bearer(&token, &workspace_id.0)
+            .await
     }
 
     fn iroh_relays(&self) -> Option<&IrohRelaySet> {
@@ -1265,13 +1456,37 @@ mod tests {
                 json!({ "success": true, "existing": false, "sharedWithTeam": false })
             }
             "e2eeContent:contentStreamsToken" => {
-                json!({
-                    "token": "e2ee_stream_tok",
-                    "bucketId": "bucket_1",
-                    "gatewayBaseUrl": format!("{}/e2ee-streams", st.origin),
-                    "expiresIn": 1200,
-                    "expiresAt": 1_760_001_200_000u64
-                })
+                let ws = args
+                    .get("workspaceId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                match ws {
+                    "ws_empty_gw" => json!({
+                        "token": "e2ee_stream_tok",
+                        "bucketId": "bucket_1",
+                        "gatewayBaseUrl": "",
+                        "expiresIn": 900,
+                        "expiresAt": 1_760_000_900_000u64
+                    }),
+                    "ws_missing_exp" => json!({
+                        "token": "e2ee_stream_tok",
+                        "bucketId": "bucket_1",
+                        "gatewayBaseUrl": format!("{}/e2ee-streams", st.origin),
+                    }),
+                    "ws_excess_ttl" => json!({
+                        "token": "e2ee_stream_tok",
+                        "bucketId": "bucket_1",
+                        "gatewayBaseUrl": format!("{}/e2ee-streams", st.origin),
+                        "expiresIn": 901,
+                    }),
+                    _ => json!({
+                        "token": "e2ee_stream_tok",
+                        "bucketId": "bucket_1",
+                        "gatewayBaseUrl": format!("{}/e2ee-streams", st.origin),
+                        "expiresIn": 900,
+                        "expiresAt": 1_760_000_900_000u64
+                    }),
+                }
             }
             "github:getOperationAccessTokenByRepoNameForCli" => {
                 let repo = args
@@ -1495,6 +1710,49 @@ mod tests {
             .expect("mint e2ee content token");
         assert_eq!(e2ee_tok.token, "e2ee_stream_tok");
         assert_eq!(e2ee_tok.sync_url, format!("{origin}/e2ee-streams"));
+        let e2ee_grant = e2ee
+            .mint_encrypted_content_grant(&WorkspaceId("ws_1".to_string()), "dev-cred", Some("old"))
+            .await
+            .expect("mint e2ee content grant");
+        assert_eq!(e2ee_grant.token, "e2ee_stream_tok");
+        assert_eq!(
+            e2ee_grant.gateway_base_url,
+            format!("{origin}/e2ee-streams")
+        );
+        assert_eq!(e2ee_grant.bucket_id.as_deref(), Some("bucket_1"));
+        assert_eq!(
+            e2ee.mint_encrypted_content_grant(
+                &WorkspaceId("ws_empty_gw".to_string()),
+                "dev-cred",
+                None
+            )
+            .await
+            .unwrap_err()
+            .kind,
+            PortErrorKind::Forbidden
+        );
+        assert_eq!(
+            e2ee.mint_encrypted_content_grant(
+                &WorkspaceId("ws_missing_exp".to_string()),
+                "dev-cred",
+                None
+            )
+            .await
+            .unwrap_err()
+            .kind,
+            PortErrorKind::Forbidden
+        );
+        assert_eq!(
+            e2ee.mint_encrypted_content_grant(
+                &WorkspaceId("ws_excess_ttl".to_string()),
+                "dev-cred",
+                None
+            )
+            .await
+            .unwrap_err()
+            .kind,
+            PortErrorKind::Forbidden
+        );
 
         // BlobStorePort
         let plan = backend

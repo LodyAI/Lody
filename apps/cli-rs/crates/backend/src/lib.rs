@@ -15,12 +15,14 @@ pub mod sync_fsm;
 pub use cloud_bridge::CloudSyncBridge;
 pub use cloud_config::CloudEnvConfig;
 pub use cloud_link::{
-    AuthCell, AuthState, SecretString, StreamBackoff, TokenSnapshot, WorkspaceCloudLink,
+    AuthCell, AuthState, SecretString, SharedBearerToken, StreamBackoff, TokenSnapshot,
+    WorkspaceCloudLink, shared_bearer_token,
 };
 pub use control_backend::{
     ControlBackendPortAdapter, ConvexControlBackend, discover_server_profile,
     discover_server_profile_blocking,
 };
+pub use convex_client::{CatalogModeConflict, CloudCatalogDiscovery, DiscoveredEncryptedWorkspace};
 pub use e2ee_backend::{ConvexE2eeBackend, ConvexE2eeBackendConfig, DeviceCredentialResolver};
 pub use lody_core::ServerProfile;
 pub use lody_core::profile::{

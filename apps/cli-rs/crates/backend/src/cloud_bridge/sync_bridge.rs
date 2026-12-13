@@ -1,7 +1,10 @@
 use super::{CloudCoordinator, CloudSyncHandle};
 use crate::cloud_config::{CloudEnvConfig, CloudSessionConfig, read_cloud_credentials};
 use crate::cloud_monitor::CloudMachineMonitor;
-use crate::convex_client::{ConvexAsyncClient, discover_cloud_catalog_blocking_for_data_dir};
+use crate::convex_client::{
+    CloudCatalogDiscovery, ConvexAsyncClient, discover_cloud_catalog_blocking_for_data_dir,
+    discover_cloud_catalog_with_e2ee_blocking_for_data_dir,
+};
 use crate::loro_streams::StreamsHttpClient;
 use lody_ports::{
     PortError, PortErrorKind, PortResult, RemoteCatalogBootstrap, RemoteSyncBridge,
@@ -114,6 +117,30 @@ impl CloudSyncBridge {
         Ok(Arc::new(
             crate::control_backend::ControlBackendPortAdapter::new(Arc::new(control)),
         ))
+    }
+
+    /// Discovers plaintext mounts alongside unverified E2EE pairing candidates and any
+    /// local-vs-server mode conflicts using the active cloud session configuration.
+    pub fn discover_catalog_with_e2ee(
+        &self,
+        data_dir: &Path,
+        machine_id: &str,
+    ) -> PortResult<Option<CloudCatalogDiscovery>> {
+        let Some(cfg) = self.resolve_current_session(data_dir) else {
+            return Ok(None);
+        };
+        match discover_cloud_catalog_with_e2ee_blocking_for_data_dir(&cfg, data_dir, machine_id) {
+            Ok(discovery) => {
+                self.auth_revoked.store(false, Ordering::SeqCst);
+                Ok(Some(discovery))
+            }
+            Err(err) => {
+                if err.disposition.is_auth_revoked() {
+                    self.auth_revoked.store(true, Ordering::SeqCst);
+                }
+                Err(err)
+            }
+        }
     }
 }
 

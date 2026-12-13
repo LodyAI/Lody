@@ -1623,6 +1623,197 @@ async fn convex_e2ee_backend_pairing_publish_uses_per_workspace_credentials() {
     server.abort();
 }
 
+#[tokio::test]
+async fn convex_control_backend_lists_e2ee_workspaces_and_describes_admission() {
+    use lody_backend::ConvexControlBackend;
+    use lody_core::{
+        BackendCapabilities, E2eeWorkspaceAdmissionDescriptor, LodyControlBackend, ServerId,
+        ServerProfile, WellKnownDiscoveryDoc,
+    };
+    use lody_ports::{CapabilitySet, WorkspaceId};
+
+    let gid = "ab".repeat(32);
+    let mid = "cd".repeat(16);
+    let expected_bearer = "bearer-discovery-1".to_string();
+    let expected_for_handler = expected_bearer.clone();
+    let gid_for_handler = gid.clone();
+    let mid_for_handler = mid.clone();
+
+    let app = Router::new().route(
+        "/api/query",
+        post(move |headers: HeaderMap, Json(body): Json<Value>| {
+            let expected = expected_for_handler.clone();
+            let gid = gid_for_handler.clone();
+            let mid = mid_for_handler.clone();
+            async move {
+                if !check_mock_bearer(&headers, &expected) {
+                    return mock_convex_e2ee_err(
+                        StatusCode::UNAUTHORIZED,
+                        "e2ee_unauthorized",
+                        "missing or wrong bearer",
+                    );
+                }
+                let path = body.get("path").and_then(Value::as_str).unwrap_or("");
+                let args = body.get("args").cloned().unwrap_or(Value::Null);
+                match path {
+                    "e2eeMembers:workspaces" => mock_convex_ok(json!([
+                        {
+                            "id": "ws-e2ee-1",
+                            "name": "Encrypted Alpha",
+                            "slug": "encrypted-alpha",
+                            "contentMode": "e2ee",
+                            "contentModeVersion": 1,
+                            "cryptoOrgId": gid,
+                            "genesisHash": gid,
+                            "membershipId": mid,
+                            "role": "owner"
+                        }
+                    ])),
+                    "e2eeWorkspaces:describe" => {
+                        let ws = args
+                            .get("workspaceId")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        match ws {
+                            "ws-e2ee-1" => mock_convex_ok(json!({
+                                "workspaceId": "ws-e2ee-1",
+                                "contentMode": "e2ee",
+                                "contentModeVersion": 1,
+                                "cryptoOrgId": gid,
+                                "genesisHash": gid,
+                                "activation": "control-only"
+                            })),
+                            "ws-plain-1" => mock_convex_ok(json!({
+                                "workspaceId": "ws-plain-1",
+                                "contentMode": "plaintext",
+                                "contentModeVersion": 1
+                            })),
+                            "ws-legacy-1" => mock_convex_ok(json!({
+                                "workspaceId": "ws-legacy-1",
+                                "admission": "legacy-unclassified"
+                            })),
+                            _ => mock_convex_ok(json!({
+                                "workspaceId": ws,
+                                "contentMode": "e2ee",
+                                "contentModeVersion": 99,
+                                "cryptoOrgId": gid,
+                                "genesisHash": gid,
+                                "activation": "control-only"
+                            })),
+                        }
+                    }
+                    other => mock_convex_e2ee_err(
+                        StatusCode::NOT_FOUND,
+                        "NOT_FOUND",
+                        &format!("unexpected path {other}"),
+                    ),
+                }
+            }
+        }),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let server = tokio::spawn(async move {
+        drop(axum::serve(listener, app).await);
+    });
+    let origin = format!("http://{addr}");
+
+    let profile = ServerProfile {
+        server_id: ServerId("test-discovery-profile".to_string()),
+        server_origin: origin.clone(),
+        discovery: WellKnownDiscoveryDoc {
+            schema_version: 1,
+            instance_id: "test-discovery-profile".to_string(),
+            control_api_url: origin.clone(),
+            auth_issuer_url: origin,
+            site_origin: None,
+            auth_methods: Vec::new(),
+            streams_sync_url: None,
+            blob_service_url: None,
+            artifact_mirror_url: None,
+            preview_tunnel_url: None,
+            iroh_relays: None,
+            capabilities: BackendCapabilities {
+                features: CapabilitySet::new([lody_ports::PlatformCapability::CloudSync]),
+                rpc_secret_v2: false,
+            },
+        },
+        network: BackendNetworkPolicy::default(),
+    };
+
+    let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let control = ConvexControlBackend::from_profile(
+        profile.clone(),
+        Some(expected_bearer),
+        Arc::clone(&clock) as Arc<dyn ClockPort>,
+    )
+    .expect("control backend");
+    let e2ee_ctrl = control.e2ee_control().expect("e2ee_control enabled");
+
+    let listed = e2ee_ctrl
+        .list_e2ee_workspaces()
+        .await
+        .expect("list_e2ee_workspaces");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].workspace_id.0, "ws-e2ee-1");
+    assert_eq!(listed[0].genesis_hash, gid);
+    assert_eq!(listed[0].membership_id.as_deref(), Some(mid.as_str()));
+
+    assert_eq!(
+        e2ee_ctrl
+            .describe_workspace_admission(&WorkspaceId("ws-e2ee-1".to_string()))
+            .await
+            .expect("describe encrypted"),
+        E2eeWorkspaceAdmissionDescriptor::Encrypted {
+            workspace_id: WorkspaceId("ws-e2ee-1".to_string()),
+            crypto_org_id: gid.clone(),
+            genesis_hash: gid.clone(),
+            activation: "control-only".to_string(),
+        }
+    );
+    assert_eq!(
+        e2ee_ctrl
+            .describe_workspace_admission(&WorkspaceId("ws-plain-1".to_string()))
+            .await
+            .expect("describe plaintext"),
+        E2eeWorkspaceAdmissionDescriptor::Plaintext {
+            workspace_id: WorkspaceId("ws-plain-1".to_string()),
+        }
+    );
+    assert_eq!(
+        e2ee_ctrl
+            .describe_workspace_admission(&WorkspaceId("ws-legacy-1".to_string()))
+            .await
+            .expect("describe legacy"),
+        E2eeWorkspaceAdmissionDescriptor::LegacyUnclassified {
+            workspace_id: WorkspaceId("ws-legacy-1".to_string()),
+        }
+    );
+
+    let upgrade_err = e2ee_ctrl
+        .describe_workspace_admission(&WorkspaceId("ws-future-1".to_string()))
+        .await
+        .expect_err("contentModeVersion > 1 must fail closed");
+    assert_eq!(upgrade_err.kind, lody_ports::PortErrorKind::Forbidden);
+
+    let unauth = ConvexControlBackend::from_profile(
+        profile,
+        Some("wrong-bearer".to_string()),
+        Arc::clone(&clock) as Arc<dyn ClockPort>,
+    )
+    .expect("wrong-bearer backend");
+    let unauth_err = unauth
+        .e2ee_control()
+        .expect("e2ee_control")
+        .list_e2ee_workspaces()
+        .await
+        .expect_err("wrong bearer must fail unauthorized");
+    assert_eq!(unauth_err.kind, lody_ports::PortErrorKind::Unauthorized);
+
+    server.abort();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn remote_machine_pairing_port_and_cloud_contract() {
     use lody_backend::ConvexE2eeBackend;

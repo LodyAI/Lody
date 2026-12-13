@@ -83,31 +83,41 @@ fn is_device_hex_id(id: &str) -> bool {
             .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
 }
 
-async fn load_device_notes(
+fn device_notes_namespace(
     engine: &LoroE2eeRuntimeEngine,
     workspace_id: &WorkspaceId,
     mode: &WorkspaceSecurityMode,
-) -> BTreeMap<String, DecryptedDeviceNote> {
-    let policy = match mode {
-        WorkspaceSecurityMode::Encrypted { .. } => EncryptionPolicy::Encrypted,
-        WorkspaceSecurityMode::Plaintext | WorkspaceSecurityMode::Unknown => {
-            EncryptionPolicy::Plaintext
-        }
-    };
+) -> PortResult<loro_repo_client::Namespace> {
+    if !matches!(mode, WorkspaceSecurityMode::Encrypted { .. }) {
+        return Err(PortError::new(
+            PortErrorKind::Forbidden,
+            "encrypted workspace mode must be pinned before accessing device notes",
+        ));
+    }
     let remote_id = engine
         .control_backend
         .profile()
         .streams_sync_url()
         .map(|_| "origin".to_string());
-    let ns = engine.repo_client.namespace(
+    Ok(engine.repo_client.namespace(
         &workspace_id.0,
         NamespaceConfig {
-            encryption: policy,
+            encryption: EncryptionPolicy::Encrypted,
             writer: None,
             remote_id,
             ..NamespaceConfig::default()
         },
-    );
+    ))
+}
+
+async fn load_device_notes(
+    engine: &LoroE2eeRuntimeEngine,
+    workspace_id: &WorkspaceId,
+    mode: &WorkspaceSecurityMode,
+) -> BTreeMap<String, DecryptedDeviceNote> {
+    let Ok(ns) = device_notes_namespace(engine, workspace_id, mode) else {
+        return BTreeMap::new();
+    };
     let flock = ns.flock(device_notes_flock_id(workspace_id));
     let rows = match flock
         .scan(FlockScanQuery::default(), ReadMode::PullOnce)
@@ -530,7 +540,10 @@ async fn sample_runtime_and_project(
         ),
     };
 
-    let notes = if !receiving_held && initialized {
+    let notes = if !receiving_held
+        && initialized
+        && matches!(mode, WorkspaceSecurityMode::Encrypted { .. })
+    {
         load_device_notes(engine, workspace_id, &mode).await
     } else {
         BTreeMap::new()
@@ -776,6 +789,7 @@ impl LoroE2eeRuntimeEngine {
         let by = optional_str(payload, "by").unwrap_or("approver");
         let cleaned_label = optional_str(payload, "label").and_then(clean_device_label);
         let mode = self.workspace_security_mode(workspace_id);
+        let ns = device_notes_namespace(self, workspace_id, &mode)?;
         let existing = load_device_notes(self, workspace_id, &mode).await;
 
         let op: FlockOp = match by {
@@ -819,25 +833,6 @@ impl LoroE2eeRuntimeEngine {
             }
         };
 
-        let remote_id = self
-            .control_backend
-            .profile()
-            .streams_sync_url()
-            .map(|_| "origin".to_string());
-        let ns = self.repo_client.namespace(
-            &workspace_id.0,
-            NamespaceConfig {
-                encryption: match mode {
-                    WorkspaceSecurityMode::Encrypted { .. } => EncryptionPolicy::Encrypted,
-                    WorkspaceSecurityMode::Plaintext | WorkspaceSecurityMode::Unknown => {
-                        EncryptionPolicy::Plaintext
-                    }
-                },
-                writer: None,
-                remote_id,
-                ..NamespaceConfig::default()
-            },
-        );
         let flock = ns.flock(device_notes_flock_id(workspace_id));
         flock
             .batch(vec![op], None)

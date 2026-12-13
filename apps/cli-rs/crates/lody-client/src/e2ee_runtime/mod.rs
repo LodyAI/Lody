@@ -13,9 +13,12 @@ mod recovery;
 
 pub use binding::encode_key_bundle_cbor;
 
-use crate::e2ee::{ClientE2eeEngine, E2eeStateV2};
+use crate::e2ee::{
+    ClientE2eeEngine, ClientSessionGate, E2eeStateV2, EncryptedContentAuthorization,
+};
 use crate::e2ee_adapter::{ControlBackendE2eeAdapter, HostBridgeKekAdapter};
 use crate::host_bridge::{ClientHostBridge, RemoteMachineRpcPort};
+use crate::host_session::HostSessionGuard;
 use crate::port::{ClientReply, E2eeState};
 use async_trait::async_trait;
 use binding::WorkspaceEntry;
@@ -64,6 +67,7 @@ pub struct LoroE2eeRuntimeEngine {
     pub(super) verifier: Arc<dyn LedgerVerifier>,
     pub(super) event_sink: RwLock<Option<E2eeEventSink>>,
     pub(super) event_sink_v2: RwLock<Option<E2eeEventSinkV2>>,
+    pub(super) session_gate: RwLock<Arc<dyn ClientSessionGate>>,
     pub(super) last_unlocked_epoch: RwLock<BTreeMap<WorkspaceId, Option<u32>>>,
     pub(super) pins: RwLock<BTreeMap<WorkspaceId, WorkspaceSecurityMode>>,
     pub(super) unlocked_workspaces: RwLock<BTreeSet<WorkspaceId>>,
@@ -96,6 +100,10 @@ impl LoroE2eeRuntimeEngine {
     ) -> Self {
         let keyring_sync = Arc::new(RepoClientKeyringSync::new(Arc::clone(&repo_client)));
         let wiper = Arc::new(RepoClientNamespaceWiper::new(Arc::clone(&repo_client)));
+        let session_gate: Arc<dyn ClientSessionGate> = Arc::new(HostSessionGuard::new(
+            Arc::clone(&control_backend),
+            Arc::clone(&host_bridge),
+        ));
         Self {
             repo_client,
             control_backend,
@@ -110,6 +118,7 @@ impl LoroE2eeRuntimeEngine {
             verifier: Arc::new(CoreLedgerVerifier::default()),
             event_sink: RwLock::new(None),
             event_sink_v2: RwLock::new(None),
+            session_gate: RwLock::new(session_gate),
             last_unlocked_epoch: RwLock::new(BTreeMap::new()),
             pins: RwLock::new(BTreeMap::new()),
             unlocked_workspaces: RwLock::new(BTreeSet::new()),
@@ -296,8 +305,26 @@ impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
         *self.event_sink_v2.write() = Some(sink);
     }
 
+    fn attach_session_gate(&self, gate: Arc<dyn ClientSessionGate>) {
+        *self.session_gate.write() = gate;
+    }
+
+    async fn reset_session_state(&self) {
+        self.workspaces.lock().await.clear();
+        self.unlocked_workspaces.write().clear();
+        self.last_unlocked_epoch.write().clear();
+    }
+
     async fn state_v2(&self, workspace_id: &WorkspaceId) -> PortResult<Option<E2eeStateV2>> {
         Ok(Some(projection::sample_state_v2(self, workspace_id).await?))
+    }
+
+    async fn authorize_encrypted_content(
+        &self,
+        workspace_id: &WorkspaceId,
+        expected_genesis_hash: &str,
+    ) -> PortResult<EncryptedContentAuthorization> {
+        binding::authorize_encrypted_content(self, workspace_id, expected_genesis_hash).await
     }
 
     async fn execute_e2ee_command(
@@ -306,11 +333,48 @@ impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
         action: &str,
         payload: Value,
     ) -> PortResult<ClientReply> {
+        if !matches!(action, "status" | "get_state") {
+            let needs_online = matches!(
+                action,
+                "sync_ledger"
+                    | "sync_envelopes"
+                    | "pair_discover_workspaces"
+                    | "pair_initiate"
+                    | "pair_approve"
+                    | "pair_complete"
+                    | "pair_list_pending"
+                    | "pair_withdraw"
+                    | "pair_decline"
+                    | "invite_member"
+                    | "admit_member"
+                    | "rotate_epoch"
+                    | "resume_pending_rotations"
+                    | "revoke_device"
+                    | "remove_member"
+                    | "rpc_secret_send"
+                    | "vault_create"
+                    | "vault_unlock"
+                    | "vault_add_slot"
+                    | "vault_remove_slot"
+            );
+            let check_user = matches!(action, "pair_discover_workspaces" | "pair_initiate");
+            let gate = Arc::clone(&*self.session_gate.read());
+            if action == "pair_discover_workspaces" && gate.is_read_only_offline() {
+                gate.ensure_encrypted_session(false, false).await?;
+                return Err(PortError::new(
+                    PortErrorKind::Unavailable,
+                    "workspace discovery is unavailable in read_only_offline mode",
+                ));
+            }
+            gate.ensure_encrypted_session(needs_online, check_user)
+                .await?;
+        }
         let data = match action {
             "status" | "get_state" => self.refresh_and_emit_status(workspace_id).await?,
             "create_group" => Box::pin(self.handle_create_group(workspace_id, &payload)).await?,
             "sync_ledger" => self.handle_sync_ledger(workspace_id, &payload).await?,
             "sync_envelopes" => self.handle_sync_envelopes(workspace_id).await?,
+            "pair_discover_workspaces" => self.handle_pair_discover_workspaces(&payload).await?,
             "pair_initiate" => self.handle_pair_initiate(workspace_id, &payload).await?,
             "pair_approve" => self.handle_pair_approve(workspace_id, &payload).await?,
             "pair_complete" => Box::pin(self.handle_pair_complete(workspace_id, &payload)).await?,

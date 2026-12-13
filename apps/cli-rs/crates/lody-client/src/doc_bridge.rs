@@ -1,10 +1,12 @@
-use crate::e2ee::ClientE2eeEngine;
+use crate::auth::LodyAuthTokenProvider;
+use crate::e2ee::{ClientE2eeEngine, ClientSessionGate};
+use crate::encrypted_remote::{EncryptedRemoteCoordinator, encryption_policy_for};
 use crate::error::map_client_err;
 use crate::event_bus::ClientEventBus;
 use crate::port::{ClientEventKind, E2eeState};
 use async_trait::async_trait;
 use lody_ports::{PortError, PortErrorKind, PortResult, WorkspaceId, WorkspaceSecurityMode};
-use loro_repo_client::loro_repo_types::{EncryptionPolicy, TxId};
+use loro_repo_client::loro_repo_types::TxId;
 use loro_repo_client::{
     DocHandle, DocRawBaseline, DocUpdatesDelta, NamespaceConfig, Observation, Observed, RepoClient,
 };
@@ -59,19 +61,25 @@ pub struct LodyExternalDocBridge {
     repo_client: Arc<RepoClient>,
     e2ee_engine: Arc<dyn ClientE2eeEngine>,
     event_bus: Arc<ClientEventBus>,
+    auth_provider: Option<Arc<LodyAuthTokenProvider>>,
+    remote_coordinator: Option<Arc<EncryptedRemoteCoordinator>>,
     state: Mutex<DocBridgeState>,
 }
 
 impl LodyExternalDocBridge {
-    pub(crate) fn new(
+    pub(crate) fn with_remote_coordinator(
         repo_client: Arc<RepoClient>,
         e2ee_engine: Arc<dyn ClientE2eeEngine>,
         event_bus: Arc<ClientEventBus>,
+        auth_provider: Arc<LodyAuthTokenProvider>,
+        remote_coordinator: Arc<EncryptedRemoteCoordinator>,
     ) -> Self {
         Self {
             repo_client,
             e2ee_engine,
             event_bus,
+            auth_provider: Some(auth_provider),
+            remote_coordinator: Some(remote_coordinator),
             state: Mutex::new(DocBridgeState {
                 active_workspace: None,
                 remote_id: None,
@@ -126,7 +134,7 @@ impl LodyExternalDocBridge {
     ) -> PortResult<TxId> {
         let (ws_id, raw_doc_id, key) = self.resolve_doc_target(doc_id)?;
         let sealed = self.seal_outbound_checked(&ws_id, &update).await?;
-        let handle = self.doc_handle(&ws_id, &raw_doc_id);
+        let handle = self.doc_handle_prepared(&ws_id, &raw_doc_id).await?;
         let ack = handle.import_raw(&sealed).await.map_err(map_client_err)?;
         let mut state = self.state.lock();
         if let Some(entry) = state.open_docs.get_mut(&key) {
@@ -225,21 +233,36 @@ impl LodyExternalDocBridge {
         Ok((active, raw, key))
     }
 
-    fn doc_handle(&self, workspace_id: &WorkspaceId, raw_doc_id: &str) -> DocHandle {
-        let remote_id = self.state.lock().remote_id.clone();
-        let config = NamespaceConfig {
-            encryption: match self.e2ee_engine.workspace_security_mode(workspace_id) {
-                WorkspaceSecurityMode::Encrypted { .. } => EncryptionPolicy::Encrypted,
-                WorkspaceSecurityMode::Plaintext | WorkspaceSecurityMode::Unknown => {
-                    EncryptionPolicy::Plaintext
-                }
-            },
-            writer: None,
-            remote_id,
-            ..NamespaceConfig::default()
+    fn doc_handle(&self, workspace_id: &WorkspaceId, raw_doc_id: &str) -> PortResult<DocHandle> {
+        let mode = self.e2ee_engine.workspace_security_mode(workspace_id);
+        let config = if let Some(ref coord) = self.remote_coordinator {
+            coord.namespace_config_for(&mode)?
+        } else {
+            let remote_id = self.state.lock().remote_id.clone();
+            NamespaceConfig {
+                encryption: encryption_policy_for(&mode)?,
+                writer: None,
+                remote_id,
+                ..NamespaceConfig::default()
+            }
         };
         let ns = self.repo_client.namespace(&workspace_id.0, config);
-        ns.doc(raw_doc_id, None)
+        Ok(ns.doc(raw_doc_id, None))
+    }
+
+    async fn doc_handle_prepared(
+        &self,
+        workspace_id: &WorkspaceId,
+        raw_doc_id: &str,
+    ) -> PortResult<DocHandle> {
+        let mode = self.e2ee_engine.workspace_security_mode(workspace_id);
+        if let (Some(coord), Some(auth)) = (&self.remote_coordinator, &self.auth_provider) {
+            let ns = coord
+                .open_configured_namespace(&self.repo_client, auth, workspace_id, &mode, false)
+                .await?;
+            return Ok(ns.doc(raw_doc_id, None));
+        }
+        self.doc_handle(workspace_id, raw_doc_id)
     }
 
     async fn open_inbound_checked(
@@ -285,6 +308,12 @@ impl LodyExternalDocBridge {
         match mode {
             WorkspaceSecurityMode::Plaintext => Ok(()),
             WorkspaceSecurityMode::Encrypted { .. } => {
+                if let Some(ref coord) = self.remote_coordinator
+                    && let Err(err) = coord.session_guard().reject_if_fenced()
+                {
+                    self.emit_e2ee_block_event(workspace_id, &err);
+                    return Err(err);
+                }
                 if let Err(err) = self.e2ee_engine.verify_and_pin_mode(workspace_id, &mode) {
                     self.emit_e2ee_block_event(workspace_id, &err);
                     return Err(err);
@@ -323,7 +352,7 @@ impl LodyExternalDocBridge {
         pin_raw_target: bool,
     ) -> PortResult<Vec<u8>> {
         drop(self.open_inbound_checked(workspace_id, &[]).await?);
-        let handle = self.doc_handle(workspace_id, raw_doc_id);
+        let handle = self.doc_handle_prepared(workspace_id, raw_doc_id).await?;
 
         // If already open & pinned under the same `(workspace_id, raw_doc_id)`, export current snapshot.
         let already_open = {
@@ -548,12 +577,13 @@ impl LodyExternalDocBridge {
         rx
     }
 
-    fn ensure_forwarder(
+    fn ensure_forwarder_with_handle(
         &self,
         workspace_id: &WorkspaceId,
         raw_doc_id: &str,
         key: &str,
         pin_raw_target: bool,
+        handle: DocHandle,
     ) -> broadcast::Receiver<Vec<u8>> {
         {
             let state = self.state.lock();
@@ -561,7 +591,6 @@ impl LodyExternalDocBridge {
                 return entry.updates_tx.subscribe();
             }
         }
-        let handle = self.doc_handle(workspace_id, raw_doc_id);
         let obs = handle.observe_updates(None);
         self.install_forwarder_from_observation(
             workspace_id,
@@ -593,7 +622,8 @@ impl ExternalDocBridgePort for LodyExternalDocBridge {
         let is_unscoped = !doc_id.trim().starts_with("ws::");
         let (ws_id, raw_doc_id, key) = self.resolve_doc_target(doc_id)?;
         drop(self.open_inbound_checked(&ws_id, &[]).await?);
-        Ok(self.ensure_forwarder(&ws_id, &raw_doc_id, &key, is_unscoped))
+        let handle = self.doc_handle_prepared(&ws_id, &raw_doc_id).await?;
+        Ok(self.ensure_forwarder_with_handle(&ws_id, &raw_doc_id, &key, is_unscoped, handle))
     }
 
     async fn close_doc(&self, doc_id: &str) -> PortResult<()> {

@@ -8,10 +8,11 @@ pub mod e2ee;
 pub mod profile;
 
 pub use control_plane::{
-    AuthAndAccessPort, BlobStorePort, E2eeControlPort, EntitlementControlPort, LodyControlBackend,
-    NotificationPort, PreviewTunnelPort, PushDeviceRegistration, RemoteMachinePairingPort,
-    ScmControlPort, SessionSharePublishRequest, SessionShareRecord, SessionSharingPort,
-    StreamsTokenPort,
+    AuthAndAccessPort, BlobStorePort, E2eeControlPort, E2eeDiscoveredWorkspace,
+    E2eeWorkspaceAdmissionDescriptor, EncryptedContentTokenGrant, EntitlementControlPort,
+    LodyControlBackend, NotificationPort, PreviewTunnelPort, PushDeviceRegistration,
+    RemoteMachinePairingPort, ScmControlPort, SessionSharePublishRequest, SessionShareRecord,
+    SessionSharingPort, StreamsTokenPort,
 };
 pub use e2ee::{
     AttachmentContext, CHECKPOINT_INTERVAL, CoreMachineBootstrapV2, CoreRemoteMachineOfferV2,
