@@ -163,7 +163,37 @@ test('09.1 Selfhost local Riverrun (rr) + control proxy + scripted ACP + 401 ref
     remoteMetaFlock.set(['m', machineRoomId, 'userId'], userId);
     await remoteMetaCrdt.syncBarrier?.();
 
+    const tmpRoot = fs.mkdtempSync('/tmp/lp-');
+    preservedTmpRoot = tmpRoot;
+    const acpEventLog = path.join(tmpRoot, 'scripted-acp.events.jsonl');
+    // Seed legacy Machine Flock agentConfig before first daemon boot so initial private-store
+    // migration imports it at takeover; post-migration Flock writes with commands are untrusted.
+    const remoteMfFlock = new Flock('remote-rr-mf');
+    const remoteMfUrl = `${fakeCloud.baseUrl}/ds/lody/${encodeURIComponent(`${wsId}:mf:${machineId}`)}`;
+    await ensureRrStream(remoteMfUrl);
+    remoteMfCrdt = new FlockStreamsCrdt({
+      streamUrl: remoteMfUrl,
+      adapter: createFlockAdapter(remoteMfFlock),
+      auth: remoteAuth,
+    });
+    await remoteMfCrdt.join();
+    const agentType = 'scripted-acp-rr';
+    remoteMfFlock.set(['agentConfig', 'cfg-rr-scripted'], {
+      id: 'cfg-rr-scripted',
+      machineId,
+      cliType: 'custom',
+      agentType,
+      name: 'Scripted ACP RR',
+      env: {},
+      customAcp: {
+        command: scriptedAcpBin,
+        args: ['--event-log', acpEventLog],
+      },
+    });
+    await remoteMfCrdt.syncBarrier?.();
+
     daemon = await startDaemon({
+      tmpRoot,
       target,
       platform: 'cloud',
       extraEnv: {
@@ -221,31 +251,6 @@ test('09.1 Selfhost local Riverrun (rr) + control proxy + scripted ACP + 401 ref
     assert.equal(addProjectRes.json?.ok, true);
     const localProjectId = addProjectRes.json.result.localProjectId;
     assert.ok(localProjectId);
-
-    const acpEventLog = path.join(daemon.tmpRoot, 'scripted-acp.events.jsonl');
-    const remoteMfFlock = new Flock('remote-rr-mf');
-    const remoteMfUrl = `${fakeCloud.baseUrl}/ds/lody/${encodeURIComponent(`${wsId}:mf:${machineId}`)}`;
-    await ensureRrStream(remoteMfUrl);
-    remoteMfCrdt = new FlockStreamsCrdt({
-      streamUrl: remoteMfUrl,
-      adapter: createFlockAdapter(remoteMfFlock),
-      auth: remoteAuth,
-    });
-    await remoteMfCrdt.join();
-    const agentType = 'scripted-acp-rr';
-    remoteMfFlock.set(['agentConfig', 'cfg-rr-scripted'], {
-      id: 'cfg-rr-scripted',
-      machineId,
-      cliType: 'custom',
-      agentType,
-      name: 'Scripted ACP RR',
-      env: {},
-      customAcp: {
-        command: scriptedAcpBin,
-        args: ['--event-log', acpEventLog],
-      },
-    });
-    await remoteMfCrdt.syncBarrier?.();
 
     const sid = crypto.randomUUID();
     const roomId = `session-${sid}`;

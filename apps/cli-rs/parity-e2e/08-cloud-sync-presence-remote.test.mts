@@ -53,6 +53,7 @@ test('08.1 Cloud mode connects to remote Loro Streams without backend-profile.js
   let remoteMfSub: any = null;
   let remoteSessCrdt: any = null;
   let remoteSessSub: any = null;
+  let tmpRoot: string | null = null;
   let daemon: Awaited<ReturnType<typeof startDaemon>> | null = null;
 
   try {
@@ -86,7 +87,32 @@ test('08.1 Cloud mode connects to remote Loro Streams without backend-profile.js
     });
     remoteMonitorSub = await remoteMonitorCrdt.join();
 
+    tmpRoot = fs.mkdtempSync('/tmp/lp-');
+    const mockV2Path = createMockAcpV2Script(tmpRoot);
+    // Seed legacy Machine Flock agentConfig before first daemon boot so initial private-store
+    // migration imports it at takeover; post-migration Flock writes with commands are untrusted.
+    const mfStreamUrl = `${fakeCloud.baseUrl}/ds/lody/${encodeURIComponent(`${wsId}:mf:${machineId}`)}`;
+    const remoteMfFlock = new Flock('remote-peer-mf');
+    remoteMfCrdt = new streamsFlock.StreamsCrdt({
+      streamUrl: mfStreamUrl,
+      adapter: streamsFlock.createFlockAdapter(remoteMfFlock),
+      auth: authFn,
+    });
+    remoteMfSub = await remoteMfCrdt.join();
+    remoteMfFlock.set(['agentConfig', 'cfg-cloud-v2'], {
+      id: 'cfg-cloud-v2',
+      machineId,
+      cliType: 'custom',
+      agentType: 'mock-parity-v2',
+      name: 'Cloud Mock V2',
+      description: 'Cloud Mock V2 Agent',
+      env: {},
+      customAcp: { command: process.execPath, args: [mockV2Path] },
+    });
+    await remoteMfCrdt.syncBarrier?.();
+
     daemon = await startDaemon({
+      tmpRoot,
       platform: 'cloud',
       extraEnv: {
         LODY_AUTH_URL: fakeCloud.baseUrl,
@@ -198,7 +224,6 @@ test('08.1 Cloud mode connects to remote Loro Streams without backend-profile.js
     assert.ok(snapshot.cpuLogicalCores >= 1, `expected cpuLogicalCores >= 1, got: ${JSON.stringify(snapshot)}`);
     assert.ok(snapshot.effectiveMemoryBytes > 0, `expected effectiveMemoryBytes > 0, got: ${JSON.stringify(snapshot)}`);
 
-    const mockV2Path = createMockAcpV2Script(daemon.tmpRoot);
     const repoDir = createGitFixtureRepo(daemon.tmpRoot);
     const addRes = await daemon.projectControl({
       type: 'local-project/add',
@@ -208,26 +233,6 @@ test('08.1 Cloud mode connects to remote Loro Streams without backend-profile.js
     });
     assert.equal(addRes.status, 200, JSON.stringify(addRes.json));
     const localProjectId = addRes.json.result.localProjectId as string;
-
-    const mfStreamUrl = `${fakeCloud.baseUrl}/ds/lody/${encodeURIComponent(`${wsId}:mf:${machineId}`)}`;
-    const remoteMfFlock = new Flock('remote-peer-mf');
-    remoteMfCrdt = new streamsFlock.StreamsCrdt({
-      streamUrl: mfStreamUrl,
-      adapter: streamsFlock.createFlockAdapter(remoteMfFlock),
-      auth: authFn,
-    });
-    remoteMfSub = await remoteMfCrdt.join();
-    remoteMfFlock.set(['agentConfig', 'cfg-cloud-v2'], {
-      id: 'cfg-cloud-v2',
-      machineId,
-      cliType: 'custom',
-      agentType: 'mock-parity-v2',
-      name: 'Cloud Mock V2',
-      description: 'Cloud Mock V2 Agent',
-      env: {},
-      customAcp: { command: process.execPath, args: [mockV2Path] },
-    });
-    await remoteMfCrdt.syncBarrier?.();
 
     const sid = crypto.randomUUID();
     const roomId = `session-${sid}`;
@@ -291,6 +296,7 @@ test('08.1 Cloud mode connects to remote Loro Streams without backend-profile.js
     remoteMetaSub?.unsubscribe?.();
     await remoteMetaCrdt?.close?.().catch?.(() => {});
     if (daemon) await daemon.stop();
+    if (tmpRoot) fs.rmSync(tmpRoot, { recursive: true, force: true });
     await fakeCloud.close();
   }
 });
