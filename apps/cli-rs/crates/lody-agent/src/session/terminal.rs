@@ -109,14 +109,14 @@ impl TerminalRpcError {
     }
 }
 
-pub(crate) enum TerminalWaitRegistration {
-    Immediate(TerminalExitStatus),
-    Pending(mpsc::Receiver<Result<TerminalExitStatus, TerminalRpcError>>),
-}
+/// Completion callback for one `terminal/wait_for_exit` request; invoked exactly once,
+/// never while the terminal entry lock is held.
+pub(crate) type TerminalWaitReply =
+    Box<dyn FnOnce(Result<TerminalExitStatus, TerminalRpcError>) + Send>;
 
 struct WaiterHandle {
     rpc_id: RpcId,
-    tx: mpsc::Sender<Result<TerminalExitStatus, TerminalRpcError>>,
+    reply: TerminalWaitReply,
 }
 
 struct TerminalEntry {
@@ -277,18 +277,19 @@ impl AcpTerminalManager {
         &self,
         params: &Value,
         rpc_id: RpcId,
-    ) -> Result<TerminalWaitRegistration, TerminalRpcError> {
+        reply: TerminalWaitReply,
+    ) -> Result<(), TerminalRpcError> {
         let terminal_id = parse_terminal_id(params)?;
         let entry = self.get_terminal(terminal_id)?;
         let mut guard = entry.lock();
         if guard.exit_complete {
-            return Ok(TerminalWaitRegistration::Immediate(
-                guard.exit_status.clone().unwrap_or_default(),
-            ));
+            let status = guard.exit_status.clone().unwrap_or_default();
+            drop(guard);
+            reply(Ok(status));
+            return Ok(());
         }
-        let (tx, rx) = mpsc::channel();
-        guard.waiters.push(WaiterHandle { rpc_id, tx });
-        Ok(TerminalWaitRegistration::Pending(rx))
+        guard.waiters.push(WaiterHandle { rpc_id, reply });
+        Ok(())
     }
 
     pub(crate) fn cancel_wait_request(&self, rpc_id: &RpcId) {
@@ -309,10 +310,7 @@ impl AcpTerminalManager {
                 guard.waiters = kept;
             }
             for waiter in cancelled {
-                waiter
-                    .tx
-                    .send(Err(TerminalRpcError::cancelled()))
-                    .log_trace_if_err("acp.terminal_wait_cancel_send");
+                (waiter.reply)(Err(TerminalRpcError::cancelled()));
             }
         }
     }
@@ -399,10 +397,7 @@ fn release_entry(entry_arc: &parking_lot::Mutex<TerminalEntry>) -> Option<u32> {
         (active_pid, waiters, status)
     };
     for waiter in waiters {
-        waiter
-            .tx
-            .send(Ok(status.clone()))
-            .log_trace_if_err("acp.terminal_release_waiter_send");
+        (waiter.reply)(Ok(status.clone()));
     }
     active_pid
 }
@@ -446,10 +441,7 @@ fn drain_pipe<R: Read>(mut reader: R, entry_arc: Arc<parking_lot::Mutex<Terminal
 
     if let Some((waiters, status)) = waiters_to_wake {
         for waiter in waiters {
-            waiter
-                .tx
-                .send(Ok(status.clone()))
-                .log_trace_if_err("acp.terminal_pipe_waiter_send");
+            (waiter.reply)(Ok(status.clone()));
         }
     }
 }
@@ -474,10 +466,7 @@ fn wait_for_child(mut child: Child, entry_arc: Arc<parking_lot::Mutex<TerminalEn
             let final_status = guard.exit_status.clone().unwrap_or_default();
             drop(guard);
             for waiter in waiters {
-                waiter
-                    .tx
-                    .send(Ok(final_status.clone()))
-                    .log_trace_if_err("acp.terminal_exit_waiter_send");
+                (waiter.reply)(Ok(final_status.clone()));
             }
             return;
         }
@@ -502,10 +491,7 @@ fn wait_for_child(mut child: Child, entry_arc: Arc<parking_lot::Mutex<TerminalEn
         (waiters, final_status)
     };
     for waiter in waiters {
-        waiter
-            .tx
-            .send(Ok(final_status.clone()))
-            .log_trace_if_err("acp.terminal_drain_waiter_send");
+        (waiter.reply)(Ok(final_status.clone()));
     }
 }
 
@@ -549,37 +535,17 @@ pub(crate) fn terminate_pid_tree(pid: u32) {
 
     #[cfg(unix)]
     {
-        let neg_pgid = format!("-{pid}");
-        Command::new("/bin/kill")
-            .args(["-TERM", "--", &neg_pgid])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .log_trace_if_err("acp.terminal_sigterm_pgid");
-
+        use super::process::{pgid_alive, send_pgid_signal};
+        use rustix::process::Signal;
+        send_pgid_signal(pid, Signal::TERM, "acp.terminal_sigterm_pgid");
         let steps = TERMINAL_KILL_WAIT_MS.div_ceil(15).max(1);
         for _ in 0..steps {
-            let alive = Command::new("/bin/kill")
-                .args(["-0", "--", &neg_pgid])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success());
-            if !alive {
+            if !pgid_alive(pid) {
                 return;
             }
             thread::sleep(Duration::from_millis(15));
         }
-
-        Command::new("/bin/kill")
-            .args(["-KILL", "--", &neg_pgid])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .log_trace_if_err("acp.terminal_sigkill_pgid");
+        send_pgid_signal(pid, Signal::KILL, "acp.terminal_sigkill_pgid");
     }
 
     #[cfg(windows)]
@@ -863,6 +829,16 @@ pub(crate) fn truncate_utf8_tail(buf: &mut Vec<u8>, limit: usize) {
 mod tests {
     use super::*;
 
+    type WaitResult = Result<TerminalExitStatus, TerminalRpcError>;
+
+    fn wait_channel() -> (TerminalWaitReply, mpsc::Receiver<WaitResult>) {
+        let (tx, rx) = mpsc::channel();
+        let reply: TerminalWaitReply = Box::new(move |res| {
+            tx.send(res).expect("wait receiver alive");
+        });
+        (reply, rx)
+    }
+
     #[test]
     fn utf8_truncation_never_splits_multibyte_sequences_and_zero_limit_marks_truncated() {
         let mut buf = Vec::new();
@@ -986,15 +962,10 @@ mod tests {
             }))
             .expect("create terminal");
 
-        let status = match mgr
-            .register_wait_for_exit(&json!({ "terminalId": tid }), RpcId::Uint(1))
-            .expect("register wait")
-        {
-            TerminalWaitRegistration::Immediate(s) => s,
-            TerminalWaitRegistration::Pending(rx) => {
-                rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap()
-            }
-        };
+        let (reply, rx) = wait_channel();
+        mgr.register_wait_for_exit(&json!({ "terminalId": tid }), RpcId::Uint(1), reply)
+            .expect("register wait");
+        let status = rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
         assert_eq!(status.exit_code, Some(7));
 
         let out = mgr.output(&json!({ "terminalId": tid })).expect("output");
@@ -1032,15 +1003,10 @@ mod tests {
             }))
             .expect("create");
 
-        let status = match mgr
-            .register_wait_for_exit(&json!({ "terminalId": tid }), RpcId::Uint(10))
-            .expect("wait")
-        {
-            TerminalWaitRegistration::Immediate(s) => s,
-            TerminalWaitRegistration::Pending(rx) => {
-                rx.recv_timeout(Duration::from_secs(3)).unwrap().unwrap()
-            }
-        };
+        let (reply, rx) = wait_channel();
+        mgr.register_wait_for_exit(&json!({ "terminalId": tid }), RpcId::Uint(10), reply)
+            .expect("wait");
+        let status = rx.recv_timeout(Duration::from_secs(3)).unwrap().unwrap();
         assert_eq!(status.exit_code, Some(0));
 
         let out = mgr.output(&json!({ "terminalId": tid })).unwrap();
@@ -1095,13 +1061,13 @@ mod tests {
             }))
             .expect("create");
 
-        let rx = match mgr
-            .register_wait_for_exit(&json!({ "terminalId": tid }), RpcId::Uint(99))
-            .expect("register wait")
-        {
-            TerminalWaitRegistration::Pending(rx) => rx,
-            TerminalWaitRegistration::Immediate(s) => panic!("unexpected immediate exit: {s:?}"),
-        };
+        let (reply, rx) = wait_channel();
+        mgr.register_wait_for_exit(&json!({ "terminalId": tid }), RpcId::Uint(99), reply)
+            .expect("register wait");
+        assert!(
+            rx.try_recv().is_err(),
+            "running terminal must not resolve the wait immediately"
+        );
 
         mgr.cancel_wait_request(&RpcId::Uint(99));
         let err = rx

@@ -22,5 +22,8 @@ tokio.workspace = true
 zeroize.workspace = true
 zstd.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
+
 [lints]
 workspace = true
