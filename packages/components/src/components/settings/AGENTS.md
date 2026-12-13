@@ -51,6 +51,9 @@ follow [Lody Agent setup](README.md#lody-agent-setup).
   content width. Never size columns from viewport breakpoints: the panel
   clips controls. Desktop Settings nav follows panel width; keep categories/drafts,
   reveal the selection and wrap actions.
+- Every Add machine entry shares one pairing request per account and workspace
+  ([how](README.md#adding-machines)). Closing a surface never cancels it; only
+  pending or claimed requests resume.
 - Agent configuration lives in `agent-config-dialog.tsx` plus `env-vars-textarea.tsx`.
   DeepSeek Harness official vs custom endpoint is dialog form state only: persist
   `DEEPSEEK_API_KEY` / `DEEPSEEK_BASE_URL` (official always writes
