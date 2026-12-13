@@ -900,12 +900,44 @@ pub enum LoroSessionDocMutation {
         name: String,
         meta: Value,
     },
+    AppendUserTurn {
+        turn_id: String,
+        user_id: String,
+        #[serde(default)]
+        author: Option<Value>,
+        status: String,
+        text: String,
+        #[serde(default)]
+        items: Option<Vec<Value>>,
+        input_config: Value,
+        timestamp: String,
+    },
+    EnqueueMqMessage {
+        item: Value,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MachineFlockSessionCommand {
     Archive { session_id: String },
     Delete { session_id: String },
+}
+
+/// Readiness state of `{workspaceId}:wf:workspace` before evaluating
+/// local-project references.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceCatalogBaselineStatus {
+    /// Remote sync completed an authoritative bootstrap for `wf:workspace` in
+    /// this process (authoritative even if the remote stream was empty).
+    RemoteBootstrapped,
+    /// Remote sync is expected or active for this workspace and has not
+    /// completed its `wf:workspace` bootstrap yet.
+    RemoteSyncPending,
+    /// `wf:workspace` exists locally in storage with no pending remote sync.
+    LocalRoomPresent,
+    /// `wf:workspace` does not exist locally and no remote bootstrap has
+    /// completed for it.
+    Missing,
 }
 
 pub trait DataPlanePushSink: Send + Sync {
@@ -967,6 +999,51 @@ pub trait DataPlaneSyncPort: Send + Sync {
         _entries: &[(&[&str], &Value)],
     ) -> PortResult<()> {
         Ok(())
+    }
+
+    fn flock_scan_prefix(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _room: &DataPlaneRoom,
+        _prefix: &[&str],
+    ) -> PortResult<Vec<(Vec<String>, Value)>> {
+        Ok(Vec::new())
+    }
+
+    fn flock_delete_key(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _room: &DataPlaneRoom,
+        _key: &[&str],
+    ) -> PortResult<()> {
+        Ok(())
+    }
+
+    fn mark_remote_room_sync_pending(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _room: &DataPlaneRoom,
+    ) -> PortResult<()> {
+        Ok(())
+    }
+
+    fn mark_remote_room_bootstrapped(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _room: &DataPlaneRoom,
+    ) -> PortResult<()> {
+        Ok(())
+    }
+
+    fn clear_remote_workspace_bootstrap(&self, _workspace_id: &WorkspaceId) -> PortResult<()> {
+        Ok(())
+    }
+
+    fn inspect_workspace_catalog_baseline(
+        &self,
+        _workspace_id: &WorkspaceId,
+    ) -> PortResult<WorkspaceCatalogBaselineStatus> {
+        Ok(WorkspaceCatalogBaselineStatus::Missing)
     }
 
     fn register_local_machine(
@@ -1335,6 +1412,48 @@ pub trait DataPlaneSyncPort: Send + Sync {
             PortErrorKind::Unavailable,
             "workspace bundle receipt write is not supported by this data plane",
         ))
+    }
+
+    fn create_loro_session_meta(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        fields: &std::collections::BTreeMap<String, Value>,
+    ) -> PortResult<()> {
+        self.update_loro_session_meta_fields(workspace_id, session_id, fields)
+    }
+
+    fn list_machine_agent_configs(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _machine_id: &str,
+    ) -> PortResult<Vec<Value>> {
+        Ok(Vec::new())
+    }
+
+    fn read_local_project_entry(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _machine_id: &str,
+        _project_id: &str,
+    ) -> PortResult<Option<Value>> {
+        Ok(None)
+    }
+
+    fn list_machine_mcp_servers(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _machine_id: &str,
+    ) -> PortResult<Vec<Value>> {
+        Ok(Vec::new())
+    }
+
+    fn has_ready_loro_mq_entry(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _session_id: &str,
+    ) -> PortResult<bool> {
+        Ok(false)
     }
 }
 

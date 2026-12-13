@@ -12,6 +12,7 @@ base64.workspace = true
 chrono.workspace = true
 fd-lock.workspace = true
 flate2.workspace = true
+flock-rs.workspace = true
 futures-util.workspace = true
 hex.workspace = true
 lody-agent.workspace = true
@@ -20,6 +21,7 @@ lody-core.workspace = true
 lody-kernel.workspace = true
 lody-ports.workspace = true
 lody-telemetry.workspace = true
+loro.workspace = true
 loro-e2ee-core.workspace = true
 parking_lot.workspace = true
 portable-pty.workspace = true
@@ -35,10 +37,8 @@ uuid.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
-flock-rs.workspace = true
 lody-engine.workspace = true
 lody-worktree.workspace = true
-loro.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

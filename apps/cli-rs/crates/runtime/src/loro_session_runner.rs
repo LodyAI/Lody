@@ -22,20 +22,24 @@ use crate::loro_cancel::{
     persist_pause_inbox_and_mq, precheck_slot_cancel, resolve_doc_cancel_async,
     resolve_meta_cancel_async, wait_cancel_waiters,
 };
+use crate::loro_local_project_delete::{
+    LocalProjectDeleteCoordinator, process_delete_local_project_commands,
+};
 use crate::loro_session_lifecycle::{
-    ArchiveTombstoneMap, SessionSlotMap, WorkspaceMetaLifecycleState, clear_archive_tombstone,
-    dp_discard_legacy_flock_commands, dp_list_machine_sessions_checked, dp_read_session_meta_entry,
-    evict_archived_idle_slot, evict_slot_if_same, evict_unstarted_idle_slot,
-    execute_background_or_config_loro_action, execute_running_loro_action,
-    promote_first_queued_loro, wait_for_slot_drain_finish, workspace_slot_session_ids,
+    ArchiveTombstoneMap, SessionSlotMap, SupervisorWakeCallback, WorkspaceMetaLifecycleState,
+    clear_archive_tombstone, dp_discard_legacy_flock_commands, dp_list_machine_sessions_checked,
+    dp_read_session_meta_entry, evict_archived_idle_slot, evict_slot_if_same,
+    evict_unstarted_idle_slot, execute_background_or_config_loro_action,
+    execute_running_loro_action, notify_supervisor_wake, promote_first_queued_loro,
+    wait_for_slot_drain_finish, workspace_slot_session_ids,
 };
 use crate::loro_workdir::prepare_loro_turn_start;
 use crate::mcp_mounts::{external_mcp_digest, resolve_external_mcp};
 use crate::session_history_sink::{
     DiffCaptureScopeFallback, DrainAllPermMeta as _, LoroHistorySink, PendingPermMeta,
     PermissionOwner, PermissionPromptInput, RoostMutatedCallback, SessionHistorySink,
-    active_turn_id, cancel_pending_permission_sink, finish_loro_simple_failure,
-    flush_text_thought_buffers, is_switching_agent_config, publish_running_presence_for_slot,
+    active_turn_id, cancel_pending_permission_sink, flush_text_thought_buffers,
+    is_switching_agent_config, publish_running_presence_for_slot,
     reconcile_loro_session_startup_processing, settle_gen_or,
 };
 use crate::{DaemonDependencies, McpStdioMountBuilder};
@@ -43,14 +47,13 @@ use futures_util::future::join_all;
 use lody_app::McpHttpEndpointConfig;
 use lody_kernel::{
     FinalizationContext, FrozenTurnInvocation, Generation, KernelAction, KernelEvent,
-    PresencePublishReason, SessionPhase, SteerOutcome, TurnOutcome, TurnSourceKind,
-    TurnTerminalReason, WarmAgentHandle, step,
+    PresencePublishReason, SessionPhase, TurnOutcome, TurnSourceKind, TurnTerminalReason,
+    WarmAgentHandle, step,
 };
 use lody_ports::{
     AcpSessionPort, AgentConfigRecord, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort,
-    LoroMetaSessionInfo, LoroPendingUserTurn, McpServerMount, PermissionDecision, PortError,
-    PortErrorKind, PortResult, SessionAttachmentPort, SessionId, SessionLiveStatus, SteerVerdict,
-    WorkspaceId, WorkspaceSecurityMode,
+    LoroMetaSessionInfo, LoroPendingUserTurn, McpServerMount, PermissionDecision, PortResult,
+    SessionAttachmentPort, SessionId, SessionLiveStatus, WorkspaceId, WorkspaceSecurityMode,
 };
 use lody_telemetry::{
     ParityTraceEvent, ResultObserveExt as _, emit_parity_event, session_turn_span,
@@ -67,27 +70,38 @@ use tokio_util::sync::CancellationToken;
 
 const STREAM_FLUSH_INTERVAL: Duration = Duration::from_millis(45);
 
+mod accessors;
+mod roost_steer;
 mod rpc_turns;
+mod settlement;
 use rpc_turns::RpcPendingTurnMap;
+pub(crate) use settlement::{LoroTurnSettlement, TurnSettlementHook, take_settled_turn_ids};
+
+type SteerLockMap = Arc<Mutex<BTreeMap<(String, String), Arc<tokio::sync::Mutex<()>>>>>;
+
 #[derive(Clone)]
 pub(crate) struct LoroSessionRunner {
-    deps: Arc<DaemonDependencies>,
-    data_plane: Arc<dyn DataPlaneSyncPort>,
+    pub(crate) deps: Arc<DaemonDependencies>,
+    pub(crate) data_plane: Arc<dyn DataPlaneSyncPort>,
     attachments: Arc<dyn SessionAttachmentPort>,
     push_sink: Arc<RwLock<Option<Arc<dyn DataPlanePushSink>>>>,
     roost_mutated: Arc<RwLock<Option<RoostMutatedCallback>>>,
+    settlement_hook: Arc<RwLock<Option<TurnSettlementHook>>>,
+    supervisor_wake: Arc<RwLock<Option<SupervisorWakeCallback>>>,
     mcp_endpoint: Arc<RwLock<Option<McpHttpEndpointConfig>>>,
     mcp_stdio_mount_builder: Option<Arc<McpStdioMountBuilder>>,
     data_dir: Option<PathBuf>,
     settling_timeout: Duration,
     permission_timeout: Arc<RwLock<Duration>>,
     cancel_drain_timeout: Duration,
-    slots: Arc<Mutex<SessionSlotMap>>,
+    pub(crate) slots: Arc<Mutex<SessionSlotMap>>,
+    steer_locks: SteerLockMap,
     known_workspaces: Arc<Mutex<BTreeSet<String>>>,
     rpc_pending_turns: Arc<Mutex<RpcPendingTurnMap>>,
     seen_cancel_markers: SeenCancelMarkerMap,
     startup_recovered_sessions: Arc<Mutex<BTreeSet<(String, String)>>>,
     meta_lifecycle: Arc<WorkspaceMetaLifecycleState>,
+    local_project_delete: Arc<LocalProjectDeleteCoordinator>,
     archived_sessions: Arc<RwLock<Option<ArchiveTombstoneMap>>>,
     warm_agent_seq: Arc<AtomicU64>,
     shutdown_token: CancellationToken,
@@ -111,6 +125,8 @@ impl LoroSessionRunner {
             attachments,
             push_sink: Arc::new(RwLock::new(None)),
             roost_mutated: Arc::new(RwLock::new(None)),
+            settlement_hook: Arc::new(RwLock::new(None)),
+            supervisor_wake: Arc::new(RwLock::new(None)),
             mcp_endpoint,
             mcp_stdio_mount_builder,
             data_dir: None,
@@ -118,83 +134,23 @@ impl LoroSessionRunner {
             permission_timeout: Arc::new(RwLock::new(permission_timeout)),
             cancel_drain_timeout,
             slots: Arc::new(Mutex::new(BTreeMap::new())),
+            steer_locks: Arc::new(Mutex::new(BTreeMap::new())),
             known_workspaces: Arc::new(Mutex::new(BTreeSet::new())),
             rpc_pending_turns: Arc::new(Mutex::new(BTreeMap::new())),
             seen_cancel_markers: Arc::new(Mutex::new(BTreeMap::new())),
             startup_recovered_sessions: Arc::new(Mutex::new(BTreeSet::new())),
             meta_lifecycle: Arc::new(WorkspaceMetaLifecycleState::default()),
+            local_project_delete: Arc::new(LocalProjectDeleteCoordinator::default()),
             archived_sessions: Arc::new(RwLock::new(None)),
             warm_agent_seq: Arc::new(AtomicU64::new(1)),
             shutdown_token: CancellationToken::new(),
         }
     }
 
-    pub(crate) fn with_data_dir(mut self, data_dir: Option<PathBuf>) -> Self {
-        self.data_dir = data_dir;
-        self
-    }
-
-    pub(crate) fn set_archived_sessions(&self, tombstones: ArchiveTombstoneMap) {
-        *self.archived_sessions.write() = Some(tombstones);
-    }
-
-    pub(crate) fn known_workspace_ids(&self) -> Vec<String> {
-        self.known_workspaces.lock().iter().cloned().collect()
-    }
-
     fn note_known_workspace(&self, workspace_id: &WorkspaceId) {
         if !workspace_id.0.is_empty() && workspace_id.0 != "*" {
             self.known_workspaces.lock().insert(workspace_id.0.clone());
         }
-    }
-
-    pub(crate) fn is_session_archived(&self, workspace_id: &WorkspaceId, session_id: &str) -> bool {
-        self.slots
-            .lock()
-            .get(&(workspace_id.0.clone(), session_id.to_string()))
-            .is_some_and(|slot| slot.lock().state.is_archived())
-    }
-
-    pub(crate) fn set_permission_timeout(&self, timeout: Duration) {
-        *self.permission_timeout.write() = timeout;
-        let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
-        let map = self.slots.lock();
-        for slot in map.values() {
-            slot.lock().state.permission_timeout_ms = timeout_ms;
-        }
-    }
-
-    pub(crate) fn set_push_sink(&self, sink: Arc<dyn DataPlanePushSink>) {
-        *self.push_sink.write() = Some(sink);
-    }
-
-    pub(crate) fn set_roost_mutated_callback(&self, cb: RoostMutatedCallback) {
-        *self.roost_mutated.write() = Some(cb);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn has_session(&self, workspace_id: &WorkspaceId, session_id: &str) -> bool {
-        let key = (workspace_id.0.clone(), session_id.to_string());
-        if self.slots.lock().contains_key(&key) {
-            return true;
-        }
-        if self.rpc_pending_turns.lock().contains_key(&key) {
-            return true;
-        }
-        false
-    }
-
-    pub(crate) fn active_session_ids(&self) -> Vec<String> {
-        let now_ms = self.deps.clock.now_epoch_ms().as_u64();
-        let map = self.slots.lock();
-        let mut active = Vec::new();
-        for ((_, sid), slot) in &*map {
-            let guard = slot.lock();
-            if guard.state.is_busy() || guard.state.has_live_out_of_turn_work(now_ms) {
-                active.push(sid.clone());
-            }
-        }
-        active
     }
 
     fn current_permission_timeout_ms(&self) -> u64 {
@@ -362,108 +318,6 @@ impl LoroSessionRunner {
                 true,
             )
             .await)
-    }
-
-    pub(crate) async fn steer_session(
-        &self,
-        workspace_id: &WorkspaceId,
-        session_id: &str,
-        invocation: FrozenTurnInvocation,
-    ) -> PortResult<SteerVerdict> {
-        let targets = self.existing_targets(workspace_id, session_id);
-        let Some((_, slot)) = targets.into_iter().next() else {
-            return Err(PortError::new(
-                PortErrorKind::NotFound,
-                "session not active",
-            ));
-        };
-        let (actions, port) = {
-            let guard = slot.lock();
-            let port = guard.warm.as_ref().map(|w| Arc::clone(&w.port));
-            drop(guard);
-            let actions = self.step_slot(
-                &slot,
-                session_id,
-                KernelEvent::RequestSteer { invocation },
-                "request_steer",
-            );
-            (actions, port)
-        };
-        let is_roost = slot.lock().is_roost;
-        let sink = self.history_sink_for(workspace_id, session_id, is_roost);
-        let mut verdict = SteerVerdict::NotApplied;
-        for action in actions {
-            match execute_or_classify_loro_action(&sink, &self.deps.clock, None, false, action)
-                .await
-            {
-                LoroActionStep::SteerRejected { reason } => {
-                    return Err(PortError::new(PortErrorKind::Conflict, reason));
-                }
-                LoroActionStep::SendAgentSteer {
-                    generation,
-                    steer_turn_id,
-                    prompt_text,
-                } => {
-                    let res = match &port {
-                        Some(p) => {
-                            let p_clone = Arc::clone(p);
-                            let prompt = prompt_text.clone();
-                            tokio::task::spawn_blocking(move || p_clone.steer(&prompt))
-                                .await
-                                .map_err(|e| {
-                                    PortError::new(PortErrorKind::Internal, e.to_string())
-                                })?
-                        }
-                        None => Ok(SteerVerdict::NotApplied),
-                    };
-                    let (v, outcome) = match res {
-                        Ok(SteerVerdict::Applied) => (SteerVerdict::Applied, SteerOutcome::Applied),
-                        Ok(SteerVerdict::NotApplied) => {
-                            (SteerVerdict::NotApplied, SteerOutcome::NotApplied)
-                        }
-                        Ok(SteerVerdict::Unknown) | Err(_) => {
-                            (SteerVerdict::Unknown, SteerOutcome::Unknown)
-                        }
-                    };
-                    verdict = v;
-                    if outcome == SteerOutcome::Applied {
-                        drop(self.step_slot(
-                            &slot,
-                            session_id,
-                            KernelEvent::UserTurnBecameDurable {
-                                turn_id: steer_turn_id,
-                            },
-                            "steer_turn_durable",
-                        ));
-                    }
-                    drop(self.step_slot(
-                        &slot,
-                        session_id,
-                        KernelEvent::SteerVerdictReceived {
-                            generation,
-                            outcome,
-                        },
-                        "steer_verdict",
-                    ));
-                }
-                LoroActionStep::Done
-                | LoroActionStep::PrepareNewAgent { .. }
-                | LoroActionStep::ReuseWarmAgent { .. }
-                | LoroActionStep::RetireAgent { .. }
-                | LoroActionStep::DetachAgentBackgroundCleanup { .. }
-                | LoroActionStep::PublishRunningPresence { .. }
-                | LoroActionStep::StartAgentPrompt { .. }
-                | LoroActionStep::AppendAssistantOutput { .. }
-                | LoroActionStep::AppendAssistantThought { .. }
-                | LoroActionStep::PublishPermissionPrompt
-                | LoroActionStep::ForwardPermissionReply { .. }
-                | LoroActionStep::CancelPendingPermission { .. }
-                | LoroActionStep::InterruptAgent
-                | LoroActionStep::BeginSettling { .. }
-                | LoroActionStep::FinalizeTurn { .. } => {}
-            }
-        }
-        Ok(verdict)
     }
 
     async fn apply_cancel_event_targeted(
@@ -746,21 +600,18 @@ impl LoroSessionRunner {
                             &owned_aid
                         }
                     };
-                    let now_ms = self.deps.clock.now_epoch_ms().as_u64();
-                    if outcome == TurnOutcome::Canceled {
-                        sink.persist_user_turn_outcome(&turn_id, "canceled", true)
-                            .await;
-                        sink.end_assistant_turn(&turn_id, aid, now_ms, None).await;
-                        sink.set_idle_meta_and_presence(now_ms, true).await;
-                        slot.lock().resolve_cancel_waiters();
-                    } else {
-                        let msg = match &reason {
-                            TurnTerminalReason::AgentFailed { code } => code.as_str(),
-                            _ => "Turn cancelled before start",
-                        };
-                        self.finish_simple_failure(&turn_id, aid, msg, slot, sink)
-                            .await;
-                    }
+                    self.finalize_turn_step(
+                        ws,
+                        session_id,
+                        &turn_id,
+                        aid,
+                        &reason,
+                        outcome,
+                        "Turn cancelled before start",
+                        slot,
+                        sink,
+                    )
+                    .await;
                 }
                 LoroActionStep::Done
                 | LoroActionStep::PrepareNewAgent { .. }
@@ -1076,23 +927,26 @@ impl LoroSessionRunner {
         let mid = self.deps.machine_id.0.clone();
         match room {
             DataPlaneRoom::FlockDoc { flock_doc_id } => {
-                let expected = format!("{}:mf:{mid}", workspace_id.0);
-                if flock_doc_id != expected {
-                    return;
-                }
-                let discarded = dp_discard_legacy_flock_commands(
-                    Arc::clone(&self.data_plane),
-                    workspace_id.clone(),
-                    mid,
-                )
-                .await;
-                if discarded > 0 {
-                    self.notify_room(
-                        &workspace_id.0,
-                        DataPlaneRoom::FlockDoc {
-                            flock_doc_id: expected,
-                        },
-                    );
+                let expected_mf = format!("{}:mf:{mid}", workspace_id.0);
+                let expected_wf = format!("{}:wf:workspace", workspace_id.0);
+                if flock_doc_id == expected_mf {
+                    let discarded = dp_discard_legacy_flock_commands(
+                        Arc::clone(&self.data_plane),
+                        workspace_id.clone(),
+                        mid,
+                    )
+                    .await;
+                    if discarded > 0 {
+                        self.notify_room(
+                            &workspace_id.0,
+                            DataPlaneRoom::FlockDoc {
+                                flock_doc_id: expected_mf,
+                            },
+                        );
+                    }
+                    process_delete_local_project_commands(self, &workspace_id).await;
+                } else if flock_doc_id == expected_wf {
+                    process_delete_local_project_commands(self, &workspace_id).await;
                 }
             }
             DataPlaneRoom::Meta => {
@@ -1177,15 +1031,20 @@ impl LoroSessionRunner {
                         self.apply_resolved_doc_cancel(&workspace_id, &info.session_id, res)
                             .await;
                     }
-                    let needs_check = (info.latest_user_msg_id.is_some()
+                    let mut needs_check = (info.latest_user_msg_id.is_some()
                         && info.latest_user_msg_id != info.last_handled_user_msg_id)
                         || info.processing_user_msg_id.is_some()
                         || info.message_queue_updated_at.is_some()
                         || self.has_rpc_pending_turn(&workspace_id.0, &info.session_id);
+                    if !needs_check {
+                        needs_check = self.has_pending_roost_steer(&workspace_id, &info).await;
+                    }
                     if needs_check {
                         self.schedule_session_drain(workspace_id.clone(), info.session_id.clone());
                     }
                 }
+                drop(_meta_guard);
+                process_delete_local_project_commands(self, &workspace_id).await;
             }
             DataPlaneRoom::Doc { doc_id } => {
                 let Some(session_id) = doc_id.strip_prefix("session-").map(ToOwned::to_owned)
@@ -1296,7 +1155,7 @@ impl LoroSessionRunner {
         }
     }
 
-    fn schedule_session_drain(&self, workspace_id: WorkspaceId, session_id: String) {
+    pub(crate) fn schedule_session_drain(&self, workspace_id: WorkspaceId, session_id: String) {
         if self.shutdown_token.is_cancelled() {
             return;
         }
@@ -1588,7 +1447,13 @@ impl LoroSessionRunner {
 
         let is_roost = meta.history_backend.as_deref() == Some("roost");
         let turn_id = turn.turn_id.clone();
+        {
+            let mut guard = slot.lock();
+            guard.absorbed_turn_ids.clear();
+            guard.absorbed_turn_ids.push(turn_id.clone());
+        }
         let assistant_id = format!("assistant-{turn_id}");
+        slot.lock().active_assistant_id = Some(assistant_id.clone());
         let sink = self.history_sink_for(workspace_id, session_id, is_roost);
         let workspace_encrypted = self.is_workspace_encrypted(workspace_id);
         let Some(prepared) = prepare_loro_turn_start(
@@ -1607,6 +1472,13 @@ impl LoroSessionRunner {
         )
         .await
         else {
+            self.emit_turn_settlement(LoroTurnSettlement::failed(
+                workspace_id,
+                session_id,
+                take_settled_turn_ids(slot, &turn_id),
+                &assistant_id,
+                "Failed to prepare agent config or working directory",
+            ));
             return;
         };
         let (cfg, cwd, fingerprint) = (prepared.cfg, prepared.cwd, prepared.fingerprint);
@@ -1631,15 +1503,16 @@ impl LoroSessionRunner {
         {
             Ok(plan) => plan,
             Err(err) => {
-                finish_loro_simple_failure(
-                    &sink,
-                    &self.deps.clock,
+                self.finish_simple_failure(
+                    workspace_id,
+                    session_id,
                     &turn_id,
                     &assistant_id,
                     &err.to_string(),
+                    slot,
+                    &sink,
                 )
                 .await;
-                slot.lock().resolve_cancel_waiters();
                 return;
             }
         };
@@ -1713,6 +1586,13 @@ impl LoroSessionRunner {
             ));
         }
 
+        let turn_input_cfg = crate::invocation_context::sanitize_loro_turn_input_config(&turn);
+        crate::invocation_context::record_turn_input_config(
+            &mut slot.lock().turn_input_configs,
+            &turn_id,
+            turn_input_cfg,
+        );
+
         let actions = VecDeque::from(self.step_slot(
             slot,
             session_id,
@@ -1750,6 +1630,7 @@ impl LoroSessionRunner {
             &sink,
         )
         .await;
+        roost_steer::clear_slot_active_assistant_id(slot);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2029,21 +1910,18 @@ impl LoroSessionRunner {
                         reason,
                         outcome,
                     } => {
-                        let now_ms = self.deps.clock.now_epoch_ms().as_u64();
-                        if outcome == TurnOutcome::Canceled {
-                            sink.persist_user_turn_outcome(&tid, "canceled", true).await;
-                            sink.end_assistant_turn(&tid, assistant_id, now_ms, None)
-                                .await;
-                            sink.set_idle_meta_and_presence(now_ms, true).await;
-                            slot.lock().resolve_cancel_waiters();
-                        } else {
-                            let msg = match &reason {
-                                TurnTerminalReason::AgentFailed { code } => code.as_str(),
-                                _ => "Turn failed before start",
-                            };
-                            self.finish_simple_failure(&tid, assistant_id, msg, slot, sink)
-                                .await;
-                        }
+                        self.finalize_turn_step(
+                            workspace_id,
+                            session_id,
+                            &tid,
+                            assistant_id,
+                            &reason,
+                            outcome,
+                            "Turn failed before start",
+                            slot,
+                            sink,
+                        )
+                        .await;
                         emit_parity_event(&ParityTraceEvent::TurnFinished {
                             workspace_id: workspace_id.0.clone(),
                             session_id: session_id.to_string(),
@@ -2360,6 +2238,8 @@ impl LoroSessionRunner {
                 LoroTurnLoopExit::FailedNoRetry => {
                     self.drop_warm_agent(slot).await;
                     self.finish_simple_failure(
+                        workspace_id,
+                        session_id,
                         turn_id,
                         assistant_id,
                         "ACP disconnected before responding",
@@ -2732,6 +2612,7 @@ impl LoroSessionRunner {
             notify_completion: None,
         };
 
+        let settled_error_text = error_text.clone();
         drop(
             run_finalization_pipeline(
                 FinalizationRunnerInput {
@@ -2757,18 +2638,16 @@ impl LoroSessionRunner {
             )
             .await,
         );
-    }
-
-    async fn finish_simple_failure(
-        &self,
-        turn_id: &str,
-        assistant_id: &str,
-        msg: &str,
-        slot: &Arc<Mutex<SessionSlot>>,
-        sink: &LoroHistorySink,
-    ) {
-        finish_loro_simple_failure(sink, &self.deps.clock, turn_id, assistant_id, msg).await;
-        slot.lock().resolve_cancel_waiters();
+        self.emit_settling_outcome(
+            workspace_id,
+            session_id,
+            turn_id,
+            assistant_id,
+            outcome,
+            settled_error_text,
+            slot,
+        );
+        notify_supervisor_wake(&self.supervisor_wake, workspace_id);
     }
 
     async fn flush_text_thought(

@@ -486,6 +486,18 @@ impl E2eeRemoteRpcGateway {
         Arc::clone(&self.sorbet_control.read())
     }
 
+    pub(crate) fn has_verified_workspace_trust(
+        &self,
+        workspace_id: &WorkspaceId,
+        genesis_hash_hex: &str,
+    ) -> bool {
+        let trust = Arc::clone(&self.trust.read());
+        matches!(
+            trust.workspace_trust(workspace_id),
+            Ok(Some(state)) if hex::encode(state.genesis) == genesis_hash_hex
+        )
+    }
+
     /// Configures whether the daemon advertises `e2eeRemoteControl` capability.
     pub fn set_remote_control_enabled(&self, enabled: bool) {
         self.e2ee_remote_control_enabled

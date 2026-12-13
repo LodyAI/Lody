@@ -6426,7 +6426,6 @@ async fn x01_agent_runner_machine_rpc_blocks_params_session_spoof_and_unlisted_m
     server.shutdown().await;
     state.agent_subsystem.shutdown().await;
 }
-
 #[tokio::test]
 async fn x03_ui_client_cannot_export_notification_keys_via_client_execute() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -6995,3 +6994,6 @@ async fn a2_2_stdio_ndjson_reassembles_over_64kib_and_150kib_rpc_json_responses(
     drop(lines);
     srv_task.await.expect("srv join").expect("srv ok");
 }
+
+#[path = "app_server_e2e/session_call_tool.rs"]
+mod session_call_tool;

@@ -12,7 +12,7 @@ use loro_json_patch::{JsonPath, JsonValue, PathSeg};
 use loro_repo_engine::{ClientRequest, RepoError, RoomKey, RoomKind, RoostWriteOp, RpcResult};
 use loro_repo_types::{ListFieldSpec, RoostQuery, WirePath};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 
 const LODY_PRESENCE_TTL_MS: i64 = 90_000;
@@ -149,230 +149,6 @@ fn write_history_entry_map_from_json(map: &LoroMap, entry: &Value) -> PortResult
                 .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
         }
     }
-    Ok(())
-}
-
-fn loro_map_str(map: &LoroMap, key: &str) -> Option<String> {
-    match map.get(key) {
-        Some(ValueOrContainer::Value(LoroValue::String(s))) => Some(s.to_string()),
-        _ => None,
-    }
-}
-
-fn item_is_system_notice(item: &Value, notice_name: &str) -> bool {
-    item.get("type").and_then(Value::as_str) == Some("system_notice")
-        && item.get("name").and_then(Value::as_str) == Some(notice_name)
-}
-
-fn json_entry_has_system_notice(entry: &Value, notice_name: &str) -> bool {
-    entry.get("role").and_then(Value::as_str) == Some("system")
-        && entry
-            .get("items")
-            .and_then(Value::as_array)
-            .is_some_and(|items| {
-                items
-                    .iter()
-                    .any(|item| item_is_system_notice(item, notice_name))
-            })
-}
-
-fn loro_map_has_system_notice(map: &LoroMap, notice_name: &str) -> bool {
-    if loro_map_str(map, "role").as_deref() != Some("system") {
-        return false;
-    }
-    match map.get("items") {
-        Some(ValueOrContainer::Container(c)) => {
-            let Ok(items) = c.into_list() else {
-                return false;
-            };
-            for idx in 0..items.len() {
-                let matched = match items.get(idx) {
-                    Some(ValueOrContainer::Container(ic)) => ic.into_map().ok().is_some_and(|im| {
-                        loro_map_str(&im, "type").as_deref() == Some("system_notice")
-                            && loro_map_str(&im, "name").as_deref() == Some(notice_name)
-                    }),
-                    Some(ValueOrContainer::Value(v)) => {
-                        item_is_system_notice(&loro_to_json(&v), notice_name)
-                    }
-                    None => false,
-                };
-                if matched {
-                    return true;
-                }
-            }
-            false
-        }
-        Some(ValueOrContainer::Value(v)) => {
-            matches!(loro_to_json(&v), Value::Array(items) if items.iter().any(|item| item_is_system_notice(item, notice_name)))
-        }
-        None => false,
-    }
-}
-
-fn normalized_optional_id(value: Option<&str>) -> Option<&str> {
-    value.map(str::trim).filter(|s| !s.is_empty())
-}
-
-fn roost_system_notice_exists(
-    entries: &[Value],
-    notice_id: &str,
-    user_turn_id: Option<&str>,
-    notice_name: &str,
-) -> bool {
-    if entries
-        .iter()
-        .any(|e| e.get("id").and_then(Value::as_str) == Some(notice_id))
-    {
-        return true;
-    }
-    let Some(uid) = normalized_optional_id(user_turn_id) else {
-        return false;
-    };
-    if entries.iter().any(|e| {
-        e.get("userTurnId").and_then(Value::as_str) == Some(uid)
-            && json_entry_has_system_notice(e, notice_name)
-    }) {
-        return true;
-    }
-    let Some(user_idx) = entries.iter().rposition(|e| {
-        e.get("role").and_then(Value::as_str) == Some("user")
-            && e.get("id").and_then(Value::as_str) == Some(uid)
-    }) else {
-        return false;
-    };
-    for next in &entries[(user_idx + 1)..] {
-        if next.get("role").and_then(Value::as_str) == Some("user") {
-            break;
-        }
-        if json_entry_has_system_notice(next, notice_name) {
-            return true;
-        }
-    }
-    false
-}
-
-/// Checks whether an identical system notice already exists for `notice_id` or within the
-/// `user_turn_id` turn slice, and computes the slice insertion index before any later user turn.
-fn loro_system_notice_duplicate_or_insert_pos(
-    history: &LoroList,
-    notice_id: &str,
-    user_turn_id: Option<&str>,
-    notice_name: &str,
-) -> (bool, Option<usize>) {
-    let uid = normalized_optional_id(user_turn_id);
-    let mut user_idx: Option<usize> = None;
-    let len = history.len();
-    for idx in 0..len {
-        let Some(ValueOrContainer::Container(c)) = history.get(idx) else {
-            continue;
-        };
-        let Ok(map) = c.into_map() else {
-            continue;
-        };
-        let id = loro_map_str(&map, "id");
-        if id.as_deref() == Some(notice_id) {
-            return (true, None);
-        }
-        let Some(target_uid) = uid else {
-            continue;
-        };
-        if loro_map_str(&map, "role").as_deref() == Some("user")
-            && id.as_deref() == Some(target_uid)
-        {
-            user_idx = Some(idx);
-        } else if loro_map_str(&map, "userTurnId").as_deref() == Some(target_uid)
-            && loro_map_has_system_notice(&map, notice_name)
-        {
-            return (true, None);
-        }
-    }
-    let Some(start_idx) = user_idx else {
-        return (false, None);
-    };
-    for idx in (start_idx + 1)..len {
-        let Some(ValueOrContainer::Container(c)) = history.get(idx) else {
-            continue;
-        };
-        let Ok(map) = c.into_map() else {
-            continue;
-        };
-        if loro_map_str(&map, "role").as_deref() == Some("user") {
-            return (false, Some(idx));
-        }
-        if loro_map_has_system_notice(&map, notice_name) {
-            return (true, None);
-        }
-    }
-    (false, None)
-}
-
-fn build_system_notice_json(
-    notice_id: &str,
-    user_turn_id: Option<&str>,
-    timestamp: &str,
-    name: &str,
-    meta: &Value,
-) -> Value {
-    let mut obj = serde_json::Map::new();
-    obj.insert("id".to_string(), json!(notice_id));
-    obj.insert("role".to_string(), json!("system"));
-    if let Some(uid) = normalized_optional_id(user_turn_id) {
-        obj.insert("userTurnId".to_string(), json!(uid));
-    }
-    obj.insert("timestamp".to_string(), json!(timestamp));
-    obj.insert("fileDiff".to_string(), json!([]));
-    obj.insert(
-        "items".to_string(),
-        json!([{
-            "type": "system_notice",
-            "name": name,
-            "meta": meta,
-        }]),
-    );
-    Value::Object(obj)
-}
-
-fn write_loro_system_notice_map(
-    history: &LoroList,
-    insert_at: Option<usize>,
-    notice_id: &str,
-    user_turn_id: Option<&str>,
-    timestamp: &str,
-    name: &str,
-    meta: &Value,
-) -> PortResult<()> {
-    let map = match insert_at {
-        Some(idx) => history.insert_container(idx, LoroMap::new()),
-        None => history.push_container(LoroMap::new()),
-    }
-    .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-    map.insert("id", notice_id)
-        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-    map.insert("role", "system")
-        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-    if let Some(uid) = normalized_optional_id(user_turn_id) {
-        map.insert("userTurnId", uid)
-            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-    }
-    map.insert("timestamp", timestamp)
-        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-    map.insert_container("fileDiff", LoroList::new())
-        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-    let items = map
-        .insert_container("items", LoroList::new())
-        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-    let item_map = items
-        .push_container(LoroMap::new())
-        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-    item_map
-        .insert("type", "system_notice")
-        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-    item_map
-        .insert("name", name)
-        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-    item_map
-        .insert("meta", json_to_loro_value(meta))
-        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
     Ok(())
 }
 
@@ -949,6 +725,383 @@ pub(crate) fn roost_read_raw_entry_records(
         .collect())
 }
 
+pub(crate) enum RoostExportRead {
+    Entries(Vec<Value>),
+    Gap { reason: String },
+}
+
+enum RoostExportQueryError {
+    RoomNotFound,
+    InvalidInput(String),
+    Reason(String),
+}
+
+impl RoostExportQueryError {
+    fn into_reason(self, not_found_reason: &str) -> String {
+        match self {
+            Self::RoomNotFound => not_found_reason.to_string(),
+            Self::InvalidInput(msg) | Self::Reason(msg) => msg,
+        }
+    }
+}
+
+fn roost_export_query(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    room: &RoomKey,
+    query: RoostQuery,
+) -> Result<Value, RoostExportQueryError> {
+    match hub.engine().execute(ClientRequest::RoostRead {
+        namespace: workspace_id.0.clone(),
+        room: room.clone(),
+        query,
+    }) {
+        Ok(RpcResult::DocSnapshot { value, .. }) => {
+            let val = wire_to_value(&value)
+                .map_err(|e| RoostExportQueryError::Reason(e.message().to_string()))?;
+            Ok(val.get("data").cloned().unwrap_or(val))
+        }
+        Ok(_) => Err(RoostExportQueryError::Reason(
+            "unexpected rpc result while reading Roost stream".to_string(),
+        )),
+        Err(RepoError::RoomNotFound(_)) => Err(RoostExportQueryError::RoomNotFound),
+        Err(err) => {
+            let mapped = map_v2_err(err);
+            if mapped.kind == PortErrorKind::InvalidInput {
+                Err(RoostExportQueryError::InvalidInput(
+                    mapped.message().to_string(),
+                ))
+            } else {
+                Err(RoostExportQueryError::Reason(mapped.message().to_string()))
+            }
+        }
+    }
+}
+
+fn read_roost_export_cursor(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    room: &RoomKey,
+) -> Result<String, RoostExportQueryError> {
+    let data = roost_export_query(hub, workspace_id, room, RoostQuery::Changes)?;
+    let Some(cursor) = data.get("cursor").and_then(Value::as_str) else {
+        return Err(RoostExportQueryError::Reason(
+            "Malformed Roost changes response missing cursor".to_string(),
+        ));
+    };
+    if cursor.is_empty() {
+        return Err(RoostExportQueryError::Reason(
+            "Malformed Roost changes response with empty cursor".to_string(),
+        ));
+    }
+    Ok(cursor.to_string())
+}
+
+fn verify_empty_roost_stream_has_no_pending_or_rejected_events(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    room: &RoomKey,
+) -> Result<(), String> {
+    let mut after = "0".to_string();
+    loop {
+        let data = roost_export_query(
+            hub,
+            workspace_id,
+            room,
+            RoostQuery::Events {
+                after: after.clone(),
+                limit: ROOST_READ_PAGE_LIMIT,
+            },
+        )
+        .map_err(|e| e.into_reason("Roost conversation stream became unavailable"))?;
+        let Some(events) = data.get("events").and_then(Value::as_array) else {
+            return Err("Malformed Roost events response".to_string());
+        };
+        for ev in events {
+            let kind = ev.pointer("/change/kind").and_then(Value::as_str);
+            if !matches!(kind, Some("index_changed")) {
+                return Err(
+                    "Roost stream has events or rejected writes without complete turn headers"
+                        .to_string(),
+                );
+            }
+        }
+        if data.get("has_more").and_then(Value::as_bool) != Some(true) {
+            return Ok(());
+        }
+        let Some(next) = data
+            .get("next_cursor")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty() && *s != after.as_str())
+        else {
+            return Err("Roost events pagination stalled without advancing cursor".to_string());
+        };
+        after = next.to_string();
+    }
+}
+
+pub(crate) fn extract_roost_export_entry(expected_id: &str, item: &Value) -> Result<Value, String> {
+    let status = item.get("status").and_then(Value::as_str);
+    if status != Some("found") {
+        return Err(format!(
+            "Roost turn {expected_id} is {} and cannot be exported completely",
+            status.unwrap_or("malformed")
+        ));
+    }
+    let Some(turn) = item.get("turn").filter(|t| t.is_object()) else {
+        return Err(format!("Roost turn {expected_id} is missing turn payload"));
+    };
+    if turn.get("turn_id").and_then(Value::as_str) != Some(expected_id) {
+        return Err(format!("Roost turn response id mismatch for {expected_id}"));
+    }
+    let parsed_content;
+    let content = if let Some(raw_json_val) = turn.get("content_json") {
+        let Some(raw_json) = raw_json_val.as_str() else {
+            return Err(format!(
+                "Roost turn {expected_id} has non-string content_json"
+            ));
+        };
+        parsed_content = serde_json::from_str::<Value>(raw_json)
+            .map_err(|e| format!("Roost turn {expected_id} has corrupted content_json: {e}"))?;
+        &parsed_content
+    } else if let Some(direct) = turn.get("content") {
+        direct
+    } else {
+        return Err(format!("Roost turn {expected_id} is missing content"));
+    };
+
+    let entry = if let Some(raw_entry) = content.get("rawEntry") {
+        if !raw_entry.is_object() {
+            return Err(format!("Roost turn {expected_id} has non-object rawEntry"));
+        }
+        raw_entry.clone()
+    } else if content.get("lodyHistory").is_some() {
+        return Err(format!(
+            "Roost turn {expected_id} uses lodyHistory envelope which cannot be projected by Rust export"
+        ));
+    } else if content.is_object() && content.get("id").is_some() && content.get("role").is_some() {
+        content.clone()
+    } else {
+        return Err(format!(
+            "Roost turn {expected_id} has unrecognized content payload"
+        ));
+    };
+
+    let has_id = entry
+        .get("id")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    if !has_id {
+        return Err(format!(
+            "Roost turn {expected_id} entry is missing a non-empty id"
+        ));
+    }
+    if !matches!(
+        entry.get("role").and_then(Value::as_str),
+        Some("user" | "assistant" | "system")
+    ) {
+        return Err(format!(
+            "Roost turn {expected_id} entry is missing a valid role"
+        ));
+    }
+    if !entry.get("timestamp").is_some_and(Value::is_string) {
+        return Err(format!(
+            "Roost turn {expected_id} entry is missing a string timestamp"
+        ));
+    }
+    Ok(entry)
+}
+
+fn read_roost_export_turn_batch(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    room: &RoomKey,
+    turn_ids: &[String],
+    out: &mut Vec<Value>,
+) -> Result<(), String> {
+    if turn_ids.is_empty() {
+        return Ok(());
+    }
+    let snapshot = match roost_export_query(
+        hub,
+        workspace_id,
+        room,
+        RoostQuery::Turns {
+            turn_ids: turn_ids.to_vec(),
+        },
+    ) {
+        Ok(v) => v,
+        Err(RoostExportQueryError::InvalidInput(_)) if turn_ids.len() > 1 => {
+            let mid = turn_ids.len() / 2;
+            read_roost_export_turn_batch(hub, workspace_id, room, &turn_ids[..mid], out)?;
+            read_roost_export_turn_batch(hub, workspace_id, room, &turn_ids[mid..], out)?;
+            return Ok(());
+        }
+        Err(err) => {
+            return Err(err.into_reason("Roost conversation stream became unavailable"));
+        }
+    };
+    let Some(items) = snapshot.get("turns").and_then(Value::as_array) else {
+        return Err("Malformed Roost turns response".to_string());
+    };
+    if items.len() != turn_ids.len() {
+        return Err(format!(
+            "Roost turns response length mismatch: expected {}, got {}",
+            turn_ids.len(),
+            items.len()
+        ));
+    }
+    for (expected_id, item) in turn_ids.iter().zip(items.iter()) {
+        out.push(extract_roost_export_entry(expected_id, item)?);
+    }
+    Ok(())
+}
+
+pub(crate) fn roost_export_visible_entries(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    session_id: &str,
+) -> RoostExportRead {
+    const MAX_ATTEMPTS: usize = 3;
+    let room = RoomKey::new(RoomKind::RoostStream, format!("session-{session_id}"));
+
+    for attempt in 0..MAX_ATTEMPTS {
+        let cursor_before = match read_roost_export_cursor(hub, workspace_id, &room) {
+            Ok(cursor) => cursor,
+            Err(err) => {
+                return RoostExportRead::Gap {
+                    reason: err.into_reason("Roost conversation stream does not exist"),
+                };
+            }
+        };
+
+        let mut before: Option<String> = None;
+        let mut turn_ids: Vec<String> = Vec::new();
+        let mut seen_turn_ids: HashSet<String> = HashSet::new();
+
+        loop {
+            let snapshot = match roost_export_query(
+                hub,
+                workspace_id,
+                &room,
+                RoostQuery::Headers {
+                    before: before.clone(),
+                    after: None,
+                    limit: ROOST_READ_PAGE_LIMIT,
+                },
+            ) {
+                Ok(v) => v,
+                Err(err) => {
+                    let not_found_msg = if before.is_none() {
+                        "Roost conversation stream does not exist"
+                    } else {
+                        "Roost conversation stream became unavailable while paging headers"
+                    };
+                    return RoostExportRead::Gap {
+                        reason: err.into_reason(not_found_msg),
+                    };
+                }
+            };
+            let Some(headers) = snapshot.get("headers").and_then(Value::as_array) else {
+                return RoostExportRead::Gap {
+                    reason: "Malformed Roost headers response".to_string(),
+                };
+            };
+            if headers.is_empty() {
+                if before.is_none()
+                    && cursor_before != "0"
+                    && let Err(reason) = verify_empty_roost_stream_has_no_pending_or_rejected_events(
+                        hub,
+                        workspace_id,
+                        &room,
+                    )
+                {
+                    return RoostExportRead::Gap { reason };
+                }
+                break;
+            }
+            let mut last_id: Option<String> = None;
+            for item in headers {
+                let status = item.get("status").and_then(Value::as_str);
+                if status != Some("found") {
+                    return RoostExportRead::Gap {
+                        reason: format!(
+                            "Roost turn header is unavailable or incomplete (status: {})",
+                            status.unwrap_or("malformed")
+                        ),
+                    };
+                }
+                let Some(turn_id) = item
+                    .get("header")
+                    .and_then(|h| h.get("turn_id"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return RoostExportRead::Gap {
+                        reason: "Malformed Roost turn header missing turn_id".to_string(),
+                    };
+                };
+                if !seen_turn_ids.insert(turn_id.to_string()) {
+                    return RoostExportRead::Gap {
+                        reason: format!(
+                            "Duplicate Roost turn header encountered while paging ({turn_id})"
+                        ),
+                    };
+                }
+                last_id = Some(turn_id.to_string());
+                turn_ids.push(turn_id.to_string());
+            }
+            if headers.len() < ROOST_READ_PAGE_LIMIT {
+                break;
+            }
+            match last_id {
+                Some(next_before) if before.as_deref() != Some(next_before.as_str()) => {
+                    before = Some(next_before);
+                }
+                _ => {
+                    return RoostExportRead::Gap {
+                        reason: "Roost header pagination stalled without advancing cursor"
+                            .to_string(),
+                    };
+                }
+            }
+        }
+
+        let mut entries = Vec::with_capacity(turn_ids.len());
+        if !turn_ids.is_empty() {
+            turn_ids.reverse();
+            for chunk in turn_ids.chunks(ROOST_READ_PAGE_LIMIT) {
+                if let Err(reason) =
+                    read_roost_export_turn_batch(hub, workspace_id, &room, chunk, &mut entries)
+                {
+                    return RoostExportRead::Gap { reason };
+                }
+            }
+        }
+
+        match read_roost_export_cursor(hub, workspace_id, &room) {
+            Ok(cursor_after) if cursor_after == cursor_before => {
+                return RoostExportRead::Entries(entries);
+            }
+            Ok(_) if attempt + 1 < MAX_ATTEMPTS => continue,
+            Ok(_) => {
+                return RoostExportRead::Gap {
+                    reason: "Roost conversation changed concurrently while exporting".to_string(),
+                };
+            }
+            Err(err) => {
+                return RoostExportRead::Gap {
+                    reason: err.into_reason("Roost conversation stream became unavailable"),
+                };
+            }
+        }
+    }
+
+    RoostExportRead::Gap {
+        reason: "Roost conversation changed concurrently while exporting".to_string(),
+    }
+}
+
 fn roost_append_raw_entry_with_seal(
     hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,
@@ -1130,7 +1283,14 @@ pub(crate) fn roost_replace_raw_entries(
 
 mod admission;
 mod queue;
+mod system_notice;
+mod write;
 pub(crate) use admission::{read_pending_loro_session_turns, rpc_turn_state};
+use system_notice::{
+    build_system_notice_json, loro_system_notice_duplicate_or_insert_pos,
+    roost_system_notice_exists, write_loro_system_notice_map,
+};
+pub(crate) use write::has_ready_mq_entry;
 
 enum DrainList {
     History,
@@ -1621,6 +1781,34 @@ fn mutate_roost_session_entries(
             timestamp,
             *now_ms,
         ),
+        LoroSessionDocMutation::EnqueueMqMessage { .. } => {
+            unreachable!("EnqueueMqMessage handled above")
+        }
+        LoroSessionDocMutation::AppendUserTurn {
+            turn_id,
+            user_id,
+            author,
+            status,
+            text,
+            items,
+            input_config,
+            timestamp,
+        } => {
+            let existing_status = write::append_user_turn_to_roost(
+                hub,
+                workspace_id,
+                session_id,
+                turn_id,
+                user_id,
+                author.as_ref(),
+                status,
+                text,
+                items.as_deref(),
+                input_config,
+                timestamp,
+            )?;
+            Ok(Some(existing_status))
+        }
         LoroSessionDocMutation::AppendInterruptedContinuation {
             interrupted_turn_id,
             continuation_turn_id,
@@ -1703,9 +1891,6 @@ pub(crate) fn mutate_loro_session_doc(
     mutation: &LoroSessionDocMutation,
     replica: Option<&parking_lot::Mutex<Option<LoroDoc>>>,
 ) -> PortResult<Option<String>> {
-    if is_roost {
-        return mutate_roost_session_entries(hub, workspace_id, session_id, mutation);
-    }
     if let LoroSessionDocMutation::PromoteFirstQueuedMessage {
         new_turn_id,
         timestamp,
@@ -1716,11 +1901,17 @@ pub(crate) fn mutate_loro_session_doc(
             hub,
             workspace_id,
             session_id,
-            false,
+            is_roost,
             new_turn_id,
             timestamp,
             *now_ms,
         );
+    }
+    if let LoroSessionDocMutation::EnqueueMqMessage { item } = mutation {
+        return write::commit_mq_enqueue_only(hub, workspace_id, session_id, is_roost, item);
+    }
+    if is_roost {
+        return mutate_roost_session_entries(hub, workspace_id, session_id, mutation);
     }
     let doc_lock = hub.session_doc_lock(workspace_id, session_id);
     let _doc_guard = doc_lock.lock();
@@ -1994,8 +2185,38 @@ pub(crate) fn mutate_loro_session_doc(
                     .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
             }
         }
-        LoroSessionDocMutation::PromoteFirstQueuedMessage { .. } => {
-            unreachable!("PromoteFirstQueuedMessage handled above")
+        LoroSessionDocMutation::PromoteFirstQueuedMessage { .. }
+        | LoroSessionDocMutation::EnqueueMqMessage { .. } => {
+            unreachable!("PromoteFirstQueuedMessage/EnqueueMqMessage handled above")
+        }
+        LoroSessionDocMutation::AppendUserTurn {
+            turn_id,
+            user_id,
+            author,
+            status,
+            text,
+            items,
+            input_config,
+            timestamp,
+        } => {
+            let (inserted, existing_status) = write::append_user_turn_to_loro_history(
+                &history,
+                turn_id,
+                user_id,
+                author.as_ref(),
+                status,
+                text,
+                items.as_deref(),
+                input_config,
+                timestamp,
+            )?;
+            if !inserted {
+                if let Some(slot) = reusable {
+                    *slot.lock() = Some(doc);
+                }
+                return Ok(Some(existing_status));
+            }
+            returned_id = Some(existing_status);
         }
         LoroSessionDocMutation::AppendInterruptedContinuation {
             interrupted_turn_id,

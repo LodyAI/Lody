@@ -1,6 +1,6 @@
 use crate::data_plane::build_flock_import_request;
 use crate::hub::{LoroEngineHub, map_v2_err};
-use crate::session_loro::loro_to_json;
+use crate::session_loro::{RoostExportRead, loro_to_json, roost_export_visible_entries};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use flock::{ExportBundle, Flock, FormatConfig, ScanOptions};
@@ -781,47 +781,111 @@ impl LoroEngineHub {
                     codec,
                     encoding,
                 } => {
-                    let Some(raw_bytes) = self.export_raw_bytes_if_exists(
+                    let mut session_room_idx: Option<usize> = None;
+                    if let Some(raw_bytes) = self.export_raw_bytes_if_exists(
                         workspace_id,
                         &RoomKey::doc(doc_id.clone()),
                         false,
-                    )?
-                    else {
-                        continue;
-                    };
-                    let doc = LoroDoc::new();
-                    doc.import(&raw_bytes).map_err(|e| {
-                        PortError::new(
-                            PortErrorKind::Internal,
-                            format!("failed to decode exported LoroDoc {doc_id}: {e}"),
-                        )
-                    })?;
-                    if doc.oplog_vv().is_empty() {
-                        continue;
+                    )? {
+                        let doc = LoroDoc::new();
+                        doc.import(&raw_bytes).map_err(|e| {
+                            PortError::new(
+                                PortErrorKind::Internal,
+                                format!("failed to decode exported LoroDoc {doc_id}: {e}"),
+                            )
+                        })?;
+                        if !doc.oplog_vv().is_empty() {
+                            let session_attachments = if codec == "session/v1"
+                                && let Some(session_id) = doc_id.strip_prefix("session-")
+                            {
+                                inspect_session_attachments(&doc, session_id)
+                            } else {
+                                Vec::new()
+                            };
+                            rooms.push(WorkspaceBundleExportRoom {
+                                id: doc_id.clone(),
+                                model,
+                                codec: codec.to_string(),
+                                encoding: encoding.to_string(),
+                                bytes: raw_bytes,
+                                session_attachments,
+                            });
+                            session_room_idx = Some(rooms.len() - 1);
+                        }
                     }
-                    let session_attachments = if codec == "session/v1"
-                        && let Some(session_id) = doc_id.strip_prefix("session-")
-                    {
-                        inspect_session_attachments(&doc, session_id)
-                    } else {
-                        Vec::new()
-                    };
-                    rooms.push(WorkspaceBundleExportRoom {
-                        id: doc_id.clone(),
-                        model,
-                        codec: codec.to_string(),
-                        encoding: encoding.to_string(),
-                        bytes: raw_bytes,
-                        session_attachments,
-                    });
                     if codec == "session/v1"
                         && history_backends.get(&doc_id).map(String::as_str) == Some("roost")
+                        && let Some(session_id) = doc_id.strip_prefix("session-")
                     {
-                        gaps.push(WorkspaceBundleGap {
-                            id: doc_id,
-                            kind: "roost".to_string(),
-                            reason: "Roost conversation bodies cannot be read here".to_string(),
-                        });
+                        match roost_export_visible_entries(self, workspace_id, session_id) {
+                            RoostExportRead::Entries(entries) => {
+                                let mut roost_attachments = Vec::new();
+                                collect_attachment_items_from_array(
+                                    &entries,
+                                    session_id,
+                                    &mut roost_attachments,
+                                );
+                                if !roost_attachments.is_empty() {
+                                    if let Some(idx) = session_room_idx {
+                                        rooms[idx].session_attachments.extend(roost_attachments);
+                                    } else {
+                                        let mut images = 0usize;
+                                        for att in roost_attachments {
+                                            match att {
+                                                WorkspaceBundleAttachmentRef::Image => images += 1,
+                                                WorkspaceBundleAttachmentRef::File {
+                                                    transport,
+                                                    file_id,
+                                                    storage_session_id,
+                                                    ..
+                                                } => {
+                                                    let blob_ref = format!(
+                                                        "session-file:{storage_session_id}/{file_id}"
+                                                    );
+                                                    let reason = if transport != "local" {
+                                                        "Relay-hosted files are not copied into bundles yet"
+                                                    } else {
+                                                        "Local file attachments in Roost turns are not copied without a session/v1 room"
+                                                    };
+                                                    gaps.push(WorkspaceBundleGap {
+                                                        id: blob_ref,
+                                                        kind: "attachment".to_string(),
+                                                        reason: reason.to_string(),
+                                                    });
+                                                }
+                                            }
+                                        }
+                                        if images > 0 {
+                                            gaps.push(WorkspaceBundleGap {
+                                                id: doc_id.clone(),
+                                                kind: "images".to_string(),
+                                                reason: format!(
+                                                    "{images} image reference(s) are not copied into bundles yet"
+                                                ),
+                                            });
+                                        }
+                                    }
+                                }
+                                let bytes = serde_json::to_vec(&entries).map_err(|e| {
+                                    PortError::new(PortErrorKind::Internal, e.to_string())
+                                })?;
+                                rooms.push(WorkspaceBundleExportRoom {
+                                    id: format!("{BUNDLE_ROOST_ROOM_PREFIX}{doc_id}"),
+                                    model: WorkspaceBundleRoomModel::Roost,
+                                    codec: "roost-turns/v1".to_string(),
+                                    encoding: "json/v1".to_string(),
+                                    bytes,
+                                    session_attachments: Vec::new(),
+                                });
+                            }
+                            RoostExportRead::Gap { reason } => {
+                                gaps.push(WorkspaceBundleGap {
+                                    id: doc_id,
+                                    kind: "roost".to_string(),
+                                    reason,
+                                });
+                            }
+                        }
                     }
                 }
             }
@@ -1706,6 +1770,477 @@ mod tests {
             hub.flock_get_optional(&ws, &RoomKey::meta(), &["e", "schedule-daily_check"])
                 .expect("meta after")
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn export_roost_distinguishes_missing_empty_incomplete_corrupt_and_multipage_histories() {
+        use crate::session_loro::{roost_append_raw_entry, roost_upsert_raw_entry};
+        use lody_ports::DataPlaneSyncPort;
+        use loro_repo_engine::RoomKind;
+        use loro_repo_types::RoostQuery;
+
+        let dir = tempfile::TempDir::new().expect("tmp");
+        let hub = LoroEngineHub::open_dir(dir.path(), MachineId("m-roost".to_string()))
+            .expect("open hub");
+        let ws = WorkspaceId("ws_roost".to_string());
+        let dp: &dyn DataPlaneSyncPort = hub.as_ref();
+
+        // Register 5 Roost sessions in Meta (without creating LoroDocs for them):
+        // 1. missing: Meta says roost, no RoostStream room exists -> gap
+        // 2. empty: Meta says roost, RoostStream exists with 0 turns -> [] room, no gap
+        // 3. incomplete: Meta says roost, RoostStream has seq=0 + seq=2 (missing seq=1) -> gap
+        // 4. corrupt: Meta says roost, RoostStream has malformed rawEntry / lodyHistory -> gap
+        // 5. multipage: Meta says roost, RoostStream has 265 turns + an edited turn -> full array
+        dp.flock_put_batch(
+            &ws,
+            &DataPlaneRoom::Meta,
+            &[
+                (&["e", "session-missing"], &json!(true)),
+                (&["m", "session-missing", "historyBackend"], &json!("roost")),
+                (&["e", "session-empty"], &json!(true)),
+                (&["m", "session-empty", "historyBackend"], &json!("roost")),
+                (&["e", "session-incomplete"], &json!(true)),
+                (
+                    &["m", "session-incomplete", "historyBackend"],
+                    &json!("roost"),
+                ),
+                (&["e", "session-corrupt"], &json!(true)),
+                (&["m", "session-corrupt", "historyBackend"], &json!("roost")),
+                (&["e", "session-lodyenv"], &json!(true)),
+                (&["m", "session-lodyenv", "historyBackend"], &json!("roost")),
+                (&["e", "session-multipage"], &json!(true)),
+                (
+                    &["m", "session-multipage", "historyBackend"],
+                    &json!("roost"),
+                ),
+            ],
+        )
+        .expect("seed meta");
+
+        // 2. Genuine empty Roost stream (room exists, 0 turns).
+        let empty_room = RoomKey::new(RoomKind::RoostStream, "session-empty".to_string());
+        hub.ensure_room(&ws, &empty_room, BTreeMap::new())
+            .expect("ensure empty roost stream");
+
+        // 3. Real incomplete Roost turn via ImportRoomState (seq=0 and seq=2 without seq=1).
+        let src_dir = tempfile::TempDir::new().expect("src");
+        let src_hub = LoroEngineHub::open_dir(src_dir.path(), MachineId("m-src".to_string()))
+            .expect("open src hub");
+        let src_room = RoomKey::new(RoomKind::RoostStream, "session-incomplete".to_string());
+        src_hub
+            .ensure_room(&ws, &src_room, BTreeMap::new())
+            .expect("ensure src stream");
+        let seed = src_hub.roost_writer_seed_b64().to_string();
+        let RpcResult::RoostTurn { turn_id_hex, .. } = src_hub
+            .execute(ClientRequest::RoostCreateTurn {
+                namespace: ws.0.clone(),
+                room: src_room.clone(),
+                writer_seed_b64: seed.clone(),
+                create_key_b64: None,
+                content: crate::hub::value_to_wire(&json!({
+                    "rawEntry": {
+                        "id": "u-inc",
+                        "role": "user",
+                        "timestamp": "2026-11-19T00:00:00.000Z",
+                        "items": [{"type": "text", "text": "v0"}]
+                    }
+                }))
+                .expect("wire"),
+                writer: None,
+            })
+            .expect("create turn")
+        else {
+            panic!("expected RoostTurn");
+        };
+        for (seq, status) in [(1u64, "seen"), (2u64, "handled")] {
+            drop(
+                src_hub
+                    .execute(ClientRequest::RoostEditTurn {
+                        namespace: ws.0.clone(),
+                        room: src_room.clone(),
+                        writer_seed_b64: seed.clone(),
+                        turn_id_hex: turn_id_hex.clone(),
+                        expected_next_seq: seq,
+                        ops: vec![loro_repo_engine::RoostWriteOp::Set {
+                            path: vec!["rawEntry".to_string(), "status".to_string()],
+                            value: crate::hub::value_to_wire(&json!(status)).expect("wire"),
+                        }],
+                        writer: None,
+                    })
+                    .expect("edit turn"),
+            );
+        }
+        let export_seq = |from: &str| -> String {
+            let RpcResult::DocSnapshot { value, .. } = src_hub
+                .engine()
+                .execute(ClientRequest::RoostRead {
+                    namespace: ws.0.clone(),
+                    room: src_room.clone(),
+                    query: RoostQuery::ExportUpdates {
+                        turn_id: turn_id_hex.clone(),
+                        from: from.to_string(),
+                        limit: 1,
+                    },
+                })
+                .expect("export update")
+            else {
+                panic!("expected DocSnapshot");
+            };
+            let v = crate::hub::wire_to_value(&value).expect("decode");
+            v.pointer("/data/batch_b64")
+                .and_then(Value::as_str)
+                .expect("batch_b64")
+                .to_string()
+        };
+        let b0 = export_seq("0");
+        let b2 = export_seq("2");
+        hub.ensure_room(&ws, &src_room, BTreeMap::new())
+            .expect("ensure target incomplete stream");
+        drop(
+            hub.execute(ClientRequest::ImportRoomState {
+                namespace: ws.0.clone(),
+                room: src_room,
+                snapshot_b64: None,
+                updates_b64: vec![b0, b2],
+                enqueue_outbox: false,
+                writer: None,
+            })
+            .expect("import out-of-order updates"),
+        );
+
+        // 4. Corrupt rawEntry and unsupported lodyHistory envelope.
+        let corrupt_room = RoomKey::new(RoomKind::RoostStream, "session-corrupt".to_string());
+        hub.ensure_room(&ws, &corrupt_room, BTreeMap::new())
+            .expect("ensure corrupt");
+        drop(
+            hub.execute(ClientRequest::RoostCreateTurn {
+                namespace: ws.0.clone(),
+                room: corrupt_room,
+                writer_seed_b64: hub.roost_writer_seed_b64().to_string(),
+                create_key_b64: None,
+                content: crate::hub::value_to_wire(&json!({ "rawEntry": "not-an-object" }))
+                    .expect("wire"),
+                writer: None,
+            })
+            .expect("create corrupt turn"),
+        );
+        let env_room = RoomKey::new(RoomKind::RoostStream, "session-lodyenv".to_string());
+        hub.ensure_room(&ws, &env_room, BTreeMap::new())
+            .expect("ensure lodyenv");
+        drop(
+            hub.execute(ClientRequest::RoostCreateTurn {
+                namespace: ws.0.clone(),
+                room: env_room,
+                writer_seed_b64: hub.roost_writer_seed_b64().to_string(),
+                create_key_b64: None,
+                content: crate::hub::value_to_wire(&json!({
+                    "lodyHistory": { "version": "1", "kind": "message", "businessId": "u1" },
+                    "content": { "id": "u1", "role": "user" }
+                }))
+                .expect("wire"),
+                writer: None,
+            })
+            .expect("create env turn"),
+        );
+
+        // 5. Multi-page (>256) valid Roost history with an in-place edit.
+        let total = 265usize;
+        for i in 0..total {
+            roost_append_raw_entry(
+                &hub,
+                &ws,
+                "multipage",
+                &json!({
+                    "id": format!("turn-{i:04}"),
+                    "role": if i % 2 == 0 { "user" } else { "assistant" },
+                    "timestamp": "2026-11-19T00:00:00.000Z",
+                    "items": [{"type": "text", "text": format!("msg {i}")}],
+                }),
+            )
+            .expect("append turn");
+        }
+        roost_upsert_raw_entry(
+            &hub,
+            &ws,
+            "multipage",
+            &json!({
+                "id": "turn-0005",
+                "role": "assistant",
+                "timestamp": "2026-11-19T00:00:00.000Z",
+                "items": [{"type": "text", "text": "edited msg 5"}],
+            }),
+        )
+        .expect("edit turn 5");
+
+        let exported = hub
+            .export_workspace_bundle_rooms_impl(&ws)
+            .expect("export rooms");
+
+        // Verify gaps for missing, incomplete, corrupt, and unsupported envelope.
+        for bad in [
+            "session-missing",
+            "session-incomplete",
+            "session-corrupt",
+            "session-lodyenv",
+        ] {
+            assert!(
+                exported
+                    .gaps
+                    .iter()
+                    .any(|g| g.id == bad && g.kind == "roost"),
+                "expected roost gap for {bad}, got {:?}",
+                exported.gaps
+            );
+            let bad_roost_id = format!("roost:{bad}");
+            assert!(
+                !exported.rooms.iter().any(|r| r.id == bad_roost_id),
+                "must never emit {bad_roost_id} when incomplete/corrupt/missing"
+            );
+        }
+
+        // Verify genuine empty Roost history emits [] with no roost gap.
+        assert!(
+            !exported
+                .gaps
+                .iter()
+                .any(|g| g.id == "session-empty" && g.kind == "roost")
+        );
+        let empty_export = exported
+            .rooms
+            .iter()
+            .find(|r| r.id == "roost:session-empty")
+            .expect("empty roost room");
+        assert_eq!(empty_export.model, WorkspaceBundleRoomModel::Roost);
+        assert_eq!(empty_export.codec, "roost-turns/v1");
+        assert_eq!(empty_export.encoding, "json/v1");
+        let empty_parsed: Vec<Value> = serde_json::from_slice(&empty_export.bytes).expect("json");
+        assert!(empty_parsed.is_empty());
+
+        // Verify multi-page Roost history exports all 265 turns in chronological order with edit applied.
+        assert!(
+            !exported
+                .gaps
+                .iter()
+                .any(|g| g.id == "session-multipage" && g.kind == "roost")
+        );
+        let multi_export = exported
+            .rooms
+            .iter()
+            .find(|r| r.id == "roost:session-multipage")
+            .expect("multipage roost room");
+        assert_eq!(multi_export.model, WorkspaceBundleRoomModel::Roost);
+        assert_eq!(multi_export.codec, "roost-turns/v1");
+        assert_eq!(multi_export.encoding, "json/v1");
+        let turns: Vec<Value> = serde_json::from_slice(&multi_export.bytes).expect("turns json");
+        assert_eq!(turns.len(), total);
+        assert_eq!(turns[0]["id"], "turn-0000");
+        assert_eq!(turns[5]["id"], "turn-0005");
+        assert_eq!(turns[5]["items"][0]["text"], "edited msg 5");
+        assert_eq!(turns[total - 1]["id"], format!("turn-{:04}", total - 1));
+    }
+
+    #[test]
+    fn export_roost_rejects_kernel_upsert_and_missing_schema_fields_and_tracks_attachments() {
+        use crate::RoostHistoryStore;
+        use crate::session_loro::roost_append_raw_entry;
+        use lody_ports::{
+            DataPlaneDelta, DataPlaneSyncPort, HistoryPort, HistoryTurnRecord, SessionId, TurnId,
+            UserId,
+        };
+
+        let dir = tempfile::TempDir::new().expect("tmp");
+        let hub = LoroEngineHub::open_dir(dir.path(), MachineId("m-roost-k".to_string()))
+            .expect("open hub");
+        let ws = WorkspaceId("ws_k".to_string());
+        let dp: &dyn DataPlaneSyncPort = hub.as_ref();
+
+        dp.flock_put_batch(
+            &ws,
+            &DataPlaneRoom::Meta,
+            &[
+                (&["e", "session-kernel"], &json!(true)),
+                (&["m", "session-kernel", "historyBackend"], &json!("roost")),
+                (&["e", "session-no-ts"], &json!(true)),
+                (&["m", "session-no-ts", "historyBackend"], &json!("roost")),
+                (&["e", "session-att-only"], &json!(true)),
+                (
+                    &["m", "session-att-only", "historyBackend"],
+                    &json!("roost"),
+                ),
+                (&["e", "session-att-doc"], &json!(true)),
+                (&["m", "session-att-doc", "historyBackend"], &json!("roost")),
+            ],
+        )
+        .expect("seed meta");
+
+        // 1. Valid user turn overwritten by RoostHistoryStore::upsert_turn_record on same turn_id.
+        roost_append_raw_entry(
+            &hub,
+            &ws,
+            "kernel",
+            &json!({
+                "id": "u1",
+                "role": "user",
+                "timestamp": "2026-11-19T00:00:00.000Z",
+                "items": [{ "type": "text", "text": "hi" }],
+            }),
+        )
+        .expect("append valid u1");
+        let history_store = RoostHistoryStore::new(Arc::clone(&hub));
+        history_store
+            .upsert_turn_record(
+                &ws,
+                &SessionId("kernel".to_string()),
+                &HistoryTurnRecord {
+                    turn_id: TurnId("u1".to_string()),
+                    author_user_id: Some(UserId("u-actor".to_string())),
+                    user_prompt: "hi".to_string(),
+                    assistant_blocks: Vec::new(),
+                    outcome: None,
+                },
+            )
+            .expect("kernel upsert_turn_record");
+
+        // 2. Multi-turn session where one row lacks timestamp -> whole session becomes a gap.
+        roost_append_raw_entry(
+            &hub,
+            &ws,
+            "no-ts",
+            &json!({
+                "id": "u-ok",
+                "role": "user",
+                "timestamp": "2026-11-19T00:00:00.000Z",
+                "items": [{ "type": "text", "text": "ok" }],
+            }),
+        )
+        .expect("append valid row");
+        roost_append_raw_entry(
+            &hub,
+            &ws,
+            "no-ts",
+            &json!({
+                "id": "a-missing-ts",
+                "role": "assistant",
+                "items": [{ "type": "text", "text": "missing timestamp" }],
+            }),
+        )
+        .expect("append missing-ts row");
+
+        // 3. Roost-only session (no session/v1 LoroDoc) with local, r2, and image references.
+        roost_append_raw_entry(
+            &hub,
+            &ws,
+            "att-only",
+            &json!({
+                "id": "u-att-1",
+                "role": "user",
+                "timestamp": "2026-11-19T00:00:00.000Z",
+                "items": [
+                    { "type": "file", "transport": "local", "fileId": "f-local" },
+                    { "type": "file", "transport": "r2", "fileId": "f-r2" },
+                    { "type": "image" }
+                ],
+            }),
+        )
+        .expect("append att-only turn");
+
+        // 4. Roost session WITH session/v1 LoroDoc and attachments in Roost turns.
+        let doc = LoroDoc::new();
+        doc.get_map("session")
+            .insert("id", "att-doc")
+            .expect("set session id");
+        doc.commit();
+        dp.import_room_delta(
+            &ws,
+            &DataPlaneRoom::Doc {
+                doc_id: "session-att-doc".to_string(),
+            },
+            DataPlaneDelta::DocUpdate {
+                data_base64: STANDARD.encode(
+                    doc.export(loro::ExportMode::Snapshot)
+                        .expect("export snapshot"),
+                ),
+            },
+        )
+        .expect("seed session-att-doc");
+        roost_append_raw_entry(
+            &hub,
+            &ws,
+            "att-doc",
+            &json!({
+                "id": "u-att-2",
+                "role": "user",
+                "timestamp": "2026-11-19T00:00:00.000Z",
+                "items": [
+                    { "type": "file", "transport": "local", "fileId": "f-doc-local" },
+                    { "type": "file", "transport": "r2", "fileId": "f-doc-r2" },
+                    { "type": "image_group" }
+                ],
+            }),
+        )
+        .expect("append att-doc turn");
+
+        let exported = hub
+            .export_workspace_bundle_rooms_impl(&ws)
+            .expect("export rooms");
+
+        for bad in ["session-kernel", "session-no-ts"] {
+            assert!(
+                exported
+                    .gaps
+                    .iter()
+                    .any(|g| g.id == bad && g.kind == "roost"),
+                "expected roost gap for {bad}: {:?}",
+                exported.gaps
+            );
+            assert!(
+                !exported
+                    .rooms
+                    .iter()
+                    .any(|r| r.id == format!("roost:{bad}")),
+                "must not emit roost:{bad}"
+            );
+        }
+
+        // Roost-only attachments must surface as gaps rather than silently disappearing.
+        assert!(
+            exported
+                .rooms
+                .iter()
+                .any(|r| r.id == "roost:session-att-only")
+        );
+        assert!(
+            exported
+                .gaps
+                .iter()
+                .any(|g| g.id == "session-file:att-only/f-local" && g.kind == "attachment")
+        );
+        assert!(
+            exported
+                .gaps
+                .iter()
+                .any(|g| g.id == "session-file:att-only/f-r2" && g.kind == "attachment")
+        );
+        assert!(
+            exported
+                .gaps
+                .iter()
+                .any(|g| g.id == "session-att-only" && g.kind == "images")
+        );
+
+        // Session with session/v1 doc merges Roost attachment refs into session/v1 for runtime blob handling.
+        let doc_room = exported
+            .rooms
+            .iter()
+            .find(|r| r.id == "session-att-doc")
+            .expect("session-att-doc room");
+        assert_eq!(doc_room.session_attachments.len(), 3);
+        assert!(
+            exported
+                .rooms
+                .iter()
+                .any(|r| r.id == "roost:session-att-doc")
         );
     }
 }

@@ -607,13 +607,8 @@ pub(crate) async fn execute_machine_status(
         Err(err) if err.kind == PortErrorKind::Forbidden => return Err(err),
         Err(err) => MachineStatusResponse::err(machine_id.to_string(), None, err.message),
     };
-    if include_daemon_update {
-        let daemon_update = match runner_ctx {
-            Some((data_dir, cli_version)) => {
-                read_daemon_update_status(data_dir, machine_id, cli_version)
-            }
-            None => Some(None),
-        };
+    if include_daemon_update && let Some((data_dir, cli_version)) = runner_ctx {
+        let daemon_update = read_daemon_update_status(data_dir, machine_id, cli_version);
         response = response.with_daemon_update(daemon_update);
     }
     serialize_wire(response)
@@ -636,43 +631,128 @@ pub(crate) async fn execute_session_steer(
         .filter(|s| !s.is_empty())
         .unwrap_or("turn-steer")
         .to_string();
-    let prompt = extract_steer_prompt_text(payload);
-    let cmd = AppCommand::SteerTurn {
-        workspace_id,
-        session_id: SessionId(sid_str.clone()),
-        turn_id: lody_app::TurnId(user_turn_id.clone()),
-        prompt,
+    let expected_turn_id = payload
+        .get("expectedTurnId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let prompt_fallback = extract_steer_prompt_text(payload);
+    let mut turn = build_pending_turn_from_payload(
+        user_turn_id.clone(),
+        payload,
+        payload.get("inputConfig").and_then(Value::as_object),
+    );
+    if turn.prompt.is_empty() && !prompt_fallback.is_empty() {
+        turn.prompt = prompt_fallback;
+    }
+    let session_id = SessionId(sid_str.clone());
+    let outcome = tokio::task::spawn_blocking(move || {
+        service.steer_session_rpc(
+            &caller,
+            &workspace_id,
+            &session_id,
+            expected_turn_id.as_deref(),
+            turn,
+        )
+    })
+    .await
+    .map_err(|e| {
+        PortError::from_source(PortErrorKind::Internal, "session_steer task failed", e)
+    })??;
+    Ok(crate::ipc::steer_rpc_response_value(
+        sid_str,
+        user_turn_id,
+        outcome,
+    ))
+}
+
+fn build_pending_turn_from_payload(
+    user_turn_id: String,
+    payload: &Value,
+    input_cfg: Option<&serde_json::Map<String, Value>>,
+) -> LoroPendingUserTurn {
+    let Some(input_cfg) = input_cfg else {
+        return LoroPendingUserTurn {
+            turn_id: user_turn_id,
+            user_id: payload
+                .get("userId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
+            prompt: String::new(),
+            input_blocks: Vec::new(),
+            mcp_server_ids: Vec::new(),
+            agent_config_id: None,
+            cli_type: None,
+            agent_type: None,
+            mode_id: None,
+            model_id: None,
+            config_option_values: BTreeMap::new(),
+            status: "pending".to_string(),
+        };
     };
-    let res = tokio::task::spawn_blocking(move || service.execute(&caller, cmd))
-        .await
-        .map_err(|e| {
-            PortError::from_source(PortErrorKind::Internal, "session_steer task failed", e)
-        })?;
-    match res {
-        Ok(lody_app::AppResponse::TurnSteered { verdict, .. }) => Ok(
-            crate::ipc::steer_response_value(sid_str, user_turn_id, Ok(verdict)),
-        ),
-        Ok(_) => Err(PortError::new(
-            PortErrorKind::Internal,
-            "unexpected steer response",
-        )),
-        Err(err) if err.kind == PortErrorKind::NotFound => Ok(crate::ipc::steer_response_value(
-            sid_str,
-            user_turn_id,
-            Err(("no-active-turn", None)),
-        )),
-        Err(err) if err.kind == PortErrorKind::Conflict => {
-            let (disposition, msg) = match err.message.as_str() {
-                "session_not_running" | "session_cancelling" => ("no-active-turn", None),
-                _ => ("busy", Some(err.message)),
-            };
-            Ok(crate::ipc::steer_response_value(
-                sid_str,
-                user_turn_id,
-                Err((disposition, msg)),
-            ))
+    let prompt_from_cfg = input_cfg
+        .get("prompt")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let input_blocks = input_cfg
+        .get("inputBlocks")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let prompt = if !prompt_from_cfg.is_empty() {
+        prompt_from_cfg
+    } else {
+        extract_input_blocks_text(&input_blocks)
+    };
+    let mut config_option_values = BTreeMap::new();
+    if let Some(obj) = input_cfg
+        .get("configOptionValues")
+        .and_then(Value::as_object)
+    {
+        for (k, v) in obj {
+            if !v.is_null() {
+                config_option_values.insert(k.clone(), v.clone());
+            }
         }
-        Err(err) => Err(err),
+    }
+    LoroPendingUserTurn {
+        turn_id: user_turn_id,
+        user_id: payload
+            .get("userId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+        prompt,
+        input_blocks,
+        mcp_server_ids: lody_ports::read_turn_mcp_server_ids(payload.get("inputConfig")),
+        agent_config_id: lody_ports::read_turn_agent_config_id(payload.get("inputConfig")),
+        cli_type: input_cfg
+            .get("cliType")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+        agent_type: input_cfg
+            .get("agentType")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+        mode_id: input_cfg
+            .get("modeId")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        model_id: input_cfg
+            .get("modelId")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        config_option_values,
+        status: "pending".to_string(),
     }
 }
 
@@ -709,67 +789,7 @@ pub fn parse_dispatch_turn_payload_with_hint(
             "Dispatch turn input config could not be parsed.".to_string(),
         ));
     };
-    let prompt_from_cfg = input_cfg
-        .get("prompt")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let input_blocks = input_cfg
-        .get("inputBlocks")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let prompt = if !prompt_from_cfg.is_empty() {
-        prompt_from_cfg
-    } else {
-        extract_input_blocks_text(&input_blocks)
-    };
-    let mut config_option_values = BTreeMap::new();
-    if let Some(obj) = input_cfg
-        .get("configOptionValues")
-        .and_then(Value::as_object)
-    {
-        for (k, v) in obj {
-            if !v.is_null() {
-                config_option_values.insert(k.clone(), v.clone());
-            }
-        }
-    }
-    let turn = LoroPendingUserTurn {
-        turn_id: user_turn_id,
-        user_id: payload
-            .get("userId")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned),
-        prompt,
-        input_blocks,
-        mcp_server_ids: lody_ports::read_turn_mcp_server_ids(payload.get("inputConfig")),
-        agent_config_id: lody_ports::read_turn_agent_config_id(payload.get("inputConfig")),
-        cli_type: input_cfg
-            .get("cliType")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned),
-        agent_type: input_cfg
-            .get("agentType")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned),
-        mode_id: input_cfg
-            .get("modeId")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned),
-        model_id: input_cfg
-            .get("modelId")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned),
-        config_option_values,
-        status: "pending".to_string(),
-    };
+    let turn = build_pending_turn_from_payload(user_turn_id, payload, Some(input_cfg));
     Ok((sid_str, turn))
 }
 
@@ -995,6 +1015,36 @@ pub async fn dispatch_machine_rpc_value(
         }
         "session/steer" => {
             execute_session_steer(service, caller, workspace_id, session_id_hint, params).await
+        }
+        "session/get-active-invocation-context" => {
+            if workspace_id.0.trim().is_empty() || workspace_id.0.trim() == "*" {
+                return Err(PortError::new(
+                    PortErrorKind::InvalidInput,
+                    "workspaceId must be an explicit non-wildcard workspace",
+                ));
+            }
+            let sid_str = extract_session_id(params, session_id_hint).ok_or_else(|| {
+                PortError::new(PortErrorKind::InvalidInput, "missing params.sessionId")
+            })?;
+            let session_id = SessionId(sid_str.clone());
+            let ws_for_task = workspace_id.clone();
+            let sid_for_task = session_id.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                service.active_invocation_context(&caller, &ws_for_task, &sid_for_task)
+            })
+            .await
+            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
+            let resp = match res {
+                Some(ctx) => lody_wire::SessionActiveInvocationContextResponse::active(
+                    sid_str,
+                    ctx.requester_user_id,
+                    ctx.source_turn_id,
+                    ctx.input_config,
+                    ctx.notification_origin_turn_ids,
+                ),
+                None => lody_wire::SessionActiveInvocationContextResponse::inactive(sid_str),
+            };
+            serialize_wire(resp)
         }
         other => Err(PortError::new(
             PortErrorKind::InvalidInput,

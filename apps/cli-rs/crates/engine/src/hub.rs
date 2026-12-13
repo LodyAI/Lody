@@ -1,8 +1,9 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use lody_ports::{
-    EpochKeyMaterial, MachineId, PortError, PortErrorKind, PortResult, WorkspaceId,
-    WorkspaceRemoteSyncHealth, WorkspaceRemoteSyncOutcome, WorkspaceSecurityMode,
+    EpochKeyMaterial, MachineId, PortError, PortErrorKind, PortResult,
+    WorkspaceCatalogBaselineStatus, WorkspaceId, WorkspaceRemoteSyncHealth,
+    WorkspaceRemoteSyncOutcome, WorkspaceSecurityMode,
 };
 use loro_json_patch::codec::JsonCodecOptions;
 use loro_json_patch::{JsonValue, json_value_to_serde, serde_to_json_value};
@@ -89,6 +90,8 @@ pub struct LoroEngineHub {
     session_peer_id: u64,
     roost_writer_seed_b64: String,
     created_rooms: RwLock<BTreeSet<(String, RoomKind, String)>>,
+    remote_sync_pending_rooms: RwLock<BTreeSet<(String, RoomKind, String)>>,
+    remote_bootstrapped_rooms: RwLock<BTreeSet<(String, RoomKind, String)>>,
     workspace_e2ee: RwLock<BTreeMap<WorkspaceId, WorkspaceE2eeState>>,
     pub(crate) agents: Mutex<BTreeMap<WorkspaceId, crate::agent_store::AgentStore>>,
     session_doc_locks: SessionDocLockMap,
@@ -138,6 +141,8 @@ impl LoroEngineHub {
             session_peer_id,
             roost_writer_seed_b64,
             created_rooms: RwLock::new(BTreeSet::new()),
+            remote_sync_pending_rooms: RwLock::new(BTreeSet::new()),
+            remote_bootstrapped_rooms: RwLock::new(BTreeSet::new()),
             workspace_e2ee: RwLock::new(BTreeMap::new()),
             agents: Mutex::new(BTreeMap::new()),
             session_doc_locks: Mutex::new(BTreeMap::new()),
@@ -158,6 +163,8 @@ impl LoroEngineHub {
             session_peer_id,
             roost_writer_seed_b64,
             created_rooms: RwLock::new(BTreeSet::new()),
+            remote_sync_pending_rooms: RwLock::new(BTreeSet::new()),
+            remote_bootstrapped_rooms: RwLock::new(BTreeSet::new()),
             workspace_e2ee: RwLock::new(BTreeMap::new()),
             agents: Mutex::new(BTreeMap::new()),
             session_doc_locks: Mutex::new(BTreeMap::new()),
@@ -545,10 +552,69 @@ impl LoroEngineHub {
         Ok(())
     }
 
+    pub(crate) fn mark_remote_room_sync_pending(&self, workspace_id: &WorkspaceId, room: &RoomKey) {
+        let key = (workspace_id.0.clone(), room.kind, room.id.clone());
+        if self.remote_bootstrapped_rooms.read().contains(&key) {
+            return;
+        }
+        self.remote_sync_pending_rooms.write().insert(key);
+    }
+
+    pub(crate) fn mark_remote_room_bootstrapped(&self, workspace_id: &WorkspaceId, room: &RoomKey) {
+        let key = (workspace_id.0.clone(), room.kind, room.id.clone());
+        self.remote_sync_pending_rooms.write().remove(&key);
+        self.remote_bootstrapped_rooms.write().insert(key);
+    }
+
+    pub(crate) fn clear_remote_workspace_bootstrap(&self, workspace_id: &WorkspaceId) {
+        self.remote_sync_pending_rooms
+            .write()
+            .retain(|(ns, _, _)| ns != &workspace_id.0);
+        self.remote_bootstrapped_rooms
+            .write()
+            .retain(|(ns, _, _)| ns != &workspace_id.0);
+    }
+
+    pub(crate) fn inspect_workspace_catalog_baseline(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> PortResult<WorkspaceCatalogBaselineStatus> {
+        let wf_key = RoomKey::flock(format!("{}:wf:workspace", workspace_id.0));
+        let room_entry = (workspace_id.0.clone(), wf_key.kind, wf_key.id.clone());
+        let scan_res = self.engine.execute(ClientRequest::FlockScan {
+            namespace: workspace_id.0.clone(),
+            room: wf_key,
+            query: FlockScanQuery {
+                prefix: None,
+                start: None,
+                end: None,
+                limit: Some(1),
+            },
+        });
+        let room_exists = match scan_res {
+            Ok(_) => true,
+            Err(RepoError::RoomNotFound(_)) => false,
+            Err(err) => return Err(map_v2_err(err)),
+        };
+
+        if self.remote_bootstrapped_rooms.read().contains(&room_entry) {
+            return Ok(WorkspaceCatalogBaselineStatus::RemoteBootstrapped);
+        }
+        if self.remote_sync_pending_rooms.read().contains(&room_entry) {
+            return Ok(WorkspaceCatalogBaselineStatus::RemoteSyncPending);
+        }
+        Ok(if room_exists {
+            WorkspaceCatalogBaselineStatus::LocalRoomPresent
+        } else {
+            WorkspaceCatalogBaselineStatus::Missing
+        })
+    }
+
     pub fn drop_workspace(&self, workspace_id: &WorkspaceId) -> PortResult<()> {
         self.created_rooms
             .write()
             .retain(|(ns, _, _)| ns != &workspace_id.0);
+        self.clear_remote_workspace_bootstrap(workspace_id);
         self.session_doc_locks
             .lock()
             .retain(|(ns, _), _| ns != &workspace_id.0);

@@ -2179,6 +2179,79 @@ impl AutomationStorePort for SqliteAutomationStore {
         Ok([wait_due, rcpt_due, obs_due].into_iter().flatten().min())
     }
 
+    fn has_pending_supervisor_work(
+        &self,
+        scope: &AutomationWorkspaceScope,
+        owner_user_id: Option<&UserId>,
+    ) -> PortResult<bool> {
+        let storage_key =
+            automation_workspace_storage_key(&scope.machine_id.0, &scope.workspace_id.0);
+        let db_exists = {
+            let map = self.connections.lock();
+            map.contains_key(&storage_key)
+                || self.layout.automation_workspace_db(&storage_key).exists()
+        };
+        if !db_exists {
+            return Ok(false);
+        }
+        let conn_arc = self.connection_for(scope)?;
+        let conn = conn_arc.lock();
+        let owner = owner_user_id.map(|u| u.0.as_str());
+        let has_delivery: Option<i32> = conn
+            .query_row(
+                "SELECT 1 FROM deliveries
+                 WHERE state = 'accepted'
+                   AND (?1 IS NULL OR owner_user_id = ?1)
+                 LIMIT 1",
+                params![owner],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(map_sql_err)?;
+        if has_delivery.is_some() {
+            return Ok(true);
+        }
+        let has_wait: Option<i32> = conn
+            .query_row(
+                "SELECT 1 FROM waits
+                 WHERE state IN ('waiting', 'checking')
+                   AND (?1 IS NULL OR owner_user_id = ?1)
+                 LIMIT 1",
+                params![owner],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(map_sql_err)?;
+        if has_wait.is_some() {
+            return Ok(true);
+        }
+        let has_receipt: Option<i32> = conn
+            .query_row(
+                "SELECT 1 FROM receipts
+                 WHERE state IN ('accepted','waiting','resolved','submitting','queued','running','unknown','cancelling')
+                   AND (?1 IS NULL OR owner_user_id = ?1)
+                 LIMIT 1",
+                params![owner],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(map_sql_err)?;
+        if has_receipt.is_some() {
+            return Ok(true);
+        }
+        let has_obs: Option<i32> = conn
+            .query_row(
+                "SELECT 1 FROM turn_observations
+                 WHERE (?1 IS NULL OR user_id = ?1)
+                 LIMIT 1",
+                params![owner],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(map_sql_err)?;
+        Ok(has_obs.is_some())
+    }
+
     fn read_source_checkpoint(
         &self,
         scope: &AutomationWorkspaceScope,

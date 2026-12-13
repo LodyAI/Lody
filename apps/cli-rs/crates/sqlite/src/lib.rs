@@ -3,6 +3,7 @@
 pub mod automation;
 pub mod identity;
 pub mod lease;
+mod operations;
 pub mod pr_poller;
 pub mod schedule;
 
@@ -470,7 +471,7 @@ fn ensure_sqlite_column(
     Ok(())
 }
 
-fn allocate_inbox_result_sequence(tx: &rusqlite::Transaction<'_>) -> PortResult<i64> {
+pub(crate) fn allocate_inbox_result_sequence(tx: &rusqlite::Transaction<'_>) -> PortResult<i64> {
     let max_result_seq: i64 = tx
         .query_row(
             "SELECT COALESCE(MAX(sequence), 0) FROM inbox_results",
@@ -633,6 +634,8 @@ impl SqliteStore {
                  PRIMARY KEY(workspace_id,session_id,user_id,target_session_id,assistant_turn_id));",
         )
         .map_err(map_sql_err)?;
+        conn.execute_batch(operations::OPERATIONS_DDL)
+            .map_err(map_sql_err)?;
         ensure_sqlite_column(&conn, "inbox_sessions", "active_input", "TEXT")?;
         ensure_sqlite_column(
             &conn,
@@ -1804,6 +1807,138 @@ impl InboxStorePort for SqliteStore {
         })
     }
 
+    fn accept_or_match_operation(
+        &self,
+        req: &lody_ports::AcceptOperationRequest,
+    ) -> PortResult<lody_ports::AcceptOperationOutcome> {
+        let mut conn = self.conn.lock();
+        operations::accept_or_match_operation(&mut conn, req)
+    }
+
+    fn get_operation_for_requester(
+        &self,
+        requester_session_id: &str,
+        operation_id: &str,
+    ) -> PortResult<Option<lody_ports::StoredOperationRecord>> {
+        let mut conn = self.conn.lock();
+        operations::get_operation_for_requester(&mut conn, requester_session_id, operation_id)
+    }
+
+    fn list_operations_for_requester(
+        &self,
+        requester_session_id: &str,
+        state: Option<lody_ports::OperationState>,
+        limit: usize,
+        cursor: Option<&str>,
+    ) -> PortResult<(Vec<lody_ports::StoredOperationRecord>, Option<String>)> {
+        let conn = self.conn.lock();
+        operations::list_operations_for_requester(&conn, requester_session_id, state, limit, cursor)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn update_operation_item_target(
+        &self,
+        requester_session_id: &str,
+        operation_id: &str,
+        item_index: u32,
+        target_session_id: Option<&str>,
+        user_turn_id: Option<&str>,
+        input_durable: bool,
+        _now_ms: i64,
+    ) -> PortResult<Option<lody_ports::StoredOperationRecord>> {
+        let mut conn = self.conn.lock();
+        operations::update_operation_item_target(
+            &mut conn,
+            requester_session_id,
+            operation_id,
+            item_index,
+            target_session_id,
+            user_turn_id,
+            input_durable,
+        )
+    }
+
+    fn settle_operation_by_target(
+        &self,
+        target_session_id: &str,
+        user_turn_id: &str,
+        status: lody_ports::OperationItemStatus,
+        assistant_turn_id: Option<&str>,
+        output_text: Option<&str>,
+        error: Option<&lody_ports::OperationItemError>,
+        skip_receipt: bool,
+        now_ms: i64,
+    ) -> PortResult<Vec<lody_ports::SettledOperationNotice>> {
+        let mut conn = self.conn.lock();
+        operations::settle_operation_by_target(
+            &mut conn,
+            target_session_id,
+            user_turn_id,
+            status,
+            assistant_turn_id,
+            output_text,
+            error,
+            skip_receipt,
+            now_ms,
+        )
+    }
+
+    fn settle_operation_direct(
+        &self,
+        requester_session_id: &str,
+        operation_id: &str,
+        status: lody_ports::OperationItemStatus,
+        target_session_id: Option<&str>,
+        user_turn_id: Option<&str>,
+        assistant_turn_id: Option<&str>,
+        output_text: Option<&str>,
+        error: Option<&lody_ports::OperationItemError>,
+        standalone: bool,
+        skip_receipt: bool,
+        now_ms: i64,
+    ) -> PortResult<Option<lody_ports::StoredOperationRecord>> {
+        let mut conn = self.conn.lock();
+        operations::settle_operation_direct(
+            &mut conn,
+            requester_session_id,
+            operation_id,
+            status,
+            target_session_id,
+            user_turn_id,
+            assistant_turn_id,
+            output_text,
+            error,
+            standalone,
+            skip_receipt,
+            now_ms,
+        )
+    }
+
+    fn acknowledge_operation_receipt(
+        &self,
+        requester_session_id: &str,
+        operation_id: &str,
+        now_ms: i64,
+    ) -> PortResult<()> {
+        let mut conn = self.conn.lock();
+        operations::acknowledge_operation_receipt(
+            &mut conn,
+            requester_session_id,
+            operation_id,
+            now_ms,
+        )
+    }
+
+    fn expire_overdue_operations(&self, now_ms: i64) -> PortResult<usize> {
+        let mut conn = self.conn.lock();
+        operations::expire_overdue_operations(&mut conn, now_ms)
+    }
+
+    fn list_active_operations(&self) -> PortResult<Vec<lody_ports::StoredOperationRecord>> {
+        let conn = self.conn.lock();
+        operations::list_active_operations(&conn)
+    }
+
     fn erase_workspace_inbox(&self, workspace_id: &WorkspaceId) -> PortResult<()> {
         let mut conn = self.conn.lock();
         let tx = conn
@@ -1821,6 +1956,7 @@ impl InboxStorePort for SqliteStore {
             "inbox_resources",
             "inbox_stops",
             "inbox_recoveries",
+            "operations",
         ] {
             if table == "inbox_members" {
                 tx.execute(

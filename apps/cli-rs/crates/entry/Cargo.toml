@@ -28,6 +28,8 @@ tokio.workspace = true
 tokio-util.workspace = true
 
 [dev-dependencies]
+rusqlite.workspace = true
+sha2.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 

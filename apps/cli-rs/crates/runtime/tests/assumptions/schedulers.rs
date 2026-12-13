@@ -635,6 +635,37 @@ impl AutomationStorePort for MemoryAutomationStore {
     fn next_due_at(&self, _: &AutomationWorkspaceScope) -> PortResult<Option<i64>> {
         Ok(None)
     }
+    fn has_pending_supervisor_work(
+        &self,
+        scope: &AutomationWorkspaceScope,
+        owner_user_id: Option<&UserId>,
+    ) -> PortResult<bool> {
+        let waits = self.waits.lock().unwrap();
+        if waits.values().any(|w| {
+            w.workspace_id == scope.workspace_id
+                && w.owner_machine_id == scope.machine_id
+                && owner_user_id.is_none_or(|uid| w.owner_user_id == *uid)
+                && !w.state.is_terminal()
+        }) {
+            return Ok(true);
+        }
+        drop(waits);
+        let receipts = self.receipts.lock().unwrap();
+        Ok(receipts.values().any(|r| {
+            let ws_ok = r
+                .rule
+                .pointer("/scope/workspaceId")
+                .and_then(Value::as_str)
+                .is_none_or(|ws| ws == scope.workspace_id.0);
+            let owner_ok = owner_user_id.is_none_or(|uid| {
+                r.rule.get("ownerUserId").and_then(Value::as_str) == Some(uid.0.as_str())
+            });
+            ws_ok
+                && owner_ok
+                && !r.state.is_terminal()
+                && r.state != AutomationReceiptState::Blocked
+        }))
+    }
     fn read_source_checkpoint(
         &self,
         _: &AutomationWorkspaceScope,
