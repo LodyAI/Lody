@@ -2211,11 +2211,16 @@ fn execute_batch(
     Ok((turn_id_hex, next_seq, sealed))
 }
 
+#[derive(Clone, Copy)]
+struct RoostRoomWriter<'a> {
+    hub: &'a LoroEngineHub,
+    workspace_id: &'a WorkspaceId,
+    room: &'a RoomKey,
+    seed: &'a str,
+}
+
 fn create_lody_turn_with_cursor(
-    hub: &LoroEngineHub,
-    workspace_id: &WorkspaceId,
-    room: &RoomKey,
-    seed: &str,
+    writer: RoostRoomWriter<'_>,
     business_id: &str,
     segment_id: &str,
     parents: Vec<RoostParentRef>,
@@ -2237,8 +2242,13 @@ fn create_lody_turn_with_cursor(
             expected_next_seq: 1,
         });
     }
-    let (turn_id_hex, next_seq, sealed_in_batch, before, through) =
-        execute_batch_with_cursor(hub, workspace_id, room, seed, writes)?;
+    let (turn_id_hex, next_seq, sealed_in_batch, before, through) = execute_batch_with_cursor(
+        writer.hub,
+        writer.workspace_id,
+        writer.room,
+        writer.seed,
+        writes,
+    )?;
     Ok((
         turn_id_hex,
         next_seq,
@@ -2249,35 +2259,20 @@ fn create_lody_turn_with_cursor(
 }
 
 fn create_lody_turn(
-    hub: &LoroEngineHub,
-    workspace_id: &WorkspaceId,
-    room: &RoomKey,
-    seed: &str,
+    writer: RoostRoomWriter<'_>,
     business_id: &str,
     segment_id: &str,
     parents: Vec<RoostParentRef>,
     content: &Value,
     seal: bool,
 ) -> PortResult<(String, u64, bool)> {
-    let (turn_id_hex, next_seq, sealed, _before, _through) = create_lody_turn_with_cursor(
-        hub,
-        workspace_id,
-        room,
-        seed,
-        business_id,
-        segment_id,
-        parents,
-        content,
-        seal,
-    )?;
+    let (turn_id_hex, next_seq, sealed, _before, _through) =
+        create_lody_turn_with_cursor(writer, business_id, segment_id, parents, content, seal)?;
     Ok((turn_id_hex, next_seq, sealed))
 }
 
 fn edit_existing_turn_with_cursor(
-    hub: &LoroEngineHub,
-    workspace_id: &WorkspaceId,
-    room: &RoomKey,
-    seed: &str,
+    writer: RoostRoomWriter<'_>,
     turn_id_hex: &str,
     expected_next_seq: u64,
     ops: Vec<RoostBatchWriteOp>,
@@ -2303,31 +2298,25 @@ fn edit_existing_turn_with_cursor(
     if writes.is_empty() {
         return Ok((expected_next_seq, false, 0, 0));
     }
-    let (_, next_seq, _, before, through) =
-        execute_batch_with_cursor(hub, workspace_id, room, seed, writes)?;
+    let (_, next_seq, _, before, through) = execute_batch_with_cursor(
+        writer.hub,
+        writer.workspace_id,
+        writer.room,
+        writer.seed,
+        writes,
+    )?;
     Ok((next_seq, seal, before, through))
 }
 
 fn edit_existing_turn(
-    hub: &LoroEngineHub,
-    workspace_id: &WorkspaceId,
-    room: &RoomKey,
-    seed: &str,
+    writer: RoostRoomWriter<'_>,
     turn_id_hex: &str,
     expected_next_seq: u64,
     ops: Vec<RoostBatchWriteOp>,
     seal: bool,
 ) -> PortResult<(u64, bool)> {
-    let (next_seq, sealed, _before, _through) = edit_existing_turn_with_cursor(
-        hub,
-        workspace_id,
-        room,
-        seed,
-        turn_id_hex,
-        expected_next_seq,
-        ops,
-        seal,
-    )?;
+    let (next_seq, sealed, _before, _through) =
+        edit_existing_turn_with_cursor(writer, turn_id_hex, expected_next_seq, ops, seal)?;
     Ok((next_seq, sealed))
 }
 
@@ -2426,10 +2415,12 @@ fn append_with_projection(
                 && existing.owner_hex == local_owner_hex
             {
                 let (_next_seq, _sealed) = edit_existing_turn(
-                    hub,
-                    workspace_id,
-                    room,
-                    &seed,
+                    RoostRoomWriter {
+                        hub,
+                        workspace_id,
+                        room,
+                        seed: &seed,
+                    },
                     &existing.roost_turn_id,
                     existing.next_seq,
                     Vec::new(),
@@ -2467,10 +2458,12 @@ fn append_with_projection(
         )?;
         if seal {
             let (_next_seq, _sealed) = edit_existing_turn(
-                hub,
-                workspace_id,
-                room,
-                &seed,
+                RoostRoomWriter {
+                    hub,
+                    workspace_id,
+                    room,
+                    seed: &seed,
+                },
                 &turn_id_hex,
                 next_seq,
                 Vec::new(),
@@ -2490,10 +2483,12 @@ fn append_with_projection(
     );
     let parents = resolve_parents_for_new_turn(projection, entry);
     let (turn_id_hex, _next_seq, _sealed) = create_lody_turn(
-        hub,
-        workspace_id,
-        room,
-        &seed,
+        RoostRoomWriter {
+            hub,
+            workspace_id,
+            room,
+            seed: &seed,
+        },
         business_id,
         &segment_id,
         parents,
@@ -2669,10 +2664,12 @@ pub(crate) fn roost_upsert_raw_entry_with_seal(
             && found.owner_hex == local_owner_hex
         {
             let (_next_seq, _sealed) = edit_existing_turn(
-                hub,
-                workspace_id,
-                &room,
-                &seed,
+                RoostRoomWriter {
+                    hub,
+                    workspace_id,
+                    room: &room,
+                    seed: &seed,
+                },
                 &found.roost_turn_id,
                 found.next_seq,
                 Vec::new(),
@@ -2689,10 +2686,12 @@ pub(crate) fn roost_upsert_raw_entry_with_seal(
             && st.owner_hex == local_owner_hex
         {
             let (_next_seq, _sealed) = edit_existing_turn(
-                hub,
-                workspace_id,
-                &room,
-                &seed,
+                RoostRoomWriter {
+                    hub,
+                    workspace_id,
+                    room: &room,
+                    seed: &seed,
+                },
                 &st.turn_id,
                 st.next_seq,
                 Vec::new(),
@@ -2723,10 +2722,12 @@ pub(crate) fn roost_upsert_raw_entry_with_seal(
             build_direct_object_edit_ops(&found.primary_entry, entry)?
         };
         let (_next_seq, _sealed) = edit_existing_turn(
-            hub,
-            workspace_id,
-            &room,
-            &seed,
+            RoostRoomWriter {
+                hub,
+                workspace_id,
+                room: &room,
+                seed: &seed,
+            },
             &found.roost_turn_id,
             found.next_seq,
             ops,
@@ -2755,10 +2756,12 @@ pub(crate) fn roost_upsert_raw_entry_with_seal(
             }]
         };
         let (_next_seq, _sealed) = edit_existing_turn(
-            hub,
-            workspace_id,
-            &room,
-            &seed,
+            RoostRoomWriter {
+                hub,
+                workspace_id,
+                room: &room,
+                seed: &seed,
+            },
             &st.turn_id,
             st.next_seq,
             ops,
@@ -2783,10 +2786,12 @@ pub(crate) fn roost_upsert_raw_entry_with_seal(
         })
         .unwrap_or_default();
     let (_state_turn_id, _next_seq, _sealed) = create_lody_turn(
-        hub,
-        workspace_id,
-        &room,
-        &seed,
+        RoostRoomWriter {
+            hub,
+            workspace_id,
+            room: &room,
+            seed: &seed,
+        },
         tid,
         &segment_id,
         parents,
