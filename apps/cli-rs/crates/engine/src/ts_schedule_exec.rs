@@ -6,9 +6,9 @@ use super::{
 use crate::hub::LoroEngineHub;
 use chrono::DateTime;
 use lody_ports::{
-    PortError, PortErrorKind, PortResult, ScheduleDestination, ScheduleRecord,
-    TsExecutableSchedule, UserId, WorkspaceId, WorkspaceSecurityMode, validate_schedule_identifier,
-    validate_schedule_prompt,
+    PURE_LOCAL_FORBIDDEN_FILES, PortError, PortErrorKind, PortResult, ScheduleDestination,
+    ScheduleRecord, TsExecutableSchedule, UserId, WorkspaceId, WorkspaceSecurityMode,
+    pure_local_catalog_owner, validate_schedule_identifier, validate_schedule_prompt,
 };
 use loro_repo_engine::RoomKey;
 use serde_json::{Map, Value};
@@ -59,20 +59,25 @@ fn is_safe_interval_trigger(val: Option<&Value>) -> bool {
             .is_some_and(|dt| dt.timestamp_millis().abs() <= MAX_SCHEDULE_DATE_MS)
 }
 
-fn has_e2ee_catalog_evidence(ws: &Value) -> bool {
-    ws.get("contentMode").and_then(Value::as_str) == Some("e2ee")
-        || ws
-            .get("genesisHash")
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.trim().is_empty())
-        || ["e2eeBinding", "e2ee", "encryption"]
-            .iter()
-            .any(|k| ws.get(*k).is_some_and(|v| !v.is_null()))
-}
-
 fn read_json_file(path: &Path) -> Option<Value> {
     let raw = std::fs::read_to_string(path).ok()?;
     serde_json::from_str(&raw).ok()
+}
+
+fn read_pure_local_owner(
+    data_dir: &Path,
+    workspace_id: &WorkspaceId,
+    machine_id: &str,
+) -> Option<String> {
+    if PURE_LOCAL_FORBIDDEN_FILES
+        .iter()
+        .any(|f| data_dir.join(f).try_exists().unwrap_or(true))
+    {
+        return None;
+    }
+    let identity = read_json_file(&data_dir.join("local-identity.json"))?;
+    let catalog = read_json_file(&data_dir.join("workspace-catalog.json"))?;
+    pure_local_catalog_owner(&identity, &catalog, workspace_id, machine_id)
 }
 
 pub(super) fn verify_pure_local_ts_origin(
@@ -91,89 +96,12 @@ pub(super) fn verify_pure_local_ts_origin(
             "local TS schedule mutations require a pure-local plaintext workspace",
         )
     };
-    if !workspace_id.0.starts_with("lw_") {
-        return Err(unavailable());
-    }
     let data_dir = hub
         .data_dir()
         .and_then(Path::parent)
         .ok_or_else(unavailable)?;
-    for forbidden in [
-        "credentials.json",
-        "workspace-catalog.json.e2ee",
-        "workspace-catalog.json.e2ee-invalid",
-    ] {
-        if data_dir.join(forbidden).try_exists().unwrap_or(true) {
-            return Err(unavailable());
-        }
-    }
-
-    let identity_doc =
-        read_json_file(&data_dir.join("local-identity.json")).ok_or_else(unavailable)?;
-    let local_uid = identity_doc
-        .get("userId")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| s.starts_with("local:") && s.len() > "local:".len())
+    let local_uid = read_pure_local_owner(data_dir, workspace_id, &hub.machine_id().0)
         .ok_or_else(unavailable)?;
-
-    let catalog_doc =
-        read_json_file(&data_dir.join("workspace-catalog.json")).ok_or_else(unavailable)?;
-    let catalog_uid = catalog_doc
-        .pointer("/identity/userId")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .ok_or_else(unavailable)?;
-    if catalog_uid != local_uid {
-        return Err(unavailable());
-    }
-    if let Some(catalog_mid) = catalog_doc
-        .pointer("/machine/machineId")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        && catalog_mid != hub.machine_id().0
-    {
-        return Err(unavailable());
-    }
-
-    let workspaces = catalog_doc
-        .get("workspaces")
-        .and_then(Value::as_array)
-        .ok_or_else(unavailable)?;
-    let mut matched_local = false;
-    for ws in workspaces {
-        let Some(id) = ws.get("workspaceId").and_then(Value::as_str) else {
-            continue;
-        };
-        let state = ws.get("state").and_then(Value::as_str).unwrap_or("");
-        let slug = ws.get("slug").and_then(Value::as_str);
-        if state == "active" && (!id.starts_with("lw_") || slug != Some("local")) {
-            return Err(unavailable());
-        }
-        if id != workspace_id.0 {
-            continue;
-        }
-        if slug != Some("local")
-            || state != "active"
-            || ws.get("role").and_then(Value::as_str) != Some("owner")
-            || has_e2ee_catalog_evidence(ws)
-            || ws.get("accessSnapshot").is_some_and(|v| !v.is_null())
-            || ws
-                .get("memberAccessSnapshots")
-                .is_some_and(|v| !v.is_null())
-        {
-            return Err(unavailable());
-        }
-        match ws.get("contentMode") {
-            None | Some(Value::Null) => {}
-            Some(Value::String(mode)) if mode == "plaintext" => {}
-            _ => return Err(unavailable()),
-        }
-        matched_local = true;
-    }
-    if !matched_local {
-        return Err(unavailable());
-    }
 
     let meta_room = RoomKey::meta();
     if let Some(mode_val) =
