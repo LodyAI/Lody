@@ -1761,7 +1761,7 @@ async fn run_stale_foreign_meta_read_case(sid: &str, inject_unavailable_rechecks
             "unavailable rescan must keep old slot evicted without spinning"
         );
         assert!(
-            runner.has_rpc_pending_turn(&ws.0, sid),
+            runner.has_session(&ws, sid),
             "post-return t_new must remain pending while Meta is temporarily unavailable"
         );
         runner.notify_room_changed(&ws, &lody_ports::DataPlaneRoom::Meta);
