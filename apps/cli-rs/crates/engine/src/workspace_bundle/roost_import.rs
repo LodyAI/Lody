@@ -1,13 +1,14 @@
 use super::{flock_meta_field_value, merge_import_fence, open_flock_from_bytes};
-use crate::hub::LoroEngineHub;
+use crate::hub::{LoroEngineHub, flock_key, value_to_wire};
 use crate::session_loro::{json_to_loro_value, loro_to_json};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use lody_ports::{
     PortError, PortErrorKind, PortResult, WorkspaceBundleApplyRoomRequest, WorkspaceId,
 };
-use loro::{ExportMode, LoroDoc, LoroList, LoroMap, LoroText, LoroValue, ValueOrContainer};
+use loro::{ContainerTrait, ExportMode, LoroDoc, LoroList, LoroMap, LoroText};
 use loro_repo_engine::{ClientRequest, DocRootContainerKind, RoomKey};
+use loro_repo_types::FlockOp;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -256,14 +257,28 @@ pub(super) fn parse_and_validate_roost_turns(
     Ok(turns.clone())
 }
 
+/// Checks whether a bundled `session/v1` LoroDoc already contains non-empty `history`.
+pub(super) fn bundled_session_doc_has_history(room_id: &str, bytes: &[u8]) -> PortResult<bool> {
+    if bytes.is_empty() {
+        return Ok(false);
+    }
+    let doc = LoroDoc::new();
+    doc.import(bytes)
+        .map_err(|e| invalid_input(format!("invalid Loro room {room_id}: {e}")))?;
+    Ok(!doc.get_list("history").is_empty())
+}
+
 /// Checks whether a target `session-*` LoroDoc already has stored `history` entries without creating a room.
 pub(super) fn target_session_doc_has_history(
     hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,
     target_doc_id: &str,
 ) -> PortResult<bool> {
-    let Some(raw_bytes) =
-        hub.export_raw_bytes_if_exists(workspace_id, &RoomKey::doc(target_doc_id.to_string()), false)?
+    let Some(raw_bytes) = hub.export_raw_bytes_if_exists(
+        workspace_id,
+        &RoomKey::doc(target_doc_id.to_string()),
+        false,
+    )?
     else {
         return Ok(false);
     };
@@ -278,7 +293,9 @@ pub(super) fn target_session_doc_has_history(
 }
 
 fn write_loro_text_field(map: &LoroMap, key: &str, text: &str) -> PortResult<()> {
-    let lt = map.insert_container(key, LoroText::new()).map_err(internal_err)?;
+    let lt = map
+        .insert_container(key, LoroText::new())
+        .map_err(internal_err)?;
     if !text.is_empty() {
         lt.push_str(text).map_err(internal_err)?;
     }
@@ -288,7 +305,9 @@ fn write_loro_text_field(map: &LoroMap, key: &str, text: &str) -> PortResult<()>
 fn write_any_value_to_map(map: &LoroMap, key: &str, value: &Value) -> PortResult<()> {
     match value {
         Value::Object(obj) => {
-            let child = map.insert_container(key, LoroMap::new()).map_err(internal_err)?;
+            let child = map
+                .insert_container(key, LoroMap::new())
+                .map_err(internal_err)?;
             for (k, v) in obj {
                 if k == "$cid" {
                     continue;
@@ -298,13 +317,17 @@ fn write_any_value_to_map(map: &LoroMap, key: &str, value: &Value) -> PortResult
             Ok(())
         }
         Value::Array(arr) => {
-            let child = map.insert_container(key, LoroList::new()).map_err(internal_err)?;
+            let child = map
+                .insert_container(key, LoroList::new())
+                .map_err(internal_err)?;
             for item in arr {
                 write_any_value_to_list(&child, item)?;
             }
             Ok(())
         }
-        _ => map.insert(key, json_to_loro_value(value)).map_err(internal_err),
+        _ => map
+            .insert(key, json_to_loro_value(value))
+            .map_err(internal_err),
     }
 }
 
@@ -459,7 +482,9 @@ fn write_roost_turn_to_history(history: &LoroList, turn: &Value) -> PortResult<(
     let Some(obj) = turn.as_object() else {
         return Err(invalid_input("Roost turn must be a JSON object"));
     };
-    let map = history.push_container(LoroMap::new()).map_err(internal_err)?;
+    let map = history
+        .push_container(LoroMap::new())
+        .map_err(internal_err)?;
     for (k, v) in obj {
         if k == "$cid" || v.is_null() {
             continue;
@@ -480,26 +505,14 @@ fn write_roost_turn_to_history(history: &LoroList, turn: &Value) -> PortResult<(
     Ok(())
 }
 
-fn existing_history_turn_ids(history: &LoroList) -> Vec<Option<String>> {
-    let mut ids = Vec::with_capacity(history.len());
-    for idx in 0..history.len() {
-        let id = match history.get(idx) {
-            Some(ValueOrContainer::Container(c)) => match c.into_map() {
-                Ok(m) => match m.get("id") {
-                    Some(ValueOrContainer::Value(LoroValue::String(s))) => Some(s.to_string()),
-                    _ => None,
-                },
-                Err(_) => None,
-            },
-            Some(ValueOrContainer::Value(v)) => loro_to_json(&v)
-                .get("id")
-                .and_then(Value::as_str)
-                .map(str::to_string),
-            None => None,
-        };
-        ids.push(id);
+fn materialize_expected_history_json(turns: &[Value]) -> PortResult<Value> {
+    let temp = LoroDoc::new();
+    let history = temp.get_list("history");
+    for turn in turns {
+        write_roost_turn_to_history(&history, turn)?;
     }
-    ids
+    temp.commit();
+    Ok(loro_to_json(&history.get_deep_value()))
 }
 
 fn build_roost_import_fence(
@@ -559,13 +572,35 @@ fn build_roost_import_fence(
     Ok(Value::Object(obj))
 }
 
-/// Rewrites bundled `roost-turns/v1` turns into the target session's Loro history, switches
-/// `historyBackend` to `"loro"`, and extends the cross-workspace `importFence` when needed.
+/// Rewrites bundled `roost-turns/v1` turns into the target session's Loro history, and
+/// atomically commits `historyBackend = "loro"` together with any cross-workspace `importFence`.
 pub(super) fn apply_roost_turns_import(
     hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,
     request: &WorkspaceBundleApplyRoomRequest<'_>,
 ) -> PortResult<()> {
+    apply_roost_turns_import_with(hub, workspace_id, request, |meta_room, ops| {
+        hub.ensure_room(workspace_id, meta_room, BTreeMap::new())?;
+        drop(hub.execute(ClientRequest::FlockBatch {
+            namespace: workspace_id.0.clone(),
+            room: meta_room.clone(),
+            ops,
+            precondition: None,
+            writer: None,
+        })?);
+        Ok(())
+    })
+}
+
+fn apply_roost_turns_import_with<F>(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    request: &WorkspaceBundleApplyRoomRequest<'_>,
+    commit_meta: F,
+) -> PortResult<()>
+where
+    F: FnOnce(&RoomKey, Vec<FlockOp>) -> PortResult<()>,
+{
     let session_id = request
         .target_id
         .strip_prefix("session-")
@@ -584,7 +619,8 @@ pub(super) fn apply_roost_turns_import(
     hub.ensure_room(workspace_id, &room, session_root_containers())?;
 
     let doc = hub.load_doc_replica(workspace_id, &room)?;
-    doc.set_peer_id(hub.session_peer_id()).map_err(internal_err)?;
+    doc.set_peer_id(hub.session_peer_id())
+        .map_err(internal_err)?;
     let before_vv = doc.oplog_vv();
     let history = doc.get_list("history");
 
@@ -597,7 +633,9 @@ pub(super) fn apply_roost_turns_import(
             write_roost_turn_to_history(&history, turn)?;
         }
         doc.commit();
-        let delta = doc.export(ExportMode::updates(&before_vv)).map_err(internal_err)?;
+        let delta = doc
+            .export(ExportMode::updates(&before_vv))
+            .map_err(internal_err)?;
         if !delta.is_empty() {
             drop(hub.execute(ClientRequest::LoroImportRaw {
                 namespace: workspace_id.0.clone(),
@@ -607,16 +645,13 @@ pub(super) fn apply_roost_turns_import(
             })?);
         }
     } else {
-        let existing_ids = existing_history_turn_ids(&history);
-        let incoming_ids: Vec<Option<String>> = turns
-            .iter()
-            .map(|t| t.get("id").and_then(Value::as_str).map(str::to_string))
-            .collect();
-        if existing_ids != incoming_ids {
+        let existing_json = loro_to_json(&history.get_deep_value());
+        let expected_json = materialize_expected_history_json(&turns)?;
+        if existing_json != expected_json {
             return Err(PortError::new(
                 PortErrorKind::Conflict,
                 format!(
-                    "target session '{}' already has non-empty Loro history",
+                    "target session '{}' already has conflicting Loro history",
                     request.target_id
                 ),
             ));
@@ -624,12 +659,10 @@ pub(super) fn apply_roost_turns_import(
     }
 
     let meta_room = RoomKey::meta();
-    hub.flock_put(
-        workspace_id,
-        &meta_room,
-        &["m", request.target_id, "historyBackend"],
-        &json!("loro"),
-    )?;
+    let mut meta_ops = vec![FlockOp::Put {
+        key: flock_key(&["m", request.target_id, "historyBackend"]),
+        value: value_to_wire(&json!("loro"))?,
+    }];
 
     let target_ws = &workspace_id.0;
     let cross_workspace = request.source_workspace_id != target_ws;
@@ -649,15 +682,13 @@ pub(super) fn apply_roost_turns_import(
             &["m", request.target_id, "importFence"],
         )?;
         let merged = merge_import_fence(previous.as_ref(), next_fence);
-        hub.flock_put(
-            workspace_id,
-            &meta_room,
-            &["m", request.target_id, "importFence"],
-            &merged,
-        )?;
+        meta_ops.push(FlockOp::Put {
+            key: flock_key(&["m", request.target_id, "importFence"]),
+            value: value_to_wire(&merged)?,
+        });
     }
 
-    Ok(())
+    commit_meta(&meta_room, meta_ops)
 }
 
 #[cfg(test)]
@@ -668,11 +699,15 @@ mod tests {
         DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, MachineId,
         WorkspaceBundleImportPlanRequest, WorkspaceBundleImportRoomInput, WorkspaceBundleRoomModel,
     };
+    use loro::ValueOrContainer;
 
     fn meta_bytes_for(entries: &[(&[&str], Value)]) -> Vec<u8> {
         let mut meta = Flock::create(FormatConfig::v1(), "p-meta").expect("flock");
         for (idx, (key, val)) in entries.iter().enumerate() {
-            let key_vals = key.iter().map(|s| Value::String((*s).to_string())).collect();
+            let key_vals = key
+                .iter()
+                .map(|s| Value::String((*s).to_string()))
+                .collect();
             meta.put(key_vals, val.clone(), Some(1_000 + idx as i64))
                 .expect("put meta");
         }
@@ -874,7 +909,11 @@ mod tests {
 
         // Cross-workspace fence covers user turn u1 and pending latestUserMsgId u-pending.
         let fence = dp
-            .flock_get_value(&ws_b, &DataPlaneRoom::Meta, &["m", "session-r1", "importFence"])
+            .flock_get_value(
+                &ws_b,
+                &DataPlaneRoom::Meta,
+                &["m", "session-r1", "importFence"],
+            )
             .expect("get fence")
             .expect("fence present");
         assert_eq!(fence["workspaceId"], "ws_b");
@@ -946,11 +985,8 @@ mod tests {
                 doc_id: "session-r2".to_string(),
             },
             DataPlaneDelta::DocUpdate {
-                data_base64: STANDARD.encode(
-                    existing_doc
-                        .export(ExportMode::Snapshot)
-                        .expect("snapshot"),
-                ),
+                data_base64: STANDARD
+                    .encode(existing_doc.export(ExportMode::Snapshot).expect("snapshot")),
             },
         )
         .expect("seed target doc");
@@ -958,7 +994,13 @@ mod tests {
         // Bundle carries roost:session-r2 (without session-r2 doc) and a newer Meta HLC claiming roost.
         let mut src_meta = Flock::create(FormatConfig::v1(), "p-src-meta").expect("flock");
         for (field, val) in [
-            (vec![Value::String("e".into()), Value::String("session-r2".into())], json!(true)),
+            (
+                vec![
+                    Value::String("e".into()),
+                    Value::String("session-r2".into()),
+                ],
+                json!(true),
+            ),
             (
                 vec![
                     Value::String("m".into()),
@@ -1043,8 +1085,12 @@ mod tests {
         .expect("apply meta");
 
         assert_eq!(
-            dp.flock_get_value(&ws, &DataPlaneRoom::Meta, &["m", "session-r2", "historyBackend"])
-                .expect("backend"),
+            dp.flock_get_value(
+                &ws,
+                &DataPlaneRoom::Meta,
+                &["m", "session-r2", "historyBackend"]
+            )
+            .expect("backend"),
             Some(json!("loro"))
         );
         assert_eq!(
@@ -1057,5 +1103,235 @@ mod tests {
             .expect("history");
         assert_eq!(history.len(), 1);
         assert_eq!(history[0]["id"], "existing-1");
+    }
+
+    #[test]
+    fn meta_write_failure_keeps_backend_roost_and_atomic_retry_fences_pending_turns() {
+        let hub = LoroEngineHub::in_memory(MachineId("m-fail".to_string()));
+        let ws_a = "ws_a";
+        let ws_b = WorkspaceId("ws_b".to_string());
+        let dp: &dyn DataPlaneSyncPort = hub.as_ref();
+
+        let meta_bytes = meta_bytes_for(&[
+            (&["e", "session-rfail"], json!(true)),
+            (&["m", "session-rfail", "title"], json!("Pending Roost")),
+            (&["m", "session-rfail", "historyBackend"], json!("roost")),
+        ]);
+        let roost_bytes = serde_json::to_vec(&json!([
+            {
+                "id": "u-pending-1",
+                "role": "user",
+                "timestamp": "2026-11-19T00:00:00.000Z",
+                "status": "pending",
+                "items": [{ "type": "text", "text": "must not auto-run" }],
+                "inputConfig": { "prompt": "must not auto-run" }
+            }
+        ]))
+        .expect("json");
+
+        // Apply Meta room (sets historyBackend="roost").
+        hub.apply_workspace_bundle_room_impl(
+            &ws_b,
+            &WorkspaceBundleApplyRoomRequest {
+                source_room_id: "meta",
+                target_id: "meta",
+                model: WorkspaceBundleRoomModel::Meta,
+                codec: "meta/v1",
+                state: Some("new"),
+                bytes: &meta_bytes,
+                source_workspace_id: ws_a,
+                source_meta_bytes: &meta_bytes,
+                withheld_meta_ids: &[],
+                actor_user_id: "local-oss",
+            },
+        )
+        .expect("apply meta");
+
+        // Inject failure at the atomic Meta batch commit step after LoroImportRaw succeeds.
+        let req = WorkspaceBundleApplyRoomRequest {
+            source_room_id: "roost:session-rfail",
+            target_id: "session-rfail",
+            model: WorkspaceBundleRoomModel::Roost,
+            codec: "roost-turns/v1",
+            state: Some("new"),
+            bytes: &roost_bytes,
+            source_workspace_id: ws_a,
+            source_meta_bytes: &meta_bytes,
+            withheld_meta_ids: &[],
+            actor_user_id: "local-oss",
+        };
+        let err = apply_roost_turns_import_with(&hub, &ws_b, &req, |_, _| {
+            Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "injected meta commit failure",
+            ))
+        })
+        .expect_err("injected meta write failure must fail room apply");
+        assert_eq!(err.kind, PortErrorKind::Unavailable);
+
+        // Backend must stay "roost", fence must not be half-written, and pending turns stay empty.
+        assert_eq!(
+            dp.flock_get_value(
+                &ws_b,
+                &DataPlaneRoom::Meta,
+                &["m", "session-rfail", "historyBackend"]
+            )
+            .expect("read backend"),
+            Some(json!("roost"))
+        );
+        assert!(
+            dp.flock_get_value(
+                &ws_b,
+                &DataPlaneRoom::Meta,
+                &["m", "session-rfail", "importFence"]
+            )
+            .expect("read fence")
+            .is_none()
+        );
+        assert!(
+            dp.read_pending_loro_session_turns(&ws_b, "rfail")
+                .expect("pending before retry")
+                .is_empty()
+        );
+
+        // Retry completes atomically with both historyBackend="loro" and importFence, and pending turns remain fenced.
+        apply_roost_turns_import(&hub, &ws_b, &req).expect("retry succeeds");
+        assert_eq!(
+            dp.flock_get_value(
+                &ws_b,
+                &DataPlaneRoom::Meta,
+                &["m", "session-rfail", "historyBackend"]
+            )
+            .expect("read backend after retry"),
+            Some(json!("loro"))
+        );
+        let fence = dp
+            .flock_get_value(
+                &ws_b,
+                &DataPlaneRoom::Meta,
+                &["m", "session-rfail", "importFence"],
+            )
+            .expect("read fence after retry")
+            .expect("fence present");
+        assert_eq!(fence["workspaceId"], "ws_b");
+        assert!(
+            fence["turnIds"]
+                .as_array()
+                .expect("turnIds")
+                .iter()
+                .any(|v| v == "u-pending-1")
+        );
+        assert!(
+            dp.read_pending_loro_session_turns(&ws_b, "rfail")
+                .expect("pending after retry")
+                .is_empty()
+        );
+        assert_eq!(
+            dp.read_loro_session_history_entries(&ws_b, "rfail")
+                .expect("history after retry")
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn rejects_same_id_sequence_with_different_content_without_mutating_target() {
+        let hub = LoroEngineHub::in_memory(MachineId("m-sameid".to_string()));
+        let ws_a = "ws_a";
+        let ws_b = WorkspaceId("ws_b".to_string());
+        let dp: &dyn DataPlaneSyncPort = hub.as_ref();
+
+        dp.flock_put_batch(
+            &ws_b,
+            &DataPlaneRoom::Meta,
+            &[
+                (&["e", "session-same"], &json!(true)),
+                (&["m", "session-same", "historyBackend"], &json!("loro")),
+            ],
+        )
+        .expect("seed meta");
+        let existing_doc = LoroDoc::new();
+        let item = existing_doc
+            .get_list("history")
+            .push_container(LoroMap::new())
+            .expect("push")
+            .insert_container("items", LoroList::new())
+            .expect("items")
+            .push_container(LoroMap::new())
+            .expect("item");
+        item.insert("type", "text").expect("type");
+        item.insert_container("text", LoroText::new())
+            .expect("text")
+            .push_str("target original")
+            .expect("push_str");
+        let entry = existing_doc
+            .get_list("history")
+            .get(0)
+            .expect("0")
+            .into_container()
+            .expect("c")
+            .into_map()
+            .expect("m");
+        entry.insert("id", "u1").expect("id");
+        entry.insert("role", "user").expect("role");
+        entry
+            .insert("timestamp", "2026-11-19T00:00:00.000Z")
+            .expect("ts");
+        existing_doc.commit();
+        dp.import_room_delta(
+            &ws_b,
+            &DataPlaneRoom::Doc {
+                doc_id: "session-same".to_string(),
+            },
+            DataPlaneDelta::DocUpdate {
+                data_base64: STANDARD
+                    .encode(existing_doc.export(ExportMode::Snapshot).expect("snapshot")),
+            },
+        )
+        .expect("seed target doc");
+
+        let meta_bytes = meta_bytes_for(&[(&["e", "session-same"], json!(true))]);
+        let different_roost = serde_json::to_vec(&json!([
+            {
+                "id": "u1",
+                "role": "user",
+                "timestamp": "2026-11-19T00:00:00.000Z",
+                "items": [{ "type": "text", "text": "bundle DIFFERENT" }]
+            }
+        ]))
+        .expect("json");
+
+        let err = apply_roost_turns_import(
+            &hub,
+            &ws_b,
+            &WorkspaceBundleApplyRoomRequest {
+                source_room_id: "roost:session-same",
+                target_id: "session-same",
+                model: WorkspaceBundleRoomModel::Roost,
+                codec: "roost-turns/v1",
+                state: Some("new"),
+                bytes: &different_roost,
+                source_workspace_id: ws_a,
+                source_meta_bytes: &meta_bytes,
+                withheld_meta_ids: &[],
+                actor_user_id: "local-oss",
+            },
+        )
+        .expect_err("same turn IDs with different content must conflict");
+        assert_eq!(err.kind, PortErrorKind::Conflict);
+        assert!(
+            dp.flock_get_value(
+                &ws_b,
+                &DataPlaneRoom::Meta,
+                &["m", "session-same", "importFence"]
+            )
+            .expect("read fence")
+            .is_none()
+        );
+        let history = dp
+            .read_loro_session_history_entries(&ws_b, "same")
+            .expect("history");
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0]["items"][0]["text"], "target original");
     }
 }

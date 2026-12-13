@@ -17,12 +17,18 @@ use tempfile::TempDir;
 fn build_meta_bytes(entries: &[(&[&str], Value)], deleted: &[&[&str]]) -> Vec<u8> {
     let mut meta = Flock::create(FormatConfig::v1(), "ts-meta-peer").expect("flock");
     for (idx, (key, val)) in entries.iter().enumerate() {
-        let key_vals = key.iter().map(|s| Value::String((*s).to_string())).collect();
+        let key_vals = key
+            .iter()
+            .map(|s| Value::String((*s).to_string()))
+            .collect();
         meta.put(key_vals, val.clone(), Some(1_000 + idx as i64))
             .expect("put meta");
     }
     for (idx, key) in deleted.iter().enumerate() {
-        let key_vals: Vec<Value> = key.iter().map(|s| Value::String((*s).to_string())).collect();
+        let key_vals: Vec<Value> = key
+            .iter()
+            .map(|s| Value::String((*s).to_string()))
+            .collect();
         meta.put(key_vals.clone(), json!(true), Some(500 + idx as i64))
             .expect("seed before delete");
         meta.delete(key_vals, Some(2_000 + idx as i64))
@@ -125,10 +131,7 @@ fn ts_roost_bundle_imports_multipage_roles_attachments_gaps_and_idempotency() {
                 json!("turn-0264"),
             ),
             (&["e", "session-roost-only"], json!(true)),
-            (
-                &["m", "session-roost-only", "title"],
-                json!("Roost Only"),
-            ),
+            (&["m", "session-roost-only", "title"], json!("Roost Only")),
             (
                 &["m", "session-roost-only", "historyBackend"],
                 json!("roost"),
@@ -149,7 +152,9 @@ fn ts_roost_bundle_imports_multipage_roles_attachments_gaps_and_idempotency() {
         .get_movable_list("mq")
         .insert_container(0, LoroMap::new())
         .expect("mq");
-    queued.insert("userTurnId", "q-pending").expect("userTurnId");
+    queued
+        .insert("userTurnId", "q-pending")
+        .expect("userTurnId");
     queued.insert("task", "queued follow-up").expect("task");
     session_doc.commit();
     let session_doc_bytes = session_doc
@@ -167,11 +172,7 @@ fn ts_roost_bundle_imports_multipage_roles_attachments_gaps_and_idempotency() {
                 "items": [{ "type": "system_notice", "name": "task_proposal", "meta": { "proposalId": "prop-1" } }]
             }));
         } else if i % 2 == 0 {
-            let role_val = if i == 0 {
-                json!("role-1")
-            } else {
-                Value::Null
-            };
+            let role_val = if i == 0 { json!("role-1") } else { Value::Null };
             turns.push(json!({
                 "id": format!("turn-{i:04}"),
                 "role": "user",
@@ -326,10 +327,8 @@ fn ts_roost_bundle_imports_multipage_roles_attachments_gaps_and_idempotency() {
     }
 
     // Preflight without data_dir must refuse restorable blobs for roost-only session too.
-    let no_dir_svc = LocalWorkspaceBundleService::new(
-        "m-nodir".to_string(),
-        Arc::new(VirtualClock::default()),
-    );
+    let no_dir_svc =
+        LocalWorkspaceBundleService::new("m-nodir".to_string(), Arc::new(VirtualClock::default()));
     no_dir_svc.attach_data_plane(Arc::clone(&dst_hub) as Arc<dyn DataPlaneSyncPort>);
     let nodir_err = no_dir_svc
         .import_bundle_with_actor(&ws_dst, &bundle_path, true, "local-oss")
@@ -446,7 +445,10 @@ fn ts_roost_bundle_imports_multipage_roles_attachments_gaps_and_idempotency() {
         .join("ws_rust")
         .join("roost-only")
         .join("att-only");
-    assert_eq!(fs::read(&restored_only_blob).expect("read only blob"), blob_only);
+    assert_eq!(
+        fs::read(&restored_only_blob).expect("read only blob"),
+        blob_only
+    );
 
     // Existing file must NOT be overwritten; deleted session blob must NOT be restored.
     assert_eq!(
@@ -602,8 +604,121 @@ fn malformed_roost_in_multi_room_bundle_aborts_before_any_mutation() {
             .is_none()
     );
     assert_eq!(
-        dp.flock_get_value(&ws, &DataPlaneRoom::Meta, &["m", "session-existing", "title"])
-            .expect("existing title"),
+        dp.flock_get_value(
+            &ws,
+            &DataPlaneRoom::Meta,
+            &["m", "session-existing", "title"]
+        )
+        .expect("existing title"),
         Some(json!("Existing"))
+    );
+}
+
+#[test]
+fn rejects_bundle_when_session_loro_doc_has_history_alongside_roost_on_initial_and_retry() {
+    let dst_dir = TempDir::new().expect("dst");
+    let out_dir = TempDir::new().expect("out");
+    let (dst_hub, dst_svc) = setup_service(dst_dir.path(), "m-dst");
+    let ws = WorkspaceId("ws_dual_dst".to_string());
+    let dp: &dyn DataPlaneSyncPort = dst_hub.as_ref();
+
+    let meta_bytes = build_meta_bytes(
+        &[
+            (&["e", "session-dual"], json!(true)),
+            (&["m", "session-dual", "title"], json!("Dual History")),
+            (&["m", "session-dual", "historyBackend"], json!("roost")),
+        ],
+        &[],
+    );
+
+    let dual_doc = LoroDoc::new();
+    dual_doc
+        .get_map("session")
+        .insert("id", "dual")
+        .expect("id");
+    let turn_map = dual_doc
+        .get_list("history")
+        .push_container(LoroMap::new())
+        .expect("push turn");
+    turn_map.insert("id", "loro-turn-1").expect("turn id");
+    turn_map.insert("role", "user").expect("role");
+    turn_map
+        .insert("timestamp", "2026-11-19T00:00:00.000Z")
+        .expect("ts");
+    dual_doc.commit();
+    let dual_bytes = dual_doc.export(ExportMode::Snapshot).expect("snapshot");
+
+    let bundle_path = out_dir.path().join("dual-history.lodybundle");
+    {
+        let mut w = BundleWriter::create(&bundle_path).expect("writer");
+        w.add_room(
+            "meta",
+            WorkspaceBundleRoomModel::Meta,
+            "meta/v1",
+            "flock-file/v1",
+            &meta_bytes,
+        )
+        .expect("meta");
+        w.add_room(
+            "session-dual",
+            WorkspaceBundleRoomModel::Loro,
+            "session/v1",
+            "loro-snapshot/v1",
+            &dual_bytes,
+        )
+        .expect("loro doc");
+        w.add_room(
+            "roost:session-dual",
+            WorkspaceBundleRoomModel::Roost,
+            "roost-turns/v1",
+            "json/v1",
+            br#"[{"id":"roost-turn-1","role":"user","timestamp":"2026-11-19T00:00:01.000Z","items":[{"type":"text","text":"hi"}]}]"#,
+        )
+        .expect("roost");
+        w.finish(BundleSource {
+            workspace_id: "ws_dual_src".to_string(),
+            exporter_user_id: "local-oss".to_string(),
+            exporter_machine_id: "m-src".to_string(),
+            lody_version: "0.118.0".to_string(),
+            started_at: "2026-11-19T00:00:00.000Z".to_string(),
+            finished_at: "2026-11-19T00:00:01.000Z".to_string(),
+        })
+        .expect("finish");
+    }
+
+    let dry_err = dst_svc
+        .import_bundle(&ws, &bundle_path, true)
+        .expect_err("dryRun must reject bundle with both Loro history and roost room");
+    assert_eq!(dry_err.kind, PortErrorKind::Conflict);
+
+    let first_err = dst_svc
+        .import_bundle(&ws, &bundle_path, false)
+        .expect_err("first import must reject before mutating target");
+    assert_eq!(first_err.kind, PortErrorKind::Conflict);
+
+    // Retry must still fail with Conflict rather than skipping roost as existing.
+    let retry_err = dst_svc
+        .import_bundle(&ws, &bundle_path, false)
+        .expect_err("retry import must continue rejecting with Conflict");
+    assert_eq!(retry_err.kind, PortErrorKind::Conflict);
+
+    assert!(
+        dp.read_session_meta_entry(&ws, "dual")
+            .expect("read dual meta")
+            .is_none()
+    );
+    assert!(
+        dp.flock_get_value(&ws, &DataPlaneRoom::Meta, &["e", "session-dual"])
+            .expect("read dual existence")
+            .is_none()
+    );
+    assert!(
+        dp.flock_get_value(
+            &ws,
+            &DataPlaneRoom::Meta,
+            &["m", "session-dual", "historyBackend"]
+        )
+        .expect("read dual backend")
+        .is_none()
     );
 }

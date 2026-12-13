@@ -1071,6 +1071,19 @@ impl LoroEngineHub {
         let mut titles = BTreeMap::new();
         let mut planned_rooms = Vec::new();
         let gaps = request.gaps.clone();
+        let session_docs_by_id: BTreeMap<String, &[u8]> = request
+            .rooms
+            .iter()
+            .filter(|room| {
+                room.model == WorkspaceBundleRoomModel::Loro && room.codec == "session/v1"
+            })
+            .map(|room| {
+                (
+                    map_bundle_room_id(&room.id, source_ws, target_ws),
+                    room.bytes.as_slice(),
+                )
+            })
+            .collect();
 
         for entry in &request.rooms {
             if entry.model == WorkspaceBundleRoomModel::Meta {
@@ -1165,6 +1178,17 @@ impl LoroEngineHub {
                     &entry.id,
                     &entry.bytes,
                 )?);
+                if let Some(session_bytes) = session_docs_by_id.get(&target_id)
+                    && roost_import::bundled_session_doc_has_history(&target_id, session_bytes)?
+                {
+                    return Err(PortError::new(
+                        PortErrorKind::Conflict,
+                        format!(
+                            "bundle session '{}' contains non-empty Loro history alongside {}",
+                            target_id, entry.id
+                        ),
+                    ));
+                }
                 planned_rooms.push(make_room("merge", Some("new"), None, None));
                 continue;
             }
@@ -1286,8 +1310,12 @@ impl LoroEngineHub {
                 if room.model == WorkspaceBundleRoomModel::Roost
                     && room.plan.reason.as_deref() == Some("roost-exists")
                     && (!merged_session_doc_ids.contains(room.target_id.as_str())
-                        || flock_meta_field_str(&mut target_meta, &room.target_id, "historyBackend")
-                            .as_deref()
+                        || flock_meta_field_str(
+                            &mut target_meta,
+                            &room.target_id,
+                            "historyBackend",
+                        )
+                        .as_deref()
                             == Some("loro"))
                 {
                     withheld_meta_set.insert(room.target_id.clone());
