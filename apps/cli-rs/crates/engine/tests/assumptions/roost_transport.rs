@@ -222,11 +222,27 @@ fn roost_transport_preserves_room_key_routes_and_plaintext_isolation() {
         },
     )
     .unwrap();
+    let machine_room_id = format!("machine-{}", mid.0);
+    assert_eq!(
+        hub.flock_get_value(
+            &ws,
+            &DataPlaneRoom::Meta,
+            &["m", &mid.0, "protocolCapabilities"]
+        )
+        .unwrap(),
+        None,
+        "raw unprefixed machineId must not store protocolCapabilities in Meta"
+    );
+    assert_eq!(
+        hub.flock_get_value(&ws, &DataPlaneRoom::Meta, &["m", &machine_room_id, "id"])
+            .unwrap(),
+        Some(json!(mid.0)),
+    );
     let caps = hub
         .flock_get_value(
             &ws,
             &DataPlaneRoom::Meta,
-            &["m", &mid.0, "protocolCapabilities"],
+            &["m", &machine_room_id, "protocolCapabilities"],
         )
         .unwrap()
         .expect("protocolCapabilities stored in Meta");
