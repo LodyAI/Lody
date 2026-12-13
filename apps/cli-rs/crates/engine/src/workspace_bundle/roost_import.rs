@@ -1,6 +1,6 @@
 use super::{flock_meta_field_value, merge_import_fence, open_flock_from_bytes};
 use crate::hub::{LoroEngineHub, flock_key, value_to_wire};
-use crate::session_loro::{json_to_loro_value, loro_to_json};
+use crate::session_loro::{json_to_loro_value, loro_to_json, roost_read_stored_entries};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use lody_ports::{
@@ -612,6 +612,15 @@ where
             ))
         })?;
     let turns = parse_and_validate_roost_turns(request.source_room_id, request.bytes)?;
+    if !roost_read_stored_entries(hub, workspace_id, session_id)?.is_empty() {
+        return Err(PortError::new(
+            PortErrorKind::Conflict,
+            format!(
+                "target session '{}' already has Roost turns that would be hidden by Loro rewrite",
+                request.target_id
+            ),
+        ));
+    }
 
     let doc_lock = hub.session_doc_lock(workspace_id, session_id);
     let _doc_guard = doc_lock.lock();

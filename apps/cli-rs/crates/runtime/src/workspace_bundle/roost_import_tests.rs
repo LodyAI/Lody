@@ -564,6 +564,11 @@ mod cases {
                 .is_none()
         );
         assert_eq!(
+            dp.flock_get_value(&ws_dst, &DataPlaneRoom::Meta, &["e", "session-del"])
+                .expect("del tombstone"),
+            Some(json!(false))
+        );
+        assert_eq!(
             dp.flock_get_value(&ws_dst, &wf_dst, &["agentRole", "role-1"])
                 .expect("role")
                 .and_then(|v| v.get("name").cloned()),
@@ -1192,5 +1197,127 @@ mod cases {
             .expect("local turn preserved");
         assert_eq!(history.len(), 1);
         assert_eq!(history[0]["id"], "local-turn-1");
+    }
+
+    #[test]
+    fn resumed_roost_after_meta_failure_rejects_when_target_gains_roost_turn() {
+        let dst_dir = TempDir::new().expect("dst");
+        let out_dir = TempDir::new().expect("out");
+        let (dst_hub, _) = setup_service(dst_dir.path(), "m-dst");
+        let dp: &dyn DataPlaneSyncPort = dst_hub.as_ref();
+        let ws = WorkspaceId("ws_resume_roost_turn".to_string());
+
+        let meta_bytes = build_meta_bytes(
+            &[
+                (&["e", "session-m1"], json!(true)),
+                (&["m", "session-m1", "title"], json!("Mid-Retry Roost")),
+                (&["m", "session-m1", "historyBackend"], json!("roost")),
+            ],
+            &[],
+        );
+        let m1_doc = LoroDoc::new();
+        m1_doc.get_map("session").insert("id", "m1").expect("id");
+        m1_doc.commit();
+        let m1_bytes = m1_doc.export(ExportMode::Snapshot).expect("snapshot");
+
+        let bundle_path = out_dir.path().join("resume-mid-roost-turn.lodybundle");
+        {
+            let mut w = BundleWriter::create(&bundle_path).expect("writer");
+            w.add_room(
+                "meta",
+                WorkspaceBundleRoomModel::Meta,
+                "meta/v1",
+                "flock-file/v1",
+                &meta_bytes,
+            )
+            .expect("meta");
+            w.add_room(
+                "session-m1",
+                WorkspaceBundleRoomModel::Loro,
+                "session/v1",
+                "loro-snapshot/v1",
+                &m1_bytes,
+            )
+            .expect("doc");
+            w.add_room(
+                "roost:session-m1",
+                WorkspaceBundleRoomModel::Roost,
+                "roost-turns/v1",
+                "json/v1",
+                br#"[{"id":"bundle-u1","role":"user","timestamp":"2026-11-19T00:00:00.000Z","items":[{"type":"text","text":"from bundle"}]}]"#,
+            )
+            .expect("roost");
+            w.finish(BundleSource {
+                workspace_id: "ws_mid_roost_src".to_string(),
+                exporter_user_id: "local-oss".to_string(),
+                exporter_machine_id: "m-src".to_string(),
+                lody_version: "0.118.0".to_string(),
+                started_at: "2026-11-19T00:00:00.000Z".to_string(),
+                finished_at: "2026-11-19T00:00:01.000Z".to_string(),
+            })
+            .expect("finish");
+        }
+
+        let failing_dp = Arc::new(FailOnceRoostDp {
+            inner: dst_hub.clone(),
+            target_roost_room_id: "roost:session-m1".to_string(),
+            fail_next: AtomicBool::new(true),
+        });
+        let svc = LocalWorkspaceBundleService::new(
+            "m-dst".to_string(),
+            Arc::new(VirtualClock::default()),
+        );
+        svc.attach_data_plane(failing_dp);
+        svc.set_data_dir(dst_dir.path().to_path_buf());
+
+        let err = svc
+            .import_bundle(&ws, &bundle_path, false)
+            .expect_err("attempt 1 fails at roost");
+        assert_eq!(err.kind, PortErrorKind::Unavailable);
+
+        // User writes a new Roost turn while session-m1 is exposed on the roost backend mid-interruption.
+        let history_rpc = RoostHistoryService::new();
+        history_rpc.attach_data_plane(Arc::clone(&dst_hub) as Arc<dyn DataPlaneSyncPort>);
+        let sid = SessionId("m1".to_string());
+        history_rpc
+            .write_history(
+                &ws,
+                &sid,
+                "append",
+                &json!({
+                    "entry": {
+                        "id": "mid-user-1",
+                        "role": "user",
+                        "timestamp": "2026-11-19T00:05:00.000Z",
+                        "items": [{ "type": "text", "text": "sent during interruption" }]
+                    }
+                }),
+            )
+            .expect("append roost turn during interruption");
+
+        // Retry must detect target Roost turns and return Conflict rather than hiding them behind historyBackend="loro".
+        let retry_err = svc
+            .import_bundle(&ws, &bundle_path, false)
+            .expect_err("retry must protect mid-interruption Roost turns with Conflict");
+        assert_eq!(retry_err.kind, PortErrorKind::Conflict);
+        assert_eq!(
+            dp.flock_get_value(
+                &ws,
+                &DataPlaneRoom::Meta,
+                &["m", "session-m1", "historyBackend"]
+            )
+            .expect("backend stays roost"),
+            Some(json!("roost"))
+        );
+        let visible = history_rpc
+            .read_history(
+                &ws,
+                &sid,
+                &json!({ "kind": "readRange", "from": 0, "to": 10 }),
+            )
+            .expect("read visible roost history");
+        let entries = visible.result.as_array().expect("roost entries");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["id"], "mid-user-1");
     }
 }

@@ -1139,25 +1139,6 @@ impl LoroEngineHub {
                 continue;
             }
 
-            let is_resumed_roost = is_roost && request.resume_roost_room_ids.contains(&entry.id);
-            if is_roost
-                && !is_resumed_roost
-                && (target_meta
-                    .get(vec![
-                        Value::String("e".to_string()),
-                        Value::String(target_id.clone()),
-                    ])
-                    .is_some()
-                    || roost_import::target_session_doc_has_history(
-                        self,
-                        workspace_id,
-                        &target_id,
-                    )?)
-            {
-                planned_rooms.push(make_room("skip", None, Some("roost-exists"), None));
-                continue;
-            }
-
             let existence_key = if entry.model == WorkspaceBundleRoomModel::Flock {
                 "ef"
             } else {
@@ -1172,6 +1153,26 @@ impl LoroEngineHub {
                 == Some(true);
             if !exists_in_provisional {
                 planned_rooms.push(make_room("skip", None, Some("deleted-in-target"), None));
+                continue;
+            }
+
+            let is_resumed_roost = is_roost && request.resume_roost_room_ids.contains(&entry.id);
+            if is_roost
+                && !is_resumed_roost
+                && (target_meta
+                    .get(vec![
+                        Value::String("e".to_string()),
+                        Value::String(target_id.clone()),
+                    ])
+                    .and_then(|v| v.as_bool())
+                    == Some(true)
+                    || roost_import::target_session_doc_has_history(
+                        self,
+                        workspace_id,
+                        &target_id,
+                    )?)
+            {
+                planned_rooms.push(make_room("skip", None, Some("roost-exists"), None));
                 continue;
             }
 
