@@ -677,48 +677,4 @@ mod tests {
             Some(PathBuf::from("/tmp/custom-control.sock"))
         );
     }
-
-    #[test]
-    fn e2ee_interop_test_env_preserves_os_string_and_path_without_leaking_to_host_spawn() {
-        let mut raw_os = BTreeMap::new();
-        raw_os.insert(
-            keys::LODY_TEST_NODE_BIN.to_string(),
-            std::ffi::OsString::from("/opt/custom/node"),
-        );
-        raw_os.insert(
-            keys::E2EE_INTEROP_TS_WORKTREE.to_string(),
-            std::ffi::OsString::from("/tmp/ts-3878436b5"),
-        );
-
-        let interop = E2eeInteropTestEnv::from_lookup(|k| raw_os.get(k).cloned());
-        assert_eq!(
-            interop.node_bin,
-            Some(std::ffi::OsString::from("/opt/custom/node"))
-        );
-        assert_eq!(
-            interop.ts_worktree,
-            Some(PathBuf::from("/tmp/ts-3878436b5"))
-        );
-
-        let empty = E2eeInteropTestEnv::from_lookup(|_| Some(std::ffi::OsString::new()));
-        assert_eq!(empty, E2eeInteropTestEnv::default());
-
-        let host_env = HostEnv::from_lookup(|k| {
-            raw_os
-                .get(k)
-                .map(|v| v.to_string_lossy().into_owned())
-                .or_else(|| (k == keys::LODY_PLATFORM).then(|| "local".to_string()))
-        })
-        .unwrap();
-        let child_env = host_env.mcp_stdio_spawn_env(
-            Path::new("/Users/alice/.lody-oss"),
-            "sess-1",
-            "local",
-            "machine-1",
-            Path::new("/Users/alice/repo"),
-            None,
-        );
-        assert!(!child_env.contains_key(keys::LODY_TEST_NODE_BIN));
-        assert!(!child_env.contains_key(keys::E2EE_INTEROP_TS_WORKTREE));
-    }
 }

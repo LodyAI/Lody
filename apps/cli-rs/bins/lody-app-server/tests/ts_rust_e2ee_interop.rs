@@ -2045,11 +2045,42 @@ mod connected_interop {
             .read_session_doc_snapshot_fields(&ws, session_id)
             .map_err(|e| format!("decode decrypted LoroDoc snapshot: {e}"))?
             .ok_or("session doc snapshot must exist")?;
-        let history_json = serde_json::to_string(&doc_fields.history)
-            .map_err(|e| format!("serialize history json: {e}"))?;
+        let matching_turns: Vec<&Value> = doc_fields
+            .history
+            .iter()
+            .filter(|entry| entry.get("id").and_then(Value::as_str) == Some("u_ts_1"))
+            .collect();
         ensure!(
-            history_json.contains("u_ts_1") && history_json.contains(secret_message),
-            "Rust must read TS-encrypted document plaintext '{secret_message}', got: {history_json}"
+            matching_turns.len() == 1,
+            "expected exactly 1 decrypted history record with id == 'u_ts_1', found {} (history_len={})",
+            matching_turns.len(),
+            doc_fields.history.len()
+        );
+        let turn = matching_turns[0];
+        let role = turn.get("role").and_then(Value::as_str);
+        ensure!(
+            role == Some("user"),
+            "decrypted record 'u_ts_1' role mismatch: expected 'user', got {role:?}"
+        );
+        let items = turn
+            .get("items")
+            .and_then(Value::as_array)
+            .ok_or("decrypted record 'u_ts_1' missing 'items' array")?;
+        ensure!(
+            !items.is_empty(),
+            "decrypted record 'u_ts_1' has empty 'items' array"
+        );
+        let has_matching_text = items.iter().any(|item| {
+            item.get("type").and_then(Value::as_str) == Some("text")
+                && item.get("text").and_then(Value::as_str) == Some(secret_message)
+        });
+        ensure!(
+            has_matching_text,
+            "decrypted record 'u_ts_1' missing item with type == 'text' and expected text (items_len={}, has_type_text={})",
+            items.len(),
+            items
+                .iter()
+                .any(|item| item.get("type").and_then(Value::as_str) == Some("text"))
         );
 
         // 4. Bidirectional encrypted write-back: Rust creates a session & message via
