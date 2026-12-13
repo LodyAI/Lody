@@ -15,8 +15,8 @@ mod connected_interop {
     };
     use lody_engine::LoroEngineHub;
     use lody_ports::{
-        CapabilitySet, ClockPort, MachineId, PlatformCapability, PortResult, SessionId, TurnId,
-        VirtualClock, WorkspaceDataPlanePort, WorkspaceId, WorkspaceSecurityMode,
+        CapabilitySet, ClockPort, DataPlaneSyncPort, MachineId, PlatformCapability, PortResult,
+        SessionId, TurnId, VirtualClock, WorkspaceId, WorkspaceSecurityMode,
     };
     use loro_e2ee::loro_e2ee_core::ProtocolProfile;
     use loro_e2ee::loro_e2ee_core::protocol::epoch::envelope::envelope_routing;
@@ -1239,6 +1239,7 @@ mod connected_interop {
     }
 
     impl TsPeerClient {
+        #[allow(clippy::disallowed_methods)]
         fn spawn(
             ts_worktree: &Path,
             rust_repo_root: &Path,
@@ -1445,6 +1446,7 @@ mod connected_interop {
             .expect("resolve repository root")
     }
 
+    #[allow(clippy::disallowed_methods)]
     fn verify_prepared_ts_worktree(rust_repo_root: &Path) -> Result<PathBuf, String> {
         let raw = std::env::var_os("E2EE_INTEROP_TS_WORKTREE").ok_or_else(|| {
             format!(
@@ -1528,6 +1530,7 @@ mod connected_interop {
         Ok(ts_worktree)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_interop_protocol(
         ts_peer: &mut TsPeerClient,
         ts_worktree: &Path,
@@ -1703,7 +1706,7 @@ mod connected_interop {
             .await
             .map_err(|e| format!("start rust LodyClientRuntime: {e}"))?;
 
-        let outcome = run_interop_assertions(
+        let outcome = Box::pin(run_interop_assertions(
             ts_peer,
             &hub,
             &rust_runtime,
@@ -1714,7 +1717,7 @@ mod connected_interop {
             &expected_member_id,
             &user_id_hex,
             &ts_device_id,
-        )
+        ))
         .await;
 
         let stop_res = rust_runtime.stop().await;
@@ -2166,7 +2169,7 @@ mod connected_interop {
         let mut ts_peer = TsPeerClient::spawn(&ts_worktree, &rust_repo_root, ts_root.path())
             .expect("spawn TS peer client against prepared 3878436b5 worktree");
 
-        let result = run_interop_protocol(
+        let result = Box::pin(run_interop_protocol(
             &mut ts_peer,
             &ts_worktree,
             &rust_repo_root,
@@ -2178,7 +2181,7 @@ mod connected_interop {
             &account_id,
             &workspace_id,
             &bucket_id,
-        )
+        ))
         .await;
 
         let teardown = ts_peer.shutdown_or_kill(result.is_ok()).await;
