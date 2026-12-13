@@ -309,6 +309,9 @@ pub trait InboxStorePort: Send + Sync {
     fn expire_overdue_operations(&self, _now_ms: i64) -> PortResult<usize> {
         Ok(0)
     }
+    fn list_active_operations(&self) -> PortResult<Vec<crate::operations::StoredOperationRecord>> {
+        Ok(Vec::new())
+    }
     fn erase_workspace_inbox(&self, _workspace_id: &WorkspaceId) -> PortResult<()> {
         Ok(())
     }

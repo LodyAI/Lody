@@ -1629,6 +1629,11 @@ impl InboxStorePort for SqliteStore {
         operations::expire_overdue_operations(&mut conn, now_ms)
     }
 
+    fn list_active_operations(&self) -> PortResult<Vec<lody_ports::StoredOperationRecord>> {
+        let conn = self.conn.lock();
+        operations::list_active_operations(&conn)
+    }
+
     fn erase_workspace_inbox(&self, workspace_id: &WorkspaceId) -> PortResult<()> {
         let mut conn = self.conn.lock();
         let tx = conn

@@ -1463,7 +1463,7 @@ pub(crate) fn mutate_loro_session_doc(
         );
     }
     if let LoroSessionDocMutation::EnqueueMqMessage { item } = mutation {
-        return write::commit_mq_enqueue_only(hub, workspace_id, session_id, item);
+        return write::commit_mq_enqueue_only(hub, workspace_id, session_id, is_roost, item);
     }
     if is_roost {
         return mutate_roost_session_entries(hub, workspace_id, session_id, mutation);

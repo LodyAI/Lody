@@ -14,13 +14,16 @@ use lody_ports::{
     DataPlaneSyncPort, LoroSessionDocMutation, OPERATION_DEFAULT_DEADLINE_MS,
     OPERATION_MAX_DEADLINE_MS, OPERATION_MIN_DEADLINE_MS, OperationItemError, OperationItemRecord,
     OperationItemStatus, OperationKind, OperationState, PortError, PortErrorKind, PortResult,
-    SessionId, SteerVerdict, TurnId, UserId, VerifiedPrincipal, WorkspaceId,
+    SessionId, SteerVerdict, StoredOperationRecord, TurnId, UserId, VerifiedPrincipal, WorkspaceId,
 };
 use lody_telemetry::ResultObserveExt as _;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+
+pub(crate) type McpOpLockMap =
+    Arc<parking_lot::Mutex<BTreeMap<(String, String), std::sync::Weak<tokio::sync::Mutex<()>>>>>;
 
 const MAX_OUTPUT_PREVIEW_BYTES: usize = 48 * 1024;
 
@@ -562,6 +565,30 @@ fn build_delegated_author(
     Value::Object(obj)
 }
 
+fn find_assistant_preview_in_entries(
+    entries: &[Value],
+    assistant_id: Option<&str>,
+    turn_ids: &[String],
+) -> (Option<String>, Option<String>) {
+    for entry in entries.iter().rev() {
+        if entry.get("role").and_then(Value::as_str) != Some("assistant") {
+            continue;
+        }
+        let eid = entry.get("id").and_then(Value::as_str);
+        let id_matches = assistant_id.is_some_and(|aid| !aid.is_empty() && eid == Some(aid))
+            || entry
+                .get("userTurnId")
+                .and_then(Value::as_str)
+                .is_some_and(|u| turn_ids.iter().any(|t| t == u));
+        if id_matches {
+            let preview = extract_raw_assistant_text(entry)
+                .map(|text| truncate_utf8_bytes(&text, MAX_OUTPUT_PREVIEW_BYTES));
+            return (eid.map(ToOwned::to_owned), preview);
+        }
+    }
+    (None, None)
+}
+
 pub(crate) fn build_turn_settlement_hook(
     deps: Arc<DaemonDependencies>,
     data_plane: Arc<dyn DataPlaneSyncPort>,
@@ -587,21 +614,12 @@ pub(crate) fn build_turn_settlement_hook(
                         .read_loro_session_history_entries(&event.workspace_id, &event.session_id)
                         .unwrap_or_default()
                 };
-                for entry in entries.iter().rev() {
-                    if entry.get("role").and_then(Value::as_str) != Some("assistant") {
-                        continue;
-                    }
-                    let id_matches = entry.get("id").and_then(Value::as_str)
-                        == Some(event.assistant_id.as_str())
-                        || entry
-                            .get("userTurnId")
-                            .and_then(Value::as_str)
-                            .is_some_and(|u| event.turn_ids.iter().any(|t| t == u));
-                    if id_matches && let Some(text) = extract_raw_assistant_text(entry) {
-                        output_text = Some(truncate_utf8_bytes(&text, MAX_OUTPUT_PREVIEW_BYTES));
-                        break;
-                    }
-                }
+                let (_, preview) = find_assistant_preview_in_entries(
+                    &entries,
+                    Some(event.assistant_id.as_str()),
+                    &event.turn_ids,
+                );
+                output_text = preview;
             }
 
             let (status, error, skip_receipt) = if event.cancelled {
@@ -665,6 +683,163 @@ pub(crate) fn build_turn_settlement_hook(
 }
 
 impl DaemonRuntime {
+    async fn acquire_mcp_op_lock(
+        &self,
+        requester_session_id: &str,
+        operation_id: &str,
+    ) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = {
+            let mut guard = self.mcp_op_locks.lock();
+            guard.retain(|_, weak| weak.strong_count() > 0);
+            let key = (requester_session_id.to_string(), operation_id.to_string());
+            if let Some(existing) = guard.get(&key).and_then(std::sync::Weak::upgrade) {
+                existing
+            } else {
+                let created = Arc::new(tokio::sync::Mutex::new(()));
+                guard.insert(key, Arc::downgrade(&created));
+                created
+            }
+        };
+        lock.lock_owned().await
+    }
+
+    pub(crate) fn reconcile_active_operations_from_history(&self) {
+        let Some(data_plane) = &self.data_plane else {
+            return;
+        };
+        let active = match self.deps.inbox.list_active_operations() {
+            Ok(list) => list,
+            Err(err) => {
+                Err::<(), _>(err).log_warn_if_err("mcp_orchestration.list_active_for_reconcile");
+                return;
+            }
+        };
+        for op in &active {
+            drop(self.reconcile_single_active_operation(data_plane, op));
+        }
+    }
+
+    fn reconcile_single_active_operation(
+        &self,
+        data_plane: &Arc<dyn DataPlaneSyncPort>,
+        op: &StoredOperationRecord,
+    ) -> Option<StoredOperationRecord> {
+        if op.state != OperationState::Active {
+            return None;
+        }
+        let item = op.items.first()?;
+        let target_sid = item.target_session_id.as_deref()?;
+        let user_turn_id = item.user_turn_id.as_deref()?;
+        let ws = WorkspaceId(op.workspace_id.clone());
+
+        let meta = data_plane
+            .read_session_meta_entry(&ws, target_sid)
+            .ok()
+            .flatten();
+        let raw_meta = data_plane
+            .read_session_meta_fields_map(&ws, target_sid)
+            .ok()
+            .flatten();
+        let is_roost = meta.as_ref().and_then(|m| m.history_backend.as_deref()) == Some("roost");
+        let entries = if is_roost {
+            data_plane
+                .roost_read_raw_entries(&ws, target_sid)
+                .unwrap_or_default()
+        } else {
+            data_plane
+                .read_loro_session_history_entries(&ws, target_sid)
+                .unwrap_or_default()
+        };
+
+        let user_status = entries
+            .iter()
+            .rev()
+            .find(|e| {
+                e.get("role").and_then(Value::as_str) == Some("user")
+                    && e.get("id").and_then(Value::as_str) == Some(user_turn_id)
+            })
+            .and_then(|e| e.get("status").and_then(Value::as_str))
+            .map(ToOwned::to_owned);
+        let expected_aid = format!("assistant-{user_turn_id}");
+        let assistant_entry = entries.iter().rev().find(|e| {
+            e.get("role").and_then(Value::as_str) == Some("assistant")
+                && (e.get("userTurnId").and_then(Value::as_str) == Some(user_turn_id)
+                    || e.get("id").and_then(Value::as_str) == Some(expected_aid.as_str()))
+        });
+        let assistant_status = assistant_entry
+            .and_then(|e| e.get("status").and_then(Value::as_str))
+            .map(ToOwned::to_owned);
+        let turn_ids = vec![user_turn_id.to_string()];
+        let (found_aid, preview) =
+            find_assistant_preview_in_entries(&entries, Some(expected_aid.as_str()), &turn_ids);
+
+        let is_archived = raw_meta
+            .as_ref()
+            .and_then(|m| m.get("isArchived"))
+            .and_then(Value::as_bool)
+            == Some(true);
+
+        let (status, op_err) = match user_status.as_deref().or(assistant_status.as_deref()) {
+            Some("handled" | "completed") => (OperationItemStatus::Succeeded, None),
+            Some("failed") => (
+                OperationItemStatus::Failed,
+                Some(OperationItemError {
+                    code: "TARGET_FAILED".to_string(),
+                    message: "Target turn failed".to_string(),
+                    retryable: true,
+                }),
+            ),
+            Some("canceled" | "cancelled") => (
+                OperationItemStatus::Cancelled,
+                Some(OperationItemError {
+                    code: "TARGET_CANCELLED".to_string(),
+                    message: "Target turn was cancelled".to_string(),
+                    retryable: false,
+                }),
+            ),
+            _ if item.input_durable && is_archived => (
+                OperationItemStatus::Cancelled,
+                Some(OperationItemError {
+                    code: "TARGET_ARCHIVED".to_string(),
+                    message: "Target session was archived before turn finished".to_string(),
+                    retryable: false,
+                }),
+            ),
+            _ => return None,
+        };
+
+        let now_ms = self.deps.clock.now_epoch_ms().as_i64();
+        let output_opt = if status == OperationItemStatus::Succeeded {
+            preview.as_deref()
+        } else {
+            None
+        };
+        let assistant_id_opt = if status == OperationItemStatus::Succeeded {
+            found_aid.as_deref()
+        } else {
+            None
+        };
+        match self.deps.inbox.settle_operation_direct(
+            &op.requester_session_id,
+            &op.operation_id,
+            status,
+            Some(target_sid),
+            Some(user_turn_id),
+            assistant_id_opt,
+            output_opt,
+            op_err.as_ref(),
+            item.standalone,
+            item.input_durable,
+            now_ms,
+        ) {
+            Ok(updated) => updated,
+            Err(err) => {
+                Err::<(), _>(err).log_warn_if_err("mcp_orchestration.reconcile_settle");
+                None
+            }
+        }
+    }
+
     async fn resolve_invoking_state(
         &self,
         caller: &VerifiedPrincipal,
@@ -973,7 +1148,20 @@ impl DaemonRuntime {
         };
         let wc_kind = wc_obj.get("kind").and_then(Value::as_str).map(str::trim);
         let project_value: Option<Value> = match wc_kind {
-            Some("chat") => None,
+            Some("chat") => {
+                if wc_obj.get("projectId").is_some_and(|v| !v.is_null())
+                    || wc_obj.get("localProjectId").is_some_and(|v| !v.is_null())
+                    || wc_obj.get("worktree").is_some_and(|v| !v.is_null())
+                    || wc_obj.get("branch").is_some_and(|v| !v.is_null())
+                {
+                    return Ok(err_resp(
+                        "INVALID_INPUT",
+                        "workContext.kind='chat' cannot specify projectId, worktree, or branch",
+                        false,
+                    ));
+                }
+                None
+            }
             Some("local") => {
                 let Some(pid) = wc_obj
                     .get("projectId")
@@ -988,17 +1176,59 @@ impl DaemonRuntime {
                         false,
                     ));
                 };
-                match data_plane.read_local_project_entry(&req.workspace_id, &local_machine_id, pid)
-                {
+                let use_worktree = match wc_obj.get("worktree") {
+                    None | Some(Value::Null) => false,
+                    Some(Value::Bool(b)) => *b,
+                    Some(_) => {
+                        return Ok(err_resp(
+                            "INVALID_INPUT",
+                            "workContext.worktree must be a boolean",
+                            false,
+                        ));
+                    }
+                };
+                let branch = match wc_obj.get("branch") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(s)) => {
+                        let trimmed = s.trim();
+                        if trimmed.is_empty() {
+                            return Ok(err_resp(
+                                "INVALID_INPUT",
+                                "workContext.branch cannot be empty",
+                                false,
+                            ));
+                        }
+                        Some(trimmed.to_string())
+                    }
+                    Some(_) => {
+                        return Ok(err_resp(
+                            "INVALID_INPUT",
+                            "workContext.branch must be a string",
+                            false,
+                        ));
+                    }
+                };
+                if branch.is_some() && !use_worktree {
+                    return Ok(err_resp(
+                        "INVALID_INPUT",
+                        "workContext.branch requires workContext.worktree=true",
+                        false,
+                    ));
+                }
+                let mut proj_map = match data_plane.read_local_project_entry(
+                    &req.workspace_id,
+                    &local_machine_id,
+                    pid,
+                ) {
                     Ok(Some(proj)) => {
                         let name = proj.get("name").and_then(Value::as_str).unwrap_or(pid);
                         let root_path = proj.get("rootPath").and_then(Value::as_str).unwrap_or("");
-                        Some(json!({
-                            "kind": "local",
-                            "localProjectId": pid,
-                            "name": name,
-                            "rootPath": root_path,
-                        }))
+                        serde_json::Map::from_iter([
+                            ("kind".to_string(), json!("local")),
+                            ("localProjectId".to_string(), json!(pid)),
+                            ("name".to_string(), json!(name)),
+                            ("rootPath".to_string(), json!(root_path)),
+                        ])
                     }
                     _ => {
                         let store_match = self
@@ -1006,17 +1236,14 @@ impl DaemonRuntime {
                             .projects
                             .for_workspace(&req.workspace_id)
                             .and_then(|s| s.list_projects().ok())
-                            .and_then(|all| {
-                                all.into_iter()
-                                    .find(|p| p.project_id.0 == pid || p.name == pid)
-                            });
+                            .and_then(|all| all.into_iter().find(|p| p.project_id.0 == pid));
                         match store_match {
-                            Some(rec) => Some(json!({
-                                "kind": "local",
-                                "localProjectId": rec.project_id.0,
-                                "name": rec.name,
-                                "rootPath": rec.root_path,
-                            })),
+                            Some(rec) => serde_json::Map::from_iter([
+                                ("kind".to_string(), json!("local")),
+                                ("localProjectId".to_string(), json!(rec.project_id.0)),
+                                ("name".to_string(), json!(rec.name)),
+                                ("rootPath".to_string(), json!(rec.root_path)),
+                            ]),
                             None => {
                                 return Ok(err_resp(
                                     "PROJECT_NOT_FOUND",
@@ -1026,7 +1253,14 @@ impl DaemonRuntime {
                             }
                         }
                     }
+                };
+                if use_worktree {
+                    proj_map.insert("useWorktree".to_string(), json!(true));
+                    if let Some(ref b) = branch {
+                        proj_map.insert("branch".to_string(), json!(b));
+                    }
                 }
+                Some(Value::Object(proj_map))
             }
             Some("github") => {
                 return Ok(err_resp(
@@ -1058,6 +1292,27 @@ impl DaemonRuntime {
                 "standalone=true cannot be combined with parentConversationId or useCurrentSessionAsParent",
                 false,
             ));
+        }
+        if req.use_current_session_as_parent == Some(true) {
+            if invoking_meta.is_some_and(|m| m.parent_session_id.is_some()) {
+                return Ok(err_resp(
+                    "INVALID_INPUT",
+                    "Cannot set useCurrentSessionAsParent=true from a child session that already has parentSessionId",
+                    false,
+                ));
+            }
+            if wc_kind == Some("local")
+                || wc_obj.get("projectId").is_some_and(|v| !v.is_null())
+                || wc_obj.get("localProjectId").is_some_and(|v| !v.is_null())
+                || wc_obj.get("worktree").is_some_and(|v| !v.is_null())
+                || wc_obj.get("branch").is_some_and(|v| !v.is_null())
+            {
+                return Ok(err_resp(
+                    "INVALID_INPUT",
+                    "useCurrentSessionAsParent=true cannot be combined with local projectId, worktree, or branch",
+                    false,
+                ));
+            }
         }
 
         let parent_conv_explicit_id = match req.parent_conversation_id.as_ref() {
@@ -1224,6 +1479,10 @@ impl DaemonRuntime {
             }],
         };
 
+        let _op_guard = self
+            .acquire_mcp_op_lock(&req.invoking_session_id.0, &operation_id)
+            .await;
+
         let existing_or_created = match self.deps.inbox.accept_or_match_operation(&accept_req)? {
             AcceptOperationOutcome::Created(op) => op,
             AcceptOperationOutcome::MatchedExisting(op) => {
@@ -1307,12 +1566,13 @@ impl DaemonRuntime {
                 Some(None) => {
                     meta_fields.insert("parentConversationId".to_string(), Value::Null);
                 }
-                None => {
+                None if req.use_current_session_as_parent == Some(true) => {
                     meta_fields.insert(
                         "parentSessionId".to_string(),
                         json!(req.invoking_session_id.0),
                     );
                 }
+                None => {}
             }
         }
         if let Some(m) = non_empty_trimmed(req.mode_id.as_deref()) {
@@ -1346,8 +1606,19 @@ impl DaemonRuntime {
             invoking_meta,
             invoking_active_tid.as_deref(),
         );
+        let existing_target_meta = data_plane
+            .read_session_meta_fields_map(&req.workspace_id, &target_sid)
+            .ok()
+            .flatten()
+            .filter(|m| m.contains_key("createdAt") || m.contains_key("latestUserMsgId"));
         let materialize_res = (|| -> PortResult<()> {
-            data_plane.create_loro_session_meta(&req.workspace_id, &target_sid, &meta_fields)?;
+            if existing_target_meta.is_none() {
+                data_plane.create_loro_session_meta(
+                    &req.workspace_id,
+                    &target_sid,
+                    &meta_fields,
+                )?;
+            }
             data_plane.mutate_loro_session_doc(
                 &req.workspace_id,
                 &target_sid,
@@ -1760,6 +2031,10 @@ impl DaemonRuntime {
             }],
         };
 
+        let _op_guard = self
+            .acquire_mcp_op_lock(&req.invoking_session_id.0, &operation_id)
+            .await;
+
         let op_record = match self.deps.inbox.accept_or_match_operation(&accept_req)? {
             AcceptOperationOutcome::Created(op) => op,
             AcceptOperationOutcome::MatchedExisting(op) => {
@@ -1889,7 +2164,42 @@ impl DaemonRuntime {
             Ok(())
         };
 
-        if delivery_mode == "steer" && target_busy && !has_ready_mq {
+        let already_progressed = {
+            let entries = if is_roost {
+                data_plane
+                    .roost_read_raw_entries(&req.workspace_id, &target_sid)
+                    .unwrap_or_default()
+            } else {
+                data_plane
+                    .read_loro_session_history_entries(&req.workspace_id, &target_sid)
+                    .unwrap_or_default()
+            };
+            entries.iter().rev().any(|e| {
+                e.get("role").and_then(Value::as_str) == Some("user")
+                    && e.get("id").and_then(Value::as_str) == Some(user_turn_id.as_str())
+                    && matches!(
+                        e.get("status").and_then(Value::as_str),
+                        Some(
+                            "processing"
+                                | "handled"
+                                | "completed"
+                                | "failed"
+                                | "canceled"
+                                | "cancelled"
+                        )
+                    )
+            })
+        };
+
+        if already_progressed {
+            delivery_label = if delivery_mode == "steer" {
+                "steered".to_string()
+            } else if target_busy || has_ready_mq {
+                "queued".to_string()
+            } else {
+                "dispatched".to_string()
+            };
+        } else if delivery_mode == "steer" && target_busy && !has_ready_mq {
             if let Err(err) = data_plane.mutate_loro_session_doc(
                 &req.workspace_id,
                 &target_sid,
@@ -1962,91 +2272,89 @@ impl DaemonRuntime {
                 signed_intent_verified: true,
                 from_inbox: false,
             };
-            match runner
+            let steer_res = runner
                 .steer_session(&req.workspace_id, &target_sid, invocation)
-                .await
-            {
-                Ok(SteerVerdict::Applied) => {
-                    data_plane
-                        .mutate_loro_session_doc(
-                            &req.workspace_id,
-                            &target_sid,
-                            is_roost,
-                            &LoroSessionDocMutation::SetUserTurnStatus {
-                                turn_id: user_turn_id.clone(),
-                                status: "processing".to_string(),
-                                mark_read: false,
-                            },
-                        )
-                        .log_warn_if_err("mcp_orchestration.steer_status");
-                    let mut meta_patch = BTreeMap::new();
-                    meta_patch.insert("latestUserMsgId".to_string(), json!(user_turn_id));
-                    meta_patch.insert("lastMessageAt".to_string(), json!(now_ms));
-                    meta_patch.insert("lastActivityAt".to_string(), json!(now_ms));
-                    data_plane
-                        .update_loro_session_meta_fields(
-                            &req.workspace_id,
-                            &target_sid,
-                            &meta_patch,
-                        )
-                        .log_warn_if_err("mcp_orchestration.steer_meta");
-                    delivery_label = "steered".to_string();
-                }
-                Ok(SteerVerdict::Unknown) => {
-                    let op_err = OperationItemError {
-                        code: "STEER_DELIVERY_UNKNOWN".to_string(),
-                        message: "Steer delivery outcome is unknown; refusing automatic replay"
-                            .to_string(),
-                        retryable: false,
-                    };
-                    self.deps
-                        .inbox
-                        .settle_operation_direct(
-                            &req.invoking_session_id.0,
-                            &operation_id,
-                            OperationItemStatus::Failed,
-                            Some(&target_sid),
-                            Some(&user_turn_id),
-                            None,
-                            None,
-                            Some(&op_err),
-                            false,
-                            false,
-                            self.deps.clock.now_epoch_ms().as_i64(),
-                        )
-                        .log_warn_if_err("mcp_orchestration.fail_steer_unknown");
-                    return Ok(err_resp(
-                        "STEER_DELIVERY_UNKNOWN",
-                        "Steer delivery outcome is unknown; refusing automatic replay",
-                        false,
-                    ));
-                }
-                Ok(SteerVerdict::NotApplied) | Err(_) => {
-                    data_plane.mutate_loro_session_doc(
+                .await;
+            if let Ok(SteerVerdict::Applied) = steer_res {
+                data_plane
+                    .mutate_loro_session_doc(
                         &req.workspace_id,
                         &target_sid,
                         is_roost,
                         &LoroSessionDocMutation::SetUserTurnStatus {
                             turn_id: user_turn_id.clone(),
-                            status: "pending".to_string(),
+                            status: "processing".to_string(),
                             mark_read: false,
                         },
-                    )?;
-                    let mut meta_patch = BTreeMap::new();
-                    meta_patch.insert("latestUserMsgId".to_string(), json!(user_turn_id));
-                    meta_patch.insert("lastMessageAt".to_string(), json!(now_ms));
-                    meta_patch.insert("lastActivityAt".to_string(), json!(now_ms));
-                    data_plane.update_loro_session_meta_fields(
-                        &req.workspace_id,
-                        &target_sid,
-                        &meta_patch,
-                    )?;
-                    delivery_label = if target_busy {
-                        "queued".to_string()
-                    } else {
-                        "dispatched".to_string()
-                    };
-                }
+                    )
+                    .log_warn_if_err("mcp_orchestration.steer_status");
+                let mut meta_patch = BTreeMap::new();
+                meta_patch.insert("latestUserMsgId".to_string(), json!(user_turn_id));
+                meta_patch.insert("lastMessageAt".to_string(), json!(now_ms));
+                meta_patch.insert("lastActivityAt".to_string(), json!(now_ms));
+                data_plane
+                    .update_loro_session_meta_fields(&req.workspace_id, &target_sid, &meta_patch)
+                    .log_warn_if_err("mcp_orchestration.steer_meta");
+                delivery_label = "steered".to_string();
+            } else if matches!(steer_res, Ok(SteerVerdict::NotApplied))
+                || matches!(&steer_res, Err(err) if err.kind() == PortErrorKind::NotFound)
+            {
+                data_plane.mutate_loro_session_doc(
+                    &req.workspace_id,
+                    &target_sid,
+                    is_roost,
+                    &LoroSessionDocMutation::SetUserTurnStatus {
+                        turn_id: user_turn_id.clone(),
+                        status: "pending".to_string(),
+                        mark_read: false,
+                    },
+                )?;
+                let mut meta_patch = BTreeMap::new();
+                meta_patch.insert("latestUserMsgId".to_string(), json!(user_turn_id));
+                meta_patch.insert("lastMessageAt".to_string(), json!(now_ms));
+                meta_patch.insert("lastActivityAt".to_string(), json!(now_ms));
+                data_plane.update_loro_session_meta_fields(
+                    &req.workspace_id,
+                    &target_sid,
+                    &meta_patch,
+                )?;
+                delivery_label = if target_busy {
+                    "queued".to_string()
+                } else {
+                    "dispatched".to_string()
+                };
+            } else if let Err(err) = steer_res
+                && err.kind() == PortErrorKind::Conflict
+            {
+                return Ok(err_resp("CONFLICT", err.message(), true));
+            } else {
+                let op_err = OperationItemError {
+                    code: "STEER_DELIVERY_UNKNOWN".to_string(),
+                    message: "Steer delivery outcome is unknown; refusing automatic replay"
+                        .to_string(),
+                    retryable: false,
+                };
+                self.deps
+                    .inbox
+                    .settle_operation_direct(
+                        &req.invoking_session_id.0,
+                        &operation_id,
+                        OperationItemStatus::Failed,
+                        Some(&target_sid),
+                        Some(&user_turn_id),
+                        None,
+                        None,
+                        Some(&op_err),
+                        false,
+                        false,
+                        self.deps.clock.now_epoch_ms().as_i64(),
+                    )
+                    .log_warn_if_err("mcp_orchestration.fail_steer_unknown");
+                return Ok(err_resp(
+                    "STEER_DELIVERY_UNKNOWN",
+                    "Steer delivery outcome is unknown; refusing automatic replay",
+                    false,
+                ));
             }
         } else {
             if let Err(err) = persist_turn_ordinarily(has_ready_mq) {
@@ -2165,7 +2473,7 @@ impl DaemonRuntime {
             .expire_overdue_operations(now_ms)
             .log_warn_if_err("mcp_orchestration.expire_overdue");
 
-        let Some(op) = self
+        let Some(mut op) = self
             .deps
             .inbox
             .get_operation_for_requester(&req.invoking_session_id.0, op_id)?
@@ -2176,6 +2484,13 @@ impl DaemonRuntime {
                 false,
             ));
         };
+
+        if op.state == OperationState::Active
+            && let Some(dp) = &self.data_plane
+            && let Some(reconciled) = self.reconcile_single_active_operation(dp, &op)
+        {
+            op = reconciled;
+        }
 
         if op.state == OperationState::Finished {
             self.deps

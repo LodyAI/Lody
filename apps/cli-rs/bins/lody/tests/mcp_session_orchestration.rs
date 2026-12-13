@@ -2,16 +2,16 @@ use lody_app::{AppQuery, AppResponse, ApplicationService, McpSessionReadOutcome}
 use lody_engine::{LoroEngineHub, RepoEngineClient};
 use lody_entry::mcp_http::{McpDispatcher, McpRequestContext};
 use lody_ports::{
-    AcpEventSink, AcpInboundEvent, AcpLauncherPort, AcpSessionPort, AcpSpawnSpec,
-    ArtifactRegistryPort, DataPlaneRoom, DataPlaneSyncPort, DiffCaptureScope, DiffStorePort,
-    HistoryPort, HistoryTurnRecord, InboxStorePort, InstalledArtifact, LocalProjectId,
-    LocalProjectRecord, LoroSessionDocMutation, MachineId, ManagedArtifactSource,
-    PermissionDecision, PortError, PortErrorKind, PortResult, ProjectStorePort,
-    SequentialIdGenerator, SessionId, StaticMachineIdentity, SteerVerdict, StorageLeaseMode,
-    TurnDiffSummary, TurnId, UnavailableAutomationSandbox, UnavailableAutomationStore,
-    UnavailableGithubPollerClient, UnavailablePrPollerStore, UnavailablePtyPort,
-    UnavailableScheduleLedger, UnavailableScheduleRepo, UserId, VirtualClock, WorkspaceId,
-    WorktreeLease, WorktreePort,
+    AcceptOperationRequest, AcpEventSink, AcpInboundEvent, AcpLauncherPort, AcpSessionPort,
+    AcpSpawnSpec, ArtifactRegistryPort, DataPlaneRoom, DataPlaneSyncPort, DiffCaptureScope,
+    DiffStorePort, HistoryPort, HistoryTurnRecord, InboxStorePort, InstalledArtifact,
+    LocalProjectId, LocalProjectRecord, LoroSessionDocMutation, MachineId, ManagedArtifactSource,
+    OperationItemRecord, OperationItemStatus, OperationKind, PermissionDecision, PortError,
+    PortErrorKind, PortResult, ProjectStorePort, SequentialIdGenerator, SessionId,
+    StaticMachineIdentity, SteerVerdict, StorageLeaseMode, TurnDiffSummary, TurnId,
+    UnavailableAutomationSandbox, UnavailableAutomationStore, UnavailableGithubPollerClient,
+    UnavailablePrPollerStore, UnavailablePtyPort, UnavailableScheduleLedger,
+    UnavailableScheduleRepo, UserId, VirtualClock, WorkspaceId, WorktreeLease, WorktreePort,
 };
 use lody_runtime::{DaemonDependencies, DaemonRuntime};
 use lody_sqlite::{SqliteDataLayout, SqliteStore};
@@ -72,13 +72,48 @@ enum PromptScript {
     FailSend(String),
 }
 
+struct SyncGate {
+    entered: watch::Sender<bool>,
+    release: (Mutex<bool>, std::sync::Condvar),
+}
+
+impl SyncGate {
+    fn new() -> (Arc<Self>, watch::Receiver<bool>) {
+        let (entered, entered_rx) = watch::channel(false);
+        (
+            Arc::new(Self {
+                entered,
+                release: (Mutex::new(false), std::sync::Condvar::new()),
+            }),
+            entered_rx,
+        )
+    }
+
+    fn enter_and_wait(&self) {
+        self.entered.send_replace(true);
+        let (lock, cvar) = &self.release;
+        let mut guard = lock.lock().expect("sync gate lock");
+        while !*guard {
+            guard = cvar.wait(guard).expect("sync gate cvar");
+        }
+    }
+
+    fn open(&self) {
+        let (lock, cvar) = &self.release;
+        *lock.lock().expect("sync gate lock") = true;
+        cvar.notify_all();
+    }
+}
+
 struct MockAcpState {
     launch_count: AtomicUsize,
     cancel_count: AtomicUsize,
+    steer_calls: AtomicUsize,
     prompts: Mutex<Vec<PromptRecord>>,
     prompt_signal: WatchSignal,
     scripts: Mutex<VecDeque<PromptScript>>,
     steer_verdicts: Mutex<VecDeque<SteerVerdict>>,
+    steer_gate: Mutex<Option<Arc<SyncGate>>>,
 }
 
 impl Default for MockAcpState {
@@ -86,15 +121,20 @@ impl Default for MockAcpState {
         Self {
             launch_count: AtomicUsize::new(0),
             cancel_count: AtomicUsize::new(0),
+            steer_calls: AtomicUsize::new(0),
             prompts: Mutex::new(Vec::new()),
             prompt_signal: WatchSignal::default(),
             scripts: Mutex::new(VecDeque::new()),
             steer_verdicts: Mutex::new(VecDeque::new()),
+            steer_gate: Mutex::new(None),
         }
     }
 }
 
 impl MockAcpState {
+    fn set_steer_gate(&self, gate: Arc<SyncGate>) {
+        *self.steer_gate.lock().expect("steer_gate lock") = Some(gate);
+    }
     fn push_script(&self, script: PromptScript) {
         self.scripts.lock().expect("scripts lock").push_back(script);
     }
@@ -178,6 +218,16 @@ impl AcpSessionPort for MockAcpSession {
     }
 
     fn steer(&self, prompt: &str) -> PortResult<SteerVerdict> {
+        self.state.steer_calls.fetch_add(1, Ordering::SeqCst);
+        let gate = self
+            .state
+            .steer_gate
+            .lock()
+            .expect("steer_gate lock")
+            .take();
+        if let Some(gate) = gate {
+            gate.enter_and_wait();
+        }
         let verdict = self
             .state
             .steer_verdicts
@@ -327,13 +377,26 @@ impl HistoryPort for StubHistory {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct NoopProjects {
-    roots: Mutex<BTreeMap<String, PathBuf>>,
+    entries: Arc<Mutex<BTreeMap<String, (PathBuf, String)>>>,
+}
+
+impl NoopProjects {
+    fn insert(&self, id: &str, name: &str, root: PathBuf) {
+        self.entries
+            .lock()
+            .expect("entries")
+            .insert(id.to_string(), (root, name.to_string()));
+    }
 }
 
 impl ProjectStorePort for NoopProjects {
+    fn for_workspace(&self, _workspace_id: &WorkspaceId) -> Option<Box<dyn ProjectStorePort + '_>> {
+        Some(Box::new(self.clone()))
+    }
     fn register_project(&self, name: &str, root: &Path) -> PortResult<LocalProjectRecord> {
+        self.insert("p_test", name, root.to_path_buf());
         Ok(LocalProjectRecord {
             project_id: LocalProjectId("p_test".to_string()),
             name: name.to_string(),
@@ -343,26 +406,26 @@ impl ProjectStorePort for NoopProjects {
     }
     fn get_project(&self, id: &LocalProjectId) -> PortResult<Option<LocalProjectRecord>> {
         Ok(self
-            .roots
+            .entries
             .lock()
-            .expect("roots")
+            .expect("entries")
             .get(&id.0)
-            .map(|p| LocalProjectRecord {
+            .map(|(p, n)| LocalProjectRecord {
                 project_id: id.clone(),
-                name: id.0.clone(),
+                name: n.clone(),
                 root_path: p.clone(),
                 git_summary: None,
             }))
     }
     fn list_projects(&self) -> PortResult<Vec<LocalProjectRecord>> {
         Ok(self
-            .roots
+            .entries
             .lock()
-            .expect("roots")
+            .expect("entries")
             .iter()
-            .map(|(k, v)| LocalProjectRecord {
+            .map(|(k, (v, n))| LocalProjectRecord {
                 project_id: LocalProjectId(k.clone()),
-                name: k.clone(),
+                name: n.clone(),
                 root_path: v.clone(),
                 git_summary: None,
             })
@@ -399,7 +462,10 @@ impl DiffStorePort for NoopDiff {
     }
 }
 
-struct NoopWorktree;
+struct NoopWorktree {
+    base_dir: PathBuf,
+}
+
 impl WorktreePort for NoopWorktree {
     fn supports_git_worktree(&self) -> bool {
         true
@@ -407,16 +473,21 @@ impl WorktreePort for NoopWorktree {
     fn acquire_worktree(
         &self,
         project_id: &LocalProjectId,
-        root: &Path,
+        _root: &Path,
         session_id: &SessionId,
         base_branch: Option<&str>,
     ) -> PortResult<WorktreeLease> {
+        let wt_path = self
+            .base_dir
+            .join(format!("wt-{}-{}", project_id.0, session_id.0));
+        std::fs::create_dir_all(&wt_path)
+            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
         Ok(WorktreeLease {
             session_id: session_id.clone(),
             project_id: project_id.clone(),
-            branch_name: "main".to_string(),
+            branch_name: base_branch.unwrap_or("main").to_string(),
             base_branch: base_branch.map(ToOwned::to_owned),
-            worktree_path: root.to_path_buf(),
+            worktree_path: wt_path,
         })
     }
     fn release_worktree(&self, _: &WorktreeLease) -> PortResult<()> {
@@ -426,11 +497,14 @@ impl WorktreePort for NoopWorktree {
 
 struct Harness {
     _temp: tempfile::TempDir,
+    data_dir: PathBuf,
+    worktree_base: PathBuf,
     ws: WorkspaceId,
     mid: MachineId,
     uid: UserId,
     hub: Arc<LoroEngineHub>,
     sqlite: Arc<SqliteStore>,
+    projects: Arc<NoopProjects>,
     runtime: Arc<DaemonRuntime>,
     dispatcher: McpDispatcher,
     acp_state: Arc<MockAcpState>,
@@ -438,28 +512,24 @@ struct Harness {
 }
 
 impl Harness {
-    fn new(machine_id: &str) -> Self {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let default_cwd = temp.path().join("workdir");
-        std::fs::create_dir_all(&default_cwd).expect("mkdir workdir");
-        let data_dir = temp.path().join("data");
-        let sqlite = Arc::new(
-            SqliteStore::open(SqliteDataLayout::with_machine_id(&data_dir, machine_id))
-                .expect("open sqlite"),
-        );
-        let mid = MachineId(machine_id.to_string());
-        let ws = WorkspaceId("ws_test".to_string());
-        let uid = UserId("user_alice".to_string());
-        let hub = LoroEngineHub::in_memory(mid.clone());
-        let engine = Arc::new(RepoEngineClient::new(Arc::clone(&hub)));
-        let acp_state = Arc::new(MockAcpState::default());
-
-        let runtime = Arc::new(
+    #[allow(clippy::too_many_arguments)]
+    fn make_runtime(
+        mid: &MachineId,
+        default_cwd: &Path,
+        data_dir: &Path,
+        worktree_base: &Path,
+        hub: &Arc<LoroEngineHub>,
+        sqlite: &Arc<SqliteStore>,
+        projects: &Arc<NoopProjects>,
+        acp_state: &Arc<MockAcpState>,
+    ) -> Arc<DaemonRuntime> {
+        let engine = Arc::new(RepoEngineClient::new(Arc::clone(hub)));
+        Arc::new(
             DaemonRuntime::with_settling_timeout(
                 DaemonDependencies {
                     machine_id: mid.clone(),
                     identity: Arc::new(StaticMachineIdentity(mid.clone())),
-                    default_cwd: default_cwd.clone(),
+                    default_cwd: default_cwd.to_path_buf(),
                     shell_command: ("/bin/sh".to_string(), vec![]),
                     agent_env_builder: Arc::new(|_| BTreeMap::new()),
                     terminal_env_builder: Arc::new(|_| BTreeMap::new()),
@@ -467,8 +537,8 @@ impl Harness {
                     storage_lease: None,
                     engine,
                     history: Arc::new(StubHistory::default()),
-                    inbox: Arc::clone(&sqlite) as Arc<dyn lody_ports::InboxStorePort>,
-                    projects: Arc::new(NoopProjects::default()),
+                    inbox: Arc::clone(sqlite) as Arc<dyn lody_ports::InboxStorePort>,
+                    projects: Arc::clone(projects) as Arc<dyn ProjectStorePort>,
                     schedule_repo: Arc::new(UnavailableScheduleRepo),
                     schedule_ledger: Arc::new(UnavailableScheduleLedger),
                     automation_store: Arc::new(UnavailableAutomationStore),
@@ -478,18 +548,50 @@ impl Harness {
                     diff_store: Arc::new(NoopDiff),
                     artifacts: Arc::new(TestArtifacts(ManagedArtifactSource::Disabled)),
                     acp: Arc::new(MockAcpLauncher {
-                        state: Arc::clone(&acp_state),
+                        state: Arc::clone(acp_state),
                     }),
                     pty: Arc::new(UnavailablePtyPort),
-                    worktree: Arc::new(NoopWorktree),
+                    worktree: Arc::new(NoopWorktree {
+                        base_dir: worktree_base.to_path_buf(),
+                    }),
                     backend: None,
                     clock: Arc::new(VirtualClock::new(1_760_000_000_000)),
                     ids: Arc::new(SequentialIdGenerator::default()),
                 },
                 Duration::from_millis(50),
             )
-            .with_data_dir(data_dir)
-            .with_data_plane(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>),
+            .with_data_dir(data_dir.to_path_buf())
+            .with_data_plane(Arc::clone(hub) as Arc<dyn DataPlaneSyncPort>),
+        )
+    }
+
+    fn new(machine_id: &str) -> Self {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let default_cwd = temp.path().join("workdir");
+        std::fs::create_dir_all(&default_cwd).expect("mkdir workdir");
+        let data_dir = temp.path().join("data");
+        let worktree_base = temp.path().join("worktrees");
+        std::fs::create_dir_all(&worktree_base).expect("mkdir worktrees");
+        let sqlite = Arc::new(
+            SqliteStore::open(SqliteDataLayout::with_machine_id(&data_dir, machine_id))
+                .expect("open sqlite"),
+        );
+        let mid = MachineId(machine_id.to_string());
+        let ws = WorkspaceId("ws_test".to_string());
+        let uid = UserId("user_alice".to_string());
+        let hub = LoroEngineHub::in_memory(mid.clone());
+        let projects = Arc::new(NoopProjects::default());
+        let acp_state = Arc::new(MockAcpState::default());
+
+        let runtime = Self::make_runtime(
+            &mid,
+            &default_cwd,
+            &data_dir,
+            &worktree_base,
+            &hub,
+            &sqlite,
+            &projects,
+            &acp_state,
         );
 
         let dispatcher =
@@ -497,16 +599,40 @@ impl Harness {
 
         Self {
             _temp: temp,
+            data_dir,
+            worktree_base,
             ws,
             mid,
             uid,
             hub,
             sqlite,
+            projects,
             runtime,
             dispatcher,
             acp_state,
             default_cwd,
         }
+    }
+
+    fn seed_local_project(&self, project_id: &str, name: &str, seed_flock: bool) -> PathBuf {
+        let root = self._temp.path().join("projects").join(project_id);
+        std::fs::create_dir_all(&root).expect("mkdir project root");
+        self.projects.insert(project_id, name, root.clone());
+        if seed_flock {
+            self.hub
+                .flock_put_batch(
+                    &self.ws,
+                    &DataPlaneRoom::FlockDoc {
+                        flock_doc_id: format!("{}:mf:{}", self.ws.0, self.mid.0),
+                    },
+                    &[(
+                        &["localProject", project_id],
+                        &json!({ "id": project_id, "name": name, "rootPath": root }),
+                    )],
+                )
+                .expect("seed localProject");
+        }
+        root
     }
 
     fn seed_agent_config(&self, cfg_id: &str, cli_type: &str, agent_type: &str) {
@@ -1527,4 +1653,621 @@ async fn busy_target_queue_earlier_priority_steer_and_scoped_interrupt() {
     h.wait_session_idle("sess_worker").await;
     h.wait_session_idle("sess_caller").await;
     h.runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn work_context_routing_parent_placement_worktree_and_strict_project_id() {
+    let h = Harness::new("mach_wc");
+    h.seed_agent_config("cfg-parity-v2", "custom", "parity-mock");
+    let dir_a = h.seed_local_project("proj_a", "project-alpha", true);
+    let dir_b = h.seed_local_project("proj_b", "project-beta", true);
+    let dir_c = h.seed_local_project("proj_c_id", "proj_c_name_only", false);
+
+    // Invoking parent lives in project A.
+    h.seed_loro_session(
+        "sess_parent_a",
+        &h.uid,
+        "cfg-parity-v2",
+        "custom",
+        "parity-mock",
+        vec![(
+            "project",
+            json!({ "kind": "local", "localProjectId": "proj_a", "name": "project-alpha", "rootPath": dir_a }),
+        )],
+    );
+    let (p_tx, p_rx) = watch::channel(false);
+    h.acp_state.push_script(PromptScript::HoldUntilRelease {
+        release: p_rx,
+        reply: "parent done".to_string(),
+    });
+    h.dispatch_user_turn(
+        "sess_parent_a",
+        "turn_pa",
+        &h.uid,
+        "cfg-parity-v2",
+        "custom",
+        "parity-mock",
+        "parent boot",
+    );
+    h.acp_state.prompt_signal.wait_for_at_least(1).await;
+
+    // 1) Default lody_session_create(workContext local proj_b):
+    // must NOT write parentSessionId and must run in dir_b, NOT dir_a.
+    h.acp_state
+        .push_script(PromptScript::ImmediateReply("child b done".to_string()));
+    let (b_err, b_res) = h
+        .call_mcp(
+            "sess_parent_a",
+            "lody_session_create",
+            json!({
+                "operationId": "op_create_b",
+                "prompt": "work in project b",
+                "workContext": { "kind": "local", "projectId": "proj_b" },
+                "agentConfigId": "cfg-parity-v2",
+            }),
+        )
+        .await;
+    assert!(!b_err, "create local proj_b failed: {b_res}");
+    let child_b_sid = b_res["items"][0]["target"]["sessionId"]
+        .as_str()
+        .expect("target sessionId")
+        .to_string();
+    let op_b = h
+        .poll_operation_finished("sess_parent_a", "op_create_b")
+        .await;
+    assert_eq!(
+        op_b["completion"]["value"]["items"][0]["status"],
+        "succeeded"
+    );
+    let child_b_meta = h
+        .hub
+        .read_session_meta_fields_map(&h.ws, &child_b_sid)
+        .expect("read meta")
+        .expect("child b meta");
+    assert!(
+        child_b_meta.get("parentSessionId").is_none(),
+        "default create must not set parentSessionId: {child_b_meta:?}"
+    );
+    assert_eq!(
+        child_b_meta
+            .get("openedBySessionId")
+            .and_then(Value::as_str),
+        Some("sess_parent_a")
+    );
+    assert!(
+        h.acp_state
+            .prompts()
+            .iter()
+            .any(|p| p.prompt == "work in project b" && p.cwd == dir_b),
+        "expected ACP cwd {} (dir_b), got {:?}",
+        dir_b.display(),
+        h.acp_state.prompts()
+    );
+
+    // 2) Strict project ID lookup in fallback store: by name must fail PROJECT_NOT_FOUND, by id succeeds.
+    let (name_err, name_res) = h
+        .call_mcp(
+            "sess_parent_a",
+            "lody_session_create",
+            json!({
+                "operationId": "op_proj_by_name",
+                "prompt": "wrong name lookup",
+                "workContext": { "kind": "local", "projectId": "proj_c_name_only" },
+                "agentConfigId": "cfg-parity-v2",
+            }),
+        )
+        .await;
+    assert!(name_err);
+    assert_eq!(name_res["error"]["code"], "PROJECT_NOT_FOUND");
+
+    h.acp_state
+        .push_script(PromptScript::ImmediateReply("child c done".to_string()));
+    let (cid_err, _cid_res) = h
+        .call_mcp(
+            "sess_parent_a",
+            "lody_session_create",
+            json!({
+                "operationId": "op_proj_by_id",
+                "prompt": "exact id lookup",
+                "workContext": { "kind": "local", "projectId": "proj_c_id" },
+                "agentConfigId": "cfg-parity-v2",
+            }),
+        )
+        .await;
+    assert!(!cid_err);
+    h.poll_operation_finished("sess_parent_a", "op_proj_by_id")
+        .await;
+    assert!(
+        h.acp_state
+            .prompts()
+            .iter()
+            .any(|p| p.prompt == "exact id lookup" && p.cwd == dir_c)
+    );
+
+    // 3) Default workContext chat: no parentSessionId, cwd == data_dir/chats/<child_sid>.
+    h.acp_state
+        .push_script(PromptScript::ImmediateReply("chat child done".to_string()));
+    let (chat_err, chat_res) = h
+        .call_mcp(
+            "sess_parent_a",
+            "lody_session_create",
+            json!({
+                "operationId": "op_create_chat",
+                "prompt": "independent chat",
+                "workContext": { "kind": "chat" },
+                "agentConfigId": "cfg-parity-v2",
+            }),
+        )
+        .await;
+    assert!(!chat_err, "create chat failed: {chat_res}");
+    let child_chat_sid = chat_res["items"][0]["target"]["sessionId"]
+        .as_str()
+        .expect("chat sid")
+        .to_string();
+    h.poll_operation_finished("sess_parent_a", "op_create_chat")
+        .await;
+    let chat_meta = h
+        .hub
+        .read_session_meta_fields_map(&h.ws, &child_chat_sid)
+        .expect("meta")
+        .expect("chat meta");
+    assert!(chat_meta.get("parentSessionId").is_none());
+    let expected_chat_cwd = h.data_dir.join("chats").join(&child_chat_sid);
+    assert!(
+        h.acp_state
+            .prompts()
+            .iter()
+            .any(|p| p.prompt == "independent chat" && p.cwd == expected_chat_cwd),
+        "expected chat cwd {}, got {:?}",
+        expected_chat_cwd.display(),
+        h.acp_state.prompts()
+    );
+
+    // 4) useCurrentSessionAsParent=true with chat: sets parentSessionId and inherits parent cwd (dir_a).
+    let (sub_tx, sub_rx) = watch::channel(false);
+    h.acp_state.push_script(PromptScript::HoldUntilRelease {
+        release: sub_rx,
+        reply: "subchild done".to_string(),
+    });
+    let (u_err, u_res) = h
+        .call_mcp(
+            "sess_parent_a",
+            "lody_session_create",
+            json!({
+                "operationId": "op_use_parent",
+                "prompt": "share parent dir",
+                "workContext": { "kind": "chat" },
+                "useCurrentSessionAsParent": true,
+                "agentConfigId": "cfg-parity-v2",
+            }),
+        )
+        .await;
+    assert!(!u_err, "useCurrentSessionAsParent failed: {u_res}");
+    let sub_sid = u_res["items"][0]["target"]["sessionId"]
+        .as_str()
+        .expect("sub_sid")
+        .to_string();
+    h.acp_state.prompt_signal.wait_for_at_least(5).await;
+    let sub_meta = h
+        .hub
+        .read_session_meta_fields_map(&h.ws, &sub_sid)
+        .expect("meta")
+        .expect("sub meta");
+    assert_eq!(
+        sub_meta.get("parentSessionId").and_then(Value::as_str),
+        Some("sess_parent_a")
+    );
+    assert!(
+        h.acp_state
+            .prompts()
+            .iter()
+            .any(|p| p.prompt == "share parent dir" && p.cwd == dir_a)
+    );
+
+    // Reject useCurrentSessionAsParent=true combined with local projectId, and reject nested child.
+    let (combo_err, combo_res) = h
+        .call_mcp(
+            "sess_parent_a",
+            "lody_session_create",
+            json!({
+                "operationId": "op_invalid_combo",
+                "prompt": "bad combo",
+                "workContext": { "kind": "local", "projectId": "proj_b" },
+                "useCurrentSessionAsParent": true,
+                "agentConfigId": "cfg-parity-v2",
+            }),
+        )
+        .await;
+    assert!(combo_err);
+    assert_eq!(combo_res["error"]["code"], "INVALID_INPUT");
+
+    let (nest_err, nest_res) = h
+        .call_mcp(
+            &sub_sid,
+            "lody_session_create",
+            json!({
+                "operationId": "op_invalid_nest",
+                "prompt": "nested child",
+                "workContext": { "kind": "chat" },
+                "useCurrentSessionAsParent": true,
+                "agentConfigId": "cfg-parity-v2",
+            }),
+        )
+        .await;
+    assert!(nest_err);
+    assert_eq!(nest_res["error"]["code"], "INVALID_INPUT");
+
+    // 5) branch without worktree=true rejects; worktree=true + branch acquires worktree cwd.
+    let (br_err, br_res) = h
+        .call_mcp(
+            "sess_parent_a",
+            "lody_session_create",
+            json!({
+                "operationId": "op_branch_no_wt",
+                "prompt": "branch without worktree",
+                "workContext": { "kind": "local", "projectId": "proj_b", "branch": "feat/x" },
+                "agentConfigId": "cfg-parity-v2",
+            }),
+        )
+        .await;
+    assert!(br_err);
+    assert_eq!(br_res["error"]["code"], "INVALID_INPUT");
+
+    h.acp_state
+        .push_script(PromptScript::ImmediateReply("worktree done".to_string()));
+    let (wt_err, wt_res) = h
+        .call_mcp(
+            "sess_parent_a",
+            "lody_session_create",
+            json!({
+                "operationId": "op_with_wt",
+                "prompt": "isolated worktree task",
+                "workContext": { "kind": "local", "projectId": "proj_b", "worktree": true, "branch": "feat/x" },
+                "agentConfigId": "cfg-parity-v2",
+            }),
+        )
+        .await;
+    assert!(!wt_err, "create with worktree failed: {wt_res}");
+    let wt_sid = wt_res["items"][0]["target"]["sessionId"]
+        .as_str()
+        .expect("wt_sid")
+        .to_string();
+    h.poll_operation_finished("sess_parent_a", "op_with_wt")
+        .await;
+    let wt_meta = h
+        .hub
+        .read_session_meta_fields_map(&h.ws, &wt_sid)
+        .expect("meta")
+        .expect("wt meta");
+    assert_eq!(wt_meta["project"]["useWorktree"], json!(true));
+    assert_eq!(wt_meta["project"]["branch"], json!("feat/x"));
+    let expected_wt_cwd = h.worktree_base.join(format!("wt-proj_b-{wt_sid}"));
+    assert!(
+        h.acp_state
+            .prompts()
+            .iter()
+            .any(|p| p.prompt == "isolated worktree task" && p.cwd == expected_wt_cwd),
+        "expected worktree cwd {}, got {:?}",
+        expected_wt_cwd.display(),
+        h.acp_state.prompts()
+    );
+
+    sub_tx.send_replace(true);
+    p_tx.send_replace(true);
+    h.poll_operation_finished("sess_parent_a", "op_use_parent")
+        .await;
+    h.wait_session_idle("sess_parent_a").await;
+    h.runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_steer_single_delivery_crash_retry_guards_and_startup_reconcile() {
+    let h = Harness::new("mach_conc");
+    h.seed_agent_config("cfg-parity-v2", "custom", "parity-mock");
+    h.seed_loro_session(
+        "sess_caller",
+        &h.uid,
+        "cfg-parity-v2",
+        "custom",
+        "parity-mock",
+        vec![],
+    );
+    h.seed_loro_session(
+        "sess_worker",
+        &h.uid,
+        "cfg-parity-v2",
+        "custom",
+        "parity-mock",
+        vec![],
+    );
+
+    let (caller_tx, caller_rx) = watch::channel(false);
+    h.acp_state.push_script(PromptScript::HoldUntilRelease {
+        release: caller_rx,
+        reply: "caller done".to_string(),
+    });
+    h.dispatch_user_turn(
+        "sess_caller",
+        "turn_caller",
+        &h.uid,
+        "cfg-parity-v2",
+        "custom",
+        "parity-mock",
+        "caller active",
+    );
+
+    let (worker_tx, worker_rx) = watch::channel(false);
+    h.acp_state.push_script(PromptScript::HoldUntilRelease {
+        release: worker_rx,
+        reply: "worker done".to_string(),
+    });
+    h.dispatch_user_turn(
+        "sess_worker",
+        "turn_worker_active",
+        &h.uid,
+        "cfg-parity-v2",
+        "custom",
+        "parity-mock",
+        "worker active",
+    );
+    h.acp_state.prompt_signal.wait_for_at_least(2).await;
+
+    // 1) Concurrent duplicate operationId during blocked steer -> ACP steer called once.
+    let (steer_gate, mut steer_entered_rx) = SyncGate::new();
+    h.acp_state.set_steer_gate(Arc::clone(&steer_gate));
+    let args = json!({
+        "sessionId": "sess_worker",
+        "prompt": "concurrent steer once",
+        "operationId": "op_steer_concurrent",
+        "deliveryMode": "steer",
+    });
+    let steer_gate_rel = Arc::clone(&steer_gate);
+    let releaser = tokio::spawn(async move {
+        while !*steer_entered_rx.borrow() {
+            if steer_entered_rx.changed().await.is_err() {
+                return;
+            }
+        }
+        tokio::task::yield_now().await;
+        steer_gate_rel.open();
+    });
+    let ((e1, r1), (e2, r2)) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            h.call_mcp("sess_caller", "lody_session_chat", args.clone()),
+            h.call_mcp("sess_caller", "lody_session_chat", args),
+        )
+    })
+    .await
+    .expect("concurrent steer timed out");
+    if r1["delivery"] != "steered" && r2["delivery"] != "steered" {
+        steer_gate.open();
+    }
+    releaser.abort();
+    assert!(!e1, "first steer call failed: {r1}");
+    assert!(!e2, "second steer retry failed: {r2}");
+    assert_eq!(r1["id"], "op_steer_concurrent");
+    assert_eq!(r2["id"], "op_steer_concurrent");
+    assert!(
+        r1["delivery"] == "steered" || r2["delivery"] == "steered",
+        "expected one concurrent call to deliver steer; got r1={r1}, r2={r2}"
+    );
+    assert_eq!(
+        h.acp_state.steer_calls.load(Ordering::SeqCst),
+        1,
+        "ACP steer must be invoked exactly once for concurrent identical operationId"
+    );
+
+    // 2) Crash-retry Meta preservation: create_loro_session_meta must not clobber existing running Meta.
+    let mut existing_meta = BTreeMap::new();
+    existing_meta.insert("createdAt".to_string(), json!(12345));
+    existing_meta.insert("status".to_string(), json!({ "type": "running" }));
+    existing_meta.insert("latestUserMsgId".to_string(), json!("turn_keep"));
+    h.hub
+        .create_loro_session_meta(&h.ws, "sess_meta_preserve", &existing_meta)
+        .expect("seed existing meta");
+    let mut overwrite_meta = BTreeMap::new();
+    overwrite_meta.insert("createdAt".to_string(), json!(99999));
+    overwrite_meta.insert("status".to_string(), json!({ "type": "idle" }));
+    overwrite_meta.insert("latestUserMsgId".to_string(), json!("turn_clobber"));
+    h.hub
+        .create_loro_session_meta(&h.ws, "sess_meta_preserve", &overwrite_meta)
+        .expect("idempotent retry create_loro_session_meta");
+    let kept_meta = h
+        .hub
+        .read_session_meta_fields_map(&h.ws, "sess_meta_preserve")
+        .expect("read meta")
+        .expect("meta present");
+    assert_eq!(kept_meta["status"]["type"], json!("running"));
+    assert_eq!(kept_meta["createdAt"], json!(12345));
+    assert_eq!(kept_meta["latestUserMsgId"], json!("turn_keep"));
+
+    // 3) Crash-retry mq enqueue guard: userTurnId already in history must NOT re-enqueue into mq.
+    h.seed_loro_session(
+        "sess_mq_hist_guard",
+        &h.uid,
+        "cfg-parity-v2",
+        "custom",
+        "parity-mock",
+        vec![],
+    );
+    h.hub
+        .mutate_loro_session_doc(
+            &h.ws,
+            "sess_mq_hist_guard",
+            false,
+            &LoroSessionDocMutation::AppendUserTurn {
+                turn_id: "turn_already_promoted".to_string(),
+                user_id: h.uid.0.clone(),
+                author: None,
+                status: "handled".to_string(),
+                text: "already promoted".to_string(),
+                items: None,
+                input_config: json!({ "prompt": "already promoted" }),
+                timestamp: "2026-01-01T00:00:00.000Z".to_string(),
+            },
+        )
+        .expect("append user turn");
+    let enq_res = h
+        .hub
+        .mutate_loro_session_doc(
+            &h.ws,
+            "sess_mq_hist_guard",
+            false,
+            &LoroSessionDocMutation::EnqueueMqMessage {
+                item: json!({
+                    "id": "mq-dup-retry",
+                    "userTurnId": "turn_already_promoted",
+                    "text": "already promoted",
+                }),
+            },
+        )
+        .expect("enqueue mq retry");
+    assert_eq!(enq_res.as_deref(), Some("already_in_history"));
+    assert!(
+        !h.hub
+            .has_ready_loro_mq_entry(&h.ws, "sess_mq_hist_guard")
+            .expect("check mq"),
+        "mq must stay empty when userTurnId is already in history"
+    );
+
+    // 4) Startup reconciliation: active SQLite operation settled from completed Loro history on restart.
+    worker_tx.send_replace(true);
+    caller_tx.send_replace(true);
+    h.wait_session_idle("sess_worker").await;
+    h.wait_session_idle("sess_caller").await;
+    h.runtime.shutdown().await;
+    h.seed_loro_session(
+        "sess_reconcile_target",
+        &h.uid,
+        "cfg-parity-v2",
+        "custom",
+        "parity-mock",
+        vec![],
+    );
+    h.hub
+        .mutate_loro_session_doc(
+            &h.ws,
+            "sess_reconcile_target",
+            false,
+            &LoroSessionDocMutation::AppendUserTurn {
+                turn_id: "turn_reconcile_1".to_string(),
+                user_id: h.uid.0.clone(),
+                author: None,
+                status: "handled".to_string(),
+                text: "reconciled prompt".to_string(),
+                items: None,
+                input_config: json!({ "prompt": "reconciled prompt" }),
+                timestamp: "2026-01-01T00:00:00.000Z".to_string(),
+            },
+        )
+        .expect("append reconciled user turn");
+    h.hub
+        .mutate_loro_session_doc(
+            &h.ws,
+            "sess_reconcile_target",
+            false,
+            &LoroSessionDocMutation::EnsureAssistantTurn {
+                assistant_id: "assistant-turn_reconcile_1".to_string(),
+                user_turn_id: "turn_reconcile_1".to_string(),
+                timestamp: "2026-01-01T00:00:01.000Z".to_string(),
+                started_at: 1_760_000_001_000,
+                model_info: None,
+            },
+        )
+        .expect("ensure reconciled assistant turn");
+    h.hub
+        .mutate_loro_session_doc(
+            &h.ws,
+            "sess_reconcile_target",
+            false,
+            &LoroSessionDocMutation::AppendAssistantText {
+                assistant_id: "assistant-turn_reconcile_1".to_string(),
+                text: "reconciled reply".to_string(),
+            },
+        )
+        .expect("append reconciled assistant text");
+
+    let op_id_reconcile = "op_reconcile_restart";
+    drop(
+        h.sqlite
+            .accept_or_match_operation(&AcceptOperationRequest {
+                workspace_id: h.ws.clone(),
+                owner_machine_id: h.mid.0.clone(),
+                requester_session_id: SessionId("sess_caller".to_string()),
+                requester_user_id: h.uid.clone(),
+                operation_id: op_id_reconcile.to_string(),
+                kind: OperationKind::SessionChat,
+                fingerprint: "fp_reconcile_1".to_string(),
+                canonical_command_json: "{}".to_string(),
+                frozen_config_json: "{}".to_string(),
+                initiator_chain_depth: 0,
+                created_at_ms: 1_760_000_000_000,
+                deadline_at_ms: 1_760_000_060_000,
+                initial_items: vec![OperationItemRecord {
+                    index: 0,
+                    key: "chat".to_string(),
+                    status: OperationItemStatus::Accepted,
+                    target_session_id: Some("sess_reconcile_target".to_string()),
+                    user_turn_id: Some("turn_reconcile_1".to_string()),
+                    assistant_turn_id: None,
+                    output_text: None,
+                    error: None,
+                    standalone: false,
+                    input_durable: true,
+                }],
+            })
+            .expect("seed active operation"),
+    );
+
+    let restarted_runtime = Harness::make_runtime(
+        &h.mid,
+        &h.default_cwd,
+        &h.data_dir,
+        &h.worktree_base,
+        &h.hub,
+        &h.sqlite,
+        &h.projects,
+        &h.acp_state,
+    );
+    let restarted_dispatcher = McpDispatcher::new(
+        Arc::clone(&restarted_runtime) as Arc<dyn ApplicationService>,
+        "0.1.0",
+    );
+    let get_resp = restarted_dispatcher
+        .dispatch_jsonrpc(
+            &McpRequestContext {
+                workspace_id: h.ws.clone(),
+                session_id: SessionId("sess_caller".to_string()),
+                machine_id: h.mid.0.clone(),
+                workdir: h.default_cwd.display().to_string(),
+            },
+            json!({
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "tools/call",
+                "params": {
+                    "name": "lody_operation",
+                    "arguments": { "action": "get", "operationId": op_id_reconcile },
+                }
+            }),
+        )
+        .await
+        .expect("reconciled get response");
+    let reconciled_json: Value = serde_json::from_str(
+        get_resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text"),
+    )
+    .expect("json");
+    assert_eq!(reconciled_json["state"], "finished");
+    assert_eq!(
+        reconciled_json["completion"]["value"]["items"][0]["status"],
+        "succeeded"
+    );
+    assert_eq!(
+        reconciled_json["completion"]["value"]["items"][0]["output"]["text"],
+        "reconciled reply"
+    );
+
+    restarted_runtime.shutdown().await;
 }

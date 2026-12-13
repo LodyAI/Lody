@@ -167,6 +167,7 @@ pub struct DaemonRuntime {
     loro_runner: Option<loro_session_runner::LoroSessionRunner>,
     mcp_endpoint: Arc<RwLock<Option<McpHttpEndpointConfig>>>,
     mcp_stdio_mount_builder: Option<Arc<McpStdioMountBuilder>>,
+    pub(crate) mcp_op_locks: mcp_session_orchestration::McpOpLockMap,
     acp_start_semaphore: Arc<Semaphore>,
     root_scope: Arc<parking_lot::Mutex<Option<TaskScope>>>,
     root_cancel: CancellationToken,
@@ -257,6 +258,7 @@ impl DaemonRuntime {
             loro_runner: None,
             mcp_endpoint: Arc::new(RwLock::new(None)),
             mcp_stdio_mount_builder: None,
+            mcp_op_locks: Arc::new(parking_lot::Mutex::new(BTreeMap::new())),
             acp_start_semaphore: Arc::new(Semaphore::new(max_starts)),
             root_scope: Arc::new(parking_lot::Mutex::new(Some(root_scope))),
             root_cancel,
@@ -346,6 +348,7 @@ impl DaemonRuntime {
         let runner = self.build_loro_runner(Arc::clone(&data_plane));
         self.data_plane = Some(data_plane);
         self.loro_runner = Some(runner);
+        self.reconcile_active_operations_from_history();
         self
     }
 

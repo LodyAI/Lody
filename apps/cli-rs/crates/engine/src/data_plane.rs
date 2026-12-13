@@ -1421,6 +1421,17 @@ impl DataPlaneSyncPort for LoroEngineHub {
     ) -> PortResult<()> {
         let session_room = RoomKey::doc(format!("session-{session_id}"));
         self.ensure_room(workspace_id, &session_room, BTreeMap::new())?;
+        if let Some(existing) = self.read_session_meta_fields_map(workspace_id, session_id)?
+            && (existing.contains_key("createdAt") || existing.contains_key("latestUserMsgId"))
+        {
+            return crate::session_loro::write_session_meta_entry(
+                self,
+                workspace_id,
+                session_id,
+                true,
+                &BTreeMap::new(),
+            );
+        }
         crate::session_loro::write_session_meta_entry(self, workspace_id, session_id, true, fields)
     }
 

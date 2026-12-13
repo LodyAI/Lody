@@ -210,9 +210,34 @@ pub(crate) fn commit_mq_enqueue_only(
     hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,
     session_id: &str,
+    is_roost: bool,
     item: &Value,
 ) -> PortResult<Option<String>> {
+    let doc_lock = hub.session_doc_lock(workspace_id, session_id);
+    let _doc_guard = doc_lock.lock();
+    let target_turn_id = item
+        .get("userTurnId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if is_roost
+        && let Some(tid) = target_turn_id
+        && roost_read_raw_entries(hub, workspace_id, session_id)?
+            .iter()
+            .any(|entry| {
+                entry.get("role").and_then(Value::as_str) == Some("user")
+                    && entry.get("id").and_then(Value::as_str) == Some(tid)
+            })
+    {
+        return Ok(Some("already_in_history".to_string()));
+    }
     let (room, doc) = load_session_doc(hub, workspace_id, session_id)?;
+    if !is_roost && let Some(tid) = target_turn_id {
+        let history = doc.get_list("history");
+        if find_history_entry_map(&history, tid).is_some() {
+            return Ok(Some("already_in_history".to_string()));
+        }
+    }
     let before_vv = doc.oplog_vv();
     let mq = doc.get_movable_list("mq");
     let res = enqueue_mq_item(&mq, item)?;

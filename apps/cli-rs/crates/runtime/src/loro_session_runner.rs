@@ -399,7 +399,11 @@ impl LoroSessionRunner {
                 .await
             {
                 LoroActionStep::SteerRejected { reason } => {
-                    return Err(PortError::new(PortErrorKind::Conflict, reason));
+                    let kind = match reason {
+                        "session_not_running" | "session_cancelling" => PortErrorKind::NotFound,
+                        _ => PortErrorKind::Conflict,
+                    };
+                    return Err(PortError::new(kind, reason));
                 }
                 LoroActionStep::SendAgentSteer {
                     generation,

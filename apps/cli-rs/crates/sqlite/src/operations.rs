@@ -670,3 +670,18 @@ pub(crate) fn expire_overdue_operations(conn: &mut Connection, now_ms: i64) -> P
     tx.commit().map_err(map_sql_err)?;
     Ok(expired_count)
 }
+
+pub(crate) fn list_active_operations(conn: &Connection) -> PortResult<Vec<StoredOperationRecord>> {
+    let sql = format!(
+        "SELECT {SELECT_OP_COLS} FROM operations WHERE state = 'active' ORDER BY created_at ASC"
+    );
+    let mut stmt = conn.prepare(&sql).map_err(map_sql_err)?;
+    let mapped = stmt
+        .query_map([], row_to_stored_operation)
+        .map_err(map_sql_err)?;
+    let mut out = Vec::new();
+    for item in mapped {
+        out.push(item.map_err(map_sql_err)?);
+    }
+    Ok(out)
+}
