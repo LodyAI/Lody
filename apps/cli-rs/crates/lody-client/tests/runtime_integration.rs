@@ -1632,68 +1632,6 @@ async fn auth_token_provider_domains_projection_and_doc_bridge_end_to_end() {
     assert_eq!(deleted_data["deleted"], json!(true));
     assert_eq!(deleted_data["meta"]["title"], json!("To Delete"));
 
-    // Sending to a deleted session must reject without treating deleted as missing fields,
-    // without enqueueing into mq, without writing meta back, and without emitting queued events.
-    while events.try_recv().is_ok() {}
-    let deleted_send_err = runtime
-        .execute(ClientCommand::Extended {
-            namespace: "message".to_string(),
-            action: "send".to_string(),
-            schema_version: 1,
-            payload: json!({
-                "workspaceId": ws.0,
-                "sessionId": sid_del.0,
-                "turnId": "turn-after-delete",
-                "prompt": "must not enqueue deleted session",
-            }),
-        })
-        .await
-        .expect_err("sending to deleted session must conflict");
-    assert_eq!(deleted_send_err.kind, lody_ports::PortErrorKind::Conflict);
-    let after_del_send = runtime
-        .execute(ClientCommand::Session {
-            action: "get".to_string(),
-            workspace_id: ws.clone(),
-            session_id: Some(sid_del.clone()),
-            turn_id: None,
-            payload: json!({}),
-        })
-        .await
-        .expect("get deleted session after rejected send");
-    let ClientReply::Json {
-        data: after_del_send_data,
-        ..
-    } = after_del_send
-    else {
-        panic!("expected json reply");
-    };
-    assert_eq!(after_del_send_data["deleted"], json!(true));
-    assert!(
-        after_del_send_data["doc"]["mq"]
-            .as_array()
-            .is_none_or(Vec::is_empty)
-    );
-    assert!(after_del_send_data["meta"].get("latestUserMsgId").is_none());
-    assert!(
-        after_del_send_data["meta"]
-            .get("messageQueueUpdatedAt")
-            .is_none()
-    );
-    let mut saw_deleted_activity = false;
-    while let Ok(ev) = events.try_recv() {
-        if matches!(
-            ev.kind,
-            ClientEventKind::Session(SessionEvent::ActivityChanged { ref session_id, .. })
-                if session_id == &sid_del
-        ) {
-            saw_deleted_activity = true;
-        }
-    }
-    assert!(
-        !saw_deleted_activity,
-        "deleted session send must not emit activity notification"
-    );
-
     // Pre-existing latestUserMsgId without lastHandledUserMsgId must NOT drop first send of that turnId.
     let sid_pre = SessionId("sess-latest-pre".to_string());
     runtime
@@ -1739,152 +1677,6 @@ async fn auth_token_provider_domains_projection_and_doc_bridge_end_to_end() {
     assert_eq!(pre_mq.len(), 1);
     assert_eq!(pre_mq[0]["turnId"], json!("turn-pre-a"));
     assert_eq!(pre_mq[0]["prompt"], json!("must enqueue first turn"));
-
-    // Pre-seeded latestUserMsgId=A: if meta publish fails after inserting A into mq, retrying A
-    // (now at mq tail with latestUserMsgId == A) must still update messageQueueUpdatedAt and emit queued.
-    let sid_retry = SessionId("sess-latest-retry-interrupt".to_string());
-    runtime
-        .execute(ClientCommand::Session {
-            action: "create".to_string(),
-            workspace_id: ws.clone(),
-            session_id: Some(sid_retry.clone()),
-            turn_id: None,
-            payload: json!({
-                "title": "Interrupted Meta Retry",
-                "latestUserMsgId": "turn-retry-a",
-            }),
-        })
-        .await
-        .expect("create interrupted-retry session");
-    while events.try_recv().is_ok() {}
-    server.state.lock().fail_next_meta_write = Some((
-        "session-sess-latest-retry-interrupt".to_string(),
-        "messageQueueUpdatedAt".to_string(),
-    ));
-    let failed_send_err = runtime
-        .execute(ClientCommand::Extended {
-            namespace: "message".to_string(),
-            action: "send".to_string(),
-            schema_version: 1,
-            payload: json!({
-                "workspaceId": ws.0,
-                "sessionId": sid_retry.0,
-                "turnId": "turn-retry-a",
-                "prompt": "must publish meta on retry",
-            }),
-        })
-        .await
-        .expect_err("injected meta publish failure must fail first send");
-    assert_eq!(failed_send_err.kind, lody_ports::PortErrorKind::Internal);
-    let mid_retry_get = runtime
-        .execute(ClientCommand::Session {
-            action: "get".to_string(),
-            workspace_id: ws.clone(),
-            session_id: Some(sid_retry.clone()),
-            turn_id: None,
-            payload: json!({}),
-        })
-        .await
-        .expect("get session after failed meta publish");
-    let ClientReply::Json {
-        data: mid_retry_data,
-        ..
-    } = mid_retry_get
-    else {
-        panic!("expected json reply");
-    };
-    let mid_mq = mid_retry_data["doc"]["mq"]
-        .as_array()
-        .expect("mq array after enqueue before failed meta publish");
-    assert_eq!(mid_mq.len(), 1);
-    assert_eq!(mid_mq[0]["turnId"], json!("turn-retry-a"));
-    assert_eq!(
-        mid_retry_data["meta"]["latestUserMsgId"],
-        json!("turn-retry-a")
-    );
-    assert!(
-        mid_retry_data["meta"]
-            .get("messageQueueUpdatedAt")
-            .is_none()
-    );
-    let mut saw_queued_on_failure = false;
-    while let Ok(ev) = events.try_recv() {
-        if matches!(
-            ev.kind,
-            ClientEventKind::Session(SessionEvent::ActivityChanged {
-                ref session_id,
-                ref state,
-            }) if session_id == &sid_retry && state == "queued"
-        ) {
-            saw_queued_on_failure = true;
-        }
-    }
-    assert!(
-        !saw_queued_on_failure,
-        "failed meta publish must not emit queued event"
-    );
-
-    clock.advance_ms(5_000);
-    runtime
-        .execute(ClientCommand::Extended {
-            namespace: "message".to_string(),
-            action: "send".to_string(),
-            schema_version: 1,
-            payload: json!({
-                "workspaceId": ws.0,
-                "sessionId": sid_retry.0,
-                "turnId": "turn-retry-a",
-                "prompt": "must publish meta on retry",
-            }),
-        })
-        .await
-        .expect("retry after interrupted meta publish must succeed");
-    let after_retry_get = runtime
-        .execute(ClientCommand::Session {
-            action: "get".to_string(),
-            workspace_id: ws.clone(),
-            session_id: Some(sid_retry.clone()),
-            turn_id: None,
-            payload: json!({}),
-        })
-        .await
-        .expect("get session after retry");
-    let ClientReply::Json {
-        data: after_retry_data,
-        ..
-    } = after_retry_get
-    else {
-        panic!("expected json reply");
-    };
-    let after_retry_mq = after_retry_data["doc"]["mq"]
-        .as_array()
-        .expect("mq array after retry");
-    assert_eq!(after_retry_mq.len(), 1);
-    assert_eq!(after_retry_mq[0]["turnId"], json!("turn-retry-a"));
-    assert_eq!(
-        after_retry_data["meta"]["latestUserMsgId"],
-        json!("turn-retry-a")
-    );
-    assert_eq!(
-        after_retry_data["meta"]["messageQueueUpdatedAt"],
-        json!(clock.now_epoch_ms().as_u64())
-    );
-    let mut saw_queued_on_retry = false;
-    while let Ok(ev) = events.try_recv() {
-        if matches!(
-            ev.kind,
-            ClientEventKind::Session(SessionEvent::ActivityChanged {
-                ref session_id,
-                ref state,
-            }) if session_id == &sid_retry && state == "queued"
-        ) {
-            saw_queued_on_retry = true;
-        }
-    }
-    assert!(
-        saw_queued_on_retry,
-        "retry after interrupted meta publish must emit queued event"
-    );
 
     let _roost = runtime
         .execute(ClientCommand::History {
@@ -2455,9 +2247,10 @@ async fn local_no_remote_session_create_and_send_syncs_meta_without_get_remote_s
         if matches!(
             ev.kind,
             ClientEventKind::Session(SessionEvent::ActivityChanged {
+                ref workspace_id,
                 ref session_id,
                 ref state,
-            }) if session_id == &sid && state == "queued"
+            }) if workspace_id == &ws_local && session_id == &sid && state == "queued"
         ) {
             saw_queued = true;
         }
@@ -2479,6 +2272,343 @@ async fn local_no_remote_session_create_and_send_syncs_meta_without_get_remote_s
     assert!(!server.has_configure_remote_for(&ws_local.0));
     assert!(!server.has_get_remote_status_for(&ws_local.0));
     assert!(server.state.lock().remotes.is_empty());
+
+    runtime.stop().await.expect("stop");
+}
+
+#[tokio::test]
+async fn deleted_session_rejects_send_and_interrupted_meta_retry_publishes_receipt() {
+    let e2ee = Arc::new(PlaintextStubE2eeEngine::new());
+    let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let (runtime, server, _) = build_test_runtime(e2ee, Arc::clone(&clock));
+    let mut events = runtime.subscribe_events().await.expect("subscribe events");
+
+    runtime
+        .start(ClientStartConfig {
+            server_profile: test_profile(),
+            base_data_dir: PathBuf::from("/tmp/lody-test-mq-regression"),
+            initial_workspace_id: None,
+            read_only_offline: false,
+        })
+        .await
+        .expect("start runtime");
+
+    let ws = WorkspaceId("ws-mq-regression".to_string());
+    runtime
+        .execute(ClientCommand::Workspace {
+            action: "pin_security_mode".to_string(),
+            workspace_id: Some(ws.clone()),
+            payload: json!({ "mode": "plaintext" }),
+        })
+        .await
+        .expect("pin plaintext");
+    runtime
+        .set_active(Some(ws.clone()))
+        .await
+        .expect("set active workspace");
+
+    // 1. Deleted session must reject message.send with Conflict without enqueueing, writing meta, or notifying.
+    let sid_del = SessionId("sess-deleted-send".to_string());
+    runtime
+        .execute(ClientCommand::Session {
+            action: "create".to_string(),
+            workspace_id: ws.clone(),
+            session_id: Some(sid_del.clone()),
+            turn_id: None,
+            payload: json!({ "title": "Deleted Before Send" }),
+        })
+        .await
+        .expect("create deleted session");
+    runtime
+        .execute(ClientCommand::Session {
+            action: "delete".to_string(),
+            workspace_id: ws.clone(),
+            session_id: Some(sid_del.clone()),
+            turn_id: None,
+            payload: json!({}),
+        })
+        .await
+        .expect("delete session");
+    while events.try_recv().is_ok() {}
+    let deleted_send_err = runtime
+        .execute(ClientCommand::Extended {
+            namespace: "message".to_string(),
+            action: "send".to_string(),
+            schema_version: 1,
+            payload: json!({
+                "workspaceId": ws.0,
+                "sessionId": sid_del.0,
+                "turnId": "turn-after-delete",
+                "prompt": "must not enqueue deleted session",
+            }),
+        })
+        .await
+        .expect_err("sending to deleted session must conflict");
+    assert_eq!(deleted_send_err.kind, lody_ports::PortErrorKind::Conflict);
+    let after_del_send = runtime
+        .execute(ClientCommand::Session {
+            action: "get".to_string(),
+            workspace_id: ws.clone(),
+            session_id: Some(sid_del.clone()),
+            turn_id: None,
+            payload: json!({}),
+        })
+        .await
+        .expect("get deleted session after rejected send");
+    let ClientReply::Json {
+        data: after_del_send_data,
+        ..
+    } = after_del_send
+    else {
+        panic!("expected json reply");
+    };
+    assert_eq!(after_del_send_data["deleted"], json!(true));
+    assert!(
+        after_del_send_data["doc"]["mq"]
+            .as_array()
+            .is_none_or(Vec::is_empty)
+    );
+    assert!(after_del_send_data["meta"].get("latestUserMsgId").is_none());
+    assert!(
+        after_del_send_data["meta"]
+            .get("messageQueueUpdatedAt")
+            .is_none()
+    );
+    let mut saw_deleted_activity = false;
+    while let Ok(ev) = events.try_recv() {
+        if matches!(
+            ev.kind,
+            ClientEventKind::Session(SessionEvent::ActivityChanged {
+                ref workspace_id,
+                ref session_id,
+                ..
+            }) if workspace_id == &ws && session_id == &sid_del
+        ) {
+            saw_deleted_activity = true;
+        }
+    }
+    assert!(
+        !saw_deleted_activity,
+        "deleted session send must not emit activity notification"
+    );
+
+    // Deleting after a queued turn also must reject retry of that queued turn.
+    let sid_del_queued = SessionId("sess-deleted-after-enqueue".to_string());
+    runtime
+        .execute(ClientCommand::Session {
+            action: "create".to_string(),
+            workspace_id: ws.clone(),
+            session_id: Some(sid_del_queued.clone()),
+            turn_id: None,
+            payload: json!({ "title": "Queued Then Deleted" }),
+        })
+        .await
+        .expect("create queued-then-deleted session");
+    runtime
+        .execute(ClientCommand::Extended {
+            namespace: "message".to_string(),
+            action: "send".to_string(),
+            schema_version: 1,
+            payload: json!({
+                "workspaceId": ws.0,
+                "sessionId": sid_del_queued.0,
+                "turnId": "turn-before-delete",
+                "prompt": "queued before delete",
+            }),
+        })
+        .await
+        .expect("enqueue before delete");
+    runtime
+        .execute(ClientCommand::Session {
+            action: "delete".to_string(),
+            workspace_id: ws.clone(),
+            session_id: Some(sid_del_queued.clone()),
+            turn_id: None,
+            payload: json!({}),
+        })
+        .await
+        .expect("delete after enqueue");
+    while events.try_recv().is_ok() {}
+    let retry_deleted_err = runtime
+        .execute(ClientCommand::Extended {
+            namespace: "message".to_string(),
+            action: "send".to_string(),
+            schema_version: 1,
+            payload: json!({
+                "workspaceId": ws.0,
+                "sessionId": sid_del_queued.0,
+                "turnId": "turn-before-delete",
+                "prompt": "queued before delete",
+            }),
+        })
+        .await
+        .expect_err("retrying queued turn on deleted session must conflict");
+    assert_eq!(retry_deleted_err.kind, lody_ports::PortErrorKind::Conflict);
+    let mut saw_retry_deleted_activity = false;
+    while let Ok(ev) = events.try_recv() {
+        if matches!(
+            ev.kind,
+            ClientEventKind::Session(SessionEvent::ActivityChanged {
+                ref workspace_id,
+                ref session_id,
+                ..
+            }) if workspace_id == &ws && session_id == &sid_del_queued
+        ) {
+            saw_retry_deleted_activity = true;
+        }
+    }
+    assert!(
+        !saw_retry_deleted_activity,
+        "deleted session retry must not emit activity notification"
+    );
+
+    // 2. Pre-seeded latestUserMsgId=A: if meta publish fails after inserting A into mq, retrying A
+    // (now at mq tail with latestUserMsgId == A) must still update messageQueueUpdatedAt and emit queued.
+    let sid_retry = SessionId("sess-latest-retry-interrupt".to_string());
+    runtime
+        .execute(ClientCommand::Session {
+            action: "create".to_string(),
+            workspace_id: ws.clone(),
+            session_id: Some(sid_retry.clone()),
+            turn_id: None,
+            payload: json!({
+                "title": "Interrupted Meta Retry",
+                "latestUserMsgId": "turn-retry-a",
+            }),
+        })
+        .await
+        .expect("create interrupted-retry session");
+    while events.try_recv().is_ok() {}
+    server.state.lock().fail_next_meta_write = Some((
+        "session-sess-latest-retry-interrupt".to_string(),
+        "messageQueueUpdatedAt".to_string(),
+    ));
+    let failed_send_err = runtime
+        .execute(ClientCommand::Extended {
+            namespace: "message".to_string(),
+            action: "send".to_string(),
+            schema_version: 1,
+            payload: json!({
+                "workspaceId": ws.0,
+                "sessionId": sid_retry.0,
+                "turnId": "turn-retry-a",
+                "prompt": "must publish meta on retry",
+            }),
+        })
+        .await
+        .expect_err("injected meta publish failure must fail first send");
+    assert_eq!(failed_send_err.kind, lody_ports::PortErrorKind::Internal);
+    let mid_retry_get = runtime
+        .execute(ClientCommand::Session {
+            action: "get".to_string(),
+            workspace_id: ws.clone(),
+            session_id: Some(sid_retry.clone()),
+            turn_id: None,
+            payload: json!({}),
+        })
+        .await
+        .expect("get session after failed meta publish");
+    let ClientReply::Json {
+        data: mid_retry_data,
+        ..
+    } = mid_retry_get
+    else {
+        panic!("expected json reply");
+    };
+    let mid_mq = mid_retry_data["doc"]["mq"]
+        .as_array()
+        .expect("mq array after enqueue before failed meta publish");
+    assert_eq!(mid_mq.len(), 1);
+    assert_eq!(mid_mq[0]["turnId"], json!("turn-retry-a"));
+    assert_eq!(
+        mid_retry_data["meta"]["latestUserMsgId"],
+        json!("turn-retry-a")
+    );
+    assert!(
+        mid_retry_data["meta"]
+            .get("messageQueueUpdatedAt")
+            .is_none()
+    );
+    let mut saw_queued_on_failure = false;
+    while let Ok(ev) = events.try_recv() {
+        if matches!(
+            ev.kind,
+            ClientEventKind::Session(SessionEvent::ActivityChanged {
+                ref workspace_id,
+                ref session_id,
+                ref state,
+            }) if workspace_id == &ws && session_id == &sid_retry && state == "queued"
+        ) {
+            saw_queued_on_failure = true;
+        }
+    }
+    assert!(
+        !saw_queued_on_failure,
+        "failed meta publish must not emit queued event"
+    );
+
+    clock.advance_ms(5_000);
+    runtime
+        .execute(ClientCommand::Extended {
+            namespace: "message".to_string(),
+            action: "send".to_string(),
+            schema_version: 1,
+            payload: json!({
+                "workspaceId": ws.0,
+                "sessionId": sid_retry.0,
+                "turnId": "turn-retry-a",
+                "prompt": "must publish meta on retry",
+            }),
+        })
+        .await
+        .expect("retry after interrupted meta publish must succeed");
+    let after_retry_get = runtime
+        .execute(ClientCommand::Session {
+            action: "get".to_string(),
+            workspace_id: ws.clone(),
+            session_id: Some(sid_retry.clone()),
+            turn_id: None,
+            payload: json!({}),
+        })
+        .await
+        .expect("get session after retry");
+    let ClientReply::Json {
+        data: after_retry_data,
+        ..
+    } = after_retry_get
+    else {
+        panic!("expected json reply");
+    };
+    let after_retry_mq = after_retry_data["doc"]["mq"]
+        .as_array()
+        .expect("mq array after retry");
+    assert_eq!(after_retry_mq.len(), 1);
+    assert_eq!(after_retry_mq[0]["turnId"], json!("turn-retry-a"));
+    assert_eq!(
+        after_retry_data["meta"]["latestUserMsgId"],
+        json!("turn-retry-a")
+    );
+    assert_eq!(
+        after_retry_data["meta"]["messageQueueUpdatedAt"],
+        json!(clock.now_epoch_ms().as_u64())
+    );
+    let mut saw_queued_on_retry = false;
+    while let Ok(ev) = events.try_recv() {
+        if matches!(
+            ev.kind,
+            ClientEventKind::Session(SessionEvent::ActivityChanged {
+                ref workspace_id,
+                ref session_id,
+                ref state,
+            }) if workspace_id == &ws && session_id == &sid_retry && state == "queued"
+        ) {
+            saw_queued_on_retry = true;
+        }
+    }
+    assert!(
+        saw_queued_on_retry,
+        "retry after interrupted meta publish must emit queued event"
+    );
 
     runtime.stop().await.expect("stop");
 }
