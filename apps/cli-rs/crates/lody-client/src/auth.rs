@@ -92,6 +92,13 @@ impl AuthTokenProvider for LodyAuthTokenProvider {
         rejected_token: Option<&str>,
     ) -> Result<AuthTokenGrant, ClientError> {
         let ws_id = WorkspaceId(namespace.to_string());
+        let session_guard = self.remote_coordinator.session_guard();
+        if session_guard.is_network_blocked() {
+            return Err(ClientError::Rejected(format!(
+                "streams token request blocked while offline or stopped for '{}'",
+                ws_id.0
+            )));
+        }
         match self.e2ee_engine.workspace_security_mode(&ws_id) {
             WorkspaceSecurityMode::Encrypted { genesis_hash } => {
                 let repo_client = self.repo_client.as_ref().and_then(Weak::upgrade);
@@ -118,12 +125,10 @@ impl AuthTokenProvider for LodyAuthTokenProvider {
         let streams_port = self.control_backend.streams_tokens();
         let before_server_id = self.server_id.read().clone();
         let before_host_connected = self.host_bridge.is_host_connected();
-        let session_guard = self.remote_coordinator.session_guard();
         let before_generation = session_guard.current_generation();
-        let before_offline = session_guard.is_read_only_offline();
-        if before_offline {
+        if session_guard.is_network_blocked() {
             return Err(ClientError::Rejected(format!(
-                "plaintext streams token request blocked in read_only_offline mode for '{}'",
+                "plaintext streams token request blocked while offline or stopped for '{}'",
                 ws_id.0
             )));
         }
@@ -138,7 +143,7 @@ impl AuthTokenProvider for LodyAuthTokenProvider {
                 .await
                 .map_err(|err| ClientError::Rejected(format!("host auth token failed: {err}")))?;
             if session_guard.current_generation() != before_generation
-                || session_guard.is_read_only_offline() != before_offline
+                || session_guard.is_network_blocked()
                 || self.server_id.read().clone() != before_server_id
                 || !self.host_bridge.is_host_connected()
                 || !matches!(
@@ -196,7 +201,7 @@ impl AuthTokenProvider for LodyAuthTokenProvider {
             .reject_if_fenced()
             .map_err(|err| ClientError::Rejected(err.to_string()))?;
         if session_guard.current_generation() != before_generation
-            || session_guard.is_read_only_offline() != before_offline
+            || session_guard.is_network_blocked()
             || self.server_id.read().clone() != before_server_id
             || self.host_bridge.is_host_connected() != before_host_connected
         {
@@ -212,7 +217,7 @@ impl AuthTokenProvider for LodyAuthTokenProvider {
                 .await
                 .map_err(|err| ClientError::Rejected(format!("host auth token failed: {err}")))?;
             if session_guard.current_generation() != before_generation
-                || session_guard.is_read_only_offline() != before_offline
+                || session_guard.is_network_blocked()
                 || self.server_id.read().clone() != before_server_id
                 || !self.host_bridge.is_host_connected()
                 || after_host_token

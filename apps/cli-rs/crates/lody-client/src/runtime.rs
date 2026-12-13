@@ -74,6 +74,7 @@ impl LodyClientRuntime {
             Arc::clone(&control_backend),
             Arc::clone(&host_bridge),
         ));
+        session_guard.set_runtime_active(false);
         let remote_coordinator = Arc::new(EncryptedRemoteCoordinator::new(
             Arc::clone(&control_backend),
             Arc::clone(&e2ee_engine),
@@ -499,16 +500,30 @@ impl LodyClientPort for LodyClientRuntime {
             .set_read_only_offline(config.read_only_offline);
         self.session_guard
             .observe_start(&config.server_profile.server_id, config.read_only_offline);
+        if let Err(err) = self
+            .remote_coordinator
+            .ensure_wildcard_auth_provider(&self.repo_client, &self.auth_provider, false)
+            .await
+        {
+            let mut state = self.state.lock();
+            state.started = false;
+            state.foreground_active = false;
+            state.active_workspace = None;
+            self.session_guard.set_runtime_active(false);
+            self.doc_bridge.set_active_workspace(None);
+            return Err(err);
+        }
         if (config.read_only_offline || was_started)
             && let Err(err) = self
                 .remote_coordinator
-                .detach_remotes(&self.repo_client, &known_ws, !config.read_only_offline)
+                .pause_remotes(&self.repo_client, &known_ws, !config.read_only_offline)
                 .await
         {
             let mut state = self.state.lock();
             state.started = false;
             state.foreground_active = false;
             state.active_workspace = None;
+            self.session_guard.set_runtime_active(false);
             self.doc_bridge.set_active_workspace(None);
             return Err(err);
         }
@@ -539,6 +554,7 @@ impl LodyClientPort for LodyClientRuntime {
                         state.started = false;
                         state.foreground_active = false;
                         state.active_workspace = None;
+                        self.session_guard.set_runtime_active(false);
                         self.doc_bridge.set_active_workspace(None);
                         return Err(err);
                     }
@@ -548,6 +564,9 @@ impl LodyClientPort for LodyClientRuntime {
                         let mut state = self.state.lock();
                         state.started = false;
                         state.foreground_active = false;
+                        state.active_workspace = None;
+                        self.session_guard.set_runtime_active(false);
+                        self.doc_bridge.set_active_workspace(None);
                         return Err(err);
                     }
                 }
@@ -589,7 +608,7 @@ impl LodyClientPort for LodyClientRuntime {
         self.e2ee_engine.reset_session_state().await;
         self.session_guard.reset_for_stop();
         self.remote_coordinator
-            .detach_remotes(&self.repo_client, &known_ws, true)
+            .pause_remotes(&self.repo_client, &known_ws, true)
             .await?;
         self.remote_coordinator.clear_all();
         self.remote_coordinator.set_read_only_offline(false);
