@@ -3,17 +3,19 @@ use crate::convex_client::{ConvexAsyncClient, build_async_http_client};
 use crate::{classify_http_status_error, classify_transport_error, parse_retry_after_ms};
 use async_trait::async_trait;
 use lody_core::{
-    AuthAndAccessPort, BlobStorePort, E2eeControlPort, EntitlementControlPort, LodyControlBackend,
-    NotificationPort, PreviewTunnelPort, PushDeviceRegistration, ScmControlPort, ServerProfile,
-    SessionSharePublishRequest, SessionShareRecord, SessionSharingPort, StreamsTokenPort,
-    WELL_KNOWN_CONFIGURATION_PATH, normalize_server_origin,
+    AuthAndAccessPort, BackendCapabilities, BlobStorePort, E2eeControlPort, EntitlementControlPort,
+    LodyControlBackend, NotificationPort, PreviewTunnelPort, PushDeviceRegistration,
+    ScmControlPort, ServerId, ServerProfile, SessionSharePublishRequest, SessionShareRecord,
+    SessionSharingPort, StreamsTokenPort, WELL_KNOWN_CONFIGURATION_PATH, WellKnownDiscoveryDoc,
+    normalize_server_origin,
 };
 use lody_ports::{
-    BackendNetworkPolicy, BackendPort, BackendProfile, BlobUploadRequest, ClockPort,
-    ControlPlanePort, EntitlementPort, EntitlementStatus, IceServerConfig, IrohRelaySet,
-    MachineAccessCheck, MachineAccessDecision, MachineId, NegotiatedUploadPlan, PlatformCapability,
-    PortError, PortErrorKind, PortResult, PullRequestAssociation, ScmProviderKind,
-    ScmRepoCredential, SessionId, StreamsSyncToken, UserId, WorkspaceId,
+    AuthMethodDescriptor, BackendNetworkPolicy, BackendPort, BackendProfile, BlobUploadRequest,
+    CapabilitySet, ClockPort, ControlPlanePort, EntitlementPort, EntitlementStatus,
+    IceServerConfig, IrohRelaySet, MachineAccessCheck, MachineAccessDecision, MachineId,
+    NegotiatedUploadPlan, PlatformCapability, PortError, PortErrorKind, PortResult,
+    PullRequestAssociation, ScmProviderKind, ScmRepoCredential, SessionId, StreamsSyncToken,
+    UserId, WorkspaceId,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -162,10 +164,34 @@ pub struct ConvexControlBackend {
     profile: ServerProfile,
     convex: Arc<ConvexAsyncClient>,
     clock: Arc<dyn ClockPort>,
+    auth_revoked: Option<Arc<std::sync::atomic::AtomicBool>>,
     scm_provider_kind: ScmProviderKind,
     default_machine_name: String,
     os: String,
     cli_version: String,
+}
+
+fn build_cloud_env_server_profile(session: &CloudSessionConfig) -> PortResult<ServerProfile> {
+    let origin = normalize_server_origin(&session.api_base_url)?;
+    let server_id = ServerId::from_origin(&origin)?;
+    let discovery = WellKnownDiscoveryDoc {
+        schema_version: 1,
+        instance_id: server_id.0,
+        control_api_url: session.convex_base_url.clone(),
+        auth_issuer_url: session.auth_base_url.clone(),
+        site_origin: None,
+        auth_methods: vec![AuthMethodDescriptor::PersonalAccessToken],
+        streams_sync_url: Some(session.api_base_url.clone()),
+        blob_service_url: None,
+        artifact_mirror_url: None,
+        preview_tunnel_url: None,
+        iroh_relays: None,
+        capabilities: BackendCapabilities {
+            features: CapabilitySet::new([PlatformCapability::CloudSync]),
+            rpc_secret_v2: false,
+        },
+    };
+    ServerProfile::from_discovery(&origin, discovery, session.network.clone())
 }
 
 impl ConvexControlBackend {
@@ -186,8 +212,41 @@ impl ConvexControlBackend {
             profile,
             convex,
             clock,
+            auth_revoked: None,
             scm_provider_kind,
             default_machine_name: "lody-host".to_string(),
+            os: std::env::consts::OS.to_string(),
+            cli_version: env!("CARGO_PKG_VERSION").to_string(),
+        })
+    }
+
+    /// Constructs a [`ConvexControlBackend`] sharing an existing cloud session's [`ConvexAsyncClient`]
+    /// connection and optional revocation signal without altering persisted-profile storage layout.
+    pub fn from_cloud_client(
+        session: &CloudSessionConfig,
+        convex: Arc<ConvexAsyncClient>,
+        clock: Arc<dyn ClockPort>,
+        auth_revoked: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) -> PortResult<Self> {
+        let profile = build_cloud_env_server_profile(session)?;
+        profile.validate()?;
+        let scm_provider_kind = if profile.server_id.is_official_cloud() {
+            ScmProviderKind::GitHubCloud
+        } else {
+            ScmProviderKind::GenericGit
+        };
+        let default_machine_name = session
+            .credentials
+            .machine_name
+            .clone()
+            .unwrap_or_else(|| "lody-host".to_string());
+        Ok(Self {
+            profile,
+            convex,
+            clock,
+            auth_revoked,
+            scm_provider_kind,
+            default_machine_name,
             os: std::env::consts::OS.to_string(),
             cli_version: env!("CARGO_PKG_VERSION").to_string(),
         })
@@ -252,6 +311,13 @@ impl ConvexControlBackend {
     }
 
     fn optional_token(&self) -> Option<&str> {
+        if self
+            .auth_revoked
+            .as_ref()
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst))
+        {
+            return None;
+        }
         let trimmed = self.convex.config().credentials.token.trim();
         (!trimmed.is_empty()).then_some(trimmed)
     }

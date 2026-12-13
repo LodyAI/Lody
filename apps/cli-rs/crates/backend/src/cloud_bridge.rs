@@ -89,6 +89,7 @@ struct CloudCoordinator {
     monitor: Arc<CloudMachineMonitor>,
     presence_instance_id: String,
     root_cancel: CancellationToken,
+    auth_revoked: Arc<AtomicBool>,
     cloud_user_id: Mutex<String>,
     workspace_links: Mutex<BTreeMap<String, Arc<WorkspaceCloudLink>>>,
     sync_machines: Mutex<BTreeMap<String, CloudSyncMachine>>,
@@ -192,6 +193,7 @@ impl CloudCoordinator {
     async fn reconcile_cloud_catalog(self: &Arc<Self>, bootstrap: RemoteCatalogBootstrap) {
         if !bootstrap.user_id.trim().is_empty() {
             *self.cloud_user_id.lock() = bootstrap.user_id;
+            self.auth_revoked.store(false, Ordering::SeqCst);
         }
         let desired: BTreeSet<String> = bootstrap
             .workspaces
@@ -2135,6 +2137,13 @@ impl CloudCoordinator {
                             .workspace_link_for(workspace_id)
                             .is_some_and(|l| l.auth.is_revoked());
                     if is_terminal {
+                        if err.disposition.is_auth_revoked()
+                            || self
+                                .workspace_link_for(workspace_id)
+                                .is_some_and(|l| l.auth.is_revoked())
+                        {
+                            self.auth_revoked.store(true, Ordering::SeqCst);
+                        }
                         self.sync_machines
                             .lock()
                             .entry(workspace_id.to_string())
@@ -2203,6 +2212,9 @@ impl CloudCoordinator {
                     if err.disposition.is_auth_revoked()
                         || err.kind == PortErrorKind::Forbidden =>
                 {
+                    if err.disposition.is_auth_revoked() {
+                        self.auth_revoked.store(true, Ordering::SeqCst);
+                    }
                     lody_telemetry::tracing::warn!(
                         error_code = err.code.as_str(),
                         error = %err,
@@ -2510,16 +2522,40 @@ impl DataPlanePushSink for CloudSyncHandle {
 
 pub struct CloudSyncBridge {
     env: CloudEnvConfig,
+    cfg: CloudSessionConfig,
     data_dir: PathBuf,
+    convex: Arc<ConvexAsyncClient>,
+    auth_revoked: Arc<AtomicBool>,
 }
 
 impl CloudSyncBridge {
     pub fn from_env_and_data_dir(env: CloudEnvConfig, data_dir: &Path) -> Option<Arc<Self>> {
-        CloudSessionConfig::resolve(&env, data_dir)?;
+        let cfg = CloudSessionConfig::resolve(&env, data_dir)?;
+        let convex = Arc::new(ConvexAsyncClient::new(cfg.clone()).ok()?);
         Some(Arc::new(Self {
             env,
+            cfg,
             data_dir: data_dir.to_path_buf(),
+            convex,
+            auth_revoked: Arc::new(AtomicBool::new(false)),
         }))
+    }
+
+    /// Builds a [`lody_ports::BackendPort`] sharing this bridge's resolved cloud session,
+    /// HTTP/Convex client connection, and live auth-revocation flag.
+    pub fn backend_port(
+        &self,
+        clock: Arc<dyn lody_ports::ClockPort>,
+    ) -> PortResult<Arc<dyn lody_ports::BackendPort>> {
+        let control = crate::control_backend::ConvexControlBackend::from_cloud_client(
+            &self.cfg,
+            Arc::clone(&self.convex),
+            clock,
+            Some(Arc::clone(&self.auth_revoked)),
+        )?;
+        Ok(Arc::new(
+            crate::control_backend::ControlBackendPortAdapter::new(Arc::new(control)),
+        ))
     }
 }
 
@@ -2549,7 +2585,7 @@ impl RemoteSyncBridge for CloudSyncBridge {
                 format!("cloud bridge requires tokio runtime: {e}"),
             )
         })?;
-        let convex = Arc::new(ConvexAsyncClient::new(cfg.clone())?);
+        let convex = Arc::clone(&self.convex);
         let streams = StreamsHttpClient::new(&cfg.network)?;
         let root_cancel = CancellationToken::new();
         let monitor = CloudMachineMonitor::new(
@@ -2578,6 +2614,7 @@ impl RemoteSyncBridge for CloudSyncBridge {
             monitor,
             presence_instance_id,
             root_cancel: root_cancel.clone(),
+            auth_revoked: Arc::clone(&self.auth_revoked),
             cloud_user_id: Mutex::new(initial_cloud_user_id),
             workspace_links: Mutex::new(BTreeMap::new()),
             sync_machines: Mutex::new(BTreeMap::new()),

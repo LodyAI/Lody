@@ -2930,3 +2930,87 @@ async fn cloud_bridge_limits_permanent_sse_to_pending_local_and_releases_transie
     handle.shutdown();
     server.abort();
 }
+
+#[tokio::test]
+async fn cloud_sync_bridge_backend_port_shares_connection_and_revocation() {
+    async fn q_handler(
+        State(st): State<(Arc<AtomicBool>, Arc<AtomicU32>)>,
+        Json(body): Json<Value>,
+    ) -> Json<Value> {
+        let allowed = st.0.load(Ordering::SeqCst);
+        match body.get("path").and_then(Value::as_str).unwrap_or("") {
+            "deviceAuth:listMyWorkspacesForCliToken" => Json(
+                json!({ "status": "success", "value": { "valid": allowed, "userId": "u_bridge", "workspaces": [] } }),
+            ),
+            "machines:canDelegateMachineUseFromCliToken" | "machines:canUseMachineFromCliToken" => {
+                st.1.fetch_add(1, Ordering::SeqCst);
+                Json(json!({ "status": "success", "value": { "allowed": allowed } }))
+            }
+            _ => Json(json!({ "status": "error", "errorMessage": "unexpected" })),
+        }
+    }
+    let st = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicU32::new(0)));
+    let app = Router::new()
+        .route("/api/query", post(q_handler))
+        .with_state(st.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let server = tokio::spawn(async move {
+        drop(axum::serve(listener, app).await);
+    });
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        temp.path().join("credentials.json"),
+        r#"{"token":"tok_b","user":{"id":"u_bridge"}}"#,
+    )
+    .unwrap();
+    let env = CloudEnvConfig {
+        is_cloud_platform: true,
+        auth_url: Some(origin.clone()),
+        auth_site_url: Some(origin.clone()),
+        server_url: Some(origin),
+        loro_streams_ws_enabled: false,
+        https_proxy: None,
+        no_proxy: Vec::new(),
+    };
+    let bridge = CloudSyncBridge::from_env_and_data_dir(env, temp.path()).expect("bridge");
+    let backend = bridge
+        .backend_port(Arc::new(VirtualClock::new(1_760_000_000_000)))
+        .expect("backend");
+    let check_access = |b: Arc<dyn BackendPort>, revoked: bool| {
+        let cp = b.control_plane();
+        assert_eq!(
+            cp.authenticated_user_id().unwrap(),
+            (!revoked).then(|| UserId("u_bridge".to_string()))
+        );
+        let dec = cp
+            .verify_delegated_machine_access(&MachineAccessCheck {
+                workspace_id: WorkspaceId("ws_b".to_string()),
+                requester_user_id: UserId("u_bridge".to_string()),
+                machine_id: Some(MachineId("m_rem".to_string())),
+                local_project_id: None,
+            })
+            .unwrap();
+        assert_eq!(dec == MachineAccessDecision::Allowed, !revoked);
+        let read_ok = cp
+            .verify_session_history_read(
+                &WorkspaceId("ws_b".to_string()),
+                &MachineId("m_rem".to_string()),
+                &SessionId("s_b".to_string()),
+                "u_bridge",
+            )
+            .unwrap();
+        assert_eq!(read_ok, !revoked);
+    };
+    let b1 = Arc::clone(&backend);
+    tokio::task::spawn_blocking(move || check_access(b1, false))
+        .await
+        .unwrap();
+    st.0.store(false, Ordering::SeqCst);
+    let b2 = Arc::clone(&backend);
+    tokio::task::spawn_blocking(move || check_access(b2, true))
+        .await
+        .unwrap();
+    assert!(st.1.load(Ordering::SeqCst) >= 3);
+    server.abort();
+}
