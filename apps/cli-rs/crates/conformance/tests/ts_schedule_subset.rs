@@ -1725,3 +1725,738 @@ async fn ts_subset_negative_gates_never_dispatch() {
         runtime.shutdown().await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ts_shared_sqlite_preserves_unimported_ts_runs_and_dispatched_sessions_across_restarts_until_imported_or_revoked()
+ {
+    use lody_ports::{
+        ScheduleDestination, ScheduleMisfirePolicy, ScheduleOverlapPolicy, ScheduleRecord,
+        ScheduleRetryPolicy,
+    };
+
+    let env = FixtureEnv::new("lw_local_shared_handoff", "local:owner-1");
+    let slot_ms: i64 = 1_776_000_060_000;
+    let max_age_ms: i64 = 3_600_000;
+    // Place `now_ms` well past `slot_ms + max_age_ms` so we also verify unseen
+    // TS `Dispatched` runs are NOT marked `DISPATCHED_ACTOR_LOST_TIMEOUT`.
+    let now_past_max_age: i64 = slot_ms + max_age_ms + 120_000;
+
+    // Simulate TS Loro store on `data/loro-repo/<ws>` while Rust reads `data/loro`.
+    let ts_loro_dir = env.data_dir.join("loro-repo").join(&env.ws.0);
+    fs::create_dir_all(&ts_loro_dir).unwrap();
+    fs::write(
+        ts_loro_dir.join("repo.sqlite3"),
+        b"ts-loro-repo-placeholder",
+    )
+    .unwrap();
+
+    let make_prepared_payload =
+        |sched_id: &str, act_id: &str, state_str: &str, def: &Value, fp: &str, prompt: &str| {
+            let run_key = lody_kernel::schedule_run_key(sched_id, act_id, slot_ms);
+            let ids = lody_kernel::schedule_run_ids(
+                &run_key,
+                sched_id,
+                &lody_kernel::KernelScheduleDestination::NewSession,
+            );
+            let payload = json!({
+                "runKey": run_key,
+                "workspaceId": env.ws.0,
+                "scheduleId": sched_id,
+                "activationId": act_id,
+                "machineId": env.mid.0,
+                "agentConfigId": "cfg-ts-local-1",
+                "scheduledFor": slot_ms,
+                "plannedAt": slot_ms,
+                "definitionFingerprint": fp,
+                "state": state_str,
+                "manual": false,
+                "sessionId": ids.session_id,
+                "userTurnId": ids.user_turn_id,
+                "sourceEntryId": ids.source_entry_id,
+                "attempts": if state_str == "dispatched" { 1 } else { 0 },
+                "definition": def,
+                "prompt": prompt,
+                "prepared": {
+                    "sessionId": ids.session_id,
+                    "meta": {
+                        "id": ids.session_id,
+                        "machineId": env.mid.0,
+                        "createdAt": "2026-04-12T10:01:00.000Z",
+                        "userId": env.owner,
+                        "status": { "type": "initializing" },
+                        "isArchived": false,
+                        "cliType": "custom",
+                        "agentType": "scripted-conformance",
+                        "historyBackend": "loro",
+                        "agentConfigId": "cfg-ts-local-1",
+                        "title": format!("Title {sched_id}"),
+                        "titleSource": "user",
+                        "scheduleId": sched_id
+                    },
+                    "userTurn": {
+                        "id": ids.user_turn_id,
+                        "role": "user",
+                        "timestamp": "2026-04-12T10:01:00.000Z",
+                        "status": "prepared",
+                        "read": true,
+                        "userId": env.owner,
+                        "author": {
+                            "v": 1,
+                            "kind": "human",
+                            "userId": env.owner
+                        },
+                        "items": [{
+                            "type": "text",
+                            "text": prompt
+                        }],
+                        "scheduleRun": {
+                            "scheduleId": sched_id,
+                            "turnId": ids.user_turn_id,
+                            "title": format!("Title {sched_id}")
+                        },
+                        "inputConfig": {
+                            "prompt": prompt,
+                            "cliType": "custom",
+                            "agentType": "scripted-conformance",
+                            "agentConfigId": "cfg-ts-local-1",
+                            "mcpServerIds": []
+                        },
+                        "fileDiff": [],
+                        "finished": true
+                    },
+                    "source": {
+                        "id": ids.source_entry_id,
+                        "role": "system",
+                        "timestamp": "2026-04-12T10:01:00.000Z",
+                        "items": [{
+                            "type": "text",
+                            "text": format!("Scheduled task: Title {sched_id}")
+                        }],
+                        "fileDiff": [],
+                        "finished": true
+                    }
+                }
+            });
+            (
+                run_key,
+                ids.session_id,
+                ids.user_turn_id,
+                ids.source_entry_id,
+                payload,
+            )
+        };
+
+    let def_prep_only = make_ts_interval_definition(
+        "sched-ts-prep-only",
+        &env.owner,
+        &env.mid.0,
+        true,
+        "act-prep-only",
+        "cfg-ts-local-1",
+    );
+    let prompt_prep_only = "TS prepared only [MARK:ts-prep-only] [SCRIPTED:REPLY:prep-only-ok]";
+    let fp_prep_only = compute_ts_definition_fingerprint(&def_prep_only, prompt_prep_only);
+    let (rk_prep_only, _sid_prep_only, _tid_prep_only, _src_prep_only, payload_prep_only) =
+        make_prepared_payload(
+            "sched-ts-prep-only",
+            "act-prep-only",
+            "session_prepared",
+            &def_prep_only,
+            &fp_prep_only,
+            prompt_prep_only,
+        );
+
+    let def_prep_ptr = make_ts_interval_definition(
+        "sched-ts-prep-ptr",
+        &env.owner,
+        &env.mid.0,
+        true,
+        "act-prep-ptr",
+        "cfg-ts-local-1",
+    );
+    let prompt_prep_ptr = "TS pointer unconfirmed [MARK:ts-prep-ptr] [SCRIPTED:REPLY:prep-ptr-ok]";
+    let fp_prep_ptr = compute_ts_definition_fingerprint(&def_prep_ptr, prompt_prep_ptr);
+    let (rk_prep_ptr, sid_prep_ptr, tid_prep_ptr, src_prep_ptr, payload_prep_ptr) =
+        make_prepared_payload(
+            "sched-ts-prep-ptr",
+            "act-prep-ptr",
+            "session_prepared",
+            &def_prep_ptr,
+            &fp_prep_ptr,
+            prompt_prep_ptr,
+        );
+
+    let def_disp_prep = make_ts_interval_definition(
+        "sched-ts-disp-prep",
+        &env.owner,
+        &env.mid.0,
+        true,
+        "act-disp-prep",
+        "cfg-ts-local-1",
+    );
+    let prompt_disp_prep = "TS dispatched prepared";
+    let fp_disp_prep = compute_ts_definition_fingerprint(&def_disp_prep, prompt_disp_prep);
+    let (rk_disp_prep, _sid_disp_prep, _tid_disp_prep, _src_disp_prep, payload_disp_prep) =
+        make_prepared_payload(
+            "sched-ts-disp-prep",
+            "act-disp-prep",
+            "dispatched",
+            &def_disp_prep,
+            &fp_disp_prep,
+            prompt_disp_prep,
+        );
+
+    let def_disp_plain = make_ts_interval_definition(
+        "sched-ts-disp-plain",
+        &env.owner,
+        &env.mid.0,
+        true,
+        "act-disp-plain",
+        "cfg-ts-local-1",
+    );
+    let prompt_disp_plain = "TS dispatched plain";
+    let fp_disp_plain = compute_ts_definition_fingerprint(&def_disp_plain, prompt_disp_plain);
+    let rk_disp_plain =
+        lody_kernel::schedule_run_key("sched-ts-disp-plain", "act-disp-plain", slot_ms);
+    let ids_disp_plain = lody_kernel::schedule_run_ids(
+        &rk_disp_plain,
+        "sched-ts-disp-plain",
+        &lody_kernel::KernelScheduleDestination::NewSession,
+    );
+    let payload_disp_plain = json!({
+        "runKey": rk_disp_plain,
+        "workspaceId": env.ws.0,
+        "scheduleId": "sched-ts-disp-plain",
+        "activationId": "act-disp-plain",
+        "machineId": env.mid.0,
+        "agentConfigId": "cfg-ts-local-1",
+        "scheduledFor": slot_ms,
+        "plannedAt": slot_ms,
+        "definitionFingerprint": fp_disp_plain,
+        "state": "dispatched",
+        "manual": false,
+        "sessionId": ids_disp_plain.session_id,
+        "userTurnId": ids_disp_plain.user_turn_id,
+        "sourceEntryId": ids_disp_plain.source_entry_id,
+        "attempts": 1,
+        "definition": def_disp_plain,
+        "prompt": prompt_disp_plain,
+    });
+
+    let def_pending = make_ts_interval_definition(
+        "sched-ts-pending-other",
+        &env.owner,
+        &env.mid.0,
+        true,
+        "act-pending-other",
+        "cfg-ts-local-1",
+    );
+    let prompt_pending = "TS pending";
+    let fp_pending = compute_ts_definition_fingerprint(&def_pending, prompt_pending);
+    let (rk_pending, _sid_pending, _tid_pending, _src_pending, payload_pending) =
+        make_prepared_payload(
+            "sched-ts-pending-other",
+            "act-pending-other",
+            "pending",
+            &def_pending,
+            &fp_pending,
+            prompt_pending,
+        );
+
+    // Seed shared `schedules.sqlite` directly before starting Rust W4 (zero import in `data/loro`).
+    let ledger_seed = SqliteScheduleLedgerStore::open(&env.schedules_db_path()).unwrap();
+    for (sched_id, act_id, fp, rk, state, payload) in [
+        (
+            "sched-ts-prep-only",
+            "act-prep-only",
+            fp_prep_only.clone(),
+            rk_prep_only.clone(),
+            ScheduleRunState::SessionPrepared,
+            payload_prep_only.clone(),
+        ),
+        (
+            "sched-ts-prep-ptr",
+            "act-prep-ptr",
+            fp_prep_ptr.clone(),
+            rk_prep_ptr.clone(),
+            ScheduleRunState::SessionPrepared,
+            payload_prep_ptr.clone(),
+        ),
+        (
+            "sched-ts-disp-prep",
+            "act-disp-prep",
+            fp_disp_prep.clone(),
+            rk_disp_prep.clone(),
+            ScheduleRunState::Dispatched,
+            payload_disp_prep.clone(),
+        ),
+        (
+            "sched-ts-disp-plain",
+            "act-disp-plain",
+            fp_disp_plain.clone(),
+            rk_disp_plain.clone(),
+            ScheduleRunState::Dispatched,
+            payload_disp_plain.clone(),
+        ),
+        (
+            "sched-ts-pending-other",
+            "act-pending-other",
+            fp_pending.clone(),
+            rk_pending.clone(),
+            ScheduleRunState::Pending,
+            payload_pending.clone(),
+        ),
+    ] {
+        ledger_seed
+            .commit_planned_slot(
+                &ScheduleCursorRecord {
+                    workspace_id: env.ws.clone(),
+                    schedule_id: sched_id.to_string(),
+                    activation_id: act_id.to_string(),
+                    fingerprint: fp,
+                    last_slot: Some(slot_ms),
+                    next_slot: None,
+                    updated_at: slot_ms,
+                },
+                Some(&ScheduleLedgerRunRecord {
+                    run_key: rk,
+                    workspace_id: env.ws.clone(),
+                    schedule_id: sched_id.to_string(),
+                    state,
+                    planned_at: slot_ms,
+                    payload_json: serde_json::to_string(&payload).unwrap(),
+                }),
+            )
+            .unwrap();
+    }
+    drop(ledger_seed);
+
+    // 1. Start Rust W4 with zero manual import, tick repeatedly & across restart:
+    //    no TS run may be overwritten or dispatched, and no 5s wake loop may be scheduled.
+    for round in 0..2 {
+        let hub = env.open_hub();
+        let clock = Arc::new(VirtualClock::new(now_past_max_age as u64));
+        let (runtime, ledger, _repo, acp) = env.open_runtime(&hub, clock, None);
+
+        let next_wake = tick_schedules(&runtime, &env.ws, &env.owner, now_past_max_age).await;
+        assert_eq!(
+            next_wake, None,
+            "round {round}: unseen TS runs in `data/loro-repo` must not schedule 5s wake loops"
+        );
+        assert_eq!(acp.launches().len(), 0);
+
+        for (rk, expected_state) in [
+            (&rk_prep_only, ScheduleRunState::SessionPrepared),
+            (&rk_prep_ptr, ScheduleRunState::SessionPrepared),
+            (&rk_disp_prep, ScheduleRunState::Dispatched),
+            (&rk_disp_plain, ScheduleRunState::Dispatched),
+            (&rk_pending, ScheduleRunState::Pending),
+        ] {
+            let rec = ledger.get_run(rk).unwrap().unwrap();
+            assert_eq!(
+                rec.state, expected_state,
+                "round {round}: run {rk} must stay {expected_state:?}"
+            );
+            let stored: Value = serde_json::from_str(&rec.payload_json).unwrap();
+            assert!(stored.get("errorCode").is_none());
+            if expected_state == ScheduleRunState::SessionPrepared {
+                assert!(
+                    stored.get("prepared").is_some(),
+                    "round {round}: prepared placeholder for {rk} must stay intact"
+                );
+            }
+        }
+        runtime.shutdown().await;
+    }
+
+    // Also add a normal native Rust Managed schedule in the same workspace:
+    // unseen TS runs must NOT block normal workspace tasks.
+    {
+        let hub = env.open_hub();
+        let clock = Arc::new(VirtualClock::new(now_past_max_age as u64));
+        let (runtime, ledger, repo, _acp) = env.open_runtime(&hub, clock, None);
+        repo.upsert_schedule(&ScheduleRecord {
+            schedule_id: "sched-rust-normal".to_string(),
+            workspace_id: env.ws.clone(),
+            session_id: None,
+            author_user_id: UserId(env.owner.clone()),
+            machine_id: env.mid.clone(),
+            title: "Rust Sibling".to_string(),
+            rule: json!({ "kind": "once", "at": "2099-02-01T00:00:00.000Z" }),
+            prompt_text: "Sibling future run".to_string(),
+            enabled: true,
+            activation_id: "act-rust-sib".to_string(),
+            active_from: now_past_max_age - 1_000,
+            misfire_policy: ScheduleMisfirePolicy::RunOnce,
+            overlap_policy: ScheduleOverlapPolicy::Skip,
+            destination: ScheduleDestination::NewSession,
+            retry_policy: ScheduleRetryPolicy::default(),
+            adapter_id: "codex".to_string(),
+            definition_fingerprint: "fp-rust-sib".to_string(),
+            content_revision: 1,
+        })
+        .unwrap();
+
+        let next_wake = tick_schedules(&runtime, &env.ws, &env.owner, now_past_max_age).await;
+        let expected_future =
+            lody_kernel::parse_rfc3339_millis("2099-02-01T00:00:00.000Z").unwrap();
+        assert_eq!(next_wake, Some(expected_future));
+        assert!(
+            ledger
+                .read_planning_cursor(&env.ws, "sched-rust-normal", "act-rust-sib")
+                .unwrap()
+                .is_some()
+        );
+        // Native sibling tick still leaves all unseen TS runs intact.
+        assert_eq!(
+            ledger.get_run(&rk_prep_only).unwrap().unwrap().state,
+            ScheduleRunState::SessionPrepared
+        );
+        runtime.shutdown().await;
+    }
+
+    // 2. Offline-import TS definitions (still within maxAgeMs when testing delivery):
+    //    `sched-ts-prep-only` (within maxAge) dispatches ONCE;
+    //    `sched-ts-prep-ptr` (with pointer + history already imported into `data/loro`) reconciles without duplicate launch.
+    let dispatch_now: i64 = slot_ms + 30_000;
+    {
+        let hub = env.open_hub();
+        env.seed_agent_config(&hub, "cfg-ts-local-1", &env.mid.0, false);
+
+        // Make `sched-ts-prep-only` definition fresh (`plannedAt` kept at slot_ms; `dispatch_now = slot_ms + 30s < maxAge`).
+        seed_ts_schedule(
+            &hub,
+            &env.ws,
+            "sched-ts-prep-only",
+            &def_prep_only,
+            prompt_prep_only,
+            false,
+            None,
+            None,
+        );
+        seed_ts_schedule(
+            &hub,
+            &env.ws,
+            "sched-ts-prep-ptr",
+            &def_prep_ptr,
+            prompt_prep_ptr,
+            false,
+            None,
+            None,
+        );
+        // Import `session-<sid_prep_ptr>` with pointer `latestUserMsgId = tid_prep_ptr` already committed.
+        let ptr_room = format!("session-{sid_prep_ptr}");
+        import_flock_entries(
+            &hub,
+            &env.ws,
+            &DataPlaneRoom::Meta,
+            vec![
+                (vec![json!("e"), json!(&ptr_room)], json!(true)),
+                (
+                    vec![json!("m"), json!(&ptr_room), json!("machineId")],
+                    json!(env.mid.0),
+                ),
+                (
+                    vec![json!("m"), json!(&ptr_room), json!("ownerUserId")],
+                    json!(env.owner),
+                ),
+                (
+                    vec![json!("m"), json!(&ptr_room), json!("agentConfigId")],
+                    json!("cfg-ts-local-1"),
+                ),
+                (
+                    vec![json!("m"), json!(&ptr_room), json!("latestUserMsgId")],
+                    json!(tid_prep_ptr),
+                ),
+                (
+                    vec![json!("m"), json!(&ptr_room), json!("lastHandledUserMsgId")],
+                    json!(tid_prep_ptr),
+                ),
+            ],
+        );
+        let sdoc = LoroDoc::new();
+        let hist = sdoc.get_list("history");
+        let src = hist.push_container(LoroMap::new()).unwrap();
+        src.insert("id", src_prep_ptr.as_str()).unwrap();
+        src.insert("role", "system").unwrap();
+        let ut = hist.push_container(LoroMap::new()).unwrap();
+        ut.insert("id", tid_prep_ptr.as_str()).unwrap();
+        ut.insert("role", "user").unwrap();
+        ut.insert("status", "handled").unwrap();
+        sdoc.commit();
+        hub.import_room_delta(
+            &env.ws,
+            &DataPlaneRoom::Doc { doc_id: ptr_room },
+            DataPlaneDelta::DocUpdate {
+                data_base64: STANDARD.encode(sdoc.export(loro::ExportMode::Snapshot).unwrap()),
+            },
+        )
+        .unwrap();
+
+        let clock = Arc::new(VirtualClock::new(dispatch_now as u64));
+        let (runtime, ledger, _repo, acp) = env.open_runtime(&hub, Arc::clone(&clock), None);
+        tick_schedules(&runtime, &env.ws, &env.owner, dispatch_now).await;
+
+        wait_for_run_state(
+            &runtime,
+            &ledger,
+            &env,
+            &rk_prep_only,
+            &clock,
+            dispatch_now,
+            ScheduleRunState::Finished,
+        )
+        .await;
+        assert_eq!(
+            acp.launches().len(),
+            1,
+            "only unpointed `sched-ts-prep-only` may launch once; pointer-committed `sched-ts-prep-ptr` must not re-launch"
+        );
+        assert_eq!(
+            ledger.get_run(&rk_prep_ptr).unwrap().unwrap().state,
+            ScheduleRunState::Finished
+        );
+        // Unimported `Dispatched` and `Pending` runs stay untouched.
+        assert_eq!(
+            ledger.get_run(&rk_disp_prep).unwrap().unwrap().state,
+            ScheduleRunState::Dispatched
+        );
+        assert_eq!(
+            ledger.get_run(&rk_disp_plain).unwrap().unwrap().state,
+            ScheduleRunState::Dispatched
+        );
+        assert_eq!(
+            ledger.get_run(&rk_pending).unwrap().unwrap().state,
+            ScheduleRunState::Pending
+        );
+        runtime.shutdown().await;
+    }
+
+    // 3. Authoritative controls on the same workspace & shared ledger:
+    //    real tombstone delete, real pause, real edit, and real expiration MUST still mark Skipped.
+    {
+        let hub = env.open_hub();
+        let expire_now = now_past_max_age;
+
+        // 3a. Import tombstone for `sched-ts-pending-other` -> Skipped (DEFINITION_CHANGED_OR_DISABLED).
+        import_flock_entries(
+            &hub,
+            &env.ws,
+            &DataPlaneRoom::FlockDoc {
+                flock_doc_id: format!("{}:sr", env.ws.0),
+            },
+            vec![(
+                vec![json!("tombstone"), json!("sched-ts-pending-other")],
+                json!({ "deletedAt": expire_now }),
+            )],
+        );
+
+        // 3b. Import paused + edited + expired-active TS rows in `data/loro` alongside SQLite SessionPrepared/Pending runs.
+        let mut def_paused = make_ts_interval_definition(
+            "sched-ts-ctrl-pause",
+            &env.owner,
+            &env.mid.0,
+            true,
+            "act-ctrl-pause-1",
+            "cfg-ts-local-1",
+        );
+        let fp_ctrl_pause_1 = compute_ts_definition_fingerprint(&def_paused, "ctrl pause");
+        let (rk_ctrl_pause, _, _, _, payload_ctrl_pause) = make_prepared_payload(
+            "sched-ts-ctrl-pause",
+            "act-ctrl-pause-1",
+            "session_prepared",
+            &def_paused,
+            &fp_ctrl_pause_1,
+            "ctrl pause",
+        );
+        def_paused
+            .as_object_mut()
+            .unwrap()
+            .insert("enabled".into(), json!(false));
+        def_paused
+            .as_object_mut()
+            .unwrap()
+            .insert("activationId".into(), json!("act-ctrl-pause-2"));
+        seed_ts_schedule(
+            &hub,
+            &env.ws,
+            "sched-ts-ctrl-pause",
+            &def_paused,
+            "ctrl pause",
+            false,
+            None,
+            None,
+        );
+
+        let def_ctrl_exp = make_ts_interval_definition(
+            "sched-ts-ctrl-exp",
+            &env.owner,
+            &env.mid.0,
+            true,
+            "act-ctrl-exp-1",
+            "cfg-ts-local-1",
+        );
+        let fp_ctrl_exp = compute_ts_definition_fingerprint(&def_ctrl_exp, "ctrl exp");
+        let (rk_ctrl_exp, _, _, _, payload_ctrl_exp) = make_prepared_payload(
+            "sched-ts-ctrl-exp",
+            "act-ctrl-exp-1",
+            "session_prepared",
+            &def_ctrl_exp,
+            &fp_ctrl_exp,
+            "ctrl exp",
+        );
+        seed_ts_schedule(
+            &hub,
+            &env.ws,
+            "sched-ts-ctrl-exp",
+            &def_ctrl_exp,
+            "ctrl exp",
+            false,
+            None,
+            None,
+        );
+
+        let mut def_ctrl_edit = make_ts_interval_definition(
+            "sched-ts-ctrl-edit",
+            &env.owner,
+            &env.mid.0,
+            true,
+            "act-ctrl-edit-1",
+            "cfg-ts-local-1",
+        );
+        let fp_ctrl_edit_1 = compute_ts_definition_fingerprint(&def_ctrl_edit, "ctrl edit");
+        let (rk_ctrl_edit, _, _, _, payload_ctrl_edit) = make_prepared_payload(
+            "sched-ts-ctrl-edit",
+            "act-ctrl-edit-1",
+            "session_prepared",
+            &def_ctrl_edit,
+            &fp_ctrl_edit_1,
+            "ctrl edit",
+        );
+        def_ctrl_edit
+            .as_object_mut()
+            .unwrap()
+            .insert("activationId".into(), json!("act-ctrl-edit-2"));
+        def_ctrl_edit
+            .as_object_mut()
+            .unwrap()
+            .insert("activeFrom".into(), json!(expire_now + 60_000));
+        seed_ts_schedule(
+            &hub,
+            &env.ws,
+            "sched-ts-ctrl-edit",
+            &def_ctrl_edit,
+            "ctrl edit",
+            false,
+            None,
+            None,
+        );
+
+        let clock = Arc::new(VirtualClock::new(expire_now as u64));
+        let (runtime, ledger, repo, acp) = env.open_runtime(&hub, clock, None);
+        // Pause finished schedules from Step 2 so advancing virtual clock does not
+        // plan fresh interval occurrences for them during Step 3 cleanup checks.
+        for done_id in ["sched-ts-prep-only", "sched-ts-prep-ptr"] {
+            repo.pause_schedule(
+                &env.ws,
+                None,
+                &UserId(env.owner.clone()),
+                done_id,
+                &format!("pause-{done_id}"),
+            )
+            .unwrap();
+        }
+        for (sched_id, act_id, fp, rk, payload) in [
+            (
+                "sched-ts-ctrl-pause",
+                "act-ctrl-pause-1",
+                fp_ctrl_pause_1,
+                rk_ctrl_pause.clone(),
+                payload_ctrl_pause,
+            ),
+            (
+                "sched-ts-ctrl-edit",
+                "act-ctrl-edit-1",
+                fp_ctrl_edit_1,
+                rk_ctrl_edit.clone(),
+                payload_ctrl_edit,
+            ),
+            (
+                "sched-ts-ctrl-exp",
+                "act-ctrl-exp-1",
+                fp_ctrl_exp,
+                rk_ctrl_exp.clone(),
+                payload_ctrl_exp,
+            ),
+        ] {
+            ledger
+                .commit_planned_slot(
+                    &ScheduleCursorRecord {
+                        workspace_id: env.ws.clone(),
+                        schedule_id: sched_id.to_string(),
+                        activation_id: act_id.to_string(),
+                        fingerprint: fp,
+                        last_slot: Some(slot_ms),
+                        next_slot: None,
+                        updated_at: slot_ms,
+                    },
+                    Some(&ScheduleLedgerRunRecord {
+                        run_key: rk,
+                        workspace_id: env.ws.clone(),
+                        schedule_id: sched_id.to_string(),
+                        state: ScheduleRunState::SessionPrepared,
+                        planned_at: slot_ms,
+                        payload_json: serde_json::to_string(&payload).unwrap(),
+                    }),
+                )
+                .unwrap();
+        }
+
+        tick_schedules(&runtime, &env.ws, &env.owner, expire_now).await;
+        assert_eq!(acp.launches().len(), 0);
+
+        let tomb_run = ledger.get_run(&rk_pending).unwrap().unwrap();
+        assert_eq!(tomb_run.state, ScheduleRunState::Skipped);
+        let tomb_json: Value = serde_json::from_str(&tomb_run.payload_json).unwrap();
+        assert_eq!(
+            tomb_json["errorCode"].as_str(),
+            Some("DEFINITION_CHANGED_OR_DISABLED")
+        );
+
+        let paused_run = ledger.get_run(&rk_ctrl_pause).unwrap().unwrap();
+        assert_eq!(paused_run.state, ScheduleRunState::Skipped);
+        let paused_json: Value = serde_json::from_str(&paused_run.payload_json).unwrap();
+        assert!(
+            matches!(
+                paused_json["errorCode"].as_str(),
+                Some("ACTIVATION_REVOKED" | "DEFINITION_CHANGED_OR_DISABLED")
+            ),
+            "unexpected pause skip errorCode: {:?}",
+            paused_json["errorCode"]
+        );
+
+        let edited_run = ledger.get_run(&rk_ctrl_edit).unwrap().unwrap();
+        assert_eq!(edited_run.state, ScheduleRunState::Skipped);
+        let edited_json: Value = serde_json::from_str(&edited_run.payload_json).unwrap();
+        assert_eq!(
+            edited_json["errorCode"].as_str(),
+            Some("ACTIVATION_REVOKED")
+        );
+
+        let exp_run = ledger.get_run(&rk_ctrl_exp).unwrap().unwrap();
+        assert_eq!(exp_run.state, ScheduleRunState::Skipped);
+        let exp_json: Value = serde_json::from_str(&exp_run.payload_json).unwrap();
+        assert_eq!(exp_json["errorCode"].as_str(), Some("DISPATCH_EXPIRED"));
+
+        // Still-unimported `Dispatched` runs remain intact alongside authoritative cleanups.
+        assert_eq!(
+            ledger.get_run(&rk_disp_prep).unwrap().unwrap().state,
+            ScheduleRunState::Dispatched
+        );
+        assert_eq!(
+            ledger.get_run(&rk_disp_plain).unwrap().unwrap().state,
+            ScheduleRunState::Dispatched
+        );
+        runtime.shutdown().await;
+    }
+}
