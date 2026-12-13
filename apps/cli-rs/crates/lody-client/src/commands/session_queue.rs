@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 struct SessionMetaState {
     tx_id: TxId,
     room_tx_id: TxId,
+    deleted: bool,
     snapshot: RepoMetaSnapshot,
 }
 
@@ -33,6 +34,7 @@ struct PreEnqueueMetaReceipt {
 struct EnqueueMqOutcome {
     tx_id: TxId,
     should_check_meta_publish: bool,
+    meta_pulled: bool,
     pre_enqueue_meta: Option<PreEnqueueMetaReceipt>,
 }
 
@@ -182,6 +184,7 @@ async fn read_session_meta_keys(
     runtime: &LodyClientRuntime,
     workspace_id: &WorkspaceId,
     ns: &Namespace,
+    doc_id: &str,
     selectors: Vec<FlockReadSelector>,
     pull_once: bool,
 ) -> PortResult<SessionMetaState> {
@@ -220,6 +223,10 @@ async fn read_session_meta_keys(
         })
         .await
         .map_err(crate::error::map_client_err)?;
+    let existence_key = vec![
+        wire_value_from_json(&json!("e"))?,
+        wire_value_from_json(&json!(doc_id))?,
+    ];
     match res {
         RpcResult::FlockReadMany {
             tx_id,
@@ -227,19 +234,28 @@ async fn read_session_meta_keys(
             results,
             ..
         } => {
-            let live_entries: Vec<FlockEntry> = results
-                .into_iter()
-                .flatten()
-                .filter(|entry| !entry.deleted)
-                .map(|entry| FlockEntry {
+            let mut existence_tombstoned = false;
+            let mut live_entries = Vec::new();
+            for entry in results.into_iter().flatten() {
+                if entry.deleted {
+                    if entry.key == existence_key {
+                        existence_tombstoned = true;
+                    }
+                    continue;
+                }
+                live_entries.push(FlockEntry {
                     key: entry.key,
                     value: entry.value,
-                })
-                .collect();
+                });
+            }
+            let snapshot = RepoMetaSnapshot::from_entries(&live_entries);
+            let deleted =
+                existence_tombstoned || snapshot.docs.get(doc_id).is_some_and(|rec| rec.deleted);
             Ok(SessionMetaState {
                 tx_id,
                 room_tx_id,
-                snapshot: RepoMetaSnapshot::from_entries(&live_entries),
+                deleted,
+                snapshot,
             })
         }
         other => Err(PortError::new(
@@ -326,19 +342,20 @@ async fn upsert_session_create_meta_cas(
                     runtime,
                     workspace_id,
                     ns,
+                    doc_id,
                     session_create_meta_selectors(doc_id)?,
                     false,
                 )
                 .await?
             }
         };
-        let existing = meta_state.snapshot.docs.get(doc_id);
-        if existing.is_some_and(|rec| rec.deleted) {
+        if meta_state.deleted {
             return Err(PortError::new(
                 PortErrorKind::Conflict,
                 format!("session '{}' has been deleted", sid.0),
             ));
         }
+        let existing = meta_state.snapshot.docs.get(doc_id);
         let needs_existence = existing.is_none_or(|rec| rec.exists != Some(true));
         let missing_fields: Vec<(String, WireValue)> = match existing {
             Some(rec) => fields
@@ -428,9 +445,26 @@ async fn enqueue_session_mq_item(
                     ),
                 ));
             }
+            let meta_state = read_session_meta_keys(
+                runtime,
+                workspace_id,
+                ns,
+                doc_id,
+                session_mq_meta_selectors(doc_id)?,
+                !meta_pulled,
+            )
+            .await?;
+            meta_pulled = true;
+            if meta_state.deleted {
+                return Err(PortError::new(
+                    PortErrorKind::Conflict,
+                    format!("session '{doc_id}' has been deleted"),
+                ));
+            }
             return Ok(EnqueueMqOutcome {
                 tx_id: doc_tx_id,
                 should_check_meta_publish: idx + 1 == len,
+                meta_pulled,
                 pre_enqueue_meta: None,
             });
         }
@@ -438,11 +472,18 @@ async fn enqueue_session_mq_item(
             runtime,
             workspace_id,
             ns,
+            doc_id,
             session_mq_meta_selectors(doc_id)?,
             !meta_pulled,
         )
         .await?;
         meta_pulled = true;
+        if meta_state.deleted {
+            return Err(PortError::new(
+                PortErrorKind::Conflict,
+                format!("session '{doc_id}' has been deleted"),
+            ));
+        }
         // Boundary: without adding new persisted fields or protocol, only `lastHandledUserMsgId`
         // (proven terminal state) guards against re-enqueueing once a turn leaves `mq`; once later
         // turns advance `lastHandledUserMsgId` past it, re-enqueueing cannot be blocked reliably
@@ -453,6 +494,7 @@ async fn enqueue_session_mq_item(
             return Ok(EnqueueMqOutcome {
                 tx_id: doc_tx_id,
                 should_check_meta_publish: false,
+                meta_pulled,
                 pre_enqueue_meta: None,
             });
         }
@@ -494,6 +536,7 @@ async fn enqueue_session_mq_item(
                 return Ok(EnqueueMqOutcome {
                     tx_id: ack.tx_id,
                     should_check_meta_publish: true,
+                    meta_pulled,
                     pre_enqueue_meta: Some(pre_enqueue_receipt),
                 });
             }
@@ -516,7 +559,7 @@ async fn publish_queued_meta_cas(
     doc: &DocHandle,
     doc_id: &str,
     turn_id: &TurnId,
-    pre_enqueue_meta: Option<&PreEnqueueMetaReceipt>,
+    outcome: &EnqueueMqOutcome,
     now_ms: u64,
 ) -> PortResult<bool> {
     for attempt in 0..SESSION_DOC_CAS_RETRIES {
@@ -524,10 +567,17 @@ async fn publish_queued_meta_cas(
             runtime,
             workspace_id,
             ns,
+            doc_id,
             session_mq_meta_selectors(doc_id)?,
-            attempt == 0 && pre_enqueue_meta.is_none(),
+            attempt == 0 && !outcome.meta_pulled,
         )
         .await?;
+        if meta_state.deleted {
+            return Err(PortError::new(
+                PortErrorKind::Conflict,
+                format!("session '{doc_id}' has been deleted"),
+            ));
+        }
         let last_handled =
             meta_doc_string_field(&meta_state.snapshot, doc_id, "lastHandledUserMsgId");
         if last_handled.as_deref() == Some(turn_id.0.as_str()) {
@@ -536,10 +586,17 @@ async fn publish_queued_meta_cas(
         let cur_latest = meta_doc_string_field(&meta_state.snapshot, doc_id, "latestUserMsgId");
         let cur_mq_updated_at =
             meta_doc_u64_field(&meta_state.snapshot, doc_id, "messageQueueUpdatedAt");
-        let already_published = match pre_enqueue_meta {
-            None => cur_latest.as_deref() == Some(turn_id.0.as_str()),
+        // Without a queue receipt (`messageQueueUpdatedAt`), a pre-seeded `latestUserMsgId=A`
+        // before first enqueue cannot be treated as already notified if the first publish failed.
+        // Note: without new schema/protocol, a pre-existing TS item with only `latestUserMsgId=A`
+        // (and no `messageQueueUpdatedAt`) cannot be distinguished from an interrupted initial publish.
+        let already_published = match outcome.pre_enqueue_meta.as_ref() {
+            None => {
+                cur_latest.as_deref() == Some(turn_id.0.as_str()) && cur_mq_updated_at.is_some()
+            }
             Some(pre) => {
                 cur_latest.as_deref() == Some(turn_id.0.as_str())
+                    && cur_mq_updated_at.is_some()
                     && (pre.latest_user_msg_id.as_deref() != Some(turn_id.0.as_str())
                         || cur_mq_updated_at != pre.mq_updated_at)
             }
@@ -609,16 +666,12 @@ pub(super) async fn create_session(
         runtime,
         workspace_id,
         ns,
+        &doc_id,
         session_create_meta_selectors(&doc_id)?,
         true,
     )
     .await?;
-    if initial_meta
-        .snapshot
-        .docs
-        .get(&doc_id)
-        .is_some_and(|rec| rec.deleted)
-    {
+    if initial_meta.deleted {
         return Err(PortError::new(
             PortErrorKind::Conflict,
             format!("session '{}' has been deleted", sid.0),
@@ -698,7 +751,7 @@ pub(super) async fn send_session_message(
             &doc,
             &doc_id,
             &tid,
-            outcome.pre_enqueue_meta.as_ref(),
+            &outcome,
             now_ms,
         )
         .await?;
