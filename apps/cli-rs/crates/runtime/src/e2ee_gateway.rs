@@ -504,6 +504,11 @@ impl E2eeRemoteRpcGateway {
             .store(enabled, Ordering::SeqCst);
     }
 
+    /// Returns whether the daemon currently allows remote-control E2EE RPC methods.
+    pub fn is_remote_control_enabled(&self) -> bool {
+        self.e2ee_remote_control_enabled.load(Ordering::SeqCst)
+    }
+
     /// Loads a persisted high-water [`MachineSharingPin`] into the host state machine.
     pub fn load_machine_sharing_pin(&self, pin: MachineSharingPin) -> PortResult<()> {
         self.machine_sharing.lock().load_persisted_pin(pin)

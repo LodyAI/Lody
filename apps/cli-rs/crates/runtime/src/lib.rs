@@ -10,6 +10,7 @@ pub mod automation_runner;
 mod cloud_provider;
 mod code_collab_rpc;
 pub mod e2ee_gateway;
+pub mod e2ee_trust;
 mod finalize_runner;
 pub mod github_poller;
 mod invocation_context;
@@ -57,6 +58,10 @@ pub use e2ee_gateway::{
     AuthorizedRemoteE2eeRequest, E2eeLedgerDeviceRecord, E2eeRemoteRpcGateway,
     E2eeWorkspaceTrustPort, E2eeWorkspaceTrustState, InMemoryE2eeWorkspaceTrust,
     UnavailableE2eeWorkspaceTrust,
+};
+pub use e2ee_trust::{
+    LedgerE2eeWorkspaceTrust, MachineSharingReadPort, account_id_from_ledger_user_id,
+    ledger_user_id_from_account_id,
 };
 pub use github_poller::HttpGithubPollerClient;
 pub use pty::PortablePtyManager;
@@ -2617,15 +2622,17 @@ impl DaemonRuntime {
         let cfg = self.resolve_agent_config(&request.workspace_id, &request.config_id)?;
         self.probe_config(request, on_progress, cfg, None)
     }
-}
 
-impl ApplicationService for DaemonRuntime {
-    fn execute(&self, caller: &VerifiedPrincipal, cmd: AppCommand) -> PortResult<AppResponse> {
+    fn block_on_sync<T>(
+        &self,
+        unavailable_msg: &str,
+        fut: impl std::future::Future<Output = PortResult<T>>,
+    ) -> PortResult<T> {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
-                tokio::task::block_in_place(|| handle.block_on(self.execute_async(caller, cmd)))
+                tokio::task::block_in_place(|| handle.block_on(fut))
             } else if let Some(rt) = &self.owned_tokio {
-                rt.block_on(self.execute_async(caller, cmd))
+                rt.block_on(fut)
             } else {
                 Err(PortError::new(
                     PortErrorKind::Internal,
@@ -2633,13 +2640,16 @@ impl ApplicationService for DaemonRuntime {
                 ))
             }
         } else if let Some(rt) = &self.owned_tokio {
-            rt.block_on(self.execute_async(caller, cmd))
+            rt.block_on(fut)
         } else {
-            Err(PortError::new(
-                PortErrorKind::Internal,
-                "tokio runtime unavailable",
-            ))
+            Err(PortError::new(PortErrorKind::Internal, unavailable_msg))
         }
+    }
+}
+
+impl ApplicationService for DaemonRuntime {
+    fn execute(&self, caller: &VerifiedPrincipal, cmd: AppCommand) -> PortResult<AppResponse> {
+        self.block_on_sync("tokio runtime unavailable", self.execute_async(caller, cmd))
     }
 
     fn query(&self, caller: &VerifiedPrincipal, query: AppQuery) -> PortResult<AppResponse> {
@@ -2920,20 +2930,10 @@ impl ApplicationService for DaemonRuntime {
         &self,
         request: lody_app::RemoteE2eeRpcEnvelope,
     ) -> PortResult<Value> {
-        if let Ok(handle) = tokio::runtime::Handle::try_current()
-            && handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
-        {
-            return tokio::task::block_in_place(|| {
-                handle.block_on(self.execute_remote_e2ee_rpc_async(request))
-            });
-        }
-        if let Some(rt) = &self.owned_tokio {
-            return rt.block_on(self.execute_remote_e2ee_rpc_async(request));
-        }
-        Err(PortError::new(
-            PortErrorKind::Internal,
+        self.block_on_sync(
             "tokio runtime unavailable for remote E2EE RPC",
-        ))
+            self.execute_remote_e2ee_rpc_async(request),
+        )
     }
 
     fn active_invocation_context(

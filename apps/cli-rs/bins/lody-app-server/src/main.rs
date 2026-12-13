@@ -9,8 +9,8 @@ use lody_app_server::transport::{
     start_uds_server,
 };
 use lody_app_server::{
-    APP_SERVER_VERSION, AppServerAssemblyConfig, build_assembled_server_state,
-    run_generate_json_schema, run_generate_ts,
+    APP_SERVER_VERSION, AppServerAssemblyConfig, AppServerE2eeTrustBridge,
+    build_assembled_server_state, run_generate_json_schema, run_generate_ts,
 };
 use lody_env::{AppServerEnv, HostEnv};
 use lody_ports::{ClockPort, IdGeneratorPort};
@@ -278,13 +278,28 @@ async fn main() -> ExitCode {
             );
             assembly_cfg.reverse_rpc_timeout = Duration::from_secs(10);
             assembly_cfg.daemon_config.host_env = Some(host_env.clone());
+            let trust_bridge = match AppServerE2eeTrustBridge::prepare_daemon_config(
+                &mut assembly_cfg.daemon_config,
+                &assembly_cfg.data_dir,
+                Arc::clone(&assembly_cfg.clock),
+                Arc::clone(&assembly_cfg.ids),
+            ) {
+                Ok(bridge) => bridge,
+                Err(err) => {
+                    eprintln!("failed to initialize app-server E2EE trust bridge: {err}");
+                    drop(data_dir_lock);
+                    return ExitCode::FAILURE;
+                }
+            };
             let state = match build_assembled_server_state(assembly_cfg).await {
                 Ok(st) => st,
                 Err(err) => {
                     eprintln!("failed to initialize app-server state: {err}");
+                    drop(data_dir_lock);
                     return ExitCode::FAILURE;
                 }
             };
+            let trust_bridge_handle = trust_bridge.bind_assembled_server(&state).await;
 
             let pid = std::process::id();
             match target {
@@ -331,6 +346,7 @@ async fn main() -> ExitCode {
                         }
                     };
                     shutdown_agent_subsystem_with_timeout(&state).await;
+                    trust_bridge_handle.shutdown().await;
                     drop(data_dir_lock);
                     if let Err(err) = res {
                         eprintln!("stdio transport failed: {err}");
@@ -360,6 +376,7 @@ async fn main() -> ExitCode {
                     {
                         eprintln!("failed to write app-server.json: {err}");
                         server.shutdown().await;
+                        trust_bridge_handle.shutdown().await;
                         state.agent_subsystem.shutdown().await;
                         drop(data_dir_lock);
                         return ExitCode::FAILURE;
@@ -373,6 +390,7 @@ async fn main() -> ExitCode {
                     let exit =
                         run_server_until_exit(server, state, &descriptor_dir, pid, data_dir_lock)
                             .await;
+                    trust_bridge_handle.shutdown().await;
                     append_daily_jsonl_sync(
                         &daemon_log_dir,
                         SystemClock::new().now_epoch_ms().as_i64(),
@@ -404,6 +422,7 @@ async fn main() -> ExitCode {
                     {
                         eprintln!("failed to write app-server.json: {err}");
                         server.shutdown().await;
+                        trust_bridge_handle.shutdown().await;
                         state.agent_subsystem.shutdown().await;
                         drop(data_dir_lock);
                         return ExitCode::FAILURE;
@@ -417,6 +436,7 @@ async fn main() -> ExitCode {
                     let exit =
                         run_server_until_exit(server, state, &descriptor_dir, pid, data_dir_lock)
                             .await;
+                    trust_bridge_handle.shutdown().await;
                     append_daily_jsonl_sync(
                         &daemon_log_dir,
                         SystemClock::new().now_epoch_ms().as_i64(),

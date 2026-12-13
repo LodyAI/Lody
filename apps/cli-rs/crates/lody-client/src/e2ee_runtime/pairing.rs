@@ -152,6 +152,7 @@ impl LoroE2eeRuntimeEngine {
                         genesis_hash: genesis_hash.clone(),
                     },
                 )?;
+                self.mark_workspace_unlocked(workspace_id, true).await;
                 let state = self.refresh_and_emit_status(workspace_id).await?;
                 let device_id = rt.device_id().await.map(hex::encode);
                 Ok(json!({

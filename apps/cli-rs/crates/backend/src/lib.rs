@@ -6,6 +6,7 @@ pub mod cloud_link;
 mod cloud_monitor;
 pub mod control_backend;
 pub mod convex_client;
+pub mod e2ee_backend;
 pub mod loro_streams;
 pub mod sync_fsm;
 
@@ -18,6 +19,7 @@ pub use control_backend::{
     ControlBackendPortAdapter, ConvexControlBackend, discover_server_profile,
     discover_server_profile_blocking,
 };
+pub use e2ee_backend::{ConvexE2eeBackend, ConvexE2eeBackendConfig, DeviceCredentialResolver};
 pub use lody_core::ServerProfile;
 pub use lody_core::profile::{
     clear_server_profile, load_server_bearer_token, load_server_profile, save_server_profile,
