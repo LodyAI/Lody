@@ -3,12 +3,12 @@
  * through one loopback fake cloud. Each daemon has its own HOME and LODY_DATA_DIR; nothing is
  * shared on disk and no document is imported by hand. Run only through `run-dual.mts`.
  *
- * Per direction, the caller daemon receives the user turn and session meta through its own
- * local data plane (the renderer's path) with `machineId` bound to the executor machine. The
- * executor must pick the turn up from the cloud, run its own registered Agent, and the caller
- * must observe the reply through its data plane. The executor is then restarted on the same
- * directories and must execute a second turn. Plaintext `loro` history only: Roost history
- * (`{ws}:sh:{sid}`) is not synced by the Rust daemon yet.
+ * Per direction, a held seed session on the caller daemon exposes its real `lody` HTTP MCP
+ * endpoint. Through that MCP endpoint, the caller daemon runs `lody_session_create` bound to
+ * the executor machine and observes the reply via `lody_session_history`. The executor is then
+ * restarted on the same directories and must execute a second turn sent via `lody_session_chat`.
+ * Plaintext `loro` history only: Roost history (`{ws}:sh:{sid}`) is not synced by the Rust
+ * daemon yet.
  */
 import { spawn, type ChildProcess } from 'node:child_process';
 import assert from 'node:assert/strict';
@@ -17,11 +17,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import {
+  EphemeralStore,
   Flock,
   LoroDoc,
+  WaitAbortError,
   appendSessionUserTurn,
   createGitFixtureRepo,
   createMockAcpV2Script,
+  presenceShared,
   registerMockAcpV2,
   startDaemon,
   waitUntil,
@@ -86,7 +89,8 @@ async function startCloudDaemon(
   cloud: Cloud,
   target: ParityTarget,
   machineId: string,
-  dirs?: { tmpRoot: string; homeDir: string; dataDir: string }
+  dirs?: { tmpRoot: string; homeDir: string; dataDir: string },
+  extraEnv?: Record<string, string>
 ): Promise<DaemonHandle> {
   return await startDaemon({
     target,
@@ -100,6 +104,7 @@ async function startCloudDaemon(
       LODY_AUTH_SITE_URL: cloud.fake.baseUrl,
       LODY_SERVER_URL: cloud.fake.baseUrl,
       LODY_LORO_STREAMS_WS_ENABLED: 'false',
+      ...(extraEnv ?? {}),
     },
     beforeStart: dirs
       ? undefined
@@ -123,7 +128,11 @@ async function startCloudDaemon(
 async function startNode(
   cloud: Cloud,
   target: ParityTarget,
-  startFn: (cloud: Cloud, target: ParityTarget, machineId: string) => Promise<DaemonHandle> = startCloudDaemon,
+  startFn: (cloud: Cloud, target: ParityTarget, machineId: string) => Promise<DaemonHandle> = (
+    c,
+    t,
+    m
+  ) => startCloudDaemon(c, t, m),
   timeoutMs = TURN_TIMEOUT_MS
 ): Promise<DualNode> {
   const machineId = crypto.randomUUID();
@@ -294,13 +303,6 @@ class CallerRoom {
   }
 }
 
-function replyText(turn: any): string {
-  return (Array.isArray(turn?.items) ? turn.items : [])
-    .filter((i: any) => i?.type === 'text' && typeof i.text === 'string')
-    .map((i: any) => i.text)
-    .join('');
-}
-
 const toBase64 = (bytes: Uint8Array) => Buffer.from(bytes).toString('base64');
 const metaBundle = (meta: any) => ({ kind: 'flock-json' as const, bundle: meta.exportJson() });
 
@@ -339,98 +341,435 @@ function extractCurrentRequestText(entry: Pick<AcpPromptTraceEntry, 'blocks'>): 
   return textBlocks.join('\n').trim();
 }
 
-async function waitForReply(room: CallerRoom, turnId: string, prompt: string, label: string) {
-  const reply = await waitUntil(
-    () =>
-      room
-        .history()
-        .find((h) => h.role === 'assistant' && h.userTurnId === turnId && h.finished === true),
-    label,
-    TURN_TIMEOUT_MS
-  );
-  const text = replyText(reply);
-  assert.ok(text.includes(prompt), `${label}: unexpected reply text ${text}`);
-  const hist = room.history();
-  assert.equal(
-    hist.filter((h) => h.role === 'user' && h.id === turnId).length,
-    1,
-    `${label}: user turn duplicated`
-  );
-  assert.equal(
-    hist.filter((h) => h.role === 'assistant' && h.userTurnId === turnId).length,
-    1,
-    `${label}: more than one executor answered`
-  );
-  return reply;
+function isMachineOnlineInFakeCloud(cloud: Cloud, machineId: string): boolean {
+  const key = `/ds/lody/${encodeURIComponent(`${cloud.wsId}:meta`)}?ephemeral=presence`;
+  const entry = cloud.fake.streams.get(key);
+  if (!entry || entry.bodies.length === 0) return false;
+  const store = new EphemeralStore(presenceShared.LODY_PRESENCE_TTL_MS);
+  for (const body of entry.bodies) {
+    if (body.byteLength > 0) {
+      try {
+        store.apply(body);
+      } catch {}
+    }
+  }
+  const parsed = presenceShared.parseLodyPresenceStates(store.getAllStates());
+  return presenceShared.collectOnlineMachineIdsFromPresence(parsed, Date.now()).has(machineId);
+}
+
+class McpToolError extends Error {
+  readonly code: string;
+  readonly retryable: boolean;
+  constructor(
+    message: string,
+    opts: { code?: string; retryable?: boolean; cause?: unknown } = {}
+  ) {
+    super(message, opts.cause ? { cause: opts.cause } : undefined);
+    this.name = 'McpToolError';
+    this.code = opts.code ?? 'MCP_TOOL_ERROR';
+    this.retryable = opts.retryable ?? false;
+  }
+}
+
+interface McpHttpEndpoint {
+  url: string;
+  headers?: Array<{ name?: string; value?: string }>;
+}
+
+async function createMcpClient(
+  endpoint: McpHttpEndpoint,
+  routeLabel: string
+): Promise<{
+  callTool: (name: string, args: Record<string, unknown>) => Promise<any>;
+}> {
+  // Keep auth headers local to fetch calls; never log or embed them in errors.
+  const headers: Record<string, string> = {
+    'content-type': 'application/json',
+    accept: 'application/json, text/event-stream',
+  };
+  if (Array.isArray(endpoint.headers)) {
+    for (const h of endpoint.headers) {
+      if (h?.name && h?.value) headers[h.name] = h.value;
+    }
+  }
+  let nextRpcId = 1;
+  let mcpSessionId: string | undefined;
+
+  const postMcp = async (body: Record<string, unknown>) => {
+    const reqHeaders = {
+      ...headers,
+      ...(mcpSessionId ? { 'mcp-session-id': mcpSessionId } : {}),
+    };
+    const res = await fetch(endpoint.url, {
+      method: 'POST',
+      headers: reqHeaders,
+      body: JSON.stringify(body),
+    });
+    const text = await res.text();
+    let parsed: any = null;
+    if (text.trim().startsWith('{')) {
+      parsed = JSON.parse(text);
+    } else {
+      for (const line of text.split('\n')) {
+        if (line.startsWith('data:')) {
+          const payload = line.slice(5).trim();
+          if (payload.startsWith('{')) parsed = JSON.parse(payload);
+        }
+      }
+    }
+    return {
+      status: res.status,
+      sessionId: res.headers.get('mcp-session-id') ?? undefined,
+      json: parsed,
+      raw: text,
+    };
+  };
+
+  const init = await postMcp({
+    jsonrpc: '2.0',
+    id: nextRpcId++,
+    method: 'initialize',
+    params: {
+      protocolVersion: '2025-03-26',
+      capabilities: {},
+      clientInfo: { name: 'dual-cloud-interop', version: '1.0.0' },
+    },
+  });
+  if (init.status !== 200 || !init.json?.result?.serverInfo) {
+    throw new McpToolError(
+      `MCP initialize failed (${routeLabel}, status=${init.status}): ${init.raw.slice(0, 600)}`
+    );
+  }
+  mcpSessionId = init.sessionId;
+
+  const callTool = async (name: string, args: Record<string, unknown>) => {
+    const res = await postMcp({
+      jsonrpc: '2.0',
+      id: nextRpcId++,
+      method: 'tools/call',
+      params: { name, arguments: args },
+    });
+    if (res.status !== 200) {
+      throw new McpToolError(
+        `MCP tool ${name} HTTP ${res.status} (${routeLabel}): ${res.raw.slice(0, 600)}`
+      );
+    }
+    if (res.json?.error) {
+      throw new McpToolError(
+        `MCP JSON-RPC error on ${name} (${routeLabel}): ${JSON.stringify(res.json.error)}`
+      );
+    }
+    const result = res.json?.result;
+    const textItem = Array.isArray(result?.content)
+      ? result.content.find((c: any) => c?.type === 'text' && typeof c.text === 'string')?.text
+      : undefined;
+    let payload: any = textItem;
+    if (typeof textItem === 'string') {
+      try {
+        payload = JSON.parse(textItem);
+      } catch {}
+    }
+    if (result?.isError) {
+      const code = String(payload?.error?.code ?? payload?.code ?? 'MCP_TOOL_ERROR');
+      const retryable = Boolean(payload?.error?.retryable ?? payload?.retryable);
+      throw new McpToolError(
+        `MCP tool ${name} failed (${routeLabel}): ${textItem ?? res.raw.slice(0, 600)}`,
+        { code, retryable }
+      );
+    }
+    return payload;
+  };
+
+  return { callTool };
+}
+
+function readOperationError(payload: any): { code?: string; message?: string; retryable?: boolean } | null {
+  const item =
+    payload?.items?.[0] ??
+    payload?.completion?.value?.items?.[0] ??
+    null;
+  if (item?.error) return item.error;
+  if (item?.status === 'failed' || item?.status === 'cancelled') {
+    return { code: String(item.status).toUpperCase(), message: JSON.stringify(item) };
+  }
+  return null;
+}
+
+async function resolveOperationTarget(
+  mcp: { callTool: (name: string, args: Record<string, unknown>) => Promise<any> },
+  initialPayload: any,
+  label: string
+): Promise<{ sessionId: string; userTurnId: string; operationId: string | null }> {
+  const extract = (payload: any) => {
+    const err = readOperationError(payload);
+    if (err) {
+      throw new WaitAbortError(
+        `${label} operation failed: ${JSON.stringify(err)}`
+      );
+    }
+    const target =
+      payload?.items?.[0]?.target ??
+      payload?.completion?.value?.items?.[0]?.target ??
+      (payload?.sessionId
+        ? { sessionId: payload.sessionId, userTurnId: payload.userTurnId ?? payload.turnId }
+        : null);
+    const operationId =
+      typeof payload?.id === 'string'
+        ? payload.id
+        : typeof payload?.operationId === 'string'
+          ? payload.operationId
+          : null;
+    return {
+      sessionId: typeof target?.sessionId === 'string' ? target.sessionId : null,
+      userTurnId: typeof target?.userTurnId === 'string' ? target.userTurnId : null,
+      operationId,
+    };
+  };
+
+  const immediate = extract(initialPayload);
+  if (immediate.sessionId && immediate.userTurnId) {
+    return {
+      sessionId: immediate.sessionId,
+      userTurnId: immediate.userTurnId,
+      operationId: immediate.operationId,
+    };
+  }
+  if (!immediate.operationId) {
+    throw new Error(`${label} returned neither target ids nor operationId: ${JSON.stringify(initialPayload)}`);
+  }
+  const opId = immediate.operationId;
+  return await waitUntil(async () => {
+    try {
+      const snapshot = await mcp.callTool('lody_operation', {
+        action: 'get',
+        arguments: { operationId: opId },
+      });
+      const resolved = extract(snapshot);
+      if (resolved.sessionId && resolved.userTurnId) {
+        return {
+          sessionId: resolved.sessionId,
+          userTurnId: resolved.userTurnId,
+          operationId: opId,
+        };
+      }
+      return null;
+    } catch (err) {
+      if (err instanceof McpToolError && !err.retryable) {
+        throw new WaitAbortError(err.message);
+      }
+      throw err;
+    }
+  }, `${label} operation target ready`, TURN_TIMEOUT_MS, 150);
+}
+
+async function waitForMcpHistoryReply<T>(
+  mcp: { callTool: (name: string, args: Record<string, unknown>) => Promise<any> },
+  sessionId: string,
+  checkItems: (items: any[]) => T | null,
+  label: string
+): Promise<T> {
+  return await waitUntil(async () => {
+    let historyRes: any;
+    try {
+      historyRes = await mcp.callTool('lody_session_history', {
+        sessionId,
+        limit: 20,
+      });
+    } catch (err) {
+      if (err instanceof McpToolError && !err.retryable) {
+        throw new WaitAbortError(err.message);
+      }
+      throw err;
+    }
+    const items = Array.isArray(historyRes?.items) ? historyRes.items : [];
+    return checkItems(items);
+  }, label, TURN_TIMEOUT_MS, 200);
 }
 
 async function runDirection(callerTarget: ParityTarget, executorTarget: ParityTarget) {
   const cloud = await startCloud();
   const nodes: DualNode[] = [];
+  const mcpDumpPath = path.join('/tmp', `lp-mcp-${crypto.randomUUID().slice(0, 8)}.json`);
   let callerDp: DataPlaneTestClient | null = null;
   try {
-    const caller = await startNode(cloud, callerTarget);
+    const caller = await startNode(cloud, callerTarget, (c, t, m) =>
+      startCloudDaemon(c, t, m, undefined, { PARITY_MCP_DUMP_PATH: mcpDumpPath })
+    );
     nodes.push(caller);
     const executor = await startNode(cloud, executorTarget);
     nodes.push(executor);
     assert.notEqual(caller.daemon.dataDir, executor.daemon.dataDir);
     assert.notEqual(caller.daemon.homeDir, executor.daemon.homeDir);
 
-    await prepareMachine(cloud, caller);
-    const { localProjectId, repoDir } = await prepareMachine(cloud, executor);
+    const { localProjectId: callerProjectId, repoDir: callerRepoDir } = await prepareMachine(
+      cloud,
+      caller
+    );
+    const beforeExecutorPrepIdx = cloud.fake.requests.length;
+    const { localProjectId: executorProjectId } = await prepareMachine(cloud, executor);
 
-    const sid = crypto.randomUUID();
-    const roomId = `session-${sid}`;
-    const sessionRoom = { scope: 'doc' as const, docId: roomId };
-    const peer = `dual-renderer-${callerTarget}`;
+    const peer = `dual-seed-${callerTarget}`;
     callerDp = await caller.daemon.connectDataPlane();
     await callerDp.join(cloud.wsId, peer, { scope: 'meta' });
-    await callerDp.join(cloud.wsId, peer, sessionRoom);
-    const room = new CallerRoom(callerDp, roomId);
+
+    // Ensure executor's catalog, online presence, and meta registration are visible through fake cloud.
+    await waitUntil(
+      () =>
+        cloud.fake.requests
+          .slice(beforeExecutorPrepIdx)
+          .some(
+            (r) =>
+              (r.method === 'POST' || r.method === 'PUT') &&
+              r.url.startsWith(mfStreamPath(cloud, executor.machineId))
+          ),
+      `${executorTarget} executor flushed machine flock to fake cloud`,
+      TURN_TIMEOUT_MS
+    );
+    await waitUntil(
+      () => isMachineOnlineInFakeCloud(cloud, executor.machineId),
+      `${executorTarget} executor online in fake cloud presence`,
+      TURN_TIMEOUT_MS
+    );
+    await waitUntil(async () => {
+      const snap = await callerDp!.join(cloud.wsId, peer, { scope: 'meta' });
+      const metaView = new Flock(peer);
+      if (snap.payload?.bundle) metaView.importJson(snap.payload.bundle);
+      return Boolean(metaView.get(['m', `machine-${executor.machineId}`, 'id']));
+    }, `${callerTarget} caller observed ${executorTarget} machine in synced meta`, TURN_TIMEOUT_MS);
+
+    // Step 1: Seed an independent active session on caller itself to obtain its real HTTP MCP server.
+    const seedSid = crypto.randomUUID();
+    const seedRoomId = `session-${seedSid}`;
+    const seedRoom = { scope: 'doc' as const, docId: seedRoomId };
+    await callerDp.join(cloud.wsId, peer, seedRoom);
+    const seedView = new CallerRoom(callerDp, seedRoomId);
+    const seedTurnId = `dual-seed-turn-${callerTarget}`;
+    const seedDoc = new LoroDoc();
+    appendSessionUserTurn(seedDoc, seedSid, seedTurnId, `HOLD_FOR_CANCEL dual seed ${seedSid}`, {
+      userId: cloud.userId,
+    });
+    callerDp.sendUpdate(cloud.wsId, peer, seedRoom, {
+      kind: 'doc-update',
+      dataBase64: toBase64(seedDoc.export({ mode: 'snapshot' })),
+    });
+    const seedMeta = new Flock(peer);
+    seedMeta.set(['e', seedRoomId], true);
+    seedMeta.set(['m', seedRoomId, 'id'], seedSid);
+    seedMeta.set(['m', seedRoomId, 'machineId'], caller.machineId);
+    seedMeta.set(['m', seedRoomId, 'userId'], cloud.userId);
+    seedMeta.set(['m', seedRoomId, 'cliType'], 'custom');
+    seedMeta.set(['m', seedRoomId, 'agentType'], 'mock-parity-v2');
+    seedMeta.set(['m', seedRoomId, 'agentConfigId'], AGENT_CONFIG_ID);
+    seedMeta.set(['m', seedRoomId, 'isArchived'], false);
+    seedMeta.set(['m', seedRoomId, 'createdAt'], new Date().toISOString());
+    seedMeta.set(['m', seedRoomId, 'status'], { type: 'initializing' });
+    seedMeta.set(['m', seedRoomId, 'historyBackend'], 'loro');
+    seedMeta.set(['m', seedRoomId, 'latestUserMsgId'], seedTurnId);
+    seedMeta.set(['m', seedRoomId, 'project'], {
+      type: 'local',
+      id: callerProjectId,
+      name: 'dual-seed-repo',
+      path: callerRepoDir,
+    });
+    callerDp.sendUpdate(cloud.wsId, peer, { scope: 'meta' }, metaBundle(seedMeta));
+
+    const lodyHttp = await waitUntil(() => {
+      if (!fs.existsSync(mcpDumpPath)) return null;
+      const raw = fs.readFileSync(mcpDumpPath, 'utf8').trim();
+      if (!raw) return null;
+      const servers = JSON.parse(raw) as any[];
+      return (
+        servers.find((s) => s?.name === 'lody' && s?.type === 'http' && typeof s?.url === 'string') ??
+        null
+      );
+    }, `${callerTarget} seed session exported lody HTTP MCP server`, TURN_TIMEOUT_MS);
+
+    await waitUntil(
+      () =>
+        seedView
+          .history()
+          .some(
+            (h) =>
+              h.role === 'assistant' &&
+              h.userTurnId === seedTurnId &&
+              Array.isArray(h.items) &&
+              h.items.some((i: any) => i?.type === 'thought' && String(i.text).includes('HOLDING_TURN'))
+          ) && readPromptLog(caller.promptLog).length >= 1,
+      `${callerTarget} seed session entered active HOLDING_TURN`,
+      TURN_TIMEOUT_MS
+    );
+
+    const callerLaunchBaseline = launchCount(caller);
+    const callerPromptBaseline = readPromptLog(caller.promptLog).length;
+    assert.equal(callerLaunchBaseline, 1, `${callerTarget} seed session must launch caller mock ACP once`);
+    assert.equal(callerPromptBaseline, 1, `${callerTarget} seed session must receive 1 seed prompt`);
+    assert.ok(
+      extractCurrentRequestText(readPromptLog(caller.promptLog)[0]!).includes('HOLD_FOR_CANCEL'),
+      `${callerTarget} seed prompt log did not record seed turn`
+    );
+    assert.equal(
+      readPromptLog(executor.promptLog).length,
+      0,
+      `${executorTarget} executor must have 0 prompts before MCP lody_session_create`
+    );
+
+    const routeLabel = `${callerTarget} -> ${executorTarget}`;
+    const mcp = await createMcpClient(lodyHttp, routeLabel);
 
     const executorDaemonPid1 = executor.daemon.runInfo.pid;
+    const beforeTurn1ReqIdx = cloud.fake.requests.length;
+    const marker1 = `[dual-req:turn1:${callerTarget}-to-${executorTarget}:${crypto.randomUUID().slice(0, 8)}]`;
+    const prompt1 = `Hello from ${callerTarget} to ${executorTarget} ${marker1}`;
+
+    // Step 2: Caller daemon initiates the remote session through its real MCP path.
+    const createPayload = await mcp.callTool('lody_session_create', {
+      operationId: crypto.randomUUID(),
+      machineId: executor.machineId,
+      agentConfigId: AGENT_CONFIG_ID,
+      workContext: { kind: 'local', projectId: executorProjectId },
+      useCurrentSessionAsParent: false,
+      prompt: prompt1,
+    });
+    const created = await resolveOperationTarget(
+      mcp,
+      createPayload,
+      `lody_session_create (${routeLabel})`
+    );
+    const sid = created.sessionId;
+    const turn1Id = created.userTurnId;
+    assert.notEqual(sid, seedSid, 'delegated session must be distinct from caller seed session');
+
     const sessionStreamPrefix = `/ds/lody/${encodeURIComponent(`${cloud.wsId}:s:${sid}`)}`;
     const metaStreamPrefix = `/ds/lody/${encodeURIComponent(`${cloud.wsId}:meta`)}`;
 
-    // Turn 1: written into the caller daemon, bound to the executor machine.
-    const beforeTurn1ReqIdx = cloud.fake.requests.length;
-    const turn1 = `dual-turn-1-${callerTarget}-to-${executorTarget}`;
-    const marker1 = `[dual-req:${turn1}:${crypto.randomUUID().slice(0, 8)}]`;
-    const prompt1 = `Hello from ${callerTarget} to ${executorTarget} ${marker1}`;
-    room.absorb();
-    const before1 = room.doc.oplogVersion();
-    appendSessionUserTurn(room.doc, sid, turn1, prompt1, { userId: cloud.userId });
-    callerDp.sendUpdate(cloud.wsId, peer, sessionRoom, {
-      kind: 'doc-update',
-      dataBase64: toBase64(room.doc.export({ mode: 'update', from: before1 })),
-    });
-    const meta = new Flock(peer);
-    meta.set(['e', roomId], true);
-    meta.set(['m', roomId, 'id'], sid);
-    meta.set(['m', roomId, 'machineId'], executor.machineId);
-    meta.set(['m', roomId, 'userId'], cloud.userId);
-    meta.set(['m', roomId, 'cliType'], 'custom');
-    meta.set(['m', roomId, 'agentType'], 'mock-parity-v2');
-    meta.set(['m', roomId, 'agentConfigId'], AGENT_CONFIG_ID);
-    meta.set(['m', roomId, 'isArchived'], false);
-    meta.set(['m', roomId, 'createdAt'], new Date().toISOString());
-    meta.set(['m', roomId, 'status'], { type: 'initializing' });
-    meta.set(['m', roomId, 'historyBackend'], 'loro');
-    meta.set(['m', roomId, 'latestUserMsgId'], turn1);
-    meta.set(['m', roomId, 'project'], {
-      type: 'local',
-      id: localProjectId,
-      name: 'dual-repo',
-      path: repoDir,
-    });
-    callerDp.sendUpdate(cloud.wsId, peer, { scope: 'meta' }, metaBundle(meta));
-
-    await waitForReply(
-      room,
-      turn1,
-      prompt1,
-      `turn 1 executed by ${executorTarget}, observed on ${callerTarget}`
+    // Step 3: Caller polls its own `lody_session_history` until turn 1 finishes.
+    const assistant1Id = await waitForMcpHistoryReply(
+      mcp,
+      sid,
+      (items) => {
+        const reply = items.find(
+          (i) =>
+            i?.role === 'assistant' &&
+            Boolean(i.completedAt) &&
+            typeof i.text === 'string' &&
+            i.text.includes(prompt1)
+        );
+        if (!reply) return null;
+        assert.equal(
+          items.filter((i) => i?.role === 'user' && i.id === turn1Id).length,
+          1,
+          `turn 1 (${routeLabel}): user turn duplicated in lody_session_history`
+        );
+        assert.equal(
+          items.filter((i) => i?.role === 'assistant').length,
+          1,
+          `turn 1 (${routeLabel}): expected exactly 1 assistant reply in lody_session_history`
+        );
+        return String(reply.id);
+      },
+      `turn 1 observed via ${callerTarget} MCP lody_session_history`
     );
+
     const promptsAfterTurn1 = readPromptLog(executor.promptLog);
     assert.equal(
       promptsAfterTurn1.length,
@@ -450,8 +789,13 @@ async function runDirection(callerTarget: ParityTarget, executorTarget: ParityTa
     );
     assert.equal(
       readPromptLog(caller.promptLog).length,
-      0,
-      `caller ${callerTarget} mock ACP received unexpected session/prompt on turn 1`
+      callerPromptBaseline,
+      `caller ${callerTarget} mock ACP received unexpected session/prompt beyond seed baseline on turn 1`
+    );
+    assert.equal(
+      launchCount(caller),
+      callerLaunchBaseline,
+      `caller ${callerTarget} launched an unexpected Agent beyond seed baseline on turn 1`
     );
 
     const turn1CloudReqs = cloud.fake.requests.slice(beforeTurn1ReqIdx);
@@ -472,25 +816,69 @@ async function runDirection(callerTarget: ParityTarget, executorTarget: ParityTa
       'turn 1 did not sync meta stream updates via fake cloud (POST/PUT)'
     );
 
-    // Reconnect: the executor restarts on its own directories and must still own the session.
+    // Step 4: Restart executor on its own directories, ensure online presence, then send turn 2 via `lody_session_chat`.
     const { beforeRestartReqIdx } = await restartExecutorNode(cloud, executor);
     const executorDaemonPid2 = executor.daemon.runInfo.pid;
+    await waitUntil(
+      () => isMachineOnlineInFakeCloud(cloud, executor.machineId),
+      `restarted ${executorTarget} executor online in fake cloud presence`,
+      TURN_TIMEOUT_MS
+    );
 
     const beforeTurn2ReqIdx = cloud.fake.requests.length;
-    const turn2 = `dual-turn-2-${callerTarget}-to-${executorTarget}`;
-    const marker2 = `[dual-req:${turn2}:${crypto.randomUUID().slice(0, 8)}]`;
+    const marker2 = `[dual-req:turn2:${callerTarget}-to-${executorTarget}:${crypto.randomUUID().slice(0, 8)}]`;
     const prompt2 = `Second turn after ${executorTarget} restart ${marker2}`;
-    room.absorb();
-    const before2 = room.doc.oplogVersion();
-    appendSessionUserTurn(room.doc, sid, turn2, prompt2, { userId: cloud.userId });
-    callerDp.sendUpdate(cloud.wsId, peer, sessionRoom, {
-      kind: 'doc-update',
-      dataBase64: toBase64(room.doc.export({ mode: 'update', from: before2 })),
+    const chatPayload = await mcp.callTool('lody_session_chat', {
+      sessionId: sid,
+      operationId: crypto.randomUUID(),
+      prompt: prompt2,
     });
-    meta.set(['m', roomId, 'latestUserMsgId'], turn2);
-    callerDp.sendUpdate(cloud.wsId, peer, { scope: 'meta' }, metaBundle(meta));
+    const chatted = await resolveOperationTarget(
+      mcp,
+      chatPayload,
+      `lody_session_chat (${routeLabel})`
+    );
+    assert.equal(chatted.sessionId, sid, 'lody_session_chat targeted unexpected sessionId');
+    const turn2Id = chatted.userTurnId;
 
-    await waitForReply(room, turn2, prompt2, `turn 2 executed by restarted ${executorTarget}`);
+    await waitForMcpHistoryReply(
+      mcp,
+      sid,
+      (items) => {
+        const reply2 = items.find(
+          (i) =>
+            i?.role === 'assistant' &&
+            i.id !== assistant1Id &&
+            Boolean(i.completedAt) &&
+            typeof i.text === 'string' &&
+            i.text.includes(prompt2)
+        );
+        if (!reply2) return null;
+        assert.equal(
+          items.filter((i) => i?.role === 'user' && i.id === turn1Id).length,
+          1,
+          `turn 2 (${routeLabel}): turn 1 user entry duplicated`
+        );
+        assert.equal(
+          items.filter((i) => i?.role === 'user' && i.id === turn2Id).length,
+          1,
+          `turn 2 (${routeLabel}): turn 2 user entry duplicated`
+        );
+        const assistants = items.filter((i) => i?.role === 'assistant');
+        assert.equal(
+          assistants.length,
+          2,
+          `turn 2 (${routeLabel}): expected 2 total assistant replies, got ${assistants.length}`
+        );
+        assert.equal(
+          assistants.filter((i) => i.id === assistant1Id).length,
+          1,
+          'turn 1 assistant reply missing or duplicated after restart'
+        );
+        return reply2;
+      },
+      `turn 2 observed via ${callerTarget} MCP lody_session_history`
+    );
 
     const allExecutorPrompts = readPromptLog(executor.promptLog);
     assert.equal(
@@ -540,21 +928,15 @@ async function runDirection(callerTarget: ParityTarget, executorTarget: ParityTa
       'turn 2 did not sync meta stream updates via fake cloud (POST)'
     );
 
-    // Turn 1 must not have been duplicated in session history after the executor restart.
-    assert.equal(
-      room.history().filter((h) => h.role === 'assistant' && h.userTurnId === turn1).length,
-      1,
-      'turn 1 was executed again after the executor restart'
-    );
     assert.equal(
       readPromptLog(caller.promptLog).length,
-      0,
-      `caller ${callerTarget} mock ACP received unexpected session/prompt`
+      callerPromptBaseline,
+      `caller ${callerTarget} mock ACP received unexpected session/prompt beyond seed baseline`
     );
     assert.equal(
       launchCount(caller),
-      0,
-      `caller ${callerTarget} launched an Agent for a session bound elsewhere`
+      callerLaunchBaseline,
+      `caller ${callerTarget} launched an Agent beyond seed baseline for a session bound elsewhere`
     );
   } catch (err) {
     for (const node of nodes) {
@@ -567,6 +949,7 @@ async function runDirection(callerTarget: ParityTarget, executorTarget: ParityTa
     for (const node of nodes.reverse()) {
       await node.daemon.stop().catch(() => {});
     }
+    fs.rmSync(mcpDumpPath, { force: true });
     await cloud.fake.close();
   }
 }

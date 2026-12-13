@@ -102,7 +102,7 @@ export function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-class WaitAbortError extends Error {}
+export class WaitAbortError extends Error {}
 
 export async function waitUntil<T>(
   check: () => T | null | undefined | false | Promise<T | null | undefined | false>,

@@ -109,6 +109,9 @@ export async function startFakeCloudServer(opts: {
     if (convexPath.includes('canDelegateMachineUseFromCliToken')) {
       return { allowed: true };
     }
+    if (convexPath.includes('canRequestSessionReadFromCliToken')) {
+      return { allowed: true };
+    }
     if (convexPath.includes('listWorkspaceRepositoriesForCliToken')) {
       return { valid: true, repositories: [] };
     }
