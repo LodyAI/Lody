@@ -264,6 +264,23 @@ pub(crate) fn evict_slot_if_same(
     matches
 }
 
+pub(crate) fn evict_slot_and_take_rescan(
+    slots: &Mutex<SessionSlotMap>,
+    workspace_id: &WorkspaceId,
+    session_id: &str,
+    slot: &Arc<Mutex<SessionSlot>>,
+) -> (bool, bool) {
+    let key = (workspace_id.0.clone(), session_id.to_string());
+    let mut map = slots.lock();
+    let matches = map.get(&key).is_some_and(|cur| Arc::ptr_eq(cur, slot));
+    if !matches {
+        return (false, false);
+    }
+    let rescan = std::mem::take(&mut slot.lock().drain_rescan_requested);
+    map.remove(&key);
+    (true, rescan)
+}
+
 pub(crate) fn evict_archived_idle_slot(
     slots: &Mutex<SessionSlotMap>,
     workspace_id: &WorkspaceId,
@@ -273,7 +290,7 @@ pub(crate) fn evict_archived_idle_slot(
     let mut map = slots.lock();
     let should_evict = map.get(&key).is_some_and(|slot| {
         let guard = slot.lock();
-        guard.state.is_archived() && !guard.drain_active
+        !guard.ownership_lost && guard.state.is_archived() && !guard.drain_active
     });
     if should_evict {
         map.remove(&key);
@@ -293,7 +310,8 @@ pub(crate) fn evict_unstarted_idle_slot(
             return false;
         }
         let guard = cur.lock();
-        !guard.drain_active
+        !guard.ownership_lost
+            && !guard.drain_active
             && !guard.state.is_busy()
             && guard.warm.is_none()
             && guard.idle_pump.is_none()

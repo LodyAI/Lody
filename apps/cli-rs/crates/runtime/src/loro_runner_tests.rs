@@ -715,3 +715,746 @@ async fn prepare_workdir_archive_race_preserves_worktree_and_ignored_files() {
     );
     assert!(slot.lock().worktree_lease.is_none());
 }
+
+#[derive(Default)]
+struct HandoffAcpState {
+    launch_count: std::sync::atomic::AtomicUsize,
+    events: Mutex<Vec<String>>,
+    prompts: Mutex<Vec<String>>,
+    prompt_tx: Mutex<Option<tokio::sync::watch::Sender<usize>>>,
+    prompt_count: std::sync::atomic::AtomicUsize,
+    terminate_entered_tx: Mutex<Option<tokio::sync::watch::Sender<usize>>>,
+    terminate_entered_count: std::sync::atomic::AtomicUsize,
+    terminate_gates: Mutex<std::collections::VecDeque<std::sync::mpsc::Receiver<()>>>,
+    sinks: Mutex<std::collections::VecDeque<Arc<dyn AcpEventSink>>>,
+}
+
+impl HandoffAcpState {
+    fn new() -> (
+        Arc<Self>,
+        tokio::sync::watch::Receiver<usize>,
+        tokio::sync::watch::Receiver<usize>,
+    ) {
+        let (prompt_tx, prompt_rx) = tokio::sync::watch::channel(0usize);
+        let (term_tx, term_rx) = tokio::sync::watch::channel(0usize);
+        let state = Arc::new(Self {
+            prompt_tx: Mutex::new(Some(prompt_tx)),
+            terminate_entered_tx: Mutex::new(Some(term_tx)),
+            ..Self::default()
+        });
+        (state, prompt_rx, term_rx)
+    }
+
+    fn arm_terminate_gate(&self) -> std::sync::mpsc::Sender<()> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.terminate_gates.lock().push_back(rx);
+        tx
+    }
+
+    fn next_sink(&self) -> Arc<dyn AcpEventSink> {
+        self.sinks
+            .lock()
+            .pop_front()
+            .expect("launched ACP session must have a sink")
+    }
+}
+
+struct HandoffAcpSession {
+    instance_num: usize,
+    state: Arc<HandoffAcpState>,
+}
+
+impl AcpSessionPort for HandoffAcpSession {
+    fn acp_session_id(&self) -> &str {
+        "acp-handoff-1"
+    }
+
+    fn send_prompt(&self, prompt: &str) -> PortResult<()> {
+        self.state.prompts.lock().push(prompt.to_string());
+        self.state.events.lock().push(format!("prompt:{prompt}"));
+        let count = self
+            .state
+            .prompt_count
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        if let Some(tx) = self.state.prompt_tx.lock().as_ref() {
+            tx.send_replace(count);
+        }
+        Ok(())
+    }
+
+    fn steer(&self, _: &str) -> PortResult<lody_ports::SteerVerdict> {
+        Ok(lody_ports::SteerVerdict::Applied)
+    }
+
+    fn reply_permission(&self, _: &lody_ports::PermissionDecision) -> PortResult<()> {
+        Ok(())
+    }
+
+    fn cancel_turn(&self) -> PortResult<()> {
+        Ok(())
+    }
+
+    fn terminate(&self) -> PortResult<()> {
+        let gate = self.state.terminate_gates.lock().pop_front();
+        self.state
+            .events
+            .lock()
+            .push(format!("terminate_enter#{}", self.instance_num));
+        let entered = self
+            .state
+            .terminate_entered_count
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        if let Some(tx) = self.state.terminate_entered_tx.lock().as_ref() {
+            tx.send_replace(entered);
+        }
+        if let Some(rx) = gate {
+            assert!(rx.recv().is_ok(), "terminate gate released");
+        }
+        self.state
+            .events
+            .lock()
+            .push(format!("terminate_exit#{}", self.instance_num));
+        Ok(())
+    }
+}
+
+struct HandoffAcpLauncher {
+    state: Arc<HandoffAcpState>,
+}
+
+impl AcpLauncherPort for HandoffAcpLauncher {
+    fn max_concurrent_starts(&self) -> usize {
+        4
+    }
+
+    fn launch_session(
+        &self,
+        _: &AcpSpawnSpec,
+        sink: Arc<dyn AcpEventSink>,
+    ) -> PortResult<Box<dyn AcpSessionPort>> {
+        let instance_num = self
+            .state
+            .launch_count
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        self.state
+            .events
+            .lock()
+            .push(format!("launch#{instance_num}"));
+        self.state.sinks.lock().push_back(sink);
+        Ok(Box::new(HandoffAcpSession {
+            instance_num,
+            state: Arc::clone(&self.state),
+        }))
+    }
+}
+
+#[derive(Default)]
+struct HandoffPresenceSink {
+    presences: Mutex<Vec<(String, Option<Value>)>>,
+    meta_tx: Mutex<Option<tokio::sync::watch::Sender<usize>>>,
+    meta_seq: std::sync::atomic::AtomicUsize,
+}
+
+impl HandoffPresenceSink {
+    fn new() -> (Arc<Self>, tokio::sync::watch::Receiver<usize>) {
+        let (tx, rx) = tokio::sync::watch::channel(0usize);
+        let sink = Arc::new(Self {
+            meta_tx: Mutex::new(Some(tx)),
+            ..Self::default()
+        });
+        (sink, rx)
+    }
+}
+
+impl lody_ports::DataPlanePushSink for HandoffPresenceSink {
+    fn notify_room_updated(&self, _workspace_id: &str, room: lody_ports::DataPlaneRoom) {
+        if matches!(room, lody_ports::DataPlaneRoom::Meta) {
+            let seq = self
+                .meta_seq
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            if let Some(tx) = self.meta_tx.lock().as_ref() {
+                tx.send_replace(seq);
+            }
+        }
+    }
+
+    fn push_session_presence(&self, _workspace_id: &str, session_id: &str, status: Option<Value>) {
+        self.presences.lock().push((session_id.to_string(), status));
+    }
+}
+
+fn setup_handoff_runner(
+    data_dir: &Path,
+    mid_a: &MachineId,
+    sid: &str,
+) -> (
+    Arc<lody_engine::LoroEngineHub>,
+    LoroSessionRunner,
+    Arc<HandoffAcpState>,
+    tokio::sync::watch::Receiver<usize>,
+    tokio::sync::watch::Receiver<usize>,
+    Arc<HandoffPresenceSink>,
+    tokio::sync::watch::Receiver<usize>,
+    WorkspaceId,
+) {
+    let ws = WorkspaceId("ws_handoff".to_string());
+    let hub =
+        lody_engine::LoroEngineHub::open_dir(data_dir, mid_a.clone()).expect("open LoroEngineHub");
+    let mf_room = lody_ports::DataPlaneRoom::FlockDoc {
+        flock_doc_id: format!("{}:mf:{}", ws.0, mid_a.0),
+    };
+    let cfg_val = json!({
+        "id": "cfg-1",
+        "machineId": mid_a.0,
+        "cliType": "custom",
+        "agentType": "ok",
+        "name": "Ok"
+    });
+    hub.flock_put_batch(&ws, &mf_room, &[(&["agentConfig", "cfg-1"], &cfg_val)])
+        .expect("seed agentConfig");
+
+    let room_id = format!("session-{sid}");
+    hub.flock_put_batch(
+        &ws,
+        &lody_ports::DataPlaneRoom::Meta,
+        &[
+            (&["e", &room_id], &json!(true)),
+            (&["m", &room_id, "id"], &json!(sid)),
+            (&["m", &room_id, "machineId"], &json!(mid_a.0)),
+            (&["m", &room_id, "userId"], &json!("u_host")),
+            (&["m", &room_id, "cliType"], &json!("custom")),
+            (&["m", &room_id, "agentType"], &json!("ok")),
+            (&["m", &room_id, "agentConfigId"], &json!("cfg-1")),
+            (&["m", &room_id, "isArchived"], &json!(false)),
+            (&["m", &room_id, "status"], &json!({ "type": "idle" })),
+        ],
+    )
+    .expect("seed session meta");
+
+    let (acp_state, prompt_rx, term_rx) = HandoffAcpState::new();
+    let (push_sink, meta_rx) = HandoffPresenceSink::new();
+    let attachments = Arc::new(crate::attachments::LocalSessionAttachmentStore::new(
+        mid_a.0.clone(),
+        data_dir.join("attachments"),
+        Arc::new(SystemClock::new()),
+        Arc::new(SystemIdGenerator::new()),
+    ));
+    let repo = Arc::new(lody_engine::RepoEngineClient::new(Arc::clone(&hub)));
+    let deps = Arc::new(DaemonDependencies {
+        machine_id: mid_a.clone(),
+        identity: Arc::new(StaticMachineIdentity(mid_a.clone())),
+        default_cwd: data_dir.to_path_buf(),
+        shell_command: ("/bin/sh".to_string(), Vec::new()),
+        agent_env_builder: Arc::new(|_| BTreeMap::new()),
+        terminal_env_builder: Arc::new(|_| BTreeMap::new()),
+        storage_lease_mode: StorageLeaseMode::OnlineHost,
+        storage_lease: None,
+        engine: repo,
+        history: Arc::new(NoopHistory),
+        inbox: Arc::new(NoopInbox),
+        projects: Arc::new(NoopProjects),
+        schedule_repo: Arc::new(UnavailableScheduleRepo),
+        schedule_ledger: Arc::new(UnavailableScheduleLedger),
+        automation_store: Arc::new(UnavailableAutomationStore),
+        automation_sandbox: Arc::new(UnavailableAutomationSandbox),
+        pr_poller_store: Arc::new(UnavailablePrPollerStore),
+        github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
+        diff_store: Arc::new(NoopDiff),
+        artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
+        acp: Arc::new(HandoffAcpLauncher {
+            state: Arc::clone(&acp_state),
+        }),
+        pty: Arc::new(lody_ports::UnavailablePtyPort),
+        worktree: Arc::new(NoopWorktree),
+        backend: None,
+        clock: Arc::new(SystemClock::new()),
+        ids: Arc::new(SystemIdGenerator::new()),
+    });
+    let runner = LoroSessionRunner::new(
+        deps,
+        Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>,
+        attachments,
+        Arc::new(RwLock::new(None)),
+        None,
+        Duration::from_millis(60),
+        Duration::from_secs(60),
+        Duration::from_millis(60),
+    )
+    .with_data_dir(Some(data_dir.to_path_buf()));
+    runner.set_push_sink(Arc::clone(&push_sink) as Arc<dyn lody_ports::DataPlanePushSink>);
+    (
+        hub, runner, acp_state, prompt_rx, term_rx, push_sink, meta_rx, ws,
+    )
+}
+
+fn make_rpc_turn(turn_id: &str, prompt: &str) -> lody_ports::LoroPendingUserTurn {
+    lody_ports::LoroPendingUserTurn {
+        turn_id: turn_id.to_string(),
+        user_id: Some("u_host".to_string()),
+        prompt: prompt.to_string(),
+        input_blocks: Vec::new(),
+        mcp_server_ids: Vec::new(),
+        agent_config_id: Some("cfg-1".to_string()),
+        cli_type: Some("custom".to_string()),
+        agent_type: Some("ok".to_string()),
+        mode_id: None,
+        model_id: None,
+        config_option_values: BTreeMap::new(),
+        status: "pending".to_string(),
+    }
+}
+
+async fn wait_meta_handled(
+    hub: &lody_engine::LoroEngineHub,
+    ws: &WorkspaceId,
+    sid: &str,
+    turn_id: &str,
+    meta_rx: &mut tokio::sync::watch::Receiver<usize>,
+) {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if hub
+                .read_session_meta_entry(ws, sid)
+                .ok()
+                .flatten()
+                .is_some_and(|info| info.last_handled_user_msg_id.as_deref() == Some(turn_id))
+            {
+                break;
+            }
+            meta_rx.changed().await.expect("meta watch open");
+        }
+    })
+    .await
+    .expect("timed out waiting for handled turn");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn handoff_rapid_return_during_drain_retire_retains_rescan_and_avoids_dual_exec() {
+    use std::sync::atomic::Ordering;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let data_dir = temp.path().join("data");
+    std::fs::create_dir_all(&data_dir).expect("create data_dir");
+    let mid_a = MachineId("m_a".to_string());
+    let mid_b = MachineId("m_b".to_string());
+    let sid = "s_handoff_drain";
+    let room_id = format!("session-{sid}");
+    let (hub, runner, acp_state, mut prompt_rx, mut term_rx, push_sink, mut meta_rx, ws) =
+        setup_handoff_runner(&data_dir, &mid_a, sid);
+
+    // 1. Run turn-1 on machine A to establish a live warm ACP session and settle to Idle.
+    let disp1 = runner
+        .offer_rpc_turn(&ws, sid, make_rpc_turn("t1", "turn-1"))
+        .expect("offer t1");
+    assert_eq!(disp1, "accepted");
+    tokio::time::timeout(Duration::from_secs(3), prompt_rx.wait_for(|&c| c >= 1))
+        .await
+        .expect("prompt 1 entered")
+        .expect("prompt watch");
+    acp_state
+        .next_sink()
+        .on_acp_event(lody_ports::AcpInboundEvent::PromptFinished {
+            stop_reason: "end_turn".to_string(),
+        });
+    wait_meta_handled(&hub, &ws, sid, "t1", &mut meta_rx).await;
+
+    let old_slot = {
+        let mut drain_rx = runner
+            .slots
+            .lock()
+            .get(&(ws.0.clone(), sid.to_string()))
+            .expect("slot after t1")
+            .lock()
+            .drain_active_tx
+            .subscribe();
+        tokio::time::timeout(Duration::from_secs(3), drain_rx.wait_for(|active| !*active))
+            .await
+            .expect("drain settled after t1")
+            .expect("drain watch");
+        runner
+            .slots
+            .lock()
+            .get(&(ws.0.clone(), sid.to_string()))
+            .expect("old_slot")
+            .clone()
+    };
+
+    // 2. Ownership transfers to B and the next drain loop hits `mark_slot_ownership_lost` ->
+    // `finish_archived_drain_and_reschedule`. Gate `acp1.terminate()` inside cleanup.
+    let gate1_tx = acp_state.arm_terminate_gate();
+    hub.flock_put_batch(
+        &ws,
+        &lody_ports::DataPlaneRoom::Meta,
+        &[(&["m", &room_id, "machineId"], &json!(mid_b.0))],
+    )
+    .expect("transfer ownership to B");
+    runner.schedule_session_drain(ws.clone(), sid.to_string());
+    tokio::time::timeout(Duration::from_secs(3), term_rx.wait_for(|&c| c >= 1))
+        .await
+        .expect("entered old agent terminate")
+        .expect("term watch");
+
+    // 3. While old agent exit is blocked (`drain_active == false`, `ownership_lost == true`),
+    // rapidly return ownership A -> B -> A and deliver a new RPC turn.
+    {
+        let guard = old_slot.lock();
+        assert!(guard.ownership_lost, "old slot must mark ownership_lost");
+        assert!(
+            !guard.drain_active,
+            "drain loop already exited into cleanup"
+        );
+    }
+    hub.flock_put_batch(
+        &ws,
+        &lody_ports::DataPlaneRoom::Meta,
+        &[(&["m", &room_id, "machineId"], &json!(mid_a.0))],
+    )
+    .expect("rapid return ownership to A");
+    let disp2 = runner
+        .offer_rpc_turn(&ws, sid, make_rpc_turn("t2", "turn-2"))
+        .expect("offer t2");
+    assert_eq!(disp2, "accepted");
+    runner.schedule_session_drain(ws.clone(), sid.to_string());
+
+    // Drive scheduler yields while old `terminate()` stays blocked: no second launch may occur
+    // and rescan must remain preserved on the retiring slot.
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(acp_state.launch_count.load(Ordering::SeqCst), 1);
+    assert_eq!(*acp_state.prompts.lock(), vec!["turn-1".to_string()]);
+    {
+        let current_slot = runner
+            .slots
+            .lock()
+            .get(&(ws.0.clone(), sid.to_string()))
+            .expect("retiring slot must remain in map until terminate completes")
+            .clone();
+        assert!(Arc::ptr_eq(&current_slot, &old_slot));
+        let guard = current_slot.lock();
+        assert!(guard.ownership_lost);
+        assert!(guard.drain_rescan_requested);
+        assert!(!guard.drain_active);
+    }
+
+    // 4. Release old agent terminate gate: old slot evicts, presence clears once, ownership is
+    // re-checked, and a fresh slot dispatches t2 cleanly without another external trigger.
+    gate1_tx.send(()).expect("release old agent terminate");
+    tokio::time::timeout(Duration::from_secs(3), prompt_rx.wait_for(|&c| c >= 2))
+        .await
+        .expect("prompt 2 entered after old agent exited")
+        .expect("prompt watch");
+    {
+        let new_slot = runner
+            .slots
+            .lock()
+            .get(&(ws.0.clone(), sid.to_string()))
+            .expect("fresh slot running t2")
+            .clone();
+        assert!(
+            !Arc::ptr_eq(&new_slot, &old_slot),
+            "resumed work must use a fresh slot after old slot eviction"
+        );
+        assert!(!new_slot.lock().ownership_lost);
+    }
+    acp_state
+        .next_sink()
+        .on_acp_event(lody_ports::AcpInboundEvent::PromptFinished {
+            stop_reason: "end_turn".to_string(),
+        });
+    wait_meta_handled(&hub, &ws, sid, "t2", &mut meta_rx).await;
+
+    assert_eq!(acp_state.launch_count.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        *acp_state.prompts.lock(),
+        vec!["turn-1".to_string(), "turn-2".to_string()]
+    );
+    assert_eq!(
+        *acp_state.events.lock(),
+        vec![
+            "launch#1",
+            "prompt:turn-1",
+            "terminate_enter#1",
+            "terminate_exit#1",
+            "launch#2",
+            "prompt:turn-2",
+        ]
+    );
+    assert!(
+        push_sink
+            .presences
+            .lock()
+            .iter()
+            .any(|(s, status)| s == sid && status.is_none()),
+        "old retiring slot must clear presence when evicted"
+    );
+    assert!(
+        push_sink
+            .presences
+            .lock()
+            .iter()
+            .any(|(s, status)| s == sid && status.is_none()),
+        "foreign release must clear old machine presence once"
+    );
+
+    // Phase 2: Ownership returns A -> B -> A while `release_foreign_session` is blocked in
+    // `acp2.terminate()`. New RPC turn t3 must reschedule onto a fresh slot after exit.
+    hub.flock_put_batch(
+        &ws,
+        &lody_ports::DataPlaneRoom::Meta,
+        &[(&["m", &room_id, "machineId"], &json!(mid_a.0))],
+    )
+    .expect("return ownership to A for phase 2");
+    assert_eq!(
+        runner
+            .offer_rpc_turn(&ws, sid, make_rpc_turn("t2", "turn-2"))
+            .expect("offer t2"),
+        "accepted"
+    );
+    tokio::time::timeout(Duration::from_secs(3), prompt_rx.wait_for(|&c| c >= 2))
+        .await
+        .expect("prompt 2 entered")
+        .expect("prompt watch");
+    acp_state
+        .next_sink()
+        .on_acp_event(lody_ports::AcpInboundEvent::PromptFinished {
+            stop_reason: "end_turn".to_string(),
+        });
+    wait_meta_handled(&hub, &ws, sid, "t2", &mut meta_rx).await;
+
+    let gate2_tx = acp_state.arm_terminate_gate();
+    hub.flock_put_batch(
+        &ws,
+        &lody_ports::DataPlaneRoom::Meta,
+        &[(&["m", &room_id, "machineId"], &json!(mid_b.0))],
+    )
+    .expect("transfer ownership to B for phase 2");
+    let release_runner2 = runner.clone();
+    let release_ws2 = ws.clone();
+    let release_task2 = tokio::spawn(async move {
+        release_runner2
+            .release_foreign_session(&release_ws2, sid)
+            .await;
+    });
+    tokio::time::timeout(Duration::from_secs(3), term_rx.wait_for(|&c| c >= 2))
+        .await
+        .expect("phase 2 entered terminate")
+        .expect("term watch");
+
+    hub.flock_put_batch(
+        &ws,
+        &lody_ports::DataPlaneRoom::Meta,
+        &[(&["m", &room_id, "machineId"], &json!(mid_a.0))],
+    )
+    .expect("rapid return ownership to A during release_foreign_session terminate");
+    assert_eq!(
+        runner
+            .offer_rpc_turn(&ws, sid, make_rpc_turn("t3", "turn-3"))
+            .expect("offer t3"),
+        "accepted"
+    );
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(acp_state.launch_count.load(Ordering::SeqCst), 2);
+    gate2_tx.send(()).expect("release phase 2 terminate gate");
+    tokio::time::timeout(Duration::from_secs(3), release_task2)
+        .await
+        .expect("release task 2 finished")
+        .expect("release join 2");
+    tokio::time::timeout(Duration::from_secs(3), prompt_rx.wait_for(|&c| c >= 3))
+        .await
+        .expect("prompt 3 entered after terminate exited")
+        .expect("prompt watch");
+    acp_state
+        .next_sink()
+        .on_acp_event(lody_ports::AcpInboundEvent::PromptFinished {
+            stop_reason: "end_turn".to_string(),
+        });
+    wait_meta_handled(&hub, &ws, sid, "t3", &mut meta_rx).await;
+    assert_eq!(acp_state.launch_count.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        *acp_state.prompts.lock(),
+        vec![
+            "turn-1".to_string(),
+            "turn-2".to_string(),
+            "turn-3".to_string()
+        ]
+    );
+    runner.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn handoff_foreign_retire_does_not_reschedule_while_b_owns_and_reschedules_on_a_return() {
+    use std::sync::atomic::Ordering;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let data_dir = temp.path().join("data");
+    std::fs::create_dir_all(&data_dir).expect("create data_dir");
+    let mid_a = MachineId("m_a".to_string());
+    let mid_b = MachineId("m_b".to_string());
+    let sid = "s_handoff_foreign";
+    let room_id = format!("session-{sid}");
+    let (hub, runner, acp_state, mut prompt_rx, mut term_rx, push_sink, mut meta_rx, ws) =
+        setup_handoff_runner(&data_dir, &mid_a, sid);
+
+    runner
+        .offer_rpc_turn(&ws, sid, make_rpc_turn("t1", "turn-1"))
+        .expect("offer t1");
+    tokio::time::timeout(Duration::from_secs(3), prompt_rx.wait_for(|&c| c >= 1))
+        .await
+        .expect("prompt 1 entered")
+        .expect("prompt watch");
+    acp_state
+        .next_sink()
+        .on_acp_event(lody_ports::AcpInboundEvent::PromptFinished {
+            stop_reason: "end_turn".to_string(),
+        });
+    wait_meta_handled(&hub, &ws, sid, "t1", &mut meta_rx).await;
+
+    let gate1_tx = acp_state.arm_terminate_gate();
+    let foreign_status = json!({ "type": "running", "turnId": "t_foreign_b" });
+    hub.flock_put_batch(
+        &ws,
+        &lody_ports::DataPlaneRoom::Meta,
+        &[
+            (&["m", &room_id, "machineId"], &json!(mid_b.0)),
+            (&["m", &room_id, "status"], &foreign_status),
+        ],
+    )
+    .expect("transfer ownership to B");
+
+    let release_runner = runner.clone();
+    let release_ws = ws.clone();
+    let release_task = tokio::spawn(async move {
+        release_runner
+            .release_foreign_session(&release_ws, sid)
+            .await;
+    });
+    tokio::time::timeout(Duration::from_secs(3), term_rx.wait_for(|&c| c >= 1))
+        .await
+        .expect("release_foreign_session entered terminate")
+        .expect("term watch");
+
+    // Spurious schedule notification while B still owns it: sets rescan flag, must not launch.
+    runner.schedule_session_drain(ws.clone(), sid.to_string());
+    gate1_tx.send(()).expect("release terminate gate");
+    tokio::time::timeout(Duration::from_secs(3), release_task)
+        .await
+        .expect("release_foreign_session finished")
+        .expect("release join");
+
+    assert_eq!(acp_state.launch_count.load(Ordering::SeqCst), 1);
+    assert!(
+        !runner.has_session(&ws, sid),
+        "still-foreign session must stay evicted with no new slot"
+    );
+    let info = hub
+        .read_session_meta_entry(&ws, sid)
+        .expect("read meta")
+        .expect("meta present");
+    assert_eq!(info.machine_id, mid_b.0);
+    assert_eq!(
+        info.last_handled_user_msg_id.as_deref(),
+        Some("t1"),
+        "releasing A must not advance B's handled state"
+    );
+    assert!(
+        push_sink
+            .presences
+            .lock()
+            .iter()
+            .any(|(s, status)| s == sid && status.is_none()),
+        "foreign release must clear old machine presence once"
+    );
+
+    // Phase 2: Ownership returns A -> B -> A while `release_foreign_session` is blocked in
+    // `acp2.terminate()`. New RPC turn t3 must reschedule onto a fresh slot after exit.
+    hub.flock_put_batch(
+        &ws,
+        &lody_ports::DataPlaneRoom::Meta,
+        &[(&["m", &room_id, "machineId"], &json!(mid_a.0))],
+    )
+    .expect("return ownership to A for phase 2");
+    assert_eq!(
+        runner
+            .offer_rpc_turn(&ws, sid, make_rpc_turn("t2", "turn-2"))
+            .expect("offer t2"),
+        "accepted"
+    );
+    tokio::time::timeout(Duration::from_secs(3), prompt_rx.wait_for(|&c| c >= 2))
+        .await
+        .expect("prompt 2 entered")
+        .expect("prompt watch");
+    acp_state
+        .next_sink()
+        .on_acp_event(lody_ports::AcpInboundEvent::PromptFinished {
+            stop_reason: "end_turn".to_string(),
+        });
+    wait_meta_handled(&hub, &ws, sid, "t2", &mut meta_rx).await;
+
+    let gate2_tx = acp_state.arm_terminate_gate();
+    hub.flock_put_batch(
+        &ws,
+        &lody_ports::DataPlaneRoom::Meta,
+        &[(&["m", &room_id, "machineId"], &json!(mid_b.0))],
+    )
+    .expect("transfer ownership to B for phase 2");
+    let release_runner2 = runner.clone();
+    let release_ws2 = ws.clone();
+    let release_task2 = tokio::spawn(async move {
+        release_runner2
+            .release_foreign_session(&release_ws2, sid)
+            .await;
+    });
+    tokio::time::timeout(Duration::from_secs(3), term_rx.wait_for(|&c| c >= 2))
+        .await
+        .expect("phase 2 entered terminate")
+        .expect("term watch");
+
+    hub.flock_put_batch(
+        &ws,
+        &lody_ports::DataPlaneRoom::Meta,
+        &[(&["m", &room_id, "machineId"], &json!(mid_a.0))],
+    )
+    .expect("rapid return ownership to A during release_foreign_session terminate");
+    assert_eq!(
+        runner
+            .offer_rpc_turn(&ws, sid, make_rpc_turn("t3", "turn-3"))
+            .expect("offer t3"),
+        "accepted"
+    );
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(acp_state.launch_count.load(Ordering::SeqCst), 2);
+    gate2_tx.send(()).expect("release phase 2 terminate gate");
+    tokio::time::timeout(Duration::from_secs(3), release_task2)
+        .await
+        .expect("release task 2 finished")
+        .expect("release join 2");
+    tokio::time::timeout(Duration::from_secs(3), prompt_rx.wait_for(|&c| c >= 3))
+        .await
+        .expect("prompt 3 entered after terminate exited")
+        .expect("prompt watch");
+    acp_state
+        .next_sink()
+        .on_acp_event(lody_ports::AcpInboundEvent::PromptFinished {
+            stop_reason: "end_turn".to_string(),
+        });
+    wait_meta_handled(&hub, &ws, sid, "t3", &mut meta_rx).await;
+    assert_eq!(acp_state.launch_count.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        *acp_state.prompts.lock(),
+        vec![
+            "turn-1".to_string(),
+            "turn-2".to_string(),
+            "turn-3".to_string()
+        ]
+    );
+    runner.shutdown().await;
+}

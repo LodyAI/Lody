@@ -27,8 +27,8 @@ use crate::loro_cancel::{
 use crate::loro_local_project_delete::LocalProjectDeleteCoordinator;
 use crate::loro_session_lifecycle::{
     ArchiveTombstoneMap, SessionSlotMap, SupervisorWakeCallback, WorkspaceMetaLifecycleState,
-    dp_read_session_meta_entry, evict_archived_idle_slot, evict_slot_if_same,
-    evict_unstarted_idle_slot, execute_background_or_config_loro_action,
+    dp_read_session_meta_entry, evict_archived_idle_slot, evict_slot_and_take_rescan,
+    evict_slot_if_same, evict_unstarted_idle_slot, execute_background_or_config_loro_action,
     execute_running_loro_action, notify_supervisor_wake, promote_first_queued_loro,
 };
 use crate::loro_workdir::prepare_loro_turn_start;
@@ -924,6 +924,10 @@ impl LoroSessionRunner {
             .get(&(workspace_id.0.clone(), session_id.clone()))
             .and_then(|slot| {
                 let mut guard = slot.lock();
+                if guard.ownership_lost {
+                    guard.drain_rescan_requested = true;
+                    return Some(true);
+                }
                 if !guard.state.is_archived() {
                     return None;
                 }
@@ -955,19 +959,45 @@ impl LoroSessionRunner {
             None => {}
         }
 
-        let slot = self.slot_for(&workspace_id, &session_id);
-        let should_spawn = {
-            let mut guard = slot.lock();
-            if guard.state.is_archived() || self.shutdown_token.is_cancelled() {
-                false
-            } else if guard.drain_active {
-                guard.drain_rescan_requested = true;
-                false
-            } else {
-                guard.set_drain_active(true);
-                guard.drain_rescan_requested = false;
-                true
-            }
+        // Acquire/create the slot and arm `drain_active` / `drain_rescan_requested` under the
+        // `slots` lock so `evict_slot_and_take_rescan` cannot evict a dying slot between lookup
+        // and recording a late rescan.
+        self.note_known_workspace(&workspace_id);
+        let encrypted = self.is_workspace_encrypted(&workspace_id);
+        let perm_ms = self.current_permission_timeout_ms();
+        let (slot, should_spawn) = {
+            let mut map = self.slots.lock();
+            let slot = Arc::clone(
+                map.entry((workspace_id.0.clone(), session_id.clone()))
+                    .or_insert_with(|| {
+                        Arc::new(Mutex::new(SessionSlot::new(
+                            &session_id,
+                            encrypted,
+                            perm_ms,
+                        )))
+                    }),
+            );
+            let should_spawn = {
+                let mut guard = slot.lock();
+                guard.state.workspace_encrypted = encrypted;
+                guard.state.permission_timeout_ms = perm_ms;
+                if self.shutdown_token.is_cancelled() {
+                    false
+                } else if guard.ownership_lost {
+                    guard.drain_rescan_requested = true;
+                    false
+                } else if guard.state.is_archived() {
+                    false
+                } else if guard.drain_active {
+                    guard.drain_rescan_requested = true;
+                    false
+                } else {
+                    guard.set_drain_active(true);
+                    guard.drain_rescan_requested = false;
+                    true
+                }
+            };
+            (slot, should_spawn)
         };
         if !should_spawn {
             return;
@@ -991,6 +1021,30 @@ impl LoroSessionRunner {
         slot.lock().ownership_lost = true;
     }
 
+    pub(super) async fn reschedule_if_owned_in_meta(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+    ) {
+        if self.shutdown_token.is_cancelled() {
+            return;
+        }
+        let restored = dp_read_session_meta_entry(
+            Arc::clone(&self.data_plane),
+            workspace_id.clone(),
+            session_id.to_string(),
+        )
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|info| {
+            info.machine_id == self.deps.machine_id.0 && !info.is_archived && !info.is_deleted
+        });
+        if restored {
+            self.schedule_session_drain(workspace_id.clone(), session_id.to_string());
+        }
+    }
+
     async fn finish_archived_drain_and_reschedule(
         &self,
         workspace_id: &WorkspaceId,
@@ -998,35 +1052,41 @@ impl LoroSessionRunner {
         slot: &Arc<Mutex<SessionSlot>>,
         rescan_requested: bool,
     ) {
-        let should_release_warm = {
+        let (ownership_lost, retire_lock) = {
             let guard = slot.lock();
-            guard.ownership_lost && (guard.warm.is_some() || guard.idle_pump.is_some())
+            (guard.ownership_lost, Arc::clone(&guard.retire_lock))
         };
-        if should_release_warm {
-            SessionSlot::stop_idle_pump(slot).await;
-            SessionSlot::retire_warm_from_slot(slot, None).await;
-            let mut guard = slot.lock();
-            guard.resolved_workdir = None;
-            drop(guard.worktree_lease.take());
+        if ownership_lost {
+            let _retire_guard = retire_lock.lock().await;
+            let should_release_warm = {
+                let guard = slot.lock();
+                guard.ownership_lost && (guard.warm.is_some() || guard.idle_pump.is_some())
+            };
+            if should_release_warm {
+                SessionSlot::stop_idle_pump(slot).await;
+                SessionSlot::retire_warm_from_slot(slot, None).await;
+                let mut guard = slot.lock();
+                guard.resolved_workdir = None;
+                drop(guard.worktree_lease.take());
+            }
+            let (evicted, took_rescan) =
+                evict_slot_and_take_rescan(&self.slots, workspace_id, session_id, slot);
+            if evicted {
+                self.push_presence(&workspace_id.0, session_id, None);
+            }
+            if rescan_requested || (evicted && took_rescan) {
+                self.reschedule_if_owned_in_meta(workspace_id, session_id)
+                    .await;
+            }
+            return;
         }
+
         if evict_slot_if_same(&self.slots, workspace_id, session_id, slot) {
             self.push_presence(&workspace_id.0, session_id, None);
         }
-        if rescan_requested && !self.shutdown_token.is_cancelled() {
-            let restored = dp_read_session_meta_entry(
-                Arc::clone(&self.data_plane),
-                workspace_id.clone(),
-                session_id.to_string(),
-            )
-            .await
-            .ok()
-            .flatten()
-            .is_some_and(|info| {
-                info.machine_id == self.deps.machine_id.0 && !info.is_archived && !info.is_deleted
-            });
-            if restored {
-                self.schedule_session_drain(workspace_id.clone(), session_id.to_string());
-            }
+        if rescan_requested {
+            self.reschedule_if_owned_in_meta(workspace_id, session_id)
+                .await;
         }
     }
 
@@ -1042,10 +1102,13 @@ impl LoroSessionRunner {
         };
         let mut skip_auto_promote = false;
         loop {
-            if self.shutdown_token.is_cancelled() || slot.lock().ownership_lost {
-                break;
+            {
+                let mut guard = slot.lock();
+                if self.shutdown_token.is_cancelled() || guard.ownership_lost {
+                    break;
+                }
+                guard.drain_rescan_requested = false;
             }
-            slot.lock().drain_rescan_requested = false;
             let meta = match dp_read_session_meta_entry(
                 Arc::clone(&self.data_plane),
                 workspace_id.clone(),
@@ -1211,7 +1274,11 @@ impl LoroSessionRunner {
                     || guard.ownership_lost
                 {
                     let archived = guard.state.is_archived() || guard.ownership_lost;
-                    let rescan = std::mem::take(&mut guard.drain_rescan_requested);
+                    let rescan = if guard.ownership_lost {
+                        false
+                    } else {
+                        std::mem::take(&mut guard.drain_rescan_requested)
+                    };
                     guard.set_drain_active(false);
                     drain_guard.armed = false;
                     (false, archived, rescan)
@@ -1252,7 +1319,11 @@ impl LoroSessionRunner {
         let (exited_archived, rescan_req) = {
             let mut guard = slot.lock();
             let archived = guard.state.is_archived() || guard.ownership_lost;
-            let rescan = std::mem::take(&mut guard.drain_rescan_requested);
+            let rescan = if guard.ownership_lost {
+                false
+            } else {
+                std::mem::take(&mut guard.drain_rescan_requested)
+            };
             guard.set_drain_active(false);
             drain_guard.armed = false;
             (archived, rescan)
