@@ -7942,6 +7942,66 @@ async fn app_server_session_call_tool_enforces_trusted_account_and_prevents_side
         "rejected mismatch must not record preview candidate side effects"
     );
 
+    // 2b. Account switch A -> B on live server: new login succeeds on B's turn and rejects old owner A.
+    *current_user.write() = Some(UserId("other-user".to_string()));
+    other_runner
+        .send_json(&JsonRpcRequest::new(
+            RequestId::Number(9106),
+            "session/call-tool",
+            Some(
+                serde_json::to_value(SessionCallToolParams {
+                    workspace_id: ws_id.0.clone(),
+                    session_id: other_sid.0.clone(),
+                    turn_id: Some(other_tid.0.clone()),
+                    tool_name: "lody_session_status_many".to_string(),
+                    arguments: json!({ "sessionIds": [other_sid.0.clone()] }),
+                })
+                .expect("ser"),
+            ),
+        ))
+        .await;
+    let switched_ok: JsonRpcResponse =
+        serde_json::from_value(other_runner.recv_text_json().await).expect("switched ok resp");
+    let switched_status: lody_app_protocol::SessionCallToolResult = serde_json::from_value(
+        switched_ok
+            .result
+            .expect("switched login B on B turn must succeed"),
+    )
+    .expect("decode switched status");
+    assert!(switched_status.ok);
+
+    owner_runner
+        .send_json(&JsonRpcRequest::new(
+            RequestId::Number(9107),
+            "session/call-tool",
+            Some(
+                serde_json::to_value(SessionCallToolParams {
+                    workspace_id: ws_id.0.clone(),
+                    session_id: owner_sid.0.clone(),
+                    turn_id: Some(owner_tid.0.clone()),
+                    tool_name: "lody_report_preview_candidate".to_string(),
+                    arguments: json!({
+                        "targetUrl": "http://127.0.0.1:4321",
+                        "label": "must-fail-after-switch"
+                    }),
+                })
+                .expect("ser"),
+            ),
+        ))
+        .await;
+    let old_owner_err: JsonRpcResponse =
+        serde_json::from_value(owner_runner.recv_text_json().await).expect("old owner err");
+    assert_eq!(
+        old_owner_err.error.as_ref().map(|e| e.code),
+        Some(error_codes::FORBIDDEN),
+        "old owner A must be forbidden after switching login to B: {:?}",
+        old_owner_err.error
+    );
+    assert!(
+        preview_candidates_empty().await,
+        "rejected post-switch call must not record preview candidate side effects"
+    );
+
     for sid in [&owner_sid, &other_sid] {
         std::fs::write(barrier_dir.join(&sid.0).join("release"), "done").expect("release");
     }

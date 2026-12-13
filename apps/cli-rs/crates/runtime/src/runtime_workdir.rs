@@ -1,12 +1,14 @@
 use crate::{DaemonRuntime, loro_session_runner, loro_workdir, project_ops};
 use lody_app::{
-    PortError, PortErrorKind, PortResult, SessionId, SessionToolInvocationContext, TurnId, UserId,
-    VerifiedPrincipal, WorkspaceId, WorkspaceSecurityMode,
+    PortError, PortErrorKind, PortResult, SessionId, SessionToolAccountBinding,
+    SessionToolInvocationContext, TurnId, UserId, VerifiedPrincipal, WorkspaceId,
+    WorkspaceSecurityMode,
 };
 use lody_kernel::{SessionPhase, TurnOutcome};
 use lody_ports::{ErrorCode, SessionRunStatus};
 use serde_json::{Value, json};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 impl DaemonRuntime {
     pub(crate) async fn resolve_terminal_cwd(&self, session_id: &SessionId) -> PortResult<PathBuf> {
@@ -369,22 +371,36 @@ impl DaemonRuntime {
                 .filter(|uid| !uid.is_empty()),
             _ => None,
         };
-        let Some(verified_account_id) = caller_account else {
+        let Some(caller_uid) = caller_account else {
             return Err(PortError::new(
                 PortErrorKind::Unauthorized,
                 "Session tool requires an established daemon account",
             ));
         };
-        if let Some(backend) = &self.deps.backend
-            && (backend.control_plane().has_authenticated_session() == Some(false)
-                || verified_account_id == "local-host"
-                || verified_account_id.starts_with("local:"))
-        {
-            return Err(PortError::new(
-                PortErrorKind::Unauthorized,
-                "Session tool requires an authenticated account",
-            ));
-        }
+        let verified_account_id = match self.resolve_session_tool_account_binding_async().await? {
+            SessionToolAccountBinding::Authenticated(login_uid) => {
+                if caller_uid == "local-host" || caller_uid.starts_with("local:") {
+                    return Err(PortError::new(
+                        PortErrorKind::Unauthorized,
+                        "Session tool requires an authenticated account",
+                    ));
+                }
+                if caller_uid != login_uid.0 {
+                    return Err(PortError::new(
+                        PortErrorKind::Forbidden,
+                        "Session tool caller does not match active login account",
+                    ));
+                }
+                login_uid.0
+            }
+            SessionToolAccountBinding::Unauthenticated => {
+                return Err(PortError::new(
+                    PortErrorKind::Unauthorized,
+                    "Session tool requires an authenticated account",
+                ));
+            }
+            SessionToolAccountBinding::LocalOnly => caller_uid.to_string(),
+        };
         // Fail closed on account mismatch in both local and connected modes until Rust
         // `McpDispatcher` implements per-tool delegated cloud machine access verification.
         if trimmed_uid != verified_account_id {
@@ -403,6 +419,45 @@ impl DaemonRuntime {
             workdir,
             fallback_workdir: self.deps.default_cwd.clone(),
         })
+    }
+
+    pub(crate) async fn resolve_session_tool_account_binding_async(
+        &self,
+    ) -> PortResult<SessionToolAccountBinding> {
+        let Some(backend) = &self.deps.backend else {
+            return Ok(SessionToolAccountBinding::LocalOnly);
+        };
+        if backend.control_plane().has_authenticated_session() == Some(false) {
+            return Ok(SessionToolAccountBinding::Unauthenticated);
+        }
+        let backend_owned = Arc::clone(backend);
+        let auth_uid = tokio::task::spawn_blocking(move || {
+            backend_owned.control_plane().authenticated_user_id()
+        })
+        .await
+        .map_err(|e| {
+            PortError::from_source(
+                PortErrorKind::Internal,
+                "session tool account resolution task failed",
+                e,
+            )
+        })??;
+        let Some(uid) = auth_uid
+            .map(|u| u.0.trim().to_string())
+            .filter(|u| !u.is_empty() && u != "local-host" && !u.starts_with("local:"))
+        else {
+            return Ok(SessionToolAccountBinding::Unauthenticated);
+        };
+        Ok(SessionToolAccountBinding::Authenticated(UserId(uid)))
+    }
+
+    pub(crate) fn resolve_session_tool_account_binding_sync(
+        &self,
+    ) -> PortResult<SessionToolAccountBinding> {
+        crate::invocation_context::block_on_runtime(
+            self,
+            self.resolve_session_tool_account_binding_async(),
+        )
     }
 
     pub(crate) fn resolve_session_tool_invocation_context_sync(

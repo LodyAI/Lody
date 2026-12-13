@@ -1,8 +1,8 @@
 use crate::ipc::ServerState;
 use crate::mcp_http::{McpDispatcher, McpRequestContext};
 use lody_app::{
-    ApplicationService, ErrorCode, PortError, PortErrorKind, PortResult, SessionId, UserId,
-    VerifiedPrincipal, WorkspaceId,
+    ApplicationService, ErrorCode, PortError, PortErrorKind, PortResult, SessionId,
+    SessionToolAccountBinding, UserId, VerifiedPrincipal, WorkspaceId,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -316,18 +316,41 @@ pub(crate) async fn handle_machine_rpc_session_call_tool(
             "Session tool scope mismatch",
         ));
     }
-    // Never allow `params.userId` to forge the local daemon identity; `deny_unknown_fields`
-    // already rejects extra keys, and we bind directly to `st.local_user_id`.
-    let trimmed_local_uid = st.local_user_id.trim();
-    if trimmed_local_uid.is_empty() {
-        return Err(PortError::new(
-            PortErrorKind::Unauthorized,
-            "Session tool requires an established daemon account",
-        ));
-    }
+    // Never allow `params.userId` or stale machine registration owner to replace the active
+    // connected login account. In connected mode, bind strictly to `Authenticated(login_uid)`.
+    let svc_for_account = Arc::clone(&st.service);
+    let binding =
+        tokio::task::spawn_blocking(move || svc_for_account.resolve_session_tool_account_binding())
+            .await
+            .map_err(|e| {
+                PortError::from_source(
+                    PortErrorKind::Internal,
+                    "session tool account binding task failed",
+                    e,
+                )
+            })??;
+    let bound_uid = match binding {
+        SessionToolAccountBinding::Authenticated(uid) => uid,
+        SessionToolAccountBinding::Unauthenticated => {
+            return Err(PortError::new(
+                PortErrorKind::Unauthorized,
+                "Session tool requires an authenticated account",
+            ));
+        }
+        SessionToolAccountBinding::LocalOnly => {
+            let trimmed_local_uid = st.local_user_id.trim();
+            if trimmed_local_uid.is_empty() {
+                return Err(PortError::new(
+                    PortErrorKind::Unauthorized,
+                    "Session tool requires an established daemon account",
+                ));
+            }
+            UserId(trimmed_local_uid.to_string())
+        }
+    };
     let caller = VerifiedPrincipal::LocalHost {
         caller_pid: None,
-        account_id: Some(UserId(trimmed_local_uid.to_string())),
+        account_id: Some(bound_uid),
     };
     let args_val = Value::Object(parsed.arguments);
     let out = execute_session_call_tool(SessionCallToolRequest {

@@ -2981,6 +2981,12 @@ impl ApplicationService for DaemonRuntime {
         )
     }
 
+    fn resolve_session_tool_account_binding(
+        &self,
+    ) -> PortResult<lody_app::SessionToolAccountBinding> {
+        self.resolve_session_tool_account_binding_sync()
+    }
+
     fn resolve_session_tool_invocation_context(
         &self,
         caller: &VerifiedPrincipal,

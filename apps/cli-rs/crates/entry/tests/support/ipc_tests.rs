@@ -1055,4 +1055,250 @@ mod moved_tests {
             ]
         );
     }
+
+    #[tokio::test]
+    async fn machine_rpc_session_call_tool_uses_live_login_over_stale_registration_owner() {
+        use lody_app::{
+            AppCommand, AppQuery, AppResponse, ApplicationService, MachineId,
+            McpSessionReadOutcome, PortError, PortErrorKind, PortResult, SessionId,
+            SessionToolAccountBinding, SessionToolInvocationContext, TurnId, UserId,
+            VerifiedPrincipal, WorkspaceId,
+        };
+        use parking_lot::Mutex;
+
+        struct SwitchAccountRpcService {
+            binding: Mutex<SessionToolAccountBinding>,
+            active_turn_user: Mutex<String>,
+            reported_candidates: Mutex<Vec<String>>,
+        }
+
+        impl ApplicationService for SwitchAccountRpcService {
+            fn resolve_session_tool_account_binding(
+                &self,
+            ) -> PortResult<SessionToolAccountBinding> {
+                Ok(self.binding.lock().clone())
+            }
+
+            fn resolve_session_tool_invocation_context(
+                &self,
+                caller: &VerifiedPrincipal,
+                workspace_id: &WorkspaceId,
+                session_id: &SessionId,
+            ) -> PortResult<SessionToolInvocationContext> {
+                let caller_uid = match caller {
+                    VerifiedPrincipal::LocalHost { account_id, .. } => account_id
+                        .as_ref()
+                        .map(|u| u.0.trim().to_string())
+                        .filter(|u| !u.is_empty()),
+                    _ => None,
+                }
+                .ok_or_else(|| {
+                    PortError::new(
+                        PortErrorKind::Unauthorized,
+                        "Session tool requires an established daemon account",
+                    )
+                })?;
+                let active_uid = self.active_turn_user.lock().clone();
+                if caller_uid != active_uid {
+                    return Err(PortError::new(
+                        PortErrorKind::Forbidden,
+                        "Session tool caller does not match active Turn user",
+                    ));
+                }
+                Ok(SessionToolInvocationContext {
+                    workspace_id: workspace_id.clone(),
+                    session_id: session_id.clone(),
+                    machine_id: MachineId("m-switch".to_string()),
+                    turn_id: Some(TurnId("t-switch".to_string())),
+                    requester_user_id: UserId(active_uid),
+                    workdir: None,
+                    fallback_workdir: PathBuf::from("."),
+                })
+            }
+
+            fn query(
+                &self,
+                _caller: &VerifiedPrincipal,
+                query: AppQuery,
+            ) -> PortResult<AppResponse> {
+                match query {
+                    AppQuery::McpGetSessionStatuses { session_ids, .. } => {
+                        let items: Vec<Value> = session_ids
+                            .into_iter()
+                            .map(|sid| {
+                                json!({
+                                    "sessionId": sid,
+                                    "ok": true,
+                                    "value": { "execution": { "executionState": "busy" } }
+                                })
+                            })
+                            .collect();
+                        Ok(AppResponse::McpSessionRead(McpSessionReadOutcome::Json {
+                            payload: json!({ "items": items }),
+                        }))
+                    }
+                    _ => Err(PortError::new(PortErrorKind::Unavailable, "stub")),
+                }
+            }
+
+            fn execute(
+                &self,
+                _caller: &VerifiedPrincipal,
+                cmd: AppCommand,
+            ) -> PortResult<AppResponse> {
+                match cmd {
+                    AppCommand::ReportPreviewCandidate { candidate, .. } => {
+                        self.reported_candidates
+                            .lock()
+                            .push(format!("{}:{}", candidate.session_id.0, candidate.port));
+                        Ok(AppResponse::PreviewCandidateReported(candidate))
+                    }
+                    _ => Err(PortError::new(PortErrorKind::Unavailable, "stub")),
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::write(
+            dir.path().join("workspace-catalog.json"),
+            serde_json::to_vec(&json!({
+                "version": 1,
+                "identity": { "userId": "user-A-old-owner" },
+                "machine": { "machineId": "m-switch", "machineName": "host" },
+                "workspaces": [{
+                    "workspaceId": "ws-1",
+                    "name": "WS",
+                    "slug": "ws",
+                    "role": "owner",
+                    "contentMode": "plaintext",
+                    "state": "active"
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("credentials.json"),
+            serde_json::to_vec(&json!({
+                "token": "tok-b",
+                "user": { "id": "user-B-current" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        // `credentials.json` current user wins over stale `workspace-catalog.json` registration owner.
+        assert_eq!(
+            cached_or_credential_user_id(dir.path()).as_deref(),
+            Some("user-B-current")
+        );
+
+        let sock_path = dir.path().join("run").join("switch.sock");
+        ensure_private_dir_entry(sock_path.parent().expect("parent")).expect("0700 dir");
+        let listener = tokio::net::UnixListener::bind(&sock_path).expect("bind uds");
+        fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600)).expect("0600 sock");
+        let owner_uid = fs::metadata(&sock_path).expect("stat sock").uid();
+
+        let svc = Arc::new(SwitchAccountRpcService {
+            binding: Mutex::new(SessionToolAccountBinding::Authenticated(UserId(
+                "user-B-current".to_string(),
+            ))),
+            active_turn_user: Mutex::new("user-B-current".to_string()),
+            reported_candidates: Mutex::new(Vec::new()),
+        });
+        let app_svc: Arc<dyn ApplicationService> = Arc::clone(&svc) as Arc<dyn ApplicationService>;
+        let shutdown = CancellationToken::new();
+        let tracker = TaskTracker::new();
+        let token = "tok-switch".to_string();
+        let shared = Arc::new(ServerState {
+            service: Arc::clone(&app_svc),
+            mcp_dispatcher: Arc::new(crate::mcp_http::McpDispatcher::new(app_svc, "0.1.0")),
+            data_plane: None,
+            machine_id: "m-switch".to_string(),
+            // Simulate stale registration.owner_user_id on ServerState.
+            local_user_id: "user-A-old-owner".to_string(),
+            data_dir: dir.path().to_path_buf(),
+            home_dir: dir.path().to_string_lossy().into_owned(),
+            version: "0.1.0".to_string(),
+            token: token.clone(),
+            shutdown: shutdown.clone(),
+            task_tracker: tracker,
+        });
+        let server_shutdown = shutdown.clone();
+        let server_task = tokio::spawn(async move {
+            axum::serve(
+                PeerCredUnixListener {
+                    inner: listener,
+                    owner_uid,
+                },
+                build_control_router(shared),
+            )
+            .with_graceful_shutdown(async move {
+                server_shutdown.cancelled().await;
+            })
+            .await
+            .expect("serve control");
+        });
+
+        let call_rpc = |name: &str, args: Value| {
+            let sock = sock_path.clone();
+            let tok = token.clone();
+            let name = name.to_string();
+            tokio::task::spawn_blocking(move || {
+                send_unix_http(
+                    &sock,
+                    "POST",
+                    "/machine-rpc",
+                    Some(&tok),
+                    Some(&json!({
+                        "method": "session/call-tool",
+                        "machineId": "m-switch",
+                        "workspaceId": "ws-1",
+                        "ownerSessionId": "s-switch",
+                        "params": {
+                            "sessionId": "s-switch",
+                            "name": name,
+                            "arguments": args
+                        }
+                    })),
+                )
+            })
+        };
+
+        // 1. Logged in as B: Turn driven by B succeeds even though `local_user_id` holds stale owner A.
+        let (ok_code, ok_body) = call_rpc(
+            "lody_session_status_many",
+            json!({ "sessionIds": ["s-switch"] }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(ok_code, 200, "{ok_body}");
+
+        // 2. Logged in as B: Turn driven by stale owner A must be rejected with zero tool side effects.
+        *svc.active_turn_user.lock() = "user-A-old-owner".to_string();
+        let (forbid_code, forbid_body) = call_rpc(
+            "lody_report_preview_candidate",
+            json!({ "targetUrl": "http://127.0.0.1:4321", "label": "stale-owner-turn" }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(forbid_code, 403, "{forbid_body}");
+        assert!(svc.reported_candidates.lock().is_empty());
+
+        // 3. Connected but unauthenticated: fails closed with 401, never falling back to stale `local_user_id` A.
+        *svc.binding.lock() = SessionToolAccountBinding::Unauthenticated;
+        let (unauth_code, unauth_body) = call_rpc(
+            "lody_report_preview_candidate",
+            json!({ "targetUrl": "http://127.0.0.1:4321", "label": "unauth-turn" }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(unauth_code, 401, "{unauth_body}");
+        assert!(svc.reported_candidates.lock().is_empty());
+
+        shutdown.cancel();
+        server_task.await.expect("server join");
+    }
 }

@@ -164,6 +164,11 @@ pub trait ControlPlanePort: Send + Sync {
     fn has_authenticated_session(&self) -> Option<bool> {
         None
     }
+    /// Returns the currently authenticated login account user ID from the control-plane
+    /// backend, or `Ok(None)` when logged out / unauthenticated.
+    fn authenticated_user_id(&self) -> PortResult<Option<UserId>> {
+        Ok(None)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
