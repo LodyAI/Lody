@@ -616,7 +616,10 @@ pub(super) fn classify_failure_reason(reason: Option<&str>, message: Option<&str
         "permission_denied"
     } else if combined.contains("cancelled") || combined.contains("canceled") {
         "cancelled"
-    } else if combined.contains("agent_crash") || combined.contains("crashed") {
+    } else if combined.contains("agent_crash")
+        || combined.contains("crashed")
+        || combined.contains("turn_pre_prompt_failed")
+    {
         "agent_crash"
     } else if combined.contains("model_error")
         || combined.contains("model")

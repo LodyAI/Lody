@@ -580,8 +580,8 @@ impl SessionHistorySink for LoroHistorySink {
 
     async fn record_chat_failed_notice(
         &self,
-        _turn_id: &str,
-        assistant_id: &str,
+        turn_id: &str,
+        _assistant_id: &str,
         notice_id: &str,
         reason: &str,
         message: &str,
@@ -618,14 +618,19 @@ impl SessionHistorySink for LoroHistorySink {
             self.notify_doc_room();
             return;
         }
-        if !assistant_id.is_empty() {
-            self.mutate_doc(LoroSessionDocMutation::AppendAssistantText {
-                assistant_id: assistant_id.to_string(),
-                text: format!("[chat_failed:{reason}] {message}"),
-            })
-            .await;
-            self.notify_doc_room();
-        }
+        let user_turn_id = non_empty_trimmed(Some(turn_id)).map(ToOwned::to_owned);
+        self.mutate_doc(LoroSessionDocMutation::UpsertTurnSystemNotice {
+            notice_id: notice_id.to_string(),
+            user_turn_id,
+            timestamp: self.clock.now_iso_utc(),
+            name: "chat_failed".to_string(),
+            meta: json!({
+                "reason": reason,
+                "message": message,
+            }),
+        })
+        .await;
+        self.notify_doc_room();
     }
 
     async fn end_assistant_turn(
@@ -1625,16 +1630,18 @@ pub(crate) async fn fail_loro_agent_config_resolution(
         error = %error.message(),
         "refusing to start a session with unresolved agent configuration"
     );
-    finish_loro_simple_failure(sink, clock, turn_id, assistant_id, &message).await;
-    slot.lock().resolve_cancel_waiters();
+    // Persist the durable chat_failed notice before stamping failed/idle state so
+    // history readers observing the settled turn never miss the explanation.
     sink.record_chat_failed_notice(
         turn_id,
         assistant_id,
         &format!("agent-config-resolution-failed-{turn_id}"),
-        "agent_config_resolution_failed",
+        "turn_pre_prompt_failed",
         &message,
     )
     .await;
+    finish_loro_simple_failure(sink, clock, turn_id, assistant_id, &message).await;
+    slot.lock().resolve_cancel_waiters();
 }
 
 pub(crate) async fn execute_native_completion_sink(
