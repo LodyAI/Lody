@@ -1842,12 +1842,7 @@ pub async fn build_assembled_server_state(
     let connected_e2ee_profile: Option<ServerProfile> = if config.e2ee_blind_backend.is_none() {
         resolved_profile
             .as_ref()
-            .filter(|profile| {
-                profile
-                    .discovery
-                    .capabilities
-                    .supports(lody_ports::PlatformCapability::CloudSync)
-            })
+            .filter(|profile| profile.supports(lody_ports::PlatformCapability::CloudSync))
             .cloned()
     } else {
         None
@@ -2163,7 +2158,9 @@ mod tests {
         use lody_ports::CapabilitySet;
         use loro_e2ee::loro_e2ee_core::ProtocolProfile;
         use loro_e2ee::loro_e2ee_core::protocol::epoch::envelope::envelope_routing;
-        use loro_e2ee::loro_e2ee_core::protocol::ledger::hash_record_bytes;
+        use loro_e2ee::loro_e2ee_core::protocol::ledger::{
+            decode_device_evidence_key_bundle, hash_record_bytes,
+        };
         use loro_e2ee::loro_e2ee_core::protocol::pairing::decode_pairing_request;
         use loro_e2ee::{
             AccountPairingInvitationDto, AccountPairingPublishRequest, AccountPairingSubmitRequest,
@@ -2333,7 +2330,11 @@ mod tests {
                             {
                                 let mut g = srv_state.lock().await;
                                 for row in &decoded.rows {
-                                    g.device_ids.insert(row.genesis, decoded.device_id);
+                                    let kb =
+                                        decode_device_evidence_key_bundle(&row.possession_evidence)
+                                            .expect("decode possession evidence key bundle");
+                                    let dev_id = kb.device_id(&ProtocolProfile::LODY_V1);
+                                    g.device_ids.insert(row.genesis, dev_id);
                                     g.cred_hashes.insert(
                                         row.genesis,
                                         loro_e2ee::to_lower_hex(&row.credential_hash),
