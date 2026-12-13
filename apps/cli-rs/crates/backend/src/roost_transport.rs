@@ -456,7 +456,7 @@ impl RoostTransportCoordinator {
         ids.into_iter().collect()
     }
 
-    pub fn remove_workspace(&self, workspace_id: &str) {
+    pub fn remove_workspace(self: &Arc<Self>, workspace_id: &str) {
         let (removed, to_spawn) = {
             let mut pool = self.sse_watchers.lock();
             pool.purge_stale();
@@ -478,17 +478,7 @@ impl RoostTransportCoordinator {
             let to_spawn = self.promote_deferred_locked(&mut pool, now_mono);
             (out, to_spawn)
         };
-        for state in removed {
-            Self::cancel_and_signal_boot(&state, "roost workspace removed");
-        }
-        for promoted in to_spawn {
-            self.spawn_sse_loop(
-                promoted.link,
-                promoted.session_id,
-                promoted.entry,
-                promoted.state,
-            );
-        }
+        self.finish_pool_side_effects(removed, "roost workspace removed", to_spawn);
         self.sessions.lock().retain(|(ws, _), _| ws != workspace_id);
         self.pending_offline_sessions.lock().remove(workspace_id);
     }
@@ -1265,9 +1255,10 @@ impl RoostTransportCoordinator {
         let coord = Arc::clone(self);
         let ws = workspace_id.to_string();
         let sid = session_id.to_string();
+        let link_task = Arc::clone(&link);
         link.spawn(async move {
             coord
-                .flush_session_push(&ws, &sid, &entry, &link, true)
+                .flush_session_push(&ws, &sid, &entry, &link_task, true)
                 .await;
         });
     }
