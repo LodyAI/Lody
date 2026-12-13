@@ -53,12 +53,16 @@ pub(crate) struct RemoteRetryCoordinator {
     reconnect_tx: tokio::sync::watch::Sender<u64>,
     deadline_tx: tokio::sync::watch::Sender<u64>,
     recovery_semaphore: tokio::sync::Semaphore,
+    #[cfg(test)]
+    retry_exit_tx: tokio::sync::watch::Sender<u64>,
 }
 
 impl Default for RemoteRetryCoordinator {
     fn default() -> Self {
         let (reconnect_tx, _reconnect_rx) = tokio::sync::watch::channel(0u64);
         let (deadline_tx, _deadline_rx) = tokio::sync::watch::channel(0u64);
+        #[cfg(test)]
+        let (retry_exit_tx, _retry_exit_rx) = tokio::sync::watch::channel(0u64);
         Self {
             inflight: parking_lot::Mutex::new(BTreeSet::new()),
             held_session_watches: parking_lot::Mutex::new(BTreeMap::new()),
@@ -66,6 +70,8 @@ impl Default for RemoteRetryCoordinator {
             reconnect_tx,
             deadline_tx,
             recovery_semaphore: tokio::sync::Semaphore::new(MAX_CONCURRENT_REMOTE_RECOVERY),
+            #[cfg(test)]
+            retry_exit_tx,
         }
     }
 }
@@ -157,6 +163,10 @@ struct InflightRetryGuard {
 impl Drop for InflightRetryGuard {
     fn drop(&mut self) {
         self.state.inflight.lock().remove(&self.key);
+        #[cfg(test)]
+        self.state
+            .retry_exit_tx
+            .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
     }
 }
 
@@ -2156,6 +2166,27 @@ impl DaemonRuntime {
                 attempt = attempt.saturating_add(1);
             }
         }));
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn wait_for_bounded_remote_op_retry_exit_after<F: FnOnce()>(
+        &self,
+        requester_session_id: &str,
+        operation_id: &str,
+        schedule: F,
+    ) {
+        let key = (requester_session_id.to_string(), operation_id.to_string());
+        let mut exit_rx = self.remote_retry_state.retry_exit_tx.subscribe();
+        schedule();
+        loop {
+            drop(exit_rx.borrow_and_update());
+            if !self.remote_retry_state.inflight.lock().contains(&key) {
+                return;
+            }
+            if exit_rx.changed().await.is_err() {
+                return;
+            }
+        }
     }
 
     pub(crate) fn attach_data_plane_push_sink(&self, sink: Arc<dyn DataPlanePushSink>) {
