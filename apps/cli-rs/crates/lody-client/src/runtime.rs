@@ -25,7 +25,7 @@ use lody_ports::{
 use loro_repo_client::loro_repo_types::FlockScanQuery;
 use loro_repo_client::{Namespace, ReadMode, RepoClient};
 use parking_lot::{Mutex, RwLock};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use tokio::sync::broadcast;
 
@@ -74,6 +74,7 @@ impl LodyClientRuntime {
             Arc::clone(&control_backend),
             Arc::clone(&host_bridge),
         ));
+        session_guard.set_runtime_active(false);
         let remote_coordinator = Arc::new(EncryptedRemoteCoordinator::new(
             Arc::clone(&control_backend),
             Arc::clone(&e2ee_engine),
@@ -192,6 +193,22 @@ impl LodyClientRuntime {
     /// Returns a cloned snapshot of the materialized projection for `workspace_id`.
     pub fn projection_snapshot(&self, workspace_id: &WorkspaceId) -> Option<WorkspaceProjection> {
         self.projections.read().get(workspace_id).cloned()
+    }
+
+    fn collect_known_workspace_ids(&self, extra: Option<&WorkspaceId>) -> Vec<WorkspaceId> {
+        let mut ids: BTreeSet<WorkspaceId> = self
+            .remote_coordinator
+            .configured_workspace_ids()
+            .into_iter()
+            .collect();
+        ids.extend(self.doc_bridge.known_workspace_ids());
+        ids.extend(self.e2ee_engine.known_workspace_ids());
+        ids.extend(self.state.lock().observers.keys().cloned());
+        ids.extend(self.projections.read().keys().cloned());
+        if let Some(ws) = extra {
+            ids.insert(ws.clone());
+        }
+        ids.into_iter().collect()
     }
 
     pub(crate) fn control_backend(&self) -> &Arc<dyn LodyControlBackend> {
@@ -459,13 +476,7 @@ impl LodyClientPort for LodyClientRuntime {
         self.auth_provider
             .set_server_id(config.server_profile.server_id.clone());
 
-        self.remote_coordinator.clear_all();
-        self.remote_coordinator
-            .set_read_only_offline(config.read_only_offline);
-        self.session_guard
-            .observe_start(&config.server_profile.server_id, config.read_only_offline);
-        let _startup_guard = self.session_guard.enter_startup();
-
+        let known_ws = self.collect_known_workspace_ids(config.initial_workspace_id.as_ref());
         let was_started = {
             let mut state = self.state.lock();
             for (_ws, mut handles) in std::mem::take(&mut state.observers) {
@@ -483,6 +494,40 @@ impl LodyClientPort for LodyClientRuntime {
         }
         self.doc_bridge.close_all();
         self.projections.write().clear();
+
+        self.remote_coordinator.clear_all();
+        self.remote_coordinator
+            .set_read_only_offline(config.read_only_offline);
+        self.session_guard
+            .observe_start(&config.server_profile.server_id, config.read_only_offline);
+        if let Err(err) = self
+            .remote_coordinator
+            .ensure_wildcard_auth_provider(&self.repo_client, &self.auth_provider, false)
+            .await
+        {
+            let mut state = self.state.lock();
+            state.started = false;
+            state.foreground_active = false;
+            state.active_workspace = None;
+            self.session_guard.set_runtime_active(false);
+            self.doc_bridge.set_active_workspace(None);
+            return Err(err);
+        }
+        if (config.read_only_offline || was_started)
+            && let Err(err) = self
+                .remote_coordinator
+                .pause_remotes(&self.repo_client, &known_ws, !config.read_only_offline)
+                .await
+        {
+            let mut state = self.state.lock();
+            state.started = false;
+            state.foreground_active = false;
+            state.active_workspace = None;
+            self.session_guard.set_runtime_active(false);
+            self.doc_bridge.set_active_workspace(None);
+            return Err(err);
+        }
+        let _startup_guard = self.session_guard.enter_startup();
 
         let remote_id = if config.read_only_offline {
             None
@@ -509,6 +554,7 @@ impl LodyClientPort for LodyClientRuntime {
                         state.started = false;
                         state.foreground_active = false;
                         state.active_workspace = None;
+                        self.session_guard.set_runtime_active(false);
                         self.doc_bridge.set_active_workspace(None);
                         return Err(err);
                     }
@@ -518,6 +564,9 @@ impl LodyClientPort for LodyClientRuntime {
                         let mut state = self.state.lock();
                         state.started = false;
                         state.foreground_active = false;
+                        state.active_workspace = None;
+                        self.session_guard.set_runtime_active(false);
+                        self.doc_bridge.set_active_workspace(None);
                         return Err(err);
                     }
                 }
@@ -541,10 +590,7 @@ impl LodyClientPort for LodyClientRuntime {
     }
 
     async fn stop(&self) -> PortResult<()> {
-        self.remote_coordinator.clear_all();
-        self.remote_coordinator.set_read_only_offline(false);
-        self.e2ee_engine.reset_session_state().await;
-        self.session_guard.reset_for_stop();
+        let known_ws = self.collect_known_workspace_ids(None);
         let was_started = {
             let mut state = self.state.lock();
             let prev = state.started;
@@ -559,6 +605,13 @@ impl LodyClientPort for LodyClientRuntime {
         self.doc_bridge.close_all();
         self.doc_bridge.set_active_workspace(None);
         self.projections.write().clear();
+        self.e2ee_engine.reset_session_state().await;
+        self.session_guard.reset_for_stop();
+        self.remote_coordinator
+            .pause_remotes(&self.repo_client, &known_ws, true)
+            .await?;
+        self.remote_coordinator.clear_all();
+        self.remote_coordinator.set_read_only_offline(false);
         if was_started {
             drop(
                 self.event_bus

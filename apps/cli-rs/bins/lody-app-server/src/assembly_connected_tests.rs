@@ -2069,7 +2069,17 @@ mod cases {
                 .await
                 .expect("offline plain open"),
         );
-        assert!(hub_state.lock().await.http_calls.is_empty());
+        let same_acct_paths: Vec<String> = hub_state
+            .lock()
+            .await
+            .http_calls
+            .iter()
+            .map(|(p, _)| p.clone())
+            .collect();
+        assert!(
+            same_acct_paths.is_empty(),
+            "same-account offline access must make 0 HTTP calls, got paths={same_acct_paths:?}"
+        );
 
         // 3. Switched host account B + profile/switch(readOnlyOffline=true) must reject pair_discover_workspaces & unlock without HTTP calls or rebinding.
         *host_tok.lock() = Some("tok-beta-1".into());
@@ -2104,7 +2114,17 @@ mod cases {
         ] {
             assert_eq!(err.kind, PortErrorKind::Unauthorized);
         }
-        assert!(hub_state.lock().await.http_calls.is_empty());
+        let switched_paths: Vec<String> = hub_state
+            .lock()
+            .await
+            .http_calls
+            .iter()
+            .map(|(p, _)| p.clone())
+            .collect();
+        assert!(
+            switched_paths.is_empty(),
+            "switched-account offline access must make 0 HTTP calls, got paths={switched_paths:?}"
+        );
 
         // 4. Signed-out host (None) + profile/switch(readOnlyOffline=true) must also reject all cached E2EE access offline.
         *host_tok.lock() = None;
@@ -2134,6 +2154,17 @@ mod cases {
         ] {
             assert_eq!(err.kind, PortErrorKind::Unauthorized);
         }
+        let signed_out_paths: Vec<String> = hub_state
+            .lock()
+            .await
+            .http_calls
+            .iter()
+            .map(|(p, _)| p.clone())
+            .collect();
+        assert!(
+            signed_out_paths.is_empty(),
+            "signed-out offline access must make 0 HTTP calls, got paths={signed_out_paths:?}"
+        );
 
         // 5. Re-unlock online as A, verify persisted content excluded rejected writes, switch host to B, and call direct rt.start(read_only_offline=true) without stop() -> cleared unlocked state and rejected.
         *host_tok.lock() = Some("tok-alpha-1".into());
@@ -2164,6 +2195,7 @@ mod cases {
                     .any(|t| t == "signed-out-offline-reject"),
             "unexpected offline E2EE doc A texts after re-unlock: {texts_off_online:?}"
         );
+        hub_state.lock().await.http_calls.clear();
         *host_tok.lock() = Some("tok-beta-1".into());
         Box::pin(rt.start(ClientStartConfig {
             server_profile: profile,
@@ -2197,6 +2229,17 @@ mod cases {
         ] {
             assert_eq!(err.kind, PortErrorKind::Unauthorized);
         }
+        let direct_off_paths: Vec<String> = hub_state
+            .lock()
+            .await
+            .http_calls
+            .iter()
+            .map(|(p, _)| p.clone())
+            .collect();
+        assert!(
+            direct_off_paths.is_empty(),
+            "direct offline start must make 0 HTTP calls, got paths={direct_off_paths:?}"
+        );
         rt.stop().await.expect("stop");
 
         srv_task.abort();
