@@ -1581,6 +1581,23 @@ async fn remote_create_chat_settle_idempotency_and_single_executor() {
         .to_string();
     assert_eq!(launches.load(Ordering::SeqCst), 0);
 
+    // Retry same remote chat op-chat-1 -> idempotent, no duplicate entry, still single executor.
+    let chat_retry = extract_json_payload(
+        runtime
+            .execute(
+                &principal,
+                AppCommand::McpSessionChat {
+                    req: make_chat_req("op-chat-1", &target_sid, "Follow up on remote"),
+                },
+            )
+            .expect("retry remote chat"),
+    );
+    assert_eq!(
+        chat_retry["items"][0]["target"]["userTurnId"],
+        json!(turn2_id)
+    );
+    assert_eq!(launches.load(Ordering::SeqCst), 0);
+
     let remote_entries_after_chat = remote_hub
         .read_loro_session_history_entries(&ws, &target_sid)
         .expect("entries after chat");
