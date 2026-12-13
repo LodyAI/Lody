@@ -1152,6 +1152,367 @@ async fn mcp_dispatcher_routes_session_read_tools_and_enforces_input_contracts()
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_dispatcher_routes_lody_catalog_and_enforces_contracts() {
+    use lody_app::{
+        AppCommand, AppQuery, AppResponse, ApplicationService, McpCatalogOutcome, McpCatalogQuery,
+        McpCatalogResourceQuery, McpStructuredError, PortError, PortErrorKind, PortResult,
+        ScheduleListResult, ScheduleRecord, SessionId, VerifiedPrincipal, WorkspaceId,
+    };
+    use lody_entry::{McpDispatcher, McpRequestContext};
+    use lody_ports::{MachineId, ScheduleDestination, ScheduleSummary, UserId};
+    use std::sync::{Arc, Mutex};
+
+    struct CatalogStubService {
+        calls: Mutex<Vec<String>>,
+        fail_next: Mutex<Option<PortError>>,
+    }
+
+    impl ApplicationService for CatalogStubService {
+        fn execute(
+            &self,
+            _caller: &VerifiedPrincipal,
+            _cmd: AppCommand,
+        ) -> PortResult<AppResponse> {
+            Err(PortError::new(PortErrorKind::Unavailable, "stub"))
+        }
+
+        fn query(&self, _caller: &VerifiedPrincipal, query: AppQuery) -> PortResult<AppResponse> {
+            if let Some(err) = self.fail_next.lock().unwrap().take() {
+                return Err(err);
+            }
+            match query {
+                AppQuery::McpCatalog { params, .. } => {
+                    let label = match &params {
+                        McpCatalogQuery::Machines(q) => {
+                            format!("machines:{:?}:{:?}", q.online_status, q.include_resources)
+                        }
+                        McpCatalogQuery::Projects(q) => {
+                            format!("projects:{:?}:{:?}", q.query, q.kind)
+                        }
+                        McpCatalogQuery::McpServers(q) => {
+                            format!("mcp_servers:{:?}:{:?}", q.query, q.source)
+                        }
+                        McpCatalogQuery::AgentConfigs(McpCatalogResourceQuery::Get { id }) => {
+                            format!("agent_configs:get:{id}")
+                        }
+                        McpCatalogQuery::AgentConfigs(McpCatalogResourceQuery::List(q)) => {
+                            format!("agent_configs:list:{:?}:{:?}", q.query, q.machine_id)
+                        }
+                        McpCatalogQuery::AgentRoles(McpCatalogResourceQuery::Get { id }) => {
+                            format!("agent_roles:get:{id}")
+                        }
+                        McpCatalogQuery::AgentRoles(McpCatalogResourceQuery::List(q)) => {
+                            format!("agent_roles:list:{:?}:{:?}", q.query, q.machine_id)
+                        }
+                        McpCatalogQuery::Members => "members".to_string(),
+                    };
+                    self.calls.lock().unwrap().push(label.clone());
+                    if matches!(
+                        &params,
+                        McpCatalogQuery::AgentConfigs(McpCatalogResourceQuery::Get { id })
+                            if id == "missing-cfg"
+                    ) {
+                        return Ok(AppResponse::McpCatalog(McpCatalogOutcome::Error {
+                            error: McpStructuredError::new(
+                                "NOT_FOUND",
+                                "Agent config missing-cfg not found",
+                                false,
+                            ),
+                        }));
+                    }
+                    Ok(AppResponse::McpCatalog(McpCatalogOutcome::Json {
+                        payload: json!({
+                            "ok": true,
+                            "routed": label,
+                            "items": [],
+                            "hasMore": false,
+                        }),
+                    }))
+                }
+                AppQuery::ListSchedules {
+                    filter_query,
+                    limit,
+                    offset,
+                    ..
+                } => {
+                    self.calls
+                        .lock()
+                        .unwrap()
+                        .push(format!("schedules_list:{filter_query:?}:{limit}:{offset}"));
+                    let summary = ScheduleSummary {
+                        schedule_id: "sch_1".to_string(),
+                        title: "Nightly Check".to_string(),
+                        owner_id: UserId("u_1".to_string()),
+                        machine_id: MachineId("m_1".to_string()),
+                        enabled: true,
+                        activation_id: "act_1".to_string(),
+                        active_from: 1000,
+                        trigger: json!({ "kind": "cron", "expr": "0 * * * *" }),
+                        destination: ScheduleDestination::default(),
+                        agent_config_id: "cfg_1".to_string(),
+                        definition_fingerprint: "fp_1".to_string(),
+                        elevated_permissions: false,
+                        created_at: None,
+                        updated_at: None,
+                        scheduled_message: None,
+                        project_kind: None,
+                        project_key: None,
+                    };
+                    Ok(AppResponse::SchedulesListed {
+                        result: ScheduleListResult {
+                            schedules: vec![summary],
+                            matched: 1,
+                            next_offset: None,
+                        },
+                    })
+                }
+                AppQuery::GetSchedule { schedule_id, .. } => {
+                    self.calls
+                        .lock()
+                        .unwrap()
+                        .push(format!("schedules_get:{schedule_id}"));
+                    if schedule_id == "missing-sch" {
+                        return Ok(AppResponse::ScheduleRead { schedule: None });
+                    }
+                    let rec: ScheduleRecord = serde_json::from_value(json!({
+                        "scheduleId": schedule_id,
+                        "workspaceId": "ws_1",
+                        "sessionId": null,
+                        "authorUserId": "u_1",
+                        "title": "Nightly Check",
+                        "rule": { "kind": "cron", "expr": "0 * * * *" },
+                        "promptText": "Run health check",
+                        "enabled": true,
+                        "contentRevision": 2
+                    }))
+                    .expect("schedule record");
+                    Ok(AppResponse::ScheduleRead {
+                        schedule: Some(rec),
+                    })
+                }
+                _ => Err(PortError::new(PortErrorKind::Unavailable, "stub")),
+            }
+        }
+    }
+
+    let stub = Arc::new(CatalogStubService {
+        calls: Mutex::new(Vec::new()),
+        fail_next: Mutex::new(None),
+    });
+    let dispatcher = McpDispatcher::new(Arc::clone(&stub) as Arc<dyn ApplicationService>, "0.1.0");
+    let ctx = McpRequestContext {
+        session_id: SessionId("sess_cur".to_string()),
+        workspace_id: WorkspaceId("ws_1".to_string()),
+        machine_id: "m_1".to_string(),
+        workdir: "/tmp".to_string(),
+    };
+
+    // 1. Verify lody_catalog schema advertised in tools/list.
+    let list_resp = dispatcher
+        .dispatch_jsonrpc(
+            &ctx,
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }),
+        )
+        .await
+        .expect("tools/list");
+    let tools = list_resp["result"]["tools"]
+        .as_array()
+        .expect("tools array");
+    let catalog_tool = tools
+        .iter()
+        .find(|t| t["name"] == "lody_catalog")
+        .expect("lody_catalog tool definition");
+    assert_eq!(catalog_tool["inputSchema"]["additionalProperties"], false);
+    assert_eq!(
+        catalog_tool["inputSchema"]["properties"]["action"]["enum"],
+        json!([
+            "machines",
+            "projects",
+            "mcp_servers",
+            "agent_configs",
+            "agent_roles",
+            "schedules",
+            "members"
+        ])
+    );
+
+    let parse_envelope = |resp: &Value| -> Value {
+        let text = resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text envelope");
+        serde_json::from_str(text).expect("valid envelope json")
+    };
+
+    // 2. Route each supported catalog action cleanly.
+    let valid_calls = [
+        (
+            2,
+            json!({ "action": "machines", "arguments": { "onlineStatus": "offline", "includeResources": true } }),
+        ),
+        (
+            3,
+            json!({ "action": "projects", "arguments": { "query": "missing-repo", "kind": "local" } }),
+        ),
+        (
+            4,
+            json!({ "action": "mcp_servers", "arguments": { "source": "official" } }),
+        ),
+        (
+            5,
+            json!({ "action": "agent_configs", "arguments": { "machineId": "m_1" } }),
+        ),
+        (
+            6,
+            json!({ "action": "agent_roles", "arguments": { "id": "role-1" } }),
+        ),
+        (7, json!({ "action": "members" })),
+        (
+            8,
+            json!({ "action": "schedules", "arguments": { "query": "nightly", "limit": 5, "offset": 0 } }),
+        ),
+        (
+            9,
+            json!({ "action": "schedules", "arguments": { "scheduleId": "sch_1" } }),
+        ),
+    ];
+    for (id, args) in valid_calls {
+        let resp = dispatcher
+            .dispatch_jsonrpc(
+                &ctx,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": "tools/call",
+                    "params": { "name": "lody_catalog", "arguments": args }
+                }),
+            )
+            .await
+            .expect("valid catalog dispatch");
+        assert_eq!(resp["result"]["isError"], false, "id {id}: {resp}");
+    }
+
+    assert_eq!(
+        stub.calls.lock().unwrap().as_slice(),
+        &[
+            "machines:Some(Offline):Some(true)",
+            "projects:Some(\"missing-repo\"):Some(Local)",
+            "mcp_servers:None:Some(Official)",
+            "agent_configs:list:None:Some(\"m_1\")",
+            "agent_roles:get:role-1",
+            "members",
+            "schedules_list:Some(\"nightly\"):5:0",
+            "schedules_get:sch_1",
+        ]
+    );
+
+    // 3. Schedule missing returns structured NOT_FOUND; Outcome::Error propagates cleanly.
+    let missing_sch = dispatcher
+        .dispatch_jsonrpc(
+            &ctx,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": { "name": "lody_catalog", "arguments": { "action": "schedules", "arguments": { "scheduleId": "missing-sch" } } }
+            }),
+        )
+        .await
+        .expect("missing schedule");
+    assert_eq!(missing_sch["result"]["isError"], true);
+    assert_eq!(parse_envelope(&missing_sch)["error"]["code"], "NOT_FOUND");
+
+    let missing_cfg = dispatcher
+        .dispatch_jsonrpc(
+            &ctx,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": { "name": "lody_catalog", "arguments": { "action": "agent_configs", "arguments": { "id": "missing-cfg" } } }
+            }),
+        )
+        .await
+        .expect("missing cfg");
+    assert_eq!(missing_cfg["result"]["isError"], true);
+    assert_eq!(parse_envelope(&missing_cfg)["error"]["code"], "NOT_FOUND");
+
+    // 4. Reject invalid actions, unknown fields, null fields, and incompatible filters BEFORE calling service.
+    let calls_before = stub.calls.lock().unwrap().len();
+    let invalid_cases = [
+        json!({}),
+        json!({ "action": "unknown_action" }),
+        json!({ "action": "machines", "bogusField": 1 }),
+        json!({ "action": "machines", "arguments": { "bogusNested": true } }),
+        json!({ "action": "machines", "arguments": { "onlineStatus": null } }),
+        json!({ "action": "projects", "arguments": { "kind": "github", "machineId": "m_1" } }),
+        json!({ "action": "agent_configs", "arguments": { "id": "cfg_1", "query": "claude" } }),
+        json!({ "action": "schedules", "arguments": { "limit": 0 } }),
+        json!({ "action": "schedules", "arguments": { "scheduleId": "sch_1", "query": "x" } }),
+    ];
+    for (idx, bad_args) in invalid_cases.into_iter().enumerate() {
+        let resp = dispatcher
+            .dispatch_jsonrpc(
+                &ctx,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 100 + idx,
+                    "method": "tools/call",
+                    "params": { "name": "lody_catalog", "arguments": bad_args }
+                }),
+            )
+            .await
+            .expect("invalid catalog call");
+        assert_eq!(resp["result"]["isError"], true, "case {idx}: {resp}");
+        assert_eq!(parse_envelope(&resp)["error"]["code"], "INVALID_INPUT");
+    }
+    assert_eq!(
+        stub.calls.lock().unwrap().len(),
+        calls_before,
+        "invalid lody_catalog inputs must not reach ApplicationService"
+    );
+
+    // 5. Forbidden / unavailable port errors map to structured MCP errors.
+    *stub.fail_next.lock().unwrap() = Some(PortError::new(
+        PortErrorKind::Forbidden,
+        "session scope denied",
+    ));
+    let forbidden_resp = dispatcher
+        .dispatch_jsonrpc(
+            &ctx,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 200,
+                "method": "tools/call",
+                "params": { "name": "lody_catalog", "arguments": { "action": "machines" } }
+            }),
+        )
+        .await
+        .expect("forbidden dispatch");
+    assert_eq!(forbidden_resp["result"]["isError"], true);
+    let forbidden_env = parse_envelope(&forbidden_resp);
+    assert_eq!(forbidden_env["error"]["code"], "FORBIDDEN");
+    assert_eq!(forbidden_env["error"]["retryable"], false);
+
+    *stub.fail_next.lock().unwrap() =
+        Some(PortError::capability_unavailable("githubRepositoryCatalog"));
+    let cap_resp = dispatcher
+        .dispatch_jsonrpc(
+            &ctx,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 201,
+                "method": "tools/call",
+                "params": { "name": "lody_catalog", "arguments": { "action": "projects", "arguments": { "kind": "github" } } }
+            }),
+        )
+        .await
+        .expect("capability unavailable dispatch");
+    assert_eq!(cap_resp["result"]["isError"], true);
+    let cap_env = parse_envelope(&cap_resp);
+    assert_eq!(cap_env["error"]["retryable"], true);
+}
+
 #[cfg(unix)]
 #[test]
 fn live_daemon_status_and_doctor_authenticate_with_local_token_and_reject_unauth_healthz() {

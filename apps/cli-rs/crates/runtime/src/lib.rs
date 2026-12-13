@@ -19,6 +19,9 @@ mod loro_session_lifecycle;
 mod loro_session_runner;
 mod loro_workdir;
 pub mod machine_monitor;
+mod mcp_catalog;
+mod mcp_catalog_helpers;
+mod mcp_catalog_official_mcp;
 mod mcp_mounts;
 mod mcp_session_read;
 mod mcp_session_read_helpers;
@@ -1913,6 +1916,10 @@ impl DaemonRuntime {
                 self.mcp_get_session_history(caller, workspace_id, params)
                     .await
             }
+            AppQuery::McpCatalog {
+                workspace_id,
+                params,
+            } => self.mcp_catalog(caller, workspace_id, params).await,
             AppQuery::ListSchedules {
                 workspace_id,
                 invoking_session_id,
@@ -2552,7 +2559,8 @@ impl DaemonRuntime {
             | AppQuery::AutomationActivities { .. }
             | AppQuery::McpListSessions { .. }
             | AppQuery::McpGetSessionStatuses { .. }
-            | AppQuery::McpGetSessionHistory { .. } => Err(PortError::new(
+            | AppQuery::McpGetSessionHistory { .. }
+            | AppQuery::McpCatalog { .. } => Err(PortError::new(
                 PortErrorKind::Internal,
                 "async query requires async runtime execution",
             )),

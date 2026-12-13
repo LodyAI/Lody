@@ -773,6 +773,22 @@ impl DataPlaneSyncPort for LoroEngineHub {
         self.flock_get_optional(workspace_id, &room_key, key)
     }
 
+    fn flock_scan_prefix(
+        &self,
+        workspace_id: &WorkspaceId,
+        room: &DataPlaneRoom,
+        prefix: &[&str],
+    ) -> PortResult<Vec<(Vec<String>, Value)>> {
+        if matches!(room, DataPlaneRoom::Doc { .. }) {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "flock_scan_prefix requires a meta or flock room",
+            ));
+        }
+        let room_key = room_key_for(room);
+        self.flock_scan_prefix(workspace_id, &room_key, prefix)
+    }
+
     fn flock_put_batch(
         &self,
         workspace_id: &WorkspaceId,

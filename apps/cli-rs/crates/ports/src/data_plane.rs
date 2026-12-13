@@ -915,6 +915,15 @@ pub trait DataPlaneSyncPort: Send + Sync {
         Ok(None)
     }
 
+    fn flock_scan_prefix(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _room: &DataPlaneRoom,
+        _prefix: &[&str],
+    ) -> PortResult<Vec<(Vec<String>, Value)>> {
+        Ok(Vec::new())
+    }
+
     fn flock_put_batch(
         &self,
         _workspace_id: &WorkspaceId,

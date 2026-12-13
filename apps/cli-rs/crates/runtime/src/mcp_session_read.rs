@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 impl DaemonRuntime {
-    async fn authorize_mcp_caller(
+    pub(crate) async fn authorize_mcp_caller(
         &self,
         caller: &VerifiedPrincipal,
         workspace_id: &WorkspaceId,

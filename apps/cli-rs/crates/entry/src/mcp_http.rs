@@ -509,13 +509,20 @@ fn builtin_mcp_tool_definitions() -> Value {
         },
         {
             "name": "lody_catalog",
-            "description": "Read-only workspace catalog listing.",
+            "description": "Read-only workspace listings: machines, projects, MCP servers, agent configs, agent Roles, Schedules and members.",
             "annotations": { "readOnlyHint": true },
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["projects", "machines", "schedules"] },
-                    "arguments": { "type": "object" }
+                    "action": {
+                        "type": "string",
+                        "enum": ["machines", "projects", "mcp_servers", "agent_configs", "agent_roles", "schedules", "members"],
+                        "description": "machines{query, limit, cursor, onlineStatus, includeResources, verbose} | projects | mcp_servers | agent_configs | agent_roles | schedules | members"
+                    },
+                    "arguments": {
+                        "type": "object",
+                        "description": "Fields of the chosen action."
+                    }
                 },
                 "required": ["action"],
                 "additionalProperties": false
@@ -849,124 +856,14 @@ async fn execute_tool_call(
             .await
         }
         "lody_catalog" => {
-            let action = args
-                .get("action")
-                .and_then(Value::as_str)
-                .unwrap_or("machines");
-            if action == "machines" {
-                return mcp_tool_result(
-                    &json!({
-                        "machines": [{
-                            "machineId": ctx.machine_id,
-                            "state": "online",
-                        }]
-                    }),
-                    false,
-                );
-            }
-            if action == "schedules" {
-                let sub = args.get("arguments").cloned().unwrap_or_else(|| json!({}));
-                if let Some(schedule_id) = sub.get("scheduleId").and_then(Value::as_str) {
-                    if sub.get("query").is_some()
-                        || sub.get("limit").is_some()
-                        || sub.get("offset").is_some()
-                    {
-                        return mcp_tool_result(
-                            &json!({ "ok": false, "error": "scheduleId cannot be combined with query, limit, or offset" }),
-                            true,
-                        );
-                    }
-                    let q = AppQuery::GetSchedule {
-                        workspace_id: ctx.workspace_id.clone(),
-                        invoking_session_id: Some(ctx.session_id.clone()),
-                        schedule_id: schedule_id.to_string(),
-                    };
-                    return match tokio::task::spawn_blocking(move || service.query(&caller, q))
-                        .await
-                    {
-                        Ok(Ok(AppResponse::ScheduleRead {
-                            schedule: Some(rec),
-                        })) => mcp_tool_result(
-                            &json!({
-                                "schedule": rec,
-                                "truncated": { "promptCharsOmitted": 0 }
-                            }),
-                            false,
-                        ),
-                        Ok(Ok(AppResponse::ScheduleRead { schedule: None })) => mcp_tool_result(
-                            &json!({ "ok": false, "code": "NOT_FOUND", "error": "Schedule not found" }),
-                            true,
-                        ),
-                        Ok(Ok(_)) => {
-                            mcp_tool_result(&json!({ "error": "unexpected response" }), true)
-                        }
-                        Ok(Err(err)) => mcp_tool_result(
-                            &json!({
-                                "ok": false,
-                                "code": mcp_error_code(&err),
-                                "error": err.message,
-                            }),
-                            true,
-                        ),
-                        Err(err) => mcp_tool_result(&json!({ "error": err.to_string() }), true),
-                    };
-                }
-                let filter_query = sub
-                    .get("query")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned);
-                let limit = sub
-                    .get("limit")
-                    .and_then(Value::as_u64)
-                    .and_then(|v| usize::try_from(v).ok())
-                    .unwrap_or(30);
-                let offset = sub
-                    .get("offset")
-                    .and_then(Value::as_u64)
-                    .and_then(|v| usize::try_from(v).ok())
-                    .unwrap_or(0);
-                let q = AppQuery::ListSchedules {
-                    workspace_id: ctx.workspace_id.clone(),
-                    invoking_session_id: Some(ctx.session_id.clone()),
-                    filter_query,
-                    limit,
-                    offset,
-                };
-                return match tokio::task::spawn_blocking(move || service.query(&caller, q)).await {
-                    Ok(Ok(AppResponse::SchedulesListed { result })) => {
-                        mcp_tool_result(&json!(result), false)
-                    }
-                    Ok(Ok(_)) => mcp_tool_result(&json!({ "error": "unexpected response" }), true),
-                    Ok(Err(err)) => mcp_tool_result(
-                        &json!({
-                            "ok": false,
-                            "code": mcp_error_code(&err),
-                            "error": err.message,
-                        }),
-                        true,
-                    ),
-                    Err(err) => mcp_tool_result(&json!({ "error": err.to_string() }), true),
-                };
-            }
-            match tokio::task::spawn_blocking(move || {
-                service.query(&caller, AppQuery::ListProjects)
-            })
+            crate::mcp_catalog::handle_catalog(
+                service,
+                caller,
+                ctx.workspace_id.clone(),
+                ctx.session_id.clone(),
+                args,
+            )
             .await
-            {
-                Ok(Ok(AppResponse::ProjectsListed { projects })) => {
-                    mcp_tool_result(&json!({ "projects": projects }), false)
-                }
-                Ok(Ok(_)) => mcp_tool_result(&json!({ "error": "unexpected response" }), true),
-                Ok(Err(err)) => mcp_tool_result(
-                    &json!({
-                        "ok": false,
-                        "code": mcp_error_code(&err),
-                        "error": err.message,
-                    }),
-                    true,
-                ),
-                Err(err) => mcp_tool_result(&json!({ "error": err.to_string() }), true),
-            }
         }
         "lody_schedule" => {
             let action = args.get("action").and_then(Value::as_str).unwrap_or("");
