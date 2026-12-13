@@ -1301,3 +1301,942 @@ fn ts_schedule_edit_enforces_post_edit_execution_eligibility_on_enabled_same_mac
     );
     assert!(!data_dir.join("schedules.sqlite").exists());
 }
+
+fn seed_pure_local_origin_files(
+    data_dir: &std::path::Path,
+    ws: &WorkspaceId,
+    mid: &MachineId,
+    owner: &UserId,
+) {
+    std::fs::create_dir_all(data_dir).unwrap();
+    std::fs::write(
+        data_dir.join("local-identity.json"),
+        serde_json::to_string_pretty(&json!({ "userId": owner.0 })).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        data_dir.join("workspace-catalog.json"),
+        serde_json::to_string_pretty(&json!({
+            "schemaVersion": 1,
+            "identity": { "userId": owner.0 },
+            "machine": { "machineId": mid.0 },
+            "workspaces": [{
+                "workspaceId": ws.0,
+                "name": "Local",
+                "slug": "local",
+                "role": "owner",
+                "state": "active"
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn ts_schedule_subset_create_pause_resume_lifecycle_and_fail_closed_gates() {
+    use lody_ports::VirtualClock;
+
+    let temp = tempfile::tempdir().unwrap();
+    let data_dir = temp.path().join("data");
+    let mid = MachineId("m_local_b2".to_string());
+    let ws = WorkspaceId("lw_local_b2".to_string());
+    let owner = UserId("local:owner_b2".to_string());
+    let other_user = UserId("local:other_b2".to_string());
+    let existing_sid = SessionId("sess_b2_unused".to_string());
+
+    seed_pure_local_origin_files(&data_dir, &ws, &mid, &owner);
+
+    let executable_draft = json!({
+        "title": "  Local Interval B2  ",
+        "machineId": mid.0,
+        "trigger": {
+            "kind": "interval",
+            "everyMs": 60_000,
+            "anchorAt": "2026-04-12T10:00:00+00:00"
+        },
+        "misfirePolicy": { "kind": "run_once" },
+        "overlapPolicy": "skip",
+        "agent": { "agentConfigId": "agent_codex" },
+        "mcpServerIds": [],
+        "destination": { "kind": "new_session" },
+        "retryPolicy": { "dispatchMaxAttempts": 2, "dispatchMaxAgeMs": 300_000 },
+        "prompt": "Run local interval"
+    });
+
+    {
+        let hub = LoroEngineHub::open_dir(&data_dir, mid.clone()).unwrap();
+        seed_local_machine_agent_project_session(&hub, &ws, &mid, &owner, "proj_b2", &existing_sid);
+        let clock = Arc::new(VirtualClock::new(1_776_000_070_000));
+        let repo = EngineScheduleRepo::new(Arc::clone(&hub)).with_clock(Arc::clone(&clock) as _);
+
+        // 1) Create supported subset -> doc + registry row + executable query match TS format.
+        repo.create_schedule(
+            &ws,
+            &owner,
+            "sched_b2_1",
+            "req_create_b2",
+            &executable_draft,
+        )
+        .unwrap();
+        // Idempotent replay succeeds without duplicating timeline entries; mismatched replay rejects.
+        repo.create_schedule(
+            &ws,
+            &owner,
+            "sched_b2_1",
+            "req_create_b2",
+            &executable_draft,
+        )
+        .unwrap();
+        let mut wrong_replay = executable_draft.clone();
+        wrong_replay["prompt"] = json!("Changed prompt");
+        assert_eq!(
+            repo.create_schedule(&ws, &owner, "sched_b2_1", "req_create_b2", &wrong_replay)
+                .unwrap_err()
+                .kind,
+            PortErrorKind::Conflict
+        );
+
+        let created_exec = repo.list_ts_executable_schedules(&ws, 10, 0).unwrap();
+        assert_eq!(created_exec.len(), 1);
+        assert_eq!(created_exec[0].record.schedule_id, "sched_b2_1");
+        assert_eq!(created_exec[0].record.activation_id, "req_create_b2");
+        assert_eq!(created_exec[0].record.active_from, 1_776_000_070_000);
+
+        let Ok(RpcResult::DocSnapshot {
+            value: doc_wire, ..
+        }) = hub.engine().execute(ClientRequest::DocRead {
+            namespace: ws.0.clone(),
+            room: RoomKey::doc("schedule-sched_b2_1"),
+            path: WirePath(Default::default()),
+        })
+        else {
+            panic!("expected created schedule doc");
+        };
+        let doc_val = serde_json::to_value(&doc_wire).unwrap();
+        assert_eq!(doc_val["timeline"].as_array().unwrap().len(), 1);
+        assert_eq!(doc_val["timeline"][0]["kind"], "created");
+        assert_eq!(doc_val["timeline"][0]["createdAt"], 1_776_000_070_000_i64);
+
+        // 2) Pause -> disabled, activeFrom preserved, removed from executable list.
+        clock.advance_ms(60_000);
+        assert!(
+            repo.pause_schedule(&ws, None, &owner, "sched_b2_1", "req_pause_b2")
+                .unwrap()
+        );
+        let after_pause = repo.get_schedule(&ws, "sched_b2_1").unwrap().unwrap();
+        assert!(!after_pause.enabled);
+        assert_eq!(after_pause.activation_id, "req_pause_b2");
+        assert_eq!(after_pause.active_from, 1_776_000_070_000);
+        assert!(
+            repo.list_ts_executable_schedules(&ws, 10, 0)
+                .unwrap()
+                .is_empty()
+        );
+
+        // 3) Unauthorized user or missing/needsReview agentConfigId cannot resume.
+        assert_eq!(
+            repo.resume_schedule(&ws, &other_user, "sched_b2_1", "req_res_bad_owner")
+                .unwrap_err()
+                .kind,
+            PortErrorKind::Forbidden
+        );
+        let mf_room = RoomKey::flock(format!("{}:mf:{}", ws.0, mid.0));
+        hub.flock_put(
+            &ws,
+            &mf_room,
+            &["agentConfig", "agent_codex"],
+            &json!({
+                "id": "agent_codex",
+                "machineId": mid.0,
+                "cliType": "codex",
+                "needsReview": true
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            repo.resume_schedule(&ws, &owner, "sched_b2_1", "req_res_needs_review")
+                .unwrap_err()
+                .kind,
+            PortErrorKind::NotFound
+        );
+        assert!(
+            !repo
+                .get_schedule(&ws, "sched_b2_1")
+                .unwrap()
+                .unwrap()
+                .enabled
+        );
+
+        // Restore valid agentConfigId and resume -> enabled, new activationId, activeFrom == now.
+        hub.flock_put(
+            &ws,
+            &mf_room,
+            &["agentConfig", "agent_codex"],
+            &json!({ "id": "agent_codex", "machineId": mid.0, "cliType": "codex" }),
+        )
+        .unwrap();
+        clock.advance_ms(120_000);
+        assert!(
+            repo.resume_schedule(&ws, &owner, "sched_b2_1", "req_resume_b2")
+                .unwrap()
+        );
+        // Replay with same requestId returns Ok(false); reuse with wrong actor conflicts.
+        assert!(
+            !repo
+                .resume_schedule(&ws, &owner, "sched_b2_1", "req_resume_b2")
+                .unwrap()
+        );
+        assert_eq!(
+            repo.resume_schedule(&ws, &other_user, "sched_b2_1", "req_resume_b2")
+                .unwrap_err()
+                .kind,
+            PortErrorKind::Forbidden
+        );
+    }
+
+    // Reopen from disk and confirm resumed state, activeFrom, timeline, and executable eligibility.
+    {
+        let reopened = LoroEngineHub::open_dir(&data_dir, mid.clone()).unwrap();
+        let clock = Arc::new(VirtualClock::new(1_776_000_300_000));
+        let repo =
+            EngineScheduleRepo::new(Arc::clone(&reopened)).with_clock(Arc::clone(&clock) as _);
+        let resumed = repo.get_schedule(&ws, "sched_b2_1").unwrap().unwrap();
+        assert!(resumed.enabled);
+        assert_eq!(resumed.activation_id, "req_resume_b2");
+        assert_eq!(resumed.active_from, 1_776_000_250_000);
+        let exec = repo.list_ts_executable_schedules(&ws, 10, 0).unwrap();
+        assert_eq!(exec.len(), 1);
+        assert_eq!(exec[0].record.activation_id, "req_resume_b2");
+
+        // 4) Negative gates: unsupported fields / cloud / e2ee / unregistered owner fail closed
+        //    with zero partial writes on both create and paused resume.
+        let mut cron_draft = executable_draft.clone();
+        cron_draft["trigger"] =
+            json!({ "kind": "cron", "expression": "0 * * * *", "timeZone": "UTC" });
+        let mut omit_mcp_draft = executable_draft.clone();
+        omit_mcp_draft
+            .as_object_mut()
+            .unwrap()
+            .remove("mcpServerIds");
+        let mut non_empty_mcp_draft = executable_draft.clone();
+        non_empty_mcp_draft["mcpServerIds"] = json!(["mcp_a"]);
+        let mut own_sess_draft = executable_draft.clone();
+        own_sess_draft["destination"] = json!({ "kind": "own_session", "epoch": 0 });
+        let mut mode_draft = executable_draft.clone();
+        mode_draft["agent"] =
+            json!({ "agentConfigId": "agent_codex", "modeId": "agent-full-access" });
+        let mut proj_draft = executable_draft.clone();
+        proj_draft["project"] = json!({ "kind": "local", "localProjectId": "proj_b2" });
+
+        for (idx, bad_draft) in [
+            cron_draft,
+            omit_mcp_draft,
+            non_empty_mcp_draft,
+            own_sess_draft,
+            mode_draft,
+            proj_draft,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let sid = format!("sched_bad_sub_{idx}");
+            assert_eq!(
+                repo.create_schedule(&ws, &owner, &sid, &format!("r_bad_{idx}"), &bad_draft)
+                    .unwrap_err()
+                    .kind,
+                PortErrorKind::Unavailable,
+                "unsupported draft {sid} must fail closed"
+            );
+            assert!(repo.get_schedule(&ws, &sid).unwrap().is_none());
+        }
+
+        // Unregistered machine owner in Meta blocks create and resume.
+        let m_doc = format!("machine-{}", mid.0);
+        reopened
+            .flock_put(
+                &ws,
+                &RoomKey::meta(),
+                &["m", &m_doc, "ownerUserId"],
+                &Value::Null,
+            )
+            .unwrap();
+        assert_eq!(
+            repo.create_schedule(&ws, &owner, "sched_unreg", "r_unreg", &executable_draft)
+                .unwrap_err()
+                .kind,
+            PortErrorKind::Unavailable
+        );
+        assert!(
+            repo.pause_schedule(&ws, None, &owner, "sched_b2_1", "r_p_unreg")
+                .unwrap()
+        );
+        assert_eq!(
+            repo.resume_schedule(&ws, &owner, "sched_b2_1", "r_res_unreg")
+                .unwrap_err()
+                .kind,
+            PortErrorKind::Unavailable
+        );
+
+        // Restore Meta owner, then test credentials.json cloud gate on both create and resume.
+        reopened
+            .flock_put(
+                &ws,
+                &RoomKey::meta(),
+                &["m", &m_doc, "ownerUserId"],
+                &json!(owner.0),
+            )
+            .unwrap();
+        std::fs::write(data_dir.join("credentials.json"), "{}").unwrap();
+        assert_eq!(
+            repo.create_schedule(&ws, &owner, "sched_cred", "r_cred", &executable_draft)
+                .unwrap_err()
+                .kind,
+            PortErrorKind::Unavailable
+        );
+        assert_eq!(
+            repo.resume_schedule(&ws, &owner, "sched_b2_1", "r_res_cred")
+                .unwrap_err()
+                .kind,
+            PortErrorKind::Unavailable
+        );
+        std::fs::remove_file(data_dir.join("credentials.json")).unwrap();
+
+        // E2EE workspace refuses create and resume with CapabilityUnavailable.
+        let enc_ws = WorkspaceId("lw_enc_b2".to_string());
+        reopened
+            .configure_workspace_e2ee(&enc_ws, [8u8; 32], [9u8; 32], &[])
+            .unwrap();
+        assert_eq!(
+            repo.create_schedule(&enc_ws, &owner, "s_enc_b2", "r_enc_b2", &executable_draft)
+                .unwrap_err()
+                .code(),
+            lody_ports::ErrorCode::CapabilityUnavailable
+        );
+    }
+
+    assert!(!data_dir.join("schedules.sqlite").exists());
+}
+
+fn apply_half_written_resume_to_doc(
+    hub: &LoroEngineHub,
+    ws: &WorkspaceId,
+    schedule_id: &str,
+    owner: &UserId,
+    request_id: &str,
+    resume_ms: i64,
+    timeline_len: usize,
+) {
+    use loro_json_patch::codec::JsonCodecOptions;
+    use loro_json_patch::{JsonOp, JsonPatch, JsonPath, PathSeg, serde_to_json_value};
+    use loro_repo_types::{WirePatch, WireValue};
+
+    let wire_val =
+        |v: &Value| WireValue(serde_to_json_value(v, JsonCodecOptions::default()).unwrap());
+    let activity = json!({
+        "id": request_id,
+        "kind": "resumed",
+        "actorId": owner.0,
+        "createdAt": resume_ms,
+    });
+    let patch = JsonPatch::from(vec![
+        JsonOp::Set {
+            path: JsonPath::from(vec![
+                PathSeg::Key("definition".to_string()),
+                PathSeg::Key("enabled".to_string()),
+            ]),
+            value: wire_val(&json!(true)).0,
+        },
+        JsonOp::Set {
+            path: JsonPath::from(vec![
+                PathSeg::Key("definition".to_string()),
+                PathSeg::Key("activationId".to_string()),
+            ]),
+            value: wire_val(&json!(request_id)).0,
+        },
+        JsonOp::Set {
+            path: JsonPath::from(vec![
+                PathSeg::Key("definition".to_string()),
+                PathSeg::Key("activeFrom".to_string()),
+            ]),
+            value: wire_val(&json!(resume_ms)).0,
+        },
+        JsonOp::Set {
+            path: JsonPath::from(vec![
+                PathSeg::Key("definition".to_string()),
+                PathSeg::Key("updatedAt".to_string()),
+            ]),
+            value: wire_val(&json!(resume_ms)).0,
+        },
+        JsonOp::ArrSplice {
+            path: JsonPath::from(vec![PathSeg::Key("timeline".to_string())]),
+            at: timeline_len,
+            del: 0,
+            items: vec![wire_val(&activity).0],
+        },
+    ]);
+    drop(
+        hub.execute(ClientRequest::DocApplyPatch {
+            namespace: ws.0.clone(),
+            room: RoomKey::doc(format!("schedule-{schedule_id}")),
+            patch: WirePatch(patch),
+            writer: None,
+            precondition: None,
+            root_containers: Default::default(),
+            doc_schema: None,
+        })
+        .unwrap(),
+    );
+}
+
+struct HalfWrittenResumeFixture {
+    _temp: tempfile::TempDir,
+    data_dir: std::path::PathBuf,
+    hub: Arc<LoroEngineHub>,
+    clock: Arc<lody_ports::VirtualClock>,
+    repo: EngineScheduleRepo,
+    ws: WorkspaceId,
+    mid: MachineId,
+    owner: UserId,
+    sched_id: String,
+    create_ms: i64,
+    pause_ms: i64,
+    resume_ms: i64,
+}
+
+fn read_schedule_doc_json(hub: &LoroEngineHub, ws: &WorkspaceId, schedule_id: &str) -> Value {
+    use loro_json_patch::codec::JsonCodecOptions;
+    use loro_json_patch::json_value_to_serde;
+
+    let Ok(RpcResult::DocSnapshot {
+        value: doc_wire, ..
+    }) = hub.engine().execute(ClientRequest::DocRead {
+        namespace: ws.0.clone(),
+        room: RoomKey::doc(format!("schedule-{schedule_id}")),
+        path: WirePath(Default::default()),
+    })
+    else {
+        panic!("expected schedule doc snapshot");
+    };
+    json_value_to_serde(&doc_wire.0, JsonCodecOptions::default()).unwrap()
+}
+
+fn setup_half_written_resume_state(tag: &str) -> HalfWrittenResumeFixture {
+    use lody_ports::VirtualClock;
+
+    let temp = tempfile::tempdir().unwrap();
+    let data_dir = temp.path().join("data");
+    let mid = MachineId(format!("m_hr_{tag}"));
+    let ws = WorkspaceId(format!("lw_hr_{tag}"));
+    let owner = UserId(format!("local:owner_hr_{tag}"));
+    let existing_sid = SessionId(format!("sess_hr_unused_{tag}"));
+    let sched_id = format!("sched_hr_{tag}");
+
+    seed_pure_local_origin_files(&data_dir, &ws, &mid, &owner);
+    let hub = LoroEngineHub::open_dir(&data_dir, mid.clone()).unwrap();
+    seed_local_machine_agent_project_session(&hub, &ws, &mid, &owner, "proj_hr", &existing_sid);
+
+    let create_ms = 1_776_000_030_000_i64;
+    let pause_ms = 1_776_000_040_000_i64;
+    let resume_ms = 1_776_000_100_000_i64;
+    let clock = Arc::new(VirtualClock::new(create_ms as u64));
+    let repo = EngineScheduleRepo::new(Arc::clone(&hub)).with_clock(Arc::clone(&clock) as _);
+
+    let draft = json!({
+        "title": "Half Written Resume",
+        "machineId": mid.0,
+        "trigger": {
+            "kind": "interval",
+            "everyMs": 60_000,
+            "anchorAt": "2026-04-12T10:00:00.000Z"
+        },
+        "misfirePolicy": { "kind": "skip" },
+        "overlapPolicy": "skip",
+        "agent": { "agentConfigId": "agent_codex" },
+        "mcpServerIds": [],
+        "destination": { "kind": "new_session" },
+        "retryPolicy": { "dispatchMaxAttempts": 2, "dispatchMaxAgeMs": 300_000 },
+        "prompt": "Recover half written resume"
+    });
+
+    repo.create_schedule(&ws, &owner, &sched_id, "req_hr_create", &draft)
+        .unwrap();
+    clock.set_epoch_ms(pause_ms as u64);
+    assert!(
+        repo.pause_schedule(&ws, None, &owner, &sched_id, "req_hr_pause")
+            .unwrap()
+    );
+
+    // Simulate crash right after LoroDoc write for `req_hr_resume`, leaving Flock row at `req_hr_pause`.
+    clock.set_epoch_ms(resume_ms as u64);
+    apply_half_written_resume_to_doc(&hub, &ws, &sched_id, &owner, "req_hr_resume", resume_ms, 2);
+    assert!(repo.get_schedule(&ws, &sched_id).unwrap().is_none());
+    assert!(
+        repo.list_ts_executable_schedules(&ws, 10, 0)
+            .unwrap()
+            .is_empty()
+    );
+
+    HalfWrittenResumeFixture {
+        _temp: temp,
+        data_dir,
+        hub,
+        clock,
+        repo,
+        ws,
+        mid,
+        owner,
+        sched_id,
+        create_ms,
+        pause_ms,
+        resume_ms,
+    }
+}
+
+#[test]
+fn ts_resume_recovers_half_written_doc_first_state_and_blocks_unsafe_overwrites() {
+    let fx = setup_half_written_resume_state("replay");
+    let (hub, repo, ws, mid, owner, sched_id, resume_ms) = (
+        &fx.hub,
+        &fx.repo,
+        &fx.ws,
+        &fx.mid,
+        &fx.owner,
+        &fx.sched_id,
+        fx.resume_ms,
+    );
+
+    // Retrying with the same requestId recovers the missing Flock row publish and returns Ok(true).
+    assert!(
+        repo.resume_schedule(ws, owner, sched_id, "req_hr_resume")
+            .unwrap()
+    );
+    let recovered = repo.get_schedule(ws, sched_id).unwrap().unwrap();
+    assert!(recovered.enabled);
+    assert_eq!(recovered.activation_id, "req_hr_resume");
+    assert_eq!(recovered.active_from, resume_ms);
+    assert_eq!(
+        read_schedule_doc_json(hub, ws, sched_id)["timeline"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    assert_eq!(
+        repo.list_ts_executable_schedules(ws, 10, 0).unwrap().len(),
+        1
+    );
+    assert!(
+        !repo
+            .resume_schedule(ws, owner, sched_id, "req_hr_resume")
+            .unwrap()
+    );
+
+    // Safety guards: never overwrite newer Flock rows, invalid agent configs, or tombstones.
+    let sr_room = RoomKey::flock(format!("{}:sr", ws.0));
+    let mf_room = RoomKey::flock(format!("{}:mf:{}", ws.0, mid.0));
+    let paused_row_base = hub
+        .flock_get_optional(ws, &sr_room, &["schedule", sched_id])
+        .unwrap()
+        .unwrap();
+
+    let mut newer_paused_row = paused_row_base.clone();
+    newer_paused_row["enabled"] = json!(false);
+    newer_paused_row["activationId"] = json!("req_newer_pause");
+    newer_paused_row["updatedAt"] = json!(resume_ms + 5_000);
+    hub.flock_put(ws, &sr_room, &["schedule", sched_id], &newer_paused_row)
+        .unwrap();
+    assert_eq!(
+        repo.resume_schedule(ws, owner, sched_id, "req_hr_resume")
+            .unwrap_err()
+            .kind,
+        PortErrorKind::Conflict
+    );
+    assert_eq!(
+        repo.resume_schedule(ws, owner, sched_id, "req_hr_resume_new")
+            .unwrap_err()
+            .kind,
+        PortErrorKind::Conflict
+    );
+    assert_eq!(
+        repo.pause_schedule(ws, None, owner, sched_id, "req_hr_pause_new")
+            .unwrap_err()
+            .kind,
+        PortErrorKind::Conflict
+    );
+    assert_eq!(
+        repo.delete_schedule(ws, owner, sched_id).unwrap_err().kind,
+        PortErrorKind::Conflict
+    );
+    assert_eq!(
+        hub.flock_get_optional(ws, &sr_room, &["schedule", sched_id])
+            .unwrap()
+            .unwrap()["activationId"],
+        "req_newer_pause"
+    );
+
+    let mut old_paused_row = paused_row_base;
+    old_paused_row["enabled"] = json!(false);
+    old_paused_row["activationId"] = json!("req_hr_pause");
+    old_paused_row["activeFrom"] = json!(fx.create_ms);
+    old_paused_row["updatedAt"] = json!(fx.pause_ms);
+    hub.flock_put(ws, &sr_room, &["schedule", sched_id], &old_paused_row)
+        .unwrap();
+    hub.flock_put(
+        ws,
+        &mf_room,
+        &["agentConfig", "agent_codex"],
+        &json!({
+            "id": "agent_codex",
+            "machineId": mid.0,
+            "cliType": "codex",
+            "needsReview": true
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        repo.resume_schedule(ws, owner, sched_id, "req_hr_resume")
+            .unwrap_err()
+            .kind,
+        PortErrorKind::NotFound
+    );
+    assert_eq!(
+        hub.flock_get_optional(ws, &sr_room, &["schedule", sched_id])
+            .unwrap()
+            .unwrap()["enabled"],
+        false
+    );
+    hub.flock_put(
+        ws,
+        &mf_room,
+        &["agentConfig", "agent_codex"],
+        &json!({ "id": "agent_codex", "machineId": mid.0, "cliType": "codex" }),
+    )
+    .unwrap();
+
+    hub.flock_put(
+        ws,
+        &sr_room,
+        &["tombstone", sched_id],
+        &json!({ "deletedAt": resume_ms + 10_000, "actorId": owner.0 }),
+    )
+    .unwrap();
+    assert_eq!(
+        repo.resume_schedule(ws, owner, sched_id, "req_hr_resume")
+            .unwrap_err()
+            .kind,
+        PortErrorKind::NotFound
+    );
+}
+
+#[test]
+fn ts_half_written_resume_recovers_on_new_request_id() {
+    let fx = setup_half_written_resume_state("new_req");
+    let sr_room = RoomKey::flock(format!("{}:sr", fx.ws.0));
+
+    // A follow-up click with a fresh requestId recovers the Flock row and returns Ok(false).
+    assert!(
+        !fx.repo
+            .resume_schedule(&fx.ws, &fx.owner, &fx.sched_id, "req_hr_resume_new")
+            .unwrap()
+    );
+
+    let recovered = fx.repo.get_schedule(&fx.ws, &fx.sched_id).unwrap().unwrap();
+    assert!(recovered.enabled);
+    assert_eq!(recovered.activation_id, "req_hr_resume");
+    assert_eq!(recovered.active_from, fx.resume_ms);
+    let row = fx
+        .hub
+        .flock_get_optional(&fx.ws, &sr_room, &["schedule", &fx.sched_id])
+        .unwrap()
+        .unwrap();
+    assert_eq!(row["enabled"], true);
+    assert_eq!(row["activationId"], "req_hr_resume");
+    assert_eq!(
+        read_schedule_doc_json(&fx.hub, &fx.ws, &fx.sched_id)["timeline"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    assert_eq!(
+        fx.repo
+            .list_ts_executable_schedules(&fx.ws, 10, 0)
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn ts_half_written_resume_allows_pause_without_enabling_row() {
+    let fx = setup_half_written_resume_state("pause");
+    let sr_room = RoomKey::flock(format!("{}:sr", fx.ws.0));
+
+    // Retrying the superseded pause requestId must remain Conflict.
+    assert_eq!(
+        fx.repo
+            .pause_schedule(&fx.ws, None, &fx.owner, &fx.sched_id, "req_hr_pause")
+            .unwrap_err()
+            .kind,
+        PortErrorKind::Conflict
+    );
+
+    // Pausing with a fresh requestId must succeed directly to disabled in both doc and Flock.
+    fx.clock.advance_ms(5_000);
+    assert!(
+        fx.repo
+            .pause_schedule(&fx.ws, None, &fx.owner, &fx.sched_id, "req_hr_pause_after")
+            .unwrap()
+    );
+
+    let paused = fx.repo.get_schedule(&fx.ws, &fx.sched_id).unwrap().unwrap();
+    assert!(!paused.enabled);
+    assert_eq!(paused.activation_id, "req_hr_pause_after");
+    assert_eq!(paused.active_from, fx.resume_ms);
+    let row = fx
+        .hub
+        .flock_get_optional(&fx.ws, &sr_room, &["schedule", &fx.sched_id])
+        .unwrap()
+        .unwrap();
+    assert_eq!(row["enabled"], false);
+    assert_eq!(row["activationId"], "req_hr_pause_after");
+    assert_eq!(row["activeFrom"], fx.resume_ms);
+    let doc_json = read_schedule_doc_json(&fx.hub, &fx.ws, &fx.sched_id);
+    assert_eq!(doc_json["definition"]["enabled"], false);
+    assert_eq!(doc_json["definition"]["activationId"], "req_hr_pause_after");
+    assert_eq!(doc_json["timeline"].as_array().unwrap().len(), 4);
+    assert!(
+        fx.repo
+            .list_ts_executable_schedules(&fx.ws, 10, 0)
+            .unwrap()
+            .is_empty()
+    );
+
+    // Verify row and doc remain synchronized for subsequent resume.
+    fx.clock.advance_ms(5_000);
+    assert!(
+        fx.repo
+            .resume_schedule(&fx.ws, &fx.owner, &fx.sched_id, "req_hr_resume_clean")
+            .unwrap()
+    );
+    assert!(
+        fx.repo
+            .get_schedule(&fx.ws, &fx.sched_id)
+            .unwrap()
+            .unwrap()
+            .enabled
+    );
+}
+
+#[test]
+fn ts_half_written_resume_allows_delete_and_writes_tombstone() {
+    let fx = setup_half_written_resume_state("delete");
+    let sr_room = RoomKey::flock(format!("{}:sr", fx.ws.0));
+
+    fx.clock.advance_ms(5_000);
+    fx.repo
+        .delete_schedule(&fx.ws, &fx.owner, &fx.sched_id)
+        .unwrap();
+
+    let tomb = fx
+        .hub
+        .flock_get_optional(&fx.ws, &sr_room, &["tombstone", &fx.sched_id])
+        .unwrap()
+        .expect("delete must persist tombstone");
+    assert_eq!(tomb["actorId"], fx.owner.0);
+    assert!(
+        fx.repo
+            .get_schedule(&fx.ws, &fx.sched_id)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        fx.repo
+            .list_ts_executable_schedules(&fx.ws, 10, 0)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        fx.repo
+            .pause_schedule(&fx.ws, None, &fx.owner, &fx.sched_id, "req_post_del_p")
+            .unwrap_err()
+            .kind,
+        PortErrorKind::NotFound
+    );
+    assert_eq!(
+        fx.repo
+            .resume_schedule(&fx.ws, &fx.owner, &fx.sched_id, "req_post_del_r")
+            .unwrap_err()
+            .kind,
+        PortErrorKind::NotFound
+    );
+    fx.repo
+        .delete_schedule(&fx.ws, &fx.owner, &fx.sched_id)
+        .unwrap();
+}
+
+#[test]
+fn ts_half_written_resume_allows_pause_and_delete_when_admission_revoked_while_blocking_resume() {
+    let stranger = UserId("local:other_user".to_string());
+
+    // 1) Agent config marked `needsReview: true` still blocks resume but allows owner pause & delete.
+    {
+        let fx = setup_half_written_resume_state("revoked_cfg_pause");
+        let sr_room = RoomKey::flock(format!("{}:sr", fx.ws.0));
+        let mf_room = RoomKey::flock(format!("{}:mf:{}", fx.ws.0, fx.mid.0));
+        fx.hub
+            .flock_put(
+                &fx.ws,
+                &mf_room,
+                &["agentConfig", "agent_codex"],
+                &json!({
+                    "id": "agent_codex",
+                    "machineId": fx.mid.0,
+                    "cliType": "codex",
+                    "needsReview": true
+                }),
+            )
+            .unwrap();
+
+        assert_eq!(
+            fx.repo
+                .resume_schedule(&fx.ws, &fx.owner, &fx.sched_id, "req_hr_resume_revoked")
+                .unwrap_err()
+                .kind,
+            PortErrorKind::NotFound
+        );
+        assert_eq!(
+            fx.repo
+                .pause_schedule(&fx.ws, None, &stranger, &fx.sched_id, "req_hr_stranger_p")
+                .unwrap_err()
+                .kind,
+            PortErrorKind::Forbidden
+        );
+
+        fx.clock.advance_ms(5_000);
+        assert!(
+            fx.repo
+                .pause_schedule(
+                    &fx.ws,
+                    None,
+                    &fx.owner,
+                    &fx.sched_id,
+                    "req_hr_pause_revoked"
+                )
+                .unwrap()
+        );
+        let paused = fx.repo.get_schedule(&fx.ws, &fx.sched_id).unwrap().unwrap();
+        assert!(!paused.enabled);
+        assert_eq!(paused.activation_id, "req_hr_pause_revoked");
+        assert_eq!(paused.active_from, fx.resume_ms);
+        let row = fx
+            .hub
+            .flock_get_optional(&fx.ws, &sr_room, &["schedule", &fx.sched_id])
+            .unwrap()
+            .unwrap();
+        assert_eq!(row["enabled"], false);
+        assert_eq!(row["activationId"], "req_hr_pause_revoked");
+        let doc_json = read_schedule_doc_json(&fx.hub, &fx.ws, &fx.sched_id);
+        assert_eq!(doc_json["definition"]["enabled"], false);
+        assert_eq!(
+            doc_json["definition"]["activationId"],
+            "req_hr_pause_revoked"
+        );
+
+        assert_eq!(
+            fx.repo
+                .resume_schedule(&fx.ws, &fx.owner, &fx.sched_id, "req_hr_resume_post_p")
+                .unwrap_err()
+                .kind,
+            PortErrorKind::NotFound
+        );
+    }
+
+    // 2) `credentials.json` (cloud sign-in) still blocks resume, but allows half-written pause & delete.
+    {
+        let fx = setup_half_written_resume_state("cred_pause_del");
+        let cred_path = fx.data_dir.join("credentials.json");
+        std::fs::write(&cred_path, "{}").unwrap();
+
+        assert_eq!(
+            fx.repo
+                .resume_schedule(&fx.ws, &fx.owner, &fx.sched_id, "req_hr_resume_cred")
+                .unwrap_err()
+                .kind,
+            PortErrorKind::Unavailable
+        );
+        assert_eq!(
+            fx.repo
+                .delete_schedule(&fx.ws, &stranger, &fx.sched_id)
+                .unwrap_err()
+                .kind,
+            PortErrorKind::Forbidden
+        );
+
+        fx.clock.advance_ms(5_000);
+        assert!(
+            fx.repo
+                .pause_schedule(&fx.ws, None, &fx.owner, &fx.sched_id, "req_hr_pause_cred")
+                .unwrap()
+        );
+        assert!(
+            !fx.repo
+                .get_schedule(&fx.ws, &fx.sched_id)
+                .unwrap()
+                .unwrap()
+                .enabled
+        );
+        assert_eq!(
+            fx.repo
+                .resume_schedule(&fx.ws, &fx.owner, &fx.sched_id, "req_hr_resume_cred_2")
+                .unwrap_err()
+                .kind,
+            PortErrorKind::Unavailable
+        );
+    }
+
+    {
+        let fx = setup_half_written_resume_state("cred_del");
+        let sr_room = RoomKey::flock(format!("{}:sr", fx.ws.0));
+        let mf_room = RoomKey::flock(format!("{}:mf:{}", fx.ws.0, fx.mid.0));
+        std::fs::write(fx.data_dir.join("credentials.json"), "{}").unwrap();
+        fx.hub
+            .flock_put(
+                &fx.ws,
+                &mf_room,
+                &["agentConfig", "agent_codex"],
+                &json!({
+                    "id": "agent_codex",
+                    "machineId": fx.mid.0,
+                    "cliType": "codex",
+                    "needsReview": true
+                }),
+            )
+            .unwrap();
+
+        assert_eq!(
+            fx.repo
+                .resume_schedule(&fx.ws, &fx.owner, &fx.sched_id, "req_hr_resume_del")
+                .unwrap_err()
+                .kind,
+            PortErrorKind::Unavailable
+        );
+        fx.clock.advance_ms(5_000);
+        fx.repo
+            .delete_schedule(&fx.ws, &fx.owner, &fx.sched_id)
+            .unwrap();
+        let tomb = fx
+            .hub
+            .flock_get_optional(&fx.ws, &sr_room, &["tombstone", &fx.sched_id])
+            .unwrap()
+            .expect("delete must persist tombstone even when admission is revoked");
+        assert_eq!(tomb["actorId"], fx.owner.0);
+        assert!(
+            fx.repo
+                .get_schedule(&fx.ws, &fx.sched_id)
+                .unwrap()
+                .is_none()
+        );
+    }
+}

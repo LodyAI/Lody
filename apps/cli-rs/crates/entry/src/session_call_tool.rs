@@ -144,8 +144,18 @@ async fn is_allowed_session_tool(
     ctx: &McpRequestContext,
     principal: &VerifiedPrincipal,
     tool_name: &str,
+    arguments: &Value,
 ) -> PortResult<bool> {
     if tool_name == "lody_help" {
+        return Ok(false);
+    }
+    if tool_name == "lody_session_manage"
+        && arguments
+            .get("action")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            == Some("share")
+    {
         return Ok(false);
     }
     let reply = dispatcher
@@ -251,7 +261,15 @@ pub async fn execute_session_call_tool(
         account_id: Some(resolved.requester_user_id),
     };
 
-    if !is_allowed_session_tool(req.dispatcher, &ctx, &agent_principal, req.tool_name).await? {
+    if !is_allowed_session_tool(
+        req.dispatcher,
+        &ctx,
+        &agent_principal,
+        req.tool_name,
+        req.arguments,
+    )
+    .await?
+    {
         return Err(PortError::new(
             PortErrorKind::InvalidInput,
             format!("Unsupported daemon Session tool: {}", req.tool_name),

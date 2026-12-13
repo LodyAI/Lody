@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![recursion_limit = "256"]
 
 mod acp_ipc;
 mod attachments_ipc;
@@ -14,6 +15,7 @@ mod machine_monitor_plane;
 mod machine_rpc_ipc;
 mod machine_rpc_ops;
 mod mcp_catalog;
+mod mcp_extra_tools;
 pub mod mcp_http;
 mod mcp_session_orchestration;
 mod mcp_session_read;

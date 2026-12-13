@@ -25,6 +25,14 @@ pub(super) fn ts_execution_eligible(
     ts_schedule_exec::ts_execution_eligible(row, doc, doc_val)
 }
 
+pub(super) fn verify_pure_local_ts_origin(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    author: &UserId,
+) -> PortResult<()> {
+    ts_schedule_exec::verify_pure_local_ts_origin(hub, workspace_id, author)
+}
+
 pub(super) const MAX_SCHEDULE_DATE_MS: i64 = 8_640_000_000_000_000;
 
 pub struct EngineScheduleRepo {
@@ -104,7 +112,7 @@ impl EngineScheduleRepo {
             .is_some())
     }
 
-    fn is_activation_import_fenced(
+    pub(super) fn is_activation_import_fenced(
         &self,
         workspace_id: &WorkspaceId,
         schedule_id: &str,
@@ -1038,13 +1046,18 @@ impl EngineScheduleRepo {
             }
             return Ok(false);
         }
-        if !ts_doc_matches_registry_row(&row, &doc) {
-            return Err(PortError::new(
-                PortErrorKind::Conflict,
-                "schedule summary and definition are out of sync; wait for sync and retry",
-            ));
-        }
-        if !row.enabled {
+        let half_written_resume = if !ts_doc_matches_registry_row(&row, &doc) {
+            if crate::schedules_mutations::is_incomplete_resume_doc_state(&row, &doc).is_none() {
+                return Err(PortError::new(
+                    PortErrorKind::Conflict,
+                    "schedule summary and definition are out of sync; wait for sync and retry",
+                ));
+            }
+            true
+        } else {
+            false
+        };
+        if !row.enabled && !half_written_resume {
             return Ok(false);
         }
 
@@ -1080,6 +1093,7 @@ impl EngineScheduleRepo {
             "activationId".to_string(),
             Value::String(request_id.to_string()),
         );
+        next_row_obj.insert("activeFrom".to_string(), json!(doc.active_from));
         next_row_obj.insert("updatedAt".to_string(), json!(now_ms));
         next_row_obj.insert("definitionFingerprint".to_string(), Value::String(new_fp));
         let next_row_val = Value::Object(next_row_obj);

@@ -513,7 +513,8 @@ impl FixtureEnv {
         let layout = SqliteDataLayout::with_machine_id(&self.data_dir, &self.mid.0);
         let sqlite = Arc::new(SqliteStore::open(layout.clone()).unwrap());
         let ledger = Arc::new(SqliteScheduleLedgerStore::open(&layout.schedules_db()).unwrap());
-        let repo = Arc::new(EngineScheduleRepo::new(Arc::clone(hub)));
+        let repo =
+            Arc::new(EngineScheduleRepo::new(Arc::clone(hub)).with_clock(Arc::clone(&clock) as _));
         let acp = Arc::new(RecordingAcpLauncher::new());
         let artifacts = Arc::new(
             ManagedArtifactInstaller::new(ManagedArtifactSource::Disabled)
@@ -2458,5 +2459,542 @@ async fn ts_shared_sqlite_preserves_unimported_ts_runs_and_dispatched_sessions_a
             ScheduleRunState::Dispatched
         );
         runtime.shutdown().await;
+    }
+}
+
+fn make_subset_interval_draft(mid: &str, title: &str, prompt: &str, misfire: &str) -> Value {
+    json!({
+        "title": title, "machineId": mid, "overlapPolicy": "skip", "prompt": prompt,
+        "trigger": { "kind": "interval", "everyMs": 60_000, "anchorAt": "2026-04-12T10:00:00.000Z" },
+        "misfirePolicy": { "kind": misfire }, "agent": { "agentConfigId": "cfg-ts-local-1" },
+        "mcpServerIds": [], "destination": { "kind": "new_session" },
+        "retryPolicy": { "dispatchMaxAttempts": 2, "dispatchMaxAgeMs": 300_000 }
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn seed_session_prepared_run(
+    ledger: &SqliteScheduleLedgerStore,
+    env: &FixtureEnv,
+    sched_id: &str,
+    act_id: &str,
+    fp: &str,
+    title: &str,
+    slot_ms: i64,
+    updated_at: i64,
+) -> String {
+    let rk = lody_kernel::schedule_run_key(sched_id, act_id, slot_ms);
+    let ids = lody_kernel::schedule_run_ids(
+        &rk,
+        sched_id,
+        &lody_kernel::KernelScheduleDestination::NewSession,
+    );
+    let meta = json!({ "id": ids.session_id, "machineId": env.mid.0, "userId": env.owner, "historyBackend": "loro", "agentConfigId": "cfg-ts-local-1", "title": title });
+    let user_turn = json!({ "id": ids.user_turn_id, "role": "user", "status": "prepared", "scheduleRun": { "scheduleId": sched_id, "turnId": ids.user_turn_id, "title": title }, "inputConfig": { "prompt": "Run ping", "agentConfigId": "cfg-ts-local-1", "mcpServerIds": [] } });
+    let prepared = json!({
+        "runKey": rk, "workspaceId": env.ws.0, "scheduleId": sched_id, "activationId": act_id,
+        "definitionFingerprint": fp, "state": "session_prepared", "manual": false,
+        "sessionId": ids.session_id, "userTurnId": ids.user_turn_id, "sourceEntryId": ids.source_entry_id,
+        "attempts": 0, "definition": { "updatedAt": updated_at },
+        "prepared": { "sessionId": ids.session_id, "meta": meta, "userTurn": user_turn, "source": { "id": ids.source_entry_id, "role": "system" } }
+    });
+    let cursor = ScheduleCursorRecord {
+        workspace_id: env.ws.clone(),
+        schedule_id: sched_id.into(),
+        activation_id: act_id.into(),
+        fingerprint: fp.into(),
+        last_slot: Some(slot_ms),
+        next_slot: Some(slot_ms + 60_000),
+        updated_at: slot_ms,
+    };
+    let run = ScheduleLedgerRunRecord {
+        run_key: rk.clone(),
+        workspace_id: env.ws.clone(),
+        schedule_id: sched_id.into(),
+        state: ScheduleRunState::SessionPrepared,
+        planned_at: slot_ms,
+        payload_json: prepared.to_string(),
+    };
+    ledger.commit_planned_slot(&cursor, Some(&run)).unwrap();
+    rk
+}
+
+fn local_human(owner: &str) -> VerifiedPrincipal {
+    VerifiedPrincipal::LocalHost {
+        caller_pid: None,
+        account_id: Some(UserId(owner.to_string())),
+    }
+}
+
+fn c_cmd(ws: &WorkspaceId, id: &str, req: &str, draft: Value) -> AppCommand {
+    AppCommand::CreateSchedule {
+        workspace_id: ws.clone(),
+        invoking_session_id: None,
+        schedule_id: id.into(),
+        request_id: req.into(),
+        draft,
+    }
+}
+
+fn act_cmd(ws: &WorkspaceId, id: &str, req: &str, kind: u8) -> AppCommand {
+    let (workspace_id, invoking_session_id, schedule_id, request_id) =
+        (ws.clone(), None, id.into(), req.into());
+    match kind {
+        0 => AppCommand::ResumeSchedule {
+            workspace_id,
+            invoking_session_id,
+            schedule_id,
+            request_id,
+        },
+        1 => AppCommand::PauseSchedule {
+            workspace_id,
+            invoking_session_id,
+            schedule_id,
+            request_id,
+        },
+        _ => AppCommand::DeleteSchedule {
+            workspace_id,
+            invoking_session_id,
+            schedule_id,
+        },
+    }
+}
+
+fn assert_mutated(resp: AppResponse, id: &str) {
+    assert!(matches!(resp, AppResponse::ScheduleMutated { schedule_id } if schedule_id == id));
+}
+
+fn sched_enabled(repo: &EngineScheduleRepo, ws: &WorkspaceId, id: &str) -> Option<bool> {
+    repo.get_schedule(ws, id).unwrap().map(|s| s.enabled)
+}
+
+async fn exec_err_kind(rt: &DaemonRuntime, p: &VerifiedPrincipal, c: AppCommand) -> PortErrorKind {
+    rt.execute_async(p, c).await.unwrap_err().kind
+}
+
+fn runs_len(env: &FixtureEnv, id: &str) -> usize {
+    query_schedule_runs(&env.schedules_db_path(), &env.ws, id).len()
+}
+
+fn run_state(ledger: &SqliteScheduleLedgerStore, rk: &str) -> ScheduleRunState {
+    ledger.get_run(rk).unwrap().unwrap().state
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ts_subset_create_pause_resume_executes_without_missed_replay_or_duplicates() {
+    let env = FixtureEnv::new("lw_local_cpr_1", "local:owner-1");
+    let hub = env.open_hub();
+    env.seed_agent_config(&hub, "cfg-ts-local-1", &env.mid.0, false);
+
+    let (ws, ow, create_ms) = (&env.ws, &env.owner, 1_776_000_030_000_i64);
+    let ck = Arc::new(VirtualClock::new(create_ms as u64));
+    let (rt, ledger, repo, acp) = env.open_runtime(&hub, Arc::clone(&ck), None);
+    let human = local_human(ow);
+    let draft = make_subset_interval_draft(
+        &env.mid.0,
+        "Create Pause Resume Interval",
+        "Run cpr ping [MARK:ts-cpr] [SCRIPTED:REPLY:cpr-ok]",
+        "run_once",
+    );
+
+    let created = rt
+        .execute_async(&human, c_cmd(ws, "sched-cpr-1", "req-cpr-create", draft))
+        .await
+        .unwrap();
+    assert_mutated(created, "sched-cpr-1");
+    assert_eq!(
+        tick_schedules(&rt, ws, ow, create_ms).await,
+        Some(1_776_000_060_000)
+    );
+    assert_eq!(runs_len(&env, "sched-cpr-1"), 0);
+
+    // Advance to first slot 10:01:00 -> executes once.
+    let s1: i64 = 1_776_000_065_000;
+    ck.set_epoch_ms(s1 as u64);
+    tick_schedules(&rt, ws, ow, s1).await;
+    let r1 = query_schedule_runs(&env.schedules_db_path(), ws, "sched-cpr-1");
+    assert_eq!(r1.len(), 1);
+    wait_for_run_state(
+        &rt,
+        &ledger,
+        &env,
+        &r1[0].0,
+        &ck,
+        s1,
+        ScheduleRunState::Finished,
+    )
+    .await;
+    assert_eq!(acp.launches().len(), 1);
+
+    // Seed pre-dispatch SessionPrepared run for slot 2, then pause before it dispatches.
+    let fp = repo
+        .get_schedule(ws, "sched-cpr-1")
+        .unwrap()
+        .unwrap()
+        .definition_fingerprint;
+    let rk_2 = seed_session_prepared_run(
+        &ledger,
+        &env,
+        "sched-cpr-1",
+        "req-cpr-create",
+        &fp,
+        "Create Pause Resume Interval",
+        1_776_000_120_000,
+        create_ms,
+    );
+    ck.set_epoch_ms(1_776_000_125_000);
+    let pc = act_cmd(ws, "sched-cpr-1", "req-cpr-pause", 1);
+    let p = rt.execute_async(&human, pc).await.unwrap();
+    assert!(matches!(
+        p,
+        AppResponse::SchedulePaused { changed: true, .. }
+    ));
+
+    // Tick across missed intervals while paused: slot 2 is Skipped, 0 launches.
+    let paused_ms: i64 = 1_776_000_390_000;
+    ck.set_epoch_ms(paused_ms as u64);
+    assert_eq!(tick_schedules(&rt, ws, ow, paused_ms).await, None);
+    assert_eq!(acp.launches().len(), 1);
+    assert_eq!(run_state(&ledger, &rk_2), ScheduleRunState::Skipped);
+
+    // Resume at 10:06:40: activeFrom becomes resume time; missed slots during pause must NOT fire.
+    let resume_ms: i64 = 1_776_000_400_000;
+    ck.set_epoch_ms(resume_ms as u64);
+    let rc = act_cmd(ws, "sched-cpr-1", "req-cpr-resume", 0);
+    assert_mutated(rt.execute_async(&human, rc).await.unwrap(), "sched-cpr-1");
+    assert_eq!(
+        tick_schedules(&rt, ws, ow, resume_ms).await,
+        Some(1_776_000_420_000)
+    );
+    assert_eq!(acp.launches().len(), 1);
+    assert_eq!(runs_len(&env, "sched-cpr-1"), 2);
+
+    // Advance to post-resume slot 10:07:05 -> executes once with new activationId.
+    let s3: i64 = 1_776_000_425_000;
+    ck.set_epoch_ms(s3 as u64);
+    tick_schedules(&rt, &env.ws, &env.owner, s3).await;
+    let runs_3 = query_schedule_runs(&env.schedules_db_path(), &env.ws, "sched-cpr-1");
+    assert_eq!(runs_3.len(), 3);
+    assert_eq!(runs_3[2].2["activationId"], "req-cpr-resume");
+    wait_for_run_state(
+        &rt,
+        &ledger,
+        &env,
+        &runs_3[2].0,
+        &ck,
+        s3,
+        ScheduleRunState::Finished,
+    )
+    .await;
+    assert_eq!(acp.launches().len(), 2);
+    rt.shutdown().await;
+
+    // Reopen from disk and tick at same window: must remain idempotent with 0 extra launches.
+    drop(hub);
+    let hub2 = env.open_hub();
+    let now2 = s3 + 5_000;
+    let (rt2, _l2, _r2, acp2) =
+        env.open_runtime(&hub2, Arc::new(VirtualClock::new(now2 as u64)), None);
+    tick_schedules(&rt2, &env.ws, &env.owner, now2).await;
+    assert_eq!(acp2.launches().len(), 0);
+    assert_eq!(runs_len(&env, "sched-cpr-1"), 3);
+    rt2.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ts_subset_create_and_resume_reject_cloud_encrypted_and_unsupported_with_zero_writes() {
+    // 1) Connected backend (`backend: Some`) must reject create and paused resume with zero writes.
+    {
+        let env = FixtureEnv::new("lw_neg_backend", "local:owner-1");
+        let hub = env.open_hub();
+        env.seed_agent_config(&hub, "cfg-ts-local-1", &env.mid.0, false);
+        let paused = make_ts_interval_definition(
+            "sched-paused-backend",
+            &env.owner,
+            &env.mid.0,
+            false,
+            "act-paused-be",
+            "cfg-ts-local-1",
+        );
+        seed_ts_schedule(
+            &hub,
+            &env.ws,
+            "sched-paused-backend",
+            &paused,
+            "paused",
+            false,
+            None,
+            None,
+        );
+        let (rt, _l, repo, acp) = env.open_runtime(
+            &hub,
+            Arc::new(VirtualClock::new(1_776_000_070_000)),
+            Some(DummyBackend::new()),
+        );
+        let human = local_human(&env.owner);
+        let draft = make_subset_interval_draft(&env.mid.0, "Subset Guard", "Guard check", "skip");
+
+        let c1 = c_cmd(&env.ws, "sched-be-new", "req-be-create", draft);
+        assert_eq!(
+            exec_err_kind(&rt, &human, c1).await,
+            PortErrorKind::Unavailable
+        );
+        assert_eq!(sched_enabled(&repo, &env.ws, "sched-be-new"), None);
+
+        let c2 = act_cmd(&env.ws, "sched-paused-backend", "req-be-resume", 0);
+        assert_eq!(
+            exec_err_kind(&rt, &human, c2).await,
+            PortErrorKind::Unavailable
+        );
+        assert_eq!(
+            sched_enabled(&repo, &env.ws, "sched-paused-backend"),
+            Some(false)
+        );
+        assert_eq!(acp.launches().len(), 0);
+        rt.shutdown().await;
+    }
+
+    // 2) Encrypted workspace, AgentSession principal, and unsupported fields fail closed.
+    {
+        let env = FixtureEnv::new("lw_neg_rt", "local:owner-1");
+        let hub = env.open_hub();
+        env.seed_agent_config(&hub, "cfg-ts-local-1", &env.mid.0, false);
+        let enc_ws = WorkspaceId("lw_neg_enc".to_string());
+        hub.configure_workspace_e2ee(&enc_ws, [5u8; 32], [6u8; 32], &[])
+            .unwrap();
+
+        let (rt, _l, repo, acp) =
+            env.open_runtime(&hub, Arc::new(VirtualClock::new(1_776_000_070_000)), None);
+        let human = local_human(&env.owner);
+        let agent = VerifiedPrincipal::AgentSession {
+            workspace_id: env.ws.clone(),
+            session_id: SessionId("sess-agent-neg".to_string()),
+            machine_id: env.mid.clone(),
+            account_id: Some(UserId(env.owner.clone())),
+        };
+        let draft = make_subset_interval_draft(&env.mid.0, "Subset Guard", "Guard check", "skip");
+
+        let c_enc = c_cmd(&enc_ws, "sched-enc-new", "req-enc-create", draft.clone());
+        let e_enc = rt.execute_async(&human, c_enc).await.unwrap_err();
+        assert_eq!(e_enc.code(), lody_ports::ErrorCode::CapabilityUnavailable);
+
+        let c_ag = c_cmd(
+            &env.ws,
+            "sched-agent-new",
+            "req-agent-create",
+            draft.clone(),
+        );
+        assert_eq!(
+            exec_err_kind(&rt, &agent, c_ag).await,
+            PortErrorKind::Forbidden
+        );
+
+        let mut mode_draft = draft;
+        mode_draft["agent"] =
+            json!({ "agentConfigId": "cfg-ts-local-1", "modeId": "agent-full-access" });
+        let c_md = c_cmd(&env.ws, "sched-mode-new", "req-mode-create", mode_draft);
+        assert_eq!(
+            exec_err_kind(&rt, &human, c_md).await,
+            PortErrorKind::Unavailable
+        );
+        assert_eq!(sched_enabled(&repo, &env.ws, "sched-mode-new"), None);
+        assert_eq!(acp.launches().len(), 0);
+        rt.shutdown().await;
+    }
+}
+
+struct HrRuntimeFixture {
+    env: FixtureEnv,
+    _hub: Arc<LoroEngineHub>,
+    clock: Arc<VirtualClock>,
+    rt: DaemonRuntime,
+    ledger: Arc<SqliteScheduleLedgerStore>,
+    repo: Arc<EngineScheduleRepo>,
+    acp: Arc<RecordingAcpLauncher>,
+    old_rk: String,
+    human: VerifiedPrincipal,
+    resume_ms: i64,
+}
+
+fn open_half_written_e2e(tag: &str, sched_id: &str, start_offset_ms: i64) -> HrRuntimeFixture {
+    let env = FixtureEnv::new(tag, "local:owner-1");
+    let hub = env.open_hub();
+    env.seed_agent_config(&hub, "cfg-ts-local-1", &env.mid.0, false);
+
+    let (create_ms, pause_ms, resume_ms): (i64, i64, i64) =
+        (1_776_000_030_000, 1_776_000_070_000, 1_776_000_100_000);
+    let prompt = "Run half-written resume [MARK:ts-half-res] [SCRIPTED:REPLY:half-res-ok]";
+    let (ow, mid) = (&env.owner, &env.mid.0);
+    let mut def =
+        make_ts_interval_definition(sched_id, ow, mid, false, "req-hr-pause", "cfg-ts-local-1");
+    def["activeFrom"] = json!(create_ms);
+    def["createdAt"] = json!(create_ms);
+    def["updatedAt"] = json!(pause_ms);
+    let paused_fp = compute_ts_definition_fingerprint(&def, prompt);
+    let row = json!({
+        "scheduleId": sched_id, "title": "TS Interval Check", "ownerId": ow, "machineId": mid,
+        "enabled": false, "activationId": "req-hr-pause", "activeFrom": create_ms,
+        "trigger": def["trigger"], "destination": def["destination"], "agentConfigId": "cfg-ts-local-1",
+        "createdAt": create_ms, "updatedAt": pause_ms, "elevatedPermissions": false, "definitionFingerprint": paused_fp,
+    });
+    let sr = DataPlaneRoom::FlockDoc {
+        flock_doc_id: format!("{}:sr", env.ws.0),
+    };
+    import_flock_entries(
+        &hub,
+        &env.ws,
+        &sr,
+        vec![(vec![json!("schedule"), json!(sched_id)], row)],
+    );
+
+    def["enabled"] = json!(true);
+    def["activationId"] = json!("req-hr-create");
+    let create_fp = compute_ts_definition_fingerprint(&def, prompt);
+    def["activationId"] = json!("req-hr-resume");
+    def["activeFrom"] = json!(resume_ms);
+    def["updatedAt"] = json!(resume_ms);
+
+    let doc = LoroDoc::new();
+    write_json_into_loro_map(&doc.get_map("definition"), def.as_object().unwrap());
+    doc.get_text("prompt").insert(0, prompt).unwrap();
+    doc.get_map("message");
+    let tl = doc.get_list("timeline");
+    for e in [
+        json!({ "id": "req-hr-create", "kind": "created", "actorId": ow, "createdAt": create_ms }),
+        json!({ "id": "req-hr-pause", "kind": "paused", "actorId": ow, "createdAt": pause_ms }),
+        json!({ "id": "req-hr-resume", "kind": "resumed", "actorId": ow, "createdAt": resume_ms }),
+    ] {
+        write_json_into_loro_map(
+            &tl.push_container(LoroMap::new()).unwrap(),
+            e.as_object().unwrap(),
+        );
+    }
+    doc.commit();
+    let upd = DataPlaneDelta::DocUpdate {
+        data_base64: STANDARD.encode(doc.export(loro::ExportMode::Snapshot).unwrap()),
+    };
+    hub.import_room_delta(
+        &env.ws,
+        &DataPlaneRoom::Doc {
+            doc_id: format!("schedule-{sched_id}"),
+        },
+        upd,
+    )
+    .unwrap();
+
+    let clock = Arc::new(VirtualClock::new((resume_ms + start_offset_ms) as u64));
+    let (rt, ledger, repo, acp) = env.open_runtime(&hub, Arc::clone(&clock), None);
+    let old_rk = seed_session_prepared_run(
+        &ledger,
+        &env,
+        sched_id,
+        "req-hr-create",
+        &create_fp,
+        "TS Interval Check",
+        1_776_000_060_000,
+        create_ms,
+    );
+    let human = local_human(ow);
+    HrRuntimeFixture {
+        env,
+        _hub: hub,
+        clock,
+        rt,
+        ledger,
+        repo,
+        acp,
+        old_rk,
+        human,
+        resume_ms,
+    }
+}
+
+impl HrRuntimeFixture {
+    async fn tick(&self, ms: i64) -> Option<i64> {
+        self.clock.set_epoch_ms(ms as u64);
+        tick_schedules(&self.rt, &self.env.ws, &self.env.owner, ms).await
+    }
+
+    fn revoke_cfg(&self) {
+        self.env
+            .seed_agent_config(&self._hub, "cfg-ts-local-1", &self.env.mid.0, true);
+    }
+
+    async fn act(&self, id: &str, req: &str, kind: u8) -> PortResult<AppResponse> {
+        self.rt
+            .execute_async(&self.human, act_cmd(&self.env.ws, id, req, kind))
+            .await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ts_subset_half_written_resume_recovers_across_resume_pause_and_delete() {
+    let post_ms: i64 = 1_776_000_125_000;
+
+    // 1) New requestId ResumeSchedule recovers Flock row and runs once only under `req-hr-resume`.
+    {
+        let c = open_half_written_e2e("lw_local_half_res", "sched-hr-e2e", 0);
+        assert_mutated(
+            c.act("sched-hr-e2e", "req-hr-resume-new", 0).await.unwrap(),
+            "sched-hr-e2e",
+        );
+        assert_eq!(c.tick(c.resume_ms).await, Some(1_776_000_120_000));
+        assert_eq!(run_state(&c.ledger, &c.old_rk), ScheduleRunState::Skipped);
+        assert_eq!(c.acp.launches().len(), 0);
+
+        c.tick(post_ms).await;
+        let runs = query_schedule_runs(&c.env.schedules_db_path(), &c.env.ws, "sched-hr-e2e");
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[1].2["activationId"], "req-hr-resume");
+        wait_for_run_state(
+            &c.rt,
+            &c.ledger,
+            &c.env,
+            &runs[1].0,
+            &c.clock,
+            post_ms,
+            ScheduleRunState::Finished,
+        )
+        .await;
+        assert_eq!(c.acp.launches().len(), 1);
+        c.rt.shutdown().await;
+    }
+
+    // 2) PauseSchedule succeeds even if agentConfig needsReview; skips old run & blocks resume.
+    {
+        let c = open_half_written_e2e("lw_local_half_pause", "sched-hr-pause", 1_000);
+        c.revoke_cfg();
+        assert_eq!(
+            c.act("sched-hr-pause", "req-hr-denied", 0)
+                .await
+                .unwrap_err()
+                .kind,
+            PortErrorKind::NotFound
+        );
+        let p = c.act("sched-hr-pause", "req-hr-pause-2", 1).await.unwrap();
+        assert!(matches!(
+            p,
+            AppResponse::SchedulePaused { changed: true, .. }
+        ));
+        assert_eq!(
+            sched_enabled(&c.repo, &c.env.ws, "sched-hr-pause"),
+            Some(false)
+        );
+        assert_eq!(c.tick(c.resume_ms + 1_000).await, None);
+        assert_eq!(run_state(&c.ledger, &c.old_rk), ScheduleRunState::Skipped);
+        assert_eq!(c.tick(post_ms).await, None);
+        assert_eq!(c.acp.launches().len(), 0);
+        c.rt.shutdown().await;
+    }
+
+    // 3) DeleteSchedule writes tombstone even if agentConfig needsReview and executes zero runs.
+    {
+        let c = open_half_written_e2e("lw_local_half_del", "sched-hr-del", 1_000);
+        c.revoke_cfg();
+        assert_mutated(c.act("sched-hr-del", "", 2).await.unwrap(), "sched-hr-del");
+        assert_eq!(sched_enabled(&c.repo, &c.env.ws, "sched-hr-del"), None);
+        assert_eq!(c.tick(post_ms).await, None);
+        assert_eq!(c.acp.launches().len(), 0);
+        c.rt.shutdown().await;
     }
 }

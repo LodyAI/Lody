@@ -274,6 +274,14 @@ rl.on("line", (line) => {
       fail(msg.id, -32001, "Session not found");
       return;
     }
+    if (mode === "v2_32603_not_found") {
+      fail(msg.id, -32603, "Internal error", { details: "Session not found" });
+      return;
+    }
+    if (mode === "v1_load_32603_not_found") {
+      fail(msg.id, -32603, "Session not found");
+      return;
+    }
     if (mode === "v2_32601") {
       fail(msg.id, -32601, "session/resume method not found");
       return;
@@ -284,6 +292,10 @@ rl.on("line", (line) => {
     }
     if (mode === "v2_internal_32603") {
       fail(msg.id, -32603, "Internal error");
+      return;
+    }
+    if (mode === "v2_oauth_32603") {
+      fail(msg.id, -32603, "Internal error", { details: "OAuth session expired" });
       return;
     }
     fail(msg.id, -32601, "Method not found");
@@ -490,6 +502,27 @@ async fn acp_restart_fallback_matrix_across_v1_v2_auth_internal_and_hot_switch()
             "never",
         ),
         (
+            "cfg-oauth-32603",
+            "cfg-oauth-32603",
+            "v2_oauth_32603",
+            "acp-never-new-oauth",
+            "never",
+        ),
+        (
+            "cfg-v2-32603-nf",
+            "cfg-v2-32603-nf",
+            "v2_32603_not_found",
+            "acp-v2-32603-nf-new",
+            "v2_32603_nf",
+        ),
+        (
+            "cfg-v1-32603-nf",
+            "cfg-v1-32603-nf",
+            "v1_load_32603_not_found",
+            "acp-v1-32603-nf-new",
+            "v1_32603_nf",
+        ),
+        (
             "cfg-switch-b",
             "cfg-v2-32001",
             "v2_32001",
@@ -603,7 +636,8 @@ async fn acp_restart_fallback_matrix_across_v1_v2_auth_internal_and_hot_switch()
         assert!(!log.iter().any(|v| v["method"] == "session/new"));
     }
 
-    // 2. Fallback to new ACP session on v1 no-load, v1 -32001, v2 -32001, v2 -32601.
+    // 2. Fallback to new ACP session on v1 no-load, v1 -32001, v2 -32001, v2 -32601,
+    //    and definitive "Session not found" -32603 (v1/v2).
     for (sid, cfg_id, old_acp, expected_new_acp) in [
         (
             "s-v1-noload",
@@ -628,6 +662,18 @@ async fn acp_restart_fallback_matrix_across_v1_v2_auth_internal_and_hot_switch()
             "cfg-v2-32601",
             "acp-old-v2-32601",
             "acp-v2-32601-new",
+        ),
+        (
+            "s-v2-32603-nf",
+            "cfg-v2-32603-nf",
+            "acp-old-v2-32603-nf",
+            "acp-v2-32603-nf-new",
+        ),
+        (
+            "s-v1-32603-nf",
+            "cfg-v1-32603-nf",
+            "acp-old-v1-32603-nf",
+            "acp-v1-32603-nf-new",
         ),
     ] {
         seed_session_meta(
@@ -737,11 +783,12 @@ async fn acp_restart_fallback_matrix_across_v1_v2_auth_internal_and_hot_switch()
         assert_eq!(prompts3[1], "turn 3 reuse new");
     }
 
-    // 3. -32000 AuthRequired and -32603 Internal errors MUST NEVER call session/new, keep old ID, fail turn.
+    // 3. -32000 AuthRequired and internal/auth -32603 errors MUST NEVER call session/new, keep old ID, fail turn.
     for (sid, cfg_id, old_acp) in [
         ("s-auth-32000", "cfg-auth-32000", "acp-keep-auth"),
         ("s-v1-auth-32000", "cfg-v1-auth-32000", "acp-keep-v1-auth"),
         ("s-int-32603", "cfg-int-32603", "acp-keep-internal"),
+        ("s-oauth-32603", "cfg-oauth-32603", "acp-keep-oauth-32603"),
     ] {
         seed_session_meta(
             &hub,
@@ -1034,6 +1081,18 @@ impl AcpLauncherPort for SyncBarrierAcpLauncher {
                 .expect("strict")
                 .push(sid.clone());
             self.state.strict_resume_hit.signal();
+            if sid == "acp-old-timeout-32603" {
+                return Err(
+                    PortError::new(PortErrorKind::Internal, "-32603").with_acp_failure(
+                        AcpFailure::AgentRpc {
+                            method: "session/load".to_string(),
+                            code: -32603,
+                            message: "Internal error".to_string(),
+                            data: Some(json!({ "details": "Session not found" })),
+                        },
+                    ),
+                );
+            }
             return Err(PortError::new(PortErrorKind::NotFound, "session not found")
                 .with_acp_failure(AcpFailure::SessionNotFound {
                     session_id: sid,
@@ -1212,6 +1271,55 @@ async fn acp_resume_waits_on_history_barrier_and_refuses_context_free_fallback_o
             .any(|e| e["items"][0]["name"] == "resume_from_external_chat_history")
     );
 
+    // 1b. Timeout refusal also holds when -32603 explicitly reports "Session not found" without prior history.
+    let sid_timeout_32603 = "s-sync-timeout-32603";
+    seed_session_meta(
+        &hub,
+        &ws,
+        sid_timeout_32603,
+        &mid.0,
+        Some("cfg-sync"),
+        "custom",
+        "cfg-sync",
+        Some("acp-old-timeout-32603"),
+        Some("t2"),
+        Some("t1"),
+    );
+    append_roost_user_turn(
+        &hub,
+        &ws,
+        sid_timeout_32603,
+        "t2",
+        "turn 2 32603 without history",
+        None,
+    );
+    runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while acp_state.strict_resumes.lock().expect("strict").len() < 2 {
+            resume_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("strict resume hit for 32603 timeout");
+    assert_eq!(acp_state.new_launches.load(Ordering::SeqCst), 0);
+    vclock.advance_ms(6_000);
+    runtime.notify_data_plane_room_changed(
+        &ws,
+        &DataPlaneRoom::Doc {
+            doc_id: format!("session-{sid_timeout_32603}"),
+        },
+    );
+    wait_for_turn_settled(&hub, &push_sig, &ws, sid_timeout_32603, "t2").await;
+    assert_eq!(acp_state.new_launches.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        hub.read_session_meta_entry(&ws, sid_timeout_32603)
+            .unwrap()
+            .unwrap()
+            .acp_session_id
+            .as_deref(),
+        Some("acp-old-timeout-32603")
+    );
+
     // 2. Arrival-barrier case: t2 arrives via RPC before history syncs; runner waits on barrier,
     //    test syncs [t1, assistant-t1, t2, t3] in order and wakes Doc room. t2 must replay only t1/a1
     //    (never trailing t3), then t3 runs cleanly as its own follow-up turn.
@@ -1257,7 +1365,7 @@ async fn acp_resume_waits_on_history_barrier_and_refuses_context_free_fallback_o
     assert_eq!(dispatch_res, "accepted");
     let mut resume_rx2 = acp_state.strict_resume_hit.subscribe();
     tokio::time::timeout(Duration::from_secs(3), async {
-        while acp_state.strict_resumes.lock().expect("strict").len() < 2 {
+        while acp_state.strict_resumes.lock().expect("strict").len() < 3 {
             resume_rx2.changed().await.unwrap();
         }
     })

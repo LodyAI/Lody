@@ -3,9 +3,10 @@
 //! Aligns with TS `session-execution-service.ts` (`restoreAttempt` / `waitForReplayableHistory`)
 //! and reuses `agent_switch_handover::build_agent_switch_replay` while keeping resume notices and
 //! failure semantics distinct from mid-session agent switches (`agent_switched`):
-//! - Only `SessionNotFound` (`-32001`), `Unsupported(SessionResume)`, and `-32601` permit
-//!   falling back from resume/load to a fresh ACP session.
-//! - `-32000` (AuthRequired / authorization failures) and `-32603` (transient/internal errors)
+//! - Only `SessionNotFound` (`-32001`), `Unsupported(SessionResume)`, `-32601`, and
+//!   definitive `"Session not found"` `-32603` errors permit falling back from resume/load
+//!   to a fresh ACP session.
+//! - `-32000` (AuthRequired / authorization failures) and internal/transient `-32603` errors
 //!   never fall back to `session/new`.
 //! - Prior history is checked and waited on BEFORE spawning `session/new`; if no replayable
 //!   conversation arrives before the sync timeout, context-free recovery is refused and
@@ -55,26 +56,102 @@ pub(crate) struct PreparedResumeAgentOutcome {
     pub resume_handover: Option<ResumeHandoverPlan>,
 }
 
-/// True only for ACP resume/load failures that permit bounded history replay fallback.
-///
-/// Auth failures (`-32000` / `AuthRequired`) and internal/transient errors (`-32603`,
-/// timeouts, process crashes, transport errors) MUST NEVER fall back to `session/new`.
-pub(crate) fn is_resumable_session_fallback_error(err: &PortError) -> bool {
-    matches!(
-        err.acp_failure(),
-        Some(
-            AcpFailure::SessionNotFound { .. }
-                | AcpFailure::Unsupported(AcpOp::SessionResume)
-                | AcpFailure::AgentRpc {
-                    code: -32001 | -32601,
-                    ..
-                }
-        )
-    )
+fn is_ascii_word_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
 }
 
-/// Check whether the entry immediately preceding the latest user turn is already a
-/// `resume_from_external_chat_history` notice (or `notice_id` already exists).
+fn contains_ascii_phrase_word_boundary(haystack: &str, phrase_lower: &str) -> bool {
+    let lower = haystack.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let needle = phrase_lower.as_bytes();
+    if needle.is_empty() || bytes.len() < needle.len() {
+        return false;
+    }
+    let mut start = 0usize;
+    while let Some(rel) = lower[start..].find(phrase_lower) {
+        let idx = start + rel;
+        let left_ok = idx == 0 || !is_ascii_word_byte(bytes[idx - 1]);
+        let end = idx + needle.len();
+        let right_ok = end == bytes.len() || !is_ascii_word_byte(bytes[end]);
+        if left_ok && right_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+fn collect_rpc_diagnostic_texts<'a>(message: &'a str, data: Option<&'a Value>) -> Vec<&'a str> {
+    let mut texts = Vec::with_capacity(4);
+    if !message.is_empty() {
+        texts.push(message);
+    }
+    if let Some(val) = data {
+        if let Some(s) = val.as_str().filter(|s| !s.is_empty()) {
+            texts.push(s);
+        }
+        for key in ["details", "message"] {
+            if let Some(s) = val
+                .get(key)
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                texts.push(s);
+            }
+        }
+    }
+    texts
+}
+
+fn has_auth_required_diagnostic(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("authentication required")
+        || lower.contains("not logged in")
+        || lower.contains("please run /login")
+        || lower.contains("oauth")
+        || lower.contains("expired access token")
+        || lower.contains("refresh token")
+        || lower.contains("api key expired")
+}
+
+fn is_definitive_session_not_found_32603(message: &str, data: Option<&Value>) -> bool {
+    let texts = collect_rpc_diagnostic_texts(message, data);
+    if texts.iter().any(|t| has_auth_required_diagnostic(t)) {
+        return false;
+    }
+    texts
+        .iter()
+        .any(|t| contains_ascii_phrase_word_boundary(t, "session not found"))
+}
+
+/// True only for ACP resume/load failures that permit bounded history replay fallback.
+///
+/// Auth failures (`-32000` / `AuthRequired`) and internal/transient errors (arbitrary `-32603`,
+/// timeouts, process crashes, transport errors) MUST NEVER fall back to `session/new`.
+/// Definitive missing-session `-32603` responses whose diagnostic text explicitly reports
+/// `"Session not found"` (without auth indicators) match TS `isAcpSessionNotFoundError`.
+pub(crate) fn is_resumable_session_fallback_error(err: &PortError) -> bool {
+    match err.acp_failure() {
+        Some(
+            AcpFailure::SessionNotFound { .. }
+            | AcpFailure::Unsupported(AcpOp::SessionResume)
+            | AcpFailure::AgentRpc {
+                code: -32001 | -32601,
+                ..
+            },
+        ) => true,
+        Some(AcpFailure::AgentRpc {
+            code: -32603,
+            message,
+            data,
+            ..
+        }) => is_definitive_session_not_found_32603(message, data.as_ref()),
+        _ => false,
+    }
+}
+
+/// Check whether the entry immediately preceding `trigger_turn_id` (or the latest user turn if
+/// `trigger_turn_id` is not yet present) is already a `resume_from_external_chat_history` notice.
 pub(crate) fn has_recent_resume_notice(entries: &[Value], trigger_turn_id: &str) -> bool {
     let target_id = format!("resume-history:{trigger_turn_id}");
     if entries.iter().any(|e| {
@@ -86,16 +163,24 @@ pub(crate) fn has_recent_resume_notice(entries: &[Value], trigger_turn_id: &str)
         return true;
     }
 
-    let Some(last_user_idx) = entries
+    let Some(target_user_idx) = entries
         .iter()
-        .rposition(|e| e.get("role").and_then(Value::as_str) == Some("user"))
+        .rposition(|e| {
+            e.get("role").and_then(Value::as_str) == Some("user")
+                && entry_id_str(e) == Some(trigger_turn_id)
+        })
+        .or_else(|| {
+            entries
+                .iter()
+                .rposition(|e| e.get("role").and_then(Value::as_str) == Some("user"))
+        })
     else {
         return false;
     };
-    if last_user_idx == 0 {
+    if target_user_idx == 0 {
         return false;
     }
-    let prev = &entries[last_user_idx - 1];
+    let prev = &entries[target_user_idx - 1];
     if prev.get("role").and_then(Value::as_str) != Some("system") {
         return false;
     }
@@ -446,7 +531,8 @@ async fn prepare_create_history_replay(
 
 /// Spawn or strictly resume an ACP agent session, falling back with bounded history replay
 /// only for resume-specific failures (`SessionNotFound`, `Unsupported(SessionResume)`, `-32001`,
-/// `-32601`) and never creating a context-free `session/new` when prior history has not synced.
+/// `-32601`, or definitive `"Session not found"` `-32603`) and never creating a context-free
+/// `session/new` when prior history has not synced.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn spawn_or_resume_acp_agent(
     req: WarmAgentSpawnRequest<'_>,
@@ -783,6 +869,79 @@ mod tests {
                 data: None,
             });
         assert!(!is_resumable_session_fallback_error(&internal_32603));
+
+        let oauth_32603 = PortError::new(lody_ports::PortErrorKind::Internal, "-32603")
+            .with_acp_failure(AcpFailure::AgentRpc {
+                method: "session/load".to_string(),
+                code: -32603,
+                message: "Internal error".to_string(),
+                data: Some(json!({ "details": "OAuth session expired" })),
+            });
+        assert!(!is_resumable_session_fallback_error(&oauth_32603));
+
+        let corrupt_32603 = PortError::new(lody_ports::PortErrorKind::Internal, "-32603")
+            .with_acp_failure(AcpFailure::AgentRpc {
+                method: "session/load".to_string(),
+                code: -32603,
+                message: "Internal error".to_string(),
+                data: Some(json!({ "details": "Session artifact is corrupt" })),
+            });
+        assert!(!is_resumable_session_fallback_error(&corrupt_32603));
+
+        let non_boundary_32603 = PortError::new(lody_ports::PortErrorKind::Internal, "-32603")
+            .with_acp_failure(AcpFailure::AgentRpc {
+                method: "session/load".to_string(),
+                code: -32603,
+                message: "mysession not found_x".to_string(),
+                data: None,
+            });
+        assert!(!is_resumable_session_fallback_error(&non_boundary_32603));
+
+        let missing_msg_32603 = PortError::new(lody_ports::PortErrorKind::Internal, "-32603")
+            .with_acp_failure(AcpFailure::AgentRpc {
+                method: "session/load".to_string(),
+                code: -32603,
+                message: "Session not found".to_string(),
+                data: None,
+            });
+        assert!(is_resumable_session_fallback_error(&missing_msg_32603));
+
+        let missing_details_32603 = PortError::new(lody_ports::PortErrorKind::Internal, "-32603")
+            .with_acp_failure(AcpFailure::AgentRpc {
+                method: "session/resume".to_string(),
+                code: -32603,
+                message: "Internal error".to_string(),
+                data: Some(json!({ "details": "Session not found: acp-old" })),
+            });
+        assert!(is_resumable_session_fallback_error(&missing_details_32603));
+
+        let auth_plus_missing_32603 = PortError::new(lody_ports::PortErrorKind::Internal, "-32603")
+            .with_acp_failure(AcpFailure::AgentRpc {
+                method: "session/load".to_string(),
+                code: -32603,
+                message: "Session not found".to_string(),
+                data: Some(json!({ "details": "OAuth session expired" })),
+            });
+        assert!(!is_resumable_session_fallback_error(
+            &auth_plus_missing_32603
+        ));
+    }
+
+    #[test]
+    fn has_recent_resume_notice_targets_trigger_turn_even_with_trailing_queued_turns() {
+        let entries = vec![
+            json!({ "id": "t1", "role": "user", "items": [{ "type": "text", "text": "u1" }] }),
+            json!({ "id": "assistant-t1", "role": "assistant", "items": [{ "type": "text", "text": "a1" }] }),
+            json!({
+                "id": "system-notice-ts-uuid",
+                "role": "system",
+                "items": [{ "type": "system_notice", "name": "resume_from_external_chat_history" }]
+            }),
+            json!({ "id": "t2", "role": "user", "items": [{ "type": "text", "text": "u2" }] }),
+            json!({ "id": "t3", "role": "user", "status": "queued", "items": [{ "type": "text", "text": "u3" }] }),
+        ];
+        assert!(has_recent_resume_notice(&entries, "t2"));
+        assert!(!has_recent_resume_notice(&entries, "t3"));
     }
 
     #[test]

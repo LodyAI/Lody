@@ -5,8 +5,8 @@ use crate::mcp_session_read_helpers::{
 };
 use crate::{DaemonDependencies, DaemonRuntime};
 use lody_app::{
-    AppCommand, AppResponse, McpChatRequest, McpCreateRequest, McpOperationGetRequest,
-    McpOperationListRequest, McpOrchestrationOutcome, McpStructuredError,
+    AppCommand, AppResponse, McpChatRequest, McpCreateRequest, McpOperationCancelRequest,
+    McpOperationGetRequest, McpOperationListRequest, McpOrchestrationOutcome, McpStructuredError,
 };
 use lody_kernel::{FrozenTurnInvocation, SessionPhase, TurnSourceKind};
 use lody_ports::{
@@ -27,21 +27,25 @@ pub(crate) type McpOpLockMap =
 
 const MAX_OUTPUT_PREVIEW_BYTES: usize = 48 * 1024;
 
-fn ok_json(payload: Value) -> AppResponse {
+pub(super) fn ok_json(payload: Value) -> AppResponse {
     AppResponse::McpOrchestration(McpOrchestrationOutcome::Json { payload })
 }
 
-fn err_resp(code: &str, message: impl Into<String>, retryable: bool) -> AppResponse {
+pub(super) fn err_resp(code: &str, message: impl Into<String>, retryable: bool) -> AppResponse {
     AppResponse::McpOrchestration(McpOrchestrationOutcome::Error {
         error: McpStructuredError::new(code, message, retryable),
     })
 }
 
-fn err_struct(code: &str, message: impl Into<String>, retryable: bool) -> McpStructuredError {
+pub(super) fn err_struct(
+    code: &str,
+    message: impl Into<String>,
+    retryable: bool,
+) -> McpStructuredError {
     McpStructuredError::new(code, message, retryable)
 }
 
-fn map_port_err(err: PortError) -> McpStructuredError {
+pub(super) fn map_port_err(err: PortError) -> McpStructuredError {
     let code = match err.kind() {
         PortErrorKind::Forbidden | PortErrorKind::Unauthorized => "SESSION_PERMISSION_DENIED",
         PortErrorKind::NotFound => "SESSION_NOT_FOUND",
@@ -449,7 +453,7 @@ fn read_turn_chain_depth(entries: &[Value], active_turn_id: Option<&str>) -> u32
         .unwrap_or(0)
 }
 
-fn has_collaboration_stopped(
+pub(super) fn has_collaboration_stopped(
     session_id: &str,
     metas: &BTreeMap<String, NormalizedSessionMeta>,
     raw_fields_cache: &BTreeMap<String, serde_json::Map<String, Value>>,
@@ -685,7 +689,7 @@ pub(crate) fn build_turn_settlement_hook(
 }
 
 impl DaemonRuntime {
-    async fn acquire_mcp_op_lock(
+    pub(super) async fn acquire_mcp_op_lock(
         &self,
         requester_session_id: &str,
         operation_id: &str,
@@ -875,12 +879,40 @@ impl DaemonRuntime {
         }
     }
 
-    async fn resolve_invoking_state(
+    pub(super) async fn resolve_invoking_state(
         &self,
         caller: &VerifiedPrincipal,
         workspace_id: &WorkspaceId,
         invoking_session_id: &SessionId,
         require_active: bool,
+    ) -> Result<
+        (
+            UserId,
+            Arc<dyn DataPlaneSyncPort>,
+            BTreeMap<String, NormalizedSessionMeta>,
+            BTreeMap<String, serde_json::Map<String, Value>>,
+            Option<String>,
+            u32,
+        ),
+        McpStructuredError,
+    > {
+        self.resolve_invoking_state_with_collab_check(
+            caller,
+            workspace_id,
+            invoking_session_id,
+            require_active,
+            true,
+        )
+        .await
+    }
+
+    pub(super) async fn resolve_invoking_state_with_collab_check(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        invoking_session_id: &SessionId,
+        require_active: bool,
+        enforce_collab_stopped: bool,
     ) -> Result<
         (
             UserId,
@@ -950,7 +982,9 @@ impl DaemonRuntime {
             }
         }
 
-        if has_collaboration_stopped(&invoking_session_id.0, &metas, &raw_fields) {
+        if enforce_collab_stopped
+            && has_collaboration_stopped(&invoking_session_id.0, &metas, &raw_fields)
+        {
             return Err(err_struct(
                 "COLLABORATION_STOPPED",
                 "Delegated orchestration has been stopped for this conversation tree",
@@ -2708,5 +2742,82 @@ impl DaemonRuntime {
             obj.insert("nextCursor".to_string(), json!(c));
         }
         Ok(ok_json(Value::Object(obj)))
+    }
+
+    pub(crate) async fn mcp_operation_cancel(
+        &self,
+        caller: &VerifiedPrincipal,
+        req: McpOperationCancelRequest,
+    ) -> PortResult<AppResponse> {
+        let (_uid, _data_plane, _metas, _raw, _active_tid, _depth) = match self
+            .resolve_invoking_state_with_collab_check(
+                caller,
+                &req.workspace_id,
+                &req.invoking_session_id,
+                false,
+                false,
+            )
+            .await
+        {
+            Ok(state) => state,
+            Err(err) => {
+                return Ok(AppResponse::McpOrchestration(
+                    McpOrchestrationOutcome::Error { error: err },
+                ));
+            }
+        };
+
+        let op_id = req.operation_id.trim();
+        if op_id.is_empty() {
+            return Ok(err_resp("INVALID_INPUT", "operationId is required", false));
+        }
+        let now_ms = self.deps.clock.now_epoch_ms().as_i64();
+        let Some(before) = self
+            .deps
+            .inbox
+            .get_operation_for_requester(&req.invoking_session_id.0, op_id)?
+        else {
+            return Ok(err_resp(
+                "OPERATION_NOT_FOUND",
+                format!("Operation '{op_id}' not found"),
+                false,
+            ));
+        };
+        let Some((updated, did_cancel)) = self.deps.inbox.cancel_operation_for_requester(
+            &req.invoking_session_id.0,
+            op_id,
+            now_ms,
+        )?
+        else {
+            return Ok(err_resp(
+                "OPERATION_NOT_FOUND",
+                format!("Operation '{op_id}' not found"),
+                false,
+            ));
+        };
+
+        if did_cancel && before.state == OperationState::Active {
+            for item in &before.items {
+                if item.status == OperationItemStatus::Accepted
+                    && item.input_durable
+                    && let (Some(target_sid), Some(user_turn_id)) =
+                        (&item.target_session_id, &item.user_turn_id)
+                {
+                    let target_turn = format!("assistant:{user_turn_id}");
+                    self.execute_cancel_session_core(
+                        &req.workspace_id,
+                        &SessionId(target_sid.clone()),
+                        Some(&target_turn),
+                        None,
+                        None,
+                        false,
+                    )
+                    .await
+                    .log_debug_if_err("mcp_orchestration.cancel_operation_target");
+                }
+            }
+        }
+
+        Ok(ok_json(updated.to_snapshot_json()))
     }
 }

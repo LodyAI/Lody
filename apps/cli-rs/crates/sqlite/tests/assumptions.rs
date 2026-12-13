@@ -2620,3 +2620,139 @@ fn has_pending_supervisor_work_detects_active_work_without_creating_missing_db_a
             .unwrap()
     );
 }
+
+#[test]
+fn cancel_operation_for_requester_cancels_active_records_receipt_and_is_idempotent() {
+    use lody_ports::{
+        AcceptOperationOutcome, AcceptOperationRequest, OperationItemRecord, OperationItemStatus,
+        OperationKind, OperationState,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let layout = SqliteDataLayout::with_machine_id(dir.path(), "mach_cancel_op");
+    let store = SqliteStore::open(layout.clone()).unwrap();
+    let ws = WorkspaceId("ws_cancel".to_string());
+    let req_sid = SessionId("00000000-0000-4000-8000-000000000201".to_string());
+    let other_sid = SessionId("00000000-0000-4000-8000-000000000202".to_string());
+    let uid = UserId("u_cancel".to_string());
+
+    let missing = store
+        .cancel_operation_for_requester(&req_sid.0, "op_missing", 2_000)
+        .unwrap();
+    assert!(missing.is_none());
+
+    let outcome = store
+        .accept_or_match_operation(&AcceptOperationRequest {
+            workspace_id: ws.clone(),
+            owner_machine_id: "mach_cancel_op".to_string(),
+            requester_session_id: req_sid.clone(),
+            requester_user_id: uid.clone(),
+            operation_id: "op_cancel_non_standalone".to_string(),
+            kind: OperationKind::SessionCreate,
+            fingerprint: "fp_1".to_string(),
+            canonical_command_json: "{}".to_string(),
+            frozen_config_json: "{}".to_string(),
+            initiator_chain_depth: 0,
+            created_at_ms: 1_000,
+            deadline_at_ms: 61_000,
+            initial_items: vec![OperationItemRecord {
+                index: 0,
+                key: "k0".to_string(),
+                status: OperationItemStatus::Accepted,
+                target_session_id: Some("child_1".to_string()),
+                user_turn_id: Some("turn_src".to_string()),
+                assistant_turn_id: None,
+                output_text: None,
+                error: None,
+                standalone: false,
+                input_durable: true,
+            }],
+        })
+        .unwrap();
+    assert!(matches!(outcome, AcceptOperationOutcome::Created(_)));
+
+    // Requester ownership boundary: another session cannot cancel it.
+    assert!(
+        store
+            .cancel_operation_for_requester(&other_sid.0, "op_cancel_non_standalone", 2_000)
+            .unwrap()
+            .is_none()
+    );
+
+    let (cancelled, did_cancel) = store
+        .cancel_operation_for_requester(&req_sid.0, "op_cancel_non_standalone", 2_500)
+        .unwrap()
+        .expect("owned operation exists");
+    assert!(did_cancel);
+    assert_eq!(cancelled.state, OperationState::Finished);
+    assert!(cancelled.finished_at.is_some());
+    let completion: serde_json::Value =
+        serde_json::from_str(cancelled.completion_json.as_deref().expect("completion")).unwrap();
+    assert_eq!(completion["type"], "cancelled");
+    assert_eq!(completion["partial"]["items"][0]["status"], "accepted");
+    assert_eq!(
+        completion["partial"]["items"][0]["target"]["sessionId"],
+        "child_1"
+    );
+
+    let (second, did_cancel_second) = store
+        .cancel_operation_for_requester(&req_sid.0, "op_cancel_non_standalone", 3_000)
+        .unwrap()
+        .expect("already finished operation");
+    assert!(!did_cancel_second);
+    assert_eq!(second.state, OperationState::Finished);
+
+    let conn = Connection::open(layout.operations_db()).unwrap();
+    let inbox_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM inbox_results WHERE session_id = ?1 AND operation_id = ?2",
+            rusqlite::params![&req_sid.0, "op_cancel_non_standalone"],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(inbox_count, 1);
+
+    // Standalone operation cancels cleanly without creating an inbox_results receipt.
+    store
+        .accept_or_match_operation(&AcceptOperationRequest {
+            workspace_id: ws,
+            owner_machine_id: "mach_cancel_op".to_string(),
+            requester_session_id: req_sid.clone(),
+            requester_user_id: uid,
+            operation_id: "op_cancel_standalone".to_string(),
+            kind: OperationKind::SessionChat,
+            fingerprint: "fp_2".to_string(),
+            canonical_command_json: "{}".to_string(),
+            frozen_config_json: "{}".to_string(),
+            initiator_chain_depth: 0,
+            created_at_ms: 4_000,
+            deadline_at_ms: 64_000,
+            initial_items: vec![OperationItemRecord {
+                index: 0,
+                key: "k0".to_string(),
+                status: OperationItemStatus::Accepted,
+                target_session_id: Some("child_2".to_string()),
+                user_turn_id: None,
+                assistant_turn_id: None,
+                output_text: None,
+                error: None,
+                standalone: true,
+                input_durable: false,
+            }],
+        })
+        .unwrap();
+    let (standalone_done, standalone_did_cancel) = store
+        .cancel_operation_for_requester(&req_sid.0, "op_cancel_standalone", 4_500)
+        .unwrap()
+        .expect("standalone exists");
+    assert!(standalone_did_cancel);
+    assert_eq!(standalone_done.state, OperationState::Finished);
+    let standalone_inbox_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM inbox_results WHERE session_id = ?1 AND operation_id = ?2",
+            rusqlite::params![&req_sid.0, "op_cancel_standalone"],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(standalone_inbox_count, 0);
+}

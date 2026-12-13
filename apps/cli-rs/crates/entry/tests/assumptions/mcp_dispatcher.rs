@@ -950,3 +950,373 @@ async fn mcp_dispatcher_routes_lody_catalog_and_enforces_contracts() {
     let cap_env = parse_envelope(&cap_resp);
     assert_eq!(cap_env["error"]["retryable"], true);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_dispatcher_advertises_18_tools_and_routes_d20_extra_tools() {
+    use lody_app::{
+        AppCommand, AppQuery, AppResponse, ApplicationService, McpAgentRoleProposalCommand,
+        McpOrchestrationOutcome, McpSessionManageAction, PortError, PortErrorKind, PortResult,
+        SessionId, VerifiedPrincipal, WorkspaceId,
+    };
+    use lody_entry::{McpDispatcher, McpRequestContext};
+    use std::sync::{Arc, Mutex};
+
+    struct ExtraToolsStub {
+        calls: Mutex<Vec<String>>,
+    }
+
+    impl ApplicationService for ExtraToolsStub {
+        fn execute(&self, _caller: &VerifiedPrincipal, cmd: AppCommand) -> PortResult<AppResponse> {
+            match cmd {
+                AppCommand::McpOperationCancel { req } => {
+                    let label = format!("operation_cancel:{}", req.operation_id);
+                    self.calls.lock().unwrap().push(label.clone());
+                    Ok(AppResponse::McpOrchestration(
+                        McpOrchestrationOutcome::Json {
+                            payload: json!({ "ok": true, "routed": label }),
+                        },
+                    ))
+                }
+                AppCommand::McpConfigureServer { req } => {
+                    let label = format!("mcp_configure:{}", req.name);
+                    self.calls.lock().unwrap().push(label.clone());
+                    Ok(AppResponse::McpOrchestration(
+                        McpOrchestrationOutcome::Json {
+                            payload: json!({ "ok": true, "routed": label }),
+                        },
+                    ))
+                }
+                AppCommand::McpAgentRolePropose { req } => {
+                    let action_str = match req.command {
+                        McpAgentRoleProposalCommand::Create { .. } => "create",
+                        McpAgentRoleProposalCommand::Update { .. } => "update",
+                    };
+                    let label = format!("agent_role:{action_str}");
+                    self.calls.lock().unwrap().push(label.clone());
+                    Ok(AppResponse::McpOrchestration(
+                        McpOrchestrationOutcome::Json {
+                            payload: json!({ "ok": true, "routed": label }),
+                        },
+                    ))
+                }
+                AppCommand::McpSessionManage { req } => {
+                    let action_str = match req.action {
+                        McpSessionManageAction::RenameSingle { .. }
+                        | McpSessionManageAction::RenameMany { .. } => "rename",
+                        McpSessionManageAction::ArchiveSingle { .. }
+                        | McpSessionManageAction::ArchiveMany { .. } => "archive",
+                        McpSessionManageAction::SetParent { .. } => "set_parent",
+                        McpSessionManageAction::SettleSingle { .. }
+                        | McpSessionManageAction::SettleMany { .. } => "settle",
+                        McpSessionManageAction::Share { .. } => "share",
+                        McpSessionManageAction::PrLink { .. } => "pr_link",
+                        McpSessionManageAction::PrUnlink { .. } => "pr_unlink",
+                        McpSessionManageAction::PrList => "pr_list",
+                    };
+                    let label = format!("session_manage:{action_str}");
+                    self.calls.lock().unwrap().push(label.clone());
+                    Ok(AppResponse::McpOrchestration(
+                        McpOrchestrationOutcome::Json {
+                            payload: json!({ "ok": true, "routed": label }),
+                        },
+                    ))
+                }
+                _ => Err(PortError::new(PortErrorKind::Unavailable, "stub")),
+            }
+        }
+
+        fn query(&self, _caller: &VerifiedPrincipal, query: AppQuery) -> PortResult<AppResponse> {
+            match query {
+                AppQuery::McpSessionCreateOptions { req } => {
+                    let label = format!("create_options:{:?}", req.machine_id);
+                    self.calls.lock().unwrap().push(label.clone());
+                    Ok(AppResponse::McpOrchestration(
+                        McpOrchestrationOutcome::Json {
+                            payload: json!({ "ok": true, "routed": label }),
+                        },
+                    ))
+                }
+                _ => Err(PortError::new(PortErrorKind::Unavailable, "stub")),
+            }
+        }
+    }
+
+    let parse_text_env = |resp: &Value| -> Value {
+        let text = resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("mcp text content");
+        serde_json::from_str(text).expect("valid envelope json")
+    };
+
+    let stub = Arc::new(ExtraToolsStub {
+        calls: Mutex::new(Vec::new()),
+    });
+    let dispatcher = McpDispatcher::new(Arc::clone(&stub) as Arc<dyn ApplicationService>, "0.1.0");
+    let ctx = McpRequestContext {
+        session_id: SessionId("sess_cur".to_string()),
+        workspace_id: WorkspaceId("ws_1".to_string()),
+        machine_id: "m_1".to_string(),
+        workdir: "/tmp".to_string(),
+    };
+
+    // 1. Inventory & readOnlyHint contract.
+    let list_resp = dispatcher
+        .dispatch_jsonrpc(
+            &ctx,
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }),
+        )
+        .await
+        .expect("tools/list");
+    let tools = list_resp["result"]["tools"]
+        .as_array()
+        .expect("tools array");
+    let mut names: Vec<&str> = tools
+        .iter()
+        .map(|t| t["name"].as_str().expect("tool name"))
+        .collect();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        vec![
+            "lody_agent_role",
+            "lody_automation",
+            "lody_catalog",
+            "lody_help",
+            "lody_mcp_configure",
+            "lody_operation",
+            "lody_operation_cancel",
+            "lody_report_preview_candidate",
+            "lody_schedule",
+            "lody_session_cancel",
+            "lody_session_chat",
+            "lody_session_create",
+            "lody_session_create_options",
+            "lody_session_history",
+            "lody_session_list",
+            "lody_session_manage",
+            "lody_session_queue",
+            "lody_session_status_many",
+        ]
+    );
+    for unimplemented in [
+        "lody_feedback",
+        "lody_simulator_preview",
+        "lody_today",
+        "lody_today_edit",
+        "lody_upload",
+    ] {
+        assert!(
+            !names.contains(&unimplemented),
+            "unimplemented tool {unimplemented} must not be exposed"
+        );
+    }
+    let manage_tool = tools
+        .iter()
+        .find(|t| t["name"] == "lody_session_manage")
+        .expect("lody_session_manage advertised");
+    let expected_manage_actions = json!([
+        "rename",
+        "archive",
+        "set_parent",
+        "settle",
+        "pr_link",
+        "pr_unlink",
+        "pr_list"
+    ]);
+    assert_eq!(
+        manage_tool["inputSchema"]["properties"]["action"]["enum"],
+        expected_manage_actions
+    );
+    assert!(
+        !manage_tool["description"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("share"),
+        "lody_session_manage description must not advertise share"
+    );
+    assert!(
+        !manage_tool["inputSchema"]["properties"]["action"]["description"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("share"),
+        "lody_session_manage action description must not advertise share"
+    );
+    let help_resp = dispatcher
+        .dispatch_jsonrpc(
+            &ctx,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": { "name": "lody_help", "arguments": { "command": "lody_session_manage" } }
+            }),
+        )
+        .await
+        .expect("lody_help lody_session_manage");
+    assert_eq!(help_resp["result"]["isError"], false);
+    let help_env = parse_text_env(&help_resp);
+    assert_eq!(
+        help_env["tool"]["inputSchema"]["properties"]["action"]["enum"],
+        expected_manage_actions
+    );
+    assert!(
+        !help_env["tool"]["description"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("share"),
+        "lody_help description must not advertise share"
+    );
+    let mut readonly_names: Vec<&str> = tools
+        .iter()
+        .filter(|t| t["annotations"]["readOnlyHint"] == true)
+        .map(|t| t["name"].as_str().expect("tool name"))
+        .collect();
+    readonly_names.sort_unstable();
+    assert_eq!(
+        readonly_names,
+        vec![
+            "lody_catalog",
+            "lody_help",
+            "lody_operation",
+            "lody_session_history",
+            "lody_session_list",
+            "lody_session_status_many",
+        ]
+    );
+
+    // 2. Client/parser validation rejects bad arguments before ApplicationService.
+    let invalid_cases = [
+        ("lody_operation_cancel", json!({})),
+        ("lody_operation_cancel", json!({ "operationId": "   " })),
+        ("lody_session_create_options", json!({ "extra": 1 })),
+        (
+            "lody_mcp_configure",
+            json!({
+                "name": "bad",
+                "connection": {
+                    "transport": "stdio",
+                    "command": "node",
+                    "env": { "SECRET": "plaintext-must-fail" }
+                }
+            }),
+        ),
+        (
+            "lody_agent_role",
+            json!({ "action": "delete", "arguments": { "roleId": "r_1" } }),
+        ),
+        (
+            "lody_session_manage",
+            json!({ "action": "rename", "arguments": { "sessionId": "s_1", "title": "t", "items": [] } }),
+        ),
+        (
+            "lody_session_manage",
+            json!({ "action": "share", "arguments": {} }),
+        ),
+        (
+            "lody_session_manage",
+            json!({ "action": "share", "arguments": { "requestId": "req_s1", "purpose": "review" } }),
+        ),
+        (
+            "lody_session_manage",
+            json!({ "action": "bogus", "arguments": {} }),
+        ),
+    ];
+    for (idx, (tool, bad_args)) in invalid_cases.into_iter().enumerate() {
+        let resp = dispatcher
+            .dispatch_jsonrpc(
+                &ctx,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 100 + idx,
+                    "method": "tools/call",
+                    "params": { "name": tool, "arguments": bad_args }
+                }),
+            )
+            .await
+            .expect("invalid call");
+        assert_eq!(
+            resp["result"]["isError"], true,
+            "case {idx} ({tool}): {resp}"
+        );
+        let env = parse_text_env(&resp);
+        assert_eq!(env["error"]["code"], "INVALID_INPUT");
+        if tool == "lody_session_manage" {
+            let msg = env["error"]["message"].as_str().unwrap_or_default();
+            if let Some((_, supported)) = msg.split_once("actions:") {
+                assert!(
+                    !supported.contains("share"),
+                    "lody_session_manage help must not list share: {msg}"
+                );
+            }
+        }
+    }
+    assert!(
+        stub.calls.lock().unwrap().is_empty(),
+        "invalid inputs must not reach ApplicationService"
+    );
+
+    // 3. Valid calls dispatch cleanly to ApplicationService.
+    let valid_cases = [
+        (
+            "lody_operation_cancel",
+            json!({ "operationId": "op_cancel_1" }),
+            "operation_cancel:op_cancel_1",
+        ),
+        (
+            "lody_session_create_options",
+            json!({ "machineId": "m_target" }),
+            "create_options:Some(\"m_target\")",
+        ),
+        (
+            "lody_mcp_configure",
+            json!({
+                "name": "Linear",
+                "description": "Issue sync",
+                "connection": {
+                    "transport": "http",
+                    "url": "https://mcp.example.com/sse",
+                    "bearerToken": "${LINEAR_API_KEY}"
+                }
+            }),
+            "mcp_configure:Linear",
+        ),
+        (
+            "lody_agent_role",
+            json!({
+                "action": "create",
+                "arguments": {
+                    "requestId": "req_role_1",
+                    "name": "Reviewer",
+                    "machineId": "m_1",
+                    "agentConfigId": "cfg_1",
+                    "promptPrefix": "Review PR diffs carefully."
+                }
+            }),
+            "agent_role:create",
+        ),
+        (
+            "lody_session_manage",
+            json!({ "action": "pr_list", "arguments": {} }),
+            "session_manage:pr_list",
+        ),
+    ];
+    for (idx, (tool, args, expected)) in valid_cases.into_iter().enumerate() {
+        let resp = dispatcher
+            .dispatch_jsonrpc(
+                &ctx,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 200 + idx,
+                    "method": "tools/call",
+                    "params": { "name": tool, "arguments": args }
+                }),
+            )
+            .await
+            .expect("valid call");
+        assert_eq!(
+            resp["result"]["isError"], false,
+            "case {idx} ({tool}): {resp}"
+        );
+        assert_eq!(parse_text_env(&resp)["routed"], expected);
+    }
+}

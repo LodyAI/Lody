@@ -1929,6 +1929,21 @@ impl InboxStorePort for SqliteStore {
         )
     }
 
+    fn cancel_operation_for_requester(
+        &self,
+        requester_session_id: &str,
+        operation_id: &str,
+        now_ms: i64,
+    ) -> PortResult<Option<(lody_ports::StoredOperationRecord, bool)>> {
+        let mut conn = self.conn.lock();
+        operations::cancel_operation_for_requester(
+            &mut conn,
+            requester_session_id,
+            operation_id,
+            now_ms,
+        )
+    }
+
     fn expire_overdue_operations(&self, now_ms: i64) -> PortResult<usize> {
         let mut conn = self.conn.lock();
         operations::expire_overdue_operations(&mut conn, now_ms)
