@@ -358,29 +358,6 @@ fn runner_has_session(
         .is_some_and(|m| !m.is_deleted && m.machine_id == runner.deps.machine_id.0)
 }
 
-fn runner_session_workdir(
-    runner: &crate::loro_session_runner::LoroSessionRunner,
-    workspace_id: &WorkspaceId,
-    session_id: &str,
-) -> Option<String> {
-    if let Some(slot) = runner
-        .slots
-        .lock()
-        .get(&(workspace_id.0.clone(), session_id.to_string()))
-        .cloned()
-        && let Some(dir) = &slot.lock().resolved_workdir
-    {
-        return Some(dir.to_string_lossy().into_owned());
-    }
-    runner
-        .data_plane
-        .read_session_meta_entry(workspace_id, session_id)
-        .ok()
-        .flatten()
-        .filter(|m| !m.is_deleted && m.machine_id == runner.deps.machine_id.0)
-        .and_then(|m| m.local_project_path)
-}
-
 pub(crate) fn resolve_session_exists_in_workspace(
     runtime: &DaemonRuntime,
     workspace_id: &WorkspaceId,
@@ -404,26 +381,6 @@ pub(crate) fn resolve_session_exists_in_workspace(
         return Ok(true);
     }
     Ok(runtime.session_handle(workspace_id, session_id).is_some())
-}
-
-pub(crate) fn resolve_session_workdir(
-    runtime: &DaemonRuntime,
-    workspace_id: &WorkspaceId,
-    session_id: &SessionId,
-) -> PortResult<Option<String>> {
-    if workspace_id.0.trim().is_empty() || workspace_id.0 == "*" || session_id.0.trim().is_empty() {
-        return Ok(None);
-    }
-    if let Some(runner) = &runtime.loro_runner
-        && let Some(dir) = runner_session_workdir(runner, workspace_id, &session_id.0)
-    {
-        return Ok(Some(dir));
-    }
-    if let Some(handle) = runtime.session_handle(workspace_id, session_id) {
-        let dir = block_on_runtime(runtime, async move { handle.inspect_workdir().await })?;
-        return Ok(dir.map(|p| p.to_string_lossy().into_owned()));
-    }
-    Ok(None)
 }
 
 pub(crate) fn revoke_preview_candidate_in_workspace(

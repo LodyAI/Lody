@@ -661,15 +661,6 @@ pub enum AppQuery {
     ListTerminals {
         session_id: SessionId,
     },
-    ListOperations {
-        workspace_id: WorkspaceId,
-        parent_session_id: Option<SessionId>,
-        limit: usize,
-    },
-    GetOperation {
-        workspace_id: WorkspaceId,
-        operation_id: String,
-    },
     ListSessionQueue {
         workspace_id: WorkspaceId,
         session_id: SessionId,
@@ -716,8 +707,6 @@ impl AppQuery {
             | Self::AutomationList { workspace_id, .. }
             | Self::AutomationShow { workspace_id, .. }
             | Self::AutomationActivities { workspace_id, .. }
-            | Self::ListOperations { workspace_id, .. }
-            | Self::GetOperation { workspace_id, .. }
             | Self::ListSessionQueue { workspace_id, .. }
             | Self::ListPreviewCandidates { workspace_id } => Some(workspace_id),
             Self::DaemonStatus
@@ -876,12 +865,6 @@ pub enum AppResponse {
     TerminalOpened(TerminalOpenOutcome),
     TerminalAttached(TerminalAttachReplay),
     TerminalAck,
-    OperationsListed {
-        operations: Vec<DelegatedResultRecord>,
-    },
-    OperationRead {
-        operation: Option<DelegatedResultRecord>,
-    },
     SessionQueueListed {
         session_id: SessionId,
         items: Vec<PendingInboxInputSummary>,
@@ -1402,14 +1385,6 @@ pub trait ApplicationService: Send + Sync {
         _session_id: &SessionId,
     ) -> PortResult<bool> {
         Ok(false)
-    }
-    fn session_workdir(
-        &self,
-        _caller: &VerifiedPrincipal,
-        _workspace_id: &WorkspaceId,
-        _session_id: &SessionId,
-    ) -> PortResult<Option<String>> {
-        Ok(None)
     }
     fn revoke_preview_candidate(
         &self,

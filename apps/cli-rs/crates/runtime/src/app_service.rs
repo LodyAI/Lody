@@ -1,6 +1,6 @@
 use crate::invocation_context::{
     resolve_active_invocation_context, resolve_session_exists_in_workspace,
-    resolve_session_workdir, revoke_preview_candidate_in_workspace,
+    revoke_preview_candidate_in_workspace,
 };
 use crate::{
     DaemonRuntime, acp_helpers, code_collab_rpc, machine_agent_config, startup_supervisors,
@@ -290,15 +290,6 @@ impl ApplicationService for DaemonRuntime {
         session_id: &SessionId,
     ) -> PortResult<bool> {
         resolve_session_exists_in_workspace(self, workspace_id, session_id)
-    }
-
-    fn session_workdir(
-        &self,
-        _caller: &VerifiedPrincipal,
-        workspace_id: &WorkspaceId,
-        session_id: &SessionId,
-    ) -> PortResult<Option<String>> {
-        resolve_session_workdir(self, workspace_id, session_id)
     }
 
     fn revoke_preview_candidate(

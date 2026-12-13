@@ -3,8 +3,8 @@ use serde_json::{Value, json};
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mcp_dispatcher_supports_targeted_help_preview_candidate_queue_and_operations() {
     use lody_app::{
-        AppCommand, AppQuery, AppResponse, ApplicationService, DelegatedResultRecord,
-        InboxCategory, PendingInboxInputSummary, PortError, PortErrorKind, PortResult,
+        AppCommand, AppQuery, AppResponse, ApplicationService, InboxCategory,
+        McpOrchestrationOutcome, PendingInboxInputSummary, PortError, PortErrorKind, PortResult,
         PreviewCandidateRecord, SessionId, TurnId, UserId, VerifiedPrincipal, WorkspaceId,
     };
     use lody_entry::{McpDispatcher, McpRequestContext};
@@ -52,37 +52,11 @@ async fn mcp_dispatcher_supports_targeted_help_preview_candidate_queue_and_opera
                         }],
                     })
                 }
-                AppQuery::ListOperations { workspace_id, .. } => {
-                    Ok(AppResponse::OperationsListed {
-                        operations: vec![DelegatedResultRecord {
-                            workspace_id,
-                            operation_id: "op_9".to_string(),
-                            parent_session_id: SessionId("sess_p".to_string()),
-                            user_id: UserId("u_1".to_string()),
-                            child_session_id: SessionId("sess_c".to_string()),
-                            source_turn_id: None,
-                            chain_depth: 1,
-                            succeeded: true,
-                            summary_preview: "ok".to_string(),
-                        }],
-                    })
-                }
-                AppQuery::GetOperation {
-                    workspace_id,
-                    operation_id,
-                } => Ok(AppResponse::OperationRead {
-                    operation: Some(DelegatedResultRecord {
-                        workspace_id,
-                        operation_id,
-                        parent_session_id: SessionId("sess_p".to_string()),
-                        user_id: UserId("u_1".to_string()),
-                        child_session_id: SessionId("sess_c".to_string()),
-                        source_turn_id: None,
-                        chain_depth: 1,
-                        succeeded: true,
-                        summary_preview: "ok".to_string(),
-                    }),
-                }),
+                AppQuery::McpOperationGet { req } => Ok(AppResponse::McpOrchestration(
+                    McpOrchestrationOutcome::Json {
+                        payload: json!({ "ok": true, "operation": { "operationId": req.operation_id } }),
+                    },
+                )),
                 _ => Err(PortError::new(PortErrorKind::Unavailable, "stub")),
             }
         }
@@ -174,7 +148,7 @@ async fn mcp_dispatcher_supports_targeted_help_preview_candidate_queue_and_opera
         .unwrap();
     let op_text = op_resp["result"]["content"][0]["text"].as_str().unwrap();
     let op_payload: Value = serde_json::from_str(op_text).unwrap();
-    assert_eq!(op_payload["operation"]["operation_id"], "op_9");
+    assert_eq!(op_payload["operation"]["operationId"], "op_9");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1011,7 +985,6 @@ async fn mcp_dispatcher_advertises_18_tools_and_routes_d20_extra_tools() {
                         McpSessionManageAction::SetParent { .. } => "set_parent",
                         McpSessionManageAction::SettleSingle { .. }
                         | McpSessionManageAction::SettleMany { .. } => "settle",
-                        McpSessionManageAction::Share { .. } => "share",
                         McpSessionManageAction::PrLink { .. } => "pr_link",
                         McpSessionManageAction::PrUnlink { .. } => "pr_unlink",
                         McpSessionManageAction::PrList => "pr_list",

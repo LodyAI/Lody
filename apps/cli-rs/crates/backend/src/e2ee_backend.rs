@@ -2,7 +2,7 @@
 //! `packages/cloud-api/src/e2ee-{workspaces,account-pairing,epoch-staging,device}.ts`.
 
 use crate::cloud_link::SecretString;
-use crate::convex_client::{build_async_http_client, build_async_http_client_with_redirect};
+use crate::convex_client::build_async_http_client;
 use crate::parse_retry_after_ms;
 use async_trait::async_trait;
 use lody_core::ServerProfile;
@@ -36,7 +36,6 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 use zeroize::Zeroize as _;
 
@@ -117,7 +116,6 @@ pub struct ConvexE2eeBackend {
     workspace_id: String,
     convex_base_url: String,
     http: reqwest::Client,
-    no_redirect_http: reqwest::Client,
     auth_token: RwLock<Option<SecretString>>,
     cli_token: RwLock<Option<SecretString>>,
     workspace_credentials: RwLock<BTreeMap<String, SecretString>>,
@@ -128,9 +126,6 @@ pub struct ConvexE2eeBackend {
     history_cursors: Mutex<BTreeMap<u64, CachedHistoryCursor>>,
     pairing_evidence: Mutex<BTreeMap<[u8; 32], CachedDeviceEvidence>>,
     staged_groups: Mutex<BTreeMap<String, CachedStagedGroup>>,
-    inline_machine_complete_supported: AtomicBool,
-    #[cfg(test)]
-    loopback_transport_urls: RwLock<Option<(String, String)>>,
 }
 
 impl std::fmt::Debug for ConvexE2eeBackend {
@@ -171,11 +166,6 @@ impl ConvexE2eeBackend {
             .trim_end_matches('/')
             .to_string();
         let http = build_async_http_client(&config.profile.network, Some(E2EE_REQUEST_TIMEOUT))?;
-        let no_redirect_http = build_async_http_client_with_redirect(
-            &config.profile.network,
-            Some(E2EE_REQUEST_TIMEOUT),
-            false,
-        )?;
         let mut workspace_credentials = BTreeMap::new();
         if let Some(cred) = sanitize_secret(config.device_credential) {
             workspace_credentials.insert(workspace_id.clone(), cred);
@@ -185,7 +175,6 @@ impl ConvexE2eeBackend {
             workspace_id,
             convex_base_url,
             http,
-            no_redirect_http,
             auth_token: RwLock::new(sanitize_secret(config.auth_token)),
             cli_token: RwLock::new(sanitize_secret(config.cli_token)),
             workspace_credentials: RwLock::new(workspace_credentials),
@@ -196,9 +185,6 @@ impl ConvexE2eeBackend {
             history_cursors: Mutex::new(BTreeMap::new()),
             pairing_evidence: Mutex::new(BTreeMap::new()),
             staged_groups: Mutex::new(BTreeMap::new()),
-            inline_machine_complete_supported: AtomicBool::new(true),
-            #[cfg(test)]
-            loopback_transport_urls: RwLock::new(None),
         })
     }
 
@@ -352,39 +338,6 @@ impl ConvexE2eeBackend {
         self.cli_token.read().clone()
     }
 
-    pub(crate) fn profile(&self) -> &ServerProfile {
-        &self.profile
-    }
-
-    pub(crate) fn clock(&self) -> &dyn ClockPort {
-        self.clock.as_ref()
-    }
-
-    pub(crate) fn no_redirect_http(&self) -> &reqwest::Client {
-        &self.no_redirect_http
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_loopback_transport_urls(
-        &self,
-        control_url: impl Into<String>,
-        ingress_url: impl Into<String>,
-    ) {
-        *self.loopback_transport_urls.write() = Some((control_url.into(), ingress_url.into()));
-    }
-
-    #[cfg(test)]
-    pub(crate) fn loopback_ingress_url(&self) -> Option<String> {
-        self.loopback_transport_urls
-            .read()
-            .as_ref()
-            .map(|(_, ingress)| ingress.clone())
-    }
-
-    pub(crate) fn inline_machine_complete_flag(&self) -> &AtomicBool {
-        &self.inline_machine_complete_supported
-    }
-
     pub(crate) fn redact_known_secrets(&self, mut text: String, extra: &[SecretString]) -> String {
         fn replace_and_zeroize(buf: &mut String, secret: &str) {
             if !secret.is_empty() && buf.contains(secret) {
@@ -412,15 +365,6 @@ impl ConvexE2eeBackend {
             replace_and_zeroize(&mut text, cli_tok.expose_secret());
         }
         text
-    }
-
-    pub(crate) fn ensure_auth_token(&self) -> Result<(), BackendError> {
-        if self.auth_token.read().is_none() {
-            return Err(BackendError::Unauthorized(
-                "missing backend auth token".into(),
-            ));
-        }
-        Ok(())
     }
 
     pub(crate) fn require_auth_token(&self) -> Result<SecretString, BackendError> {
@@ -575,16 +519,7 @@ impl ConvexE2eeBackend {
         bearer: Option<SecretString>,
         redacted_secrets: &[SecretString],
     ) -> Result<Value, BackendError> {
-        #[cfg(test)]
-        let transport_base = self
-            .loopback_transport_urls
-            .read()
-            .as_ref()
-            .map(|(control, _)| control.clone())
-            .unwrap_or_else(|| self.convex_base_url.clone());
-        #[cfg(not(test))]
-        let transport_base = self.convex_base_url.clone();
-        let url = format!("{transport_base}/api/{kind}");
+        let url = format!("{}/api/{kind}", self.convex_base_url);
         let mut req = self.http.post(&url).json(&json!({
             "path": path,
             "args": args,
@@ -599,31 +534,9 @@ impl ConvexE2eeBackend {
             .map_err(|e| BackendError::Network(format!("convex {kind} {path}: {e}")))?;
         let status = resp.status();
         let retry_after_ms = parse_retry_after_ms(resp.headers());
-        let mut body = resp.text().await.unwrap_or_default();
-        if let Some(ref tok) = bearer {
-            body = body.replace(tok.expose_secret(), "[redacted]");
-        }
-        for secret in redacted_secrets {
-            if !secret.is_empty() {
-                body = body.replace(secret.expose_secret(), "[redacted]");
-            }
-        }
-        {
-            let static_creds: Vec<SecretString> = self
-                .workspace_credentials
-                .read()
-                .values()
-                .cloned()
-                .collect();
-            for cred in &static_creds {
-                if !cred.is_empty() {
-                    body = body.replace(cred.expose_secret(), "[redacted]");
-                }
-            }
-        }
-        if let Some(cli_tok) = self.cli_token() {
-            body = body.replace(cli_tok.expose_secret(), "[redacted]");
-        }
+        let mut extra: Vec<SecretString> = redacted_secrets.to_vec();
+        extra.extend(bearer);
+        let body = self.redact_known_secrets(resp.text().await.unwrap_or_default(), &extra);
 
         if status.as_u16() == 560 {
             let env: ConvexRpcEnvelope = serde_json::from_str(&body)

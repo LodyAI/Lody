@@ -113,9 +113,7 @@ mod moved_tests {
                 _caller: &VerifiedPrincipal,
                 _query: AppQuery,
             ) -> PortResult<AppResponse> {
-                Ok(AppResponse::OperationsListed {
-                    operations: Vec::new(),
-                })
+                Ok(AppResponse::TerminalAck)
             }
 
             fn clock(&self) -> Arc<dyn ClockPort> {
@@ -826,9 +824,7 @@ mod moved_tests {
                 _caller: &VerifiedPrincipal,
                 _query: AppQuery,
             ) -> PortResult<AppResponse> {
-                Ok(AppResponse::OperationsListed {
-                    operations: Vec::new(),
-                })
+                Ok(AppResponse::TerminalAck)
             }
 
             fn clock(&self) -> Arc<dyn ClockPort> {

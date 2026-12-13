@@ -1390,7 +1390,6 @@ impl LoroEngineHub {
             },
             ordered_rooms: planned_rooms,
             withheld_meta_ids,
-            has_unsupported_roost_writes: false,
         })
     }
 

@@ -12,13 +12,10 @@ use lody_entry::{
 };
 use lody_env::{HostEnv, McpStdioEnv};
 use lody_ports::{
-    BackendPort, ClockPort, DataPlaneSyncPort, IdGeneratorPort, MachineId, MachineIdentityPort,
-    PortErrorKind, PortResult, RemoteSyncBridge, SessionId, StorageLeaseMode, WorkspaceId,
+    BackendPort, ClockPort, DataPlaneSyncPort, IdGeneratorPort, MachineIdentityPort, PortErrorKind,
+    PortResult, RemoteSyncBridge, SessionId, StorageLeaseMode, WorkspaceId,
 };
-use lody_runtime::{
-    DaemonRuntime, E2eeRemoteRpcGateway, E2eeWorkspaceTrustPort, LedgerE2eeWorkspaceTrust,
-    SystemClock, SystemIdGenerator,
-};
+use lody_runtime::{DaemonRuntime, SystemClock, SystemIdGenerator};
 use lody_sqlite::{LocalMachineIdentityStore, MachineIdentityConfig};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -165,20 +162,6 @@ fn build_identity_store(
     )
 }
 
-fn build_production_e2ee_trust(
-    machine_id: MachineId,
-    gateway: &Arc<E2eeRemoteRpcGateway>,
-) -> Arc<LedgerE2eeWorkspaceTrust> {
-    let weak_gateway = Arc::downgrade(gateway);
-    Arc::new(
-        LedgerE2eeWorkspaceTrust::new(machine_id).with_cache_invalidation(Arc::new(move || {
-            if let Some(gw) = weak_gateway.upgrade() {
-                gw.invalidate_machine_sharing_cache();
-            }
-        })),
-    )
-}
-
 fn compose_runtime(
     host_env: &HostEnv,
     effective_data_dir: PathBuf,
@@ -187,11 +170,7 @@ fn compose_runtime(
     lease_mode: StorageLeaseMode,
     clock: Arc<dyn ClockPort>,
     ids: Arc<dyn IdGeneratorPort>,
-) -> PortResult<(
-    DaemonRuntime,
-    Arc<dyn DataPlaneSyncPort>,
-    Arc<LedgerE2eeWorkspaceTrust>,
-)> {
+) -> PortResult<(DaemonRuntime, Arc<dyn DataPlaneSyncPort>)> {
     let mut cfg = DaemonHostConfig::new(effective_data_dir, clock, ids);
     cfg.has_isolated_backend_profile = has_isolated_backend_profile;
     cfg.host_env = Some(host_env.clone());
@@ -207,16 +186,8 @@ fn compose_runtime(
         e2ee_trust: None,
         e2ee_remote_control_enabled: false,
     )?;
-    let (machine_id, runtime, _service, engine_hub) = host.into_parts();
-    let trust = build_production_e2ee_trust(MachineId(machine_id), runtime.e2ee_gateway());
-    runtime
-        .e2ee_gateway()
-        .set_trust_port(Arc::clone(&trust) as Arc<dyn E2eeWorkspaceTrustPort>);
-    Ok((
-        (*runtime).clone(),
-        engine_hub as Arc<dyn DataPlaneSyncPort>,
-        trust,
-    ))
+    let (_machine_id, runtime, _service, engine_hub) = host.into_parts();
+    Ok(((*runtime).clone(), engine_hub as Arc<dyn DataPlaneSyncPort>))
 }
 
 fn main() -> ExitCode {
@@ -506,7 +477,7 @@ fn main() -> ExitCode {
                 }
             };
             let exit_res = tokio_rt.block_on(async {
-                let (runtime, data_plane, _e2ee_trust) = match compose_runtime(
+                let (runtime, data_plane) = match compose_runtime(
                     &host_env,
                     effective_data_dir.clone(),
                     has_isolated_backend_profile,
@@ -515,7 +486,7 @@ fn main() -> ExitCode {
                     Arc::clone(&clock),
                     Arc::clone(&ids),
                 ) {
-                    Ok((rt, dp, trust)) => (Arc::new(rt), dp, trust),
+                    Ok((rt, dp)) => (Arc::new(rt), dp),
                     Err(err) => return Err(err.to_string()),
                 };
                 let home_dir = host_env
@@ -635,7 +606,7 @@ fn main() -> ExitCode {
                 Arc::clone(&clock),
                 Arc::clone(&ids),
             ) {
-                Ok((rt, _, _)) => rt,
+                Ok((rt, _)) => rt,
                 Err(err) if err.kind == PortErrorKind::Conflict => {
                     if let Some(live_result) =
                         try_execute_via_live_daemon(&effective_data_dir, &action)
@@ -681,7 +652,7 @@ mod tests {
     use lody_runtime::SystemClock;
 
     #[tokio::test]
-    async fn compose_runtime_wires_fail_closed_ledger_trust_with_remote_control_disabled() {
+    async fn compose_runtime_keeps_e2ee_remote_control_fail_closed() {
         let tmp = tempfile::tempdir().expect("create tempdir");
         let data_dir = tmp.path().join("data");
         let locks_dir = tmp.path().join("locks");
@@ -700,7 +671,7 @@ mod tests {
         let clock: Arc<dyn ClockPort> = Arc::new(VirtualClock::new(1_760_000_000_000));
         let ids: Arc<dyn IdGeneratorPort> = Arc::new(SequentialIdGenerator::default());
 
-        let (runtime, _dp, trust) = compose_runtime(
+        let (runtime, _dp) = compose_runtime(
             &host_env,
             data_dir.clone(),
             false,
@@ -719,13 +690,12 @@ mod tests {
         let local_machine = build_identity_store(&host_env, &data_dir, false, clock)
             .get_or_create_machine_id()
             .expect("resolve composed machine id");
-        assert_eq!(trust.local_machine_id(), &local_machine);
         let ws = WorkspaceId("ws-untrusted-smoke".to_string());
 
         let err_mismatch = runtime
             .execute_remote_e2ee_rpc_async(RemoteE2eeRpcEnvelope {
                 workspace_id: ws.clone(),
-                machine_id: MachineId("wrong-machine-id".to_string()),
+                machine_id: lody_ports::MachineId("wrong-machine-id".to_string()),
                 request_id: "req-wrong-machine".to_string(),
                 method: "machine/ping".to_string(),
                 params: serde_json::json!({}),
@@ -749,18 +719,6 @@ mod tests {
             .await
             .expect_err("unconfigured workspace must fail closed");
         assert_eq!(err_untrusted.kind(), PortErrorKind::Forbidden);
-
-        assert!(
-            trust
-                .workspace_trust(&ws)
-                .expect("query unverified workspace trust")
-                .is_none()
-        );
-        assert!(
-            !trust
-                .verify_ledger_position(&ws, 0, &[0u8; 32])
-                .expect("unverified ledger position must return false")
-        );
     }
 
     fn make_host_env(
@@ -854,7 +812,7 @@ mod tests {
             "connecting cloud backend must preserve default dir machine identity"
         );
 
-        let (runtime, _, _) = compose_runtime(
+        let (runtime, _) = compose_runtime(
             &cloud_env,
             resolved.effective_data_dir,
             resolved.has_isolated_backend_profile,
@@ -1027,7 +985,7 @@ mod tests {
         assert_eq!(bridge.convex_base_url(), "https://api.lody.ai/api");
         assert_eq!(bridge.auth_base_url(), "https://lody.ai");
 
-        let (runtime, _, _) = compose_runtime(
+        let (runtime, _) = compose_runtime(
             &cloud_env,
             resolved.effective_data_dir,
             resolved.has_isolated_backend_profile,

@@ -1,9 +1,9 @@
 use super::*;
 use lody_app::{
     AppCommand, AppQuery, AppResponse, ApplicationService as _, McpOrchestrationOutcome,
-    McpSessionManageAction, McpSessionManageRequest, McpStructuredError,
-    parse_lody_agent_role_call, parse_lody_mcp_configure_call, parse_lody_operation_cancel_call,
-    parse_lody_session_create_options_call, parse_lody_session_manage_call,
+    McpStructuredError, parse_lody_agent_role_call, parse_lody_mcp_configure_call,
+    parse_lody_operation_cancel_call, parse_lody_session_create_options_call,
+    parse_lody_session_manage_call,
 };
 use lody_engine::{LoroEngineHub, RepoEngineClient};
 use lody_ports::{
@@ -821,7 +821,7 @@ fn mcp_session_manage_and_operation_cancel_contracts() {
     );
     assert_eq!(listed_after["items"], json!([]));
 
-    // 6. share is not advertised in MCP parser and direct runtime execution stays UNAVAILABLE.
+    // 6. share is not advertised by the MCP parser.
     for bad_share in [
         json!({ "action": "share", "arguments": {} }),
         json!({ "action": "share", "arguments": { "requestId": "req-share-1", "purpose": "review" } }),
@@ -837,21 +837,6 @@ fn mcp_session_manage_and_operation_cancel_contracts() {
             assert!(!supported.contains("share"));
         }
     }
-    let share_req = McpSessionManageRequest {
-        workspace_id: ws.clone(),
-        invoking_session_id: SessionId("sess-root".to_string()),
-        action: McpSessionManageAction::Share {
-            request_id: "req-share-1".to_string(),
-            purpose: "handoff".to_string(),
-            session_ids: Vec::new(),
-        },
-    };
-    let share_err = unwrap_orch_err(
-        runtime
-            .execute(&caller, AppCommand::McpSessionManage { req: share_req })
-            .expect("share"),
-    );
-    assert_eq!(share_err.code, "UNAVAILABLE");
 
     let wrong_caller = extra_agent_caller(&ws, "sess-root", mid, "user-wrong");
     let mismatch_req = parse_lody_session_manage_call(

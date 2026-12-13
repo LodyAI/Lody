@@ -691,11 +691,6 @@ pub enum McpSessionManageAction {
         url: String,
     },
     PrList,
-    Share {
-        request_id: String,
-        purpose: String,
-        session_ids: Vec<String>,
-    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
