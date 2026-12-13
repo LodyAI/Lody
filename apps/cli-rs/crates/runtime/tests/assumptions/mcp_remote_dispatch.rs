@@ -5,14 +5,15 @@ use lody_app::{
 };
 use lody_engine::{LoroEngineHub, RepoEngineClient};
 use lody_ports::{
-    AcceptOperationOutcome, AcceptOperationRequest, AuthMethodDescriptor, BackendNetworkPolicy,
-    BackendPort, BackendProfile, CapabilitySet, ControlPlanePort, DataPlanePushSink, DataPlaneRoom,
-    DataPlaneSyncPort, LocalMachineRegistration, LocalProjectId, LocalProjectRecord,
-    MachineAccessCheck, MachineAccessDecision, MachineId, OperationItemError, OperationItemStatus,
-    OperationState, PortError, PortErrorKind, PortResult, ProfileId, ProjectStorePort,
-    RemoteMachinePresence, RemoteSyncHandle, RoomObserverGeneration, SequentialIdGenerator,
-    StorageLeaseMode, StoredOperationRecord, StreamsSyncToken, UserId, VirtualClock,
-    WellKnownDiscoveryDocument, WorkspaceId, build_operation_completion_value, format_iso_millis,
+    AcceptOperationOutcome, AcceptOperationRequest, AcpInboundEvent, AuthMethodDescriptor,
+    BackendNetworkPolicy, BackendPort, BackendProfile, CapabilitySet, ControlPlanePort,
+    DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort, LocalMachineRegistration, LocalProjectId,
+    LocalProjectRecord, MachineAccessCheck, MachineAccessDecision, MachineId, OperationItemError,
+    OperationItemStatus, OperationState, PortError, PortErrorKind, PortResult, ProfileId,
+    ProjectStorePort, RemoteMachinePresence, RemoteSyncHandle, RoomObserverGeneration,
+    SequentialIdGenerator, StorageLeaseMode, StoredOperationRecord, StreamsSyncToken, UserId,
+    VirtualClock, WellKnownDiscoveryDocument, WorkspaceId, build_operation_completion_value,
+    format_iso_millis,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -33,8 +34,44 @@ impl ArtifactRegistryPort for StubRemoteArtifacts {
     }
 }
 
+struct SeedParentAcpSession {
+    sink: Arc<dyn AcpEventSink>,
+    prompt_signal: tokio::sync::watch::Sender<u64>,
+}
+
+impl AcpSessionPort for SeedParentAcpSession {
+    fn acp_session_id(&self) -> &str {
+        "acp-seed-parent"
+    }
+
+    fn send_prompt(&self, _prompt_text: &str) -> PortResult<()> {
+        self.prompt_signal.send_modify(|n| *n += 1);
+        Ok(())
+    }
+
+    fn steer(&self, _prompt_text: &str) -> PortResult<SteerVerdict> {
+        Ok(SteerVerdict::Applied)
+    }
+
+    fn reply_permission(&self, _decision: &PermissionDecision) -> PortResult<()> {
+        Ok(())
+    }
+
+    fn cancel_turn(&self) -> PortResult<()> {
+        self.sink.on_acp_event(AcpInboundEvent::PromptFinished {
+            stop_reason: "cancelled".to_string(),
+        });
+        Ok(())
+    }
+
+    fn terminate(&self) -> PortResult<()> {
+        Ok(())
+    }
+}
+
 struct CountingRemoteAcpLauncher {
     launches: Arc<AtomicUsize>,
+    seed_prompt_signal: tokio::sync::watch::Sender<u64>,
 }
 
 impl AcpLauncherPort for CountingRemoteAcpLauncher {
@@ -44,9 +81,15 @@ impl AcpLauncherPort for CountingRemoteAcpLauncher {
 
     fn launch_session(
         &self,
-        _spec: &AcpSpawnSpec,
-        _sink: Arc<dyn AcpEventSink>,
+        spec: &AcpSpawnSpec,
+        sink: Arc<dyn AcpEventSink>,
     ) -> PortResult<Box<dyn AcpSessionPort>> {
+        if spec.adapter_id == "seed-parent" {
+            return Ok(Box::new(SeedParentAcpSession {
+                sink,
+                prompt_signal: self.seed_prompt_signal.clone(),
+            }));
+        }
         self.launches.fetch_add(1, Ordering::SeqCst);
         Err(PortError::new(
             PortErrorKind::Unavailable,
@@ -749,13 +792,13 @@ impl RemoteSyncHandle for BridgedRemoteSyncHandle {
     }
 }
 
-fn build_remote_runtime_with_backend(
+fn build_remote_runtime_with_signal(
     caller_hub: &Arc<LoroEngineHub>,
     inbox: &Arc<InMemoryOperationInbox>,
     launches: &Arc<AtomicUsize>,
     backend: Option<Arc<dyn BackendPort>>,
     clock: Arc<VirtualClock>,
-) -> DaemonRuntime {
+) -> (DaemonRuntime, tokio::sync::watch::Sender<u64>) {
     let caller_mid = MachineId("machine-caller".to_string());
     let engine = Arc::new(RepoEngineClient::new(Arc::clone(caller_hub)));
     let caller_projects = Arc::new(CallerLocalProjects(vec![LocalProjectRecord {
@@ -764,8 +807,9 @@ fn build_remote_runtime_with_backend(
         root_path: PathBuf::from("/tmp/caller-only"),
         git_summary: None,
     }]));
+    let (seed_prompt_signal, _) = tokio::sync::watch::channel(0u64);
 
-    DaemonRuntime::with_settling_timeout(
+    let runtime = DaemonRuntime::with_settling_timeout(
         DaemonDependencies {
             machine_id: caller_mid.clone(),
             identity: Arc::new(StaticMachineIdentity(caller_mid)),
@@ -789,6 +833,7 @@ fn build_remote_runtime_with_backend(
             artifacts: Arc::new(StubRemoteArtifacts(ManagedArtifactSource::Disabled)),
             acp: Arc::new(CountingRemoteAcpLauncher {
                 launches: Arc::clone(launches),
+                seed_prompt_signal: seed_prompt_signal.clone(),
             }),
             pty: Arc::new(lody_ports::UnavailablePtyPort),
             worktree: Arc::new(RecordingWorktree::default()),
@@ -798,7 +843,64 @@ fn build_remote_runtime_with_backend(
         },
         Duration::from_millis(80),
     )
-    .with_data_plane(Arc::clone(caller_hub) as Arc<dyn DataPlaneSyncPort>)
+    .with_data_plane(Arc::clone(caller_hub) as Arc<dyn DataPlaneSyncPort>);
+    (runtime, seed_prompt_signal)
+}
+
+fn build_remote_runtime_with_backend(
+    caller_hub: &Arc<LoroEngineHub>,
+    inbox: &Arc<InMemoryOperationInbox>,
+    launches: &Arc<AtomicUsize>,
+    backend: Option<Arc<dyn BackendPort>>,
+    clock: Arc<VirtualClock>,
+) -> DaemonRuntime {
+    build_remote_runtime_with_signal(caller_hub, inbox, launches, backend, clock).0
+}
+
+async fn activate_seed_parent_session(
+    runtime: &DaemonRuntime,
+    prompt_signal: &tokio::sync::watch::Sender<u64>,
+    ws: &WorkspaceId,
+    user_id: &str,
+    turn_id: &str,
+) {
+    let mut rx = prompt_signal.subscribe();
+    let target = *rx.borrow() + 1;
+    let host_caller = VerifiedPrincipal::LocalHost {
+        caller_pid: None,
+        account_id: Some(UserId(user_id.to_string())),
+    };
+    runtime
+        .execute_async(
+            &host_caller,
+            AppCommand::CreateSession {
+                workspace_id: ws.clone(),
+                session_id: SessionId("seed-sess-1".to_string()),
+                turn_id: TurnId(turn_id.to_string()),
+                local_project_id: None,
+                base_branch: None,
+                use_worktree: false,
+                adapter_id: "seed-parent".to_string(),
+                custom_acp: None,
+                mcp_server_ids: Vec::new(),
+                prompt: "Seed parent session turn".to_string(),
+            },
+        )
+        .await
+        .expect("activate seed parent session");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while *rx.borrow() < target {
+            if rx.changed().await.is_err() {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("seed parent session prompt started");
+    let handle = runtime
+        .session_handle(ws, &SessionId("seed-sess-1".to_string()))
+        .expect("seed session handle");
+    wait_for_running_or_idle(&handle, true).await;
 }
 
 fn build_remote_runtime_with_clock(
@@ -828,7 +930,7 @@ fn build_remote_runtime_from_stores(
     )
 }
 
-fn setup_remote_env_with_backend(
+async fn setup_remote_env_with_backend(
     backend: Option<Arc<dyn BackendPort>>,
     encrypted: bool,
 ) -> (
@@ -855,7 +957,7 @@ fn setup_remote_env_with_backend(
     let inbox = Arc::new(InMemoryOperationInbox::default());
     let launches = Arc::new(AtomicUsize::new(0));
     let clock = Arc::new(VirtualClock::new(1_770_000_000_000));
-    let runtime = build_remote_runtime_with_backend(
+    let (runtime, seed_prompt_signal) = build_remote_runtime_with_signal(
         &caller_hub,
         &inbox,
         &launches,
@@ -942,6 +1044,7 @@ fn setup_remote_env_with_backend(
         .refresh_workspace_meta(&ws.0)
         .expect("sync meta");
     remote_handle.set_presence(&remote_mid.0, RemoteMachinePresence::Online);
+    activate_seed_parent_session(&runtime, &seed_prompt_signal, &ws, "user-1", "seed-turn-1").await;
 
     (
         runtime,
@@ -954,7 +1057,7 @@ fn setup_remote_env_with_backend(
     )
 }
 
-fn setup_remote_env_with_clock(
+async fn setup_remote_env_with_clock(
     cp: RemoteTestControlPlane,
     with_backend: bool,
     encrypted: bool,
@@ -969,7 +1072,7 @@ fn setup_remote_env_with_clock(
 ) {
     let backend =
         with_backend.then(|| Arc::new(RemoteTestBackend::new(cp)) as Arc<dyn BackendPort>);
-    setup_remote_env_with_backend(backend, encrypted)
+    setup_remote_env_with_backend(backend, encrypted).await
 }
 
 fn complete_remote_assistant_turn(
@@ -1017,7 +1120,7 @@ fn complete_remote_assistant_turn(
     .expect("finish assistant turn");
 }
 
-fn setup_remote_env(
+async fn setup_remote_env(
     cp: RemoteTestControlPlane,
     with_backend: bool,
     encrypted: bool,
@@ -1030,7 +1133,7 @@ fn setup_remote_env(
     Arc<AtomicUsize>,
 ) {
     let (runtime, caller_hub, remote_hub, remote_handle, inbox, launches, _clock) =
-        setup_remote_env_with_clock(cp, with_backend, encrypted);
+        setup_remote_env_with_clock(cp, with_backend, encrypted).await;
     (
         runtime,
         caller_hub,
@@ -1136,7 +1239,7 @@ async fn remote_create_chat_settle_idempotency_and_single_executor() {
         fail_kind: None,
     };
     let (runtime, caller_hub, remote_hub, remote_handle, inbox, launches) =
-        setup_remote_env(cp, true, false);
+        setup_remote_env(cp, true, false).await;
     let ws = WorkspaceId("ws-remote-1".to_string());
     let principal = caller_principal("user-1");
 
@@ -1367,7 +1470,7 @@ async fn remote_dispatch_enforces_official_permissions_presence_ownership_and_re
             denied_projects: BTreeSet::new(),
             fail_kind: None,
         };
-        let (runtime, _, _, remote_handle, inbox, _) = setup_remote_env(cp, true, false);
+        let (runtime, _, _, remote_handle, inbox, _) = setup_remote_env(cp, true, false).await;
         remote_handle.set_presence("machine-remote", RemoteMachinePresence::Offline);
         let (code, retryable) = extract_err_code(
             runtime
@@ -1392,7 +1495,7 @@ async fn remote_dispatch_enforces_official_permissions_presence_ownership_and_re
             denied_projects: BTreeSet::new(),
             fail_kind: None,
         };
-        let (runtime, _, _, remote_handle, _, _) = setup_remote_env(cp, true, false);
+        let (runtime, _, _, remote_handle, _, _) = setup_remote_env(cp, true, false).await;
         remote_handle.set_presence("machine-remote", RemoteMachinePresence::Unknown);
         let ok = extract_json_payload(
             runtime
@@ -1415,7 +1518,7 @@ async fn remote_dispatch_enforces_official_permissions_presence_ownership_and_re
             denied_projects: BTreeSet::new(),
             fail_kind: None,
         };
-        let (runtime, _, _, _, _, _) = setup_remote_env(cp, true, false);
+        let (runtime, _, _, _, _, _) = setup_remote_env(cp, true, false).await;
         let (code, _) = extract_err_code(
             runtime
                 .execute(
@@ -1444,7 +1547,7 @@ async fn remote_dispatch_enforces_official_permissions_presence_ownership_and_re
             )]),
             fail_kind: None,
         };
-        let (runtime, _, _, _, _, _) = setup_remote_env(cp, true, false);
+        let (runtime, _, _, _, _, _) = setup_remote_env(cp, true, false).await;
         let (code, retryable) = extract_err_code(
             runtime
                 .execute(
@@ -1469,7 +1572,7 @@ async fn remote_dispatch_enforces_official_permissions_presence_ownership_and_re
             denied_projects: BTreeSet::new(),
             fail_kind: Some(PortErrorKind::Unavailable),
         };
-        let (runtime, _, _, _, _, _) = setup_remote_env(cp, true, false);
+        let (runtime, _, _, _, _, _) = setup_remote_env(cp, true, false).await;
         let (code, retryable) = extract_err_code(
             runtime
                 .execute(
@@ -1496,7 +1599,7 @@ async fn remote_dispatch_enforces_official_permissions_presence_ownership_and_re
             denied_projects: BTreeSet::new(),
             fail_kind: None,
         };
-        let (runtime, _, _, _, _, _) = setup_remote_env(cp, true, false);
+        let (runtime, _, _, _, _, _) = setup_remote_env(cp, true, false).await;
         let (code, _) = extract_err_code(
             runtime
                 .execute(
@@ -1518,7 +1621,7 @@ async fn remote_dispatch_enforces_official_permissions_presence_ownership_and_re
             denied_projects: BTreeSet::new(),
             fail_kind: None,
         };
-        let (runtime, _, _, _, _, _) = setup_remote_env(cp, true, true);
+        let (runtime, _, _, _, _, _) = setup_remote_env(cp, true, true).await;
         let (code, _) = extract_err_code(
             runtime
                 .execute(
@@ -1538,7 +1641,7 @@ async fn remote_dispatch_enforces_official_permissions_presence_ownership_and_re
             denied_projects: BTreeSet::new(),
             fail_kind: None,
         };
-        let (runtime, _, _, _, _, _) = setup_remote_env(cp, false, false);
+        let (runtime, _, _, _, _, _) = setup_remote_env(cp, false, false).await;
         let (code, _) = extract_err_code(
             runtime
                 .execute(
@@ -1560,7 +1663,7 @@ async fn remote_dispatch_enforces_official_permissions_presence_ownership_and_re
             denied_projects: BTreeSet::new(),
             fail_kind: None,
         };
-        let (runtime, caller_hub, _, _, _, _) = setup_remote_env(cp, true, false);
+        let (runtime, caller_hub, _, _, _, _) = setup_remote_env(cp, true, false).await;
         let (code, _) = extract_err_code(
             runtime
                 .execute(
@@ -1629,7 +1732,7 @@ async fn remote_dispatch_recovers_failed_push_on_retry_and_startup_with_revalida
             fail_kind: None,
         };
         let (runtime, caller_hub, remote_hub, remote_handle, inbox, launches) =
-            setup_remote_env(cp, true, false);
+            setup_remote_env(cp, true, false).await;
         remote_handle.set_fail_doc_push_once();
 
         let first = extract_json_payload(
@@ -1717,7 +1820,7 @@ async fn remote_dispatch_recovers_failed_push_on_retry_and_startup_with_revalida
             fail_kind: None,
         };
         let (runtime1, caller_hub2, remote_hub2, remote_handle1, inbox2, launches2) =
-            setup_remote_env(cp, true, false);
+            setup_remote_env(cp, true, false).await;
         remote_handle1.set_fail_doc_push_once();
 
         let first = extract_json_payload(
@@ -1799,8 +1902,13 @@ async fn remote_dispatch_recovers_failed_push_on_retry_and_startup_with_revalida
             denied_projects: BTreeSet::new(),
             fail_kind: None,
         };
-        let runtime_chat =
-            build_remote_runtime_from_stores(&caller_hub, &inbox, &launches, Some(cp));
+        let (runtime_chat, seed_chat_signal) = build_remote_runtime_with_signal(
+            &caller_hub,
+            &inbox,
+            &launches,
+            Some(Arc::new(RemoteTestBackend::new(cp)) as Arc<dyn BackendPort>),
+            Arc::new(VirtualClock::new(1_770_000_000_000)),
+        );
         let handle_chat = Arc::new(BridgedRemoteSyncHandle::new(
             Arc::clone(&caller_hub),
             Arc::clone(&remote_hub),
@@ -1809,6 +1917,14 @@ async fn remote_dispatch_recovers_failed_push_on_retry_and_startup_with_revalida
         runtime_chat
             .set_data_plane_push_sink(Arc::clone(&handle_chat) as Arc<dyn DataPlanePushSink>);
         runtime_chat.set_remote_sync_handle(Arc::clone(&handle_chat) as Arc<dyn RemoteSyncHandle>);
+        activate_seed_parent_session(
+            &runtime_chat,
+            &seed_chat_signal,
+            &ws,
+            "user-1",
+            "seed-turn-chat",
+        )
+        .await;
 
         // Mark turn 1 completed so chat sees idle target.
         complete_remote_assistant_turn(
@@ -1947,7 +2063,7 @@ async fn remote_dispatch_recovers_failed_push_on_retry_and_startup_with_revalida
             fail_kind: None,
         };
         let (runtime_a, caller_hub_r, remote_hub_r, handle_a, inbox_r, launches_r) =
-            setup_remote_env(cp, true, false);
+            setup_remote_env(cp, true, false).await;
         handle_a.set_fail_doc_push_once();
 
         let first = extract_json_payload(
@@ -2016,7 +2132,7 @@ async fn remote_dispatch_recovers_failed_push_on_retry_and_startup_with_revalida
             fail_kind: None,
         };
         let (runtime_c, _, remote_hub_c, handle_c, _, launches_c) =
-            setup_remote_env(cp, true, false);
+            setup_remote_env(cp, true, false).await;
         handle_c.set_fail_doc_push_once();
 
         let first = extract_json_payload(
@@ -2122,7 +2238,7 @@ async fn remote_dispatch_recovers_on_operation_poll_reconnect_and_releases_obser
             fail_kind: None,
         };
         let (runtime, _, remote_hub, remote_handle, inbox, launches) =
-            setup_remote_env(cp, true, false);
+            setup_remote_env(cp, true, false).await;
         remote_handle.set_fail_doc_push_once();
 
         let created = extract_json_payload(
@@ -2265,7 +2381,7 @@ async fn remote_dispatch_recovers_on_operation_poll_reconnect_and_releases_obser
             fail_kind: None,
         };
         let (runtime, _, remote_hub, remote_handle, inbox, launches) =
-            setup_remote_env(cp, true, false);
+            setup_remote_env(cp, true, false).await;
         remote_handle.set_fail_doc_push_once();
 
         let created = extract_json_payload(
@@ -2367,7 +2483,7 @@ async fn remote_dispatch_recovers_after_60s_outage_and_expires_past_deadline() {
             fail_kind: None,
         };
         let (runtime, _, remote_hub, remote_handle, inbox, launches, clock) =
-            setup_remote_env_with_clock(cp, true, false);
+            setup_remote_env_with_clock(cp, true, false).await;
         *remote_handle
             .fail_doc_push_remaining
             .lock()
@@ -2436,7 +2552,7 @@ async fn remote_dispatch_recovers_after_60s_outage_and_expires_past_deadline() {
             fail_kind: None,
         };
         let (runtime, _, remote_hub, remote_handle, inbox, _, clock) =
-            setup_remote_env_with_clock(cp, true, false);
+            setup_remote_env_with_clock(cp, true, false).await;
         *remote_handle
             .fail_doc_push_remaining
             .lock()
@@ -2493,7 +2609,7 @@ async fn remote_dispatch_long_turn_over_120s_auto_settles_receipt_multi_op_and_s
         fail_kind: None,
     };
     let (runtime, _, remote_hub, remote_handle, inbox, launches, clock) =
-        setup_remote_env_with_clock(cp, true, false);
+        setup_remote_env_with_clock(cp, true, false).await;
 
     // 1. Dispatch turn 1 + queued turn 2 on SAME remote session -> holds 2 observer refs.
     let op1 = extract_json_payload(
@@ -2777,7 +2893,7 @@ impl BackendPort for DynamicRemoteBackend {
     }
 }
 
-fn setup_dynamic_remote_env(
+async fn setup_dynamic_remote_env(
     cp: RemoteTestControlPlane,
 ) -> (
     DaemonRuntime,
@@ -2792,7 +2908,7 @@ fn setup_dynamic_remote_env(
     let slot = DynamicControlPlaneSlot::new(cp);
     let backend: Arc<dyn BackendPort> = Arc::new(DynamicRemoteBackend::new(Arc::clone(&slot)));
     let (runtime, caller_hub, remote_hub, remote_handle, inbox, launches, clock) =
-        setup_remote_env_with_backend(Some(backend), false);
+        setup_remote_env_with_backend(Some(backend), false).await;
     (
         runtime,
         slot,
@@ -2813,7 +2929,8 @@ async fn remote_connection_rebuild_revalidates_and_resumes_observer_past_120s() 
             denied_machines: BTreeSet::new(),
             denied_projects: BTreeSet::new(),
             fail_kind: None,
-        });
+        })
+        .await;
     let ws = WorkspaceId("ws-remote-1".to_string());
     let principal = caller_principal("user-1");
 
@@ -2919,7 +3036,8 @@ async fn remote_connection_rebuild_refuses_resubscribe_when_revoked_or_cross_acc
             denied_machines: BTreeSet::new(),
             denied_projects: BTreeSet::new(),
             fail_kind: None,
-        });
+        })
+        .await;
     let ws = WorkspaceId("ws-remote-1".to_string());
     let principal = caller_principal("user-1");
 
@@ -3022,7 +3140,8 @@ async fn stale_handle_release_after_rebuild_never_drops_new_subscription() {
             denied_machines: BTreeSet::new(),
             denied_projects: BTreeSet::new(),
             fail_kind: None,
-        });
+        })
+        .await;
     let ws = WorkspaceId("ws-remote-1".to_string());
     let principal = caller_principal("user-1");
 
@@ -3031,7 +3150,7 @@ async fn stale_handle_release_after_rebuild_never_drops_new_subscription() {
         Some("machine-remote"),
         Some("remote-proj-1"),
     );
-    req1.deadline_seconds = Some(json!(5));
+    req1.deadline_seconds = Some(json!(60));
     let accepted = extract_json_payload(
         runtime
             .execute_async(&principal, AppCommand::McpSessionCreate { req: req1 })
@@ -3062,7 +3181,7 @@ async fn stale_handle_release_after_rebuild_never_drops_new_subscription() {
 
     // Advance past deadline and reconcile via official McpOperationGet so gen-1 hold expires & cleans up;
     // gen-2's active observer must remain untouched.
-    clock.advance_ms(10_000);
+    clock.advance_ms(65_000);
     let expired1 = extract_json_payload(
         runtime
             .query_async(
@@ -3095,7 +3214,7 @@ async fn stale_handle_release_after_rebuild_never_drops_new_subscription() {
         Some("machine-remote"),
         Some("remote-proj-1"),
     );
-    req2.deadline_seconds = Some(json!(5));
+    req2.deadline_seconds = Some(json!(60));
     let op2 = extract_json_payload(
         runtime
             .execute_async(&principal, AppCommand::McpSessionCreate { req: req2 })
@@ -3113,7 +3232,7 @@ async fn stale_handle_release_after_rebuild_never_drops_new_subscription() {
     sink2.retain_room_observer(&ws.0, room2.clone());
     runtime.set_data_plane_push_sink(Arc::clone(&sink2) as Arc<dyn DataPlanePushSink>);
 
-    clock.advance_ms(10_000);
+    clock.advance_ms(65_000);
     let expired2 = extract_json_payload(
         runtime
             .query_async(
