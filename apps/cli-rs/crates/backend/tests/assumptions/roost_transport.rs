@@ -48,6 +48,7 @@ impl DataPlanePushSink for NoopSink {
 }
 
 type TestIndexMap = Mutex<BTreeMap<(String, String, Vec<u8>), Vec<u8>>>;
+type WorkspaceTestIndexMap = Mutex<BTreeMap<(String, String, String, Vec<u8>), Vec<u8>>>;
 
 fn test_read_sync_index(
     map: &TestIndexMap,
@@ -179,7 +180,7 @@ async fn cloud_bridge_syncs_plaintext_roost_history_stream_with_catchup_dedup_41
     }
 
     struct RoostStubSyncPort {
-        indexes: Mutex<BTreeMap<(String, String, String, Vec<u8>), Vec<u8>>>,
+        indexes: WorkspaceTestIndexMap,
         local_outbound_frames: Mutex<Vec<Vec<u8>>>,
         imported_unique_frames: Mutex<BTreeSet<Vec<u8>>>,
         imported_frame_order: Mutex<Vec<Vec<u8>>>,
@@ -518,7 +519,8 @@ async fn cloud_bridge_syncs_plaintext_roost_history_stream_with_catchup_dedup_41
                     axum::http::HeaderValue::from_static("text/event-stream"),
                 );
                 if off == "00000000000000000003" && st.send_live_sse_item.load(Ordering::SeqCst) {
-                    let b64 = STANDARD.encode(encode_items(&[st.live_sse_item.clone()]));
+                    let b64 =
+                        STANDARD.encode(encode_items(std::slice::from_ref(&st.live_sse_item)));
                     return Ok((
                         h,
                         format!(
@@ -532,7 +534,8 @@ async fn cloud_bridge_syncs_plaintext_roost_history_stream_with_catchup_dedup_41
                         .wait_for(|allowed| *allowed)
                         .await
                         .is_ok();
-                    let b64 = STANDARD.encode(encode_items(&[st.reconnect_extra_item.clone()]));
+                    let b64 = STANDARD
+                        .encode(encode_items(std::slice::from_ref(&st.reconnect_extra_item)));
                     return Ok((
                         h,
                         format!(
@@ -1006,7 +1009,6 @@ async fn roost_transport_bounds_resident_sse_concurrent_joins_expires_idle_and_r
     };
     use lody_ports::BackendNetworkPolicy;
     use std::sync::atomic::AtomicUsize;
-    use tokio::sync::Notify;
     use tokio_util::sync::CancellationToken;
 
     struct BoundedServerState {
@@ -1016,12 +1018,11 @@ async fn roost_transport_bounds_resident_sse_concurrent_joins_expires_idle_and_r
         in_flight_joins: AtomicUsize,
         peak_in_flight_joins: AtomicUsize,
         joins_entered_tx: watch::Sender<u32>,
-        hold_joins: AtomicBool,
-        release_joins: Notify,
+        hold_joins_tx: watch::Sender<bool>,
     }
 
     struct BoundedSyncPort {
-        indexes: Mutex<BTreeMap<(String, String, Vec<u8>), Vec<u8>>>,
+        indexes: TestIndexMap,
         outbound: Mutex<BTreeMap<String, Vec<Vec<u8>>>>,
         imported: Mutex<BTreeMap<String, Vec<Vec<u8>>>>,
     }
@@ -1100,9 +1101,8 @@ async fn roost_transport_bounds_resident_sse_concurrent_joins_expires_idle_and_r
         st.peak_in_flight_joins.fetch_max(cur, Ordering::SeqCst);
         let next_n = st.joins_entered_tx.borrow().saturating_add(1);
         let _ok = st.joins_entered_tx.send(next_n).is_ok();
-        if st.hold_joins.load(Ordering::SeqCst) {
-            st.release_joins.notified().await;
-        }
+        let mut hold_rx = st.hold_joins_tx.subscribe();
+        let _ok = hold_rx.wait_for(|holding| !*holding).await.is_ok();
         let items = st
             .streams
             .lock()
@@ -1146,6 +1146,7 @@ async fn roost_transport_bounds_resident_sse_concurrent_joins_expires_idle_and_r
 
     let (post_tx, mut post_rx) = watch::channel(0u32);
     let (joins_entered_tx, mut joins_entered_rx) = watch::channel(0u32);
+    let (hold_joins_tx, _) = watch::channel(true);
     let mut initial_streams = BTreeMap::new();
     for idx in 0..6 {
         initial_streams.insert(
@@ -1160,8 +1161,7 @@ async fn roost_transport_bounds_resident_sse_concurrent_joins_expires_idle_and_r
         in_flight_joins: AtomicUsize::new(0),
         peak_in_flight_joins: AtomicUsize::new(0),
         joins_entered_tx,
-        hold_joins: AtomicBool::new(true),
-        release_joins: Notify::new(),
+        hold_joins_tx,
     });
     let app = Router::new()
         .route(
@@ -1245,7 +1245,7 @@ async fn roost_transport_bounds_resident_sse_concurrent_joins_expires_idle_and_r
         )]
     );
 
-    st.hold_joins.store(false, Ordering::SeqCst);
+    st.hold_joins_tx.send_replace(false);
     let rt = tokio::runtime::Handle::current();
 
     // 2. LRU resident SSE cap = 3 across N = 6 sessions.
@@ -1348,7 +1348,7 @@ async fn roost_transport_bounds_resident_sse_concurrent_joins_expires_idle_and_r
     );
     let joins_before = *joins_entered_rx.borrow();
     st.peak_in_flight_joins.store(0, Ordering::SeqCst);
-    st.hold_joins.store(true, Ordering::SeqCst);
+    st.hold_joins_tx.send_replace(true);
     for idx in 0..5 {
         assert!(coord_conc.request_session_sync(
             Arc::clone(&link),
@@ -1371,8 +1371,7 @@ async fn roost_transport_bounds_resident_sse_concurrent_joins_expires_idle_and_r
         joins_before + 2,
         "remaining joins must queue behind semaphore until a slot finishes"
     );
-    st.hold_joins.store(false, Ordering::SeqCst);
-    st.release_joins.notify_waiters();
+    st.hold_joins_tx.send_replace(false);
     wait_watch_at_least(&mut joins_entered_rx, joins_before + 5, 30).await;
     assert_eq!(st.peak_in_flight_joins.load(Ordering::SeqCst), 2);
 
@@ -1405,7 +1404,7 @@ async fn roost_transport_enforces_hard_cap_64_defers_without_busy_retry_and_prom
     }
 
     struct HardCapSyncPort {
-        indexes: Mutex<BTreeMap<(String, String, Vec<u8>), Vec<u8>>>,
+        indexes: TestIndexMap,
         imported: Mutex<BTreeMap<String, Vec<Vec<u8>>>>,
         imported_sessions_tx: watch::Sender<u32>,
     }
@@ -1725,7 +1724,7 @@ async fn roost_cloud_bridge_ignores_stale_message_queue_watermark_and_bounds_70_
     struct BridgeCapSyncPort {
         sessions: Mutex<Vec<LoroMetaSessionInfo>>,
         ready_mq_sessions: Mutex<BTreeSet<String>>,
-        indexes: Mutex<BTreeMap<(String, String, Vec<u8>), Vec<u8>>>,
+        indexes: TestIndexMap,
         imported: Mutex<BTreeMap<String, Vec<Vec<u8>>>>,
         scan_count_tx: watch::Sender<u32>,
         stale_mq_reads_tx: watch::Sender<u32>,
@@ -2294,7 +2293,7 @@ async fn roost_transport_repairs_catchup_and_sse_holes_with_bounded_retries_and_
     }
 
     struct HoleSyncPort {
-        indexes: Mutex<BTreeMap<(String, String, Vec<u8>), Vec<u8>>>,
+        indexes: TestIndexMap,
         imported: Mutex<BTreeMap<String, Vec<Vec<u8>>>>,
     }
 
@@ -2767,7 +2766,7 @@ async fn roost_transport_keeps_sse_alive_and_delivers_new_messages_after_hole_re
     use tokio_util::sync::CancellationToken;
 
     struct LiveSseSyncPort {
-        indexes: Mutex<BTreeMap<(String, String, Vec<u8>), Vec<u8>>>,
+        indexes: TestIndexMap,
         imported: Mutex<Vec<Vec<u8>>>,
         msg_imported_tx: watch::Sender<u32>,
         import_calls_tx: watch::Sender<u32>,
