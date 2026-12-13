@@ -583,6 +583,7 @@ async fn loro_runner_switches_same_provider_agent_configs_and_enforces_encryptio
     #[derive(Default)]
     struct SwitchAcpState {
         seq: AtomicUsize,
+        fail_next_launch: std::sync::atomic::AtomicBool,
         launches: Mutex<Vec<LaunchRecord>>,
         prompts: Mutex<Vec<(String, String)>>,
         terminated: Mutex<Vec<String>>,
@@ -644,6 +645,12 @@ async fn loro_runner_switches_same_provider_agent_configs_and_enforces_encryptio
             spec: &AcpSpawnSpec,
             sink: Arc<dyn AcpEventSink>,
         ) -> PortResult<Box<dyn AcpSessionPort>> {
+            if self.state.fail_next_launch.swap(false, Ordering::SeqCst) {
+                return Err(PortError::new(
+                    lody_ports::PortErrorKind::Unavailable,
+                    "injected target ACP launch failure",
+                ));
+            }
             let n = self.state.seq.fetch_add(1, Ordering::SeqCst) + 1;
             let acp_sid = format!("acp-live-{n}");
             self.state
@@ -1078,7 +1085,7 @@ async fn loro_runner_switches_same_provider_agent_configs_and_enforces_encryptio
         &[],
     );
     runtime.notify_data_plane_room_changed(&ws_plain, &DataPlaneRoom::Meta);
-    complete_prompt_n(&acp_state, 1, "reply 1").await;
+    complete_prompt_n(&acp_state, 1, "alpha-reply").await;
     wait_for_turn_settled(&hub, &push_sig, &ws_plain, sid_hot, "t_hot_1").await;
 
     {
@@ -1132,6 +1139,87 @@ async fn loro_runner_switches_same_provider_agent_configs_and_enforces_encryptio
         let terminated = acp_state.terminated.lock().expect("terminated");
         assert!(terminated.iter().any(|id| id == "acp-live-1"));
     }
+    {
+        let prompts = acp_state.prompts.lock().expect("prompts");
+        assert_eq!(prompts[1].0, "acp-live-2");
+        assert_eq!(
+            prompts[1].1.matches("turn 2 switch to B").count(),
+            1,
+            "current turn prompt must not be duplicated in handover history: {}",
+            prompts[1].1
+        );
+        let (history_part, current_part) = prompts[1]
+            .1
+            .split_once("=== Current Request ===")
+            .expect("handover separator");
+        assert!(
+            history_part.contains("=== Previous Conversation Context ===")
+                && history_part.contains("turn 1 on A")
+                && history_part.contains("alpha-reply")
+                && !history_part.contains("turn 2 switch to B"),
+            "handover history section must hold [user1, answer1] without current prompt, got: {history_part}"
+        );
+        assert_eq!(
+            current_part.trim(),
+            "turn 2 switch to B",
+            "current turn prompt must stay intact after handover context"
+        );
+    }
+    {
+        let entries = hub
+            .roost_read_raw_entries(&ws_plain, sid_hot)
+            .expect("read hot history");
+        let notices: Vec<&Value> = entries
+            .iter()
+            .filter(|e| {
+                e.get("role").and_then(Value::as_str) == Some("system")
+                    && e.get("items")
+                        .and_then(Value::as_array)
+                        .and_then(|items| items.first())
+                        .and_then(|item| item.get("name"))
+                        .and_then(Value::as_str)
+                        == Some("agent_switched")
+            })
+            .collect();
+        assert_eq!(
+            notices.len(),
+            1,
+            "hot switch A->B must write one agent_switched system notice, entries={entries:?}"
+        );
+        assert_eq!(
+            notices[0].get("id").and_then(Value::as_str),
+            Some("agent-switched:t_hot_2")
+        );
+        let notice_meta = &notices[0]["items"][0]["meta"];
+        assert_eq!(
+            notice_meta.get("fromAgentConfigId").and_then(Value::as_str),
+            Some("cfg-a")
+        );
+        assert_eq!(
+            notice_meta.get("fromAgentName").and_then(Value::as_str),
+            Some("Codex A")
+        );
+        assert_eq!(
+            notice_meta.get("toAgentConfigId").and_then(Value::as_str),
+            Some("cfg-b")
+        );
+        assert_eq!(
+            notice_meta.get("toCliType").and_then(Value::as_str),
+            Some("builtin")
+        );
+        assert_eq!(
+            notice_meta.get("toAgentType").and_then(Value::as_str),
+            Some("codex")
+        );
+        assert_eq!(
+            notice_meta.get("messagesIncluded").and_then(Value::as_u64),
+            Some(2)
+        );
+        assert_eq!(
+            notice_meta.get("messagesOmitted").and_then(Value::as_u64),
+            Some(0)
+        );
+    }
     let meta_after_switch = hub
         .read_session_meta_entry(&ws_plain, sid_hot)
         .expect("read meta")
@@ -1166,6 +1254,21 @@ async fn loro_runner_switches_same_provider_agent_configs_and_enforces_encryptio
     assert_eq!(
         acp_state.prompts.lock().expect("prompts")[2].0,
         "acp-live-2"
+    );
+    assert!(
+        !acp_state.prompts.lock().expect("prompts")[2]
+            .1
+            .contains("=== Previous Conversation Context ==="),
+        "turn 3 reusing cfg-b must not repeat handover replay"
+    );
+    assert_eq!(
+        hub.roost_read_raw_entries(&ws_plain, sid_hot)
+            .expect("read hot history after turn 3")
+            .iter()
+            .filter(|e| e.get("id").and_then(Value::as_str) == Some("agent-switched:t_hot_2"))
+            .count(),
+        1,
+        "turn 3 reusing cfg-b must keep single agent_switched notice"
     );
 
     // Turn 4: explicit unavailable config -> fails without fallback, preserves cfg-b & acp-live-2.
@@ -1452,7 +1555,97 @@ async fn loro_runner_switches_same_provider_agent_configs_and_enforces_encryptio
         let terminated = acp_state.terminated.lock().expect("terminated");
         assert!(terminated.iter().any(|id| id == "acp-live-5"));
     }
+    {
+        let prompts = acp_state.prompts.lock().expect("prompts");
+        assert_eq!(prompts[7].0, "acp-live-6");
+        assert!(
+            prompts[7].1.contains("enc 1")
+                && prompts[7].1.contains("enc reply 1")
+                && prompts[7].1.contains("enc 2 switch B"),
+            "encrypted workspace switch must include prior dialogue and current prompt, got: {}",
+            prompts[7].1
+        );
+        let entries = hub
+            .roost_read_raw_entries(&ws_enc, sid_enc)
+            .expect("read enc history");
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|e| e.get("id").and_then(Value::as_str) == Some("agent-switched:t_enc_2"))
+                .count(),
+            1
+        );
+    }
     assert_no_launch_secrets_in_shared_data(&hub, &ws_enc, sid_enc);
+
+    // 6. Failed target agent launch on switch preserves prior meta and writes no agent_switched notice.
+    let sid_launch_fail = "s_switch_launch_fail";
+    seed_session_meta(
+        &hub,
+        &ws_plain,
+        sid_launch_fail,
+        &mid.0,
+        Some("cfg-a"),
+        "builtin",
+        "codex",
+        Some("acp-prior-fail"),
+        Some("t_fail_1"),
+    );
+    append_roost_user_turn(
+        &hub,
+        &ws_plain,
+        sid_launch_fail,
+        "t_fail_1",
+        "turn 1 before failed switch",
+        None,
+        &[],
+    );
+    runtime.notify_data_plane_room_changed(&ws_plain, &DataPlaneRoom::Meta);
+    complete_prompt_n(&acp_state, 9, "reply before failed switch").await;
+    wait_for_turn_settled(&hub, &push_sig, &ws_plain, sid_launch_fail, "t_fail_1").await;
+
+    acp_state.fail_next_launch.store(true, Ordering::SeqCst);
+    append_roost_user_turn(
+        &hub,
+        &ws_plain,
+        sid_launch_fail,
+        "t_fail_2",
+        "switch that fails to spawn B",
+        Some("cfg-b"),
+        &[],
+    );
+    hub.update_loro_session_meta_fields(
+        &ws_plain,
+        sid_launch_fail,
+        &BTreeMap::from([("latestUserMsgId".to_string(), json!("t_fail_2"))]),
+    )
+    .expect("update latest fail");
+    runtime.notify_data_plane_room_changed(&ws_plain, &DataPlaneRoom::Meta);
+    wait_for_turn_settled(&hub, &push_sig, &ws_plain, sid_launch_fail, "t_fail_2").await;
+
+    let meta_after_launch_fail = hub
+        .read_session_meta_entry(&ws_plain, sid_launch_fail)
+        .expect("read meta")
+        .expect("meta exists");
+    assert_eq!(
+        meta_after_launch_fail.agent_config_id.as_deref(),
+        Some("cfg-a"),
+        "failed ACP launch during switch must not overwrite prior agentConfigId"
+    );
+    assert_eq!(
+        meta_after_launch_fail.acp_session_id.as_deref(),
+        Some("acp-live-7"),
+        "failed ACP launch during switch must preserve prior acpSessionId"
+    );
+    let fail_entries = hub
+        .roost_read_raw_entries(&ws_plain, sid_launch_fail)
+        .expect("read fail history");
+    assert!(
+        !fail_entries
+            .iter()
+            .any(|e| e.get("id").and_then(Value::as_str) == Some("agent-switched:t_fail_2")),
+        "failed ACP launch must not record an agent_switched notice, entries={fail_entries:?}"
+    );
 
     runtime.shutdown().await;
 }

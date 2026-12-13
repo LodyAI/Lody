@@ -1,7 +1,7 @@
 use crate::DaemonDependencies;
 use crate::McpStdioMountBuilder;
 use crate::acp_helpers::{PromptFailureDisposition, prompt_failure_kernel_events};
-use crate::loro_prompt_blocks::build_loro_prompt_blocks;
+use crate::loro_prompt_blocks::{build_loro_prompt_blocks, prepend_agent_switch_replay_block};
 use crate::mcp_mounts::build_session_mcp_mounts;
 use crate::session_history_sink::{
     LoroHistorySink, PendingPermMeta, SessionHistorySink, ToolCallDetailInput,
@@ -505,6 +505,7 @@ pub(crate) async fn dispatch_loro_prompt_to_port(
     slot: &Arc<Mutex<SessionSlot>>,
     generation: Generation,
     workspace_encrypted: bool,
+    replay_prompt_text: Option<&str>,
 ) -> DispatchPromptOutcome {
     let workspace_id = &sink.workspace_id;
     let session_id = sink.session_id.as_str();
@@ -520,7 +521,8 @@ pub(crate) async fn dispatch_loro_prompt_to_port(
     )
     .await
     {
-        Ok(prompt_blocks) => {
+        Ok(mut prompt_blocks) => {
+            prepend_agent_switch_replay_block(&mut prompt_blocks, replay_prompt_text);
             apply_turn_config_options(&port, turn).await;
             let port_send = Arc::clone(&port);
             tokio::task::spawn_blocking(move || port_send.send_prompt_blocks(&prompt_blocks))

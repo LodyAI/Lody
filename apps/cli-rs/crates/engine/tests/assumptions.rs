@@ -13,6 +13,9 @@ use lody_ports::{
 use serde_json::{Value, json};
 use std::sync::Arc;
 
+#[path = "assumptions/agent_switch_handover.rs"]
+mod agent_switch_handover;
+
 #[test]
 fn persistent_loro_engine_adapters_survive_reopen_for_meta_projects_roost_and_schedules() {
     let temp = tempfile::tempdir().unwrap();

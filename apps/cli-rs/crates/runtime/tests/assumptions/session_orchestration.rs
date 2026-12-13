@@ -758,6 +758,27 @@ impl DataPlaneSyncPort for StubDataPlane {
                 }
                 return Ok(Some(continuation_turn_id.clone()));
             }
+            LoroSessionDocMutation::UpsertSystemNotice {
+                notice_id,
+                entry,
+                before_turn_id,
+            } => {
+                if !list
+                    .iter()
+                    .any(|e| e.get("id").and_then(Value::as_str) == Some(notice_id.as_str()))
+                {
+                    let idx = before_turn_id.as_deref().and_then(|tid| {
+                        list.iter()
+                            .position(|e| e.get("id").and_then(Value::as_str) == Some(tid))
+                    });
+                    if let Some(pos) = idx {
+                        list.insert(pos, entry.clone());
+                    } else {
+                        list.push(entry.clone());
+                    }
+                }
+                return Ok(Some(notice_id.clone()));
+            }
             _ => {}
         }
         Ok(None)
