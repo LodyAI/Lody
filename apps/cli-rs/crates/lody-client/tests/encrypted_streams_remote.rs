@@ -2162,6 +2162,7 @@ async fn write_device_note_rejects_account_switch_or_lock_during_scan_and_preser
             e2ee_control: ScriptedE2eeControl {
                 relays: IrohRelaySet {
                     urls: vec!["https://relay.lody.ai".to_string()],
+                    bearer_token: None,
                 },
                 clock: Arc::clone(&clock),
                 default_gateway: Mutex::new("https://gw-dn-interleave.example/e2ee".to_string()),
