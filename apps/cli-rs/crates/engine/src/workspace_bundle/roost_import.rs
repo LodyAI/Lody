@@ -6,7 +6,7 @@ use base64::engine::general_purpose::STANDARD;
 use lody_ports::{
     PortError, PortErrorKind, PortResult, WorkspaceBundleApplyRoomRequest, WorkspaceId,
 };
-use loro::{ContainerTrait, ExportMode, LoroDoc, LoroList, LoroMap, LoroText};
+use loro::{ExportMode, LoroDoc, LoroList, LoroMap, LoroText};
 use loro_repo_engine::{ClientRequest, DocRootContainerKind, RoomKey};
 use loro_repo_types::FlockOp;
 use serde_json::{Map, Value, json};
@@ -905,7 +905,7 @@ mod tests {
             .expect("map");
         assert!(matches!(
             text_item.get("text"),
-            Some(ValueOrContainer::Container(c)) if c.into_text().is_ok()
+            Some(ValueOrContainer::Container(c)) if c.clone().into_text().is_ok()
         ));
 
         // Cross-workspace fence covers user turn u1 and pending latestUserMsgId u-pending.
