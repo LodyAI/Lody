@@ -1193,25 +1193,29 @@ fn classify_non_envelope_primary(
 }
 
 fn apply_latest_valid_state<'a>(
-    primary_entry: &Value,
-    primary_turn_id: &str,
-    expected_business_id: Option<&str>,
+    primary: &PrimaryTurnCandidate,
     expected_role: Option<&str>,
     states_newest_first: impl Iterator<Item = &'a Value>,
 ) -> Value {
+    let expected_business_id = primary.business_id.as_deref();
     for state_content in states_newest_first {
         let Ok(candidate) =
-            apply_roost_message_state(primary_entry, primary_turn_id, state_content)
+            apply_roost_message_state(&primary.primary_entry, &primary.turn_id, state_content)
         else {
             continue;
         };
         if !candidate.is_object() {
             continue;
         }
-        if let Some(expected_biz) = expected_business_id
-            && candidate.get("id").and_then(Value::as_str) != Some(expected_biz)
-        {
-            continue;
+        if let Some(expected_biz) = expected_business_id {
+            let matches_id = if primary.uses_lody_envelope {
+                candidate.get("id").and_then(Value::as_str) == Some(expected_biz)
+            } else {
+                entry_business_id(&candidate) == Some(expected_biz)
+            };
+            if !matches_id {
+                continue;
+            }
         }
         if let Some(expected_role) = expected_role
             && candidate.get("role").and_then(Value::as_str) != Some(expected_role)
@@ -1220,7 +1224,7 @@ fn apply_latest_valid_state<'a>(
         }
         return candidate;
     }
-    primary_entry.clone()
+    primary.primary_entry.clone()
 }
 
 /// Applies valid state segments, overlays verified permission outcomes onto
@@ -1236,13 +1240,7 @@ fn project_roost_candidate<'a>(
         .get("role")
         .and_then(Value::as_str)
         .filter(|r| matches!(*r, "user" | "assistant" | "system"));
-    let mut projected_entry = apply_latest_valid_state(
-        &primary.primary_entry,
-        &primary.turn_id,
-        primary.business_id.as_deref(),
-        primary_role,
-        states_newest_first,
-    );
+    let mut projected_entry = apply_latest_valid_state(primary, primary_role, states_newest_first);
     if let Some(perms) = permission_responses {
         overlay_permission_responses(&mut projected_entry, perms);
     }

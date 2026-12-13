@@ -1510,3 +1510,119 @@ fn envelope_primary_without_content_id_projects_business_id_across_state_permiss
         .expect("wb state applies onto primary without id");
     assert_eq!(wb_applied["id"], "a-env-wb");
 }
+
+#[test]
+fn non_envelope_legacy_lody_turn_id_preserves_state_updates_across_projection_and_index() {
+    let hub = LoroEngineHub::in_memory(MachineId("m_legacy_lody_id".to_string()));
+    let ws = WorkspaceId("ws-legacy-lody-id".to_string());
+    let sid = "sess-legacy-lody-id";
+    let room = canonical_roost_room(&ws, sid).expect("canonical room");
+    hub.ensure_room(&ws, &room, BTreeMap::new())
+        .expect("ensure canonical room");
+
+    let seed = hub.roost_writer_seed_b64().to_string();
+    let owner_hex = derive_roost_owner_hex(&seed).expect("owner hex");
+    let legacy_raw = json!({
+        "lodyTurnId": "legacy-lody-1",
+        "role": "user",
+        "status": "pending",
+        "read": false,
+        "timestamp": "2026-12-13T00:00:00Z",
+        "items": [{ "type": "text", "text": "legacy turn without id" }],
+    });
+    let (legacy_turn_id, seq_1, _) = execute_batch(
+        &hub,
+        &ws,
+        &room,
+        &seed,
+        vec![RoostBatchWrite::Create {
+            parents: Vec::new(),
+            content_json: legacy_raw.to_string(),
+        }],
+    )
+    .expect("seed non-envelope legacy turn");
+    let (_seq_2, sealed) = edit_existing_turn(
+        RoostRoomWriter {
+            hub: &hub,
+            workspace_id: &ws,
+            room: &room,
+            seed: &seed,
+        },
+        &legacy_turn_id,
+        seq_1,
+        Vec::new(),
+        true,
+    )
+    .expect("seal non-envelope legacy turn");
+    assert!(sealed);
+
+    // Upsert with only `lodyTurnId` (no `id`) creates a state segment without forcing `id`.
+    let mut updated_legacy = legacy_raw.clone();
+    updated_legacy["status"] = json!("handled");
+    updated_legacy["read"] = json!(true);
+    let stored = roost_upsert_raw_entry_with_seal(&hub, &ws, sid, &updated_legacy, true)
+        .expect("upsert sealed non-envelope legacy turn");
+    assert_eq!(stored.roost_turn_id, legacy_turn_id);
+
+    // Mismatched `lodyTurnId` state on non-envelope primary must still be rejected.
+    let bad_state = json!({
+        "format": "lody-message-state",
+        "version": 1,
+        "primaryTurnId": legacy_turn_id,
+        "patches": [
+            {
+                "kind": "set",
+                "path": [{ "key": "lodyTurnId" }],
+                "contentJson": "\"other-legacy-id\"",
+            },
+            {
+                "kind": "set",
+                "path": [{ "key": "status" }],
+                "contentJson": "\"canceled\"",
+            }
+        ],
+    });
+    let (_, _, bad_sealed) = create_lody_turn(
+        RoostRoomWriter {
+            hub: &hub,
+            workspace_id: &ws,
+            room: &room,
+            seed: &seed,
+        },
+        "legacy-lody-1",
+        &format!("state:{legacy_turn_id}:{owner_hex}:bad"),
+        Vec::new(),
+        &bad_state,
+        true,
+    )
+    .expect("append mismatched non-envelope state");
+    assert!(bad_sealed);
+
+    let entries = roost_read_raw_entries(&hub, &ws, sid).expect("full projection reread");
+    assert_eq!(entries.len(), 1);
+    assert!(entries[0].get("id").is_none());
+    assert_eq!(entries[0]["lodyTurnId"], "legacy-lody-1");
+    assert_eq!(entries[0]["status"], "handled");
+    assert_eq!(entries[0]["read"], true);
+
+    let catchup = roost_index::ensure_roost_index_caught_up(&hub, &ws, &room).expect("catchup");
+    assert!(matches!(
+        catchup,
+        roost_index::IndexCatchupOutcome::Ready { .. }
+    ));
+    let indexed = roost_index::lookup_indexed_business(&hub, &ws, &room, "legacy-lody-1")
+        .expect("lookup legacy-lody-1")
+        .existing
+        .expect("legacy-lody-1 must exist in index");
+    assert_eq!(indexed.roost_turn_id, legacy_turn_id);
+    assert_eq!(indexed.entry, entries[0]);
+    let latest_state = indexed.latest_state.expect("valid state retained");
+    assert_eq!(latest_state.content["format"], "lody-message-state");
+    assert!(
+        latest_state.content["patches"]
+            .as_array()
+            .expect("patches")
+            .iter()
+            .all(|p| p["path"] != json!([{ "key": "id" }]))
+    );
+}
