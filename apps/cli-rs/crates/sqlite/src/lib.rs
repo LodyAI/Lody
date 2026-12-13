@@ -573,6 +573,194 @@ fn decode_delegated_completion_json(comp_json: &str) -> (String, bool, String) {
     (child_sid, succeeded, summary_preview)
 }
 
+fn admit_batch_for_input_tx(
+    tx: &rusqlite::Transaction<'_>,
+    input: &AdmittedTurnInput,
+    kind_str: &str,
+    revision: i64,
+    session_last_chain_depth: i64,
+) -> PortResult<bool> {
+    let batch_id = format!(
+        "batch:{}:{}:{}",
+        input.workspace_id.0, input.session_id.0, input.turn_id.0
+    );
+
+    let available: Vec<(i64, i64)> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT sequence, chain_depth
+                 FROM inbox_results
+                 WHERE workspace_id = ?1 AND session_id = ?2 AND user_id = ?3
+                   AND claim IS NULL AND consumed = 0
+                 ORDER BY sequence ASC",
+            )
+            .map_err(map_sql_err)?;
+        let rows = stmt
+            .query_map(
+                params![
+                    &input.workspace_id.0,
+                    &input.session_id.0,
+                    &input.verified_requester.0,
+                ],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+            )
+            .map_err(map_sql_err)?;
+        let mut collected = Vec::new();
+        for row in rows {
+            collected.push(row.map_err(map_sql_err)?);
+        }
+        collected
+    };
+
+    let (claimed_sequences, watermark, batch_chain_depth) = if !available.is_empty() {
+        let max_member_depth = available.iter().map(|(_, d)| *d).max().unwrap_or(0);
+        let depth = if matches!(input.category, InboxCategory::Human) {
+            0
+        } else {
+            session_last_chain_depth.max(max_member_depth)
+        };
+        let seqs: Vec<i64> = available.iter().map(|(s, _)| *s).collect();
+        let wm = *seqs.last().unwrap_or(&0);
+        (seqs, wm, depth)
+    } else {
+        let depth = if matches!(input.category, InboxCategory::Human) {
+            0
+        } else {
+            session_last_chain_depth
+        };
+        let seq = allocate_inbox_result_sequence(tx)?;
+        let op_id = format!(
+            "{SYNTHETIC_TURN_RESULT_OP_PREFIX}{}:{}",
+            input.workspace_id.0, input.turn_id.0
+        );
+        let completion_json = serde_json::to_string(&serde_json::json!({
+            "type": "result",
+            "value": {
+                "items": [{
+                    "status": "succeeded",
+                    "target": {
+                        "sessionId": input.session_id.0,
+                        "userTurnId": input.turn_id.0,
+                    },
+                    "assistantTurnId": "",
+                    "output": {
+                        "text": "",
+                    },
+                }],
+            },
+        }))
+        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+        tx.execute(
+            "INSERT INTO inbox_results
+             (sequence, workspace_id, session_id, user_id, operation_id, operation_kind,
+              source_turn_id, chain_depth, completion_json, automatic_eligible, claim, consumed)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'session_chat', ?6, ?7, ?8, 0, ?9, 0)",
+            params![
+                seq,
+                &input.workspace_id.0,
+                &input.session_id.0,
+                &input.verified_requester.0,
+                &op_id,
+                &input.turn_id.0,
+                depth,
+                &completion_json,
+                &batch_id,
+            ],
+        )
+        .map_err(map_sql_err)?;
+        (vec![seq], seq, depth)
+    };
+
+    if matches!(input.category, InboxCategory::Human) {
+        tx.execute(
+            "UPDATE inbox_sessions SET last_chain_depth = ?3
+             WHERE workspace_id = ?1 AND session_id = ?2",
+            params![
+                &input.workspace_id.0,
+                &input.session_id.0,
+                batch_chain_depth,
+            ],
+        )
+        .map_err(map_sql_err)?;
+    } else {
+        tx.execute(
+            "UPDATE inbox_sessions SET last_chain_depth = MAX(last_chain_depth, ?3)
+             WHERE workspace_id = ?1 AND session_id = ?2",
+            params![
+                &input.workspace_id.0,
+                &input.session_id.0,
+                batch_chain_depth,
+            ],
+        )
+        .map_err(map_sql_err)?;
+    }
+
+    let cfg = StoredBatchConfigWrite {
+        prompt: &input.prompt_text,
+        agent_type: &input.adapter_id,
+        adapter_id: &input.adapter_id,
+        custom_acp: &input.custom_acp,
+        mcp_server_ids: &input.mcp_server_ids,
+        chain_depth: batch_chain_depth,
+        signed_intent_verified: input.signed_intent_verified,
+        signature_hex: &input.signature_hex,
+    };
+    let cfg_json = serde_json::to_string(&cfg)
+        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+
+    let owner: String = tx
+        .query_row(
+            "SELECT owner FROM inbox_modes WHERE workspace_id = ?1",
+            params![&input.workspace_id.0],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(map_sql_err)?
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "lodyd".to_string());
+
+    let member_count = i64::try_from(claimed_sequences.len()).unwrap_or(1);
+    let batch_inserted = tx
+        .execute(
+            "INSERT OR IGNORE INTO inbox_batches
+             (batch_id, workspace_id, session_id, user_id, input_id, kind, config_json,
+              revision, owner, watermark, member_count, chain_depth, state)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'prepared')",
+            params![
+                &batch_id,
+                &input.workspace_id.0,
+                &input.session_id.0,
+                &input.verified_requester.0,
+                &input.turn_id.0,
+                kind_str,
+                &cfg_json,
+                revision,
+                &owner,
+                watermark,
+                member_count,
+                batch_chain_depth,
+            ],
+        )
+        .map_err(map_sql_err)?;
+
+    if batch_inserted > 0 {
+        for seq in claimed_sequences {
+            tx.execute(
+                "INSERT OR IGNORE INTO inbox_members (batch_id, sequence) VALUES (?1, ?2)",
+                params![&batch_id, seq],
+            )
+            .map_err(map_sql_err)?;
+            tx.execute(
+                "UPDATE inbox_results SET claim = ?1
+                 WHERE sequence = ?2 AND claim IS NULL AND consumed = 0",
+                params![&batch_id, seq],
+            )
+            .map_err(map_sql_err)?;
+        }
+    }
+    Ok(batch_inserted > 0)
+}
+
 impl InboxStorePort for SqliteStore {
     fn store_name(&self) -> &'static str {
         "operations.sqlite3"
@@ -609,7 +797,7 @@ impl InboxStorePort for SqliteStore {
             )
             .map_err(map_sql_err)?;
 
-        if inserted > 0 {
+        let admitted = if inserted > 0 {
             tx.execute(
                 "UPDATE inbox_sessions SET revision = revision + 1
                  WHERE workspace_id = ?1 AND session_id = ?2 AND user_id <> ?3",
@@ -640,188 +828,19 @@ impl InboxStorePort for SqliteStore {
                 .map_err(map_sql_err)?;
             }
 
-            let batch_id = format!(
-                "batch:{}:{}:{}",
-                input.workspace_id.0, input.session_id.0, input.turn_id.0
-            );
-
-            let available: Vec<(i64, i64)> = {
-                let mut stmt = tx
-                    .prepare(
-                        "SELECT sequence, chain_depth
-                         FROM inbox_results
-                         WHERE workspace_id = ?1 AND session_id = ?2 AND user_id = ?3
-                           AND claim IS NULL AND consumed = 0
-                         ORDER BY sequence ASC",
-                    )
-                    .map_err(map_sql_err)?;
-                let rows = stmt
-                    .query_map(
-                        params![
-                            &input.workspace_id.0,
-                            &input.session_id.0,
-                            &input.verified_requester.0,
-                        ],
-                        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
-                    )
-                    .map_err(map_sql_err)?;
-                let mut collected = Vec::new();
-                for row in rows {
-                    collected.push(row.map_err(map_sql_err)?);
-                }
-                collected
-            };
-
-            let (claimed_sequences, watermark, batch_chain_depth) = if !available.is_empty() {
-                let max_member_depth = available.iter().map(|(_, d)| *d).max().unwrap_or(0);
-                let depth = if matches!(input.category, InboxCategory::Human) {
-                    0
-                } else {
-                    session_last_chain_depth.max(max_member_depth)
-                };
-                let seqs: Vec<i64> = available.iter().map(|(s, _)| *s).collect();
-                let wm = *seqs.last().unwrap_or(&0);
-                (seqs, wm, depth)
-            } else {
-                let depth = if matches!(input.category, InboxCategory::Human) {
-                    0
-                } else {
-                    session_last_chain_depth
-                };
-                let seq = allocate_inbox_result_sequence(&tx)?;
-                let op_id = format!(
-                    "{SYNTHETIC_TURN_RESULT_OP_PREFIX}{}:{}",
-                    input.workspace_id.0, input.turn_id.0
-                );
-                let completion_json = serde_json::to_string(&serde_json::json!({
-                    "type": "result",
-                    "value": {
-                        "items": [{
-                            "status": "succeeded",
-                            "target": {
-                                "sessionId": input.session_id.0,
-                                "userTurnId": input.turn_id.0,
-                            },
-                            "assistantTurnId": "",
-                            "output": {
-                                "text": "",
-                            },
-                        }],
-                    },
-                }))
-                .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-                tx.execute(
-                    "INSERT INTO inbox_results
-                     (sequence, workspace_id, session_id, user_id, operation_id, operation_kind,
-                      source_turn_id, chain_depth, completion_json, automatic_eligible, claim, consumed)
-                     VALUES (?1, ?2, ?3, ?4, ?5, 'session_chat', ?6, ?7, ?8, 0, ?9, 0)",
-                    params![
-                        seq,
-                        &input.workspace_id.0,
-                        &input.session_id.0,
-                        &input.verified_requester.0,
-                        &op_id,
-                        &input.turn_id.0,
-                        depth,
-                        &completion_json,
-                        &batch_id,
-                    ],
-                )
-                .map_err(map_sql_err)?;
-                (vec![seq], seq, depth)
-            };
-
-            if matches!(input.category, InboxCategory::Human) {
-                tx.execute(
-                    "UPDATE inbox_sessions SET last_chain_depth = ?3
-                     WHERE workspace_id = ?1 AND session_id = ?2",
-                    params![
-                        &input.workspace_id.0,
-                        &input.session_id.0,
-                        batch_chain_depth,
-                    ],
-                )
-                .map_err(map_sql_err)?;
-            } else {
-                tx.execute(
-                    "UPDATE inbox_sessions SET last_chain_depth = MAX(last_chain_depth, ?3)
-                     WHERE workspace_id = ?1 AND session_id = ?2",
-                    params![
-                        &input.workspace_id.0,
-                        &input.session_id.0,
-                        batch_chain_depth,
-                    ],
-                )
-                .map_err(map_sql_err)?;
-            }
-
-            let cfg = StoredBatchConfigWrite {
-                prompt: &input.prompt_text,
-                agent_type: &input.adapter_id,
-                adapter_id: &input.adapter_id,
-                custom_acp: &input.custom_acp,
-                mcp_server_ids: &input.mcp_server_ids,
-                chain_depth: batch_chain_depth,
-                signed_intent_verified: input.signed_intent_verified,
-                signature_hex: &input.signature_hex,
-            };
-            let cfg_json = serde_json::to_string(&cfg)
-                .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-
-            let owner: String = tx
-                .query_row(
-                    "SELECT owner FROM inbox_modes WHERE workspace_id = ?1",
-                    params![&input.workspace_id.0],
-                    |r| r.get::<_, String>(0),
-                )
-                .optional()
-                .map_err(map_sql_err)?
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| "lodyd".to_string());
-
-            let member_count = i64::try_from(claimed_sequences.len()).unwrap_or(1);
-            let batch_inserted = tx
-                .execute(
-                    "INSERT OR IGNORE INTO inbox_batches
-                     (batch_id, workspace_id, session_id, user_id, input_id, kind, config_json,
-                      revision, owner, watermark, member_count, chain_depth, state)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'prepared')",
-                    params![
-                        &batch_id,
-                        &input.workspace_id.0,
-                        &input.session_id.0,
-                        &input.verified_requester.0,
-                        &input.turn_id.0,
-                        kind_str,
-                        &cfg_json,
-                        next_revision,
-                        &owner,
-                        watermark,
-                        member_count,
-                        batch_chain_depth,
-                    ],
-                )
-                .map_err(map_sql_err)?;
-
-            if batch_inserted > 0 {
-                for seq in claimed_sequences {
-                    tx.execute(
-                        "INSERT OR IGNORE INTO inbox_members (batch_id, sequence) VALUES (?1, ?2)",
-                        params![&batch_id, seq],
-                    )
-                    .map_err(map_sql_err)?;
-                    tx.execute(
-                        "UPDATE inbox_results SET claim = ?1
-                         WHERE sequence = ?2 AND claim IS NULL AND consumed = 0",
-                        params![&batch_id, seq],
-                    )
-                    .map_err(map_sql_err)?;
-                }
-            }
-        }
+            admit_batch_for_input_tx(
+                &tx,
+                input,
+                kind_str,
+                next_revision,
+                session_last_chain_depth,
+            )?
+        } else {
+            false
+        };
 
         tx.commit().map_err(map_sql_err)?;
-        Ok(if inserted > 0 {
+        Ok(if admitted {
             AdmissionVerdict::Admitted
         } else {
             AdmissionVerdict::DuplicateIgnored
@@ -1497,6 +1516,115 @@ impl InboxStorePort for SqliteStore {
                 summary_preview,
             }
         }))
+    }
+
+    fn is_unbatched_automation_orphan_candidate(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+        turn_id: &TurnId,
+    ) -> PortResult<bool> {
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        let (has_input, has_any_batch, session_blocked_or_active): (i64, i64, i64) = tx
+            .query_row(
+                "SELECT
+                     EXISTS(
+                         SELECT 1 FROM inbox_inputs i
+                         WHERE i.workspace_id = ?1 AND i.session_id = ?2 AND i.input_id = ?3
+                           AND i.kind = 'automation' AND i.canceled = 0 AND i.finished = 0
+                     ),
+                     EXISTS(
+                         SELECT 1 FROM inbox_batches b
+                         WHERE b.workspace_id = ?1 AND b.session_id = ?2 AND b.input_id = ?3
+                     ),
+                     EXISTS(
+                         SELECT 1 FROM inbox_sessions s
+                         WHERE s.workspace_id = ?1 AND s.session_id = ?2
+                           AND (s.paused != 0 OR s.blocked != 0
+                                OR s.active_execution IS NOT NULL OR s.active_input IS NOT NULL)
+                     )",
+                params![&workspace_id.0, &session_id.0, &turn_id.0],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .map_err(map_sql_err)?;
+        tx.commit().map_err(map_sql_err)?;
+        Ok(has_input != 0 && has_any_batch == 0 && session_blocked_or_active == 0)
+    }
+
+    fn adopt_unbatched_automation_turn(
+        &self,
+        input: &AdmittedTurnInput,
+    ) -> PortResult<AdmissionVerdict> {
+        if !matches!(input.category, InboxCategory::Automation) {
+            return Ok(AdmissionVerdict::DuplicateIgnored);
+        }
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+
+        let existing_revision: Option<i64> = tx
+            .query_row(
+                "SELECT revision FROM inbox_inputs
+                 WHERE workspace_id = ?1 AND session_id = ?2 AND user_id = ?3 AND input_id = ?4
+                   AND kind = 'automation' AND canceled = 0 AND finished = 0",
+                params![
+                    &input.workspace_id.0,
+                    &input.session_id.0,
+                    &input.verified_requester.0,
+                    &input.turn_id.0,
+                ],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(map_sql_err)?;
+
+        let Some(revision) = existing_revision else {
+            return Ok(AdmissionVerdict::DuplicateIgnored);
+        };
+
+        let (has_any_batch, session_blocked_or_active): (i64, i64) = tx
+            .query_row(
+                "SELECT
+                     EXISTS(
+                         SELECT 1 FROM inbox_batches b
+                         WHERE b.workspace_id = ?1 AND b.session_id = ?2 AND b.input_id = ?3
+                     ),
+                     EXISTS(
+                         SELECT 1 FROM inbox_sessions s
+                         WHERE s.workspace_id = ?1 AND s.session_id = ?2
+                           AND (s.paused != 0 OR s.blocked != 0
+                                OR s.active_execution IS NOT NULL OR s.active_input IS NOT NULL)
+                     )",
+                params![&input.workspace_id.0, &input.session_id.0, &input.turn_id.0],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(map_sql_err)?;
+
+        if has_any_batch != 0 || session_blocked_or_active != 0 {
+            return Ok(AdmissionVerdict::DuplicateIgnored);
+        }
+
+        let session_last_chain_depth: i64 = tx
+            .query_row(
+                "SELECT COALESCE(MAX(last_chain_depth), 0)
+                 FROM inbox_sessions WHERE workspace_id = ?1 AND session_id = ?2",
+                params![&input.workspace_id.0, &input.session_id.0],
+                |r| r.get(0),
+            )
+            .map_err(map_sql_err)?;
+
+        let admitted =
+            admit_batch_for_input_tx(&tx, input, "automation", revision, session_last_chain_depth)?;
+        tx.commit().map_err(map_sql_err)?;
+        Ok(if admitted {
+            AdmissionVerdict::Admitted
+        } else {
+            AdmissionVerdict::DuplicateIgnored
+        })
     }
 
     fn erase_workspace_inbox(&self, workspace_id: &WorkspaceId) -> PortResult<()> {

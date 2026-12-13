@@ -1926,5 +1926,7 @@ mod loro_worktree_terminal;
 mod mcp_session_read;
 #[path = "assumptions/schedulers.rs"]
 mod schedulers;
+#[path = "assumptions/schedulers_ts_reconcile.rs"]
+mod schedulers_ts_reconcile;
 #[path = "assumptions/session_orchestration.rs"]
 mod session_orchestration;
