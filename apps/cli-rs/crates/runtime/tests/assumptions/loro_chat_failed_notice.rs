@@ -47,8 +47,20 @@ impl ArtifactRegistryPort for StubNoticeArtifacts {
     }
 }
 
+#[derive(Clone)]
+enum PromptBehavior {
+    Normal,
+    PartialCrash {
+        text: String,
+        path: String,
+        error: String,
+    },
+}
+
 #[derive(Default)]
 struct CapturingAcpState {
+    launch_seq: std::sync::atomic::AtomicUsize,
+    prompt_behaviors: Mutex<std::collections::VecDeque<PromptBehavior>>,
     launch_specs: Mutex<Vec<AcpSpawnSpec>>,
     prompts: Mutex<Vec<String>>,
     prompt_seq_tx: watch::Sender<u64>,
@@ -72,13 +84,45 @@ impl AcpSessionPort for CapturingAcpSession {
             .expect("prompts")
             .push(prompt.to_string());
         self.state.prompt_seq_tx.send_modify(|n| *n += 1);
+        let behavior = self
+            .state
+            .prompt_behaviors
+            .lock()
+            .expect("prompt_behaviors")
+            .pop_front()
+            .unwrap_or(PromptBehavior::Normal);
         let sink = Arc::clone(&self.sink);
-        let reply = format!("acp-ok:{prompt}");
+        let prompt_owned = prompt.to_string();
         tokio::spawn(async move {
-            sink.on_acp_event(AcpInboundEvent::MessageChunk { text: reply });
-            sink.on_acp_event(AcpInboundEvent::PromptFinished {
-                stop_reason: "end_turn".to_string(),
-            });
+            match behavior {
+                PromptBehavior::Normal => {
+                    sink.on_acp_event(AcpInboundEvent::MessageChunk {
+                        text: format!("acp-ok:{prompt_owned}"),
+                    });
+                    sink.on_acp_event(AcpInboundEvent::PromptFinished {
+                        stop_reason: "end_turn".to_string(),
+                    });
+                }
+                PromptBehavior::PartialCrash { text, path, error } => {
+                    sink.on_acp_event(AcpInboundEvent::ToolCallDetail {
+                        tool_call_id: "tc-partial-1".to_string(),
+                        title: Some(format!("Read {path}")),
+                        status: "completed".to_string(),
+                        kind: Some("read".to_string()),
+                        raw_input: None,
+                        raw_output: None,
+                        content: None,
+                        meta: None,
+                        locations: vec![json!({ "path": path })],
+                        tool_name: Some("Read".to_string()),
+                    });
+                    sink.on_acp_event(AcpInboundEvent::MessageChunk { text });
+                    sink.on_acp_event(AcpInboundEvent::PromptFailed {
+                        message: error,
+                        failure: None,
+                    });
+                }
+            }
         });
         Ok(())
     }
@@ -119,11 +163,16 @@ impl AcpLauncherPort for CapturingAcpLauncher {
             .lock()
             .expect("launch_specs")
             .push(spec.clone());
+        let n = self
+            .state
+            .launch_seq
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
         Ok(Box::new(CapturingAcpSession {
             acp_sid: spec
                 .resume_session_id
                 .clone()
-                .unwrap_or_else(|| "acp-chat-failed-1".to_string()),
+                .unwrap_or_else(|| format!("acp-chat-failed-{n}")),
             state: Arc::clone(&self.state),
             sink,
         }))
@@ -845,9 +894,104 @@ async fn loro_config_rejections_persist_visible_chat_failed_without_secrets_or_c
         Some(secret_key_val)
     );
     let prompts = reopened_acp.prompts.lock().unwrap().clone();
-    assert_eq!(prompts, vec!["run with valid private config".to_string()]);
-    assert!(!prompts[0].contains("chat_failed"));
-    assert!(!prompts[0].contains("Agent configuration could not be resolved"));
+    assert_eq!(prompts.len(), 1);
+    let prompt = &prompts[0];
+    assert!(
+        prompt.ends_with("=== Current Request ===\nrun with valid private config"),
+        "expected switch handover prompt ending with current request, got: {prompt}"
+    );
+    assert_eq!(prompt.matches("run with valid private config").count(), 1);
+    let (history_part, current_part) = prompt
+        .split_once("=== Current Request ===")
+        .expect("handover separator");
+    assert!(
+        history_part.contains("=== Previous Conversation Context ==="),
+        "{history_part}"
+    );
+    assert!(
+        history_part.contains("=== End of Previous Context ==="),
+        "{history_part}"
+    );
+    assert!(
+        !history_part.contains("[Assistant]"),
+        "pre-prompt rejected turns without assistant output must not emit [Assistant]: {history_part}"
+    );
+    for (tid, _, _, _) in cases {
+        let expected_user = format!("[User]\nrejected prompt {tid}");
+        assert_eq!(
+            history_part.matches(&expected_user).count(),
+            1,
+            "each visible session user turn must replay once as [User] background: {history_part}"
+        );
+    }
+    assert_eq!(current_part.trim(), "run with valid private config");
+
+    for marker in [
+        "chat_failed",
+        "turn_pre_prompt_failed",
+        "Agent configuration could not be resolved",
+        "Private Agent store unavailable",
+        "cfg-",
+    ] {
+        assert!(
+            !prompt.contains(marker),
+            "handover prompt leaked forbidden diagnostic '{marker}': {prompt}"
+        );
+    }
+    for secret in forbidden {
+        assert!(
+            !prompt.contains(secret),
+            "handover prompt leaked sensitive value '{secret}': {prompt}"
+        );
+    }
+
+    // Control: when session meta already binds cfg-valid (non-switch), a rejected turn
+    // before a valid turn on cfg-valid must NOT trigger replay or handover context.
+    let sid_bound_str = "55555555-5555-4555-8555-555555555555";
+    seed_loro_session_meta(
+        &reopened_hub,
+        &ws,
+        sid_bound_str,
+        &mid.0,
+        uid,
+        (&project.project_id.0, &project_dir),
+        ("custom", "custom-chat", Some("cfg-valid")),
+    );
+    append_and_publish_loro_user_turn(
+        &reopened_hub,
+        &reopened_runtime,
+        &ws,
+        sid_bound_str,
+        uid,
+        "u_bound_reject",
+        "rejected prompt on bound session",
+        "custom",
+        "custom-chat",
+        Some("cfg-missing"),
+    );
+    assert_eq!(
+        wait_for_loro_turn_terminal(&reopened_hub, &ws, sid_bound_str, "u_bound_reject").await,
+        "failed"
+    );
+    append_and_publish_loro_user_turn(
+        &reopened_hub,
+        &reopened_runtime,
+        &ws,
+        sid_bound_str,
+        uid,
+        "u_bound_valid",
+        "run on prebound config without switch",
+        "custom",
+        "custom-chat",
+        None,
+    );
+    assert_eq!(
+        wait_for_loro_turn_terminal(&reopened_hub, &ws, sid_bound_str, "u_bound_valid").await,
+        "handled"
+    );
+    let all_prompts = reopened_acp.prompts.lock().unwrap().clone();
+    assert_eq!(all_prompts.len(), 2);
+    assert_eq!(all_prompts[1], "run on prebound config without switch");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -939,4 +1083,276 @@ async fn roost_config_rejection_preserves_existing_chat_failed_notice() {
     })
     .await
     .expect("roost turn must persist chat_failed notice");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn loro_handover_replays_ts_visible_user_and_delivered_history_across_restarts() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let data_dir = temp.path().join("data");
+    let project_dir = temp.path().join("project");
+    let repos_root = temp.path().join("repos");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&project_dir).unwrap();
+    std::fs::create_dir_all(&repos_root).unwrap();
+
+    let ws = WorkspaceId("ws_handover_mixed".to_string());
+    let mid = MachineId("m_handover_mixed".to_string());
+    let uid = "u_owner";
+    let sid = "44444444-4444-4444-8444-444444444444";
+
+    let hub = LoroEngineHub::open_dir(&data_dir, mid.clone()).expect("open hub");
+    let project = FlockProjectStore::local(Arc::clone(&hub))
+        .register_project("handover-proj", &project_dir)
+        .expect("register project");
+
+    for (op_idx, cfg_id, name, cmd, secret) in [
+        (1u32, "cfg-a", "Agent A", "/opt/private-bin/acp-a", "sec-a"),
+        (2u32, "cfg-b", "Agent B", "/opt/private-bin/acp-b", "sec-b"),
+    ] {
+        let res = hub
+            .control_machine_agents(
+                &ws,
+                json!({
+                    "action": "save",
+                    "expectedRevision": Value::Null,
+                    "operationId": format!("41111111-1111-4111-8111-11111111111{op_idx}"),
+                    "config": {
+                        "id": cfg_id,
+                        "machineId": mid.0,
+                        "name": name,
+                        "cliType": "custom",
+                        "agentType": "custom-chat",
+                        "customAcp": { "command": cmd, "args": [] },
+                        "env": { "AGENT_SECRET": secret },
+                    },
+                }),
+            )
+            .expect("save agent");
+        assert_eq!(res["ok"], true);
+    }
+
+    seed_loro_session_meta(
+        &hub,
+        &ws,
+        sid,
+        &mid.0,
+        uid,
+        (&project.project_id.0, &project_dir),
+        ("custom", "custom-chat", Some("cfg-a")),
+    );
+
+    let acp1 = Arc::new(CapturingAcpState::default());
+    let rt1 = build_notice_runtime(
+        &hub,
+        &data_dir,
+        &project_dir,
+        &repos_root,
+        &mid.0,
+        Arc::clone(&acp1),
+    );
+
+    // 1. Delivered turn on cfg-a.
+    append_and_publish_loro_user_turn(
+        &hub,
+        &rt1,
+        &ws,
+        sid,
+        uid,
+        "t_ok_1",
+        "delivered turn on A",
+        "custom",
+        "custom-chat",
+        None,
+    );
+    assert_eq!(
+        wait_for_loro_turn_terminal(&hub, &ws, sid, "t_ok_1").await,
+        "handled"
+    );
+
+    // 2. Rejected turn before prompt (missing agentConfigId).
+    append_and_publish_loro_user_turn(
+        &hub,
+        &rt1,
+        &ws,
+        sid,
+        uid,
+        "t_pre_reject",
+        "rejected missing config input",
+        "custom",
+        "custom-chat",
+        Some("cfg-deleted"),
+    );
+    assert_eq!(
+        wait_for_loro_turn_terminal(&hub, &ws, sid, "t_pre_reject").await,
+        "failed"
+    );
+
+    // 3. Turn delivered to cfg-a that emits tool + partial reply before crashing mid-stream.
+    acp1.prompt_behaviors
+        .lock()
+        .expect("behaviors")
+        .push_back(PromptBehavior::PartialCrash {
+            text: "partial A insight".to_string(),
+            path: "src/real.rs".to_string(),
+            error: "stream reset".to_string(),
+        });
+    append_and_publish_loro_user_turn(
+        &hub,
+        &rt1,
+        &ws,
+        sid,
+        uid,
+        "t_partial_crash",
+        "partial work before stream crash",
+        "custom",
+        "custom-chat",
+        None,
+    );
+    assert_eq!(
+        wait_for_loro_turn_terminal(&hub, &ws, sid, "t_partial_crash").await,
+        "failed"
+    );
+
+    // Restart #1, then switch to cfg-b: preserves delivered Turn 1 & Turn 3 dialogue plus
+    // visible user turn from Turn 2 without leaking notices, config ids, or secrets.
+    rt1.shutdown().await;
+    drop(hub);
+
+    let hub2 = LoroEngineHub::open_dir(&data_dir, mid.clone()).expect("reopen 1");
+    let acp2 = Arc::new(CapturingAcpState::default());
+    let rt2 = build_notice_runtime(
+        &hub2,
+        &data_dir,
+        &project_dir,
+        &repos_root,
+        &mid.0,
+        Arc::clone(&acp2),
+    );
+
+    append_and_publish_loro_user_turn(
+        &hub2,
+        &rt2,
+        &ws,
+        sid,
+        uid,
+        "t_switch_b",
+        "switch to cfg-b",
+        "custom",
+        "custom-chat",
+        Some("cfg-b"),
+    );
+    assert_eq!(
+        wait_for_loro_turn_terminal(&hub2, &ws, sid, "t_switch_b").await,
+        "handled"
+    );
+
+    {
+        let specs2 = acp2.launch_specs.lock().unwrap().clone();
+        assert_eq!(specs2.len(), 1);
+        assert_eq!(specs2[0].command, PathBuf::from("/opt/private-bin/acp-b"));
+        assert_eq!(
+            specs2[0].env.get("AGENT_SECRET").map(String::as_str),
+            Some("sec-b")
+        );
+        assert_eq!(specs2[0].resume_session_id, None);
+
+        let prompts2 = acp2.prompts.lock().unwrap().clone();
+        assert_eq!(prompts2.len(), 1);
+        let p = &prompts2[0];
+        let (history_part, current_part) =
+            p.split_once("=== Current Request ===").expect("separator");
+        assert!(
+            history_part.contains("=== Previous Conversation Context ==="),
+            "{history_part}"
+        );
+        assert!(
+            history_part.contains("delivered turn on A"),
+            "{history_part}"
+        );
+        assert!(
+            history_part.contains("acp-ok:delivered turn on A"),
+            "{history_part}"
+        );
+        assert_eq!(
+            history_part
+                .matches("[User]\nrejected missing config input")
+                .count(),
+            1,
+            "{history_part}"
+        );
+        assert!(
+            history_part.contains("partial work before stream crash"),
+            "{history_part}"
+        );
+        assert!(history_part.contains("partial A insight"), "{history_part}");
+        assert!(history_part.contains("[Tool: Read]"), "{history_part}");
+        assert!(history_part.contains("src/real.rs"), "{history_part}");
+        assert_eq!(current_part.trim(), "switch to cfg-b");
+
+        for forbidden in [
+            "chat_failed",
+            "turn_pre_prompt_failed",
+            "Agent configuration could not be resolved",
+            "cfg-",
+            "/opt/private-bin/acp-a",
+            "sec-a",
+        ] {
+            assert!(
+                !history_part.contains(forbidden),
+                "leaked '{forbidden}' in history: {history_part}"
+            );
+        }
+    }
+
+    let entries2 = hub2
+        .read_loro_session_history_entries(&ws, sid)
+        .expect("read history after switch");
+    let switch_notices: Vec<&Value> = entries2
+        .iter()
+        .filter(|e| e.pointer("/items/0/name").and_then(Value::as_str) == Some("agent_switched"))
+        .collect();
+    assert_eq!(switch_notices.len(), 1);
+    assert_eq!(switch_notices[0]["id"], "agent-switched:t_switch_b");
+    assert_eq!(switch_notices[0]["items"][0]["meta"]["messagesIncluded"], 5);
+
+    // Restart #2, then continue on cfg-b: resumes ACP cleanly without duplicating handover replay.
+    rt2.shutdown().await;
+    drop(hub2);
+
+    let hub3 = LoroEngineHub::open_dir(&data_dir, mid).expect("reopen 2");
+    let acp3 = Arc::new(CapturingAcpState::default());
+    let rt3 = build_notice_runtime(
+        &hub3,
+        &data_dir,
+        &project_dir,
+        &repos_root,
+        "m_handover_mixed",
+        Arc::clone(&acp3),
+    );
+    append_and_publish_loro_user_turn(
+        &hub3,
+        &rt3,
+        &ws,
+        sid,
+        uid,
+        "t_after_reopen",
+        "continue after second restart",
+        "custom",
+        "custom-chat",
+        None,
+    );
+    assert_eq!(
+        wait_for_loro_turn_terminal(&hub3, &ws, sid, "t_after_reopen").await,
+        "handled"
+    );
+
+    let specs3 = acp3.launch_specs.lock().unwrap().clone();
+    assert_eq!(specs3.len(), 1);
+    assert_eq!(specs3[0].command, PathBuf::from("/opt/private-bin/acp-b"));
+    assert!(
+        specs3[0].resume_session_id.is_some(),
+        "post-switch restart must resume cfg-b ACP session"
+    );
+    let prompts3 = acp3.prompts.lock().unwrap().clone();
+    assert_eq!(prompts3, vec!["continue after second restart".to_string()]);
 }
