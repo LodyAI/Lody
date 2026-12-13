@@ -91,7 +91,8 @@ shared label, so equal model names do not hide different model IDs.
 
 ## Refreshing provider models
 
-The Provider menu requests the model list and each model's options. A sign-in
+Each Provider row's refresh button, and the composer's Agent list for the
+selected Provider, request the model list and each model's options. A sign-in
 request or an explicitly empty model selector is a failed refresh, even when
 the machine answered. A provider without a model selector can still succeed.
 On failure, show when the previous list was cached for this machine, provider

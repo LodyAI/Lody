@@ -10,7 +10,6 @@ import {
   getBuiltinAgentByAgentType,
   getManagedBuiltinRuntimeByAgentType,
   getReadableAcpCapabilityCacheEntryForRuntimeOverrides,
-  hasEmptyModelSelectOption,
   resolveAgentAccountKind,
   isManagedAccountProfileAgentType,
   REGISTRY_ACP_AGENTS,
@@ -18,7 +17,6 @@ import {
   type AgentConfigMeta,
   type BuiltinAgentType,
   type MachineAcpBinaryProgressMessage,
-  type MachineAcpCapabilitiesRefreshResponse,
   type MachineViewMeta,
 } from '@lody/shared';
 import { toast } from '@/lib/toast';
@@ -30,12 +28,14 @@ import { space } from '@lody/ui/tokens/scales.stylex';
 import { settingsCatalog as catalog, settingsSurface as surface } from './surface';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { useMachineAcpBinaryProgress } from '@/hooks/use-machine-acp-binary-progress';
-import type { AcpModelOptionsRefreshProgress } from '@/hooks/use-refresh-machine-acp-capabilities';
 import { formatModelOptionsProgressText } from './model-options-progress';
+import { useProviderRefresh, type ProviderRefreshHandler } from './use-provider-refresh';
 import { AgentIcon } from '@/components/icons/agent-icon';
 import { useAcpSelectorOptions } from '@/hooks/use-acp-selector-options';
 import { formatLocalizedRelativeTime } from '@/lib/format-relative-time';
 import { Menu } from '@lody/ui/menu';
+import { Tooltip } from '@lody/ui/tooltip';
+import { RefreshGlyph } from '@/components/shared/refresh-glyph';
 import { ProviderUsageSummary } from './provider-usage-summary';
 import { ProviderProgressButton } from './provider-progress-button';
 import { useAgentBinaryStatus, type BinaryActions } from './use-agent-binary-status';
@@ -45,13 +45,7 @@ import {
   getAgentRateLimitWindows,
 } from '@/lib/session-usage';
 
-/** Refreshes one Provider; `onModelOptionsProgress` names each model whose options are read. */
-export type ProviderRefreshHandler = (
-  config: AgentConfigMeta,
-  options?: { onModelOptionsProgress?: (progress: AcpModelOptionsRefreshProgress) => void }
-) => Promise<
-  Pick<MachineAcpCapabilitiesRefreshResponse, 'success' | 'authRequired' | 'error' | 'capability'>
->;
+export type { ProviderRefreshHandler } from './use-provider-refresh';
 
 const WIDE = '@container (min-width: 540px)';
 const NARROW = '@container (width < 540px)';
@@ -144,6 +138,7 @@ const styles = stylex.create({
     fontSize: uiText.footnoteSize,
     color: colors.secondaryLabel,
   },
+  tooltipDetail: { display: 'block', color: colors.secondaryLabel },
   progress: {
     paddingInlineStart: '50px',
     paddingInlineEnd: space[4],
@@ -175,33 +170,6 @@ export type ProviderRowProps = BinaryActions & {
   /** Layout only. */
   className?: string;
 };
-
-function previousModelListTime(machine: MachineViewMeta | undefined, config: AgentConfigMeta) {
-  if (!machine || machine.id !== config.machineId) return;
-  const cached = getReadableAcpCapabilityCacheEntryForRuntimeOverrides(
-    machine.acpCapabilities?.[config.id],
-    config.runtimeOverrides
-  );
-  if (
-    !cached ||
-    cached.cliType !== config.cliType ||
-    cached.agentType !== config.agentType ||
-    !Number.isFinite(cached.fetchedAt) ||
-    cached.fetchedAt <= 0 ||
-    hasEmptyModelSelectOption(cached.configOptions)
-  )
-    return;
-  // Registry and custom providers expose their models through config options.
-  // Builtin picker defaults can also exist without a cached model list.
-  if (
-    cached.models.length ||
-    cached.configOptions?.some(
-      (option) =>
-        option.type === 'select' && option.category === 'model' && option.options.length > 0
-    )
-  )
-    return cached.fetchedAt;
-}
 
 /** One provider entry, as a line of its machine's provider card. Signing in
  *  again lives in the provider's detail dialog (`AgentConfigDialog`), not here:
@@ -278,9 +246,12 @@ export function ProviderRow({
 
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [deleting, setDeleting] = useState(false);
-  const [refreshing, setRefreshing] = useState(false);
   const [opening, setOpening] = useState(false);
-  const [modelProgress, setModelProgress] = useState<AcpModelOptionsRefreshProgress | null>(null);
+  const {
+    refreshing,
+    modelProgress,
+    refresh: handleRefresh,
+  } = useProviderRefresh({ config, machine, onRefresh });
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const managed =
     cliType === 'builtin' &&
@@ -338,63 +309,17 @@ export function ProviderRow({
     }
   };
 
-  const handleRefresh = async () => {
-    if (!onRefresh) return;
-    try {
-      setRefreshing(true);
-      const result = await onRefresh(config, { onModelOptionsProgress: setModelProgress });
-      if (result.authRequired) {
-        throw new Error(
-          t(
-            'settings.agent.provider.refreshSignIn',
-            'Sign in to this provider on the selected machine, then refresh again.'
-          )
-        );
-      }
-      if (!result.success) {
-        throw new Error(result.error || t('agents.acpCapabilities.refreshError', 'Refresh failed'));
-      }
-      if (hasEmptyModelSelectOption(result.capability?.configOptions)) {
-        throw new Error(
-          t(
-            'settings.agent.provider.refreshEmptyCatalog',
-            'The provider returned no usable models. Try again.'
-          )
-        );
-      }
-      toast.success(
-        t('settings.agent.provider.refreshSuccess', 'Refreshed {{name}}', { name: config.name })
-      );
-    } catch (error) {
-      const reason = error instanceof Error ? error.message : String(error);
-      const previousTime = previousModelListTime(machine, config);
-      const previous =
-        previousTime === undefined
-          ? null
-          : t('settings.agent.provider.previousModelList', 'Previous model list cached {{ago}}.', {
-              ago: formatLocalizedRelativeTime(previousTime, t),
-            });
-      toast.error(
-        t('settings.agent.provider.refreshFailed', 'Failed to refresh {{agent}}', {
-          agent: config.name,
-        }),
-        {
-          description: previous ? (
-            <>
-              {reason}
-              <br />
-              {previous}
-            </>
-          ) : (
-            reason
-          ),
-        }
-      );
-    } finally {
-      setRefreshing(false);
-      setModelProgress(null);
-    }
-  };
+  // When the machine last read this provider's catalog, for the refresh tooltip.
+  const lastFetchedAt = (() => {
+    if (!machine || machine.id !== config.machineId) return undefined;
+    const cached = getReadableAcpCapabilityCacheEntryForRuntimeOverrides(
+      machine.acpCapabilities?.[config.id],
+      config.runtimeOverrides
+    );
+    return cached && Number.isFinite(cached.fetchedAt) && cached.fetchedAt > 0
+      ? cached.fetchedAt
+      : undefined;
+  })();
 
   const compact = variant === 'card';
   const hasUsageSummary = rateLimitWindows.length > 0;
@@ -506,7 +431,41 @@ export function ProviderRow({
           {envCount > 0 && !compact ? (
             <span>{t('settings.agent.provider.envCount', { count: envCount })}</span>
           ) : null}
-          {(onRefresh && !review) || onDelete ? (
+          {onRefresh && !review ? (
+            <Tooltip.Root>
+              <Tooltip.Trigger
+                render={
+                  <Button
+                    variant="ghost"
+                    size="small"
+                    icon
+                    data-testid="agent-provider-refresh"
+                    disabled={refreshing || opening}
+                    aria-busy={refreshing || undefined}
+                    aria-label={t('settings.agent.provider.refreshNamed', 'Refresh {{name}}', {
+                      name: config.name,
+                    })}
+                    onClick={() => void handleRefresh()}
+                  >
+                    <RefreshGlyph spinning={refreshing} xstyle={catalog.icon} />
+                  </Button>
+                }
+              />
+              <Tooltip.Content>
+                {refreshing
+                  ? t('settings.agent.provider.refreshing', 'Refreshing models and modes…')
+                  : t('agents.acpCapabilities.refreshModelsAndModes', 'Refresh models and modes')}
+                {!refreshing && lastFetchedAt !== undefined ? (
+                  <span {...stylex.props(styles.tooltipDetail)}>
+                    {t('settings.agent.provider.lastRefreshed', 'Last read {{ago}}', {
+                      ago: formatLocalizedRelativeTime(lastFetchedAt, t),
+                    })}
+                  </span>
+                ) : null}
+              </Tooltip.Content>
+            </Tooltip.Root>
+          ) : null}
+          {onDelete ? (
             <Menu.Root>
               <Menu.Trigger
                 render={
@@ -519,7 +478,7 @@ export function ProviderRow({
                       name: config.name,
                     })}
                   >
-                    {refreshing || opening ? (
+                    {opening ? (
                       <Spinner size="small" />
                     ) : (
                       <MoreHorizontal {...stylex.props(catalog.icon)} />
@@ -528,22 +487,9 @@ export function ProviderRow({
                 }
               />
               <Menu.Content align="end" width="compact">
-                {onRefresh && !review ? (
-                  <Menu.Item
-                    icon={RefreshCw}
-                    onClick={() => {
-                      void handleRefresh();
-                    }}
-                  >
-                    {t('agents.acpCapabilities.refreshModelsAndModes', 'Refresh models and modes')}
-                  </Menu.Item>
-                ) : null}
-                {onRefresh && !review && onDelete ? <Menu.Separator /> : null}
-                {onDelete ? (
-                  <Menu.Item icon={Trash2} tone="destructive" onClick={() => setDeleteOpen(true)}>
-                    {t('common.delete', 'Delete')}
-                  </Menu.Item>
-                ) : null}
+                <Menu.Item icon={Trash2} tone="destructive" onClick={() => setDeleteOpen(true)}>
+                  {t('common.delete', 'Delete')}
+                </Menu.Item>
               </Menu.Content>
             </Menu.Root>
           ) : null}
