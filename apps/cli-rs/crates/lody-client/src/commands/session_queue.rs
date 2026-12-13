@@ -12,10 +12,10 @@ use loro_repo_client::loro_repo_types::repo_meta::{
     RepoMetaSnapshot, set_doc_meta_field, upsert_doc,
 };
 use loro_repo_client::loro_repo_types::{
-    ClientRequest, FlockEntry, FlockReadBudget, FlockReadSelector, RepoError, RoomKey, RpcResult,
-    TxId, WireValue, WritePrecondition,
+    ClientRequest, FlockEntry, FlockReadBudget, FlockReadSelector, RoomKey, RpcResult, TxId,
+    WireValue, WritePrecondition,
 };
-use loro_repo_client::{ClientError, DocHandle, Namespace, ReadMode};
+use loro_repo_client::{DocHandle, Namespace, NamespaceConfig, ReadMode};
 use serde_json::{Value, json};
 
 struct SessionMetaState {
@@ -24,10 +24,16 @@ struct SessionMetaState {
     snapshot: RepoMetaSnapshot,
 }
 
+#[derive(Clone)]
+struct PreEnqueueMetaReceipt {
+    latest_user_msg_id: Option<String>,
+    mq_updated_at: Option<u64>,
+}
+
 struct EnqueueMqOutcome {
     tx_id: TxId,
     should_check_meta_publish: bool,
-    newly_inserted: bool,
+    pre_enqueue_meta: Option<PreEnqueueMetaReceipt>,
 }
 
 fn mq_item_turn_id(item: &Value) -> Option<&str> {
@@ -70,21 +76,29 @@ fn same_mq_user_input(existing: &Value, incoming: &Value) -> bool {
     prompt_matches && blocks_matches && author_matches
 }
 
-fn meta_doc_string_field(
-    meta_snap: &RepoMetaSnapshot,
-    doc_id: &str,
-    field: &str,
-) -> Option<String> {
+fn meta_doc_field_json(meta_snap: &RepoMetaSnapshot, doc_id: &str, field: &str) -> Option<Value> {
     let rec = meta_snap.docs.get(doc_id)?;
     if rec.deleted {
         return None;
     }
     let raw = rec.meta.get(field)?;
-    let jv = serde_json::to_value(WireValue(raw.clone())).ok()?;
-    jv.as_str()
+    serde_json::to_value(WireValue(raw.clone())).ok()
+}
+
+fn meta_doc_string_field(
+    meta_snap: &RepoMetaSnapshot,
+    doc_id: &str,
+    field: &str,
+) -> Option<String> {
+    meta_doc_field_json(meta_snap, doc_id, field)?
+        .as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
+}
+
+fn meta_doc_u64_field(meta_snap: &RepoMetaSnapshot, doc_id: &str, field: &str) -> Option<u64> {
+    meta_doc_field_json(meta_snap, doc_id, field)?.as_u64()
 }
 
 fn session_create_meta_selectors(doc_id: &str) -> PortResult<Vec<FlockReadSelector>> {
@@ -126,47 +140,70 @@ fn session_mq_meta_selectors(doc_id: &str) -> PortResult<Vec<FlockReadSelector>>
                 wire_value_from_json(&json!("latestUserMsgId"))?,
             ],
         },
+        FlockReadSelector::Key {
+            key: vec![
+                wire_value_from_json(&json!("m"))?,
+                wire_value_from_json(&json!(doc_id))?,
+                wire_value_from_json(&json!("messageQueueUpdatedAt"))?,
+            ],
+        },
     ])
 }
 
-/// Ensures `RoomKey::meta()` exists locally, cold-pulls it online when configured,
-/// and reads only the targeted `FlockReadMany` selectors along with `room_tx_id`.
+async fn ensure_local_meta_room(
+    runtime: &LodyClientRuntime,
+    workspace_id: &WorkspaceId,
+    ns: &Namespace,
+) -> PortResult<()> {
+    let encryption = runtime.workspace_encryption_policy(workspace_id)?;
+    let res = runtime
+        .repo_client()
+        .raw_call(ClientRequest::CreateRoom {
+            namespace: ns.id().to_owned(),
+            room: RoomKey::meta(),
+            encryption,
+            root_containers: Default::default(),
+            doc_schema: None,
+        })
+        .await
+        .map_err(crate::error::map_client_err)?;
+    match res {
+        RpcResult::Ack { .. } => Ok(()),
+        other => Err(PortError::new(
+            PortErrorKind::Internal,
+            format!("expected ack ensuring meta room, got {other:?}"),
+        )),
+    }
+}
+
+/// Ensures `RoomKey::meta()` exists locally, performs bounded fail-closed cold pull
+/// restricted to `RoomKey::meta()` when online, and reads targeted `FlockReadMany` selectors.
 async fn read_session_meta_keys(
     runtime: &LodyClientRuntime,
+    workspace_id: &WorkspaceId,
     ns: &Namespace,
     selectors: Vec<FlockReadSelector>,
     pull_once: bool,
 ) -> PortResult<SessionMetaState> {
     if pull_once {
-        ns.meta()
-            .batch(Vec::new(), None)
-            .await
-            .map(|_ack| ())
-            .map_err(crate::error::map_client_err)?;
+        ensure_local_meta_room(runtime, workspace_id, ns).await?;
         if !runtime.read_only_offline() {
-            let statuses = ns
-                .remote_status(None)
-                .await
-                .map_err(crate::error::map_client_err)?;
-            if !statuses.is_empty() {
-                match ns.sync_rooms(vec![RoomKey::meta()], None, true).await {
-                    Ok(_report) => {}
-                    Err(err)
-                        if matches!(
-                            err,
-                            ClientError::Closed | ClientError::Rpc(RepoError::ReceiveHalted { .. })
-                        ) =>
-                    {
-                        return Err(crate::error::map_client_err(err));
-                    }
-                    Err(err) => {
-                        lody_telemetry::tracing::warn!(
-                            workspace_id = %ns.id(),
-                            error = %err,
-                            "meta room cold pull failed; continuing with local meta state"
-                        );
-                    }
-                }
+            let timeout = NamespaceConfig::default().cold_pull_timeout;
+            let report =
+                tokio::time::timeout(timeout, ns.sync_rooms(vec![RoomKey::meta()], None, true))
+                    .await
+                    .map_err(|_elapsed| {
+                        PortError::new(
+                            PortErrorKind::Unavailable,
+                            "timed out cold-pulling workspace meta room",
+                        )
+                    })?
+                    .map_err(crate::error::map_client_err)?;
+            if report.blocked_rooms > 0 {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "workspace meta room sync is blocked; refusing unverified metadata operation",
+                ));
             }
         }
     }
@@ -273,6 +310,7 @@ async fn ensure_session_doc_created(doc: &DocHandle, session_id: &SessionId) -> 
 
 async fn upsert_session_create_meta_cas(
     runtime: &LodyClientRuntime,
+    workspace_id: &WorkspaceId,
     ns: &Namespace,
     sid: &SessionId,
     doc_id: &str,
@@ -284,8 +322,14 @@ async fn upsert_session_create_meta_cas(
         let meta_state = match initial_meta.take() {
             Some(state) => state,
             None => {
-                read_session_meta_keys(runtime, ns, session_create_meta_selectors(doc_id)?, false)
-                    .await?
+                read_session_meta_keys(
+                    runtime,
+                    workspace_id,
+                    ns,
+                    session_create_meta_selectors(doc_id)?,
+                    false,
+                )
+                .await?
             }
         };
         let existing = meta_state.snapshot.docs.get(doc_id);
@@ -357,6 +401,7 @@ async fn read_session_mq_state(doc: &DocHandle) -> PortResult<(TxId, TxId, Optio
 
 async fn enqueue_session_mq_item(
     runtime: &LodyClientRuntime,
+    workspace_id: &WorkspaceId,
     ns: &Namespace,
     doc: &DocHandle,
     doc_id: &str,
@@ -386,28 +431,43 @@ async fn enqueue_session_mq_item(
             return Ok(EnqueueMqOutcome {
                 tx_id: doc_tx_id,
                 should_check_meta_publish: idx + 1 == len,
-                newly_inserted: false,
+                pre_enqueue_meta: None,
             });
         }
         let meta_state = read_session_meta_keys(
             runtime,
+            workspace_id,
             ns,
             session_mq_meta_selectors(doc_id)?,
             !meta_pulled,
         )
         .await?;
         meta_pulled = true;
-        // Only treat `lastHandledUserMsgId` as proven terminal state; never treat
-        // `latestUserMsgId`, queue hints, or absent records as completed.
+        // Boundary: without adding new persisted fields or protocol, only `lastHandledUserMsgId`
+        // (proven terminal state) guards against re-enqueueing once a turn leaves `mq`; once later
+        // turns advance `lastHandledUserMsgId` past it, re-enqueueing cannot be blocked reliably
+        // from durable receipts alone. Never treat `latestUserMsgId` or missing records as settled.
         if meta_doc_string_field(&meta_state.snapshot, doc_id, "lastHandledUserMsgId").as_deref()
             == Some(turn_id.0.as_str())
         {
             return Ok(EnqueueMqOutcome {
                 tx_id: doc_tx_id,
                 should_check_meta_publish: false,
-                newly_inserted: false,
+                pre_enqueue_meta: None,
             });
         }
+        let pre_enqueue_receipt = PreEnqueueMetaReceipt {
+            latest_user_msg_id: meta_doc_string_field(
+                &meta_state.snapshot,
+                doc_id,
+                "latestUserMsgId",
+            ),
+            mq_updated_at: meta_doc_u64_field(
+                &meta_state.snapshot,
+                doc_id,
+                "messageQueueUpdatedAt",
+            ),
+        };
         let patch = match mq_state {
             Some(items) => wire_patch_from_ops(json!([
                 {
@@ -434,7 +494,7 @@ async fn enqueue_session_mq_item(
                 return Ok(EnqueueMqOutcome {
                     tx_id: ack.tx_id,
                     should_check_meta_publish: true,
-                    newly_inserted: true,
+                    pre_enqueue_meta: Some(pre_enqueue_receipt),
                 });
             }
             Err(err) if is_precondition_failed(&err) && attempt + 1 < SESSION_DOC_CAS_RETRIES => {
@@ -451,19 +511,21 @@ async fn enqueue_session_mq_item(
 
 async fn publish_queued_meta_cas(
     runtime: &LodyClientRuntime,
+    workspace_id: &WorkspaceId,
     ns: &Namespace,
     doc: &DocHandle,
     doc_id: &str,
     turn_id: &TurnId,
-    newly_inserted: bool,
+    pre_enqueue_meta: Option<&PreEnqueueMetaReceipt>,
     now_ms: u64,
 ) -> PortResult<bool> {
     for attempt in 0..SESSION_DOC_CAS_RETRIES {
         let meta_state = read_session_meta_keys(
             runtime,
+            workspace_id,
             ns,
             session_mq_meta_selectors(doc_id)?,
-            attempt == 0 && !newly_inserted,
+            attempt == 0 && pre_enqueue_meta.is_none(),
         )
         .await?;
         let last_handled =
@@ -471,11 +533,19 @@ async fn publish_queued_meta_cas(
         if last_handled.as_deref() == Some(turn_id.0.as_str()) {
             return Ok(false);
         }
-        if !newly_inserted {
-            let latest_msg = meta_doc_string_field(&meta_state.snapshot, doc_id, "latestUserMsgId");
-            if latest_msg.as_deref() == Some(turn_id.0.as_str()) {
-                return Ok(false);
+        let cur_latest = meta_doc_string_field(&meta_state.snapshot, doc_id, "latestUserMsgId");
+        let cur_mq_updated_at =
+            meta_doc_u64_field(&meta_state.snapshot, doc_id, "messageQueueUpdatedAt");
+        let already_published = match pre_enqueue_meta {
+            None => cur_latest.as_deref() == Some(turn_id.0.as_str()),
+            Some(pre) => {
+                cur_latest.as_deref() == Some(turn_id.0.as_str())
+                    && (pre.latest_user_msg_id.as_deref() != Some(turn_id.0.as_str())
+                        || cur_mq_updated_at != pre.mq_updated_at)
             }
+        };
+        if already_published {
+            return Ok(false);
         }
         let (_, _, mq_state) = read_session_mq_state(doc).await?;
         let is_still_tail = mq_state.is_some_and(|items| {
@@ -535,8 +605,14 @@ pub(super) async fn create_session(
             }
         }
     }
-    let initial_meta =
-        read_session_meta_keys(runtime, ns, session_create_meta_selectors(&doc_id)?, true).await?;
+    let initial_meta = read_session_meta_keys(
+        runtime,
+        workspace_id,
+        ns,
+        session_create_meta_selectors(&doc_id)?,
+        true,
+    )
+    .await?;
     if initial_meta
         .snapshot
         .docs
@@ -550,8 +626,16 @@ pub(super) async fn create_session(
     }
 
     let doc_tx_id = ensure_session_doc_created(&session_doc(ns, sid), sid).await?;
-    let (meta_tx_id, meta_updated) =
-        upsert_session_create_meta_cas(runtime, ns, sid, &doc_id, &fields, initial_meta).await?;
+    let (meta_tx_id, meta_updated) = upsert_session_create_meta_cas(
+        runtime,
+        workspace_id,
+        ns,
+        sid,
+        &doc_id,
+        &fields,
+        initial_meta,
+    )
+    .await?;
     runtime.ensure_session_observers(workspace_id, sid, ns);
     if meta_updated {
         drop(runtime.event_bus().emit(ClientEventKind::Catalog(
@@ -603,16 +687,18 @@ pub(super) async fn send_session_message(
     if let Some(blocks) = input_blocks {
         item["inputBlocks"] = blocks;
     }
-    let outcome = enqueue_session_mq_item(runtime, ns, &doc, &doc_id, &tid, item).await?;
+    let outcome =
+        enqueue_session_mq_item(runtime, workspace_id, ns, &doc, &doc_id, &tid, item).await?;
     if outcome.should_check_meta_publish {
         let now_ms = runtime.clock().now_epoch_ms().as_u64();
         let published = publish_queued_meta_cas(
             runtime,
+            workspace_id,
             ns,
             &doc,
             &doc_id,
             &tid,
-            outcome.newly_inserted,
+            outcome.pre_enqueue_meta.as_ref(),
             now_ms,
         )
         .await?;

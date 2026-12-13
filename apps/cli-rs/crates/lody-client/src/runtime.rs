@@ -198,6 +198,14 @@ impl LodyClientRuntime {
         &self.repo_client
     }
 
+    pub(crate) fn workspace_encryption_policy(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> PortResult<loro_repo_client::loro_repo_types::EncryptionPolicy> {
+        let mode = self.e2ee_engine.workspace_security_mode(workspace_id);
+        crate::encrypted_remote::encryption_policy_for(&mode)
+    }
+
     pub(crate) fn control_backend(&self) -> &Arc<dyn LodyControlBackend> {
         &self.control_backend
     }

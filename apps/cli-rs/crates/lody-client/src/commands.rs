@@ -19,7 +19,7 @@ use lody_ports::{
     LocalProjectId, MachineAccessCheck, MachineId, PortError, PortErrorKind, PortResult, SessionId,
     TurnId, UserId, WorkspaceId, WorkspaceSecurityMode,
 };
-use loro_repo_client::loro_repo_types::repo_meta::mark_doc_deleted;
+use loro_repo_client::loro_repo_types::repo_meta::{mark_doc_deleted, set_doc_meta_field};
 use loro_repo_client::loro_repo_types::{
     FlockScanQuery, RepoError, RoostBatchWrite, RoostQuery, TextIndexDefinition, TxId,
     WritePrecondition,
