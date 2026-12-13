@@ -18,9 +18,9 @@ use lody_ports::{
     SessionId, StreamsSyncToken, UserId, VirtualClock, WorkspaceId, WorkspaceSecurityMode,
 };
 use loro_repo_client::loro_repo_types::{
-    ClientEnvelope, ClientRequest, FlockEntry, FlockReadPage, FlockStateEntry, RoomKind,
-    RoostUpdateRef, RpcResult, ServerMessage, TxId, UpdateOrigin, WireValue, decode_json_body,
-    encode_length_prefixed,
+    ClientEnvelope, ClientRequest, FlockEntry, FlockOp, FlockReadPage, FlockReadSelector,
+    FlockStateEntry, RepoError, RoomKey, RoomKind, RoostUpdateRef, RpcResult, ServerMessage, TxId,
+    UpdateOrigin, WireValue, WritePrecondition, decode_json_body, encode_length_prefixed,
 };
 use loro_repo_client::{ClientOptions, FramedStreamTransport, RepoClient};
 use parking_lot::Mutex;
@@ -324,8 +324,11 @@ impl InMemoryServerHandle {
                 | ClientRequest::LoroExportRaw { namespace: ns, .. }
                 | ClientRequest::LoroImportRaw { namespace: ns, .. }
                 | ClientRequest::FlockScan { namespace: ns, .. }
+                | ClientRequest::FlockScanPage { namespace: ns, .. }
+                | ClientRequest::FlockReadMany { namespace: ns, .. }
                 | ClientRequest::FlockGet { namespace: ns, .. }
                 | ClientRequest::FlockBatch { namespace: ns, .. }
+                | ClientRequest::FlockBatchConditional { namespace: ns, .. }
                 | ClientRequest::RoostRead { namespace: ns, .. }
                 | ClientRequest::RoostWriteBatch { namespace: ns, .. }
                 | ClientRequest::SyncNamespace { namespace: ns, .. }
@@ -390,6 +393,87 @@ fn spawn_in_memory_server() -> (Arc<RepoClient>, InMemoryServerHandle) {
     (repo_client, handle)
 }
 
+fn wire_key_strings(key: &[WireValue]) -> Vec<String> {
+    key.iter()
+        .filter_map(|wv| serde_json::to_value(wv).ok())
+        .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+        .collect()
+}
+
+fn to_flock_state_entry(k: &[String], v: &Value) -> FlockStateEntry {
+    FlockStateEntry {
+        key: k
+            .iter()
+            .map(|s| serde_json::from_value(Value::String(s.clone())).expect("key part"))
+            .collect(),
+        value: serde_json::from_value(v.clone()).expect("val"),
+        deleted: false,
+    }
+}
+
+fn apply_flock_batch_ops(
+    guard: &mut ServerState,
+    outbound_tx: &mpsc::UnboundedSender<ServerMessage>,
+    req_id: u64,
+    namespace: String,
+    room: RoomKey,
+    ops: Vec<FlockOp>,
+) -> Option<ServerMessage> {
+    let table = guard
+        .flocks
+        .entry((namespace.clone(), room.id.clone()))
+        .or_default();
+    let mut delta_entries = Vec::new();
+    for op in ops {
+        match op {
+            FlockOp::Put { key, value } => {
+                let strs = wire_key_strings(&key);
+                let val = serde_json::to_value(&value).unwrap_or(Value::Null);
+                table.insert(strs, val);
+                delta_entries.push(FlockStateEntry {
+                    key,
+                    value,
+                    deleted: false,
+                });
+            }
+            FlockOp::Delete { key } => {
+                let strs = wire_key_strings(&key);
+                table.remove(&strs);
+                delta_entries.push(FlockStateEntry {
+                    key,
+                    value: WireValue::default(),
+                    deleted: true,
+                });
+            }
+        }
+    }
+    let tx = guard.next_tx();
+    let prev_rtx = guard.room_tx(&namespace, &room.id);
+    let rtx = guard.bump_room_tx(&namespace, &room.id);
+    if room.kind == RoomKind::Meta
+        && let Some(sub_id) = guard.meta_subs.get(&(namespace, room.id)).copied()
+        && let Ok(changes) =
+            serde_json::to_value(&delta_entries).and_then(serde_json::from_value::<WireValue>)
+    {
+        let _sent = outbound_tx.send(ServerMessage::FlockChanges {
+            sub_id,
+            from_room_tx_id: prev_rtx,
+            tx_id: tx,
+            room_tx_id: rtx,
+            changes,
+            gap: false,
+            origin: UpdateOrigin::Local,
+        });
+    }
+    Some(ServerMessage::Ok {
+        req_id,
+        data: RpcResult::Ack {
+            tx_id: tx,
+            room_tx_id: rtx,
+        },
+    })
+}
+
 fn handle_server_envelope(
     state: &Arc<Mutex<ServerState>>,
     outbound_tx: &mpsc::UnboundedSender<ServerMessage>,
@@ -408,7 +492,12 @@ fn handle_server_envelope(
         | ClientRequest::Unsubscribe { .. }
         | ClientRequest::EphemeralSet { .. }
         | ClientRequest::TextIndexDefine { .. }
-        | ClientRequest::TextIndexDrop { .. } => {
+        | ClientRequest::TextIndexDrop { .. }
+        | ClientRequest::ConfigureRemote { .. }
+        | ClientRequest::RemoveRemote { .. }
+        | ClientRequest::DropNamespace { .. }
+        | ClientRequest::SetSnapshotPolicy { .. }
+        | ClientRequest::SetLiveTransport { .. } => {
             let tx = guard.next_tx();
             Some(ServerMessage::Ok {
                 req_id,
@@ -434,67 +523,133 @@ fn handle_server_envelope(
             namespace,
             room,
             ops,
+            precondition,
             ..
         } => {
-            let table = guard
-                .flocks
-                .entry((namespace.clone(), room.id.clone()))
-                .or_default();
-            let mut delta_entries = Vec::new();
-            for op in ops {
-                match op {
-                    loro_repo_client::loro_repo_types::FlockOp::Put { key, value } => {
-                        let strs: Vec<String> = key
-                            .iter()
-                            .filter_map(|wv| serde_json::to_value(wv).ok())
-                            .filter_map(|v| v.as_str().map(ToOwned::to_owned))
-                            .collect();
-                        let val = serde_json::to_value(&value).unwrap_or(Value::Null);
-                        table.insert(strs, val);
-                        delta_entries.push(FlockStateEntry {
-                            key,
-                            value,
-                            deleted: false,
-                        });
-                    }
-                    loro_repo_client::loro_repo_types::FlockOp::Delete { key } => {
-                        let strs: Vec<String> = key
-                            .iter()
-                            .filter_map(|wv| serde_json::to_value(wv).ok())
-                            .filter_map(|v| v.as_str().map(ToOwned::to_owned))
-                            .collect();
-                        table.remove(&strs);
-                        delta_entries.push(FlockStateEntry {
-                            key,
-                            value: WireValue::default(),
-                            deleted: true,
-                        });
-                    }
+            let cur_rtx = guard.room_tx(&namespace, &room.id);
+            match precondition {
+                Some(WritePrecondition::Cas {
+                    expected_room_tx_id,
+                }) if cur_rtx != expected_room_tx_id => {
+                    return Some(ServerMessage::Err {
+                        req_id,
+                        error: RepoError::PreconditionFailed {
+                            expected: expected_room_tx_id,
+                            actual: cur_rtx,
+                        },
+                    });
                 }
+                Some(WritePrecondition::Rebase { .. }) => {
+                    return Some(ServerMessage::Err {
+                        req_id,
+                        error: RepoError::Unsupported(
+                            "rebase precondition is only supported on loro_doc rooms".into(),
+                        ),
+                    });
+                }
+                _ => {}
             }
-            let tx = guard.next_tx();
-            let prev_rtx = guard.room_tx(&namespace, &room.id);
-            let rtx = guard.bump_room_tx(&namespace, &room.id);
-            if room.kind == RoomKind::Meta
-                && let Some(sub_id) = guard.meta_subs.get(&(namespace, room.id)).copied()
-                && let Ok(changes) = serde_json::to_value(&delta_entries)
-                    .and_then(serde_json::from_value::<WireValue>)
-            {
-                let _sent = outbound_tx.send(ServerMessage::FlockChanges {
-                    sub_id,
-                    from_room_tx_id: prev_rtx,
-                    tx_id: tx,
-                    room_tx_id: rtx,
-                    changes,
-                    gap: false,
-                    origin: UpdateOrigin::Local,
+            apply_flock_batch_ops(&mut guard, outbound_tx, req_id, namespace, room, ops)
+        }
+        ClientRequest::FlockBatchConditional {
+            namespace,
+            room,
+            ops,
+            read_set,
+            ..
+        } => {
+            let cur_rtx = guard.room_tx(&namespace, &room.id);
+            let prefix = format!("mock-readset:{namespace}:{}:", room.id);
+            let Some(expected_rtx) = read_set
+                .strip_prefix(&prefix)
+                .and_then(|s| s.parse::<u64>().ok())
+                .map(TxId)
+            else {
+                return Some(ServerMessage::Err {
+                    req_id,
+                    error: RepoError::InvalidPatch("invalid mock read_set".into()),
+                });
+            };
+            if cur_rtx != expected_rtx {
+                return Some(ServerMessage::Err {
+                    req_id,
+                    error: RepoError::PreconditionFailed {
+                        expected: expected_rtx,
+                        actual: cur_rtx,
+                    },
                 });
             }
+            apply_flock_batch_ops(&mut guard, outbound_tx, req_id, namespace, room, ops)
+        }
+        ClientRequest::FlockReadMany {
+            namespace,
+            room,
+            selectors,
+            budget,
+        } => {
+            if selectors.len() > 128 {
+                return Some(ServerMessage::Err {
+                    req_id,
+                    error: RepoError::InvalidPatch("at most 128 read selectors".into()),
+                });
+            }
+            if budget.max_rows == 0 || budget.max_bytes == 0 {
+                return Some(ServerMessage::Err {
+                    req_id,
+                    error: RepoError::BudgetExceeded("read_many budget exhausted".into()),
+                });
+            }
+            let table = guard.flocks.get(&(namespace.clone(), room.id.clone()));
+            let mut results = Vec::with_capacity(selectors.len());
+            let mut row_count = 0usize;
+            let mut byte_count = 0usize;
+            for selector in selectors {
+                let mut rows = Vec::new();
+                match selector {
+                    FlockReadSelector::Key { key } => {
+                        let target = wire_key_strings(&key);
+                        if target.is_empty() {
+                            return Some(ServerMessage::Err {
+                                req_id,
+                                error: RepoError::InvalidPatch("empty flock key".into()),
+                            });
+                        }
+                        if let Some(table) = table
+                            && let Some((k, v)) = table.get_key_value(&target)
+                        {
+                            row_count += 1;
+                            rows.push(to_flock_state_entry(k, v));
+                        }
+                    }
+                    FlockReadSelector::Prefix { prefix } => {
+                        let pref = wire_key_strings(&prefix);
+                        if let Some(table) = table {
+                            for (k, v) in table.iter().filter(|(k, _)| k.starts_with(&pref)) {
+                                row_count += 1;
+                                rows.push(to_flock_state_entry(k, v));
+                            }
+                        }
+                    }
+                }
+                byte_count += serde_json::to_vec(&rows).map(|b| b.len()).unwrap_or(0);
+                if row_count > budget.max_rows || byte_count > budget.max_bytes {
+                    return Some(ServerMessage::Err {
+                        req_id,
+                        error: RepoError::BudgetExceeded("read_many budget exhausted".into()),
+                    });
+                }
+                results.push(rows);
+            }
+            let tx = guard.next_tx();
+            let rtx = guard.room_tx(&namespace, &room.id);
+            let read_set = format!("mock-readset:{namespace}:{}:{}", room.id, rtx.0);
             Some(ServerMessage::Ok {
                 req_id,
-                data: RpcResult::Ack {
+                data: RpcResult::FlockReadMany {
                     tx_id: tx,
                     room_tx_id: rtx,
+                    results,
+                    read_set,
                 },
             })
         }
@@ -677,12 +832,27 @@ fn handle_server_envelope(
             namespace,
             room,
             patch,
+            precondition,
             ..
         } => {
+            let cur_rtx = guard.room_tx(&namespace, &room.id);
+            if let Some(WritePrecondition::Cas {
+                expected_room_tx_id,
+            }) = precondition
+                && cur_rtx != expected_room_tx_id
+            {
+                return Some(ServerMessage::Err {
+                    req_id,
+                    error: RepoError::PreconditionFailed {
+                        expected: expected_room_tx_id,
+                        actual: cur_rtx,
+                    },
+                });
+            }
             let ops = serde_json::to_value(patch).expect("patch json");
             let doc = guard
                 .docs_json
-                .entry((namespace, room.id))
+                .entry((namespace.clone(), room.id.clone()))
                 .or_insert_with(|| json!({}));
             if let Some(arr) = ops.as_array() {
                 for op in arr {
@@ -707,11 +877,12 @@ fn handle_server_envelope(
                 }
             }
             let tx = guard.next_tx();
+            let rtx = guard.bump_room_tx(&namespace, &room.id);
             Some(ServerMessage::Ok {
                 req_id,
                 data: RpcResult::Ack {
                     tx_id: tx,
-                    room_tx_id: tx,
+                    room_tx_id: rtx,
                 },
             })
         }
@@ -724,15 +895,16 @@ fn handle_server_envelope(
             let segs = path_json.as_array().cloned().unwrap_or_default();
             let val = guard
                 .docs_json
-                .get(&(namespace, room.id))
+                .get(&(namespace.clone(), room.id.clone()))
                 .map(|root| read_json_path(root, &segs))
                 .unwrap_or(Value::Null);
             let tx = guard.next_tx();
+            let rtx = guard.room_tx(&namespace, &room.id);
             Some(ServerMessage::Ok {
                 req_id,
                 data: RpcResult::DocSnapshot {
                     tx_id: tx,
-                    room_tx_id: tx,
+                    room_tx_id: rtx,
                     value: serde_json::from_value(val).expect("wv"),
                 },
             })
@@ -882,16 +1054,10 @@ fn handle_server_envelope(
                 },
             },
         }),
-        _ => {
-            let tx = guard.next_tx();
-            Some(ServerMessage::Ok {
-                req_id,
-                data: RpcResult::Ack {
-                    tx_id: tx,
-                    room_tx_id: tx,
-                },
-            })
-        }
+        other => Some(ServerMessage::Err {
+            req_id,
+            error: RepoError::Unsupported(format!("unhandled mock request: {other:?}")),
+        }),
     }
 }
 
@@ -1172,6 +1338,146 @@ async fn auth_token_provider_domains_projection_and_doc_bridge_end_to_end() {
         })
         .await
         .expect("send message");
+
+    // Replaying session create after rename must preserve renamed title, fill only missing fields, and keep mq intact.
+    runtime
+        .execute(ClientCommand::Session {
+            action: "rename".to_string(),
+            workspace_id: ws.clone(),
+            session_id: Some(sid.clone()),
+            turn_id: None,
+            payload: json!({ "title": "Renamed Session" }),
+        })
+        .await
+        .expect("rename session");
+    runtime
+        .execute(ClientCommand::Session {
+            action: "create".to_string(),
+            workspace_id: ws.clone(),
+            session_id: Some(sid.clone()),
+            turn_id: None,
+            payload: json!({ "title": "Stale Retry Title", "topic": "filled-missing" }),
+        })
+        .await
+        .expect("replay create on active session");
+    let after_replay = runtime
+        .execute(ClientCommand::Session {
+            action: "get".to_string(),
+            workspace_id: ws.clone(),
+            session_id: Some(sid.clone()),
+            turn_id: None,
+            payload: json!({}),
+        })
+        .await
+        .expect("get session after replay create");
+    let ClientReply::Json {
+        data: replay_data, ..
+    } = after_replay
+    else {
+        panic!("expected json reply");
+    };
+    assert_eq!(replay_data["deleted"], json!(false));
+    assert_eq!(replay_data["meta"]["title"], json!("Renamed Session"));
+    assert_eq!(replay_data["meta"]["topic"], json!("filled-missing"));
+    assert_eq!(replay_data["doc"]["mq"][0]["turnId"], json!("turn-1"));
+
+    // Deleted session must reject create replay with Conflict and stay deleted.
+    let sid_del = SessionId("sess-deleted".to_string());
+    runtime
+        .execute(ClientCommand::Session {
+            action: "create".to_string(),
+            workspace_id: ws.clone(),
+            session_id: Some(sid_del.clone()),
+            turn_id: None,
+            payload: json!({ "title": "To Delete" }),
+        })
+        .await
+        .expect("create deleted-target session");
+    runtime
+        .execute(ClientCommand::Session {
+            action: "delete".to_string(),
+            workspace_id: ws.clone(),
+            session_id: Some(sid_del.clone()),
+            turn_id: None,
+            payload: json!({}),
+        })
+        .await
+        .expect("delete session");
+    let deleted_create_err = runtime
+        .execute(ClientCommand::Session {
+            action: "create".to_string(),
+            workspace_id: ws.clone(),
+            session_id: Some(sid_del.clone()),
+            turn_id: None,
+            payload: json!({ "title": "Must Not Resurrect" }),
+        })
+        .await
+        .expect_err("replaying create on deleted session must conflict");
+    assert_eq!(deleted_create_err.kind, lody_ports::PortErrorKind::Conflict);
+    let after_del_get = runtime
+        .execute(ClientCommand::Session {
+            action: "get".to_string(),
+            workspace_id: ws.clone(),
+            session_id: Some(sid_del),
+            turn_id: None,
+            payload: json!({}),
+        })
+        .await
+        .expect("get deleted session");
+    let ClientReply::Json {
+        data: deleted_data, ..
+    } = after_del_get
+    else {
+        panic!("expected json reply");
+    };
+    assert_eq!(deleted_data["deleted"], json!(true));
+    assert_eq!(deleted_data["meta"]["title"], json!("To Delete"));
+
+    // Pre-existing latestUserMsgId without lastHandledUserMsgId must NOT drop first send of that turnId.
+    let sid_pre = SessionId("sess-latest-pre".to_string());
+    runtime
+        .execute(ClientCommand::Session {
+            action: "create".to_string(),
+            workspace_id: ws.clone(),
+            session_id: Some(sid_pre.clone()),
+            turn_id: None,
+            payload: json!({ "title": "Pre-seeded", "latestUserMsgId": "turn-pre-a" }),
+        })
+        .await
+        .expect("create pre-seeded latestUserMsgId session");
+    runtime
+        .execute(ClientCommand::Extended {
+            namespace: "message".to_string(),
+            action: "send".to_string(),
+            schema_version: 1,
+            payload: json!({
+                "workspaceId": ws.0,
+                "sessionId": sid_pre.0,
+                "turnId": "turn-pre-a",
+                "prompt": "must enqueue first turn",
+            }),
+        })
+        .await
+        .expect("first send matching pre-seeded latestUserMsgId must enqueue");
+    let after_pre_get = runtime
+        .execute(ClientCommand::Session {
+            action: "get".to_string(),
+            workspace_id: ws.clone(),
+            session_id: Some(sid_pre),
+            turn_id: None,
+            payload: json!({}),
+        })
+        .await
+        .expect("get pre-seeded session");
+    let ClientReply::Json { data: pre_data, .. } = after_pre_get else {
+        panic!("expected json reply");
+    };
+    let pre_mq = pre_data["doc"]["mq"]
+        .as_array()
+        .expect("mq array after first send");
+    assert_eq!(pre_mq.len(), 1);
+    assert_eq!(pre_mq[0]["turnId"], json!("turn-pre-a"));
+    assert_eq!(pre_mq[0]["prompt"], json!("must enqueue first turn"));
 
     let _roost = runtime
         .execute(ClientCommand::History {
