@@ -255,6 +255,13 @@ mod cases {
     }
 
     #[cfg(feature = "connected")]
+    impl HubInflightWatch {
+        pub(super) fn count(&self) -> usize {
+            *self.0.borrow()
+        }
+    }
+
+    #[cfg(feature = "connected")]
     struct HubInflightGuard(Arc<HubInflightWatch>);
 
     #[cfg(feature = "connected")]
@@ -314,6 +321,7 @@ mod cases {
         pub(super) streams_appends: Vec<(String, Vec<u8>)>,
         pub(super) streams_fail_post_status: Option<u16>,
         pub(super) streams_failed_posts: Vec<(String, u16)>,
+        pub(super) streams_post_log: Vec<(String, bool)>,
         pub(super) inflight_watch: Arc<HubInflightWatch>,
         pub(super) force_error_path: Option<&'static str>,
         pub(super) pause_skip: usize,

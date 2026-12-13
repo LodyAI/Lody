@@ -13,6 +13,10 @@ pub(super) async fn handle_streams_test_http(
     let post_pause = {
         let mut g = srv_state.lock().await;
         g.http_calls.push((req_path.to_string(), tok.clone()));
+        if method == "POST" {
+            g.streams_post_log
+                .push((path_only.to_string(), !tok.is_empty()));
+        }
         if method == "POST"
             && g.pause
                 .as_ref()
@@ -178,7 +182,7 @@ mod cases {
                 || t.starts_with("stream-tok-alpha-b-")
                 || t.starts_with("plain-stream-tok-alpha-b-")
         };
-        let (rt_a, _) = Box::pin(start_connected_test_runtime(
+        let (rt_a, engine_a) = Box::pin(start_connected_test_runtime(
             dir_a.path(),
             "m-offline-inflight-a",
             &profile,
@@ -274,11 +278,11 @@ mod cases {
         // then release loopback 401 and record any second HTTP retry emitted by with_bearer_meta.
         let entered = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
-        let pre_inflight_len = {
+        let (pre_inflight_post_len, pre_inflight_http_len) = {
             let mut g = hub_state.lock().await;
             g.pause_skip = 0;
             g.pause = Some(("streams:POST", Arc::clone(&entered), Arc::clone(&release)));
-            g.http_calls.len()
+            (g.streams_post_log.len(), g.http_calls.len())
         };
         rt_a.doc_bridge()
             .apply_local_update(doc_a, author_a.next_update("inflight-401-doc-1"))
@@ -305,22 +309,25 @@ mod cases {
         tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
             .await
             .expect("timed out waiting for in-flight /streams/ POST");
-        {
+        let target_post_path = {
             let g = hub_state.lock().await;
             assert!(
-                *g.inflight_watch.0.borrow() >= 1,
+                g.inflight_watch.count() >= 1,
                 "expected first /streams/ POST to be in-flight"
             );
-            let streams_calls: Vec<_> = g.http_calls[pre_inflight_len..]
-                .iter()
-                .filter(|(p, _)| p.starts_with("/streams/"))
-                .collect();
+            let held_posts = &g.streams_post_log[pre_inflight_post_len..];
             assert_eq!(
-                streams_calls.len(),
+                held_posts.len(),
                 1,
-                "expected single blocked /streams/ POST before offline switch: {streams_calls:?}"
+                "expected exactly 1 held /streams/ POST before offline transition (post_count={})",
+                held_posts.len()
             );
-        }
+            assert!(
+                held_posts[0].1,
+                "expected held first /streams/ POST to carry a bearer token"
+            );
+            held_posts[0].0.clone()
+        };
 
         // Offline transition does not wait on ns.sync_lock or RepoEngine in_flight.
         drop(
@@ -328,21 +335,31 @@ mod cases {
                 .await
                 .expect("offline switch must complete without waiting on in-flight HTTP"),
         );
-        let pre_release_len = {
+        let (pre_release_post_len, pre_release_http_len) = {
             let mut g = hub_state.lock().await;
             assert!(
-                *g.inflight_watch.0.borrow() >= 1,
+                g.inflight_watch.count() >= 1,
                 "first /streams/ POST must remain in-flight until 401 is released"
             );
+            let switch_posts = &g.streams_post_log[pre_inflight_post_len..];
+            assert_eq!(
+                switch_posts.len(),
+                1,
+                "offline transition must not emit additional /streams/ POST requests (post_count={})",
+                switch_posts.len()
+            );
+            let non_b_control_calls: Vec<(String, String)> = g.http_calls[pre_inflight_http_len..]
+                .iter()
+                .filter(|(p, t)| !is_peer_b_tok(t) && !p.starts_with("/streams/"))
+                .cloned()
+                .collect();
             assert!(
-                g.http_calls[pre_inflight_len..]
-                    .iter()
-                    .filter(|(_, t)| !is_peer_b_tok(t))
-                    .all(|(p, _)| p.starts_with("/streams/")),
-                "offline transition should not emit extra control-plane HTTP calls"
+                non_b_control_calls.is_empty(),
+                "offline transition should not emit control-plane HTTP calls ({})",
+                summarize_http_calls("offline_transition_control", &non_b_control_calls)
             );
             g.streams_fail_post_status = Some(401);
-            g.http_calls.len()
+            (g.streams_post_log.len(), g.http_calls.len())
         };
 
         release.notify_one();
@@ -354,13 +371,22 @@ mod cases {
             sync_res.is_err(),
             "in-flight sync hitting loopback 401 after offline switch must fail"
         );
+        // Drain ns.sync_lock directly on RepoClient so even if background live::push_loop won the
+        // first POST, we deterministically wait until push_remote + any op(None) retry exits.
+        let ns_repo = engine_a
+            .repo_client()
+            .namespace(&ws_a.0, loro_repo_client::NamespaceConfig::default());
+        let drain_res = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            ns_repo.sync_all(Some("origin")),
+        )
+        .await
+        .expect("timed out draining ns.sync_lock after offline 401");
+        assert!(
+            drain_res.is_err(),
+            "offline sync_lock drain with cleared token must fail closed"
+        );
         wait_hub_inflight_idle(&hub_state).await;
-        let post_release_calls: Vec<(String, String)> = hub_state.lock().await.http_calls
-            [pre_release_len..]
-            .iter()
-            .filter(|(_, t)| !is_peer_b_tok(t))
-            .cloned()
-            .collect();
 
         // 3. Queue additional offline edits with zero HTTP calls, reconnect online, and verify B reads all writes.
         let pre_off_edits = hub_state.lock().await.http_calls.len();
@@ -394,8 +420,8 @@ mod cases {
             .expect("offline session turn queued after in-flight 401"),
         );
         wait_hub_inflight_idle(&hub_state).await;
-        {
-            let g = hub_state.lock().await;
+        let (anon_target_posts, authed_target_posts, other_posts, non_b_release_summary) = {
+            let mut g = hub_state.lock().await;
             let non_b_off_calls: Vec<(String, String)> = g.http_calls[pre_off_edits..]
                 .iter()
                 .filter(|(_, t)| !is_peer_b_tok(t))
@@ -406,9 +432,29 @@ mod cases {
                 "offline edits after in-flight 401 made non-B HTTP calls ({})",
                 summarize_http_calls("offline_after_inflight_401", &non_b_off_calls)
             );
-        }
-
-        hub_state.lock().await.streams_fail_post_status = None;
+            let posts = &g.streams_post_log[pre_release_post_len..];
+            let anon_target = posts
+                .iter()
+                .filter(|(p, has_auth)| *p == target_post_path && !*has_auth)
+                .count();
+            let authed_target = posts
+                .iter()
+                .filter(|(p, has_auth)| *p == target_post_path && *has_auth)
+                .count();
+            let other = posts.iter().filter(|(p, _)| *p != target_post_path).count();
+            let non_b_calls: Vec<(String, String)> = g.http_calls[pre_release_http_len..]
+                .iter()
+                .filter(|(_, t)| !is_peer_b_tok(t))
+                .cloned()
+                .collect();
+            g.streams_fail_post_status = None;
+            (
+                anon_target,
+                authed_target,
+                other,
+                summarize_http_calls("post_release_until_recovery", &non_b_calls),
+            )
+        };
         drop(
             Box::pin(host_ctrl_a.switch_profile(switch_a(false)))
                 .await
@@ -437,7 +483,8 @@ mod cases {
         let has_offline_2 = texts_b.iter().any(|t| t == "offline-after-401-2");
         assert!(
             has_seed_0 && has_inflight_1 && has_offline_2,
-            "peer B must read seed, in-flight 401, and offline writes (texts={texts_b:?})"
+            "peer B must read seed, in-flight 401, and offline writes (text_count={} has_seed={has_seed_0} has_inflight={has_inflight_1} has_offline={has_offline_2})",
+            texts_b.len()
         );
         let ClientReply::Json { data: sess_b, .. } = rt_b
             .execute(ClientCommand::Session {
@@ -471,9 +518,8 @@ mod cases {
         // to None, so sync.rs:3566-3568 returns Ok(None) != Some(old_tok) and sync.rs:3693-3698
         // retries op(None) -> streams_backend.rs:503-513 without Authorization after 401.
         assert!(
-            post_release_calls.is_empty(),
-            "offline transition before loopback 401 must not send a second HTTP request ({}): {post_release_calls:?}",
-            summarize_http_calls("post_release_after_offline", &post_release_calls)
+            anon_target_posts == 0 && authed_target_posts == 0 && other_posts == 0,
+            "offline transition before loopback 401 must not emit post-release POSTs (anon_target_posts={anon_target_posts} authed_target_posts={authed_target_posts} other_posts={other_posts} {non_b_release_summary})"
         );
     }
 }
