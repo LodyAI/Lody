@@ -8,10 +8,43 @@ use lody_ports::{
     HistoryPort, HistoryTurnRecord, LocalMachineRegistration, LoroSessionDocMutation, MachineId,
     PortErrorKind, SessionId, TurnId, TurnTerminalOutcome, UserId, WorkspaceId,
 };
-use loro_repo_types::{RoomKey, RoomKind};
+use loro_repo_engine::{ClientRequest, RepoError, RpcResult};
+use loro_repo_types::{
+    RoomKey, RoomKind, RoostBatchWrite, RoostBatchWriteOp, RoostPathSegment, RoostQuery,
+};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::sync::Arc;
+
+fn test_roost_room_exists(hub: &LoroEngineHub, ws: &WorkspaceId, room: &RoomKey) -> bool {
+    match hub.engine().execute(ClientRequest::RoostRead {
+        namespace: ws.0.clone(),
+        room: room.clone(),
+        query: RoostQuery::Changes,
+    }) {
+        Ok(_) => true,
+        Err(RepoError::RoomNotFound(_)) => false,
+        Err(err) => panic!("unexpected RoostRead error checking room existence: {err}"),
+    }
+}
+
+fn test_match_roost_route(
+    route: &loro_repo_types::StreamRouteRule,
+    room_id: &str,
+) -> Option<String> {
+    let prefix = route.strip_prefix.as_deref()?;
+    let rest = room_id.strip_prefix(prefix)?;
+    if rest.is_empty() {
+        return None;
+    }
+    if let Some(forbidden) = route.reject_rest_contains.as_deref()
+        && rest.contains(forbidden)
+    {
+        return None;
+    }
+    Some(route.stream_id.replace("{rest}", rest))
+}
 
 struct RecordingPushSink(Arc<Mutex<Vec<(String, DataPlaneRoom)>>>);
 
@@ -36,12 +69,23 @@ fn roost_transport_preserves_room_key_routes_and_plaintext_isolation() {
     let mid = MachineId("m-route-roost".to_string());
     let hub = LoroEngineHub::open_dir(tmp.path(), mid.clone()).unwrap();
 
-    // Verify route aligns with A1's lody_workspace_roost_route and preserves RoomKind::RoostStream session-{sid}.
+    // Canonical LoroStreams route strips `{ws}:sh:` (matching `{ws}:sh:{sessionId}` while rejecting
+    // sub-streams containing `:`), while legacy pre-upgrade rooms keep local `session-{sid}` fallback.
     let route = lody_workspace_roost_route(&ws.0);
     assert_eq!(route.kind, RoomKind::RoostStream);
-    assert_eq!(route.strip_prefix.as_deref(), Some("session-"));
+    assert_eq!(route.strip_prefix.as_deref(), Some("ws-route-check:sh:"));
     assert_eq!(route.stream_id, "ws-route-check:sh:{rest}");
+    assert_eq!(route.reject_rest_contains.as_deref(), Some(":"));
     assert!(!route.skip);
+    assert_eq!(
+        test_match_roost_route(&route, "ws-route-check:sh:sess-01").as_deref(),
+        Some("ws-route-check:sh:sess-01")
+    );
+    assert_eq!(
+        test_match_roost_route(&route, "ws-route-check:sh:sess-01:generation:1"),
+        None
+    );
+    assert_eq!(test_match_roost_route(&route, "session-sess-01"), None);
 
     let room_key = roost_session_room_key("sess-01").unwrap();
     assert_eq!(
@@ -49,6 +93,99 @@ fn roost_transport_preserves_room_key_routes_and_plaintext_isolation() {
         RoomKey::new(RoomKind::RoostStream, "session-sess-01")
     );
     assert!(roost_session_room_key(" ").is_err());
+
+    // Actual local read/write parity: canonical sessions use `{ws}:sh:{sid}` while seeded legacy
+    // `session-{sid}` rooms read, export, and check durability in-place without migration.
+    let store = RoostHistoryStore::new(Arc::clone(&hub));
+    let canon_sid = SessionId("sess-canonical".to_string());
+    let canon_room = RoomKey::new(
+        RoomKind::RoostStream,
+        format!("{}:sh:{}", ws.0, canon_sid.0),
+    );
+    let canon_legacy_room = roost_session_room_key(&canon_sid.0).unwrap();
+    store
+        .upsert_turn_record(
+            &ws,
+            &canon_sid,
+            &HistoryTurnRecord {
+                turn_id: TurnId("turn_canon_route".to_string()),
+                author_user_id: Some(UserId("u_alice".to_string())),
+                user_prompt: "canonical route prompt".to_string(),
+                assistant_blocks: Vec::new(),
+                outcome: Some(TurnTerminalOutcome::Finished),
+            },
+        )
+        .unwrap();
+    assert!(test_roost_room_exists(&hub, &ws, &canon_room));
+    assert!(!test_roost_room_exists(&hub, &ws, &canon_legacy_room));
+    assert_eq!(
+        hub.roost_read_raw_entries(&ws, &canon_sid.0).unwrap().len(),
+        1
+    );
+    assert!(
+        !hub.roost_export_local_frames(&ws, &canon_sid.0, 0, 256 * 1024)
+            .unwrap()
+            .frames
+            .is_empty()
+    );
+
+    let legacy_sid = SessionId("sess-legacy-route".to_string());
+    let legacy_room = roost_session_room_key(&legacy_sid.0).unwrap();
+    let legacy_canon_room = RoomKey::new(
+        RoomKind::RoostStream,
+        format!("{}:sh:{}", ws.0, legacy_sid.0),
+    );
+    hub.ensure_room(&ws, &legacy_room, BTreeMap::new()).unwrap();
+    drop(
+        hub.execute(ClientRequest::RoostWriteBatch {
+            namespace: ws.0.clone(),
+            room: legacy_room.clone(),
+            writer_seed_b64: hub.roost_writer_seed_b64().to_string(),
+            writes: vec![RoostBatchWrite::Create {
+                parents: Vec::new(),
+                content_json: json!({
+                    "rawEntry": {
+                        "id": "turn_legacy_route",
+                        "userId": "u_alice",
+                        "role": "user",
+                        "status": "handled",
+                        "timestamp": "2026-12-13T00:00:00Z",
+                        "items": [{ "type": "text", "text": "legacy route prompt" }],
+                    }
+                })
+                .to_string(),
+            }],
+            index_puts: Vec::new(),
+            expected_event_cursor: None,
+            expected_indexes: Vec::new(),
+            receipt_checks: Vec::new(),
+            commit_metadata: None,
+            derived_indexes: None,
+            exclusive: false,
+            writer: None,
+        })
+        .unwrap(),
+    );
+    assert!(test_roost_room_exists(&hub, &ws, &legacy_room));
+    assert!(!test_roost_room_exists(&hub, &ws, &legacy_canon_room));
+    assert!(
+        store
+            .is_user_turn_durable(&ws, &legacy_sid, &TurnId("turn_legacy_route".to_string()))
+            .unwrap()
+    );
+    assert_eq!(
+        hub.roost_read_raw_entries(&ws, &legacy_sid.0)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        !hub.roost_export_local_frames(&ws, &legacy_sid.0, 0, 256 * 1024)
+            .unwrap()
+            .frames
+            .is_empty()
+    );
+    assert!(!test_roost_room_exists(&hub, &ws, &legacy_canon_room));
 
     // Never treat RoostStream (:sh:) as a LoroDoc or FlockDoc room.
     let roost_room = DataPlaneRoom::RoostStream {
@@ -149,10 +286,6 @@ fn roost_rst1_batch_matches_ts_content_v1_vector_and_rejects_corruption() {
 
 #[test]
 fn roost_import_detects_incomplete_turn_hole_and_clears_after_replay() {
-    use loro_repo_engine::{ClientRequest, RpcResult};
-    use loro_repo_types::{RoostBatchWrite, RoostBatchWriteOp, RoostPathSegment};
-    use std::collections::BTreeMap;
-
     let dir_peer = tempfile::tempdir().unwrap();
     let dir_recv = tempfile::tempdir().unwrap();
     let ws = WorkspaceId("ws-hole-check".to_string());
@@ -467,21 +600,6 @@ fn roost_transport_two_isolated_hubs_sync_bidirectionally_without_echo_or_duplic
 
 #[test]
 fn roost_transport_routes_new_and_legacy_rooms_without_migration_or_duplicate_dispatch() {
-    use loro_repo_engine::{ClientRequest, RepoError};
-    use loro_repo_types::RoostQuery;
-
-    fn room_exists(hub: &LoroEngineHub, ws: &WorkspaceId, room: &RoomKey) -> bool {
-        match hub.engine().execute(ClientRequest::RoostRead {
-            namespace: ws.0.clone(),
-            room: room.clone(),
-            query: RoostQuery::Changes,
-        }) {
-            Ok(_) => true,
-            Err(RepoError::RoomNotFound(_)) => false,
-            Err(err) => panic!("unexpected RoostRead error checking room existence: {err}"),
-        }
-    }
-
     let ws = WorkspaceId("ws-room-parity".to_string());
     let uid = UserId("u_alice".to_string());
 
@@ -514,8 +632,8 @@ fn roost_transport_routes_new_and_legacy_rooms_without_migration_or_duplicate_di
             },
         )
         .unwrap();
-    assert!(room_exists(&hub_a, &ws, &canonical_new));
-    assert!(!room_exists(&hub_a, &ws, &legacy_new));
+    assert!(test_roost_room_exists(&hub_a, &ws, &canonical_new));
+    assert!(!test_roost_room_exists(&hub_a, &ws, &legacy_new));
 
     let exported_new = hub_a
         .roost_export_local_frames(&ws, &new_sid.0, 0, 256 * 1024)
@@ -525,8 +643,8 @@ fn roost_transport_routes_new_and_legacy_rooms_without_migration_or_duplicate_di
         .roost_import_remote_frames(&ws, &new_sid.0, &exported_new.frames)
         .unwrap();
     assert!(imported_b.changed);
-    assert!(room_exists(&hub_b, &ws, &canonical_new));
-    assert!(!room_exists(&hub_b, &ws, &legacy_new));
+    assert!(test_roost_room_exists(&hub_b, &ws, &canonical_new));
+    assert!(!test_roost_room_exists(&hub_b, &ws, &legacy_new));
     assert!(
         store_b
             .is_user_turn_durable(&ws, &new_sid, &TurnId("turn_done_new".to_string()))
@@ -551,31 +669,53 @@ fn roost_transport_routes_new_and_legacy_rooms_without_migration_or_duplicate_di
         format!("{}:sh:{}", ws.0, legacy_sid.0),
     );
 
-    // Seed pre-upgrade completed turn frames directly into `session-sess-legacy-01`.
+    // Seed pre-upgrade `{rawEntry}` turn frames into legacy `session-sess-legacy-01` via the official
+    // CreateRoom (`ensure_room`) + `ImportRoomState` (RST1 batch) persistence path.
     let pre_dir = tempfile::tempdir().unwrap();
     let hub_pre =
         LoroEngineHub::open_dir(pre_dir.path(), MachineId("m_legacy".to_string())).unwrap();
-    let store_pre = RoostHistoryStore::new(Arc::clone(&hub_pre));
-    store_pre
-        .upsert_turn_record(
-            &ws,
-            &legacy_sid,
-            &HistoryTurnRecord {
-                turn_id: TurnId("turn_legacy_done".to_string()),
-                author_user_id: Some(uid.clone()),
-                user_prompt: "legacy question".to_string(),
-                assistant_blocks: vec![HistoryBlock::Text {
-                    text: "legacy answer".to_string(),
-                }],
-                outcome: Some(TurnTerminalOutcome::Finished),
-            },
-        )
+    hub_pre
+        .ensure_room(&ws, &legacy_room, BTreeMap::new())
         .unwrap();
+    drop(
+        hub_pre
+            .execute(ClientRequest::RoostWriteBatch {
+                namespace: ws.0.clone(),
+                room: legacy_room.clone(),
+                writer_seed_b64: hub_pre.roost_writer_seed_b64().to_string(),
+                writes: vec![RoostBatchWrite::Create {
+                    parents: Vec::new(),
+                    content_json: json!({
+                        "rawEntry": {
+                            "id": "turn_legacy_done",
+                            "userId": uid.0,
+                            "role": "user",
+                            "status": "handled",
+                            "timestamp": "2026-12-13T00:00:00Z",
+                            "items": [{ "type": "text", "text": "legacy question" }],
+                        }
+                    })
+                    .to_string(),
+                }],
+                index_puts: Vec::new(),
+                expected_event_cursor: None,
+                expected_indexes: Vec::new(),
+                receipt_checks: Vec::new(),
+                commit_metadata: None,
+                derived_indexes: None,
+                exclusive: false,
+                writer: None,
+            })
+            .unwrap(),
+    );
     let pre_frames = hub_pre
         .roost_export_local_frames(&ws, &legacy_sid.0, 0, 256 * 1024)
         .unwrap()
         .frames;
     let pre_rst1 = pack_rst1_frames(&pre_frames).unwrap();
+    hub_legacy
+        .ensure_room(&ws, &legacy_room, BTreeMap::new())
+        .unwrap();
     drop(
         hub_legacy
             .execute(ClientRequest::ImportRoomState {
@@ -588,8 +728,8 @@ fn roost_transport_routes_new_and_legacy_rooms_without_migration_or_duplicate_di
             })
             .unwrap(),
     );
-    assert!(room_exists(&hub_legacy, &ws, &legacy_room));
-    assert!(!room_exists(&hub_legacy, &ws, &canonical_legacy));
+    assert!(test_roost_room_exists(&hub_legacy, &ws, &legacy_room));
+    assert!(!test_roost_room_exists(&hub_legacy, &ws, &canonical_legacy));
 
     // Write another local turn on legacy host -> must append to legacy room and export cleanly.
     store_legacy
@@ -605,7 +745,7 @@ fn roost_transport_routes_new_and_legacy_rooms_without_migration_or_duplicate_di
             },
         )
         .unwrap();
-    assert!(!room_exists(&hub_legacy, &ws, &canonical_legacy));
+    assert!(!test_roost_room_exists(&hub_legacy, &ws, &canonical_legacy));
     let exported_legacy = hub_legacy
         .roost_export_local_frames(&ws, &legacy_sid.0, 0, 256 * 1024)
         .unwrap();
@@ -636,15 +776,14 @@ fn roost_transport_routes_new_and_legacy_rooms_without_migration_or_duplicate_di
             },
         )
         .unwrap();
-    let peer_reply_frames = hub_peer
+    let peer_reply_batch = hub_peer
         .roost_export_local_frames(&ws, &legacy_sid.0, 0, 256 * 1024)
-        .unwrap()
-        .frames;
+        .unwrap();
     let legacy_import = hub_legacy
-        .roost_import_remote_frames(&ws, &legacy_sid.0, &peer_reply_frames)
+        .roost_import_remote_frames(&ws, &legacy_sid.0, &peer_reply_batch.frames)
         .unwrap();
     assert!(legacy_import.changed);
-    assert!(!room_exists(&hub_legacy, &ws, &canonical_legacy));
+    assert!(!test_roost_room_exists(&hub_legacy, &ws, &canonical_legacy));
 
     // Completed turn remains visible & durable on legacy host (never re-dispatched) alongside peer reply.
     assert!(
@@ -665,6 +804,111 @@ fn roost_transport_routes_new_and_legacy_rooms_without_migration_or_duplicate_di
             "turn_legacy_done",
             "turn_legacy_local_2",
             "asst_legacy_reply"
+        ]
+    );
+
+    // Hole repair + missing-Create detection on a legacy `session-{sid}` room also stays scoped to
+    // `legacy_room` without touching `{ws}:sh:{sid}` or emitting spurious outbound frames.
+    let hole_created = hub_peer
+        .execute(ClientRequest::RoostWriteBatch {
+            namespace: ws.0.clone(),
+            room: canonical_legacy.clone(),
+            writer_seed_b64: hub_peer.roost_writer_seed_b64().to_string(),
+            writes: vec![RoostBatchWrite::Create {
+                parents: Vec::new(),
+                content_json: json!({
+                    "id": "turn_legacy_repaired",
+                    "role": "user",
+                    "status": "queued",
+                    "items": [{ "type": "text", "text": "repaired legacy hole" }],
+                })
+                .to_string(),
+            }],
+            index_puts: Vec::new(),
+            expected_event_cursor: None,
+            expected_indexes: Vec::new(),
+            receipt_checks: Vec::new(),
+            commit_metadata: None,
+            derived_indexes: None,
+            exclusive: false,
+            writer: None,
+        })
+        .unwrap();
+    let hole_turn_hex = match hole_created {
+        RpcResult::RoostBatch { updates, .. } => updates[0].turn_id_hex.clone(),
+        other => panic!("unexpected RoostBatch result: {other:?}"),
+    };
+    drop(
+        hub_peer
+            .execute(ClientRequest::RoostWriteBatch {
+                namespace: ws.0.clone(),
+                room: canonical_legacy.clone(),
+                writer_seed_b64: hub_peer.roost_writer_seed_b64().to_string(),
+                writes: vec![RoostBatchWrite::Edit {
+                    turn_id_hex: hole_turn_hex,
+                    expected_next_seq: 1,
+                    ops: vec![RoostBatchWriteOp::Set {
+                        path: vec![RoostPathSegment::Key("status".to_string())],
+                        value_json: json!("handled").to_string(),
+                    }],
+                }],
+                index_puts: Vec::new(),
+                expected_event_cursor: None,
+                expected_indexes: Vec::new(),
+                receipt_checks: Vec::new(),
+                commit_metadata: None,
+                derived_indexes: None,
+                exclusive: false,
+                writer: None,
+            })
+            .unwrap(),
+    );
+    let hole_frames = hub_peer
+        .roost_export_local_frames(&ws, &legacy_sid.0, peer_reply_batch.next_cursor, 256 * 1024)
+        .unwrap()
+        .frames;
+    assert_eq!(hole_frames.len(), 2);
+
+    let legacy_partial = hub_legacy
+        .roost_import_remote_frames(&ws, &legacy_sid.0, &[hole_frames[1].clone()])
+        .unwrap();
+    assert!(legacy_partial.has_pending_dependencies);
+    assert!(!test_roost_room_exists(&hub_legacy, &ws, &canonical_legacy));
+    assert!(
+        hub_legacy
+            .roost_import_remote_frames(&ws, &legacy_sid.0, &[])
+            .unwrap()
+            .has_pending_dependencies
+    );
+    assert!(
+        hub_legacy
+            .roost_export_local_frames(&ws, &legacy_sid.0, exported_legacy.next_cursor, 256 * 1024)
+            .unwrap()
+            .frames
+            .is_empty()
+    );
+
+    let legacy_repaired = hub_legacy
+        .roost_import_remote_frames(&ws, &legacy_sid.0, &hole_frames)
+        .unwrap();
+    assert!(legacy_repaired.remote_changes_applied);
+    assert!(!legacy_repaired.has_pending_dependencies);
+    assert!(!test_roost_room_exists(&hub_legacy, &ws, &canonical_legacy));
+
+    let after_repair_entries = hub_legacy
+        .roost_read_raw_entries(&ws, &legacy_sid.0)
+        .unwrap();
+    let after_repair_ids: Vec<&str> = after_repair_entries
+        .iter()
+        .filter_map(|v| v.get("id").and_then(Value::as_str))
+        .collect();
+    assert_eq!(
+        after_repair_ids,
+        vec![
+            "turn_legacy_done",
+            "turn_legacy_local_2",
+            "asst_legacy_reply",
+            "turn_legacy_repaired"
         ]
     );
 }
