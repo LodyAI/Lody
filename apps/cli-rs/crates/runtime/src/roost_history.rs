@@ -8,6 +8,7 @@ use lody_ports::{
 };
 use parking_lot::{Mutex, RwLock};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use uuid::Uuid;
@@ -25,6 +26,8 @@ struct SessionRevisionState {
     revision: u64,
     log: SessionRevisionLog,
     writes: Arc<Mutex<()>>,
+    last_observed: Option<Vec<(String, [u8; 32])>>,
+    pending_external_reset: bool,
 }
 
 pub(crate) struct RoostHistoryService {
@@ -82,6 +85,7 @@ impl RoostHistoryService {
                 .or_default();
             state.revision += 1;
             state.log.record_external_reset(state.revision);
+            state.pending_external_reset = true;
             state.revision
         };
         if self.subscriptions.lock().is_empty() {
@@ -99,12 +103,13 @@ impl RoostHistoryService {
         })
     }
 
-    fn current_state_snapshot(
+    fn reconcile_observed_state(
         &self,
         workspace_id: &WorkspaceId,
         session_id: &SessionId,
-        count: usize,
+        observed: Vec<(String, [u8; 32])>,
     ) -> (u64, SessionRevisionLog) {
+        let count = observed.len();
         let mut revs = self.revisions.lock();
         let state = revs
             .entry((workspace_id.0.clone(), session_id.0.clone()))
@@ -112,32 +117,69 @@ impl RoostHistoryService {
                 revision: count as u64,
                 ..Default::default()
             });
-        if (state.revision as usize) < count {
-            state.revision = count as u64;
-            state.log.record_external_reset(state.revision);
+        if state.pending_external_reset {
+            state.last_observed = Some(observed);
+            state.pending_external_reset = false;
+            return (state.revision, state.log.clone());
+        }
+        match &state.last_observed {
+            None => {
+                if (state.revision as usize) < count {
+                    state.revision = count as u64;
+                }
+                state.last_observed = Some(observed);
+            }
+            Some(prev) if *prev != observed => {
+                if observed.len() > prev.len() && observed[..prev.len()] == prev[..] {
+                    state.revision = (state.revision + 1).max(count as u64);
+                    let ids: Vec<String> = observed[prev.len()..]
+                        .iter()
+                        .filter(|(id, _)| !id.is_empty())
+                        .map(|(id, _)| id.clone())
+                        .collect();
+                    state
+                        .log
+                        .record_write(state.revision, true, Some(prev.len()), ids);
+                } else if observed.len() == prev.len()
+                    && prev
+                        .iter()
+                        .map(|(id, _)| id)
+                        .eq(observed.iter().map(|(id, _)| id))
+                {
+                    let ids: Vec<String> = prev
+                        .iter()
+                        .zip(observed.iter())
+                        .filter(|(a, b)| a != b)
+                        .map(|(_, (id, _))| id.clone())
+                        .filter(|id| !id.is_empty())
+                        .collect();
+                    state.revision = (state.revision + 1).max(count as u64);
+                    if ids.is_empty() {
+                        state.log.record_external_reset(state.revision);
+                    } else {
+                        state.log.record_write(state.revision, false, None, ids);
+                    }
+                } else {
+                    state.revision = (state.revision + 1).max(count as u64);
+                    state.log.record_external_reset(state.revision);
+                }
+                state.last_observed = Some(observed);
+            }
+            Some(_) => {}
         }
         (state.revision, state.log.clone())
-    }
-
-    fn current_revision(
-        &self,
-        workspace_id: &WorkspaceId,
-        session_id: &SessionId,
-        count: usize,
-    ) -> u64 {
-        self.current_state_snapshot(workspace_id, session_id, count)
-            .0
     }
 
     fn record_write_revision(
         &self,
         workspace_id: &WorkspaceId,
         session_id: &SessionId,
-        count: usize,
+        observed: Vec<(String, [u8; 32])>,
         structural: bool,
         from: Option<usize>,
         ids: Vec<String>,
     ) -> u64 {
+        let count = observed.len();
         let mut revs = self.revisions.lock();
         let state = revs
             .entry((workspace_id.0.clone(), session_id.0.clone()))
@@ -146,6 +188,8 @@ impl RoostHistoryService {
         state
             .log
             .record_write(state.revision, structural, from, ids);
+        state.last_observed = Some(observed);
+        state.pending_external_reset = false;
         state.revision
     }
 
@@ -222,6 +266,83 @@ fn build_closed_frame(session_id: &str, subscription_id: &str) -> Value {
         "subscriptionId": subscription_id,
         "event": "closed",
     })
+}
+
+fn hash_json_value(hasher: &mut Sha256, value: &Value) {
+    match value {
+        Value::Null => hasher.update([0]),
+        Value::Bool(b) => hasher.update([1, u8::from(*b)]),
+        Value::Number(n) => {
+            let s = n.to_string();
+            hasher.update([2]);
+            hasher.update(s.len().to_be_bytes());
+            hasher.update(s.as_bytes());
+        }
+        Value::String(s) => {
+            hasher.update([3]);
+            hasher.update(s.len().to_be_bytes());
+            hasher.update(s.as_bytes());
+        }
+        Value::Array(arr) => {
+            hasher.update([4]);
+            hasher.update(arr.len().to_be_bytes());
+            for item in arr {
+                hash_json_value(hasher, item);
+            }
+        }
+        Value::Object(map) => {
+            hasher.update([5]);
+            let mut entries: Vec<(&str, &Value)> =
+                map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            entries.sort_by_key(|(k, _)| *k);
+            hasher.update(entries.len().to_be_bytes());
+            for (k, v) in entries {
+                hasher.update(k.len().to_be_bytes());
+                hasher.update(k.as_bytes());
+                hash_json_value(hasher, v);
+            }
+        }
+    }
+}
+
+fn entry_digest(entry: &Value) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hash_json_value(&mut hasher, entry);
+    hasher.finalize().into()
+}
+
+fn entry_identity_snapshot(entries: &[Value]) -> Vec<(String, [u8; 32])> {
+    entries
+        .iter()
+        .map(|e| {
+            (
+                entry_business_id(e).unwrap_or("").to_string(),
+                entry_digest(e),
+            )
+        })
+        .collect()
+}
+
+fn records_identity_snapshot(records: &[RoostRawEntryRecord]) -> Vec<(String, [u8; 32])> {
+    records
+        .iter()
+        .map(|r| {
+            (
+                entry_business_id(&r.entry).unwrap_or("").to_string(),
+                entry_digest(&r.entry),
+            )
+        })
+        .collect()
+}
+
+fn canonical_accepted_input(entry: &Value) -> Value {
+    let mut normalized = entry.clone();
+    if let Some(obj) = normalized.as_object_mut() {
+        for mutable_key in ["status", "read", "sendStatus", "cancellationReason"] {
+            obj.remove(mutable_key);
+        }
+    }
+    normalized
 }
 
 fn entry_id_list(entries: &[&Value]) -> Vec<String> {
@@ -310,7 +431,9 @@ impl SessionHistoryRpcPort for RoostHistoryService {
         let dp = self.require_dp()?;
         let records = self.read_records(&dp, workspace_id, session_id)?;
         let count = records.len();
-        let (revision, revision_log) = self.current_state_snapshot(workspace_id, session_id, count);
+        let observed = records_identity_snapshot(&records);
+        let (revision, revision_log) =
+            self.reconcile_observed_state(workspace_id, session_id, observed);
         let eval = evaluate_history_query(
             &records,
             query,
@@ -371,11 +494,12 @@ impl SessionHistoryRpcPort for RoostHistoryService {
                 });
                 verify_history_write(&after, entry)?;
                 let count = after.len();
+                let observed = entry_identity_snapshot(&after);
                 let (revision, change) = if was_existing {
                     let rev = self.record_write_revision(
                         workspace_id,
                         session_id,
-                        count,
+                        observed,
                         false,
                         None,
                         ids.clone(),
@@ -388,7 +512,7 @@ impl SessionHistoryRpcPort for RoostHistoryService {
                     let rev = self.record_write_revision(
                         workspace_id,
                         session_id,
-                        count,
+                        observed,
                         true,
                         Some(before_count),
                         ids.clone(),
@@ -427,11 +551,24 @@ impl SessionHistoryRpcPort for RoostHistoryService {
                         )
                     })?
                     .to_string();
-                let already_present = before
+                let existing = before
                     .iter()
-                    .any(|e| entry_business_id(e) == Some(entry_id.as_str()));
-                let (count, revision, active, change) = if already_present {
-                    let rev = self.current_revision(workspace_id, session_id, before_count);
+                    .rev()
+                    .find(|e| entry_business_id(e) == Some(entry_id.as_str()));
+                let (count, revision, active, change) = if let Some(existing_entry) = existing {
+                    if canonical_accepted_input(existing_entry) != canonical_accepted_input(entry) {
+                        return Err(PortError::new(
+                            PortErrorKind::Conflict,
+                            format!(
+                                "Accepted input '{entry_id}' already exists with different content"
+                            ),
+                        ));
+                    }
+                    let (rev, _) = self.reconcile_observed_state(
+                        workspace_id,
+                        session_id,
+                        entry_identity_snapshot(&before),
+                    );
                     let ch = json!({
                         "kind": "changed",
                         "ids": [],
@@ -445,7 +582,7 @@ impl SessionHistoryRpcPort for RoostHistoryService {
                     let rev = self.record_write_revision(
                         workspace_id,
                         session_id,
-                        cnt,
+                        entry_identity_snapshot(&after),
                         true,
                         Some(before_count),
                         vec![entry_id.clone()],
@@ -516,7 +653,11 @@ impl SessionHistoryRpcPort for RoostHistoryService {
                 }
 
                 if history.is_empty() {
-                    let revision = self.current_revision(workspace_id, session_id, before_count);
+                    let (revision, _) = self.reconcile_observed_state(
+                        workspace_id,
+                        session_id,
+                        entry_identity_snapshot(&before),
+                    );
                     return Ok(SessionHistoryWriteResult {
                         operation: operation.to_string(),
                         result: Some(json!({ "copied": 0 })),
@@ -559,7 +700,7 @@ impl SessionHistoryRpcPort for RoostHistoryService {
                 let revision = self.record_write_revision(
                     workspace_id,
                     session_id,
-                    count,
+                    entry_identity_snapshot(&after),
                     true,
                     Some(before_count),
                     copied_ids.clone(),
@@ -620,7 +761,7 @@ impl SessionHistoryRpcPort for RoostHistoryService {
                 let revision = self.record_write_revision(
                     workspace_id,
                     session_id,
-                    count,
+                    entry_identity_snapshot(&after),
                     false,
                     None,
                     vec![turn_id.clone()],
@@ -648,66 +789,148 @@ impl SessionHistoryRpcPort for RoostHistoryService {
                         )
                     })?;
                 let kind = action.get("kind").and_then(Value::as_str).unwrap_or("");
-                if kind != "upsert-turn" {
-                    return Err(PortError::new(
+                match kind {
+                    "upsert-turn" => {
+                        let turn =
+                            action
+                                .get("turn")
+                                .filter(|v| v.is_object())
+                                .ok_or_else(|| {
+                                    PortError::new(
+                                        PortErrorKind::InvalidInput,
+                                        "History upsert-turn action requires turn object",
+                                    )
+                                })?;
+                        let turn_id = validate_history_entry_shape(turn, "History action")?;
+                        let already_present = before
+                            .iter()
+                            .any(|e| entry_business_id(e) == Some(turn_id.as_str()));
+                        dp.roost_upsert_raw_entry(workspace_id, &session_id.0, turn)?;
+                        let after = dp.roost_read_raw_entries(workspace_id, &session_id.0)?;
+                        verify_history_write(&after, turn)?;
+                        let count = after.len();
+                        let observed = entry_identity_snapshot(&after);
+                        let (revision, change) = if already_present {
+                            let rev = self.record_write_revision(
+                                workspace_id,
+                                session_id,
+                                observed,
+                                false,
+                                None,
+                                vec![turn_id.clone()],
+                            );
+                            (rev, json!({ "kind": "changed", "ids": [turn_id] }))
+                        } else {
+                            let rev = self.record_write_revision(
+                                workspace_id,
+                                session_id,
+                                observed,
+                                true,
+                                Some(before_count.min(count)),
+                                vec![turn_id.clone()],
+                            );
+                            (
+                                rev,
+                                json!({
+                                    "kind": "structure",
+                                    "from": before_count.min(count),
+                                    "to": count,
+                                    "ids": [turn_id],
+                                }),
+                            )
+                        };
+                        self.publish_revision(workspace_id, session_id, revision);
+                        Ok(SessionHistoryWriteResult {
+                            operation: operation.to_string(),
+                            result: Some(json!({ "matched": true })),
+                            history_revision: revision,
+                            history_count: count,
+                            history_change: change,
+                        })
+                    }
+                    "user-status" => {
+                        let turn_id = action
+                            .get("turnId")
+                            .or_else(|| action.get("id"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| {
+                                PortError::new(
+                                    PortErrorKind::InvalidInput,
+                                    "History user-status action requires turnId",
+                                )
+                            })?
+                            .to_string();
+                        let status = action
+                            .get("status")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| {
+                                PortError::new(
+                                    PortErrorKind::InvalidInput,
+                                    "History user-status action requires status",
+                                )
+                            })?;
+                        let existing = before
+                            .iter()
+                            .rev()
+                            .find(|e| entry_business_id(e) == Some(turn_id.as_str()));
+                        let Some(entry) = existing else {
+                            let (revision, _) = self.reconcile_observed_state(
+                                workspace_id,
+                                session_id,
+                                entry_identity_snapshot(&before),
+                            );
+                            return Ok(SessionHistoryWriteResult {
+                                operation: operation.to_string(),
+                                result: Some(json!({ "matched": false })),
+                                history_revision: revision,
+                                history_count: before_count,
+                                history_change: json!({ "kind": "changed", "ids": [] }),
+                            });
+                        };
+                        let mut updated = entry.clone();
+                        let Some(obj) = updated.as_object_mut() else {
+                            return Err(PortError::new(
+                                PortErrorKind::InvalidInput,
+                                "Matched user-status target is not an object",
+                            ));
+                        };
+                        obj.insert("status".to_string(), json!(status));
+                        obj.insert("read".to_string(), json!(true));
+                        if let Some(reason) =
+                            action.get("cancellationReason").filter(|v| !v.is_null())
+                        {
+                            obj.insert("cancellationReason".to_string(), reason.clone());
+                        }
+                        dp.roost_upsert_raw_entry(workspace_id, &session_id.0, &updated)?;
+                        let after = dp.roost_read_raw_entries(workspace_id, &session_id.0)?;
+                        verify_history_write(&after, &updated)?;
+                        let count = after.len();
+                        let revision = self.record_write_revision(
+                            workspace_id,
+                            session_id,
+                            entry_identity_snapshot(&after),
+                            false,
+                            None,
+                            vec![turn_id.clone()],
+                        );
+                        self.publish_revision(workspace_id, session_id, revision);
+                        Ok(SessionHistoryWriteResult {
+                            operation: operation.to_string(),
+                            result: Some(json!({ "matched": true })),
+                            history_revision: revision,
+                            history_count: count,
+                            history_change: json!({ "kind": "changed", "ids": [turn_id] }),
+                        })
+                    }
+                    _ => Err(PortError::new(
                         PortErrorKind::InvalidInput,
                         format!("unsupported history action '{kind}'"),
-                    ));
+                    )),
                 }
-                let turn = action
-                    .get("turn")
-                    .filter(|v| v.is_object())
-                    .ok_or_else(|| {
-                        PortError::new(
-                            PortErrorKind::InvalidInput,
-                            "History upsert-turn action requires turn object",
-                        )
-                    })?;
-                let turn_id = validate_history_entry_shape(turn, "History action")?;
-                let already_present = before
-                    .iter()
-                    .any(|e| entry_business_id(e) == Some(turn_id.as_str()));
-                dp.roost_upsert_raw_entry(workspace_id, &session_id.0, turn)?;
-                let after = dp.roost_read_raw_entries(workspace_id, &session_id.0)?;
-                verify_history_write(&after, turn)?;
-                let count = after.len();
-                let (revision, change) = if already_present {
-                    let rev = self.record_write_revision(
-                        workspace_id,
-                        session_id,
-                        count,
-                        false,
-                        None,
-                        vec![turn_id.clone()],
-                    );
-                    (rev, json!({ "kind": "changed", "ids": [turn_id] }))
-                } else {
-                    let rev = self.record_write_revision(
-                        workspace_id,
-                        session_id,
-                        count,
-                        true,
-                        Some(before_count.min(count)),
-                        vec![turn_id.clone()],
-                    );
-                    (
-                        rev,
-                        json!({
-                            "kind": "structure",
-                            "from": before_count.min(count),
-                            "to": count,
-                            "ids": [turn_id],
-                        }),
-                    )
-                };
-                self.publish_revision(workspace_id, session_id, revision);
-                Ok(SessionHistoryWriteResult {
-                    operation: operation.to_string(),
-                    result: Some(json!({ "matched": true })),
-                    history_revision: revision,
-                    history_count: count,
-                    history_change: change,
-                })
             }
             "replace_editable_tail" | "apply_import" => {
                 let entries: Vec<Value> =
@@ -740,7 +963,7 @@ impl SessionHistoryRpcPort for RoostHistoryService {
                 let revision = self.record_write_revision(
                     workspace_id,
                     session_id,
-                    count,
+                    entry_identity_snapshot(&after),
                     true,
                     Some(0),
                     ids.clone(),
@@ -813,6 +1036,15 @@ impl SessionHistoryRpcPort for RoostHistoryService {
                             {
                                 pr_obj.insert("outcome".to_string(), outcome.clone());
                                 matched = true;
+                            } else if item.get("type").and_then(Value::as_str)
+                                == Some("permission_request")
+                                && item.get("requestId").and_then(Value::as_str)
+                                    == Some(req_id.as_str())
+                                && item.get("outcome").is_none_or(Value::is_null)
+                                && let Some(item_obj) = item.as_object_mut()
+                            {
+                                item_obj.insert("outcome".to_string(), outcome.clone());
+                                matched = true;
                             }
                         }
                     }
@@ -836,7 +1068,7 @@ impl SessionHistoryRpcPort for RoostHistoryService {
                     let revision = self.record_write_revision(
                         workspace_id,
                         session_id,
-                        count,
+                        entry_identity_snapshot(&after),
                         false,
                         None,
                         ids.clone(),
@@ -857,7 +1089,11 @@ impl SessionHistoryRpcPort for RoostHistoryService {
                         history_change: change,
                     })
                 } else {
-                    let revision = self.current_revision(workspace_id, session_id, before_count);
+                    let (revision, _) = self.reconcile_observed_state(
+                        workspace_id,
+                        session_id,
+                        entry_identity_snapshot(&before),
+                    );
                     Ok(SessionHistoryWriteResult {
                         operation: operation.to_string(),
                         result: Some(json!(false)),
@@ -884,13 +1120,27 @@ impl SessionHistoryRpcPort for RoostHistoryService {
         subscription_id: &str,
         sink: SessionHistorySubscriptionSink,
     ) -> PortResult<()> {
-        let count = self
+        let revision = match self
             .require_dp()
             .ok()
             .and_then(|dp| self.read_records(&dp, workspace_id, session_id).ok())
-            .map(|e| e.len())
-            .unwrap_or(0);
-        let revision = self.current_revision(workspace_id, session_id, count);
+        {
+            Some(records) => {
+                self.reconcile_observed_state(
+                    workspace_id,
+                    session_id,
+                    records_identity_snapshot(&records),
+                )
+                .0
+            }
+            None => {
+                self.revisions
+                    .lock()
+                    .entry((workspace_id.0.clone(), session_id.0.clone()))
+                    .or_default()
+                    .revision
+            }
+        };
         {
             let mut subs = self.subscriptions.lock();
             subs.insert(
@@ -1623,6 +1873,313 @@ mod tests {
         assert_eq!(
             after_ext.result["checkpoint"].as_str(),
             Some(new_cp_4.replace(":rev:4", ":rev:6").as_str())
+        );
+    }
+
+    #[test]
+    fn remote_updates_without_notify_advance_revision_even_when_count_not_exceeded() {
+        let dp = Arc::new(StubRoostDataPlane::new());
+        let svc = RoostHistoryService::with_generation("gen-sync");
+        svc.attach_data_plane(Arc::clone(&dp) as Arc<dyn DataPlaneSyncPort>);
+
+        let ws = WorkspaceId("ws-sync".to_string());
+        let sid = SessionId("sess-sync".to_string());
+
+        let u1 = json!({
+            "id": "u1",
+            "role": "user",
+            "status": "pending",
+            "timestamp": "2026-12-13T00:00:00Z",
+            "items": [{ "type": "text", "text": "hello" }],
+        });
+        let a1 = json!({
+            "id": "a1",
+            "role": "assistant",
+            "userTurnId": "u1",
+            "timestamp": "2026-12-13T00:00:01Z",
+            "items": [{ "type": "text", "text": "reply v1" }],
+        });
+        svc.write_history(&ws, &sid, "append", &json!({ "entry": u1.clone() }))
+            .expect("append u1");
+        let w2 = svc
+            .write_history(&ws, &sid, "append", &json!({ "entry": a1 }))
+            .expect("append a1");
+        let cp2 = format!("gen:gen-sync:rev:{}", w2.history_revision);
+
+        // Simulate remote edit of existing turn (count stays 2 <= rev 2, no notify_external_change).
+        {
+            let mut entries = dp.entries.lock();
+            entries[1]["items"][0]["text"] = json!("reply v2");
+            entries[1]["finished"] = json!(true);
+        }
+        let after_edit = svc
+            .read_history(
+                &ws,
+                &sid,
+                &json!({ "kind": "readChanges", "checkpoint": cp2, "includeBodies": true }),
+            )
+            .expect("readChanges after remote edit");
+        assert_eq!(after_edit.result["state"], json!("ready"));
+        assert_eq!(after_edit.result["ids"], json!(["a1"]));
+        let cp3 = after_edit.result["checkpoint"]
+            .as_str()
+            .expect("cp3")
+            .to_string();
+        assert_ne!(cp3, cp2);
+
+        // Simulate remote supersession reducing entry count (count 1 < rev 3).
+        {
+            let mut entries = dp.entries.lock();
+            entries.pop();
+        }
+        let after_sup = svc
+            .read_history(
+                &ws,
+                &sid,
+                &json!({ "kind": "readChanges", "checkpoint": cp3, "includeBodies": true }),
+            )
+            .expect("readChanges after remote supersession");
+        assert_eq!(after_sup.result["state"], json!("reset"));
+        let cp4 = after_sup.result["checkpoint"]
+            .as_str()
+            .expect("cp4")
+            .to_string();
+        assert_ne!(cp4, cp3);
+
+        // Remote append where count (2) <= rev (4) must emit incremental delta, not UpToDate.
+        {
+            let mut entries = dp.entries.lock();
+            entries.push(json!({
+                "id": "u2",
+                "role": "user",
+                "status": "pending",
+                "timestamp": "2026-12-13T00:00:02Z",
+                "items": [{ "type": "text", "text": "next" }],
+            }));
+        }
+        let after_append = svc
+            .read_history(
+                &ws,
+                &sid,
+                &json!({ "kind": "readChanges", "checkpoint": cp4, "includeBodies": true }),
+            )
+            .expect("readChanges after remote append");
+        assert_eq!(after_append.result["state"], json!("ready"));
+        assert_eq!(after_append.result["ids"], json!(["u2"]));
+        let cp5 = after_append.result["checkpoint"]
+            .as_str()
+            .expect("cp5")
+            .to_string();
+
+        // Append u3 so we have [u1, u2, u3] and test middle-item edit, reorder, and middle removal.
+        svc.write_history(
+            &ws,
+            &sid,
+            "append",
+            &json!({
+                "entry": {
+                    "id": "u3",
+                    "role": "user",
+                    "status": "pending",
+                    "timestamp": "2026-12-13T00:00:03Z",
+                    "items": [{ "type": "text", "text": "third" }],
+                }
+            }),
+        )
+        .expect("append u3");
+        let page6 = svc
+            .read_history(
+                &ws,
+                &sid,
+                &json!({ "kind": "readLatestPage", "limit": 10, "withCheckpoint": true }),
+            )
+            .expect("read page6");
+        let cp6 = page6.result["checkpoint"]
+            .as_str()
+            .expect("cp6")
+            .to_string();
+        assert_ne!(cp6, cp5);
+
+        // Middle-item remote edit on u2 emits delta with ONLY "u2".
+        {
+            let mut entries = dp.entries.lock();
+            entries[1]["items"][0]["text"] = json!("next edited");
+        }
+        let after_mid_edit = svc
+            .read_history(
+                &ws,
+                &sid,
+                &json!({ "kind": "readChanges", "checkpoint": cp6, "includeBodies": true }),
+            )
+            .expect("readChanges after middle edit");
+        assert_eq!(after_mid_edit.result["state"], json!("ready"));
+        assert_eq!(after_mid_edit.result["ids"], json!(["u2"]));
+        let cp7 = after_mid_edit.result["checkpoint"]
+            .as_str()
+            .expect("cp7")
+            .to_string();
+
+        // Remote reorder [u1, u2, u3] -> [u1, u3, u2] triggers external reset with no duplicates/gaps.
+        {
+            let mut entries = dp.entries.lock();
+            entries.swap(1, 2);
+        }
+        let after_reorder = svc
+            .read_history(
+                &ws,
+                &sid,
+                &json!({ "kind": "readChanges", "checkpoint": cp7, "includeBodies": true }),
+            )
+            .expect("readChanges after reorder");
+        assert_eq!(after_reorder.result["state"], json!("reset"));
+        let cp8 = after_reorder.result["checkpoint"]
+            .as_str()
+            .expect("cp8")
+            .to_string();
+        let all_reordered = svc
+            .read_history(&ws, &sid, &json!({ "kind": "readAll" }))
+            .expect("readAll after reorder");
+        let reordered_ids: Vec<&str> = all_reordered
+            .result
+            .as_array()
+            .expect("array")
+            .iter()
+            .filter_map(|e| e["id"].as_str())
+            .collect();
+        assert_eq!(reordered_ids, vec!["u1", "u3", "u2"]);
+
+        // Remote middle deletion [u1, u3, u2] -> [u1, u2] triggers external reset cleanly.
+        {
+            let mut entries = dp.entries.lock();
+            entries.remove(1);
+        }
+        let after_mid_delete = svc
+            .read_history(
+                &ws,
+                &sid,
+                &json!({ "kind": "readChanges", "checkpoint": cp8, "includeBodies": true }),
+            )
+            .expect("readChanges after middle deletion");
+        assert_eq!(after_mid_delete.result["state"], json!("reset"));
+        let all_deleted = svc
+            .read_history(&ws, &sid, &json!({ "kind": "readAll" }))
+            .expect("readAll after middle deletion");
+        let remaining_ids: Vec<&str> = all_deleted
+            .result
+            .as_array()
+            .expect("array")
+            .iter()
+            .filter_map(|e| e["id"].as_str())
+            .collect();
+        assert_eq!(remaining_ids, vec!["u1", "u2"]);
+    }
+
+    #[test]
+    fn accept_input_reconnect_user_status_and_flat_permission_request_behave_deterministically() {
+        let dp = Arc::new(StubRoostDataPlane::new());
+        let svc = RoostHistoryService::with_generation("gen-retry");
+        svc.attach_data_plane(Arc::clone(&dp) as Arc<dyn DataPlaneSyncPort>);
+
+        let ws = WorkspaceId("ws-retry".to_string());
+        let sid = SessionId("sess-retry".to_string());
+
+        let input = json!({
+            "id": "u-rc-1",
+            "role": "user",
+            "status": "pending",
+            "timestamp": "2026-12-13T00:00:00Z",
+            "items": [{ "type": "text", "text": "ship it" }],
+        });
+        svc.write_history(
+            &ws,
+            &sid,
+            "accept_input",
+            &json!({ "entry": input.clone() }),
+        )
+        .expect("initial accept_input");
+
+        // Mark turn status via TS user-status action.
+        let status_res = svc
+            .write_history(
+                &ws,
+                &sid,
+                "apply_action",
+                &json!({
+                    "action": {
+                        "kind": "user-status",
+                        "turnId": "u-rc-1",
+                        "status": "handled",
+                    }
+                }),
+            )
+            .expect("apply user-status action");
+        assert_eq!(status_res.result, Some(json!({ "matched": true })));
+        assert_eq!(dp.entries.lock()[0]["status"], json!("handled"));
+        assert_eq!(dp.entries.lock()[0]["read"], json!(true));
+
+        // Reconnect retry with original pending payload remains idempotent after status mutation.
+        let retry = svc
+            .write_history(&ws, &sid, "accept_input", &json!({ "entry": input }))
+            .expect("idempotent retry after status update");
+        assert_eq!(
+            retry.result,
+            Some(json!({ "status": "accepted", "turnId": "u-rc-1", "active": true }))
+        );
+
+        // Same ID with conflicting prompt body must fail Conflict.
+        let conflict = svc
+            .write_history(
+                &ws,
+                &sid,
+                "accept_input",
+                &json!({
+                    "entry": {
+                        "id": "u-rc-1",
+                        "role": "user",
+                        "status": "pending",
+                        "timestamp": "2026-12-13T00:00:00Z",
+                        "items": [{ "type": "text", "text": "different prompt" }],
+                    }
+                }),
+            )
+            .expect_err("conflicting prompt on same turnId must return Conflict");
+        assert_eq!(conflict.kind, PortErrorKind::Conflict);
+
+        // Flat type == "permission_request" items can also be resolved via respond_permission.
+        svc.write_history(
+            &ws,
+            &sid,
+            "append",
+            &json!({
+                "entry": {
+                    "id": "a-perm-1",
+                    "role": "assistant",
+                    "timestamp": "2026-12-13T00:00:01Z",
+                    "items": [{
+                        "type": "permission_request",
+                        "requestId": "req-flat-1",
+                        "toolCallId": "tc-1"
+                    }],
+                }
+            }),
+        )
+        .expect("append flat permission_request");
+        let perm_res = svc
+            .write_history(
+                &ws,
+                &sid,
+                "respond_permission",
+                &json!({
+                    "requestId": "req-flat-1",
+                    "turnId": "a-perm-1",
+                    "outcome": { "outcome": "selected", "optionId": "allow_once" },
+                }),
+            )
+            .expect("respond_permission on flat item");
+        assert_eq!(perm_res.result, Some(json!(true)));
+        assert_eq!(
+            dp.entries.lock()[1]["items"][0]["outcome"],
+            json!({ "outcome": "selected", "optionId": "allow_once" })
         );
     }
 }

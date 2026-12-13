@@ -1,16 +1,14 @@
 use super::admission::Admission;
 use super::{
-    ROOST_READ_PAGE_LIMIT, append_json_streaming_text, append_streaming_text_item,
-    commit_session_doc_delta, json_to_loro_value, load_session_doc, loro_to_json,
-    read_session_meta_fields, roost_append_raw_entry, roost_read_query, roost_read_turn_batch,
-    update_loro_session_meta_fields,
+    append_json_streaming_text, append_streaming_text_item, commit_session_doc_delta,
+    json_to_loro_value, load_session_doc, loro_to_json, read_session_meta_fields,
+    roost_append_raw_entry, roost_find_queued_turn_status, update_loro_session_meta_fields,
 };
 use crate::hub::LoroEngineHub;
 use lody_ports::{PortError, PortErrorKind, PortResult, WorkspaceId};
 use lody_telemetry::ResultObserveExt as _;
 use loro::{ContainerTrait, LoroList, LoroMap, LoroMovableList, LoroValue, ValueOrContainer};
-use loro_repo_engine::{RoomKey, RoomKind};
-use loro_repo_types::RoostQuery;
+use loro_repo_engine::RoomKey;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -198,87 +196,13 @@ fn find_roost_queued_turn_state(
     session_id: &str,
     queued_turn_id: &str,
 ) -> PortResult<QueuedHistoryState> {
-    let room = RoomKey::new(RoomKind::RoostStream, format!("session-{session_id}"));
-    let mut before: Option<String> = None;
-    loop {
-        let Some(snapshot) = roost_read_query(
-            hub,
-            workspace_id,
-            &room,
-            RoostQuery::Headers {
-                before: before.clone(),
-                after: None,
-                limit: ROOST_READ_PAGE_LIMIT,
-            },
-        )?
-        else {
-            return Ok(QueuedHistoryState::default());
-        };
-        let Some(headers) = snapshot.get("headers").and_then(Value::as_array) else {
-            break;
-        };
-        if headers.is_empty() {
-            break;
-        }
-        let mut turn_ids = Vec::with_capacity(headers.len());
-        let mut last_id: Option<String> = None;
-        for item in headers {
-            if let Some(id) = item
-                .get("header")
-                .and_then(|h| h.get("turn_id"))
-                .or_else(|| item.get("turn_id"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            {
-                let owned = id.to_string();
-                last_id = Some(owned.clone());
-                turn_ids.push(owned);
-            }
-        }
-        if !turn_ids.is_empty() {
-            let mut batch = Vec::with_capacity(turn_ids.len());
-            roost_read_turn_batch(hub, workspace_id, &room, &turn_ids, &mut batch)?;
-            for stored in &batch {
-                let entry = &stored.entry;
-                let role = entry.get("role").and_then(Value::as_str);
-                if role == Some("assistant")
-                    && entry.get("userTurnId").and_then(Value::as_str) == Some(queued_turn_id)
-                    && (entry.get("endedAt").is_some_and(Value::is_number)
-                        || entry.get("finished").and_then(Value::as_bool) == Some(true))
-                {
-                    return Ok(QueuedHistoryState {
-                        user_exists: false,
-                        user_status: None,
-                        assistant_ended: true,
-                    });
-                }
-                let entry_id = entry
-                    .get("id")
-                    .or_else(|| entry.get("lodyTurnId"))
-                    .and_then(Value::as_str);
-                if role == Some("user") && entry_id == Some(queued_turn_id) {
-                    return Ok(QueuedHistoryState {
-                        user_exists: true,
-                        user_status: entry
-                            .get("status")
-                            .and_then(Value::as_str)
-                            .map(ToOwned::to_owned),
-                        assistant_ended: false,
-                    });
-                }
-            }
-        }
-        if headers.len() < ROOST_READ_PAGE_LIMIT {
-            break;
-        }
-        match last_id {
-            Some(next_before) if before.as_deref() != Some(next_before.as_str()) => {
-                before = Some(next_before);
-            }
-            _ => break,
-        }
-    }
-    Ok(QueuedHistoryState::default())
+    let (user_exists, user_status, assistant_ended) =
+        roost_find_queued_turn_status(hub, workspace_id, session_id, queued_turn_id)?;
+    Ok(QueuedHistoryState {
+        user_exists,
+        user_status,
+        assistant_ended,
+    })
 }
 
 fn find_queued_turn_history_state(
