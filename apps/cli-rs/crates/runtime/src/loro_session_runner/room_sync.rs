@@ -63,8 +63,9 @@ impl LoroSessionRunner {
                 // drop the lease handle without calling `release_worktree`.
                 drop(guard.worktree_lease.take());
             }
-            evict_slot_if_same(&self.slots, workspace_id, session_id, &slot);
-            self.push_presence(&workspace_id.0, session_id, None);
+            if evict_slot_if_same(&self.slots, workspace_id, session_id, &slot) {
+                self.push_presence(&workspace_id.0, session_id, None);
+            }
         }
     }
 
@@ -119,12 +120,13 @@ impl LoroSessionRunner {
                 guard.resolved_workdir = None;
                 drop(guard.worktree_lease.take());
             }
-            evict_slot_if_same(&self.slots, workspace_id, session_id, &slot);
-            self.push_presence(&workspace_id.0, session_id, None);
+            if evict_slot_if_same(&self.slots, workspace_id, session_id, &slot) {
+                self.push_presence(&workspace_id.0, session_id, None);
+            }
         }
     }
 
-    fn clear_startup_recovery_for_session(&self, workspace_id: &str, session_id: &str) {
+    pub(super) fn clear_startup_recovery_for_session(&self, workspace_id: &str, session_id: &str) {
         self.startup_recovered_sessions
             .lock()
             .retain(|(ws, sid, _)| !(ws == workspace_id && sid == session_id));

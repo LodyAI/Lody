@@ -980,6 +980,17 @@ impl LoroSessionRunner {
         });
     }
 
+    fn mark_slot_ownership_lost(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        slot: &Arc<Mutex<SessionSlot>>,
+    ) {
+        self.clear_all_rpc_pending_turns(&workspace_id.0, session_id);
+        self.clear_startup_recovery_for_session(&workspace_id.0, session_id);
+        slot.lock().ownership_lost = true;
+    }
+
     async fn finish_archived_drain_and_reschedule(
         &self,
         workspace_id: &WorkspaceId,
@@ -987,7 +998,20 @@ impl LoroSessionRunner {
         slot: &Arc<Mutex<SessionSlot>>,
         rescan_requested: bool,
     ) {
-        evict_slot_if_same(&self.slots, workspace_id, session_id, slot);
+        let should_release_warm = {
+            let guard = slot.lock();
+            guard.ownership_lost && (guard.warm.is_some() || guard.idle_pump.is_some())
+        };
+        if should_release_warm {
+            SessionSlot::stop_idle_pump(slot).await;
+            SessionSlot::retire_warm_from_slot(slot, None).await;
+            let mut guard = slot.lock();
+            guard.resolved_workdir = None;
+            drop(guard.worktree_lease.take());
+        }
+        if evict_slot_if_same(&self.slots, workspace_id, session_id, slot) {
+            self.push_presence(&workspace_id.0, session_id, None);
+        }
         if rescan_requested && !self.shutdown_token.is_cancelled() {
             let restored = dp_read_session_meta_entry(
                 Arc::clone(&self.data_plane),
@@ -1022,13 +1046,26 @@ impl LoroSessionRunner {
                 break;
             }
             slot.lock().drain_rescan_requested = false;
-            let Some(meta) = self
-                .lookup_owned_session_meta(&workspace_id, &session_id)
-                .await
-            else {
-                break;
+            let meta = match dp_read_session_meta_entry(
+                Arc::clone(&self.data_plane),
+                workspace_id.clone(),
+                session_id.clone(),
+            )
+            .await
+            {
+                Ok(Some(info)) if info.machine_id == self.deps.machine_id.0 => info,
+                Ok(Some(_)) => {
+                    // Current machine definitively lost execution ownership to another machine.
+                    self.mark_slot_ownership_lost(&workspace_id, &session_id, &slot);
+                    break;
+                }
+                Ok(None) | Err(_) => break,
             };
-            if meta.is_archived || meta.is_deleted || self.shutdown_token.is_cancelled() {
+            if meta.is_deleted {
+                self.mark_slot_ownership_lost(&workspace_id, &session_id, &slot);
+                break;
+            }
+            if meta.is_archived || self.shutdown_token.is_cancelled() {
                 break;
             }
 

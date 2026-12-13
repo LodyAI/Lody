@@ -254,13 +254,14 @@ pub(crate) fn evict_slot_if_same(
     workspace_id: &WorkspaceId,
     session_id: &str,
     slot: &Arc<Mutex<SessionSlot>>,
-) {
+) -> bool {
     let key = (workspace_id.0.clone(), session_id.to_string());
     let mut map = slots.lock();
     let matches = map.get(&key).is_some_and(|cur| Arc::ptr_eq(cur, slot));
     if matches {
         map.remove(&key);
     }
+    matches
 }
 
 pub(crate) fn evict_archived_idle_slot(
