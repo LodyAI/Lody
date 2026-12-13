@@ -1021,20 +1021,21 @@ fn build_resumed_row_value(
     Ok(Value::Object(next_row_obj))
 }
 
-fn is_incomplete_resume_replay(
+fn is_incomplete_resume_doc_state(
     row: &TsScheduleRegistryRow,
     doc: &ParsedTsScheduleDoc,
-    request_id: &str,
 ) -> Option<i64> {
     let doc_updated_at = doc.updated_at?;
     let is_match = doc.enabled
-        && doc.activation_id == request_id
-        && doc
-            .timeline
-            .last()
-            .is_some_and(|entry| entry.id == request_id && entry.kind == "resumed")
+        && !doc.activation_id.is_empty()
+        && doc.timeline.last().is_some_and(|entry| {
+            entry.id == doc.activation_id
+                && entry.kind == "resumed"
+                && entry.actor_id == doc.owner_id
+                && entry.requester_session_id.is_none()
+        })
         && !row.enabled
-        && row.activation_id != request_id
+        && row.activation_id != doc.activation_id
         && row.owner_id == doc.owner_id
         && row.machine_id == doc.machine_id
         && row.agent_config_id == doc.adapter_id
@@ -1815,6 +1816,47 @@ impl EngineScheduleRepo {
         Ok(())
     }
 
+    pub(super) fn prepare_incomplete_resume_row_value(
+        &self,
+        workspace_id: &WorkspaceId,
+        author: &UserId,
+        row: &TsScheduleRegistryRow,
+        doc: &ParsedTsScheduleDoc,
+        flock_val: &Value,
+        doc_val: &Value,
+    ) -> PortResult<Option<Value>> {
+        let Some(doc_updated_at) = is_incomplete_resume_doc_state(row, doc) else {
+            return Ok(None);
+        };
+        let min_proto = ts_required_protocol_version(
+            doc.message_payload.is_some(),
+            doc.definition_obj.contains_key("mcpServerIds"),
+        );
+        self.verify_local_machine_target(workspace_id, author, &doc.machine_id, min_proto)?;
+        verify_pure_local_ts_origin(&self.hub, workspace_id, author)?;
+        self.verify_local_agent_config(workspace_id, &doc.machine_id, &doc.adapter_id)?;
+        if self.is_activation_import_fenced(workspace_id, &row.schedule_id, &doc.activation_id)? {
+            return Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "schedule activation is import-fenced",
+            ));
+        }
+        let next_row_val = build_resumed_row_value(
+            flock_val,
+            &doc.activation_id,
+            doc.active_from,
+            doc_updated_at,
+            &doc.computed_fingerprint,
+        )?;
+        if !is_ts_subset_eligible(&row.schedule_id, &next_row_val, doc_val) {
+            return Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "resuming a TS schedule outside the supported local subset is unavailable until full local TS schedule execution is supported",
+            ));
+        }
+        Ok(Some(next_row_val))
+    }
+
     pub(super) fn resume_schedule_impl(
         &self,
         workspace_id: &WorkspaceId,
@@ -1965,33 +2007,26 @@ impl EngineScheduleRepo {
                 }
                 return Ok(false);
             }
-            let Some(doc_updated_at) = is_incomplete_resume_replay(&row, &doc, &request_id) else {
+            if doc.activation_id != request_id {
+                return Err(PortError::new(
+                    PortErrorKind::Conflict,
+                    "schedule summary and definition are out of sync; wait for sync and retry",
+                ));
+            }
+            let Some(next_row_val) = self.prepare_incomplete_resume_row_value(
+                workspace_id,
+                author,
+                &row,
+                &doc,
+                &flock_val,
+                &doc_val,
+            )?
+            else {
                 return Err(PortError::new(
                     PortErrorKind::Conflict,
                     "schedule summary and definition are out of sync; wait for sync and retry",
                 ));
             };
-            verify_pure_local_ts_origin(&self.hub, workspace_id, author)?;
-            self.verify_local_agent_config(workspace_id, &doc.machine_id, &doc.adapter_id)?;
-            if self.is_activation_import_fenced(workspace_id, &schedule_id, &request_id)? {
-                return Err(PortError::new(
-                    PortErrorKind::Unavailable,
-                    "schedule activation is import-fenced",
-                ));
-            }
-            let next_row_val = build_resumed_row_value(
-                &flock_val,
-                &doc.activation_id,
-                doc.active_from,
-                doc_updated_at,
-                &doc.computed_fingerprint,
-            )?;
-            if !is_ts_subset_eligible(&schedule_id, &next_row_val, &doc_val) {
-                return Err(PortError::new(
-                    PortErrorKind::Unavailable,
-                    "resuming a TS schedule outside the supported local subset is unavailable until full local TS schedule execution is supported",
-                ));
-            }
             self.put_schedule_row_cas(
                 workspace_id,
                 &schedule_id,
@@ -2002,10 +2037,34 @@ impl EngineScheduleRepo {
             return Ok(true);
         }
         if !ts_doc_matches_registry_row(&row, &doc) {
-            return Err(PortError::new(
-                PortErrorKind::Conflict,
-                "schedule summary and definition are out of sync; wait for sync and retry",
-            ));
+            let Some(next_row_val) = self.prepare_incomplete_resume_row_value(
+                workspace_id,
+                author,
+                &row,
+                &doc,
+                &flock_val,
+                &doc_val,
+            )?
+            else {
+                return Err(PortError::new(
+                    PortErrorKind::Conflict,
+                    "schedule summary and definition are out of sync; wait for sync and retry",
+                ));
+            };
+            if self.is_activation_import_fenced(workspace_id, &schedule_id, &request_id)? {
+                return Err(PortError::new(
+                    PortErrorKind::Unavailable,
+                    "schedule activation is import-fenced",
+                ));
+            }
+            self.put_schedule_row_cas(
+                workspace_id,
+                &schedule_id,
+                &flock_val,
+                &next_row_val,
+                flock_tx_id,
+            )?;
+            return Ok(false);
         }
         if row.enabled {
             return Ok(false);
@@ -2215,7 +2274,18 @@ impl EngineScheduleRepo {
                     "Only the Schedule owner can delete it",
                 ));
             }
-            if !ts_doc_matches_registry_row(&row, &doc) {
+            if !ts_doc_matches_registry_row(&row, &doc)
+                && self
+                    .prepare_incomplete_resume_row_value(
+                        workspace_id,
+                        author,
+                        &row,
+                        &doc,
+                        &flock_val,
+                        &doc_val,
+                    )?
+                    .is_none()
+            {
                 return Err(PortError::new(
                     PortErrorKind::Conflict,
                     "schedule summary and definition are out of sync; wait for sync and retry",

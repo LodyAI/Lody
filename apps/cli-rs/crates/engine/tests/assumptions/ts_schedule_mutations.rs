@@ -1689,21 +1689,56 @@ fn apply_half_written_resume_to_doc(
     );
 }
 
-#[test]
-fn ts_resume_recovers_half_written_doc_first_state_and_blocks_unsafe_overwrites() {
+struct HalfWrittenResumeFixture {
+    _temp: tempfile::TempDir,
+    hub: Arc<LoroEngineHub>,
+    clock: Arc<lody_ports::VirtualClock>,
+    repo: EngineScheduleRepo,
+    ws: WorkspaceId,
+    mid: MachineId,
+    owner: UserId,
+    sched_id: String,
+    create_ms: i64,
+    pause_ms: i64,
+    resume_ms: i64,
+}
+
+fn read_schedule_doc_json(hub: &LoroEngineHub, ws: &WorkspaceId, schedule_id: &str) -> Value {
+    use loro_json_patch::codec::JsonCodecOptions;
+    use loro_json_patch::json_value_to_serde;
+
+    let Ok(RpcResult::DocSnapshot {
+        value: doc_wire, ..
+    }) = hub.engine().execute(ClientRequest::DocRead {
+        namespace: ws.0.clone(),
+        room: RoomKey::doc(format!("schedule-{schedule_id}")),
+        path: WirePath(Default::default()),
+    })
+    else {
+        panic!("expected schedule doc snapshot");
+    };
+    json_value_to_serde(&doc_wire.0, JsonCodecOptions::default()).unwrap()
+}
+
+fn setup_half_written_resume_state(tag: &str) -> HalfWrittenResumeFixture {
     use lody_ports::VirtualClock;
 
     let temp = tempfile::tempdir().unwrap();
     let data_dir = temp.path().join("data");
-    let mid = MachineId("m_half_res".to_string());
-    let ws = WorkspaceId("lw_half_res".to_string());
-    let owner = UserId("local:owner_hr".to_string());
-    let existing_sid = SessionId("sess_hr_unused".to_string());
+    let mid = MachineId(format!("m_hr_{tag}"));
+    let ws = WorkspaceId(format!("lw_hr_{tag}"));
+    let owner = UserId(format!("local:owner_hr_{tag}"));
+    let existing_sid = SessionId(format!("sess_hr_unused_{tag}"));
+    let sched_id = format!("sched_hr_{tag}");
 
     seed_pure_local_origin_files(&data_dir, &ws, &mid, &owner);
     let hub = LoroEngineHub::open_dir(&data_dir, mid.clone()).unwrap();
     seed_local_machine_agent_project_session(&hub, &ws, &mid, &owner, "proj_hr", &existing_sid);
-    let clock = Arc::new(VirtualClock::new(1_776_000_030_000));
+
+    let create_ms = 1_776_000_030_000_i64;
+    let pause_ms = 1_776_000_040_000_i64;
+    let resume_ms = 1_776_000_100_000_i64;
+    let clock = Arc::new(VirtualClock::new(create_ms as u64));
     let repo = EngineScheduleRepo::new(Arc::clone(&hub)).with_clock(Arc::clone(&clock) as _);
 
     let draft = json!({
@@ -1723,66 +1758,83 @@ fn ts_resume_recovers_half_written_doc_first_state_and_blocks_unsafe_overwrites(
         "prompt": "Recover half written resume"
     });
 
-    repo.create_schedule(&ws, &owner, "sched_hr_1", "req_hr_create", &draft)
+    repo.create_schedule(&ws, &owner, &sched_id, "req_hr_create", &draft)
         .unwrap();
-    clock.advance_ms(10_000);
+    clock.set_epoch_ms(pause_ms as u64);
     assert!(
-        repo.pause_schedule(&ws, None, &owner, "sched_hr_1", "req_hr_pause")
+        repo.pause_schedule(&ws, None, &owner, &sched_id, "req_hr_pause")
             .unwrap()
     );
 
     // Simulate crash right after LoroDoc write for `req_hr_resume`, leaving Flock row at `req_hr_pause`.
-    let resume_ms = 1_776_000_100_000_i64;
     clock.set_epoch_ms(resume_ms as u64);
-    apply_half_written_resume_to_doc(
-        &hub,
-        &ws,
-        "sched_hr_1",
-        &owner,
-        "req_hr_resume",
-        resume_ms,
-        2,
-    );
-
-    assert!(repo.get_schedule(&ws, "sched_hr_1").unwrap().is_none());
+    apply_half_written_resume_to_doc(&hub, &ws, &sched_id, &owner, "req_hr_resume", resume_ms, 2);
+    assert!(repo.get_schedule(&ws, &sched_id).unwrap().is_none());
     assert!(
         repo.list_ts_executable_schedules(&ws, 10, 0)
             .unwrap()
             .is_empty()
     );
 
-    // Retrying with a different requestId must still reject with Conflict and never mutate Flock.
-    assert_eq!(
-        repo.resume_schedule(&ws, &owner, "sched_hr_1", "req_hr_other")
-            .unwrap_err()
-            .kind,
-        PortErrorKind::Conflict
+    HalfWrittenResumeFixture {
+        _temp: temp,
+        hub,
+        clock,
+        repo,
+        ws,
+        mid,
+        owner,
+        sched_id,
+        create_ms,
+        pause_ms,
+        resume_ms,
+    }
+}
+
+#[test]
+fn ts_resume_recovers_half_written_doc_first_state_and_blocks_unsafe_overwrites() {
+    let fx = setup_half_written_resume_state("replay");
+    let (hub, repo, ws, mid, owner, sched_id, resume_ms) = (
+        &fx.hub,
+        &fx.repo,
+        &fx.ws,
+        &fx.mid,
+        &fx.owner,
+        &fx.sched_id,
+        fx.resume_ms,
     );
 
     // Retrying with the same requestId recovers the missing Flock row publish and returns Ok(true).
     assert!(
-        repo.resume_schedule(&ws, &owner, "sched_hr_1", "req_hr_resume")
+        repo.resume_schedule(ws, owner, sched_id, "req_hr_resume")
             .unwrap()
     );
-    let recovered = repo.get_schedule(&ws, "sched_hr_1").unwrap().unwrap();
+    let recovered = repo.get_schedule(ws, sched_id).unwrap().unwrap();
     assert!(recovered.enabled);
     assert_eq!(recovered.activation_id, "req_hr_resume");
     assert_eq!(recovered.active_from, resume_ms);
     assert_eq!(
-        repo.list_ts_executable_schedules(&ws, 10, 0).unwrap().len(),
+        read_schedule_doc_json(hub, ws, sched_id)["timeline"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    assert_eq!(
+        repo.list_ts_executable_schedules(ws, 10, 0).unwrap().len(),
         1
     );
     assert!(
         !repo
-            .resume_schedule(&ws, &owner, "sched_hr_1", "req_hr_resume")
+            .resume_schedule(ws, owner, sched_id, "req_hr_resume")
             .unwrap()
     );
 
-    // Safety guards: never overwrite newer/enabled Flock rows or tombstones.
+    // Safety guards: never overwrite newer Flock rows, invalid agent configs, or tombstones.
     let sr_room = RoomKey::flock(format!("{}:sr", ws.0));
     let mf_room = RoomKey::flock(format!("{}:mf:{}", ws.0, mid.0));
     let paused_row_base = hub
-        .flock_get_optional(&ws, &sr_room, &["schedule", "sched_hr_1"])
+        .flock_get_optional(ws, &sr_room, &["schedule", sched_id])
         .unwrap()
         .unwrap();
 
@@ -1790,21 +1842,32 @@ fn ts_resume_recovers_half_written_doc_first_state_and_blocks_unsafe_overwrites(
     newer_paused_row["enabled"] = json!(false);
     newer_paused_row["activationId"] = json!("req_newer_pause");
     newer_paused_row["updatedAt"] = json!(resume_ms + 5_000);
-    hub.flock_put(
-        &ws,
-        &sr_room,
-        &["schedule", "sched_hr_1"],
-        &newer_paused_row,
-    )
-    .unwrap();
+    hub.flock_put(ws, &sr_room, &["schedule", sched_id], &newer_paused_row)
+        .unwrap();
     assert_eq!(
-        repo.resume_schedule(&ws, &owner, "sched_hr_1", "req_hr_resume")
+        repo.resume_schedule(ws, owner, sched_id, "req_hr_resume")
             .unwrap_err()
             .kind,
         PortErrorKind::Conflict
     );
     assert_eq!(
-        hub.flock_get_optional(&ws, &sr_room, &["schedule", "sched_hr_1"])
+        repo.resume_schedule(ws, owner, sched_id, "req_hr_resume_new")
+            .unwrap_err()
+            .kind,
+        PortErrorKind::Conflict
+    );
+    assert_eq!(
+        repo.pause_schedule(ws, None, owner, sched_id, "req_hr_pause_new")
+            .unwrap_err()
+            .kind,
+        PortErrorKind::Conflict
+    );
+    assert_eq!(
+        repo.delete_schedule(ws, owner, sched_id).unwrap_err().kind,
+        PortErrorKind::Conflict
+    );
+    assert_eq!(
+        hub.flock_get_optional(ws, &sr_room, &["schedule", sched_id])
             .unwrap()
             .unwrap()["activationId"],
         "req_newer_pause"
@@ -1813,12 +1876,12 @@ fn ts_resume_recovers_half_written_doc_first_state_and_blocks_unsafe_overwrites(
     let mut old_paused_row = paused_row_base;
     old_paused_row["enabled"] = json!(false);
     old_paused_row["activationId"] = json!("req_hr_pause");
-    old_paused_row["activeFrom"] = json!(1_776_000_030_000_i64);
-    old_paused_row["updatedAt"] = json!(1_776_000_040_000_i64);
-    hub.flock_put(&ws, &sr_room, &["schedule", "sched_hr_1"], &old_paused_row)
+    old_paused_row["activeFrom"] = json!(fx.create_ms);
+    old_paused_row["updatedAt"] = json!(fx.pause_ms);
+    hub.flock_put(ws, &sr_room, &["schedule", sched_id], &old_paused_row)
         .unwrap();
     hub.flock_put(
-        &ws,
+        ws,
         &mf_room,
         &["agentConfig", "agent_codex"],
         &json!({
@@ -1830,19 +1893,19 @@ fn ts_resume_recovers_half_written_doc_first_state_and_blocks_unsafe_overwrites(
     )
     .unwrap();
     assert_eq!(
-        repo.resume_schedule(&ws, &owner, "sched_hr_1", "req_hr_resume")
+        repo.resume_schedule(ws, owner, sched_id, "req_hr_resume")
             .unwrap_err()
             .kind,
         PortErrorKind::NotFound
     );
     assert_eq!(
-        hub.flock_get_optional(&ws, &sr_room, &["schedule", "sched_hr_1"])
+        hub.flock_get_optional(ws, &sr_room, &["schedule", sched_id])
             .unwrap()
             .unwrap()["enabled"],
         false
     );
     hub.flock_put(
-        &ws,
+        ws,
         &mf_room,
         &["agentConfig", "agent_codex"],
         &json!({ "id": "agent_codex", "machineId": mid.0, "cliType": "codex" }),
@@ -1850,16 +1913,163 @@ fn ts_resume_recovers_half_written_doc_first_state_and_blocks_unsafe_overwrites(
     .unwrap();
 
     hub.flock_put(
-        &ws,
+        ws,
         &sr_room,
-        &["tombstone", "sched_hr_1"],
+        &["tombstone", sched_id],
         &json!({ "deletedAt": resume_ms + 10_000, "actorId": owner.0 }),
     )
     .unwrap();
     assert_eq!(
-        repo.resume_schedule(&ws, &owner, "sched_hr_1", "req_hr_resume")
+        repo.resume_schedule(ws, owner, sched_id, "req_hr_resume")
             .unwrap_err()
             .kind,
         PortErrorKind::NotFound
     );
+}
+
+#[test]
+fn ts_half_written_resume_recovers_on_new_request_id() {
+    let fx = setup_half_written_resume_state("new_req");
+    let sr_room = RoomKey::flock(format!("{}:sr", fx.ws.0));
+
+    // A follow-up click with a fresh requestId recovers the Flock row and returns Ok(false).
+    assert!(
+        !fx.repo
+            .resume_schedule(&fx.ws, &fx.owner, &fx.sched_id, "req_hr_resume_new")
+            .unwrap()
+    );
+
+    let recovered = fx.repo.get_schedule(&fx.ws, &fx.sched_id).unwrap().unwrap();
+    assert!(recovered.enabled);
+    assert_eq!(recovered.activation_id, "req_hr_resume");
+    assert_eq!(recovered.active_from, fx.resume_ms);
+    let row = fx
+        .hub
+        .flock_get_optional(&fx.ws, &sr_room, &["schedule", &fx.sched_id])
+        .unwrap()
+        .unwrap();
+    assert_eq!(row["enabled"], true);
+    assert_eq!(row["activationId"], "req_hr_resume");
+    assert_eq!(
+        read_schedule_doc_json(&fx.hub, &fx.ws, &fx.sched_id)["timeline"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    assert_eq!(
+        fx.repo
+            .list_ts_executable_schedules(&fx.ws, 10, 0)
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn ts_half_written_resume_allows_pause_without_enabling_row() {
+    let fx = setup_half_written_resume_state("pause");
+    let sr_room = RoomKey::flock(format!("{}:sr", fx.ws.0));
+
+    // Retrying the superseded pause requestId must remain Conflict.
+    assert_eq!(
+        fx.repo
+            .pause_schedule(&fx.ws, None, &fx.owner, &fx.sched_id, "req_hr_pause")
+            .unwrap_err()
+            .kind,
+        PortErrorKind::Conflict
+    );
+
+    // Pausing with a fresh requestId must succeed directly to disabled in both doc and Flock.
+    fx.clock.advance_ms(5_000);
+    assert!(
+        fx.repo
+            .pause_schedule(&fx.ws, None, &fx.owner, &fx.sched_id, "req_hr_pause_after")
+            .unwrap()
+    );
+
+    let paused = fx.repo.get_schedule(&fx.ws, &fx.sched_id).unwrap().unwrap();
+    assert!(!paused.enabled);
+    assert_eq!(paused.activation_id, "req_hr_pause_after");
+    assert_eq!(paused.active_from, fx.resume_ms);
+    let row = fx
+        .hub
+        .flock_get_optional(&fx.ws, &sr_room, &["schedule", &fx.sched_id])
+        .unwrap()
+        .unwrap();
+    assert_eq!(row["enabled"], false);
+    assert_eq!(row["activationId"], "req_hr_pause_after");
+    assert_eq!(row["activeFrom"], fx.resume_ms);
+    let doc_json = read_schedule_doc_json(&fx.hub, &fx.ws, &fx.sched_id);
+    assert_eq!(doc_json["definition"]["enabled"], false);
+    assert_eq!(doc_json["definition"]["activationId"], "req_hr_pause_after");
+    assert_eq!(doc_json["timeline"].as_array().unwrap().len(), 4);
+    assert!(
+        fx.repo
+            .list_ts_executable_schedules(&fx.ws, 10, 0)
+            .unwrap()
+            .is_empty()
+    );
+
+    // Verify row and doc remain synchronized for subsequent resume.
+    fx.clock.advance_ms(5_000);
+    assert!(
+        fx.repo
+            .resume_schedule(&fx.ws, &fx.owner, &fx.sched_id, "req_hr_resume_clean")
+            .unwrap()
+    );
+    assert!(
+        fx.repo
+            .get_schedule(&fx.ws, &fx.sched_id)
+            .unwrap()
+            .unwrap()
+            .enabled
+    );
+}
+
+#[test]
+fn ts_half_written_resume_allows_delete_and_writes_tombstone() {
+    let fx = setup_half_written_resume_state("delete");
+    let sr_room = RoomKey::flock(format!("{}:sr", fx.ws.0));
+
+    fx.clock.advance_ms(5_000);
+    fx.repo
+        .delete_schedule(&fx.ws, &fx.owner, &fx.sched_id)
+        .unwrap();
+
+    let tomb = fx
+        .hub
+        .flock_get_optional(&fx.ws, &sr_room, &["tombstone", &fx.sched_id])
+        .unwrap()
+        .expect("delete must persist tombstone");
+    assert_eq!(tomb["actorId"], fx.owner.0);
+    assert!(
+        fx.repo
+            .get_schedule(&fx.ws, &fx.sched_id)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        fx.repo
+            .list_ts_executable_schedules(&fx.ws, 10, 0)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        fx.repo
+            .pause_schedule(&fx.ws, None, &fx.owner, &fx.sched_id, "req_post_del_p")
+            .unwrap_err()
+            .kind,
+        PortErrorKind::NotFound
+    );
+    assert_eq!(
+        fx.repo
+            .resume_schedule(&fx.ws, &fx.owner, &fx.sched_id, "req_post_del_r")
+            .unwrap_err()
+            .kind,
+        PortErrorKind::NotFound
+    );
+    fx.repo
+        .delete_schedule(&fx.ws, &fx.owner, &fx.sched_id)
+        .unwrap();
 }
