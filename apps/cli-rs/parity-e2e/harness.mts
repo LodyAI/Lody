@@ -344,6 +344,10 @@ export interface StartDaemonOptions {
   beforeStart?: (ctx: { tmpRoot: string; homeDir: string; dataDir: string }) => void | Promise<void>;
   waitForReady?: boolean;
   startupTimeoutMs?: number;
+  /** Explicit TS CLI entry (for example an external `dist-dev/index.js`); overrides the in-tree build. */
+  nodeEntry?: string;
+  /** Explicit Rust `lody` executable; overrides `LODY_PARITY_RUST_BIN` and `target/`. */
+  rustBin?: string;
 }
 
 export function resolveRustBinary(name: string): string {
@@ -388,16 +392,17 @@ export async function startDaemon(options: StartDaemonOptions = {}): Promise<Dae
   let args: string[];
   if (target === 'node') {
     const entry =
-      platform === 'cloud'
+      options.nodeEntry ??
+      (platform === 'cloud'
         ? path.join(REPO_ROOT, 'apps/cli/dist/index.js')
-        : path.join(REPO_ROOT, 'apps/cli/dist-dev/index.js');
+        : path.join(REPO_ROOT, 'apps/cli/dist-dev/index.js'));
     if (!fs.existsSync(entry)) {
       throw new Error(`Node CLI build missing at ${entry}`);
     }
     command = process.execPath;
     args = [entry, 'start'];
   } else {
-    const rustBin = resolveRustBinary('lody');
+    const rustBin = options.rustBin ?? resolveRustBinary('lody');
     if (!fs.existsSync(rustBin)) {
       throw new Error(`Rust CLI binary missing at ${rustBin}`);
     }
