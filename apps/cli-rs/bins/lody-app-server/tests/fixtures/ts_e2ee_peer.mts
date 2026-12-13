@@ -212,6 +212,8 @@ const {
   Bytes,
   accountUserId,
   commitEpochKey,
+  decodeRecord,
+  isEpochPublication,
   prepareDeviceAdmission,
   signDeviceCredentialBinding,
   signGenesisRecord,
@@ -227,6 +229,8 @@ const {
   ClientInstallationStore,
   ClientKeyCustody,
   ClientPairingOriginalStore,
+  LedgerFeedStore,
+  LocalStoreError,
   WorkspaceScope,
 } = e2eeCoreServices;
 const {
@@ -799,7 +803,6 @@ async function handleInit(params: {
   });
 
   const evidencePages = new Map<string, readonly Uint8Array[]>();
-  const localRecords: Uint8Array[] = [signedGenesis.record];
 
   const network = makePersonalCloudNetwork({
     client: convexClient,
@@ -960,7 +963,7 @@ async function handleInit(params: {
           Layer.mergeAll(
             wsScopeLayer,
             baseSqliteStores,
-            Layer.succeed(e2eeCoreServices.LedgerFeedSource, ledgerPorts.feed),
+            Layer.succeed(e2eeCoreServices.LedgerFeedSource, ledgerPorts.source),
             Layer.succeed(e2eeCoreServices.LedgerLog, ledgerPorts.log)
           )
         )
@@ -973,9 +976,50 @@ async function handleInit(params: {
         Layer.succeed(e2eeCoreServices.KeyMailbox, network.mailbox(credHexArg)),
         Layer.succeed(e2eeCoreServices.EpochStagingStore, network.staging(credHexArg)),
         Layer.succeed(e2eeCoreServices.EpochPublicationSource, {
-          current: () =>
-            Effect.tryPromise(() => network.allHistory(credHexArg).then((p: unknown) => p)).pipe(
-              Effect.map(() => localRecords[0]!)
+          current: (verified: {
+            genesis: { equals(x: unknown): boolean };
+            length: number;
+            inspectState(): { epoch: { number: number } };
+          }) =>
+            Effect.scoped(
+              Effect.gen(function* () {
+                if (!verified.genesis.equals(genesis)) {
+                  return yield* new LocalStoreError({
+                    store: 'EpochPublicationSource',
+                    reason: 'corrupt',
+                  });
+                }
+                const epoch = verified.inspectState().epoch.number;
+                if (epoch === 0) return new Uint8Array(signedGenesis.record);
+                const feedCtx = yield* Layer.build(
+                  sqliteLedgerFeedStore({
+                    path: path.join(sqliteDir, 'ledger-feed.sqlite'),
+                    mode: 'open-existing',
+                  }).pipe(Layer.provide(wsScopeLayer))
+                );
+                const stored = yield* Context.get(feedCtx, LedgerFeedStore).load(16384);
+                if (!stored) return null;
+                for (let i = stored.records.length - 1; i >= 0; i--) {
+                  if (stored.originCount + i >= verified.length) continue;
+                  const parsed = yield* Effect.fromResult(decodeRecord(stored.records[i])).pipe(
+                    Effect.mapError(
+                      () =>
+                        new LocalStoreError({
+                          store: 'EpochPublicationSource',
+                          reason: 'corrupt',
+                        })
+                    )
+                  );
+                  if (
+                    parsed.body.type === 'ordinary' &&
+                    isEpochPublication(parsed.body.operation) &&
+                    parsed.body.operation.epoch === epoch
+                  ) {
+                    return new Uint8Array(stored.records[i]);
+                  }
+                }
+                return null;
+              })
             ),
         })
       );
@@ -1043,8 +1087,26 @@ async function handleInit(params: {
       ports: hostPorts,
       retainedOffer: () => Effect.succeed(offer),
       account: () => Effect.succeed({ userId: accountId, source: 'network' as const }),
-      ledgerRecords: () =>
-        Effect.sync(() => localRecords.map((record, position) => ({ position, record }))),
+      ledgerRecords: (view: { length: number }) =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const feedCtx = yield* Layer.build(
+              sqliteLedgerFeedStore({
+                path: path.join(sqliteDir, 'ledger-feed.sqlite'),
+                mode: 'open-existing',
+              }).pipe(Layer.provide(wsScopeLayer))
+            );
+            const contents = yield* Context.get(feedCtx, LedgerFeedStore).load(16384);
+            return (
+              contents?.records
+                .map((record: Uint8Array, index: number) => ({
+                  record,
+                  position: contents.originCount + index,
+                }))
+                .filter((row: { position: number }) => row.position < view.length) ?? []
+            );
+          })
+        ),
       run: (program: unknown) => Effect.runPromise(program as never),
     }).pipe(Scope.provide(runtimeScope))
   );

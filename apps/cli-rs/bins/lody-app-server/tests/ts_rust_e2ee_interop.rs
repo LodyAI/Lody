@@ -2042,17 +2042,18 @@ mod connected_interop {
         rust_runtime
             .execute(ClientCommand::Session {
                 action: "create".to_string(),
-                workspace_id: Some(ws.clone()),
+                workspace_id: ws.clone(),
                 session_id: Some(SessionId(rust_session_id.to_string())),
+                turn_id: None,
                 payload: json!({ "title": rust_title }),
             })
             .await
             .map_err(|e| format!("rust create session for writeback: {e}"))?;
 
         rust_runtime
-            .execute(ClientCommand::Message {
+            .execute(ClientCommand::Session {
                 action: "send_message".to_string(),
-                workspace_id: Some(ws.clone()),
+                workspace_id: ws.clone(),
                 session_id: Some(SessionId(rust_session_id.to_string())),
                 turn_id: Some(TurnId(rust_turn_id.to_string())),
                 payload: json!({ "prompt": rust_marker }),
