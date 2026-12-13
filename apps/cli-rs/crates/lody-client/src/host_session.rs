@@ -16,6 +16,10 @@ struct HostSessionState {
     generation: u64,
     bound_token_digest: Option<[u8; 32]>,
     bound_user_id: Option<String>,
+    /// Preserved across `reset_for_stop()` so an offline restart (`readOnlyOffline = true`) can
+    /// confirm the host stayed on the same account without contacting remote auth servers.
+    last_session_token_digest: Option<[u8; 32]>,
+    last_session_user_id: Option<String>,
     fenced_reason: Option<String>,
 }
 
@@ -25,6 +29,8 @@ impl Default for HostSessionState {
             generation: 1,
             bound_token_digest: None,
             bound_user_id: None,
+            last_session_token_digest: None,
+            last_session_user_id: None,
             fenced_reason: None,
         }
     }
@@ -97,8 +103,12 @@ impl HostSessionGuard {
         {
             let mut guard = self.state.lock();
             guard.generation = guard.generation.saturating_add(1);
-            guard.bound_token_digest = None;
-            guard.bound_user_id = None;
+            if let Some(digest) = guard.bound_token_digest.take() {
+                guard.last_session_token_digest = Some(digest);
+            }
+            if let Some(user_id) = guard.bound_user_id.take() {
+                guard.last_session_user_id = Some(user_id);
+            }
             guard.fenced_reason = None;
         }
         self.clear_remote_grants();
@@ -175,6 +185,7 @@ impl HostSessionGuard {
             }
         } else {
             guard.bound_user_id = Some(trimmed.to_string());
+            guard.last_session_user_id = Some(trimmed.to_string());
         }
         Ok(())
     }
@@ -216,37 +227,54 @@ impl HostSessionGuard {
         host_digest: [u8; 32],
         require_online_token: bool,
         check_verified_user: bool,
+        offline: bool,
     ) -> PortResult<()> {
         let trimmed = raw_token.trim();
-        let (bound_digest, bound_user) = {
+        let (bound_digest, bound_user, prior_digest, prior_user) = {
             let guard = self.state.lock();
-            (guard.bound_token_digest, guard.bound_user_id.clone())
+            (
+                guard.bound_token_digest,
+                guard.bound_user_id.clone(),
+                guard.last_session_token_digest,
+                guard.last_session_user_id.clone(),
+            )
         };
         let auth = self.control_backend.auth_and_access();
 
         match bound_digest {
             Some(prev) if prev == host_digest => {
-                if check_verified_user {
+                if !offline && check_verified_user {
                     self.verify_active_backend_user(require_online_token)
                         .await?;
                 }
                 Ok(())
             }
             Some(_) => {
+                if offline && !require_online_token {
+                    // Offline mode cannot verify whether a changed host token belongs to the
+                    // same verified account, so reject instead of exposing cached E2EE state.
+                    return Err(self.fence(SESSION_FENCE_MSG));
+                }
                 // Host token changed during an active session: verify before mutating backend.
                 let Some(expected_user) = bound_user else {
                     if !auth.sync_bearer_token(Some(trimmed)) {
                         return Err(self.fence(SESSION_FENCE_MSG));
                     }
                     self.clear_remote_grants();
-                    self.state.lock().bound_token_digest = Some(host_digest);
+                    {
+                        let mut guard = self.state.lock();
+                        guard.bound_token_digest = Some(host_digest);
+                        guard.last_session_token_digest = Some(host_digest);
+                    }
                     return self.verify_active_backend_user(require_online_token).await;
                 };
                 match auth.verify_bearer_user_id(trimmed).await {
                     Ok(Some(uid)) if uid.0.trim() == expected_user => {
                         if auth.sync_bearer_token(Some(trimmed)) {
                             self.clear_remote_grants();
-                            self.state.lock().bound_token_digest = Some(host_digest);
+                            let mut guard = self.state.lock();
+                            guard.bound_token_digest = Some(host_digest);
+                            guard.last_session_token_digest = Some(host_digest);
                             Ok(())
                         } else {
                             Err(self.fence(SESSION_FENCE_MSG))
@@ -269,7 +297,36 @@ impl HostSessionGuard {
                 }
             }
             None => {
-                // First host token observation: align backend credential before verifying user.
+                if offline && !require_online_token {
+                    if let Some(prev_digest) = prior_digest
+                        && prev_digest != host_digest
+                    {
+                        return Err(self.fence(SESSION_FENCE_MSG));
+                    }
+                    if prior_digest.is_none()
+                        && matches!(
+                            self.backend_digest_state(),
+                            Some(Some(startup_digest)) if startup_digest != host_digest
+                        )
+                    {
+                        return Err(self.fence(SESSION_FENCE_MSG));
+                    }
+                    let mut guard = self.state.lock();
+                    if let Some(ref reason) = guard.fenced_reason {
+                        let msg = reason.clone();
+                        drop(guard);
+                        self.clear_remote_grants();
+                        return Err(PortError::new(PortErrorKind::Unauthorized, msg));
+                    }
+                    guard.bound_token_digest = Some(host_digest);
+                    guard.last_session_token_digest = Some(host_digest);
+                    if prior_digest == Some(host_digest) && guard.bound_user_id.is_none() {
+                        guard.bound_user_id = prior_user;
+                    }
+                    return Ok(());
+                }
+
+                // Online first host token observation: align backend credential before verifying user.
                 if let Some(backend_state) = self.backend_digest_state()
                     && backend_state != Some(host_digest)
                     && !auth.sync_bearer_token(Some(trimmed))
@@ -278,8 +335,9 @@ impl HostSessionGuard {
                         "host auth token does not match startup control backend credential; rebuild or switch profile",
                     ));
                 }
-                if check_verified_user || require_online_token {
-                    self.verify_active_backend_user(require_online_token)
+                let switched_from_prior = prior_digest.is_some_and(|prev| prev != host_digest);
+                if check_verified_user || require_online_token || switched_from_prior {
+                    self.verify_active_backend_user(require_online_token || switched_from_prior)
                         .await?;
                 }
                 let mut guard = self.state.lock();
@@ -290,6 +348,7 @@ impl HostSessionGuard {
                     return Err(PortError::new(PortErrorKind::Unauthorized, msg));
                 }
                 guard.bound_token_digest = Some(host_digest);
+                guard.last_session_token_digest = Some(host_digest);
                 Ok(())
             }
         }
@@ -298,7 +357,10 @@ impl HostSessionGuard {
     async fn handle_host_token_absent(&self, require_online_token: bool) -> PortResult<()> {
         let had_session = {
             let guard = self.state.lock();
-            guard.bound_token_digest.is_some() || guard.bound_user_id.is_some()
+            guard.bound_token_digest.is_some()
+                || guard.bound_user_id.is_some()
+                || guard.last_session_token_digest.is_some()
+                || guard.last_session_user_id.is_some()
         };
         let auth = self.control_backend.auth_and_access();
         if had_session {
@@ -331,14 +393,18 @@ impl HostSessionGuard {
             return Ok(self.snapshot_ticket());
         }
         let offline = self.read_only_offline.load(Ordering::Acquire);
-        if offline && !require_online_token {
-            return Ok(self.snapshot_ticket());
-        }
 
         let server_id = self.server_id.read().clone();
         if !self.host_bridge.is_host_connected() {
-            let bound = self.state.lock().bound_token_digest.is_some();
-            if bound {
+            let (bound, had_prior) = {
+                let guard = self.state.lock();
+                (
+                    guard.bound_token_digest.is_some(),
+                    guard.last_session_token_digest.is_some()
+                        || guard.last_session_user_id.is_some(),
+                )
+            };
+            if bound || (offline && !require_online_token && !had_prior) {
                 if require_online_token {
                     self.clear_remote_grants();
                     return Err(PortError::new(
@@ -354,14 +420,15 @@ impl HostSessionGuard {
                     "no active auth token for encrypted session",
                 ));
             }
-            if check_verified_user {
+            if !offline && check_verified_user {
                 self.verify_active_backend_user(require_online_token)
                     .await?;
             }
             if let Some(Some(startup_digest)) = self.backend_digest_state() {
-                self.state
-                    .lock()
-                    .bound_token_digest
+                let mut guard = self.state.lock();
+                guard.bound_token_digest.get_or_insert(startup_digest);
+                guard
+                    .last_session_token_digest
                     .get_or_insert(startup_digest);
             }
             return Ok(self.snapshot_ticket());
@@ -378,6 +445,7 @@ impl HostSessionGuard {
                         digest,
                         require_online_token,
                         check_verified_user,
+                        offline,
                     )
                     .await?;
                 }
@@ -403,8 +471,13 @@ impl HostSessionGuard {
                         self.clear_remote_grants();
                         return Err(err);
                     }
+                } else if offline && err.kind != PortErrorKind::CapabilityUnavailable {
+                    return Err(err);
                 }
-                if !bound && check_verified_user && err.kind == PortErrorKind::CapabilityUnavailable
+                if !offline
+                    && !bound
+                    && check_verified_user
+                    && err.kind == PortErrorKind::CapabilityUnavailable
                 {
                     self.verify_active_backend_user(require_online_token)
                         .await?;

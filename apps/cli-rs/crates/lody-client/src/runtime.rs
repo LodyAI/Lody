@@ -462,15 +462,20 @@ impl LodyClientPort for LodyClientRuntime {
             .observe_start(&config.server_profile.server_id, config.read_only_offline);
         let _startup_guard = self.session_guard.enter_startup();
 
-        {
+        let was_started = {
             let mut state = self.state.lock();
             for (_ws, mut handles) in std::mem::take(&mut state.observers) {
                 handles.abort_all();
             }
+            let prev = state.started;
             state.started = true;
             state.foreground_active = true;
             state.active_workspace = config.initial_workspace_id.clone();
             state.start_config = Some(config.clone());
+            prev
+        };
+        if was_started {
+            self.e2ee_engine.reset_session_state().await;
         }
         self.doc_bridge.close_all();
         self.projections.write().clear();

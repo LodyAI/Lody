@@ -157,6 +157,11 @@ impl EncryptedRemoteCoordinator {
         let ns = repo_client.namespace(&workspace_id.0, initial_config);
 
         if offline {
+            if matches!(mode, WorkspaceSecurityMode::Encrypted { .. }) {
+                self.session_guard
+                    .ensure_encrypted_session_consistent(false, false)
+                    .await?;
+            }
             return Ok(ns);
         }
 

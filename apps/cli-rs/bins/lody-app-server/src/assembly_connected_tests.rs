@@ -1589,3 +1589,244 @@ async fn connected_runtime_aborts_inflight_discovery_pairing_and_stream_mint_on_
 
     srv_task.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connected_offline_profile_switch_preserves_same_account_and_blocks_switched_or_signed_out_account()
+ {
+    use crate::ports::HostControlPort;
+    use lody_app_protocol::ProfileSwitchParams;
+    use loro_e2ee::{RotationKind, SimControlCloud};
+
+    let dir = tempfile::tempdir().expect("dir");
+    let cloud = Arc::new(SimControlCloud::default());
+    let mid = [0x22u8; 16];
+    let peers = setup_connected_test_peers(
+        &cloud,
+        "test-offline-switch",
+        &[("ws-alpha", [0x11u8; 32])],
+        mid,
+    )
+    .await;
+    let hub_state = Arc::new(AsyncMutex::new(ConnectedTestHub {
+        groups: HashMap::from([("ws-alpha".into(), (peers[0].2, "acct-alpha"))]),
+        token_accounts: HashMap::from([
+            ("tok-alpha-1".into(), "acct-alpha"),
+            ("tok-beta-1".into(), "acct-beta"),
+        ]),
+        member_id: mid,
+        plaintext_workspaces: vec!["ws-plain"],
+        ..ConnectedTestHub::default()
+    }));
+    let (origin, srv_task) =
+        spawn_connected_test_hub(Arc::clone(&cloud), Arc::clone(&hub_state)).await;
+    let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let profile = connected_test_profile("test-offline-switch", &origin);
+    let disc_json = serde_json::to_string(&profile.discovery).expect("disc");
+    let ws_a = WorkspaceId("ws-alpha".into());
+    let ws_plain = WorkspaceId("ws-plain".into());
+    let doc_a = "ws::ws-alpha::today-alpha-offline";
+    let doc_plain = "ws::ws-plain::today-plain-offline";
+
+    let host_tok = Arc::new(Mutex::new(Some("tok-alpha-1".into())));
+    let (rt, _) = start_connected_test_runtime(
+        dir.path(),
+        "m-off-sw",
+        &profile,
+        &clock,
+        Arc::clone(&host_tok),
+        SharedKekPort::default(),
+        Some("tok-alpha-1"),
+    )
+    .await;
+    let host_ctrl = DefaultHostControlPort::new(
+        dir.path().to_path_buf(),
+        Arc::clone(&rt) as Arc<dyn LodyClientPort>,
+    );
+    let switch_params = |offline: bool| ProfileSwitchParams {
+        server_id: profile.server_id.0.clone(),
+        server_origin: Some(profile.server_origin.clone()),
+        discovery_json: Some(disc_json.clone()),
+        initial_workspace_id: None,
+        read_only_offline: offline,
+    };
+
+    // 1. Account A pairs, unlocks, and writes ws-alpha + attaches ws-plain online.
+    test_ws_attach_plain(&rt, &ws_plain)
+        .await
+        .expect("attach plain");
+    drop(
+        rt.doc_bridge()
+            .open_doc(doc_plain)
+            .await
+            .expect("open plain"),
+    );
+    let init_a = test_e2ee_json(&rt, &ws_a, "pair_initiate", json!({}))
+        .await
+        .expect("pair_initiate A");
+    peers[0]
+        .1
+        .approve_pairing(init_a["pairingCode"].as_str().expect("code"))
+        .await
+        .expect("approve A");
+    assert_eq!(
+        Box::pin(peers[0].1.rotate_epoch(RotationKind::PublishEpoch))
+            .await
+            .expect("rotate A"),
+        1
+    );
+    drop(
+        test_e2ee_json(&rt, &ws_a, "pair_complete", json!({}))
+            .await
+            .expect("complete A"),
+    );
+    drop(
+        test_e2ee_json(&rt, &ws_a, "sync_envelopes", json!({}))
+            .await
+            .expect("sync A"),
+    );
+    drop(rt.doc_bridge().open_doc(doc_a).await.expect("open E2EE A"));
+    drop(
+        rt.doc_bridge()
+            .apply_local_update(doc_a, vec![1])
+            .await
+            .expect("write E2EE A"),
+    );
+
+    // 2. Same-account profile/switch(readOnlyOffline=true) preserves offline unlock, doc read/write, and plaintext access with 0 HTTP calls.
+    hub_state.lock().await.http_calls.clear();
+    drop(
+        Box::pin(host_ctrl.switch_profile(switch_params(true)))
+            .await
+            .expect("same-account offline switch"),
+    );
+    let unlocked = test_e2ee_json(&rt, &ws_a, "unlock", json!({}))
+        .await
+        .expect("same-account offline unlock");
+    assert_eq!(unlocked["locked"], false);
+    drop(
+        rt.doc_bridge()
+            .open_doc(doc_a)
+            .await
+            .expect("same-account offline open"),
+    );
+    drop(
+        rt.doc_bridge()
+            .apply_local_update(doc_a, vec![2])
+            .await
+            .expect("same-account offline write"),
+    );
+    drop(
+        rt.doc_bridge()
+            .open_doc(doc_plain)
+            .await
+            .expect("offline plain open"),
+    );
+    assert!(hub_state.lock().await.http_calls.is_empty());
+
+    // 3. Switched host account B + profile/switch(readOnlyOffline=true) must reject all E2EE access offline with 0 HTTP calls.
+    *host_tok.lock() = Some("tok-beta-1".into());
+    drop(
+        Box::pin(host_ctrl.switch_profile(switch_params(true)))
+            .await
+            .expect("switched-account offline switch"),
+    );
+    for err in [
+        test_e2ee_json(&rt, &ws_a, "unlock", json!({}))
+            .await
+            .map(|_| ())
+            .expect_err("switched unlock rejected"),
+        rt.doc_bridge()
+            .open_doc(doc_a)
+            .await
+            .map(|_| ())
+            .expect_err("switched open rejected"),
+        rt.doc_bridge()
+            .apply_local_update(doc_a, vec![3])
+            .await
+            .map(|_| ())
+            .expect_err("switched write rejected"),
+        test_ws_sync(&rt, &ws_a)
+            .await
+            .expect_err("switched ws sync rejected"),
+    ] {
+        assert_eq!(err.kind, PortErrorKind::Unauthorized);
+    }
+    assert!(hub_state.lock().await.http_calls.is_empty());
+
+    // 4. Signed-out host (None) + profile/switch(readOnlyOffline=true) must also reject all cached E2EE access offline.
+    *host_tok.lock() = None;
+    drop(
+        Box::pin(host_ctrl.switch_profile(switch_params(true)))
+            .await
+            .expect("signed-out offline switch"),
+    );
+    for err in [
+        test_e2ee_json(&rt, &ws_a, "unlock", json!({}))
+            .await
+            .map(|_| ())
+            .expect_err("signed-out unlock rejected"),
+        rt.doc_bridge()
+            .open_doc(doc_a)
+            .await
+            .map(|_| ())
+            .expect_err("signed-out open rejected"),
+        rt.doc_bridge()
+            .apply_local_update(doc_a, vec![4])
+            .await
+            .map(|_| ())
+            .expect_err("signed-out write rejected"),
+        test_ws_sync(&rt, &ws_a)
+            .await
+            .expect_err("signed-out ws sync rejected"),
+    ] {
+        assert_eq!(err.kind, PortErrorKind::Unauthorized);
+    }
+
+    // 5. Re-unlock online as A, switch host to B, and call direct rt.start(read_only_offline=true) without stop() -> cleared unlocked state and rejected.
+    *host_tok.lock() = Some("tok-alpha-1".into());
+    drop(
+        Box::pin(host_ctrl.switch_profile(switch_params(false)))
+            .await
+            .expect("restore online A"),
+    );
+    drop(
+        test_e2ee_json(&rt, &ws_a, "unlock", json!({}))
+            .await
+            .expect("online re-unlock A"),
+    );
+    *host_tok.lock() = Some("tok-beta-1".into());
+    drop(
+        Box::pin(rt.start(ClientStartConfig {
+            server_profile: profile,
+            base_data_dir: dir.path().to_path_buf(),
+            initial_workspace_id: None,
+            read_only_offline: true,
+        }))
+        .await
+        .expect("direct offline start without stop"),
+    );
+    for err in [
+        test_e2ee_json(&rt, &ws_a, "unlock", json!({}))
+            .await
+            .map(|_| ())
+            .expect_err("direct start unlock rejected"),
+        rt.doc_bridge()
+            .open_doc(doc_a)
+            .await
+            .map(|_| ())
+            .expect_err("direct start open rejected"),
+        rt.doc_bridge()
+            .apply_local_update(doc_a, vec![5])
+            .await
+            .map(|_| ())
+            .expect_err("direct start write rejected"),
+        test_ws_sync(&rt, &ws_a)
+            .await
+            .expect_err("direct start ws sync rejected"),
+    ] {
+        assert_eq!(err.kind, PortErrorKind::Unauthorized);
+    }
+    rt.stop().await.expect("stop");
+
+    srv_task.abort();
+}

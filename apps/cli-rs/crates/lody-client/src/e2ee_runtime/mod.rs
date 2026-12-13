@@ -311,6 +311,8 @@ impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
 
     async fn reset_session_state(&self) {
         self.workspaces.lock().await.clear();
+        self.unlocked_workspaces.write().clear();
+        self.last_unlocked_epoch.write().clear();
     }
 
     async fn state_v2(&self, workspace_id: &WorkspaceId) -> PortResult<Option<E2eeStateV2>> {
