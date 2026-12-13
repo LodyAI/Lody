@@ -27,8 +27,8 @@ use parking_lot::{Condvar, Mutex};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
@@ -83,7 +83,55 @@ fn room_backoff_label(room: &DataPlaneRoom) -> String {
     }
 }
 
-type RoomSyncGenerationMap = Mutex<BTreeMap<(String, DataPlaneRoom), (u64, u64)>>;
+type RoomSyncGenerationMap =
+    Mutex<BTreeMap<(String, DataPlaneRoom), (Weak<WorkspaceCloudLink>, u64)>>;
+
+pub(super) struct RoomSyncGenerationGuard {
+    coord: Arc<CloudCoordinator>,
+    link: Arc<WorkspaceCloudLink>,
+    workspace_id: String,
+    room: DataPlaneRoom,
+    gen_token: Option<u64>,
+}
+
+impl RoomSyncGenerationGuard {
+    pub(super) fn new(
+        coord: Arc<CloudCoordinator>,
+        link: Arc<WorkspaceCloudLink>,
+        workspace_id: String,
+        room: DataPlaneRoom,
+        gen_token: u64,
+    ) -> Self {
+        Self {
+            coord,
+            link,
+            workspace_id,
+            room,
+            gen_token: Some(gen_token),
+        }
+    }
+
+    pub(super) fn set(&mut self, gen_token: u64) {
+        self.gen_token = Some(gen_token);
+    }
+
+    pub(super) fn disarm(&mut self) -> Option<u64> {
+        self.gen_token.take()
+    }
+}
+
+impl Drop for RoomSyncGenerationGuard {
+    fn drop(&mut self) {
+        if let Some(gen_token) = self.gen_token.take() {
+            self.coord.invalidate_remote_room_sync_generation(
+                &self.link,
+                &self.workspace_id,
+                &self.room,
+                gen_token,
+            );
+        }
+    }
+}
 
 struct CloudCoordinator {
     ctx: RemoteSyncContext,
@@ -118,7 +166,7 @@ impl WorkspaceTokenRefresher for CloudCoordinator {
 impl CloudCoordinator {
     pub(super) fn start_remote_room_sync_generation(
         &self,
-        link: &WorkspaceCloudLink,
+        link: &Arc<WorkspaceCloudLink>,
         workspace_id: &str,
         room: &DataPlaneRoom,
     ) -> Option<u64> {
@@ -134,12 +182,16 @@ impl CloudCoordinator {
             Ok(gen_token) => {
                 guard.insert(
                     (workspace_id.to_string(), room.clone()),
-                    (link.link_id, gen_token),
+                    (Arc::downgrade(link), gen_token),
                 );
                 Some(gen_token)
             }
             Err(err) => {
                 Err::<(), _>(err).log_debug_if_err("cloud_bridge.begin_room_sync_gen");
+                guard.insert(
+                    (workspace_id.to_string(), room.clone()),
+                    (Arc::downgrade(link), 0),
+                );
                 Some(0)
             }
         }
@@ -147,18 +199,21 @@ impl CloudCoordinator {
 
     pub(super) fn advance_remote_room_sync_generation(
         &self,
-        link: &WorkspaceCloudLink,
+        link: &Arc<WorkspaceCloudLink>,
         stream_cancel: &CancellationToken,
         workspace_id: &str,
         room: &DataPlaneRoom,
         expected_gen: u64,
     ) -> Option<u64> {
-        let mut guard = self.room_sync_generations.lock();
         if stream_cancel.is_cancelled() || link.cancel.is_cancelled() || link.auth.is_revoked() {
             return None;
         }
+        let mut guard = self.room_sync_generations.lock();
         let key = (workspace_id.to_string(), room.clone());
-        if guard.get(&key).copied() != Some((link.link_id, expected_gen)) {
+        let link_weak = Arc::downgrade(link);
+        if !guard.get(&key).is_some_and(|(cur_link, cur_gen)| {
+            *cur_gen == expected_gen && Weak::ptr_eq(cur_link, &link_weak)
+        }) {
             return None;
         }
         match self
@@ -180,11 +235,63 @@ impl CloudCoordinator {
             .begin_remote_room_sync_generation(&WorkspaceId(workspace_id.to_string()), room)
         {
             Ok(next_gen) => {
-                guard.insert(key, (link.link_id, next_gen));
+                guard.insert(key, (link_weak, next_gen));
                 Some(next_gen)
             }
-            Err(_) => Some(expected_gen),
+            Err(err) => {
+                Err::<(), _>(err).log_debug_if_err("cloud_bridge.advance_room_sync_gen");
+                Some(expected_gen)
+            }
         }
+    }
+
+    pub(super) fn invalidate_remote_room_sync_generation(
+        &self,
+        link: &Arc<WorkspaceCloudLink>,
+        workspace_id: &str,
+        room: &DataPlaneRoom,
+        expected_gen: u64,
+    ) -> bool {
+        let ws_id = WorkspaceId(workspace_id.to_string());
+        let invalidated = {
+            let mut guard = self.room_sync_generations.lock();
+            let key = (workspace_id.to_string(), room.clone());
+            let link_weak = Arc::downgrade(link);
+            if !guard.get(&key).is_some_and(|(cur_link, cur_gen)| {
+                *cur_gen == expected_gen && Weak::ptr_eq(cur_link, &link_weak)
+            }) {
+                return false;
+            }
+            guard.remove(&key);
+            let still_owned = matches!(
+                self.ctx
+                    .sync_port
+                    .remote_room_connection_sync_status(&ws_id, room),
+                Ok(
+                    lody_ports::RemoteRoomConnectionSyncStatus::Syncing { generation }
+                    | lody_ports::RemoteRoomConnectionSyncStatus::Synced { generation }
+                ) if generation == expected_gen
+            );
+            if still_owned {
+                match self
+                    .ctx
+                    .sync_port
+                    .begin_remote_room_sync_generation(&ws_id, room)
+                {
+                    Ok(_) => true,
+                    Err(err) => {
+                        Err::<(), _>(err).log_debug_if_err("cloud_bridge.invalidate_room_sync_gen");
+                        false
+                    }
+                }
+            } else {
+                false
+            }
+        };
+        if invalidated {
+            (self.ctx.room_changed_notifier)(&ws_id, room);
+        }
+        invalidated
     }
 
     fn is_transient_session_bootstrap_error(err: &PortError) -> bool {
@@ -1025,8 +1132,18 @@ impl CloudCoordinator {
     ) {
         let coord = Arc::clone(self);
         let ws = link.workspace_id.clone();
+        let sync_gen_guard = initial_sync_gen.map(|gen_token| {
+            RoomSyncGenerationGuard::new(
+                Arc::clone(&coord),
+                Arc::clone(&link),
+                ws.clone(),
+                room.clone(),
+                gen_token,
+            )
+        });
         let spawn_link = Arc::clone(&link);
         spawn_link.spawn(async move {
+            let mut sync_gen_guard = sync_gen_guard;
             let mut offset = initial_offset;
             let mut sync_gen = initial_sync_gen;
             let room_label = room_backoff_label(&room);
@@ -1180,6 +1297,9 @@ impl CloudCoordinator {
                         return;
                     };
                     sync_gen = Some(next_gen);
+                    if let Some(guard) = sync_gen_guard.as_mut() {
+                        guard.set(next_gen);
+                    }
                 }
 
                 if matches!(res, Ok(SseOutcome::StreamGone)) {
