@@ -811,6 +811,10 @@ impl DaemonRuntime {
                 || (on_startup && meta_unknown)
         };
 
+        let assistant_finished = assistant_entry
+            .and_then(|e| e.get("finished"))
+            .and_then(Value::as_bool)
+            == Some(true);
         let (status, op_err) = if roost_delivery_unknown {
             (
                 OperationItemStatus::Failed,
@@ -840,6 +844,7 @@ impl DaemonRuntime {
                         retryable: false,
                     }),
                 ),
+                _ if assistant_finished => (OperationItemStatus::Succeeded, None),
                 _ if item.input_durable && is_archived => (
                     OperationItemStatus::Cancelled,
                     Some(OperationItemError {
@@ -873,7 +878,7 @@ impl DaemonRuntime {
             output_opt,
             op_err.as_ref(),
             item.standalone,
-            item.input_durable,
+            false,
             now_ms,
         ) {
             Ok(updated) => updated,
@@ -887,6 +892,11 @@ impl DaemonRuntime {
             .is_some_and(|o| o.state == OperationState::Finished)
         {
             self.release_delegated_operation_watch(&op.requester_session_id, &op.operation_id);
+            if !item.standalone
+                && let Some(runner) = &self.loro_runner
+            {
+                runner.schedule_session_drain(ws, op.requester_session_id.clone());
+            }
         }
         settled_out
     }

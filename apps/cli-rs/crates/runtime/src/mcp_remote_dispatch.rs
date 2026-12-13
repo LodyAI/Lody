@@ -5,13 +5,13 @@ use crate::DaemonRuntime;
 use crate::mcp_session_orchestration::{
     err_struct, map_port_err, normalize_mcp_server_ids, resolve_agent_config,
 };
-use crate::mcp_session_read_helpers::NormalizedSessionMeta;
+use crate::mcp_session_read_helpers::{NormalizedSessionMeta, parse_iso_ms};
 use lody_app::{McpStructuredError, SessionId, UserId, WorkspaceId};
 use lody_ports::{
-    DataPlaneRoom, DataPlaneSyncPort, LocalProjectId, MachineAccessCheck, MachineAccessDecision,
-    MachineId, OperationItemError, OperationItemStatus, OperationKind, OperationState, PortError,
-    PortErrorKind, PortResult, RemoteMachinePresence, RemoteSyncHandle, StoredOperationRecord,
-    WorkspaceSecurityMode,
+    DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort, LocalProjectId, MachineAccessCheck,
+    MachineAccessDecision, MachineId, OperationItemError, OperationItemStatus, OperationKind,
+    OperationState, PortError, PortErrorKind, PortResult, RemoteMachinePresence, RemoteSyncHandle,
+    StoredOperationRecord, WorkspaceSecurityMode,
 };
 use lody_telemetry::ResultObserveExt as _;
 use serde_json::{Value, json};
@@ -20,13 +20,40 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const REMOTE_PRE_START_BUSY_WINDOW_MS: i64 = 60_000;
-const MAX_IN_PROCESS_REMOTE_PUSH_RETRIES: u32 = 6;
+const MIN_REMOTE_PUSH_BACKOFF_MS: u64 = 1_000;
+const MAX_REMOTE_PUSH_BACKOFF_MS: u64 = 30_000;
+const MAX_CONCURRENT_REMOTE_RECOVERY: usize = 4;
 
-#[derive(Default)]
 pub(crate) struct RemoteRetryCoordinator {
     inflight: parking_lot::Mutex<BTreeSet<(String, String)>>,
     held_session_watches: parking_lot::Mutex<BTreeMap<(String, String), (WorkspaceId, String)>>,
+    deadline_reaper_running: parking_lot::Mutex<bool>,
     reconnect_notify: tokio::sync::Notify,
+    deadline_notify: tokio::sync::Notify,
+    recovery_semaphore: tokio::sync::Semaphore,
+}
+
+impl Default for RemoteRetryCoordinator {
+    fn default() -> Self {
+        Self {
+            inflight: parking_lot::Mutex::new(BTreeSet::new()),
+            held_session_watches: parking_lot::Mutex::new(BTreeMap::new()),
+            deadline_reaper_running: parking_lot::Mutex::new(false),
+            reconnect_notify: tokio::sync::Notify::new(),
+            deadline_notify: tokio::sync::Notify::new(),
+            recovery_semaphore: tokio::sync::Semaphore::new(MAX_CONCURRENT_REMOTE_RECOVERY),
+        }
+    }
+}
+
+struct DeadlineReaperGuard {
+    state: Arc<RemoteRetryCoordinator>,
+}
+
+impl Drop for DeadlineReaperGuard {
+    fn drop(&mut self) {
+        *self.state.deadline_reaper_running.lock() = false;
+    }
 }
 
 struct InflightRetryGuard {
@@ -950,6 +977,7 @@ impl DaemonRuntime {
                     doc_id: format!("session-{target_sid}"),
                 },
             );
+            self.ensure_remote_deadline_reaper_running();
         }
     }
 
@@ -972,7 +1000,111 @@ impl DaemonRuntime {
                     doc_id: format!("session-{target_sid}"),
                 },
             );
+            self.remote_retry_state.deadline_notify.notify_one();
         }
+    }
+
+    /// Releases every retained delegated session observer on daemon shutdown.
+    pub(crate) fn release_all_delegated_operation_watches(&self) {
+        let drained: Vec<(WorkspaceId, String)> = {
+            let mut held = self.remote_retry_state.held_session_watches.lock();
+            std::mem::take(&mut *held).into_values().collect()
+        };
+        self.remote_retry_state.deadline_notify.notify_waiters();
+        if !drained.is_empty()
+            && let Some(sink) = self.push_sink_slot.read().clone()
+        {
+            for (ws, target_sid) in drained {
+                sink.release_room_observer(
+                    &ws.0,
+                    DataPlaneRoom::Doc {
+                        doc_id: format!("session-{target_sid}"),
+                    },
+                );
+            }
+        }
+    }
+
+    /// Ensures overdue held operations expire and release their observers even without caller polling.
+    pub(crate) fn ensure_remote_deadline_reaper_running(&self) {
+        {
+            let mut running = self.remote_retry_state.deadline_reaper_running.lock();
+            if *running {
+                return;
+            }
+            if self
+                .remote_retry_state
+                .held_session_watches
+                .lock()
+                .is_empty()
+                || self.root_cancel.is_cancelled()
+            {
+                return;
+            }
+            *running = true;
+        }
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            *self.remote_retry_state.deadline_reaper_running.lock() = false;
+            return;
+        };
+        let this = self.clone();
+        drop(rt.spawn(async move {
+            let _guard = DeadlineReaperGuard {
+                state: Arc::clone(&this.remote_retry_state),
+            };
+            loop {
+                if this.root_cancel.is_cancelled() {
+                    this.release_all_delegated_operation_watches();
+                    return;
+                }
+                let now_ms = this.deps.clock.now_epoch_ms().as_i64();
+                this.deps
+                    .inbox
+                    .expire_overdue_operations(now_ms)
+                    .log_warn_if_err("mcp_remote_dispatch.deadline_reaper");
+                this.sync_held_delegated_operation_watches();
+
+                let next_wait_ms = {
+                    let held_keys: BTreeSet<(String, String)> = this
+                        .remote_retry_state
+                        .held_session_watches
+                        .lock()
+                        .keys()
+                        .cloned()
+                        .collect();
+                    if held_keys.is_empty() {
+                        return;
+                    }
+                    let min_remaining_ms = this
+                        .deps
+                        .inbox
+                        .list_active_operations()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|op| {
+                            held_keys.contains(&(
+                                op.requester_session_id.clone(),
+                                op.operation_id.clone(),
+                            ))
+                        })
+                        .filter_map(|op| parse_iso_ms(&op.deadline_at))
+                        .map(|dl| dl.saturating_sub(now_ms).max(1) as u64)
+                        .min();
+                    min_remaining_ms
+                        .unwrap_or(MAX_REMOTE_PUSH_BACKOFF_MS)
+                        .clamp(1, MAX_REMOTE_PUSH_BACKOFF_MS)
+                };
+
+                tokio::select! {
+                    _ = this.root_cancel.cancelled() => {
+                        this.release_all_delegated_operation_watches();
+                        return;
+                    }
+                    _ = this.remote_retry_state.deadline_notify.notified() => {}
+                    _ = tokio::time::sleep(Duration::from_millis(next_wait_ms)) => {}
+                }
+            }
+        }));
     }
 
     /// Releases any retained remote session observers whose operation is no longer Active
@@ -1130,8 +1262,24 @@ impl DaemonRuntime {
                 self.release_delegated_operation_watch(&op.requester_session_id, &op.operation_id);
             } else if !err.retryable {
                 self.release_delegated_operation_watch(&op.requester_session_id, &op.operation_id);
+            } else if ctx.input_durable {
+                self.retain_delegated_operation_watch(
+                    &op.requester_session_id,
+                    &op.operation_id,
+                    &ws,
+                    &ctx.target_sid,
+                );
             }
             return Err(err);
+        }
+
+        if ctx.input_durable {
+            self.retain_delegated_operation_watch(
+                &op.requester_session_id,
+                &op.operation_id,
+                &ws,
+                &ctx.target_sid,
+            );
         }
 
         if self
@@ -1197,6 +1345,9 @@ impl DaemonRuntime {
         &self,
         op: &StoredOperationRecord,
     ) {
+        let Ok(_permit) = self.remote_retry_state.recovery_semaphore.acquire().await else {
+            return;
+        };
         let _op_guard = self
             .acquire_mcp_op_lock(&op.requester_session_id, &op.operation_id)
             .await;
@@ -1207,9 +1358,27 @@ impl DaemonRuntime {
             .ok()
             .flatten()
             .unwrap_or_else(|| op.clone());
-        if let Err(err) = self.recover_remote_active_operation(&current, true).await {
-            Err::<(), _>(PortError::new(PortErrorKind::Unavailable, err.message))
-                .log_warn_if_err("mcp_remote_dispatch.startup_recovery");
+        match self.recover_remote_active_operation(&current, true).await {
+            Ok(updated) => {
+                if updated.state == OperationState::Active
+                    && !updated.items.first().is_some_and(|it| it.input_durable)
+                {
+                    self.schedule_bounded_remote_op_retry(
+                        &updated.requester_session_id,
+                        &updated.operation_id,
+                    );
+                }
+            }
+            Err(err) => {
+                if err.retryable && !current.items.first().is_some_and(|it| it.input_durable) {
+                    self.schedule_bounded_remote_op_retry(
+                        &current.requester_session_id,
+                        &current.operation_id,
+                    );
+                }
+                Err::<(), _>(PortError::new(PortErrorKind::Unavailable, err.message))
+                    .log_warn_if_err("mcp_remote_dispatch.startup_recovery");
+            }
         }
     }
 
@@ -1394,14 +1563,51 @@ impl DaemonRuntime {
                 state: Arc::clone(&this.remote_retry_state),
                 key: key.clone(),
             };
-            for attempt in 0..MAX_IN_PROCESS_REMOTE_PUSH_RETRIES {
-                let backoff_ms = 250u64.saturating_mul(1u64 << attempt.min(5));
+            let mut attempt: u32 = 0;
+            loop {
+                let now_ms = this.deps.clock.now_epoch_ms().as_i64();
+                let Ok(Some(cur_check)) =
+                    this.deps.inbox.get_operation_for_requester(&key.0, &key.1)
+                else {
+                    return;
+                };
+                if cur_check.state != OperationState::Active
+                    || cur_check.items.first().is_some_and(|it| it.input_durable)
+                {
+                    return;
+                }
+                if let Some(deadline_ms) = parse_iso_ms(&cur_check.deadline_at)
+                    && now_ms >= deadline_ms
+                {
+                    this.deps
+                        .inbox
+                        .expire_overdue_operations(now_ms)
+                        .log_warn_if_err("mcp_remote_dispatch.expire_retry_deadline");
+                    this.sync_held_delegated_operation_watches();
+                    return;
+                }
+                let backoff_ms = MIN_REMOTE_PUSH_BACKOFF_MS
+                    .saturating_mul(1u64 << attempt.min(5))
+                    .min(MAX_REMOTE_PUSH_BACKOFF_MS);
+                let sleep_ms = parse_iso_ms(&cur_check.deadline_at)
+                    .map(|dl| backoff_ms.min(dl.saturating_sub(now_ms).max(1) as u64))
+                    .unwrap_or(backoff_ms);
+
                 tokio::select! {
                     _ = this.root_cancel.cancelled() => return,
                     _ = this.remote_retry_state.reconnect_notify.notified() => {}
-                    _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                    _ = tokio::time::sleep(Duration::from_millis(sleep_ms)) => {}
                 }
-                let recovered = {
+                if this.root_cancel.is_cancelled() {
+                    return;
+                }
+
+                let now_after_wait = this.deps.clock.now_epoch_ms().as_i64();
+                let should_stop = {
+                    let Ok(_permit) = this.remote_retry_state.recovery_semaphore.acquire().await
+                    else {
+                        return;
+                    };
                     let _op_guard = this.acquire_mcp_op_lock(&key.0, &key.1).await;
                     let Ok(Some(cur)) = this.deps.inbox.get_operation_for_requester(&key.0, &key.1)
                     else {
@@ -1412,6 +1618,16 @@ impl DaemonRuntime {
                     {
                         return;
                     }
+                    if let Some(deadline_ms) = parse_iso_ms(&cur.deadline_at)
+                        && now_after_wait >= deadline_ms
+                    {
+                        this.deps
+                            .inbox
+                            .expire_overdue_operations(now_after_wait)
+                            .log_warn_if_err("mcp_remote_dispatch.expire_retry_deadline");
+                        this.sync_held_delegated_operation_watches();
+                        return;
+                    }
                     match this.recover_remote_active_operation(&cur, true).await {
                         Ok(updated) => {
                             updated.state != OperationState::Active
@@ -1420,11 +1636,40 @@ impl DaemonRuntime {
                         Err(err) => !err.retryable,
                     }
                 };
-                if recovered {
+                if should_stop {
                     return;
                 }
+                attempt = attempt.saturating_add(1);
             }
         }));
+    }
+
+    pub(crate) fn attach_data_plane_push_sink(&self, sink: Arc<dyn DataPlanePushSink>) {
+        *self.push_sink_slot.write() = Some(Arc::clone(&sink));
+        self.roost_history.attach_push_sink(Arc::clone(&sink));
+        if let Some(runner) = &self.loro_runner {
+            runner.set_push_sink(Arc::clone(&sink));
+        }
+        let Some(dp) = &self.data_plane else {
+            return;
+        };
+        if let Ok(active) = self.deps.inbox.list_active_operations() {
+            for op in &active {
+                if op.state == OperationState::Active
+                    && op.items.first().is_some_and(|it| it.input_durable)
+                    && let Some(ctx) =
+                        build_remote_op_target_context(dp, &self.deps.machine_id.0, op)
+                {
+                    self.retain_delegated_operation_watch(
+                        &op.requester_session_id,
+                        &op.operation_id,
+                        &WorkspaceId(op.workspace_id.clone()),
+                        &ctx.target_sid,
+                    );
+                }
+            }
+        }
+        self.sync_held_delegated_operation_watches();
     }
 
     /// Used by `lody_operation` polls so unpushed Active remote operations recover immediately on

@@ -193,6 +193,7 @@ struct InMemoryOperationInbox {
     inner: MemoryInbox,
     ops: Mutex<BTreeMap<(String, String), StoredOperationRecord>>,
     acked: Mutex<BTreeSet<(String, String)>>,
+    receipts: Mutex<BTreeSet<(String, String)>>,
     notify: tokio::sync::Notify,
 }
 
@@ -201,6 +202,13 @@ impl InMemoryOperationInbox {
         self.acked
             .lock()
             .expect("acked")
+            .contains(&(requester_sid.to_string(), op_id.to_string()))
+    }
+
+    fn has_receipt(&self, requester_sid: &str, op_id: &str) -> bool {
+        self.receipts
+            .lock()
+            .expect("receipts")
             .contains(&(requester_sid.to_string(), op_id.to_string()))
     }
 
@@ -372,7 +380,7 @@ impl InboxStorePort for InMemoryOperationInbox {
         output_text: Option<&str>,
         error: Option<&OperationItemError>,
         standalone: bool,
-        _skip_receipt: bool,
+        skip_receipt: bool,
         now_ms: i64,
     ) -> PortResult<Option<StoredOperationRecord>> {
         let mut ops = self.ops.lock().expect("ops");
@@ -409,10 +417,59 @@ impl InboxStorePort for InMemoryOperationInbox {
         op.state = OperationState::Finished;
         op.completion_json = Some(completion_json);
         op.finished_at = Some(format_iso_millis(now_ms));
+        if !skip_receipt && !standalone {
+            self.receipts
+                .lock()
+                .expect("receipts")
+                .insert((requester_session_id.to_string(), operation_id.to_string()));
+        }
         let out = Some(op.clone());
         drop(ops);
         self.notify.notify_waiters();
         Ok(out)
+    }
+
+    fn expire_overdue_operations(&self, now_ms: i64) -> PortResult<usize> {
+        let now_iso = format_iso_millis(now_ms);
+        let mut expired = 0usize;
+        let mut ops = self.ops.lock().expect("ops");
+        for op in ops.values_mut() {
+            if op.state != OperationState::Active || op.deadline_at > now_iso {
+                continue;
+            }
+            let mut standalone = false;
+            for item in &mut op.items {
+                if item.standalone {
+                    standalone = true;
+                }
+                if !item.status.is_terminal() {
+                    item.status = OperationItemStatus::TimedOut;
+                    item.error = Some(OperationItemError {
+                        code: "OPERATION_TIMED_OUT".to_string(),
+                        message: "Operation timed out before target turn completed".to_string(),
+                        retryable: true,
+                    });
+                }
+            }
+            let completion_json =
+                serde_json::to_string(&build_operation_completion_value(&op.items))
+                    .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+            op.state = OperationState::Finished;
+            op.completion_json = Some(completion_json);
+            op.finished_at = Some(now_iso.clone());
+            if !standalone {
+                self.receipts
+                    .lock()
+                    .expect("receipts")
+                    .insert((op.requester_session_id.clone(), op.operation_id.clone()));
+            }
+            expired += 1;
+        }
+        drop(ops);
+        if expired > 0 {
+            self.notify.notify_waiters();
+        }
+        Ok(expired)
     }
 
     fn acknowledge_operation_receipt(
@@ -644,11 +701,12 @@ impl RemoteSyncHandle for BridgedRemoteSyncHandle {
     }
 }
 
-fn build_remote_runtime_from_stores(
+fn build_remote_runtime_with_clock(
     caller_hub: &Arc<LoroEngineHub>,
     inbox: &Arc<InMemoryOperationInbox>,
     launches: &Arc<AtomicUsize>,
     cp: Option<RemoteTestControlPlane>,
+    clock: Arc<VirtualClock>,
 ) -> DaemonRuntime {
     let caller_mid = MachineId("machine-caller".to_string());
     let engine = Arc::new(RepoEngineClient::new(Arc::clone(caller_hub)));
@@ -689,7 +747,7 @@ fn build_remote_runtime_from_stores(
             pty: Arc::new(lody_ports::UnavailablePtyPort),
             worktree: Arc::new(RecordingWorktree::default()),
             backend,
-            clock: Arc::new(VirtualClock::new(1_770_000_000_000)),
+            clock,
             ids: Arc::new(SequentialIdGenerator::default()),
         },
         Duration::from_millis(80),
@@ -697,7 +755,22 @@ fn build_remote_runtime_from_stores(
     .with_data_plane(Arc::clone(caller_hub) as Arc<dyn DataPlaneSyncPort>)
 }
 
-fn setup_remote_env(
+fn build_remote_runtime_from_stores(
+    caller_hub: &Arc<LoroEngineHub>,
+    inbox: &Arc<InMemoryOperationInbox>,
+    launches: &Arc<AtomicUsize>,
+    cp: Option<RemoteTestControlPlane>,
+) -> DaemonRuntime {
+    build_remote_runtime_with_clock(
+        caller_hub,
+        inbox,
+        launches,
+        cp,
+        Arc::new(VirtualClock::new(1_770_000_000_000)),
+    )
+}
+
+fn setup_remote_env_with_clock(
     cp: RemoteTestControlPlane,
     with_backend: bool,
     encrypted: bool,
@@ -708,6 +781,7 @@ fn setup_remote_env(
     Arc<BridgedRemoteSyncHandle>,
     Arc<InMemoryOperationInbox>,
     Arc<AtomicUsize>,
+    Arc<VirtualClock>,
 ) {
     let caller_mid = MachineId("machine-caller".to_string());
     let remote_mid = MachineId("machine-remote".to_string());
@@ -723,11 +797,13 @@ fn setup_remote_env(
 
     let inbox = Arc::new(InMemoryOperationInbox::default());
     let launches = Arc::new(AtomicUsize::new(0));
-    let runtime = build_remote_runtime_from_stores(
+    let clock = Arc::new(VirtualClock::new(1_770_000_000_000));
+    let runtime = build_remote_runtime_with_clock(
         &caller_hub,
         &inbox,
         &launches,
         with_backend.then_some(cp),
+        Arc::clone(&clock),
     );
 
     let remote_handle = Arc::new(BridgedRemoteSyncHandle::new(
@@ -817,6 +893,31 @@ fn setup_remote_env(
         .expect("sync meta");
     remote_handle.set_presence(&remote_mid.0, RemoteMachinePresence::Online);
 
+    (
+        runtime,
+        caller_hub,
+        remote_hub,
+        remote_handle,
+        inbox,
+        launches,
+        clock,
+    )
+}
+
+fn setup_remote_env(
+    cp: RemoteTestControlPlane,
+    with_backend: bool,
+    encrypted: bool,
+) -> (
+    DaemonRuntime,
+    Arc<LoroEngineHub>,
+    Arc<LoroEngineHub>,
+    Arc<BridgedRemoteSyncHandle>,
+    Arc<InMemoryOperationInbox>,
+    Arc<AtomicUsize>,
+) {
+    let (runtime, caller_hub, remote_hub, remote_handle, inbox, launches, _clock) =
+        setup_remote_env_with_clock(cp, with_backend, encrypted);
     (
         runtime,
         caller_hub,
@@ -2166,4 +2267,338 @@ async fn remote_dispatch_recovers_on_operation_poll_reconnect_and_releases_obser
         );
         assert_eq!(launches.load(Ordering::SeqCst), 0);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn remote_dispatch_recovers_after_60s_outage_and_expires_past_deadline() {
+    let ws = WorkspaceId("ws-remote-1".to_string());
+    let principal = caller_principal("user-1");
+
+    // 1. Outage lasting >60s (1s+2s+4s+8s+16s+30s = 61s, exceeding old 6-attempt limit) still
+    //    recovers via capped 1-30s backoff without polling, delivering the turn once.
+    {
+        let cp = RemoteTestControlPlane {
+            auth_user: Some("user-1".to_string()),
+            denied_machines: BTreeSet::new(),
+            denied_projects: BTreeSet::new(),
+            fail_kind: None,
+        };
+        let (runtime, _, remote_hub, remote_handle, inbox, launches, clock) =
+            setup_remote_env_with_clock(cp, true, false);
+        *remote_handle
+            .fail_doc_push_remaining
+            .lock()
+            .expect("fail_doc_push_remaining") = 6;
+
+        let created = extract_json_payload(
+            runtime
+                .execute_async(
+                    &principal,
+                    AppCommand::McpSessionCreate {
+                        req: make_create_req(
+                            "op-60s-outage",
+                            Some("machine-remote"),
+                            Some("remote-proj-1"),
+                        ),
+                    },
+                )
+                .await
+                .unwrap(),
+        );
+        assert_eq!(created["state"], json!("active"));
+        assert_eq!(created["items"][0]["inputDurable"], json!(false));
+        let sid = created["items"][0]["target"]["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let tid = created["items"][0]["target"]["userTurnId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Advance through 62s of simulated virtual time + clock while 5xx failures clear after
+        // 5 retry attempts (1+2+4+8+16=31s -> 6th attempt at 61s succeeds).
+        for step_ms in [1_000u64, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000] {
+            clock.advance_ms(step_ms);
+            tokio::time::advance(Duration::from_millis(step_ms)).await;
+            tokio::task::yield_now().await;
+        }
+
+        let recovered = inbox
+            .wait_for_op("seed-sess-1", "op-60s-outage", |op| {
+                op.items.first().is_some_and(|it| it.input_durable)
+            })
+            .await;
+        assert_eq!(recovered.state, OperationState::Active);
+        assert_eq!(remote_handle.observer_count(&sid), 1);
+        assert_eq!(
+            remote_hub
+                .read_loro_session_history_entries(&ws, &sid)
+                .unwrap()
+                .iter()
+                .filter(|e| e.get("id").and_then(Value::as_str) == Some(tid.as_str()))
+                .count(),
+            1,
+            "turn must be delivered once after >60s outage"
+        );
+        assert_eq!(launches.load(Ordering::SeqCst), 0);
+    }
+
+    // 2. Permanent 5xx past deadline settles TimedOut and releases any held observer.
+    {
+        let cp = RemoteTestControlPlane {
+            auth_user: Some("user-1".to_string()),
+            denied_machines: BTreeSet::new(),
+            denied_projects: BTreeSet::new(),
+            fail_kind: None,
+        };
+        let (runtime, _, remote_hub, remote_handle, inbox, _, clock) =
+            setup_remote_env_with_clock(cp, true, false);
+        *remote_handle
+            .fail_doc_push_remaining
+            .lock()
+            .expect("fail_doc_push_remaining") = 100;
+
+        let mut req = make_create_req(
+            "op-deadline-exp",
+            Some("machine-remote"),
+            Some("remote-proj-1"),
+        );
+        req.deadline_seconds = Some(90);
+        let created = extract_json_payload(
+            runtime
+                .execute_async(&principal, AppCommand::McpSessionCreate { req })
+                .await
+                .unwrap(),
+        );
+        let sid = created["items"][0]["target"]["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        for step_ms in [1_000u64, 2_000, 4_000, 8_000, 16_000, 30_000, 35_000] {
+            clock.advance_ms(step_ms);
+            tokio::time::advance(Duration::from_millis(step_ms)).await;
+            tokio::task::yield_now().await;
+        }
+
+        let timed_out = inbox
+            .wait_for_op("seed-sess-1", "op-deadline-exp", |op| {
+                op.state == OperationState::Finished
+            })
+            .await;
+        assert_eq!(timed_out.items[0].status, OperationItemStatus::TimedOut);
+        assert_eq!(remote_handle.observer_count(&sid), 0);
+        assert!(
+            remote_hub
+                .read_loro_session_history_entries(&ws, &sid)
+                .unwrap_or_default()
+                .is_empty()
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn remote_dispatch_long_turn_over_120s_auto_settles_receipt_multi_op_and_shutdown() {
+    let ws = WorkspaceId("ws-remote-1".to_string());
+    let principal = caller_principal("user-1");
+
+    let cp = RemoteTestControlPlane {
+        auth_user: Some("user-1".to_string()),
+        denied_machines: BTreeSet::new(),
+        denied_projects: BTreeSet::new(),
+        fail_kind: None,
+    };
+    let (runtime, _, remote_hub, remote_handle, inbox, launches, clock) =
+        setup_remote_env_with_clock(cp, true, false);
+
+    // 1. Dispatch turn 1 + queued turn 2 on SAME remote session -> holds 2 observer refs.
+    let op1 = extract_json_payload(
+        runtime
+            .execute_async(
+                &principal,
+                AppCommand::McpSessionCreate {
+                    req: make_create_req(
+                        "op-long-1",
+                        Some("machine-remote"),
+                        Some("remote-proj-1"),
+                    ),
+                },
+            )
+            .await
+            .unwrap(),
+    );
+    let sid = op1["items"][0]["target"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let tid1 = op1["items"][0]["target"]["userTurnId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(remote_handle.observer_count(&sid), 1);
+
+    let op2 = extract_json_payload(
+        runtime
+            .execute_async(
+                &principal,
+                AppCommand::McpSessionChat {
+                    req: make_chat_req("op-long-2", &sid, "Queued turn 2"),
+                },
+            )
+            .await
+            .unwrap(),
+    );
+    let tid2 = op2["items"][0]["target"]["userTurnId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        remote_handle.observer_count(&sid),
+        2,
+        "two active operations on same session must hold 2 observer refs"
+    );
+
+    // 2. Advance 180s (>120s transient lease) with zero lody_operation polling; both refs held.
+    for _ in 0..6 {
+        clock.advance_ms(30_000);
+        tokio::time::advance(Duration::from_millis(30_000)).await;
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        remote_handle.observer_count(&sid),
+        2,
+        "observers must survive past 120s while delegated operations are Active"
+    );
+
+    // 3. Remote completes turn 1 after >120s (`finished: true`); SSE room update settles op1,
+    //    writes completion receipt, and decrements observer refcount 2 -> 1 (keeping op2 live!).
+    remote_hub
+        .mutate_loro_session_doc(
+            &ws,
+            &sid,
+            false,
+            &lody_ports::LoroSessionDocMutation::UpsertAssistantTurn {
+                turn_id: "asst-long-1".to_string(),
+                user_turn_id: tid1.clone(),
+                text: "Done after 3 minutes".to_string(),
+                finished: true,
+                status: None,
+                timestamp: "2026-12-13T10:03:00.000Z".to_string(),
+                items: None,
+                model_id: None,
+                model_name: None,
+                agent_config_id: None,
+                completed_at: Some("2026-12-13T10:03:00.000Z".to_string()),
+            },
+        )
+        .expect("remote complete turn 1");
+    remote_handle
+        .sync_room_from_remote(
+            &ws,
+            &DataPlaneRoom::Doc {
+                doc_id: format!("session-{sid}"),
+            },
+        )
+        .expect("deliver turn 1 SSE delta");
+    runtime.handle_data_plane_room_changed(
+        &ws,
+        &DataPlaneRoom::Doc {
+            doc_id: format!("session-{sid}"),
+        },
+    );
+
+    let settled1 = inbox
+        .wait_for_op("seed-sess-1", "op-long-1", |op| {
+            op.state == OperationState::Finished
+        })
+        .await;
+    assert_eq!(settled1.items[0].status, OperationItemStatus::Succeeded);
+    assert!(
+        inbox.has_receipt("seed-sess-1", "op-long-1"),
+        "remote completion without polling must emit inbox receipt automatically"
+    );
+    assert_eq!(
+        remote_handle.observer_count(&sid),
+        1,
+        "settling op1 must decrement refcount from 2 to 1 while op2 remains Active"
+    );
+
+    // 4. Remote completes turn 2 -> receipt emitted and final observer ref released (1 -> 0).
+    remote_hub
+        .mutate_loro_session_doc(
+            &ws,
+            &sid,
+            false,
+            &lody_ports::LoroSessionDocMutation::UpsertAssistantTurn {
+                turn_id: "asst-long-2".to_string(),
+                user_turn_id: tid2,
+                text: "Turn 2 complete".to_string(),
+                finished: true,
+                status: Some("completed".to_string()),
+                timestamp: "2026-12-13T10:03:30.000Z".to_string(),
+                items: None,
+                model_id: None,
+                model_name: None,
+                agent_config_id: None,
+                completed_at: Some("2026-12-13T10:03:30.000Z".to_string()),
+            },
+        )
+        .expect("remote complete turn 2");
+    remote_handle
+        .sync_room_from_remote(
+            &ws,
+            &DataPlaneRoom::Doc {
+                doc_id: format!("session-{sid}"),
+            },
+        )
+        .expect("deliver turn 2 SSE delta");
+    runtime.handle_data_plane_room_changed(
+        &ws,
+        &DataPlaneRoom::Doc {
+            doc_id: format!("session-{sid}"),
+        },
+    );
+
+    let settled2 = inbox
+        .wait_for_op("seed-sess-1", "op-long-2", |op| {
+            op.state == OperationState::Finished
+        })
+        .await;
+    assert_eq!(settled2.items[0].status, OperationItemStatus::Succeeded);
+    assert!(inbox.has_receipt("seed-sess-1", "op-long-2"));
+    assert_eq!(
+        remote_handle.observer_count(&sid),
+        0,
+        "final completed operation must release session observer back to 0"
+    );
+
+    // 5. Process shutdown releases any remaining held remote observer.
+    let op3 = extract_json_payload(
+        runtime
+            .execute_async(
+                &principal,
+                AppCommand::McpSessionCreate {
+                    req: make_create_req(
+                        "op-shutdown-rel",
+                        Some("machine-remote"),
+                        Some("remote-proj-1"),
+                    ),
+                },
+            )
+            .await
+            .unwrap(),
+    );
+    let sid3 = op3["items"][0]["target"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(remote_handle.observer_count(&sid3), 1);
+    runtime.shutdown().await;
+    assert_eq!(
+        remote_handle.observer_count(&sid3),
+        0,
+        "process shutdown must release all held remote observers"
+    );
+    assert_eq!(launches.load(Ordering::SeqCst), 0);
 }

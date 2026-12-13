@@ -2109,6 +2109,7 @@ impl DaemonRuntime {
 
     pub async fn shutdown_with_budget(&self, budget: Duration) {
         self.root_cancel.cancel();
+        self.release_all_delegated_operation_watches();
         *self.store_mirror_sub.lock() = None;
         self.e2ee_gateway.stop_machine_sharing();
         if let Some(runner) = &self.loro_runner {
@@ -2757,11 +2758,7 @@ impl ApplicationService for DaemonRuntime {
     }
 
     fn set_data_plane_push_sink(&self, sink: Arc<dyn lody_ports::DataPlanePushSink>) {
-        *self.push_sink_slot.write() = Some(Arc::clone(&sink));
-        self.roost_history.attach_push_sink(Arc::clone(&sink));
-        if let Some(runner) = &self.loro_runner {
-            runner.set_push_sink(sink);
-        }
+        self.attach_data_plane_push_sink(sink);
     }
 
     fn set_remote_sync_handle(&self, handle: Arc<dyn lody_ports::RemoteSyncHandle>) {
