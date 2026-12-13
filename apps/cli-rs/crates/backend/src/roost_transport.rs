@@ -13,7 +13,7 @@ use parking_lot::{Condvar, Mutex};
 use reqwest::StatusCode;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -142,6 +142,149 @@ struct RoostSseState {
     boot_signal: Arc<(Mutex<Option<PortResult<()>>>, Condvar)>,
 }
 
+struct DeferredRoostDemand {
+    link: Arc<WorkspaceCloudLink>,
+    gateway_base_url: String,
+    owner_pending: bool,
+    local_observers: usize,
+    transient_retain_ms: Option<u64>,
+}
+
+impl DeferredRoostDemand {
+    fn from_demand(
+        link: Arc<WorkspaceCloudLink>,
+        gateway_base_url: String,
+        demand: RoostSessionDemand,
+    ) -> Option<Self> {
+        let mut entry = Self {
+            link,
+            gateway_base_url,
+            owner_pending: false,
+            local_observers: 0,
+            transient_retain_ms: None,
+        };
+        entry.apply(demand);
+        entry.is_active().then_some(entry)
+    }
+
+    fn is_active(&self) -> bool {
+        self.owner_pending || self.local_observers > 0 || self.transient_retain_ms.is_some()
+    }
+
+    fn apply(&mut self, demand: RoostSessionDemand) {
+        match demand {
+            RoostSessionDemand::OwnerPending(pending) => self.owner_pending = pending,
+            RoostSessionDemand::RetainObserver => {
+                self.local_observers = self.local_observers.saturating_add(1);
+            }
+            RoostSessionDemand::ReleaseObserver => {
+                self.local_observers = self.local_observers.saturating_sub(1);
+            }
+            RoostSessionDemand::TransientRead { retain_ms } => {
+                if retain_ms > 0 {
+                    self.transient_retain_ms = Some(
+                        self.transient_retain_ms
+                            .map_or(retain_ms, |prev| prev.max(retain_ms)),
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct RoostWatcherPool {
+    watchers: BTreeMap<(String, String), Arc<RoostSseState>>,
+    deferred_order: VecDeque<(String, String)>,
+    deferred: BTreeMap<(String, String), DeferredRoostDemand>,
+}
+
+impl RoostWatcherPool {
+    fn purge_stale(&mut self) {
+        self.watchers.retain(|_, cur| !cur.cancel.is_cancelled());
+        if self.deferred.is_empty() {
+            self.deferred_order.clear();
+            return;
+        }
+        self.deferred
+            .retain(|_, def| !def.link.cancel.is_cancelled() && !def.link.auth.is_revoked());
+        let deferred = &self.deferred;
+        self.deferred_order.retain(|k| deferred.contains_key(k));
+    }
+
+    fn enqueue_or_update_deferred(
+        &mut self,
+        key: (String, String),
+        link: Arc<WorkspaceCloudLink>,
+        gateway_base_url: &str,
+        demand: RoostSessionDemand,
+    ) {
+        if let Some(existing) = self.deferred.get_mut(&key) {
+            existing.link = link;
+            existing.gateway_base_url = gateway_base_url.to_string();
+            existing.apply(demand);
+            if !existing.is_active() {
+                self.deferred.remove(&key);
+                self.deferred_order.retain(|k| k != &key);
+            }
+        } else if let Some(entry) =
+            DeferredRoostDemand::from_demand(link, gateway_base_url.to_string(), demand)
+        {
+            self.deferred_order.push_back(key.clone());
+            self.deferred.insert(key, entry);
+        }
+    }
+
+    fn apply_cancellation_to_deferred(
+        &mut self,
+        key: &(String, String),
+        demand: RoostSessionDemand,
+    ) {
+        let remove = if let Some(existing) = self.deferred.get_mut(key) {
+            existing.apply(demand);
+            !existing.is_active()
+        } else {
+            false
+        };
+        if remove {
+            self.deferred.remove(key);
+            self.deferred_order.retain(|k| k != key);
+        }
+    }
+
+    fn evict_evictable_until(
+        &mut self,
+        target_len: usize,
+        evicted: &mut Vec<Arc<RoostSseState>>,
+    ) -> bool {
+        while self.watchers.len() > target_len {
+            let victim_key = self
+                .watchers
+                .iter()
+                .filter(|(_, w)| {
+                    !w.owner_pending.load(Ordering::SeqCst)
+                        && w.local_observers.load(Ordering::SeqCst) == 0
+                })
+                .min_by_key(|(_, w)| w.last_accessed_mono_ms.load(Ordering::SeqCst))
+                .map(|(k, _)| k.clone());
+            let Some(vk) = victim_key else {
+                return false;
+            };
+            if let Some(v) = self.watchers.remove(&vk) {
+                evicted.push(v);
+            }
+        }
+        true
+    }
+}
+
+struct PromotedRoostWatcher {
+    link: Arc<WorkspaceCloudLink>,
+    session_id: String,
+    entry: Arc<RoostSessionEntry>,
+    state: Arc<RoostSseState>,
+}
+
 struct RoostSessionEntry {
     stream_id: String,
     stream_url: Mutex<String>,
@@ -183,7 +326,7 @@ pub struct RoostTransportCoordinator {
     refresher: Arc<ConvexTokenRefresher>,
     machine_id: String,
     sessions: Mutex<BTreeMap<(String, String), Arc<RoostSessionEntry>>>,
-    sse_watchers: Mutex<BTreeMap<(String, String), Arc<RoostSseState>>>,
+    sse_watchers: Mutex<RoostWatcherPool>,
     pending_offline_sessions: Mutex<BTreeMap<String, BTreeSet<String>>>,
     join_semaphore: Arc<tokio::sync::Semaphore>,
     idle_unsubscribe_ms: u64,
@@ -246,7 +389,7 @@ impl RoostTransportCoordinator {
             refresher,
             machine_id,
             sessions: Mutex::new(BTreeMap::new()),
-            sse_watchers: Mutex::new(BTreeMap::new()),
+            sse_watchers: Mutex::new(RoostWatcherPool::default()),
             pending_offline_sessions: Mutex::new(BTreeMap::new()),
             join_semaphore: Arc::new(tokio::sync::Semaphore::new(max_concurrent_joins.max(1))),
             idle_unsubscribe_ms,
@@ -257,42 +400,73 @@ impl RoostTransportCoordinator {
     pub fn active_sse_count(&self) -> usize {
         self.sse_watchers
             .lock()
+            .watchers
             .values()
             .filter(|state| !state.cancel.is_cancelled())
             .count()
     }
 
+    pub fn deferred_sync_count(&self) -> usize {
+        let mut pool = self.sse_watchers.lock();
+        pool.purge_stale();
+        pool.deferred.len()
+    }
+
     pub fn owner_pending_session_ids(&self, workspace_id: &str) -> Vec<String> {
-        self.sse_watchers
-            .lock()
-            .iter()
-            .filter(|((ws, _), state)| {
-                ws == workspace_id
-                    && !state.cancel.is_cancelled()
-                    && state.owner_pending.load(Ordering::SeqCst)
-            })
-            .map(|((_, sid), _)| sid.clone())
-            .collect()
+        let pool = self.sse_watchers.lock();
+        let mut ids = BTreeSet::new();
+        for ((ws, sid), state) in &pool.watchers {
+            if ws == workspace_id
+                && !state.cancel.is_cancelled()
+                && state.owner_pending.load(Ordering::SeqCst)
+            {
+                ids.insert(sid.clone());
+            }
+        }
+        for ((ws, sid), def) in &pool.deferred {
+            if ws == workspace_id
+                && def.owner_pending
+                && !def.link.cancel.is_cancelled()
+                && !def.link.auth.is_revoked()
+            {
+                ids.insert(sid.clone());
+            }
+        }
+        ids.into_iter().collect()
     }
 
     pub fn remove_workspace(&self, workspace_id: &str) {
-        let removed: Vec<Arc<RoostSseState>> = {
-            let mut watchers = self.sse_watchers.lock();
-            let keys: Vec<(String, String)> = watchers
+        let (removed, to_spawn) = {
+            let mut pool = self.sse_watchers.lock();
+            pool.purge_stale();
+            let keys: Vec<(String, String)> = pool
+                .watchers
                 .keys()
                 .filter(|(ws, _)| ws == workspace_id)
                 .cloned()
                 .collect();
             let mut out = Vec::with_capacity(keys.len());
             for key in keys {
-                if let Some(state) = watchers.remove(&key) {
+                if let Some(state) = pool.watchers.remove(&key) {
                     out.push(state);
                 }
             }
-            out
+            pool.deferred.retain(|(ws, _), _| ws != workspace_id);
+            pool.deferred_order.retain(|(ws, _)| ws != workspace_id);
+            let now_mono = self.clock.now_monotonic_ms().as_u64();
+            let to_spawn = self.promote_deferred_locked(&mut pool, now_mono);
+            (out, to_spawn)
         };
         for state in removed {
             Self::cancel_and_signal_boot(&state, "roost workspace removed");
+        }
+        for promoted in to_spawn {
+            self.spawn_sse_loop(
+                promoted.link,
+                promoted.session_id,
+                promoted.entry,
+                promoted.state,
+            );
         }
         self.sessions.lock().retain(|(ws, _), _| ws != workspace_id);
         self.pending_offline_sessions.lock().remove(workspace_id);
@@ -1060,6 +1234,7 @@ impl RoostTransportCoordinator {
         let already_booted = self
             .sse_watchers
             .lock()
+            .watchers
             .get(&key)
             .is_some_and(|w| !w.cancel.is_cancelled() && w.boot_signal.0.lock().is_some());
 
@@ -1173,40 +1348,194 @@ impl RoostTransportCoordinator {
         }
     }
 
-    fn release_watcher_on_exit(&self, ws: &str, sid: &str, expected: &Arc<RoostSseState>) {
+    fn create_sse_state(
+        link: &WorkspaceCloudLink,
+        now_mono: u64,
+        owner_pending: bool,
+        local_observers: usize,
+        transient_retain_ms: Option<u64>,
+        sse_after_boot: bool,
+    ) -> Arc<RoostSseState> {
+        let idle_until = transient_retain_ms.map(|ms| now_mono.saturating_add(ms));
+        Arc::new(RoostSseState {
+            cancel: link.cancel.child_token(),
+            owner_pending: AtomicBool::new(owner_pending),
+            local_observers: AtomicUsize::new(local_observers),
+            sse_after_boot: AtomicBool::new(sse_after_boot),
+            last_accessed_mono_ms: AtomicU64::new(now_mono),
+            idle_until_mono_ms: Mutex::new(idle_until),
+            wake: Arc::new(tokio::sync::Notify::new()),
+            boot_signal: Arc::new((Mutex::new(None), Condvar::new())),
+        })
+    }
+
+    fn promote_deferred_locked(
+        &self,
+        pool: &mut RoostWatcherPool,
+        now_mono: u64,
+    ) -> Vec<PromotedRoostWatcher> {
+        let mut to_spawn = Vec::new();
+        if self.max_resident_rooms == 0 {
+            return to_spawn;
+        }
+        while pool.watchers.len() < self.max_resident_rooms {
+            let Some(key) = pool.deferred_order.pop_front() else {
+                break;
+            };
+            let Some(def) = pool.deferred.remove(&key) else {
+                continue;
+            };
+            if def.link.cancel.is_cancelled() || def.link.auth.is_revoked() || !def.is_active() {
+                continue;
+            }
+            if let Some(existing) = pool.watchers.get(&key) {
+                if def.owner_pending {
+                    existing.owner_pending.store(true, Ordering::SeqCst);
+                    existing
+                        .last_accessed_mono_ms
+                        .store(now_mono, Ordering::SeqCst);
+                    existing.sse_after_boot.store(true, Ordering::SeqCst);
+                }
+                if def.local_observers > 0 {
+                    existing
+                        .local_observers
+                        .fetch_add(def.local_observers, Ordering::SeqCst);
+                    existing
+                        .last_accessed_mono_ms
+                        .store(now_mono, Ordering::SeqCst);
+                    existing.sse_after_boot.store(true, Ordering::SeqCst);
+                }
+                if let Some(ms) = def.transient_retain_ms {
+                    existing
+                        .last_accessed_mono_ms
+                        .store(now_mono, Ordering::SeqCst);
+                    existing.sse_after_boot.store(true, Ordering::SeqCst);
+                    let deadline = now_mono.saturating_add(ms);
+                    let mut guard = existing.idle_until_mono_ms.lock();
+                    *guard = Some(guard.map_or(deadline, |prev| prev.max(deadline)));
+                    existing.wake.notify_one();
+                }
+                continue;
+            }
+            let (ws, sid) = key;
+            let Ok(entry) = self.get_or_register_entry(&ws, &sid, &def.gateway_base_url) else {
+                continue;
+            };
+            let created = Self::create_sse_state(
+                &def.link,
+                now_mono,
+                def.owner_pending,
+                def.local_observers,
+                def.transient_retain_ms,
+                true,
+            );
+            pool.watchers
+                .insert((ws, sid.clone()), Arc::clone(&created));
+            to_spawn.push(PromotedRoostWatcher {
+                link: def.link,
+                session_id: sid,
+                entry,
+                state: created,
+            });
+        }
+        to_spawn
+    }
+
+    fn drain_deferred_and_apply_evictions_locked(
+        &self,
+        pool: &mut RoostWatcherPool,
+        now_mono: u64,
+        evicted: &mut Vec<Arc<RoostSseState>>,
+    ) -> Vec<PromotedRoostWatcher> {
+        pool.purge_stale();
+        if self.max_resident_rooms == 0 || pool.deferred.is_empty() {
+            return Vec::new();
+        }
+        let target_len = self.max_resident_rooms.saturating_sub(pool.deferred.len());
+        drop(pool.evict_evictable_until(target_len, evicted));
+        self.promote_deferred_locked(pool, now_mono)
+    }
+
+    fn finish_pool_side_effects(
+        self: &Arc<Self>,
+        evicted: Vec<Arc<RoostSseState>>,
+        cancel_reason: &str,
+        to_spawn: Vec<PromotedRoostWatcher>,
+    ) {
+        for ev in evicted {
+            Self::cancel_and_signal_boot(&ev, cancel_reason);
+        }
+        for promoted in to_spawn {
+            self.spawn_sse_loop(
+                promoted.link,
+                promoted.session_id,
+                promoted.entry,
+                promoted.state,
+            );
+        }
+    }
+
+    fn release_watcher_on_exit(
+        self: &Arc<Self>,
+        ws: &str,
+        sid: &str,
+        expected: &Arc<RoostSseState>,
+    ) {
         let key = (ws.to_string(), sid.to_string());
-        {
-            let mut watchers = self.sse_watchers.lock();
-            if watchers
+        let (evicted, to_spawn) = {
+            let mut pool = self.sse_watchers.lock();
+            if pool
+                .watchers
                 .get(&key)
                 .is_some_and(|cur| Arc::ptr_eq(cur, expected))
             {
-                watchers.remove(&key);
+                pool.watchers.remove(&key);
             }
-        }
+            let mut evicted = Vec::new();
+            let now_mono = self.clock.now_monotonic_ms().as_u64();
+            let to_spawn =
+                self.drain_deferred_and_apply_evictions_locked(&mut pool, now_mono, &mut evicted);
+            (evicted, to_spawn)
+        };
         Self::cancel_and_signal_boot(expected, "roost session watcher exited");
+        self.finish_pool_side_effects(
+            evicted,
+            "roost watcher evicted for deferred demand",
+            to_spawn,
+        );
     }
 
-    fn maybe_release_watcher(&self, ws: &str, sid: &str, expected: &Arc<RoostSseState>) {
+    fn maybe_release_watcher(self: &Arc<Self>, ws: &str, sid: &str, expected: &Arc<RoostSseState>) {
         if self.watcher_needs_stay_alive(expected) {
             return;
         }
         let key = (ws.to_string(), sid.to_string());
-        let removed = {
-            let mut watchers = self.sse_watchers.lock();
-            if watchers
+        let (removed, evicted, to_spawn) = {
+            let mut pool = self.sse_watchers.lock();
+            let removed = if pool
+                .watchers
                 .get(&key)
                 .is_some_and(|cur| Arc::ptr_eq(cur, expected))
                 && !self.watcher_needs_stay_alive(expected)
             {
-                watchers.remove(&key)
+                pool.watchers.remove(&key)
             } else {
                 None
-            }
+            };
+            let mut evicted = Vec::new();
+            let now_mono = self.clock.now_monotonic_ms().as_u64();
+            let to_spawn =
+                self.drain_deferred_and_apply_evictions_locked(&mut pool, now_mono, &mut evicted);
+            (removed, evicted, to_spawn)
         };
         if let Some(watcher) = removed {
             Self::cancel_and_signal_boot(&watcher, "roost session watcher released");
         }
+        self.finish_pool_side_effects(
+            evicted,
+            "roost watcher evicted for deferred demand",
+            to_spawn,
+        );
     }
 
     fn apply_demand_to_existing(
@@ -1294,49 +1623,50 @@ impl RoostTransportCoordinator {
         let key = (workspace_id.clone(), session_id.clone());
         let now_mono = self.clock.now_monotonic_ms().as_u64();
         let mut evicted: Vec<Arc<RoostSseState>> = Vec::new();
+        let mut to_spawn: Vec<PromotedRoostWatcher> = Vec::new();
         let mut spawn_state: Option<Arc<RoostSseState>> = None;
 
         let state = {
-            let mut watchers = self.sse_watchers.lock();
-            watchers.retain(|_, cur| !cur.cancel.is_cancelled());
-            if let Some(existing) = watchers.get(&key) {
-                self.apply_demand_to_existing(existing, demand, now_mono);
-                Arc::clone(existing)
+            let mut pool = self.sse_watchers.lock();
+            pool.purge_stale();
+            if let Some(existing) = pool.watchers.get(&key).cloned() {
+                pool.deferred.remove(&key);
+                pool.deferred_order.retain(|k| k != &key);
+                self.apply_demand_to_existing(&existing, demand, now_mono);
+                if matches!(
+                    demand,
+                    RoostSessionDemand::OwnerPending(false) | RoostSessionDemand::ReleaseObserver
+                ) {
+                    to_spawn = self.drain_deferred_and_apply_evictions_locked(
+                        &mut pool,
+                        now_mono,
+                        &mut evicted,
+                    );
+                }
+                existing
             } else {
                 if matches!(
                     demand,
                     RoostSessionDemand::OwnerPending(false) | RoostSessionDemand::ReleaseObserver
                 ) {
+                    pool.apply_cancellation_to_deferred(&key, demand);
                     return None;
                 }
                 if self.max_resident_rooms == 0 {
                     return None;
                 }
-                while watchers.len() >= self.max_resident_rooms {
-                    let victim_key = watchers
-                        .iter()
-                        .filter(|(_, w)| {
-                            !w.owner_pending.load(Ordering::SeqCst)
-                                && w.local_observers.load(Ordering::SeqCst) == 0
-                        })
-                        .min_by_key(|(_, w)| w.last_accessed_mono_ms.load(Ordering::SeqCst))
-                        .map(|(k, _)| k.clone());
-                    let Some(vk) = victim_key else {
-                        if matches!(demand, RoostSessionDemand::TransientRead { .. }) {
-                            for ev in evicted {
-                                Self::cancel_and_signal_boot(&ev, "roost watcher evicted");
-                            }
-                            return None;
-                        }
-                        break;
-                    };
-                    if let Some(v) = watchers.remove(&vk) {
-                        evicted.push(v);
+                let target_len = self.max_resident_rooms.saturating_sub(1);
+                if !pool.evict_evictable_until(target_len, &mut evicted) {
+                    pool.enqueue_or_update_deferred(key, link, gateway_base_url, demand);
+                    drop(pool);
+                    for ev in evicted {
+                        Self::cancel_and_signal_boot(&ev, "roost watcher evicted");
                     }
+                    return None;
                 }
-                let idle_until = match demand {
-                    RoostSessionDemand::TransientRead { retain_ms } => {
-                        Some(now_mono.saturating_add(retain_ms))
+                let transient_retain_ms = match demand {
+                    RoostSessionDemand::TransientRead { retain_ms } if retain_ms > 0 => {
+                        Some(retain_ms)
                     }
                     _ => None,
                 };
@@ -1344,23 +1674,17 @@ impl RoostTransportCoordinator {
                     demand,
                     RoostSessionDemand::TransientRead { retain_ms } if retain_ms == 0
                 );
-                let created = Arc::new(RoostSseState {
-                    cancel: link.cancel.child_token(),
-                    owner_pending: AtomicBool::new(matches!(
-                        demand,
-                        RoostSessionDemand::OwnerPending(true)
-                    )),
-                    local_observers: AtomicUsize::new(usize::from(matches!(
-                        demand,
-                        RoostSessionDemand::RetainObserver
-                    ))),
-                    sse_after_boot: AtomicBool::new(sse_after_boot),
-                    last_accessed_mono_ms: AtomicU64::new(now_mono),
-                    idle_until_mono_ms: Mutex::new(idle_until),
-                    wake: Arc::new(tokio::sync::Notify::new()),
-                    boot_signal: Arc::new((Mutex::new(None), Condvar::new())),
-                });
-                watchers.insert(key.clone(), Arc::clone(&created));
+                let created = Self::create_sse_state(
+                    &link,
+                    now_mono,
+                    matches!(demand, RoostSessionDemand::OwnerPending(true)),
+                    usize::from(matches!(demand, RoostSessionDemand::RetainObserver)),
+                    transient_retain_ms,
+                    sse_after_boot,
+                );
+                pool.deferred.remove(&key);
+                pool.deferred_order.retain(|k| k != &key);
+                pool.watchers.insert(key, Arc::clone(&created));
                 spawn_state = Some(Arc::clone(&created));
                 created
             }
@@ -1369,13 +1693,22 @@ impl RoostTransportCoordinator {
         for ev in evicted {
             Self::cancel_and_signal_boot(&ev, "roost watcher evicted by LRU limit");
         }
+        for promoted in to_spawn {
+            self.spawn_sse_loop(
+                promoted.link,
+                promoted.session_id,
+                promoted.entry,
+                promoted.state,
+            );
+        }
 
         if let Some(created) = spawn_state {
             self.spawn_sse_loop(link, session_id, entry, created);
         } else if matches!(
             demand,
             RoostSessionDemand::OwnerPending(false) | RoostSessionDemand::ReleaseObserver
-        ) {
+        ) && !state.cancel.is_cancelled()
+        {
             self.maybe_release_watcher(&workspace_id, &session_id, &state);
         }
 

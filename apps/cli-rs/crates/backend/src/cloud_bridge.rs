@@ -16,9 +16,9 @@ use crate::sync_fsm::{CloudSyncEffect, CloudSyncMachine};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use lody_ports::{
-    DataPlaneDelta, DataPlanePushSink, DataPlaneRoom, ErrorDisposition, LocalMachineRegistration,
-    PortError, PortErrorKind, PortResult, RemoteCatalogBootstrap, RemoteSyncBridge,
-    RemoteSyncContext, RemoteSyncHandle, WorkspaceId,
+    DataPlaneDelta, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort, ErrorDisposition,
+    LocalMachineRegistration, LoroMetaSessionInfo, PortError, PortErrorKind, PortResult,
+    RemoteCatalogBootstrap, RemoteSyncBridge, RemoteSyncContext, RemoteSyncHandle, WorkspaceId,
 };
 use lody_telemetry::{ParityTraceEvent, ResultObserveExt as _, cloud_sync_span, emit_parity_event};
 use parking_lot::{Condvar, Mutex};
@@ -129,25 +129,45 @@ impl CloudCoordinator {
         self.bootstrap_inflight.lock().remove(&workspace_id);
     }
 
+    fn session_needs_owner_sync(
+        sync_port: &dyn DataPlaneSyncPort,
+        ws: &WorkspaceId,
+        info: &LoroMetaSessionInfo,
+    ) -> bool {
+        if info.is_archived || info.is_deleted {
+            return false;
+        }
+        if info.latest_user_msg_id.is_some()
+            && info.latest_user_msg_id != info.last_handled_user_msg_id
+        {
+            return true;
+        }
+        sync_port
+            .has_ready_loro_mq_entry(ws, &info.session_id)
+            .unwrap_or(false)
+            || sync_port
+                .read_loro_session_control(ws, &info.session_id)
+                .is_ok_and(|ctrl| ctrl.queued_count > 0 || ctrl.has_queued_drafts)
+    }
+
     async fn session_still_needs_sync(&self, workspace_id: &str, session_id: &str) -> Option<bool> {
         let sync_port = Arc::clone(&self.ctx.sync_port);
         let ws = WorkspaceId(workspace_id.to_string());
         let machine_id = self.ctx.machine_id.clone();
+        let target_sid = session_id.to_string();
         tokio::task::spawn_blocking(move || {
-            sync_port.list_machine_sessions_needing_dispatch(&ws, &machine_id)
+            sync_port
+                .list_machine_sessions_needing_dispatch(&ws, &machine_id)
+                .map(|sessions| {
+                    sessions.into_iter().any(|info| {
+                        info.session_id == target_sid
+                            && Self::session_needs_owner_sync(&*sync_port, &ws, &info)
+                    })
+                })
         })
         .await
         .ok()?
         .ok()
-        .map(|sessions| {
-            sessions.into_iter().any(|info| {
-                info.session_id == session_id
-                    && !info.is_archived
-                    && ((info.latest_user_msg_id.is_some()
-                        && info.latest_user_msg_id != info.last_handled_user_msg_id)
-                        || info.message_queue_updated_at.is_some())
-            })
-        })
     }
 
     fn remove_workspace(&self, workspace_id: &str) {
@@ -1572,28 +1592,24 @@ impl CloudCoordinator {
         let sync_port = Arc::clone(&self.ctx.sync_port);
         let ws = WorkspaceId(workspace_id.to_string());
         let mid = self.ctx.machine_id.clone();
-        let machine_sessions = tokio::task::spawn_blocking(move || {
+        let pending_sessions: Vec<(String, bool)> = tokio::task::spawn_blocking(move || {
             sync_port
                 .list_machine_sessions_needing_dispatch(&ws, &mid)
                 .unwrap_or_default()
+                .into_iter()
+                .filter(|info| Self::session_needs_owner_sync(&*sync_port, &ws, info))
+                .map(|info| {
+                    let is_roost = info.history_backend.as_deref() == Some("roost");
+                    (info.session_id, is_roost)
+                })
+                .collect()
         })
         .await
         .unwrap_or_default();
 
         let mut pending_ids = BTreeSet::new();
         let mut roost_pending_ids = BTreeSet::new();
-        for info in machine_sessions {
-            if info.is_archived || info.is_deleted {
-                continue;
-            }
-            let needs_sync = (info.latest_user_msg_id.is_some()
-                && info.latest_user_msg_id != info.last_handled_user_msg_id)
-                || info.message_queue_updated_at.is_some();
-            if !needs_sync {
-                continue;
-            }
-            let is_roost = info.history_backend.as_deref() == Some("roost");
-            let sid = info.session_id.clone();
+        for (sid, is_roost) in pending_sessions {
             pending_ids.insert(sid.clone());
             if is_roost {
                 roost_pending_ids.insert(sid.clone());

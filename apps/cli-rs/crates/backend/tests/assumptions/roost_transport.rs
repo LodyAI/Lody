@@ -1200,3 +1200,957 @@ async fn roost_transport_bounds_resident_sse_concurrent_joins_expires_idle_and_r
     link.shutdown();
     server.abort();
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn roost_transport_enforces_hard_cap_64_defers_without_busy_retry_and_promotes_on_release() {
+    use lody_backend::cloud_config::CloudSessionConfig;
+    use lody_backend::cloud_link::{SecretString, TokenSnapshot, WorkspaceCloudLink};
+    use lody_backend::convex_client::ConvexAsyncClient;
+    use lody_backend::loro_streams::StreamsHttpClient;
+    use lody_backend::roost_transport::{
+        ROOST_MAX_CONCURRENT_JOINS, ROOST_MAX_RESIDENT_ROOMS, RoostSessionDemand,
+        RoostTransportCoordinator,
+    };
+    use lody_ports::BackendNetworkPolicy;
+    use std::sync::atomic::AtomicUsize;
+    use tokio_util::sync::CancellationToken;
+
+    struct HardCapServerState {
+        streams: Mutex<BTreeMap<String, Vec<Vec<u8>>>>,
+        catchup_counts: Mutex<BTreeMap<String, usize>>,
+        sse_sessions: Mutex<BTreeSet<String>>,
+        sse_distinct_tx: watch::Sender<u32>,
+        in_flight_joins: AtomicUsize,
+        peak_in_flight_joins: AtomicUsize,
+    }
+
+    struct HardCapSyncPort {
+        indexes: Mutex<BTreeMap<(String, String, Vec<u8>), Vec<u8>>>,
+        imported: Mutex<BTreeMap<String, Vec<Vec<u8>>>>,
+        imported_sessions_tx: watch::Sender<u32>,
+    }
+
+    impl DataPlaneSyncPort for HardCapSyncPort {
+        fn import_room_delta(
+            &self,
+            _: &WorkspaceId,
+            _: &DataPlaneRoom,
+            _: DataPlaneDelta,
+        ) -> PortResult<Option<String>> {
+            Ok(None)
+        }
+        fn merge_imported_delta_versions(
+            &self,
+            _: &DataPlaneRoom,
+            _: Option<&str>,
+            _: &[DataPlaneDelta],
+        ) -> PortResult<Option<String>> {
+            Ok(None)
+        }
+        fn export_room_delta(
+            &self,
+            _: &WorkspaceId,
+            _: &DataPlaneRoom,
+            _: Option<&str>,
+        ) -> PortResult<DataPlaneSyncResult> {
+            Ok(DataPlaneSyncResult {
+                server_version: None,
+                payload: None,
+            })
+        }
+        fn roost_is_plaintext_sync_allowed(&self, workspace_id: &WorkspaceId) -> PortResult<bool> {
+            Ok(workspace_id.0 == "ws_hardcap")
+        }
+        fn roost_read_sync_index(
+            &self,
+            _ws: &WorkspaceId,
+            sid: &str,
+            table: &str,
+            key: &[u8],
+        ) -> PortResult<Option<Vec<u8>>> {
+            Ok(self
+                .indexes
+                .lock()
+                .get(&(sid.to_string(), table.to_string(), key.to_vec()))
+                .cloned())
+        }
+        fn roost_cas_sync_index(
+            &self,
+            _ws: &WorkspaceId,
+            sid: &str,
+            table: &str,
+            key: &[u8],
+            expected: Option<&[u8]>,
+            new_value: &[u8],
+        ) -> PortResult<bool> {
+            let mut map = self.indexes.lock();
+            let k = (sid.to_string(), table.to_string(), key.to_vec());
+            let cur = map.get(&k).map(Vec::as_slice);
+            if cur == expected {
+                map.insert(k, new_value.to_vec());
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        }
+        fn roost_import_remote_frames(
+            &self,
+            _ws: &WorkspaceId,
+            sid: &str,
+            frames: &[Vec<u8>],
+        ) -> PortResult<RoostImportFramesOutcome> {
+            let mut map = self.imported.lock();
+            let is_new = !map.contains_key(sid) && !frames.is_empty();
+            map.entry(sid.to_string())
+                .or_default()
+                .extend(frames.iter().cloned());
+            let len = map.len() as u32;
+            drop(map);
+            if is_new {
+                let _ok = self.imported_sessions_tx.send(len).is_ok();
+            }
+            Ok(RoostImportFramesOutcome {
+                changed: !frames.is_empty(),
+                remote_changes_applied: !frames.is_empty(),
+                latest_cursor: 1,
+            })
+        }
+    }
+
+    struct NoopSink;
+    impl DataPlanePushSink for NoopSink {
+        fn notify_room_updated(&self, _: &str, _: DataPlaneRoom) {}
+        fn push_session_presence(&self, _: &str, _: &str, _: Option<Value>) {}
+    }
+
+    struct JoinGuard(Arc<HardCapServerState>);
+    impl Drop for JoinGuard {
+        fn drop(&mut self) {
+            self.0.in_flight_joins.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    async fn h_get(
+        State(st): State<Arc<HardCapServerState>>,
+        axum::extract::Path(stream_id): axum::extract::Path<String>,
+        Query(q): Query<RoostTestStreamQuery>,
+    ) -> Result<(HeaderMap, Vec<u8>), StatusCode> {
+        let sid = stream_id
+            .strip_prefix("ws_hardcap:sh:")
+            .unwrap_or(&stream_id)
+            .to_string();
+        if q.live.as_deref() == Some("sse") {
+            let mut set = st.sse_sessions.lock();
+            if set.insert(sid) {
+                let len = set.len() as u32;
+                let _ok = st.sse_distinct_tx.send(len).is_ok();
+            }
+            drop(set);
+            let mut h = HeaderMap::new();
+            h.insert(
+                axum::http::header::CONTENT_TYPE,
+                axum::http::HeaderValue::from_static("text/event-stream"),
+            );
+            return Ok((h, b":keepalive\n\n".to_vec()));
+        }
+        let cur = st.in_flight_joins.fetch_add(1, Ordering::SeqCst) + 1;
+        let _guard = JoinGuard(Arc::clone(&st));
+        st.peak_in_flight_joins.fetch_max(cur, Ordering::SeqCst);
+        *st.catchup_counts.lock().entry(sid).or_default() += 1;
+        let items = st
+            .streams
+            .lock()
+            .get(&stream_id)
+            .cloned()
+            .unwrap_or_default();
+        let off = q
+            .offset
+            .as_deref()
+            .and_then(|s| s.parse::<isize>().ok())
+            .unwrap_or(-1);
+        let start = if off < 0 { 0 } else { off as usize };
+        let mut h = HeaderMap::new();
+        h.insert(
+            "stream-next-offset",
+            axum::http::HeaderValue::from_str(&items.len().to_string()).unwrap(),
+        );
+        h.insert(
+            "stream-up-to-date",
+            axum::http::HeaderValue::from_static("true"),
+        );
+        if start >= items.len() {
+            return Ok((h, Vec::new()));
+        }
+        Ok((h, encode_items(&items[start..])))
+    }
+
+    let (sse_distinct_tx, mut sse_distinct_rx) = watch::channel(0u32);
+    let (imported_sessions_tx, mut imported_sessions_rx) = watch::channel(0u32);
+    let mut initial_streams = BTreeMap::new();
+    for idx in 0..70 {
+        initial_streams.insert(
+            format!("ws_hardcap:sh:s-{idx:02}"),
+            vec![format!("frame-s-{idx:02}").into_bytes()],
+        );
+    }
+    let st = Arc::new(HardCapServerState {
+        streams: Mutex::new(initial_streams),
+        catchup_counts: Mutex::new(BTreeMap::new()),
+        sse_sessions: Mutex::new(BTreeSet::new()),
+        sse_distinct_tx,
+        in_flight_joins: AtomicUsize::new(0),
+        peak_in_flight_joins: AtomicUsize::new(0),
+    });
+    let app = Router::new()
+        .route("/gw/ds/lody/{stream_id}", get(h_get))
+        .with_state(Arc::clone(&st));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        drop(axum::serve(listener, app).await);
+    });
+
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        temp.path().join("credentials.json"),
+        json!({ "token": "cli_tok", "user": { "id": "u_1" } }).to_string(),
+    )
+    .unwrap();
+    let env = CloudEnvConfig {
+        is_cloud_platform: true,
+        auth_url: Some(origin.clone()),
+        auth_site_url: Some(origin.clone()),
+        server_url: Some(origin.clone()),
+        loro_streams_ws_enabled: false,
+        https_proxy: None,
+        no_proxy: Vec::new(),
+    };
+    let cfg = CloudSessionConfig::resolve(&env, temp.path()).unwrap();
+    let convex = Arc::new(ConvexAsyncClient::new(cfg).unwrap());
+    let network = BackendNetworkPolicy::default();
+    let streams_http = StreamsHttpClient::new(&network).unwrap();
+    let sync_port = Arc::new(HardCapSyncPort {
+        indexes: Mutex::new(BTreeMap::new()),
+        imported: Mutex::new(BTreeMap::new()),
+        imported_sessions_tx,
+    });
+    let virtual_clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let coord = Arc::new(
+        RoostTransportCoordinator::with_limits(
+            Arc::clone(&sync_port) as Arc<dyn DataPlaneSyncPort>,
+            Arc::clone(&virtual_clock) as Arc<dyn ClockPort>,
+            Arc::new(|_, _| {}),
+            Arc::new(NoopSink),
+            streams_http,
+            &network,
+            convex,
+            "m_hardcap".to_string(),
+            5_000,
+            ROOST_MAX_RESIDENT_ROOMS,
+            ROOST_MAX_CONCURRENT_JOINS,
+        )
+        .unwrap(),
+    );
+    let root_cancel = CancellationToken::new();
+    let link = WorkspaceCloudLink::new(
+        "ws_hardcap",
+        TokenSnapshot {
+            token: SecretString::new("tok_roost"),
+            gateway_base_url: format!("{origin}/gw"),
+            generation: 1,
+            exp_ms: 1_760_003_600_000,
+        },
+        Arc::clone(&virtual_clock) as Arc<dyn ClockPort>,
+        &root_cancel,
+    );
+
+    // Enqueue 70 simultaneous OwnerPending(true) sessions with hard cap = 64.
+    let gw = format!("{origin}/gw");
+    for idx in 0..70 {
+        let admitted = coord.request_session_sync(
+            Arc::clone(&link),
+            &gw,
+            format!("s-{idx:02}"),
+            RoostSessionDemand::OwnerPending(true),
+        );
+        if idx < ROOST_MAX_RESIDENT_ROOMS {
+            assert!(admitted, "session s-{idx:02} must fit within cap 64");
+        } else {
+            assert!(
+                !admitted,
+                "session s-{idx:02} must defer instead of exceeding cap 64"
+            );
+        }
+        assert!(
+            coord.active_sse_count() <= ROOST_MAX_RESIDENT_ROOMS,
+            "resident SSE count must never exceed ROOST_MAX_RESIDENT_ROOMS=64"
+        );
+    }
+    assert_eq!(coord.active_sse_count(), 64);
+    assert_eq!(coord.deferred_sync_count(), 6);
+
+    wait_watch_at_least(&mut sse_distinct_rx, 64, 30).await;
+    wait_watch_at_least(&mut imported_sessions_rx, 64, 30).await;
+    assert!(
+        st.peak_in_flight_joins.load(Ordering::SeqCst) <= ROOST_MAX_CONCURRENT_JOINS,
+        "startup catchup joins must remain bounded by ROOST_MAX_CONCURRENT_JOINS=4"
+    );
+
+    // Yield and advance 1s virtually: deferred sessions s-64..s-69 must not busy-retry or leak into SSE.
+    virtual_clock.advance_ms(1_000);
+    advance_virtual(Duration::from_millis(1_000)).await;
+    assert_eq!(coord.active_sse_count(), 64);
+    assert_eq!(coord.deferred_sync_count(), 6);
+    for idx in 64..70 {
+        let sid = format!("s-{idx:02}");
+        assert!(
+            !st.sse_sessions.lock().contains(&sid),
+            "deferred session {sid} must not open SSE while all 64 slots are pinned"
+        );
+        assert_eq!(
+            st.catchup_counts.lock().get(&sid).copied().unwrap_or(0),
+            0,
+            "deferred session {sid} must not spin catchup retries while waiting for capacity"
+        );
+    }
+
+    // Cancel a still-deferred session (`s-65`): it must drop out of the waitlist cleanly.
+    assert!(!coord.request_session_sync(
+        Arc::clone(&link),
+        &gw,
+        "s-65".to_string(),
+        RoostSessionDemand::OwnerPending(false),
+    ));
+    assert_eq!(coord.deferred_sync_count(), 5);
+    assert!(
+        !coord
+            .owner_pending_session_ids("ws_hardcap")
+            .contains(&"s-65".to_string())
+    );
+
+    // Release 1 active slot (`s-00`): waiting `s-64` promotes immediately into slot #64.
+    drop(coord.request_session_sync(
+        Arc::clone(&link),
+        &gw,
+        "s-00".to_string(),
+        RoostSessionDemand::OwnerPending(false),
+    ));
+    wait_watch_at_least(&mut sse_distinct_rx, 65, 30).await;
+    wait_watch_at_least(&mut imported_sessions_rx, 65, 30).await;
+    assert_eq!(coord.active_sse_count(), 64);
+    assert_eq!(coord.deferred_sync_count(), 4);
+    assert!(st.sse_sessions.lock().contains("s-64"));
+    assert_eq!(
+        sync_port.imported.lock().get("s-64").cloned(),
+        Some(vec![b"frame-s-64".to_vec()])
+    );
+
+    // Release `s-01`: canceled `s-65` stays skipped, next FIFO `s-66` promotes.
+    drop(coord.request_session_sync(
+        Arc::clone(&link),
+        &gw,
+        "s-01".to_string(),
+        RoostSessionDemand::OwnerPending(false),
+    ));
+    wait_watch_at_least(&mut sse_distinct_rx, 66, 30).await;
+    wait_watch_at_least(&mut imported_sessions_rx, 66, 30).await;
+    assert_eq!(coord.active_sse_count(), 64);
+    assert_eq!(coord.deferred_sync_count(), 3);
+    assert!(st.sse_sessions.lock().contains("s-66"));
+    assert!(!st.sse_sessions.lock().contains("s-65"));
+
+    // Release all remaining sessions and verify deferred queue drains and idle watchers reap to 0.
+    for idx in 2..70 {
+        drop(coord.request_session_sync(
+            Arc::clone(&link),
+            &gw,
+            format!("s-{idx:02}"),
+            RoostSessionDemand::OwnerPending(false),
+        ));
+    }
+    wait_watch_at_least(&mut sse_distinct_rx, 69, 30).await;
+    assert_eq!(coord.deferred_sync_count(), 0);
+    assert!(coord.active_sse_count() <= 64);
+    virtual_clock.advance_ms(5_050);
+    advance_virtual(Duration::from_millis(5_050)).await;
+    for _ in 0..32 {
+        if coord.active_sse_count() == 0 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        coord.active_sse_count(),
+        0,
+        "all unpinned rooms must unsubscribe after idle timeout"
+    );
+
+    root_cancel.cancel();
+    link.shutdown();
+    server.abort();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn roost_cloud_bridge_ignores_stale_message_queue_watermark_and_bounds_70_owner_pending() {
+    use lody_ports::{LoroMetaSessionInfo, LoroSessionControlSnapshot};
+    use std::sync::atomic::AtomicUsize;
+
+    struct BridgeCapServerState {
+        origin: String,
+        sh_streams: Mutex<BTreeMap<String, Vec<Vec<u8>>>>,
+        sh_sse_sessions: Mutex<BTreeSet<String>>,
+        sh_sse_counts: Mutex<BTreeMap<String, u32>>,
+        sh_distinct_sse_tx: watch::Sender<u32>,
+        in_flight_joins: AtomicUsize,
+        peak_in_flight_joins: AtomicUsize,
+        meta_pending_updates: AtomicU32,
+        meta_update_seq: AtomicU32,
+        meta_sse_tx: watch::Sender<u32>,
+    }
+
+    struct BridgeCapSyncPort {
+        sessions: Mutex<Vec<LoroMetaSessionInfo>>,
+        ready_mq_sessions: Mutex<BTreeSet<String>>,
+        indexes: Mutex<BTreeMap<(String, String, Vec<u8>), Vec<u8>>>,
+        imported: Mutex<BTreeMap<String, Vec<Vec<u8>>>>,
+        scan_count_tx: watch::Sender<u32>,
+        stale_mq_reads_tx: watch::Sender<u32>,
+    }
+
+    impl DataPlaneSyncPort for BridgeCapSyncPort {
+        fn import_room_delta(
+            &self,
+            _: &WorkspaceId,
+            _: &DataPlaneRoom,
+            _: DataPlaneDelta,
+        ) -> PortResult<Option<String>> {
+            Ok(Some("v_meta".to_string()))
+        }
+        fn merge_imported_delta_versions(
+            &self,
+            _: &DataPlaneRoom,
+            _: Option<&str>,
+            _: &[DataPlaneDelta],
+        ) -> PortResult<Option<String>> {
+            Ok(Some("v_meta".to_string()))
+        }
+        fn export_room_delta(
+            &self,
+            _: &WorkspaceId,
+            _: &DataPlaneRoom,
+            _: Option<&str>,
+        ) -> PortResult<DataPlaneSyncResult> {
+            Ok(DataPlaneSyncResult {
+                server_version: Some("v_meta".to_string()),
+                payload: None,
+            })
+        }
+        fn list_machine_sessions_needing_dispatch(
+            &self,
+            ws: &WorkspaceId,
+            mid: &str,
+        ) -> PortResult<Vec<LoroMetaSessionInfo>> {
+            let next = self.scan_count_tx.borrow().saturating_add(1);
+            let _ok = self.scan_count_tx.send(next).is_ok();
+            Ok(self
+                .sessions
+                .lock()
+                .iter()
+                .filter(|info| ws.0 == "ws_cap" && info.machine_id == mid)
+                .cloned()
+                .collect())
+        }
+        fn read_loro_session_control(
+            &self,
+            _: &WorkspaceId,
+            sid: &str,
+        ) -> PortResult<LoroSessionControlSnapshot> {
+            let has_q = self.ready_mq_sessions.lock().contains(sid);
+            Ok(LoroSessionControlSnapshot {
+                has_queued_drafts: has_q,
+                queued_count: usize::from(has_q),
+                ..Default::default()
+            })
+        }
+        fn has_ready_loro_mq_entry(&self, _: &WorkspaceId, sid: &str) -> PortResult<bool> {
+            Ok(self.ready_mq_sessions.lock().contains(sid))
+        }
+        fn roost_is_plaintext_sync_allowed(&self, ws: &WorkspaceId) -> PortResult<bool> {
+            Ok(ws.0 == "ws_cap")
+        }
+        fn roost_read_sync_index(
+            &self,
+            _: &WorkspaceId,
+            sid: &str,
+            table: &str,
+            key: &[u8],
+        ) -> PortResult<Option<Vec<u8>>> {
+            Ok(self
+                .indexes
+                .lock()
+                .get(&(sid.to_string(), table.to_string(), key.to_vec()))
+                .cloned())
+        }
+        fn roost_cas_sync_index(
+            &self,
+            _: &WorkspaceId,
+            sid: &str,
+            table: &str,
+            key: &[u8],
+            expected: Option<&[u8]>,
+            new_value: &[u8],
+        ) -> PortResult<bool> {
+            let mut map = self.indexes.lock();
+            let k = (sid.to_string(), table.to_string(), key.to_vec());
+            let cur = map.get(&k).map(Vec::as_slice);
+            if cur == expected {
+                map.insert(k, new_value.to_vec());
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        }
+        fn roost_import_remote_frames(
+            &self,
+            _: &WorkspaceId,
+            sid: &str,
+            frames: &[Vec<u8>],
+        ) -> PortResult<RoostImportFramesOutcome> {
+            self.imported
+                .lock()
+                .entry(sid.to_string())
+                .or_default()
+                .extend(frames.iter().cloned());
+            if sid == "s-stale-mq" && !frames.is_empty() {
+                let count = self.imported.lock().get("s-stale-mq").map_or(0, Vec::len) as u32;
+                let _ok = self.stale_mq_reads_tx.send(count).is_ok();
+            }
+            Ok(RoostImportFramesOutcome {
+                changed: !frames.is_empty(),
+                remote_changes_applied: !frames.is_empty(),
+                latest_cursor: 1,
+            })
+        }
+    }
+
+    struct NoopSink;
+    impl DataPlanePushSink for NoopSink {
+        fn notify_room_updated(&self, _: &str, _: DataPlaneRoom) {}
+        fn push_session_presence(&self, _: &str, _: &str, _: Option<Value>) {}
+    }
+
+    struct BridgeJoinGuard(Arc<BridgeCapServerState>);
+    impl Drop for BridgeJoinGuard {
+        fn drop(&mut self) {
+            self.0.in_flight_joins.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    async fn h_query(Json(body): Json<RoostConvexReq>) -> Json<Value> {
+        let val = match body.path.as_str() {
+            "deviceAuth:listMyWorkspacesForCliToken" => json!({
+                "valid": true,
+                "userId": "u_cap",
+                "workspaces": [
+                    { "id": "ws_cap", "name": "Cap WS", "slug": "cap", "role": "owner", "contentMode": "plaintext" }
+                ]
+            }),
+            _ => json!(null),
+        };
+        Json(json!({ "status": "success", "value": val }))
+    }
+
+    async fn h_mutation() -> Json<Value> {
+        Json(json!({ "status": "success", "value": {} }))
+    }
+
+    async fn h_time() -> Json<Value> {
+        Json(json!({ "serverTimeMs": 1_760_000_000_000u64 }))
+    }
+
+    async fn h_mint(State(st): State<Arc<BridgeCapServerState>>) -> Response {
+        Json(json!({
+            "token": "tok_cap",
+            "gatewayBaseUrl": format!("{}/gw", st.origin),
+            "expiresIn": 3600
+        }))
+        .into_response()
+    }
+
+    async fn h_bootstrap() -> Result<(HeaderMap, Vec<u8>), StatusCode> {
+        let mut h = HeaderMap::new();
+        h.insert(
+            "stream-next-offset",
+            axum::http::HeaderValue::from_static("00000000000000000001"),
+        );
+        Ok((h, Vec::new()))
+    }
+
+    async fn h_get(
+        State(st): State<Arc<BridgeCapServerState>>,
+        axum::extract::Path(stream_id): axum::extract::Path<String>,
+        Query(q): Query<RoostTestStreamQuery>,
+    ) -> Result<(HeaderMap, Vec<u8>), StatusCode> {
+        if q.ephemeral.is_some() {
+            let mut h = HeaderMap::new();
+            h.insert(
+                axum::http::header::CONTENT_TYPE,
+                axum::http::HeaderValue::from_static("text/event-stream"),
+            );
+            return Ok((h, b":ok\n\n".to_vec()));
+        }
+        if stream_id == "ws_cap:meta" {
+            if q.live.as_deref() == Some("sse") {
+                let mut h = HeaderMap::new();
+                h.insert(
+                    axum::http::header::CONTENT_TYPE,
+                    axum::http::HeaderValue::from_static("text/event-stream"),
+                );
+                let next_sse = st.meta_sse_tx.borrow().saturating_add(1);
+                let _ok = st.meta_sse_tx.send(next_sse).is_ok();
+                if st
+                    .meta_pending_updates
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
+                    .is_ok()
+                {
+                    let seq = st.meta_update_seq.fetch_add(1, Ordering::SeqCst) + 2;
+                    let item = serde_json::to_vec(&json!({ "entries": {} })).unwrap();
+                    let mut framed = Vec::new();
+                    framed.extend_from_slice(&(item.len() as u32).to_be_bytes());
+                    framed.extend_from_slice(&item);
+                    let b64 = STANDARD.encode(&framed);
+                    return Ok((
+                        h,
+                        format!(
+                            "event: data\ndata: {b64}\n\nevent: control\ndata: {{\"streamNextOffset\":\"{seq:020}\"}}\n\n"
+                        )
+                        .into_bytes(),
+                    ));
+                }
+                return Ok((h, b":meta-ok\n\n".to_vec()));
+            }
+            let mut h = HeaderMap::new();
+            h.insert(
+                "stream-next-offset",
+                axum::http::HeaderValue::from_static("00000000000000000001"),
+            );
+            return Ok((h, Vec::new()));
+        }
+        if let Some(sid) = stream_id.strip_prefix("ws_cap:sh:") {
+            if q.live.as_deref() == Some("sse") {
+                {
+                    let mut counts = st.sh_sse_counts.lock();
+                    *counts.entry(sid.to_string()).or_default() += 1;
+                }
+                {
+                    let mut set = st.sh_sse_sessions.lock();
+                    if set.insert(sid.to_string()) {
+                        let len = set.len() as u32;
+                        let _ok = st.sh_distinct_sse_tx.send(len).is_ok();
+                    }
+                }
+                let mut h = HeaderMap::new();
+                h.insert(
+                    axum::http::header::CONTENT_TYPE,
+                    axum::http::HeaderValue::from_static("text/event-stream"),
+                );
+                return Ok((h, b":sh-ok\n\n".to_vec()));
+            }
+            let cur = st.in_flight_joins.fetch_add(1, Ordering::SeqCst) + 1;
+            let _guard = BridgeJoinGuard(Arc::clone(&st));
+            st.peak_in_flight_joins.fetch_max(cur, Ordering::SeqCst);
+            let items = st
+                .sh_streams
+                .lock()
+                .get(&stream_id)
+                .cloned()
+                .unwrap_or_default();
+            let off = q
+                .offset
+                .as_deref()
+                .and_then(|s| s.parse::<isize>().ok())
+                .unwrap_or(-1);
+            let start = if off < 0 { 0 } else { off as usize };
+            let mut h = HeaderMap::new();
+            h.insert(
+                "stream-next-offset",
+                axum::http::HeaderValue::from_str(&items.len().to_string()).unwrap(),
+            );
+            h.insert(
+                "stream-up-to-date",
+                axum::http::HeaderValue::from_static("true"),
+            );
+            if start >= items.len() {
+                return Ok((h, Vec::new()));
+            }
+            return Ok((h, encode_items(&items[start..])));
+        }
+        let mut h = HeaderMap::new();
+        h.insert(
+            "stream-next-offset",
+            axum::http::HeaderValue::from_static("00000000000000000001"),
+        );
+        Ok((h, Vec::new()))
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let (sh_distinct_sse_tx, mut sh_distinct_sse_rx) = watch::channel(0u32);
+    let (meta_sse_tx, _meta_sse_rx) = watch::channel(0u32);
+    let (scan_count_tx, mut scan_count_rx) = watch::channel(0u32);
+    let (stale_mq_reads_tx, mut stale_mq_reads_rx) = watch::channel(0u32);
+
+    let make_info = |sid: &str, latest: Option<&str>, handled: Option<&str>, mq_ts: Option<u64>| {
+        LoroMetaSessionInfo {
+            session_id: sid.to_string(),
+            machine_id: "m_cap".to_string(),
+            owner_user_id: Some("u_cap".to_string()),
+            agent_config_id: None,
+            cli_type: "builtin".to_string(),
+            agent_type: "codex".to_string(),
+            project_kind: None,
+            local_project_id: None,
+            local_project_path: None,
+            use_worktree: false,
+            is_worktree: false,
+            project_branch: None,
+            base_branch: None,
+            branch_name: None,
+            parent_session_id: None,
+            repo_full_name: None,
+            acp_session_id: None,
+            history_backend: Some("roost".to_string()),
+            message_queue_updated_at: mq_ts,
+            latest_user_msg_id: latest.map(ToOwned::to_owned),
+            last_handled_user_msg_id: handled.map(ToOwned::to_owned),
+            processing_user_msg_id: None,
+            last_canceled_turn: None,
+            is_archived: false,
+            is_deleted: false,
+        }
+    };
+
+    let mut sessions = Vec::new();
+    let mut sh_streams = BTreeMap::new();
+    // 1 real queued session (same handled id, non-empty mq) + 1 stale-mq session + 69 user-pending = 70 owner_pending total.
+    sessions.push(make_info(
+        "s-real-mq",
+        Some("u1"),
+        Some("u1"),
+        Some(1_760_000_000_000),
+    ));
+    sessions.push(make_info(
+        "s-stale-mq",
+        Some("u1"),
+        Some("u1"),
+        Some(1_760_000_000_000),
+    ));
+    sh_streams.insert(
+        "ws_cap:sh:s-stale-mq".to_string(),
+        vec![b"initial-stale-mq".to_vec()],
+    );
+    for idx in 0..69 {
+        let sid = format!("p-{idx:02}");
+        sessions.push(make_info(&sid, Some("u1"), None, None));
+        sh_streams.insert(
+            format!("ws_cap:sh:{sid}"),
+            vec![format!("msg-{sid}").into_bytes()],
+        );
+    }
+
+    let st = Arc::new(BridgeCapServerState {
+        origin: origin.clone(),
+        sh_streams: Mutex::new(sh_streams),
+        sh_sse_sessions: Mutex::new(BTreeSet::new()),
+        sh_sse_counts: Mutex::new(BTreeMap::new()),
+        sh_distinct_sse_tx,
+        in_flight_joins: AtomicUsize::new(0),
+        peak_in_flight_joins: AtomicUsize::new(0),
+        meta_pending_updates: AtomicU32::new(0),
+        meta_update_seq: AtomicU32::new(0),
+        meta_sse_tx,
+    });
+    let app = Router::new()
+        .route("/api/query", post(h_query))
+        .route("/api/mutation", post(h_mutation))
+        .route("/api/time", get(h_time))
+        .route("/api/loro-streams/token", post(h_mint))
+        .route("/gw/ds/lody/{stream_id}/bootstrap", get(h_bootstrap))
+        .route("/gw/ds/lody/{stream_id}", get(h_get))
+        .with_state(Arc::clone(&st));
+    let server = tokio::spawn(async move {
+        drop(axum::serve(listener, app).await);
+    });
+
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        temp.path().join("credentials.json"),
+        json!({ "token": "cli_tok_cap", "user": { "id": "u_cap" } }).to_string(),
+    )
+    .unwrap();
+    let env = CloudEnvConfig {
+        is_cloud_platform: true,
+        auth_url: Some(origin.clone()),
+        auth_site_url: Some(origin.clone()),
+        server_url: Some(origin),
+        loro_streams_ws_enabled: false,
+        https_proxy: None,
+        no_proxy: Vec::new(),
+    };
+    let bridge = CloudSyncBridge::from_env_and_data_dir(env, temp.path()).expect("bridge");
+    let bootstrap = tokio::task::spawn_blocking({
+        let b = Arc::clone(&bridge);
+        let p = temp.path().to_path_buf();
+        move || b.bootstrap_catalog(&p, "m_cap").unwrap().unwrap()
+    })
+    .await
+    .unwrap();
+
+    let sync_port = Arc::new(BridgeCapSyncPort {
+        sessions: Mutex::new(sessions),
+        ready_mq_sessions: Mutex::new(BTreeSet::from(["s-real-mq".to_string()])),
+        indexes: Mutex::new(BTreeMap::new()),
+        imported: Mutex::new(BTreeMap::new()),
+        scan_count_tx,
+        stale_mq_reads_tx,
+    });
+    let virtual_clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let handle = bridge
+        .start(RemoteSyncContext {
+            provider_check: None,
+            data_dir: temp.path().to_path_buf(),
+            machine_id: "m_cap".to_string(),
+            default_machine_name: "m_cap".to_string(),
+            cli_version: "1.0.0-test".to_string(),
+            os: "macos".to_string(),
+            bootstrap,
+            sync_port: sync_port.clone(),
+            local_push_sink: Arc::new(NoopSink),
+            room_changed_notifier: Arc::new(|_, _| {}),
+            machine_monitor_sampler: None,
+            clock: Arc::clone(&virtual_clock) as Arc<dyn ClockPort>,
+            ids: Arc::new(SequentialIdGenerator::new(1)),
+        })
+        .unwrap();
+
+    // 1. 70 genuine owner_pending sessions must cap at 64 SSE subscriptions, ignoring s-stale-mq.
+    wait_watch_at_least(&mut sh_distinct_sse_rx, 64, 30).await;
+    {
+        let sse = st.sh_sse_sessions.lock();
+        assert_eq!(
+            sse.len(),
+            64,
+            "resident :sh: SSE connections must cap at 64"
+        );
+        assert!(
+            sse.contains("s-real-mq"),
+            "session with non-empty mq must be marked owner_pending"
+        );
+        assert!(
+            !sse.contains("s-stale-mq"),
+            "session with only messageQueueUpdatedAt and empty mq must not pin SSE"
+        );
+    }
+    assert!(st.peak_in_flight_joins.load(Ordering::SeqCst) <= 4);
+
+    // 2. Mark p-00 and p-01 handled and nudge :meta: freed slots promote waiting sessions.
+    {
+        let mut sess = sync_port.sessions.lock();
+        for info in sess.iter_mut() {
+            if info.session_id == "p-00" || info.session_id == "p-01" {
+                info.last_handled_user_msg_id = Some("u1".to_string());
+            }
+        }
+    }
+    let scans_before_release = *scan_count_rx.borrow();
+    st.meta_pending_updates.store(1, Ordering::SeqCst);
+    wait_watch_at_least(&mut scan_count_rx, scans_before_release + 1, 30).await;
+    wait_watch_at_least(&mut sh_distinct_sse_rx, 66, 30).await;
+
+    // 3. Complete all pending sessions, verify s-stale-mq is not pinned by :meta and expires after idle.
+    {
+        sync_port.ready_mq_sessions.lock().clear();
+        let mut sess = sync_port.sessions.lock();
+        for info in sess.iter_mut() {
+            info.last_handled_user_msg_id = info.latest_user_msg_id.clone();
+        }
+    }
+    let scans_before_clear = *scan_count_rx.borrow();
+    st.meta_pending_updates.store(1, Ordering::SeqCst);
+    wait_watch_at_least(&mut scan_count_rx, scans_before_clear + 1, 30).await;
+
+    // Open transient read lease (1_500ms) on s-stale-mq, trigger another :meta refresh, then advance past idle.
+    let h_read1 = Arc::clone(&handle);
+    tokio::task::spawn_blocking(move || {
+        h_read1.sync_room_for_read_blocking(
+            "ws_cap",
+            DataPlaneRoom::RoostStream {
+                session_id: "s-stale-mq".to_string(),
+            },
+            5_000,
+            1_500,
+        )
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    wait_watch_at_least(&mut stale_mq_reads_rx, 1, 30).await;
+
+    let scans_before_recheck = *scan_count_rx.borrow();
+    st.meta_pending_updates.store(1, Ordering::SeqCst);
+    wait_watch_at_least(&mut scan_count_rx, scans_before_recheck + 1, 30).await;
+
+    virtual_clock.advance_ms(2_000);
+    advance_virtual(Duration::from_millis(2_000)).await;
+    for _ in 0..32 {
+        tokio::task::yield_now().await;
+    }
+
+    let sse_after_idle = st
+        .sh_sse_counts
+        .lock()
+        .get("s-stale-mq")
+        .copied()
+        .unwrap_or(0);
+    virtual_clock.advance_ms(1_500);
+    advance_virtual(Duration::from_millis(1_500)).await;
+    assert_eq!(
+        st.sh_sse_counts
+            .lock()
+            .get("s-stale-mq")
+            .copied()
+            .unwrap_or(0),
+        sse_after_idle,
+        "s-stale-mq must unsubscribe once idle lease expires instead of reconnecting"
+    );
+
+    st.sh_streams
+        .lock()
+        .get_mut("ws_cap:sh:s-stale-mq")
+        .unwrap()
+        .push(b"missed-after-idle-stale-mq".to_vec());
+    let h_read2 = Arc::clone(&handle);
+    tokio::task::spawn_blocking(move || {
+        h_read2.sync_room_for_read_blocking(
+            "ws_cap",
+            DataPlaneRoom::RoostStream {
+                session_id: "s-stale-mq".to_string(),
+            },
+            5_000,
+            1_500,
+        )
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        sync_port.imported.lock().get("s-stale-mq").cloned(),
+        Some(vec![
+            b"initial-stale-mq".to_vec(),
+            b"missed-after-idle-stale-mq".to_vec()
+        ])
+    );
+
+    handle.shutdown();
+    server.abort();
+}
