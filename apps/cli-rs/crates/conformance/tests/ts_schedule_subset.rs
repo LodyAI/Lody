@@ -2526,39 +2526,38 @@ fn local_human(owner: &str) -> VerifiedPrincipal {
     }
 }
 
-macro_rules! sched_cmd {
-    (c $ws:expr, $id:expr, $req:expr, $d:expr) => {
-        AppCommand::CreateSchedule {
-            workspace_id: $ws.clone(),
-            invoking_session_id: None,
-            schedule_id: $id.into(),
-            request_id: $req.into(),
-            draft: $d,
-        }
-    };
-    (r $ws:expr, $id:expr, $req:expr) => {
-        AppCommand::ResumeSchedule {
-            workspace_id: $ws.clone(),
-            invoking_session_id: None,
-            schedule_id: $id.into(),
-            request_id: $req.into(),
-        }
-    };
-    (p $ws:expr, $id:expr, $req:expr) => {
-        AppCommand::PauseSchedule {
-            workspace_id: $ws.clone(),
-            invoking_session_id: None,
-            schedule_id: $id.into(),
-            request_id: $req.into(),
-        }
-    };
-    (d $ws:expr, $id:expr) => {
-        AppCommand::DeleteSchedule {
-            workspace_id: $ws.clone(),
-            invoking_session_id: None,
-            schedule_id: $id.into(),
-        }
-    };
+fn c_cmd(ws: &WorkspaceId, id: &str, req: &str, draft: Value) -> AppCommand {
+    AppCommand::CreateSchedule {
+        workspace_id: ws.clone(),
+        invoking_session_id: None,
+        schedule_id: id.into(),
+        request_id: req.into(),
+        draft,
+    }
+}
+
+fn act_cmd(ws: &WorkspaceId, id: &str, req: &str, kind: u8) -> AppCommand {
+    let (workspace_id, invoking_session_id, schedule_id, request_id) =
+        (ws.clone(), None, id.into(), req.into());
+    match kind {
+        0 => AppCommand::ResumeSchedule {
+            workspace_id,
+            invoking_session_id,
+            schedule_id,
+            request_id,
+        },
+        1 => AppCommand::PauseSchedule {
+            workspace_id,
+            invoking_session_id,
+            schedule_id,
+            request_id,
+        },
+        _ => AppCommand::DeleteSchedule {
+            workspace_id,
+            invoking_session_id,
+            schedule_id,
+        },
+    }
 }
 
 fn assert_mutated(resp: AppResponse, id: &str) {
@@ -2598,15 +2597,11 @@ async fn ts_subset_create_pause_resume_executes_without_missed_replay_or_duplica
         "run_once",
     );
 
-    assert_mutated(
-        rt.execute_async(
-            &human,
-            sched_cmd!(c ws, "sched-cpr-1", "req-cpr-create", draft),
-        )
+    let created = rt
+        .execute_async(&human, c_cmd(ws, "sched-cpr-1", "req-cpr-create", draft))
         .await
-        .unwrap(),
-        "sched-cpr-1",
-    );
+        .unwrap();
+    assert_mutated(created, "sched-cpr-1");
     assert_eq!(
         tick_schedules(&rt, ws, ow, create_ms).await,
         Some(1_776_000_060_000)
@@ -2648,7 +2643,7 @@ async fn ts_subset_create_pause_resume_executes_without_missed_replay_or_duplica
         create_ms,
     );
     ck.set_epoch_ms(1_776_000_125_000);
-    let pc = sched_cmd!(p ws, "sched-cpr-1", "req-cpr-pause");
+    let pc = act_cmd(ws, "sched-cpr-1", "req-cpr-pause", 1);
     let p = rt.execute_async(&human, pc).await.unwrap();
     assert!(matches!(
         p,
@@ -2665,7 +2660,7 @@ async fn ts_subset_create_pause_resume_executes_without_missed_replay_or_duplica
     // Resume at 10:06:40: activeFrom becomes resume time; missed slots during pause must NOT fire.
     let resume_ms: i64 = 1_776_000_400_000;
     ck.set_epoch_ms(resume_ms as u64);
-    let rc = sched_cmd!(r ws, "sched-cpr-1", "req-cpr-resume");
+    let rc = act_cmd(ws, "sched-cpr-1", "req-cpr-resume", 0);
     assert_mutated(rt.execute_async(&human, rc).await.unwrap(), "sched-cpr-1");
     assert_eq!(
         tick_schedules(&rt, ws, ow, resume_ms).await,
@@ -2739,14 +2734,14 @@ async fn ts_subset_create_and_resume_reject_cloud_encrypted_and_unsupported_with
         let human = local_human(&env.owner);
         let draft = make_subset_interval_draft(&env.mid.0, "Subset Guard", "Guard check", "skip");
 
-        let c1 = sched_cmd!(c & env.ws, "sched-be-new", "req-be-create", draft);
+        let c1 = c_cmd(&env.ws, "sched-be-new", "req-be-create", draft);
         assert_eq!(
             exec_err_kind(&rt, &human, c1).await,
             PortErrorKind::Unavailable
         );
         assert_eq!(sched_enabled(&repo, &env.ws, "sched-be-new"), None);
 
-        let c2 = sched_cmd!(r & env.ws, "sched-paused-backend", "req-be-resume");
+        let c2 = act_cmd(&env.ws, "sched-paused-backend", "req-be-resume", 0);
         assert_eq!(
             exec_err_kind(&rt, &human, c2).await,
             PortErrorKind::Unavailable
@@ -2779,15 +2774,15 @@ async fn ts_subset_create_and_resume_reject_cloud_encrypted_and_unsupported_with
         };
         let draft = make_subset_interval_draft(&env.mid.0, "Subset Guard", "Guard check", "skip");
 
-        let c_enc = sched_cmd!(c & enc_ws, "sched-enc-new", "req-enc-create", draft.clone());
+        let c_enc = c_cmd(&enc_ws, "sched-enc-new", "req-enc-create", draft.clone());
         let e_enc = rt.execute_async(&human, c_enc).await.unwrap_err();
         assert_eq!(e_enc.code(), lody_ports::ErrorCode::CapabilityUnavailable);
 
-        let c_ag = sched_cmd!(
-            c & env.ws,
+        let c_ag = c_cmd(
+            &env.ws,
             "sched-agent-new",
             "req-agent-create",
-            draft.clone()
+            draft.clone(),
         );
         assert_eq!(
             exec_err_kind(&rt, &agent, c_ag).await,
@@ -2797,7 +2792,7 @@ async fn ts_subset_create_and_resume_reject_cloud_encrypted_and_unsupported_with
         let mut mode_draft = draft;
         mode_draft["agent"] =
             json!({ "agentConfigId": "cfg-ts-local-1", "modeId": "agent-full-access" });
-        let c_md = sched_cmd!(c & env.ws, "sched-mode-new", "req-mode-create", mode_draft);
+        let c_md = c_cmd(&env.ws, "sched-mode-new", "req-mode-create", mode_draft);
         assert_eq!(
             exec_err_kind(&rt, &human, c_md).await,
             PortErrorKind::Unavailable
@@ -2920,9 +2915,15 @@ impl HrRuntimeFixture {
         tick_schedules(&self.rt, &self.env.ws, &self.env.owner, ms).await
     }
 
-    async fn exec_mut(&self, cmd: AppCommand, expected_id: &str) {
-        let r = self.rt.execute_async(&self.human, cmd).await.unwrap();
-        assert_mutated(r, expected_id);
+    fn revoke_cfg(&self) {
+        self.env
+            .seed_agent_config(&self._hub, "cfg-ts-local-1", &self.env.mid.0, true);
+    }
+
+    async fn act(&self, id: &str, req: &str, kind: u8) -> PortResult<AppResponse> {
+        self.rt
+            .execute_async(&self.human, act_cmd(&self.env.ws, id, req, kind))
+            .await
     }
 }
 
@@ -2933,11 +2934,10 @@ async fn ts_subset_half_written_resume_recovers_across_resume_pause_and_delete()
     // 1) New requestId ResumeSchedule recovers Flock row and runs once only under `req-hr-resume`.
     {
         let c = open_half_written_e2e("lw_local_half_res", "sched-hr-e2e", 0);
-        c.exec_mut(
-            sched_cmd!(r & c.env.ws, "sched-hr-e2e", "req-hr-resume-new"),
+        assert_mutated(
+            c.act("sched-hr-e2e", "req-hr-resume-new", 0).await.unwrap(),
             "sched-hr-e2e",
-        )
-        .await;
+        );
         assert_eq!(c.tick(c.resume_ms).await, Some(1_776_000_120_000));
         assert_eq!(run_state(&c.ledger, &c.old_rk), ScheduleRunState::Skipped);
         assert_eq!(c.acp.launches().len(), 0);
@@ -2960,16 +2960,18 @@ async fn ts_subset_half_written_resume_recovers_across_resume_pause_and_delete()
         c.rt.shutdown().await;
     }
 
-    // 2) PauseSchedule skips old pending activation and never transiently launches at later slots.
+    // 2) PauseSchedule succeeds even if agentConfig needsReview; skips old run & blocks resume.
     {
         let c = open_half_written_e2e("lw_local_half_pause", "sched-hr-pause", 1_000);
-        let p =
-            c.rt.execute_async(
-                &c.human,
-                sched_cmd!(p & c.env.ws, "sched-hr-pause", "req-hr-pause-2"),
-            )
-            .await
-            .unwrap();
+        c.revoke_cfg();
+        assert_eq!(
+            c.act("sched-hr-pause", "req-hr-denied", 0)
+                .await
+                .unwrap_err()
+                .kind,
+            PortErrorKind::NotFound
+        );
+        let p = c.act("sched-hr-pause", "req-hr-pause-2", 1).await.unwrap();
         assert!(matches!(
             p,
             AppResponse::SchedulePaused { changed: true, .. }
@@ -2985,11 +2987,11 @@ async fn ts_subset_half_written_resume_recovers_across_resume_pause_and_delete()
         c.rt.shutdown().await;
     }
 
-    // 3) DeleteSchedule writes tombstone and executes zero runs.
+    // 3) DeleteSchedule writes tombstone even if agentConfig needsReview and executes zero runs.
     {
         let c = open_half_written_e2e("lw_local_half_del", "sched-hr-del", 1_000);
-        c.exec_mut(sched_cmd!(d & c.env.ws, "sched-hr-del"), "sched-hr-del")
-            .await;
+        c.revoke_cfg();
+        assert_mutated(c.act("sched-hr-del", "", 2).await.unwrap(), "sched-hr-del");
         assert_eq!(sched_enabled(&c.repo, &c.env.ws, "sched-hr-del"), None);
         assert_eq!(c.tick(post_ms).await, None);
         assert_eq!(c.acp.launches().len(), 0);
