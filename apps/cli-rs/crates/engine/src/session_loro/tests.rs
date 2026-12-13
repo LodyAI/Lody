@@ -1190,4 +1190,87 @@ mod cases {
         assert!(!parsed_legacy.is_worktree);
         assert!(!parsed_legacy.is_deleted);
     }
+
+    #[test]
+    fn promote_pending_apply_user_turn_is_conditional_and_vetoed_by_progressed_copy() {
+        let hub = LoroEngineHub::in_memory(MachineId("m_pa_cond".into()));
+        let ws = WorkspaceId("ws-pa-cond".into());
+
+        for (is_roost, sid) in [(false, "s-loro-pa"), (true, "s-roost-pa")] {
+            mutate_loro_session_doc(
+                &hub,
+                &ws,
+                sid,
+                is_roost,
+                &LoroSessionDocMutation::AppendUserTurn {
+                    turn_id: "t-pa".to_string(),
+                    user_id: "u1".to_string(),
+                    author: None,
+                    status: "pending_apply".to_string(),
+                    text: "hello".to_string(),
+                    items: None,
+                    input_config: json!({ "prompt": "hello" }),
+                    timestamp: "2026-12-13T00:00:00Z".to_string(),
+                },
+            )
+            .expect("append pending_apply");
+
+            let promoted = mutate_loro_session_doc(
+                &hub,
+                &ws,
+                sid,
+                is_roost,
+                &LoroSessionDocMutation::PromotePendingApplyUserTurn {
+                    turn_id: "t-pa".to_string(),
+                },
+            )
+            .expect("conditional promote");
+            assert_eq!(promoted.as_deref(), Some("promoted"));
+
+            let second = mutate_loro_session_doc(
+                &hub,
+                &ws,
+                sid,
+                is_roost,
+                &LoroSessionDocMutation::PromotePendingApplyUserTurn {
+                    turn_id: "t-pa".to_string(),
+                },
+            )
+            .expect("already pending must not rematch");
+            assert_eq!(second, None);
+
+            mutate_loro_session_doc(
+                &hub,
+                &ws,
+                sid,
+                is_roost,
+                &LoroSessionDocMutation::SetUserTurnStatus {
+                    turn_id: "t-pa".to_string(),
+                    status: "handled".to_string(),
+                    mark_read: true,
+                },
+            )
+            .expect("mark handled");
+
+            let after_handled = mutate_loro_session_doc(
+                &hub,
+                &ws,
+                sid,
+                is_roost,
+                &LoroSessionDocMutation::PromotePendingApplyUserTurn {
+                    turn_id: "t-pa".to_string(),
+                },
+            )
+            .expect("handled must not regress");
+            assert_eq!(after_handled, None);
+
+            let entries = if is_roost {
+                roost_read_raw_entries(&hub, &ws, sid).expect("read roost")
+            } else {
+                read_loro_session_history_entries(&hub, &ws, sid).expect("read loro")
+            };
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0]["status"], "handled");
+        }
+    }
 }

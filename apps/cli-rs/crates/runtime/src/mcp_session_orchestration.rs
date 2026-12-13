@@ -2257,7 +2257,13 @@ impl DaemonRuntime {
             Ok(())
         };
 
-        let (already_delivery_unknown, already_progressed, entry_status, already_has_user_entry) = {
+        let (
+            already_delivery_unknown,
+            already_progressed,
+            entry_status,
+            already_has_user_entry,
+            is_latest_user_turn,
+        ) = {
             let entries = if is_roost {
                 data_plane
                     .roost_read_raw_entries(&req.workspace_id, &target_sid)
@@ -2267,6 +2273,12 @@ impl DaemonRuntime {
                     .read_loro_session_history_entries(&req.workspace_id, &target_sid)
                     .unwrap_or_default()
             };
+            let is_latest_user_turn = entries
+                .iter()
+                .rev()
+                .find(|e| e.get("role").and_then(Value::as_str) == Some("user"))
+                .and_then(|e| e.get("id").and_then(Value::as_str))
+                == Some(user_turn_id.as_str());
             let entry = entries.iter().rev().find(|e| {
                 e.get("role").and_then(Value::as_str) == Some("user")
                     && e.get("id").and_then(Value::as_str) == Some(user_turn_id.as_str())
@@ -2317,8 +2329,18 @@ impl DaemonRuntime {
                     )
                 )
                 || ledger_delivery == Some("applied");
-            (unknown, progressed, entry_status, already_has_user_entry)
+            (
+                unknown,
+                progressed,
+                entry_status,
+                already_has_user_entry,
+                is_latest_user_turn,
+            )
         };
+        let meta_latest_matches = target_raw_fields
+            .and_then(|f| f.get("latestUserMsgId"))
+            .and_then(Value::as_str)
+            == Some(user_turn_id.as_str());
 
         if already_delivery_unknown {
             if is_roost && let Some(runner) = local_runner_opt {
@@ -2378,6 +2400,7 @@ impl DaemonRuntime {
         } else if delivery_mode == "steer"
             && target_busy
             && !has_ready_mq
+            && !already_has_user_entry
             && let Some(runner) = local_runner_opt
         {
             let _roost_steer_guard = if is_roost {
@@ -2574,48 +2597,68 @@ impl DaemonRuntime {
                 ));
             }
         } else {
+            let update_meta_activation = || -> PortResult<()> {
+                let mut meta_patch = BTreeMap::new();
+                meta_patch.insert("latestUserMsgId".to_string(), json!(user_turn_id));
+                meta_patch.insert("lastMessageAt".to_string(), json!(now_ms));
+                meta_patch.insert("lastActivityAt".to_string(), json!(now_ms));
+                data_plane.update_loro_session_meta_fields(
+                    &req.workspace_id,
+                    &target_sid,
+                    &meta_patch,
+                )
+            };
             let write_res: PortResult<()> = if !already_has_user_entry {
                 persist_turn_ordinarily(has_ready_mq)
-            } else if entry_status.as_deref() == Some("pending_apply") {
-                // Recover a pre-ACP steer draft (`pending_apply` without unknown/applied
-                // decision) when falling back to ordinary execution (e.g. target is idle).
-                let res = data_plane
-                    .mutate_loro_session_doc(
-                        &req.workspace_id,
-                        &target_sid,
-                        is_roost,
-                        &LoroSessionDocMutation::SetUserTurnStatus {
-                            turn_id: user_turn_id.clone(),
-                            status: "pending".to_string(),
-                            mark_read: false,
-                        },
-                    )
-                    .and_then(|_| {
-                        let mut meta_patch = BTreeMap::new();
-                        meta_patch.insert("latestUserMsgId".to_string(), json!(user_turn_id));
-                        meta_patch.insert("lastMessageAt".to_string(), json!(now_ms));
-                        meta_patch.insert("lastActivityAt".to_string(), json!(now_ms));
-                        data_plane.update_loro_session_meta_fields(
+            } else if is_remote {
+                match entry_status.as_deref() {
+                    Some("pending_apply") => {
+                        match data_plane.mutate_loro_session_doc(
                             &req.workspace_id,
                             &target_sid,
-                            &meta_patch,
-                        )
-                    });
-                if res.is_ok()
-                    && is_roost
-                    && delivery_mode == "steer"
-                    && let Some(runner) = local_runner_opt
-                {
-                    runner
-                        .record_roost_steer_not_applied(
-                            &req.workspace_id,
-                            &target_sid,
-                            None,
-                            &user_turn_id,
-                        )
-                        .await;
+                            is_roost,
+                            &LoroSessionDocMutation::PromotePendingApplyUserTurn {
+                                turn_id: user_turn_id.clone(),
+                            },
+                        ) {
+                            Ok(Some(_)) if !meta_latest_matches && is_latest_user_turn => {
+                                update_meta_activation()
+                            }
+                            Ok(_) => Ok(()),
+                            Err(err) => Err(err),
+                        }
+                    }
+                    Some("pending" | "seen") if !meta_latest_matches && is_latest_user_turn => {
+                        update_meta_activation()
+                    }
+                    _ => Ok(()),
                 }
-                res
+            } else if is_roost
+                && (entry_status.as_deref() == Some("pending_apply")
+                    || (matches!(entry_status.as_deref(), Some("pending" | "seen"))
+                        && !meta_latest_matches
+                        && is_latest_user_turn))
+                && let Some(runner) = local_runner_opt
+            {
+                let recovery_turn = lody_ports::LoroPendingUserTurn {
+                    turn_id: user_turn_id.clone(),
+                    user_id: Some(requester_uid.0.clone()),
+                    prompt: prompt.clone(),
+                    input_blocks: Vec::new(),
+                    mcp_server_ids: mcp_server_ids.clone().unwrap_or_default(),
+                    agent_config_id: Some(agent_config_id.clone()),
+                    cli_type: Some(cli_type.clone()),
+                    agent_type: Some(agent_type.clone()),
+                    mode_id: mode_id.clone(),
+                    model_id: model_id.clone(),
+                    config_option_values: BTreeMap::new(),
+                    status: entry_status
+                        .clone()
+                        .unwrap_or_else(|| "pending_apply".to_string()),
+                };
+                runner
+                    .recover_local_pre_acp_steer(&req.workspace_id, &target_sid, &recovery_turn)
+                    .await
             } else {
                 Ok(())
             };
