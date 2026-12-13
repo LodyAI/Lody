@@ -16,8 +16,6 @@ use std::sync::OnceLock;
 
 pub(crate) struct RoostStoredEntry {
     pub(crate) roost_turn_id: String,
-    pub(crate) next_seq: u64,
-    pub(crate) sealed: bool,
     pub(crate) entry: Value,
 }
 
@@ -138,19 +136,18 @@ fn resolve_roost_active_room(
 fn resolve_roost_export_room(
     hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,
-    session_id: &str,
+    canonical: Option<&RoomKey>,
+    legacy: &RoomKey,
 ) -> RoomKey {
-    let canonical = canonical_roost_room(workspace_id, session_id).ok();
-    let legacy = legacy_roost_room(session_id);
-    if let Some(c) = canonical.as_ref()
+    if let Some(c) = canonical
         && roost_room_has_turns(hub, workspace_id, c).unwrap_or(false)
     {
         return c.clone();
     }
-    if roost_room_has_turns(hub, workspace_id, &legacy).unwrap_or(false) {
-        return legacy;
+    if roost_room_has_turns(hub, workspace_id, legacy).unwrap_or(false) {
+        return legacy.clone();
     }
-    canonical.unwrap_or(legacy)
+    canonical.cloned().unwrap_or_else(|| legacy.clone())
 }
 
 fn derive_roost_owner_hex(writer_seed_b64: &str) -> PortResult<String> {
@@ -1627,11 +1624,31 @@ pub(crate) fn roost_read_stored_entries(
         .into_iter()
         .map(|p| RoostStoredEntry {
             roost_turn_id: p.roost_turn_id,
-            next_seq: p.next_seq,
-            sealed: p.sealed,
             entry: p.entry,
         })
         .collect())
+}
+
+#[cfg(test)]
+pub(super) fn roost_test_turn_next_seq(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    session_id: &str,
+    roost_turn_id: &str,
+) -> PortResult<u64> {
+    let room = resolve_roost_active_room(hub, workspace_id, session_id)?;
+    let projection = read_room_projection(hub, workspace_id, &room)?;
+    projection
+        .visible
+        .into_iter()
+        .find(|p| p.roost_turn_id == roost_turn_id)
+        .map(|p| p.next_seq)
+        .ok_or_else(|| {
+            PortError::new(
+                PortErrorKind::NotFound,
+                format!("Roost turn '{roost_turn_id}' not found"),
+            )
+        })
 }
 
 pub(crate) fn roost_read_raw_entries(
@@ -1800,37 +1817,6 @@ fn validate_export_entry_fields(expected_id: &str, entry: &Value) -> Result<(), 
     Ok(())
 }
 
-#[allow(dead_code)]
-pub(crate) fn extract_roost_export_entry(expected_id: &str, item: &Value) -> Result<Value, String> {
-    let Some(record) = decode_raw_turn_record(item, true)? else {
-        return Err(format!("Roost turn {expected_id} is missing turn payload"));
-    };
-    if record.turn_id != expected_id {
-        return Err(format!("Roost turn response id mismatch for {expected_id}"));
-    }
-    let entry = if let Some(raw_entry) = record.content.get("rawEntry") {
-        if !raw_entry.is_object() {
-            return Err(format!("Roost turn {expected_id} has non-object rawEntry"));
-        }
-        raw_entry.clone()
-    } else if record.content.get("lodyHistory").is_some() {
-        return Err(format!(
-            "Roost turn {expected_id} uses lodyHistory envelope which cannot be projected by Rust export"
-        ));
-    } else if record.content.is_object()
-        && record.content.get("id").is_some()
-        && record.content.get("role").is_some()
-    {
-        record.content
-    } else {
-        return Err(format!(
-            "Roost turn {expected_id} has unrecognized content payload"
-        ));
-    };
-    validate_export_entry_fields(expected_id, &entry)?;
-    Ok(entry)
-}
-
 fn read_roost_export_raw_turn_batch(
     hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,
@@ -1888,9 +1874,22 @@ pub(crate) fn roost_export_visible_entries(
     session_id: &str,
 ) -> RoostExportRead {
     const MAX_ATTEMPTS: usize = 3;
-    let canonical = canonical_roost_room(workspace_id, session_id).ok();
     let legacy = legacy_roost_room(session_id);
-    let mut room = resolve_roost_export_room(hub, workspace_id, session_id);
+    let canonical = match canonical_roost_room(workspace_id, session_id) {
+        Ok(room) => Some(room),
+        Err(err) => {
+            if roost_room_has_turns(hub, workspace_id, &legacy).unwrap_or(false)
+                || roost_room_exists(hub, workspace_id, &legacy).unwrap_or(false)
+            {
+                None
+            } else {
+                return RoostExportRead::Gap {
+                    reason: err.to_string(),
+                };
+            }
+        }
+    };
+    let mut room = resolve_roost_export_room(hub, workspace_id, canonical.as_ref(), &legacy);
 
     for attempt in 0..MAX_ATTEMPTS {
         let cursor_before = match read_roost_export_cursor(hub, workspace_id, &room) {
@@ -2321,7 +2320,7 @@ fn append_with_projection(
                 && existing.latest_state.is_none()
                 && existing.owner_hex == local_owner_hex
             {
-                let (next_seq, sealed) = edit_existing_turn(
+                let (_next_seq, _sealed) = edit_existing_turn(
                     hub,
                     workspace_id,
                     room,
@@ -2333,15 +2332,11 @@ fn append_with_projection(
                 )?;
                 return Ok(RoostStoredEntry {
                     roost_turn_id: existing.roost_turn_id.clone(),
-                    next_seq,
-                    sealed,
                     entry: entry.clone(),
                 });
             }
             return Ok(RoostStoredEntry {
                 roost_turn_id: existing.roost_turn_id.clone(),
-                next_seq: existing.next_seq,
-                sealed: existing.sealed,
                 entry: existing.entry.clone(),
             });
         }
@@ -2365,8 +2360,8 @@ fn append_with_projection(
                 content_json,
             }],
         )?;
-        let (next_seq, sealed) = if seal {
-            edit_existing_turn(
+        if seal {
+            let (_next_seq, _sealed) = edit_existing_turn(
                 hub,
                 workspace_id,
                 room,
@@ -2375,14 +2370,10 @@ fn append_with_projection(
                 next_seq,
                 Vec::new(),
                 true,
-            )?
-        } else {
-            (next_seq, false)
-        };
+            )?;
+        }
         return Ok(RoostStoredEntry {
             roost_turn_id: turn_id_hex,
-            next_seq,
-            sealed,
             entry: entry.clone(),
         });
     };
@@ -2393,7 +2384,7 @@ fn append_with_projection(
         entry,
     );
     let parents = resolve_parents_for_new_turn(projection, entry);
-    let (turn_id_hex, next_seq, sealed) = create_lody_turn(
+    let (turn_id_hex, _next_seq, _sealed) = create_lody_turn(
         hub,
         workspace_id,
         room,
@@ -2406,8 +2397,6 @@ fn append_with_projection(
     )?;
     Ok(RoostStoredEntry {
         roost_turn_id: turn_id_hex,
-        next_seq,
-        sealed,
         entry: entry.clone(),
     })
 }
@@ -2431,13 +2420,7 @@ pub(crate) fn roost_append_raw_entry(
     session_id: &str,
     entry: &Value,
 ) -> PortResult<()> {
-    drop(roost_append_raw_entry_with_seal(
-        hub,
-        workspace_id,
-        session_id,
-        entry,
-        false,
-    )?);
+    let _stored = roost_append_raw_entry_with_seal(hub, workspace_id, session_id, entry, false)?;
     Ok(())
 }
 
@@ -2473,7 +2456,7 @@ pub(crate) fn roost_upsert_raw_entry_with_seal(
             && found.latest_state.is_none()
             && found.owner_hex == local_owner_hex
         {
-            let (next_seq, sealed) = edit_existing_turn(
+            let (_next_seq, _sealed) = edit_existing_turn(
                 hub,
                 workspace_id,
                 &room,
@@ -2485,8 +2468,6 @@ pub(crate) fn roost_upsert_raw_entry_with_seal(
             )?;
             return Ok(RoostStoredEntry {
                 roost_turn_id: found.roost_turn_id.clone(),
-                next_seq,
-                sealed,
                 entry: entry.clone(),
             });
         }
@@ -2495,7 +2476,7 @@ pub(crate) fn roost_upsert_raw_entry_with_seal(
             && !st.sealed
             && st.owner_hex == local_owner_hex
         {
-            drop(edit_existing_turn(
+            let (_next_seq, _sealed) = edit_existing_turn(
                 hub,
                 workspace_id,
                 &room,
@@ -2504,12 +2485,10 @@ pub(crate) fn roost_upsert_raw_entry_with_seal(
                 st.next_seq,
                 Vec::new(),
                 true,
-            )?);
+            )?;
         }
         return Ok(RoostStoredEntry {
             roost_turn_id: found.roost_turn_id.clone(),
-            next_seq: found.next_seq,
-            sealed: found.sealed,
             entry: found.entry.clone(),
         });
     }
@@ -2531,7 +2510,7 @@ pub(crate) fn roost_upsert_raw_entry_with_seal(
         } else {
             build_direct_object_edit_ops(&found.primary_entry, entry)?
         };
-        let (next_seq, sealed) = edit_existing_turn(
+        let (_next_seq, _sealed) = edit_existing_turn(
             hub,
             workspace_id,
             &room,
@@ -2543,8 +2522,6 @@ pub(crate) fn roost_upsert_raw_entry_with_seal(
         )?;
         return Ok(RoostStoredEntry {
             roost_turn_id: found.roost_turn_id.clone(),
-            next_seq,
-            sealed,
             entry: entry.clone(),
         });
     }
@@ -2565,7 +2542,7 @@ pub(crate) fn roost_upsert_raw_entry_with_seal(
                     .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?,
             }]
         };
-        drop(edit_existing_turn(
+        let (_next_seq, _sealed) = edit_existing_turn(
             hub,
             workspace_id,
             &room,
@@ -2574,11 +2551,9 @@ pub(crate) fn roost_upsert_raw_entry_with_seal(
             st.next_seq,
             ops,
             seal,
-        )?);
+        )?;
         return Ok(RoostStoredEntry {
             roost_turn_id: found.roost_turn_id.clone(),
-            next_seq: found.next_seq,
-            sealed: found.sealed,
             entry: entry.clone(),
         });
     }
@@ -2598,7 +2573,7 @@ pub(crate) fn roost_upsert_raw_entry_with_seal(
             }]
         })
         .unwrap_or_default();
-    drop(create_lody_turn(
+    let (_state_turn_id, _next_seq, _sealed) = create_lody_turn(
         hub,
         workspace_id,
         &room,
@@ -2608,11 +2583,9 @@ pub(crate) fn roost_upsert_raw_entry_with_seal(
         parents,
         &state_content,
         seal,
-    )?);
+    )?;
     Ok(RoostStoredEntry {
         roost_turn_id: found.roost_turn_id.clone(),
-        next_seq: found.next_seq,
-        sealed: found.sealed,
         entry: entry.clone(),
     })
 }
@@ -2623,13 +2596,7 @@ pub(crate) fn roost_upsert_raw_entry(
     session_id: &str,
     entry: &Value,
 ) -> PortResult<()> {
-    drop(roost_upsert_raw_entry_with_seal(
-        hub,
-        workspace_id,
-        session_id,
-        entry,
-        false,
-    )?);
+    let _stored = roost_upsert_raw_entry_with_seal(hub, workspace_id, session_id, entry, false)?;
     Ok(())
 }
 

@@ -8,18 +8,12 @@ use lody_ports::{
 };
 use parking_lot::RwLock;
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
-
-#[derive(Clone)]
-struct TrackedRoostTurn {
-    sealed: bool,
-}
 
 pub struct RoostHistoryStore {
     hub: Arc<LoroEngineHub>,
     session_workspaces: RwLock<HashMap<SessionId, WorkspaceId>>,
-    turn_index: RwLock<HashMap<(WorkspaceId, SessionId, TurnId), TrackedRoostTurn>>,
 }
 
 fn encode_turn_content(record: &HistoryTurnRecord) -> PortResult<Value> {
@@ -123,7 +117,7 @@ fn decode_ts_items_to_blocks(items: &[Value]) -> Vec<HistoryBlock> {
     blocks
 }
 
-fn decode_roost_turn(stored: &RoostStoredEntry) -> Option<(HistoryTurnRecord, TrackedRoostTurn)> {
+fn decode_roost_turn(stored: &RoostStoredEntry) -> Option<HistoryTurnRecord> {
     let content = &stored.entry;
     let turn_id = TurnId(
         content
@@ -196,18 +190,13 @@ fn decode_roost_turn(stored: &RoostStoredEntry) -> Option<(HistoryTurnRecord, Tr
             content.get("status").and_then(Value::as_str).map(str::trim),
         )
     });
-    Some((
-        HistoryTurnRecord {
-            turn_id,
-            author_user_id,
-            user_prompt,
-            assistant_blocks,
-            outcome,
-        },
-        TrackedRoostTurn {
-            sealed: stored.sealed,
-        },
-    ))
+    Some(HistoryTurnRecord {
+        turn_id,
+        author_user_id,
+        user_prompt,
+        assistant_blocks,
+        outcome,
+    })
 }
 
 impl RoostHistoryStore {
@@ -215,7 +204,6 @@ impl RoostHistoryStore {
         Self {
             hub,
             session_workspaces: RwLock::new(HashMap::new()),
-            turn_index: RwLock::new(HashMap::new()),
         }
     }
 
@@ -226,25 +214,11 @@ impl RoostHistoryStore {
     ) -> PortResult<Vec<HistoryTurnRecord>> {
         let items = roost_read_stored_entries(&self.hub, workspace_id, &session_id.0)?;
         let mut records = Vec::with_capacity(items.len());
-        let mut seen_ids = HashSet::with_capacity(items.len());
-        let mut idx = self.turn_index.write();
         for item in &items {
-            if let Some((rec, tracked)) = decode_roost_turn(item) {
-                seen_ids.insert(rec.turn_id.clone());
-                idx.insert(
-                    (
-                        workspace_id.clone(),
-                        session_id.clone(),
-                        rec.turn_id.clone(),
-                    ),
-                    tracked,
-                );
+            if let Some(rec) = decode_roost_turn(item) {
                 records.push(rec);
             }
         }
-        idx.retain(|(ws, sid, tid), _| {
-            ws != workspace_id || sid != session_id || seen_ids.contains(tid)
-        });
         Ok(records)
     }
 }
@@ -306,32 +280,18 @@ impl HistoryPort for RoostHistoryStore {
         self.session_workspaces
             .write()
             .insert(session_id.clone(), workspace_id.clone());
-        let key = (
-            workspace_id.clone(),
-            session_id.clone(),
-            record.turn_id.clone(),
-        );
         let content_val = encode_turn_content(record)?;
-        let stored = roost_upsert_raw_entry_with_seal(
+        let _stored = roost_upsert_raw_entry_with_seal(
             &self.hub,
             workspace_id,
             &session_id.0,
             &content_val,
             record.outcome.is_some(),
         )?;
-        self.turn_index.write().insert(
-            key,
-            TrackedRoostTurn {
-                sealed: stored.sealed,
-            },
-        );
         Ok(())
     }
 
     fn erase_workspace_turns(&self, workspace_id: &WorkspaceId) -> PortResult<()> {
-        self.turn_index
-            .write()
-            .retain(|(ws, _, _), _| ws != workspace_id);
         self.session_workspaces
             .write()
             .retain(|_, ws| ws != workspace_id);

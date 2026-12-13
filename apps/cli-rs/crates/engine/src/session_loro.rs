@@ -1,4 +1,4 @@
-use crate::hub::{LoroEngineHub, map_v2_err, value_to_wire, wire_to_value};
+use crate::hub::{LoroEngineHub, map_v2_err, wire_to_value};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use lody_ports::{
@@ -528,10 +528,9 @@ pub(crate) fn read_loro_session_history_entry(
 mod roost;
 use roost::roost_find_queued_turn_status;
 pub(crate) use roost::{
-    RoostExportRead, RoostStoredEntry, extract_roost_export_entry, roost_append_raw_entry,
-    roost_export_visible_entries, roost_read_raw_entries, roost_read_raw_entry_records,
-    roost_read_stored_entries, roost_replace_raw_entries, roost_upsert_raw_entry,
-    roost_upsert_raw_entry_with_seal,
+    RoostExportRead, RoostStoredEntry, roost_append_raw_entry, roost_export_visible_entries,
+    roost_read_raw_entries, roost_read_raw_entry_records, roost_read_stored_entries,
+    roost_replace_raw_entries, roost_upsert_raw_entry, roost_upsert_raw_entry_with_seal,
 };
 
 mod admission;
@@ -2151,7 +2150,8 @@ mod tests {
             .find(|s| s.entry.get("id").and_then(Value::as_str) == Some("turn-4100"))
             .expect("4100th entry must be present");
         let original_turn_id = target_before.roost_turn_id.clone();
-        let original_next_seq = target_before.next_seq;
+        let original_next_seq = roost::roost_test_turn_next_seq(&hub, &ws, sid, &original_turn_id)
+            .expect("read original next_seq");
 
         let updated = roost_upsert_raw_entry_with_seal(
             &hub,
@@ -2171,7 +2171,10 @@ mod tests {
             updated.roost_turn_id, original_turn_id,
             "upsert of entry beyond 4096 must take RoostEditTurn path, not create a duplicate turn"
         );
-        assert!(updated.next_seq > original_next_seq);
+        let updated_next_seq =
+            roost::roost_test_turn_next_seq(&hub, &ws, sid, &updated.roost_turn_id)
+                .expect("read updated next_seq");
+        assert!(updated_next_seq > original_next_seq);
 
         let after = roost_read_stored_entries(&hub, &ws, sid).expect("re-read all entries");
         assert_eq!(after.len(), total, "upsert must not create duplicate entry");
