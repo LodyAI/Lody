@@ -19,10 +19,13 @@ use lody_ports::{
 };
 use loro_repo_client::loro_repo_types::{
     ClientEnvelope, ClientRequest, FlockEntry, FlockOp, FlockReadPage, FlockReadSelector,
-    FlockStateEntry, RepoError, RoomKey, RoomKind, RoostUpdateRef, RpcResult, ServerMessage, TxId,
-    UpdateOrigin, WireValue, WritePrecondition, decode_json_body, encode_length_prefixed,
+    FlockStateEntry, RemoteConfig, RemoteHealthState, RemoteStatus, RepoError, RoomKey, RoomKind,
+    RoostUpdateRef, RpcResult, ServerMessage, TxId, UpdateOrigin, WireValue, WritePrecondition,
+    decode_json_body, encode_length_prefixed,
 };
-use loro_repo_client::{ClientOptions, FramedStreamTransport, RepoClient};
+use loro_repo_client::{
+    ClientError, ClientOptions, FramedStreamTransport, NamespaceConfig, RepoClient,
+};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
@@ -250,6 +253,7 @@ struct ServerState {
     ephemeral: BTreeMap<(String, String, String), BTreeMap<String, Value>>,
     meta_subs: BTreeMap<(String, String), u64>,
     doc_update_subs: BTreeMap<(String, String), u64>,
+    remotes: BTreeMap<(String, String), bool>,
     auth_replies: VecDeque<ClientRequest>,
 }
 
@@ -267,6 +271,7 @@ impl ServerState {
             ephemeral: BTreeMap::new(),
             meta_subs: BTreeMap::new(),
             doc_update_subs: BTreeMap::new(),
+            remotes: BTreeMap::new(),
             auth_replies: VecDeque::new(),
         }
     }
@@ -331,7 +336,12 @@ impl InMemoryServerHandle {
                 | ClientRequest::FlockBatchConditional { namespace: ns, .. }
                 | ClientRequest::RoostRead { namespace: ns, .. }
                 | ClientRequest::RoostWriteBatch { namespace: ns, .. }
+                | ClientRequest::ConfigureRemote { namespace: ns, .. }
+                | ClientRequest::RemoveRemote { namespace: ns, .. }
+                | ClientRequest::DropNamespace { namespace: ns, .. }
+                | ClientRequest::GetRemoteStatus { namespace: ns, .. }
                 | ClientRequest::SyncNamespace { namespace: ns, .. }
+                | ClientRequest::SyncRooms { namespace: ns, .. }
                     if ns == namespace =>
                 {
                     Some(format!("{:?}", env.request))
@@ -419,6 +429,21 @@ fn apply_flock_batch_ops(
     room: RoomKey,
     ops: Vec<FlockOp>,
 ) -> Option<ServerMessage> {
+    let _ = guard
+        .flocks
+        .entry((namespace.clone(), room.id.clone()))
+        .or_default();
+    if ops.is_empty() {
+        let tx = guard.next_tx();
+        let rtx = guard.room_tx(&namespace, &room.id);
+        return Some(ServerMessage::Ok {
+            req_id,
+            data: RpcResult::Ack {
+                tx_id: tx,
+                room_tx_id: rtx,
+            },
+        });
+    }
     let table = guard
         .flocks
         .entry((namespace.clone(), room.id.clone()))
@@ -474,6 +499,24 @@ fn apply_flock_batch_ops(
     })
 }
 
+fn build_remote_status(namespace: String, remote_id: String, paused: bool) -> RemoteStatus {
+    RemoteStatus {
+        namespace,
+        remote_id,
+        health: if paused {
+            RemoteHealthState::Paused
+        } else {
+            RemoteHealthState::Idle
+        },
+        paused,
+        pending_outbox: 0,
+        unsealed_outbox: 0,
+        sealed_outbox: 0,
+        blocked_rooms: Vec::new(),
+        last_error: None,
+    }
+}
+
 fn handle_server_envelope(
     state: &Arc<Mutex<ServerState>>,
     outbound_tx: &mpsc::UnboundedSender<ServerMessage>,
@@ -493,9 +536,6 @@ fn handle_server_envelope(
         | ClientRequest::EphemeralSet { .. }
         | ClientRequest::TextIndexDefine { .. }
         | ClientRequest::TextIndexDrop { .. }
-        | ClientRequest::ConfigureRemote { .. }
-        | ClientRequest::RemoveRemote { .. }
-        | ClientRequest::DropNamespace { .. }
         | ClientRequest::SetSnapshotPolicy { .. }
         | ClientRequest::SetLiveTransport { .. } => {
             let tx = guard.next_tx();
@@ -507,7 +547,102 @@ fn handle_server_envelope(
                 },
             })
         }
-        ClientRequest::SyncNamespace { .. } | ClientRequest::SyncRooms { .. } => {
+        ClientRequest::ConfigureRemote { namespace, remote } => {
+            if let Err(error) = remote.validate() {
+                return Some(ServerMessage::Err { req_id, error });
+            }
+            guard
+                .remotes
+                .insert((namespace, remote.remote_id), remote.paused);
+            let tx = guard.next_tx();
+            Some(ServerMessage::Ok {
+                req_id,
+                data: RpcResult::Ack {
+                    tx_id: tx,
+                    room_tx_id: tx,
+                },
+            })
+        }
+        ClientRequest::RemoveRemote {
+            namespace,
+            remote_id,
+        } => {
+            guard.remotes.remove(&(namespace, remote_id));
+            let tx = guard.next_tx();
+            Some(ServerMessage::Ok {
+                req_id,
+                data: RpcResult::Ack {
+                    tx_id: tx,
+                    room_tx_id: tx,
+                },
+            })
+        }
+        ClientRequest::DropNamespace { namespace } => {
+            guard.remotes.retain(|(ns, _), _| ns != &namespace);
+            guard.room_txs.retain(|(ns, _), _| ns != &namespace);
+            guard.flocks.retain(|(ns, _), _| ns != &namespace);
+            guard.docs_json.retain(|(ns, _), _| ns != &namespace);
+            guard.docs_raw.retain(|(ns, _), _| ns != &namespace);
+            guard.roost_turns.retain(|(ns, _), _| ns != &namespace);
+            guard.meta_subs.retain(|(ns, _), _| ns != &namespace);
+            guard.doc_update_subs.retain(|(ns, _), _| ns != &namespace);
+            let tx = guard.next_tx();
+            Some(ServerMessage::Ok {
+                req_id,
+                data: RpcResult::Ack {
+                    tx_id: tx,
+                    room_tx_id: tx,
+                },
+            })
+        }
+        ClientRequest::GetRemoteStatus {
+            namespace,
+            remote_id,
+        } => {
+            let statuses = match remote_id {
+                Some(target) => {
+                    let Some(&paused) = guard.remotes.get(&(namespace.clone(), target.clone()))
+                    else {
+                        return Some(ServerMessage::Err {
+                            req_id,
+                            error: RepoError::InvalidQuery(format!(
+                                "remote '{target}' is not configured"
+                            )),
+                        });
+                    };
+                    vec![build_remote_status(namespace, target, paused)]
+                }
+                None => guard
+                    .remotes
+                    .iter()
+                    .filter(|((ns, _), _)| ns == &namespace)
+                    .map(|((ns, rid), &paused)| {
+                        build_remote_status(ns.clone(), rid.clone(), paused)
+                    })
+                    .collect(),
+            };
+            Some(ServerMessage::Ok {
+                req_id,
+                data: RpcResult::RemoteStatusSnapshot { statuses },
+            })
+        }
+        ClientRequest::SyncNamespace {
+            namespace,
+            remote_id,
+        }
+        | ClientRequest::SyncRooms {
+            namespace,
+            remote_id,
+            ..
+        } => {
+            if let Some(target) = remote_id
+                && !guard.remotes.contains_key(&(namespace, target.clone()))
+            {
+                return Some(ServerMessage::Err {
+                    req_id,
+                    error: RepoError::InvalidQuery(format!("remote '{target}' is not configured")),
+                });
+            }
             let tx = guard.next_tx();
             Some(ServerMessage::Ok {
                 req_id,
@@ -1956,4 +2091,97 @@ async fn doc_bridge_pins_workspace_and_today_manager_syncs_via_repo_client() {
     assert_eq!(hydrated.visible[0].text, "persisted via repo client");
 
     runtime.stop().await.expect("stop");
+}
+
+#[tokio::test]
+async fn remote_status_tracks_configured_remotes_without_faking_online_state() {
+    let (repo_client, _server) = spawn_in_memory_server();
+    let local_ns = repo_client.namespace("ws-local", NamespaceConfig::default());
+    let online_ns = repo_client.namespace("ws-online", NamespaceConfig::default());
+
+    let empty_batch = local_ns
+        .meta()
+        .batch(Vec::new(), None)
+        .await
+        .expect("empty meta batch");
+    assert_eq!(empty_batch.room_tx_id, TxId(0));
+
+    let local_statuses = local_ns
+        .remote_status(None)
+        .await
+        .expect("local remote status snapshot");
+    assert!(
+        local_statuses.is_empty(),
+        "local workspace without configured remote must return empty remote_status"
+    );
+
+    let missing_status_err = local_ns
+        .remote_status(Some("origin"))
+        .await
+        .expect_err("unconfigured target remote must return InvalidQuery");
+    assert!(matches!(
+        missing_status_err,
+        ClientError::Rpc(RepoError::InvalidQuery(_))
+    ));
+
+    let missing_sync_err = local_ns
+        .sync_rooms(vec![RoomKey::meta()], Some("origin"), true)
+        .await
+        .expect_err("sync_rooms for unconfigured target remote must return InvalidQuery");
+    assert!(matches!(
+        missing_sync_err,
+        ClientError::Rpc(RepoError::InvalidQuery(_))
+    ));
+
+    online_ns
+        .configure_remote(RemoteConfig {
+            remote_id: "origin".to_string(),
+            base_url: "https://streams.invalid".to_string(),
+            encrypted: false,
+            bucket: None,
+            space: None,
+            snapshot_zstd: false,
+            paused: false,
+            auth_token: None,
+            routes: Vec::new(),
+            shard_urls: None,
+            aad_domain: None,
+        })
+        .await
+        .expect("configure remote");
+
+    let online_statuses = online_ns
+        .remote_status(None)
+        .await
+        .expect("online remote status snapshot");
+    assert_eq!(online_statuses.len(), 1);
+    assert_eq!(online_statuses[0].namespace, "ws-online");
+    assert_eq!(online_statuses[0].remote_id, "origin");
+    assert_eq!(online_statuses[0].health, RemoteHealthState::Idle);
+    assert!(!online_statuses[0].paused);
+
+    assert!(
+        local_ns
+            .remote_status(None)
+            .await
+            .expect("local status stays isolated")
+            .is_empty()
+    );
+
+    online_ns
+        .sync_rooms(vec![RoomKey::meta()], Some("origin"), true)
+        .await
+        .expect("sync_rooms succeeds for configured remote");
+
+    online_ns
+        .remove_remote("origin")
+        .await
+        .expect("remove remote");
+    assert!(
+        online_ns
+            .remote_status(None)
+            .await
+            .expect("status after remove_remote")
+            .is_empty()
+    );
 }
