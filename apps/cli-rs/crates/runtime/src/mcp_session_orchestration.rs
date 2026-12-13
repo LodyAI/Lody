@@ -1,6 +1,6 @@
 use crate::loro_session_runner::LoroTurnSettlement;
 use crate::mcp_session_read_helpers::{
-    NormalizedSessionMeta, iso_from_ms, non_empty_str, resolve_logical_parent_id,
+    NormalizedSessionMeta, format_iso_millis, non_empty_str, resolve_logical_parent_id,
     resolve_root_conversation_id,
 };
 use crate::{DaemonDependencies, DaemonRuntime};
@@ -130,7 +130,8 @@ fn deterministic_uuid_v4(namespace: &str) -> String {
     )
 }
 
-fn canonicalize_json(val: &Value) -> Value {
+/// Recursively sorts object keys and drops `null` members for stable command hashing.
+pub(crate) fn canonicalize_json(val: &Value) -> Value {
     match val {
         Value::Array(items) => Value::Array(items.iter().map(canonicalize_json).collect()),
         Value::Object(map) => {
@@ -1600,7 +1601,7 @@ impl DaemonRuntime {
             .unwrap_or(deterministic_turn_id);
 
         let child_chain_depth = chain_depth + 1;
-        let now_iso = iso_from_ms(now_ms);
+        let now_iso = format_iso_millis(now_ms);
         let title = non_empty_trimmed(req.title.as_deref())
             .unwrap_or_else(|| derive_session_title(&prompt));
         let history_backend = if is_remote {
@@ -2330,7 +2331,7 @@ impl DaemonRuntime {
             invoking_meta,
             trusted_source_turn_id.as_deref(),
         );
-        let now_iso = iso_from_ms(now_ms);
+        let now_iso = format_iso_millis(now_ms);
         let observed_active_tid = local_runner_opt
             .and_then(|runner| runner.observed_active_turn_id(&req.workspace_id, &target_sid));
         let target_busy = remote_target_busy.unwrap_or_else(|| observed_active_tid.is_some());

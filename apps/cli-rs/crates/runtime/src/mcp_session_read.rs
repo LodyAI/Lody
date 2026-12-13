@@ -539,7 +539,7 @@ impl DaemonRuntime {
         if live.working || live.fresh {
             live_obj.insert(
                 "observedAt".to_string(),
-                json!(iso_from_ms(live.observed_at_ms)),
+                json!(format_iso_millis(live.observed_at_ms)),
             );
         }
 
@@ -550,11 +550,11 @@ impl DaemonRuntime {
         }
         obj.insert(
             "createdAt".to_string(),
-            json!(iso_from_ms(meta.created_at_ms)),
+            json!(format_iso_millis(meta.created_at_ms)),
         );
         obj.insert(
             "lastActivityAt".to_string(),
-            json!(iso_from_ms(meta.last_activity_ms)),
+            json!(format_iso_millis(meta.last_activity_ms)),
         );
         obj.insert("archived".to_string(), json!(meta.archived));
         obj.insert("ownerUserId".to_string(), json!(meta.owner_user_id));
@@ -587,7 +587,10 @@ impl DaemonRuntime {
             obj.insert("parentConversationId".to_string(), json!(resolved));
         }
         if let Some(settled_at) = meta.settled_at_ms {
-            obj.insert("settledAt".to_string(), json!(iso_from_ms(settled_at)));
+            obj.insert(
+                "settledAt".to_string(),
+                json!(format_iso_millis(settled_at)),
+            );
         }
         obj.insert(
             "executionContext".to_string(),
@@ -1333,7 +1336,7 @@ impl DaemonRuntime {
 
         if let Some(ref cur) = cursor_parsed {
             candidates.retain(|s| {
-                let act = iso_from_ms(s.last_activity_ms);
+                let act = format_iso_millis(s.last_activity_ms);
                 act < cur.last_activity_at || (act == cur.last_activity_at && s.id < cur.id)
             });
         }
@@ -1375,7 +1378,7 @@ impl DaemonRuntime {
             let cur = SessionListCursor {
                 v: 1,
                 fingerprint,
-                last_activity_at: iso_from_ms(last_meta.last_activity_ms),
+                last_activity_at: format_iso_millis(last_meta.last_activity_ms),
                 id: last_meta.id.clone(),
             };
             let encoded = serde_json::to_vec(&cur).map_err(|err| {
@@ -1526,13 +1529,13 @@ impl DaemonRuntime {
                 if let Some(ts) = live.turn_started_at {
                     act_obj.insert(
                         "turnStartedAt".to_string(),
-                        json!(iso_from_ms(i64::try_from(ts).unwrap_or(0))),
+                        json!(format_iso_millis(i64::try_from(ts).unwrap_or(0))),
                     );
                 }
                 if let Some(lo) = live.last_output_at {
                     act_obj.insert(
                         "lastOutputAt".to_string(),
-                        json!(iso_from_ms(i64::try_from(lo).unwrap_or(0))),
+                        json!(format_iso_millis(i64::try_from(lo).unwrap_or(0))),
                     );
                 }
                 if let Some(ca) = &live.current_action {
@@ -1589,7 +1592,7 @@ impl DaemonRuntime {
                 "observation".to_string(),
                 json!({
                     "quality": quality,
-                    "observedAt": iso_from_ms(live.observed_at_ms),
+                    "observedAt": format_iso_millis(live.observed_at_ms),
                 }),
             );
             val_obj.insert("actions".to_string(), actions);
@@ -1810,8 +1813,8 @@ impl DaemonRuntime {
                 .get("timestamp")
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned)
-                .unwrap_or_else(|| iso_from_ms(target_meta.created_at_ms));
-            let completed_at = parse_timestamp_ms(found.get("endedAt")).map(iso_from_ms);
+                .unwrap_or_else(|| format_iso_millis(target_meta.created_at_ms));
+            let completed_at = parse_timestamp_ms(found.get("endedAt")).map(format_iso_millis);
             let author = found.get("author").map(|a| {
                 if verbose {
                     a.clone()
@@ -2014,8 +2017,9 @@ impl DaemonRuntime {
                         .get("timestamp")
                         .and_then(Value::as_str)
                         .map(ToOwned::to_owned)
-                        .unwrap_or_else(|| iso_from_ms(target_meta.created_at_ms));
-                    let completed_at = parse_timestamp_ms(entry.get("endedAt")).map(iso_from_ms);
+                        .unwrap_or_else(|| format_iso_millis(target_meta.created_at_ms));
+                    let completed_at =
+                        parse_timestamp_ms(entry.get("endedAt")).map(format_iso_millis);
                     let mut obj = serde_json::Map::new();
                     obj.insert("index".to_string(), json!(idx));
                     obj.insert("id".to_string(), json!(id));

@@ -9,7 +9,7 @@ use crate::mcp_session_orchestration::{
     err_resp, err_struct, has_collaboration_stopped, map_port_err, ok_json,
 };
 use crate::mcp_session_read_helpers::{
-    NormalizedSessionMeta, iso_from_ms, non_empty_str, resolve_logical_parent_id,
+    NormalizedSessionMeta, format_iso_millis, non_empty_str, resolve_logical_parent_id,
     resolve_root_conversation_id,
 };
 use crate::project_ops;
@@ -75,26 +75,6 @@ fn source_name_for_code(code: &str) -> &'static str {
         "s" => "shim",
         "u" => "user",
         _ => "agent",
-    }
-}
-
-fn canonicalize_json_value(val: &Value) -> Value {
-    match val {
-        Value::Array(items) => Value::Array(items.iter().map(canonicalize_json_value).collect()),
-        Value::Object(map) => {
-            let mut sorted = BTreeMap::new();
-            for (k, v) in map {
-                if !v.is_null() {
-                    sorted.insert(k.clone(), canonicalize_json_value(v));
-                }
-            }
-            let mut out = Map::new();
-            for (k, v) in sorted {
-                out.insert(k, v);
-            }
-            Value::Object(out)
-        }
-        other => other.clone(),
     }
 }
 
@@ -719,8 +699,9 @@ impl DaemonRuntime {
             .await
             .unwrap_or_default();
 
-        let requested_cmd_val =
-            canonicalize_json_value(&serde_json::to_value(&req.command).unwrap_or(Value::Null));
+        let requested_cmd_val = crate::mcp_session_orchestration::canonicalize_json(
+            &serde_json::to_value(&req.command).unwrap_or(Value::Null),
+        );
         if let Some(existing_entry) = entries.iter().find(|e| {
             e.get("id")
                 .or_else(|| e.get("lodyTurnId"))
@@ -744,7 +725,7 @@ impl DaemonRuntime {
             let prior_uid = prior.get("requesterUserId").and_then(Value::as_str);
             let prior_cmd = prior
                 .get("command")
-                .map(canonicalize_json_value)
+                .map(crate::mcp_session_orchestration::canonicalize_json)
                 .unwrap_or(Value::Null);
             if prior_uid != Some(requester_uid.0.as_str()) || prior_cmd != requested_cmd_val {
                 return Ok(err_resp("CONFLICT", "Idempotency key conflict", false));
@@ -894,7 +875,7 @@ impl DaemonRuntime {
         let entry = json!({
             "id": entry_id,
             "role": "system",
-            "timestamp": iso_from_ms(now_ms),
+            "timestamp": format_iso_millis(now_ms),
             "items": [{
                 "type": "system_notice",
                 "name": "agent_role_proposal",
