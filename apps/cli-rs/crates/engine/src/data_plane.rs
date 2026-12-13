@@ -280,6 +280,7 @@ fn default_machine_protocol_capabilities() -> Value {
         "acpProtocolAuthentication": 2,
         "acpAuthenticationInteractions": 2,
         "acpAuthenticationMethodSelection": 1,
+        "machineAgentConfig": 1,
     })
 }
 

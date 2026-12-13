@@ -8,6 +8,7 @@ pub mod error_map;
 mod history_ipc;
 pub mod host;
 pub mod ipc;
+mod machine_agent_config_ipc;
 mod machine_monitor_plane;
 mod machine_rpc_ipc;
 pub mod mcp_http;

@@ -1922,6 +1922,8 @@ mod inv_fix_2;
 mod loro_archive_restore;
 #[path = "assumptions/loro_worktree_terminal.rs"]
 mod loro_worktree_terminal;
+#[path = "assumptions/machine_agent_config.rs"]
+mod machine_agent_config;
 #[path = "assumptions/mcp_session_read.rs"]
 mod mcp_session_read;
 #[path = "assumptions/schedulers.rs"]

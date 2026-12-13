@@ -19,6 +19,7 @@ mod loro_runner_tests;
 mod loro_session_lifecycle;
 mod loro_session_runner;
 mod loro_workdir;
+mod machine_agent_config;
 pub mod machine_monitor;
 mod mcp_mounts;
 mod mcp_session_read;
@@ -2928,5 +2929,14 @@ impl ApplicationService for DaemonRuntime {
             PortErrorKind::Internal,
             "tokio runtime unavailable for remote E2EE RPC",
         ))
+    }
+
+    fn control_machine_agent_config(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        params: Value,
+    ) -> PortResult<Value> {
+        machine_agent_config::control_machine_agent_config(self, caller, workspace_id, params)
     }
 }

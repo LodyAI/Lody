@@ -38,11 +38,11 @@ pub(crate) async fn execute_dispatch_turn(
     .unwrap_or_else(|e| serde_json::json!({ "error": e.to_string() }))
 }
 
-fn rpc_ok<T: Serialize>(result: T) -> axum::response::Response {
+pub(crate) fn rpc_ok<T: Serialize>(result: T) -> axum::response::Response {
     (StatusCode::OK, Json(LocalMachineRpcOkResponse::new(result))).into_response()
 }
 
-fn rpc_port_err(err: &PortError) -> axum::response::Response {
+pub(crate) fn rpc_port_err(err: &PortError) -> axum::response::Response {
     error_map::http_json_error(err)
 }
 
@@ -66,7 +66,7 @@ fn parse_optional_nonempty_str(obj: &Value, key: &str) -> PortResult<Option<Stri
     }
 }
 
-fn rpc_err_200(error: impl Into<String>) -> axum::response::Response {
+pub(crate) fn rpc_err_200(error: impl Into<String>) -> axum::response::Response {
     (
         StatusCode::OK,
         Json(LocalMachineRpcErrResponse {
@@ -128,16 +128,16 @@ pub(crate) async fn handle_machine_rpc(
             "request body must be a JSON object",
         ));
     }
-    match parse_optional_nonempty_str(&payload, "machineId") {
+    let explicit_machine_id = match parse_optional_nonempty_str(&payload, "machineId") {
         Ok(Some(req_machine)) if req_machine != st.machine_id => {
             return rpc_port_err(&PortError::with_code(
                 ErrorCode::MachineIdMismatch,
                 "machine_id_mismatch",
             ));
         }
-        Ok(_) => {}
+        Ok(id) => id,
         Err(err) => return rpc_port_err(&err),
-    }
+    };
     let method = match parse_optional_nonempty_str(&payload, "method") {
         Ok(Some(m)) => m,
         Ok(None) => {
@@ -166,7 +166,12 @@ pub(crate) async fn handle_machine_rpc(
             ));
         }
     };
-    let workspace_id = WorkspaceId(explicit_workspace_id.unwrap_or_else(|| "local".to_string()));
+    let workspace_id = WorkspaceId(
+        explicit_workspace_id
+            .as_deref()
+            .unwrap_or("local")
+            .to_string(),
+    );
     let user_id = params
         .get("userId")
         .and_then(Value::as_str)
@@ -180,6 +185,17 @@ pub(crate) async fn handle_machine_rpc(
     };
 
     match method.as_str() {
+        "machine/agent-config" => {
+            crate::machine_agent_config_ipc::handle_agent_config_rpc(
+                &st,
+                &payload,
+                explicit_machine_id.as_deref(),
+                explicit_workspace_id.as_deref(),
+                owner_session_id.as_deref(),
+                &params,
+            )
+            .await
+        }
         "machine/status" => {
             match execute_machine_status(
                 Arc::clone(&st.service),
