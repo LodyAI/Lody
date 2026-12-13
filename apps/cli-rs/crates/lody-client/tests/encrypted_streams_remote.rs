@@ -1558,19 +1558,10 @@ async fn encrypted_remote_cached_grant_hit_rejects_after_stop_start_without_pois
         Arc::clone(&engine) as Arc<dyn ClientE2eeEngine>,
         clock,
     ));
-    struct TempDirGuard(PathBuf);
-    impl Drop for TempDirGuard {
-        fn drop(&mut self) {
-            drop(std::fs::remove_dir_all(&self.0));
-        }
-    }
-    let dir_path = std::env::temp_dir().join(format!("lody-e2ee-cache-hit-{}", std::process::id()));
-    drop(std::fs::remove_dir_all(&dir_path));
-    std::fs::create_dir_all(&dir_path).expect("create temp dir");
-    let dir = TempDirGuard(dir_path);
+    let dir = tempfile::tempdir().expect("tempdir");
     rt.start(ClientStartConfig {
         server_profile: test_profile(),
-        base_data_dir: dir.0.clone(),
+        base_data_dir: dir.path().to_path_buf(),
         initial_workspace_id: None,
         read_only_offline: false,
     })
@@ -1611,7 +1602,7 @@ async fn encrypted_remote_cached_grant_hit_rejects_after_stop_start_without_pois
     *host_bridge.token.lock() = Some("host-bearer-2".to_string());
     rt.start(ClientStartConfig {
         server_profile: test_profile(),
-        base_data_dir: dir.0.clone(),
+        base_data_dir: dir.path().to_path_buf(),
         initial_workspace_id: None,
         read_only_offline: false,
     })
