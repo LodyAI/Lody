@@ -140,6 +140,9 @@ pub(super) async fn seal_outbound_bytes(
     workspace_id: &WorkspaceId,
     plaintext: &[u8],
 ) -> PortResult<Vec<u8>> {
+    let gate = Arc::clone(&*engine.session_gate.read());
+    gate.ensure_encrypted_session(true, false).await?;
+
     drop(open_inbound_bytes(engine, workspace_id, &[]).await?);
     if let WorkspaceSecurityMode::Encrypted { genesis_hash } =
         engine.workspace_security_mode(workspace_id)
@@ -193,6 +196,8 @@ pub(super) async fn open_inbound_bytes(
             ),
         )),
         WorkspaceSecurityMode::Encrypted { genesis_hash } => {
+            let gate = Arc::clone(&*engine.session_gate.read());
+            gate.ensure_encrypted_session(false, false).await?;
             let gid = decode_hex_32(&genesis_hash, "genesis_hash")?;
             let rt = resolve_runtime_for_command(engine, workspace_id, Some(gid)).await?;
             let snap = rt
@@ -948,6 +953,9 @@ pub(super) async fn authorize_encrypted_content(
             ));
         }
     };
+
+    let gate = Arc::clone(&*engine.session_gate.read());
+    gate.ensure_encrypted_session(true, false).await?;
 
     drop(open_inbound_bytes(engine, workspace_id, &[]).await?);
 

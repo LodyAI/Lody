@@ -74,6 +74,21 @@ pub enum E2eeStateV2 {
     },
 }
 
+/// Internal session-identity consistency gate attached by [`crate::LodyClientRuntime`].
+#[doc(hidden)]
+#[async_trait]
+pub trait ClientSessionGate: Send + Sync {
+    fn reject_if_fenced(&self) -> PortResult<()>;
+
+    fn record_verified_user(&self, user_id: &str) -> PortResult<()>;
+
+    async fn ensure_encrypted_session(
+        &self,
+        require_online_token: bool,
+        check_verified_user: bool,
+    ) -> PortResult<()>;
+}
+
 /// Client-side E2EE content engine contract with workspace security-mode pinning.
 #[async_trait]
 pub trait ClientE2eeEngine: Send + Sync {
@@ -127,6 +142,10 @@ pub trait ClientE2eeEngine: Send + Sync {
     /// Registers a callback invoked whenever strongly typed V2 E2EE state updates occur
     /// (always carrying `epoch` on unlock or `active_epoch` change).
     fn attach_event_sink_v2(&self, _sink: Arc<dyn Fn(E2eeStateV2) + Send + Sync>) {}
+
+    /// Attaches the runtime's host-session identity consistency gate.
+    #[doc(hidden)]
+    fn attach_session_gate(&self, _gate: Arc<dyn ClientSessionGate>) {}
 
     /// Returns the current strongly typed V2 E2EE state snapshot for `workspace_id`, if known.
     async fn state_v2(&self, _workspace_id: &WorkspaceId) -> PortResult<Option<E2eeStateV2>> {

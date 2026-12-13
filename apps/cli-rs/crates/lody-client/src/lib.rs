@@ -15,6 +15,7 @@ mod encrypted_remote;
 mod error;
 mod event_bus;
 pub mod host_bridge;
+mod host_session;
 pub mod port;
 pub mod projection;
 mod rooms;

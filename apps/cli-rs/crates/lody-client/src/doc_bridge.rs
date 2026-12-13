@@ -333,6 +333,12 @@ impl LodyExternalDocBridge {
         match mode {
             WorkspaceSecurityMode::Plaintext => Ok(()),
             WorkspaceSecurityMode::Encrypted { .. } => {
+                if let Some(ref coord) = self.remote_coordinator
+                    && let Err(err) = coord.session_guard().reject_if_fenced()
+                {
+                    self.emit_e2ee_block_event(workspace_id, &err);
+                    return Err(err);
+                }
                 if let Err(err) = self.e2ee_engine.verify_and_pin_mode(workspace_id, &mode) {
                     self.emit_e2ee_block_event(workspace_id, &err);
                     return Err(err);

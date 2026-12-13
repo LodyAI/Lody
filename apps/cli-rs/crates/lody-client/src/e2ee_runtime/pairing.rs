@@ -40,6 +40,8 @@ impl LoroE2eeRuntimeEngine {
                         "authenticated account ID is empty",
                     ))
                 } else {
+                    let gate = std::sync::Arc::clone(&*self.session_gate.read());
+                    gate.record_verified_user(trimmed)?;
                     Ok(trimmed.to_string())
                 }
             }

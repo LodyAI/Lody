@@ -2890,20 +2890,29 @@ async fn pair_initiate_requires_authenticated_account_and_reflects_account_switc
     let auth = Arc::new(SwitchableAuthAccess {
         current: Mutex::new(Ok(Some(UserId("acct-one".to_string())))),
     });
-    let backend: Arc<dyn LodyControlBackend> = Arc::new(DynamicControlBackend {
-        profile: test_profile(),
-        auth: Arc::clone(&auth) as Arc<dyn AuthAndAccessPort>,
-        e2ee_control: Arc::new(MockE2eeControl {
-            relays: IrohRelaySet {
-                urls: vec![],
-                bearer_token: None,
-            },
-            clock: None,
-        }),
-    });
+    let acct_backend = |auth_ref: &Arc<SwitchableAuthAccess>| -> Arc<dyn LodyControlBackend> {
+        Arc::new(DynamicControlBackend {
+            profile: test_profile(),
+            auth: Arc::clone(auth_ref) as Arc<dyn AuthAndAccessPort>,
+            e2ee_control: Arc::new(MockE2eeControl {
+                relays: IrohRelaySet {
+                    urls: vec![],
+                    bearer_token: None,
+                },
+                clock: None,
+            }),
+        })
+    };
     let tmp = std::env::temp_dir().join(format!("lody-e2ee-acct-{}", std::process::id()));
     drop(std::fs::remove_dir_all(&tmp));
-    let (rt, _) = start_client_with_backend(backend, cloud, clock, tmp.clone(), "tok-switch").await;
+    let (rt, _) = start_client_with_backend(
+        acct_backend(&auth),
+        cloud,
+        Arc::clone(&clock),
+        tmp.clone(),
+        "tok-switch",
+    )
+    .await;
 
     let ws_1 = WorkspaceId("ws-acct-1".to_string());
     let ws_2 = WorkspaceId("ws-acct-2".to_string());
@@ -2915,76 +2924,70 @@ async fn pair_initiate_requires_authenticated_account_and_reflects_account_switc
         &rt,
         &ws_1,
         "pair_initiate",
-        json!({
-            "genesisHash": gid,
-            "memberId": mid,
-            "account": "spoofed@evil",
-            "userId": "spoofed@evil",
-        }),
+        json!({ "genesisHash": gid, "memberId": mid, "account": "spoofed@evil", "userId": "spoofed@evil" }),
     )
     .await
     .expect("explicit pair_initiate under acct-one");
     assert_eq!(init_1["account"], "acct-one");
 
-    // 2. Switching authenticated account updates pair_initiate identity cleanly.
+    // 2. Unauthenticated (Ok(None)) and transient auth errors fail closed even with payload hints.
+    *auth.current.lock() = Ok(None);
+    assert_eq!(
+        exec_e2ee(&rt, &ws_1, "pair_initiate", json!({ "genesisHash": gid, "memberId": mid, "account": "forged@evil", "userId": "forged@evil" }))
+            .await
+            .expect_err("Ok(None) must fail Unauthorized")
+            .kind,
+        PortErrorKind::Unauthorized
+    );
+    *auth.current.lock() = Err(PortError::retryable("auth service unavailable", None));
+    for (act, pl) in [
+        (
+            "pair_initiate",
+            json!({ "genesisHash": gid, "memberId": mid, "userId": "forged@evil" }),
+        ),
+        ("pair_initiate", json!({ "userId": "forged@evil" })),
+        ("pair_discover_workspaces", json!({})),
+    ] {
+        assert_eq!(
+            exec_e2ee(&rt, &ws_1, act, pl)
+                .await
+                .expect_err("Unavailable auth fails")
+                .kind,
+            PortErrorKind::Unavailable
+        );
+    }
+
+    // 3. Same-process verified account switch fences the bound runtime; rebuilt rt_2 uses acct-two.
     *auth.current.lock() = Ok(Some(UserId("acct-two".to_string())));
+    assert_eq!(
+        exec_e2ee(
+            &rt,
+            &ws_2,
+            "pair_initiate",
+            json!({ "genesisHash": gid, "memberId": mid })
+        )
+        .await
+        .expect_err("stale runtime must fence on verified account switch")
+        .kind,
+        PortErrorKind::Unauthorized
+    );
+    let (rt_2, _) = start_client_with_backend(
+        acct_backend(&auth),
+        Arc::new(SimControlCloud::new()),
+        clock,
+        tmp.clone(),
+        "tok-switch-2",
+    )
+    .await;
     let init_2 = exec_e2ee(
-        &rt,
+        &rt_2,
         &ws_2,
         "pair_initiate",
-        json!({
-            "genesisHash": gid,
-            "memberId": mid,
-        }),
+        json!({ "genesisHash": gid, "memberId": mid }),
     )
     .await
-    .expect("explicit pair_initiate under acct-two");
+    .expect("rebuilt runtime under acct-two");
     assert_eq!(init_2["account"], "acct-two");
-
-    // 3. Unauthenticated (Ok(None)) and transient auth errors must fail closed even with payload hints.
-    *auth.current.lock() = Ok(None);
-    let none_err = exec_e2ee(
-        &rt,
-        &ws_1,
-        "pair_initiate",
-        json!({
-            "genesisHash": gid,
-            "memberId": mid,
-            "account": "forged@evil",
-            "userId": "forged@evil",
-        }),
-    )
-    .await
-    .expect_err("Ok(None) must fail Unauthorized");
-    assert_eq!(none_err.kind, PortErrorKind::Unauthorized);
-
-    *auth.current.lock() = Err(PortError::retryable("auth service unavailable", None));
-    let unavail_explicit = exec_e2ee(
-        &rt,
-        &ws_1,
-        "pair_initiate",
-        json!({
-            "genesisHash": gid,
-            "memberId": mid,
-            "userId": "forged@evil",
-        }),
-    )
-    .await
-    .expect_err("Unavailable auth must fail closed even with explicit args");
-    assert_eq!(unavail_explicit.kind, PortErrorKind::Unavailable);
-    let unavail_auto = exec_e2ee(
-        &rt,
-        &ws_1,
-        "pair_initiate",
-        json!({ "userId": "forged@evil" }),
-    )
-    .await
-    .expect_err("Unavailable auth must fail closed on auto-discovery");
-    assert_eq!(unavail_auto.kind, PortErrorKind::Unavailable);
-    let disc_err = exec_e2ee(&rt, &ws_1, "pair_discover_workspaces", json!({}))
-        .await
-        .expect_err("Unavailable auth must fail pair_discover_workspaces");
-    assert_eq!(disc_err.kind, PortErrorKind::Unavailable);
 
     drop(std::fs::remove_dir_all(&tmp));
 }

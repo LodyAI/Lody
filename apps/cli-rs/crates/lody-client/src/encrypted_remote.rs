@@ -1,6 +1,7 @@
 use crate::auth::LodyAuthTokenProvider;
 use crate::e2ee::ClientE2eeEngine;
 use crate::error::map_client_err;
+use crate::host_session::HostSessionGuard;
 use lody_core::LodyControlBackend;
 use lody_ports::{
     ClockPort, PortError, PortErrorKind, PortResult, WorkspaceId, WorkspaceSecurityMode,
@@ -51,6 +52,7 @@ pub(crate) struct EncryptedRemoteCoordinator {
     control_backend: Arc<dyn LodyControlBackend>,
     e2ee_engine: Arc<dyn ClientE2eeEngine>,
     clock: Arc<dyn ClockPort>,
+    session_guard: Arc<HostSessionGuard>,
     read_only_offline: AtomicBool,
     cached_roost_support: Mutex<Option<bool>>,
     auth_registered_namespaces: Mutex<BTreeSet<WorkspaceId>>,
@@ -63,17 +65,23 @@ impl EncryptedRemoteCoordinator {
         control_backend: Arc<dyn LodyControlBackend>,
         e2ee_engine: Arc<dyn ClientE2eeEngine>,
         clock: Arc<dyn ClockPort>,
+        session_guard: Arc<HostSessionGuard>,
     ) -> Self {
         Self {
             control_backend,
             e2ee_engine,
             clock,
+            session_guard,
             read_only_offline: AtomicBool::new(false),
             cached_roost_support: Mutex::new(None),
             auth_registered_namespaces: Mutex::new(BTreeSet::new()),
             workspaces: Mutex::new(BTreeMap::new()),
             per_ws_locks: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    pub(crate) fn session_guard(&self) -> &Arc<HostSessionGuard> {
+        &self.session_guard
     }
 
     pub(crate) fn set_read_only_offline(&self, read_only_offline: bool) {
@@ -311,6 +319,10 @@ impl EncryptedRemoteCoordinator {
         genesis_hash: &str,
         strict_network: bool,
     ) -> PortResult<Option<String>> {
+        self.session_guard
+            .ensure_encrypted_session_consistent(strict_network, strict_network)
+            .await?;
+
         let auth = match self
             .e2ee_engine
             .authorize_encrypted_content(workspace_id, genesis_hash)
@@ -426,6 +438,16 @@ impl EncryptedRemoteCoordinator {
         genesis_hash: &str,
         rejected_token: Option<&str>,
     ) -> Result<AuthTokenGrant, ClientError> {
+        self.session_guard
+            .ensure_encrypted_session_consistent(true, true)
+            .await
+            .map_err(|err| {
+                ClientError::Rejected(format!(
+                    "encrypted workspace '{}' host session rejected: {err}",
+                    workspace_id.0
+                ))
+            })?;
+
         let ws_lock = self.workspace_lock(workspace_id);
         let _guard = ws_lock.lock().await;
 

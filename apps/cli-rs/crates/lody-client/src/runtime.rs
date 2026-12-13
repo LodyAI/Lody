@@ -1,12 +1,13 @@
 use crate::auth::LodyAuthTokenProvider;
 use crate::commands;
 use crate::doc_bridge::{ExternalDocBridgePort, LodyExternalDocBridge};
-use crate::e2ee::{ClientE2eeEngine, PlaintextStubE2eeEngine};
+use crate::e2ee::{ClientE2eeEngine, ClientSessionGate, PlaintextStubE2eeEngine};
 use crate::e2ee_runtime::LoroE2eeRuntimeEngine;
 use crate::encrypted_remote::EncryptedRemoteCoordinator;
 use crate::error::map_client_err;
 use crate::event_bus::ClientEventBus;
 use crate::host_bridge::ClientHostBridge;
+use crate::host_session::HostSessionGuard;
 use crate::port::{
     CatalogEvent, ClientCommand, ClientEvent, ClientEventKind, ClientReply, ClientStartConfig,
     ClientStatus, E2eeState, LodyClientPort,
@@ -51,6 +52,7 @@ pub struct LodyClientRuntime {
     host_bridge: Arc<dyn ClientHostBridge>,
     e2ee_engine: Arc<dyn ClientE2eeEngine>,
     clock: Arc<dyn ClockPort>,
+    session_guard: Arc<HostSessionGuard>,
     auth_provider: Arc<LodyAuthTokenProvider>,
     remote_coordinator: Arc<EncryptedRemoteCoordinator>,
     event_bus: Arc<ClientEventBus>,
@@ -68,11 +70,18 @@ impl LodyClientRuntime {
         e2ee_engine: Arc<dyn ClientE2eeEngine>,
         clock: Arc<dyn ClockPort>,
     ) -> Self {
+        let session_guard = Arc::new(HostSessionGuard::new(
+            Arc::clone(&control_backend),
+            Arc::clone(&host_bridge),
+        ));
         let remote_coordinator = Arc::new(EncryptedRemoteCoordinator::new(
             Arc::clone(&control_backend),
             Arc::clone(&e2ee_engine),
             Arc::clone(&clock),
+            Arc::clone(&session_guard),
         ));
+        session_guard.attach_coordinator(&remote_coordinator);
+        e2ee_engine.attach_session_gate(Arc::clone(&session_guard) as Arc<dyn ClientSessionGate>);
         let auth_provider = Arc::new(LodyAuthTokenProvider::with_encrypted_remote(
             Arc::clone(&control_backend),
             Arc::clone(&host_bridge),
@@ -102,6 +111,7 @@ impl LodyClientRuntime {
             host_bridge,
             e2ee_engine,
             clock,
+            session_guard,
             auth_provider,
             remote_coordinator,
             event_bus,
@@ -448,6 +458,9 @@ impl LodyClientPort for LodyClientRuntime {
         self.remote_coordinator.clear_all();
         self.remote_coordinator
             .set_read_only_offline(config.read_only_offline);
+        self.session_guard
+            .observe_start(&config.server_profile.server_id, config.read_only_offline)
+            .await;
 
         {
             let mut state = self.state.lock();
