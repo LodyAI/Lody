@@ -6,8 +6,8 @@ use super::{
 use crate::hub::LoroEngineHub;
 use chrono::DateTime;
 use lody_ports::{
-    PortError, PortErrorKind, PortResult, ScheduleDestination, ScheduleRecord, TsExecutableSchedule,
-    UserId, WorkspaceId, WorkspaceSecurityMode, validate_schedule_identifier,
+    PortError, PortErrorKind, PortResult, ScheduleDestination, ScheduleRecord,
+    TsExecutableSchedule, UserId, WorkspaceId, WorkspaceSecurityMode, validate_schedule_identifier,
     validate_schedule_prompt,
 };
 use loro_repo_engine::RoomKey;
@@ -94,7 +94,10 @@ pub(super) fn verify_pure_local_ts_origin(
     if !workspace_id.0.starts_with("lw_") {
         return Err(unavailable());
     }
-    let data_dir = hub.data_dir().and_then(Path::parent).ok_or_else(unavailable)?;
+    let data_dir = hub
+        .data_dir()
+        .and_then(Path::parent)
+        .ok_or_else(unavailable)?;
     for forbidden in [
         "credentials.json",
         "workspace-catalog.json.e2ee",
@@ -105,7 +108,8 @@ pub(super) fn verify_pure_local_ts_origin(
         }
     }
 
-    let identity_doc = read_json_file(&data_dir.join("local-identity.json")).ok_or_else(unavailable)?;
+    let identity_doc =
+        read_json_file(&data_dir.join("local-identity.json")).ok_or_else(unavailable)?;
     let local_uid = identity_doc
         .get("userId")
         .and_then(Value::as_str)
@@ -175,8 +179,8 @@ pub(super) fn verify_pure_local_ts_origin(
     if let Some(mode_val) =
         hub.flock_get_optional(workspace_id, &meta_room, &["workspace", "securityMode"])?
     {
-        let mode = serde_json::from_value::<WorkspaceSecurityMode>(mode_val)
-            .map_err(|_| unavailable())?;
+        let mode =
+            serde_json::from_value::<WorkspaceSecurityMode>(mode_val).map_err(|_| unavailable())?;
         if mode != WorkspaceSecurityMode::Plaintext {
             return Err(PortError::capability_unavailable(
                 "e2eeScheduleAuthorization",

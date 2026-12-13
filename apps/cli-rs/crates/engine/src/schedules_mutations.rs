@@ -1,10 +1,10 @@
 use crate::hub::{flock_key, map_v2_err, value_to_wire};
 use crate::schedules::{
-    EngineScheduleRepo, MAX_SCHEDULE_DATE_MS, ParsedTsScheduleDoc, json_as_i64, json_as_u64,
-    json_values_canonically_equal, non_empty_str, parse_ts_registry_row, parse_ts_schedule_doc,
-    parse_ts_scheduled_message_prompt, schedule_doc_room, schedule_registry_room,
-    trimmed_non_empty_str, ts_definition_fingerprint, ts_doc_matches_registry_row,
-    verify_pure_local_ts_origin, write_canonical_json,
+    EngineScheduleRepo, MAX_SCHEDULE_DATE_MS, ParsedTsScheduleDoc, TsScheduleRegistryRow,
+    json_as_i64, json_as_u64, json_values_canonically_equal, non_empty_str, parse_ts_registry_row,
+    parse_ts_schedule_doc, parse_ts_scheduled_message_prompt, schedule_doc_room,
+    schedule_registry_room, trimmed_non_empty_str, ts_definition_fingerprint,
+    ts_doc_matches_registry_row, verify_pure_local_ts_origin, write_canonical_json,
 };
 use crate::session_read::read_session_meta_fields_map;
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -996,6 +996,57 @@ fn build_post_edit_ts_doc_value(
     Value::Object(next_doc)
 }
 
+fn build_resumed_row_value(
+    flock_val: &Value,
+    activation_id: &str,
+    active_from: i64,
+    updated_at: i64,
+    definition_fingerprint: &str,
+) -> PortResult<Value> {
+    let mut next_row_obj = flock_val
+        .as_object()
+        .cloned()
+        .ok_or_else(|| PortError::new(PortErrorKind::Internal, "expected row object"))?;
+    next_row_obj.insert("enabled".to_string(), Value::Bool(true));
+    next_row_obj.insert(
+        "activationId".to_string(),
+        Value::String(activation_id.to_string()),
+    );
+    next_row_obj.insert("activeFrom".to_string(), json!(active_from));
+    next_row_obj.insert("updatedAt".to_string(), json!(updated_at));
+    next_row_obj.insert(
+        "definitionFingerprint".to_string(),
+        Value::String(definition_fingerprint.to_string()),
+    );
+    Ok(Value::Object(next_row_obj))
+}
+
+fn is_incomplete_resume_replay(
+    row: &TsScheduleRegistryRow,
+    doc: &ParsedTsScheduleDoc,
+    request_id: &str,
+) -> Option<i64> {
+    let doc_updated_at = doc.updated_at?;
+    let is_match = doc.enabled
+        && doc.activation_id == request_id
+        && doc
+            .timeline
+            .last()
+            .is_some_and(|entry| entry.id == request_id && entry.kind == "resumed")
+        && !row.enabled
+        && row.activation_id != request_id
+        && row.owner_id == doc.owner_id
+        && row.machine_id == doc.machine_id
+        && row.agent_config_id == doc.adapter_id
+        && row.destination == doc.destination
+        && json_values_canonically_equal(&row.trigger, &doc.trigger)
+        && row.scheduled_message.unwrap_or(false) == doc.message_payload.is_some()
+        && row.title == doc.title
+        && row.active_from < doc.active_from
+        && row.updated_at.is_none_or(|r_upd| r_upd < doc_updated_at);
+    is_match.then_some(doc_updated_at)
+}
+
 fn is_ts_subset_eligible(schedule_id: &str, row_val: &Value, doc_val: &Value) -> bool {
     parse_ts_registry_row(schedule_id, row_val)
         .zip(parse_ts_schedule_doc(schedule_id, doc_val))
@@ -1004,11 +1055,7 @@ fn is_ts_subset_eligible(schedule_id: &str, row_val: &Value, doc_val: &Value) ->
         })
 }
 
-fn is_valid_local_agent_entry(
-    cfg: &Value,
-    machine_id: &str,
-    agent_config_id: &str,
-) -> bool {
+fn is_valid_local_agent_entry(cfg: &Value, machine_id: &str, agent_config_id: &str) -> bool {
     non_empty_str(cfg.get("machineId")) == Some(machine_id)
         && cfg.get("needsReview").and_then(Value::as_bool) != Some(true)
         && cfg
@@ -1428,7 +1475,11 @@ impl EngineScheduleRepo {
                 &doc.computed_fingerprint,
             );
             if !is_ts_subset_eligible(&schedule_id, &next_row, doc_val)
-                || self.is_activation_import_fenced(workspace_id, &schedule_id, &doc.activation_id)?
+                || self.is_activation_import_fenced(
+                    workspace_id,
+                    &schedule_id,
+                    &doc.activation_id,
+                )?
             {
                 return Err(PortError::new(
                     PortErrorKind::Unavailable,
@@ -1905,19 +1956,50 @@ impl EngineScheduleRepo {
                     "Idempotency key conflict",
                 ));
             }
-            if !ts_doc_matches_registry_row(&row, &doc) {
+            if ts_doc_matches_registry_row(&row, &doc) {
+                if !row.enabled {
+                    return Err(PortError::new(
+                        PortErrorKind::Conflict,
+                        "schedule was paused after this resume request",
+                    ));
+                }
+                return Ok(false);
+            }
+            let Some(doc_updated_at) = is_incomplete_resume_replay(&row, &doc, &request_id) else {
                 return Err(PortError::new(
                     PortErrorKind::Conflict,
                     "schedule summary and definition are out of sync; wait for sync and retry",
                 ));
-            }
-            if !row.enabled {
+            };
+            verify_pure_local_ts_origin(&self.hub, workspace_id, author)?;
+            self.verify_local_agent_config(workspace_id, &doc.machine_id, &doc.adapter_id)?;
+            if self.is_activation_import_fenced(workspace_id, &schedule_id, &request_id)? {
                 return Err(PortError::new(
-                    PortErrorKind::Conflict,
-                    "schedule was paused after this resume request",
+                    PortErrorKind::Unavailable,
+                    "schedule activation is import-fenced",
                 ));
             }
-            return Ok(false);
+            let next_row_val = build_resumed_row_value(
+                &flock_val,
+                &doc.activation_id,
+                doc.active_from,
+                doc_updated_at,
+                &doc.computed_fingerprint,
+            )?;
+            if !is_ts_subset_eligible(&schedule_id, &next_row_val, &doc_val) {
+                return Err(PortError::new(
+                    PortErrorKind::Unavailable,
+                    "resuming a TS schedule outside the supported local subset is unavailable until full local TS schedule execution is supported",
+                ));
+            }
+            self.put_schedule_row_cas(
+                workspace_id,
+                &schedule_id,
+                &flock_val,
+                &next_row_val,
+                flock_tx_id,
+            )?;
+            return Ok(true);
         }
         if !ts_doc_matches_registry_row(&row, &doc) {
             return Err(PortError::new(
@@ -1969,19 +2051,8 @@ impl EngineScheduleRepo {
                     )
                 })?;
 
-        let mut next_row_obj = flock_val
-            .as_object()
-            .cloned()
-            .ok_or_else(|| PortError::new(PortErrorKind::Internal, "expected row object"))?;
-        next_row_obj.insert("enabled".to_string(), Value::Bool(true));
-        next_row_obj.insert(
-            "activationId".to_string(),
-            Value::String(request_id.clone()),
-        );
-        next_row_obj.insert("activeFrom".to_string(), json!(now_ms));
-        next_row_obj.insert("updatedAt".to_string(), json!(now_ms));
-        next_row_obj.insert("definitionFingerprint".to_string(), Value::String(new_fp));
-        let next_row_val = Value::Object(next_row_obj);
+        let next_row_val =
+            build_resumed_row_value(&flock_val, &request_id, now_ms, now_ms, &new_fp)?;
 
         let activity = json!({
             "id": request_id,
@@ -2299,7 +2370,10 @@ mod tests {
         let rec = repo.get_schedule(&ws, "s_future_1").unwrap().unwrap();
         assert_eq!(rec.title, "Local Interval Schedule");
         assert_eq!(rec.prompt_text, "Verified create shape");
-        assert_eq!(repo.list_ts_executable_schedules(&ws, 10, 0).unwrap().len(), 1);
+        assert_eq!(
+            repo.list_ts_executable_schedules(&ws, 10, 0).unwrap().len(),
+            1
+        );
 
         // Tombstone prevents put_schedule_row_absent_cas from resurrecting deleted id.
         hub.flock_put(
