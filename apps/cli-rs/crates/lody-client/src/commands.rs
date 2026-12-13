@@ -4,10 +4,10 @@ use crate::port::{
 use crate::projection::collect_search_terms;
 use crate::rooms::{
     automation_flock_id, flock_delete, flock_entry_key_strings, flock_key, flock_put,
-    is_incompatible_root_client_error, is_path_not_found_client_error, json_from_wire_value,
-    machine_flock_id, preview_comment_doc_id, schedule_doc_id, schedule_registry_flock_id,
-    session_doc, session_doc_id, session_presence_room, session_roost_id, settings_flock_id,
-    wire_patch_from_ops, wire_path_from_segments, wire_value_from_json, workspace_flock_id,
+    is_path_not_found_client_error, json_from_wire_value, machine_flock_id, preview_comment_doc_id,
+    schedule_doc_id, schedule_registry_flock_id, session_doc, session_doc_id,
+    session_presence_room, session_roost_id, settings_flock_id, wire_patch_from_ops,
+    wire_path_from_segments, wire_value_from_json, workspace_flock_id,
 };
 use crate::runtime::LodyClientRuntime;
 use base64::Engine as _;
@@ -797,20 +797,10 @@ async fn execute_session(
                 .await
                 .map_err(crate::error::map_client_err)?;
             let root_path = wire_path_from_segments(&[])?.0;
-            let doc_snap = match session_doc(&ns, &sid)
-                .read(root_path.clone(), ReadMode::PullOnce)
+            let doc_snap = session_doc(&ns, &sid)
+                .read(root_path, ReadMode::PullOnce)
                 .await
-            {
-                Ok(snap) => snap,
-                // Pre-schema rooms with non-empty plain `List` `mq` reject `MovableList`
-                // root checks; keep legacy queued messages readable without mutating data.
-                Err(err) if is_incompatible_root_client_error(&err) => ns
-                    .doc(&doc_id, None)
-                    .read(root_path, ReadMode::PullOnce)
-                    .await
-                    .map_err(crate::error::map_client_err)?,
-                Err(err) => return Err(crate::error::map_client_err(err)),
-            };
+                .map_err(crate::error::map_client_err)?;
             let meta_fields: BTreeMap<String, Value> = meta_snap
                 .docs
                 .get(&doc_id)

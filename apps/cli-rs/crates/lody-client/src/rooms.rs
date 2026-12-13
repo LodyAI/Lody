@@ -84,15 +84,6 @@ pub(crate) fn session_doc(ns: &Namespace, session_id: &SessionId) -> DocHandle {
         .with_root_containers(roots)
 }
 
-pub(crate) fn is_incompatible_root_client_error(err: &ClientError) -> bool {
-    matches!(
-        err,
-        ClientError::Rpc(RepoError::InvalidPatch(msg))
-            if msg.contains("already exists with incompatible type")
-                || msg.contains("kind mismatch:")
-    )
-}
-
 pub(crate) fn is_path_not_found_client_error(err: &ClientError) -> bool {
     matches!(
         err,
