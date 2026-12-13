@@ -1,4 +1,4 @@
-use crate::e2ee::{ClientE2eeEngine, PlaintextStubE2eeEngine};
+use crate::e2ee::{ClientE2eeEngine, ClientSessionGate, PlaintextStubE2eeEngine};
 use crate::encrypted_remote::EncryptedRemoteCoordinator;
 use crate::host_bridge::ClientHostBridge;
 use crate::host_session::HostSessionGuard;
@@ -116,30 +116,113 @@ impl AuthTokenProvider for LodyAuthTokenProvider {
         }
 
         let streams_port = self.control_backend.streams_tokens();
-        let sync_token = if self.host_bridge.is_host_connected() {
-            let server_id = self.server_id.read().clone();
+        let before_server_id = self.server_id.read().clone();
+        let before_host_connected = self.host_bridge.is_host_connected();
+        let session_guard = self.remote_coordinator.session_guard();
+        session_guard
+            .reject_if_fenced()
+            .map_err(|err| ClientError::Rejected(err.to_string()))?;
+
+        let (sync_token, expected_host_token, before_local_digest) = if before_host_connected {
             let host_token = self
                 .host_bridge
-                .current_auth_token(&server_id)
+                .current_auth_token(&before_server_id)
                 .await
                 .map_err(|err| ClientError::Rejected(format!("host auth token failed: {err}")))?;
+            if self.server_id.read().clone() != before_server_id
+                || !self.host_bridge.is_host_connected()
+                || !matches!(
+                    self.e2ee_engine.workspace_security_mode(&ws_id),
+                    WorkspaceSecurityMode::Plaintext
+                )
+            {
+                return Err(ClientError::Rejected(format!(
+                    "session context changed during plaintext streams token request for '{}'",
+                    ws_id.0
+                )));
+            }
             let Some(active_host_token) = host_token
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
+                .map(str::to_owned)
             else {
                 return Err(ClientError::Rejected(format!(
                     "no active host auth token for server '{}'",
-                    server_id.as_str()
+                    before_server_id.as_str()
                 )));
             };
-            streams_port
-                .mint_streams_sync_token_with_bearer(&ws_id, active_host_token)
+            let token = streams_port
+                .mint_streams_sync_token_with_bearer(&ws_id, &active_host_token)
                 .await
+                .map_err(|err| {
+                    ClientError::Rejected(format!("streams sync token mint failed: {err}"))
+                })?;
+            (token, Some(active_host_token), None)
         } else {
-            streams_port.mint_streams_sync_token(&ws_id).await
+            let before_digest = self
+                .control_backend
+                .auth_and_access()
+                .local_auth_credential_digest();
+            let token = streams_port
+                .mint_streams_sync_token(&ws_id)
+                .await
+                .map_err(|err| {
+                    ClientError::Rejected(format!("streams sync token mint failed: {err}"))
+                })?;
+            (token, None, before_digest)
+        };
+
+        if !matches!(
+            self.e2ee_engine.workspace_security_mode(&ws_id),
+            WorkspaceSecurityMode::Plaintext
+        ) {
+            return Err(ClientError::Rejected(format!(
+                "workspace '{}' security mode changed during streams auth",
+                ws_id.0
+            )));
         }
-        .map_err(|err| ClientError::Rejected(format!("streams sync token mint failed: {err}")))?;
+        session_guard
+            .reject_if_fenced()
+            .map_err(|err| ClientError::Rejected(err.to_string()))?;
+        if self.server_id.read().clone() != before_server_id
+            || self.host_bridge.is_host_connected() != before_host_connected
+        {
+            return Err(ClientError::Rejected(format!(
+                "host session lifecycle changed during plaintext streams token request for '{}'",
+                ws_id.0
+            )));
+        }
+        if let Some(expected_tok) = expected_host_token {
+            let after_host_token = self
+                .host_bridge
+                .current_auth_token(&before_server_id)
+                .await
+                .map_err(|err| ClientError::Rejected(format!("host auth token failed: {err}")))?;
+            if self.server_id.read().clone() != before_server_id
+                || !self.host_bridge.is_host_connected()
+                || after_host_token
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    != Some(expected_tok.as_str())
+            {
+                return Err(ClientError::Rejected(format!(
+                    "host auth token changed or signed out during plaintext streams token request for '{}'",
+                    ws_id.0
+                )));
+            }
+        } else if self
+            .control_backend
+            .auth_and_access()
+            .local_auth_credential_digest()
+            != before_local_digest
+        {
+            return Err(ClientError::Rejected(format!(
+                "local auth credential changed during standalone plaintext streams token request for '{}'",
+                ws_id.0
+            )));
+        }
 
         if rejected_token.is_some_and(|rejected| rejected == sync_token.token) {
             return Err(ClientError::Rejected(format!(

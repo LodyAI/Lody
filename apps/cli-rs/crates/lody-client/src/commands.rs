@@ -227,25 +227,99 @@ pub(crate) async fn execute_command(
     }
 }
 
+fn auth_lifecycle_changed(
+    events_rx: &mut tokio::sync::broadcast::Receiver<crate::port::ClientEvent>,
+    runtime: &LodyClientRuntime,
+) -> bool {
+    if !runtime.is_started() {
+        return true;
+    }
+    loop {
+        match events_rx.try_recv() {
+            Ok(ev) => {
+                if matches!(
+                    ev.kind,
+                    ClientEventKind::Status(ClientStatus::Starting | ClientStatus::Stopped)
+                ) {
+                    return true;
+                }
+            }
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty) => return false,
+            Err(
+                tokio::sync::broadcast::error::TryRecvError::Lagged(_)
+                | tokio::sync::broadcast::error::TryRecvError::Closed,
+            ) => return true,
+        }
+    }
+}
+
 async fn resolve_auth_status_and_user(
     runtime: &LodyClientRuntime,
     server_id: &lody_core::ServerId,
 ) -> PortResult<(bool, Option<lody_ports::UserId>)> {
+    let mut status_events = runtime.event_bus().subscribe();
     let auth_access = runtime.control_backend().auth_and_access();
     if runtime.host_bridge().is_host_connected() {
         let maybe_tok = runtime.host_bridge().current_auth_token(server_id).await?;
-        let Some(tok) = maybe_tok
+        if auth_lifecycle_changed(&mut status_events, runtime)
+            || !runtime.host_bridge().is_host_connected()
+        {
+            return Err(PortError::new(
+                PortErrorKind::Unauthorized,
+                "host session state changed while auth status request was in flight",
+            ));
+        }
+        let Some(before_tok) = maybe_tok
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
+            .map(str::to_owned)
         else {
             return Ok((false, None));
         };
-        let user_id = auth_access.verify_bearer_user_id(tok).await?;
+        let user_id = auth_access.verify_bearer_user_id(&before_tok).await?;
+        if auth_lifecycle_changed(&mut status_events, runtime)
+            || !runtime.host_bridge().is_host_connected()
+        {
+            return Err(PortError::new(
+                PortErrorKind::Unauthorized,
+                "host session state changed while auth status request was in flight",
+            ));
+        }
+        let after_maybe_tok = runtime.host_bridge().current_auth_token(server_id).await?;
+        if auth_lifecycle_changed(&mut status_events, runtime)
+            || !runtime.host_bridge().is_host_connected()
+        {
+            return Err(PortError::new(
+                PortErrorKind::Unauthorized,
+                "host session state changed while auth status request was in flight",
+            ));
+        }
+        let after_tok = after_maybe_tok
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if after_tok != Some(before_tok.as_str()) {
+            return Err(PortError::new(
+                PortErrorKind::Unauthorized,
+                "host auth token changed or signed out while auth status request was in flight",
+            ));
+        }
         return Ok((true, user_id));
     }
     let has_local = auth_access.has_local_auth_credential();
+    let before_digest = auth_access.local_auth_credential_digest();
     let user_id = auth_access.current_user_id().await?;
+    if auth_lifecycle_changed(&mut status_events, runtime)
+        || runtime.host_bridge().is_host_connected()
+        || auth_access.has_local_auth_credential() != has_local
+        || auth_access.local_auth_credential_digest() != before_digest
+    {
+        return Err(PortError::new(
+            PortErrorKind::Unauthorized,
+            "auth session state changed while auth status request was in flight",
+        ));
+    }
     Ok((has_local.unwrap_or(user_id.is_some()), user_id))
 }
 
