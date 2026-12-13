@@ -595,7 +595,7 @@ fn rust_multi_writer_state_permission_and_supersession_roundtrip() {
             proj2.visible[1].sealed_hash.clone().expect("a hash"),
         )
     };
-    let mut targets = vec![
+    let mut targets = [
         (u_turn_id.clone(), u_sealed_hash),
         (a_turn_id.clone(), a_sealed_hash),
     ];
