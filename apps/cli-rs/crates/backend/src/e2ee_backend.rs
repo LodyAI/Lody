@@ -308,6 +308,15 @@ impl ConvexE2eeBackend {
         .await
     }
 
+    /// Queries and validates `e2eeWorkspaces:describe` into [`lody_core::E2eeWorkspaceAdmissionDescriptor`].
+    pub async fn describe_workspace_admission(
+        &self,
+    ) -> Result<lody_core::E2eeWorkspaceAdmissionDescriptor, BackendError> {
+        let val = self.describe_workspace().await?;
+        crate::convex_client::parse_workspace_admission_descriptor(&self.workspace_id, val)
+            .map_err(|err| BackendError::Protocol(err.message))
+    }
+
     /// Queries `e2eeWorkspaces:ledgerHead` (untrusted refresh hint) for the bound workspace.
     pub async fn ledger_head(&self) -> Result<E2eeWorkspaceLedgerHeadDto, BackendError> {
         let token = self.require_auth_token()?;

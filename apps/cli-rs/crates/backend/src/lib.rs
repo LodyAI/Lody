@@ -19,6 +19,7 @@ pub use control_backend::{
     ControlBackendPortAdapter, ConvexControlBackend, discover_server_profile,
     discover_server_profile_blocking,
 };
+pub use convex_client::{CatalogModeConflict, CloudCatalogDiscovery, DiscoveredEncryptedWorkspace};
 pub use e2ee_backend::{ConvexE2eeBackend, ConvexE2eeBackendConfig, DeviceCredentialResolver};
 pub use lody_core::ServerProfile;
 pub use lody_core::profile::{

@@ -3,8 +3,9 @@ use crate::convex_client::{ConvexAsyncClient, build_async_http_client};
 use crate::{classify_http_status_error, classify_transport_error, parse_retry_after_ms};
 use async_trait::async_trait;
 use lody_core::{
-    AuthAndAccessPort, BlobStorePort, E2eeControlPort, EntitlementControlPort, LodyControlBackend,
-    NotificationPort, PreviewTunnelPort, PushDeviceRegistration, ScmControlPort, ServerProfile,
+    AuthAndAccessPort, BlobStorePort, E2eeControlPort, E2eeDiscoveredWorkspace,
+    E2eeWorkspaceAdmissionDescriptor, EntitlementControlPort, LodyControlBackend, NotificationPort,
+    PreviewTunnelPort, PushDeviceRegistration, ScmControlPort, ServerProfile,
     SessionSharePublishRequest, SessionShareRecord, SessionSharingPort, StreamsTokenPort,
     WELL_KNOWN_CONFIGURATION_PATH, normalize_server_origin,
 };
@@ -355,6 +356,17 @@ impl AuthAndAccessPort for ConvexControlBackend {
     }
 
     async fn current_user_id(&self) -> PortResult<Option<UserId>> {
+        if let Some(uid) = self
+            .convex
+            .config()
+            .credentials
+            .user_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Ok(Some(UserId(uid.to_string())));
+        }
         let Some(token) = self.optional_token() else {
             return Ok(None);
         };
@@ -496,6 +508,27 @@ impl E2eeControlPort for ConvexControlBackend {
             sync_url,
             expires_at_epoch_ms,
         })
+    }
+
+    async fn list_e2ee_workspaces(&self) -> PortResult<Vec<E2eeDiscoveredWorkspace>> {
+        if !self.profile.supports(PlatformCapability::CloudSync) {
+            return Err(PortError::capability_unavailable("cloud_sync"));
+        }
+        let token = self.require_token()?;
+        self.convex.list_e2ee_workspaces_with_bearer(token).await
+    }
+
+    async fn describe_workspace_admission(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> PortResult<E2eeWorkspaceAdmissionDescriptor> {
+        if !self.profile.supports(PlatformCapability::CloudSync) {
+            return Err(PortError::capability_unavailable("cloud_sync"));
+        }
+        let token = self.require_token()?;
+        self.convex
+            .describe_workspace_admission_with_bearer(token, &workspace_id.0)
+            .await
     }
 
     fn iroh_relays(&self) -> Option<&IrohRelaySet> {

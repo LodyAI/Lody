@@ -2,8 +2,9 @@ use crate::profile::{BackendCapabilities, ServerProfile};
 use async_trait::async_trait;
 use lody_ports::{
     BlobUploadRequest, EntitlementStatus, IceServerConfig, IrohRelaySet, MachineAccessCheck,
-    MachineAccessDecision, MachineId, NegotiatedUploadPlan, PortResult, PullRequestAssociation,
-    ScmProviderKind, ScmRepoCredential, SessionId, StreamsSyncToken, UserId, WorkspaceId,
+    MachineAccessDecision, MachineId, NegotiatedUploadPlan, PortError, PortResult,
+    PullRequestAssociation, ScmProviderKind, ScmRepoCredential, SessionId, StreamsSyncToken,
+    UserId, WorkspaceId,
 };
 use serde::{Deserialize, Serialize};
 
@@ -71,7 +72,46 @@ pub trait StreamsTokenPort: Send + Sync {
     ) -> PortResult<StreamsSyncToken>;
 }
 
-/// Encrypted-workspace control-plane port (content tokens and Iroh relays).
+/// Unverified encrypted workspace candidate returned by `e2eeMembers:workspaces`.
+///
+/// Advisory directory/pairing discovery metadata only; never grants trust, ledger authority,
+/// read access, or execution authority.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct E2eeDiscoveredWorkspace {
+    pub workspace_id: WorkspaceId,
+    pub name: String,
+    pub slug: String,
+    pub content_mode: String,
+    pub content_mode_version: u64,
+    pub crypto_org_id: String,
+    pub genesis_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub membership_id: Option<String>,
+    pub role: String,
+}
+
+/// Server-reported workspace admission descriptor from `e2eeWorkspaces:describe`.
+///
+/// Routing metadata only; retained local pins and verified ledgers remain authoritative.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum E2eeWorkspaceAdmissionDescriptor {
+    Plaintext {
+        workspace_id: WorkspaceId,
+    },
+    Encrypted {
+        workspace_id: WorkspaceId,
+        crypto_org_id: String,
+        genesis_hash: String,
+        activation: String,
+    },
+    LegacyUnclassified {
+        workspace_id: WorkspaceId,
+    },
+}
+
+/// Encrypted-workspace control-plane port (content tokens, workspace discovery, and Iroh relays).
 #[async_trait]
 pub trait E2eeControlPort: Send + Sync {
     /// Mints an encrypted-content access token backed by the caller's E2EE credential.
@@ -80,6 +120,21 @@ pub trait E2eeControlPort: Send + Sync {
         workspace_id: &WorkspaceId,
         credential: &str,
     ) -> PortResult<StreamsSyncToken>;
+
+    /// Lists authenticated encrypted workspace candidates (`e2eeMembers:workspaces`) for account pairing.
+    async fn list_e2ee_workspaces(&self) -> PortResult<Vec<E2eeDiscoveredWorkspace>> {
+        Err(PortError::capability_unavailable(
+            "e2ee_workspace_discovery",
+        ))
+    }
+
+    /// Queries `e2eeWorkspaces:describe` for `workspace_id` and validates the v1 descriptor.
+    async fn describe_workspace_admission(
+        &self,
+        _workspace_id: &WorkspaceId,
+    ) -> PortResult<E2eeWorkspaceAdmissionDescriptor> {
+        Err(PortError::capability_unavailable("e2ee_workspace_describe"))
+    }
 
     /// Returns relay endpoints configured for this control plane.
     fn iroh_relays(&self) -> Option<&IrohRelaySet>;

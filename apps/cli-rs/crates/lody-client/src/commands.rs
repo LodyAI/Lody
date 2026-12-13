@@ -125,6 +125,7 @@ const ADMITTED_E2EE_ACTIONS: &[&str] = &[
     "create_group",
     "sync_ledger",
     "sync_envelopes",
+    "pair_discover_workspaces",
     "pair_initiate",
     "pair_approve",
     "pair_complete",

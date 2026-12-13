@@ -311,6 +311,7 @@ impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
             "create_group" => Box::pin(self.handle_create_group(workspace_id, &payload)).await?,
             "sync_ledger" => self.handle_sync_ledger(workspace_id, &payload).await?,
             "sync_envelopes" => self.handle_sync_envelopes(workspace_id).await?,
+            "pair_discover_workspaces" => self.handle_pair_discover_workspaces(&payload).await?,
             "pair_initiate" => self.handle_pair_initiate(workspace_id, &payload).await?,
             "pair_approve" => self.handle_pair_approve(workspace_id, &payload).await?,
             "pair_complete" => Box::pin(self.handle_pair_complete(workspace_id, &payload)).await?,
