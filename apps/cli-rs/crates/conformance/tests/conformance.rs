@@ -1664,16 +1664,17 @@ async fn ts_fenced_submitting_handoff_to_rust_actor_runs_only_new_send_chat_acro
 #[tokio::test(flavor = "current_thread")]
 async fn ts_submitted_automation_recovery_to_unknown_waits_for_real_outcome_without_false_settle() {
     use lody_app::{
-        AppCommand, MachineId, SessionId, TurnId, UserId, VerifiedPrincipal, WorkspaceId,
+        AppCommand, AppQuery, AppResponse, MachineId, SessionId, TurnId, UserId, VerifiedPrincipal,
+        WorkspaceId,
     };
     use lody_engine::{LoroEngineHub, RepoEngineClient};
     use lody_ports::{
-        AcpEventSink, AcpLauncherPort, AcpSessionPort, AcpSpawnSpec, ArtifactRegistryPort,
-        AutomationMatchResult, AutomationReceiptPatch, AutomationReceiptState,
-        AutomationRegistrationInput, AutomationStorePort, AutomationWaitCompletion,
-        AutomationWorkspaceScope, DataPlaneRoom, DataPlaneSyncPort, DiffCaptureScope,
-        DiffStorePort, EnginePort, HistoryPort, HistoryTurnRecord, InboxInputPresence,
-        InboxStorePort, InstalledArtifact, LocalProjectId, LocalProjectRecord,
+        AcpEventSink, AcpInboundEvent, AcpLauncherPort, AcpSessionPort, AcpSpawnSpec,
+        ArtifactRegistryPort, AutomationMatchResult, AutomationReceiptPatch,
+        AutomationReceiptState, AutomationRegistrationInput, AutomationStorePort,
+        AutomationWaitCompletion, AutomationWorkspaceScope, DataPlaneRoom, DataPlaneSyncPort,
+        DiffCaptureScope, DiffStorePort, EnginePort, HistoryPort, HistoryTurnRecord,
+        InboxInputPresence, InboxStorePort, InstalledArtifact, LocalProjectId, LocalProjectRecord,
         ManagedArtifactSource, PermissionDecision, PortError, PortResult, ProjectStorePort,
         SequentialIdGenerator, SessionMetaSnapshot, SessionRunStatus, StaticMachineIdentity,
         SteerVerdict, StorageLeaseMode, TurnDiffSummary, TurnTerminalOutcome,
@@ -1687,21 +1688,64 @@ async fn ts_submitted_automation_recovery_to_unknown_waits_for_real_outcome_with
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex};
 
+    use tokio::sync::watch;
+
+    struct WatchSignal {
+        tx: watch::Sender<u64>,
+    }
+    impl Default for WatchSignal {
+        fn default() -> Self {
+            Self {
+                tx: watch::channel(0).0,
+            }
+        }
+    }
+    impl WatchSignal {
+        fn signal(&self) {
+            self.tx.send_modify(|n| *n += 1);
+        }
+        async fn wait_for_len(&self, prompts: &Mutex<Vec<String>>, expected: usize) {
+            let mut rx = self.tx.subscribe();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if prompts.lock().expect("prompts").len() >= expected {
+                        return;
+                    }
+                    if rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("timed out waiting for ACP prompt");
+        }
+    }
     #[derive(Default)]
     struct RecAcp {
         prompts: Mutex<Vec<String>>,
+        notify: WatchSignal,
     }
-    struct RecSession(Arc<RecAcp>);
+    struct RecSession {
+        state: Arc<RecAcp>,
+        sink: Arc<dyn AcpEventSink>,
+    }
     impl AcpSessionPort for RecSession {
         fn acp_session_id(&self) -> &str {
             "acp_ts_submitted_conf"
         }
         fn send_prompt(&self, prompt: &str) -> PortResult<()> {
-            self.0
+            self.state
                 .prompts
                 .lock()
                 .expect("prompts")
                 .push(prompt.to_string());
+            self.state.notify.signal();
+            self.sink.on_acp_event(AcpInboundEvent::MessageChunk {
+                text: format!("ack:{prompt}"),
+            });
+            self.sink.on_acp_event(AcpInboundEvent::PromptFinished {
+                stop_reason: "end_turn".to_string(),
+            });
             Ok(())
         }
         fn steer(&self, _: &str) -> PortResult<SteerVerdict> {
@@ -1725,9 +1769,12 @@ async fn ts_submitted_automation_recovery_to_unknown_waits_for_real_outcome_with
         fn launch_session(
             &self,
             _: &AcpSpawnSpec,
-            _: Arc<dyn AcpEventSink>,
+            sink: Arc<dyn AcpEventSink>,
         ) -> PortResult<Box<dyn AcpSessionPort>> {
-            Ok(Box::new(RecSession(Arc::clone(&self.0))))
+            Ok(Box::new(RecSession {
+                state: Arc::clone(&self.0),
+                sink,
+            }))
         }
     }
     #[derive(Default)]
@@ -1860,12 +1907,14 @@ async fn ts_submitted_automation_recovery_to_unknown_waits_for_real_outcome_with
     let uid = UserId("u_ts_sub_conf".to_string());
     let sid_fail = SessionId("00000000-0000-4000-8000-000000000791".to_string());
     let sid_settle = SessionId("00000000-0000-4000-8000-000000000792".to_string());
+    let sid_no_hist = SessionId("00000000-0000-4000-8000-000000000793".to_string());
     let tid_fail = TurnId("t_ts_sub_fail".to_string());
     let tid_settle = TurnId("t_ts_sub_settle".to_string());
+    let tid_no_hist = TurnId("t_ts_sub_no_hist".to_string());
     let now_ms = 1_760_500_000_000i64;
     let layout = SqliteDataLayout::with_machine_id(tmp.path(), &mid.0);
 
-    // Seed two TS `submitted` batches before opening SqliteStore for Rust recovery.
+    // Seed three TS `submitted` batches before opening SqliteStore for Rust recovery.
     drop(SqliteStore::open(layout.clone()).expect("init ops db"));
     {
         let conn = rusqlite::Connection::open(layout.operations_db()).expect("open ops db");
@@ -1877,6 +1926,7 @@ async fn ts_submitted_automation_recovery_to_unknown_waits_for_real_outcome_with
         for (seq, sid, tid, batch_id) in [
             (1i64, &sid_fail, &tid_fail, "ts-sub-batch-fail"),
             (2i64, &sid_settle, &tid_settle, "ts-sub-batch-settle"),
+            (3i64, &sid_no_hist, &tid_no_hist, "ts-sub-batch-no-hist"),
         ] {
             conn.execute(
                 "INSERT INTO inbox_sessions
@@ -1920,7 +1970,11 @@ async fn ts_submitted_automation_recovery_to_unknown_waits_for_real_outcome_with
 
     // Open SqliteStore: `submitted` batches recover to `unknown` + `finished = 1`.
     let inbox = Arc::new(SqliteStore::open(layout.clone()).expect("recover ops db"));
-    for (sid, tid) in [(&sid_fail, &tid_fail), (&sid_settle, &tid_settle)] {
+    for (sid, tid) in [
+        (&sid_fail, &tid_fail),
+        (&sid_settle, &tid_settle),
+        (&sid_no_hist, &tid_no_hist),
+    ] {
         assert_eq!(
             inbox.input_presence(&ws, sid, tid).expect("presence"),
             Some(InboxInputPresence::Finished)
@@ -1936,6 +1990,7 @@ async fn ts_submitted_automation_recovery_to_unknown_waits_for_real_outcome_with
     for (sid, tid, key) in [
         (&sid_fail, &tid_fail, "k_fail"),
         (&sid_settle, &tid_settle, "k_settle"),
+        (&sid_no_hist, &tid_no_hist, "k_no_hist"),
     ] {
         let wait = auto_store
             .register_wait(
@@ -1986,11 +2041,16 @@ async fn ts_submitted_automation_recovery_to_unknown_waits_for_real_outcome_with
     }
     let rcpt_fail_id = receipt_ids[0].clone();
     let rcpt_settle_id = receipt_ids[1].clone();
+    let rcpt_no_hist_id = receipt_ids[2].clone();
 
     let hub = Arc::new(LoroEngineHub::in_memory(mid.clone()));
     let engine: Arc<dyn EnginePort> = Arc::new(RepoEngineClient::new(Arc::clone(&hub)));
     let history = Arc::new(ConfHistory::default());
-    for (sid, tid) in [(&sid_fail, &tid_fail), (&sid_settle, &tid_settle)] {
+    for (sid, tid, seed_hist) in [
+        (&sid_fail, &tid_fail, true),
+        (&sid_settle, &tid_settle, true),
+        (&sid_no_hist, &tid_no_hist, false),
+    ] {
         engine
             .upsert_session_meta(&SessionMetaSnapshot {
                 workspace_id: ws.clone(),
@@ -2012,28 +2072,30 @@ async fn ts_submitted_automation_recovery_to_unknown_waits_for_real_outcome_with
                 linked_pull_requests: Vec::new(),
             })
             .expect("upsert meta");
-        hub.flock_put_batch(
-            &ws,
-            &DataPlaneRoom::Meta,
-            &[(
-                &["m", &format!("session-{}", sid.0), "processingUserMsgId"],
-                &json!(&tid.0),
-            )],
-        )
-        .expect("set processingUserMsgId");
-        history
-            .upsert_turn_record(
+        if seed_hist {
+            hub.flock_put_batch(
                 &ws,
-                sid,
-                &HistoryTurnRecord {
-                    turn_id: (*tid).clone(),
-                    author_user_id: Some(uid.clone()),
-                    user_prompt: "TS-SUBMITTED".to_string(),
-                    assistant_blocks: Vec::new(),
-                    outcome: None,
-                },
+                &DataPlaneRoom::Meta,
+                &[(
+                    &["m", &format!("session-{}", sid.0), "processingUserMsgId"],
+                    &json!(&tid.0),
+                )],
             )
-            .expect("seed history");
+            .expect("set processingUserMsgId");
+            history
+                .upsert_turn_record(
+                    &ws,
+                    sid,
+                    &HistoryTurnRecord {
+                        turn_id: (*tid).clone(),
+                        author_user_id: Some(uid.clone()),
+                        user_prompt: "TS-SUBMITTED".to_string(),
+                        assistant_blocks: Vec::new(),
+                        outcome: None,
+                    },
+                )
+                .expect("seed history");
+        }
     }
 
     let acp = Arc::new(RecAcp::default());
@@ -2095,6 +2157,43 @@ async fn ts_submitted_automation_recovery_to_unknown_waits_for_real_outcome_with
             AutomationReceiptState::Running
         );
     }
+    let no_hist_1 = auto_store
+        .get_receipt(&scope, &rcpt_no_hist_id)
+        .expect("get no_hist")
+        .expect("no_hist");
+    assert_eq!(no_hist_1.state, AutomationReceiptState::Unknown);
+    assert_eq!(
+        no_hist_1.reason.as_deref(),
+        Some("input_delivery_unconfirmed")
+    );
+
+    // Send an independent `continue` (new turn) on sid_no_hist: old action stays unknown (never Settled or re-sent).
+    let tid_continue = TurnId("t_continue_no_hist".to_string());
+    runtime
+        .execute_async(
+            &caller,
+            AppCommand::SendChat {
+                workspace_id: ws.clone(),
+                session_id: sid_no_hist.clone(),
+                turn_id: tid_continue.clone(),
+                custom_acp: None,
+                mcp_server_ids: Vec::new(),
+                prompt: "CONTINUE-INDEPENDENT-TURN".to_string(),
+            },
+        )
+        .await
+        .expect("send independent continue");
+    acp.notify.wait_for_len(&acp.prompts, 1).await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !inbox
+            .is_input_ended(&ws, &sid_no_hist, &tid_continue)
+            .expect("ended continue")
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("continue settle");
 
     // Clear processingUserMsgId on sid_settle while history outcome is still None -> transitions to Unknown.
     hub.flock_put_batch(
@@ -2139,19 +2238,24 @@ async fn ts_submitted_automation_recovery_to_unknown_waits_for_real_outcome_with
         Some("input_delivery_unconfirmed")
     );
 
-    let batch_states: Vec<String> = {
+    let batch_states: Vec<(String, String)> = {
         let conn = rusqlite::Connection::open(layout.operations_db()).expect("open ops");
         let mut stmt = conn
-            .prepare("SELECT state FROM inbox_batches ORDER BY batch_id")
+            .prepare("SELECT input_id, state FROM inbox_batches ORDER BY input_id")
             .expect("prep");
-        stmt.query_map([], |r| r.get(0))
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
             .expect("query")
             .collect::<Result<Vec<_>, _>>()
             .expect("rows")
     };
     assert_eq!(
         batch_states,
-        vec!["unknown".to_string(), "unknown".to_string()]
+        vec![
+            ("t_continue_no_hist".to_string(), "settled".to_string()),
+            ("t_ts_sub_fail".to_string(), "unknown".to_string()),
+            ("t_ts_sub_no_hist".to_string(), "unknown".to_string()),
+            ("t_ts_sub_settle".to_string(), "unknown".to_string()),
+        ]
     );
     let auto_conn = rusqlite::Connection::open(layout.automation_db_for_workspace(&mid.0, &ws.0))
         .expect("open auto db");
@@ -2163,7 +2267,7 @@ async fn ts_submitted_automation_recovery_to_unknown_waits_for_real_outcome_with
         )
         .expect("count enabled");
     assert_eq!(
-        enabled_before, 2,
+        enabled_before, 3,
         "rules must stay enabled before terminal outcomes"
     );
 
@@ -2229,13 +2333,42 @@ async fn ts_submitted_automation_recovery_to_unknown_waits_for_real_outcome_with
         )
         .expect("count enabled after");
     assert_eq!(
-        enabled_after, 0,
-        "terminal receipts (failed and settled) disable their condition rules"
+        enabled_after, 1,
+        "only failed and settled terminal receipts disable their condition rules; no_hist remains unknown"
     );
-    assert!(
-        acp.prompts.lock().expect("prompts").is_empty(),
-        "reconciliation must never re-dispatch recovered unknown batches to ACP"
+    assert_eq!(
+        acp.prompts.lock().expect("prompts").as_slice(),
+        &["CONTINUE-INDEPENDENT-TURN".to_string()],
+        "only independent continue prompt should reach ACP; recovered unknown batches must never re-dispatch"
     );
+
+    let AppResponse::AutomationResult { payload } = runtime
+        .query_async(
+            &caller,
+            AppQuery::AutomationActivities {
+                workspace_id: ws.clone(),
+                invoking_session_id: None,
+                target_session_id: None,
+                limit: 20,
+                before: None,
+            },
+        )
+        .await
+        .expect("query activities")
+    else {
+        panic!("expected AppResponse::AutomationResult");
+    };
+    let items = payload
+        .get("items")
+        .and_then(Value::as_array)
+        .expect("activities items");
+    let state_by_id: BTreeMap<&str, &str> = items
+        .iter()
+        .filter_map(|item| Some((item.get("id")?.as_str()?, item.get("state")?.as_str()?)))
+        .collect();
+    assert_eq!(state_by_id.get(rcpt_fail_id.as_str()), Some(&"failed"));
+    assert_eq!(state_by_id.get(rcpt_settle_id.as_str()), Some(&"settled"));
+    assert_eq!(state_by_id.get(rcpt_no_hist_id.as_str()), Some(&"unknown"));
 
     runtime.shutdown().await;
 }

@@ -1864,6 +1864,7 @@ async fn interrupted_inbox_finished_turn_never_settles_without_outcome_or_meta_p
     let sid_clear = SessionId("00000000-0000-4000-8000-000000000962".to_string());
     let sid_superseded = SessionId("00000000-0000-4000-8000-000000000963".to_string());
     let sid_normal = SessionId("00000000-0000-4000-8000-000000000964".to_string());
+    let sid_cancel_shadow = SessionId("00000000-0000-4000-8000-000000000965".to_string());
     let now_ms = 1_760_400_000_000i64;
 
     let hub = Arc::new(LoroEngineHub::in_memory(mid.clone()));
@@ -1918,6 +1919,16 @@ async fn interrupted_inbox_finished_turn_never_settles_without_outcome_or_meta_p
             AutomationReceiptState::Running,
             None,
             Some(TurnTerminalOutcome::Finished),
+            false,
+        ),
+        (
+            &sid_cancel_shadow,
+            "turn_fin_cancel_shadow",
+            "w_fin_cancel_shadow",
+            "rcpt_fin_cancel_shadow",
+            AutomationReceiptState::Running,
+            None,
+            None,
             false,
         ),
     ] {
@@ -2003,6 +2014,46 @@ async fn interrupted_inbox_finished_turn_never_settles_without_outcome_or_meta_p
         );
     }
 
+    // Seed exact TS closeDeadAssistantTurn shape on sid_cancel_shadow:
+    // inbox is Finished, history has no terminal outcome yet, meta.lastHandledUserMsgId points
+    // to the turn, AND session doc history entry has status = "canceled" -> cancel must win!
+    hub.flock_put_batch(
+        &ws,
+        &DataPlaneRoom::Meta,
+        &[(
+            &[
+                "m",
+                &format!("session-{}", sid_cancel_shadow.0),
+                "lastHandledUserMsgId",
+            ],
+            &json!("turn_fin_cancel_shadow"),
+        )],
+    )
+    .unwrap();
+    {
+        let doc = loro::LoroDoc::new();
+        let hist = doc.get_list("history");
+        let entry = hist.insert_container(0, loro::LoroMap::new()).unwrap();
+        entry.insert("id", "turn_fin_cancel_shadow").unwrap();
+        entry.insert("role", "user").unwrap();
+        entry.insert("status", "canceled").unwrap();
+        doc.commit();
+        let bytes = doc.export(loro::ExportMode::Snapshot).unwrap();
+        hub.import_room_delta(
+            &ws,
+            &DataPlaneRoom::Doc {
+                doc_id: format!("session-{}", sid_cancel_shadow.0),
+            },
+            lody_ports::DataPlaneDelta::DocUpdate {
+                data_base64: base64::Engine::encode(
+                    &base64::engine::general_purpose::STANDARD,
+                    bytes,
+                ),
+            },
+        )
+        .unwrap();
+    }
+
     let workdir_root = temp.path().join("workdir");
     std::fs::create_dir_all(&workdir_root).unwrap();
     let runtime = DaemonRuntime::with_settling_timeout(
@@ -2085,6 +2136,16 @@ async fn interrupted_inbox_finished_turn_never_settles_without_outcome_or_meta_p
             .state,
         AutomationReceiptState::Settled
     );
+    let cancel_shadow = auto_store
+        .get_receipt(&scope, "rcpt_fin_cancel_shadow")
+        .unwrap()
+        .unwrap();
+    assert_eq!(cancel_shadow.state, AutomationReceiptState::Cancelled);
+    assert_eq!(
+        cancel_shadow.reason.as_deref(),
+        Some("session_input_cancelled")
+    );
+    assert_eq!(cancel_shadow.retry_at, None);
     assert_ne!(
         auto_store.rules_enabled.lock().unwrap().get("w_fin_active"),
         Some(&false)

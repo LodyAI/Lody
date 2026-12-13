@@ -326,11 +326,21 @@ pub(crate) fn probe_session_doc_automation_turn(
     match root.get("history") {
         None | Some(Value::Null) => {}
         Some(Value::Array(entries)) => {
-            if entries.iter().any(|entry| {
-                non_empty_trimmed_value_str(entry.get("id")) == Some(turn_id)
+            for entry in entries {
+                let id_matches = non_empty_trimmed_value_str(entry.get("id")) == Some(turn_id);
+                if id_matches
                     || non_empty_trimmed_value_str(entry.get("userTurnId")) == Some(turn_id)
-            }) {
-                probe.in_doc_history = true;
+                {
+                    probe.in_doc_history = true;
+                }
+                if id_matches
+                    && matches!(
+                        non_empty_trimmed_value_str(entry.get("status")),
+                        Some("canceled" | "cancelled")
+                    )
+                {
+                    probe.canceled_in_doc = true;
+                }
             }
         }
         Some(_) => {

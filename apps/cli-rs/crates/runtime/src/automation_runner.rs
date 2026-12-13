@@ -1738,20 +1738,20 @@ fn reconcile_inbox_finished_turn(
         .ok()
         .flatten();
 
-    if meta
-        .as_ref()
-        .is_some_and(|m| m.last_handled_user_msg_id.as_ref() == Some(existing_tid))
-        || probe.as_ref().is_some_and(|p| p.handled_by_meta)
-    {
-        return (AutomationReceiptState::Settled, None, None);
-    }
-
     if probe.as_ref().is_some_and(|p| p.canceled_in_doc) {
         return (
             AutomationReceiptState::Cancelled,
             Some("session_input_cancelled".to_string()),
             None,
         );
+    }
+
+    if meta
+        .as_ref()
+        .is_some_and(|m| m.last_handled_user_msg_id.as_ref() == Some(existing_tid))
+        || probe.as_ref().is_some_and(|p| p.handled_by_meta)
+    {
+        return (AutomationReceiptState::Settled, None, None);
     }
 
     let actively_processing = meta
