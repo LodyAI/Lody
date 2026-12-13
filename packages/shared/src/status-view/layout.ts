@@ -2,10 +2,10 @@ import { buildPinnedSectionLayout, type PinSection, sortByManualOrder } from '..
 import {
   buildOpenedBySessionTree,
   getPinnedSessionTreeIds,
-  pinnedFirstRootRank,
   type OpenedBySessionTreeNode,
 } from './opened-by-tree';
 import {
+  statusViewIdle,
   statusViewWokenAt,
   statusViewActivityAt,
   statusViewTier,
@@ -82,6 +82,8 @@ export type StatusViewRow = {
   snoozedUntil: number | null;
   /** An expired snooze floating at the top of Focus. */
   woken: boolean;
+  /** Quiet for seven days in Focus or the Pinned area; a display mark only. */
+  idle: boolean;
   canManage: boolean;
   canPrefer: boolean;
 };
@@ -186,9 +188,11 @@ function orderLater(members: StatusViewSession[]): StatusViewSession[] {
   });
 }
 
+/** Settled: newest settle first, then latest activity. */
 function orderSettled(members: StatusViewSession[], nowMs: number): StatusViewSession[] {
   return [...members].sort(
     (a, b) =>
+      (b.settledAt ?? 0) - (a.settledAt ?? 0) ||
       rowActivity(b, nowMs) - rowActivity(a, nowMs) ||
       (a.title ?? '').localeCompare(b.title ?? '') ||
       a.id.localeCompare(b.id)
@@ -213,6 +217,8 @@ function toRows(
       woken:
         tier === 'focus' &&
         statusViewWokenAt(session.snoozedUntil, session.focusRestoredAt, nowMs) !== null,
+      idle:
+        (tier === 'focus' || tier === 'pinned') && statusViewIdle(tierInput(session, nowMs), nowMs),
       canManage: session.canManage,
       canPrefer: session.canPrefer,
     };
@@ -225,18 +231,9 @@ function toRows(
 function treeRows(
   ordered: StatusViewSession[],
   tier: StatusViewRowTier,
-  nowMs: number,
-  rankByActivity: boolean
+  nowMs: number
 ): StatusViewRow[] {
-  const nodes = buildOpenedBySessionTree(ordered, {
-    ...TREE_ACCESSORS,
-    ...(rankByActivity
-      ? {
-          rootRank: (session: StatusViewSession) =>
-            pinnedFirstRootRank(rowActivity(session, nowMs), session.isPinned),
-        }
-      : {}),
-  });
+  const nodes = buildOpenedBySessionTree(ordered, TREE_ACCESSORS);
   return toRows(nodes, tier, nowMs);
 }
 
@@ -253,9 +250,9 @@ export function buildStatusViewTiers(
   for (const session of sessions)
     byTier[statusViewTier(tierInput(session, nowMs), nowMs)].push(session);
   return {
-    focus: treeRows(orderFocus(byTier.focus, nowMs), 'focus', nowMs, false),
-    later: treeRows(orderLater(byTier.later), 'later', nowMs, false),
-    settled: treeRows(orderSettled(byTier.settled, nowMs), 'settled', nowMs, true),
+    focus: treeRows(orderFocus(byTier.focus, nowMs), 'focus', nowMs),
+    later: treeRows(orderLater(byTier.later), 'later', nowMs),
+    settled: treeRows(orderSettled(byTier.settled, nowMs), 'settled', nowMs),
   };
 }
 
@@ -286,7 +283,7 @@ export function buildStatusViewLayout(input: StatusViewLayoutInput): StatusViewL
   const pinned = sectionLayout.map<StatusViewPinnedSection>((entry) => ({
     sectionId: entry.sectionId,
     name: entry.section?.name ?? null,
-    rows: treeRows(entry.items, 'pinned', nowMs, false),
+    rows: treeRows(entry.items, 'pinned', nowMs),
     hiddenCount: hidden.get(entry.sectionId) ?? 0,
   }));
 
