@@ -56,7 +56,11 @@ pub(crate) fn resolve_loro_session_config(
 pub(crate) fn machine_flock_agent_configs(bundle: &Value) -> PortResult<BTreeMap<String, Value>> {
     let mut configs = BTreeMap::new();
     for (key, value) in export_entries(bundle)? {
-        if key.len() != 2 || key[0] != "agentConfig" || !value.is_object() {
+        if key.len() != 2
+            || key[0] != "agentConfig"
+            || !value.is_object()
+            || value.get("needsReview").and_then(Value::as_bool) == Some(true)
+        {
             continue;
         }
         let config_id = key[1].trim();
@@ -102,6 +106,7 @@ pub(crate) fn legacy_meta_agent_configs(bundle: &Value) -> PortResult<BTreeMap<S
         };
         if !config_id.is_empty()
             && let Some(fields) = records.remove(&doc_id)
+            && fields.get("needsReview").and_then(Value::as_bool) != Some(true)
         {
             configs.insert(config_id.to_string(), Value::Object(fields));
         }

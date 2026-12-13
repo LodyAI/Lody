@@ -982,6 +982,16 @@ pub trait DataPlaneSyncPort: Send + Sync {
         Ok(None)
     }
 
+    /// Reads ready private launch configs when the machine's private store is
+    /// active (`Ok(None)` when unmigrated, encrypted, or remote).
+    fn read_private_machine_agent_configs(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _machine_id: &str,
+    ) -> PortResult<Option<Vec<Value>>> {
+        Ok(None)
+    }
+
     fn write_acp_capabilities(
         &self,
         _workspace_id: &WorkspaceId,
