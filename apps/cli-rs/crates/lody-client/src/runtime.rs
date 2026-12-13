@@ -172,6 +172,24 @@ impl LodyClientRuntime {
         self.projections.read().get(workspace_id).cloned()
     }
 
+    pub(crate) fn repo_client(&self) -> &Arc<RepoClient> {
+        &self.repo_client
+    }
+
+    pub(crate) fn workspace_encryption_policy(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> PortResult<EncryptionPolicy> {
+        match self.e2ee_engine.workspace_security_mode(workspace_id) {
+            WorkspaceSecurityMode::Encrypted { .. } => Ok(EncryptionPolicy::Encrypted),
+            WorkspaceSecurityMode::Plaintext => Ok(EncryptionPolicy::Plaintext),
+            WorkspaceSecurityMode::Unknown => Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "workspace security mode is unresolved; verify and pin workspace mode first",
+            )),
+        }
+    }
+
     pub(crate) fn control_backend(&self) -> &Arc<dyn LodyControlBackend> {
         &self.control_backend
     }

@@ -1,13 +1,15 @@
+mod session_queue;
+
 use crate::port::{
     CatalogEvent, ClientCommand, ClientEventKind, ClientReply, ClientStatus, SessionEvent,
 };
 use crate::projection::collect_search_terms;
 use crate::rooms::{
     automation_flock_id, flock_delete, flock_entry_key_strings, flock_key, flock_put,
-    json_from_wire_value, machine_flock_id, preview_comment_doc_id, schedule_doc_id,
-    schedule_registry_flock_id, session_doc_id, session_presence_room, session_roost_id,
-    settings_flock_id, wire_patch_from_ops, wire_path_from_segments, wire_value_from_json,
-    workspace_flock_id,
+    is_path_not_found_client_error, json_from_wire_value, machine_flock_id, preview_comment_doc_id,
+    schedule_doc_id, schedule_registry_flock_id, session_doc, session_doc_id,
+    session_presence_room, session_roost_id, settings_flock_id, wire_patch_from_ops,
+    wire_path_from_segments, wire_value_from_json, workspace_flock_id,
 };
 use crate::runtime::LodyClientRuntime;
 use base64::Engine as _;
@@ -17,17 +19,67 @@ use lody_ports::{
     LocalProjectId, MachineAccessCheck, MachineId, PortError, PortErrorKind, PortResult, SessionId,
     TurnId, UserId, WorkspaceId, WorkspaceSecurityMode,
 };
-use loro_repo_client::loro_repo_types::repo_meta::{
-    mark_doc_deleted, set_doc_meta_field, upsert_doc,
-};
+use loro_repo_client::loro_repo_types::repo_meta::{mark_doc_deleted, set_doc_meta_field};
 use loro_repo_client::loro_repo_types::{
-    FlockScanQuery, RoostBatchWrite, RoostQuery, TextIndexDefinition,
+    FlockScanQuery, RepoError, RoostBatchWrite, RoostQuery, TextIndexDefinition, TxId,
+    WritePrecondition,
 };
-use loro_repo_client::{EphemeralSetOpts, ReadMode, RoostWriteBatchOpts, TextIndexQueryOpts};
+use loro_repo_client::{
+    ClientError, EphemeralSetOpts, ReadMode, RoostWriteBatchOpts, TextIndexQueryOpts,
+};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 const REPLY_SCHEMA_VERSION: u32 = 1;
+const SESSION_DOC_CAS_RETRIES: usize = 8;
+
+fn is_precondition_failed(err: &ClientError) -> bool {
+    matches!(err, ClientError::Rpc(RepoError::PreconditionFailed { .. }))
+}
+
+async fn promote_session_mq_head(
+    doc: &loro_repo_client::DocHandle,
+) -> PortResult<Option<(Value, TxId)>> {
+    let mq_path = wire_path_from_segments(&[json!("mq")])?.0;
+    for attempt in 0..SESSION_DOC_CAS_RETRIES {
+        let mq_snap = match doc.read(mq_path.clone(), ReadMode::PullOnce).await {
+            Ok(snap) => snap,
+            Err(err) if is_path_not_found_client_error(&err) => return Ok(None),
+            Err(err) => return Err(crate::error::map_client_err(err)),
+        };
+        let items =
+            json_from_wire_value(loro_repo_client::loro_repo_types::WireValue(mq_snap.value))?
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+        let Some(head) = items.into_iter().next() else {
+            return Ok(None);
+        };
+        let patch = wire_patch_from_ops(json!([
+            {
+                "op": "arr_splice",
+                "path": ["mq"],
+                "at": 0,
+                "del": 1,
+                "items": []
+            }
+        ]))?;
+        let pre = WritePrecondition::Cas {
+            expected_room_tx_id: mq_snap.room_tx_id,
+        };
+        match doc.apply_patch(patch.0, Some(pre)).await {
+            Ok(ack) => return Ok(Some((head, ack.tx_id))),
+            Err(err) if is_precondition_failed(&err) && attempt + 1 < SESSION_DOC_CAS_RETRIES => {
+                continue;
+            }
+            Err(err) => return Err(crate::error::map_client_err(err)),
+        }
+    }
+    Err(PortError::new(
+        PortErrorKind::Conflict,
+        "session promote conflicted after bounded CAS retries",
+    ))
+}
 
 fn json_reply(data: Value) -> PortResult<ClientReply> {
     Ok(ClientReply::Json {
@@ -485,43 +537,7 @@ async fn execute_session(
         }
         "create" => {
             let sid = require_session_id(session_id, &payload)?;
-            let doc_id = session_doc_id(&sid);
-            let mut fields: Vec<(String, _)> = Vec::new();
-            if let Some(obj) = payload.as_object() {
-                for (k, v) in obj {
-                    if k != "sessionId" {
-                        fields.push((k.clone(), wire_value_from_json(v)?));
-                    }
-                }
-            }
-            let init_patch = wire_patch_from_ops(json!([
-                { "op": "set", "path": ["meta"], "value": { "sessionId": sid.0, "queuePaused": false } },
-                { "op": "set", "path": ["mq"], "value": [] },
-                { "op": "set", "path": ["control"], "value": {} }
-            ]))?;
-            let doc_ack = ns
-                .doc(&doc_id, None)
-                .apply_patch(init_patch.0, None)
-                .await
-                .map_err(crate::error::map_client_err)?;
-            let ops = upsert_doc(doc_id, fields, std::iter::empty::<String>());
-            let meta_ack = ns
-                .meta()
-                .batch(ops, None)
-                .await
-                .map_err(crate::error::map_client_err)?;
-            runtime.ensure_session_observers(&workspace_id, &sid, &ns);
-            drop(runtime.event_bus().emit(ClientEventKind::Catalog(
-                CatalogEvent::SessionListUpdated {
-                    workspace_id: workspace_id.clone(),
-                },
-            )));
-            json_reply(json!({
-                "workspaceId": workspace_id.0,
-                "sessionId": sid.0,
-                "docTxId": doc_ack.tx_id.0,
-                "metaTxId": meta_ack.tx_id.0,
-            }))
+            session_queue::create_session(runtime, &workspace_id, &ns, &sid, &payload).await
         }
         "get" | "read_meta" => {
             let sid = require_session_id(session_id, &payload)?;
@@ -531,9 +547,9 @@ async fn execute_session(
                 .read(ReadMode::PullOnce)
                 .await
                 .map_err(crate::error::map_client_err)?;
-            let doc_snap = ns
-                .doc(&doc_id, None)
-                .read(wire_path_from_segments(&[])?.0, ReadMode::PullOnce)
+            let root_path = wire_path_from_segments(&[])?.0;
+            let doc_snap = session_doc(&ns, &sid)
+                .read(root_path, ReadMode::PullOnce)
                 .await
                 .map_err(crate::error::map_client_err)?;
             let meta_fields: BTreeMap<String, Value> = meta_snap
@@ -575,127 +591,31 @@ async fn execute_session(
         }
         "send_message" | "enqueue_message" | "queue" => {
             let sid = require_session_id(session_id, &payload)?;
-            let tid = turn_id
-                .or_else(|| optional_str(&payload, "turnId").map(|s| TurnId(s.to_string())))
-                .ok_or_else(|| {
-                    PortError::new(
-                        PortErrorKind::InvalidInput,
-                        "turn_id or payload.turnId is required",
-                    )
-                })?;
-            let prompt = require_str(&payload, "prompt")?;
-            let doc_id = session_doc_id(&sid);
-            let doc = ns.doc(&doc_id, None);
-            let mq_snap = doc
-                .read(
-                    wire_path_from_segments(&[json!("mq")])?.0,
-                    ReadMode::PullOnce,
-                )
-                .await
-                .map_err(crate::error::map_client_err)?;
-            let mq_len =
-                json_from_wire_value(loro_repo_client::loro_repo_types::WireValue(mq_snap.value))?
-                    .as_array()
-                    .map_or(0, Vec::len);
-            let mut item = json!({
-                "turnId": tid.0,
-                "prompt": prompt,
-                "status": "queued",
-                "createdAtMs": runtime.clock().now_epoch_ms().as_u64(),
-            });
-            if let Some(uid) = optional_str(&payload, "userId") {
-                item["authorUserId"] = Value::String(uid.to_string());
-            }
-            if let Some(blocks) = payload.get("inputBlocks") {
-                item["inputBlocks"] = blocks.clone();
-            }
-            let patch = wire_patch_from_ops(json!([
-                {
-                    "op": "arr_splice",
-                    "path": ["mq"],
-                    "at": mq_len,
-                    "del": 0,
-                    "items": [item]
-                }
-            ]))?;
-            let ack = doc
-                .apply_patch(patch.0, None)
-                .await
-                .map_err(crate::error::map_client_err)?;
-            let now_ms = runtime.clock().now_epoch_ms().as_u64();
-            let _ack = ns
-                .meta()
-                .batch(
-                    vec![
-                        set_doc_meta_field(
-                            &doc_id,
-                            "latestUserMsgId",
-                            wire_value_from_json(&Value::String(tid.0.clone()))?,
-                        ),
-                        set_doc_meta_field(
-                            &doc_id,
-                            "messageQueueUpdatedAt",
-                            wire_value_from_json(&json!(now_ms))?,
-                        ),
-                    ],
-                    None,
-                )
-                .await
-                .map_err(crate::error::map_client_err)?;
-            drop(runtime.event_bus().emit(ClientEventKind::Session(
-                SessionEvent::ActivityChanged {
-                    workspace_id: workspace_id.clone(),
-                    session_id: sid.clone(),
-                    state: "queued".to_string(),
-                },
-            )));
-            json_reply(json!({
-                "workspaceId": workspace_id.0,
-                "sessionId": sid.0,
-                "turnId": tid.0,
-                "txId": ack.tx_id.0,
-            }))
+            session_queue::send_session_message(
+                runtime,
+                &workspace_id,
+                &ns,
+                &sid,
+                turn_id,
+                &payload,
+            )
+            .await
         }
         "promote_queued_message" => {
             let sid = require_session_id(session_id, &payload)?;
-            let doc = ns.doc(session_doc_id(&sid), None);
-            let mq_snap = doc
-                .read(
-                    wire_path_from_segments(&[json!("mq")])?.0,
-                    ReadMode::PullOnce,
-                )
-                .await
-                .map_err(crate::error::map_client_err)?;
-            let items =
-                json_from_wire_value(loro_repo_client::loro_repo_types::WireValue(mq_snap.value))?
-                    .as_array()
-                    .cloned()
-                    .unwrap_or_default();
-            let Some(head) = items.into_iter().next() else {
+            let doc = session_doc(&ns, &sid);
+            let Some((head, doc_tx_id)) = promote_session_mq_head(&doc).await? else {
                 return json_reply(json!({
                     "workspaceId": workspace_id.0,
                     "sessionId": sid.0,
                     "promoted": null,
                 }));
             };
-            let patch = wire_patch_from_ops(json!([
-                {
-                    "op": "arr_splice",
-                    "path": ["mq"],
-                    "at": 0,
-                    "del": 1,
-                    "items": []
-                }
-            ]))?;
-            let ack = doc
-                .apply_patch(patch.0, None)
-                .await
-                .map_err(crate::error::map_client_err)?;
             json_reply(json!({
                 "workspaceId": workspace_id.0,
                 "sessionId": sid.0,
                 "promoted": head,
-                "txId": ack.tx_id.0,
+                "txId": doc_tx_id.0,
             }))
         }
         "set_queue_paused" | "pause_queue" | "resume_queue" => {
@@ -720,8 +640,7 @@ async fn execute_session(
                     "value": paused
                 }
             ]))?;
-            let ack = ns
-                .doc(session_doc_id(&sid), None)
+            let ack = session_doc(&ns, &sid)
                 .apply_patch(patch.0, None)
                 .await
                 .map_err(crate::error::map_client_err)?;
@@ -750,8 +669,7 @@ async fn execute_session(
                     "value": steer_val
                 }
             ]))?;
-            let ack = ns
-                .doc(session_doc_id(&sid), None)
+            let ack = session_doc(&ns, &sid)
                 .apply_patch(patch.0, None)
                 .await
                 .map_err(crate::error::map_client_err)?;
@@ -770,7 +688,6 @@ async fn execute_session(
         }
         "cancel" | "stop" => {
             let sid = require_session_id(session_id, &payload)?;
-            let doc_id = session_doc_id(&sid);
             let request_id = optional_str(&payload, "requestId").unwrap_or("cancel-req");
             let pause_inbox = payload
                 .get("pauseInbox")
@@ -788,8 +705,7 @@ async fn execute_session(
                 ops.push(json!({ "op": "set", "path": ["control", "cancelTurnId"], "value": tid }));
             }
             let patch = wire_patch_from_ops(Value::Array(ops))?;
-            let ack = ns
-                .doc(&doc_id, None)
+            let ack = session_doc(&ns, &sid)
                 .apply_patch(patch.0, None)
                 .await
                 .map_err(crate::error::map_client_err)?;
@@ -821,8 +737,7 @@ async fn execute_session(
                     }
                 }
             ]))?;
-            let ack = ns
-                .doc(session_doc_id(&sid), None)
+            let ack = session_doc(&ns, &sid)
                 .apply_patch(patch.0, None)
                 .await
                 .map_err(crate::error::map_client_err)?;

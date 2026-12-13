@@ -5,7 +5,7 @@ use lody_ports::{
     PortError, PortErrorKind, PortResult, SessionDocAutomationTurnProbe, SessionDocReadSnapshot,
     TurnTerminalOutcome, WorkspaceId,
 };
-use loro::{LoroDoc, LoroValue};
+use loro::{Container, LoroDoc, LoroMovableList, LoroValue, ValueOrContainer};
 use loro_repo_engine::{ClientRequest, RepoError, RoomKey, RpcResult};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -111,6 +111,36 @@ pub(crate) fn read_session_meta_fields_map(
     Ok(Some(fields))
 }
 
+enum MqReadState {
+    Missing,
+    MovableList(LoroMovableList),
+    Malformed,
+}
+
+fn inspect_mq_container(doc: &LoroDoc) -> MqReadState {
+    match doc.get_by_str_path("mq") {
+        None => MqReadState::Missing,
+        Some(ValueOrContainer::Container(Container::MovableList(mq))) => {
+            MqReadState::MovableList(mq)
+        }
+        Some(_) => MqReadState::Malformed,
+    }
+}
+
+fn count_active_mq_items(mq: &LoroMovableList) -> usize {
+    match loro_value_to_json(&mq.get_deep_value()) {
+        Value::Array(arr) => arr
+            .iter()
+            .filter(|item| {
+                item.is_object()
+                    && item.get("isEditing").and_then(Value::as_bool) != Some(true)
+                    && item.get("paused").and_then(Value::as_bool) != Some(true)
+            })
+            .count(),
+        _ => 0,
+    }
+}
+
 /// Reads a session Loro document's `history` entries and active `mq` queue count without
 /// creating a missing doc room.
 pub(crate) fn read_session_doc_snapshot_fields(
@@ -145,24 +175,17 @@ pub(crate) fn read_session_doc_snapshot_fields(
     let doc = LoroDoc::new();
     doc.import(&bytes)
         .map_err(|err| PortError::from_source(PortErrorKind::Internal, err.to_string(), err))?;
-    let root = loro_value_to_json(&doc.get_deep_value());
-    let history = root
-        .get("history")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let queued_count = root
-        .get("mq")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter(|item| {
-                    item.get("isEditing").and_then(Value::as_bool) != Some(true)
-                        && item.get("paused").and_then(Value::as_bool) != Some(true)
-                })
-                .count()
+    let history = doc
+        .get_by_str_path("history")
+        .and_then(|value| match loro_value_to_json(&value.get_deep_value()) {
+            Value::Array(arr) => Some(arr),
+            _ => None,
         })
-        .unwrap_or(0);
+        .unwrap_or_default();
+    let queued_count = match inspect_mq_container(&doc) {
+        MqReadState::MovableList(mq) => count_active_mq_items(&mq),
+        MqReadState::Missing | MqReadState::Malformed => 0,
+    };
     Ok(Some(SessionDocReadSnapshot {
         history,
         queued_count,
@@ -302,37 +325,52 @@ pub(crate) fn probe_session_doc_automation_turn(
     let doc = LoroDoc::new();
     doc.import(&bytes)
         .map_err(|err| PortError::from_source(PortErrorKind::Internal, err.to_string(), err))?;
-    let root = loro_value_to_json(&doc.get_deep_value());
     probe.doc_present = true;
 
-    let doc_meta = root.get("meta").and_then(Value::as_object);
-    probe_meta_maps(&[doc_meta], workspace_id, receipt_id, turn_id, &mut probe);
+    let doc_meta = doc
+        .get_by_str_path("meta")
+        .map(|value| loro_value_to_json(&value.get_deep_value()));
+    probe_meta_maps(
+        &[doc_meta.as_ref().and_then(Value::as_object)],
+        workspace_id,
+        receipt_id,
+        turn_id,
+        &mut probe,
+    );
 
     let fallback_op_id = format!("queue:{turn_id}");
-    match root.get("mq") {
-        None | Some(Value::Null) => {}
-        Some(Value::Array(items)) => {
-            for item in items {
-                let Some(obj) = item.as_object() else {
-                    probe.mq_unreadable = true;
-                    continue;
-                };
-                if non_empty_trimmed_value_str(obj.get("operationId"))
-                    .is_some_and(|op| op == receipt_id || op == fallback_op_id)
-                    || non_empty_trimmed_value_str(obj.get("userTurnId")) == Some(turn_id)
-                    || non_empty_trimmed_value_str(obj.get("turnId")) == Some(turn_id)
-                    || non_empty_trimmed_value_str(obj.get("turn_id")) == Some(turn_id)
-                {
-                    probe.in_message_queue = true;
-                }
-            }
-        }
-        Some(_) => {
+    match inspect_mq_container(&doc) {
+        MqReadState::Missing => {}
+        MqReadState::Malformed => {
             probe.mq_unreadable = true;
         }
+        MqReadState::MovableList(mq) => match loro_value_to_json(&mq.get_deep_value()) {
+            Value::Array(items) => {
+                for item in items {
+                    let Some(obj) = item.as_object() else {
+                        probe.mq_unreadable = true;
+                        continue;
+                    };
+                    if non_empty_trimmed_value_str(obj.get("operationId"))
+                        .is_some_and(|op| op == receipt_id || op == fallback_op_id)
+                        || non_empty_trimmed_value_str(obj.get("userTurnId")) == Some(turn_id)
+                        || non_empty_trimmed_value_str(obj.get("turnId")) == Some(turn_id)
+                        || non_empty_trimmed_value_str(obj.get("turn_id")) == Some(turn_id)
+                    {
+                        probe.in_message_queue = true;
+                    }
+                }
+            }
+            _ => {
+                probe.mq_unreadable = true;
+            }
+        },
     }
 
-    match root.get("history") {
+    let history_val = doc
+        .get_by_str_path("history")
+        .map(|value| loro_value_to_json(&value.get_deep_value()));
+    match history_val.as_ref() {
         None | Some(Value::Null) => {}
         Some(Value::Array(entries)) => {
             // Canonical user turn status in TS is the last entry matching `turn_id` (`copies.at(-1)`).
@@ -363,8 +401,10 @@ pub(crate) fn probe_session_doc_automation_turn(
         }
     }
 
-    if root
-        .get("cancelRequest")
+    if doc
+        .get_by_str_path("cancelRequest")
+        .map(|value| loro_value_to_json(&value.get_deep_value()))
+        .as_ref()
         .and_then(|v| non_empty_trimmed_value_str(v.get("turnId")))
         == Some(turn_id)
     {
@@ -465,7 +505,7 @@ mod tests {
             .push(LoroValue::Map(u_entry.into()))
             .expect("push history entry");
 
-        let mq_list = doc.get_list("mq");
+        let mq_list = doc.get_movable_list("mq");
         mq_list
             .push(LoroValue::Map(
                 [("id".to_string(), LoroValue::String("q_active".into()))]
@@ -606,5 +646,182 @@ mod tests {
             handled.doc_turn_outcome,
             Some(TurnTerminalOutcome::Finished)
         );
+    }
+
+    #[test]
+    fn mq_readers_require_movable_list_without_materializing_missing_root() {
+        let hub = LoroEngineHub::in_memory(MachineId("m-mq-readers".to_string()));
+        let ws = WorkspaceId("ws-mq-readers".to_string());
+
+        let import_doc = |sid: &str, doc: &LoroDoc| {
+            let session_room_key = format!("session-{sid}");
+            hub.flock_put_batch(
+                &ws,
+                &DataPlaneRoom::Meta,
+                &[(&["e", &session_room_key], &json!(true))],
+            )
+            .expect("mark session alive");
+            let bytes = doc.export(ExportMode::Snapshot).expect("export doc");
+            hub.import_room_delta(
+                &ws,
+                &DataPlaneRoom::Doc {
+                    doc_id: format!("session-{sid}"),
+                },
+                DataPlaneDelta::DocUpdate {
+                    data_base64: STANDARD.encode(bytes),
+                },
+            )
+            .expect("import doc");
+        };
+
+        let sid_missing = "sess-mq-missing";
+        let missing_doc = LoroDoc::new();
+        missing_doc
+            .get_list("history")
+            .push(LoroValue::Map(
+                [
+                    ("id".to_string(), LoroValue::String("u_hist".into())),
+                    ("role".to_string(), LoroValue::String("user".into())),
+                    ("status".to_string(), LoroValue::String("handled".into())),
+                ]
+                .into_iter()
+                .collect::<std::collections::HashMap<_, _>>()
+                .into(),
+            ))
+            .expect("push history");
+        missing_doc
+            .get_map("cancelRequest")
+            .insert("turnId", "u_cancel")
+            .expect("insert cancel turnId");
+        import_doc(sid_missing, &missing_doc);
+        let before_vv = hub
+            .doc_version(&ws, &RoomKey::doc(format!("session-{sid_missing}")))
+            .expect("doc version before read");
+
+        let snap_missing = read_session_doc_snapshot_fields(&hub, &ws, sid_missing)
+            .expect("read snapshot")
+            .expect("doc exists");
+        assert_eq!(snap_missing.history.len(), 1);
+        assert_eq!(snap_missing.queued_count, 0);
+
+        let probe_missing =
+            probe_session_doc_automation_turn(&hub, &ws, sid_missing, "r-miss", "u_cancel")
+                .expect("probe missing mq")
+                .expect("probe exists");
+        assert!(!probe_missing.in_message_queue);
+        assert!(!probe_missing.mq_unreadable);
+        assert!(probe_missing.canceled_in_doc);
+
+        let ctrl_missing = crate::session_loro::read_loro_session_control(&hub, &ws, sid_missing)
+            .expect("read control missing mq");
+        assert!(!ctrl_missing.has_queued_drafts);
+        assert_eq!(ctrl_missing.queued_count, 0);
+        assert_eq!(ctrl_missing.cancel_turn_id.as_deref(), Some("u_cancel"));
+        assert_eq!(
+            hub.doc_version(&ws, &RoomKey::doc(format!("session-{sid_missing}")))
+                .expect("doc version after read"),
+            before_vv
+        );
+
+        let sid_movable = "sess-mq-movable";
+        let movable_doc = LoroDoc::new();
+        movable_doc
+            .get_list("history")
+            .push(LoroValue::Map(
+                [("id".to_string(), LoroValue::String("u_h2".into()))]
+                    .into_iter()
+                    .collect::<std::collections::HashMap<_, _>>()
+                    .into(),
+            ))
+            .expect("push history");
+        movable_doc
+            .get_map("cancelRequest")
+            .insert("turnId", "u_cancel_2")
+            .expect("insert cancel turnId");
+        let mq = movable_doc.get_movable_list("mq");
+        mq.push(LoroValue::Map(
+            [
+                ("operationId".to_string(), LoroValue::String("r-mq".into())),
+                (
+                    "userTurnId".to_string(),
+                    LoroValue::String("u_queued".into()),
+                ),
+            ]
+            .into_iter()
+            .collect::<std::collections::HashMap<_, _>>()
+            .into(),
+        ))
+        .expect("push queued item");
+        mq.push(LoroValue::Map(
+            [
+                (
+                    "userTurnId".to_string(),
+                    LoroValue::String("u_paused".into()),
+                ),
+                ("paused".to_string(), LoroValue::Bool(true)),
+            ]
+            .into_iter()
+            .collect::<std::collections::HashMap<_, _>>()
+            .into(),
+        ))
+        .expect("push paused item");
+        mq.push(LoroValue::String("malformed-scalar".into()))
+            .expect("push malformed item");
+        import_doc(sid_movable, &movable_doc);
+
+        let snap_movable = read_session_doc_snapshot_fields(&hub, &ws, sid_movable)
+            .expect("read movable snapshot")
+            .expect("doc exists");
+        assert_eq!(snap_movable.history.len(), 1);
+        assert_eq!(snap_movable.queued_count, 1);
+
+        let probe_movable =
+            probe_session_doc_automation_turn(&hub, &ws, sid_movable, "r-mq", "u_queued")
+                .expect("probe movable mq")
+                .expect("probe exists");
+        assert!(probe_movable.in_message_queue);
+        assert!(probe_movable.mq_unreadable);
+
+        let ctrl_movable = crate::session_loro::read_loro_session_control(&hub, &ws, sid_movable)
+            .expect("read movable control");
+        assert!(ctrl_movable.has_queued_drafts);
+        assert_eq!(ctrl_movable.queued_count, 1);
+        assert_eq!(ctrl_movable.cancel_turn_id.as_deref(), Some("u_cancel_2"));
+
+        let sid_malformed = "sess-mq-map";
+        let malformed_doc = LoroDoc::new();
+        malformed_doc
+            .get_list("history")
+            .push(LoroValue::Map(
+                [("id".to_string(), LoroValue::String("u_h3".into()))]
+                    .into_iter()
+                    .collect::<std::collections::HashMap<_, _>>()
+                    .into(),
+            ))
+            .expect("push history");
+        malformed_doc
+            .get_map("mq")
+            .insert("unexpected", "object")
+            .expect("insert malformed mq map");
+        import_doc(sid_malformed, &malformed_doc);
+
+        let snap_malformed = read_session_doc_snapshot_fields(&hub, &ws, sid_malformed)
+            .expect("read malformed snapshot")
+            .expect("doc exists");
+        assert_eq!(snap_malformed.history.len(), 1);
+        assert_eq!(snap_malformed.queued_count, 0);
+
+        let probe_malformed =
+            probe_session_doc_automation_turn(&hub, &ws, sid_malformed, "r-map", "u_map")
+                .expect("probe malformed mq")
+                .expect("probe exists");
+        assert!(!probe_malformed.in_message_queue);
+        assert!(probe_malformed.mq_unreadable);
+
+        let ctrl_malformed =
+            crate::session_loro::read_loro_session_control(&hub, &ws, sid_malformed)
+                .expect("read malformed control");
+        assert!(!ctrl_malformed.has_queued_drafts);
+        assert_eq!(ctrl_malformed.queued_count, 0);
     }
 }

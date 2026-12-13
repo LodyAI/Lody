@@ -657,26 +657,27 @@ pub(crate) fn read_loro_session_control(
         .and_then(Value::as_str)
         .map(ToOwned::to_owned);
     let cancel_pause_inbox = cancel.get("pauseInbox").and_then(Value::as_bool);
-    let queue = doc
-        .get_by_str_path("mq")
-        .map(|value| loro_to_json(&value.get_deep_value()))
-        .unwrap_or_default();
+    let queue = match doc.get_by_str_path("mq") {
+        Some(ValueOrContainer::Container(loro::Container::MovableList(mq))) => {
+            match loro_to_json(&mq.get_deep_value()) {
+                Value::Array(rows) => rows.into_iter().filter(Value::is_object).collect(),
+                _ => Vec::new(),
+            }
+        }
+        _ => Vec::new(),
+    };
     let queued_count = queue
-        .as_array()
-        .map(|arr| {
-            arr.iter()
-                .filter(|item| {
-                    item.get("isEditing").and_then(Value::as_bool) != Some(true)
-                        && item.get("paused").and_then(Value::as_bool) != Some(true)
-                })
-                .count()
+        .iter()
+        .filter(|item| {
+            item.get("isEditing").and_then(Value::as_bool) != Some(true)
+                && item.get("paused").and_then(Value::as_bool) != Some(true)
         })
-        .unwrap_or(0);
+        .count();
     Ok(LoroSessionControlSnapshot {
         cancel_request_id,
         cancel_turn_id,
         cancel_pause_inbox,
-        has_queued_drafts: queue.as_array().is_some_and(|rows| !rows.is_empty()),
+        has_queued_drafts: !queue.is_empty(),
         queued_count,
     })
 }

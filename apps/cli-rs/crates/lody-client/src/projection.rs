@@ -1,7 +1,7 @@
 use crate::event_bus::ClientEventBus;
 use crate::port::{CatalogEvent, ClientEventKind, SessionEvent};
 use crate::rooms::{
-    flock_entry_key_strings, json_from_wire_value, parse_session_id_from_doc_id, session_doc_id,
+    flock_entry_key_strings, json_from_wire_value, parse_session_id_from_doc_id, session_doc,
     session_roost_id, workspace_flock_id,
 };
 use lody_ports::{SessionId, WorkspaceId};
@@ -464,7 +464,7 @@ pub(crate) fn spawn_session_observers(
     ns: &Namespace,
     event_bus: Arc<ClientEventBus>,
 ) -> (JoinHandle<()>, JoinHandle<()>) {
-    let mut doc_obs = ns.doc(session_doc_id(&session_id), None).observe_paths();
+    let mut doc_obs = session_doc(ns, &session_id).observe_paths();
     let doc_ws = workspace_id.clone();
     let doc_sid = session_id.clone();
     let doc_bus = Arc::clone(&event_bus);
