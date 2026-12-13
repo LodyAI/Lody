@@ -399,7 +399,9 @@ fn lody_catalog_offline_and_empty_filters_never_return_mismatched_or_fallback_ro
     let m0 = &online["items"][0];
     assert_eq!(m0["id"], local_mid);
     assert_eq!(m0["onlineStatus"], "online");
+    assert_eq!(m0["canUse"], true);
     assert_eq!(m0["availability"]["state"], "available");
+    assert!(m0.get("online").is_none());
     assert!(m0.get("protocolCapabilities").is_none());
     assert!(m0.get("ownerUserId").is_none());
     assert!(m0.get("sessions").is_none());

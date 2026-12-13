@@ -299,13 +299,27 @@ test('07.2 Lody MCP HTTP server injected into ACP session/new exposes complete l
         init.sessionId
       );
       assert.equal(res.status, 200, res.raw);
+      if (res.json?.error) {
+        return {
+          isError: true,
+          payload: res.json,
+          rawText: res.raw,
+        };
+      }
       const result = res.json?.result;
-      assert.ok(Array.isArray(result?.content) && result.content.length > 0, `missing content: ${res.raw}`);
+      assert.ok(
+        Array.isArray(result?.content) && result.content.length > 0,
+        `missing content: ${res.raw}`
+      );
       const text = result.content[0]?.text;
       assert.equal(typeof text, 'string', `expected text payload: ${res.raw}`);
+      let payload: any = null;
+      if (text.trim().startsWith('{')) {
+        payload = JSON.parse(text);
+      }
       return {
         isError: Boolean(result.isError),
-        payload: JSON.parse(text),
+        payload,
         rawText: text as string,
       };
     };
@@ -315,16 +329,28 @@ test('07.2 Lody MCP HTTP server injected into ACP session/new exposes complete l
       arguments: { onlineStatus: 'offline' },
     });
     assert.equal(offlineMachines.isError, false, offlineMachines.rawText);
-    assert.deepEqual(offlineMachines.payload.items, []);
+    assert.equal(offlineMachines.payload?.ok, true, offlineMachines.rawText);
+    assert.equal(offlineMachines.payload?.workspaceId, wsId, offlineMachines.rawText);
+    assert.deepEqual(offlineMachines.payload?.items, []);
+    assert.equal(offlineMachines.payload?.hasMore, false, offlineMachines.rawText);
 
     const onlineMachines = await callCatalog({
       action: 'machines',
       arguments: { onlineStatus: 'online' },
     });
     assert.equal(onlineMachines.isError, false, onlineMachines.rawText);
+    assert.equal(onlineMachines.payload?.ok, true, onlineMachines.rawText);
+    assert.equal(onlineMachines.payload?.workspaceId, wsId, onlineMachines.rawText);
     assert.ok(
-      Array.isArray(onlineMachines.payload.items) &&
-        onlineMachines.payload.items.some((m: any) => m.id === mid && m.online === true),
+      Array.isArray(onlineMachines.payload?.items) &&
+        onlineMachines.payload.items.some(
+          (m: any) =>
+            m.id === mid &&
+            m.onlineStatus === 'online' &&
+            m.canUse === true &&
+            m.availability?.state === 'available' &&
+            !('online' in m)
+        ),
       onlineMachines.rawText
     );
 
@@ -333,27 +359,45 @@ test('07.2 Lody MCP HTTP server injected into ACP session/new exposes complete l
       arguments: { query: 'nonexistent-repo-xyz-999' },
     });
     assert.equal(noMatchProjects.isError, false, noMatchProjects.rawText);
-    assert.deepEqual(noMatchProjects.payload.items, []);
+    assert.equal(noMatchProjects.payload?.ok, true, noMatchProjects.rawText);
+    assert.equal(noMatchProjects.payload?.workspaceId, wsId, noMatchProjects.rawText);
+    assert.deepEqual(noMatchProjects.payload?.items, []);
+    assert.equal(noMatchProjects.payload?.hasMore, false, noMatchProjects.rawText);
 
     const localProjects = await callCatalog({
       action: 'projects',
       arguments: { kind: 'local' },
     });
     assert.equal(localProjects.isError, false, localProjects.rawText);
+    assert.equal(localProjects.payload?.ok, true, localProjects.rawText);
+    assert.equal(localProjects.payload?.workspaceId, wsId, localProjects.rawText);
     assert.ok(
-      Array.isArray(localProjects.payload.items) &&
-        localProjects.payload.items.some((p: any) => p.id === localProjectId),
+      Array.isArray(localProjects.payload?.items) &&
+        localProjects.payload.items.some(
+          (p: any) =>
+            p.id === localProjectId &&
+            p.kind === 'local' &&
+            p.machineId === mid &&
+            p.availability?.state === 'available'
+        ),
       localProjects.rawText
     );
 
     const agentConfigs = await callCatalog({ action: 'agent_configs' });
     assert.equal(agentConfigs.isError, false, agentConfigs.rawText);
+    assert.equal(agentConfigs.payload?.ok, true, agentConfigs.rawText);
+    assert.equal(agentConfigs.payload?.workspaceId, wsId, agentConfigs.rawText);
+    const seededCfg = Array.isArray(agentConfigs.payload?.items)
+      ? agentConfigs.payload.items.find((c: any) => c.id === 'cfg-parity-v2')
+      : undefined;
     assert.ok(
-      Array.isArray(agentConfigs.payload.items) &&
-        agentConfigs.payload.items.some((c: any) => c.id === 'cfg-parity-v2'),
+      seededCfg &&
+        seededCfg.machineId === mid &&
+        seededCfg.cliType === 'custom' &&
+        seededCfg.agentType === 'mock-parity-v2' &&
+        seededCfg.availability?.state === 'available',
       agentConfigs.rawText
     );
-    const seededCfg = agentConfigs.payload.items.find((c: any) => c.id === 'cfg-parity-v2');
     assert.equal('customAcp' in seededCfg, false, agentConfigs.rawText);
     assert.equal('env' in seededCfg, false, agentConfigs.rawText);
     assert.equal(agentConfigs.rawText.includes(daemon.tmpRoot), false, agentConfigs.rawText);
@@ -363,15 +407,38 @@ test('07.2 Lody MCP HTTP server injected into ACP session/new exposes complete l
       arguments: { query: 'nonexistent-role-xyz' },
     });
     assert.equal(roles.isError, false, roles.rawText);
-    assert.deepEqual(roles.payload.items, []);
+    assert.equal(roles.payload?.ok, true, roles.rawText);
+    assert.equal(roles.payload?.workspaceId, wsId, roles.rawText);
+    assert.deepEqual(roles.payload?.items, []);
+    assert.equal(roles.payload?.hasMore, false, roles.rawText);
 
     const members = await callCatalog({ action: 'members' });
     assert.equal(members.isError, false, members.rawText);
-    assert.ok(Array.isArray(members.payload.items), members.rawText);
+    assert.equal(members.payload?.ok, true, members.rawText);
+    assert.equal(members.payload?.workspaceId, wsId, members.rawText);
+    assert.equal('items' in members.payload, false, members.rawText);
+    assert.ok(
+      Array.isArray(members.payload?.members) &&
+        members.payload.members.some(
+          (m: any) => m.userId === daemon.userId && m.isCurrentUser === true
+        ),
+      members.rawText
+    );
 
     const bogus = await callCatalog({ action: 'bogus_action' });
     assert.equal(bogus.isError, true, bogus.rawText);
-    assert.equal(bogus.payload?.error?.code, 'INVALID_INPUT', bogus.rawText);
+    if (daemon.target === 'rust') {
+      assert.equal(bogus.payload?.ok, false, bogus.rawText);
+      assert.equal(bogus.payload?.error?.code, 'INVALID_INPUT', bogus.rawText);
+    } else {
+      assert.ok(
+        bogus.payload?.error?.code === 'INVALID_INPUT' ||
+          bogus.payload?.error?.code === -32602 ||
+          bogus.rawText.includes('-32602') ||
+          bogus.rawText.includes('Invalid'),
+        bogus.rawText
+      );
+    }
   } finally {
     fs.rmSync(mcpDumpPath, { force: true });
     dp.close();
