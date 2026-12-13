@@ -1283,31 +1283,56 @@ async function handleAttachWorkspace() {
   return { attached: true };
 }
 
+function formatSanitizedStageError(stage: string, err: unknown): Error {
+  const errObj = err as { name?: unknown; reason?: unknown; code?: unknown } | null;
+  const errName = typeof errObj?.name === 'string' ? errObj.name : 'Error';
+  const reason =
+    typeof errObj?.reason === 'string' && /^[a-z0-9_-]{1,48}$/.test(errObj.reason)
+      ? errObj.reason
+      : null;
+  const code =
+    typeof errObj?.code === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(errObj.code)
+      ? errObj.code
+      : null;
+  const details = [reason ? `reason=${reason}` : null, code ? `code=${code}` : null]
+    .filter(Boolean)
+    .join(',');
+  return new Error(`approve_pairing stage=${stage} failed (${errName}${details ? ` ${details}` : ''})`);
+}
+
 async function handleApprovePairing(params: { pairingCode: string; workspaceId: string }) {
   if (!state.accountPairing || !state.runtime) throw new Error('peer not initialized');
-  const preview = (await Effect.runPromise(
-    state.accountPairing.inspectAccountPairing(params.pairingCode) as never
-  )) as {
-    requestId: string;
-    workspaces: { workspaceId: string; name: string }[];
-  } | null;
-  if (!preview) throw new Error('inspectAccountPairing returned null');
-  if (!preview.workspaces.some((w) => w.workspaceId === params.workspaceId)) {
-    throw new Error(`pairing preview missing workspace ${params.workspaceId}`);
-  }
-  const approval = await Effect.runPromise(
-    state.accountPairing.approveAccountPairing({
-      pairingString: params.pairingCode,
+  let stage = 'inspect';
+  try {
+    const preview = (await Effect.runPromise(
+      state.accountPairing.inspectAccountPairing(params.pairingCode) as never
+    )) as {
+      requestId: string;
+      workspaces: { workspaceId: string; name: string }[];
+    } | null;
+    if (!preview) throw new Error('inspectAccountPairing returned null');
+    if (!preview.workspaces.some((w) => w.workspaceId === params.workspaceId)) {
+      throw new Error(`pairing preview missing workspace ${params.workspaceId}`);
+    }
+    stage = 'approve';
+    const approval = await Effect.runPromise(
+      state.accountPairing.approveAccountPairing({
+        pairingString: params.pairingCode,
+        requestId: preview.requestId,
+        workspaceIds: [params.workspaceId],
+      }) as never
+    );
+    stage = 'refresh';
+    await state.runtime.refresh(params.workspaceId, { keyMode: 'distribute' });
+    stage = 'native_refresh';
+    await state.nativeHandle?.refresh();
+    return {
       requestId: preview.requestId,
-      workspaceIds: [params.workspaceId],
-    }) as never
-  );
-  await state.runtime.refresh(params.workspaceId, { keyMode: 'distribute' });
-  await state.nativeHandle?.refresh();
-  return {
-    requestId: preview.requestId,
-    approval,
-  };
+      approval,
+    };
+  } catch (err) {
+    throw formatSanitizedStageError(stage, err);
+  }
 }
 
 async function handleVerifyLedger(params: { workspaceId: string; expectedRustDeviceId: string }) {
