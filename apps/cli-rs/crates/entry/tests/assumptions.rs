@@ -2168,7 +2168,10 @@ fn live_daemon_machine_rpc_status_steer_and_local_project_control_parity_and_gua
             "machineId": fixed_machine_id,
             "workspaceId": "local",
             "ownerSessionId": steer_sid,
-            "params": { "sessionId": steer_sid }
+            "params": {
+                "sessionId": steer_sid,
+                "userId": "spoofed-request-user"
+            }
         })),
     )
     .unwrap();
@@ -2185,6 +2188,7 @@ fn live_daemon_machine_rpc_status_steer_and_local_project_control_parity_and_gua
             .unwrap_or("")
             .is_empty()
     );
+    assert_ne!(live_inv["requesterUserId"], "spoofed-request-user");
     assert!(live_inv.get("sender").is_none());
     assert!(live_inv["inputConfig"].is_object());
     assert!(live_inv["inputConfig"].get("customAcp").is_none());

@@ -3,8 +3,9 @@ use crate::kernel_action_exec::SessionSlot;
 use lody_app::PortResult;
 use lody_kernel::{SessionPhase, SessionState, TurnOutcome};
 use lody_ports::{
-    ActiveInvocationContext, DataPlaneSyncPort, LoroPendingUserTurn, PortError, PortErrorKind,
-    SessionId, SessionRunStatus, WorkspaceId,
+    ActiveInvocationContext, DataPlaneSyncPort, EnginePort, LoroPendingUserTurn, PortError,
+    PortErrorKind, SessionId, SessionRunStatus, VerifiedPrincipal, WorkspaceId,
+    WorkspaceSecurityMode,
 };
 use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
@@ -162,14 +163,77 @@ pub(crate) fn extract_active_invocation_from_state(
 
 type SlotMap = BTreeMap<(String, String), Arc<Mutex<SessionSlot>>>;
 
+fn effective_workspace_security_mode(
+    runtime: &DaemonRuntime,
+    workspace_id: &WorkspaceId,
+) -> WorkspaceSecurityMode {
+    if let Some(attached) = runtime
+        .workspaces
+        .read()
+        .list_views()
+        .into_iter()
+        .find(|v| &v.workspace_id == workspace_id)
+    {
+        return attached.security_mode;
+    }
+    runtime
+        .resolve_workspace_mode(workspace_id)
+        .unwrap_or(WorkspaceSecurityMode::Unknown)
+}
+
+fn caller_authorized_for_encrypted_workspace(
+    runtime: &DaemonRuntime,
+    caller: &VerifiedPrincipal,
+    workspace_id: &WorkspaceId,
+    session_id: &SessionId,
+    genesis_hash_hex: &str,
+) -> bool {
+    if !runtime
+        .e2ee_gateway
+        .has_verified_workspace_trust(workspace_id, genesis_hash_hex)
+    {
+        return false;
+    }
+    match caller {
+        VerifiedPrincipal::EncryptedMember {
+            execution_user_id, ..
+        } => !execution_user_id.0.trim().is_empty(),
+        VerifiedPrincipal::LocalHost {
+            account_id: Some(uid),
+            ..
+        } => !uid.0.trim().is_empty(),
+        VerifiedPrincipal::AgentSession {
+            workspace_id: caller_ws,
+            session_id: caller_sid,
+            machine_id: caller_mid,
+            ..
+        } => {
+            caller_ws == workspace_id
+                && caller_sid == session_id
+                && caller_mid == &runtime.deps.machine_id
+        }
+        VerifiedPrincipal::LocalHost {
+            account_id: None, ..
+        }
+        | VerifiedPrincipal::ConnectedMember { .. } => false,
+    }
+}
+
 fn runner_active_invocation_context_opt(
     slots: &Mutex<SlotMap>,
     data_plane: &Arc<dyn DataPlaneSyncPort>,
+    engine: &Arc<dyn EnginePort>,
     machine_id: &str,
     workspace_id: &WorkspaceId,
     session_id: &str,
 ) -> Option<ActiveInvocationContext> {
     if workspace_id.0.trim().is_empty() || workspace_id.0 == "*" || session_id.trim().is_empty() {
+        return None;
+    }
+    if matches!(
+        engine.read_workspace_security_mode(workspace_id),
+        Ok(WorkspaceSecurityMode::Encrypted { .. } | WorkspaceSecurityMode::Unknown)
+    ) {
         return None;
     }
     if let Ok(Some(meta)) = data_plane.read_session_meta_entry(workspace_id, session_id)
@@ -183,6 +247,10 @@ fn runner_active_invocation_context_opt(
             .cloned()
     }?;
     let guard = slot.lock();
+    if guard.state.workspace_encrypted || guard.turn_cancel.is_cancelled() || guard.interrupt_cancel
+    {
+        return None;
+    }
     let has_live_agent = guard
         .warm
         .as_ref()
@@ -210,11 +278,27 @@ where
 
 pub(crate) fn resolve_active_invocation_context(
     runtime: &DaemonRuntime,
+    caller: &VerifiedPrincipal,
     workspace_id: &WorkspaceId,
     session_id: &SessionId,
 ) -> PortResult<Option<ActiveInvocationContext>> {
     if workspace_id.0.trim().is_empty() || workspace_id.0 == "*" || session_id.0.trim().is_empty() {
         return Ok(None);
+    }
+    match effective_workspace_security_mode(runtime, workspace_id) {
+        WorkspaceSecurityMode::Plaintext => {}
+        WorkspaceSecurityMode::Encrypted { genesis_hash } => {
+            if !caller_authorized_for_encrypted_workspace(
+                runtime,
+                caller,
+                workspace_id,
+                session_id,
+                &genesis_hash,
+            ) {
+                return Ok(None);
+            }
+        }
+        WorkspaceSecurityMode::Unknown => return Ok(None),
     }
     if let Ok(Some(meta)) = runtime
         .deps
@@ -237,6 +321,7 @@ pub(crate) fn resolve_active_invocation_context(
         if let Some(ctx) = runner_active_invocation_context_opt(
             &runner.slots,
             &runner.data_plane,
+            &runner.deps.engine,
             &runner.deps.machine_id.0,
             workspace_id,
             &session_id.0,
@@ -541,6 +626,160 @@ mod tests {
         state.phase = SessionPhase::Archived;
         assert_eq!(
             extract_active_invocation_from_state(&state, true, &cfgs),
+            None
+        );
+    }
+
+    struct ModeEngine {
+        mode: WorkspaceSecurityMode,
+    }
+
+    impl EnginePort for ModeEngine {
+        fn is_connected(&self) -> bool {
+            true
+        }
+        fn read_workspace_security_mode(
+            &self,
+            _ws: &WorkspaceId,
+        ) -> PortResult<WorkspaceSecurityMode> {
+            Ok(self.mode.clone())
+        }
+        fn read_session_meta(
+            &self,
+            _ws: &WorkspaceId,
+            _sid: &SessionId,
+        ) -> PortResult<Option<lody_ports::SessionMetaSnapshot>> {
+            Ok(None)
+        }
+        fn upsert_session_meta(&self, _meta: &lody_ports::SessionMetaSnapshot) -> PortResult<()> {
+            Ok(())
+        }
+        fn promote_next_queued_draft(
+            &self,
+            _ws: &WorkspaceId,
+            _sid: &SessionId,
+        ) -> PortResult<Option<lody_ports::QueuedDraftItem>> {
+            Ok(None)
+        }
+        fn set_message_queue_paused(
+            &self,
+            _ws: &WorkspaceId,
+            _sid: &SessionId,
+            _paused: bool,
+        ) -> PortResult<()> {
+            Ok(())
+        }
+        fn install_workspace_epoch_keys(
+            &self,
+            _ws: &WorkspaceId,
+            _keys: &[lody_ports::EpochKeyMaterial],
+        ) -> PortResult<()> {
+            Ok(())
+        }
+    }
+
+    struct StubDataPlane;
+    impl DataPlaneSyncPort for StubDataPlane {
+        fn export_room_delta(
+            &self,
+            _ws: &WorkspaceId,
+            _room: &lody_ports::DataPlaneRoom,
+            _since: Option<&str>,
+        ) -> PortResult<lody_ports::DataPlaneSyncResult> {
+            Ok(lody_ports::DataPlaneSyncResult {
+                server_version: None,
+                payload: None,
+            })
+        }
+        fn import_room_delta(
+            &self,
+            _ws: &WorkspaceId,
+            _room: &lody_ports::DataPlaneRoom,
+            _delta: lody_ports::DataPlaneDelta,
+        ) -> PortResult<Option<String>> {
+            Ok(None)
+        }
+    }
+
+    #[test]
+    fn runner_active_invocation_denies_encrypted_and_cancelling_turns() {
+        let ws = WorkspaceId("ws-runner".to_string());
+        let dp: Arc<dyn DataPlaneSyncPort> = Arc::new(StubDataPlane);
+        let plain_engine: Arc<dyn EnginePort> = Arc::new(ModeEngine {
+            mode: WorkspaceSecurityMode::Plaintext,
+        });
+        let enc_engine: Arc<dyn EnginePort> = Arc::new(ModeEngine {
+            mode: WorkspaceSecurityMode::Encrypted {
+                genesis_hash: "ab".repeat(32),
+            },
+        });
+
+        let inv = sample_invocation("turn-enc-1", true);
+        let running = RunningTurnState::new(inv, sample_warm_agent(), Generation(1), 100, true, 0);
+
+        let mut slot = SessionSlot::new("sess-1", false, 0);
+        slot.state.phase = SessionPhase::Running(Box::new(running.clone()));
+        record_turn_input_config(
+            &mut slot.turn_input_configs,
+            "turn-enc-1",
+            json!({ "modelId": "sonnet" }),
+        );
+
+        let slots: Mutex<SlotMap> = Mutex::new(BTreeMap::from([(
+            ("ws-runner".to_string(), "sess-1".to_string()),
+            Arc::new(Mutex::new(slot)),
+        )]));
+
+        // Plaintext running turn is readable.
+        assert!(
+            runner_active_invocation_context_opt(&slots, &dp, &plain_engine, "m-1", &ws, "sess-1")
+                .is_some()
+        );
+
+        // Encrypted engine rejects synced runner invocation even if slot had historical requesterUserId.
+        assert_eq!(
+            runner_active_invocation_context_opt(&slots, &dp, &enc_engine, "m-1", &ws, "sess-1"),
+            None
+        );
+
+        // Even on plaintext engine, slot.state.workspace_encrypted or cancel flags return None.
+        {
+            let map = slots.lock();
+            let s = map
+                .get(&("ws-runner".to_string(), "sess-1".to_string()))
+                .expect("slot");
+            s.lock().state.workspace_encrypted = true;
+        }
+        assert_eq!(
+            runner_active_invocation_context_opt(&slots, &dp, &plain_engine, "m-1", &ws, "sess-1"),
+            None
+        );
+
+        {
+            let map = slots.lock();
+            let s = map
+                .get(&("ws-runner".to_string(), "sess-1".to_string()))
+                .expect("slot");
+            let mut guard = s.lock();
+            guard.state.workspace_encrypted = false;
+            guard.interrupt_cancel = true;
+        }
+        assert_eq!(
+            runner_active_invocation_context_opt(&slots, &dp, &plain_engine, "m-1", &ws, "sess-1"),
+            None
+        );
+
+        {
+            let map = slots.lock();
+            let s = map
+                .get(&("ws-runner".to_string(), "sess-1".to_string()))
+                .expect("slot");
+            let mut guard = s.lock();
+            guard.interrupt_cancel = false;
+            guard.turn_cancel.cancel();
+        }
+        assert_eq!(
+            runner_active_invocation_context_opt(&slots, &dp, &plain_engine, "m-1", &ws, "sess-1"),
             None
         );
     }

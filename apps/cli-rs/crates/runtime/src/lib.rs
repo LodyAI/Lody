@@ -2932,11 +2932,16 @@ impl ApplicationService for DaemonRuntime {
 
     fn active_invocation_context(
         &self,
-        _caller: &VerifiedPrincipal,
+        caller: &VerifiedPrincipal,
         workspace_id: &WorkspaceId,
         session_id: &SessionId,
     ) -> PortResult<Option<lody_ports::ActiveInvocationContext>> {
-        crate::invocation_context::resolve_active_invocation_context(self, workspace_id, session_id)
+        crate::invocation_context::resolve_active_invocation_context(
+            self,
+            caller,
+            workspace_id,
+            session_id,
+        )
     }
 
     fn session_exists_in_workspace(

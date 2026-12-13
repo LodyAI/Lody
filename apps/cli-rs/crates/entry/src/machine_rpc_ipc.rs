@@ -168,16 +168,24 @@ pub(crate) async fn handle_machine_rpc(
         }
     };
     let workspace_id = WorkspaceId(explicit_workspace_id.unwrap_or_else(|| "local".to_string()));
-    let user_id = params
-        .get("userId")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| UserId(s.to_string()))
-        .or_else(|| Some(UserId(st.local_user_id.clone())));
-    let caller = VerifiedPrincipal::LocalHost {
-        caller_pid: None,
-        account_id: user_id,
+    let caller = if method == "session/get-active-invocation-context" {
+        VerifiedPrincipal::LocalHost {
+            caller_pid: None,
+            account_id: (!st.local_user_id.trim().is_empty())
+                .then(|| UserId(st.local_user_id.clone())),
+        }
+    } else {
+        let user_id = params
+            .get("userId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| UserId(s.to_string()))
+            .or_else(|| Some(UserId(st.local_user_id.clone())));
+        VerifiedPrincipal::LocalHost {
+            caller_pid: None,
+            account_id: user_id,
+        }
     };
 
     match method.as_str() {

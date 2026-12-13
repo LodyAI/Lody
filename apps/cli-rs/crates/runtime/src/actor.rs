@@ -1390,15 +1390,19 @@ impl SessionActor {
                 false
             }
             ControlCommand::InspectActiveInvocation { reply } => {
-                let has_live_agent = self
-                    .live_agent
-                    .as_ref()
-                    .is_some_and(|s| !s.exited.load(Ordering::SeqCst));
-                let ctx = crate::invocation_context::extract_active_invocation_from_state(
-                    &self.state,
-                    has_live_agent,
-                    &self.turn_input_configs,
-                );
+                let ctx = if self.turn_cancel.is_cancelled() {
+                    None
+                } else {
+                    let has_live_agent = self
+                        .live_agent
+                        .as_ref()
+                        .is_some_and(|s| !s.exited.load(Ordering::SeqCst));
+                    crate::invocation_context::extract_active_invocation_from_state(
+                        &self.state,
+                        has_live_agent,
+                        &self.turn_input_configs,
+                    )
+                };
                 reply
                     .send(ctx)
                     .log_trace_opaque("actor.inspect_active_invocation_send");
