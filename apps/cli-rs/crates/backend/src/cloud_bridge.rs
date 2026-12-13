@@ -86,7 +86,7 @@ fn room_backoff_label(room: &DataPlaneRoom) -> String {
 type RoomSyncGenerationMap =
     Mutex<BTreeMap<(String, DataPlaneRoom), (Weak<WorkspaceCloudLink>, u64)>>;
 
-pub(super) struct RoomSyncGenerationGuard {
+struct RoomSyncGenerationGuard {
     coord: Arc<CloudCoordinator>,
     link: Arc<WorkspaceCloudLink>,
     workspace_id: String,
@@ -95,7 +95,7 @@ pub(super) struct RoomSyncGenerationGuard {
 }
 
 impl RoomSyncGenerationGuard {
-    pub(super) fn new(
+    fn new(
         coord: Arc<CloudCoordinator>,
         link: Arc<WorkspaceCloudLink>,
         workspace_id: String,
@@ -111,11 +111,11 @@ impl RoomSyncGenerationGuard {
         }
     }
 
-    pub(super) fn set(&mut self, gen_token: u64) {
+    fn set(&mut self, gen_token: u64) {
         self.gen_token = Some(gen_token);
     }
 
-    pub(super) fn disarm(&mut self) -> Option<u64> {
+    fn disarm(&mut self) -> Option<u64> {
         self.gen_token.take()
     }
 }
