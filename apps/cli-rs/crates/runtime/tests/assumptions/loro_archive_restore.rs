@@ -2851,41 +2851,45 @@ async fn loro_targeted_cancel_isolates_active_turn_pre_start_and_queue() {
     runtime.shutdown().await;
 }
 
+struct ForeignAssistantStream<'a> {
+    sid: &'a str,
+    assistant_id: &'a str,
+    user_turn_id: &'a str,
+    chunks: usize,
+}
+
 fn stream_foreign_assistant_chunks(
     hub_ts: &lody_engine::LoroEngineHub,
     hub_rust: &lody_engine::LoroEngineHub,
     runtime_rust: &DaemonRuntime,
     ws: &WorkspaceId,
-    sid: &str,
-    assistant_id: &str,
-    user_turn_id: &str,
-    chunks: usize,
+    stream: ForeignAssistantStream<'_>,
 ) {
     let doc_room = DataPlaneRoom::Doc {
-        doc_id: format!("session-{sid}"),
+        doc_id: format!("session-{}", stream.sid),
     };
     hub_ts
         .mutate_loro_session_doc(
             ws,
-            sid,
+            stream.sid,
             false,
             &lody_ports::LoroSessionDocMutation::EnsureAssistantTurn {
-                assistant_id: assistant_id.to_string(),
-                user_turn_id: user_turn_id.to_string(),
+                assistant_id: stream.assistant_id.to_string(),
+                user_turn_id: stream.user_turn_id.to_string(),
                 timestamp: "2026-12-12T10:01:00.000Z".to_string(),
                 started_at: 1000,
                 model_info: None,
             },
         )
         .expect("seed foreign assistant turn");
-    for i in 0..chunks {
+    for i in 0..stream.chunks {
         hub_ts
             .mutate_loro_session_doc(
                 ws,
-                sid,
+                stream.sid,
                 false,
                 &lody_ports::LoroSessionDocMutation::AppendAssistantText {
-                    assistant_id: assistant_id.to_string(),
+                    assistant_id: stream.assistant_id.to_string(),
                     text: format!("chunk {i} "),
                 },
             )
@@ -2943,10 +2947,12 @@ async fn loro_foreign_observer_doc_updates_emit_zero_presence_and_handoff_clears
         &hub_rust,
         &runtime_rust,
         &ws,
-        &sid_obs.0,
-        "a_obs_1",
-        "t_obs_1",
-        5,
+        ForeignAssistantStream {
+            sid: &sid_obs.0,
+            assistant_id: "a_obs_1",
+            user_turn_id: "t_obs_1",
+            chunks: 5,
+        },
     );
     runtime_rust.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
 
@@ -3065,10 +3071,12 @@ async fn loro_foreign_observer_doc_updates_emit_zero_presence_and_handoff_clears
         &hub_rust,
         &runtime_rust,
         &ws,
-        &sid_handoff.0,
-        "a_ts_2",
-        "t_ts_2",
-        4,
+        ForeignAssistantStream {
+            sid: &sid_handoff.0,
+            assistant_id: "a_ts_2",
+            user_turn_id: "t_ts_2",
+            chunks: 4,
+        },
     );
     run_probe_turn_inner(
         &probe_ctx,
@@ -3462,8 +3470,12 @@ impl BlockingReadHistoryDataPlane {
             }
         };
         if let Some(gate) = gate {
-            let _ = gate.entered_tx.send(());
-            let _ = gate.release_rx.blocking_recv();
+            gate.entered_tx
+                .send(())
+                .expect("history gate entered receiver dropped");
+            gate.release_rx
+                .blocking_recv()
+                .expect("history gate release sender dropped");
         }
     }
 }
@@ -3747,8 +3759,12 @@ impl DataPlaneSyncPort for BlockingReadHistoryDataPlane {
             }
         };
         if let Some(gate) = gate {
-            let _ = gate.entered_tx.send(());
-            let _ = gate.release_rx.blocking_recv();
+            gate.entered_tx
+                .send(())
+                .expect("pending gate entered receiver dropped");
+            gate.release_rx
+                .blocking_recv()
+                .expect("pending gate release sender dropped");
         }
         let mut guard = self.pending_watch.lock().expect("pending_watch");
         if guard
@@ -3756,7 +3772,10 @@ impl DataPlaneSyncPort for BlockingReadHistoryDataPlane {
             .is_some_and(|watch| watch.session_id == session_id)
             && let Some(watch) = guard.take()
         {
-            let _ = watch.seen_tx.send(());
+            watch
+                .seen_tx
+                .send(())
+                .expect("pending watch receiver dropped");
         }
         res
     }
@@ -3846,7 +3865,10 @@ impl DataPlaneSyncPort for BlockingReadHistoryDataPlane {
                 watch.session_id == session_id && info.machine_id == watch.expected_machine_id
             }) && let Some(watch) = guard.take()
             {
-                let _ = watch.seen_tx.send(());
+                watch
+                    .seen_tx
+                    .send(())
+                    .expect("meta takeover watch receiver dropped");
             }
         }
         res
@@ -4067,7 +4089,10 @@ impl DataPlaneSyncPort for BlockingReadHistoryDataPlane {
             .is_some_and(|watch| watch.session_id == session_id)
             && let Some(watch) = guard.take()
         {
-            let _ = watch.seen_tx.send(outcome);
+            watch
+                .seen_tx
+                .send(outcome)
+                .expect("repair attempt watch receiver dropped");
         }
         Ok(outcome)
     }
