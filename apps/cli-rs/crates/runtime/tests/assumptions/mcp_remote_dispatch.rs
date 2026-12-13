@@ -1401,7 +1401,7 @@ async fn remote_create_chat_settle_idempotency_and_single_executor() {
         denied_projects: BTreeSet::new(),
         fail_kind: None,
     };
-    let (runtime, caller_hub, remote_hub, remote_handle, inbox, launches) =
+    let (runtime, _, remote_hub, remote_handle, inbox, launches) =
         setup_remote_env(cp, true, false).await;
     let ws = WorkspaceId("ws-remote-1".to_string());
     let principal = caller_principal("user-1");
