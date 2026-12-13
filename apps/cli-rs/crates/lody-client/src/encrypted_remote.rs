@@ -130,11 +130,18 @@ impl EncryptedRemoteCoordinator {
         self.offline_paused_workspaces.lock().remove(workspace_id);
     }
 
+    fn clear_workspace_if_current(&self, workspace_id: &WorkspaceId, op_ticket: &SessionOpTicket) {
+        if self.session_guard.is_ticket_current(op_ticket) {
+            self.clear_workspace(workspace_id);
+        }
+    }
+
     pub(crate) fn clear_all(&self) {
         self.workspaces.lock().clear();
         self.auth_registered_namespaces.lock().clear();
         self.offline_paused_workspaces.lock().clear();
-        self.per_ws_locks.lock().clear();
+        // Keep per_ws_locks intact across resets so in-flight old-generation
+        // operations stay serialized per workspace against restarted generations.
         *self.cached_roost_support.lock() = None;
     }
 
@@ -221,12 +228,14 @@ impl EncryptedRemoteCoordinator {
         unique.extend(self.last_configured_remotes.lock().keys().cloned());
         for workspace_id in unique {
             let ws_lock = self.workspace_lock(&workspace_id);
-            let _guard = ws_lock.lock().await;
+            // Try-lock avoids deadlocking stop()/start() when an in-flight old-gen
+            // call is paused inside host/control I/O holding ws_lock.
+            let guard = ws_lock.try_lock().ok();
             self.pause_saved_remote(repo_client, &workspace_id, ignore_closed)
                 .await?;
             self.workspaces.lock().remove(&workspace_id);
             self.auth_registered_namespaces.lock().remove(&workspace_id);
-            if self.is_read_only_offline() {
+            if self.is_read_only_offline() && guard.is_some() {
                 self.offline_paused_workspaces.lock().insert(workspace_id);
             }
         }
@@ -529,7 +538,7 @@ impl EncryptedRemoteCoordinator {
         {
             Ok(auth) => auth,
             Err(err) => {
-                self.clear_workspace(workspace_id);
+                self.clear_workspace_if_current(workspace_id, &op_ticket);
                 return Err(err);
             }
         };
@@ -563,11 +572,13 @@ impl EncryptedRemoteCoordinator {
         };
 
         if self.is_offline_or_stopped() {
-            drop(
-                self.pause_saved_remote(repo_client, workspace_id, true)
-                    .await,
-            );
-            self.workspaces.lock().remove(workspace_id);
+            if self.session_guard.is_ticket_current(&op_ticket) {
+                drop(
+                    self.pause_saved_remote(repo_client, workspace_id, true)
+                        .await,
+                );
+                self.workspaces.lock().remove(workspace_id);
+            }
             if strict_network {
                 return Err(PortError::new(
                     PortErrorKind::Unavailable,
@@ -607,7 +618,7 @@ impl EncryptedRemoteCoordinator {
                     err.kind,
                     PortErrorKind::Forbidden | PortErrorKind::Unauthorized
                 ) {
-                    self.clear_workspace(workspace_id);
+                    self.clear_workspace_if_current(workspace_id, &op_ticket);
                 }
                 return Err(err);
             }
@@ -621,6 +632,12 @@ impl EncryptedRemoteCoordinator {
             self.clock.now_epoch_ms().as_u64(),
             None,
         )?;
+        if !self.session_guard.is_ticket_current(&op_ticket) {
+            return Err(PortError::new(
+                PortErrorKind::Unauthorized,
+                "encrypted remote host session changed during grant validation",
+            ));
+        }
         if self.is_offline_or_stopped() {
             return Ok(None);
         }
@@ -640,16 +657,24 @@ impl EncryptedRemoteCoordinator {
             .finish_op(&op_ticket, strict_network)
             .await
         {
-            drop(Self::pause_single_remote(ns, &remote, true).await);
             if self.session_guard.is_ticket_current(&op_ticket) {
+                drop(Self::pause_single_remote(ns, &remote, true).await);
                 self.clear_workspace(workspace_id);
             }
             return Err(fence_err);
         }
         if self.is_offline_or_stopped() {
-            drop(Self::pause_single_remote(ns, &remote, true).await);
-            self.clear_workspace(workspace_id);
+            if self.session_guard.is_ticket_current(&op_ticket) {
+                drop(Self::pause_single_remote(ns, &remote, true).await);
+                self.clear_workspace(workspace_id);
+            }
             return Ok(None);
+        }
+        if !self.session_guard.is_ticket_current(&op_ticket) {
+            return Err(PortError::new(
+                PortErrorKind::Unauthorized,
+                "encrypted remote host session changed before caching configured workspace",
+            ));
         }
 
         self.workspaces.lock().insert(
@@ -686,7 +711,7 @@ impl EncryptedRemoteCoordinator {
         genesis_hash: &str,
         rejected_token: Option<&str>,
     ) -> Result<AuthTokenGrant, ClientError> {
-        if self.is_offline_or_stopped() {
+        if !self.session_guard.is_ticket_current(&op_ticket) || self.is_offline_or_stopped() {
             return Err(ClientError::Rejected(format!(
                 "encrypted workspace '{}' streams auth blocked while offline or stopped",
                 workspace_id.0
@@ -713,7 +738,7 @@ impl EncryptedRemoteCoordinator {
         {
             Ok(auth) => auth,
             Err(err) => {
-                self.clear_workspace(workspace_id);
+                self.clear_workspace_if_current(workspace_id, &op_ticket);
                 return Err(ClientError::Rejected(format!(
                     "encrypted workspace '{}' authorization denied: {err}",
                     workspace_id.0
@@ -764,7 +789,7 @@ impl EncryptedRemoteCoordinator {
             });
         }
 
-        if self.is_offline_or_stopped() {
+        if !self.session_guard.is_ticket_current(&op_ticket) || self.is_offline_or_stopped() {
             return Err(ClientError::Rejected(format!(
                 "encrypted workspace '{}' streams auth blocked while offline or stopped",
                 workspace_id.0
@@ -803,7 +828,7 @@ impl EncryptedRemoteCoordinator {
             rejected_token,
         )
         .map_err(|err| {
-            self.clear_workspace(workspace_id);
+            self.clear_workspace_if_current(workspace_id, &op_ticket);
             ClientError::Rejected(err.to_string())
         })?;
 
@@ -821,9 +846,17 @@ impl EncryptedRemoteCoordinator {
                 .and_then(|entry| entry.roost_route)
         };
         if gateway_changed && let Some(client) = repo_client {
+            if !self.session_guard.is_ticket_current(&op_ticket) {
+                return Err(ClientError::Rejected(format!(
+                    "workspace '{}' host session changed before updating encrypted remote gateway",
+                    workspace_id.0
+                )));
+            }
             if self.is_offline_or_stopped() {
-                drop(self.pause_saved_remote(client, workspace_id, true).await);
-                self.clear_workspace(workspace_id);
+                if self.session_guard.is_ticket_current(&op_ticket) {
+                    drop(self.pause_saved_remote(client, workspace_id, true).await);
+                    self.clear_workspace(workspace_id);
+                }
                 return Err(ClientError::Rejected(format!(
                     "workspace '{}' switched to read_only_offline during encrypted remote auth",
                     workspace_id.0
@@ -851,19 +884,29 @@ impl EncryptedRemoteCoordinator {
             ns.configure_remote(remote).await?;
         }
         if let Err(fence_err) = self.session_guard.finish_op(&op_ticket, true).await {
-            if let Some(client) = repo_client {
-                drop(self.pause_saved_remote(client, workspace_id, true).await);
+            if self.session_guard.is_ticket_current(&op_ticket) {
+                if let Some(client) = repo_client {
+                    drop(self.pause_saved_remote(client, workspace_id, true).await);
+                }
+                self.clear_workspace(workspace_id);
             }
-            self.clear_workspace(workspace_id);
             return Err(ClientError::Rejected(fence_err.to_string()));
         }
         if self.is_offline_or_stopped() {
-            if let Some(client) = repo_client {
-                drop(self.pause_saved_remote(client, workspace_id, true).await);
+            if self.session_guard.is_ticket_current(&op_ticket) {
+                if let Some(client) = repo_client {
+                    drop(self.pause_saved_remote(client, workspace_id, true).await);
+                }
+                self.clear_workspace(workspace_id);
             }
-            self.clear_workspace(workspace_id);
             return Err(ClientError::Rejected(format!(
                 "workspace '{}' went offline or stopped during encrypted streams auth",
+                workspace_id.0
+            )));
+        }
+        if !self.session_guard.is_ticket_current(&op_ticket) {
+            return Err(ClientError::Rejected(format!(
+                "workspace '{}' host session changed before caching encrypted grant",
                 workspace_id.0
             )));
         }
