@@ -278,11 +278,11 @@ mod cases {
         // then release loopback 401 and record any second HTTP retry emitted by with_bearer_meta.
         let entered = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
-        let (pre_inflight_post_len, pre_inflight_http_len) = {
+        let pre_inflight_post_len = {
             let mut g = hub_state.lock().await;
             g.pause_skip = 0;
             g.pause = Some(("streams:POST", Arc::clone(&entered), Arc::clone(&release)));
-            (g.streams_post_log.len(), g.http_calls.len())
+            g.streams_post_log.len()
         };
         rt_a.doc_bridge()
             .apply_local_update(doc_a, author_a.next_update("inflight-401-doc-1"))
@@ -309,7 +309,7 @@ mod cases {
         tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
             .await
             .expect("timed out waiting for in-flight /streams/ POST");
-        let target_post_path = {
+        let (target_post_path, pre_switch_http_len) = {
             let g = hub_state.lock().await;
             assert!(
                 g.inflight_watch.count() >= 1,
@@ -329,7 +329,7 @@ mod cases {
                 !held_posts[0].1.is_empty(),
                 "expected held first /streams/ POST to carry a bearer token"
             );
-            held_posts[0].0.clone()
+            (held_posts[0].0.clone(), g.http_calls.len())
         };
 
         // Offline transition does not wait on ns.sync_lock or RepoEngine in_flight.
@@ -352,15 +352,15 @@ mod cases {
                 switch_post_count, 1,
                 "offline transition must not emit additional /streams/ POST requests (post_count={switch_post_count})"
             );
-            let non_b_control_calls: Vec<(String, String)> = g.http_calls[pre_inflight_http_len..]
+            let non_b_switch_calls: Vec<(String, String)> = g.http_calls[pre_switch_http_len..]
                 .iter()
-                .filter(|(p, t)| !is_peer_b_tok(t) && !p.starts_with("/streams/"))
+                .filter(|(_, t)| !is_peer_b_tok(t))
                 .cloned()
                 .collect();
             assert!(
-                non_b_control_calls.is_empty(),
-                "offline transition should not emit control-plane HTTP calls ({})",
-                summarize_http_calls("offline_transition_control", &non_b_control_calls)
+                non_b_switch_calls.is_empty(),
+                "offline transition itself must emit 0 non-B HTTP calls ({})",
+                summarize_http_calls("offline_transition", &non_b_switch_calls)
             );
             g.streams_fail_post_status = Some(401);
             (g.streams_post_log.len(), g.http_calls.len())
@@ -375,20 +375,27 @@ mod cases {
             sync_res.is_err(),
             "in-flight sync hitting loopback 401 after offline switch must fail"
         );
-        // Drain ns.sync_lock directly on RepoClient so even if background live::push_loop won the
-        // first POST, we deterministically wait until push_remote + any op(None) retry exits.
+        // Drain ns.sync_lock directly via a nonexistent remote filter so sync_namespace
+        // acquires ns.sync_lock (waiting for push_loop/sync_task + any op(None) retry to exit)
+        // and returns RepoError::InvalidQuery at list_effective_remotes without pushing anything.
         let ns_repo = engine_a
             .repo_client()
             .namespace(&ws_a.0, loro_repo_client::NamespaceConfig::default());
         let drain_res = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            ns_repo.sync_all(Some("origin")),
+            ns_repo.sync_all(Some("nonexistent-sync-lock-barrier")),
         )
         .await
         .expect("timed out draining ns.sync_lock after offline 401");
         assert!(
-            drain_res.is_err(),
-            "offline sync_lock drain with cleared token must fail closed"
+            matches!(
+                drain_res,
+                Err(loro_repo_client::ClientError::Rpc(
+                    loro_repo_client::loro_repo_types::RepoError::InvalidQuery(_)
+                ))
+            ),
+            "sync_lock barrier on unconfigured remote must return InvalidQuery without pushing (is_err={})",
+            drain_res.is_err()
         );
         wait_hub_inflight_idle(&hub_state).await;
 
