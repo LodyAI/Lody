@@ -7,6 +7,7 @@ mod agent_switch_handover;
 mod attachments;
 pub mod automation_runner;
 mod cloud_provider;
+mod code_collab_rpc;
 pub mod e2ee_gateway;
 mod finalize_runner;
 pub mod github_poller;
@@ -2875,6 +2876,12 @@ impl ApplicationService for DaemonRuntime {
         } else {
             None
         }
+    }
+
+    fn code_collab_rpc(&self) -> Option<Arc<dyn lody_app::CodeCollabRpcPort>> {
+        Some(Arc::new(code_collab_rpc::RuntimeCodeCollabRpc::new(
+            self.clone(),
+        )))
     }
 
     fn session_attachments(&self) -> Option<Arc<dyn SessionAttachmentPort>> {

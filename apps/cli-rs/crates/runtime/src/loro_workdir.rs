@@ -43,7 +43,7 @@ fn sanitize_safe_id_segment(raw: &str, label: &str) -> PortResult<String> {
     Ok(raw.to_string())
 }
 
-fn ts_local_repo_keys(root: &Path) -> Vec<String> {
+pub(crate) fn ts_local_repo_keys(root: &Path) -> Vec<String> {
     let mut keys = Vec::new();
     let push_key = |keys: &mut Vec<String>, candidate: &Path| {
         let raw = candidate.to_string_lossy();

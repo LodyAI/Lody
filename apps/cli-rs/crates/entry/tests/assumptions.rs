@@ -2301,3 +2301,517 @@ fn live_daemon_machine_rpc_status_steer_and_local_project_control_parity_and_gua
     .unwrap();
     assert_eq!(tool_idle_code, 409);
 }
+
+#[cfg(unix)]
+#[test]
+fn live_daemon_code_collab_machine_rpc_reads_session_workspace_and_enforces_boundaries() {
+    let lody_bin = build_workspace_binary("lody", "lody");
+    let acp_bin = build_workspace_binary("lody-scripted-acp", "lody-scripted-acp");
+
+    let sandbox = tempfile::tempdir().unwrap();
+    let data_dir = sandbox.path().join("data");
+    let home_dir = sandbox.path().join("home");
+    let project_dir = sandbox.path().join("project");
+    let outside_dir = sandbox.path().join("outside");
+    let event_log = sandbox.path().join("acp-events.jsonl");
+
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::create_dir_all(home_dir.join("src")).unwrap();
+    fs::write(
+        home_dir.join("src/hello.ts"),
+        "export const decoy = true;\n",
+    )
+    .unwrap();
+
+    fs::create_dir_all(outside_dir.clone()).unwrap();
+    fs::write(outside_dir.join("secret.txt"), "top secret\n").unwrap();
+
+    fs::create_dir_all(project_dir.join("src")).unwrap();
+    fs::create_dir_all(project_dir.join("ignored-dir")).unwrap();
+    fs::create_dir_all(project_dir.join("node_modules/pkg")).unwrap();
+    fs::create_dir_all(project_dir.join("bin")).unwrap();
+
+    fs::write(
+        project_dir.join(".gitignore"),
+        "ignored.log\nignored-dir/\n",
+    )
+    .unwrap();
+    fs::write(
+        project_dir.join("src/hello.ts"),
+        "export function greet() {\n  return 'hello';\n}\n",
+    )
+    .unwrap();
+    fs::write(project_dir.join("src/alpha.ts"), "export const a = 1;\n").unwrap();
+    fs::write(project_dir.join("src/zeta.ts"), "export const z = 2;\n").unwrap();
+    fs::write(project_dir.join("ignored.log"), "should be ignored\n").unwrap();
+    fs::write(project_dir.join("ignored-dir/untracked.txt"), "ignored\n").unwrap();
+    fs::write(project_dir.join("ignored-dir/tracked.ts"), "tracked\n").unwrap();
+    fs::write(project_dir.join("node_modules/pkg/index.js"), "ignored\n").unwrap();
+    fs::write(project_dir.join("bin/blob.bin"), [0_u8, 1, 2, 0, 255]).unwrap();
+    fs::write(project_dir.join("bad_utf8.txt"), [0xff_u8, 0xfe, 0x61]).unwrap();
+    std::os::unix::fs::symlink(
+        outside_dir.join("secret.txt"),
+        project_dir.join("escape-link"),
+    )
+    .unwrap();
+
+    for args in [
+        &["init"][..],
+        &["config", "user.email", "test@example.com"][..],
+        &["config", "user.name", "Test User"][..],
+        &["add", "src/hello.ts", ".gitignore"][..],
+        &["add", "-f", "ignored-dir/tracked.ts"][..],
+        &["commit", "-m", "init"][..],
+    ] {
+        let out = Command::new("git")
+            .current_dir(&project_dir)
+            .args(args)
+            .output()
+            .expect("git init fixture");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let fixed_machine_id = "machine-code-collab-fixed";
+    let restore_out = Command::new(&lody_bin)
+        .args(["machine", "restore-id", fixed_machine_id, "--json"])
+        .env("LODY_DATA_DIR", &data_dir)
+        .env("HOME", &home_dir)
+        .env("LODY_PLATFORM", "local")
+        .output()
+        .expect("run machine restore-id");
+    assert!(restore_out.status.success());
+
+    let child = Command::new(&lody_bin)
+        .args(["daemon", "run"])
+        .env("LODY_DATA_DIR", &data_dir)
+        .env("HOME", &home_dir)
+        .env("LODY_PLATFORM", "local")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn lody daemon");
+    let _guard = DaemonGuard {
+        child,
+        data_dir: data_dir.clone(),
+    };
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let meta = loop {
+        if let Some(m) = DaemonRunMetadata::read(&data_dir)
+            && Path::new(&m.control_socket_path).exists()
+        {
+            break m;
+        }
+        assert!(Instant::now() < deadline, "daemon metadata not ready");
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    let sock = Path::new(&meta.control_socket_path);
+    let token = meta.token.as_deref();
+
+    let (add_code, add_body) = send_unix_http(
+        sock,
+        "POST",
+        "/project-control",
+        token,
+        Some(&json!({
+            "type": "local-project/add",
+            "machineId": fixed_machine_id,
+            "workspaceId": "local",
+            "rootPath": project_dir
+        })),
+    )
+    .unwrap();
+    assert_eq!(add_code, 200, "{add_body}");
+    let add_json: Value = serde_json::from_str(&add_body).unwrap();
+    let local_project_id = add_json["result"]["localProjectId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let sid = "cc-session-1";
+    let (create_code, create_body) = send_unix_http(
+        sock,
+        "POST",
+        "/session-control",
+        token,
+        Some(&json!({
+            "type": "session/create",
+            "workspaceId": "local",
+            "sessionId": sid,
+            "userTurnId": "turn-cc-1",
+            "project": {
+                "kind": "local",
+                "localProjectId": local_project_id,
+                "useWorktree": false
+            },
+            "acpSessionConfig": {
+                "cliType": "custom",
+                "customAcp": {
+                    "command": acp_bin,
+                    "args": [&event_log],
+                },
+                "prompt": "[SCRIPTED:REPLY:code-collab-ready]"
+            }
+        })),
+    )
+    .unwrap();
+    assert_eq!(create_code, 200, "{create_body}");
+
+    let post_rpc_envelope = |auth: Option<&str>,
+                             method: &str,
+                             machine_id: &str,
+                             owner_sid: Option<&str>,
+                             params: Value| {
+        let mut envelope = json!({
+            "machineId": machine_id,
+            "workspaceId": "local",
+            "method": method,
+            "params": params
+        });
+        if let Some(owner) = owner_sid {
+            envelope
+                .as_object_mut()
+                .unwrap()
+                .insert("ownerSessionId".to_string(), json!(owner));
+        }
+        send_unix_http(sock, "POST", "/machine-rpc", auth, Some(&envelope)).unwrap()
+    };
+    let post_rpc = |auth: Option<&str>, method: &str, machine_id: &str, params: Value| {
+        post_rpc_envelope(auth, method, machine_id, Some(sid), params)
+    };
+
+    // 1. Happy paths on active local project session (ownerSessionId = sid).
+    let (idx_code, idx_body) = post_rpc(
+        token,
+        "code-collab/get-file-index",
+        fixed_machine_id,
+        json!({ "sessionId": sid }),
+    );
+    assert_eq!(idx_code, 200, "{idx_body}");
+    let idx_json: Value = serde_json::from_str(&idx_body).unwrap();
+    assert_eq!(idx_json["ok"], true);
+    assert_eq!(idx_json["result"]["status"], "ok");
+    assert_eq!(idx_json["result"]["ownerSessionId"], sid);
+    let idx_map = idx_json["result"]["fileIndex"].as_object().unwrap();
+    assert!(idx_map.contains_key("src/hello.ts"), "{idx_json}");
+    assert!(idx_map.contains_key("ignored-dir/tracked.ts"), "{idx_json}");
+    assert!(!idx_map.contains_key("ignored.log"), "{idx_json}");
+    assert!(
+        !idx_map.contains_key("node_modules/pkg/index.js"),
+        "{idx_json}"
+    );
+
+    let (list_code, list_body) = post_rpc(
+        token,
+        "code-collab/list-dir",
+        fixed_machine_id,
+        json!({ "sessionId": sid, "path": "src" }),
+    );
+    assert_eq!(list_code, 200, "{list_body}");
+    let list_json: Value = serde_json::from_str(&list_body).unwrap();
+    assert_eq!(list_json["result"]["status"], "ok");
+    let entries = list_json["result"]["entries"].as_array().unwrap();
+    assert!(
+        entries
+            .iter()
+            .any(|e| e["name"] == "hello.ts" && e["kind"] == "file"),
+        "{list_json}"
+    );
+
+    // Pagination check on src/ (alpha.ts, hello.ts, zeta.ts).
+    let (p1_code, p1_body) = post_rpc(
+        token,
+        "code-collab/list-dir",
+        fixed_machine_id,
+        json!({ "sessionId": sid, "path": "src", "limit": 2 }),
+    );
+    assert_eq!(p1_code, 200, "{p1_body}");
+    let p1_json: Value = serde_json::from_str(&p1_body).unwrap();
+    assert_eq!(p1_json["result"]["truncated"], true);
+    let cursor = p1_json["result"]["nextCursor"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (p2_code, p2_body) = post_rpc(
+        token,
+        "code-collab/list-dir",
+        fixed_machine_id,
+        json!({ "sessionId": sid, "path": "src", "limit": 2, "cursor": cursor }),
+    );
+    assert_eq!(p2_code, 200, "{p2_body}");
+    let p2_json: Value = serde_json::from_str(&p2_body).unwrap();
+    assert_eq!(p2_json["result"]["truncated"], false);
+    let mut paged_names: Vec<String> = p1_json["result"]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(p2_json["result"]["entries"].as_array().unwrap().iter())
+        .map(|e| e["name"].as_str().unwrap().to_string())
+        .collect();
+    paged_names.sort();
+    assert_eq!(paged_names, vec!["alpha.ts", "hello.ts", "zeta.ts"]);
+
+    let (search_code, search_body) = post_rpc(
+        token,
+        "code-collab/search-files",
+        fixed_machine_id,
+        json!({ "sessionId": sid, "query": "hello" }),
+    );
+    assert_eq!(search_code, 200, "{search_body}");
+    let search_json: Value = serde_json::from_str(&search_body).unwrap();
+    assert_eq!(search_json["result"]["status"], "ok");
+    let found_paths = search_json["result"]["paths"].as_array().unwrap();
+    assert!(
+        found_paths.iter().any(|p| p == "src/hello.ts"),
+        "{search_json}"
+    );
+
+    let (open_code, open_body) = post_rpc(
+        token,
+        "code-collab/open-text",
+        fixed_machine_id,
+        json!({ "sessionId": sid, "path": "src/hello.ts" }),
+    );
+    assert_eq!(open_code, 200, "{open_body}");
+    let open_json: Value = serde_json::from_str(&open_body).unwrap();
+    assert_eq!(open_json["result"]["status"], "ok");
+    assert_eq!(open_json["result"]["path"], "src/hello.ts");
+    assert_eq!(open_json["result"]["text"]["encoding"], "plain");
+    assert_eq!(
+        open_json["result"]["text"]["text"],
+        "export function greet() {\n  return 'hello';\n}\n"
+    );
+
+    // 2. HTTP / schema guards (401, 403, 400).
+    let (unauth_code, _) = post_rpc(
+        None,
+        "code-collab/open-text",
+        fixed_machine_id,
+        json!({ "sessionId": sid, "path": "src/hello.ts" }),
+    );
+    assert_eq!(unauth_code, 401);
+
+    let (mismatch_code, mismatch_body) = post_rpc(
+        token,
+        "code-collab/open-text",
+        "wrong-machine",
+        json!({ "sessionId": sid, "path": "src/hello.ts" }),
+    );
+    assert_eq!(mismatch_code, 403, "{mismatch_body}");
+
+    for (method, params) in [
+        (
+            "code-collab/search-files",
+            json!({ "sessionId": sid, "query": "hello", "limit": 201 }),
+        ),
+        (
+            "code-collab/list-dir",
+            json!({ "sessionId": sid, "path": "src", "limit": 5001 }),
+        ),
+        (
+            "code-collab/open-text",
+            json!({ "sessionId": sid, "path": "" }),
+        ),
+        (
+            "code-collab/get-file-index",
+            json!({ "sessionId": sid, "unexpected": true }),
+        ),
+    ] {
+        let (bad_code, bad_body) = post_rpc(token, method, fixed_machine_id, params);
+        assert_eq!(bad_code, 400, "{method}: {bad_body}");
+    }
+
+    // 3. Domain errors: binary, utf8 decode, escaping symlink, path escape, missing, owner/root/workspace.
+    for (path, expected_code) in [
+        ("bin/blob.bin", "unsupported_binary"),
+        ("bad_utf8.txt", "decode_error"),
+        ("escape-link", "unsupported_skipped"),
+        ("../outside/secret.txt", "invalid_path"),
+        ("src/does-not-exist.ts", "file_not_found"),
+    ] {
+        let (code, body) = post_rpc(
+            token,
+            "code-collab/open-text",
+            fixed_machine_id,
+            json!({ "sessionId": sid, "path": path }),
+        );
+        assert_eq!(code, 200, "{path}: {body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["result"]["status"], "error", "{path}: {v}");
+        assert_eq!(v["result"]["code"], expected_code, "{path}: {v}");
+    }
+
+    let (_, owner_err_body) = post_rpc_envelope(
+        token,
+        "code-collab/get-file-index",
+        fixed_machine_id,
+        Some("other-owner"),
+        json!({ "sessionId": sid }),
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&owner_err_body).unwrap()["result"]["code"],
+        "permission_denied"
+    );
+
+    let (_, root_err_body) = post_rpc(
+        token,
+        "code-collab/list-dir",
+        fixed_machine_id,
+        json!({ "sessionId": sid, "path": "", "rootId": "member:docs" }),
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&root_err_body).unwrap()["result"]["code"],
+        "permission_denied"
+    );
+
+    let (wrong_ws_code, wrong_ws_body) = send_unix_http(
+        sock,
+        "POST",
+        "/machine-rpc",
+        token,
+        Some(&json!({
+            "machineId": fixed_machine_id,
+            "workspaceId": "ws_nonexistent",
+            "method": "code-collab/get-file-index",
+            "params": { "sessionId": sid }
+        })),
+    )
+    .unwrap();
+    assert_eq!(wrong_ws_code, 200, "{wrong_ws_body}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&wrong_ws_body).unwrap()["result"]["code"],
+        "session_not_found"
+    );
+
+    // 4. Unactivated chat session: must fail without creating chats/<sid> or reading HOME decoy.
+    let unact_sid = "cc-unactivated-chat";
+    let (unact_create_code, unact_create_body) = send_unix_http(
+        sock,
+        "POST",
+        "/session-control",
+        token,
+        Some(&json!({
+            "type": "session/create",
+            "workspaceId": "local",
+            "sessionId": unact_sid,
+            "userTurnId": "turn-cc-unact",
+            "acpSessionConfig": {
+                "cliType": "custom",
+                "customAcp": {
+                    "command": acp_bin,
+                    "args": [&event_log],
+                },
+                "prompt": "[SCRIPTED:REPLY:chat-no-dir]"
+            }
+        })),
+    )
+    .unwrap();
+    assert_eq!(unact_create_code, 200, "{unact_create_body}");
+    let unact_dir = data_dir.join("chats").join(unact_sid);
+    if unact_dir.exists() {
+        fs::remove_dir_all(&unact_dir).unwrap();
+    }
+    let (_, unact_open_body) = post_rpc_envelope(
+        token,
+        "code-collab/open-text",
+        fixed_machine_id,
+        Some(unact_sid),
+        json!({ "sessionId": unact_sid, "path": "src/hello.ts" }),
+    );
+    let unact_open_json: Value = serde_json::from_str(&unact_open_body).unwrap();
+    assert_eq!(
+        unact_open_json["result"]["code"], "workspace_root_unavailable",
+        "{unact_open_json}"
+    );
+    assert!(
+        !unact_dir.exists(),
+        "code-collab read must not create missing chat directory"
+    );
+
+    // 5. Archived session -> permission_denied.
+    let (arch_code, arch_body) = send_unix_http(
+        sock,
+        "POST",
+        "/session-control",
+        token,
+        Some(&json!({
+            "type": "session/archive",
+            "workspaceId": "local",
+            "sessionId": sid
+        })),
+    )
+    .unwrap();
+    assert_eq!(arch_code, 200, "{arch_body}");
+    let (_, archived_rpc_body) = post_rpc(
+        token,
+        "code-collab/get-file-index",
+        fixed_machine_id,
+        json!({ "sessionId": sid }),
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&archived_rpc_body).unwrap()["result"]["code"],
+        "permission_denied"
+    );
+
+    // 6. Deleted local project -> workspace_root_unavailable on active session referencing it.
+    let sid2 = "cc-session-2";
+    let (create2_code, create2_body) = send_unix_http(
+        sock,
+        "POST",
+        "/session-control",
+        token,
+        Some(&json!({
+            "type": "session/create",
+            "workspaceId": "local",
+            "sessionId": sid2,
+            "userTurnId": "turn-cc-2",
+            "project": {
+                "kind": "local",
+                "localProjectId": local_project_id,
+                "useWorktree": false
+            },
+            "acpSessionConfig": {
+                "cliType": "custom",
+                "customAcp": {
+                    "command": acp_bin,
+                    "args": [&event_log],
+                },
+                "prompt": "[SCRIPTED:REPLY:code-collab-ready-2]"
+            }
+        })),
+    )
+    .unwrap();
+    assert_eq!(create2_code, 200, "{create2_body}");
+
+    let (del_code, del_body) = send_unix_http(
+        sock,
+        "POST",
+        "/project-control",
+        token,
+        Some(&json!({
+            "type": "local-project/delete",
+            "workspaceId": "local",
+            "localProjectId": local_project_id
+        })),
+    )
+    .unwrap();
+    assert_eq!(del_code, 200, "{del_body}");
+
+    let (_, del_rpc_body) = post_rpc_envelope(
+        token,
+        "code-collab/get-file-index",
+        fixed_machine_id,
+        Some(sid2),
+        json!({ "sessionId": sid2 }),
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&del_rpc_body).unwrap()["result"]["code"],
+        "workspace_root_unavailable"
+    );
+}

@@ -325,6 +325,21 @@ pub(crate) async fn handle_machine_rpc(
                 Err(e) => rpc_port_err(&PortError::new(PortErrorKind::Internal, e)),
             }
         }
+        "code-collab/get-file-index"
+        | "code-collab/list-dir"
+        | "code-collab/search-files"
+        | "code-collab/open-text" => {
+            crate::code_collab_ipc::handle_code_collab_machine_rpc(
+                &st,
+                caller,
+                workspace_id,
+                owner_session_id,
+                &method,
+                &payload,
+                &params,
+            )
+            .await
+        }
         other => {
             if let Some(op_res) = dispatch_machine_rpc_op(
                 &st,

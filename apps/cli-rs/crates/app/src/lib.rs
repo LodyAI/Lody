@@ -17,7 +17,10 @@ pub use lody_ports::{
     AutomationRegistrationInput, AutomationRunInput, AutomationWaitRecord, BackendProfile,
     BranchListPage, BranchListQuery, BrowseDirectoryEntry, BrowseDirectoryPage,
     BrowseDirectoryQuery, BrowseEntryHints, BrowseRootsInfo, CapabilitySet, CheckoutBranchOutcome,
-    ClockPort, CustomCommandSpec, DataPlaneDelta, DataPlanePushSink, DataPlaneRoom,
+    ClockPort, CodeCollabDirEntryKind, CodeCollabEncodedTextPayload, CodeCollabErrorCode,
+    CodeCollabFileIndexSnapshot, CodeCollabListDirEntry, CodeCollabListDirOk, CodeCollabOpenTextOk,
+    CodeCollabRpcError, CodeCollabRpcPort, CodeCollabRpcResult, CodeCollabSearchFilesOk,
+    CodeCollabTextFormat, CustomCommandSpec, DataPlaneDelta, DataPlanePushSink, DataPlaneRoom,
     DataPlaneSyncPort, DataPlaneSyncResult, DelegatedResultRecord, DiffCaptureScope, DiffFileEntry,
     DirectoryChildEntry, DirectoryListPage, EntitlementStatus, EpochMs, ErrorCode,
     ErrorDisposition, FileSearchResult, HistoryBlock, HistoryTurnRecord, IdGeneratorPort,
@@ -1069,6 +1072,9 @@ pub trait ApplicationService: Send + Sync {
         Ok("not-owned".to_string())
     }
     fn session_history_rpc(&self) -> Option<Arc<dyn SessionHistoryRpcPort>> {
+        None
+    }
+    fn code_collab_rpc(&self) -> Option<Arc<dyn CodeCollabRpcPort>> {
         None
     }
     fn session_attachments(&self) -> Option<Arc<dyn SessionAttachmentPort>> {
