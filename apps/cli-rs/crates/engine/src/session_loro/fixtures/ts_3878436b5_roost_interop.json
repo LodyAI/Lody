@@ -1,0 +1,87 @@
+{
+  "source": {
+    "tsBaselineCommit": "3878436b569d637749037c9a0eaf06d582f6c6ea",
+    "roostTsCodecDir": "loro-roost@e607667/ts/src",
+    "generatedWith": "node-v24.22.1"
+  },
+  "workspaceId": "ws-ts-fixture",
+  "sessionId": "sess-ts-fixture",
+  "streamId": "ws-ts-fixture:sh:sess-ts-fixture",
+  "tsOwnerHex": "9957d8f252ba9b42b86851ada185c2f1935080c5cec4fc7b43abb2b4649ae1d0",
+  "turnIds": {
+    "user1": "019b0000000170008000000000000001",
+    "assistant1": "019b0000000270008000000000000002",
+    "permission1": "019b0000000370008000000000000003",
+    "state1": "019b0000000470008000000000000004",
+    "user2": "019b0000000570008000000000000005",
+    "supersession1": "019b0000000670008000000000000006",
+    "replacement1": "019b0000000770008000000000000007"
+  },
+  "batches_b64": [
+    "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"
+  ],
+  "expectedVisible": [
+    {
+      "id": "a-ts-1",
+      "role": "assistant",
+      "userTurnId": "u-ts-1",
+      "timestamp": "2026-12-13T00:00:01.000Z",
+      "finished": true,
+      "items": [
+        {
+          "type": "text",
+          "text": "a🚀bc"
+        },
+        {
+          "type": "tool_call",
+          "toolCallId": "tc-ts-1",
+          "title": "Run shell",
+          "status": "pending",
+          "permissionRequest": {
+            "requestId": "perm-ts-1",
+            "toolCallId": "tc-ts-1",
+            "outcome": {
+              "outcome": "selected",
+              "optionId": "allow_once"
+            }
+          }
+        },
+        {
+          "type": "thought",
+          "text": "ts-checked"
+        }
+      ]
+    },
+    {
+      "id": "u-ts-2",
+      "role": "user",
+      "status": "pending",
+      "timestamp": "2026-12-13T00:00:02.000Z",
+      "items": [
+        {
+          "type": "text",
+          "text": "follow up"
+        }
+      ]
+    },
+    {
+      "id": "u-ts-1",
+      "role": "user",
+      "userId": "user-ts-alice",
+      "status": "handled",
+      "read": true,
+      "timestamp": "2026-12-13T00:00:03.000Z",
+      "items": [
+        {
+          "type": "text",
+          "text": "edited by TS ✨"
+        }
+      ]
+    }
+  ]
+}

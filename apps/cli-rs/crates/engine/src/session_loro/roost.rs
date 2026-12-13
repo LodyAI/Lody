@@ -78,6 +78,81 @@ fn legacy_roost_room(session_id: &str) -> RoomKey {
     RoomKey::new(RoomKind::RoostStream, format!("session-{session_id}"))
 }
 
+fn roost_room_has_turns(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    room: &RoomKey,
+) -> PortResult<bool> {
+    let Some(snapshot) = roost_read_query(
+        hub,
+        workspace_id,
+        room,
+        RoostQuery::Headers {
+            before: None,
+            after: None,
+            limit: 1,
+        },
+    )?
+    else {
+        return Ok(false);
+    };
+    Ok(snapshot
+        .get("headers")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| !arr.is_empty()))
+}
+
+fn roost_room_exists(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    room: &RoomKey,
+) -> PortResult<bool> {
+    Ok(roost_read_query(hub, workspace_id, room, RoostQuery::Changes)?.is_some())
+}
+
+/// Resolves the active `RoostStream` room without migrating or double-writing:
+/// 1. Prefer canonical `{workspaceId}:sh:{sessionId}` when it already has turns.
+/// 2. Fall back to legacy `session-{sessionId}` when legacy has turns (or exists
+///    while canonical does not), keeping pre-upgrade Rust history unified and
+///    preventing re-dispatch of already-completed queued turns.
+/// 3. Otherwise use canonical `{workspaceId}:sh:{sessionId}` for new sessions.
+fn resolve_roost_active_room(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    session_id: &str,
+) -> PortResult<RoomKey> {
+    let canonical = canonical_roost_room(workspace_id, session_id)?;
+    if roost_room_has_turns(hub, workspace_id, &canonical)? {
+        return Ok(canonical);
+    }
+    let legacy = legacy_roost_room(session_id);
+    if roost_room_has_turns(hub, workspace_id, &legacy)?
+        || (!roost_room_exists(hub, workspace_id, &canonical)?
+            && roost_room_exists(hub, workspace_id, &legacy)?)
+    {
+        return Ok(legacy);
+    }
+    Ok(canonical)
+}
+
+fn resolve_roost_export_room(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    session_id: &str,
+) -> RoomKey {
+    let canonical = canonical_roost_room(workspace_id, session_id).ok();
+    let legacy = legacy_roost_room(session_id);
+    if let Some(c) = canonical.as_ref()
+        && roost_room_has_turns(hub, workspace_id, c).unwrap_or(false)
+    {
+        return c.clone();
+    }
+    if roost_room_has_turns(hub, workspace_id, &legacy).unwrap_or(false) {
+        return legacy;
+    }
+    canonical.unwrap_or(legacy)
+}
+
 fn derive_roost_owner_hex(writer_seed_b64: &str) -> PortResult<String> {
     let cache = OWNER_HEX_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Some(cached) = cache.lock().get(writer_seed_b64) {
@@ -1340,7 +1415,7 @@ pub(super) fn roost_find_queued_turn_status(
     session_id: &str,
     queued_turn_id: &str,
 ) -> PortResult<(bool, Option<String>, bool)> {
-    let room = canonical_roost_room(workspace_id, session_id)?;
+    let room = resolve_roost_active_room(hub, workspace_id, session_id)?;
     let mut before: Option<String> = None;
     let mut superseded: HashSet<String> = HashSet::new();
     let mut states_newest_first: HashMap<String, Vec<Value>> = HashMap::new();
@@ -1544,7 +1619,7 @@ pub(crate) fn roost_read_stored_entries(
     workspace_id: &WorkspaceId,
     session_id: &str,
 ) -> PortResult<Vec<RoostStoredEntry>> {
-    let room = canonical_roost_room(workspace_id, session_id)?;
+    let room = resolve_roost_active_room(hub, workspace_id, session_id)?;
     let projection = read_room_projection(hub, workspace_id, &room)?;
     Ok(projection
         .visible
@@ -1814,7 +1889,7 @@ pub(crate) fn roost_export_visible_entries(
     const MAX_ATTEMPTS: usize = 3;
     let canonical = canonical_roost_room(workspace_id, session_id).ok();
     let legacy = legacy_roost_room(session_id);
-    let mut room = canonical.clone().unwrap_or_else(|| legacy.clone());
+    let mut room = resolve_roost_export_room(hub, workspace_id, session_id);
 
     for attempt in 0..MAX_ATTEMPTS {
         let cursor_before = match read_roost_export_cursor(hub, workspace_id, &room) {
@@ -2343,7 +2418,7 @@ fn roost_append_raw_entry_with_seal(
     entry: &Value,
     seal: bool,
 ) -> PortResult<RoostStoredEntry> {
-    let room = canonical_roost_room(workspace_id, session_id)?;
+    let room = resolve_roost_active_room(hub, workspace_id, session_id)?;
     hub.ensure_room(workspace_id, &room, BTreeMap::new())?;
     let projection = read_room_projection(hub, workspace_id, &room)?;
     append_with_projection(hub, workspace_id, &room, &projection, entry, seal)
@@ -2372,7 +2447,7 @@ pub(crate) fn roost_upsert_raw_entry_with_seal(
     entry: &Value,
     seal: bool,
 ) -> PortResult<RoostStoredEntry> {
-    let room = canonical_roost_room(workspace_id, session_id)?;
+    let room = resolve_roost_active_room(hub, workspace_id, session_id)?;
     hub.ensure_room(workspace_id, &room, BTreeMap::new())?;
     let projection = read_room_projection(hub, workspace_id, &room)?;
     let target_id = entry_business_id(entry);
@@ -2570,403 +2645,5 @@ pub(crate) fn roost_replace_raw_entries(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use lody_ports::MachineId;
-
-    fn sync_roost_room_via_export_import(
-        src: &LoroEngineHub,
-        dst: &LoroEngineHub,
-        ws: &WorkspaceId,
-        room: &RoomKey,
-    ) {
-        dst.ensure_room(ws, room, BTreeMap::new())
-            .expect("ensure dst room");
-        let RpcResult::DocSnapshot { value, .. } = src
-            .engine()
-            .execute(ClientRequest::RoostRead {
-                namespace: ws.0.clone(),
-                room: room.clone(),
-                query: RoostQuery::Headers {
-                    before: None,
-                    after: None,
-                    limit: 256,
-                },
-            })
-            .expect("read src headers")
-        else {
-            panic!("expected DocSnapshot");
-        };
-        let v = wire_to_value(&value).expect("wire");
-        let headers = v
-            .pointer("/data/headers")
-            .and_then(Value::as_array)
-            .expect("headers array");
-        let mut updates_b64 = Vec::new();
-        for item in headers.iter().rev() {
-            let tid = item
-                .pointer("/header/turn_id")
-                .and_then(Value::as_str)
-                .expect("turn_id");
-            let next_seq = item
-                .pointer("/header/next_seq")
-                .and_then(Value::as_str)
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(1);
-            let RpcResult::DocSnapshot { value: exp, .. } = src
-                .engine()
-                .execute(ClientRequest::RoostRead {
-                    namespace: ws.0.clone(),
-                    room: room.clone(),
-                    query: RoostQuery::ExportUpdates {
-                        turn_id: tid.to_string(),
-                        from: "0".to_string(),
-                        limit: next_seq.max(1),
-                    },
-                })
-                .expect("export updates")
-            else {
-                panic!("expected DocSnapshot");
-            };
-            let ev = wire_to_value(&exp).expect("wire");
-            let b64 = ev
-                .pointer("/data/batch_b64")
-                .and_then(Value::as_str)
-                .expect("batch_b64")
-                .to_string();
-            updates_b64.push(b64);
-        }
-        drop(
-            dst.execute(ClientRequest::ImportRoomState {
-                namespace: ws.0.clone(),
-                room: room.clone(),
-                snapshot_b64: None,
-                updates_b64,
-                enqueue_outbox: false,
-                writer: None,
-            })
-            .expect("import room updates into dst"),
-        );
-    }
-
-    #[test]
-    fn canonical_room_and_lody_history_roundtrip_across_ts_wire_and_rust_engines() {
-        let hub_ts = LoroEngineHub::in_memory(MachineId("m_ts_peer".to_string()));
-        let hub_rs = LoroEngineHub::in_memory(MachineId("m_rs_peer".to_string()));
-        let ws = WorkspaceId("ws-interop-1".to_string());
-        let sid = "sess-interop-1";
-        let room = canonical_roost_room(&ws, sid).expect("canonical room");
-        assert_eq!(room.id, "ws-interop-1:sh:sess-interop-1");
-
-        // 1. TS peer writes a sealed primary user turn + unsealed primary assistant turn using lodyHistory v1.
-        hub_ts
-            .ensure_room(&ws, &room, BTreeMap::new())
-            .expect("ensure ts room");
-        let ts_seed = hub_ts.roost_writer_seed_b64().to_string();
-        let ts_owner_hex = derive_roost_owner_hex(&ts_seed).expect("ts owner");
-
-        let user_entry = json!({
-            "id": "u-ts-1",
-            "role": "user",
-            "status": "pending",
-            "read": false,
-            "timestamp": "2026-12-13T00:00:00Z",
-            "items": [{ "type": "text", "text": "hello from TS" }],
-        });
-        let (u_turn_id, _, u_sealed) = create_lody_turn(
-            &hub_ts,
-            &ws,
-            &room,
-            &ts_seed,
-            "u-ts-1",
-            "primary",
-            Vec::new(),
-            &user_entry,
-            true,
-        )
-        .expect("ts create sealed user turn");
-        assert!(u_sealed);
-
-        let asst_entry = json!({
-            "id": "a-ts-1",
-            "role": "assistant",
-            "userTurnId": "u-ts-1",
-            "timestamp": "2026-12-13T00:00:01Z",
-            "finished": false,
-            "items": [
-                { "type": "text", "text": "Hi " },
-                {
-                    "type": "tool_call",
-                    "toolCallId": "tc-1",
-                    "status": "pending",
-                    "permissionRequest": { "requestId": "perm-1" }
-                }
-            ],
-        });
-        let (a_turn_id, _, _) = create_lody_turn(
-            &hub_ts,
-            &ws,
-            &room,
-            &ts_seed,
-            "a-ts-1",
-            "primary",
-            Vec::new(),
-            &asst_entry,
-            false,
-        )
-        .expect("ts create unsealed assistant turn");
-
-        // TS also appends a sealed permission_response segment for perm-1.
-        let perm_env = json!({
-            "lodyHistory": {
-                "version": "1",
-                "kind": "permission_response",
-                "businessId": "perm-1",
-                "segmentId": format!("response:{ts_owner_hex}"),
-            },
-            "content": {
-                "assistantBusinessId": "a-ts-1",
-                "outcome": { "outcome": "selected", "optionId": "allow-once" },
-            },
-            "attachments": [],
-        });
-        let perm_key = lody_message_binding_key_b64(
-            "permission_response",
-            "perm-1",
-            &format!("response:{ts_owner_hex}"),
-        );
-        execute_batch(
-            &hub_ts,
-            &ws,
-            &room,
-            &ts_seed,
-            vec![
-                RoostBatchWrite::CreateOnce {
-                    key_b64: perm_key.clone(),
-                    parents: Vec::new(),
-                    content_json: perm_env.to_string(),
-                },
-                RoostBatchWrite::SealOnce {
-                    key_b64: perm_key,
-                    expected_next_seq: 1,
-                },
-            ],
-        )
-        .expect("ts permission response");
-
-        // Sync TS -> Rust via Roost wire updates.
-        sync_roost_room_via_export_import(&hub_ts, &hub_rs, &ws, &room);
-
-        // Rust reads both turns + permission_response overlay.
-        let rs_entries = roost_read_raw_entries(&hub_rs, &ws, sid).expect("rust read");
-        assert_eq!(rs_entries.len(), 2);
-        assert_eq!(rs_entries[0]["id"], "u-ts-1");
-        assert_eq!(rs_entries[0]["status"], "pending");
-        assert_eq!(
-            rs_entries[1]["items"][1]["permissionRequest"]["outcome"],
-            json!({ "outcome": "selected", "optionId": "allow-once" })
-        );
-
-        // 2. Rust updates BOTH the sealed TS user turn (status -> handled) AND the foreign unsealed
-        // assistant turn (streaming text + finished: true): neither fails Unauthorized or drops silently.
-        let mut updated_user = rs_entries[0].clone();
-        updated_user["status"] = json!("handled");
-        updated_user["read"] = json!(true);
-        let u_res = roost_upsert_raw_entry_with_seal(&hub_rs, &ws, sid, &updated_user, false)
-            .expect("rust updates sealed foreign user turn via state segment");
-        assert_eq!(u_res.roost_turn_id, u_turn_id);
-
-        let mut updated_asst = rs_entries[1].clone();
-        updated_asst["items"][0]["text"] = json!("Hi there!");
-        updated_asst["finished"] = json!(true);
-        let a_res = roost_upsert_raw_entry_with_seal(&hub_rs, &ws, sid, &updated_asst, true)
-            .expect("rust updates unsealed foreign assistant turn via state segment");
-        assert_eq!(a_res.roost_turn_id, a_turn_id);
-
-        // Rust also appends a brand new turn u-rs-2; verify it uses lodyHistory v1 envelope.
-        let rs_user_2 = json!({
-            "id": "u-rs-2",
-            "role": "user",
-            "status": "pending",
-            "timestamp": "2026-12-13T00:00:02Z",
-            "items": [{ "type": "text", "text": "from rust" }],
-        });
-        roost_append_raw_entry(&hub_rs, &ws, sid, &rs_user_2).expect("rust append");
-
-        // Sync Rust -> TS and verify TS sees exact state segments + lodyHistory v1 envelope!
-        sync_roost_room_via_export_import(&hub_rs, &hub_ts, &ws, &room);
-        let ts_read = roost_read_raw_entries(&hub_ts, &ws, sid).expect("ts read back");
-        assert_eq!(ts_read.len(), 3);
-        assert_eq!(ts_read[0]["status"], "handled");
-        assert_eq!(ts_read[0]["read"], true);
-        assert_eq!(ts_read[1]["items"][0]["text"], "Hi there!");
-        assert_eq!(ts_read[1]["finished"], true);
-        assert_eq!(ts_read[2]["id"], "u-rs-2");
-
-        // Verify raw wire envelope on hub_ts for u-rs-2 matches lodyHistory v1 contract.
-        let proj = read_room_projection(&hub_ts, &ws, &room).expect("projection");
-        assert!(proj.visible[2].uses_lody_envelope);
-
-        // 3. TS supersedes old u-ts-1 + a-ts-1 and creates replacement primary:digest for u-ts-1.
-        let (u_sealed_hash, a_sealed_hash) = {
-            let p_u = &proj.visible[0];
-            let p_a = &proj.visible[1];
-            // Seal a-ts-1 from TS first (per TS replaceEditableTail contract).
-            let (_, _, _) = edit_existing_turn(
-                &hub_ts,
-                &ws,
-                &room,
-                &ts_seed,
-                &p_a.roost_turn_id,
-                p_a.next_seq,
-                Vec::new(),
-                true,
-            )
-            .expect("seal a-ts-1 on ts");
-            let proj2 = read_room_projection(&hub_ts, &ws, &room).expect("proj2");
-            (
-                proj2.visible[0].sealed_hash.clone().expect("u hash"),
-                proj2.visible[1].sealed_hash.clone().expect("a hash"),
-            )
-        };
-        let mut targets = vec![
-            (u_turn_id.clone(), u_sealed_hash),
-            (a_turn_id.clone(), a_sealed_hash),
-        ];
-        targets.sort_by(|a, b| a.0.cmp(&b.0));
-        let sup_parents: Vec<RoostParentRef> = targets
-            .iter()
-            .map(|(id, hash)| RoostParentRef {
-                id: id.clone(),
-                hash_hex: hash.clone(),
-            })
-            .collect();
-        let sup_ids: Vec<String> = targets.iter().map(|(id, _)| id.clone()).collect();
-        let sup_env = json!({
-            "lodyHistory": {
-                "version": "1",
-                "kind": "supersession",
-                "businessId": "op-edit-resend-1",
-                "segmentId": "supersession",
-            },
-            "content": {
-                "version": "1",
-                "supersedes": sup_ids,
-            },
-            "attachments": [],
-        });
-        let sup_key =
-            lody_message_binding_key_b64("supersession", "op-edit-resend-1", "supersession");
-        let rep_entry = json!({
-            "id": "u-ts-1",
-            "role": "user",
-            "status": "pending",
-            "timestamp": "2026-12-13T00:00:03Z",
-            "items": [{ "type": "text", "text": "edited resend prompt" }],
-        });
-        let rep_env = build_lody_message_envelope("u-ts-1", "primary:edited1", &rep_entry);
-        let rep_key = lody_message_binding_key_b64("message", "u-ts-1", "primary:edited1");
-        execute_batch(
-            &hub_ts,
-            &ws,
-            &room,
-            &ts_seed,
-            vec![
-                RoostBatchWrite::CreateOnce {
-                    key_b64: sup_key.clone(),
-                    parents: sup_parents,
-                    content_json: sup_env.to_string(),
-                },
-                RoostBatchWrite::SealOnce {
-                    key_b64: sup_key,
-                    expected_next_seq: 1,
-                },
-                RoostBatchWrite::CreateOnce {
-                    key_b64: rep_key.clone(),
-                    parents: Vec::new(),
-                    content_json: rep_env.to_string(),
-                },
-                RoostBatchWrite::SealOnce {
-                    key_b64: rep_key,
-                    expected_next_seq: 1,
-                },
-            ],
-        )
-        .expect("supersede and append replacement");
-
-        sync_roost_room_via_export_import(&hub_ts, &hub_rs, &ws, &room);
-        let after_sup = roost_read_raw_entries(&hub_rs, &ws, sid).expect("rust read after sup");
-        assert_eq!(after_sup.len(), 2);
-        assert_eq!(after_sup[0]["id"], "u-rs-2");
-        assert_eq!(after_sup[1]["id"], "u-ts-1");
-        assert_eq!(after_sup[1]["items"][0]["text"], "edited resend prompt");
-    }
-
-    #[test]
-    fn splice_text_and_splice_array_patches_handle_unicode_scalars_and_idempotent_create_once() {
-        let primary = json!({
-            "id": "t-uni",
-            "role": "assistant",
-            "timestamp": "2026-12-13T00:00:00Z",
-            "items": [{ "type": "text", "text": "a😀c" }],
-        });
-        let state = json!({
-            "format": "lody-message-state",
-            "version": 1,
-            "primaryTurnId": "01900000000070008000000000000001",
-            "patches": [
-                {
-                    "kind": "spliceText",
-                    "path": [{ "key": "items" }, { "index": 0 }, { "key": "text" }],
-                    "index": 1,
-                    "delete": 1,
-                    "text": "🚀b",
-                },
-                {
-                    "kind": "spliceArray",
-                    "path": [{ "key": "items" }],
-                    "index": 1,
-                    "delete": 0,
-                    "valuesJson": "[{\"type\":\"thought\",\"text\":\"hmm\"}]",
-                }
-            ]
-        });
-        let projected =
-            apply_roost_message_state(&primary, "01900000000070008000000000000001", &state)
-                .expect("apply unicode spliceText + spliceArray");
-        assert_eq!(projected["items"][0]["text"], "a🚀bc");
-        assert_eq!(projected["items"][1]["type"], "thought");
-
-        // Reconnect retry with identical roost_append_raw_entry is idempotent; conflicting content fails Conflict.
-        let hub = LoroEngineHub::in_memory(MachineId("m_idemp".to_string()));
-        let ws = WorkspaceId("ws-idemp".to_string());
-        let sid = "sess-idemp";
-        let entry = json!({
-            "id": "u-retry",
-            "role": "user",
-            "status": "pending",
-            "timestamp": "2026-12-13T00:00:00Z",
-            "items": [{ "type": "text", "text": "once" }],
-        });
-        roost_append_raw_entry(&hub, &ws, sid, &entry).expect("first append");
-        roost_append_raw_entry(&hub, &ws, sid, &entry).expect("idempotent retry append");
-        let conflict = roost_append_raw_entry(
-            &hub,
-            &ws,
-            sid,
-            &json!({
-                "id": "u-retry",
-                "role": "user",
-                "status": "pending",
-                "timestamp": "2026-12-13T00:00:00Z",
-                "items": [{ "type": "text", "text": "tampered" }],
-            }),
-        )
-        .expect_err("conflicting content on same id must fail Conflict");
-        assert_eq!(conflict.kind, PortErrorKind::Conflict);
-        assert_eq!(
-            roost_read_raw_entries(&hub, &ws, sid).expect("read").len(),
-            1
-        );
-    }
-}
+#[path = "roost_tests.rs"]
+mod tests;

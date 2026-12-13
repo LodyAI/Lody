@@ -8,6 +8,7 @@ use lody_ports::{
 };
 use parking_lot::{Mutex, RwLock};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use uuid::Uuid;
@@ -25,7 +26,7 @@ struct SessionRevisionState {
     revision: u64,
     log: SessionRevisionLog,
     writes: Arc<Mutex<()>>,
-    last_observed: Option<Vec<(String, Value)>>,
+    last_observed: Option<Vec<(String, [u8; 32])>>,
     pending_external_reset: bool,
 }
 
@@ -106,7 +107,7 @@ impl RoostHistoryService {
         &self,
         workspace_id: &WorkspaceId,
         session_id: &SessionId,
-        observed: Vec<(String, Value)>,
+        observed: Vec<(String, [u8; 32])>,
     ) -> (u64, SessionRevisionLog) {
         let count = observed.len();
         let mut revs = self.revisions.lock();
@@ -173,7 +174,7 @@ impl RoostHistoryService {
         &self,
         workspace_id: &WorkspaceId,
         session_id: &SessionId,
-        observed: Vec<(String, Value)>,
+        observed: Vec<(String, [u8; 32])>,
         structural: bool,
         from: Option<usize>,
         ids: Vec<String>,
@@ -267,20 +268,68 @@ fn build_closed_frame(session_id: &str, subscription_id: &str) -> Value {
     })
 }
 
-fn entry_identity_snapshot(entries: &[Value]) -> Vec<(String, Value)> {
+fn hash_json_value(hasher: &mut Sha256, value: &Value) {
+    match value {
+        Value::Null => hasher.update([0]),
+        Value::Bool(b) => hasher.update([1, u8::from(*b)]),
+        Value::Number(n) => {
+            let s = n.to_string();
+            hasher.update([2]);
+            hasher.update(s.len().to_be_bytes());
+            hasher.update(s.as_bytes());
+        }
+        Value::String(s) => {
+            hasher.update([3]);
+            hasher.update(s.len().to_be_bytes());
+            hasher.update(s.as_bytes());
+        }
+        Value::Array(arr) => {
+            hasher.update([4]);
+            hasher.update(arr.len().to_be_bytes());
+            for item in arr {
+                hash_json_value(hasher, item);
+            }
+        }
+        Value::Object(map) => {
+            hasher.update([5]);
+            let mut entries: Vec<(&str, &Value)> =
+                map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            entries.sort_by_key(|(k, _)| *k);
+            hasher.update(entries.len().to_be_bytes());
+            for (k, v) in entries {
+                hasher.update(k.len().to_be_bytes());
+                hasher.update(k.as_bytes());
+                hash_json_value(hasher, v);
+            }
+        }
+    }
+}
+
+fn entry_digest(entry: &Value) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hash_json_value(&mut hasher, entry);
+    hasher.finalize().into()
+}
+
+fn entry_identity_snapshot(entries: &[Value]) -> Vec<(String, [u8; 32])> {
     entries
         .iter()
-        .map(|e| (entry_business_id(e).unwrap_or("").to_string(), e.clone()))
+        .map(|e| {
+            (
+                entry_business_id(e).unwrap_or("").to_string(),
+                entry_digest(e),
+            )
+        })
         .collect()
 }
 
-fn records_identity_snapshot(records: &[RoostRawEntryRecord]) -> Vec<(String, Value)> {
+fn records_identity_snapshot(records: &[RoostRawEntryRecord]) -> Vec<(String, [u8; 32])> {
     records
         .iter()
         .map(|r| {
             (
                 entry_business_id(&r.entry).unwrap_or("").to_string(),
-                r.entry.clone(),
+                entry_digest(&r.entry),
             )
         })
         .collect()
@@ -1917,6 +1966,112 @@ mod tests {
             .expect("readChanges after remote append");
         assert_eq!(after_append.result["state"], json!("ready"));
         assert_eq!(after_append.result["ids"], json!(["u2"]));
+        let cp5 = after_append.result["checkpoint"]
+            .as_str()
+            .expect("cp5")
+            .to_string();
+
+        // Append u3 so we have [u1, u2, u3] and test middle-item edit, reorder, and middle removal.
+        svc.write_history(
+            &ws,
+            &sid,
+            "append",
+            &json!({
+                "entry": {
+                    "id": "u3",
+                    "role": "user",
+                    "status": "pending",
+                    "timestamp": "2026-12-13T00:00:03Z",
+                    "items": [{ "type": "text", "text": "third" }],
+                }
+            }),
+        )
+        .expect("append u3");
+        let page6 = svc
+            .read_history(
+                &ws,
+                &sid,
+                &json!({ "kind": "readLatestPage", "limit": 10, "withCheckpoint": true }),
+            )
+            .expect("read page6");
+        let cp6 = page6.result["checkpoint"]
+            .as_str()
+            .expect("cp6")
+            .to_string();
+        assert_ne!(cp6, cp5);
+
+        // Middle-item remote edit on u2 emits delta with ONLY "u2".
+        {
+            let mut entries = dp.entries.lock();
+            entries[1]["items"][0]["text"] = json!("next edited");
+        }
+        let after_mid_edit = svc
+            .read_history(
+                &ws,
+                &sid,
+                &json!({ "kind": "readChanges", "checkpoint": cp6, "includeBodies": true }),
+            )
+            .expect("readChanges after middle edit");
+        assert_eq!(after_mid_edit.result["state"], json!("ready"));
+        assert_eq!(after_mid_edit.result["ids"], json!(["u2"]));
+        let cp7 = after_mid_edit.result["checkpoint"]
+            .as_str()
+            .expect("cp7")
+            .to_string();
+
+        // Remote reorder [u1, u2, u3] -> [u1, u3, u2] triggers external reset with no duplicates/gaps.
+        {
+            let mut entries = dp.entries.lock();
+            entries.swap(1, 2);
+        }
+        let after_reorder = svc
+            .read_history(
+                &ws,
+                &sid,
+                &json!({ "kind": "readChanges", "checkpoint": cp7, "includeBodies": true }),
+            )
+            .expect("readChanges after reorder");
+        assert_eq!(after_reorder.result["state"], json!("reset"));
+        let cp8 = after_reorder.result["checkpoint"]
+            .as_str()
+            .expect("cp8")
+            .to_string();
+        let all_reordered = svc
+            .read_history(&ws, &sid, &json!({ "kind": "readAll" }))
+            .expect("readAll after reorder");
+        let reordered_ids: Vec<&str> = all_reordered
+            .result
+            .as_array()
+            .expect("array")
+            .iter()
+            .filter_map(|e| e["id"].as_str())
+            .collect();
+        assert_eq!(reordered_ids, vec!["u1", "u3", "u2"]);
+
+        // Remote middle deletion [u1, u3, u2] -> [u1, u2] triggers external reset cleanly.
+        {
+            let mut entries = dp.entries.lock();
+            entries.remove(1);
+        }
+        let after_mid_delete = svc
+            .read_history(
+                &ws,
+                &sid,
+                &json!({ "kind": "readChanges", "checkpoint": cp8, "includeBodies": true }),
+            )
+            .expect("readChanges after middle deletion");
+        assert_eq!(after_mid_delete.result["state"], json!("reset"));
+        let all_deleted = svc
+            .read_history(&ws, &sid, &json!({ "kind": "readAll" }))
+            .expect("readAll after middle deletion");
+        let remaining_ids: Vec<&str> = all_deleted
+            .result
+            .as_array()
+            .expect("array")
+            .iter()
+            .filter_map(|e| e["id"].as_str())
+            .collect();
+        assert_eq!(remaining_ids, vec!["u1", "u2"]);
     }
 
     #[test]
