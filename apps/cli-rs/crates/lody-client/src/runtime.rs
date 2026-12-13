@@ -194,6 +194,10 @@ impl LodyClientRuntime {
         self.projections.read().get(workspace_id).cloned()
     }
 
+    pub(crate) fn repo_client(&self) -> &Arc<RepoClient> {
+        &self.repo_client
+    }
+
     pub(crate) fn control_backend(&self) -> &Arc<dyn LodyControlBackend> {
         &self.control_backend
     }

@@ -1,0 +1,635 @@
+use super::{
+    SESSION_DOC_CAS_RETRIES, is_precondition_failed, json_reply, optional_str, require_str,
+};
+use crate::port::{CatalogEvent, ClientEventKind, ClientReply, SessionEvent};
+use crate::rooms::{
+    is_path_not_found_client_error, json_from_wire_value, session_doc, session_doc_id,
+    wire_patch_from_ops, wire_path_from_segments, wire_value_from_json,
+};
+use crate::runtime::LodyClientRuntime;
+use lody_ports::{PortError, PortErrorKind, PortResult, SessionId, TurnId, WorkspaceId};
+use loro_repo_client::loro_repo_types::repo_meta::{
+    RepoMetaSnapshot, set_doc_meta_field, upsert_doc,
+};
+use loro_repo_client::loro_repo_types::{
+    ClientRequest, FlockEntry, FlockReadBudget, FlockReadSelector, RepoError, RoomKey, RpcResult,
+    TxId, WireValue, WritePrecondition,
+};
+use loro_repo_client::{ClientError, DocHandle, Namespace, ReadMode};
+use serde_json::{Value, json};
+
+struct SessionMetaState {
+    tx_id: TxId,
+    room_tx_id: TxId,
+    snapshot: RepoMetaSnapshot,
+}
+
+struct EnqueueMqOutcome {
+    tx_id: TxId,
+    should_check_meta_publish: bool,
+    newly_inserted: bool,
+}
+
+fn mq_item_turn_id(item: &Value) -> Option<&str> {
+    item.get("turnId")
+        .or_else(|| item.get("userTurnId"))
+        .and_then(Value::as_str)
+}
+
+fn mq_item_matches_turn_id(item: &Value, turn_id: &TurnId) -> bool {
+    item.get("turnId").and_then(Value::as_str) == Some(turn_id.0.as_str())
+        || item.get("userTurnId").and_then(Value::as_str) == Some(turn_id.0.as_str())
+}
+
+fn normalized_mq_author(item: &Value) -> Option<&str> {
+    item.get("authorUserId")
+        .or_else(|| item.get("author"))
+        .or_else(|| item.get("userId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn same_mq_user_input(existing: &Value, incoming: &Value) -> bool {
+    let prompt_matches = match (
+        existing
+            .get("prompt")
+            .and_then(Value::as_str)
+            .map(str::trim),
+        incoming
+            .get("prompt")
+            .and_then(Value::as_str)
+            .map(str::trim),
+    ) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    };
+    let blocks_matches = existing.get("inputBlocks").filter(|v| !v.is_null())
+        == incoming.get("inputBlocks").filter(|v| !v.is_null());
+    let author_matches = normalized_mq_author(existing) == normalized_mq_author(incoming);
+    prompt_matches && blocks_matches && author_matches
+}
+
+fn meta_doc_string_field(
+    meta_snap: &RepoMetaSnapshot,
+    doc_id: &str,
+    field: &str,
+) -> Option<String> {
+    let rec = meta_snap.docs.get(doc_id)?;
+    if rec.deleted {
+        return None;
+    }
+    let raw = rec.meta.get(field)?;
+    let jv = serde_json::to_value(WireValue(raw.clone())).ok()?;
+    jv.as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn session_create_meta_selectors(doc_id: &str) -> PortResult<Vec<FlockReadSelector>> {
+    Ok(vec![
+        FlockReadSelector::Key {
+            key: vec![
+                wire_value_from_json(&json!("e"))?,
+                wire_value_from_json(&json!(doc_id))?,
+            ],
+        },
+        FlockReadSelector::Prefix {
+            prefix: vec![
+                wire_value_from_json(&json!("m"))?,
+                wire_value_from_json(&json!(doc_id))?,
+            ],
+        },
+    ])
+}
+
+fn session_mq_meta_selectors(doc_id: &str) -> PortResult<Vec<FlockReadSelector>> {
+    Ok(vec![
+        FlockReadSelector::Key {
+            key: vec![
+                wire_value_from_json(&json!("e"))?,
+                wire_value_from_json(&json!(doc_id))?,
+            ],
+        },
+        FlockReadSelector::Key {
+            key: vec![
+                wire_value_from_json(&json!("m"))?,
+                wire_value_from_json(&json!(doc_id))?,
+                wire_value_from_json(&json!("lastHandledUserMsgId"))?,
+            ],
+        },
+        FlockReadSelector::Key {
+            key: vec![
+                wire_value_from_json(&json!("m"))?,
+                wire_value_from_json(&json!(doc_id))?,
+                wire_value_from_json(&json!("latestUserMsgId"))?,
+            ],
+        },
+    ])
+}
+
+/// Ensures `RoomKey::meta()` exists locally, cold-pulls it online when configured,
+/// and reads only the targeted `FlockReadMany` selectors along with `room_tx_id`.
+async fn read_session_meta_keys(
+    runtime: &LodyClientRuntime,
+    ns: &Namespace,
+    selectors: Vec<FlockReadSelector>,
+    pull_once: bool,
+) -> PortResult<SessionMetaState> {
+    if pull_once {
+        ns.meta()
+            .batch(Vec::new(), None)
+            .await
+            .map(|_ack| ())
+            .map_err(crate::error::map_client_err)?;
+        if !runtime.read_only_offline() {
+            let statuses = ns
+                .remote_status(None)
+                .await
+                .map_err(crate::error::map_client_err)?;
+            if !statuses.is_empty() {
+                match ns.sync_rooms(vec![RoomKey::meta()], None, true).await {
+                    Ok(_report) => {}
+                    Err(err)
+                        if matches!(
+                            err,
+                            ClientError::Closed | ClientError::Rpc(RepoError::ReceiveHalted { .. })
+                        ) =>
+                    {
+                        return Err(crate::error::map_client_err(err));
+                    }
+                    Err(err) => {
+                        lody_telemetry::tracing::warn!(
+                            workspace_id = %ns.id(),
+                            error = %err,
+                            "meta room cold pull failed; continuing with local meta state"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    let res = runtime
+        .repo_client()
+        .raw_call(ClientRequest::FlockReadMany {
+            namespace: ns.id().to_owned(),
+            room: RoomKey::meta(),
+            selectors,
+            budget: FlockReadBudget {
+                max_rows: 1024,
+                max_bytes: 262_144,
+            },
+        })
+        .await
+        .map_err(crate::error::map_client_err)?;
+    match res {
+        RpcResult::FlockReadMany {
+            tx_id,
+            room_tx_id,
+            results,
+            ..
+        } => {
+            let live_entries: Vec<FlockEntry> = results
+                .into_iter()
+                .flatten()
+                .filter(|entry| !entry.deleted)
+                .map(|entry| FlockEntry {
+                    key: entry.key,
+                    value: entry.value,
+                })
+                .collect();
+            Ok(SessionMetaState {
+                tx_id,
+                room_tx_id,
+                snapshot: RepoMetaSnapshot::from_entries(&live_entries),
+            })
+        }
+        other => Err(PortError::new(
+            PortErrorKind::Internal,
+            format!("expected flock_read_many for meta, got {other:?}"),
+        )),
+    }
+}
+
+async fn ensure_session_doc_created(doc: &DocHandle, session_id: &SessionId) -> PortResult<TxId> {
+    let root_path = wire_path_from_segments(&[])?.0;
+    for attempt in 0..SESSION_DOC_CAS_RETRIES {
+        let snap = doc
+            .read(root_path.clone(), ReadMode::PullOnce)
+            .await
+            .map_err(crate::error::map_client_err)?;
+        let root_val = json_from_wire_value(WireValue(snap.value))?;
+        let mut ops = Vec::new();
+        match root_val.get("meta").and_then(Value::as_object) {
+            None => ops.push(json!({
+                "op": "set",
+                "path": ["meta"],
+                "value": { "sessionId": session_id.0, "queuePaused": false }
+            })),
+            Some(meta) => {
+                if meta.get("sessionId").is_none_or(Value::is_null) {
+                    ops.push(json!({
+                        "op": "set",
+                        "path": ["meta", "sessionId"],
+                        "value": session_id.0
+                    }));
+                }
+                if meta.get("queuePaused").is_none_or(Value::is_null) {
+                    ops.push(json!({
+                        "op": "set",
+                        "path": ["meta", "queuePaused"],
+                        "value": false
+                    }));
+                }
+            }
+        }
+        if root_val.get("mq").is_none_or(Value::is_null) {
+            ops.push(json!({ "op": "set", "path": ["mq"], "value": [] }));
+        }
+        if root_val.get("control").is_none_or(Value::is_null) {
+            ops.push(json!({ "op": "set", "path": ["control"], "value": {} }));
+        }
+        if ops.is_empty() {
+            return Ok(snap.tx_id);
+        }
+        let patch = wire_patch_from_ops(Value::Array(ops))?;
+        let pre = WritePrecondition::Cas {
+            expected_room_tx_id: snap.room_tx_id,
+        };
+        match doc.apply_patch(patch.0, Some(pre)).await {
+            Ok(ack) => return Ok(ack.tx_id),
+            Err(err) if is_precondition_failed(&err) && attempt + 1 < SESSION_DOC_CAS_RETRIES => {
+                continue;
+            }
+            Err(err) => return Err(crate::error::map_client_err(err)),
+        }
+    }
+    Err(PortError::new(
+        PortErrorKind::Conflict,
+        "session create conflicted after bounded CAS retries",
+    ))
+}
+
+async fn upsert_session_create_meta_cas(
+    runtime: &LodyClientRuntime,
+    ns: &Namespace,
+    sid: &SessionId,
+    doc_id: &str,
+    fields: &[(String, WireValue)],
+    initial_meta: SessionMetaState,
+) -> PortResult<(TxId, bool)> {
+    let mut initial_meta = Some(initial_meta);
+    for attempt in 0..SESSION_DOC_CAS_RETRIES {
+        let meta_state = match initial_meta.take() {
+            Some(state) => state,
+            None => {
+                read_session_meta_keys(runtime, ns, session_create_meta_selectors(doc_id)?, false)
+                    .await?
+            }
+        };
+        let existing = meta_state.snapshot.docs.get(doc_id);
+        if existing.is_some_and(|rec| rec.deleted) {
+            return Err(PortError::new(
+                PortErrorKind::Conflict,
+                format!("session '{}' has been deleted", sid.0),
+            ));
+        }
+        let needs_existence = existing.is_none_or(|rec| rec.exists != Some(true));
+        let missing_fields: Vec<(String, WireValue)> = match existing {
+            Some(rec) => fields
+                .iter()
+                .filter(|(k, _)| !rec.meta.contains_key(k))
+                .cloned()
+                .collect(),
+            None => fields.to_vec(),
+        };
+        let ops = if needs_existence {
+            upsert_doc(doc_id, missing_fields, std::iter::empty::<String>())
+        } else if missing_fields.is_empty() {
+            return Ok((meta_state.tx_id, false));
+        } else {
+            missing_fields
+                .into_iter()
+                .map(|(k, v)| set_doc_meta_field(doc_id, k, v))
+                .collect()
+        };
+        let pre = WritePrecondition::Cas {
+            expected_room_tx_id: meta_state.room_tx_id,
+        };
+        match ns.meta().batch(ops, Some(pre)).await {
+            Ok(ack) => return Ok((ack.tx_id, true)),
+            Err(err) if is_precondition_failed(&err) && attempt + 1 < SESSION_DOC_CAS_RETRIES => {
+                continue;
+            }
+            Err(err) => return Err(crate::error::map_client_err(err)),
+        }
+    }
+    Err(PortError::new(
+        PortErrorKind::Conflict,
+        "session create meta update conflicted after bounded CAS retries",
+    ))
+}
+
+async fn read_session_mq_state(doc: &DocHandle) -> PortResult<(TxId, TxId, Option<Vec<Value>>)> {
+    let mq_path = wire_path_from_segments(&[json!("mq")])?.0;
+    let root_path = wire_path_from_segments(&[])?.0;
+    match doc.read(mq_path, ReadMode::PullOnce).await {
+        Ok(snap) => {
+            let items = json_from_wire_value(WireValue(snap.value))?
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            Ok((snap.room_tx_id, snap.tx_id, Some(items)))
+        }
+        Err(err) if is_path_not_found_client_error(&err) => {
+            let root_snap = doc
+                .read(root_path, ReadMode::PullOnce)
+                .await
+                .map_err(crate::error::map_client_err)?;
+            let root_val = json_from_wire_value(WireValue(root_snap.value))?;
+            let maybe_items = root_val.get("mq").and_then(Value::as_array).cloned();
+            Ok((root_snap.room_tx_id, root_snap.tx_id, maybe_items))
+        }
+        Err(err) => Err(crate::error::map_client_err(err)),
+    }
+}
+
+async fn enqueue_session_mq_item(
+    runtime: &LodyClientRuntime,
+    ns: &Namespace,
+    doc: &DocHandle,
+    doc_id: &str,
+    turn_id: &TurnId,
+    item: Value,
+) -> PortResult<EnqueueMqOutcome> {
+    let mut meta_pulled = false;
+    for attempt in 0..SESSION_DOC_CAS_RETRIES {
+        let (expected_room_tx_id, doc_tx_id, mq_state) = read_session_mq_state(doc).await?;
+        let existing_in_mq = mq_state.as_ref().and_then(|items| {
+            items
+                .iter()
+                .enumerate()
+                .find(|(_, entry)| mq_item_matches_turn_id(entry, turn_id))
+                .map(|(idx, entry)| (idx, entry, items.len()))
+        });
+        if let Some((idx, existing, len)) = existing_in_mq {
+            if !same_mq_user_input(existing, &item) {
+                return Err(PortError::new(
+                    PortErrorKind::Conflict,
+                    format!(
+                        "turn '{}' already queued with conflicting payload",
+                        turn_id.0
+                    ),
+                ));
+            }
+            return Ok(EnqueueMqOutcome {
+                tx_id: doc_tx_id,
+                should_check_meta_publish: idx + 1 == len,
+                newly_inserted: false,
+            });
+        }
+        let meta_state = read_session_meta_keys(
+            runtime,
+            ns,
+            session_mq_meta_selectors(doc_id)?,
+            !meta_pulled,
+        )
+        .await?;
+        meta_pulled = true;
+        // Only treat `lastHandledUserMsgId` as proven terminal state; never treat
+        // `latestUserMsgId`, queue hints, or absent records as completed.
+        if meta_doc_string_field(&meta_state.snapshot, doc_id, "lastHandledUserMsgId").as_deref()
+            == Some(turn_id.0.as_str())
+        {
+            return Ok(EnqueueMqOutcome {
+                tx_id: doc_tx_id,
+                should_check_meta_publish: false,
+                newly_inserted: false,
+            });
+        }
+        let patch = match mq_state {
+            Some(items) => wire_patch_from_ops(json!([
+                {
+                    "op": "arr_splice",
+                    "path": ["mq"],
+                    "at": items.len(),
+                    "del": 0,
+                    "items": [item.clone()]
+                }
+            ]))?,
+            None => wire_patch_from_ops(json!([
+                {
+                    "op": "set",
+                    "path": ["mq"],
+                    "value": [item.clone()]
+                }
+            ]))?,
+        };
+        let pre = WritePrecondition::Cas {
+            expected_room_tx_id,
+        };
+        match doc.apply_patch(patch.0, Some(pre)).await {
+            Ok(ack) => {
+                return Ok(EnqueueMqOutcome {
+                    tx_id: ack.tx_id,
+                    should_check_meta_publish: true,
+                    newly_inserted: true,
+                });
+            }
+            Err(err) if is_precondition_failed(&err) && attempt + 1 < SESSION_DOC_CAS_RETRIES => {
+                continue;
+            }
+            Err(err) => return Err(crate::error::map_client_err(err)),
+        }
+    }
+    Err(PortError::new(
+        PortErrorKind::Conflict,
+        "session enqueue conflicted after bounded CAS retries",
+    ))
+}
+
+async fn publish_queued_meta_cas(
+    runtime: &LodyClientRuntime,
+    ns: &Namespace,
+    doc: &DocHandle,
+    doc_id: &str,
+    turn_id: &TurnId,
+    newly_inserted: bool,
+    now_ms: u64,
+) -> PortResult<bool> {
+    for attempt in 0..SESSION_DOC_CAS_RETRIES {
+        let meta_state = read_session_meta_keys(
+            runtime,
+            ns,
+            session_mq_meta_selectors(doc_id)?,
+            attempt == 0 && !newly_inserted,
+        )
+        .await?;
+        let last_handled =
+            meta_doc_string_field(&meta_state.snapshot, doc_id, "lastHandledUserMsgId");
+        if last_handled.as_deref() == Some(turn_id.0.as_str()) {
+            return Ok(false);
+        }
+        if !newly_inserted {
+            let latest_msg = meta_doc_string_field(&meta_state.snapshot, doc_id, "latestUserMsgId");
+            if latest_msg.as_deref() == Some(turn_id.0.as_str()) {
+                return Ok(false);
+            }
+        }
+        let (_, _, mq_state) = read_session_mq_state(doc).await?;
+        let is_still_tail = mq_state.is_some_and(|items| {
+            items.last().and_then(mq_item_turn_id) == Some(turn_id.0.as_str())
+        });
+        if !is_still_tail {
+            return Ok(false);
+        }
+        let pre = WritePrecondition::Cas {
+            expected_room_tx_id: meta_state.room_tx_id,
+        };
+        match ns
+            .meta()
+            .batch(
+                vec![
+                    set_doc_meta_field(
+                        doc_id,
+                        "latestUserMsgId",
+                        wire_value_from_json(&Value::String(turn_id.0.clone()))?,
+                    ),
+                    set_doc_meta_field(
+                        doc_id,
+                        "messageQueueUpdatedAt",
+                        wire_value_from_json(&json!(now_ms))?,
+                    ),
+                ],
+                Some(pre),
+            )
+            .await
+        {
+            Ok(_ack) => return Ok(true),
+            Err(err) if is_precondition_failed(&err) && attempt + 1 < SESSION_DOC_CAS_RETRIES => {
+                continue;
+            }
+            Err(err) => return Err(crate::error::map_client_err(err)),
+        }
+    }
+    Err(PortError::new(
+        PortErrorKind::Conflict,
+        "session meta update conflicted after bounded CAS retries",
+    ))
+}
+
+pub(super) async fn create_session(
+    runtime: &LodyClientRuntime,
+    workspace_id: &WorkspaceId,
+    ns: &Namespace,
+    sid: &SessionId,
+    payload: &Value,
+) -> PortResult<ClientReply> {
+    let doc_id = session_doc_id(sid);
+    let mut fields: Vec<(String, WireValue)> = Vec::new();
+    if let Some(obj) = payload.as_object() {
+        for (k, v) in obj {
+            if k != "sessionId" {
+                fields.push((k.clone(), wire_value_from_json(v)?));
+            }
+        }
+    }
+    let initial_meta =
+        read_session_meta_keys(runtime, ns, session_create_meta_selectors(&doc_id)?, true).await?;
+    if initial_meta
+        .snapshot
+        .docs
+        .get(&doc_id)
+        .is_some_and(|rec| rec.deleted)
+    {
+        return Err(PortError::new(
+            PortErrorKind::Conflict,
+            format!("session '{}' has been deleted", sid.0),
+        ));
+    }
+
+    let doc_tx_id = ensure_session_doc_created(&session_doc(ns, sid), sid).await?;
+    let (meta_tx_id, meta_updated) =
+        upsert_session_create_meta_cas(runtime, ns, sid, &doc_id, &fields, initial_meta).await?;
+    runtime.ensure_session_observers(workspace_id, sid, ns);
+    if meta_updated {
+        drop(runtime.event_bus().emit(ClientEventKind::Catalog(
+            CatalogEvent::SessionListUpdated {
+                workspace_id: workspace_id.clone(),
+            },
+        )));
+    }
+    json_reply(json!({
+        "workspaceId": workspace_id.0,
+        "sessionId": sid.0,
+        "docTxId": doc_tx_id.0,
+        "metaTxId": meta_tx_id.0,
+    }))
+}
+
+pub(super) async fn send_session_message(
+    runtime: &LodyClientRuntime,
+    workspace_id: &WorkspaceId,
+    ns: &Namespace,
+    sid: &SessionId,
+    turn_id: Option<TurnId>,
+    payload: &Value,
+) -> PortResult<ClientReply> {
+    let tid = turn_id
+        .or_else(|| optional_str(payload, "turnId").map(|s| TurnId(s.to_string())))
+        .ok_or_else(|| {
+            PortError::new(
+                PortErrorKind::InvalidInput,
+                "turn_id or payload.turnId is required",
+            )
+        })?;
+    let prompt = require_str(payload, "prompt")?;
+    let author_user_id = optional_str(payload, "userId")
+        .or_else(|| optional_str(payload, "authorUserId"))
+        .or_else(|| optional_str(payload, "author"));
+    let input_blocks = payload.get("inputBlocks").filter(|v| !v.is_null()).cloned();
+    let doc_id = session_doc_id(sid);
+    let doc = session_doc(ns, sid);
+    let mut item = json!({
+        "turnId": tid.0,
+        "prompt": prompt,
+        "status": "queued",
+        "createdAtMs": runtime.clock().now_epoch_ms().as_u64(),
+    });
+    if let Some(uid) = author_user_id {
+        item["authorUserId"] = Value::String(uid.to_string());
+    }
+    if let Some(blocks) = input_blocks {
+        item["inputBlocks"] = blocks;
+    }
+    let outcome = enqueue_session_mq_item(runtime, ns, &doc, &doc_id, &tid, item).await?;
+    if outcome.should_check_meta_publish {
+        let now_ms = runtime.clock().now_epoch_ms().as_u64();
+        let published = publish_queued_meta_cas(
+            runtime,
+            ns,
+            &doc,
+            &doc_id,
+            &tid,
+            outcome.newly_inserted,
+            now_ms,
+        )
+        .await?;
+        if published {
+            drop(runtime.event_bus().emit(ClientEventKind::Session(
+                SessionEvent::ActivityChanged {
+                    workspace_id: workspace_id.clone(),
+                    session_id: sid.clone(),
+                    state: "queued".to_string(),
+                },
+            )));
+        }
+    }
+    json_reply(json!({
+        "workspaceId": workspace_id.0,
+        "sessionId": sid.0,
+        "turnId": tid.0,
+        "txId": outcome.tx_id.0,
+    }))
+}
