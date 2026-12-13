@@ -2086,54 +2086,232 @@ async fn lody_client_send_message_idempotency_preserves_order_latest_and_rejects
     let doc_id = format!("session-{}", sid.0);
     let clock = Arc::new(SimClock::default());
     let kek = Arc::new(common::InMemoryKekCustody::default());
+    let expected_ab = [("turn-a", "prompt A"), ("turn-b", "prompt B")];
+    let blocks_a = json!([{ "type": "text", "text": "block-a" }]);
 
-    let hub = LoroEngineHub::open_dir(tmp.path(), machine_id).expect("open hub");
-    let repo_client = hub.engine().connect_in_process(ClientOptions::default());
-    let backend: Arc<dyn LodyControlBackend> = common::make_backend("user-mq-idem");
-    let host_bridge: Arc<dyn ClientHostBridge> = Arc::new(common::SimHostBridge {
-        token: Some("tok-mq-idem".to_string()),
-        kek,
-        passkey: common::MockPasskeyPort,
-    });
-    let rt = Arc::new(LodyClientRuntime::new(
-        repo_client,
-        backend,
-        host_bridge,
-        Arc::new(PlaintextStubE2eeEngine::default()),
-        Arc::clone(&clock) as Arc<dyn ClockPort>,
-    ));
-    let cfg = ClientStartConfig {
-        server_profile: common::test_profile(),
-        base_data_dir: tmp.path().to_path_buf(),
-        initial_workspace_id: None,
-        read_only_offline: true,
+    let start_rt = |hub: &LoroEngineHub, data_dir: &Path| {
+        let repo_client = hub.engine().connect_in_process(ClientOptions::default());
+        let backend: Arc<dyn LodyControlBackend> = common::make_backend("user-mq-idem");
+        let host_bridge: Arc<dyn ClientHostBridge> = Arc::new(common::SimHostBridge {
+            token: Some("tok-mq-idem".to_string()),
+            kek: Arc::clone(&kek),
+            passkey: common::MockPasskeyPort,
+        });
+        let runtime = Arc::new(LodyClientRuntime::new(
+            repo_client,
+            backend,
+            host_bridge,
+            Arc::new(PlaintextStubE2eeEngine::default()),
+            Arc::clone(&clock) as Arc<dyn ClockPort>,
+        ));
+        let cfg = ClientStartConfig {
+            server_profile: common::test_profile(),
+            base_data_dir: data_dir.to_path_buf(),
+            initial_workspace_id: None,
+            read_only_offline: true,
+        };
+        (runtime, cfg)
     };
-    rt.start(cfg).await.expect("start rt");
-    let mut event_rx = rt.subscribe_events().await.expect("subscribe events");
-    let attach_reply = rt
+
+    let cids_before_retry = {
+        let hub1 = LoroEngineHub::open_dir(tmp.path(), machine_id.clone()).expect("open hub1");
+        let (rt, cfg) = start_rt(&hub1, tmp.path());
+        rt.start(cfg).await.expect("start rt1");
+        let mut event_rx = rt.subscribe_events().await.expect("subscribe events");
+        let attach_reply = rt
+            .execute(ClientCommand::Workspace {
+                action: "attach".into(),
+                workspace_id: Some(ws.clone()),
+                payload: json!({ "securityMode": { "mode": "plaintext" } }),
+            })
+            .await
+            .expect("attach workspace");
+        assert!(matches!(attach_reply, ClientReply::Json { .. }));
+        let create_reply = rt
+            .execute(ClientCommand::Session {
+                action: "create".into(),
+                workspace_id: ws.clone(),
+                session_id: Some(sid.clone()),
+                turn_id: None,
+                payload: json!({ "title": "MQ Idempotency Session" }),
+            })
+            .await
+            .expect("create session");
+        assert!(matches!(create_reply, ClientReply::Json { .. }));
+        assert_eq!(drain_queued_activity_events(&mut event_rx, &ws, &sid), 0);
+
+        let ts_client = hub1.engine().connect_in_process(ClientOptions::default());
+        let ts_ns = ts_client.namespace(
+            &ws.0,
+            NamespaceConfig {
+                encryption: EncryptionPolicy::Plaintext,
+                ..NamespaceConfig::default()
+            },
+        );
+
+        let send_a_reply = rt
+            .execute(ClientCommand::Session {
+                action: "send_message".into(),
+                workspace_id: ws.clone(),
+                session_id: Some(sid.clone()),
+                turn_id: Some(TurnId("turn-a".into())),
+                payload: json!({
+                    "prompt": "prompt A",
+                    "userId": "user-alpha",
+                    "inputBlocks": blocks_a.clone(),
+                }),
+            })
+            .await
+            .expect("send A");
+        assert!(matches!(send_a_reply, ClientReply::Json { .. }));
+        assert_eq!(drain_queued_activity_events(&mut event_rx, &ws, &sid), 1);
+
+        clock.advance_sync_ms(500);
+        let send_b_reply = rt
+            .execute(ClientCommand::Session {
+                action: "send_message".into(),
+                workspace_id: ws.clone(),
+                session_id: Some(sid.clone()),
+                turn_id: Some(TurnId("turn-b".into())),
+                payload: json!({
+                    "prompt": "prompt B",
+                    "userId": "user-alpha",
+                    "inputBlocks": [{ "type": "text", "text": "block-b" }],
+                }),
+            })
+            .await
+            .expect("send B");
+        assert!(matches!(send_b_reply, ClientReply::Json { .. }));
+        assert_eq!(drain_queued_activity_events(&mut event_rx, &ws, &sid), 1);
+
+        assert_rust_reads_mq_exact(&rt, &ws, &sid, &expected_ab).await;
+        assert_ts_reads_mq_exact(&ts_ns, doc_id.as_str(), &expected_ab).await;
+        assert_both_sides_latest_user_msg_id(&rt, &ts_ns, &ws, &sid, doc_id.as_str(), "turn-b")
+            .await;
+        let cids_before_retry = read_ts_mq_cids(&ts_ns, doc_id.as_str()).await;
+        assert_eq!(cids_before_retry.len(), 2);
+
+        // Retry still-queued A at a newer clock tick with identical stable user inputs:
+        // must be idempotent without reverting latestUserMsgId from B to A or re-emitting queued event.
+        clock.advance_sync_ms(1_000);
+        let ClientReply::Json {
+            data: retry_a_data, ..
+        } = rt
+            .execute(ClientCommand::Session {
+                action: "send_message".into(),
+                workspace_id: ws.clone(),
+                session_id: Some(sid.clone()),
+                turn_id: Some(TurnId("turn-a".into())),
+                payload: json!({
+                    "prompt": "prompt A",
+                    "userId": "user-alpha",
+                    "inputBlocks": blocks_a.clone(),
+                }),
+            })
+            .await
+            .expect("idempotent retry of still-queued A")
+        else {
+            panic!("expected json reply for idempotent retry A");
+        };
+        assert_eq!(retry_a_data["turnId"], "turn-a");
+        assert_eq!(
+            drain_queued_activity_events(&mut event_rx, &ws, &sid),
+            0,
+            "idempotent retry must not emit duplicate queued notification"
+        );
+        assert_rust_reads_mq_exact(&rt, &ws, &sid, &expected_ab).await;
+        assert_ts_reads_mq_exact(&ts_ns, doc_id.as_str(), &expected_ab).await;
+        assert_both_sides_latest_user_msg_id(&rt, &ts_ns, &ws, &sid, doc_id.as_str(), "turn-b")
+            .await;
+        assert_eq!(
+            read_ts_mq_cids(&ts_ns, doc_id.as_str()).await,
+            cids_before_retry
+        );
+
+        // Same turnId (`turn-a`) with mutated prompt, inputBlocks, or authorUserId must reject as Conflict.
+        clock.advance_sync_ms(1_000);
+        let conflict_cases = [
+            (
+                "changed prompt",
+                json!({
+                    "prompt": "prompt A mutated",
+                    "userId": "user-alpha",
+                    "inputBlocks": blocks_a.clone(),
+                }),
+            ),
+            (
+                "changed inputBlocks",
+                json!({
+                    "prompt": "prompt A",
+                    "userId": "user-alpha",
+                    "inputBlocks": [{ "type": "text", "text": "block-a-mutated" }],
+                }),
+            ),
+            (
+                "changed author",
+                json!({
+                    "prompt": "prompt A",
+                    "userId": "user-beta",
+                    "inputBlocks": blocks_a.clone(),
+                }),
+            ),
+        ];
+        for (label, conflict_payload) in conflict_cases {
+            let Err(err) = rt
+                .execute(ClientCommand::Session {
+                    action: "send_message".into(),
+                    workspace_id: ws.clone(),
+                    session_id: Some(sid.clone()),
+                    turn_id: Some(TurnId("turn-a".into())),
+                    payload: conflict_payload,
+                })
+                .await
+            else {
+                panic!("conflicting payload for same turnId ({label}) must be rejected");
+            };
+            assert_eq!(
+                err.kind,
+                PortErrorKind::Conflict,
+                "expected Conflict error kind for {label}, got {err:?}"
+            );
+            assert_eq!(
+                drain_queued_activity_events(&mut event_rx, &ws, &sid),
+                0,
+                "rejected conflict ({label}) must not emit queued notification"
+            );
+        }
+
+        assert_rust_reads_mq_exact(&rt, &ws, &sid, &expected_ab).await;
+        assert_ts_reads_mq_exact(&ts_ns, doc_id.as_str(), &expected_ab).await;
+        assert_both_sides_latest_user_msg_id(&rt, &ts_ns, &ws, &sid, doc_id.as_str(), "turn-b")
+            .await;
+        assert_eq!(
+            read_ts_mq_cids(&ts_ns, doc_id.as_str()).await,
+            cids_before_retry
+        );
+
+        rt.stop().await.expect("stop rt1");
+        cids_before_retry
+    };
+
+    // Cold reopen preserves persisted [A, B], $cid identities, latestUserMsgId == B, and idempotent retry.
+    let hub2 = LoroEngineHub::open_dir(tmp.path(), machine_id).expect("reopen hub2");
+    let (rt2, cfg2) = start_rt(&hub2, tmp.path());
+    rt2.start(cfg2).await.expect("start rt2");
+    let mut event_rx2 = rt2.subscribe_events().await.expect("subscribe events rt2");
+    let reattach_reply = rt2
         .execute(ClientCommand::Workspace {
             action: "attach".into(),
             workspace_id: Some(ws.clone()),
             payload: json!({ "securityMode": { "mode": "plaintext" } }),
         })
         .await
-        .expect("attach workspace");
-    assert!(matches!(attach_reply, ClientReply::Json { .. }));
-    let create_reply = rt
-        .execute(ClientCommand::Session {
-            action: "create".into(),
-            workspace_id: ws.clone(),
-            session_id: Some(sid.clone()),
-            turn_id: None,
-            payload: json!({ "title": "MQ Idempotency Session" }),
-        })
-        .await
-        .expect("create session");
-    assert!(matches!(create_reply, ClientReply::Json { .. }));
-    assert_eq!(drain_queued_activity_events(&mut event_rx, &ws, &sid), 0);
+        .expect("reattach rt2");
+    assert!(matches!(reattach_reply, ClientReply::Json { .. }));
+    assert_eq!(drain_queued_activity_events(&mut event_rx2, &ws, &sid), 0);
 
-    let ts_client = hub.engine().connect_in_process(ClientOptions::default());
-    let ts_ns = ts_client.namespace(
+    let ts_client2 = hub2.engine().connect_in_process(ClientOptions::default());
+    let ts_ns2 = ts_client2.namespace(
         &ws.0,
         NamespaceConfig {
             encryption: EncryptionPolicy::Plaintext,
@@ -2141,55 +2319,11 @@ async fn lody_client_send_message_idempotency_preserves_order_latest_and_rejects
         },
     );
 
-    let blocks_a = json!([{ "type": "text", "text": "block-a" }]);
-    let send_a_reply = rt
-        .execute(ClientCommand::Session {
-            action: "send_message".into(),
-            workspace_id: ws.clone(),
-            session_id: Some(sid.clone()),
-            turn_id: Some(TurnId("turn-a".into())),
-            payload: json!({
-                "prompt": "prompt A",
-                "userId": "user-alpha",
-                "inputBlocks": blocks_a.clone(),
-            }),
-        })
-        .await
-        .expect("send A");
-    assert!(matches!(send_a_reply, ClientReply::Json { .. }));
-    assert_eq!(drain_queued_activity_events(&mut event_rx, &ws, &sid), 1);
-
-    clock.advance(Duration::from_millis(500)).await;
-    let send_b_reply = rt
-        .execute(ClientCommand::Session {
-            action: "send_message".into(),
-            workspace_id: ws.clone(),
-            session_id: Some(sid.clone()),
-            turn_id: Some(TurnId("turn-b".into())),
-            payload: json!({
-                "prompt": "prompt B",
-                "userId": "user-alpha",
-                "inputBlocks": [{ "type": "text", "text": "block-b" }],
-            }),
-        })
-        .await
-        .expect("send B");
-    assert!(matches!(send_b_reply, ClientReply::Json { .. }));
-    assert_eq!(drain_queued_activity_events(&mut event_rx, &ws, &sid), 1);
-
-    let expected_ab = [("turn-a", "prompt A"), ("turn-b", "prompt B")];
-    assert_rust_reads_mq_exact(&rt, &ws, &sid, &expected_ab).await;
-    assert_ts_reads_mq_exact(&ts_ns, doc_id.as_str(), &expected_ab).await;
-    assert_both_sides_latest_user_msg_id(&rt, &ts_ns, &ws, &sid, doc_id.as_str(), "turn-b").await;
-    let cids_before_retry = read_ts_mq_cids(&ts_ns, doc_id.as_str()).await;
-    assert_eq!(cids_before_retry.len(), 2);
-
-    // Retry still-queued A at a newer clock tick with identical stable user inputs:
-    // must be idempotent without reverting latestUserMsgId from B to A or re-emitting queued event.
-    clock.advance(Duration::from_millis(1_000)).await;
+    clock.advance_sync_ms(1_000);
     let ClientReply::Json {
-        data: retry_a_data, ..
-    } = rt
+        data: retry_after_reopen,
+        ..
+    } = rt2
         .execute(ClientCommand::Session {
             action: "send_message".into(),
             workspace_id: ws.clone(),
@@ -2198,88 +2332,23 @@ async fn lody_client_send_message_idempotency_preserves_order_latest_and_rejects
             payload: json!({
                 "prompt": "prompt A",
                 "userId": "user-alpha",
-                "inputBlocks": blocks_a.clone(),
-            }),
-        })
-        .await
-        .expect("idempotent retry of still-queued A")
-    else {
-        panic!("expected json reply for idempotent retry A");
-    };
-    assert_eq!(retry_a_data["turnId"], "turn-a");
-    assert_eq!(
-        drain_queued_activity_events(&mut event_rx, &ws, &sid),
-        0,
-        "idempotent retry must not emit duplicate queued notification"
-    );
-    assert_rust_reads_mq_exact(&rt, &ws, &sid, &expected_ab).await;
-    assert_ts_reads_mq_exact(&ts_ns, doc_id.as_str(), &expected_ab).await;
-    assert_both_sides_latest_user_msg_id(&rt, &ts_ns, &ws, &sid, doc_id.as_str(), "turn-b").await;
-    assert_eq!(
-        read_ts_mq_cids(&ts_ns, doc_id.as_str()).await,
-        cids_before_retry
-    );
-
-    // Same turnId (`turn-a`) with mutated prompt, inputBlocks, or authorUserId must reject as Conflict.
-    clock.advance(Duration::from_millis(1_000)).await;
-    let conflict_cases = [
-        (
-            "changed prompt",
-            json!({
-                "prompt": "prompt A mutated",
-                "userId": "user-alpha",
-                "inputBlocks": blocks_a.clone(),
-            }),
-        ),
-        (
-            "changed inputBlocks",
-            json!({
-                "prompt": "prompt A",
-                "userId": "user-alpha",
-                "inputBlocks": [{ "type": "text", "text": "block-a-mutated" }],
-            }),
-        ),
-        (
-            "changed author",
-            json!({
-                "prompt": "prompt A",
-                "userId": "user-beta",
                 "inputBlocks": blocks_a,
             }),
-        ),
-    ];
-    for (label, conflict_payload) in conflict_cases {
-        let Err(err) = rt
-            .execute(ClientCommand::Session {
-                action: "send_message".into(),
-                workspace_id: ws.clone(),
-                session_id: Some(sid.clone()),
-                turn_id: Some(TurnId("turn-a".into())),
-                payload: conflict_payload,
-            })
-            .await
-        else {
-            panic!("conflicting payload for same turnId ({label}) must be rejected");
-        };
-        assert_eq!(
-            err.kind,
-            PortErrorKind::Conflict,
-            "expected Conflict error kind for {label}, got {err:?}"
-        );
-        assert_eq!(
-            drain_queued_activity_events(&mut event_rx, &ws, &sid),
-            0,
-            "rejected conflict ({label}) must not emit queued notification"
-        );
-    }
-
-    assert_rust_reads_mq_exact(&rt, &ws, &sid, &expected_ab).await;
-    assert_ts_reads_mq_exact(&ts_ns, doc_id.as_str(), &expected_ab).await;
-    assert_both_sides_latest_user_msg_id(&rt, &ts_ns, &ws, &sid, doc_id.as_str(), "turn-b").await;
+        })
+        .await
+        .expect("idempotent retry of still-queued A after reopen")
+    else {
+        panic!("expected json reply for post-reopen retry A");
+    };
+    assert_eq!(retry_after_reopen["turnId"], "turn-a");
+    assert_eq!(drain_queued_activity_events(&mut event_rx2, &ws, &sid), 0);
+    assert_rust_reads_mq_exact(&rt2, &ws, &sid, &expected_ab).await;
+    assert_ts_reads_mq_exact(&ts_ns2, doc_id.as_str(), &expected_ab).await;
+    assert_both_sides_latest_user_msg_id(&rt2, &ts_ns2, &ws, &sid, doc_id.as_str(), "turn-b").await;
     assert_eq!(
-        read_ts_mq_cids(&ts_ns, doc_id.as_str()).await,
+        read_ts_mq_cids(&ts_ns2, doc_id.as_str()).await,
         cids_before_retry
     );
 
-    rt.stop().await.expect("stop rt");
+    rt2.stop().await.expect("stop rt2");
 }
