@@ -1388,6 +1388,12 @@ impl EngineScheduleRepo {
             }
             return Ok(());
         }
+        if doc.enabled && doc.machine_id != parsed.machine_id {
+            return Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "reassigning an enabled TS schedule to this machine is unavailable until local TS schedule execution is supported",
+            ));
+        }
 
         let created_at = doc
             .definition_obj

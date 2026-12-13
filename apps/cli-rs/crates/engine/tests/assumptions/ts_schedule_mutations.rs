@@ -940,3 +940,185 @@ fn ts_schedule_mutations_reject_split_brain_sync_and_cloud_or_outdated_targets()
     );
     assert!(!data_dir.join("schedules.sqlite").exists());
 }
+
+#[test]
+fn ts_schedule_edit_blocks_enabled_cross_machine_reassign_but_preserves_paused_and_same_machine() {
+    use lody_ports::VirtualClock;
+
+    let temp = tempfile::tempdir().unwrap();
+    let data_dir = temp.path().join("data");
+    let mid = MachineId("m_local_rust".to_string());
+    let remote_mid = MachineId("m_remote_ts".to_string());
+    let ws = WorkspaceId("ws_mut_reassign".to_string());
+    let owner = UserId("u_owner".to_string());
+    let existing_sid = SessionId("sess_3".to_string());
+
+    let hub = LoroEngineHub::open_dir(&data_dir, mid.clone()).unwrap();
+    seed_local_machine_agent_project_session(&hub, &ws, &mid, &owner, "proj_3", &existing_sid);
+    let clock = Arc::new(VirtualClock::new(1_700_000_000_000));
+    let repo = EngineScheduleRepo::new(Arc::clone(&hub)).with_clock(Arc::clone(&clock) as _);
+
+    let remote_draft = json!({
+        "title": "Running On Machine B",
+        "machineId": remote_mid.0,
+        "trigger": { "kind": "cron", "expression": "0 * * * *", "timeZone": "UTC" },
+        "misfirePolicy": { "kind": "skip" },
+        "overlapPolicy": "skip",
+        "agent": { "agentConfigId": "agent_codex" },
+        "destination": { "kind": "new_session" },
+        "retryPolicy": { "dispatchMaxAttempts": 2, "dispatchMaxAgeMs": 300_000 },
+        "prompt": "Run on remote TS machine"
+    });
+    let mut local_target_draft = remote_draft.clone();
+    local_target_draft["machineId"] = json!(mid.0);
+
+    // 1) Enabled schedule running on another machine rejects cross-machine edit with Unavailable
+    //    and leaves the entire LoroDoc and Flock registry row completely unchanged.
+    seed_synced_ts_schedule(
+        &hub,
+        &ws,
+        &remote_mid,
+        &owner,
+        "sched_remote_enabled",
+        "act_remote_1",
+        true,
+        1_700_000_000_000,
+        1_700_000_000_000,
+        &remote_draft,
+    );
+    let sr_room = RoomKey::flock(format!("{}:sr", ws.0));
+    let Ok(RpcResult::DocSnapshot {
+        value: doc_before_wire,
+        ..
+    }) = hub.engine().execute(ClientRequest::DocRead {
+        namespace: ws.0.clone(),
+        room: RoomKey::doc("schedule-sched_remote_enabled"),
+        path: WirePath(Default::default()),
+    })
+    else {
+        panic!("expected seeded remote enabled doc");
+    };
+    let doc_before = serde_json::to_value(&doc_before_wire).unwrap();
+    let row_before = hub
+        .flock_get_optional(&ws, &sr_room, &["schedule", "sched_remote_enabled"])
+        .unwrap()
+        .expect("expected seeded remote enabled registry row");
+
+    assert_eq!(
+        repo.edit_schedule(
+            &ws,
+            &owner,
+            "sched_remote_enabled",
+            "req_reassign_enabled",
+            &local_target_draft,
+        )
+        .unwrap_err()
+        .kind,
+        PortErrorKind::Unavailable
+    );
+
+    let Ok(RpcResult::DocSnapshot {
+        value: doc_after_wire,
+        ..
+    }) = hub.engine().execute(ClientRequest::DocRead {
+        namespace: ws.0.clone(),
+        room: RoomKey::doc("schedule-sched_remote_enabled"),
+        path: WirePath(Default::default()),
+    })
+    else {
+        panic!("expected remote enabled doc to remain intact");
+    };
+    let doc_after = serde_json::to_value(&doc_after_wire).unwrap();
+    let row_after = hub
+        .flock_get_optional(&ws, &sr_room, &["schedule", "sched_remote_enabled"])
+        .unwrap()
+        .expect("expected remote enabled registry row to remain intact");
+    assert_eq!(doc_after, doc_before);
+    assert_eq!(row_after, row_before);
+
+    // 2) Paused schedule from another machine can still be reassigned to local machine (remains paused),
+    //    supports idempotent edit replay, and subsequent resume still fails as Unavailable.
+    seed_synced_ts_schedule(
+        &hub,
+        &ws,
+        &remote_mid,
+        &owner,
+        "sched_remote_paused",
+        "act_remote_paused",
+        false,
+        1_700_000_000_000,
+        1_700_000_000_000,
+        &remote_draft,
+    );
+    clock.advance_ms(1_000);
+    repo.edit_schedule(
+        &ws,
+        &owner,
+        "sched_remote_paused",
+        "req_reassign_paused",
+        &local_target_draft,
+    )
+    .unwrap();
+    repo.edit_schedule(
+        &ws,
+        &owner,
+        "sched_remote_paused",
+        "req_reassign_paused",
+        &local_target_draft,
+    )
+    .unwrap();
+    let paused_reassigned = repo
+        .get_schedule(&ws, "sched_remote_paused")
+        .unwrap()
+        .unwrap();
+    assert_eq!(paused_reassigned.machine_id, mid);
+    assert!(!paused_reassigned.enabled);
+    assert_eq!(
+        repo.resume_schedule(&ws, &owner, "sched_remote_paused", "req_resume_paused")
+            .unwrap_err()
+            .kind,
+        PortErrorKind::Unavailable
+    );
+
+    // 3) Same-machine edit of an enabled TS schedule continues to succeed and replay idempotently.
+    seed_synced_ts_schedule(
+        &hub,
+        &ws,
+        &mid,
+        &owner,
+        "sched_local_enabled",
+        "act_local_1",
+        true,
+        1_700_000_000_000,
+        1_700_000_000_000,
+        &local_target_draft,
+    );
+    let mut same_machine_v2 = local_target_draft.clone();
+    same_machine_v2["title"] = json!("Updated Same Machine Schedule");
+    clock.advance_ms(1_000);
+    repo.edit_schedule(
+        &ws,
+        &owner,
+        "sched_local_enabled",
+        "req_same_machine",
+        &same_machine_v2,
+    )
+    .unwrap();
+    repo.edit_schedule(
+        &ws,
+        &owner,
+        "sched_local_enabled",
+        "req_same_machine",
+        &same_machine_v2,
+    )
+    .unwrap();
+    let local_after = repo
+        .get_schedule(&ws, "sched_local_enabled")
+        .unwrap()
+        .unwrap();
+    assert_eq!(local_after.machine_id, mid);
+    assert!(local_after.enabled);
+    assert_eq!(local_after.title, "Updated Same Machine Schedule");
+
+    assert!(!data_dir.join("schedules.sqlite").exists());
+}
