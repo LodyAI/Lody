@@ -6,7 +6,10 @@ use crate::remote_sync_runner::{WorkspaceRemoteSyncState, tick_workspace_remote_
 use crate::schedule_runner::tick_workspace_schedules;
 use crate::task_scope::{TaskScope, TaskSpawner};
 use futures_util::future::join_all;
-use lody_app::{ApplicationService, AttachedWorkspaceView, VerifiedPrincipal};
+use lody_app::{
+    AppCommand, ApplicationService, AttachedWorkspaceView, VerifiedPrincipal,
+    enforce_command_policy,
+};
 use lody_kernel::next_supervisor_wake_deadline_ms;
 use lody_ports::{
     AutomationWaitRecord, AutomationWorkspaceScope, PortError, PortErrorKind, PortResult,
@@ -714,6 +717,56 @@ impl DaemonRuntime {
             session_id,
             verdict,
         })
+    }
+
+    pub(crate) fn enforce_command_policy_for_workspace(
+        &self,
+        caller: &VerifiedPrincipal,
+        cmd: &AppCommand,
+    ) -> PortResult<()> {
+        let entitlement = match (
+            cmd.is_new_remote_dispatch(caller),
+            &self.deps.backend,
+            cmd.target_workspace(),
+        ) {
+            (true, Some(backend), Some(ws_id)) => match backend.entitlement() {
+                Some(entitlement_port) => Some(entitlement_port.workspace_entitlement(ws_id)?),
+                None => None,
+            },
+            _ => None,
+        };
+        enforce_command_policy(caller, cmd, entitlement.as_ref())
+    }
+
+    pub(crate) fn steer_session_rpc_sync(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+        expected_turn_id: Option<&str>,
+        turn: lody_ports::LoroPendingUserTurn,
+    ) -> PortResult<lody_app::SessionSteerRpcOutcome> {
+        let fut =
+            self.handle_steer_session_rpc(caller, workspace_id, session_id, expected_turn_id, turn);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+                tokio::task::block_in_place(|| handle.block_on(fut))
+            } else if let Some(rt) = &self.owned_tokio {
+                rt.block_on(fut)
+            } else {
+                Err(PortError::new(
+                    PortErrorKind::Internal,
+                    "single-threaded tokio runtime cannot block_in_place",
+                ))
+            }
+        } else if let Some(rt) = &self.owned_tokio {
+            rt.block_on(fut)
+        } else {
+            Err(PortError::new(
+                PortErrorKind::Internal,
+                "tokio runtime unavailable",
+            ))
+        }
     }
 
     pub(crate) async fn handle_steer_session_rpc(

@@ -67,13 +67,16 @@ pub use actor::{
 use automation_runner::{
     ManagedRunRegistry, resolve_contained_workdir, tick_workspace_automations,
 };
+use invocation_context::{
+    resolve_active_invocation_context, resolve_session_exists_in_workspace,
+    resolve_session_workdir, revoke_preview_candidate_in_workspace,
+};
 use lody_app::{
     AppCommand, AppQuery, AppResponse, ApplicationService, AttachedWorkspaceView, CapabilitySet,
     CustomCommandSpec, DaemonStatusView, HistoryTurnRecord, LocalProjectId, MachineId,
     McpHttpEndpointConfig, PortError, PortErrorKind, PortResult, ProfileId, ScheduleEditPatch,
     SessionId, SessionRuntimeStatus, StorageLeaseMode, TerminalEventSink, TurnId, UserId,
-    VerifiedPrincipal, WorkspaceId, WorkspaceSecurityMode, enforce_command_policy,
-    enforce_query_policy,
+    VerifiedPrincipal, WorkspaceId, WorkspaceSecurityMode, enforce_query_policy,
 };
 use lody_kernel::{ChildRejectReason, SessionPhase};
 use lody_ports::{
@@ -1068,25 +1071,6 @@ impl DaemonRuntime {
             session_id,
             turn_id,
         })
-    }
-
-    pub(crate) fn enforce_command_policy_for_workspace(
-        &self,
-        caller: &VerifiedPrincipal,
-        cmd: &AppCommand,
-    ) -> PortResult<()> {
-        let entitlement = match (
-            cmd.is_new_remote_dispatch(caller),
-            &self.deps.backend,
-            cmd.target_workspace(),
-        ) {
-            (true, Some(backend), Some(ws_id)) => match backend.entitlement() {
-                Some(entitlement_port) => Some(entitlement_port.workspace_entitlement(ws_id)?),
-                None => None,
-            },
-            _ => None,
-        };
-        enforce_command_policy(caller, cmd, entitlement.as_ref())
     }
 
     pub async fn execute_async(
@@ -2890,27 +2874,7 @@ impl ApplicationService for DaemonRuntime {
         expected_turn_id: Option<&str>,
         turn: lody_ports::LoroPendingUserTurn,
     ) -> PortResult<lody_app::SessionSteerRpcOutcome> {
-        let fut =
-            self.handle_steer_session_rpc(caller, workspace_id, session_id, expected_turn_id, turn);
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
-                tokio::task::block_in_place(|| handle.block_on(fut))
-            } else if let Some(rt) = &self.owned_tokio {
-                rt.block_on(fut)
-            } else {
-                Err(PortError::new(
-                    PortErrorKind::Internal,
-                    "single-threaded tokio runtime cannot block_in_place",
-                ))
-            }
-        } else if let Some(rt) = &self.owned_tokio {
-            rt.block_on(fut)
-        } else {
-            Err(PortError::new(
-                PortErrorKind::Internal,
-                "tokio runtime unavailable",
-            ))
-        }
+        self.steer_session_rpc_sync(caller, workspace_id, session_id, expected_turn_id, turn)
     }
 
     fn session_history_rpc(&self) -> Option<Arc<dyn SessionHistoryRpcPort>> {
@@ -2973,12 +2937,7 @@ impl ApplicationService for DaemonRuntime {
         workspace_id: &WorkspaceId,
         session_id: &SessionId,
     ) -> PortResult<Option<lody_ports::ActiveInvocationContext>> {
-        crate::invocation_context::resolve_active_invocation_context(
-            self,
-            caller,
-            workspace_id,
-            session_id,
-        )
+        resolve_active_invocation_context(self, caller, workspace_id, session_id)
     }
 
     fn session_exists_in_workspace(
@@ -2987,11 +2946,7 @@ impl ApplicationService for DaemonRuntime {
         workspace_id: &WorkspaceId,
         session_id: &SessionId,
     ) -> PortResult<bool> {
-        crate::invocation_context::resolve_session_exists_in_workspace(
-            self,
-            workspace_id,
-            session_id,
-        )
+        resolve_session_exists_in_workspace(self, workspace_id, session_id)
     }
 
     fn session_workdir(
@@ -3000,7 +2955,7 @@ impl ApplicationService for DaemonRuntime {
         workspace_id: &WorkspaceId,
         session_id: &SessionId,
     ) -> PortResult<Option<String>> {
-        crate::invocation_context::resolve_session_workdir(self, workspace_id, session_id)
+        resolve_session_workdir(self, workspace_id, session_id)
     }
 
     fn revoke_preview_candidate(
@@ -3010,12 +2965,7 @@ impl ApplicationService for DaemonRuntime {
         session_id: &SessionId,
         stop_process: bool,
     ) -> PortResult<bool> {
-        crate::invocation_context::revoke_preview_candidate_in_workspace(
-            self,
-            workspace_id,
-            session_id,
-            stop_process,
-        )
+        revoke_preview_candidate_in_workspace(self, workspace_id, session_id, stop_process)
     }
 
     fn resolve_session_tool_account_binding(
