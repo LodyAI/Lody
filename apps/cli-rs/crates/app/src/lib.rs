@@ -2,6 +2,7 @@
 
 pub mod error;
 pub mod history_query;
+pub mod machine_agent_config;
 pub mod mcp_catalog;
 pub mod mcp_session_orchestration;
 pub mod mcp_session_read;
@@ -54,6 +55,10 @@ pub use lody_ports::{
     WorkspaceBundlePlanRoom, WorkspaceBundlePort, WorkspaceCatalogBaselineStatus, WorkspaceId,
     WorkspaceSecurityMode, encode_uri_component, get_machine_monitor_observer_key,
     get_machine_monitor_snapshot_key, platform_machine_monitor_sample_ms,
+};
+pub use machine_agent_config::{
+    ParsedMachineAgentConfigRpc, authorize_machine_agent_config_caller,
+    parse_machine_agent_config_rpc_params,
 };
 pub use mcp_catalog::{
     DEFAULT_MCP_CATALOG_LIMIT, DEFAULT_MCP_SCHEDULE_LIMIT, MAX_MCP_CATALOG_CURSOR_CHARS,
@@ -1309,5 +1314,14 @@ pub trait ApplicationService: Send + Sync {
             PortErrorKind::Forbidden,
             "session tool invocation context is unavailable",
         ))
+    }
+
+    fn control_machine_agent_config(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        _params: Value,
+    ) -> PortResult<Value> {
+        Err(PortError::capability_unavailable("machineAgentConfig"))
     }
 }

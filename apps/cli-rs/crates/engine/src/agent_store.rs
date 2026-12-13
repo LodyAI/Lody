@@ -594,7 +594,12 @@ impl LoroEngineHub {
             .collect())
     }
 
-    fn publish_machine_protocol_capabilities(&self, ws: &WorkspaceId, mid: &str) -> PortResult<()> {
+    fn publish_machine_protocol_capabilities(
+        &self,
+        ws: &WorkspaceId,
+        mid: &str,
+        published_capabilities: &[&str],
+    ) -> PortResult<()> {
         let meta = RoomKey::meta();
         let machine = format!("machine-{mid}");
         let key = ["m", &machine, "protocolCapabilities"];
@@ -602,13 +607,8 @@ impl LoroEngineHub {
             && caps.is_object()
         {
             let orig = caps.clone();
-            for cap_key in [
-                "machineAgentConfig",
-                "machineDiskStatus",
-                "rpcSecretV2",
-                "providerSetup",
-            ] {
-                caps[cap_key] = json!(1)
+            for cap_key in published_capabilities {
+                caps[*cap_key] = json!(1)
             }
             if orig != caps {
                 self.flock_put(ws, &meta, &key, &caps)?;
@@ -673,6 +673,24 @@ impl LoroEngineHub {
     }
 
     pub(crate) fn control_agents(&self, ws: &WorkspaceId, op: Value) -> PortResult<Value> {
+        self.control_agents_with_capabilities(
+            ws,
+            op,
+            &[
+                "machineAgentConfig",
+                "machineDiskStatus",
+                "rpcSecretV2",
+                "providerSetup",
+            ],
+        )
+    }
+
+    pub(crate) fn control_agents_with_capabilities(
+        &self,
+        ws: &WorkspaceId,
+        op: Value,
+        published_capabilities: &[&str],
+    ) -> PortResult<Value> {
         if !self.is_ordinary_workspace(ws) {
             return Err(unavailable());
         }
@@ -853,7 +871,9 @@ impl LoroEngineHub {
                 self.flock_put(ws, &room, &[family, &id], &v)?;
             }
         }
-        self.publish_machine_protocol_capabilities(ws, mid)?;
+        if !published_capabilities.is_empty() {
+            self.publish_machine_protocol_capabilities(ws, mid, published_capabilities)?;
+        }
         Ok(result)
     }
 }
