@@ -1,7 +1,7 @@
 use crate::loro_session_runner::LoroTurnSettlement;
 use crate::mcp_session_read_helpers::{
-    NormalizedSessionMeta, format_iso_millis, non_empty_str, resolve_logical_parent_id,
-    resolve_root_conversation_id,
+    NormalizedSessionMeta, format_iso_millis, non_empty_str, normalize_meta_from_fields,
+    resolve_logical_parent_id, resolve_root_conversation_id,
 };
 use crate::{DaemonDependencies, DaemonRuntime};
 
@@ -756,15 +756,16 @@ impl DaemonRuntime {
             .data_plane
             .as_ref()
             .ok_or_else(|| err_struct("UNAVAILABLE", "Local data plane is not attached", true))?;
-        let metas = self
-            .load_workspace_session_metas(workspace_id)
-            .await
-            .map_err(map_port_err)?;
         let raw_fields = data_plane
             .list_workspace_session_meta_fields(workspace_id)
-            .unwrap_or_default()
+            .map_err(map_port_err)?
             .into_iter()
             .collect::<BTreeMap<_, _>>();
+        let now_ms = self.deps.clock.now_epoch_ms().as_i64();
+        let metas: BTreeMap<String, NormalizedSessionMeta> = raw_fields
+            .iter()
+            .map(|(sid, fields)| (sid.clone(), normalize_meta_from_fields(sid, fields, now_ms)))
+            .collect();
 
         let actor_handle = self.session_handle(workspace_id, invoking_session_id);
         let loro_meta = metas.get(&invoking_session_id.0);
@@ -874,7 +875,9 @@ impl DaemonRuntime {
             ));
         }
 
-        let (entries, _) = if let Some(meta) = loro_meta {
+        // Only create/chat (require_active) use the delegation chain depth; skip reading the
+        // invoking session's history for every other tool call.
+        let (entries, _) = if require_active && let Some(meta) = loro_meta {
             self.read_session_raw_history_entries(
                 workspace_id,
                 &invoking_session_id.0,
