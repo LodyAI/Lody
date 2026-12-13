@@ -946,9 +946,37 @@ struct HarnessSyncPort {
     exported_count: AtomicU32,
     session_pending: AtomicBool,
     workspace_catalog_exports: AtomicU32,
+    wf_pending_marked: AtomicU32,
+    wf_bootstrapped_marked: AtomicU32,
 }
 
 impl DataPlaneSyncPort for HarnessSyncPort {
+    fn mark_remote_room_sync_pending(
+        &self,
+        workspace_id: &WorkspaceId,
+        room: &DataPlaneRoom,
+    ) -> PortResult<()> {
+        if workspace_id.0 == "ws_retry"
+            && matches!(room, DataPlaneRoom::FlockDoc { flock_doc_id } if flock_doc_id == "ws_retry:wf:workspace")
+        {
+            self.wf_pending_marked.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+
+    fn mark_remote_room_bootstrapped(
+        &self,
+        workspace_id: &WorkspaceId,
+        room: &DataPlaneRoom,
+    ) -> PortResult<()> {
+        if workspace_id.0 == "ws_retry"
+            && matches!(room, DataPlaneRoom::FlockDoc { flock_doc_id } if flock_doc_id == "ws_retry:wf:workspace")
+        {
+            self.wf_bootstrapped_marked.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+
     fn import_room_delta(
         &self,
         _workspace_id: &WorkspaceId,
@@ -1455,6 +1483,8 @@ async fn cloud_bridge_retries_bootstrap_preserves_sse_offset_on_import_error_and
         exported_count: AtomicU32::new(0),
         session_pending: AtomicBool::new(true),
         workspace_catalog_exports: AtomicU32::new(0),
+        wf_pending_marked: AtomicU32::new(0),
+        wf_bootstrapped_marked: AtomicU32::new(0),
     });
 
     let (push_tx, mut push_rx) = tokio::sync::mpsc::unbounded_channel::<(String, DataPlaneRoom)>();
@@ -1501,6 +1531,8 @@ async fn cloud_bridge_retries_bootstrap_preserves_sse_offset_on_import_error_and
     wait_watch_at_least(&mut session_sse_rx, 1, 30).await;
     wait_watch_at_least(&mut workspace_catalog_boot_rx, 1, 30).await;
     wait_watch_at_least(&mut workspace_catalog_sse_rx, 1, 30).await;
+    assert_eq!(sync_port.wf_pending_marked.load(Ordering::SeqCst), 1);
+    assert_eq!(sync_port.wf_bootstrapped_marked.load(Ordering::SeqCst), 1);
     assert_eq!(
         state.session_boot_attempts.load(Ordering::SeqCst),
         2,

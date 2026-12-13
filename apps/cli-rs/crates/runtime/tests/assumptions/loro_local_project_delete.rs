@@ -3,7 +3,7 @@ use lody_app::ApplicationService;
 use lody_ports::{
     AcpInboundEvent, DataPlaneDelta, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort,
     DataPlaneSyncResult, LoroMetaSessionInfo, LoroPendingUserTurn, LoroSessionControlSnapshot,
-    LoroSessionDocMutation, RpcTurnState, SessionDocReadSnapshot,
+    LoroSessionDocMutation, RpcTurnState, SessionDocReadSnapshot, WorkspaceCatalogBaselineStatus,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -118,6 +118,33 @@ impl DataPlaneSyncPort for FailMetaArchiveDataPlane {
         key: &[&str],
     ) -> PortResult<()> {
         DataPlaneSyncPort::flock_delete_key(&*self.inner, ws, room, key)
+    }
+
+    fn mark_remote_room_sync_pending(
+        &self,
+        ws: &WorkspaceId,
+        room: &DataPlaneRoom,
+    ) -> PortResult<()> {
+        DataPlaneSyncPort::mark_remote_room_sync_pending(&*self.inner, ws, room)
+    }
+
+    fn mark_remote_room_bootstrapped(
+        &self,
+        ws: &WorkspaceId,
+        room: &DataPlaneRoom,
+    ) -> PortResult<()> {
+        DataPlaneSyncPort::mark_remote_room_bootstrapped(&*self.inner, ws, room)
+    }
+
+    fn clear_remote_workspace_bootstrap(&self, ws: &WorkspaceId) -> PortResult<()> {
+        DataPlaneSyncPort::clear_remote_workspace_bootstrap(&*self.inner, ws)
+    }
+
+    fn inspect_workspace_catalog_baseline(
+        &self,
+        ws: &WorkspaceId,
+    ) -> PortResult<WorkspaceCatalogBaselineStatus> {
+        DataPlaneSyncPort::inspect_workspace_catalog_baseline(&*self.inner, ws)
     }
 
     fn list_machine_sessions_needing_dispatch(
@@ -1222,4 +1249,971 @@ async fn delete_local_project_refuses_unconfirmed_organizer_requester_encrypted_
         .unwrap()
         .is_some()
     );
+}
+
+struct CatalogControlDataPlane {
+    inner: Arc<lody_engine::LoroEngineHub>,
+    fail_wf_baseline: AtomicBool,
+    fail_wf_scan: AtomicBool,
+    error_ws: String,
+    error_signal: WatchSignal,
+}
+
+impl DataPlaneSyncPort for CatalogControlDataPlane {
+    fn export_room_delta(
+        &self,
+        ws: &WorkspaceId,
+        room: &DataPlaneRoom,
+        have_version: Option<&str>,
+    ) -> PortResult<DataPlaneSyncResult> {
+        self.inner.export_room_delta(ws, room, have_version)
+    }
+
+    fn import_room_delta(
+        &self,
+        ws: &WorkspaceId,
+        room: &DataPlaneRoom,
+        payload: DataPlaneDelta,
+    ) -> PortResult<Option<String>> {
+        self.inner.import_room_delta(ws, room, payload)
+    }
+
+    fn flock_get_value(
+        &self,
+        ws: &WorkspaceId,
+        room: &DataPlaneRoom,
+        key: &[&str],
+    ) -> PortResult<Option<Value>> {
+        self.inner.flock_get_value(ws, room, key)
+    }
+
+    fn flock_put_batch(
+        &self,
+        ws: &WorkspaceId,
+        room: &DataPlaneRoom,
+        entries: &[(&[&str], &Value)],
+    ) -> PortResult<()> {
+        self.inner.flock_put_batch(ws, room, entries)
+    }
+
+    fn flock_scan_prefix(
+        &self,
+        ws: &WorkspaceId,
+        room: &DataPlaneRoom,
+        prefix: &[&str],
+    ) -> PortResult<Vec<(Vec<String>, Value)>> {
+        if self.fail_wf_scan.load(Ordering::SeqCst)
+            && ws.0 == self.error_ws
+            && matches!(room, DataPlaneRoom::FlockDoc { flock_doc_id } if flock_doc_id.ends_with(":wf:workspace"))
+        {
+            self.error_signal.signal();
+            return Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "simulated wf:workspace scan failure",
+            ));
+        }
+        DataPlaneSyncPort::flock_scan_prefix(&*self.inner, ws, room, prefix)
+    }
+
+    fn flock_delete_key(
+        &self,
+        ws: &WorkspaceId,
+        room: &DataPlaneRoom,
+        key: &[&str],
+    ) -> PortResult<()> {
+        DataPlaneSyncPort::flock_delete_key(&*self.inner, ws, room, key)
+    }
+
+    fn mark_remote_room_sync_pending(
+        &self,
+        ws: &WorkspaceId,
+        room: &DataPlaneRoom,
+    ) -> PortResult<()> {
+        DataPlaneSyncPort::mark_remote_room_sync_pending(&*self.inner, ws, room)
+    }
+
+    fn mark_remote_room_bootstrapped(
+        &self,
+        ws: &WorkspaceId,
+        room: &DataPlaneRoom,
+    ) -> PortResult<()> {
+        DataPlaneSyncPort::mark_remote_room_bootstrapped(&*self.inner, ws, room)
+    }
+
+    fn clear_remote_workspace_bootstrap(&self, ws: &WorkspaceId) -> PortResult<()> {
+        DataPlaneSyncPort::clear_remote_workspace_bootstrap(&*self.inner, ws)
+    }
+
+    fn inspect_workspace_catalog_baseline(
+        &self,
+        ws: &WorkspaceId,
+    ) -> PortResult<WorkspaceCatalogBaselineStatus> {
+        if self.fail_wf_baseline.load(Ordering::SeqCst) && ws.0 == self.error_ws {
+            self.error_signal.signal();
+            return Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "simulated wf baseline check failure",
+            ));
+        }
+        DataPlaneSyncPort::inspect_workspace_catalog_baseline(&*self.inner, ws)
+    }
+
+    fn list_machine_sessions_needing_dispatch(
+        &self,
+        ws: &WorkspaceId,
+        mid: &str,
+    ) -> PortResult<Vec<LoroMetaSessionInfo>> {
+        self.inner.list_machine_sessions_needing_dispatch(ws, mid)
+    }
+
+    fn read_pending_loro_session_turns(
+        &self,
+        ws: &WorkspaceId,
+        sid: &str,
+    ) -> PortResult<Vec<LoroPendingUserTurn>> {
+        self.inner.read_pending_loro_session_turns(ws, sid)
+    }
+
+    fn rpc_turn_state(&self, ws: &WorkspaceId, sid: &str, tid: &str) -> PortResult<RpcTurnState> {
+        self.inner.rpc_turn_state(ws, sid, tid)
+    }
+
+    fn read_loro_session_control(
+        &self,
+        ws: &WorkspaceId,
+        sid: &str,
+    ) -> PortResult<LoroSessionControlSnapshot> {
+        self.inner.read_loro_session_control(ws, sid)
+    }
+
+    fn update_loro_session_meta_fields(
+        &self,
+        ws: &WorkspaceId,
+        sid: &str,
+        fields: &BTreeMap<String, Value>,
+    ) -> PortResult<()> {
+        self.inner.update_loro_session_meta_fields(ws, sid, fields)
+    }
+
+    fn mutate_loro_session_doc(
+        &self,
+        ws: &WorkspaceId,
+        sid: &str,
+        is_roost: bool,
+        mutation: &LoroSessionDocMutation,
+    ) -> PortResult<Option<String>> {
+        self.inner
+            .mutate_loro_session_doc(ws, sid, is_roost, mutation)
+    }
+
+    fn read_session_meta_entry(
+        &self,
+        ws: &WorkspaceId,
+        sid: &str,
+    ) -> PortResult<Option<LoroMetaSessionInfo>> {
+        self.inner.read_session_meta_entry(ws, sid)
+    }
+
+    fn list_workspace_session_meta_fields(
+        &self,
+        ws: &WorkspaceId,
+    ) -> PortResult<Vec<(String, serde_json::Map<String, Value>)>> {
+        self.inner.list_workspace_session_meta_fields(ws)
+    }
+
+    fn read_session_meta_fields_map(
+        &self,
+        ws: &WorkspaceId,
+        sid: &str,
+    ) -> PortResult<Option<serde_json::Map<String, Value>>> {
+        self.inner.read_session_meta_fields_map(ws, sid)
+    }
+
+    fn read_session_doc_snapshot_fields(
+        &self,
+        ws: &WorkspaceId,
+        sid: &str,
+    ) -> PortResult<Option<SessionDocReadSnapshot>> {
+        self.inner.read_session_doc_snapshot_fields(ws, sid)
+    }
+}
+
+fn has_persisted_receipt(data_dir: &Path, ws_id: &str, project_id: &str) -> bool {
+    let orch_dir = data_dir.join("orchestration");
+    let Ok(entries) = std::fs::read_dir(&orch_dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let receipt_path = entry.path().join("local-project-delete-receipts.json");
+        let Ok(raw) = std::fs::read_to_string(&receipt_path) else {
+            continue;
+        };
+        let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        if parsed
+            .get("workspaces")
+            .and_then(|w| w.get(ws_id))
+            .and_then(|p| p.get(project_id))
+            .is_some()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn write_multi_workspace_catalog(data_dir: &Path, mid: &str, owner_uid: &str, workspaces: Value) {
+    let catalog = json!({
+        "version": 1,
+        "identity": { "userId": owner_uid },
+        "machine": { "machineId": mid, "machineName": "Dev Mac" },
+        "workspaces": workspaces,
+    });
+    std::fs::write(
+        data_dir.join("workspace-catalog.json"),
+        serde_json::to_vec_pretty(&catalog).expect("serialize catalog"),
+    )
+    .expect("write workspace-catalog.json");
+}
+
+#[tokio::test]
+async fn delete_local_project_waits_for_cloud_catalog_baseline_and_handles_empty_stale_and_referenced()
+ {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let data_dir = tmp.path().join("data");
+    let repo_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    let keep_file = repo_dir.join("keep.txt");
+    std::fs::write(&keep_file, "preserve\n").unwrap();
+
+    let mid = MachineId("m-cloud-1".to_string());
+    let owner_uid = "user_cloud_1";
+    let ws_ref = WorkspaceId("ws_cloud_ref".to_string());
+    let ws_stale = WorkspaceId("ws_cloud_stale".to_string());
+    let ws_empty = WorkspaceId("ws_cloud_empty".to_string());
+    let ws_sentinel = WorkspaceId("lw_sentinel".to_string());
+
+    write_multi_workspace_catalog(
+        &data_dir,
+        &mid.0,
+        owner_uid,
+        json!([
+            {
+                "workspaceId": ws_ref.0,
+                "name": "Cloud Ref",
+                "slug": "cloud-ref",
+                "role": "owner",
+                "contentMode": "plaintext",
+                "state": "active"
+            },
+            {
+                "workspaceId": ws_stale.0,
+                "name": "Cloud Stale",
+                "slug": "cloud-stale",
+                "role": "owner",
+                "contentMode": "plaintext",
+                "state": "active"
+            },
+            {
+                "workspaceId": ws_empty.0,
+                "name": "Cloud Empty",
+                "slug": "cloud-empty",
+                "role": "owner",
+                "contentMode": "plaintext",
+                "state": "active"
+            },
+            {
+                "workspaceId": ws_sentinel.0,
+                "name": "Local",
+                "slug": "local",
+                "role": "owner",
+                "contentMode": "plaintext",
+                "state": "active"
+            }
+        ]),
+    );
+
+    let (runtime, hub, push_sink) = build_delete_runtime(&data_dir, &mid, None, None);
+
+    // 1. ws_cloud_ref: wf:workspace does not exist yet (Missing).
+    // 2. ws_cloud_stale: wf:workspace exists locally as a stale pre-offline copy (LocalRoomPresent),
+    //    without remote bootstrap completed in this process.
+    // 3. ws_cloud_empty: wf:workspace does not exist locally yet (Missing), later remote bootstrap
+    //    confirms authoritative empty remote stream.
+    for ws in [&ws_ref, &ws_stale, &ws_empty, &ws_sentinel] {
+        register_machine_in_meta(&hub, ws, &mid.0, owner_uid);
+    }
+
+    let mf_ref = DataPlaneRoom::FlockDoc {
+        flock_doc_id: format!("{}:mf:{}", ws_ref.0, mid.0),
+    };
+    let wf_ref = DataPlaneRoom::FlockDoc {
+        flock_doc_id: format!("{}:wf:workspace", ws_ref.0),
+    };
+    seed_local_project(&hub, &ws_ref, &mid.0, "lp-cloud", &repo_dir, 100, json!({}));
+    seed_local_project_session(&hub, &ws_ref, &mid.0, "s-cloud", "lp-cloud", None, false);
+    seed_delete_command(
+        &hub,
+        &ws_ref,
+        &mid.0,
+        "lp-cloud",
+        json!({ "v": 1, "requestedAt": 200, "requestedBy": owner_uid }),
+    );
+
+    let mf_stale = DataPlaneRoom::FlockDoc {
+        flock_doc_id: format!("{}:mf:{}", ws_stale.0, mid.0),
+    };
+    let wf_stale = DataPlaneRoom::FlockDoc {
+        flock_doc_id: format!("{}:wf:workspace", ws_stale.0),
+    };
+    // Seed an unrelated key so wf_stale room exists locally (LocalRoomPresent) yet is stale!
+    hub.flock_put_batch(
+        &ws_stale,
+        &wf_stale,
+        &[(&["pinSection", "p1"], &json!({ "id": "p1", "name": "Pin" }))],
+    )
+    .expect("seed stale wf room");
+    seed_local_project(
+        &hub,
+        &ws_stale,
+        &mid.0,
+        "lp-stale",
+        &repo_dir,
+        100,
+        json!({}),
+    );
+    seed_local_project_session(&hub, &ws_stale, &mid.0, "s-stale", "lp-stale", None, false);
+    seed_delete_command(
+        &hub,
+        &ws_stale,
+        &mid.0,
+        "lp-stale",
+        json!({ "v": 1, "requestedAt": 200, "requestedBy": owner_uid }),
+    );
+
+    let mf_empty = DataPlaneRoom::FlockDoc {
+        flock_doc_id: format!("{}:mf:{}", ws_empty.0, mid.0),
+    };
+    let wf_empty = DataPlaneRoom::FlockDoc {
+        flock_doc_id: format!("{}:wf:workspace", ws_empty.0),
+    };
+    seed_local_project(
+        &hub,
+        &ws_empty,
+        &mid.0,
+        "lp-empty",
+        &repo_dir,
+        100,
+        json!({}),
+    );
+    seed_local_project_session(&hub, &ws_empty, &mid.0, "s-empty", "lp-empty", None, false);
+    seed_delete_command(
+        &hub,
+        &ws_empty,
+        &mid.0,
+        "lp-empty",
+        json!({ "v": 1, "requestedAt": 200, "requestedBy": owner_uid }),
+    );
+
+    let mf_sentinel = DataPlaneRoom::FlockDoc {
+        flock_doc_id: format!("{}:mf:{}", ws_sentinel.0, mid.0),
+    };
+    seed_local_project(
+        &hub,
+        &ws_sentinel,
+        &mid.0,
+        "lp-sent",
+        &repo_dir,
+        100,
+        json!({}),
+    );
+    seed_delete_command(
+        &hub,
+        &ws_sentinel,
+        &mid.0,
+        "lp-sent",
+        json!({ "v": 1, "requestedAt": 200, "requestedBy": owner_uid }),
+    );
+
+    // Notify mf rooms BEFORE wf remote bootstrap completes.
+    runtime.notify_data_plane_room_changed(&ws_ref, &mf_ref);
+    runtime.notify_data_plane_room_changed(&ws_stale, &mf_stale);
+    runtime.notify_data_plane_room_changed(&ws_empty, &mf_empty);
+    runtime.notify_data_plane_room_changed(&ws_sentinel, &mf_sentinel);
+
+    wait_for_mf_condition(&push_sink, "sentinel local workspace delete", || {
+        hub.flock_get_value(&ws_sentinel, &mf_sentinel, &["localProject", "lp-sent"])
+            .expect("read sentinel")
+            .is_none()
+    })
+    .await;
+
+    // None of the three cloud projects/commands/sessions/receipts may be mutated before wf bootstrap!
+    for (ws, mf, pid, sid) in [
+        (&ws_ref, &mf_ref, "lp-cloud", "s-cloud"),
+        (&ws_stale, &mf_stale, "lp-stale", "s-stale"),
+        (&ws_empty, &mf_empty, "lp-empty", "s-empty"),
+    ] {
+        assert!(
+            hub.flock_get_value(ws, mf, &["localProject", pid])
+                .unwrap()
+                .is_some(),
+            "{pid} must remain present before wf baseline ready"
+        );
+        assert!(
+            hub.flock_get_value(ws, mf, &["cmd", "deleteLocalProject", pid])
+                .unwrap()
+                .is_some(),
+            "delete command for {pid} must remain pending before wf baseline ready"
+        );
+        assert!(
+            !hub.read_session_meta_entry(ws, sid)
+                .unwrap()
+                .expect("session exists")
+                .is_archived,
+            "session {sid} must NOT be archived before wf baseline ready"
+        );
+        assert!(
+            !has_persisted_receipt(&data_dir, &ws.0, pid),
+            "no receipt may be written before wf baseline ready for {pid}"
+        );
+    }
+
+    // Now complete remote bootstrap on wf_ref (with a synced WorkspaceProject referencing lp-cloud),
+    // on wf_stale (with a synced WorkspaceProject referencing lp-stale), and on wf_empty (authoritative empty).
+    hub.flock_put_batch(
+        &ws_ref,
+        &wf_ref,
+        &[(
+            &["project", "grp-cloud"],
+            &json!({
+                "id": "grp-cloud",
+                "name": "Cloud Ref",
+                "members": [
+                    { "source": { "kind": "local", "machineId": mid.0, "localProjectId": "lp-cloud" } }
+                ]
+            }),
+        )],
+    )
+    .expect("seed wf_ref");
+    DataPlaneSyncPort::mark_remote_room_bootstrapped(&*hub, &ws_ref, &wf_ref).unwrap();
+    runtime.notify_data_plane_room_changed(&ws_ref, &wf_ref);
+
+    hub.flock_put_batch(
+        &ws_stale,
+        &wf_stale,
+        &[(
+            &["project", "grp-stale"],
+            &json!({
+                "id": "grp-stale",
+                "name": "Synced Ref",
+                "members": [
+                    { "source": { "kind": "local", "machineId": mid.0, "localProjectId": "lp-stale" } }
+                ]
+            }),
+        )],
+    )
+    .expect("seed wf_stale reference");
+    DataPlaneSyncPort::mark_remote_room_bootstrapped(&*hub, &ws_stale, &wf_stale).unwrap();
+    runtime.notify_data_plane_room_changed(&ws_stale, &wf_stale);
+
+    DataPlaneSyncPort::mark_remote_room_bootstrapped(&*hub, &ws_empty, &wf_empty).unwrap();
+    runtime.notify_data_plane_room_changed(&ws_empty, &wf_empty);
+
+    wait_for_mf_condition(&push_sink, "post-bootstrap cloud deletions/hides", || {
+        hub.flock_get_value(&ws_ref, &mf_ref, &["cmd", "deleteLocalProject", "lp-cloud"])
+            .unwrap()
+            .is_none()
+            && hub
+                .flock_get_value(
+                    &ws_stale,
+                    &mf_stale,
+                    &["cmd", "deleteLocalProject", "lp-stale"],
+                )
+                .unwrap()
+                .is_none()
+            && hub
+                .flock_get_value(
+                    &ws_empty,
+                    &mf_empty,
+                    &["cmd", "deleteLocalProject", "lp-empty"],
+                )
+                .unwrap()
+                .is_none()
+    })
+    .await;
+
+    // Referenced projects were only hidden and kept their sessions unarchived.
+    let cloud_row = hub
+        .flock_get_value(&ws_ref, &mf_ref, &["localProject", "lp-cloud"])
+        .unwrap()
+        .expect("lp-cloud retained");
+    assert_eq!(cloud_row["standaloneVisible"], json!(false));
+    assert!(
+        !hub.read_session_meta_entry(&ws_ref, "s-cloud")
+            .unwrap()
+            .unwrap()
+            .is_archived
+    );
+
+    let stale_row = hub
+        .flock_get_value(&ws_stale, &mf_stale, &["localProject", "lp-stale"])
+        .unwrap()
+        .expect("lp-stale retained");
+    assert_eq!(stale_row["standaloneVisible"], json!(false));
+    assert!(
+        !hub.read_session_meta_entry(&ws_stale, "s-stale")
+            .unwrap()
+            .unwrap()
+            .is_archived
+    );
+
+    // Authoritative empty cloud workspace removed unreferenced project & archived its session.
+    assert!(
+        hub.flock_get_value(&ws_empty, &mf_empty, &["localProject", "lp-empty"])
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        hub.read_session_meta_entry(&ws_empty, "s-empty")
+            .unwrap()
+            .unwrap()
+            .is_archived
+    );
+    assert_eq!(std::fs::read_to_string(&keep_file).unwrap(), "preserve\n");
+}
+
+#[tokio::test]
+async fn delete_local_project_distinguishes_read_failure_unconfirmed_catalog_cleanup_worktrees_and_remote_repo()
+ {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let data_dir = tmp.path().join("data");
+    let repo_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    let keep_file = repo_dir.join("README.md");
+    std::fs::write(&keep_file, "keep\n").unwrap();
+
+    let mid = MachineId("m-edge-1".to_string());
+    let owner_uid = "local:owner-edge";
+    let ws_err = WorkspaceId("lw_err_1".to_string());
+    let ws_unlisted = WorkspaceId("lw_unlisted_1".to_string());
+    let ws_ctrl = WorkspaceId("lw_ctrl_1".to_string());
+
+    // Note: ws_unlisted is intentionally omitted from workspace-catalog.json and identity is
+    // non-local or missing entry in catalog, so Missing wf:workspace must NOT delete blindly.
+    write_multi_workspace_catalog(
+        &data_dir,
+        &mid.0,
+        owner_uid,
+        json!([
+            {
+                "workspaceId": ws_err.0,
+                "name": "Err WS",
+                "slug": "local",
+                "role": "owner",
+                "contentMode": "plaintext",
+                "state": "active"
+            },
+            {
+                "workspaceId": ws_ctrl.0,
+                "name": "Ctrl Local",
+                "slug": "local",
+                "role": "owner",
+                "contentMode": "plaintext",
+                "state": "active"
+            },
+            {
+                "workspaceId": "ws_remote_ctx",
+                "name": "Remote Present",
+                "slug": "remote-ctx",
+                "role": "owner",
+                "contentMode": "plaintext",
+                "state": "active"
+            }
+        ]),
+    );
+
+    let hub = lody_engine::LoroEngineHub::open_dir(&data_dir, mid.clone()).expect("open hub");
+    let dp = Arc::new(CatalogControlDataPlane {
+        inner: Arc::clone(&hub),
+        fail_wf_baseline: AtomicBool::new(true),
+        fail_wf_scan: AtomicBool::new(false),
+        error_ws: ws_err.0.clone(),
+        error_signal: WatchSignal::default(),
+    });
+    let (runtime, _, push_sink) = build_delete_runtime(
+        &data_dir,
+        &mid,
+        Some(Arc::clone(&dp) as Arc<dyn DataPlaneSyncPort>),
+        None,
+    );
+
+    for ws in [&ws_err, &ws_unlisted, &ws_ctrl] {
+        register_machine_in_meta(&hub, ws, &mid.0, owner_uid);
+    }
+
+    let mf_err = DataPlaneRoom::FlockDoc {
+        flock_doc_id: format!("{}:mf:{}", ws_err.0, mid.0),
+    };
+    let wf_err = DataPlaneRoom::FlockDoc {
+        flock_doc_id: format!("{}:wf:workspace", ws_err.0),
+    };
+    seed_local_project(&hub, &ws_err, &mid.0, "lp-err", &repo_dir, 100, json!({}));
+    seed_local_project_session(&hub, &ws_err, &mid.0, "s-err", "lp-err", None, false);
+    seed_delete_command(
+        &hub,
+        &ws_err,
+        &mid.0,
+        "lp-err",
+        json!({ "v": 1, "requestedAt": 200, "requestedBy": owner_uid }),
+    );
+    // Barrier row on ws_err that sorts AFTER lp-err and clears at should_apply_delete_command.
+    seed_local_project(
+        &hub,
+        &ws_err,
+        &mid.0,
+        "lp-zzz-barrier",
+        &repo_dir,
+        300,
+        json!({}),
+    );
+    seed_delete_command(
+        &hub,
+        &ws_err,
+        &mid.0,
+        "lp-zzz-barrier",
+        json!({ "v": 1, "requestedAt": 200, "requestedBy": owner_uid }),
+    );
+
+    let mf_unlisted = DataPlaneRoom::FlockDoc {
+        flock_doc_id: format!("{}:mf:{}", ws_unlisted.0, mid.0),
+    };
+    seed_local_project(
+        &hub,
+        &ws_unlisted,
+        &mid.0,
+        "lp-unlisted",
+        &repo_dir,
+        100,
+        json!({}),
+    );
+    seed_delete_command(
+        &hub,
+        &ws_unlisted,
+        &mid.0,
+        "lp-unlisted",
+        json!({ "v": 1, "requestedAt": 200, "requestedBy": owner_uid }),
+    );
+
+    let mf_ctrl = DataPlaneRoom::FlockDoc {
+        flock_doc_id: format!("{}:mf:{}", ws_ctrl.0, mid.0),
+    };
+    let wf_ctrl = DataPlaneRoom::FlockDoc {
+        flock_doc_id: format!("{}:wf:workspace", ws_ctrl.0),
+    };
+    seed_local_project(
+        &hub,
+        &ws_ctrl,
+        &mid.0,
+        "lp-cleanup",
+        &repo_dir,
+        100,
+        json!({}),
+    );
+    seed_delete_command(
+        &hub,
+        &ws_ctrl,
+        &mid.0,
+        "lp-cleanup",
+        json!({ "v": 1, "requestedAt": 200, "requestedBy": owner_uid, "cleanupWorktrees": true }),
+    );
+    seed_local_project(
+        &hub,
+        &ws_ctrl,
+        &mid.0,
+        "lp-positive-ctrl",
+        &repo_dir,
+        100,
+        json!({}),
+    );
+    seed_local_project_session(
+        &hub,
+        &ws_ctrl,
+        &mid.0,
+        "s-positive-ctrl",
+        "lp-positive-ctrl",
+        None,
+        false,
+    );
+    seed_delete_command(
+        &hub,
+        &ws_ctrl,
+        &mid.0,
+        "lp-positive-ctrl",
+        json!({ "v": 1, "requestedAt": 200, "requestedBy": owner_uid }),
+    );
+
+    // Phase 1: baseline inspection fails on ws_err while ws_unlisted lacks catalog/wf evidence,
+    // and ws_ctrl executes positive control offline pure-local removal + refuses cleanupWorktrees=true.
+    let mut err_rx = dp.error_signal.subscribe();
+    runtime.notify_data_plane_room_changed(&ws_err, &mf_err);
+    runtime.notify_data_plane_room_changed(&ws_unlisted, &mf_unlisted);
+    runtime.notify_data_plane_room_changed(&ws_ctrl, &mf_ctrl);
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while *err_rx.borrow() < 1 {
+            err_rx.changed().await.expect("error watch closed");
+        }
+    })
+    .await
+    .expect("baseline failure observed");
+
+    wait_for_mf_condition(
+        &push_sink,
+        "ws_err barrier + ws_ctrl positive control",
+        || {
+            hub.flock_get_value(
+                &ws_err,
+                &mf_err,
+                &["cmd", "deleteLocalProject", "lp-zzz-barrier"],
+            )
+            .unwrap()
+            .is_none()
+                && hub
+                    .flock_get_value(
+                        &ws_ctrl,
+                        &mf_ctrl,
+                        &["cmd", "deleteLocalProject", "lp-positive-ctrl"],
+                    )
+                    .unwrap()
+                    .is_none()
+        },
+    )
+    .await;
+
+    // ws_err baseline failure must leave lp-err untouched, session unarchived, command pending, no receipt.
+    assert!(
+        hub.flock_get_value(&ws_err, &mf_err, &["localProject", "lp-err"])
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        hub.flock_get_value(&ws_err, &mf_err, &["cmd", "deleteLocalProject", "lp-err"])
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        !hub.read_session_meta_entry(&ws_err, "s-err")
+            .unwrap()
+            .unwrap()
+            .is_archived
+    );
+    assert!(!has_persisted_receipt(&data_dir, &ws_err.0, "lp-err"));
+
+    // Positive control pure-local offline removal succeeded without wf:workspace existing.
+    assert!(
+        hub.flock_get_value(&ws_ctrl, &mf_ctrl, &["localProject", "lp-positive-ctrl"])
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        hub.read_session_meta_entry(&ws_ctrl, "s-positive-ctrl")
+            .unwrap()
+            .unwrap()
+            .is_archived
+    );
+
+    // cleanupWorktrees=true must NOT fabricate status=completed or remove lp-cleanup.
+    let cleanup_cmd = hub
+        .flock_get_value(
+            &ws_ctrl,
+            &mf_ctrl,
+            &["cmd", "deleteLocalProject", "lp-cleanup"],
+        )
+        .unwrap()
+        .expect("cleanupWorktrees=true command remains pending without false completion");
+    assert!(cleanup_cmd.get("status").is_none());
+    assert!(cleanup_cmd.get("cleanupResult").is_none());
+    assert!(
+        hub.flock_get_value(&ws_ctrl, &mf_ctrl, &["localProject", "lp-cleanup"])
+            .unwrap()
+            .is_some()
+    );
+
+    // Unlisted workspace without local wf:workspace must remain intact with no receipt.
+    assert!(
+        hub.flock_get_value(&ws_unlisted, &mf_unlisted, &["localProject", "lp-unlisted"])
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        hub.flock_get_value(
+            &ws_unlisted,
+            &mf_unlisted,
+            &["cmd", "deleteLocalProject", "lp-unlisted"]
+        )
+        .unwrap()
+        .is_some()
+    );
+    assert!(!has_persisted_receipt(
+        &data_dir,
+        &ws_unlisted.0,
+        "lp-unlisted"
+    ));
+
+    // Phase 2: baseline exists now, but flock_scan_prefix on wf_err fails -> must STILL fail closed!
+    hub.flock_put_batch(
+        &ws_err,
+        &wf_err,
+        &[(
+            &["project", "grp-err"],
+            &json!({
+                "id": "grp-err",
+                "name": "Err Group",
+                "members": [
+                    { "source": { "kind": "local", "machineId": mid.0, "localProjectId": "lp-err" } }
+                ]
+            }),
+        )],
+    )
+    .expect("seed wf_err");
+    dp.fail_wf_baseline.store(false, Ordering::SeqCst);
+    dp.fail_wf_scan.store(true, Ordering::SeqCst);
+    seed_delete_command(
+        &hub,
+        &ws_err,
+        &mid.0,
+        "lp-zzz-barrier",
+        json!({ "v": 1, "requestedAt": 201, "requestedBy": owner_uid }),
+    );
+    let target_err = *err_rx.borrow() + 1;
+    runtime.notify_data_plane_room_changed(&ws_err, &wf_err);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while *err_rx.borrow() < target_err {
+            err_rx.changed().await.expect("error watch closed");
+        }
+    })
+    .await
+    .expect("scan failure observed");
+    wait_for_mf_condition(&push_sink, "ws_err scan-failure barrier", || {
+        hub.flock_get_value(
+            &ws_err,
+            &mf_err,
+            &["cmd", "deleteLocalProject", "lp-zzz-barrier"],
+        )
+        .unwrap()
+        .is_none()
+    })
+    .await;
+    assert!(
+        hub.flock_get_value(&ws_err, &mf_err, &["localProject", "lp-err"])
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        hub.flock_get_value(&ws_err, &mf_err, &["cmd", "deleteLocalProject", "lp-err"])
+            .unwrap()
+            .is_some()
+    );
+    assert!(!has_persisted_receipt(&data_dir, &ws_err.0, "lp-err"));
+
+    // Phase 3: clear wf_scan error and notify wf_err -> lp-err hides and preserves s-err!
+    dp.fail_wf_scan.store(false, Ordering::SeqCst);
+    runtime.notify_data_plane_room_changed(&ws_err, &wf_err);
+    wait_for_mf_condition(
+        &push_sink,
+        "ws_err recovery after scan error cleared",
+        || {
+            hub.flock_get_value(&ws_err, &mf_err, &["cmd", "deleteLocalProject", "lp-err"])
+                .unwrap()
+                .is_none()
+        },
+    )
+    .await;
+    let recovered_err = hub
+        .flock_get_value(&ws_err, &mf_err, &["localProject", "lp-err"])
+        .unwrap()
+        .expect("lp-err hidden after recovery");
+    assert_eq!(recovered_err["standaloneVisible"], json!(false));
+    assert!(
+        !hub.read_session_meta_entry(&ws_err, "s-err")
+            .unwrap()
+            .unwrap()
+            .is_archived
+    );
+
+    // Phase 4: legacy remoteRepo default GitHub fallback prevents deleting referenced project.
+    seed_local_project(
+        &hub,
+        &ws_ctrl,
+        &mid.0,
+        "lp-remote-ref",
+        &repo_dir,
+        100,
+        json!({
+            "remoteRepo": {
+                "provider": "github",
+                "baseUrl": "https://github.com",
+                "repoPath": "acme/legacy"
+            }
+        }),
+    );
+    seed_local_project_session(
+        &hub,
+        &ws_ctrl,
+        &mid.0,
+        "s-remote-ref",
+        "lp-remote-ref",
+        None,
+        false,
+    );
+    hub.flock_put_batch(
+        &ws_ctrl,
+        &wf_ctrl,
+        &[(
+            &["project", "grp-remote"],
+            &json!({
+                "id": "grp-remote",
+                "name": "Remote Ref",
+                "members": [
+                    { "source": { "kind": "github", "repoFullName": "ACME/LEGACY", "preferLocal": true } }
+                ]
+            }),
+        )],
+    )
+    .expect("seed wf_ctrl");
+    seed_delete_command(
+        &hub,
+        &ws_ctrl,
+        &mid.0,
+        "lp-remote-ref",
+        json!({ "v": 1, "requestedAt": 200, "requestedBy": owner_uid }),
+    );
+    runtime.notify_data_plane_room_changed(&ws_ctrl, &wf_ctrl);
+    wait_for_mf_condition(&push_sink, "remoteRepo fallback hide", || {
+        hub.flock_get_value(
+            &ws_ctrl,
+            &mf_ctrl,
+            &["cmd", "deleteLocalProject", "lp-remote-ref"],
+        )
+        .unwrap()
+        .is_none()
+    })
+    .await;
+    let remote_row = hub
+        .flock_get_value(&ws_ctrl, &mf_ctrl, &["localProject", "lp-remote-ref"])
+        .unwrap()
+        .expect("remoteRepo referenced project retained");
+    assert_eq!(remote_row["standaloneVisible"], json!(false));
+    assert!(
+        !hub.read_session_meta_entry(&ws_ctrl, "s-remote-ref")
+            .unwrap()
+            .unwrap()
+            .is_archived
+    );
+
+    assert_eq!(std::fs::read_to_string(&keep_file).unwrap(), "keep\n");
 }

@@ -863,6 +863,23 @@ pub enum MachineFlockSessionCommand {
     Delete { session_id: String },
 }
 
+/// Readiness state of `{workspaceId}:wf:workspace` before evaluating
+/// local-project references.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceCatalogBaselineStatus {
+    /// Remote sync completed an authoritative bootstrap for `wf:workspace` in
+    /// this process (authoritative even if the remote stream was empty).
+    RemoteBootstrapped,
+    /// Remote sync is expected or active for this workspace and has not
+    /// completed its `wf:workspace` bootstrap yet.
+    RemoteSyncPending,
+    /// `wf:workspace` exists locally in storage with no pending remote sync.
+    LocalRoomPresent,
+    /// `wf:workspace` does not exist locally and no remote bootstrap has
+    /// completed for it.
+    Missing,
+}
+
 pub trait DataPlanePushSink: Send + Sync {
     fn notify_room_updated(&self, workspace_id: &str, room: DataPlaneRoom);
     fn push_session_presence(&self, workspace_id: &str, session_id: &str, status: Option<Value>);
@@ -940,6 +957,33 @@ pub trait DataPlaneSyncPort: Send + Sync {
         _key: &[&str],
     ) -> PortResult<()> {
         Ok(())
+    }
+
+    fn mark_remote_room_sync_pending(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _room: &DataPlaneRoom,
+    ) -> PortResult<()> {
+        Ok(())
+    }
+
+    fn mark_remote_room_bootstrapped(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _room: &DataPlaneRoom,
+    ) -> PortResult<()> {
+        Ok(())
+    }
+
+    fn clear_remote_workspace_bootstrap(&self, _workspace_id: &WorkspaceId) -> PortResult<()> {
+        Ok(())
+    }
+
+    fn inspect_workspace_catalog_baseline(
+        &self,
+        _workspace_id: &WorkspaceId,
+    ) -> PortResult<WorkspaceCatalogBaselineStatus> {
+        Ok(WorkspaceCatalogBaselineStatus::Missing)
     }
 
     fn register_local_machine(

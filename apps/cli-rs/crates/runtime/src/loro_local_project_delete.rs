@@ -1,8 +1,8 @@
 use crate::loro_session_lifecycle::ArchiveTombstoneMap;
 use crate::loro_session_runner::LoroSessionRunner;
 use lody_ports::{
-    DataPlaneRoom, DataPlaneSyncPort, PortError, PortErrorKind, PortResult, SessionId, WorkspaceId,
-    WorkspaceSecurityMode,
+    DataPlaneRoom, DataPlaneSyncPort, PortError, PortErrorKind, PortResult, SessionId,
+    WorkspaceCatalogBaselineStatus, WorkspaceId, WorkspaceSecurityMode,
 };
 use lody_telemetry::ResultObserveExt as _;
 use parking_lot::Mutex;
@@ -45,7 +45,6 @@ struct ParsedDeleteCommand {
     requested_at: f64,
     requested_by: Option<String>,
     cleanup_worktrees: bool,
-    raw_value: Value,
 }
 
 impl LocalProjectDeleteCoordinator {
@@ -348,7 +347,6 @@ fn parse_delete_local_project_command(value: &Value) -> Option<ParsedDeleteComma
         requested_at,
         requested_by,
         cleanup_worktrees,
-        raw_value: value.clone(),
     })
 }
 
@@ -363,18 +361,55 @@ fn has_e2ee_evidence(workspace: &Value) -> bool {
             .any(|key| workspace.get(*key).is_some_and(|value| !value.is_null()))
 }
 
-fn inspect_workspace_catalog_owner(
+#[derive(Debug, Clone)]
+enum CatalogWorkspaceEvidence {
+    ConfirmedLocalStandalone {
+        owner_user_id: Option<String>,
+    },
+    ConfirmedRemote {
+        owner_user_id: Option<String>,
+    },
+    AbsentOrUnlisted {
+        local_only_identity: bool,
+        identity_user_id: Option<String>,
+    },
+}
+
+struct VerifiedWorkspaceOwner {
+    owner_user_id: String,
+    catalog_evidence: CatalogWorkspaceEvidence,
+}
+
+fn is_local_workspace_id(workspace_id: &WorkspaceId) -> bool {
+    workspace_id.0 == "local" || workspace_id.0.starts_with("lw_")
+}
+
+fn is_local_catalog_entry(workspace_id: &str, entry: &Value) -> bool {
+    workspace_id == "local"
+        || workspace_id.starts_with("lw_")
+        || entry.get("slug").and_then(Value::as_str) == Some("local")
+}
+
+fn inspect_workspace_catalog_evidence(
     data_dir: Option<&Path>,
     workspace_id: &WorkspaceId,
     machine_id: &str,
-) -> PortResult<Option<String>> {
+) -> PortResult<CatalogWorkspaceEvidence> {
     let Some(dir) = data_dir else {
-        return Ok(None);
+        return Ok(CatalogWorkspaceEvidence::AbsentOrUnlisted {
+            local_only_identity: false,
+            identity_user_id: None,
+        });
     };
     let catalog_path = dir.join("workspace-catalog.json");
     let raw = match fs::read_to_string(&catalog_path) {
         Ok(raw) => raw,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            return Ok(CatalogWorkspaceEvidence::AbsentOrUnlisted {
+                local_only_identity: false,
+                identity_user_id: None,
+            });
+        }
         Err(err) => {
             return Err(PortError::from_source(
                 PortErrorKind::Unavailable,
@@ -406,62 +441,100 @@ fn inspect_workspace_catalog_owner(
     }
 
     let identity_uid = non_empty_trimmed_str(parsed.pointer("/identity/userId"));
-    if let Some(workspaces) = parsed.get("workspaces").and_then(Value::as_array)
-        && let Some(entry) = workspaces.iter().find(|row| {
+    if let Some(workspaces) = parsed.get("workspaces").and_then(Value::as_array) {
+        if let Some(entry) = workspaces.iter().find(|row| {
             row.get("workspaceId").and_then(Value::as_str) == Some(workspace_id.0.as_str())
-        })
-    {
-        if has_e2ee_evidence(entry) {
-            return Err(PortError::new(
-                PortErrorKind::Forbidden,
-                "refusing local project delete in encrypted catalog workspace",
-            ));
-        }
-        if entry
-            .get("state")
-            .and_then(Value::as_str)
-            .is_some_and(|state| state != "active")
-        {
-            return Err(PortError::new(
-                PortErrorKind::Forbidden,
-                "workspace is not active in workspace-catalog.json",
-            ));
-        }
-        let is_local_ws = workspace_id.0 == "local"
-            || workspace_id.0.starts_with("lw_")
-            || entry.get("slug").and_then(Value::as_str) == Some("local");
-        if !is_local_ws && entry.get("contentMode").and_then(Value::as_str) != Some("plaintext") {
-            return Err(PortError::new(
-                PortErrorKind::Forbidden,
-                "workspace contentMode is not plaintext",
-            ));
-        }
-        if is_local_ws
-            && entry
-                .get("role")
+        }) {
+            if has_e2ee_evidence(entry) {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "refusing local project delete in encrypted catalog workspace",
+                ));
+            }
+            if entry
+                .get("state")
                 .and_then(Value::as_str)
-                .is_some_and(|role| role != "owner")
-        {
-            return Err(PortError::new(
-                PortErrorKind::Forbidden,
-                "local workspace catalog entry must have owner role",
-            ));
+                .is_some_and(|state| state != "active")
+            {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "workspace is not active in workspace-catalog.json",
+                ));
+            }
+            let is_local_ws = is_local_catalog_entry(&workspace_id.0, entry);
+            if !is_local_ws && entry.get("contentMode").and_then(Value::as_str) != Some("plaintext")
+            {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "workspace contentMode is not plaintext",
+                ));
+            }
+            if is_local_ws
+                && entry
+                    .get("role")
+                    .and_then(Value::as_str)
+                    .is_some_and(|role| role != "owner")
+            {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "local workspace catalog entry must have owner role",
+                ));
+            }
+            let expected_owner =
+                non_empty_trimmed_str(entry.pointer("/accessSnapshot/ownerUserId"))
+                    .or(identity_uid);
+            return Ok(if is_local_ws {
+                CatalogWorkspaceEvidence::ConfirmedLocalStandalone {
+                    owner_user_id: expected_owner,
+                }
+            } else {
+                CatalogWorkspaceEvidence::ConfirmedRemote {
+                    owner_user_id: expected_owner,
+                }
+            });
         }
-        let expected_owner =
-            non_empty_trimmed_str(entry.pointer("/accessSnapshot/ownerUserId")).or(identity_uid);
-        return Ok(expected_owner);
+
+        let all_entries_local = workspaces.iter().all(|row| {
+            row.get("workspaceId")
+                .and_then(Value::as_str)
+                .is_some_and(|id| is_local_catalog_entry(id, row))
+        });
+        let local_only_identity = identity_uid
+            .as_deref()
+            .is_some_and(|uid| uid.starts_with("local:"))
+            && all_entries_local;
+        return Ok(CatalogWorkspaceEvidence::AbsentOrUnlisted {
+            local_only_identity,
+            identity_user_id: identity_uid,
+        });
     }
 
-    if workspace_id.0 == "local" || workspace_id.0.starts_with("lw_") {
-        return Ok(identity_uid);
+    Ok(CatalogWorkspaceEvidence::AbsentOrUnlisted {
+        local_only_identity: identity_uid
+            .as_deref()
+            .is_some_and(|uid| uid.starts_with("local:")),
+        identity_user_id: identity_uid,
+    })
+}
+
+fn is_confirmed_local_standalone(
+    evidence: &CatalogWorkspaceEvidence,
+    workspace_id: &WorkspaceId,
+) -> bool {
+    match evidence {
+        CatalogWorkspaceEvidence::ConfirmedLocalStandalone { .. } => true,
+        CatalogWorkspaceEvidence::ConfirmedRemote { .. } => false,
+        CatalogWorkspaceEvidence::AbsentOrUnlisted {
+            local_only_identity,
+            ..
+        } => *local_only_identity && is_local_workspace_id(workspace_id),
     }
-    Ok(None)
 }
 
 fn resolve_verified_machine_owner(
     runner: &LoroSessionRunner,
     workspace_id: &WorkspaceId,
-) -> PortResult<Option<String>> {
+) -> PortResult<Option<VerifiedWorkspaceOwner>> {
     let mode = runner
         .deps()
         .engine
@@ -471,9 +544,9 @@ fn resolve_verified_machine_owner(
     }
 
     let mid = &runner.deps().machine_id.0;
-    let expected_catalog_owner =
-        match inspect_workspace_catalog_owner(runner.data_dir(), workspace_id, mid) {
-            Ok(owner) => owner,
+    let catalog_evidence =
+        match inspect_workspace_catalog_evidence(runner.data_dir(), workspace_id, mid) {
+            Ok(evidence) => evidence,
             Err(err) => {
                 lody_telemetry::tracing::debug!(
                     workspace_id = %workspace_id.0,
@@ -484,6 +557,14 @@ fn resolve_verified_machine_owner(
                 return Ok(None);
             }
         };
+    let expected_catalog_owner = match &catalog_evidence {
+        CatalogWorkspaceEvidence::ConfirmedLocalStandalone { owner_user_id }
+        | CatalogWorkspaceEvidence::ConfirmedRemote { owner_user_id } => owner_user_id.clone(),
+        CatalogWorkspaceEvidence::AbsentOrUnlisted {
+            identity_user_id, ..
+        } if is_local_workspace_id(workspace_id) => identity_user_id.clone(),
+        CatalogWorkspaceEvidence::AbsentOrUnlisted { .. } => None,
+    };
 
     let dp = runner.data_plane();
     let machine_room_id = format!("machine-{mid}");
@@ -551,7 +632,10 @@ fn resolve_verified_machine_owner(
         return Ok(None);
     }
 
-    Ok(Some(owner_user_id))
+    Ok(Some(VerifiedWorkspaceOwner {
+        owner_user_id,
+        catalog_evidence,
+    }))
 }
 
 fn is_command_authorized_for_owner(cmd: &ParsedDeleteCommand, owner_user_id: &str) -> bool {
@@ -608,6 +692,21 @@ fn member_source_matches_local_project(
     }
 }
 
+fn project_github_repo_full_name(project: &Value) -> Option<String> {
+    if let Some(direct) = non_empty_trimmed_str(project.get("githubRepoFullName")) {
+        return Some(direct);
+    }
+    let remote = project.get("remoteRepo")?.as_object()?;
+    if remote.get("provider").and_then(Value::as_str) != Some("github") {
+        return None;
+    }
+    let base_url = non_empty_trimmed_str(remote.get("baseUrl"))?;
+    if !base_url.eq_ignore_ascii_case("https://github.com") {
+        return None;
+    }
+    non_empty_trimmed_str(remote.get("repoPath"))
+}
+
 fn is_local_project_referenced(
     project: &Value,
     machine_id: &str,
@@ -615,7 +714,7 @@ fn is_local_project_referenced(
     workspace_projects: &[(Vec<String>, Value)],
     alive_sessions: &[(String, serde_json::Map<String, Value>)],
 ) -> bool {
-    let github_repo = non_empty_trimmed_str(project.get("githubRepoFullName"));
+    let github_repo = project_github_repo_full_name(project);
     let gh_ref = github_repo.as_deref();
 
     for (key, group_val) in workspace_projects {
@@ -793,6 +892,39 @@ async fn dp_delete_flock_row(
     .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?
 }
 
+async fn dp_inspect_catalog_baseline(
+    dp: Arc<dyn DataPlaneSyncPort>,
+    ws: WorkspaceId,
+) -> PortResult<WorkspaceCatalogBaselineStatus> {
+    tokio::task::spawn_blocking(move || dp.inspect_workspace_catalog_baseline(&ws))
+        .await
+        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?
+}
+
+async fn ensure_catalog_baseline_ready(
+    dp: Arc<dyn DataPlaneSyncPort>,
+    workspace_id: &WorkspaceId,
+    catalog_evidence: &CatalogWorkspaceEvidence,
+) -> PortResult<bool> {
+    let status = dp_inspect_catalog_baseline(dp, workspace_id.clone()).await?;
+    let ready = match status {
+        WorkspaceCatalogBaselineStatus::RemoteBootstrapped => true,
+        WorkspaceCatalogBaselineStatus::RemoteSyncPending => false,
+        WorkspaceCatalogBaselineStatus::LocalRoomPresent
+        | WorkspaceCatalogBaselineStatus::Missing => {
+            is_confirmed_local_standalone(catalog_evidence, workspace_id)
+        }
+    };
+    if !ready {
+        lody_telemetry::tracing::debug!(
+            workspace_id = %workspace_id.0,
+            ?status,
+            "local_project_delete.catalog_baseline_not_ready"
+        );
+    }
+    Ok(ready)
+}
+
 async fn dp_read_reference_inputs(
     dp: Arc<dyn DataPlaneSyncPort>,
     ws: WorkspaceId,
@@ -916,7 +1048,6 @@ async fn finish_command_confirmation(
     raw_key_id: &str,
     local_project_id: &str,
     cmd: &ParsedDeleteCommand,
-    mark_cleanup_completed: bool,
 ) -> PortResult<bool> {
     let mid = &runner.deps().machine_id.0;
     runner
@@ -947,38 +1078,13 @@ async fn finish_command_confirmation(
         "deleteLocalProject".to_string(),
         raw_key_id.to_string(),
     ];
-    if mark_cleanup_completed && cmd.cleanup_worktrees {
-        let mut completed_val = cmd.raw_value.clone();
-        if let Some(obj) = completed_val.as_object_mut() {
-            let now_ms = runner.deps().clock.now_epoch_ms().as_u64();
-            obj.insert("status".to_string(), Value::String("completed".to_string()));
-            obj.insert(
-                "cleanupResult".to_string(),
-                json!({
-                    "completedAt": now_ms,
-                    "deleted": [],
-                    "skippedDirty": [],
-                    "failed": [],
-                }),
-            );
-        }
-        dp_put_flock_row(
-            runner.data_plane(),
-            workspace_id.clone(),
-            mf_room.clone(),
-            key,
-            completed_val,
-        )
-        .await?;
-    } else {
-        dp_delete_flock_row(
-            runner.data_plane(),
-            workspace_id.clone(),
-            mf_room.clone(),
-            key,
-        )
-        .await?;
-    }
+    dp_delete_flock_row(
+        runner.data_plane(),
+        workspace_id.clone(),
+        mf_room.clone(),
+        key,
+    )
+    .await?;
     Ok(false)
 }
 
@@ -986,16 +1092,25 @@ async fn process_single_delete_command(
     runner: &LoroSessionRunner,
     workspace_id: &WorkspaceId,
     mf_room: &DataPlaneRoom,
-    owner_user_id: &str,
+    verified: &VerifiedWorkspaceOwner,
     raw_key_id: &str,
     local_project_id: &str,
     cmd: &ParsedDeleteCommand,
 ) -> PortResult<bool> {
-    if !is_command_authorized_for_owner(cmd, owner_user_id) {
+    if !is_command_authorized_for_owner(cmd, &verified.owner_user_id) {
         lody_telemetry::tracing::warn!(
             workspace_id = %workspace_id.0,
             local_project_id,
             "local_project_delete.unauthorized_command_skipped"
+        );
+        return Ok(false);
+    }
+    if cmd.cleanup_worktrees {
+        // Disk/worktree deletion is forbidden in the Rust runtime; never falsify completion.
+        lody_telemetry::tracing::warn!(
+            workspace_id = %workspace_id.0,
+            local_project_id,
+            "local_project_delete.worktree_cleanup_unsupported"
         );
         return Ok(false);
     }
@@ -1016,7 +1131,6 @@ async fn process_single_delete_command(
             raw_key_id,
             local_project_id,
             cmd,
-            false,
         )
         .await?;
         runner.notify_room_public(&workspace_id.0, mf_room.clone());
@@ -1040,7 +1154,6 @@ async fn process_single_delete_command(
             raw_key_id,
             local_project_id,
             cmd,
-            cmd.cleanup_worktrees,
         )
         .await?;
         runner.notify_room_public(&workspace_id.0, mf_room.clone());
@@ -1055,11 +1168,20 @@ async fn process_single_delete_command(
             raw_key_id,
             local_project_id,
             cmd,
-            false,
         )
         .await?;
         runner.notify_room_public(&workspace_id.0, mf_room.clone());
         return Ok(superseded);
+    }
+
+    if !ensure_catalog_baseline_ready(
+        runner.data_plane(),
+        workspace_id,
+        &verified.catalog_evidence,
+    )
+    .await?
+    {
+        return Ok(false);
     }
 
     let (wf_projects, alive_sessions) =
@@ -1088,7 +1210,6 @@ async fn process_single_delete_command(
                     raw_key_id,
                     local_project_id,
                     cmd,
-                    false,
                 )
                 .await?;
                 runner.notify_room_public(&workspace_id.0, mf_room.clone());
@@ -1115,7 +1236,6 @@ async fn process_single_delete_command(
             raw_key_id,
             local_project_id,
             cmd,
-            false,
         )
         .await?;
         runner.notify_room_public(&workspace_id.0, mf_room.clone());
@@ -1145,7 +1265,6 @@ async fn process_single_delete_command(
                 raw_key_id,
                 local_project_id,
                 cmd,
-                false,
             )
             .await?;
             runner.notify_room_public(&workspace_id.0, mf_room.clone());
@@ -1167,7 +1286,6 @@ async fn process_single_delete_command(
         raw_key_id,
         local_project_id,
         cmd,
-        cmd.cleanup_worktrees,
     )
     .await?;
     runner.notify_room_public(&workspace_id.0, mf_room.clone());
@@ -1213,8 +1331,8 @@ pub(crate) async fn process_delete_local_project_commands(
             resolve_verified_machine_owner(&runner_clone, &ws_clone)
         })
         .await;
-        let owner_user_id = match owner_res {
-            Ok(Ok(Some(uid))) => uid,
+        let verified = match owner_res {
+            Ok(Ok(Some(v))) => v,
             Ok(Ok(None)) => return,
             Ok(Err(err)) => {
                 Err::<(), _>(err).log_warn_if_err("local_project_delete.verify_owner");
@@ -1235,7 +1353,7 @@ pub(crate) async fn process_delete_local_project_commands(
                 runner,
                 workspace_id,
                 &mf_room,
-                &owner_user_id,
+                &verified,
                 &raw_key_id,
                 &local_project_id,
                 &cmd,

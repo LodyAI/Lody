@@ -10,7 +10,8 @@ use lody_ports::{
     AcpConfigOptionSummary, DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, DataPlaneSyncResult,
     LocalMachineRegistration, PortError, PortErrorKind, PortResult, SessionDocReadSnapshot,
     WorkspaceBundleApplyRoomRequest, WorkspaceBundleEngineExport, WorkspaceBundleImportPlanRequest,
-    WorkspaceBundleImportPlanResult, WorkspaceId, WorkspaceSecurityMode, encode_uri_component,
+    WorkspaceBundleImportPlanResult, WorkspaceCatalogBaselineStatus, WorkspaceId,
+    WorkspaceSecurityMode, encode_uri_component,
 };
 use loro::awareness::EphemeralStore;
 use loro::{ExportMode, LoroDoc, LoroValue, VersionVector as LoroVersionVector};
@@ -837,6 +838,36 @@ impl DataPlaneSyncPort for LoroEngineHub {
         }
         let room_key = room_key_for(room);
         LoroEngineHub::flock_delete(self, workspace_id, &room_key, key)
+    }
+
+    fn mark_remote_room_sync_pending(
+        &self,
+        workspace_id: &WorkspaceId,
+        room: &DataPlaneRoom,
+    ) -> PortResult<()> {
+        LoroEngineHub::mark_remote_room_sync_pending(self, workspace_id, &room_key_for(room));
+        Ok(())
+    }
+
+    fn mark_remote_room_bootstrapped(
+        &self,
+        workspace_id: &WorkspaceId,
+        room: &DataPlaneRoom,
+    ) -> PortResult<()> {
+        LoroEngineHub::mark_remote_room_bootstrapped(self, workspace_id, &room_key_for(room));
+        Ok(())
+    }
+
+    fn clear_remote_workspace_bootstrap(&self, workspace_id: &WorkspaceId) -> PortResult<()> {
+        LoroEngineHub::clear_remote_workspace_bootstrap(self, workspace_id);
+        Ok(())
+    }
+
+    fn inspect_workspace_catalog_baseline(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> PortResult<WorkspaceCatalogBaselineStatus> {
+        LoroEngineHub::inspect_workspace_catalog_baseline(self, workspace_id)
     }
 
     fn register_local_machine(
