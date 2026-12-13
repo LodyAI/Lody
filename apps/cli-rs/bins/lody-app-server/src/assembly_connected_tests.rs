@@ -1062,11 +1062,13 @@ mod cases {
                 .expect("rot A"),
             1
         );
-        drop(
-            e2ee(&rt_a1, &ws_a, "pair_complete")
-                .await
-                .expect("complete A"),
-        );
+        let comp_a = e2ee(&rt_a1, &ws_a, "pair_complete")
+            .await
+            .expect("complete A");
+        let genesis_a = comp_a["genesisHash"]
+            .as_str()
+            .expect("genesisHash A")
+            .to_string();
         drop(
             e2ee(&rt_a1, &ws_a, "sync_envelopes")
                 .await
@@ -1206,7 +1208,39 @@ mod cases {
             Some("tok-alpha-1"),
         )
         .await;
+        assert_eq!(
+            e2ee(&rt_out, &ws_a, "unlock")
+                .await
+                .expect_err("unpinned cold unlock fails closed without catalog pin or genesisHash")
+                .kind,
+            PortErrorKind::NotFound
+        );
+        drop(
+            rt_out
+                .execute(ClientCommand::Workspace {
+                    action: "pin_security_mode".to_string(),
+                    workspace_id: Some(ws_a.clone()),
+                    payload: json!({
+                        "mode": "encrypted",
+                        "genesis_hash": genesis_a,
+                    }),
+                })
+                .await
+                .expect("re-seed persisted encrypted pin on cold reopen"),
+        );
         drop(e2ee(&rt_out, &ws_a, "unlock").await.expect("unlock rt_out"));
+        let snap_reopen = rt_out
+            .doc_bridge()
+            .open_doc(doc_a)
+            .await
+            .expect("returning account reads persisted encrypted doc after cold reopen");
+        let texts_reopen = decode_today_doc_texts(&clock, &snap_reopen);
+        assert!(
+            texts_reopen.iter().any(|t| t == "alpha-write-1")
+                && texts_reopen.iter().any(|t| t == "alpha-refresh-2")
+                && !texts_reopen.iter().any(|t| t == "alpha-fenced-reject"),
+            "unexpected persisted encrypted doc texts after cold reopen: {texts_reopen:?}"
+        );
         *host_token.lock() = None;
         hub_state.lock().await.http_calls.clear();
         assert_eq!(
