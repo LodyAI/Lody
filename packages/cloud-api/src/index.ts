@@ -172,6 +172,7 @@ export type {
   E2eeMachineBootstrapAuthorizedReply,
   E2eeMachineBootstrapReply,
   E2eeMachinePairingCompleteReply,
+  E2eeMachinePairingDescription,
   E2eeMachinePairingRequests,
   E2eeMachinePairingStatus,
 } from './e2ee-machine-pairing';

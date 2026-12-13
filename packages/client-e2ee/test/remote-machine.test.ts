@@ -114,13 +114,16 @@ async function fixture() {
   let account: string | null = 'account-A';
   const sent: { recordHex: string; requestId: string }[] = [];
   const mailbox: { recipient: string; epoch: number }[] = [];
-  const reply = (): RemoteMachineStatus => ({
+  const reply = (details = false): RemoteMachineStatus => ({
     pairingSessionId: wrongSession ? 'ff'.repeat(16) : offer!.pairingSessionId,
     status: phase,
     expiresAt: offer!.expiresAt,
     material,
     claimMac,
-    location: { city: 'Test City', country: 'Test Country' },
+    location: details
+      ? { city: 'Test City', region: 'Test Region', country: 'Test Country' }
+      : { city: 'Test City', country: 'Test Country' },
+    ...(details ? { reported: { hostname: 'build-01', os: 'Ubuntu 24.04.1 LTS' } } : {}),
     ...(['cancelled', 'expired'].includes(phase) ? { noAdmissionReserved: sent.length === 0 } : {}),
   });
   const invoke = async (
@@ -138,7 +141,7 @@ async function fixture() {
       return reply();
     }
     if (name === 'e2eeMachinePairing:inspect' || name === 'e2eeMachinePairing:authorizeExisting')
-      return reply();
+      return reply(args.includeDetails === true);
     if (name === 'e2eeMachinePairing:cancel') {
       if (phase === 'admitting' || phase === 'admitted') return reply();
       phase = 'cancelled';
@@ -411,10 +414,16 @@ it('runs the portable command, fingerprint, admission and key delivery lifecycle
     expect(offer.claimSecret).toMatch(/^[0-9a-f]{64}$/);
     expect(offer.expiresAt).toBeGreaterThanOrEqual(before + 30 * 60_000);
     expect(offer.expiresAt).toBeLessThanOrEqual(after + 30 * 60_000);
+    expect(begin.createdAt).toBe(offer.expiresAt - 30 * 60_000);
     await f.claim();
     const preview = await run(workflow.inspect(begin.pairingSessionId));
     expect(preview.summary).toMatch(/^[0-9a-f]{8}( [0-9a-f]{8}){7}$/);
-    expect(preview.location?.city).toBe('Test City');
+    expect(preview.location).toEqual({
+      city: 'Test City',
+      region: 'Test Region',
+      country: 'Test Country',
+    });
+    expect(preview.reported).toEqual({ hostname: 'build-01', os: 'Ubuntu 24.04.1 LTS' });
     await expect(
       run(workflow.approve(begin.pairingSessionId, 'wrong fingerprint'))
     ).rejects.toThrow('e2ee_conflict');

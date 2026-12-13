@@ -1197,7 +1197,12 @@ void test('remote commands use workspace custody and never create an account con
                 })
                 return sessions.get(workspaceId)
               }),
-            machineInspect: ({ workspaceId }) => Effect.succeed(sessions.get(workspaceId)),
+            machineInspect: ({ workspaceId, includeDetails }) =>
+              Effect.succeed(
+                includeDetails === true
+                  ? { ...sessions.get(workspaceId), reported: { hostname: 'build-01', os: null } }
+                  : sessions.get(workspaceId)
+              ),
             machineCancel: ({ workspaceId }) =>
               Effect.sync(() => {
                 const next = {
@@ -1241,6 +1246,7 @@ void test('remote commands use workspace custody and never create an account con
     assert.equal(started.command, `lody machine pair --offer ${started.payload}`)
     const offer = JSON.parse(Buffer.from(started.payload, 'base64url').toString())
     assert.ok(offer.expiresAt >= before + 30 * 60_000 && offer.expiresAt <= after + 30 * 60_000)
+    assert.equal(started.createdAt, offer.expiresAt - 30 * 60_000)
     assert.equal(offer.approverDeviceId, expected.deviceId)
     assert.equal(offer.genesisHash, expected.creation.genesisHashHex)
     assert.match(offer.claimSecret, /^[0-9a-f]{64}$/)
@@ -1257,16 +1263,13 @@ void test('remote commands use workspace custody and never create an account con
       (await ipcBridge.invoke('e2ee.beginRemoteMachinePairing', workspaceId)).command,
       started.command
     )
-    assert.equal(
-      (
-        await ipcBridge.invoke(
-          'e2ee.inspectRemoteMachinePairing',
-          workspaceId,
-          offer.pairingSessionId
-        )
-      ).status,
-      'pending'
+    const pending = await ipcBridge.invoke(
+      'e2ee.inspectRemoteMachinePairing',
+      workspaceId,
+      offer.pairingSessionId
     )
+    assert.equal(pending.status, 'pending')
+    assert.deepEqual(pending.reported, { hostname: 'build-01', os: null })
     sessions.set(workspaceId, {
       ...sessions.get(workspaceId),
       status: 'claimed',

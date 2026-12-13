@@ -41,6 +41,29 @@ const PAIRING_STEPS: Record<string, string> = {
     'Approved. Waiting for the workspace key. Keep the encrypted workspace open in the Lody app.',
 };
 
+/** Names the account and workspace before the claim, so a person handed someone else's
+ * command can stop before their machine joins it. The names come from the Lody service. */
+export function formatPairingDestination(
+  offer: { accountId: string; workspaceId: string },
+  description: { accountEmail: string | null; workspaceName: string | null } | null
+): string {
+  if (!description)
+    return [
+      'Could not confirm the account and workspace names with the Lody server.',
+      'This machine will join:',
+      `  Account ID: ${offer.accountId}`,
+      `  Workspace ID: ${offer.workspaceId}`,
+      'Continue only if you created this pairing command yourself; otherwise press Ctrl+C now.',
+    ].join('\n');
+  const name = (value: string | null, id: string) => value || `unknown (ID ${id})`;
+  return [
+    'This machine will join (names reported by the Lody server):',
+    `  Account: ${name(description.accountEmail, offer.accountId)} (created this pairing command)`,
+    `  Workspace: ${name(description.workspaceName, offer.workspaceId)}`,
+    'If this is not your own account and workspace, press Ctrl+C now.',
+  ].join('\n');
+}
+
 export function formatMachinePairingError(code: string): string {
   return (
     PAIRING_ERROR_MESSAGES[code as keyof typeof PAIRING_ERROR_MESSAGES] ??
@@ -67,12 +90,21 @@ export async function pairMachineWithOffer(encodedOffer: string): Promise<number
     ReturnType<(typeof import('@/lib/e2ee/remote-pairing'))['pairRemoteMachineLegacy']>
   >;
   try {
-    const { pairRemoteMachineLegacy, decodeRemoteMachineOffer } =
+    const { pairRemoteMachineLegacy, decodeRemoteMachineOffer, describeRemoteMachineCommand } =
       await import('@/lib/e2ee/remote-pairing');
     const offer = await decodeRemoteMachineOffer(encodedOffer);
-    const { createCloudE2eePort, createCloudRemoteMachinePairingClaim } =
-      await import('@/lib/cloud-cli-port');
+    const {
+      createCloudE2eePort,
+      createCloudRemoteMachinePairingClaim,
+      createCloudRemoteMachinePairingDescribe,
+    } = await import('@/lib/cloud-cli-port');
     const logger = getLogger('e2ee-machine-pairing');
+    const description = await describeRemoteMachineCommand(
+      offer,
+      createCloudRemoteMachinePairingDescribe({ ingressUrl: offer.ingressUrl, logger }),
+      controller.signal
+    );
+    console.log(formatPairingDestination(offer, description));
     let detailsShown = false;
     let shownLocation = '';
     let shownStatus = '';
@@ -90,10 +122,12 @@ export async function pairMachineWithOffer(encodedOffer: string): Promise<number
         if (!detailsShown) {
           detailsShown = true;
           console.log(
-            `Workspace: ${offer.workspaceId}\nSummary: ${value.summary}\nKey protection: ${value.protection}`
+            `Workspace ID: ${offer.workspaceId}\nSummary: ${value.summary}\nKey protection: ${value.protection}`
           );
         }
-        const location = [value.location?.city, value.location?.country].filter(Boolean).join(', ');
+        const location = [value.location?.city, value.location?.region, value.location?.country]
+          .filter((part, index, parts) => part && parts.indexOf(part) === index)
+          .join(', ');
         if (location && location !== shownLocation) {
           shownLocation = location;
           console.log(`Location (estimated; VPN may differ): ${location}`);

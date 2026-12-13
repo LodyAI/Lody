@@ -3,6 +3,7 @@ import { Clock, Effect, Result } from 'effect'
 import { z } from 'zod'
 import { decodeRecord, hashRecordBytes } from '@lody/e2ee-core/protocol'
 import {
+  REMOTE_MACHINE_OFFER_LIFETIME_MS,
   RemoteMachineOfferV2Schema,
   remoteMachineSummaryV2,
   signRemoteMachineOfferV2,
@@ -73,7 +74,7 @@ export function makeDesktopRemotePairing(input: Parameters<typeof makeDesktopLoc
         pairingSessionId: context.pairingSessionId,
         deploymentUrl: args.deploymentUrl,
         ingressUrl: args.ingressUrl,
-        expiresAt: now + 30 * 60_000,
+        expiresAt: now + REMOTE_MACHINE_OFFER_LIFETIME_MS,
         token: randomBytes(32).toString('hex')
       },
       input.ledgerSigner
