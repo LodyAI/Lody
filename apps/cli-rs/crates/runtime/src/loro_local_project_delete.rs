@@ -6,38 +6,20 @@ use lody_ports::{
 };
 use lody_telemetry::ResultObserveExt as _;
 use parking_lot::Mutex;
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
-const RECEIPTS_FILE_NAME: &str = "local-project-delete-receipts.json";
 const MAX_RESCAN_ITERATIONS: usize = 8;
 
-/// Coordinates serialized, authorized, idempotent handling of `["cmd", "deleteLocalProject", id]`
-/// rows in this machine's Flock room (`{workspaceId}:mf:{machineId}`).
+/// Serializes `["cmd", "deleteLocalProject", id]` handling per workspace for rows in this
+/// machine's Flock room (`{workspaceId}:mf:{machineId}`).
 #[derive(Default)]
 pub(crate) struct LocalProjectDeleteCoordinator {
     workspace_locks: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    receipts: Mutex<Option<ReceiptCache>>,
-}
-
-struct ReceiptCache {
-    loaded_path: Option<PathBuf>,
-    watermarks: BTreeMap<(String, String), f64>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PersistedReceiptFile {
-    v: u32,
-    machine_id: String,
-    #[serde(default)]
-    workspaces: BTreeMap<String, BTreeMap<String, f64>>,
 }
 
 #[derive(Debug, Clone)]
@@ -56,194 +38,6 @@ impl LocalProjectDeleteCoordinator {
                 .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
         )
     }
-
-    fn receipts_path(data_dir: Option<&Path>, machine_id: &str) -> Option<PathBuf> {
-        let dir = data_dir?;
-        let digest = hex::encode(Sha256::digest(machine_id.as_bytes()));
-        let machine_key = &digest[..24];
-        Some(
-            dir.join("orchestration")
-                .join(machine_key)
-                .join(RECEIPTS_FILE_NAME),
-        )
-    }
-
-    fn ensure_loaded_watermarks<'a>(
-        guard: &'a mut Option<ReceiptCache>,
-        path: Option<&Path>,
-        machine_id: &str,
-    ) -> PortResult<&'a mut ReceiptCache> {
-        let needs_reload = match guard.as_ref() {
-            Some(cache) => cache.loaded_path.as_deref() != path,
-            None => true,
-        };
-        if needs_reload {
-            let watermarks = match path {
-                Some(file_path) => load_receipts_from_disk(file_path, machine_id)?,
-                None => BTreeMap::new(),
-            };
-            *guard = Some(ReceiptCache {
-                loaded_path: path.map(Path::to_path_buf),
-                watermarks,
-            });
-        }
-        guard.as_mut().ok_or_else(|| {
-            PortError::new(
-                PortErrorKind::Internal,
-                "receipt cache failed to initialize",
-            )
-        })
-    }
-
-    fn confirmed_requested_at(
-        &self,
-        data_dir: Option<&Path>,
-        machine_id: &str,
-        workspace_id: &str,
-        local_project_id: &str,
-    ) -> PortResult<Option<f64>> {
-        let path = Self::receipts_path(data_dir, machine_id);
-        let mut guard = self.receipts.lock();
-        let cache = Self::ensure_loaded_watermarks(&mut guard, path.as_deref(), machine_id)?;
-        Ok(cache
-            .watermarks
-            .get(&(workspace_id.to_string(), local_project_id.to_string()))
-            .copied())
-    }
-
-    fn record_confirmation(
-        &self,
-        data_dir: Option<&Path>,
-        machine_id: &str,
-        workspace_id: &str,
-        local_project_id: &str,
-        requested_at: f64,
-    ) -> PortResult<()> {
-        let path = Self::receipts_path(data_dir, machine_id);
-        let mut guard = self.receipts.lock();
-        let cache = Self::ensure_loaded_watermarks(&mut guard, path.as_deref(), machine_id)?;
-        let key = (workspace_id.to_string(), local_project_id.to_string());
-        if cache
-            .watermarks
-            .get(&key)
-            .is_some_and(|prev| requested_at <= *prev)
-        {
-            return Ok(());
-        }
-        let mut next = cache.watermarks.clone();
-        next.insert(key, requested_at);
-        if let Some(file_path) = path.as_deref() {
-            write_receipts_to_disk(file_path, machine_id, &next)?;
-        }
-        cache.watermarks = next;
-        Ok(())
-    }
-}
-
-fn load_receipts_from_disk(
-    path: &Path,
-    machine_id: &str,
-) -> PortResult<BTreeMap<(String, String), f64>> {
-    let raw = match fs::read_to_string(path) {
-        Ok(raw) => raw,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(BTreeMap::new()),
-        Err(err) => {
-            return Err(PortError::from_source(
-                PortErrorKind::Unavailable,
-                format!(
-                    "failed to read delete-local-project receipts at {}",
-                    path.display()
-                ),
-                err,
-            ));
-        }
-    };
-    let parsed: PersistedReceiptFile = serde_json::from_str(&raw).map_err(|err| {
-        PortError::from_source(
-            PortErrorKind::Unavailable,
-            format!(
-                "corrupt delete-local-project receipts at {}",
-                path.display()
-            ),
-            err,
-        )
-    })?;
-    if parsed.v != 1 || parsed.machine_id != machine_id {
-        return Err(PortError::new(
-            PortErrorKind::Forbidden,
-            "delete-local-project receipt file machine mismatch or unsupported version",
-        ));
-    }
-    let mut out = BTreeMap::new();
-    for (ws, projects) in parsed.workspaces {
-        for (pid, requested_at) in projects {
-            if !requested_at.is_finite() {
-                return Err(PortError::new(
-                    PortErrorKind::Unavailable,
-                    "corrupt non-finite timestamp in delete-local-project receipts",
-                ));
-            }
-            out.insert((ws.clone(), pid), requested_at);
-        }
-    }
-    Ok(out)
-}
-
-fn write_receipts_to_disk(
-    path: &Path,
-    machine_id: &str,
-    watermarks: &BTreeMap<(String, String), f64>,
-) -> PortResult<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|err| {
-            PortError::from_source(
-                PortErrorKind::Unavailable,
-                format!("failed to create receipt dir {}", parent.display()),
-                err,
-            )
-        })?;
-    }
-    let mut workspaces: BTreeMap<String, BTreeMap<String, f64>> = BTreeMap::new();
-    for ((ws, pid), requested_at) in watermarks {
-        workspaces
-            .entry(ws.clone())
-            .or_default()
-            .insert(pid.clone(), *requested_at);
-    }
-    let doc = PersistedReceiptFile {
-        v: 1,
-        machine_id: machine_id.to_string(),
-        workspaces,
-    };
-    let encoded = serde_json::to_vec_pretty(&doc).map_err(|err| {
-        PortError::from_source(
-            PortErrorKind::Internal,
-            "encode delete-local-project receipts",
-            err,
-        )
-    })?;
-    let tmp_path = path.with_extension("json.tmp");
-    fs::write(&tmp_path, encoded).map_err(|err| {
-        PortError::from_source(
-            PortErrorKind::Unavailable,
-            format!("write temp receipts {}", tmp_path.display()),
-            err,
-        )
-    })?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))
-            .log_debug_if_err("local_project_delete.chmod_receipts_tmp");
-    }
-    fs::rename(&tmp_path, path).map_err(|err| {
-        PortError::from_source(
-            PortErrorKind::Unavailable,
-            format!("rename receipts {}", path.display()),
-            err,
-        )
-    })?;
-    Ok(())
 }
 
 fn non_empty_trimmed_str(value: Option<&Value>) -> Option<String> {
@@ -808,17 +602,30 @@ fn is_session_in_local_project_scope(
         == Some(local_project_id)
 }
 
-async fn dp_read_delete_commands(
+/// Runs one blocking data-plane call off the async runtime.
+async fn run_dp<T, F>(dp: Arc<dyn DataPlaneSyncPort>, op: F) -> PortResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&dyn DataPlaneSyncPort) -> PortResult<T> + Send + 'static,
+{
+    tokio::task::spawn_blocking(move || op(dp.as_ref()))
+        .await
+        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?
+}
+
+fn delete_command_key(raw_key_id: &str) -> [&str; 3] {
+    ["cmd", "deleteLocalProject", raw_key_id]
+}
+
+async fn read_delete_commands(
     dp: Arc<dyn DataPlaneSyncPort>,
     ws: WorkspaceId,
     mf_room: DataPlaneRoom,
 ) -> PortResult<Vec<(String, String, ParsedDeleteCommand)>> {
-    let rows = tokio::task::spawn_blocking(move || {
+    let rows = run_dp(dp, move |dp| {
         dp.flock_scan_prefix(&ws, &mf_room, &["cmd", "deleteLocalProject"])
     })
-    .await
-    .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
-
+    .await?;
     let mut out = Vec::new();
     for (key, value) in rows {
         if key.len() != 3 || key[0] != "cmd" || key[1] != "deleteLocalProject" {
@@ -837,68 +644,16 @@ async fn dp_read_delete_commands(
     Ok(out)
 }
 
-async fn dp_get_flock_value(
+async fn read_local_project(
     dp: Arc<dyn DataPlaneSyncPort>,
     ws: WorkspaceId,
     room: DataPlaneRoom,
-    k0: String,
-    k1: String,
+    local_project_id: String,
 ) -> PortResult<Option<Value>> {
-    tokio::task::spawn_blocking(move || dp.flock_get_value(&ws, &room, &[&k0, &k1]))
-        .await
-        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?
-}
-
-async fn dp_get_delete_command_row(
-    dp: Arc<dyn DataPlaneSyncPort>,
-    ws: WorkspaceId,
-    room: DataPlaneRoom,
-    raw_key_id: String,
-) -> PortResult<Option<ParsedDeleteCommand>> {
-    let val = tokio::task::spawn_blocking(move || {
-        dp.flock_get_value(&ws, &room, &["cmd", "deleteLocalProject", &raw_key_id])
+    run_dp(dp, move |dp| {
+        dp.flock_get_value(&ws, &room, &["localProject", &local_project_id])
     })
     .await
-    .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
-    Ok(val.as_ref().and_then(parse_delete_local_project_command))
-}
-
-async fn dp_put_flock_row(
-    dp: Arc<dyn DataPlaneSyncPort>,
-    ws: WorkspaceId,
-    room: DataPlaneRoom,
-    key: Vec<String>,
-    value: Value,
-) -> PortResult<()> {
-    tokio::task::spawn_blocking(move || {
-        let key_refs: Vec<&str> = key.iter().map(String::as_str).collect();
-        dp.flock_put_batch(&ws, &room, &[(&key_refs, &value)])
-    })
-    .await
-    .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?
-}
-
-async fn dp_delete_flock_row(
-    dp: Arc<dyn DataPlaneSyncPort>,
-    ws: WorkspaceId,
-    room: DataPlaneRoom,
-    key: Vec<String>,
-) -> PortResult<()> {
-    tokio::task::spawn_blocking(move || {
-        let key_refs: Vec<&str> = key.iter().map(String::as_str).collect();
-        dp.flock_delete_key(&ws, &room, &key_refs)
-    })
-    .await
-    .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?
-}
-
-async fn dp_inspect_catalog_baseline(
-    dp: Arc<dyn DataPlaneSyncPort>,
-    ws: WorkspaceId,
-) -> PortResult<WorkspaceCatalogBaselineStatus> {
-    tokio::task::spawn_blocking(move || dp.inspect_workspace_catalog_baseline(&ws))
-        .await
-        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?
 }
 
 async fn ensure_catalog_baseline_ready(
@@ -906,7 +661,8 @@ async fn ensure_catalog_baseline_ready(
     workspace_id: &WorkspaceId,
     catalog_evidence: &CatalogWorkspaceEvidence,
 ) -> PortResult<bool> {
-    let status = dp_inspect_catalog_baseline(dp, workspace_id.clone()).await?;
+    let ws = workspace_id.clone();
+    let status = run_dp(dp, move |dp| dp.inspect_workspace_catalog_baseline(&ws)).await?;
     let ready = match status {
         WorkspaceCatalogBaselineStatus::RemoteBootstrapped => true,
         WorkspaceCatalogBaselineStatus::RemoteSyncPending => false,
@@ -925,47 +681,11 @@ async fn ensure_catalog_baseline_ready(
     Ok(ready)
 }
 
-async fn dp_read_reference_inputs(
-    dp: Arc<dyn DataPlaneSyncPort>,
-    ws: WorkspaceId,
-) -> PortResult<(
-    Vec<(Vec<String>, Value)>,
-    Vec<(String, serde_json::Map<String, Value>)>,
-)> {
-    let wf_room = DataPlaneRoom::FlockDoc {
-        flock_doc_id: format!("{}:wf:workspace", ws.0),
-    };
-    tokio::task::spawn_blocking(move || {
-        let projects = dp.flock_scan_prefix(&ws, &wf_room, &["project"])?;
-        let sessions = dp.list_workspace_session_meta_fields(&ws)?;
-        Ok((projects, sessions))
-    })
-    .await
-    .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?
-}
-
-async fn dp_list_sessions_for_removal(
-    dp: Arc<dyn DataPlaneSyncPort>,
-    ws: WorkspaceId,
-) -> PortResult<Vec<(String, serde_json::Map<String, Value>)>> {
-    tokio::task::spawn_blocking(move || dp.list_workspace_session_meta_fields(&ws))
-        .await
-        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?
-}
-
-async fn dp_archive_session_meta(
-    dp: Arc<dyn DataPlaneSyncPort>,
-    ws: WorkspaceId,
-    sid: String,
-) -> PortResult<()> {
-    tokio::task::spawn_blocking(move || {
-        let mut fields = BTreeMap::new();
-        fields.insert("isArchived".to_string(), Value::Bool(true));
-        fields.insert("status".to_string(), json!({ "type": "idle" }));
-        dp.update_loro_session_meta_fields(&ws, &sid, &fields)
-    })
-    .await
-    .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?
+fn archive_session_meta(dp: &dyn DataPlaneSyncPort, ws: &WorkspaceId, sid: &str) -> PortResult<()> {
+    let mut fields = BTreeMap::new();
+    fields.insert("isArchived".to_string(), Value::Bool(true));
+    fields.insert("status".to_string(), json!({ "type": "idle" }));
+    dp.update_loro_session_meta_fields(ws, sid, &fields)
 }
 
 fn record_archive_tombstone(
@@ -987,7 +707,11 @@ async fn archive_local_project_sessions(
     local_project_id: &str,
 ) -> PortResult<bool> {
     let mid = &runner.deps().machine_id.0;
-    let sessions = dp_list_sessions_for_removal(runner.data_plane(), workspace_id.clone()).await?;
+    let ws = workspace_id.clone();
+    let sessions = run_dp(runner.data_plane(), move |dp| {
+        dp.list_workspace_session_meta_fields(&ws)
+    })
+    .await?;
 
     let mut roots: Vec<String> = Vec::new();
     let mut others: Vec<(String, bool)> = Vec::new();
@@ -1018,7 +742,11 @@ async fn archive_local_project_sessions(
             .pty
             .close_session_terminals(&SessionId(sid.clone()));
         runner.archive_session(workspace_id, &sid).await;
-        dp_archive_session_meta(runner.data_plane(), workspace_id.clone(), sid.clone()).await?;
+        let (ws, archive_sid) = (workspace_id.clone(), sid.clone());
+        run_dp(runner.data_plane(), move |dp| {
+            archive_session_meta(dp, &ws, &archive_sid)
+        })
+        .await?;
         record_archive_tombstone(tombstones.as_ref(), workspace_id, &sid);
         meta_mutated = true;
     }
@@ -1032,7 +760,11 @@ async fn archive_local_project_sessions(
             runner.archive_session(workspace_id, &sid).await;
         }
         if !is_archived {
-            dp_archive_session_meta(runner.data_plane(), workspace_id.clone(), sid.clone()).await?;
+            let (ws, archive_sid) = (workspace_id.clone(), sid.clone());
+            run_dp(runner.data_plane(), move |dp| {
+                archive_session_meta(dp, &ws, &archive_sid)
+            })
+            .await?;
             record_archive_tombstone(tombstones.as_ref(), workspace_id, &sid);
             meta_mutated = true;
         }
@@ -1041,51 +773,37 @@ async fn archive_local_project_sessions(
     Ok(meta_mutated)
 }
 
-async fn finish_command_confirmation(
+/// Removes the confirmed command row unless a newer request replaced it, then notifies the
+/// machine room. Returns `true` when a newer request is pending and needs a rescan.
+async fn finish_command(
     runner: &LoroSessionRunner,
     workspace_id: &WorkspaceId,
     mf_room: &DataPlaneRoom,
     raw_key_id: &str,
-    local_project_id: &str,
     cmd: &ParsedDeleteCommand,
 ) -> PortResult<bool> {
-    let mid = &runner.deps().machine_id.0;
-    runner
-        .local_project_delete_coordinator()
-        .record_confirmation(
-            runner.data_dir(),
-            mid,
-            &workspace_id.0,
-            local_project_id,
-            cmd.requested_at,
-        )?;
-
-    let latest = dp_get_delete_command_row(
-        runner.data_plane(),
+    let (ws, room, key_id) = (
         workspace_id.clone(),
         mf_room.clone(),
         raw_key_id.to_string(),
-    )
+    );
+    let requested_at = cmd.requested_at;
+    let superseded = run_dp(runner.data_plane(), move |dp| {
+        let key = delete_command_key(&key_id);
+        let latest = dp.flock_get_value(&ws, &room, &key)?;
+        if latest
+            .as_ref()
+            .and_then(parse_delete_local_project_command)
+            .is_some_and(|newer| newer.requested_at > requested_at)
+        {
+            return Ok(true);
+        }
+        dp.flock_delete_key(&ws, &room, &key)?;
+        Ok(false)
+    })
     .await?;
-    if let Some(newer) = latest
-        && newer.requested_at > cmd.requested_at
-    {
-        return Ok(true);
-    }
-
-    let key = vec![
-        "cmd".to_string(),
-        "deleteLocalProject".to_string(),
-        raw_key_id.to_string(),
-    ];
-    dp_delete_flock_row(
-        runner.data_plane(),
-        workspace_id.clone(),
-        mf_room.clone(),
-        key,
-    )
-    .await?;
-    Ok(false)
+    runner.notify_room_public(&workspace_id.0, mf_room.clone());
+    Ok(superseded)
 }
 
 async fn process_single_delete_command(
@@ -1116,62 +834,20 @@ async fn process_single_delete_command(
     }
 
     let mid = &runner.deps().machine_id.0;
-    let coordinator = runner.local_project_delete_coordinator();
-    if let Some(prev_at) = coordinator.confirmed_requested_at(
-        runner.data_dir(),
-        mid,
-        &workspace_id.0,
-        local_project_id,
-    )? && cmd.requested_at <= prev_at
-    {
-        let superseded = finish_command_confirmation(
-            runner,
-            workspace_id,
-            mf_room,
-            raw_key_id,
-            local_project_id,
-            cmd,
+    let read_project = || {
+        read_local_project(
+            runner.data_plane(),
+            workspace_id.clone(),
+            mf_room.clone(),
+            local_project_id.to_string(),
         )
-        .await?;
-        runner.notify_room_public(&workspace_id.0, mf_room.clone());
-        return Ok(superseded);
-    }
-
-    let existing_project = dp_get_flock_value(
-        runner.data_plane(),
-        workspace_id.clone(),
-        mf_room.clone(),
-        "localProject".to_string(),
-        local_project_id.to_string(),
-    )
-    .await?;
-
-    let Some(project_val) = existing_project else {
-        let superseded = finish_command_confirmation(
-            runner,
-            workspace_id,
-            mf_room,
-            raw_key_id,
-            local_project_id,
-            cmd,
-        )
-        .await?;
-        runner.notify_room_public(&workspace_id.0, mf_room.clone());
-        return Ok(superseded);
     };
 
+    let Some(project_val) = read_project().await? else {
+        return finish_command(runner, workspace_id, mf_room, raw_key_id, cmd).await;
+    };
     if !should_apply_delete_command(&project_val, cmd.requested_at)? {
-        let superseded = finish_command_confirmation(
-            runner,
-            workspace_id,
-            mf_room,
-            raw_key_id,
-            local_project_id,
-            cmd,
-        )
-        .await?;
-        runner.notify_room_public(&workspace_id.0, mf_room.clone());
-        return Ok(superseded);
+        return finish_command(runner, workspace_id, mf_room, raw_key_id, cmd).await;
     }
 
     if !ensure_catalog_baseline_ready(
@@ -1184,8 +860,16 @@ async fn process_single_delete_command(
         return Ok(false);
     }
 
-    let (wf_projects, alive_sessions) =
-        dp_read_reference_inputs(runner.data_plane(), workspace_id.clone()).await?;
+    let ws = workspace_id.clone();
+    let (wf_projects, alive_sessions) = run_dp(runner.data_plane(), move |dp| {
+        let wf_room = DataPlaneRoom::FlockDoc {
+            flock_doc_id: format!("{}:wf:workspace", ws.0),
+        };
+        let projects = dp.flock_scan_prefix(&ws, &wf_room, &["project"])?;
+        let sessions = dp.list_workspace_session_meta_fields(&ws)?;
+        Ok((projects, sessions))
+    })
+    .await?;
     if is_local_project_referenced(
         &project_val,
         mid,
@@ -1193,53 +877,26 @@ async fn process_single_delete_command(
         &wf_projects,
         &alive_sessions,
     ) {
-        let latest_project = dp_get_flock_value(
-            runner.data_plane(),
-            workspace_id.clone(),
-            mf_room.clone(),
-            "localProject".to_string(),
-            local_project_id.to_string(),
-        )
-        .await?;
-        if let Some(mut latest_val) = latest_project {
+        if let Some(mut latest_val) = read_project().await? {
             if !should_apply_delete_command(&latest_val, cmd.requested_at)? {
-                let superseded = finish_command_confirmation(
-                    runner,
-                    workspace_id,
-                    mf_room,
-                    raw_key_id,
-                    local_project_id,
-                    cmd,
-                )
-                .await?;
-                runner.notify_room_public(&workspace_id.0, mf_room.clone());
-                return Ok(superseded);
+                return finish_command(runner, workspace_id, mf_room, raw_key_id, cmd).await;
             }
             let already_hidden =
                 latest_val.get("standaloneVisible").and_then(Value::as_bool) == Some(false);
             if !already_hidden && let Some(obj) = latest_val.as_object_mut() {
                 obj.insert("standaloneVisible".to_string(), Value::Bool(false));
-                dp_put_flock_row(
-                    runner.data_plane(),
+                let (ws, room, pid) = (
                     workspace_id.clone(),
                     mf_room.clone(),
-                    vec!["localProject".to_string(), local_project_id.to_string()],
-                    latest_val,
-                )
+                    local_project_id.to_string(),
+                );
+                run_dp(runner.data_plane(), move |dp| {
+                    dp.flock_put_batch(&ws, &room, &[(&["localProject", &pid], &latest_val)])
+                })
                 .await?;
             }
         }
-        let superseded = finish_command_confirmation(
-            runner,
-            workspace_id,
-            mf_room,
-            raw_key_id,
-            local_project_id,
-            cmd,
-        )
-        .await?;
-        runner.notify_room_public(&workspace_id.0, mf_room.clone());
-        return Ok(superseded);
+        return finish_command(runner, workspace_id, mf_room, raw_key_id, cmd).await;
     }
 
     let meta_mutated =
@@ -1248,48 +905,21 @@ async fn process_single_delete_command(
         runner.notify_room_public(&workspace_id.0, DataPlaneRoom::Meta);
     }
 
-    let latest_project = dp_get_flock_value(
-        runner.data_plane(),
-        workspace_id.clone(),
-        mf_room.clone(),
-        "localProject".to_string(),
-        local_project_id.to_string(),
-    )
-    .await?;
-    if let Some(latest_val) = latest_project {
+    if let Some(latest_val) = read_project().await? {
         if !should_apply_delete_command(&latest_val, cmd.requested_at)? {
-            let superseded = finish_command_confirmation(
-                runner,
-                workspace_id,
-                mf_room,
-                raw_key_id,
-                local_project_id,
-                cmd,
-            )
-            .await?;
-            runner.notify_room_public(&workspace_id.0, mf_room.clone());
-            return Ok(superseded);
+            return finish_command(runner, workspace_id, mf_room, raw_key_id, cmd).await;
         }
-        dp_delete_flock_row(
-            runner.data_plane(),
+        let (ws, room, pid) = (
             workspace_id.clone(),
             mf_room.clone(),
-            vec!["localProject".to_string(), local_project_id.to_string()],
-        )
+            local_project_id.to_string(),
+        );
+        run_dp(runner.data_plane(), move |dp| {
+            dp.flock_delete_key(&ws, &room, &["localProject", &pid])
+        })
         .await?;
     }
-
-    let superseded = finish_command_confirmation(
-        runner,
-        workspace_id,
-        mf_room,
-        raw_key_id,
-        local_project_id,
-        cmd,
-    )
-    .await?;
-    runner.notify_room_public(&workspace_id.0, mf_room.clone());
-    Ok(superseded)
+    finish_command(runner, workspace_id, mf_room, raw_key_id, cmd).await
 }
 
 /// Drains authorized `["cmd", "deleteLocalProject", id]` requests in `{workspaceId}:mf:{machineId}`.
@@ -1308,19 +938,16 @@ pub(crate) async fn process_delete_local_project_commands(
     };
 
     for _ in 0..MAX_RESCAN_ITERATIONS {
-        let commands = match dp_read_delete_commands(
-            runner.data_plane(),
-            workspace_id.clone(),
-            mf_room.clone(),
-        )
-        .await
-        {
-            Ok(cmds) => cmds,
-            Err(err) => {
-                Err::<(), _>(err).log_warn_if_err("local_project_delete.scan_commands");
-                return;
-            }
-        };
+        let commands =
+            match read_delete_commands(runner.data_plane(), workspace_id.clone(), mf_room.clone())
+                .await
+            {
+                Ok(cmds) => cmds,
+                Err(err) => {
+                    Err::<(), _>(err).log_warn_if_err("local_project_delete.scan_commands");
+                    return;
+                }
+            };
         if commands.is_empty() {
             return;
         }

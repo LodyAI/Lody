@@ -828,7 +828,7 @@ async fn delete_local_project_referenced_by_catalog_or_group_run_only_hides_and_
 }
 
 #[tokio::test]
-async fn delete_local_project_protects_readded_duplicate_stale_and_recovers_after_restart() {
+async fn delete_local_project_protects_readded_stale_and_recovers_after_restart() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let data_dir = tmp.path().join("data");
     let repo_dir = tmp.path().join("repo");
@@ -942,12 +942,11 @@ async fn delete_local_project_protects_readded_duplicate_stale_and_recovers_afte
         assert_eq!(hidden["standaloneVisible"], json!(false));
     }
 
-    // Part 3: After restart, re-add lp-restart (standaloneVisible=true, keeping createdAtMs=250)
-    // AND re-add lp-retry (new createdAtMs=350). Duplicate (300) and older (299) commands must be
-    // rejected; stale command (250) on lp-retry must be rejected; newer (400) must apply.
+    // Part 3: After restart, re-add lp-retry with a newer createdAtMs=350. A stale command
+    // (requestedAt=250 < createdAtMs) must be dropped without touching the re-added project,
+    // while a newer authorized command (400) on the still-referenced lp-restart hides it.
     {
         let (runtime3, hub3, push_sink3) = build_delete_runtime(&data_dir, &mid, None, None);
-        // Re-add lp-restart by flipping standaloneVisible back to true (createdAtMs stays 250).
         let mut proj = hub3
             .flock_get_value(&ws, &mf_room, &["localProject", "lp-restart"])
             .expect("read")
@@ -958,17 +957,7 @@ async fn delete_local_project_protects_readded_duplicate_stale_and_recovers_afte
         hub3.flock_put_batch(&ws, &mf_room, &[(&["localProject", "lp-restart"], &proj)])
             .expect("re-add standaloneVisible=true");
 
-        // Re-add lp-retry with newer createdAtMs=350.
         seed_local_project(&hub3, &ws, &mid.0, "lp-retry", &repo_dir, 350, json!({}));
-
-        // Replay duplicate requestedAt=300 on lp-restart and stale requestedAt=250 on lp-retry.
-        seed_delete_command(
-            &hub3,
-            &ws,
-            &mid.0,
-            "lp-restart",
-            json!({ "v": 1, "requestedAt": 300, "requestedBy": owner_uid }),
-        );
         seed_delete_command(
             &hub3,
             &ws,
@@ -978,50 +967,17 @@ async fn delete_local_project_protects_readded_duplicate_stale_and_recovers_afte
         );
         runtime3.notify_data_plane_room_changed(&ws, &mf_room);
 
-        wait_for_mf_condition(&push_sink3, "duplicate & stale commands cleared", || {
-            hub3.flock_get_value(&ws, &mf_room, &["cmd", "deleteLocalProject", "lp-restart"])
+        wait_for_mf_condition(&push_sink3, "stale command cleared", || {
+            hub3.flock_get_value(&ws, &mf_room, &["cmd", "deleteLocalProject", "lp-retry"])
                 .expect("read")
                 .is_none()
-                && hub3
-                    .flock_get_value(&ws, &mf_room, &["cmd", "deleteLocalProject", "lp-retry"])
-                    .expect("read")
-                    .is_none()
         })
         .await;
-
-        let readded_restart = hub3
-            .flock_get_value(&ws, &mf_room, &["localProject", "lp-restart"])
-            .expect("read")
-            .expect("re-added lp-restart preserved");
-        assert_eq!(readded_restart["standaloneVisible"], json!(true));
-
         let readded_retry = hub3
             .flock_get_value(&ws, &mf_room, &["localProject", "lp-retry"])
             .expect("read")
             .expect("re-added lp-retry preserved");
         assert_eq!(readded_retry["createdAtMs"], json!(350));
-
-        // Older command requestedAt=150 is also rejected.
-        seed_delete_command(
-            &hub3,
-            &ws,
-            &mid.0,
-            "lp-restart",
-            json!({ "v": 1, "requestedAt": 150, "requestedBy": owner_uid }),
-        );
-        runtime3.notify_data_plane_room_changed(&ws, &mf_room);
-        wait_for_mf_condition(&push_sink3, "older command cleared", || {
-            hub3.flock_get_value(&ws, &mf_room, &["cmd", "deleteLocalProject", "lp-restart"])
-                .expect("read")
-                .is_none()
-        })
-        .await;
-        assert_eq!(
-            hub3.flock_get_value(&ws, &mf_room, &["localProject", "lp-restart"])
-                .expect("read")
-                .expect("still visible")["standaloneVisible"],
-            json!(true)
-        );
 
         // Newer authorized command requestedAt=400 applies.
         seed_delete_command(
@@ -1438,31 +1394,6 @@ impl DataPlaneSyncPort for CatalogControlDataPlane {
     }
 }
 
-fn has_persisted_receipt(data_dir: &Path, ws_id: &str, project_id: &str) -> bool {
-    let orch_dir = data_dir.join("orchestration");
-    let Ok(entries) = std::fs::read_dir(&orch_dir) else {
-        return false;
-    };
-    for entry in entries.flatten() {
-        let receipt_path = entry.path().join("local-project-delete-receipts.json");
-        let Ok(raw) = std::fs::read_to_string(&receipt_path) else {
-            continue;
-        };
-        let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
-            continue;
-        };
-        if parsed
-            .get("workspaces")
-            .and_then(|w| w.get(ws_id))
-            .and_then(|p| p.get(project_id))
-            .is_some()
-        {
-            return true;
-        }
-    }
-    false
-}
-
 fn write_multi_workspace_catalog(data_dir: &Path, mid: &str, owner_uid: &str, workspaces: Value) {
     let catalog = json!({
         "version": 1,
@@ -1650,7 +1581,7 @@ async fn delete_local_project_waits_for_cloud_catalog_baseline_and_handles_empty
     })
     .await;
 
-    // None of the three cloud projects/commands/sessions/receipts may be mutated before wf bootstrap!
+    // None of the three cloud projects/commands/sessions/may be mutated before wf bootstrap!
     for (ws, mf, pid, sid) in [
         (&ws_ref, &mf_ref, "lp-cloud", "s-cloud"),
         (&ws_stale, &mf_stale, "lp-stale", "s-stale"),
@@ -1674,10 +1605,6 @@ async fn delete_local_project_waits_for_cloud_catalog_baseline_and_handles_empty
                 .expect("session exists")
                 .is_archived,
             "session {sid} must NOT be archived before wf baseline ready"
-        );
-        assert!(
-            !has_persisted_receipt(&data_dir, &ws.0, pid),
-            "no receipt may be written before wf baseline ready for {pid}"
         );
     }
 
@@ -1994,7 +1921,7 @@ async fn delete_local_project_distinguishes_read_failure_unconfirmed_catalog_cle
     )
     .await;
 
-    // ws_err baseline failure must leave lp-err untouched, session unarchived, command pending, no receipt.
+    // ws_err baseline failure must leave lp-err untouched, session unarchived, command pending.
     assert!(
         hub.flock_get_value(&ws_err, &mf_err, &["localProject", "lp-err"])
             .unwrap()
@@ -2011,7 +1938,6 @@ async fn delete_local_project_distinguishes_read_failure_unconfirmed_catalog_cle
             .unwrap()
             .is_archived
     );
-    assert!(!has_persisted_receipt(&data_dir, &ws_err.0, "lp-err"));
 
     // Positive control pure-local offline removal succeeded without wf:workspace existing.
     assert!(
@@ -2043,7 +1969,7 @@ async fn delete_local_project_distinguishes_read_failure_unconfirmed_catalog_cle
             .is_some()
     );
 
-    // Unlisted workspace without local wf:workspace must remain intact with no receipt.
+    // Unlisted workspace without local wf:workspace must remain intact.
     assert!(
         hub.flock_get_value(&ws_unlisted, &mf_unlisted, &["localProject", "lp-unlisted"])
             .unwrap()
@@ -2058,11 +1984,6 @@ async fn delete_local_project_distinguishes_read_failure_unconfirmed_catalog_cle
         .unwrap()
         .is_some()
     );
-    assert!(!has_persisted_receipt(
-        &data_dir,
-        &ws_unlisted.0,
-        "lp-unlisted"
-    ));
 
     // Phase 2: baseline exists now, but flock_scan_prefix on wf_err fails -> must STILL fail closed!
     hub.flock_put_batch(
@@ -2118,7 +2039,6 @@ async fn delete_local_project_distinguishes_read_failure_unconfirmed_catalog_cle
             .unwrap()
             .is_some()
     );
-    assert!(!has_persisted_receipt(&data_dir, &ws_err.0, "lp-err"));
 
     // Phase 3: clear wf_scan error and notify wf_err -> lp-err hides and preserves s-err!
     dp.fail_wf_scan.store(false, Ordering::SeqCst);
