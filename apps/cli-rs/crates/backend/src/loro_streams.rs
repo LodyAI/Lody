@@ -48,6 +48,21 @@ pub fn session_doc_stream_url(
     durable_stream_url(gateway_base_url, &format!("{workspace_id}:s:{session_id}"))
 }
 
+pub fn schedule_registry_stream_url(gateway_base_url: &str, workspace_id: &str) -> String {
+    durable_stream_url(gateway_base_url, &format!("{workspace_id}:sr"))
+}
+
+pub fn schedule_doc_stream_url(
+    gateway_base_url: &str,
+    workspace_id: &str,
+    schedule_id: &str,
+) -> String {
+    durable_stream_url(
+        gateway_base_url,
+        &format!("{workspace_id}:schedule:{schedule_id}"),
+    )
+}
+
 pub fn encode_items(items: &[Vec<u8>]) -> Vec<u8> {
     let total: usize = items.iter().map(|i| 4 + i.len()).sum();
     let mut out = Vec::with_capacity(total);

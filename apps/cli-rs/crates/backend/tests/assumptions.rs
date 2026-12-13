@@ -1882,3 +1882,423 @@ async fn cloud_bridge_retries_bootstrap_preserves_sse_offset_on_import_error_and
     handle.shutdown();
     server.abort();
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn cloud_bridge_syncs_schedule_registry_and_docs_and_resets_generation_on_sse_disconnect() {
+    use lody_ports::{
+        RemoteCatalogBootstrap, RemoteCatalogWorkspace, RemoteRoomConnectionSyncStatus,
+    };
+    use std::collections::BTreeMap;
+    use std::sync::atomic::AtomicU64;
+
+    struct ScheduleSyncPort {
+        next_gen: AtomicU64,
+        generations: parking_lot::Mutex<BTreeMap<(String, DataPlaneRoom), (u64, bool)>>,
+    }
+
+    impl ScheduleSyncPort {
+        fn new() -> Self {
+            Self {
+                next_gen: AtomicU64::new(1),
+                generations: parking_lot::Mutex::new(BTreeMap::new()),
+            }
+        }
+    }
+
+    impl DataPlaneSyncPort for ScheduleSyncPort {
+        fn export_room_delta(
+            &self,
+            _workspace_id: &WorkspaceId,
+            _room: &DataPlaneRoom,
+            _have_version: Option<&str>,
+        ) -> PortResult<DataPlaneSyncResult> {
+            Ok(DataPlaneSyncResult {
+                payload: None,
+                server_version: None,
+            })
+        }
+
+        fn import_room_delta(
+            &self,
+            _workspace_id: &WorkspaceId,
+            _room: &DataPlaneRoom,
+            _payload: DataPlaneDelta,
+        ) -> PortResult<Option<String>> {
+            Ok(None)
+        }
+
+        fn flock_scan_prefix(
+            &self,
+            workspace_id: &WorkspaceId,
+            room: &DataPlaneRoom,
+            prefix: &[&str],
+        ) -> PortResult<Vec<(Vec<String>, Value)>> {
+            if workspace_id.0 == "ws_sched"
+                && matches!(room, DataPlaneRoom::FlockDoc { flock_doc_id } if flock_doc_id == "ws_sched:sr")
+                && prefix == ["schedule"]
+            {
+                return Ok(vec![(
+                    vec!["schedule".to_string(), "sched-1".to_string()],
+                    json!({
+                        "scheduleId": "sched-1",
+                        "machineId": "m-sched-1"
+                    }),
+                )]);
+            }
+            Ok(Vec::new())
+        }
+
+        fn clear_remote_workspace_bootstrap(&self, workspace_id: &WorkspaceId) -> PortResult<()> {
+            self.generations
+                .lock()
+                .retain(|(ws, _), _| ws != &workspace_id.0);
+            Ok(())
+        }
+
+        fn begin_remote_room_sync_generation(
+            &self,
+            workspace_id: &WorkspaceId,
+            room: &DataPlaneRoom,
+        ) -> PortResult<u64> {
+            let gen_token = self.next_gen.fetch_add(1, Ordering::SeqCst);
+            self.generations
+                .lock()
+                .insert((workspace_id.0.clone(), room.clone()), (gen_token, false));
+            Ok(gen_token)
+        }
+
+        fn mark_remote_room_connection_synced(
+            &self,
+            workspace_id: &WorkspaceId,
+            room: &DataPlaneRoom,
+            generation: u64,
+        ) -> PortResult<bool> {
+            if generation == 0 {
+                return Ok(false);
+            }
+            let mut guard = self.generations.lock();
+            if let Some(entry) = guard.get_mut(&(workspace_id.0.clone(), room.clone()))
+                && entry.0 == generation
+            {
+                entry.1 = true;
+                return Ok(true);
+            }
+            Ok(false)
+        }
+
+        fn remote_room_connection_sync_status(
+            &self,
+            workspace_id: &WorkspaceId,
+            room: &DataPlaneRoom,
+        ) -> PortResult<RemoteRoomConnectionSyncStatus> {
+            match self
+                .generations
+                .lock()
+                .get(&(workspace_id.0.clone(), room.clone()))
+                .copied()
+            {
+                None => Ok(RemoteRoomConnectionSyncStatus::Unmanaged),
+                Some((generation, false)) => {
+                    Ok(RemoteRoomConnectionSyncStatus::Syncing { generation })
+                }
+                Some((generation, true)) => {
+                    Ok(RemoteRoomConnectionSyncStatus::Synced { generation })
+                }
+            }
+        }
+    }
+
+    struct SchedServerState {
+        origin: String,
+        sr_boot_tx: tokio::sync::watch::Sender<u32>,
+        sr_boot_count: AtomicU32,
+        doc_boot_tx: tokio::sync::watch::Sender<u32>,
+        doc_boot_count: AtomicU32,
+        sr_sse_attempts: AtomicU32,
+        doc_sse_attempts: AtomicU32,
+        sr_sse_attempt_tx: tokio::sync::watch::Sender<u32>,
+        doc_sse_attempt_tx: tokio::sync::watch::Sender<u32>,
+        allow_sse_1_rx: tokio::sync::watch::Receiver<bool>,
+        allow_sse_2_rx: tokio::sync::watch::Receiver<bool>,
+    }
+
+    async fn sched_query(Json(_body): Json<ConvexCallBody>) -> Json<Value> {
+        Json(json!({
+            "status": "success",
+            "value": {
+                "valid": true,
+                "userId": "user_sched_1",
+                "workspaces": [{
+                    "id": "ws_sched",
+                    "name": "Sched WS",
+                    "slug": "sched",
+                    "role": "owner",
+                    "contentMode": "plaintext"
+                }]
+            }
+        }))
+    }
+
+    async fn sched_mint(State(st): State<Arc<SchedServerState>>) -> Json<Value> {
+        Json(json!({
+            "token": "tok_sched_1",
+            "gatewayBaseUrl": format!("{}/gw", st.origin),
+            "expiresIn": 3600
+        }))
+    }
+
+    async fn sched_stream_get(
+        State(st): State<Arc<SchedServerState>>,
+        axum::extract::Path(stream_id): axum::extract::Path<String>,
+        Query(q): Query<HarnessStreamQuery>,
+    ) -> (HeaderMap, String) {
+        if q.live.as_deref() == Some("sse") {
+            let mut h = HeaderMap::new();
+            h.insert(
+                axum::http::header::CONTENT_TYPE,
+                axum::http::HeaderValue::from_static("text/event-stream"),
+            );
+            let is_sr = stream_id.ends_with(":sr");
+            let is_doc = stream_id.ends_with(":schedule:sched-1");
+            if is_sr || is_doc {
+                let attempt = if is_sr {
+                    let n = st.sr_sse_attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                    let _delivered = st.sr_sse_attempt_tx.send(n).is_ok();
+                    n
+                } else {
+                    let n = st.doc_sse_attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                    let _delivered = st.doc_sse_attempt_tx.send(n).is_ok();
+                    n
+                };
+                if attempt == 1 {
+                    let mut rx = st.allow_sse_1_rx.clone();
+                    drop(rx.wait_for(|v| *v).await);
+                    return (
+                        h,
+                        "event: control\ndata: {\"streamNextOffset\":\"00000000000000000001\",\"upToDate\":true}\n\n"
+                            .to_string(),
+                    );
+                }
+                let mut rx = st.allow_sse_2_rx.clone();
+                drop(rx.wait_for(|v| *v).await);
+                return (
+                    h,
+                    "event: control\ndata: {\"streamNextOffset\":\"00000000000000000002\",\"upToDate\":true}\n\n"
+                        .to_string(),
+                );
+            }
+            return (h, ":ok\n\n".to_string());
+        }
+
+        if stream_id.ends_with(":sr") {
+            let n = st.sr_boot_count.fetch_add(1, Ordering::SeqCst) + 1;
+            let _delivered = st.sr_boot_tx.send(n).is_ok();
+        } else if stream_id.ends_with(":schedule:sched-1") {
+            let n = st.doc_boot_count.fetch_add(1, Ordering::SeqCst) + 1;
+            let _delivered = st.doc_boot_tx.send(n).is_ok();
+        }
+        let mut h = HeaderMap::new();
+        h.insert(
+            "stream-next-offset",
+            axum::http::HeaderValue::from_static("00000000000000000001"),
+        );
+        (h, String::new())
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let origin = format!("http://{addr}");
+
+    let (sr_boot_tx, mut sr_boot_rx) = tokio::sync::watch::channel(0u32);
+    let (doc_boot_tx, mut doc_boot_rx) = tokio::sync::watch::channel(0u32);
+    let (sr_sse_attempt_tx, mut sr_sse_attempt_rx) = tokio::sync::watch::channel(0u32);
+    let (doc_sse_attempt_tx, mut doc_sse_attempt_rx) = tokio::sync::watch::channel(0u32);
+    let (allow_sse_1_tx, allow_sse_1_rx) = tokio::sync::watch::channel(false);
+    let (allow_sse_2_tx, allow_sse_2_rx) = tokio::sync::watch::channel(false);
+
+    let state = Arc::new(SchedServerState {
+        origin: origin.clone(),
+        sr_boot_tx,
+        sr_boot_count: AtomicU32::new(0),
+        doc_boot_tx,
+        doc_boot_count: AtomicU32::new(0),
+        sr_sse_attempts: AtomicU32::new(0),
+        doc_sse_attempts: AtomicU32::new(0),
+        sr_sse_attempt_tx,
+        doc_sse_attempt_tx,
+        allow_sse_1_rx,
+        allow_sse_2_rx,
+    });
+
+    let app = Router::new()
+        .route("/api/query", post(sched_query))
+        .route("/api/mutation", post(harness_mutation))
+        .route("/api/time", get(harness_time))
+        .route("/api/loro-streams/token", post(sched_mint))
+        .route("/gw/ds/lody/{stream_id}/bootstrap", get(sched_stream_get))
+        .route(
+            "/gw/ds/lody/{stream_id}",
+            get(sched_stream_get)
+                .post(|| async { StatusCode::OK })
+                .put(|| async { StatusCode::OK }),
+        )
+        .with_state(Arc::clone(&state));
+    let server = tokio::spawn(async move {
+        drop(axum::serve(listener, app).await);
+    });
+
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        temp.path().join("credentials.json"),
+        json!({ "token": "cli_tok_sched", "user": { "id": "user_sched_1" } }).to_string(),
+    )
+    .unwrap();
+    let env = CloudEnvConfig {
+        is_cloud_platform: true,
+        auth_url: Some(origin.clone()),
+        auth_site_url: Some(origin.clone()),
+        server_url: Some(origin.clone()),
+        loro_streams_ws_enabled: false,
+        https_proxy: None,
+        no_proxy: Vec::new(),
+    };
+    let bridge = CloudSyncBridge::from_env_and_data_dir(env, temp.path()).expect("bridge");
+    let sync_port = Arc::new(ScheduleSyncPort::new());
+    let (event_tx, mut event_rx) =
+        tokio::sync::mpsc::unbounded_channel::<(DataPlaneRoom, RemoteRoomConnectionSyncStatus)>();
+    let sync_for_cb = Arc::clone(&sync_port);
+
+    struct NoopSink;
+    impl DataPlanePushSink for NoopSink {
+        fn notify_room_updated(&self, _: &str, _: DataPlaneRoom) {}
+        fn push_session_presence(&self, _: &str, _: &str, _: Option<Value>) {}
+    }
+
+    let handle = bridge
+        .start(RemoteSyncContext {
+            provider_check: None,
+            data_dir: temp.path().to_path_buf(),
+            machine_id: "m-sched-1".to_string(),
+            default_machine_name: "SchedMac".to_string(),
+            os: "macos".to_string(),
+            cli_version: "0.1.0".to_string(),
+            bootstrap: RemoteCatalogBootstrap {
+                user_id: "user_sched_1".to_string(),
+                machine_name: Some("SchedMac".to_string()),
+                workspaces: vec![RemoteCatalogWorkspace {
+                    workspace_id: "ws_sched".to_string(),
+                    name: "Sched WS".to_string(),
+                    slug: "sched".to_string(),
+                    role: "owner".to_string(),
+                }],
+            },
+            sync_port: Arc::clone(&sync_port) as Arc<dyn DataPlaneSyncPort>,
+            local_push_sink: Arc::new(NoopSink),
+            room_changed_notifier: Arc::new(move |ws, room| {
+                let status = sync_for_cb
+                    .remote_room_connection_sync_status(ws, room)
+                    .unwrap_or(RemoteRoomConnectionSyncStatus::Unmanaged);
+                drop(event_tx.send((room.clone(), status)));
+            }),
+            machine_monitor_sampler: None,
+            clock: Arc::new(VirtualClock::new(1_000_000)),
+            ids: Arc::new(SequentialIdGenerator::new(1)),
+        })
+        .expect("start bridge");
+
+    wait_watch_at_least(&mut sr_boot_rx, 1, 15).await;
+    wait_watch_at_least(&mut doc_boot_rx, 1, 15).await;
+    wait_watch_at_least(&mut sr_sse_attempt_rx, 1, 15).await;
+    wait_watch_at_least(&mut doc_sse_attempt_rx, 1, 15).await;
+
+    let ws = WorkspaceId("ws_sched".to_string());
+    let sr_room = DataPlaneRoom::FlockDoc {
+        flock_doc_id: "ws_sched:sr".to_string(),
+    };
+    let doc_room = DataPlaneRoom::Doc {
+        doc_id: "schedule-sched-1".to_string(),
+    };
+
+    assert!(matches!(
+        sync_port.remote_room_connection_sync_status(&ws, &sr_room),
+        Ok(RemoteRoomConnectionSyncStatus::Syncing { .. })
+    ));
+    assert!(matches!(
+        sync_port.remote_room_connection_sync_status(&ws, &doc_room),
+        Ok(RemoteRoomConnectionSyncStatus::Syncing { .. })
+    ));
+
+    // Connection 1 receives SSE control catch-up -> marks current generation Synced.
+    let _sent = allow_sse_1_tx.send(true);
+    let mut sr_gen1 = None;
+    let mut doc_gen1 = None;
+    while sr_gen1.is_none() || doc_gen1.is_none() {
+        let (room, status) = tokio::time::timeout(Duration::from_secs(10), event_rx.recv())
+            .await
+            .expect("sync event timeout")
+            .expect("event channel open");
+        if room == sr_room
+            && let RemoteRoomConnectionSyncStatus::Synced { generation } = status
+        {
+            sr_gen1 = Some(generation);
+        }
+        if room == doc_room
+            && let RemoteRoomConnectionSyncStatus::Synced { generation } = status
+        {
+            doc_gen1 = Some(generation);
+        }
+    }
+    let sr_gen1 = sr_gen1.unwrap();
+    let doc_gen1 = doc_gen1.unwrap();
+
+    // After SSE 1 EOF, advance virtual time past initial reconnect backoff and wait for SSE 2 to open.
+    advance_virtual(Duration::from_millis(2_000)).await;
+    wait_watch_at_least(&mut sr_sse_attempt_rx, 2, 15).await;
+    wait_watch_at_least(&mut doc_sse_attempt_rx, 2, 15).await;
+
+    // While disconnected / reconnecting before SSE 2 control arrives, gate must report Syncing (new gen).
+    match sync_port.remote_room_connection_sync_status(&ws, &sr_room) {
+        Ok(RemoteRoomConnectionSyncStatus::Syncing { generation }) => {
+            assert!(generation > sr_gen1);
+        }
+        other => panic!("expected Syncing after :sr disconnect, got {other:?}"),
+    }
+    match sync_port.remote_room_connection_sync_status(&ws, &doc_room) {
+        Ok(RemoteRoomConnectionSyncStatus::Syncing { generation }) => {
+            assert!(generation > doc_gen1);
+        }
+        other => panic!("expected Syncing after schedule doc disconnect, got {other:?}"),
+    }
+    assert!(
+        !sync_port
+            .mark_remote_room_connection_synced(&ws, &sr_room, sr_gen1)
+            .unwrap(),
+        "stale generation must not authorize after disconnect"
+    );
+
+    // Release SSE 2 control -> new generation transitions to Synced.
+    let _sent = allow_sse_2_tx.send(true);
+    let mut sr_gen2 = None;
+    let mut doc_gen2 = None;
+    while sr_gen2.is_none() || doc_gen2.is_none() {
+        let (room, status) = tokio::time::timeout(Duration::from_secs(10), event_rx.recv())
+            .await
+            .expect("reconnect sync event timeout")
+            .expect("event channel open");
+        if room == sr_room
+            && let RemoteRoomConnectionSyncStatus::Synced { generation } = status
+            && generation > sr_gen1
+        {
+            sr_gen2 = Some(generation);
+        }
+        if room == doc_room
+            && let RemoteRoomConnectionSyncStatus::Synced { generation } = status
+            && generation > doc_gen1
+        {
+            doc_gen2 = Some(generation);
+        }
+    }
+
+    handle.shutdown();
+    server.abort();
+}
