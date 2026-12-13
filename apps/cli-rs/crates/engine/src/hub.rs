@@ -582,7 +582,7 @@ impl LoroEngineHub {
             .retain(|(ns, _, _)| ns != &workspace_id.0);
         self.remote_room_generations
             .write()
-            .retain(|(ns, _, _)| ns != &workspace_id.0);
+            .retain(|(ns, _, _), _| ns != &workspace_id.0);
     }
 
     pub(crate) fn begin_remote_room_sync_generation(
