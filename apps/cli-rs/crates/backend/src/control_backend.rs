@@ -259,6 +259,7 @@ impl ConvexControlBackend {
         Ok(Self {
             profile,
             convex,
+            live_bearer: None,
             clock,
             auth_revoked,
             scm_provider_kind,
