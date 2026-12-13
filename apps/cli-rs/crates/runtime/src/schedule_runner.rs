@@ -824,25 +824,83 @@ async fn process_single_active_run(
         .deps
         .schedule_repo
         .get_managed_schedule(workspace_id, &run.schedule_id)?;
-    if live_schedule.is_none()
-        && let Some(ts_sched) = runtime
-            .deps
-            .schedule_repo
-            .get_ts_executable_schedule(workspace_id, &run.schedule_id)?
-        && crate::ts_schedule_runner::verify_pure_local_ts_workspace_owner(runtime, workspace_id)
-            .is_some()
-    {
-        return crate::ts_schedule_runner::process_ts_active_run(
-            runtime,
-            workspace_id,
-            run,
-            &ts_sched,
-            &mut payload,
-            pre_dispatch_states,
-            now_ms,
-            record_wake,
-        )
-        .await;
+    if live_schedule.is_none() {
+        match crate::ts_schedule_sync_gate::evaluate_ts_workspace_gate(runtime, workspace_id) {
+            crate::ts_schedule_sync_gate::TsWorkspaceExecutionGate::PureLocal { .. } => {
+                if let Some(ts_sched) = runtime
+                    .deps
+                    .schedule_repo
+                    .get_ts_executable_schedule(workspace_id, &run.schedule_id)?
+                {
+                    return crate::ts_schedule_runner::process_ts_active_run(
+                        runtime,
+                        workspace_id,
+                        run,
+                        &ts_sched,
+                        &mut payload,
+                        pre_dispatch_states,
+                        now_ms,
+                        record_wake,
+                    )
+                    .await;
+                }
+            }
+            crate::ts_schedule_sync_gate::TsWorkspaceExecutionGate::ConnectedSyncPending => {
+                // `:sr` has not synced on the current connection; preserve ledger
+                // without dispatching or falsely invalidating runs.
+                return Ok(());
+            }
+            crate::ts_schedule_sync_gate::TsWorkspaceExecutionGate::ConnectedReady { .. } => {
+                if crate::ts_schedule_sync_gate::is_ts_schedule_doc_synced_for_runtime(
+                    runtime,
+                    workspace_id,
+                    &run.schedule_id,
+                ) {
+                    if let Some(ts_sched) = runtime
+                        .deps
+                        .schedule_repo
+                        .get_ts_executable_schedule(workspace_id, &run.schedule_id)?
+                    {
+                        return crate::ts_schedule_runner::process_ts_active_run(
+                            runtime,
+                            workspace_id,
+                            run,
+                            &ts_sched,
+                            &mut payload,
+                            pre_dispatch_states,
+                            now_ms,
+                            record_wake,
+                        )
+                        .await;
+                    }
+                } else {
+                    let authority = runtime.deps.schedule_repo.inspect_schedule_run_authority(
+                        workspace_id,
+                        &run.schedule_id,
+                        &ScheduleRunExpectation {
+                            local_machine_id: &runtime.deps.machine_id,
+                            activation_id: expected_act,
+                            definition_fingerprint: expected_fp,
+                            definition_updated_at: expected_def_updated_at,
+                            is_manual,
+                        },
+                    )?;
+                    if matches!(authority, ScheduleRunAuthority::Invalidated) {
+                        mark_run_state(
+                            runtime,
+                            &run.run_key,
+                            pre_dispatch_states,
+                            ScheduleRunState::Skipped,
+                            &mut payload,
+                            Some("DEFINITION_CHANGED_OR_DISABLED"),
+                            now_ms,
+                        )?;
+                    }
+                    return Ok(());
+                }
+            }
+            crate::ts_schedule_sync_gate::TsWorkspaceExecutionGate::Blocked => {}
+        }
     }
 
     let schedule = if let Some(s) = live_schedule {

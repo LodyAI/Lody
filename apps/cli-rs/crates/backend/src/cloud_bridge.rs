@@ -10,7 +10,8 @@ use crate::convex_client::{
 };
 use crate::loro_streams::{
     StreamsHttpClient, decode_items, durable_stream_url, machine_flock_stream_url, meta_stream_url,
-    presence_stream_url, session_doc_stream_url,
+    presence_stream_url, schedule_doc_stream_url, schedule_registry_stream_url,
+    session_doc_stream_url,
 };
 use crate::sync_fsm::{CloudSyncEffect, CloudSyncMachine};
 use base64::Engine as _;
@@ -73,6 +74,7 @@ struct CloudCoordinator {
     sync_machines: Mutex<BTreeMap<String, CloudSyncMachine>>,
     rooms: Mutex<BTreeMap<(String, DataPlaneRoom), Arc<RoomSyncEntry>>>,
     synced_sessions: Mutex<BTreeSet<(String, String)>>,
+    synced_schedules: Mutex<BTreeSet<(String, String)>>,
     bootstrap_inflight: Mutex<BTreeSet<String>>,
     known_cloud_workspaces: Mutex<BTreeSet<String>>,
     active_session_presence: Mutex<BTreeMap<(String, String), Value>>,
@@ -139,6 +141,9 @@ impl CloudCoordinator {
         self.sync_machines.lock().remove(workspace_id);
         self.rooms.lock().retain(|(ws, _), _| ws != workspace_id);
         self.synced_sessions
+            .lock()
+            .retain(|(ws, _)| ws != workspace_id);
+        self.synced_schedules
             .lock()
             .retain(|(ws, _)| ws != workspace_id);
         self.active_session_presence
@@ -612,13 +617,28 @@ impl CloudCoordinator {
         let entry = match self.get_room_entry(workspace_id, room) {
             Some(entry) => entry,
             None => {
-                let DataPlaneRoom::Doc { doc_id } = room else {
+                let Ok(snap) = link.auth.current() else {
                     return None;
                 };
-                let sid = doc_id.strip_prefix("session-")?;
-                let snap = link.auth.current().ok()?;
-                let url = session_doc_stream_url(&snap.gateway_base_url, workspace_id, sid);
-                self.register_room_entry(workspace_id, room.clone(), url, false, false)
+                match room {
+                    DataPlaneRoom::Doc { doc_id } => {
+                        let url = if let Some(sid) = doc_id.strip_prefix("session-") {
+                            session_doc_stream_url(&snap.gateway_base_url, workspace_id, sid)
+                        } else {
+                            let sched_id = doc_id.strip_prefix("schedule-")?;
+                            schedule_doc_stream_url(&snap.gateway_base_url, workspace_id, sched_id)
+                        };
+                        self.register_room_entry(workspace_id, room.clone(), url, false, false)
+                    }
+                    DataPlaneRoom::FlockDoc { flock_doc_id }
+                        if flock_doc_id == &format!("{workspace_id}:sr") =>
+                    {
+                        let url =
+                            schedule_registry_stream_url(&snap.gateway_base_url, workspace_id);
+                        self.register_room_entry(workspace_id, room.clone(), url, true, false)
+                    }
+                    _ => return None,
+                }
             }
         };
         entry.dirty.store(true, Ordering::SeqCst);
@@ -763,6 +783,13 @@ impl CloudCoordinator {
         if matches!(room, DataPlaneRoom::Meta) {
             self.ensure_machine_sessions_synced(workspace_id).await;
         }
+        if matches!(
+            room,
+            DataPlaneRoom::FlockDoc { flock_doc_id }
+                if flock_doc_id == &format!("{workspace_id}:sr")
+        ) {
+            self.ensure_workspace_schedules_synced(workspace_id).await;
+        }
 
         (self.ctx.room_changed_notifier)(&WorkspaceId(workspace_id.to_string()), room);
         Ok(())
@@ -775,11 +802,23 @@ impl CloudCoordinator {
         entry: Arc<RoomSyncEntry>,
         initial_offset: String,
     ) {
+        self.spawn_crdt_sse_loop_with_sync_gate(link, room, entry, initial_offset, None);
+    }
+
+    fn spawn_crdt_sse_loop_with_sync_gate(
+        self: &Arc<Self>,
+        link: Arc<WorkspaceCloudLink>,
+        room: DataPlaneRoom,
+        entry: Arc<RoomSyncEntry>,
+        initial_offset: String,
+        initial_sync_gen: Option<u64>,
+    ) {
         let coord = Arc::clone(self);
         let ws = link.workspace_id.clone();
         let spawn_link = Arc::clone(&link);
         spawn_link.spawn(async move {
             let mut offset = initial_offset;
+            let mut sync_gen = initial_sync_gen;
             let room_label = room_backoff_label(&room);
             let mut backoff = StreamBackoff::new(StreamBackoff::seed_for(
                 0x4352_4454_5353_4531,
@@ -819,6 +858,8 @@ impl CloudCoordinator {
                 let next_offset_holder = Arc::new(Mutex::new(offset.clone()));
                 let established_at = Mutex::new(None::<u64>);
                 let import_failed = Arc::new(AtomicBool::new(false));
+                let caught_up = Arc::new(AtomicBool::new(false));
+                let current_sync_gen = sync_gen;
                 let est_ref = &established_at;
                 let clock_open = Arc::clone(&coord.ctx.clock);
                 let auth_open = Arc::clone(&link.auth);
@@ -831,6 +872,7 @@ impl CloudCoordinator {
                 let entry_cb = Arc::clone(&entry);
                 let link_cb = Arc::clone(&link);
                 let import_failed_cb = Arc::clone(&import_failed);
+                let caught_up_cb = Arc::clone(&caught_up);
 
                 let res = coord
                     .streams
@@ -850,13 +892,36 @@ impl CloudCoordinator {
                             let entry_cb = Arc::clone(&entry_cb);
                             let link_cb = Arc::clone(&link_cb);
                             let import_failed_cb = Arc::clone(&import_failed_cb);
+                            let caught_up_cb = Arc::clone(&caught_up_cb);
                             async move {
                                 if ev.event_type == "control" {
-                                    if let Ok(val) = serde_json::from_str::<Value>(&ev.data)
-                                        && let Some(next) =
+                                    if let Ok(val) = serde_json::from_str::<Value>(&ev.data) {
+                                        if let Some(next) =
                                             val.get("streamNextOffset").and_then(Value::as_str)
-                                    {
-                                        *offset_cb.lock() = next.to_string();
+                                        {
+                                            *offset_cb.lock() = next.to_string();
+                                        }
+                                        if val.get("upToDate").and_then(Value::as_bool)
+                                            == Some(true)
+                                            && let Some(gen_token) = current_sync_gen
+                                            && !caught_up_cb.swap(true, Ordering::SeqCst)
+                                            && matches!(
+                                                coord_cb
+                                                    .ctx
+                                                    .sync_port
+                                                    .mark_remote_room_connection_synced(
+                                                        &WorkspaceId(ws_cb.clone()),
+                                                        &room_cb,
+                                                        gen_token,
+                                                    ),
+                                                Ok(true)
+                                            )
+                                        {
+                                            (coord_cb.ctx.room_changed_notifier)(
+                                                &WorkspaceId(ws_cb.clone()),
+                                                &room_cb,
+                                            );
+                                        }
                                     }
                                 } else if ev.event_type == "data"
                                     && let Some(bytes) = ev.decode_base64()
@@ -879,6 +944,14 @@ impl CloudCoordinator {
                     )
                     .await;
                 offset = next_offset_holder.lock().clone();
+                if sync_gen.is_some()
+                    && let Ok(next_gen) = coord
+                        .ctx
+                        .sync_port
+                        .begin_remote_room_sync_generation(&WorkspaceId(ws.clone()), &room)
+                {
+                    sync_gen = Some(next_gen);
+                }
 
                 if link.cancel.is_cancelled() {
                     return;
@@ -1040,6 +1113,249 @@ impl CloudCoordinator {
                 }
             }
         });
+    }
+
+    fn spawn_schedule_registry_sync(
+        self: &Arc<Self>,
+        link: Arc<WorkspaceCloudLink>,
+        gateway_base_url: String,
+    ) {
+        let workspace_id = link.workspace_id.clone();
+        let flock_doc_id = format!("{workspace_id}:sr");
+        let room = DataPlaneRoom::FlockDoc {
+            flock_doc_id: flock_doc_id.clone(),
+        };
+        let stream_url = schedule_registry_stream_url(&gateway_base_url, &workspace_id);
+        let entry = self.register_room_entry(&workspace_id, room.clone(), stream_url, true, false);
+        let initial_gen = match self
+            .ctx
+            .sync_port
+            .begin_remote_room_sync_generation(&WorkspaceId(workspace_id.clone()), &room)
+        {
+            Ok(gen_token) => gen_token,
+            Err(err) => {
+                Err::<(), _>(err).log_debug_if_err("cloud_bridge.begin_sr_sync_gen");
+                0
+            }
+        };
+        self.ctx
+            .sync_port
+            .mark_remote_room_sync_pending(&WorkspaceId(workspace_id.clone()), &room)
+            .log_debug_if_err("cloud_bridge.mark_sr_sync_pending");
+        let coord = Arc::clone(self);
+        let link_spawn = Arc::clone(&link);
+        let link_task = Arc::clone(&link);
+        link_spawn.spawn(async move {
+            let mut backoff = StreamBackoff::new(StreamBackoff::seed_for(
+                0x5352_5245_4749_5354,
+                &[&coord.ctx.machine_id, &workspace_id],
+            ));
+            loop {
+                if link_task.cancel.is_cancelled() || link_task.auth.is_revoked() {
+                    return;
+                }
+                match coord
+                    .bootstrap_room_from_remote(&workspace_id, &room, &entry, &link_task)
+                    .await
+                {
+                    Ok(offset) => {
+                        if let Err(err) = coord.ctx.sync_port.mark_remote_room_bootstrapped(
+                            &WorkspaceId(workspace_id.clone()),
+                            &room,
+                        ) {
+                            Err::<(), _>(err).log_warn_if_err("cloud_bridge.mark_sr_bootstrapped");
+                        }
+                        coord.ensure_workspace_schedules_synced(&workspace_id).await;
+                        coord
+                            .ctx
+                            .local_push_sink
+                            .notify_room_updated(&workspace_id, room.clone());
+                        (coord.ctx.room_changed_notifier)(
+                            &WorkspaceId(workspace_id.clone()),
+                            &room,
+                        );
+                        coord.spawn_crdt_sse_loop_with_sync_gate(
+                            Arc::clone(&link_task),
+                            room.clone(),
+                            entry,
+                            offset,
+                            Some(initial_gen),
+                        );
+                        return;
+                    }
+                    Err(err)
+                        if err.disposition.is_auth_revoked()
+                            || err.kind == PortErrorKind::Forbidden =>
+                    {
+                        Err::<(), _>(err).log_warn_if_err("cloud_bridge.schedule_registry_auth");
+                        return;
+                    }
+                    Err(err)
+                        if err.kind == PortErrorKind::NotFound
+                            || Self::is_transient_session_bootstrap_error(&err) =>
+                    {
+                        let retry_after = if err.kind == PortErrorKind::NotFound {
+                            Some(30_000)
+                        } else {
+                            match err.disposition {
+                                ErrorDisposition::Retryable { retry_after_ms } => retry_after_ms,
+                                _ => err.retry_after_ms(),
+                            }
+                        };
+                        let now_mono = coord.ctx.clock.now_monotonic_ms().as_u64();
+                        let delay = backoff.on_connection_closed(None, now_mono, retry_after);
+                        lody_telemetry::tracing::debug!(
+                            workspace_id = %workspace_id,
+                            delay_ms = delay.as_millis() as u64,
+                            error_code = err.code.as_str(),
+                            error = %err,
+                            "schedule registry bootstrap failed; retrying independently"
+                        );
+                        tokio::select! {
+                            _ = link_task.cancel.cancelled() => return,
+                            _ = tokio::time::sleep(delay) => {}
+                        }
+                    }
+                    Err(err) => {
+                        Err::<(), _>(err)
+                            .log_warn_if_err("cloud_bridge.schedule_registry_bootstrap");
+                        return;
+                    }
+                }
+            }
+        });
+    }
+
+    async fn ensure_workspace_schedules_synced(self: &Arc<Self>, workspace_id: &str) {
+        let Some(link) = self.workspace_link_for(workspace_id) else {
+            return;
+        };
+        let Ok(snap) = link.auth.current() else {
+            return;
+        };
+        let sync_port = Arc::clone(&self.ctx.sync_port);
+        let ws = WorkspaceId(workspace_id.to_string());
+        let sr_room = DataPlaneRoom::FlockDoc {
+            flock_doc_id: format!("{workspace_id}:sr"),
+        };
+        let mid = self.ctx.machine_id.clone();
+        let scan_res = tokio::task::spawn_blocking(move || -> PortResult<Vec<String>> {
+            let tombstones = sync_port
+                .flock_scan_prefix(&ws, &sr_room, &["tombstone"])?
+                .into_iter()
+                .filter_map(|(key, _)| (key.len() == 2).then(|| key[1].clone()))
+                .collect::<BTreeSet<String>>();
+            let rows = sync_port.flock_scan_prefix(&ws, &sr_room, &["schedule"])?;
+            let mut ids = BTreeSet::new();
+            for (key, val) in rows {
+                if key.len() != 2 || key[0] != "schedule" || key[1].is_empty() {
+                    continue;
+                }
+                if tombstones.contains(&key[1]) {
+                    continue;
+                }
+                let row_mid = val
+                    .get("machineId")
+                    .or_else(|| val.get("machine_id"))
+                    .and_then(Value::as_str);
+                if row_mid == Some(mid.as_str()) {
+                    ids.insert(key[1].clone());
+                }
+            }
+            Ok(ids.into_iter().collect())
+        })
+        .await;
+        let schedule_ids = match scan_res {
+            Ok(Ok(ids)) => ids,
+            _ => return,
+        };
+
+        for schedule_id in schedule_ids {
+            let key = (workspace_id.to_string(), schedule_id.clone());
+            if !self.synced_schedules.lock().insert(key.clone()) {
+                continue;
+            }
+            let room = DataPlaneRoom::Doc {
+                doc_id: format!("schedule-{schedule_id}"),
+            };
+            let url = schedule_doc_stream_url(&snap.gateway_base_url, workspace_id, &schedule_id);
+            let entry = self.register_room_entry(workspace_id, room.clone(), url, false, false);
+            let initial_gen = match self
+                .ctx
+                .sync_port
+                .begin_remote_room_sync_generation(&WorkspaceId(workspace_id.to_string()), &room)
+            {
+                Ok(gen_token) => gen_token,
+                Err(err) => {
+                    Err::<(), _>(err).log_debug_if_err("cloud_bridge.begin_schedule_sync_gen");
+                    0
+                }
+            };
+            let coord = Arc::clone(self);
+            let ws_owned = workspace_id.to_string();
+            let sched_owned = schedule_id.clone();
+            let link_spawn = Arc::clone(&link);
+            let link_task = Arc::clone(&link);
+            link_spawn.spawn(async move {
+                let mut backoff = StreamBackoff::new(StreamBackoff::seed_for(
+                    0x5343_4844_424F_4F54,
+                    &[&coord.ctx.machine_id, &ws_owned, &sched_owned],
+                ));
+                let next_offset = loop {
+                    if link_task.cancel.is_cancelled() || link_task.auth.is_revoked() {
+                        coord.synced_schedules.lock().remove(&key);
+                        return;
+                    }
+                    match coord
+                        .bootstrap_room_from_remote(&ws_owned, &room, &entry, &link_task)
+                        .await
+                    {
+                        Ok(offset) => break offset,
+                        Err(err) if Self::is_transient_session_bootstrap_error(&err) => {
+                            let retry_after = match err.disposition {
+                                ErrorDisposition::Retryable { retry_after_ms } => retry_after_ms,
+                                _ => err.retry_after_ms(),
+                            };
+                            let now_mono = coord.ctx.clock.now_monotonic_ms().as_u64();
+                            let delay = backoff.on_connection_closed(None, now_mono, retry_after);
+                            lody_telemetry::tracing::debug!(
+                                workspace_id = %ws_owned,
+                                schedule_id = %sched_owned,
+                                delay_ms = delay.as_millis() as u64,
+                                error_code = err.code.as_str(),
+                                error = %err,
+                                "schedule document bootstrap failed transiently; retrying"
+                            );
+                            tokio::select! {
+                                _ = link_task.cancel.cancelled() => {
+                                    coord.synced_schedules.lock().remove(&key);
+                                    return;
+                                }
+                                _ = tokio::time::sleep(delay) => {}
+                            }
+                        }
+                        Err(err) => {
+                            coord.synced_schedules.lock().remove(&key);
+                            Err::<(), _>(err)
+                                .log_warn_if_err("cloud_bridge.schedule_doc_bootstrap");
+                            return;
+                        }
+                    }
+                };
+                coord
+                    .ctx
+                    .local_push_sink
+                    .notify_room_updated(&ws_owned, room.clone());
+                (coord.ctx.room_changed_notifier)(&WorkspaceId(ws_owned.clone()), &room);
+                coord.spawn_crdt_sse_loop_with_sync_gate(
+                    Arc::clone(&link_task),
+                    room,
+                    entry,
+                    next_offset,
+                    Some(initial_gen),
+                );
+            });
+        }
     }
 
     async fn ensure_machine_sessions_synced(self: &Arc<Self>, workspace_id: &str) {
@@ -1584,7 +1900,8 @@ impl CloudCoordinator {
             meta_offset,
         );
         self.spawn_crdt_sse_loop(Arc::clone(&link), mf_room, mf_entry, mf_offset);
-        self.spawn_workspace_catalog_sync(Arc::clone(&link), gateway_base_url);
+        self.spawn_workspace_catalog_sync(Arc::clone(&link), gateway_base_url.clone());
+        self.spawn_schedule_registry_sync(Arc::clone(&link), gateway_base_url);
         let refresher: Arc<dyn WorkspaceTokenRefresher> =
             Arc::clone(self) as Arc<dyn WorkspaceTokenRefresher>;
         self.monitor
@@ -1915,6 +2232,7 @@ impl RemoteSyncBridge for CloudSyncBridge {
             sync_machines: Mutex::new(BTreeMap::new()),
             rooms: Mutex::new(BTreeMap::new()),
             synced_sessions: Mutex::new(BTreeSet::new()),
+            synced_schedules: Mutex::new(BTreeSet::new()),
             bootstrap_inflight: Mutex::new(BTreeSet::new()),
             known_cloud_workspaces: Mutex::new(initial_workspaces),
             active_session_presence: Mutex::new(BTreeMap::new()),

@@ -49,6 +49,7 @@ mod startup_supervisors;
 pub mod system_effects;
 pub mod task_scope;
 mod ts_schedule_runner;
+mod ts_schedule_sync_gate;
 pub mod workspace;
 mod workspace_bundle;
 
@@ -2802,6 +2803,7 @@ impl ApplicationService for DaemonRuntime {
         if let Some(runner) = &self.loro_runner {
             runner.notify_room_changed(workspace_id, room);
         }
+        ts_schedule_sync_gate::handle_schedule_room_changed(self, workspace_id, room);
     }
 
     fn bootstrap_trusted_local_workspace_supervisor(

@@ -1095,6 +1095,22 @@ pub enum WorkspaceCatalogBaselineStatus {
     Missing,
 }
 
+/// Connection-scoped remote sync readiness for a room (`:sr`, `schedule-<id>`, etc.).
+///
+/// Mirrors TS `schedule-sync-gate.ts`: a completed sync from an earlier
+/// connection generation does NOT authorize a disconnected or newly reconnecting
+/// generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteRoomConnectionSyncStatus {
+    /// No remote sync lifecycle is tracking this room.
+    Unmanaged,
+    /// Remote sync for `generation` is pending, disconnected, or reconnecting.
+    Syncing { generation: u64 },
+    /// Remote sync for `generation` completed initial bootstrap and live catch-up
+    /// on the current active connection.
+    Synced { generation: u64 },
+}
+
 pub trait DataPlanePushSink: Send + Sync {
     fn notify_room_updated(&self, workspace_id: &str, room: DataPlaneRoom);
     fn push_session_presence(&self, workspace_id: &str, session_id: &str, status: Option<Value>);
@@ -1199,6 +1215,36 @@ pub trait DataPlaneSyncPort: Send + Sync {
         _workspace_id: &WorkspaceId,
     ) -> PortResult<WorkspaceCatalogBaselineStatus> {
         Ok(WorkspaceCatalogBaselineStatus::Missing)
+    }
+
+    /// Starts (or resets after disconnect) a connection-scoped remote sync
+    /// generation for `room` and returns the monotonic generation token.
+    fn begin_remote_room_sync_generation(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _room: &DataPlaneRoom,
+    ) -> PortResult<u64> {
+        Ok(0)
+    }
+
+    /// Marks `room` as synced on the current connection only if `generation`
+    /// is still the active generation for `(workspace_id, room)`.
+    fn mark_remote_room_connection_synced(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _room: &DataPlaneRoom,
+        _generation: u64,
+    ) -> PortResult<bool> {
+        Ok(false)
+    }
+
+    /// Reads the connection-scoped sync status for `(workspace_id, room)`.
+    fn remote_room_connection_sync_status(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _room: &DataPlaneRoom,
+    ) -> PortResult<RemoteRoomConnectionSyncStatus> {
+        Ok(RemoteRoomConnectionSyncStatus::Unmanaged)
     }
 
     fn register_local_machine(

@@ -2,8 +2,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use lody_ports::{
     EpochKeyMaterial, MachineId, PortError, PortErrorKind, PortResult,
-    WorkspaceCatalogBaselineStatus, WorkspaceId, WorkspaceRemoteSyncHealth,
-    WorkspaceRemoteSyncOutcome, WorkspaceSecurityMode,
+    RemoteRoomConnectionSyncStatus, WorkspaceCatalogBaselineStatus, WorkspaceId,
+    WorkspaceRemoteSyncHealth, WorkspaceRemoteSyncOutcome, WorkspaceSecurityMode,
 };
 use loro_json_patch::codec::JsonCodecOptions;
 use loro_json_patch::{JsonValue, json_value_to_serde, serde_to_json_value};
@@ -18,6 +18,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub(crate) fn map_v2_err(err: RepoError) -> PortError {
     match err {
@@ -81,6 +82,8 @@ pub struct WorkspaceE2eeState {
 }
 
 type SessionDocLockMap = Mutex<BTreeMap<(String, String), Arc<Mutex<()>>>>;
+type RemoteRoomGenerationKey = (String, RoomKind, String);
+type RemoteRoomGenerationMap = RwLock<BTreeMap<RemoteRoomGenerationKey, (u64, bool)>>;
 
 pub struct LoroEngineHub {
     engine: Arc<RepoEngine>,
@@ -92,6 +95,8 @@ pub struct LoroEngineHub {
     created_rooms: RwLock<BTreeSet<(String, RoomKind, String)>>,
     remote_sync_pending_rooms: RwLock<BTreeSet<(String, RoomKind, String)>>,
     remote_bootstrapped_rooms: RwLock<BTreeSet<(String, RoomKind, String)>>,
+    remote_room_generations: RemoteRoomGenerationMap,
+    next_sync_generation: AtomicU64,
     workspace_e2ee: RwLock<BTreeMap<WorkspaceId, WorkspaceE2eeState>>,
     pub(crate) agents: Mutex<BTreeMap<WorkspaceId, crate::agent_store::AgentStore>>,
     session_doc_locks: SessionDocLockMap,
@@ -143,6 +148,8 @@ impl LoroEngineHub {
             created_rooms: RwLock::new(BTreeSet::new()),
             remote_sync_pending_rooms: RwLock::new(BTreeSet::new()),
             remote_bootstrapped_rooms: RwLock::new(BTreeSet::new()),
+            remote_room_generations: RwLock::new(BTreeMap::new()),
+            next_sync_generation: AtomicU64::new(1),
             workspace_e2ee: RwLock::new(BTreeMap::new()),
             agents: Mutex::new(BTreeMap::new()),
             session_doc_locks: Mutex::new(BTreeMap::new()),
@@ -165,6 +172,8 @@ impl LoroEngineHub {
             created_rooms: RwLock::new(BTreeSet::new()),
             remote_sync_pending_rooms: RwLock::new(BTreeSet::new()),
             remote_bootstrapped_rooms: RwLock::new(BTreeSet::new()),
+            remote_room_generations: RwLock::new(BTreeMap::new()),
+            next_sync_generation: AtomicU64::new(1),
             workspace_e2ee: RwLock::new(BTreeMap::new()),
             agents: Mutex::new(BTreeMap::new()),
             session_doc_locks: Mutex::new(BTreeMap::new()),
@@ -573,6 +582,55 @@ impl LoroEngineHub {
         self.remote_bootstrapped_rooms
             .write()
             .retain(|(ns, _, _)| ns != &workspace_id.0);
+        self.remote_room_generations
+            .write()
+            .retain(|(ns, _, _), _| ns != &workspace_id.0);
+    }
+
+    pub(crate) fn begin_remote_room_sync_generation(
+        &self,
+        workspace_id: &WorkspaceId,
+        room: &RoomKey,
+    ) -> u64 {
+        let generation = self.next_sync_generation.fetch_add(1, Ordering::SeqCst);
+        let key = (workspace_id.0.clone(), room.kind, room.id.clone());
+        self.remote_room_generations
+            .write()
+            .insert(key, (generation, false));
+        generation
+    }
+
+    pub(crate) fn mark_remote_room_connection_synced(
+        &self,
+        workspace_id: &WorkspaceId,
+        room: &RoomKey,
+        generation: u64,
+    ) -> bool {
+        if generation == 0 {
+            return false;
+        }
+        let key = (workspace_id.0.clone(), room.kind, room.id.clone());
+        let mut guard = self.remote_room_generations.write();
+        if let Some(entry) = guard.get_mut(&key)
+            && entry.0 == generation
+        {
+            entry.1 = true;
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn remote_room_connection_sync_status(
+        &self,
+        workspace_id: &WorkspaceId,
+        room: &RoomKey,
+    ) -> RemoteRoomConnectionSyncStatus {
+        let key = (workspace_id.0.clone(), room.kind, room.id.clone());
+        match self.remote_room_generations.read().get(&key).copied() {
+            None => RemoteRoomConnectionSyncStatus::Unmanaged,
+            Some((generation, false)) => RemoteRoomConnectionSyncStatus::Syncing { generation },
+            Some((generation, true)) => RemoteRoomConnectionSyncStatus::Synced { generation },
+        }
     }
 
     pub(crate) fn inspect_workspace_catalog_baseline(

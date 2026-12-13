@@ -8,10 +8,10 @@ use flock::{
 };
 use lody_ports::{
     AcpConfigOptionSummary, DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, DataPlaneSyncResult,
-    LocalMachineRegistration, PortError, PortErrorKind, PortResult, SessionDocReadSnapshot,
-    WorkspaceBundleApplyRoomRequest, WorkspaceBundleEngineExport, WorkspaceBundleImportPlanRequest,
-    WorkspaceBundleImportPlanResult, WorkspaceCatalogBaselineStatus, WorkspaceId,
-    WorkspaceSecurityMode, encode_uri_component,
+    LocalMachineRegistration, PortError, PortErrorKind, PortResult, RemoteRoomConnectionSyncStatus,
+    SessionDocReadSnapshot, WorkspaceBundleApplyRoomRequest, WorkspaceBundleEngineExport,
+    WorkspaceBundleImportPlanRequest, WorkspaceBundleImportPlanResult,
+    WorkspaceCatalogBaselineStatus, WorkspaceId, WorkspaceSecurityMode, encode_uri_component,
 };
 use loro::awareness::EphemeralStore;
 use loro::{ExportMode, LoroDoc, LoroValue, VersionVector as LoroVersionVector};
@@ -869,6 +869,44 @@ impl DataPlaneSyncPort for LoroEngineHub {
         workspace_id: &WorkspaceId,
     ) -> PortResult<WorkspaceCatalogBaselineStatus> {
         LoroEngineHub::inspect_workspace_catalog_baseline(self, workspace_id)
+    }
+
+    fn begin_remote_room_sync_generation(
+        &self,
+        workspace_id: &WorkspaceId,
+        room: &DataPlaneRoom,
+    ) -> PortResult<u64> {
+        Ok(LoroEngineHub::begin_remote_room_sync_generation(
+            self,
+            workspace_id,
+            &room_key_for(room),
+        ))
+    }
+
+    fn mark_remote_room_connection_synced(
+        &self,
+        workspace_id: &WorkspaceId,
+        room: &DataPlaneRoom,
+        generation: u64,
+    ) -> PortResult<bool> {
+        Ok(LoroEngineHub::mark_remote_room_connection_synced(
+            self,
+            workspace_id,
+            &room_key_for(room),
+            generation,
+        ))
+    }
+
+    fn remote_room_connection_sync_status(
+        &self,
+        workspace_id: &WorkspaceId,
+        room: &DataPlaneRoom,
+    ) -> PortResult<RemoteRoomConnectionSyncStatus> {
+        Ok(LoroEngineHub::remote_room_connection_sync_status(
+            self,
+            workspace_id,
+            &room_key_for(room),
+        ))
     }
 
     fn register_local_machine(
