@@ -29,40 +29,12 @@ fn is_trusted_local_workspace_entry(
         return None;
     }
 
+    // Fields follow TS `CatalogWorkspaceSchema` (apps/cli/src/lib/local-workspace-catalog.ts).
     if ws.get("state").and_then(Value::as_str) != Some("active")
-        || ws.get("disabled").and_then(Value::as_bool) == Some(true)
-        || ws.get("enabled").and_then(Value::as_bool) == Some(false)
-        || ws.get("archived").and_then(Value::as_bool) == Some(true)
-        || ws.get("archivedAt").is_some_and(|v| !v.is_null())
-        || ws.get("deleted").and_then(Value::as_bool) == Some(true)
-        || ws.get("deletedAt").is_some_and(|v| !v.is_null())
-    {
-        return None;
-    }
-
-    if !ws
-        .get("kind")
-        .is_none_or(|v| v.is_null() || v.as_str() == Some("local"))
-        || ws.get("remote").and_then(Value::as_bool) == Some(true)
-        || ws.get("cloud").and_then(Value::as_bool) == Some(true)
-        || ws.get("isLocal").and_then(Value::as_bool) == Some(false)
         || ws.get("remoteMissingAt").is_some_and(|v| !v.is_null())
-        || ws
-            .get("remoteReady")
-            .is_some_and(|v| !v.is_null() && v.as_bool() != Some(true))
-        || ws
-            .get("syncReady")
-            .is_some_and(|v| !v.is_null() && v.as_bool() != Some(true))
-    {
-        return None;
-    }
-
-    if ws.get("role").and_then(Value::as_str) != Some("owner")
+        || ws.get("role").and_then(Value::as_str) != Some("owner")
         || !optional_str_matches(ws.pointer("/accessSnapshot/ownerUserId"), expected_user_id)
-        || !optional_str_matches(ws.get("ownerUserId"), expected_user_id)
         || !optional_str_matches(ws.pointer("/machine/machineId"), machine_id)
-        || !optional_str_matches(ws.get("machineId"), machine_id)
-        || !optional_str_matches(ws.get("ownerMachineId"), machine_id)
     {
         return None;
     }
@@ -74,17 +46,6 @@ fn is_trusted_local_workspace_entry(
     if !content_mode_ok
         || crate::data_plane::has_e2ee_evidence(ws)
         || e2ee_catalog_map.is_some_and(|m| m.get(&ws_id).is_some_and(|v| !v.is_null()))
-        || ws.get("encrypted").and_then(Value::as_bool) == Some(true)
-        || ws.get("locked").and_then(Value::as_bool) == Some(true)
-    {
-        return None;
-    }
-
-    if ws.get("imported").and_then(Value::as_bool) == Some(true)
-        || ws.get("importFence").is_some_and(|v| !v.is_null())
-        || ws.get("importReceipt").is_some_and(|v| !v.is_null())
-        || ws.get("executionAuthority").and_then(Value::as_bool) == Some(false)
-        || ws.get("canExecute").and_then(Value::as_bool) == Some(false)
     {
         return None;
     }
@@ -186,7 +147,7 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
-    fn filters_untrusted_disabled_encrypted_foreign_and_imported_workspaces() {
+    fn filters_remote_missing_encrypted_foreign_and_non_owner_workspaces() {
         let dir = tempdir().unwrap();
         let catalog_path = dir.path().join("workspace-catalog.json");
         let mid = "m_local_1";
@@ -219,33 +180,16 @@ mod tests {
                     "accessSnapshot": { "ownerUserId": uid }
                 },
                 {
-                    "workspaceId": "lw_disabled",
+                    "workspaceId": "lw_remote_missing",
                     "role": "owner",
-                    "state": "disabled"
-                },
-                {
-                    "workspaceId": "lw_archived",
-                    "role": "owner",
-                    "state": "active",
-                    "archived": true
-                },
-                {
-                    "workspaceId": "lw_archived_at",
-                    "role": "owner",
-                    "state": "active",
-                    "archivedAt": 1700000000000i64
+                    "state": "remote_missing",
+                    "remoteMissingAt": 1700000000000i64
                 },
                 {
                     "workspaceId": "lw_e2ee_mode",
                     "role": "owner",
                     "state": "active",
                     "contentMode": "e2ee"
-                },
-                {
-                    "workspaceId": "lw_locked",
-                    "role": "owner",
-                    "state": "active",
-                    "locked": true
                 },
                 base_ws("lw_e2ee_map"),
                 {
@@ -264,25 +208,6 @@ mod tests {
                     "workspaceId": "lw_member_role",
                     "role": "member",
                     "state": "active"
-                },
-                {
-                    "workspaceId": "lw_imported",
-                    "role": "owner",
-                    "state": "active",
-                    "imported": true
-                },
-                {
-                    "workspaceId": "lw_no_exec",
-                    "role": "owner",
-                    "state": "active",
-                    "executionAuthority": false
-                },
-                {
-                    "workspaceId": "ws_remote_unready",
-                    "role": "owner",
-                    "state": "active",
-                    "contentMode": "plaintext",
-                    "remoteReady": false
                 }
             ]
         });
