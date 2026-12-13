@@ -717,7 +717,7 @@ impl DaemonRuntime {
             }
         };
         for op in &active {
-            drop(self.reconcile_single_active_operation(data_plane, op));
+            drop(self.reconcile_single_active_operation(data_plane, op, true));
         }
     }
 
@@ -725,6 +725,7 @@ impl DaemonRuntime {
         &self,
         data_plane: &Arc<dyn DataPlaneSyncPort>,
         op: &StoredOperationRecord,
+        on_startup: bool,
     ) -> Option<StoredOperationRecord> {
         if op.state != OperationState::Active {
             return None;
@@ -780,34 +781,66 @@ impl DaemonRuntime {
             .and_then(|m| m.get("isArchived"))
             .and_then(Value::as_bool)
             == Some(true);
+        let roost_delivery_unknown = is_roost && {
+            let meta_unknown = raw_meta
+                .as_ref()
+                .and_then(|m| m.get("steerTurnStatuses"))
+                .and_then(|s| s.get(user_turn_id))
+                .and_then(Value::as_str)
+                == Some("delivery_unknown");
+            let op_key = format!("steer:{user_turn_id}");
+            let ledger_entry = raw_meta
+                .as_ref()
+                .and_then(|m| m.get("steerOperationLedger"))
+                .and_then(|l| l.get(&op_key));
+            let ledger_settled_unknown = ledger_entry.is_some_and(|e| {
+                e.get("phase").and_then(Value::as_str) == Some("settled")
+                    && e.get("delivery").and_then(Value::as_str) == Some("unknown")
+            });
+            user_status.as_deref() == Some("delivery_unknown")
+                || ledger_settled_unknown
+                || (on_startup && meta_unknown)
+        };
 
-        let (status, op_err) = match user_status.as_deref().or(assistant_status.as_deref()) {
-            Some("handled" | "completed") => (OperationItemStatus::Succeeded, None),
-            Some("failed") => (
+        let (status, op_err) = if roost_delivery_unknown {
+            (
                 OperationItemStatus::Failed,
                 Some(OperationItemError {
-                    code: "TARGET_FAILED".to_string(),
-                    message: "Target turn failed".to_string(),
-                    retryable: true,
-                }),
-            ),
-            Some("canceled" | "cancelled") => (
-                OperationItemStatus::Cancelled,
-                Some(OperationItemError {
-                    code: "TARGET_CANCELLED".to_string(),
-                    message: "Target turn was cancelled".to_string(),
+                    code: "STEER_DELIVERY_UNKNOWN".to_string(),
+                    message: "Steer delivery outcome is unknown; refusing automatic replay"
+                        .to_string(),
                     retryable: false,
                 }),
-            ),
-            _ if item.input_durable && is_archived => (
-                OperationItemStatus::Cancelled,
-                Some(OperationItemError {
-                    code: "TARGET_ARCHIVED".to_string(),
-                    message: "Target session was archived before turn finished".to_string(),
-                    retryable: false,
-                }),
-            ),
-            _ => return None,
+            )
+        } else {
+            match user_status.as_deref().or(assistant_status.as_deref()) {
+                Some("handled" | "completed") => (OperationItemStatus::Succeeded, None),
+                Some("failed") => (
+                    OperationItemStatus::Failed,
+                    Some(OperationItemError {
+                        code: "TARGET_FAILED".to_string(),
+                        message: "Target turn failed".to_string(),
+                        retryable: true,
+                    }),
+                ),
+                Some("canceled" | "cancelled") => (
+                    OperationItemStatus::Cancelled,
+                    Some(OperationItemError {
+                        code: "TARGET_CANCELLED".to_string(),
+                        message: "Target turn was cancelled".to_string(),
+                        retryable: false,
+                    }),
+                ),
+                _ if item.input_durable && is_archived => (
+                    OperationItemStatus::Cancelled,
+                    Some(OperationItemError {
+                        code: "TARGET_ARCHIVED".to_string(),
+                        message: "Target session was archived before turn finished".to_string(),
+                        retryable: false,
+                    }),
+                ),
+                _ => return None,
+            }
         };
 
         let now_ms = self.deps.clock.now_epoch_ms().as_i64();
@@ -2166,7 +2199,7 @@ impl DaemonRuntime {
             Ok(())
         };
 
-        let already_progressed = {
+        let (already_delivery_unknown, already_progressed, entry_status) = {
             let entries = if is_roost {
                 data_plane
                     .roost_read_raw_entries(&req.workspace_id, &target_sid)
@@ -2176,24 +2209,103 @@ impl DaemonRuntime {
                     .read_loro_session_history_entries(&req.workspace_id, &target_sid)
                     .unwrap_or_default()
             };
-            entries.iter().rev().any(|e| {
+            let entry = entries.iter().rev().find(|e| {
                 e.get("role").and_then(Value::as_str) == Some("user")
                     && e.get("id").and_then(Value::as_str) == Some(user_turn_id.as_str())
-                    && matches!(
-                        e.get("status").and_then(Value::as_str),
-                        Some(
-                            "processing"
-                                | "handled"
-                                | "completed"
-                                | "failed"
-                                | "canceled"
-                                | "cancelled"
-                        )
+            });
+            let entry_status = entry
+                .and_then(|e| e.get("status").and_then(Value::as_str))
+                .map(ToOwned::to_owned);
+            let is_steer_delivery_kind = entry
+                .and_then(|e| e.get("inputConfig"))
+                .and_then(|cfg| cfg.get("_lodyDeliveryKind"))
+                .and_then(Value::as_str)
+                == Some("steer");
+            let meta_steer_status = if is_roost {
+                target_raw_fields
+                    .and_then(|f| f.get("steerTurnStatuses"))
+                    .and_then(|s| s.get(&user_turn_id))
+                    .and_then(Value::as_str)
+            } else {
+                None
+            };
+            let ledger_key = format!("steer:{user_turn_id}");
+            let ledger_decided = if is_roost {
+                target_raw_fields
+                    .and_then(|f| f.get("steerOperationLedger"))
+                    .and_then(|l| l.get(&ledger_key))
+                    .filter(|op| op.get("phase").and_then(Value::as_str) != Some("prepared"))
+            } else {
+                None
+            };
+            let ledger_delivery = ledger_decided.and_then(|op| op.get("delivery")?.as_str());
+            let unknown = entry_status.as_deref() == Some("delivery_unknown")
+                || meta_steer_status == Some("delivery_unknown")
+                || ledger_delivery == Some("unknown");
+            let progressed = matches!(
+                entry_status.as_deref(),
+                Some("processing" | "handled" | "completed" | "failed" | "canceled" | "cancelled")
+            ) || is_steer_delivery_kind
+                || matches!(
+                    meta_steer_status,
+                    Some(
+                        "processing"
+                            | "handled"
+                            | "completed"
+                            | "failed"
+                            | "canceled"
+                            | "cancelled"
                     )
-            })
+                )
+                || ledger_delivery == Some("applied");
+            (unknown, progressed, entry_status)
         };
 
+        if already_delivery_unknown {
+            if is_roost {
+                runner
+                    .record_roost_steer_delivery_unknown(
+                        &req.workspace_id,
+                        &target_sid,
+                        None,
+                        &user_turn_id,
+                    )
+                    .await;
+            }
+            let op_err = OperationItemError {
+                code: "STEER_DELIVERY_UNKNOWN".to_string(),
+                message: "Steer delivery outcome is unknown; refusing automatic replay".to_string(),
+                retryable: false,
+            };
+            self.deps
+                .inbox
+                .settle_operation_direct(
+                    &req.invoking_session_id.0,
+                    &operation_id,
+                    OperationItemStatus::Failed,
+                    Some(&target_sid),
+                    Some(&user_turn_id),
+                    None,
+                    None,
+                    Some(&op_err),
+                    false,
+                    false,
+                    self.deps.clock.now_epoch_ms().as_i64(),
+                )
+                .log_warn_if_err("mcp_orchestration.fail_steer_unknown_retry");
+            return Ok(err_resp(
+                "STEER_DELIVERY_UNKNOWN",
+                "Steer delivery outcome is unknown; refusing automatic replay",
+                false,
+            ));
+        }
+
         if already_progressed {
+            if is_roost && entry_status.as_deref() == Some("pending_apply") {
+                runner
+                    .record_roost_steer_applied(&req.workspace_id, &target_sid, None, &user_turn_id)
+                    .await;
+            }
             delivery_label = if delivery_mode == "steer" {
                 "steered".to_string()
             } else if target_busy || has_ready_mq {
@@ -2202,6 +2314,12 @@ impl DaemonRuntime {
                 "dispatched".to_string()
             };
         } else if delivery_mode == "steer" && target_busy && !has_ready_mq {
+            let _roost_steer_guard = if is_roost {
+                let lock = runner.steer_lock_for(&req.workspace_id, &target_sid);
+                Some(lock.lock_owned().await)
+            } else {
+                None
+            };
             if let Err(err) = data_plane.mutate_loro_session_doc(
                 &req.workspace_id,
                 &target_sid,
@@ -2278,18 +2396,29 @@ impl DaemonRuntime {
                 .steer_session(&req.workspace_id, &target_sid, invocation)
                 .await;
             if let Ok(SteerVerdict::Applied) = steer_res {
-                data_plane
-                    .mutate_loro_session_doc(
-                        &req.workspace_id,
-                        &target_sid,
-                        is_roost,
-                        &LoroSessionDocMutation::SetUserTurnStatus {
-                            turn_id: user_turn_id.clone(),
-                            status: "processing".to_string(),
-                            mark_read: false,
-                        },
-                    )
-                    .log_warn_if_err("mcp_orchestration.steer_status");
+                if is_roost {
+                    runner
+                        .record_roost_steer_applied(
+                            &req.workspace_id,
+                            &target_sid,
+                            None,
+                            &user_turn_id,
+                        )
+                        .await;
+                } else {
+                    data_plane
+                        .mutate_loro_session_doc(
+                            &req.workspace_id,
+                            &target_sid,
+                            false,
+                            &LoroSessionDocMutation::SetUserTurnStatus {
+                                turn_id: user_turn_id.clone(),
+                                status: "processing".to_string(),
+                                mark_read: false,
+                            },
+                        )
+                        .log_warn_if_err("mcp_orchestration.steer_status");
+                }
                 let mut meta_patch = BTreeMap::new();
                 meta_patch.insert("latestUserMsgId".to_string(), json!(user_turn_id));
                 meta_patch.insert("lastMessageAt".to_string(), json!(now_ms));
@@ -2311,6 +2440,16 @@ impl DaemonRuntime {
                         mark_read: false,
                     },
                 )?;
+                if is_roost {
+                    runner
+                        .record_roost_steer_not_applied(
+                            &req.workspace_id,
+                            &target_sid,
+                            None,
+                            &user_turn_id,
+                        )
+                        .await;
+                }
                 let mut meta_patch = BTreeMap::new();
                 meta_patch.insert("latestUserMsgId".to_string(), json!(user_turn_id));
                 meta_patch.insert("lastMessageAt".to_string(), json!(now_ms));
@@ -2330,6 +2469,16 @@ impl DaemonRuntime {
             {
                 return Ok(err_resp("CONFLICT", err.message(), true));
             } else {
+                if is_roost {
+                    runner
+                        .record_roost_steer_delivery_unknown(
+                            &req.workspace_id,
+                            &target_sid,
+                            None,
+                            &user_turn_id,
+                        )
+                        .await;
+                }
                 let op_err = OperationItemError {
                     code: "STEER_DELIVERY_UNKNOWN".to_string(),
                     message: "Steer delivery outcome is unknown; refusing automatic replay"
@@ -2489,7 +2638,7 @@ impl DaemonRuntime {
 
         if op.state == OperationState::Active
             && let Some(dp) = &self.data_plane
-            && let Some(reconciled) = self.reconcile_single_active_operation(dp, &op)
+            && let Some(reconciled) = self.reconcile_single_active_operation(dp, &op, false)
         {
             op = reconciled;
         }
