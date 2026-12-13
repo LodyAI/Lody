@@ -675,3 +675,84 @@ fn splice_text_and_splice_array_patches_handle_unicode_scalars_and_idempotent_cr
         1
     );
 }
+
+#[test]
+fn sqlite_index_stays_consistent_across_restart_concurrent_writers_and_import_sync() {
+    let dir_a = tempfile::tempdir().expect("tempdir a");
+    let ws = WorkspaceId("ws-idx-sync".to_string());
+    let sid = "sess-idx-sync";
+    let room = canonical_roost_room(&ws, sid).expect("canonical room");
+
+    let u1 = json!({
+        "id": "u-idx-1",
+        "role": "user",
+        "status": "pending",
+        "timestamp": "2026-12-13T00:00:00Z",
+        "items": [{ "type": "text", "text": "one" }],
+    });
+    let u2 = json!({
+        "id": "u-idx-2",
+        "role": "user",
+        "status": "pending",
+        "timestamp": "2026-12-13T00:00:01Z",
+        "items": [{ "type": "text", "text": "two" }],
+    });
+
+    {
+        let hub_a1 = LoroEngineHub::open_dir(dir_a.path(), MachineId("m_idx_a".to_string()))
+            .expect("open hub_a1");
+        roost_append_raw_entry_with_seal(&hub_a1, &ws, sid, &u1, true).expect("append u1");
+        roost_append_raw_entry_with_seal(&hub_a1, &ws, sid, &u2, true).expect("append u2");
+    }
+
+    // Reopen fresh hub from disk to simulate restart without any in-memory cache.
+    let hub_a2 =
+        LoroEngineHub::open_dir(dir_a.path(), MachineId("m_idx_a".to_string())).expect("reopen a2");
+    roost_append_raw_entry_with_seal(&hub_a2, &ws, sid, &u1, true)
+        .expect("idempotent retry across restart");
+    let mut u1_tampered = u1.clone();
+    u1_tampered["items"][0]["text"] = json!("tampered");
+    assert_eq!(
+        roost_append_raw_entry(&hub_a2, &ws, sid, &u1_tampered)
+            .expect_err("conflict after restart must be detected")
+            .kind,
+        PortErrorKind::Conflict
+    );
+
+    // Concurrent peer B syncs via ImportRoomState, writes a remote state patch + new turn.
+    let hub_b = LoroEngineHub::in_memory(MachineId("m_idx_b".to_string()));
+    sync_roost_room_via_export_import(&hub_a2, &hub_b, &ws, &room);
+    let mut u2_remote_edit = u2.clone();
+    u2_remote_edit["status"] = json!("handled");
+    u2_remote_edit["items"][0]["text"] = json!("two-patched-by-b");
+    roost_upsert_raw_entry_with_seal(&hub_b, &ws, sid, &u2_remote_edit, true)
+        .expect("peer b remote state patch");
+    let u3 = json!({
+        "id": "u-idx-3",
+        "role": "user",
+        "status": "pending",
+        "timestamp": "2026-12-13T00:00:02Z",
+        "items": [{ "type": "text", "text": "three-from-b" }],
+    });
+    roost_append_raw_entry_with_seal(&hub_b, &ws, sid, &u3, true).expect("peer b u3");
+
+    sync_roost_room_via_export_import(&hub_b, &hub_a2, &ws, &room);
+
+    // Hub A2 must catch up remote ImportRoomState incrementally before checking Conflict/Idempotency.
+    roost_append_raw_entry_with_seal(&hub_a2, &ws, sid, &u3, true)
+        .expect("idempotent retry for remotely synced u3");
+    roost_append_raw_entry_with_seal(&hub_a2, &ws, sid, &u2_remote_edit, true)
+        .expect("idempotent retry matches state-patched u2");
+    assert_eq!(
+        roost_append_raw_entry(&hub_a2, &ws, sid, &u2)
+            .expect_err("stale pre-patch u2 must now conflict")
+            .kind,
+        PortErrorKind::Conflict
+    );
+
+    let final_entries = roost_read_raw_entries(&hub_a2, &ws, sid).expect("final read");
+    assert_eq!(final_entries.len(), 3);
+    assert_eq!(final_entries[1]["items"][0]["text"], "two-patched-by-b");
+    assert_eq!(final_entries[1]["status"], "handled");
+    assert_eq!(final_entries[2]["id"], "u-idx-3");
+}

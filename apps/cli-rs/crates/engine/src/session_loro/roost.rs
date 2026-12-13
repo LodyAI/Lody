@@ -14,6 +14,9 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::OnceLock;
 
+#[path = "roost_index.rs"]
+mod roost_index;
+
 pub(crate) struct RoostStoredEntry {
     pub(crate) roost_turn_id: String,
     pub(crate) entry: Value,
@@ -1637,16 +1640,35 @@ pub(super) fn roost_test_turn_next_seq(
     roost_turn_id: &str,
 ) -> PortResult<u64> {
     let room = resolve_roost_active_room(hub, workspace_id, session_id)?;
-    let projection = read_room_projection(hub, workspace_id, &room)?;
-    projection
-        .visible
-        .into_iter()
-        .find(|p| p.roost_turn_id == roost_turn_id)
-        .map(|p| p.next_seq)
+    let Some(val) = roost_read_query(
+        hub,
+        workspace_id,
+        &room,
+        RoostQuery::Header {
+            turn_id: roost_turn_id.to_string(),
+        },
+    )?
+    else {
+        return Err(PortError::new(
+            PortErrorKind::NotFound,
+            format!("Roost turn '{roost_turn_id}' not found"),
+        ));
+    };
+    if val.get("status").and_then(Value::as_str) != Some("found") {
+        return Err(PortError::new(
+            PortErrorKind::NotFound,
+            format!("Roost turn '{roost_turn_id}' not found"),
+        ));
+    }
+    val.pointer("/header/next_seq")
+        .and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+        })
         .ok_or_else(|| {
             PortError::new(
-                PortErrorKind::NotFound,
-                format!("Roost turn '{roost_turn_id}' not found"),
+                PortErrorKind::Internal,
+                format!("Roost turn '{roost_turn_id}' header missing next_seq"),
             )
         })
 }
@@ -2107,46 +2129,13 @@ fn choose_state_segment_id(
     unreachable!()
 }
 
-fn resolve_parents_for_new_turn(
-    projection: &RoomProjectionState,
-    entry: &Value,
-) -> Vec<RoostParentRef> {
-    if entry.get("role").and_then(Value::as_str) == Some("assistant") {
-        if let Some(user_turn_id) = entry
-            .get("userTurnId")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            && let Some(user_primary) = projection
-                .visible
-                .iter()
-                .rev()
-                .find(|p| entry_business_id(&p.entry) == Some(user_turn_id))
-            && let Some(hash) = &user_primary.sealed_hash
-        {
-            return vec![RoostParentRef {
-                id: user_primary.roost_turn_id.clone(),
-                hash_hex: hash.clone(),
-            }];
-        }
-        return Vec::new();
-    }
-    if let Some((id, hash)) = &projection.latest_sealed_primary {
-        return vec![RoostParentRef {
-            id: id.clone(),
-            hash_hex: hash.clone(),
-        }];
-    }
-    Vec::new()
-}
-
-fn execute_batch(
+fn execute_batch_with_cursor(
     hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,
     room: &RoomKey,
     seed: &str,
     writes: Vec<RoostBatchWrite>,
-) -> PortResult<(String, u64, bool)> {
+) -> PortResult<(String, u64, bool, u64, u64)> {
     let res = hub.execute(ClientRequest::RoostWriteBatch {
         namespace: workspace_id.0.clone(),
         room: room.clone(),
@@ -2163,6 +2152,8 @@ fn execute_batch(
     })?;
     let RpcResult::RoostBatch {
         updates,
+        before,
+        through,
         once_results,
         ..
     } = res
@@ -2172,6 +2163,18 @@ fn execute_batch(
             "unexpected rpc result for roost_write_batch",
         ));
     };
+    let before_cursor = before.parse::<u64>().map_err(|e| {
+        PortError::new(
+            PortErrorKind::Internal,
+            format!("invalid roost_write_batch before cursor: {e}"),
+        )
+    })?;
+    let through_cursor = through.parse::<u64>().map_err(|e| {
+        PortError::new(
+            PortErrorKind::Internal,
+            format!("invalid roost_write_batch through cursor: {e}"),
+        )
+    })?;
     let turn_id_hex = once_results
         .first()
         .map(|r| r.turn_id_hex.clone())
@@ -2191,10 +2194,22 @@ fn execute_batch(
     let sealed = updates
         .iter()
         .any(|u| u.turn_id_hex == turn_id_hex && u.seq > 0);
+    Ok((turn_id_hex, next_seq, sealed, before_cursor, through_cursor))
+}
+
+fn execute_batch(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    room: &RoomKey,
+    seed: &str,
+    writes: Vec<RoostBatchWrite>,
+) -> PortResult<(String, u64, bool)> {
+    let (turn_id_hex, next_seq, sealed, _before, _through) =
+        execute_batch_with_cursor(hub, workspace_id, room, seed, writes)?;
     Ok((turn_id_hex, next_seq, sealed))
 }
 
-fn create_lody_turn(
+fn create_lody_turn_with_cursor(
     hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,
     room: &RoomKey,
@@ -2204,7 +2219,7 @@ fn create_lody_turn(
     parents: Vec<RoostParentRef>,
     content: &Value,
     seal: bool,
-) -> PortResult<(String, u64, bool)> {
+) -> PortResult<(String, u64, bool, u64, u64)> {
     let envelope = build_lody_message_envelope(business_id, segment_id, content);
     let key_b64 = lody_message_binding_key_b64("message", business_id, segment_id);
     let content_json = serde_json::to_string(&envelope)
@@ -2220,12 +2235,43 @@ fn create_lody_turn(
             expected_next_seq: 1,
         });
     }
-    let (turn_id_hex, next_seq, sealed_in_batch) =
-        execute_batch(hub, workspace_id, room, seed, writes)?;
-    Ok((turn_id_hex, next_seq, seal && sealed_in_batch))
+    let (turn_id_hex, next_seq, sealed_in_batch, before, through) =
+        execute_batch_with_cursor(hub, workspace_id, room, seed, writes)?;
+    Ok((
+        turn_id_hex,
+        next_seq,
+        seal && sealed_in_batch,
+        before,
+        through,
+    ))
 }
 
-fn edit_existing_turn(
+fn create_lody_turn(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    room: &RoomKey,
+    seed: &str,
+    business_id: &str,
+    segment_id: &str,
+    parents: Vec<RoostParentRef>,
+    content: &Value,
+    seal: bool,
+) -> PortResult<(String, u64, bool)> {
+    let (turn_id_hex, next_seq, sealed, _before, _through) = create_lody_turn_with_cursor(
+        hub,
+        workspace_id,
+        room,
+        seed,
+        business_id,
+        segment_id,
+        parents,
+        content,
+        seal,
+    )?;
+    Ok((turn_id_hex, next_seq, sealed))
+}
+
+fn edit_existing_turn_with_cursor(
     hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,
     room: &RoomKey,
@@ -2234,7 +2280,7 @@ fn edit_existing_turn(
     expected_next_seq: u64,
     ops: Vec<RoostBatchWriteOp>,
     seal: bool,
-) -> PortResult<(u64, bool)> {
+) -> PortResult<(u64, bool, u64, u64)> {
     let mut writes = Vec::new();
     let seal_seq = if ops.is_empty() {
         expected_next_seq
@@ -2253,10 +2299,34 @@ fn edit_existing_turn(
         });
     }
     if writes.is_empty() {
-        return Ok((expected_next_seq, false));
+        return Ok((expected_next_seq, false, 0, 0));
     }
-    let (_, next_seq, _) = execute_batch(hub, workspace_id, room, seed, writes)?;
-    Ok((next_seq, seal))
+    let (_, next_seq, _, before, through) =
+        execute_batch_with_cursor(hub, workspace_id, room, seed, writes)?;
+    Ok((next_seq, seal, before, through))
+}
+
+fn edit_existing_turn(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    room: &RoomKey,
+    seed: &str,
+    turn_id_hex: &str,
+    expected_next_seq: u64,
+    ops: Vec<RoostBatchWriteOp>,
+    seal: bool,
+) -> PortResult<(u64, bool)> {
+    let (next_seq, sealed, _before, _through) = edit_existing_turn_with_cursor(
+        hub,
+        workspace_id,
+        room,
+        seed,
+        turn_id_hex,
+        expected_next_seq,
+        ops,
+        seal,
+    )?;
+    Ok((next_seq, sealed))
 }
 
 fn build_direct_object_edit_ops(
@@ -2289,118 +2359,6 @@ fn build_direct_object_edit_ops(
     Ok(ops)
 }
 
-fn append_with_projection(
-    hub: &LoroEngineHub,
-    workspace_id: &WorkspaceId,
-    room: &RoomKey,
-    projection: &RoomProjectionState,
-    entry: &Value,
-    seal: bool,
-) -> PortResult<RoostStoredEntry> {
-    if !entry.is_object() {
-        return Err(PortError::new(
-            PortErrorKind::InvalidInput,
-            "Roost turn entry must be a JSON object",
-        ));
-    }
-    let seed = hub.roost_writer_seed_b64().to_string();
-    let local_owner_hex = derive_roost_owner_hex(&seed)?;
-    let target_id = entry_business_id(entry);
-
-    if let Some(tid) = target_id
-        && let Some(existing) = projection
-            .visible
-            .iter()
-            .rev()
-            .find(|p| entry_business_id(&p.entry) == Some(tid))
-    {
-        if existing.entry == *entry {
-            if seal
-                && !existing.sealed
-                && existing.latest_state.is_none()
-                && existing.owner_hex == local_owner_hex
-            {
-                let (_next_seq, _sealed) = edit_existing_turn(
-                    hub,
-                    workspace_id,
-                    room,
-                    &seed,
-                    &existing.roost_turn_id,
-                    existing.next_seq,
-                    Vec::new(),
-                    true,
-                )?;
-                return Ok(RoostStoredEntry {
-                    roost_turn_id: existing.roost_turn_id.clone(),
-                    entry: entry.clone(),
-                });
-            }
-            return Ok(RoostStoredEntry {
-                roost_turn_id: existing.roost_turn_id.clone(),
-                entry: existing.entry.clone(),
-            });
-        }
-        return Err(PortError::new(
-            PortErrorKind::Conflict,
-            format!("Roost turn '{tid}' already exists with different content"),
-        ));
-    }
-
-    let Some(business_id) = target_id else {
-        let content_json = serde_json::to_string(entry)
-            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-        let parents = resolve_parents_for_new_turn(projection, entry);
-        let (turn_id_hex, next_seq, _) = execute_batch(
-            hub,
-            workspace_id,
-            room,
-            &seed,
-            vec![RoostBatchWrite::Create {
-                parents,
-                content_json,
-            }],
-        )?;
-        if seal {
-            let (_next_seq, _sealed) = edit_existing_turn(
-                hub,
-                workspace_id,
-                room,
-                &seed,
-                &turn_id_hex,
-                next_seq,
-                Vec::new(),
-                true,
-            )?;
-        }
-        return Ok(RoostStoredEntry {
-            roost_turn_id: turn_id_hex,
-            entry: entry.clone(),
-        });
-    };
-
-    let segment_id = choose_primary_segment_id(
-        projection.used_segments_by_business.get(business_id),
-        business_id,
-        entry,
-    );
-    let parents = resolve_parents_for_new_turn(projection, entry);
-    let (turn_id_hex, _next_seq, _sealed) = create_lody_turn(
-        hub,
-        workspace_id,
-        room,
-        &seed,
-        business_id,
-        &segment_id,
-        parents,
-        entry,
-        seal,
-    )?;
-    Ok(RoostStoredEntry {
-        roost_turn_id: turn_id_hex,
-        entry: entry.clone(),
-    })
-}
-
 fn roost_append_raw_entry_with_seal(
     hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,
@@ -2410,8 +2368,23 @@ fn roost_append_raw_entry_with_seal(
 ) -> PortResult<RoostStoredEntry> {
     let room = resolve_roost_active_room(hub, workspace_id, session_id)?;
     hub.ensure_room(workspace_id, &room, BTreeMap::new())?;
-    let projection = read_room_projection(hub, workspace_id, &room)?;
-    append_with_projection(hub, workspace_id, &room, &projection, entry, seal)
+    let (meta, expected_meta_bytes) =
+        roost_index::ensure_roost_index_caught_up(hub, workspace_id, &room)?;
+    let (existing_opt, used_segments) = match entry_business_id(entry) {
+        Some(tid) => roost_index::lookup_projected_by_business(hub, workspace_id, &room, tid)?,
+        None => (None, HashSet::new()),
+    };
+    roost_index::append_indexed_entry(
+        hub,
+        workspace_id,
+        &room,
+        &meta,
+        &expected_meta_bytes,
+        existing_opt,
+        &used_segments,
+        entry,
+        seal,
+    )
 }
 
 pub(crate) fn roost_append_raw_entry(
@@ -2433,18 +2406,35 @@ pub(crate) fn roost_upsert_raw_entry_with_seal(
 ) -> PortResult<RoostStoredEntry> {
     let room = resolve_roost_active_room(hub, workspace_id, session_id)?;
     hub.ensure_room(workspace_id, &room, BTreeMap::new())?;
-    let projection = read_room_projection(hub, workspace_id, &room)?;
-    let target_id = entry_business_id(entry);
-    let Some(tid) = target_id else {
-        return append_with_projection(hub, workspace_id, &room, &projection, entry, seal);
+    let (meta, expected_meta_bytes) =
+        roost_index::ensure_roost_index_caught_up(hub, workspace_id, &room)?;
+    let Some(tid) = entry_business_id(entry) else {
+        return roost_index::append_indexed_entry(
+            hub,
+            workspace_id,
+            &room,
+            &meta,
+            &expected_meta_bytes,
+            None,
+            &HashSet::new(),
+            entry,
+            seal,
+        );
     };
-    let Some(found) = projection
-        .visible
-        .iter()
-        .rev()
-        .find(|p| entry_business_id(&p.entry) == Some(tid))
-    else {
-        return append_with_projection(hub, workspace_id, &room, &projection, entry, seal);
+    let (existing_opt, used_segments) =
+        roost_index::lookup_projected_by_business(hub, workspace_id, &room, tid)?;
+    let Some(found) = existing_opt else {
+        return roost_index::append_indexed_entry(
+            hub,
+            workspace_id,
+            &room,
+            &meta,
+            &expected_meta_bytes,
+            None,
+            &used_segments,
+            entry,
+            seal,
+        );
     };
 
     let seed = hub.roost_writer_seed_b64().to_string();
@@ -2558,11 +2548,8 @@ pub(crate) fn roost_upsert_raw_entry_with_seal(
         });
     }
 
-    let segment_id = choose_state_segment_id(
-        projection.used_segments_by_business.get(tid),
-        &found.roost_turn_id,
-        &local_owner_hex,
-    );
+    let seg_opt = (!used_segments.is_empty()).then_some(&used_segments);
+    let segment_id = choose_state_segment_id(seg_opt, &found.roost_turn_id, &local_owner_hex);
     let parents = found
         .sealed_hash
         .as_ref()
