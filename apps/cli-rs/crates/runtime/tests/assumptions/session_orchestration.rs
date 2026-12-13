@@ -1,10 +1,10 @@
 use super::*;
 use lody_app::ApplicationService as _;
 use lody_ports::{
-    AcpInboundEvent, DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, DataPlaneSyncResult,
-    DelegatedResultRecord, EnginePort, LoroMetaSessionInfo, LoroPendingUserTurn,
-    LoroSessionControlSnapshot, LoroSessionDocMutation, McpServerMount, McpServerTransport,
-    PermissionDecision, SessionLiveStatus, SteerVerdict, WorkspaceSecurityMode,
+    AcpInboundEvent, AcpPromptBlock, DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort,
+    DataPlaneSyncResult, DelegatedResultRecord, EnginePort, LoroMetaSessionInfo,
+    LoroPendingUserTurn, LoroSessionControlSnapshot, LoroSessionDocMutation, McpServerMount,
+    McpServerTransport, PermissionDecision, SessionLiveStatus, SteerVerdict, WorkspaceSecurityMode,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -116,6 +116,7 @@ impl InboxStorePort for RecordingInbox {
 
 struct RecordingAcpState {
     actions: Mutex<Vec<String>>,
+    prompt_blocks: Mutex<Vec<Vec<AcpPromptBlock>>>,
     subagent_cancels: Mutex<Vec<String>>,
     mcp_mounts: Mutex<Vec<Vec<McpServerMount>>>,
     launch_specs: Mutex<Vec<AcpSpawnSpec>>,
@@ -124,6 +125,7 @@ struct RecordingAcpState {
     subagent_cancel_notify: WatchSignal,
     sink_notify: WatchSignal,
     prompt_notify: WatchSignal,
+    prompt_blocks_notify: WatchSignal,
     steer_entered: WatchSignal,
     steer_gate: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
     sinks: Mutex<VecDeque<Arc<dyn AcpEventSink>>>,
@@ -133,6 +135,7 @@ impl Default for RecordingAcpState {
     fn default() -> Self {
         Self {
             actions: Mutex::new(Vec::new()),
+            prompt_blocks: Mutex::new(Vec::new()),
             subagent_cancels: Mutex::new(Vec::new()),
             mcp_mounts: Mutex::new(Vec::new()),
             launch_specs: Mutex::new(Vec::new()),
@@ -141,6 +144,7 @@ impl Default for RecordingAcpState {
             subagent_cancel_notify: WatchSignal::default(),
             sink_notify: WatchSignal::default(),
             prompt_notify: WatchSignal::default(),
+            prompt_blocks_notify: WatchSignal::default(),
             steer_entered: WatchSignal::default(),
             steer_gate: Mutex::new(None),
             sinks: Mutex::new(VecDeque::new()),
@@ -166,6 +170,24 @@ impl AcpSessionPort for RecordingAcpSession {
             .push(format!("send_prompt:{prompt}"));
         self.state.prompt_notify.signal();
         Ok(())
+    }
+
+    fn send_prompt_blocks(&self, blocks: &[AcpPromptBlock]) -> PortResult<()> {
+        self.state
+            .prompt_blocks
+            .lock()
+            .expect("prompt_blocks")
+            .push(blocks.to_vec());
+        self.state.prompt_blocks_notify.signal();
+        let combined = blocks
+            .iter()
+            .filter_map(|b| match b {
+                AcpPromptBlock::Text { text } => Some(text.as_str()),
+                AcpPromptBlock::Image { .. } | AcpPromptBlock::ResourceLink { .. } => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        self.send_prompt(&combined)
     }
 
     fn steer(&self, _: &str) -> PortResult<SteerVerdict> {
@@ -2704,3 +2726,6 @@ async fn saved_custom_acp_launch_config_survives_reopen_through_first_turn_start
     });
     runtime.shutdown().await;
 }
+
+#[path = "prompt_references.rs"]
+mod prompt_references;
