@@ -436,6 +436,7 @@ async fn roost_mcp_steer_applied_unknown_crash_retry_and_idle_followup() {
         reply: "caller done".to_string(),
     });
     dispatch_roost("sess_caller_r", "turn_c_r", "caller active");
+    acp_state.prompt_signal.wait_for_at_least(1).await;
 
     let (w1_tx, w1_rx) = watch::channel(false);
     acp_state.push_script(PromptScript::HoldUntilRelease {
