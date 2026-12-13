@@ -144,7 +144,6 @@ async function exportStreamBatchesB64(stream: {
 const deterministicSeed = (byteVal: number): Uint8Array => new Uint8Array(32).fill(byteVal);
 
 async function generateFixture(outputPath: string): Promise<void> {
-  // Session 1: CLI daemon writer (`apps/cli/src/session/roost-node-session.ts`)
   const nodeWorkspaceId = 'ws-ts-node-interop' as WorkspaceId;
   const nodeRoostDir = await mkdtemp(join(tmpdir(), 'lody-roost-node-gen-'));
   cleanups.push(() => rm(nodeRoostDir, { recursive: true, force: true }));
@@ -253,7 +252,6 @@ async function generateFixture(outputPath: string): Promise<void> {
   cleanups.push(() => nodeOwner.release());
   const nodeBatchesB64 = await exportStreamBatchesB64(nodeOwner.client.stream(nodeStreamId));
 
-  // Session 2: Desktop native writer (`packages/shared/src/node/native-roost-session.ts`)
   const nativeWorkspaceId = 'ws-ts-native-interop' as WorkspaceId;
   const nativeSessionId = 'sess-ts-native-1' as SessionId;
   const nativeStreamId = getLoroSessionHistoryStreamId(nativeWorkspaceId, nativeSessionId);
@@ -355,7 +353,6 @@ async function generateFixture(outputPath: string): Promise<void> {
   } as SessionTurn;
   await handle.acceptUserTurn(u2, { expectedUserId: 'user-desktop' });
 
-  // Middle edit on sealed turn u-native-1 via `lody-message-state`.
   await handle.replaceTurn('u-native-1', {
     ...u1,
     inputConfig: {
@@ -565,7 +562,6 @@ async function verifyUnsealedForeignRejectedControl(): Promise<void> {
     } as SessionTurn)
   ).rejects.toThrow(/Cannot replace unsealed foreign Roost turn a-unsealed-ctrl/);
 
-  // `@loro-dev/roost` `acceptState` rejects writing a state segment onto an unsealed primary.
   await expect(
     observerHistory.acceptState({
       businessId: 'u-unsealed-ctrl',
@@ -615,7 +611,6 @@ async function verifyRustFixture(inputPath: string): Promise<void> {
   expect(fixture.firstUserId).toBeTruthy();
   const rawBatches = fixture.batches_b64.map((b64) => new Uint8Array(Buffer.from(b64, 'base64')));
 
-  // 1. Decode via `apps/cli/src/session/roost-node-session.ts` and observe Rust seals directly.
   const nodeDir = await mkdtemp(join(tmpdir(), 'lody-roost-node-verify-'));
   cleanups.push(() => rm(nodeDir, { recursive: true, force: true }));
   const nodeDbPath = join(nodeDir, 'verify.db');
@@ -666,13 +661,9 @@ async function verifyRustFixture(inputPath: string): Promise<void> {
     Buffer.from(nodeLatestSealed!.id).equals(Buffer.from(nodeRsAsstVisible!.primary.turnId))
   ).toBe(true);
 
-  // Release the first workspace manager/presence owner before opening a fresh manager for the same workspace.
   await disposeBackend();
   await closeManager();
 
-  // With `skipAutoRead: false`, Node's `RoostSessionBackend.initialize` marks a sealed pending
-  // user turn (`u-rs-written-1`) as `seen`/`read: true` on open (unlike read-only `skipAutoRead: true`,
-  // `native-roost-session.ts`, or unsealed foreign turns checked in `verifyUnsealedForeignRejectedControl`).
   const nodeAutoReadEntries = await assertForeignStateVisibleInFreshNodeBackend(
     fixture.streamId,
     fixture.workspaceId,
@@ -685,8 +676,6 @@ async function verifyRustFixture(inputPath: string): Promise<void> {
   expect(autoReadRsUser?.status).toBe('seen');
   expect(autoReadRsUser?.read).toBe(true);
 
-  // Foreign writer (0x51 != Rust) applies state updates onto Rust's user and assistant turns;
-  // `roost-node-session.ts` accepts foreign state only if Rust genuinely sealed both primaries.
   const rsUserInitial = nodeActual.find((entry) => entry.id === 'u-rs-written-1')!;
   const rsAsstInitial = nodeActual.find((entry) => entry.id === 'a-rs-written-1')!;
   await nodeHistory.acceptState({
@@ -724,7 +713,6 @@ async function verifyRustFixture(inputPath: string): Promise<void> {
     { type: 'text', text: 'streaming done + ts node state' },
   ]);
 
-  // 2. Decode via `packages/shared/src/node/native-roost-session.ts` and probe seal via `replaceTurn`.
   const nativeDir = await mkdtemp(join(tmpdir(), 'lody-roost-native-verify-'));
   const conn = await connectNativeRepo({ dataDir: nativeDir, launcher });
   cleanups.push(async () => {
@@ -786,7 +774,6 @@ async function verifyRustFixture(inputPath: string): Promise<void> {
     { type: 'text', text: 'streaming done + ts native state' },
   ]);
 
-  // 3. Negative control: verify unsealed foreign turns actually fail TS observation & foreign edits.
   await verifyUnsealedForeignRejectedControl();
 }
 

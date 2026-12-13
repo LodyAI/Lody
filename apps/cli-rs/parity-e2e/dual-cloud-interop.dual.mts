@@ -153,7 +153,6 @@ async function startNode(
   const daemon = await startFn(cloud, target, machineId);
   try {
     assert.equal(daemon.machineId, machineId, `${target} daemon must keep the seeded machine id`);
-    // Proves this daemon is a cloud composition actually talking to the fake cloud.
     await waitUntil(
       () =>
         cloud.fake.requests
@@ -426,7 +425,6 @@ async function createMcpClient(
 ): Promise<{
   callTool: (name: string, args: Record<string, unknown>) => Promise<any>;
 }> {
-  // Keep auth headers local to fetch calls; never log or embed them in errors.
   const headers: Record<string, string> = {
     'content-type': 'application/json',
     accept: 'application/json, text/event-stream',
@@ -677,7 +675,6 @@ async function runDirection(callerTarget: ParityTarget, executorTarget: ParityTa
     callerDp = await caller.daemon.connectDataPlane();
     await callerDp.join(cloud.wsId, peer, { scope: 'meta' });
 
-    // Ensure executor's catalog, online presence, and meta registration are visible through fake cloud.
     await waitUntil(
       () =>
         cloud.fake.requests
@@ -706,7 +703,6 @@ async function runDirection(callerTarget: ParityTarget, executorTarget: ParityTa
       TURN_TIMEOUT_MS
     );
 
-    // Step 1: Seed an independent active session on caller itself to obtain its real HTTP MCP server.
     const seedSid = crypto.randomUUID();
     const seedRoomId = `session-${seedSid}`;
     const seedRoom = { scope: 'doc' as const, docId: seedRoomId };
@@ -806,7 +802,6 @@ async function runDirection(callerTarget: ParityTarget, executorTarget: ParityTa
     const marker2 = `[dual-req:turn2:${callerTarget}-to-${executorTarget}:${crypto.randomUUID().slice(0, 8)}]`;
     const prompt2 = `Second turn after ${executorTarget} restart ${marker2}`;
 
-    // Step 2: Caller daemon initiates the remote session through its real MCP path.
     const createPayload = await mcp.callTool('lody_session_create', {
       operationId: crypto.randomUUID(),
       machineId: executor.machineId,
@@ -827,7 +822,6 @@ async function runDirection(callerTarget: ParityTarget, executorTarget: ParityTa
     const sessionStreamPrefix = `/ds/lody/${encodeURIComponent(`${cloud.wsId}:s:${sid}`)}`;
     const metaStreamPrefix = `/ds/lody/${encodeURIComponent(`${cloud.wsId}:meta`)}`;
 
-    // Step 3: Caller polls its own `lody_session_history` until turn 1 finishes.
     const assistant1Id = await waitForMcpHistoryReply(
       mcp,
       sid,
@@ -940,7 +934,6 @@ async function runDirection(callerTarget: ParityTarget, executorTarget: ParityTa
       'turn 1 did not sync meta stream updates via fake cloud (POST/PUT)'
     );
 
-    // Step 4: Restart executor on its own directories, ensure online presence, then send turn 2 via `lody_session_chat`.
     const { beforeRestartReqIdx } = await restartExecutorNode(cloud, executor);
     const executorDaemonPid2 = executor.daemon.runInfo.pid;
     await waitUntil(
