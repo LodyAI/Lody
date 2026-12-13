@@ -100,10 +100,11 @@ const INITIAL_SESSIONS: DemoSession[] = [
     hasUnreadMessages: true,
   },
   {
+    // Quiet for ten days but never settled: stays in Focus with the idle mark.
     id: 'focus-5',
     title: 'Audit E2EE recovery key backup flow',
     subtitle: 'lodyai/lody',
-    latestMessageAt: NOW - 6 * HOUR,
+    latestMessageAt: NOW - 10 * DAY,
     isPinned: false,
     orderKey: '84',
   },
@@ -154,14 +155,6 @@ const INITIAL_SESSIONS: DemoSession[] = [
     latestMessageAt: NOW - 14 * DAY,
     isPinned: false,
     settledAt: NOW - 13 * DAY,
-  },
-  {
-    // Quiet for ten days but never settled: stays in Focus with the idle mark.
-    id: 'idle-1',
-    title: 'Audit stale feature flags',
-    subtitle: 'lodyai/lody',
-    latestMessageAt: NOW - 10 * DAY,
-    isPinned: false,
   },
 ];
 
