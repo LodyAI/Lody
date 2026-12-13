@@ -1977,7 +1977,7 @@ mod tests {
 
     #[test]
     fn cloud_api_bootstrap_complete_and_claim_dto_strict_contracts() {
-        let raw_ts_json = include_str!("../../../tests/fixtures/remote-pairing-v2-ts-vector.json");
+        let raw_ts_json = include_str!("../../tests/fixtures/remote-pairing-v2-ts-vector.json");
         let ts_vector: Value = serde_json::from_str(raw_ts_json).expect("ts vector");
         let cmd = RemoteMachineCommandV2::decode_payload(
             ts_vector["encodedCommandWithSecret"]
