@@ -447,7 +447,7 @@ export async function startDaemon(options: StartDaemonOptions = {}): Promise<Dae
   });
 
   let exitResult: { exitCode: number | null; signal: string | null } | null = null;
-  let spawnError: Error | null = null;
+  let spawnErrorMessage: string | null = null;
   const exitedPromise = new Promise<{ exitCode: number | null; signal: string | null }>((resolve) => {
     let settled = false;
     const settle = (res: { exitCode: number | null; signal: string | null }) => {
@@ -458,7 +458,7 @@ export async function startDaemon(options: StartDaemonOptions = {}): Promise<Dae
     };
     child.once('exit', (code, signal) => settle({ exitCode: code, signal }));
     child.once('error', (spawnErr) => {
-      spawnError = spawnErr instanceof Error ? spawnErr : new Error(String(spawnErr));
+      spawnErrorMessage = spawnErr instanceof Error ? spawnErr.message : String(spawnErr);
       settle({ exitCode: null, signal: null });
     });
   });
@@ -518,7 +518,7 @@ export async function startDaemon(options: StartDaemonOptions = {}): Promise<Dae
       () => {
         if (hasExited()) {
           throw new WaitAbortError(
-            `Daemon (${target}) exited prematurely (${JSON.stringify(exitResult)}${spawnError ? ` spawnError=${spawnError.message}` : ''}).\nSTDOUT:\n${out.slice(-2000)}\nSTDERR:\n${err.slice(-2000)}`
+            `Daemon (${target}) exited prematurely (${JSON.stringify(exitResult)}${spawnErrorMessage ? ` spawnError=${spawnErrorMessage}` : ''}).\nSTDOUT:\n${out.slice(-2000)}\nSTDERR:\n${err.slice(-2000)}`
           );
         }
         if (!fs.existsSync(runJsonPath)) return null;
@@ -797,7 +797,7 @@ export async function startDaemon(options: StartDaemonOptions = {}): Promise<Dae
       `pid=${child.pid ?? 'none'}`,
       `wasRunningOnFailure=${wasRunning}`,
       `exit=${JSON.stringify(finalExit)}`,
-      ...(spawnError ? [`spawnError=${spawnError.message}`] : []),
+      ...(spawnErrorMessage ? [`spawnError=${spawnErrorMessage}`] : []),
     ].join(' ');
     const logTail = hasLogs ? '' : `\nSTDOUT:\n${out.slice(-3000)}\nSTDERR:\n${err.slice(-3000)}`;
     throw new Error(`${baseMsg}\n[startDaemon failure: ${evidence}]${logTail}`, {

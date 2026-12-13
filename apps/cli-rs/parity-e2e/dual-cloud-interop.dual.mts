@@ -518,6 +518,7 @@ async function createMcpClient(
 }
 
 function readOperationError(payload: any): { code?: string; message?: string; retryable?: boolean } | null {
+  if (payload?.completion?.error) return payload.completion.error;
   const item =
     payload?.items?.[0] ??
     payload?.completion?.value?.items?.[0] ??
@@ -553,9 +554,20 @@ async function resolveOperationTarget(
         : typeof payload?.operationId === 'string'
           ? payload.operationId
           : null;
+    const sessionId = typeof target?.sessionId === 'string' ? target.sessionId : null;
+    const userTurnId = typeof target?.userTurnId === 'string' ? target.userTurnId : null;
+    const state = typeof payload?.state === 'string' ? payload.state : null;
+    if (
+      (!sessionId || !userTurnId) &&
+      (state === 'finished' || state === 'failed' || state === 'cancelled')
+    ) {
+      throw new WaitAbortError(
+        `${label} operation ended (${state}) without target ids: ${JSON.stringify(payload)}`
+      );
+    }
     return {
-      sessionId: typeof target?.sessionId === 'string' ? target.sessionId : null,
-      userTurnId: typeof target?.userTurnId === 'string' ? target.userTurnId : null,
+      sessionId,
+      userTurnId,
       operationId,
     };
   };
@@ -757,6 +769,8 @@ async function runDirection(callerTarget: ParityTarget, executorTarget: ParityTa
     const beforeTurn1ReqIdx = cloud.fake.requests.length;
     const marker1 = `[dual-req:turn1:${callerTarget}-to-${executorTarget}:${crypto.randomUUID().slice(0, 8)}]`;
     const prompt1 = `Hello from ${callerTarget} to ${executorTarget} ${marker1}`;
+    const marker2 = `[dual-req:turn2:${callerTarget}-to-${executorTarget}:${crypto.randomUUID().slice(0, 8)}]`;
+    const prompt2 = `Second turn after ${executorTarget} restart ${marker2}`;
 
     // Step 2: Caller daemon initiates the remote session through its real MCP path.
     const createPayload = await mcp.callTool('lody_session_create', {
@@ -816,6 +830,11 @@ async function runDirection(callerTarget: ParityTarget, executorTarget: ParityTa
       0,
       `unexpected non-session/non-title session/prompt on executor turn 1: ${JSON.stringify(unexpectedTurn1)}`
     );
+    const titlePromptsTurn1 = promptsAfterTurn1.filter(isTitleGenerationPrompt);
+    assert.ok(
+      titlePromptsTurn1.length <= 1,
+      `expected at most 1 title-generation prompt on executor turn 1, got ${titlePromptsTurn1.length}: ${JSON.stringify(titlePromptsTurn1)}`
+    );
     const dispatchesTurn1 = promptsAfterTurn1.filter((entry) => isUserDispatchForSession(entry, sid));
     assert.equal(
       dispatchesTurn1.length,
@@ -847,6 +866,16 @@ async function runDirection(callerTarget: ParityTarget, executorTarget: ParityTa
       callerPromptsAfterTurn1.filter((entry) => isUserDispatchForSession(entry, seedSid)).length,
       1,
       `caller ${callerTarget} received extra non-seed user dispatch on turn 1`
+    );
+    const callerTitlePromptsTurn1 = callerPromptsAfterTurn1.filter(isTitleGenerationPrompt);
+    assert.ok(
+      callerTitlePromptsTurn1.length <= 1,
+      `caller ${callerTarget} generated too many titles on turn 1 (${callerTitlePromptsTurn1.length})`
+    );
+    assert.equal(
+      callerTitlePromptsTurn1.filter((entry) => entry.text.includes(marker1) || entry.text.includes(marker2)).length,
+      0,
+      `caller ${callerTarget} generated a title for delegated session ${sid} on turn 1`
     );
     assert.equal(
       callerPromptsAfterTurn1.filter((entry) => extractCurrentRequestText(entry).includes(marker1)).length,
@@ -882,8 +911,6 @@ async function runDirection(callerTarget: ParityTarget, executorTarget: ParityTa
     );
 
     const beforeTurn2ReqIdx = cloud.fake.requests.length;
-    const marker2 = `[dual-req:turn2:${callerTarget}-to-${executorTarget}:${crypto.randomUUID().slice(0, 8)}]`;
-    const prompt2 = `Second turn after ${executorTarget} restart ${marker2}`;
     const chatPayload = await mcp.callTool('lody_session_chat', {
       sessionId: sid,
       operationId: crypto.randomUUID(),
@@ -944,6 +971,11 @@ async function runDirection(callerTarget: ParityTarget, executorTarget: ParityTa
       unexpectedAll.length,
       0,
       `unexpected non-session/non-title session/prompt on executor: ${JSON.stringify(unexpectedAll)}`
+    );
+    const allTitlePrompts = allExecutorPrompts.filter(isTitleGenerationPrompt);
+    assert.ok(
+      allTitlePrompts.length <= 1,
+      `expected at most 1 title-generation prompt on executor across both turns, got ${allTitlePrompts.length}: ${JSON.stringify(allTitlePrompts)}`
     );
     const allDispatches = allExecutorPrompts.filter((entry) => isUserDispatchForSession(entry, sid));
     assert.equal(
@@ -1011,6 +1043,16 @@ async function runDirection(callerTarget: ParityTarget, executorTarget: ParityTa
       1,
       `caller ${callerTarget} must have exactly 1 seed user dispatch`
     );
+    const callerTitlePrompts = callerPrompts.filter(isTitleGenerationPrompt);
+    assert.ok(
+      callerTitlePrompts.length <= 1,
+      `caller ${callerTarget} generated unexpected extra titles (${callerTitlePrompts.length}): ${JSON.stringify(callerTitlePrompts)}`
+    );
+    assert.equal(
+      callerTitlePrompts.filter((entry) => entry.text.includes(marker1) || entry.text.includes(marker2)).length,
+      0,
+      `caller ${callerTarget} generated a title for delegated session ${sid}`
+    );
     assert.equal(
       callerPrompts.filter((entry) => {
         const cur = extractCurrentRequestText(entry);
@@ -1019,7 +1061,8 @@ async function runDirection(callerTarget: ParityTarget, executorTarget: ParityTa
       0,
       `caller ${callerTarget} received delegated turn markers`
     );
-    const callerSessionLaunches = readLaunchLog(caller.launchMarker).filter((e) => !e.isTitleAgent);
+    const callerLaunches = readLaunchLog(caller.launchMarker);
+    const callerSessionLaunches = callerLaunches.filter((e) => !e.isTitleAgent);
     assert.equal(
       callerSessionLaunches.length,
       1,
@@ -1029,6 +1072,11 @@ async function runDirection(callerTarget: ParityTarget, executorTarget: ParityTa
       callerSessionLaunches.filter((e) => e.lodySessionId === sid).length,
       0,
       `caller ${callerTarget} launched an Agent for delegated session ${sid}`
+    );
+    const callerTitleLaunches = callerLaunches.filter((e) => e.isTitleAgent);
+    assert.ok(
+      callerTitleLaunches.length <= 1,
+      `caller ${callerTarget} launched title Agent more than seed allowance: ${JSON.stringify(callerTitleLaunches)}`
     );
   } catch (err) {
     for (const node of nodes) {
@@ -1561,4 +1609,53 @@ test('dual.7 regression: registerMockAcpV2 supports explicit machine/agent-confi
   ]);
   assert.equal(defaultRust.rpcCalls.length, 0);
   assert.equal(defaultRust.dpUpdates.length, 1);
+});
+
+test('dual.8 regression: resolveOperationTarget fails immediately on terminal operation without target', async () => {
+  let getCalls = 0;
+  const stubMcp = {
+    callTool: async (name: string) => {
+      assert.equal(name, 'lody_operation');
+      getCalls += 1;
+      return {
+        id: 'op-term-1',
+        state: 'finished',
+        completion: { type: 'result', value: { items: [] } },
+      };
+    },
+  };
+
+  await assert.rejects(
+    () =>
+      resolveOperationTarget(
+        stubMcp,
+        { id: 'op-term-1', state: 'active', items: [{ status: 'active' }] },
+        'lody_session_create (rust -> node)'
+      ),
+    (err: Error) => {
+      assert.ok(err instanceof WaitAbortError, 'must abort waitUntil immediately instead of polling to timeout');
+      assert.match(err.message, /ended \(finished\) without target ids/);
+      return true;
+    }
+  );
+  assert.equal(getCalls, 1);
+
+  await assert.rejects(
+    () =>
+      resolveOperationTarget(
+        stubMcp,
+        {
+          id: 'op-term-2',
+          state: 'finished',
+          completion: { error: { code: 'UNSUPPORTED', message: 'remote machine not supported' } },
+        },
+        'lody_session_create (rust -> node)'
+      ),
+    (err: Error) => {
+      assert.ok(err instanceof WaitAbortError);
+      assert.match(err.message, /UNSUPPORTED/);
+      return true;
+    }
+  );
+  assert.equal(getCalls, 1);
 });
