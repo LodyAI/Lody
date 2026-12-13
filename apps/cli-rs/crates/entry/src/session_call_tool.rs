@@ -253,6 +253,7 @@ pub async fn execute_session_call_tool(
         workspace_id: resolved.workspace_id.clone(),
         machine_id: resolved.machine_id.0.clone(),
         workdir: effective_workdir.to_string_lossy().into_owned(),
+        source_turn_id: resolved.turn_id.clone(),
     };
     let agent_principal = VerifiedPrincipal::AgentSession {
         workspace_id: resolved.workspace_id,

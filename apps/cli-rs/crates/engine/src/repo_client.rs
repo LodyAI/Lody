@@ -3,7 +3,7 @@ use crate::session_loro::{
     list_session_meta_fields, read_session_meta_fields, write_session_meta_entry,
 };
 use lody_ports::{
-    EnginePort, EpochKeyMaterial, LocalProjectId, MachineId, MachineSignTurnRequest,
+    DataPlaneRoom, EnginePort, EpochKeyMaterial, LocalProjectId, MachineId, MachineSignTurnRequest,
     MachineSignedTurnIntent, PortError, PortErrorKind, PortResult, QueuedDraftItem,
     SessionDocAutomationTurnProbe, SessionId, SessionMetaSnapshot, SessionPullRequestLink,
     SessionRunStatus, TurnId, UserId, WorkspaceId, WorkspaceRemoteSyncConfig,
@@ -348,6 +348,12 @@ impl RepoEngineClient {
             root_containers: session_root_containers(),
             doc_schema: None,
         })?);
+        self.hub.notify_push_sink(
+            &workspace_id.0,
+            DataPlaneRoom::Doc {
+                doc_id: format!("session-{}", session_id.0),
+            },
+        );
         Ok(())
     }
 
@@ -476,6 +482,7 @@ impl EnginePort for RepoEngineClient {
 
     fn upsert_session_meta(&self, meta: &SessionMetaSnapshot) -> PortResult<()> {
         let mut fields = BTreeMap::new();
+        fields.insert("id".to_string(), Value::String(meta.session_id.0.clone()));
         fields.insert(
             "machineId".to_string(),
             Value::String(meta.owner_machine_id.0.clone()),
@@ -580,7 +587,10 @@ impl EnginePort for RepoEngineClient {
             &meta.session_id.0,
             !meta.deleted,
             &fields,
-        )
+        )?;
+        self.hub
+            .notify_push_sink(&meta.workspace_id.0, DataPlaneRoom::Meta);
+        Ok(())
     }
 
     fn promote_next_queued_draft(
@@ -616,6 +626,12 @@ impl EnginePort for RepoEngineClient {
             root_containers: session_root_containers(),
             doc_schema: None,
         })?);
+        self.hub.notify_push_sink(
+            &workspace_id.0,
+            DataPlaneRoom::Doc {
+                doc_id: format!("session-{}", session_id.0),
+            },
+        );
         if let Some(mut meta) = self.read_session_meta(workspace_id, session_id)? {
             meta.queue_paused = paused;
             self.upsert_session_meta(&meta)?;
@@ -702,12 +718,12 @@ impl EnginePort for RepoEngineClient {
             remote_id: config.remote_id.clone(),
             base_url: config.sync_url.clone(),
             encrypted: config.encrypted,
-            bucket: None,
+            bucket: Some(crate::lody_routes::LODY_STREAMS_BUCKET_ID.to_string()),
             space: None,
             snapshot_zstd: true,
             paused: false,
             auth_token: Some(config.auth_token.clone()),
-            routes: Vec::new(),
+            routes: crate::lody_routes::lody_workspace_routes(&workspace_id.0),
             shard_urls: None,
             aad_domain: config.aad_domain.clone(),
         };

@@ -620,7 +620,7 @@ pub(crate) fn is_schedule_room(workspace_id: &WorkspaceId, room: &DataPlaneRoom)
             flock_doc_id == &format!("{}:sr", workspace_id.0)
         }
         DataPlaneRoom::Doc { doc_id } => doc_id.starts_with("schedule-"),
-        DataPlaneRoom::Meta => false,
+        DataPlaneRoom::Meta | DataPlaneRoom::RoostStream { .. } => false,
     }
 }
 

@@ -2,7 +2,8 @@ use crate::machine_monitor_plane::{MachineMonitorBroadcastFn, MachineMonitorPlan
 use lody_app::{
     ClockPort, DataPlaneDelta, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort,
     IdGeneratorPort, LocalMachineRegistration, MachineMonitorSampler, PortError, PortErrorKind,
-    PortResult, RemoteCatalogBootstrap, SequentialIdGenerator, VirtualClock, WorkspaceId,
+    PortResult, RemoteCatalogBootstrap, RoomObserverGeneration, SequentialIdGenerator,
+    VirtualClock, WorkspaceId,
 };
 use lody_telemetry::{ParityTraceEvent, ResultObserveExt as _, data_plane_span, emit_parity_event};
 use parking_lot::Mutex;
@@ -74,6 +75,7 @@ struct ChunkAssembly {
 }
 
 type RoomChangedCallback = Arc<dyn Fn(&WorkspaceId, &DataPlaneRoom) + Send + Sync>;
+type RoomObserverCallback = Arc<dyn Fn(&str, &DataPlaneRoom, bool) + Send + Sync>;
 type RoomPushLockMap = BTreeMap<(String, DataPlaneRoom), Arc<tokio::sync::Mutex<()>>>;
 
 struct DataPlaneHub {
@@ -85,6 +87,7 @@ struct DataPlaneHub {
     presence_receivers: Mutex<BTreeMap<(u64, String), mpsc::UnboundedSender<String>>>,
     active_session_presence: Mutex<BTreeMap<(String, String), Value>>,
     on_room_changed: Mutex<Option<RoomChangedCallback>>,
+    on_observer_changed: Mutex<Option<RoomObserverCallback>>,
     rooms: Mutex<BTreeMap<(String, DataPlaneRoom), Vec<PeerSubscription>>>,
     room_push_locks: Mutex<RoomPushLockMap>,
     connections: Mutex<BTreeMap<u64, mpsc::UnboundedSender<String>>>,
@@ -122,6 +125,7 @@ impl DataPlaneHub {
             presence_receivers: Mutex::new(BTreeMap::new()),
             active_session_presence: Mutex::new(BTreeMap::new()),
             on_room_changed: Mutex::new(None),
+            on_observer_changed: Mutex::new(None),
             rooms: Mutex::new(BTreeMap::new()),
             room_push_locks: Mutex::new(BTreeMap::new()),
             connections: Mutex::new(BTreeMap::new()),
@@ -163,6 +167,16 @@ impl DataPlaneHub {
         let cb = self.on_room_changed.lock().clone();
         if let Some(f) = cb {
             f(&WorkspaceId(workspace_id.to_string()), room);
+        }
+    }
+
+    fn fire_observer_changed(&self, workspace_id: &str, room: &DataPlaneRoom, observed: bool) {
+        if !matches!(room, DataPlaneRoom::Doc { doc_id } if doc_id.starts_with("session-")) {
+            return;
+        }
+        let cb = self.on_observer_changed.lock().clone();
+        if let Some(f) = cb {
+            f(workspace_id, room, observed);
         }
     }
 
@@ -381,11 +395,22 @@ impl DataPlaneHub {
         self.presence_receivers
             .lock()
             .retain(|(id, _), _| *id != conn_id);
-        let mut rooms = self.rooms.lock();
-        rooms.retain(|_, subs| {
-            subs.retain(|s| s.conn_id != conn_id);
-            !subs.is_empty()
-        });
+        let emptied = {
+            let mut rooms = self.rooms.lock();
+            let mut emptied = Vec::new();
+            rooms.retain(|(ws, room), subs| {
+                let had_subs = !subs.is_empty();
+                subs.retain(|s| s.conn_id != conn_id);
+                if had_subs && subs.is_empty() {
+                    emptied.push((ws.clone(), room.clone()));
+                }
+                !subs.is_empty()
+            });
+            emptied
+        };
+        for (ws, room) in emptied {
+            self.fire_observer_changed(&ws, &room, false);
+        }
     }
 
     fn subscribe(
@@ -396,11 +421,12 @@ impl DataPlaneHub {
         room: &DataPlaneRoom,
         last_sent_version: Option<String>,
         tx: mpsc::UnboundedSender<String>,
-    ) {
+    ) -> bool {
         let mut rooms = self.rooms.lock();
         let list = rooms
             .entry((workspace_id.to_string(), room.clone()))
             .or_default();
+        let became_observed = list.is_empty();
         if let Some(existing) = list
             .iter_mut()
             .find(|s| s.conn_id == conn_id && s.peer_id == peer_id)
@@ -415,6 +441,7 @@ impl DataPlaneHub {
                 tx,
             });
         }
+        became_observed
     }
 
     fn update_peer_version(
@@ -436,23 +463,43 @@ impl DataPlaneHub {
     }
 
     fn leave(&self, conn_id: u64, workspace_id: &str, peer_id: &str, room: &DataPlaneRoom) {
-        let mut rooms = self.rooms.lock();
-        if let Some(list) = rooms.get_mut(&(workspace_id.to_string(), room.clone())) {
-            list.retain(|s| !(s.conn_id == conn_id && s.peer_id == peer_id));
-            if list.is_empty() {
-                rooms.remove(&(workspace_id.to_string(), room.clone()));
+        let emptied = {
+            let mut rooms = self.rooms.lock();
+            let mut emptied = false;
+            if let Some(list) = rooms.get_mut(&(workspace_id.to_string(), room.clone())) {
+                let had_subs = !list.is_empty();
+                list.retain(|s| !(s.conn_id == conn_id && s.peer_id == peer_id));
+                if list.is_empty() {
+                    rooms.remove(&(workspace_id.to_string(), room.clone()));
+                    emptied = had_subs;
+                }
             }
+            emptied
+        };
+        if emptied {
+            self.fire_observer_changed(workspace_id, room, false);
         }
     }
 
     fn detach(&self, conn_id: u64, workspace_id: &str, peer_id: &str) {
-        let mut rooms = self.rooms.lock();
-        rooms.retain(|(ws, _), list| {
-            if ws == workspace_id {
-                list.retain(|s| !(s.conn_id == conn_id && s.peer_id == peer_id));
-            }
-            !list.is_empty()
-        });
+        let emptied = {
+            let mut rooms = self.rooms.lock();
+            let mut emptied = Vec::new();
+            rooms.retain(|(ws, room), list| {
+                let had_subs = !list.is_empty();
+                if ws == workspace_id {
+                    list.retain(|s| !(s.conn_id == conn_id && s.peer_id == peer_id));
+                }
+                if had_subs && list.is_empty() {
+                    emptied.push((ws.clone(), room.clone()));
+                }
+                !list.is_empty()
+            });
+            emptied
+        };
+        for (ws, room) in emptied {
+            self.fire_observer_changed(&ws, &room, false);
+        }
     }
 
     fn other_subscribers(
@@ -511,6 +558,10 @@ pub struct DataPlaneBroadcaster {
 impl DataPlaneBroadcaster {
     pub fn set_room_changed_callback(&self, cb: RoomChangedCallback) {
         *self.hub.on_room_changed.lock() = Some(cb);
+    }
+
+    pub fn set_room_observer_callback(&self, cb: RoomObserverCallback) {
+        *self.hub.on_observer_changed.lock() = Some(cb);
     }
 
     pub async fn notify_room_updated(&self, workspace_id: &str, room: DataPlaneRoom) {
@@ -605,6 +656,33 @@ impl DataPlanePushSink for CompositePushSink {
             .push_session_presence(workspace_id, session_id, status.clone());
         self.remote
             .push_session_presence(workspace_id, session_id, status);
+    }
+
+    fn retain_room_observer(&self, workspace_id: &str, room: DataPlaneRoom) {
+        self.remote.retain_room_observer(workspace_id, room);
+    }
+
+    fn release_room_observer(&self, workspace_id: &str, room: DataPlaneRoom) {
+        self.remote.release_room_observer(workspace_id, room);
+    }
+
+    fn room_observer_generation(
+        &self,
+        workspace_id: &str,
+        room: &DataPlaneRoom,
+    ) -> RoomObserverGeneration {
+        self.remote.room_observer_generation(workspace_id, room)
+    }
+
+    fn sync_room_for_read_blocking(
+        &self,
+        workspace_id: &str,
+        room: DataPlaneRoom,
+        timeout_ms: u64,
+        retain_ms: u64,
+    ) -> PortResult<()> {
+        self.remote
+            .sync_room_for_read_blocking(workspace_id, room, timeout_ms, retain_ms)
     }
 }
 
@@ -994,10 +1072,18 @@ fn encode_delta_payloads(
             else {
                 return Err(LOCAL_LORO_DATA_PLANE_PAYLOAD_TOO_LARGE);
             };
-            Ok(chunks
-                .into_iter()
-                .map(|b| json!({ "kind": "flock-json", "bundle": b }))
-                .collect())
+            let mut out = Vec::with_capacity(chunks.len());
+            for b in chunks {
+                let encoded = serde_json::to_value(DataPlaneDelta::FlockJson { bundle: b })
+                    .map_err(|_| LOCAL_LORO_DATA_PLANE_PAYLOAD_TOO_LARGE)?;
+                out.push(encoded);
+            }
+            Ok(out)
+        }
+        DataPlaneDelta::FlockBinary { data_base64 } => {
+            let encoded = serde_json::to_value(DataPlaneDelta::FlockBinary { data_base64 })
+                .map_err(|_| LOCAL_LORO_DATA_PLANE_PAYLOAD_TOO_LARGE)?;
+            Ok(vec![encoded])
         }
     }
 }
@@ -1151,7 +1237,7 @@ async fn handle_client_line(
             match export_res {
                 Ok(Ok(sync_res)) => {
                     let room_val = serde_json::to_value(&room).unwrap_or(Value::Null);
-                    hub.subscribe(
+                    let became_observed = hub.subscribe(
                         conn_id,
                         workspace_id,
                         peer_id,
@@ -1244,6 +1330,9 @@ async fn handle_client_line(
                         }),
                     );
                     drop(join_guard);
+                    if became_observed {
+                        hub.fire_observer_changed(workspace_id, &room, true);
+                    }
                     if matches!(room, DataPlaneRoom::Meta) {
                         hub.fire_room_changed(workspace_id, &room);
                     }
@@ -1360,6 +1449,14 @@ async fn handle_client_line(
                         return;
                     };
                     DataPlaneDelta::FlockJson { bundle }
+                }
+                "flock-binary" => {
+                    let Some(b64) = payload_val.get("dataBase64").and_then(Value::as_str) else {
+                        return;
+                    };
+                    DataPlaneDelta::FlockBinary {
+                        data_base64: b64.to_string(),
+                    }
                 }
                 _ => return,
             };

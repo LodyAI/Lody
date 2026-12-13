@@ -7,8 +7,9 @@ use crate::profile::{BackendCapabilities, ServerProfile};
 use async_trait::async_trait;
 use lody_ports::{
     BlobUploadRequest, EntitlementStatus, IceServerConfig, IrohRelaySet, MachineAccessCheck,
-    MachineAccessDecision, MachineId, NegotiatedUploadPlan, PortResult, PullRequestAssociation,
-    ScmProviderKind, ScmRepoCredential, SessionId, StreamsSyncToken, UserId, WorkspaceId,
+    MachineAccessDecision, MachineId, NegotiatedUploadPlan, PortError, PortResult,
+    PullRequestAssociation, ScmProviderKind, ScmRepoCredential, SessionId, StreamsSyncToken,
+    UserId, WorkspaceId,
 };
 use serde::{Deserialize, Serialize};
 
@@ -48,6 +49,14 @@ pub trait AuthAndAccessPort: Send + Sync {
         &self,
         check: &MachineAccessCheck,
     ) -> PortResult<MachineAccessDecision>;
+
+    /// Verifies delegated machine access for both the CLI token user and `check.requester_user_id`.
+    async fn verify_delegated_machine_access(
+        &self,
+        _check: &MachineAccessCheck,
+    ) -> PortResult<MachineAccessDecision> {
+        Err(PortError::capability_unavailable("delegatedMachineAccess"))
+    }
 
     /// Registers a machine under `workspace_id`.
     async fn register_machine(

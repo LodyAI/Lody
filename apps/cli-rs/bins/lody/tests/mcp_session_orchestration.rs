@@ -738,6 +738,7 @@ impl Harness {
             session_id: SessionId(caller_sid.to_string()),
             machine_id: self.mid.0.clone(),
             workdir: self.default_cwd.display().to_string(),
+            source_turn_id: None,
         };
         let resp = self
             .dispatcher
@@ -2188,6 +2189,18 @@ async fn concurrent_steer_single_delivery_crash_retry_guards_and_startup_reconci
             },
         )
         .expect("append reconciled assistant text");
+    h.hub
+        .mutate_loro_session_doc(
+            &h.ws,
+            "sess_reconcile_target",
+            false,
+            &LoroSessionDocMutation::FinishAssistantTurn {
+                assistant_id: "assistant-turn_reconcile_1".to_string(),
+                ended_at: 1_760_000_002_000,
+                error_text: None,
+            },
+        )
+        .expect("finish reconciled assistant turn");
 
     let op_id_reconcile = "op_reconcile_restart";
     drop(
@@ -2242,6 +2255,7 @@ async fn concurrent_steer_single_delivery_crash_retry_guards_and_startup_reconci
                 session_id: SessionId("sess_caller".to_string()),
                 machine_id: h.mid.0.clone(),
                 workdir: h.default_cwd.display().to_string(),
+                source_turn_id: None,
             },
             json!({
                 "jsonrpc": "2.0",

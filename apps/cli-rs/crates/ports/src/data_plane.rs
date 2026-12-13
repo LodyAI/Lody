@@ -812,6 +812,25 @@ pub enum DataPlaneRoom {
         #[serde(rename = "flockDocId")]
         flock_doc_id: String,
     },
+    RoostStream {
+        #[serde(rename = "sessionId")]
+        session_id: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoostExportFramesBatch {
+    pub frames: Vec<Vec<u8>>,
+    pub next_cursor: u64,
+    pub has_more: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoostImportFramesOutcome {
+    pub changed: bool,
+    pub remote_changes_applied: bool,
+    pub has_pending_dependencies: bool,
+    pub latest_cursor: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -823,6 +842,10 @@ pub enum DataPlaneDelta {
     },
     FlockJson {
         bundle: Value,
+    },
+    FlockBinary {
+        #[serde(rename = "dataBase64")]
+        data_base64: String,
     },
 }
 
@@ -984,6 +1007,11 @@ pub enum LoroSessionDocMutation {
         status: String,
         mark_read: bool,
     },
+    /// Conditionally promotes an unstarted `pending_apply` user turn to `pending`
+    /// (`onlyPendingApply`), returning `Some("promoted")` on match or `None` if settled/vetoed.
+    PromotePendingApplyUserTurn {
+        turn_id: String,
+    },
     EnsureAssistantTurn {
         assistant_id: String,
         user_turn_id: String,
@@ -1072,6 +1100,112 @@ pub enum LoroSessionDocMutation {
     },
 }
 
+/// Conditional late-repair request evaluated at the storage write point against current
+/// Meta ownership/fences and the target row's uncommitted/awaiting state.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoroUserTurnStatusRepair {
+    pub turn_id: String,
+    pub target_status: String,
+    pub mark_read: bool,
+    pub expected_machine_id: String,
+    pub fallback_is_roost: bool,
+    pub expected_row_status: Option<String>,
+    pub exact_row_status: bool,
+    pub expected_turn_stamp: Option<Value>,
+    pub check_turn_stamp: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LoroUserTurnRepairOutcome {
+    pub applied: bool,
+    pub is_roost: bool,
+}
+
+pub fn is_meta_map_excluding_turn(
+    fields: &serde_json::Map<String, Value>,
+    workspace_id: &str,
+    turn_id: &str,
+) -> bool {
+    let fence = fields.get("importFence");
+    let fence_matches = !workspace_id.is_empty()
+        && fence
+            .and_then(|value| value.get("workspaceId"))
+            .and_then(Value::as_str)
+            == Some(workspace_id);
+    if fence_matches
+        && fence
+            .and_then(|value| value.get("turnIds"))
+            .and_then(Value::as_array)
+            .is_some_and(|arr| arr.iter().any(|id| id.as_str() == Some(turn_id)))
+    {
+        return true;
+    }
+    if fields
+        .get("lastMissingHistoryUserMsgId")
+        .and_then(Value::as_str)
+        == Some(turn_id)
+        || fields
+            .get("missingHistoryUserMsgIds")
+            .and_then(Value::as_object)
+            .and_then(|map| map.get(turn_id))
+            .and_then(Value::as_bool)
+            == Some(true)
+    {
+        return true;
+    }
+    let external = fields.get("externalHistory");
+    let provider = external.and_then(|value| value.get("provider"));
+    let replay_prefix = external
+        .and_then(|value| value.get("sourceAcpSessionId"))
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .and_then(|id| {
+            let cli = provider?.get("cliType")?.as_str()?;
+            let agent = provider?.get("agentType")?.as_str()?;
+            Some(format!("{cli}:{agent}:{id}:turn:"))
+        });
+    replay_prefix.is_some_and(|prefix| turn_id.starts_with(&prefix))
+}
+
+pub fn is_user_turn_repair_candidate_entry(
+    entry: &Value,
+    expected: &LoroUserTurnStatusRepair,
+) -> bool {
+    if entry.get("role").and_then(Value::as_str) != Some("user")
+        || entry
+            .pointer("/inputConfig/_lodyDeliveryKind")
+            .and_then(Value::as_str)
+            == Some("steer")
+    {
+        return false;
+    }
+    if expected.check_turn_stamp && entry.get("timestamp") != expected.expected_turn_stamp.as_ref()
+    {
+        return false;
+    }
+    let row_status = entry.get("status").and_then(Value::as_str);
+    let still_awaiting = match row_status {
+        Some("pending" | "seen" | "processing") => true,
+        Some("prepared" | "pending_apply") if !expected.exact_row_status => true,
+        None => {
+            entry.get("read").and_then(Value::as_bool) == Some(false) || !expected.exact_row_status
+        }
+        _ => false,
+    };
+    if !still_awaiting {
+        return false;
+    }
+    if expected.exact_row_status {
+        row_status == expected.expected_row_status.as_deref()
+    } else {
+        match expected.expected_row_status.as_deref() {
+            Some("pending") => matches!(row_status, Some("pending") | None),
+            Some(exp) => row_status == Some(exp),
+            None => row_status.is_none(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MachineFlockSessionCommand {
     Archive { session_id: String },
@@ -1111,9 +1245,48 @@ pub enum RemoteRoomConnectionSyncStatus {
     Synced { generation: u64 },
 }
 
+/// Observer generation status for a room on a [`DataPlanePushSink`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoomObserverGeneration {
+    /// Sink does not track link/watcher generations.
+    Unsupported,
+    /// Generation-aware sink currently has no active uncancelled observer on a live link.
+    Inactive,
+    /// Generation-aware sink has an active observer bound to this monotonic link generation.
+    Active(u64),
+}
+
 pub trait DataPlanePushSink: Send + Sync {
     fn notify_room_updated(&self, workspace_id: &str, room: DataPlaneRoom);
     fn push_session_presence(&self, workspace_id: &str, session_id: &str, status: Option<Value>);
+
+    /// Retain an observer subscription on an actively joined/watched room.
+    fn retain_room_observer(&self, _workspace_id: &str, _room: DataPlaneRoom) {}
+
+    /// Release a previously retained local observer subscription on a room.
+    fn release_room_observer(&self, _workspace_id: &str, _room: DataPlaneRoom) {}
+
+    /// Returns the live link generation owning an active observer on `room`, if tracked.
+    fn room_observer_generation(
+        &self,
+        _workspace_id: &str,
+        _room: &DataPlaneRoom,
+    ) -> RoomObserverGeneration {
+        RoomObserverGeneration::Unsupported
+    }
+
+    /// Request an on-demand catch-up pull for an observed room and wait up to
+    /// `timeout_ms` for remote state to reach the local replica while retaining
+    /// the room transiently for at most `retain_ms`.
+    fn sync_room_for_read_blocking(
+        &self,
+        _workspace_id: &str,
+        _room: DataPlaneRoom,
+        _timeout_ms: u64,
+        _retain_ms: u64,
+    ) -> PortResult<()> {
+        Ok(())
+    }
 }
 
 /// A writer owned by one active turn. Dropping it releases any private replica.
@@ -1121,6 +1294,10 @@ pub type LoroSessionWriter =
     dyn Fn(&LoroSessionDocMutation) -> PortResult<Option<String>> + Send + Sync;
 
 pub trait DataPlaneSyncPort: Send + Sync {
+    /// Register the daemon's push sink so direct engine writes outside `runtime`
+    /// still wake local and remote data-plane listeners.
+    fn set_push_sink(&self, _sink: Arc<dyn DataPlanePushSink>) {}
+
     /// Optionally reuse a replica across appends within a single plaintext Loro turn.
     /// Writes must be durable on return, even if the writer is never called again.
     fn session_doc_writer(
@@ -1567,6 +1744,60 @@ pub trait DataPlaneSyncPort: Send + Sync {
         Ok(())
     }
 
+    fn roost_is_plaintext_sync_allowed(&self, _workspace_id: &WorkspaceId) -> PortResult<bool> {
+        Ok(false)
+    }
+
+    fn roost_read_sync_index(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _session_id: &str,
+        _index_name: &str,
+        _key: &[u8],
+    ) -> PortResult<Option<Vec<u8>>> {
+        Ok(None)
+    }
+
+    fn roost_cas_sync_index(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _session_id: &str,
+        _index_name: &str,
+        _key: &[u8],
+        _expected: Option<&[u8]>,
+        _new_value: &[u8],
+    ) -> PortResult<bool> {
+        Ok(false)
+    }
+
+    fn roost_export_local_frames(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _session_id: &str,
+        after_cursor: u64,
+        _max_bytes: usize,
+    ) -> PortResult<RoostExportFramesBatch> {
+        Ok(RoostExportFramesBatch {
+            frames: Vec::new(),
+            next_cursor: after_cursor,
+            has_more: false,
+        })
+    }
+
+    fn roost_import_remote_frames(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _session_id: &str,
+        _frames: &[Vec<u8>],
+    ) -> PortResult<RoostImportFramesOutcome> {
+        Ok(RoostImportFramesOutcome {
+            changed: false,
+            remote_changes_applied: false,
+            has_pending_dependencies: false,
+            latest_cursor: 0,
+        })
+    }
+
     /// Returns the workspace security mode visible to the data plane.
     fn workspace_bundle_security_mode(
         &self,
@@ -1666,6 +1897,68 @@ pub trait DataPlaneSyncPort: Send + Sync {
     ) -> PortResult<bool> {
         Ok(false)
     }
+
+    /// Conditionally applies a terminal status repair to a late user turn when current Meta
+    /// ownership/fences and the stored row still match `request` at write time.
+    fn repair_user_turn_status_if_matches(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        request: &LoroUserTurnStatusRepair,
+    ) -> PortResult<LoroUserTurnRepairOutcome> {
+        let Some(meta) = self.read_session_meta_entry(workspace_id, session_id)? else {
+            return Ok(LoroUserTurnRepairOutcome::default());
+        };
+        if meta.machine_id != request.expected_machine_id
+            || meta.is_archived
+            || meta.is_deleted
+            || meta.processing_user_msg_id.as_deref() == Some(request.turn_id.as_str())
+        {
+            return Ok(LoroUserTurnRepairOutcome::default());
+        }
+        if let Some(fields) = self.read_session_meta_fields_map(workspace_id, session_id)?
+            && is_meta_map_excluding_turn(&fields, &workspace_id.0, &request.turn_id)
+        {
+            return Ok(LoroUserTurnRepairOutcome::default());
+        }
+        let is_roost = meta
+            .history_backend
+            .as_deref()
+            .map_or(request.fallback_is_roost, |backend| backend == "roost");
+        let entries = if is_roost {
+            self.roost_read_raw_entries(workspace_id, session_id)?
+        } else {
+            self.read_loro_session_history_entries(workspace_id, session_id)?
+        };
+        let Some(owner_entry) = entries.iter().rev().find(|entry| {
+            entry.get("id").and_then(Value::as_str) == Some(request.turn_id.as_str())
+        }) else {
+            return Ok(LoroUserTurnRepairOutcome {
+                applied: false,
+                is_roost,
+            });
+        };
+        if !is_user_turn_repair_candidate_entry(owner_entry, request) {
+            return Ok(LoroUserTurnRepairOutcome {
+                applied: false,
+                is_roost,
+            });
+        }
+        self.mutate_loro_session_doc(
+            workspace_id,
+            session_id,
+            is_roost,
+            &LoroSessionDocMutation::SetUserTurnStatus {
+                turn_id: request.turn_id.clone(),
+                status: request.target_status.clone(),
+                mark_read: request.mark_read,
+            },
+        )?;
+        Ok(LoroUserTurnRepairOutcome {
+            applied: true,
+            is_roost,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1717,8 +2010,53 @@ pub struct RemoteSyncContext {
     pub ids: Arc<dyn IdGeneratorPort>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteMachinePresence {
+    Online,
+    Offline,
+    Unknown,
+}
+
 pub trait RemoteSyncHandle: DataPlanePushSink {
     fn shutdown(&self);
+
+    /// Three-state ephemeral presence status for `machine_id` within `workspace_id`.
+    fn machine_presence(&self, _workspace_id: &str, _machine_id: &str) -> RemoteMachinePresence {
+        RemoteMachinePresence::Unknown
+    }
+
+    /// Refreshes the workspace Meta stream from remote when possible.
+    fn refresh_workspace_meta(&self, _workspace_id: &str) -> PortResult<()> {
+        Ok(())
+    }
+
+    /// Bootstraps and subscribes to a remote machine's read-only `{ws}:mf:{machine_id}` flock.
+    fn ensure_remote_machine_flock_synced(
+        &self,
+        _workspace_id: &str,
+        _machine_id: &str,
+    ) -> PortResult<()> {
+        Err(PortError::capability_unavailable("remoteMachineFlockSync"))
+    }
+
+    /// Bootstraps and subscribes to a remote session's document stream `{ws}:s:{session_id}`.
+    fn ensure_remote_session_synced(
+        &self,
+        _workspace_id: &str,
+        _session_id: &str,
+    ) -> PortResult<()> {
+        Err(PortError::capability_unavailable("remoteSessionSync"))
+    }
+
+    /// Ensures SSE observation for `session_id` and flushes its session doc and workspace Meta
+    /// deltas to the cloud remote (best-effort bounded wait; transient errors retry in background).
+    fn dispatch_remote_session_rooms(
+        &self,
+        _workspace_id: &str,
+        _session_id: &str,
+    ) -> PortResult<()> {
+        Err(PortError::capability_unavailable("remoteSessionDispatch"))
+    }
 }
 
 pub trait RemoteSyncBridge: Send + Sync {

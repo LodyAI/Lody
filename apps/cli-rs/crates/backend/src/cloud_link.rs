@@ -5,6 +5,7 @@ use sha2::{Digest, Sha256};
 use std::fmt;
 use std::future::Future;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
@@ -509,10 +510,13 @@ impl StreamBackoff {
     }
 }
 
+static NEXT_WORKSPACE_LINK_ID: AtomicU64 = AtomicU64::new(1);
+
 /// Per-workspace cloud link owning one shared [`AuthCell`] and a child [`CancellationToken`]
 /// plus [`TaskTracker`] for all workspace background loops (CRDT, presence, monitor).
 pub struct WorkspaceCloudLink {
     pub workspace_id: String,
+    pub link_id: u64,
     pub auth: Arc<AuthCell>,
     pub cancel: CancellationToken,
     tasks: TaskTracker,
@@ -526,10 +530,12 @@ impl WorkspaceCloudLink {
         parent_cancel: &CancellationToken,
     ) -> Arc<Self> {
         let ws = workspace_id.into();
+        let link_id = NEXT_WORKSPACE_LINK_ID.fetch_add(1, Ordering::Relaxed);
         let cancel = parent_cancel.child_token();
         let auth = AuthCell::new(ws.clone(), initial, clock, cancel.clone());
         Arc::new(Self {
             workspace_id: ws,
+            link_id,
             auth,
             cancel,
             tasks: TaskTracker::new(),

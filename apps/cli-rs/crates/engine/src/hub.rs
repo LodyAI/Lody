@@ -1,8 +1,8 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use lody_ports::{
-    EpochKeyMaterial, MachineId, PortError, PortErrorKind, PortResult,
-    RemoteRoomConnectionSyncStatus, WorkspaceCatalogBaselineStatus, WorkspaceId,
+    DataPlanePushSink, DataPlaneRoom, EpochKeyMaterial, MachineId, PortError, PortErrorKind,
+    PortResult, RemoteRoomConnectionSyncStatus, WorkspaceCatalogBaselineStatus, WorkspaceId,
     WorkspaceRemoteSyncHealth, WorkspaceRemoteSyncOutcome, WorkspaceSecurityMode,
 };
 use loro_json_patch::codec::JsonCodecOptions;
@@ -100,6 +100,7 @@ pub struct LoroEngineHub {
     workspace_e2ee: RwLock<BTreeMap<WorkspaceId, WorkspaceE2eeState>>,
     pub(crate) agents: Mutex<BTreeMap<WorkspaceId, crate::agent_store::AgentStore>>,
     session_doc_locks: SessionDocLockMap,
+    push_sink_slot: RwLock<Option<Arc<dyn DataPlanePushSink>>>,
 }
 
 fn derive_session_peer_id(machine_id: &MachineId) -> u64 {
@@ -153,6 +154,7 @@ impl LoroEngineHub {
             workspace_e2ee: RwLock::new(BTreeMap::new()),
             agents: Mutex::new(BTreeMap::new()),
             session_doc_locks: Mutex::new(BTreeMap::new()),
+            push_sink_slot: RwLock::new(None),
         }))
     }
 
@@ -177,7 +179,18 @@ impl LoroEngineHub {
             workspace_e2ee: RwLock::new(BTreeMap::new()),
             agents: Mutex::new(BTreeMap::new()),
             session_doc_locks: Mutex::new(BTreeMap::new()),
+            push_sink_slot: RwLock::new(None),
         })
+    }
+
+    pub fn set_push_sink(&self, sink: Arc<dyn DataPlanePushSink>) {
+        *self.push_sink_slot.write() = Some(sink);
+    }
+
+    pub(crate) fn notify_push_sink(&self, workspace_id: &str, room: DataPlaneRoom) {
+        if let Some(sink) = self.push_sink_slot.read().clone() {
+            sink.notify_room_updated(workspace_id, room);
+        }
     }
 
     pub fn machine_id(&self) -> &MachineId {

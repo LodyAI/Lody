@@ -25,44 +25,23 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 #[cfg(feature = "connected")]
-fn load_server_backend(
+fn load_server_backend_for_profile(
     base_data_dir: &std::path::Path,
-) -> Option<(lody_backend::ServerProfile, Arc<dyn BackendPort>)> {
-    let profile = lody_backend::load_server_profile(base_data_dir)
-        .ok()
-        .flatten()?;
-    let bearer_token = lody_backend::load_server_bearer_token(base_data_dir, &profile);
-    let control = lody_backend::ConvexControlBackend::from_profile(
-        profile.clone(),
-        bearer_token,
-        Arc::new(SystemClock::new()),
-    )
-    .ok()?;
-    let adapter: Arc<dyn BackendPort> = Arc::new(lody_backend::ControlBackendPortAdapter::new(
+    profile: &lody_backend::ServerProfile,
+    clock: Arc<dyn ClockPort>,
+) -> Option<Arc<dyn BackendPort>> {
+    let bearer_token = lody_backend::load_server_bearer_token(base_data_dir, profile);
+    let control =
+        lody_backend::ConvexControlBackend::from_profile(profile.clone(), bearer_token, clock)
+            .ok()?;
+    Some(Arc::new(lody_backend::ControlBackendPortAdapter::new(
         Arc::new(control),
-    ));
-    Some((profile, adapter))
+    )))
 }
 
 #[cfg(feature = "connected")]
-fn resolve_effective_data_dir(host_env: &HostEnv) -> (PathBuf, Option<Arc<dyn BackendPort>>) {
-    match load_server_backend(&host_env.data_dir) {
-        Some((profile, backend)) => (profile.scoped_data_dir(&host_env.data_dir), Some(backend)),
-        None => (host_env.data_dir.clone(), None),
-    }
-}
-
-#[cfg(not(feature = "connected"))]
-fn resolve_effective_data_dir(host_env: &HostEnv) -> (PathBuf, Option<Arc<dyn BackendPort>>) {
-    (host_env.data_dir.clone(), None)
-}
-
-#[cfg(feature = "connected")]
-fn build_remote_sync_bridge(
-    host_env: &HostEnv,
-    effective_data_dir: &std::path::Path,
-) -> Option<Arc<dyn RemoteSyncBridge>> {
-    let cloud_env = lody_backend::CloudEnvConfig {
+fn cloud_env_from_host(host_env: &HostEnv) -> lody_backend::CloudEnvConfig {
+    lody_backend::CloudEnvConfig {
         is_cloud_platform: host_env.platform == lody_env::InstallationPlatform::Cloud,
         auth_url: host_env.auth_url.clone(),
         auth_site_url: host_env.auth_site_url.clone(),
@@ -70,17 +49,101 @@ fn build_remote_sync_bridge(
         loro_streams_ws_enabled: host_env.loro_streams_ws_enabled,
         https_proxy: host_env.https_proxy.clone(),
         no_proxy: host_env.no_proxy.clone(),
-    };
-    lody_backend::CloudSyncBridge::from_env_and_data_dir(cloud_env, effective_data_dir)
-        .map(|b| b as Arc<dyn RemoteSyncBridge>)
+    }
+}
+
+struct ResolvedBackendComposition {
+    effective_data_dir: PathBuf,
+    has_isolated_backend_profile: bool,
+    backend: Option<Arc<dyn BackendPort>>,
+    remote_sync: Option<Arc<dyn RemoteSyncBridge>>,
+}
+
+#[cfg(feature = "connected")]
+fn resolve_connected_composition(
+    host_env: &HostEnv,
+    clock: &Arc<dyn ClockPort>,
+) -> PortResult<(
+    ResolvedBackendComposition,
+    Option<Arc<lody_backend::CloudSyncBridge>>,
+)> {
+    let cloud_env = cloud_env_from_host(host_env);
+    if let Some(profile) = lody_backend::load_server_profile(&host_env.data_dir)? {
+        let effective_data_dir = profile.scoped_data_dir(&host_env.data_dir);
+        let has_isolated_backend_profile = !profile.server_id.is_official_cloud();
+        let bridge = lody_backend::CloudSyncBridge::from_profile_and_env(
+            &profile,
+            &cloud_env,
+            &effective_data_dir,
+        )?;
+        let (backend, remote_sync) = match &bridge {
+            Some(b) => (
+                Some(b.backend_port(Arc::clone(clock))?),
+                Some(Arc::clone(b) as Arc<dyn RemoteSyncBridge>),
+            ),
+            None => (
+                load_server_backend_for_profile(&host_env.data_dir, &profile, Arc::clone(clock)),
+                None,
+            ),
+        };
+        return Ok((
+            ResolvedBackendComposition {
+                effective_data_dir,
+                has_isolated_backend_profile,
+                backend,
+                remote_sync,
+            },
+            bridge,
+        ));
+    }
+
+    let bridge =
+        lody_backend::CloudSyncBridge::from_env_and_data_dir(cloud_env, &host_env.data_dir);
+    let backend = bridge
+        .as_ref()
+        .and_then(|b| match b.backend_port(Arc::clone(clock)) {
+            Ok(port) => Some(port),
+            Err(err) => {
+                lody_telemetry::tracing::warn!(
+                    error = %err.message,
+                    "failed to initialize cloud backend port from HostEnv"
+                );
+                None
+            }
+        });
+    let remote_sync = bridge
+        .as_ref()
+        .map(|b| Arc::clone(b) as Arc<dyn RemoteSyncBridge>);
+    Ok((
+        ResolvedBackendComposition {
+            effective_data_dir: host_env.data_dir.clone(),
+            has_isolated_backend_profile: false,
+            backend,
+            remote_sync,
+        },
+        bridge,
+    ))
+}
+
+#[cfg(feature = "connected")]
+fn resolve_backend_composition(
+    host_env: &HostEnv,
+    clock: &Arc<dyn ClockPort>,
+) -> PortResult<ResolvedBackendComposition> {
+    resolve_connected_composition(host_env, clock).map(|(resolved, _)| resolved)
 }
 
 #[cfg(not(feature = "connected"))]
-fn build_remote_sync_bridge(
-    _host_env: &HostEnv,
-    _effective_data_dir: &std::path::Path,
-) -> Option<Arc<dyn RemoteSyncBridge>> {
-    None
+fn resolve_backend_composition(
+    host_env: &HostEnv,
+    _clock: &Arc<dyn ClockPort>,
+) -> PortResult<ResolvedBackendComposition> {
+    Ok(ResolvedBackendComposition {
+        effective_data_dir: host_env.data_dir.clone(),
+        has_isolated_backend_profile: false,
+        backend: None,
+        remote_sync: None,
+    })
 }
 
 fn build_identity_store(
@@ -119,6 +182,7 @@ fn build_production_e2ee_trust(
 fn compose_runtime(
     host_env: &HostEnv,
     effective_data_dir: PathBuf,
+    has_isolated_backend_profile: bool,
     backend: Option<Arc<dyn BackendPort>>,
     lease_mode: StorageLeaseMode,
     clock: Arc<dyn ClockPort>,
@@ -129,7 +193,7 @@ fn compose_runtime(
     Arc<LedgerE2eeWorkspaceTrust>,
 )> {
     let mut cfg = DaemonHostConfig::new(effective_data_dir, clock, ids);
-    cfg.has_isolated_backend_profile = backend.is_some();
+    cfg.has_isolated_backend_profile = has_isolated_backend_profile;
     cfg.host_env = Some(host_env.clone());
     cfg.backend = backend;
     cfg.storage_lease_mode = lease_mode;
@@ -201,7 +265,32 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let (effective_data_dir, backend) = resolve_effective_data_dir(&host_env);
+    let clock: Arc<dyn ClockPort> = Arc::new(SystemClock::new());
+    let ids: Arc<dyn IdGeneratorPort> = Arc::new(SystemIdGenerator::new());
+    let ResolvedBackendComposition {
+        effective_data_dir,
+        has_isolated_backend_profile,
+        backend,
+        remote_sync,
+    } = if matches!(
+        plan,
+        Some(DispatchPlan::Login { .. } | DispatchPlan::Logout { .. })
+    ) {
+        ResolvedBackendComposition {
+            effective_data_dir: host_env.data_dir.clone(),
+            has_isolated_backend_profile: false,
+            backend: None,
+            remote_sync: None,
+        }
+    } else {
+        match resolve_backend_composition(&host_env, &clock) {
+            Ok(resolved) => resolved,
+            Err(err) => {
+                eprintln!("{err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    };
     let is_foreground_daemon = matches!(
         plan,
         Some(DispatchPlan::RunDaemonForeground | DispatchPlan::RunDaemonRunner)
@@ -210,8 +299,6 @@ fn main() -> ExitCode {
         Some(DispatchPlan::RunDaemonRunner) => "lody_daemon::runner",
         _ => "lody_daemon::process",
     };
-    let clock: Arc<dyn ClockPort> = Arc::new(SystemClock::new());
-    let ids: Arc<dyn IdGeneratorPort> = Arc::new(SystemIdGenerator::new());
     let started_at_ms = clock.now_epoch_ms().as_i64();
     let daemon_log_dir = is_foreground_daemon.then(|| effective_data_dir.join("logs"));
     let effective_log_level = cli_log_level.or_else(|| host_env.log_level.clone());
@@ -422,6 +509,7 @@ fn main() -> ExitCode {
                 let (runtime, data_plane, _e2ee_trust) = match compose_runtime(
                     &host_env,
                     effective_data_dir.clone(),
+                    has_isolated_backend_profile,
                     backend,
                     StorageLeaseMode::OnlineHost,
                     Arc::clone(&clock),
@@ -434,7 +522,6 @@ fn main() -> ExitCode {
                     .home_dir
                     .clone()
                     .unwrap_or_else(|| effective_data_dir.clone());
-                let remote_sync = build_remote_sync_bridge(&host_env, &effective_data_dir);
                 if let Err(err) = runtime.start_sorbet_store_mirror().await
                     && err.kind != PortErrorKind::CapabilityUnavailable
                 {
@@ -474,7 +561,7 @@ fn main() -> ExitCode {
             let identity_store = build_identity_store(
                 &host_env,
                 &effective_data_dir,
-                backend.is_some(),
+                has_isolated_backend_profile,
                 Arc::clone(&clock),
             );
             match identity_store.restore_local_machine_id(&machine_id, active_host_pid) {
@@ -512,6 +599,7 @@ fn main() -> ExitCode {
                 workspace_id: WorkspaceId(mcp_env.workspace_id),
                 machine_id: mcp_env.machine_id,
                 workdir: mcp_env.workdir,
+                source_turn_id: None,
             };
             match run_mcp_stdio_bridge(
                 &effective_data_dir,
@@ -541,6 +629,7 @@ fn main() -> ExitCode {
             let runtime = match compose_runtime(
                 &host_env,
                 effective_data_dir.clone(),
+                has_isolated_backend_profile,
                 backend,
                 StorageLeaseMode::StorageOnly,
                 Arc::clone(&clock),
@@ -589,6 +678,7 @@ mod tests {
     use super::*;
     use lody_app::RemoteE2eeRpcEnvelope;
     use lody_ports::{ErrorCode, SequentialIdGenerator, VirtualClock};
+    use lody_runtime::SystemClock;
 
     #[tokio::test]
     async fn compose_runtime_wires_fail_closed_ledger_trust_with_remote_control_disabled() {
@@ -613,6 +703,7 @@ mod tests {
         let (runtime, _dp, trust) = compose_runtime(
             &host_env,
             data_dir.clone(),
+            false,
             None,
             StorageLeaseMode::StorageOnly,
             Arc::clone(&clock),
@@ -670,5 +761,283 @@ mod tests {
                 .verify_ledger_position(&ws, 0, &[0u8; 32])
                 .expect("unverified ledger position must return false")
         );
+    }
+
+    fn make_host_env(
+        home: &std::path::Path,
+        data_dir: Option<&std::path::Path>,
+        platform: &str,
+        server_url: Option<&str>,
+    ) -> HostEnv {
+        HostEnv::from_lookup(|key| match key {
+            lody_env::keys::HOME => Some(home.to_string_lossy().into_owned()),
+            lody_env::keys::USER => Some("tester".to_string()),
+            lody_env::keys::LODY_PLATFORM => Some(platform.to_string()),
+            lody_env::keys::LODY_DATA_DIR => data_dir.map(|p| p.to_string_lossy().into_owned()),
+            lody_env::keys::LODY_SERVER_URL => server_url.map(ToOwned::to_owned),
+            _ => None,
+        })
+        .expect("valid host env")
+    }
+
+    #[cfg(not(feature = "connected"))]
+    #[test]
+    fn local_only_build_keeps_cloud_backend_absent_without_isolating_dir() {
+        let home = tempfile::tempdir().unwrap();
+        let host_env = make_host_env(home.path(), None, "cloud", Some("http://127.0.0.1:45555"));
+        std::fs::create_dir_all(&host_env.data_dir).unwrap();
+        std::fs::write(
+            host_env.data_dir.join("credentials.json"),
+            r#"{"token":"tok_local_only","user":{"id":"u_1"}}"#,
+        )
+        .unwrap();
+        let clock: Arc<dyn ClockPort> = Arc::new(SystemClock::new());
+        let resolved = resolve_backend_composition(&host_env, &clock).expect("local resolve");
+        assert_eq!(resolved.effective_data_dir, host_env.data_dir);
+        assert!(!resolved.has_isolated_backend_profile);
+        assert!(resolved.backend.is_none());
+        assert!(resolved.remote_sync.is_none());
+    }
+
+    #[cfg(feature = "connected")]
+    #[test]
+    fn host_env_cloud_wires_backend_without_altering_default_dir_or_machine_identity() {
+        let home = tempfile::tempdir().unwrap();
+        let clock: Arc<dyn ClockPort> = Arc::new(SystemClock::new());
+        let cloud_env = make_host_env(home.path(), None, "cloud", Some("http://127.0.0.1:45555"));
+        std::fs::create_dir_all(&cloud_env.data_dir).unwrap();
+
+        // Establish baseline default-dir identity before credentials/backend are active.
+        let baseline_store =
+            build_identity_store(&cloud_env, &cloud_env.data_dir, false, Arc::clone(&clock));
+        let baseline_machine_id = baseline_store
+            .get_or_create_machine_id()
+            .expect("baseline machine id");
+
+        std::fs::write(
+            cloud_env.data_dir.join("credentials.json"),
+            serde_json::json!({
+                "token": "tok_cloud_env",
+                "user": { "id": "u_cloud" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let resolved = resolve_backend_composition(&cloud_env, &clock).expect("cloud resolve");
+        assert_eq!(resolved.effective_data_dir, cloud_env.data_dir);
+        assert!(
+            !resolved.has_isolated_backend_profile,
+            "ordinary HostEnv cloud backend must never mark has_isolated_backend_profile"
+        );
+        let backend = resolved
+            .backend
+            .as_ref()
+            .expect("cloud HostEnv + credentials.json must provide BackendPort");
+        assert!(resolved.remote_sync.is_some());
+        assert_eq!(
+            backend.profile().discovery.control_api_url,
+            "http://127.0.0.1:45555"
+        );
+
+        let cloud_store = build_identity_store(
+            &cloud_env,
+            &resolved.effective_data_dir,
+            resolved.has_isolated_backend_profile,
+            Arc::clone(&clock),
+        );
+        let cloud_machine_id = cloud_store
+            .get_or_create_machine_id()
+            .expect("cloud machine id");
+        assert_eq!(
+            cloud_machine_id, baseline_machine_id,
+            "connecting cloud backend must preserve default dir machine identity"
+        );
+
+        let (runtime, _, _) = compose_runtime(
+            &cloud_env,
+            resolved.effective_data_dir,
+            resolved.has_isolated_backend_profile,
+            resolved.backend,
+            StorageLeaseMode::StorageOnly,
+            Arc::clone(&clock),
+            Arc::new(SystemIdGenerator::new()),
+        )
+        .expect("compose runtime with HostEnv cloud backend");
+        assert!(runtime.is_connected_composition());
+        drop(runtime);
+    }
+
+    #[cfg(feature = "connected")]
+    #[test]
+    fn persisted_self_hosted_profile_overrides_host_env_and_preserves_local_offline_default() {
+        let home = tempfile::tempdir().unwrap();
+        let data_root = tempfile::tempdir().unwrap();
+        let clock: Arc<dyn ClockPort> = Arc::new(SystemClock::new());
+
+        // Offline/local platform stays disconnected even with credentials.json present.
+        std::fs::write(
+            data_root.path().join("credentials.json"),
+            serde_json::json!({
+                "token": "tok_ignored_local",
+                "user": { "id": "u_local" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let local_env = make_host_env(
+            home.path(),
+            Some(data_root.path()),
+            "local",
+            Some("http://127.0.0.1:45555"),
+        );
+        let local_resolved =
+            resolve_backend_composition(&local_env, &clock).expect("local resolve");
+        assert!(!local_resolved.has_isolated_backend_profile);
+        assert!(local_resolved.backend.is_none());
+        assert!(local_resolved.remote_sync.is_none());
+
+        // Persisted self-hosted ServerProfile wins over HostEnv cloud, keeps isolated scoped dir,
+        // routes both backend and sync bridge to profile endpoints (never canonical cloud), and
+        // rejects conflicting HostEnv URLs.
+        let self_hosted_doc = r#"{
+            "schemaVersion": 1,
+            "instanceId": "inst-selfhosted",
+            "controlApiUrl": "http://127.0.0.1:46666",
+            "authIssuerUrl": "http://127.0.0.1:46666",
+            "capabilities": { "features": { "capabilities": ["cloudSync"] } }
+        }"#;
+        let profile = lody_backend::ServerProfile::from_discovery_json(
+            "http://127.0.0.1:46666",
+            self_hosted_doc,
+            lody_ports::BackendNetworkPolicy::default(),
+        )
+        .expect("self-hosted profile");
+        lody_backend::save_server_profile(data_root.path(), &profile).expect("save profile");
+        let scoped_dir = profile.scoped_data_dir(data_root.path());
+        std::fs::create_dir_all(&scoped_dir).unwrap();
+        std::fs::write(
+            scoped_dir.join("credentials.json"),
+            serde_json::json!({
+                "token": "tok_selfhost_scoped",
+                "user": { "id": "u_selfhost" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Opus reproduction: cloud platform with NO LODY_SERVER_URL and credentials only in scoped dir.
+        let cloud_no_url = make_host_env(home.path(), Some(data_root.path()), "cloud", None);
+        let (resolved, bridge_opt) =
+            resolve_connected_composition(&cloud_no_url, &clock).expect("selfhost resolves");
+        assert_eq!(resolved.effective_data_dir, scoped_dir);
+        assert!(resolved.has_isolated_backend_profile);
+        let backend = resolved.backend.expect("persisted profile backend");
+        assert_eq!(backend.profile().server_origin, "http://127.0.0.1:46666");
+        assert!(resolved.remote_sync.is_some());
+        let bridge = bridge_opt.expect("selfhost sync bridge must be constructed");
+        assert_eq!(bridge.api_base_url(), "http://127.0.0.1:46666");
+        assert_eq!(bridge.convex_base_url(), "http://127.0.0.1:46666");
+        assert_eq!(bridge.auth_base_url(), "http://127.0.0.1:46666");
+        assert_ne!(
+            bridge.api_base_url(),
+            lody_ports::CANONICAL_LODY_CLOUD_ORIGIN
+        );
+        assert!(!bridge.api_base_url().contains("lody.ai"));
+        assert!(!bridge.convex_base_url().contains("lody.ai"));
+        assert!(!bridge.auth_base_url().contains("lody.ai"));
+
+        // Local platform keeps sync bridge disabled while still loading explicit self-hosted backend.
+        let local_selfhost = make_host_env(home.path(), Some(data_root.path()), "local", None);
+        let (local_selfhost_resolved, local_bridge) =
+            resolve_connected_composition(&local_selfhost, &clock).expect("local selfhost");
+        assert!(local_selfhost_resolved.has_isolated_backend_profile);
+        assert!(local_selfhost_resolved.backend.is_some());
+        assert!(local_selfhost_resolved.remote_sync.is_none());
+        assert!(local_bridge.is_none());
+
+        // Conflicting HostEnv endpoint override must fail instead of connecting to wrong backend.
+        let cloud_conflict = make_host_env(
+            home.path(),
+            Some(data_root.path()),
+            "cloud",
+            Some("http://127.0.0.1:45555"),
+        );
+        let conflict_err = match resolve_connected_composition(&cloud_conflict, &clock) {
+            Ok(_) => panic!("conflicting LODY_SERVER_URL must be rejected"),
+            Err(err) => err,
+        };
+        assert_eq!(conflict_err.kind, PortErrorKind::Conflict);
+    }
+
+    #[cfg(feature = "connected")]
+    #[test]
+    fn official_cloud_discovery_sample_with_desktop_default_urls_starts_unisolated() {
+        let home = tempfile::tempdir().unwrap();
+        let clock: Arc<dyn ClockPort> = Arc::new(SystemClock::new());
+        let cloud_env = HostEnv::from_lookup(|key| match key {
+            lody_env::keys::HOME => Some(home.path().to_string_lossy().into_owned()),
+            lody_env::keys::USER => Some("tester".to_string()),
+            lody_env::keys::LODY_PLATFORM => Some("cloud".to_string()),
+            lody_env::keys::LODY_SERVER_URL => Some("https://api.lody.ai".to_string()),
+            lody_env::keys::LODY_AUTH_URL => Some("https://api.lody.ai".to_string()),
+            lody_env::keys::LODY_AUTH_SITE_URL => Some("https://lody.ai".to_string()),
+            _ => None,
+        })
+        .expect("valid official cloud host env");
+
+        // Matches official cloud ServerProfile sample from app_server_e2e / profile tests.
+        let official_doc = r#"{
+            "schemaVersion": 1,
+            "instanceId": "lody-cloud",
+            "controlApiUrl": "https://api.lody.ai/api",
+            "authIssuerUrl": "https://lody.ai",
+            "siteOrigin": "https://lody.ai",
+            "capabilities": { "features": { "capabilities": ["cloudSync"] } }
+        }"#;
+        let profile = lody_backend::ServerProfile::from_discovery_json(
+            "https://api.lody.ai",
+            official_doc,
+            lody_ports::BackendNetworkPolicy::default(),
+        )
+        .expect("official cloud profile");
+        assert!(profile.server_id.is_official_cloud());
+
+        std::fs::create_dir_all(&cloud_env.data_dir).unwrap();
+        lody_backend::save_server_profile(&cloud_env.data_dir, &profile)
+            .expect("save official cloud profile");
+        std::fs::write(
+            cloud_env.data_dir.join("credentials.json"),
+            serde_json::json!({
+                "token": "tok_official_synthetic",
+                "user": { "id": "u_official" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let (resolved, bridge_opt) =
+            resolve_connected_composition(&cloud_env, &clock).expect("official cloud composes");
+        assert_eq!(resolved.effective_data_dir, cloud_env.data_dir);
+        assert!(!resolved.has_isolated_backend_profile);
+        let backend = resolved.backend.expect("official backend");
+        assert_eq!(backend.profile().server_origin, "https://api.lody.ai");
+        let bridge = bridge_opt.expect("official sync bridge");
+        assert_eq!(bridge.api_base_url(), "https://api.lody.ai");
+        assert_eq!(bridge.convex_base_url(), "https://api.lody.ai/api");
+        assert_eq!(bridge.auth_base_url(), "https://lody.ai");
+
+        let (runtime, _, _) = compose_runtime(
+            &cloud_env,
+            resolved.effective_data_dir,
+            resolved.has_isolated_backend_profile,
+            Some(backend),
+            StorageLeaseMode::StorageOnly,
+            Arc::clone(&clock),
+            Arc::new(SystemIdGenerator::new()),
+        )
+        .expect("compose runtime with official cloud profile and desktop default URLs");
+        assert!(runtime.is_connected_composition());
+        drop(runtime);
     }
 }

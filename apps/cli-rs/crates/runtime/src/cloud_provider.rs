@@ -1,5 +1,6 @@
 //! Built-in provider management for ordinary workspace RPC.
 use super::*;
+use lody_ports::{AcpAuthenticateAction, AcpAuthenticateRequest, AcpAuthenticationProgress};
 
 // Remote configuration cannot supply a binary, loader, shell, home or plugin path.
 fn provider_variable(agent: &str, key: &str) -> bool {

@@ -7,10 +7,11 @@ use flock::{
     ChangeReport, ExportBundle, Flock, FormatConfig, Hlc, VersionVector as FlockVersionVector,
 };
 use lody_ports::{
-    AcpConfigOptionSummary, DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, DataPlaneSyncResult,
-    LocalMachineRegistration, PortError, PortErrorKind, PortResult, RemoteRoomConnectionSyncStatus,
-    SessionDocReadSnapshot, WorkspaceBundleApplyRoomRequest, WorkspaceBundleEngineExport,
-    WorkspaceBundleImportPlanRequest, WorkspaceBundleImportPlanResult,
+    AcpConfigOptionSummary, DataPlaneDelta, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort,
+    DataPlaneSyncResult, LocalMachineRegistration, LoroSessionDocMutation, PortError,
+    PortErrorKind, PortResult, RemoteRoomConnectionSyncStatus, RoostExportFramesBatch,
+    RoostImportFramesOutcome, SessionDocReadSnapshot, WorkspaceBundleApplyRoomRequest,
+    WorkspaceBundleEngineExport, WorkspaceBundleImportPlanRequest, WorkspaceBundleImportPlanResult,
     WorkspaceCatalogBaselineStatus, WorkspaceId, WorkspaceSecurityMode, encode_uri_component,
 };
 use loro::awareness::EphemeralStore;
@@ -424,6 +425,32 @@ fn merge_flock_bundle_value_versions(
     Ok(true)
 }
 
+fn merge_flock_binary_versions(acc: &mut FlockVersionVector, bytes: &[u8]) -> bool {
+    if bytes.starts_with(b"FLK2") || bytes.starts_with(b"FLOK") {
+        if let Ok(mut flock) =
+            Flock::strict_from_file(bytes.to_vec().into(), "merge-vv".to_string())
+        {
+            for (peer, hlc) in flock.version() {
+                merge_hlc_into_vv(acc, peer, hlc);
+            }
+            return true;
+        }
+        return false;
+    }
+    if bytes.starts_with(b"FLKD")
+        && let Ok(report) = ChangeReport::from_compact_delta(bytes)
+    {
+        if report.entries.is_empty() {
+            return false;
+        }
+        for entry in report.entries {
+            merge_hlc_into_vv(acc, entry.value.clock.peer_id, entry.value.clock.hlc);
+        }
+        return true;
+    }
+    false
+}
+
 pub(crate) fn build_flock_import_request(
     namespace: &str,
     room: &RoomKey,
@@ -457,6 +484,10 @@ fn room_key_for(room: &DataPlaneRoom) -> RoomKey {
         DataPlaneRoom::Meta => RoomKey::meta(),
         DataPlaneRoom::Doc { doc_id } => RoomKey::doc(doc_id.clone()),
         DataPlaneRoom::FlockDoc { flock_doc_id } => RoomKey::flock(flock_doc_id.clone()),
+        DataPlaneRoom::RoostStream { session_id } => RoomKey::new(
+            loro_repo_engine::RoomKind::RoostStream,
+            format!("session-{session_id}"),
+        ),
     }
 }
 
@@ -618,6 +649,10 @@ impl LoroEngineHub {
 }
 
 impl DataPlaneSyncPort for LoroEngineHub {
+    fn set_push_sink(&self, sink: std::sync::Arc<dyn DataPlanePushSink>) {
+        LoroEngineHub::set_push_sink(self, sink);
+    }
+
     fn export_room_delta(
         &self,
         workspace_id: &WorkspaceId,
@@ -627,6 +662,10 @@ impl DataPlaneSyncPort for LoroEngineHub {
         let key = room_key_for(room);
         match room {
             DataPlaneRoom::Doc { .. } => self.export_doc_delta(workspace_id, &key, have_version),
+            DataPlaneRoom::RoostStream { .. } => Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "export_room_delta does not support roost-stream rooms",
+            )),
             DataPlaneRoom::Meta | DataPlaneRoom::FlockDoc { .. } => {
                 let mut replica = self.load_flock_replica(workspace_id, &key)?;
                 let server_vv = replica.version();
@@ -654,6 +693,12 @@ impl DataPlaneSyncPort for LoroEngineHub {
         room: &DataPlaneRoom,
         payload: DataPlaneDelta,
     ) -> PortResult<Option<String>> {
+        if matches!(room, DataPlaneRoom::RoostStream { .. }) {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "import_room_delta does not support roost-stream rooms",
+            ));
+        }
         let key = room_key_for(room);
         self.ensure_room(workspace_id, &key, BTreeMap::new())?;
         match (room, payload) {
@@ -701,6 +746,42 @@ impl DataPlaneSyncPort for LoroEngineHub {
                 }
                 Ok(Some(encode_flock_vv(&delta_vv)?))
             }
+            (
+                DataPlaneRoom::Meta | DataPlaneRoom::FlockDoc { .. },
+                DataPlaneDelta::FlockBinary { data_base64 },
+            ) => {
+                let bytes = STANDARD.decode(&data_base64).map_err(|e| {
+                    PortError::new(
+                        PortErrorKind::InvalidInput,
+                        format!("invalid flock-binary base64: {e}"),
+                    )
+                })?;
+                let (snapshot_b64, updates_b64) =
+                    if bytes.starts_with(b"FLK2") || bytes.starts_with(b"FLOK") {
+                        (Some(data_base64), Vec::new())
+                    } else if bytes.starts_with(b"FLKD") {
+                        (None, vec![data_base64])
+                    } else {
+                        return Err(PortError::new(
+                            PortErrorKind::InvalidInput,
+                            "invalid flock-binary payload header",
+                        ));
+                    };
+                drop(
+                    self.engine()
+                        .execute(ClientRequest::ImportRoomState {
+                            namespace: workspace_id.0.clone(),
+                            room: key.clone(),
+                            snapshot_b64,
+                            updates_b64,
+                            enqueue_outbox: true,
+                            writer: None,
+                        })
+                        .map_err(map_v2_err)?,
+                );
+                let mut replica = self.load_flock_replica(workspace_id, &key)?;
+                Ok(Some(encode_flock_vv(&replica.version())?))
+            }
             _ => Err(PortError::new(
                 PortErrorKind::InvalidInput,
                 "data-plane payload kind does not match room scope",
@@ -744,10 +825,20 @@ impl DataPlaneSyncPort for LoroEngineHub {
                 let mut acc = decode_flock_vv(have_version).unwrap_or_default();
                 let mut merged = have_version.is_some();
                 for delta in payloads {
-                    if let DataPlaneDelta::FlockJson { bundle } = delta
-                        && merge_flock_bundle_value_versions(&mut acc, bundle)?
-                    {
-                        merged = true;
+                    match delta {
+                        DataPlaneDelta::FlockJson { bundle } => {
+                            if merge_flock_bundle_value_versions(&mut acc, bundle)? {
+                                merged = true;
+                            }
+                        }
+                        DataPlaneDelta::FlockBinary { data_base64 } => {
+                            if let Ok(bytes) = STANDARD.decode(data_base64)
+                                && merge_flock_binary_versions(&mut acc, &bytes)
+                            {
+                                merged = true;
+                            }
+                        }
+                        DataPlaneDelta::DocUpdate { .. } => {}
                     }
                 }
                 if merged {
@@ -756,6 +847,7 @@ impl DataPlaneSyncPort for LoroEngineHub {
                     Ok(None)
                 }
             }
+            DataPlaneRoom::RoostStream { .. } => Ok(None),
         }
     }
 
@@ -765,7 +857,10 @@ impl DataPlaneSyncPort for LoroEngineHub {
         room: &DataPlaneRoom,
         key: &[&str],
     ) -> PortResult<Option<Value>> {
-        if matches!(room, DataPlaneRoom::Doc { .. }) {
+        if matches!(
+            room,
+            DataPlaneRoom::Doc { .. } | DataPlaneRoom::RoostStream { .. }
+        ) {
             return Err(PortError::new(
                 PortErrorKind::InvalidInput,
                 "flock_get_value requires a meta or flock room",
@@ -781,7 +876,10 @@ impl DataPlaneSyncPort for LoroEngineHub {
         room: &DataPlaneRoom,
         entries: &[(&[&str], &Value)],
     ) -> PortResult<()> {
-        if matches!(room, DataPlaneRoom::Doc { .. }) {
+        if matches!(
+            room,
+            DataPlaneRoom::Doc { .. } | DataPlaneRoom::RoostStream { .. }
+        ) {
             return Err(PortError::new(
                 PortErrorKind::InvalidInput,
                 "flock_put_batch requires a meta or flock room",
@@ -815,7 +913,10 @@ impl DataPlaneSyncPort for LoroEngineHub {
         room: &DataPlaneRoom,
         prefix: &[&str],
     ) -> PortResult<Vec<(Vec<String>, Value)>> {
-        if matches!(room, DataPlaneRoom::Doc { .. }) {
+        if matches!(
+            room,
+            DataPlaneRoom::Doc { .. } | DataPlaneRoom::RoostStream { .. }
+        ) {
             return Err(PortError::new(
                 PortErrorKind::InvalidInput,
                 "flock_scan_prefix requires a meta or flock room",
@@ -831,7 +932,10 @@ impl DataPlaneSyncPort for LoroEngineHub {
         room: &DataPlaneRoom,
         key: &[&str],
     ) -> PortResult<()> {
-        if matches!(room, DataPlaneRoom::Doc { .. }) {
+        if matches!(
+            room,
+            DataPlaneRoom::Doc { .. } | DataPlaneRoom::RoostStream { .. }
+        ) {
             return Err(PortError::new(
                 PortErrorKind::InvalidInput,
                 "flock_delete_key requires a meta or flock room",
@@ -1355,14 +1459,23 @@ impl DataPlaneSyncPort for LoroEngineHub {
         is_roost: bool,
         mutation: &lody_ports::LoroSessionDocMutation,
     ) -> PortResult<Option<String>> {
-        crate::session_loro::mutate_loro_session_doc(
+        let out = crate::session_loro::mutate_loro_session_doc(
             self,
             workspace_id,
             session_id,
             is_roost,
             mutation,
             None,
-        )
+        )?;
+        if is_roost && !matches!(mutation, LoroSessionDocMutation::EnqueueMqMessage { .. }) {
+            self.notify_push_sink(
+                &workspace_id.0,
+                DataPlaneRoom::RoostStream {
+                    session_id: session_id.to_string(),
+                },
+            );
+        }
+        Ok(out)
     }
 
     fn drain_machine_flock_session_commands(
@@ -1477,7 +1590,14 @@ impl DataPlaneSyncPort for LoroEngineHub {
         session_id: &str,
         entry: &Value,
     ) -> PortResult<()> {
-        crate::session_loro::roost_append_raw_entry(self, workspace_id, session_id, entry)
+        crate::session_loro::roost_append_raw_entry(self, workspace_id, session_id, entry)?;
+        self.notify_push_sink(
+            &workspace_id.0,
+            DataPlaneRoom::RoostStream {
+                session_id: session_id.to_string(),
+            },
+        );
+        Ok(())
     }
 
     fn roost_upsert_raw_entry(
@@ -1486,7 +1606,14 @@ impl DataPlaneSyncPort for LoroEngineHub {
         session_id: &str,
         entry: &Value,
     ) -> PortResult<()> {
-        crate::session_loro::roost_upsert_raw_entry(self, workspace_id, session_id, entry)
+        crate::session_loro::roost_upsert_raw_entry(self, workspace_id, session_id, entry)?;
+        self.notify_push_sink(
+            &workspace_id.0,
+            DataPlaneRoom::RoostStream {
+                session_id: session_id.to_string(),
+            },
+        );
+        Ok(())
     }
 
     fn roost_replace_raw_entries(
@@ -1495,7 +1622,79 @@ impl DataPlaneSyncPort for LoroEngineHub {
         session_id: &str,
         entries: &[Value],
     ) -> PortResult<()> {
-        crate::session_loro::roost_replace_raw_entries(self, workspace_id, session_id, entries)
+        crate::session_loro::roost_replace_raw_entries(self, workspace_id, session_id, entries)?;
+        self.notify_push_sink(
+            &workspace_id.0,
+            DataPlaneRoom::RoostStream {
+                session_id: session_id.to_string(),
+            },
+        );
+        Ok(())
+    }
+
+    fn roost_is_plaintext_sync_allowed(&self, workspace_id: &WorkspaceId) -> PortResult<bool> {
+        crate::roost_transport::roost_is_plaintext_sync_allowed(self, workspace_id)
+    }
+
+    fn roost_read_sync_index(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        index_name: &str,
+        key: &[u8],
+    ) -> PortResult<Option<Vec<u8>>> {
+        crate::roost_transport::roost_read_sync_index(
+            self,
+            workspace_id,
+            session_id,
+            index_name,
+            key,
+        )
+    }
+
+    fn roost_cas_sync_index(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        index_name: &str,
+        key: &[u8],
+        expected: Option<&[u8]>,
+        new_value: &[u8],
+    ) -> PortResult<bool> {
+        crate::roost_transport::roost_cas_sync_index(
+            self,
+            workspace_id,
+            session_id,
+            index_name,
+            key,
+            expected,
+            new_value,
+        )
+    }
+
+    fn roost_export_local_frames(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        after_cursor: u64,
+        max_bytes: usize,
+    ) -> PortResult<RoostExportFramesBatch> {
+        crate::roost_transport::roost_export_local_frames(
+            self,
+            workspace_id,
+            session_id,
+            after_cursor,
+            max_bytes,
+        )
+    }
+
+    fn roost_import_remote_frames(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        frames: &[Vec<u8>],
+    ) -> PortResult<RoostImportFramesOutcome> {
+        crate::roost_transport::roost_import_remote_frames(self, workspace_id, session_id, frames)
     }
 
     fn workspace_bundle_security_mode(
@@ -1647,6 +1846,20 @@ impl DataPlaneSyncPort for LoroEngineHub {
         session_id: &str,
     ) -> PortResult<bool> {
         crate::session_loro::has_ready_mq_entry(self, workspace_id, session_id)
+    }
+
+    fn repair_user_turn_status_if_matches(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        request: &lody_ports::LoroUserTurnStatusRepair,
+    ) -> PortResult<lody_ports::LoroUserTurnRepairOutcome> {
+        crate::session_loro::repair_user_turn_status_if_matches(
+            self,
+            workspace_id,
+            session_id,
+            request,
+        )
     }
 }
 

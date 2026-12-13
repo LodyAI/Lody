@@ -517,10 +517,12 @@ fn export_target_flock_bundle(
             })?;
             Ok(Some(parsed))
         }
-        Some(DataPlaneDelta::DocUpdate { .. }) => Err(PortError::new(
-            PortErrorKind::Internal,
-            "expected Flock export for metadata or catalog room",
-        )),
+        Some(DataPlaneDelta::DocUpdate { .. } | DataPlaneDelta::FlockBinary { .. }) => {
+            Err(PortError::new(
+                PortErrorKind::Internal,
+                "expected Flock export for metadata or catalog room",
+            ))
+        }
     }
 }
 

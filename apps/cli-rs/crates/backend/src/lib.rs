@@ -9,6 +9,7 @@ pub mod convex_client;
 pub mod e2ee_backend;
 pub mod loro_streams;
 pub mod machine_pairing;
+pub mod roost_transport;
 pub mod sync_fsm;
 
 pub use cloud_bridge::CloudSyncBridge;

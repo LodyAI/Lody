@@ -30,6 +30,9 @@ use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
+#[path = "assumptions/roost_transport.rs"]
+mod roost_transport;
+
 #[derive(Clone)]
 struct MockControlServerState {
     expected_token: String,
@@ -2726,4 +2729,1566 @@ async fn cloud_bridge_requires_explicit_up_to_date_true_before_marking_synced() 
     handle.shutdown();
     api_server.abort();
     gw_server.abort();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cloud_bridge_bootstraps_zstd_snapshots_syncs_idle_sessions_recovers_410_and_flushes_offline_rooms()
+ {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    use lody_ports::LoroMetaSessionInfo;
+    use parking_lot::Mutex;
+    use std::collections::BTreeMap;
+    use tokio::sync::watch;
+
+    struct InteropState {
+        origin: String,
+        meta_boot_calls: AtomicU32,
+        idle_doc_boot_calls: AtomicU32,
+        session_sse_connected: watch::Sender<u32>,
+        rust_new_sse_connected: watch::Sender<u32>,
+        meta_410_sent: AtomicBool,
+        meta_sse_offsets: Mutex<Vec<String>>,
+        sse_offset_20_tx: watch::Sender<bool>,
+        rust_session_posts: AtomicU32,
+        rust_session_post_tx: watch::Sender<u32>,
+        offline_doc_posts: AtomicU32,
+        offline_doc_post_tx: watch::Sender<u32>,
+        mf_posts: AtomicU32,
+        mf_post_tx: watch::Sender<u32>,
+        zstd_flk2_initial: Vec<u8>,
+        zstd_flk2_after_410: Vec<u8>,
+        zstd_idle_doc_snap: Vec<u8>,
+        live_ts_reply_doc: Vec<u8>,
+    }
+
+    struct InteropSyncPort {
+        imported_flock_bins: Mutex<Vec<Vec<u8>>>,
+        imported_docs: Mutex<BTreeMap<String, Vec<String>>>,
+        imported_tx: watch::Sender<u32>,
+        post_410_tx: watch::Sender<bool>,
+        live_reply_tx: watch::Sender<bool>,
+        list_idle: AtomicBool,
+    }
+
+    impl DataPlaneSyncPort for InteropSyncPort {
+        fn import_room_delta(
+            &self,
+            _ws: &WorkspaceId,
+            room: &DataPlaneRoom,
+            delta: DataPlaneDelta,
+        ) -> PortResult<Option<String>> {
+            match (room, delta) {
+                (DataPlaneRoom::Meta, DataPlaneDelta::FlockBinary { data_base64 }) => {
+                    let bytes = STANDARD.decode(&data_base64).unwrap();
+                    if bytes == b"FLK2-after-410" {
+                        let _delivered = self.post_410_tx.send(true).is_ok();
+                    } else if bytes == b"FLK2-initial" {
+                        self.list_idle.store(true, Ordering::SeqCst);
+                    }
+                    self.imported_flock_bins.lock().push(bytes);
+                    let next = self.imported_tx.borrow().saturating_add(1);
+                    let _delivered = self.imported_tx.send(next).is_ok();
+                }
+                (DataPlaneRoom::Doc { doc_id }, DataPlaneDelta::DocUpdate { data_base64 }) => {
+                    let raw = STANDARD.decode(&data_base64).unwrap();
+                    let doc = loro::LoroDoc::new();
+                    doc.import(&raw).unwrap();
+                    let txt = doc.get_text("msg").to_string();
+                    let is_rust_live_reply = doc_id == "session-rust-new" && txt == "ts-live-reply";
+                    self.imported_docs
+                        .lock()
+                        .entry(doc_id.clone())
+                        .or_default()
+                        .push(txt);
+                    if is_rust_live_reply {
+                        let _delivered = self.live_reply_tx.send(true).is_ok();
+                    }
+                    let next = self.imported_tx.borrow().saturating_add(1);
+                    let _delivered = self.imported_tx.send(next).is_ok();
+                }
+                _ => {}
+            }
+            Ok(Some("v_ok".to_string()))
+        }
+
+        fn merge_imported_delta_versions(
+            &self,
+            _room: &DataPlaneRoom,
+            _have_version: Option<&str>,
+            _payloads: &[DataPlaneDelta],
+        ) -> PortResult<Option<String>> {
+            Ok(Some("v_merged".to_string()))
+        }
+
+        fn export_room_delta(
+            &self,
+            _ws: &WorkspaceId,
+            room: &DataPlaneRoom,
+            have_version: Option<&str>,
+        ) -> PortResult<DataPlaneSyncResult> {
+            match room {
+                DataPlaneRoom::FlockDoc { flock_doc_id } if flock_doc_id.contains(":mf:") => {
+                    if have_version.is_none() {
+                        Ok(DataPlaneSyncResult {
+                            server_version: Some("mf_v1".to_string()),
+                            payload: Some(DataPlaneDelta::FlockJson {
+                                bundle: json!({ "version": 0, "entries": {} }),
+                            }),
+                        })
+                    } else {
+                        Ok(DataPlaneSyncResult {
+                            server_version: Some("mf_v1".to_string()),
+                            payload: None,
+                        })
+                    }
+                }
+                DataPlaneRoom::Doc { doc_id }
+                    if doc_id == "session-rust-new" || doc_id == "session-offline-local" =>
+                {
+                    if have_version.is_none() {
+                        let d = loro::LoroDoc::new();
+                        d.get_text("msg").insert(0, doc_id).unwrap();
+                        let bytes = d.export(loro::ExportMode::Snapshot).unwrap();
+                        Ok(DataPlaneSyncResult {
+                            server_version: Some("doc_v1".to_string()),
+                            payload: Some(DataPlaneDelta::DocUpdate {
+                                data_base64: STANDARD.encode(bytes),
+                            }),
+                        })
+                    } else {
+                        Ok(DataPlaneSyncResult {
+                            server_version: Some("doc_v1".to_string()),
+                            payload: None,
+                        })
+                    }
+                }
+                _ => Ok(DataPlaneSyncResult {
+                    server_version: Some("v1".to_string()),
+                    payload: None,
+                }),
+            }
+        }
+
+        fn register_local_machine(
+            &self,
+            _ws: &WorkspaceId,
+            _reg: &lody_ports::LocalMachineRegistration,
+        ) -> PortResult<()> {
+            Ok(())
+        }
+
+        fn read_session_meta_fields_map(
+            &self,
+            ws: &WorkspaceId,
+            session_id: &str,
+        ) -> PortResult<Option<serde_json::Map<String, Value>>> {
+            if ws.0 == "ws_interop" && session_id == "rust-new" {
+                let mut m = serde_json::Map::new();
+                m.insert("id".to_string(), json!("rust-new"));
+                m.insert("machineId".to_string(), json!("m_i_1"));
+                return Ok(Some(m));
+            }
+            Ok(None)
+        }
+
+        fn list_workspace_session_meta_fields(
+            &self,
+            ws: &WorkspaceId,
+        ) -> PortResult<Vec<(String, serde_json::Map<String, Value>)>> {
+            if ws.0 == "ws_interop" && self.list_idle.load(Ordering::SeqCst) {
+                let mut m = serde_json::Map::new();
+                m.insert("id".to_string(), json!("s-idle-ts"));
+                m.insert("machineId".to_string(), json!("peer-ts-machine"));
+                m.insert("isArchived".to_string(), json!(false));
+                return Ok(vec![("s-idle-ts".to_string(), m)]);
+            }
+            Ok(Vec::new())
+        }
+
+        fn list_machine_sessions_needing_dispatch(
+            &self,
+            _ws: &WorkspaceId,
+            _mid: &str,
+        ) -> PortResult<Vec<LoroMetaSessionInfo>> {
+            Ok(Vec::new())
+        }
+    }
+
+    struct RecordingSink(tokio::sync::mpsc::UnboundedSender<(String, DataPlaneRoom)>);
+    impl DataPlanePushSink for RecordingSink {
+        fn notify_room_updated(&self, ws: &str, room: DataPlaneRoom) {
+            drop(self.0.send((ws.to_string(), room)));
+        }
+        fn push_session_presence(&self, _: &str, _: &str, _: Option<Value>) {}
+    }
+
+    fn multipart_snapshot(
+        snap_offset: &str,
+        next_offset: &str,
+        body_bytes: &[u8],
+    ) -> (HeaderMap, Vec<u8>) {
+        let boundary = "b_test_snap";
+        let mut body = Vec::new();
+        body.extend_from_slice(
+            format!("--{boundary}\r\nContent-Type: application/octet-stream\r\n\r\n").as_bytes(),
+        );
+        body.extend_from_slice(body_bytes);
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        let mut h = HeaderMap::new();
+        h.insert(
+            axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_str(&format!("multipart/mixed; boundary={boundary}"))
+                .unwrap(),
+        );
+        h.insert(
+            "stream-snapshot-offset",
+            axum::http::HeaderValue::from_str(snap_offset).unwrap(),
+        );
+        h.insert(
+            "stream-next-offset",
+            axum::http::HeaderValue::from_str(next_offset).unwrap(),
+        );
+        (h, body)
+    }
+
+    async fn i_query(Json(body): Json<ConvexCallBody>) -> Json<Value> {
+        let val = match body.path.as_str() {
+            "deviceAuth:listMyWorkspacesForCliToken" => json!({
+                "valid": true,
+                "userId": "user_i_1",
+                "workspaces": [
+                    { "id": "ws_interop", "name": "Interop WS", "slug": "interop", "role": "owner", "contentMode": "plaintext" }
+                ]
+            }),
+            _ => json!(null),
+        };
+        Json(json!({ "status": "success", "value": val }))
+    }
+
+    async fn i_mutation() -> Json<Value> {
+        Json(json!({ "status": "success", "value": {} }))
+    }
+
+    async fn i_time() -> Json<Value> {
+        Json(json!({ "serverTimeMs": 1_760_000_000_000u64 }))
+    }
+
+    async fn i_mint(State(st): State<Arc<InteropState>>) -> Response {
+        Json(json!({
+            "token": "tok_interop",
+            "gatewayBaseUrl": format!("{}/gw", st.origin),
+            "expiresIn": 3600
+        }))
+        .into_response()
+    }
+
+    async fn i_stream_get(
+        State(st): State<Arc<InteropState>>,
+        axum::extract::Path(stream_id): axum::extract::Path<String>,
+        Query(q): Query<HarnessStreamQuery>,
+    ) -> Result<(HeaderMap, Vec<u8>), StatusCode> {
+        if q.ephemeral.is_some() {
+            let mut h = HeaderMap::new();
+            h.insert(
+                axum::http::header::CONTENT_TYPE,
+                axum::http::HeaderValue::from_static("text/event-stream"),
+            );
+            return Ok((h, b":ok\n\n".to_vec()));
+        }
+        if stream_id.ends_with(":meta") {
+            if q.live.as_deref() == Some("sse") {
+                let off = q.offset.unwrap_or_default();
+                st.meta_sse_offsets.lock().push(off.clone());
+                if off == "00000000000000000020" {
+                    let _delivered = st.sse_offset_20_tx.send(true).is_ok();
+                }
+                if !st.meta_410_sent.swap(true, Ordering::SeqCst) {
+                    return Err(StatusCode::GONE);
+                }
+                let mut h = HeaderMap::new();
+                h.insert(
+                    axum::http::header::CONTENT_TYPE,
+                    axum::http::HeaderValue::from_static("text/event-stream"),
+                );
+                return Ok((h, b":ok\n\n".to_vec()));
+            }
+            let call = st.meta_boot_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if call == 1 {
+                return Ok(multipart_snapshot(
+                    "00000000000000000005",
+                    "00000000000000000005",
+                    &st.zstd_flk2_initial,
+                ));
+            }
+            return Ok(multipart_snapshot(
+                "00000000000000000020",
+                "00000000000000000020",
+                &st.zstd_flk2_after_410,
+            ));
+        }
+        if stream_id.ends_with(":s:s-idle-ts") {
+            if q.live.as_deref() == Some("sse") {
+                let next = st.session_sse_connected.borrow().saturating_add(1);
+                let _delivered = st.session_sse_connected.send(next).is_ok();
+                let mut h = HeaderMap::new();
+                h.insert(
+                    axum::http::header::CONTENT_TYPE,
+                    axum::http::HeaderValue::from_static("text/event-stream"),
+                );
+                return Ok((h, b":ok\n\n".to_vec()));
+            }
+            let call = st.idle_doc_boot_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            let body_doc = if call == 1 {
+                &st.zstd_idle_doc_snap
+            } else {
+                &st.live_ts_reply_doc
+            };
+            return Ok(multipart_snapshot(
+                "00000000000000000003",
+                "00000000000000000003",
+                body_doc,
+            ));
+        }
+        if stream_id.ends_with(":s:rust-new") {
+            if q.live.as_deref() == Some("sse") {
+                let next = st.rust_new_sse_connected.borrow().saturating_add(1);
+                let _delivered = st.rust_new_sse_connected.send(next).is_ok();
+                let mut framed = Vec::new();
+                let item = &st.live_ts_reply_doc;
+                framed.extend_from_slice(&(item.len() as u32).to_be_bytes());
+                framed.extend_from_slice(item);
+                let b64 = STANDARD.encode(&framed);
+                let mut h = HeaderMap::new();
+                h.insert(
+                    axum::http::header::CONTENT_TYPE,
+                    axum::http::HeaderValue::from_static("text/event-stream"),
+                );
+                return Ok((
+                    h,
+                    format!(
+                        "event: data\ndata: {b64}\n\nevent: control\ndata: {{\"streamNextOffset\":\"00000000000000000008\"}}\n\n"
+                    )
+                    .into_bytes(),
+                ));
+            }
+            let mut h = HeaderMap::new();
+            h.insert(
+                "stream-next-offset",
+                axum::http::HeaderValue::from_static("00000000000000000004"),
+            );
+            return Ok((h, Vec::new()));
+        }
+        let mut h = HeaderMap::new();
+        h.insert(
+            "stream-next-offset",
+            axum::http::HeaderValue::from_static("00000000000000000001"),
+        );
+        Ok((h, Vec::new()))
+    }
+
+    async fn i_stream_post_or_put(
+        State(st): State<Arc<InteropState>>,
+        axum::extract::Path(stream_id): axum::extract::Path<String>,
+    ) -> StatusCode {
+        if stream_id.contains(":mf:") {
+            let n = st.mf_posts.fetch_add(1, Ordering::SeqCst) + 1;
+            let _delivered = st.mf_post_tx.send(n).is_ok();
+        } else if stream_id.ends_with(":s:rust-new") {
+            let n = st.rust_session_posts.fetch_add(1, Ordering::SeqCst) + 1;
+            let _delivered = st.rust_session_post_tx.send(n).is_ok();
+        } else if stream_id.ends_with(":s:offline-local") {
+            let n = st.offline_doc_posts.fetch_add(1, Ordering::SeqCst) + 1;
+            let _delivered = st.offline_doc_post_tx.send(n).is_ok();
+        }
+        StatusCode::OK
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+
+    let idle_doc = loro::LoroDoc::new();
+    idle_doc.get_text("msg").insert(0, "hello from ts").unwrap();
+    let idle_snap = idle_doc.export(loro::ExportMode::Snapshot).unwrap();
+    let zstd_idle_doc_snap = zstd::bulk::compress(&idle_snap, 3).unwrap();
+
+    let ts_reply = loro::LoroDoc::new();
+    ts_reply.get_text("msg").insert(0, "ts-live-reply").unwrap();
+    let live_ts_reply_doc = ts_reply.export(loro::ExportMode::Snapshot).unwrap();
+
+    let zstd_flk2_initial = zstd::bulk::compress(b"FLK2-initial", 3).unwrap();
+    let zstd_flk2_after_410 = zstd::bulk::compress(b"FLK2-after-410", 3).unwrap();
+
+    let (session_sse_tx, mut session_sse_rx) = watch::channel(0u32);
+    let (rust_new_sse_tx, mut rust_new_sse_rx) = watch::channel(0u32);
+    let (rust_post_tx, mut rust_post_rx) = watch::channel(0u32);
+    let (offline_post_tx, mut offline_post_rx) = watch::channel(0u32);
+    let (mf_post_tx, mut mf_post_rx) = watch::channel(0u32);
+    let (imported_tx, mut imported_rx) = watch::channel(0u32);
+    let (post_410_tx, mut post_410_rx) = watch::channel(false);
+    let (sse_offset_20_tx, mut sse_offset_20_rx) = watch::channel(false);
+    let (live_reply_tx, mut live_reply_rx) = watch::channel(false);
+
+    let state = Arc::new(InteropState {
+        origin: origin.clone(),
+        meta_boot_calls: AtomicU32::new(0),
+        idle_doc_boot_calls: AtomicU32::new(0),
+        session_sse_connected: session_sse_tx,
+        rust_new_sse_connected: rust_new_sse_tx,
+        meta_410_sent: AtomicBool::new(false),
+        meta_sse_offsets: Mutex::new(Vec::new()),
+        sse_offset_20_tx,
+        rust_session_posts: AtomicU32::new(0),
+        rust_session_post_tx: rust_post_tx,
+        offline_doc_posts: AtomicU32::new(0),
+        offline_doc_post_tx: offline_post_tx,
+        mf_posts: AtomicU32::new(0),
+        mf_post_tx,
+        zstd_flk2_initial,
+        zstd_flk2_after_410,
+        zstd_idle_doc_snap,
+        live_ts_reply_doc,
+    });
+
+    let app = Router::new()
+        .route("/api/query", post(i_query))
+        .route("/api/mutation", post(i_mutation))
+        .route("/api/time", get(i_time))
+        .route("/api/loro-streams/token", post(i_mint))
+        .route("/gw/ds/lody/{stream_id}/bootstrap", get(i_stream_get))
+        .route(
+            "/gw/ds/lody/{stream_id}",
+            get(i_stream_get)
+                .post(i_stream_post_or_put)
+                .put(i_stream_post_or_put),
+        )
+        .with_state(Arc::clone(&state));
+    let server = tokio::spawn(async move {
+        drop(axum::serve(listener, app).await);
+    });
+
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        temp.path().join("credentials.json"),
+        json!({ "token": "cli_tok_i", "user": { "id": "user_i_1" } }).to_string(),
+    )
+    .unwrap();
+    let env = CloudEnvConfig {
+        is_cloud_platform: true,
+        auth_url: Some(origin.clone()),
+        auth_site_url: Some(origin.clone()),
+        server_url: Some(origin),
+        loro_streams_ws_enabled: false,
+        https_proxy: None,
+        no_proxy: Vec::new(),
+    };
+    let bridge = CloudSyncBridge::from_env_and_data_dir(env, temp.path()).expect("bridge");
+    let bootstrap = tokio::task::spawn_blocking({
+        let b = Arc::clone(&bridge);
+        let p = temp.path().to_path_buf();
+        move || b.bootstrap_catalog(&p, "m_i_1").unwrap().unwrap()
+    })
+    .await
+    .unwrap();
+
+    let sync_port = Arc::new(InteropSyncPort {
+        imported_flock_bins: Mutex::new(Vec::new()),
+        imported_docs: Mutex::new(BTreeMap::new()),
+        imported_tx,
+        post_410_tx,
+        live_reply_tx,
+        list_idle: AtomicBool::new(false),
+    });
+    let (push_tx, _push_rx) = tokio::sync::mpsc::unbounded_channel();
+    let virtual_clock = Arc::new(lody_ports::VirtualClock::new(1_760_000_000_000));
+    let clock: Arc<dyn ClockPort> = Arc::clone(&virtual_clock) as Arc<dyn ClockPort>;
+    let handle = bridge
+        .start(RemoteSyncContext {
+            provider_check: None,
+            data_dir: temp.path().to_path_buf(),
+            machine_id: "m_i_1".to_string(),
+            default_machine_name: "m_i_1".to_string(),
+            cli_version: "1.0.0-test".to_string(),
+            os: "macos".to_string(),
+            bootstrap,
+            sync_port: sync_port.clone(),
+            local_push_sink: Arc::new(RecordingSink(push_tx)),
+            room_changed_notifier: Arc::new(|_, _| {}),
+            machine_monitor_sampler: None,
+            clock,
+            ids: Arc::new(SequentialIdGenerator::new(1)),
+        })
+        .unwrap();
+
+    // Queue an offline session doc update BEFORE bootstrap finishes (yield_now hasn't run bootstrap).
+    handle.notify_room_updated(
+        "ws_interop",
+        DataPlaneRoom::Doc {
+            doc_id: "session-offline-local".to_string(),
+        },
+    );
+
+    // 1. Zstd FLK2 bootstrap + 410 re-bootstrap + offline flush MUST NOT bulk-subscribe
+    //    historical peer sessions (`s-idle-ts`) from `:meta` alone:
+    wait_watch_at_least(&mut imported_rx, 1, 30).await;
+    wait_watch_at_least(&mut mf_post_rx, 1, 30).await;
+    wait_watch_at_least(&mut offline_post_rx, 1, 30).await;
+
+    post_410_rx.wait_for(|v| *v).await.unwrap();
+    sse_offset_20_rx.wait_for(|v| *v).await.unwrap();
+    let offsets = state.meta_sse_offsets.lock().clone();
+    assert!(
+        offsets.contains(&"00000000000000000005".to_string())
+            && offsets.contains(&"00000000000000000020".to_string()),
+        "410 Gone must re-bootstrap :meta and advance SSE offset: {offsets:?}"
+    );
+    assert_eq!(
+        state.idle_doc_boot_calls.load(Ordering::SeqCst),
+        0,
+        "historical peer session s-idle-ts must not be subscribed on :meta scan alone"
+    );
+
+    // 2. Observer join (UDS retain) subscribes on demand, receives zstd snapshot, and releases cleanly;
+    //    subsequent on-demand `sync_room_for_read_blocking` re-pulls remote updates:
+    let idle_room = DataPlaneRoom::Doc {
+        doc_id: "session-s-idle-ts".to_string(),
+    };
+    handle.retain_room_observer("ws_interop", idle_room.clone());
+    wait_watch_at_least(&mut session_sse_rx, 1, 30).await;
+    assert_eq!(
+        sync_port
+            .imported_docs
+            .lock()
+            .get("session-s-idle-ts")
+            .cloned(),
+        Some(vec!["hello from ts".to_string()]),
+        "retained observer must bootstrap & decompress zstd snapshot"
+    );
+    handle.release_room_observer("ws_interop", idle_room.clone());
+    tokio::task::yield_now().await;
+
+    let handle_for_read = Arc::clone(&handle);
+    tokio::task::spawn_blocking(move || {
+        handle_for_read.sync_room_for_read_blocking("ws_interop", idle_room, 2_000, 10_000)
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        sync_port
+            .imported_docs
+            .lock()
+            .get("session-s-idle-ts")
+            .cloned(),
+        Some(vec![
+            "hello from ts".to_string(),
+            "ts-live-reply".to_string()
+        ]),
+        "on-demand read after release must re-pull newer TS remote updates"
+    );
+    virtual_clock.advance_ms(10_050);
+    advance_virtual(Duration::from_millis(10_050)).await;
+
+    // 3. Rust pushes new session -> transient SSE attaches and receives TS live reply, then cleans up:
+    handle.notify_room_updated(
+        "ws_interop",
+        DataPlaneRoom::Doc {
+            doc_id: "session-rust-new".to_string(),
+        },
+    );
+    wait_watch_at_least(&mut rust_post_rx, 1, 30).await;
+    wait_watch_at_least(&mut rust_new_sse_rx, 1, 30).await;
+    live_reply_rx.wait_for(|v| *v).await.unwrap();
+    assert_eq!(
+        sync_port
+            .imported_docs
+            .lock()
+            .get("session-rust-new")
+            .cloned(),
+        Some(vec!["ts-live-reply".to_string()])
+    );
+    virtual_clock.advance_ms(120_050);
+    advance_virtual(Duration::from_millis(120_050)).await;
+
+    handle.shutdown();
+    server.abort();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cloud_bridge_limits_permanent_sse_to_pending_local_and_releases_transient_remote_reads() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    use lody_ports::LoroMetaSessionInfo;
+    use parking_lot::Mutex;
+    use std::collections::BTreeMap;
+    use tokio::sync::watch;
+
+    struct ScopeState {
+        origin: String,
+        session_boot_counts: Mutex<BTreeMap<String, u32>>,
+        session_sse_counts: Mutex<BTreeMap<String, u32>>,
+        remote_post_tx: watch::Sender<u32>,
+        remote_posts: AtomicU32,
+        pending_sse_tx: watch::Sender<u32>,
+        meta_sse_sent_update: AtomicBool,
+        remote_snap: Vec<u8>,
+    }
+
+    struct ScopeSyncPort {
+        meta_imports_tx: watch::Sender<u32>,
+        meta_imports: AtomicU32,
+        remote_imported_tx: watch::Sender<u32>,
+        remote_imported: AtomicU32,
+    }
+
+    impl DataPlaneSyncPort for ScopeSyncPort {
+        fn import_room_delta(
+            &self,
+            _ws: &WorkspaceId,
+            room: &DataPlaneRoom,
+            _delta: DataPlaneDelta,
+        ) -> PortResult<Option<String>> {
+            if matches!(room, DataPlaneRoom::Meta) {
+                let n = self.meta_imports.fetch_add(1, Ordering::SeqCst) + 1;
+                let _delivered = self.meta_imports_tx.send(n).is_ok();
+            } else if matches!(room, DataPlaneRoom::Doc { doc_id } if doc_id == "session-s-remote-1")
+            {
+                let n = self.remote_imported.fetch_add(1, Ordering::SeqCst) + 1;
+                let _delivered = self.remote_imported_tx.send(n).is_ok();
+            }
+            Ok(Some("v1".to_string()))
+        }
+
+        fn export_room_delta(
+            &self,
+            _ws: &WorkspaceId,
+            room: &DataPlaneRoom,
+            have_version: Option<&str>,
+        ) -> PortResult<DataPlaneSyncResult> {
+            if matches!(room, DataPlaneRoom::Doc { doc_id } if doc_id == "session-s-remote-1")
+                && have_version.is_none()
+            {
+                return Ok(DataPlaneSyncResult {
+                    server_version: Some("rv1".to_string()),
+                    payload: Some(DataPlaneDelta::DocUpdate {
+                        data_base64: STANDARD.encode(b"remote-write"),
+                    }),
+                });
+            }
+            Ok(DataPlaneSyncResult {
+                server_version: Some("v1".to_string()),
+                payload: None,
+            })
+        }
+
+        fn register_local_machine(
+            &self,
+            _ws: &WorkspaceId,
+            _reg: &lody_ports::LocalMachineRegistration,
+        ) -> PortResult<()> {
+            Ok(())
+        }
+
+        fn read_session_meta_fields_map(
+            &self,
+            _ws: &WorkspaceId,
+            session_id: &str,
+        ) -> PortResult<Option<serde_json::Map<String, Value>>> {
+            let mut map = serde_json::Map::new();
+            map.insert("id".to_string(), json!(session_id));
+            let machine = if session_id.starts_with("s-local-") {
+                "m_scope"
+            } else {
+                "m_other"
+            };
+            map.insert("machineId".to_string(), json!(machine));
+            Ok(Some(map))
+        }
+
+        fn list_workspace_session_meta_fields(
+            &self,
+            _ws: &WorkspaceId,
+        ) -> PortResult<Vec<(String, serde_json::Map<String, Value>)>> {
+            let ids = [
+                ("s-local-pending", "m_scope"),
+                ("s-local-idle-1", "m_scope"),
+                ("s-local-idle-2", "m_scope"),
+                ("s-remote-1", "m_other"),
+                ("s-remote-2", "m_other"),
+                ("s-remote-3", "m_other"),
+            ];
+            Ok(ids
+                .into_iter()
+                .map(|(sid, mid)| {
+                    let mut m = serde_json::Map::new();
+                    m.insert("id".to_string(), json!(sid));
+                    m.insert("machineId".to_string(), json!(mid));
+                    m.insert("isArchived".to_string(), json!(false));
+                    (sid.to_string(), m)
+                })
+                .collect())
+        }
+
+        fn list_machine_sessions_needing_dispatch(
+            &self,
+            ws: &WorkspaceId,
+            machine_id: &str,
+        ) -> PortResult<Vec<LoroMetaSessionInfo>> {
+            if ws.0 != "ws_scope" {
+                return Ok(Vec::new());
+            }
+            let make_info = |sid: &str, pending: bool| LoroMetaSessionInfo {
+                session_id: sid.to_string(),
+                machine_id: machine_id.to_string(),
+                owner_user_id: Some("u_scope".to_string()),
+                agent_config_id: None,
+                cli_type: "test".to_string(),
+                agent_type: "test".to_string(),
+                project_kind: None,
+                local_project_id: None,
+                local_project_path: None,
+                use_worktree: false,
+                is_worktree: false,
+                project_branch: None,
+                base_branch: None,
+                branch_name: None,
+                parent_session_id: None,
+                repo_full_name: None,
+                acp_session_id: None,
+                history_backend: None,
+                message_queue_updated_at: None,
+                latest_user_msg_id: pending.then(|| "m1".to_string()),
+                last_handled_user_msg_id: None,
+                processing_user_msg_id: None,
+                last_canceled_turn: None,
+                is_archived: false,
+                is_deleted: false,
+            };
+            Ok(vec![
+                make_info("s-local-pending", true),
+                make_info("s-local-idle-1", false),
+                make_info("s-local-idle-2", false),
+            ])
+        }
+    }
+
+    struct NullSink;
+    impl DataPlanePushSink for NullSink {
+        fn notify_room_updated(&self, _: &str, _: DataPlaneRoom) {}
+        fn push_session_presence(&self, _: &str, _: &str, _: Option<Value>) {}
+    }
+
+    async fn s_query(Json(body): Json<ConvexCallBody>) -> Json<Value> {
+        let val = match body.path.as_str() {
+            "deviceAuth:listMyWorkspacesForCliToken" => json!({
+                "valid": true,
+                "userId": "u_scope",
+                "workspaces": [
+                    { "id": "ws_scope", "name": "Scope WS", "slug": "scope", "role": "owner", "contentMode": "plaintext" }
+                ]
+            }),
+            _ => json!(null),
+        };
+        Json(json!({ "status": "success", "value": val }))
+    }
+
+    async fn s_mutation() -> Json<Value> {
+        Json(json!({ "status": "success", "value": {} }))
+    }
+
+    async fn s_time() -> Json<Value> {
+        Json(json!({ "serverTimeMs": 1_760_000_000_000u64 }))
+    }
+
+    async fn s_mint(State(st): State<Arc<ScopeState>>) -> Response {
+        Json(json!({
+            "token": "tok_scope",
+            "gatewayBaseUrl": format!("{}/gw", st.origin),
+            "expiresIn": 3600
+        }))
+        .into_response()
+    }
+
+    async fn s_stream_get(
+        State(st): State<Arc<ScopeState>>,
+        axum::extract::Path(stream_id): axum::extract::Path<String>,
+        Query(q): Query<HarnessStreamQuery>,
+    ) -> Result<(HeaderMap, Vec<u8>), StatusCode> {
+        if q.ephemeral.is_some() {
+            let mut h = HeaderMap::new();
+            h.insert(
+                axum::http::header::CONTENT_TYPE,
+                axum::http::HeaderValue::from_static("text/event-stream"),
+            );
+            return Ok((h, b":ok\n\n".to_vec()));
+        }
+        if let Some((_, sid)) = stream_id.split_once(":s:") {
+            if q.live.as_deref() == Some("sse") {
+                *st.session_sse_counts
+                    .lock()
+                    .entry(sid.to_string())
+                    .or_insert(0) += 1;
+                if sid == "s-local-pending" {
+                    let next = st.pending_sse_tx.borrow().saturating_add(1);
+                    let _delivered = st.pending_sse_tx.send(next).is_ok();
+                }
+                let mut h = HeaderMap::new();
+                h.insert(
+                    axum::http::header::CONTENT_TYPE,
+                    axum::http::HeaderValue::from_static("text/event-stream"),
+                );
+                return Ok((h, b":ok\n\n".to_vec()));
+            }
+            *st.session_boot_counts
+                .lock()
+                .entry(sid.to_string())
+                .or_insert(0) += 1;
+            let mut h = HeaderMap::new();
+            h.insert(
+                "stream-next-offset",
+                axum::http::HeaderValue::from_static("00000000000000000002"),
+            );
+            let body = if sid == "s-remote-1" {
+                st.remote_snap.clone()
+            } else {
+                Vec::new()
+            };
+            return Ok((h, body));
+        }
+        if stream_id.ends_with(":meta") && q.live.as_deref() == Some("sse") {
+            let mut h = HeaderMap::new();
+            h.insert(
+                axum::http::header::CONTENT_TYPE,
+                axum::http::HeaderValue::from_static("text/event-stream"),
+            );
+            if !st.meta_sse_sent_update.swap(true, Ordering::SeqCst) {
+                let item = serde_json::to_vec(&json!({ "entries": {} })).unwrap();
+                let mut framed = Vec::new();
+                framed.extend_from_slice(&(item.len() as u32).to_be_bytes());
+                framed.extend_from_slice(&item);
+                let b64 = STANDARD.encode(&framed);
+                return Ok((
+                    h,
+                    format!(
+                        "event: data\ndata: {b64}\n\nevent: control\ndata: {{\"streamNextOffset\":\"00000000000000000009\"}}\n\n"
+                    )
+                    .into_bytes(),
+                ));
+            }
+            return Ok((h, b":ok\n\n".to_vec()));
+        }
+        let mut h = HeaderMap::new();
+        h.insert(
+            "stream-next-offset",
+            axum::http::HeaderValue::from_static("00000000000000000001"),
+        );
+        Ok((h, Vec::new()))
+    }
+
+    async fn s_stream_post_or_put(
+        State(st): State<Arc<ScopeState>>,
+        axum::extract::Path(stream_id): axum::extract::Path<String>,
+    ) -> StatusCode {
+        if stream_id.ends_with(":s:s-remote-1") {
+            let n = st.remote_posts.fetch_add(1, Ordering::SeqCst) + 1;
+            let _delivered = st.remote_post_tx.send(n).is_ok();
+        }
+        StatusCode::OK
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+
+    let remote_doc = loro::LoroDoc::new();
+    remote_doc.get_text("msg").insert(0, "remote-only").unwrap();
+    let remote_snap = remote_doc.export(loro::ExportMode::Snapshot).unwrap();
+
+    let (remote_post_tx, mut remote_post_rx) = watch::channel(0u32);
+    let (pending_sse_tx, mut pending_sse_rx) = watch::channel(0u32);
+    let (meta_imports_tx, mut meta_imports_rx) = watch::channel(0u32);
+    let (remote_imported_tx, mut remote_imported_rx) = watch::channel(0u32);
+
+    let state = Arc::new(ScopeState {
+        origin: origin.clone(),
+        session_boot_counts: Mutex::new(BTreeMap::new()),
+        session_sse_counts: Mutex::new(BTreeMap::new()),
+        remote_post_tx,
+        remote_posts: AtomicU32::new(0),
+        pending_sse_tx,
+        meta_sse_sent_update: AtomicBool::new(false),
+        remote_snap,
+    });
+    let app = Router::new()
+        .route("/api/query", post(s_query))
+        .route("/api/mutation", post(s_mutation))
+        .route("/api/time", get(s_time))
+        .route("/api/loro-streams/token", post(s_mint))
+        .route("/gw/ds/lody/{stream_id}/bootstrap", get(s_stream_get))
+        .route(
+            "/gw/ds/lody/{stream_id}",
+            get(s_stream_get)
+                .post(s_stream_post_or_put)
+                .put(s_stream_post_or_put),
+        )
+        .with_state(Arc::clone(&state));
+    let server = tokio::spawn(async move {
+        drop(axum::serve(listener, app).await);
+    });
+
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        temp.path().join("credentials.json"),
+        json!({ "token": "cli_tok_s", "user": { "id": "u_scope" } }).to_string(),
+    )
+    .unwrap();
+    let bridge = CloudSyncBridge::from_env_and_data_dir(
+        CloudEnvConfig {
+            is_cloud_platform: true,
+            auth_url: Some(origin.clone()),
+            auth_site_url: Some(origin.clone()),
+            server_url: Some(origin),
+            loro_streams_ws_enabled: false,
+            https_proxy: None,
+            no_proxy: Vec::new(),
+        },
+        temp.path(),
+    )
+    .expect("bridge");
+    let bootstrap = tokio::task::spawn_blocking({
+        let b = Arc::clone(&bridge);
+        let p = temp.path().to_path_buf();
+        move || b.bootstrap_catalog(&p, "m_scope").unwrap().unwrap()
+    })
+    .await
+    .unwrap();
+
+    let sync_port = Arc::new(ScopeSyncPort {
+        meta_imports_tx,
+        meta_imports: AtomicU32::new(0),
+        remote_imported_tx,
+        remote_imported: AtomicU32::new(0),
+    });
+    let handle = bridge
+        .start(RemoteSyncContext {
+            provider_check: None,
+            data_dir: temp.path().to_path_buf(),
+            machine_id: "m_scope".to_string(),
+            default_machine_name: "m_scope".to_string(),
+            cli_version: "1.0.0-test".to_string(),
+            os: "macos".to_string(),
+            bootstrap,
+            sync_port: sync_port.clone(),
+            local_push_sink: Arc::new(NullSink),
+            room_changed_notifier: Arc::new(|_, _| {}),
+            machine_monitor_sampler: None,
+            clock: Arc::new(lody_ports::VirtualClock::new(1_760_000_000_000)),
+            ids: Arc::new(SequentialIdGenerator::new(1)),
+        })
+        .unwrap();
+
+    // Wait for startup pending local session SSE + one Meta SSE update to run ensure_machine_sessions_synced.
+    wait_watch_at_least(&mut pending_sse_rx, 1, 30).await;
+    wait_watch_at_least(&mut meta_imports_rx, 1, 30).await;
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+
+    assert_eq!(
+        state.session_sse_counts.lock().clone(),
+        BTreeMap::from([("s-local-pending".to_string(), 1)]),
+        "only pending local-machine session may open SSE"
+    );
+    let boots_before = state.session_boot_counts.lock().clone();
+    for sid in [
+        "s-local-idle-1",
+        "s-local-idle-2",
+        "s-remote-1",
+        "s-remote-2",
+        "s-remote-3",
+    ] {
+        assert_eq!(
+            boots_before.get(sid).copied().unwrap_or(0),
+            0,
+            "idle/remote session {sid} must have 0 bootstrap requests"
+        );
+    }
+
+    // Pushing a remote-machine session doc without a UDS observer must not auto-subscribe SSE.
+    handle.notify_room_updated(
+        "ws_scope",
+        DataPlaneRoom::Doc {
+            doc_id: "session-s-remote-1".to_string(),
+        },
+    );
+    wait_watch_at_least(&mut remote_post_rx, 1, 30).await;
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        state
+            .session_sse_counts
+            .lock()
+            .get("s-remote-1")
+            .copied()
+            .unwrap_or(0),
+        0,
+        "remote-machine push must not start SSE without an observer"
+    );
+
+    // One-off transient read of remote session performs 1 bootstrap, then releases with 0 SSE/pulls.
+    let h_read = Arc::clone(&handle);
+    tokio::task::spawn_blocking(move || {
+        h_read.sync_room_for_read_blocking(
+            "ws_scope",
+            DataPlaneRoom::Doc {
+                doc_id: "session-s-remote-1".to_string(),
+            },
+            2_000,
+            5_000,
+        )
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    wait_watch_at_least(&mut remote_imported_rx, 1, 30).await;
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        state
+            .session_boot_counts
+            .lock()
+            .get("s-remote-1")
+            .copied()
+            .unwrap_or(0),
+        1,
+        "one-off remote read must bootstrap once"
+    );
+    assert_eq!(
+        state
+            .session_sse_counts
+            .lock()
+            .get("s-remote-1")
+            .copied()
+            .unwrap_or(0),
+        0,
+        "one-off remote read must release after first sync without starting SSE"
+    );
+
+    handle.shutdown();
+    server.abort();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cloud_sync_bridge_isolates_workspace_401_and_shares_account_revocation() {
+    #[derive(Clone)]
+    struct RevocationState {
+        in_flight: Arc<AtomicU32>,
+        idle_tx: tokio::sync::watch::Sender<u32>,
+        catalog_revoked: Arc<AtomicBool>,
+        ws_a_token_revoked: Arc<AtomicBool>,
+        query_calls: Arc<AtomicU32>,
+        ws_a_401_tx: tokio::sync::watch::Sender<u32>,
+        ws_b_sse_tx: tokio::sync::watch::Sender<u32>,
+        catalog_401_tx: tokio::sync::watch::Sender<u32>,
+        origin: String,
+    }
+
+    async fn q_handler(
+        State(st): State<Arc<RevocationState>>,
+        Json(body): Json<Value>,
+    ) -> Response {
+        st.in_flight.fetch_add(1, Ordering::SeqCst);
+        st.query_calls.fetch_add(1, Ordering::SeqCst);
+        let path = body.get("path").and_then(Value::as_str).unwrap_or("");
+        let resp = match path {
+            "deviceAuth:listMyWorkspacesForCliToken" => {
+                if st.catalog_revoked.load(Ordering::SeqCst) {
+                    st.catalog_401_tx.send_modify(|n| *n = n.saturating_add(1));
+                    (
+                        StatusCode::UNAUTHORIZED,
+                        Json(json!({ "status": "error", "errorCode": "AUTH_REVOKED", "errorMessage": "cli token revoked" })),
+                    )
+                        .into_response()
+                } else {
+                    Json(json!({
+                        "status": "success",
+                        "value": {
+                            "valid": true,
+                            "userId": "u_bridge",
+                            "workspaces": [
+                                { "id": "ws_a", "name": "Workspace A" },
+                                { "id": "ws_b", "name": "Workspace B" }
+                            ]
+                        }
+                    }))
+                    .into_response()
+                }
+            }
+            "machines:canDelegateMachineUseFromCliToken" | "machines:canUseMachineFromCliToken" => {
+                let ws_id = body.pointer("/args/workspaceId").and_then(Value::as_str);
+                let allowed = ws_id == Some("ws_b") && !st.catalog_revoked.load(Ordering::SeqCst);
+                Json(json!({ "status": "success", "value": { "allowed": allowed } }))
+                    .into_response()
+            }
+            _ => (StatusCode::BAD_REQUEST, "unexpected query").into_response(),
+        };
+        if st.in_flight.fetch_sub(1, Ordering::SeqCst) == 1 {
+            st.idle_tx.send_modify(|n| *n = n.saturating_add(1));
+        }
+        resp
+    }
+
+    async fn m_handler() -> Json<Value> {
+        Json(json!({
+            "status": "success",
+            "value": { "success": true, "existing": true, "sharedWithTeam": false }
+        }))
+    }
+
+    async fn tok_handler(
+        State(st): State<Arc<RevocationState>>,
+        Json(body): Json<Value>,
+    ) -> Response {
+        st.in_flight.fetch_add(1, Ordering::SeqCst);
+        let ws = body
+            .get("workspaceId")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let resp = if ws == "ws_a" && st.ws_a_token_revoked.load(Ordering::SeqCst) {
+            st.ws_a_401_tx.send_modify(|n| *n = n.saturating_add(1));
+            (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "status": "error", "errorCode": "UNAUTHORIZED", "errorMessage": "ws_a gateway 401" })),
+            )
+                .into_response()
+        } else {
+            Json(json!({
+                "token": format!("stream_tok_{ws}"),
+                "expiresIn": 3600,
+                "gatewayBaseUrl": format!("{}/gw", st.origin),
+            }))
+            .into_response()
+        };
+        if st.in_flight.fetch_sub(1, Ordering::SeqCst) == 1 {
+            st.idle_tx.send_modify(|n| *n = n.saturating_add(1));
+        }
+        resp
+    }
+
+    #[derive(Deserialize)]
+    struct StreamQ {
+        live: Option<String>,
+    }
+
+    async fn stream_handler(
+        State(st): State<Arc<RevocationState>>,
+        axum::extract::Path(stream_id): axum::extract::Path<String>,
+        Query(q): Query<StreamQ>,
+    ) -> Response {
+        let mut h = HeaderMap::new();
+        if q.live.as_deref() == Some("sse") {
+            if stream_id.starts_with("ws_b:") {
+                st.ws_b_sse_tx.send_modify(|n| *n = n.saturating_add(1));
+            }
+            h.insert(
+                axum::http::header::CONTENT_TYPE,
+                axum::http::header::HeaderValue::from_static("text/event-stream"),
+            );
+            return (StatusCode::OK, h, b":ok\n\n".to_vec()).into_response();
+        }
+        h.insert(
+            "stream-next-offset",
+            axum::http::header::HeaderValue::from_static("00000000000000000001"),
+        );
+        (StatusCode::OK, h, Vec::<u8>::new()).into_response()
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let (idle_tx, mut idle_rx) = tokio::sync::watch::channel(0u32);
+    let (ws_a_401_tx, mut ws_a_401_rx) = tokio::sync::watch::channel(0u32);
+    let (ws_b_sse_tx, mut ws_b_sse_rx) = tokio::sync::watch::channel(0u32);
+    let (catalog_401_tx, mut catalog_401_rx) = tokio::sync::watch::channel(0u32);
+    let state = Arc::new(RevocationState {
+        in_flight: Arc::new(AtomicU32::new(0)),
+        idle_tx,
+        catalog_revoked: Arc::new(AtomicBool::new(false)),
+        ws_a_token_revoked: Arc::new(AtomicBool::new(true)),
+        query_calls: Arc::new(AtomicU32::new(0)),
+        ws_a_401_tx,
+        ws_b_sse_tx,
+        catalog_401_tx,
+        origin: origin.clone(),
+    });
+    let app = Router::new()
+        .route("/api/query", post(q_handler))
+        .route("/api/mutation", post(m_handler))
+        .route("/api/loro-streams/token", post(tok_handler))
+        .route("/gw/ds/lody/{stream_id}", get(stream_handler))
+        .with_state(Arc::clone(&state));
+    let server = tokio::spawn(async move {
+        drop(axum::serve(listener, app).await);
+    });
+
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        temp.path().join("credentials.json"),
+        r#"{"token":"tok_b","user":{"id":"u_bridge"}}"#,
+    )
+    .unwrap();
+    let env = CloudEnvConfig {
+        is_cloud_platform: true,
+        auth_url: Some(origin.clone()),
+        auth_site_url: Some(origin.clone()),
+        server_url: Some(origin),
+        loro_streams_ws_enabled: false,
+        https_proxy: None,
+        no_proxy: Vec::new(),
+    };
+    let bridge = CloudSyncBridge::from_env_and_data_dir(env, temp.path()).expect("bridge");
+    let backend = bridge
+        .backend_port(Arc::new(VirtualClock::new(1_760_000_000_000)))
+        .expect("backend");
+    let bootstrap = tokio::task::spawn_blocking({
+        let b = Arc::clone(&bridge);
+        let p = temp.path().to_path_buf();
+        move || b.bootstrap_catalog(&p, "m_rem").unwrap().unwrap()
+    })
+    .await
+    .unwrap();
+
+    struct NoopSyncPort;
+    impl DataPlaneSyncPort for NoopSyncPort {
+        fn export_room_delta(
+            &self,
+            _: &WorkspaceId,
+            _: &DataPlaneRoom,
+            _: Option<&str>,
+        ) -> PortResult<DataPlaneSyncResult> {
+            Ok(DataPlaneSyncResult {
+                server_version: None,
+                payload: None,
+            })
+        }
+        fn import_room_delta(
+            &self,
+            _: &WorkspaceId,
+            _: &DataPlaneRoom,
+            _: DataPlaneDelta,
+        ) -> PortResult<Option<String>> {
+            Ok(None)
+        }
+        fn register_local_machine(
+            &self,
+            _: &WorkspaceId,
+            _: &LocalMachineRegistration,
+        ) -> PortResult<()> {
+            Ok(())
+        }
+    }
+    struct NoopSink;
+    impl DataPlanePushSink for NoopSink {
+        fn notify_room_updated(&self, _: &str, _: DataPlaneRoom) {}
+        fn push_session_presence(&self, _: &str, _: &str, _: Option<Value>) {}
+    }
+
+    #[derive(Default)]
+    struct BridgeEventVisitor {
+        message: Option<String>,
+        workspace_id: Option<String>,
+        parity_json: Option<String>,
+    }
+
+    impl lody_telemetry::tracing::field::Visit for BridgeEventVisitor {
+        fn record_str(&mut self, field: &lody_telemetry::tracing::field::Field, value: &str) {
+            match field.name() {
+                "message" => self.message = Some(value.to_string()),
+                "workspace_id" => self.workspace_id = Some(value.to_string()),
+                "parity_json" => self.parity_json = Some(value.to_string()),
+                _ => {}
+            }
+        }
+
+        fn record_debug(
+            &mut self,
+            field: &lody_telemetry::tracing::field::Field,
+            value: &dyn std::fmt::Debug,
+        ) {
+            let rendered = format!("{value:?}");
+            let unquoted = rendered
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or(&rendered)
+                .to_string();
+            match field.name() {
+                "message" if self.message.is_none() => self.message = Some(unquoted),
+                "workspace_id" if self.workspace_id.is_none() => self.workspace_id = Some(unquoted),
+                "parity_json" if self.parity_json.is_none() => self.parity_json = Some(unquoted),
+                _ => {}
+            }
+        }
+    }
+
+    struct BridgeEventSubscriber {
+        ws_a_stopped_tx: tokio::sync::watch::Sender<u32>,
+        bootstrapped_tx: tokio::sync::watch::Sender<u32>,
+        catalog_refused_tx: tokio::sync::watch::Sender<u32>,
+    }
+
+    impl lody_telemetry::tracing::Subscriber for BridgeEventSubscriber {
+        fn enabled(&self, _metadata: &lody_telemetry::tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(
+            &self,
+            _span: &lody_telemetry::tracing::span::Attributes<'_>,
+        ) -> lody_telemetry::tracing::span::Id {
+            lody_telemetry::tracing::span::Id::from_u64(1)
+        }
+
+        fn record(
+            &self,
+            _span: &lody_telemetry::tracing::span::Id,
+            _values: &lody_telemetry::tracing::span::Record<'_>,
+        ) {
+        }
+
+        fn record_follows_from(
+            &self,
+            _span: &lody_telemetry::tracing::span::Id,
+            _follows: &lody_telemetry::tracing::span::Id,
+        ) {
+        }
+
+        fn event(&self, event: &lody_telemetry::tracing::Event<'_>) {
+            let mut visitor = BridgeEventVisitor::default();
+            event.record(&mut visitor);
+            let msg = visitor.message.as_deref().unwrap_or("");
+            if msg == "cloud workspace bootstrap stopped due to terminal auth/permission error"
+                && visitor.workspace_id.as_deref() == Some("ws_a")
+            {
+                self.ws_a_stopped_tx
+                    .send_modify(|next| *next = next.saturating_add(1));
+            }
+            if event.metadata().target() == lody_telemetry::PARITY_TRACE_TARGET
+                && visitor
+                    .parity_json
+                    .as_deref()
+                    .is_some_and(|raw| raw.contains("cloud_stream_bootstrapped"))
+            {
+                self.bootstrapped_tx
+                    .send_modify(|next| *next = next.saturating_add(1));
+            }
+            if msg == "cloud catalog refresh refused; stopping catalog discovery" {
+                self.catalog_refused_tx
+                    .send_modify(|next| *next = next.saturating_add(1));
+            }
+        }
+
+        fn enter(&self, _span: &lody_telemetry::tracing::span::Id) {}
+        fn exit(&self, _span: &lody_telemetry::tracing::span::Id) {}
+    }
+
+    let (ws_a_stopped_tx, mut ws_a_stopped_rx) = tokio::sync::watch::channel(0u32);
+    let (bootstrapped_tx, mut bootstrapped_rx) = tokio::sync::watch::channel(0u32);
+    let (catalog_refused_tx, mut catalog_refused_rx) = tokio::sync::watch::channel(0u32);
+    let _sub_guard = lody_telemetry::tracing::subscriber::set_default(BridgeEventSubscriber {
+        ws_a_stopped_tx,
+        bootstrapped_tx,
+        catalog_refused_tx,
+    });
+
+    let handle = bridge
+        .start(RemoteSyncContext {
+            provider_check: None,
+            data_dir: temp.path().to_path_buf(),
+            machine_id: "m_rem".to_string(),
+            default_machine_name: "m_rem".to_string(),
+            cli_version: "1.0.0-test".to_string(),
+            os: "macos".to_string(),
+            bootstrap,
+            sync_port: Arc::new(NoopSyncPort),
+            local_push_sink: Arc::new(NoopSink),
+            room_changed_notifier: Arc::new(|_, _| {}),
+            machine_monitor_sampler: None,
+            clock: Arc::new(VirtualClock::new(1_760_000_000_000)),
+            ids: Arc::new(SequentialIdGenerator::new(1)),
+        })
+        .expect("start bridge");
+
+    // 1. Single-workspace 401 on ws_a stops ws_a without marking the account revoked; ws_b stays usable.
+    wait_watch_at_least(&mut ws_a_401_rx, 1, 30).await;
+    wait_watch_at_least(&mut ws_a_stopped_rx, 1, 30).await;
+    wait_watch_at_least(&mut ws_b_sse_rx, 1, 30).await;
+    wait_watch_at_least(&mut bootstrapped_rx, 1, 30).await;
+    wait_http_idle(&state.in_flight, &mut idle_rx, 30).await;
+
+    assert_eq!(
+        backend.control_plane().has_authenticated_session(),
+        Some(true)
+    );
+    let b_wsb = Arc::clone(&backend);
+    tokio::task::spawn_blocking(move || {
+        let cp = b_wsb.control_plane();
+        assert_eq!(
+            cp.authenticated_user_id().unwrap(),
+            Some(UserId("u_bridge".to_string()))
+        );
+        assert_eq!(
+            cp.verify_delegated_machine_access(&MachineAccessCheck {
+                workspace_id: WorkspaceId("ws_b".to_string()),
+                requester_user_id: UserId("u_bridge".to_string()),
+                machine_id: Some(MachineId("m_rem".to_string())),
+                local_project_id: None,
+            })
+            .unwrap(),
+            MachineAccessDecision::Allowed
+        );
+        assert!(
+            cp.verify_session_history_read(
+                &WorkspaceId("ws_b".to_string()),
+                &MachineId("m_rem".to_string()),
+                &SessionId("s_b".to_string()),
+                "u_bridge",
+            )
+            .unwrap()
+        );
+    })
+    .await
+    .unwrap();
+
+    // 2. Account-level catalog 401 flips shared auth_revoked -> backend short-circuits with 0 requests.
+    state.catalog_revoked.store(true, Ordering::SeqCst);
+    advance_virtual(Duration::from_secs(65)).await;
+    wait_watch_at_least(&mut catalog_401_rx, 1, 30).await;
+    wait_watch_at_least(&mut catalog_refused_rx, 1, 30).await;
+    wait_http_idle(&state.in_flight, &mut idle_rx, 30).await;
+    assert_eq!(
+        backend.control_plane().has_authenticated_session(),
+        Some(false),
+        "account-level catalog 401 must propagate shared revocation to BackendPort"
+    );
+    let queries_before_check = state.query_calls.load(Ordering::SeqCst);
+    assert_eq!(
+        backend.control_plane().authenticated_user_id().unwrap(),
+        None
+    );
+    assert_eq!(
+        state.query_calls.load(Ordering::SeqCst),
+        queries_before_check,
+        "revoked backend must short-circuit locally without network queries"
+    );
+
+    handle.shutdown();
+    server.abort();
+}
+
+#[tokio::test]
+async fn cloud_sync_bridge_from_profile_routes_both_control_and_sync_to_self_hosted() {
+    async fn profile_q_handler(
+        State(seen_tokens): State<Arc<parking_lot::Mutex<Vec<String>>>>,
+        Json(body): Json<Value>,
+    ) -> Json<Value> {
+        let path = body.get("path").and_then(Value::as_str).unwrap_or("");
+        match path {
+            "deviceAuth:listMyWorkspacesForCliToken" => {
+                if let Some(tok) = body.pointer("/args/token").and_then(Value::as_str) {
+                    seen_tokens.lock().push(tok.to_string());
+                }
+                Json(json!({
+                    "status": "success",
+                    "value": { "valid": true, "userId": "u_selfhost", "workspaces": [] }
+                }))
+            }
+            _ => Json(json!({ "status": "error", "errorMessage": "unexpected" })),
+        }
+    }
+
+    let seen_tokens = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+    let app = Router::new()
+        .route("/api/query", post(profile_q_handler))
+        .with_state(Arc::clone(&seen_tokens));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let server = tokio::spawn(async move {
+        drop(axum::serve(listener, app).await);
+    });
+
+    let profile = lody_backend::ServerProfile::from_discovery_json(
+        &origin,
+        &json!({
+            "schemaVersion": 1,
+            "instanceId": "inst_selfhost_sync",
+            "controlApiUrl": origin,
+            "authIssuerUrl": origin,
+            "capabilities": { "features": { "capabilities": ["cloudSync"] } }
+        })
+        .to_string(),
+        BackendNetworkPolicy::default(),
+    )
+    .expect("selfhost profile");
+
+    let base_dir = tempfile::tempdir().unwrap();
+    let scoped_dir = profile.scoped_data_dir(base_dir.path());
+    std::fs::create_dir_all(&scoped_dir).unwrap();
+    std::fs::write(
+        scoped_dir.join("credentials.json"),
+        r#"{"token":"tok_scoped_only","user":{"id":"u_selfhost"}}"#,
+    )
+    .unwrap();
+
+    // Cloud platform WITHOUT LODY_SERVER_URL: must use profile URLs, never canonical cloud.
+    let env_no_url = CloudEnvConfig {
+        is_cloud_platform: true,
+        auth_url: None,
+        auth_site_url: None,
+        server_url: None,
+        loro_streams_ws_enabled: false,
+        https_proxy: None,
+        no_proxy: Vec::new(),
+    };
+    let bridge = CloudSyncBridge::from_profile_and_env(&profile, &env_no_url, &scoped_dir)
+        .expect("from_profile_and_env")
+        .expect("bridge present");
+    assert_eq!(bridge.api_base_url(), origin);
+    assert!(!bridge.api_base_url().contains("lody.ai"));
+
+    let bootstrap = tokio::task::spawn_blocking({
+        let b = Arc::clone(&bridge);
+        let dir = scoped_dir.clone();
+        move || b.bootstrap_catalog(&dir, "m_sh").unwrap().unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(bootstrap.user_id, "u_selfhost");
+
+    let backend = bridge
+        .backend_port(Arc::new(VirtualClock::new(1_760_000_000_000)))
+        .expect("backend port");
+    let uid = tokio::task::spawn_blocking({
+        let b = Arc::clone(&backend);
+        move || b.control_plane().authenticated_user_id().unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(uid, Some(UserId("u_selfhost".to_string())));
+    assert_eq!(
+        seen_tokens.lock().as_slice(),
+        ["tok_scoped_only", "tok_scoped_only"]
+    );
+
+    // Conflicting HostEnv URL must return Conflict.
+    let env_conflict = CloudEnvConfig {
+        server_url: Some("https://lody.ai".to_string()),
+        ..env_no_url
+    };
+    let conflict = CloudSyncBridge::from_profile_and_env(&profile, &env_conflict, &scoped_dir);
+    assert_eq!(
+        conflict.err().expect("conflict error").kind,
+        PortErrorKind::Conflict
+    );
+
+    server.abort();
 }
