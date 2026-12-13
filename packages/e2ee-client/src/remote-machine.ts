@@ -32,6 +32,8 @@ import { LocalE2eePrepareResponseV2Schema } from '@lody/shared/e2ee-local-pairin
 import { verifyDeviceCredentialBindingV2 } from '@lody/shared/e2ee-device-signature';
 import { fromHex, toHex } from './bytes';
 
+/** Long enough for a slow download and install before the machine claims the command. */
+const REMOTE_MACHINE_OFFER_LIFETIME_MS = 30 * 60_000;
 /** Durable command and admission originals. A terminal receipt archives rather than erases them. */
 export const remoteMachineJournalSchema = z
   .object({
@@ -332,7 +334,7 @@ export function makeRemoteMachinePairing(
             pairingSessionId: toHex(crypto.getRandomValues(new Uint8Array(16))),
             token: toHex(crypto.getRandomValues(new Uint8Array(32))),
             ...input.endpoints,
-            expiresAt: now + 10 * 60_000,
+            expiresAt: now + REMOTE_MACHINE_OFFER_LIFETIME_MS,
           },
           input.ledgerSigner
         );
@@ -351,7 +353,7 @@ export function makeRemoteMachinePairing(
       })
     );
     const encoded = encodeRemoteMachineCommandPayload(row.offer, toHex(claimSecret));
-    return { ...result, command: `lody machine pair --offer ${encoded}` };
+    return { ...result, payload: encoded, command: `lody machine pair --offer ${encoded}` };
   });
   const approve = Effect.fnUntraced(function* (session: string, summary: string) {
     yield* input.appendDuePrefix();

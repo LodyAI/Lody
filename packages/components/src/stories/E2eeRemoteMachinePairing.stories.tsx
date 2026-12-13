@@ -45,6 +45,7 @@ function runtime(
       ...view(),
       // As long as a real offer, so the command's height cap shows.
       command: `lody machine pair --offer ${'c3ludGhldGljLWV4YW1wbGUt'.repeat(60)}`,
+      payload: 'c3ludGhldGljLWV4YW1wbGUt'.repeat(60),
     }),
     inspectRemoteMachinePairing: async () => view(),
     approveRemoteMachinePairing: async (_workspace, requested, displayed) => {

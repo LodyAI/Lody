@@ -5,6 +5,7 @@ main() {
   set -eu
   channel=stable
   auth=
+  e2ee_offer=
   start=true
   replace=false
   no_modify_path=false
@@ -12,12 +13,13 @@ main() {
   uninstall_flags=
   base=${LODY_INSTALL_BASE_URL:-}
   [ -n "$base" ] || base='__LODY_INSTALL_ORIGIN__'
-  usage='Usage: install.sh [--channel stable|next|nightly] [--auth <pairing credential>] [--replace] [--no-start] [--no-modify-path]
+  usage='Usage: install.sh [--channel stable|next|nightly] [--auth <pairing credential> | --e2ee-offer <pairing command>] [--replace] [--no-start] [--no-modify-path]
        install.sh --uninstall [--purge] [--remove-from-account | --keep-account] [--yes]
 
 Installs the Lody daemon for this user, signs in and starts it.
   --channel   Release channel (default: stable)
   --auth      Connect this machine with a pairing credential from Lody
+  --e2ee-offer  Pair this machine with an encrypted workspace using the command from Lody
   --replace   Stop a running Lody (daemon, desktop app or terminal) without asking
   --no-start  Only install; do not sign in, start or register autostart
   --no-modify-path  Install the lody command without changing PATH or shell profiles
@@ -27,6 +29,7 @@ Installs the Lody daemon for this user, signs in and starts it.
     case "$1" in
       --channel) [ "$#" -ge 2 ] || { echo 'Missing channel' >&2; exit 1; }; channel=$2; shift 2 ;;
       --auth) [ "$#" -ge 2 ] || { echo 'Missing pairing credential' >&2; exit 1; }; auth=$2; shift 2 ;;
+      --e2ee-offer) [ "$#" -ge 2 ] && [ -n "$2" ] || { echo 'Missing encrypted pairing command' >&2; exit 1; }; e2ee_offer=$2; shift 2 ;;
       --replace) replace=true; shift ;;
       --no-start) start=false; shift ;;
       --no-modify-path) no_modify_path=true; shift ;;
@@ -38,7 +41,14 @@ Installs the Lody daemon for this user, signs in and starts it.
   done
   [ "$uninstall" = true ] || [ -z "$uninstall_flags" ] || { echo "$uninstall_flags only applies with --uninstall" >&2; exit 1; }
   [ "$uninstall" != true ] || [ -z "$auth" ] || { echo '--auth cannot be combined with --uninstall.' >&2; exit 1; }
+  [ "$uninstall" != true ] || [ -z "$e2ee_offer" ] || { echo '--e2ee-offer cannot be combined with --uninstall.' >&2; exit 1; }
   [ "$start" = true ] || [ -z "$auth" ] || { echo '--auth connects and starts this machine; it cannot be combined with --no-start.' >&2; exit 1; }
+  if [ -n "$e2ee_offer" ]; then
+    [ -z "$auth" ] || { echo '--e2ee-offer cannot be combined with --auth.' >&2; exit 1; }
+    [ "$start" = true ] || { echo '--e2ee-offer pairs and starts this machine; it cannot be combined with --no-start.' >&2; exit 1; }
+    case "$e2ee_offer" in *[!A-Za-z0-9_-]*) echo 'Invalid encrypted pairing command; copy it again from Lody.' >&2; exit 1 ;; esac
+    [ "${#e2ee_offer}" -le 32768 ] || { echo 'Invalid encrypted pairing command; copy it again from Lody.' >&2; exit 1; }
+  fi
   case "$channel" in stable|next|nightly) ;; *) echo 'Unsupported release channel' >&2; exit 1 ;; esac
   case "$base" in https://*) protocols='=https' ;; http://127.0.0.1|http://localhost|'http://[::1]') protocols='=http,https' ;; http://127.0.0.1:*|http://localhost:*|'http://[::1]':*) port=${base##*:}; case "$port" in ''|*[!0-9]*) echo 'Invalid loopback installer origin' >&2; exit 1 ;; esac; protocols='=http,https' ;; *) echo 'Installer origin must use HTTPS' >&2; exit 1 ;; esac
   base=${base%/}
@@ -122,7 +132,9 @@ Installs the Lody daemon for this user, signs in and starts it.
     run_lody "$tmp/daemon" "$@"
     exit $?
   fi
-  if [ "$start" = true ]; then
+  if [ -n "$e2ee_offer" ]; then
+    set -- daemon install --e2ee-offer "$e2ee_offer"
+  elif [ "$start" = true ]; then
     set -- daemon install --start --autostart
     [ -z "$auth" ] || set -- "$@" --auth "$auth"
   else
