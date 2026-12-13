@@ -2808,29 +2808,38 @@ impl DaemonRuntime {
         if op_id.is_empty() {
             return Ok(err_resp("INVALID_INPUT", "operationId is required", false));
         }
-        let now_ms = self.deps.clock.now_epoch_ms().as_i64();
-        let Some(before) = self
-            .deps
-            .inbox
-            .get_operation_for_requester(&req.invoking_session_id.0, op_id)?
-        else {
-            return Ok(err_resp(
-                "OPERATION_NOT_FOUND",
-                format!("Operation '{op_id}' not found"),
-                false,
-            ));
-        };
-        let Some((updated, did_cancel)) = self.deps.inbox.cancel_operation_for_requester(
-            &req.invoking_session_id.0,
-            op_id,
-            now_ms,
-        )?
-        else {
-            return Ok(err_resp(
-                "OPERATION_NOT_FOUND",
-                format!("Operation '{op_id}' not found"),
-                false,
-            ));
+        let (before, updated, did_cancel) = {
+            let _op_guard = self
+                .acquire_mcp_op_lock(&req.invoking_session_id.0, op_id)
+                .await;
+            let now_ms = self.deps.clock.now_epoch_ms().as_i64();
+            let Some(before) = self
+                .deps
+                .inbox
+                .get_operation_for_requester(&req.invoking_session_id.0, op_id)?
+            else {
+                return Ok(err_resp(
+                    "OPERATION_NOT_FOUND",
+                    format!("Operation '{op_id}' not found"),
+                    false,
+                ));
+            };
+            let Some((updated, did_cancel)) = self.deps.inbox.cancel_operation_for_requester(
+                &req.invoking_session_id.0,
+                op_id,
+                now_ms,
+            )?
+            else {
+                return Ok(err_resp(
+                    "OPERATION_NOT_FOUND",
+                    format!("Operation '{op_id}' not found"),
+                    false,
+                ));
+            };
+            if did_cancel || updated.state != OperationState::Active {
+                self.release_delegated_operation_watch(&req.invoking_session_id.0, op_id);
+            }
+            (before, updated, did_cancel)
         };
 
         if did_cancel && before.state == OperationState::Active {
@@ -2858,3 +2867,7 @@ impl DaemonRuntime {
         Ok(ok_json(updated.to_snapshot_json()))
     }
 }
+
+#[cfg(test)]
+#[path = "mcp_session_orchestration_cancel_tests.rs"]
+mod cancel_race_tests;
