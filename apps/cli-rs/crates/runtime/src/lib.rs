@@ -14,6 +14,7 @@ mod kernel_action_exec;
 pub mod lock;
 mod loro_cancel;
 mod loro_prompt_blocks;
+mod loro_prompt_references;
 #[cfg(test)]
 mod loro_runner_tests;
 mod loro_session_lifecycle;

@@ -477,7 +477,7 @@ async fn resolve_prompt_machine_owner(
         || !turn
             .input_blocks
             .iter()
-            .any(|b| b["type"] == "local_attachment")
+            .any(|b| matches!(b["type"].as_str(), Some("local_attachment" | "image")))
     {
         return None;
     }
