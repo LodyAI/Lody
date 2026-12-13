@@ -756,3 +756,366 @@ fn sqlite_index_stays_consistent_across_restart_concurrent_writers_and_import_sy
     assert_eq!(final_entries[1]["status"], "handled");
     assert_eq!(final_entries[2]["id"], "u-idx-3");
 }
+
+#[test]
+fn interleaved_import_between_no_id_create_and_seal_is_not_skipped_by_fast_path() {
+    let hub_local = LoroEngineHub::in_memory(MachineId("m_interleave_local".to_string()));
+    let hub_remote = LoroEngineHub::in_memory(MachineId("m_interleave_remote".to_string()));
+    let ws = WorkspaceId("ws-interleave".to_string());
+    let sid = "sess-interleave";
+    let room = canonical_roost_room(&ws, sid).expect("canonical room");
+
+    let u_ext = json!({
+        "id": "u-interleaved-ext",
+        "role": "user",
+        "status": "pending",
+        "timestamp": "2026-12-13T00:00:00Z",
+        "items": [{ "type": "text", "text": "external import" }],
+    });
+    roost_append_raw_entry_with_seal(&hub_remote, &ws, sid, &u_ext, true)
+        .expect("remote append u_ext");
+
+    hub_local
+        .ensure_room(&ws, &room, BTreeMap::new())
+        .expect("ensure local room");
+    let roost_index::IndexCatchupOutcome::Ready {
+        meta,
+        expected_meta_bytes,
+    } = roost_index::ensure_roost_index_caught_up(&hub_local, &ws, &room).expect("initial catchup")
+    else {
+        panic!("expected Ready index state");
+    };
+
+    let no_id_entry = json!({
+        "role": "system",
+        "timestamp": "2026-12-13T00:00:01Z",
+        "items": [{ "type": "text", "text": "local no-id system turn" }],
+    });
+    let empty_segs = HashSet::new();
+    roost_index::append_indexed_entry_with_interleave(
+        &hub_local,
+        &ws,
+        &room,
+        roost_index::IndexedAppendState {
+            meta: &meta,
+            expected_meta_bytes: &expected_meta_bytes,
+            existing_opt: None,
+            used_segments: &empty_segs,
+        },
+        &no_id_entry,
+        true,
+        &mut || {
+            sync_roost_room_via_export_import(&hub_remote, &hub_local, &ws, &room);
+            Ok(())
+        },
+    )
+    .expect("append no-id sealed with interleaved external import");
+
+    assert!(matches!(
+        roost_index::ensure_roost_index_caught_up(&hub_local, &ws, &room)
+            .expect("catchup after interleave"),
+        roost_index::IndexCatchupOutcome::Ready { .. }
+    ));
+    let (indexed_ext, _) =
+        roost_index::lookup_projected_by_business(&hub_local, &ws, &room, "u-interleaved-ext")
+            .expect("lookup interleaved turn via index");
+    let projection = read_room_projection(&hub_local, &ws, &room).expect("full projection");
+    let proj_ext = projection
+        .visible
+        .iter()
+        .find(|p| entry_business_id(&p.entry) == Some("u-interleaved-ext"))
+        .expect("interleaved turn present in full projection");
+    assert_eq!(
+        indexed_ext.as_ref().map(|e| (&e.roost_turn_id, &e.entry)),
+        Some((&proj_ext.roost_turn_id, &proj_ext.entry))
+    );
+
+    roost_append_raw_entry(&hub_local, &ws, sid, &u_ext)
+        .expect("re-appending u_ext must deduplicate cleanly");
+    let mut u_ext_tampered = u_ext.clone();
+    u_ext_tampered["items"][0]["text"] = json!("tampered");
+    assert_eq!(
+        roost_append_raw_entry(&hub_local, &ws, sid, &u_ext_tampered)
+            .expect_err("re-appending tampered u_ext must fail Conflict")
+            .kind,
+        PortErrorKind::Conflict
+    );
+    assert_eq!(
+        roost_read_raw_entries(&hub_local, &ws, sid)
+            .expect("read entries")
+            .len(),
+        2
+    );
+}
+
+fn collect_room_sealed_primaries(
+    hub: &LoroEngineHub,
+    ws: &WorkspaceId,
+    room: &RoomKey,
+) -> Vec<(String, String)> {
+    let mut before: Option<String> = None;
+    let mut out = Vec::new();
+    loop {
+        let val = roost_read_query(
+            hub,
+            ws,
+            room,
+            RoostQuery::Headers {
+                before: before.clone(),
+                after: None,
+                limit: 256,
+            },
+        )
+        .expect("query headers")
+        .expect("headers snapshot");
+        let headers = val["headers"].as_array().expect("headers array");
+        if headers.is_empty() {
+            break;
+        }
+        let mut last_id = None;
+        for item in headers {
+            let hdr = item.get("header").unwrap_or(item);
+            let tid = hdr["turn_id"].as_str().expect("turn_id").to_string();
+            last_id = Some(tid.clone());
+            if let Some(hash) = hdr["sealed_hash"].as_str() {
+                out.push((tid, hash.to_string()));
+            }
+        }
+        if headers.len() < 256 {
+            break;
+        }
+        before = last_id;
+    }
+    out.reverse();
+    out
+}
+
+#[test]
+fn oversized_index_catchup_shrinks_pages_atomically_and_falls_back_on_single_event_overflow() {
+    // Part A: A single catchup page generating >1001 changes across multiple events
+    // shrinks page_limit cleanly and commits each shrunk page via a single atomic CAS.
+    let hub_src = LoroEngineHub::in_memory(MachineId("m_shrink_src".to_string()));
+    let hub_dst = LoroEngineHub::in_memory(MachineId("m_shrink_dst".to_string()));
+    let ws = WorkspaceId("ws-oversize-shrink".to_string());
+    let sid = "sess-oversize-shrink";
+    let room = canonical_roost_room(&ws, sid).expect("canonical room");
+    hub_src
+        .ensure_room(&ws, &room, BTreeMap::new())
+        .expect("ensure src room");
+    let seed = hub_src.roost_writer_seed_b64().to_string();
+
+    let mut primary_writes = Vec::with_capacity(550 * 2);
+    for i in 0..550usize {
+        let biz = format!("u-batch-{i:04}");
+        let entry = json!({
+            "id": biz,
+            "role": "user",
+            "status": "pending",
+            "timestamp": "2026-12-13T00:00:00Z",
+            "items": [{ "type": "text", "text": format!("msg {i}") }],
+        });
+        let env = build_lody_message_envelope(&biz, "primary", &entry);
+        let key_b64 = lody_message_binding_key_b64("message", &biz, "primary");
+        primary_writes.push(RoostBatchWrite::CreateOnce {
+            key_b64: key_b64.clone(),
+            parents: Vec::new(),
+            content_json: env.to_string(),
+        });
+        primary_writes.push(RoostBatchWrite::SealOnce {
+            key_b64,
+            expected_next_seq: 1,
+        });
+    }
+    execute_batch(&hub_src, &ws, &room, &seed, primary_writes).expect("seed 550 primaries");
+
+    let sealed_primaries = collect_room_sealed_primaries(&hub_src, &ws, &room);
+    assert_eq!(sealed_primaries.len(), 550);
+
+    let mut sup_writes = Vec::with_capacity(40 * 2);
+    for chunk_idx in 0..40usize {
+        let slice = &sealed_primaries[chunk_idx * 13..(chunk_idx + 1) * 13];
+        let sup_ids: Vec<String> = slice.iter().map(|(id, _)| id.clone()).collect();
+        let sup_parents: Vec<RoostParentRef> = slice
+            .iter()
+            .map(|(id, hash)| RoostParentRef {
+                id: id.clone(),
+                hash_hex: hash.clone(),
+            })
+            .collect();
+        let sup_biz = format!("op-sup-{chunk_idx:02}");
+        let sup_env = json!({
+            "lodyHistory": {
+                "version": "1",
+                "kind": "supersession",
+                "businessId": sup_biz,
+                "segmentId": "supersession",
+            },
+            "content": { "version": "1", "supersedes": sup_ids },
+            "attachments": [],
+        });
+        let sup_key = lody_message_binding_key_b64("supersession", &sup_biz, "supersession");
+        sup_writes.push(RoostBatchWrite::CreateOnce {
+            key_b64: sup_key.clone(),
+            parents: sup_parents,
+            content_json: sup_env.to_string(),
+        });
+        sup_writes.push(RoostBatchWrite::SealOnce {
+            key_b64: sup_key,
+            expected_next_seq: 1,
+        });
+    }
+    execute_batch(&hub_src, &ws, &room, &seed, sup_writes).expect("seed 40 supersessions");
+
+    sync_roost_room_via_export_import(&hub_src, &hub_dst, &ws, &room);
+    assert!(matches!(
+        roost_index::ensure_roost_index_caught_up(&hub_dst, &ws, &room)
+            .expect("atomic shrunk index catchup"),
+        roost_index::IndexCatchupOutcome::Ready { .. }
+    ));
+
+    let u_survivor = json!({
+        "id": "u-survivor",
+        "role": "user",
+        "status": "pending",
+        "timestamp": "2026-12-13T00:01:00Z",
+        "items": [{ "type": "text", "text": "after shrunk catchup" }],
+    });
+    roost_append_raw_entry_with_seal(&hub_dst, &ws, sid, &u_survivor, true)
+        .expect("append survivor");
+    let visible = roost_read_raw_entries(&hub_dst, &ws, sid).expect("read visible");
+    assert_eq!(visible.len(), 31, "550 - 520 superseded + 1 survivor");
+
+    // Surviving turn must conflict on content mismatch; superseded turn ID may be appended anew.
+    assert_eq!(
+        roost_append_raw_entry(
+            &hub_dst,
+            &ws,
+            sid,
+            &json!({
+                "id": "u-batch-0549",
+                "role": "user",
+                "status": "pending",
+                "timestamp": "2026-12-13T00:00:00Z",
+                "items": [{ "type": "text", "text": "conflicting change" }],
+            }),
+        )
+        .expect_err("surviving primary must reject conflicting duplicate")
+        .kind,
+        PortErrorKind::Conflict
+    );
+    roost_append_raw_entry(
+        &hub_dst,
+        &ws,
+        sid,
+        &json!({
+            "id": "u-batch-0000",
+            "role": "user",
+            "status": "pending",
+            "timestamp": "2026-12-13T00:02:00Z",
+            "items": [{ "type": "text", "text": "reused after supersession" }],
+        }),
+    )
+    .expect("superseded turn ID must not block re-append");
+
+    // Part B: A single Supersession event touching >1001 index entries cleanly falls back
+    // to full projection without truncation, partial index writes, or errors.
+    let hub_big_src = LoroEngineHub::in_memory(MachineId("m_big_src".to_string()));
+    let hub_big_dst = LoroEngineHub::in_memory(MachineId("m_big_dst".to_string()));
+    let big_ws = WorkspaceId("ws-oversize-single".to_string());
+    let big_sid = "sess-oversize-single";
+    let big_room = canonical_roost_room(&big_ws, big_sid).expect("canonical big room");
+    hub_big_src
+        .ensure_room(&big_ws, &big_room, BTreeMap::new())
+        .expect("ensure big src room");
+    let big_seed = hub_big_src.roost_writer_seed_b64().to_string();
+
+    let mut big_primaries = Vec::with_capacity(520 * 2);
+    for i in 0..520usize {
+        let biz = format!("u-big-{i:04}");
+        let entry = json!({
+            "id": biz,
+            "role": "user",
+            "status": "pending",
+            "timestamp": "2026-12-13T00:00:00Z",
+            "items": [{ "type": "text", "text": format!("big {i}") }],
+        });
+        let env = build_lody_message_envelope(&biz, "primary", &entry);
+        let key_b64 = lody_message_binding_key_b64("message", &biz, "primary");
+        big_primaries.push(RoostBatchWrite::CreateOnce {
+            key_b64: key_b64.clone(),
+            parents: Vec::new(),
+            content_json: env.to_string(),
+        });
+        big_primaries.push(RoostBatchWrite::SealOnce {
+            key_b64,
+            expected_next_seq: 1,
+        });
+    }
+    execute_batch(&hub_big_src, &big_ws, &big_room, &big_seed, big_primaries)
+        .expect("seed 520 big primaries");
+    let big_sealed = collect_room_sealed_primaries(&hub_big_src, &big_ws, &big_room);
+    assert_eq!(big_sealed.len(), 520);
+
+    let giant_sup_ids: Vec<String> = big_sealed.iter().map(|(id, _)| id.clone()).collect();
+    let giant_parents: Vec<RoostParentRef> = big_sealed
+        .iter()
+        .map(|(id, hash)| RoostParentRef {
+            id: id.clone(),
+            hash_hex: hash.clone(),
+        })
+        .collect();
+    let giant_sup_env = json!({
+        "lodyHistory": {
+            "version": "1",
+            "kind": "supersession",
+            "businessId": "op-giant-sup",
+            "segmentId": "supersession",
+        },
+        "content": { "version": "1", "supersedes": giant_sup_ids },
+        "attachments": [],
+    });
+    let giant_key = lody_message_binding_key_b64("supersession", "op-giant-sup", "supersession");
+    execute_batch(
+        &hub_big_src,
+        &big_ws,
+        &big_room,
+        &big_seed,
+        vec![
+            RoostBatchWrite::CreateOnce {
+                key_b64: giant_key.clone(),
+                parents: giant_parents,
+                content_json: giant_sup_env.to_string(),
+            },
+            RoostBatchWrite::SealOnce {
+                key_b64: giant_key,
+                expected_next_seq: 1,
+            },
+        ],
+    )
+    .expect("seed giant single supersession");
+
+    sync_roost_room_via_export_import(&hub_big_src, &hub_big_dst, &big_ws, &big_room);
+    assert!(matches!(
+        roost_index::ensure_roost_index_caught_up(&hub_big_dst, &big_ws, &big_room)
+            .expect("catchup signals fallback cleanly"),
+        roost_index::IndexCatchupOutcome::UseFullProjection
+    ));
+
+    let after_giant = json!({
+        "id": "u-after-giant",
+        "role": "user",
+        "status": "pending",
+        "timestamp": "2026-12-13T00:05:00Z",
+        "items": [{ "type": "text", "text": "visible after giant sup" }],
+    });
+    roost_append_raw_entry_with_seal(&hub_big_dst, &big_ws, big_sid, &after_giant, true)
+        .expect("append succeeds via full projection fallback");
+    let mut after_giant_patched = after_giant.clone();
+    after_giant_patched["status"] = json!("handled");
+    roost_upsert_raw_entry_with_seal(&hub_big_dst, &big_ws, big_sid, &after_giant_patched, true)
+        .expect("upsert succeeds via full projection fallback");
+    let big_visible = roost_read_raw_entries(&hub_big_dst, &big_ws, big_sid).expect("read big");
+    assert_eq!(big_visible.len(), 1);
+    assert_eq!(big_visible[0]["id"], "u-after-giant");
+    assert_eq!(big_visible[0]["status"], "handled");
+}
