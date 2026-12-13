@@ -996,6 +996,16 @@ pub trait DataPlaneSyncPort: Send + Sync {
         ))
     }
 
+    /// Control machine agents while publishing only `published_capabilities` into Meta.
+    fn control_machine_agents_with_capabilities(
+        &self,
+        workspace_id: &WorkspaceId,
+        operation: Value,
+        _published_capabilities: &[&str],
+    ) -> PortResult<Value> {
+        self.control_machine_agents(workspace_id, operation)
+    }
+
     /// Preparation may read a queued configuration. Session launch must not.
     fn read_provider_config(
         &self,

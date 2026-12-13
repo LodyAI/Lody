@@ -2104,12 +2104,49 @@ fn live_daemon_machine_agent_config_rpc_persists_restarts_projects_and_prevents_
         .to_string();
     assert!(lw_ws.starts_with("lw_"), "expected lw_ workspace: {lw_ws}");
 
-    // Verify Meta protocolCapabilities advertises machineAgentConfig: 1 on local data plane.
+    // Verify Meta protocolCapabilities advertises machineAgentConfig: 1 without providerSetup/rpcSecretV2.
+    let meta_caps_key = format!(r#"["m","machine-{fixed_machine_id}","protocolCapabilities"]"#);
     let meta_bundle = dp_join_bundle(&meta1, &lw_ws, json!({ "scope": "meta" }));
-    let meta_bundle_str = serde_json::to_string(&meta_bundle).unwrap();
+    let initial_caps_entry = meta_bundle["bundle"]["entries"][&meta_caps_key].clone();
+    assert_eq!(
+        initial_caps_entry["d"]["machineAgentConfig"],
+        json!(1),
+        "{meta_bundle}"
+    );
+    assert_eq!(
+        initial_caps_entry["d"]["machineDiskStatus"],
+        json!(1),
+        "{meta_bundle}"
+    );
     assert!(
-        meta_bundle_str.contains("machineAgentConfig"),
-        "expected machineAgentConfig capability in meta bundle: {meta_bundle_str}"
+        initial_caps_entry["d"].get("providerSetup").is_none(),
+        "local daemon must not advertise providerSetup: {initial_caps_entry}"
+    );
+    assert!(
+        initial_caps_entry["d"].get("rpcSecretV2").is_none(),
+        "local HTTP RPC must not advertise rpcSecretV2 via store: {initial_caps_entry}"
+    );
+    let initial_caps_clock = initial_caps_entry["c"].clone();
+
+    // Initial HTTP list must keep providerSetup/rpcSecretV2 absent and avoid rewriting Meta.
+    let (boot_list_code, boot_list_body) = send_unix_http(
+        control_sock,
+        "POST",
+        "/machine-rpc",
+        tok,
+        Some(&json!({
+            "method": "machine/agent-config",
+            "machineId": fixed_machine_id,
+            "workspaceId": lw_ws,
+            "params": { "action": "list" }
+        })),
+    )
+    .unwrap();
+    assert_eq!(boot_list_code, 200, "{boot_list_body}");
+    let meta_after_boot_list = dp_join_bundle(&meta1, &lw_ws, json!({ "scope": "meta" }));
+    assert_eq!(
+        meta_after_boot_list["bundle"]["entries"][&meta_caps_key],
+        initial_caps_entry
     );
 
     // 1. Auth, scope, strict schema, and channel guards on /machine-rpc machine/agent-config.
@@ -2420,6 +2457,20 @@ fn live_daemon_machine_agent_config_rpc_persists_restarts_projects_and_prevents_
     );
     assert_eq!(cfg_view["env"]["UNSAFE_BASE_URL"], json!({ "set": true }));
 
+    // Save + list read-back must still leave providerSetup/rpcSecretV2 absent and Meta caps clock unchanged.
+    let meta_after_save_list = dp_join_bundle(&meta1, &lw_ws, json!({ "scope": "meta" }));
+    let caps_after_save = &meta_after_save_list["bundle"]["entries"][&meta_caps_key];
+    assert_eq!(caps_after_save["d"]["machineAgentConfig"], json!(1));
+    assert!(
+        caps_after_save["d"].get("providerSetup").is_none(),
+        "{caps_after_save}"
+    );
+    assert!(
+        caps_after_save["d"].get("rpcSecretV2").is_none(),
+        "{caps_after_save}"
+    );
+    assert_eq!(caps_after_save["c"], initial_caps_clock);
+
     // Idempotent retry of same operationId returns exact cached outcome.
     let (retry_code, retry_body) = send_unix_http(
         control_sock,
@@ -2591,7 +2642,7 @@ fn live_daemon_machine_agent_config_rpc_persists_restarts_projects_and_prevents_
     let mf_after_del = dp_join_bundle(&meta2, &lw_ws, mf_room);
     assert!(
         mf_after_del["bundle"]["entries"]["[\"agentConfig\",\"cfg-http-1\"]"]
-            .get("v")
+            .get("d")
             .is_none(),
         "{mf_after_del}"
     );

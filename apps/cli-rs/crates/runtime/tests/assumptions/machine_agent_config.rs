@@ -189,6 +189,31 @@ fn machine_agent_config_enforces_principals_workspaces_setup_and_flock_isolation
             .expect("list")["preparing"],
         json!([])
     );
+    let caps_key = ["m", &format!("machine-{mid}"), "protocolCapabilities"];
+    assert!(
+        hub.flock_get_value(&ws, &DataPlaneRoom::Meta, &caps_key)
+            .expect("read unbootstrapped caps")
+            .is_none()
+    );
+    hub.flock_put_batch(
+        &ws,
+        &DataPlaneRoom::Meta,
+        &[(&caps_key, &json!({ "machineDiskStatus": 1 }))],
+    )
+    .expect("seed local protocolCapabilities");
+    assert_eq!(
+        rt.control_machine_agent_config(&owner, &ws, json!({ "action": "list" }))
+            .expect("list updates only local machineAgentConfig")["preparing"],
+        json!([])
+    );
+    assert_eq!(
+        hub.flock_get_value(&ws, &DataPlaneRoom::Meta, &caps_key)
+            .expect("read meta caps"),
+        Some(json!({
+            "machineAgentConfig": 1,
+            "machineDiskStatus": 1,
+        }))
+    );
 
     // 5. Save, list redaction, Flock tamper isolation, and private store authority.
     let saved = rt
@@ -315,6 +340,78 @@ fn machine_agent_config_enforces_principals_workspaces_setup_and_flock_isolation
             .expect("json")
             .contains("synthetic-secret")
     );
+
+    // 5b. Connected capabilities + custom fields are preserved across local list/save.
+    hub.flock_put_batch(
+        &ws,
+        &DataPlaneRoom::Meta,
+        &[(
+            &caps_key,
+            &json!({
+                "machineAgentConfig": 1,
+                "machineDiskStatus": 1,
+                "customValidCap": 7,
+            }),
+        )],
+    )
+    .expect("seed meta caps with custom field");
+    hub.control_machine_agents_with_capabilities(
+        &ws,
+        json!({ "action": "list" }),
+        &[
+            "machineAgentConfig",
+            "machineDiskStatus",
+            "rpcSecretV2",
+            "providerSetup",
+        ],
+    )
+    .expect("connected path publishes setup and secret caps");
+    let connected_caps = hub
+        .flock_get_value(&ws, &DataPlaneRoom::Meta, &caps_key)
+        .expect("read connected meta caps")
+        .expect("meta caps exist");
+    assert_eq!(connected_caps["providerSetup"], json!(1));
+    assert_eq!(connected_caps["rpcSecretV2"], json!(1));
+    assert_eq!(connected_caps["customValidCap"], json!(7));
+
+    // Local list + save preserves existing connected and custom capability fields.
+    let _local_list_with_connected = rt
+        .control_machine_agent_config(&owner, &ws, json!({ "action": "list" }))
+        .expect("local list preserves meta caps");
+    let local_resave = rt
+        .control_machine_agent_config(
+            &owner,
+            &ws,
+            json!({
+                "action": "save",
+                "operationId": "00000000-0000-4000-8000-000000000013",
+                "expectedRevision": 2,
+                "config": {
+                    "id": "cfg-custom",
+                    "machineId": mid,
+                    "name": "Custom Verified Again",
+                    "cliType": "custom",
+                    "agentType": "custom-acp",
+                    "customAcp": { "command": "/opt/owner/acp", "args": ["--safe"] },
+                    "env": {
+                        "API_KEY": null,
+                        "CUSTOM_BASE_URL": "https://api.example.test/v1"
+                    }
+                }
+            }),
+        )
+        .expect("local save preserves meta caps");
+    assert_eq!(local_resave["revision"], 3);
+    assert_eq!(
+        hub.flock_get_value(&ws, &DataPlaneRoom::Meta, &caps_key)
+            .expect("read meta caps after local save"),
+        Some(connected_caps)
+    );
+    let read_back = rt
+        .control_machine_agent_config(&owner, &ws, json!({ "action": "list" }))
+        .expect("read back after local save");
+    assert_eq!(read_back["configs"][0]["name"], "Custom Verified Again");
+    assert_eq!(read_back["configs"][0]["revision"], 3);
 
     // 6. Meta Flock ownerUserId mismatch is also enforced.
     hub.flock_put_batch(

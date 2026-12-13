@@ -15,6 +15,7 @@ use std::io::ErrorKind;
 use std::path::Path;
 
 const LOCAL_WORKSPACE_ID: &str = "local";
+const LOCAL_AGENT_CONFIG_CAPABILITIES: &[&str] = &["machineAgentConfig"];
 const PROVIDER_SETUP_UNSUPPORTED_MSG: &str =
     "Provider setup is not supported on local machine RPC.";
 
@@ -61,7 +62,11 @@ pub(crate) fn control_machine_agent_config(
 
     normalized["_now"] = json!(runtime.deps.clock.now_epoch_ms().as_u64());
 
-    let outcome = match dp.control_machine_agents(workspace_id, normalized) {
+    let outcome = match dp.control_machine_agents_with_capabilities(
+        workspace_id,
+        normalized,
+        LOCAL_AGENT_CONFIG_CAPABILITIES,
+    ) {
         Ok(val) => val,
         Err(err) if err.kind == PortErrorKind::Unavailable => {
             return Ok(json!({
@@ -228,11 +233,9 @@ fn notify_agent_config_rooms_changed(runtime: &DaemonRuntime, workspace_id: &Wor
     };
     if let Some(sink) = runtime.push_sink_slot.read().clone() {
         sink.notify_room_updated(&workspace_id.0, mf_room.clone());
-        sink.notify_room_updated(&workspace_id.0, DataPlaneRoom::Meta);
     }
     if let Some(runner) = &runtime.loro_runner {
         runner.notify_room_changed(workspace_id, &mf_room);
-        runner.notify_room_changed(workspace_id, &DataPlaneRoom::Meta);
     }
 }
 

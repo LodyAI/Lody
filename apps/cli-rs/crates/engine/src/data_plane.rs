@@ -930,6 +930,15 @@ impl DataPlaneSyncPort for LoroEngineHub {
         self.control_agents(workspace_id, operation)
     }
 
+    fn control_machine_agents_with_capabilities(
+        &self,
+        workspace_id: &WorkspaceId,
+        operation: Value,
+        published_capabilities: &[&str],
+    ) -> PortResult<Value> {
+        self.control_agents_with_capabilities(workspace_id, operation, published_capabilities)
+    }
+
     fn read_provider_config(
         &self,
         ws: &WorkspaceId,
