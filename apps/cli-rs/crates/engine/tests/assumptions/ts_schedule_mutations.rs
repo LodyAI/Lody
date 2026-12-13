@@ -92,9 +92,7 @@ fn seed_synced_ts_schedule(
                 mcp_ids.push(s.to_string());
             }
         }
-        if !mcp_ids.is_empty() {
-            def.insert("mcpServerIds".into(), json!(mcp_ids));
-        }
+        def.insert("mcpServerIds".into(), json!(mcp_ids));
     }
     def.insert("destination".into(), draft["destination"].clone());
     def.insert("retryPolicy".into(), draft["retryPolicy"].clone());
@@ -1080,7 +1078,14 @@ fn ts_schedule_edit_blocks_enabled_cross_machine_reassign_but_preserves_paused_a
         PortErrorKind::Unavailable
     );
 
-    // 3) Same-machine edit of an enabled TS schedule continues to succeed and replay idempotently.
+    // 3) Same-machine edit of an enabled executable TS schedule continues to succeed and replay idempotently.
+    let mut executable_local_draft = local_target_draft.clone();
+    executable_local_draft["trigger"] = json!({
+        "kind": "interval",
+        "everyMs": 300_000,
+        "anchorAt": "2026-01-01T00:00:00.000Z"
+    });
+    executable_local_draft["mcpServerIds"] = json!([]);
     seed_synced_ts_schedule(
         &hub,
         &ws,
@@ -1091,9 +1096,9 @@ fn ts_schedule_edit_blocks_enabled_cross_machine_reassign_but_preserves_paused_a
         true,
         1_700_000_000_000,
         1_700_000_000_000,
-        &local_target_draft,
+        &executable_local_draft,
     );
-    let mut same_machine_v2 = local_target_draft.clone();
+    let mut same_machine_v2 = executable_local_draft.clone();
     same_machine_v2["title"] = json!("Updated Same Machine Schedule");
     clock.advance_ms(1_000);
     repo.edit_schedule(
@@ -1120,5 +1125,179 @@ fn ts_schedule_edit_blocks_enabled_cross_machine_reassign_but_preserves_paused_a
     assert!(local_after.enabled);
     assert_eq!(local_after.title, "Updated Same Machine Schedule");
 
+    assert!(!data_dir.join("schedules.sqlite").exists());
+}
+
+#[test]
+fn ts_schedule_edit_enforces_post_edit_execution_eligibility_on_enabled_same_machine() {
+    use lody_ports::VirtualClock;
+
+    let temp = tempfile::tempdir().unwrap();
+    let data_dir = temp.path().join("data");
+    let mid = MachineId("m_local_exec_edit".to_string());
+    let ws = WorkspaceId("ws_mut_exec_edit".to_string());
+    let owner = UserId("u_owner".to_string());
+    let existing_sid = SessionId("sess_exec_edit".to_string());
+
+    let hub = LoroEngineHub::open_dir(&data_dir, mid.clone()).unwrap();
+    seed_local_machine_agent_project_session(&hub, &ws, &mid, &owner, "proj_exec_1", &existing_sid);
+    let clock = Arc::new(VirtualClock::new(1_700_000_000_000));
+    let repo = EngineScheduleRepo::new(Arc::clone(&hub)).with_clock(Arc::clone(&clock) as _);
+
+    let executable_draft = json!({
+        "title": "Eligible Interval Schedule",
+        "machineId": mid.0,
+        "trigger": {
+            "kind": "interval",
+            "everyMs": 300_000,
+            "anchorAt": "2026-01-01T00:00:00.000Z"
+        },
+        "misfirePolicy": { "kind": "skip" },
+        "overlapPolicy": "skip",
+        "agent": { "agentConfigId": "agent_codex" },
+        "mcpServerIds": [],
+        "destination": { "kind": "new_session" },
+        "retryPolicy": { "dispatchMaxAttempts": 2, "dispatchMaxAgeMs": 300_000 },
+        "prompt": "Run interval check"
+    });
+    seed_synced_ts_schedule(
+        &hub,
+        &ws,
+        &mid,
+        &owner,
+        "sched_exec_1",
+        "act_exec_1",
+        true,
+        1_700_000_000_000,
+        1_700_000_000_000,
+        &executable_draft,
+    );
+
+    let initial_exec = repo.list_ts_executable_schedules(&ws, 10, 0).unwrap();
+    assert_eq!(initial_exec.len(), 1);
+    assert_eq!(initial_exec[0].record.schedule_id, "sched_exec_1");
+
+    let sr_room = RoomKey::flock(format!("{}:sr", ws.0));
+    let Ok(RpcResult::DocSnapshot {
+        value: doc_before_wire,
+        ..
+    }) = hub.engine().execute(ClientRequest::DocRead {
+        namespace: ws.0.clone(),
+        room: RoomKey::doc("schedule-sched_exec_1"),
+        path: WirePath(Default::default()),
+    })
+    else {
+        panic!("expected seeded executable doc");
+    };
+    let doc_before = serde_json::to_value(&doc_before_wire).unwrap();
+    let row_before = hub
+        .flock_get_optional(&ws, &sr_room, &["schedule", "sched_exec_1"])
+        .unwrap()
+        .expect("expected seeded executable registry row");
+
+    // 1) Switching trigger to cron, adding project, adding extra agent field, or omitting mcpServerIds
+    //    must reject with Unavailable and zero writes while keeping the executable interval schedule intact.
+    let mut cron_edit = executable_draft.clone();
+    cron_edit["trigger"] = json!({ "kind": "cron", "expression": "0 * * * *", "timeZone": "UTC" });
+
+    let mut project_edit = executable_draft.clone();
+    project_edit["project"] = json!({ "kind": "local", "localProjectId": "proj_exec_1" });
+
+    let mut agent_extra_edit = executable_draft.clone();
+    agent_extra_edit["agent"] =
+        json!({ "agentConfigId": "agent_codex", "modeId": "agent-default" });
+
+    let mut omit_mcp_edit = executable_draft.clone();
+    omit_mcp_edit
+        .as_object_mut()
+        .unwrap()
+        .remove("mcpServerIds");
+
+    for (req_id, bad_draft) in [
+        ("req_edit_cron", cron_edit.clone()),
+        ("req_edit_proj", project_edit),
+        ("req_edit_agent", agent_extra_edit),
+        ("req_edit_omit_mcp", omit_mcp_edit),
+    ] {
+        assert_eq!(
+            repo.edit_schedule(&ws, &owner, "sched_exec_1", req_id, &bad_draft)
+                .unwrap_err()
+                .kind,
+            PortErrorKind::Unavailable,
+            "ineligible edit {req_id} must fail closed"
+        );
+        let Ok(RpcResult::DocSnapshot {
+            value: doc_after_wire,
+            ..
+        }) = hub.engine().execute(ClientRequest::DocRead {
+            namespace: ws.0.clone(),
+            room: RoomKey::doc("schedule-sched_exec_1"),
+            path: WirePath(Default::default()),
+        })
+        else {
+            panic!("expected doc to remain readable after {req_id}");
+        };
+        assert_eq!(serde_json::to_value(&doc_after_wire).unwrap(), doc_before);
+        let row_after = hub
+            .flock_get_optional(&ws, &sr_room, &["schedule", "sched_exec_1"])
+            .unwrap()
+            .expect("expected registry row to remain readable");
+        assert_eq!(row_after, row_before);
+        let still_exec = repo.list_ts_executable_schedules(&ws, 10, 0).unwrap();
+        assert_eq!(still_exec.len(), 1);
+        assert_eq!(still_exec[0].record.activation_id, "act_exec_1");
+    }
+
+    // 2) Title-only edit preserves execution eligibility: succeeds and stays in list_ts_executable_schedules.
+    let mut title_only_edit = executable_draft.clone();
+    title_only_edit["title"] = json!("Eligible Interval Renamed");
+    clock.advance_ms(1_000);
+    repo.edit_schedule(
+        &ws,
+        &owner,
+        "sched_exec_1",
+        "req_edit_title",
+        &title_only_edit,
+    )
+    .unwrap();
+    repo.edit_schedule(
+        &ws,
+        &owner,
+        "sched_exec_1",
+        "req_edit_title",
+        &title_only_edit,
+    )
+    .unwrap();
+
+    let updated = repo.get_schedule(&ws, "sched_exec_1").unwrap().unwrap();
+    assert!(updated.enabled);
+    assert_eq!(updated.title, "Eligible Interval Renamed");
+    assert_eq!(updated.activation_id, "req_edit_title");
+
+    let exec_after_title = repo.list_ts_executable_schedules(&ws, 10, 0).unwrap();
+    assert_eq!(exec_after_title.len(), 1);
+    assert_eq!(exec_after_title[0].record.schedule_id, "sched_exec_1");
+    assert_eq!(
+        exec_after_title[0].record.title,
+        "Eligible Interval Renamed"
+    );
+    assert_eq!(exec_after_title[0].record.activation_id, "req_edit_title");
+
+    // 3) Paused schedule can still be edited into non-executable forms (cron, etc.) and stays paused.
+    clock.advance_ms(1_000);
+    assert!(
+        repo.pause_schedule(&ws, None, &owner, "sched_exec_1", "req_pause_exec")
+            .unwrap()
+    );
+    clock.advance_ms(1_000);
+    repo.edit_schedule(&ws, &owner, "sched_exec_1", "req_paused_cron", &cron_edit)
+        .unwrap();
+    let paused_cron = repo.get_schedule(&ws, "sched_exec_1").unwrap().unwrap();
+    assert!(!paused_cron.enabled);
+    assert!(
+        repo.list_ts_executable_schedules(&ws, 10, 0)
+            .unwrap()
+            .is_empty()
+    );
     assert!(!data_dir.join("schedules.sqlite").exists());
 }

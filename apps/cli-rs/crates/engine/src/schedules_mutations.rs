@@ -947,6 +947,55 @@ fn previous_draft_from_doc(doc: &ParsedTsScheduleDoc) -> Value {
     Value::Object(obj)
 }
 
+fn build_post_edit_ts_doc_value(
+    prior_doc_val: &Value,
+    prior_doc: &ParsedTsScheduleDoc,
+    def_map: &Map<String, Value>,
+    prompt: &str,
+    message_payload: Option<&Value>,
+    activity: &Value,
+) -> Value {
+    let mut next_def = prior_doc.definition_obj.clone();
+    for (k, v) in def_map {
+        next_def.insert(k.clone(), v.clone());
+    }
+    for opt_key in ["project", "mcpServerIds", "messageVersion"] {
+        if !def_map.contains_key(opt_key) {
+            next_def.remove(opt_key);
+        }
+    }
+
+    let mut next_doc = prior_doc_val.as_object().cloned().unwrap_or_default();
+    next_doc.insert("definition".to_string(), Value::Object(next_def));
+    next_doc.insert("prompt".to_string(), Value::String(prompt.to_string()));
+    match message_payload {
+        Some(payload) => {
+            let mut msg_obj = next_doc
+                .get("message")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            msg_obj.insert("payload".to_string(), payload.clone());
+            next_doc.insert("message".to_string(), Value::Object(msg_obj));
+        }
+        None if prior_doc.message_payload.is_some() => {
+            if let Some(msg_obj) = next_doc.get_mut("message").and_then(Value::as_object_mut) {
+                msg_obj.remove("payload");
+            }
+        }
+        None => {}
+    }
+
+    let mut timeline = next_doc
+        .get("timeline")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    timeline.push(activity.clone());
+    next_doc.insert("timeline".to_string(), Value::Array(timeline));
+    Value::Object(next_doc)
+}
+
 fn ts_required_protocol_version(has_message: bool, has_mcp_servers: bool) -> i64 {
     if has_mcp_servers {
         4
@@ -1435,6 +1484,33 @@ impl EngineScheduleRepo {
             (active_from, created_at, now_ms),
             &new_fp,
         );
+        let activity = json!({
+            "id": request_id,
+            "kind": "edited",
+            "actorId": author.0,
+            "createdAt": now_ms,
+        });
+        if preserved_enabled {
+            let next_doc_val = build_post_edit_ts_doc_value(
+                &doc_val,
+                &doc,
+                &def_map,
+                &parsed.prompt,
+                parsed.message_payload.as_ref(),
+                &activity,
+            );
+            let still_executable = parse_ts_registry_row(&schedule_id, &next_row)
+                .zip(parse_ts_schedule_doc(&schedule_id, &next_doc_val))
+                .is_some_and(|(parsed_row, parsed_doc)| {
+                    crate::schedules::ts_execution_eligible(&parsed_row, &parsed_doc, &next_doc_val)
+                });
+            if !still_executable {
+                return Err(PortError::new(
+                    PortErrorKind::Unavailable,
+                    "editing an enabled TS schedule into a configuration this daemon cannot execute is unavailable until full local TS schedule execution is supported",
+                ));
+            }
+        }
 
         let mut ops = Vec::new();
         for (k, v) in &def_map {
@@ -1479,12 +1555,6 @@ impl EngineScheduleRepo {
                 }
             }
         }
-        let activity = json!({
-            "id": request_id,
-            "kind": "edited",
-            "actorId": author.0,
-            "createdAt": now_ms,
-        });
         ops.push(JsonOp::ArrSplice {
             path: JsonPath::from(vec![PathSeg::Key("timeline".to_string())]),
             at: doc.timeline_len,
