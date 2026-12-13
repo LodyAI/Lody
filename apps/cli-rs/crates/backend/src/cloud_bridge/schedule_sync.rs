@@ -515,6 +515,7 @@ mod tests {
             )
             .unwrap(),
         );
+        let (link_ready_tx, _link_ready_rx) = tokio::sync::watch::channel(0_u64);
         let coord = Arc::new(CloudCoordinator {
             ctx: RemoteSyncContext {
                 provider_check: None,
@@ -546,17 +547,22 @@ mod tests {
             ),
             presence_instance_id: "inst_synth".to_string(),
             root_cancel: root_cancel.clone(),
+            auth_revoked: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             cloud_user_id: Mutex::new("u_synth".to_string()),
             workspace_links: Mutex::new(BTreeMap::new()),
             sync_machines: Mutex::new(BTreeMap::new()),
             rooms: Mutex::new(BTreeMap::new()),
             synced_schedules: Mutex::new(BTreeSet::new()),
             room_sync_generations: Mutex::new(BTreeMap::new()),
+            synced_remote_flocks: Mutex::new(BTreeSet::new()),
             session_watchers: Mutex::new(BTreeMap::new()),
             pending_offline_rooms: Mutex::new(BTreeMap::new()),
             bootstrap_inflight: Mutex::new(BTreeSet::new()),
             known_cloud_workspaces: Mutex::new(BTreeSet::new()),
             active_session_presence: Mutex::new(BTreeMap::new()),
+            presence_states: Mutex::new(BTreeMap::new()),
+            link_ready_tx,
+            _link_ready_rx,
         });
 
         let ws = WorkspaceId("ws_s".to_string());

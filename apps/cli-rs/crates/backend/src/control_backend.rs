@@ -3,17 +3,19 @@ use crate::convex_client::{ConvexAsyncClient, build_async_http_client};
 use crate::{classify_http_status_error, classify_transport_error, parse_retry_after_ms};
 use async_trait::async_trait;
 use lody_core::{
-    AuthAndAccessPort, BlobStorePort, E2eeControlPort, EntitlementControlPort, LodyControlBackend,
-    NotificationPort, PreviewTunnelPort, PushDeviceRegistration, ScmControlPort, ServerProfile,
-    SessionSharePublishRequest, SessionShareRecord, SessionSharingPort, StreamsTokenPort,
-    WELL_KNOWN_CONFIGURATION_PATH, normalize_server_origin,
+    AuthAndAccessPort, BackendCapabilities, BlobStorePort, E2eeControlPort, EntitlementControlPort,
+    LodyControlBackend, NotificationPort, PreviewTunnelPort, PushDeviceRegistration,
+    ScmControlPort, ServerId, ServerProfile, SessionSharePublishRequest, SessionShareRecord,
+    SessionSharingPort, StreamsTokenPort, WELL_KNOWN_CONFIGURATION_PATH, WellKnownDiscoveryDoc,
+    normalize_server_origin,
 };
 use lody_ports::{
-    BackendNetworkPolicy, BackendPort, BackendProfile, BlobUploadRequest, ClockPort,
-    ControlPlanePort, EntitlementPort, EntitlementStatus, IceServerConfig, IrohRelaySet,
-    MachineAccessCheck, MachineAccessDecision, MachineId, NegotiatedUploadPlan, PlatformCapability,
-    PortError, PortErrorKind, PortResult, PullRequestAssociation, ScmProviderKind,
-    ScmRepoCredential, SessionId, StreamsSyncToken, UserId, WorkspaceId,
+    AuthMethodDescriptor, BackendNetworkPolicy, BackendPort, BackendProfile, BlobUploadRequest,
+    CapabilitySet, ClockPort, ControlPlanePort, EntitlementPort, EntitlementStatus,
+    IceServerConfig, IrohRelaySet, MachineAccessCheck, MachineAccessDecision, MachineId,
+    NegotiatedUploadPlan, PlatformCapability, PortError, PortErrorKind, PortResult,
+    PullRequestAssociation, ScmProviderKind, ScmRepoCredential, SessionId, StreamsSyncToken,
+    UserId, WorkspaceId,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -36,6 +38,16 @@ struct ConvexCanUseMachineReply {
     allowed: bool,
     #[serde(default)]
     reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ConvexCanRequestMachineReply {
+    allowed: bool,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    requester_user_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -152,10 +164,34 @@ pub struct ConvexControlBackend {
     profile: ServerProfile,
     convex: Arc<ConvexAsyncClient>,
     clock: Arc<dyn ClockPort>,
+    auth_revoked: Option<Arc<std::sync::atomic::AtomicBool>>,
     scm_provider_kind: ScmProviderKind,
     default_machine_name: String,
     os: String,
     cli_version: String,
+}
+
+fn build_cloud_env_server_profile(session: &CloudSessionConfig) -> PortResult<ServerProfile> {
+    let origin = normalize_server_origin(&session.api_base_url)?;
+    let server_id = ServerId::from_origin(&origin)?;
+    let discovery = WellKnownDiscoveryDoc {
+        schema_version: 1,
+        instance_id: server_id.0,
+        control_api_url: session.convex_base_url.clone(),
+        auth_issuer_url: session.auth_base_url.clone(),
+        site_origin: None,
+        auth_methods: vec![AuthMethodDescriptor::PersonalAccessToken],
+        streams_sync_url: Some(session.api_base_url.clone()),
+        blob_service_url: None,
+        artifact_mirror_url: None,
+        preview_tunnel_url: None,
+        iroh_relays: None,
+        capabilities: BackendCapabilities {
+            features: CapabilitySet::new([PlatformCapability::CloudSync]),
+            rpc_secret_v2: false,
+        },
+    };
+    ServerProfile::from_discovery(&origin, discovery, session.network.clone())
 }
 
 impl ConvexControlBackend {
@@ -176,11 +212,56 @@ impl ConvexControlBackend {
             profile,
             convex,
             clock,
+            auth_revoked: None,
             scm_provider_kind,
             default_machine_name: "lody-host".to_string(),
             os: std::env::consts::OS.to_string(),
             cli_version: env!("CARGO_PKG_VERSION").to_string(),
         })
+    }
+
+    /// Constructs a [`ConvexControlBackend`] sharing an explicit [`ServerProfile`], existing
+    /// [`ConvexAsyncClient`] connection, and optional revocation signal.
+    pub fn from_profile_and_client(
+        profile: ServerProfile,
+        convex: Arc<ConvexAsyncClient>,
+        clock: Arc<dyn ClockPort>,
+        auth_revoked: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) -> PortResult<Self> {
+        profile.validate()?;
+        let scm_provider_kind = if profile.server_id.is_official_cloud() {
+            ScmProviderKind::GitHubCloud
+        } else {
+            ScmProviderKind::GenericGit
+        };
+        let default_machine_name = convex
+            .config()
+            .credentials
+            .machine_name
+            .clone()
+            .unwrap_or_else(|| "lody-host".to_string());
+        Ok(Self {
+            profile,
+            convex,
+            clock,
+            auth_revoked,
+            scm_provider_kind,
+            default_machine_name,
+            os: std::env::consts::OS.to_string(),
+            cli_version: env!("CARGO_PKG_VERSION").to_string(),
+        })
+    }
+
+    /// Constructs a [`ConvexControlBackend`] sharing an existing cloud session's [`ConvexAsyncClient`]
+    /// connection and optional revocation signal without altering persisted-profile storage layout.
+    pub fn from_cloud_client(
+        session: &CloudSessionConfig,
+        convex: Arc<ConvexAsyncClient>,
+        clock: Arc<dyn ClockPort>,
+        auth_revoked: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) -> PortResult<Self> {
+        let profile = build_cloud_env_server_profile(session)?;
+        Self::from_profile_and_client(profile, convex, clock, auth_revoked)
     }
 
     /// Constructs a [`ConvexControlBackend`] strictly from [`ServerProfile`] endpoints
@@ -242,6 +323,13 @@ impl ConvexControlBackend {
     }
 
     fn optional_token(&self) -> Option<&str> {
+        if self
+            .auth_revoked
+            .as_ref()
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst))
+        {
+            return None;
+        }
         let trimmed = self.convex.config().credentials.token.trim();
         (!trimmed.is_empty()).then_some(trimmed)
     }
@@ -335,6 +423,97 @@ impl AuthAndAccessPort for ConvexControlBackend {
                 reason: reply.reason.unwrap_or_else(|| "denied".to_string()),
             })
         }
+    }
+
+    async fn verify_delegated_machine_access(
+        &self,
+        check: &MachineAccessCheck,
+    ) -> PortResult<MachineAccessDecision> {
+        let token = self.require_token()?;
+        let Some(machine_id) = &check.machine_id else {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "machine_id is required to verify delegated machine access",
+            ));
+        };
+        let mut args = json!({
+            "workspaceId": check.workspace_id.0,
+            "machineId": machine_id.0,
+            "cliToken": token,
+            "requesterUserId": check.requester_user_id.0,
+        });
+        if let Some(local_project_id) = &check.local_project_id
+            && let Some(obj) = args.as_object_mut()
+        {
+            obj.insert(
+                "localProjectId".to_string(),
+                Value::String(local_project_id.0.clone()),
+            );
+        }
+        match self
+            .convex
+            .call_convex("query", "machines:canDelegateMachineUseFromCliToken", args)
+            .await
+        {
+            Ok(val) => {
+                let reply: ConvexCanUseMachineReply = serde_json::from_value(val).map_err(|e| {
+                    PortError::from_source(
+                        PortErrorKind::Internal,
+                        format!("canDelegateMachineUseFromCliToken decode: {e}"),
+                        e,
+                    )
+                })?;
+                if reply.allowed {
+                    return Ok(MachineAccessDecision::Allowed);
+                }
+                return Ok(MachineAccessDecision::Denied {
+                    reason: reply.reason.unwrap_or_else(|| "denied".to_string()),
+                });
+            }
+            Err(err)
+                if err.kind == PortErrorKind::NotFound
+                    || err
+                        .message
+                        .to_ascii_lowercase()
+                        .contains("could not find public function") => {}
+            Err(err) => return Err(err),
+        }
+
+        // Legacy backend fallback: verify both the CLI token user and the delegated requester.
+        let mut req_args = json!({
+            "workspaceId": check.workspace_id.0,
+            "machineId": machine_id.0,
+            "cliToken": token,
+        });
+        if let Some(local_project_id) = &check.local_project_id
+            && let Some(obj) = req_args.as_object_mut()
+        {
+            obj.insert(
+                "localProjectId".to_string(),
+                Value::String(local_project_id.0.clone()),
+            );
+        }
+        let val = self
+            .convex
+            .call_convex("query", "machines:canRequestMachineFromCliToken", req_args)
+            .await?;
+        let owner_reply: ConvexCanRequestMachineReply =
+            serde_json::from_value(val).map_err(|e| {
+                PortError::from_source(
+                    PortErrorKind::Internal,
+                    format!("canRequestMachineFromCliToken decode: {e}"),
+                    e,
+                )
+            })?;
+        if !owner_reply.allowed {
+            return Ok(MachineAccessDecision::Denied {
+                reason: owner_reply.reason.unwrap_or_else(|| "denied".to_string()),
+            });
+        }
+        if owner_reply.requester_user_id.as_deref() == Some(check.requester_user_id.0.as_str()) {
+            return Ok(MachineAccessDecision::Allowed);
+        }
+        self.verify_machine_access(check).await
     }
 
     async fn register_machine(
@@ -858,6 +1037,17 @@ impl ControlPlanePort for ControlBackendPortAdapter {
         Self::run_sync(self.control.auth_and_access().verify_machine_access(check))
     }
 
+    fn verify_delegated_machine_access(
+        &self,
+        check: &MachineAccessCheck,
+    ) -> PortResult<MachineAccessDecision> {
+        Self::run_sync(
+            self.control
+                .auth_and_access()
+                .verify_delegated_machine_access(check),
+        )
+    }
+
     fn register_machine(
         &self,
         workspace_id: &WorkspaceId,
@@ -1029,6 +1219,47 @@ mod tests {
                 } else {
                     json!({ "allowed": true })
                 }
+            }
+            "machines:canDelegateMachineUseFromCliToken" => {
+                if tok != st.expected_token {
+                    return Json(json!({
+                        "status": "error",
+                        "errorMessage": "Unauthorized: invalid token"
+                    }));
+                }
+                let machine = args.get("machineId").and_then(Value::as_str).unwrap_or("");
+                let requester = args
+                    .get("requesterUserId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let project = args.get("localProjectId").and_then(Value::as_str);
+                if machine == "legacy_backend_machine" {
+                    return Json(json!({
+                        "status": "error",
+                        "errorMessage": "Could not find public function for 'machines:canDelegateMachineUseFromCliToken'"
+                    }));
+                }
+                if machine == "backend_500_machine" {
+                    return Json(json!({
+                        "status": "error",
+                        "errorCode": "INTERNAL_ERROR",
+                        "errorMessage": "backend outage"
+                    }));
+                }
+                if requester == "blocked_user" || project == Some("unshared_proj") {
+                    json!({ "allowed": false, "reason": "project_not_shared" })
+                } else {
+                    json!({ "allowed": true })
+                }
+            }
+            "machines:canRequestMachineFromCliToken" => {
+                if tok != st.expected_token {
+                    return Json(json!({
+                        "status": "error",
+                        "errorMessage": "Unauthorized: invalid token"
+                    }));
+                }
+                json!({ "allowed": true, "requesterUserId": "user_convex_1" })
             }
             "machines:upsertMachineRegistrationFromCliToken" => {
                 json!({ "success": true, "existing": false, "sharedWithTeam": false })
@@ -1444,6 +1675,59 @@ mod tests {
                 .unwrap_err()
                 .kind,
             PortErrorKind::Unauthorized
+        );
+
+        // Delegated machine access check (`canDelegateMachineUseFromCliToken` + legacy fallback + error propagation)
+        let allowed_delegated = backend
+            .auth_and_access()
+            .verify_delegated_machine_access(&MachineAccessCheck {
+                workspace_id: WorkspaceId("ws_1".to_string()),
+                requester_user_id: UserId("user_convex_1".to_string()),
+                machine_id: Some(MachineId("remote_m_1".to_string())),
+                local_project_id: Some(lody_ports::LocalProjectId("shared_proj".to_string())),
+            })
+            .await
+            .expect("delegated allowed");
+        assert_eq!(allowed_delegated, MachineAccessDecision::Allowed);
+
+        let denied_delegated = backend
+            .auth_and_access()
+            .verify_delegated_machine_access(&MachineAccessCheck {
+                workspace_id: WorkspaceId("ws_1".to_string()),
+                requester_user_id: UserId("user_convex_1".to_string()),
+                machine_id: Some(MachineId("remote_m_1".to_string())),
+                local_project_id: Some(lody_ports::LocalProjectId("unshared_proj".to_string())),
+            })
+            .await
+            .expect("delegated denied");
+        assert!(matches!(
+            denied_delegated,
+            MachineAccessDecision::Denied { .. }
+        ));
+
+        let legacy_fallback = backend
+            .auth_and_access()
+            .verify_delegated_machine_access(&MachineAccessCheck {
+                workspace_id: WorkspaceId("ws_1".to_string()),
+                requester_user_id: UserId("user_convex_1".to_string()),
+                machine_id: Some(MachineId("legacy_backend_machine".to_string())),
+                local_project_id: None,
+            })
+            .await
+            .expect("legacy fallback allowed");
+        assert_eq!(legacy_fallback, MachineAccessDecision::Allowed);
+
+        assert!(
+            backend
+                .auth_and_access()
+                .verify_delegated_machine_access(&MachineAccessCheck {
+                    workspace_id: WorkspaceId("ws_1".to_string()),
+                    requester_user_id: UserId("user_convex_1".to_string()),
+                    machine_id: Some(MachineId("backend_500_machine".to_string())),
+                    local_project_id: None,
+                })
+                .await
+                .is_err()
         );
 
         server.abort();

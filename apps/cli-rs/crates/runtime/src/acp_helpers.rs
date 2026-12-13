@@ -325,6 +325,50 @@ pub(crate) fn build_acp_capability_cache_entry(
     Value::Object(entry)
 }
 
+pub(crate) fn run_authenticate_acp(
+    runtime: &crate::DaemonRuntime,
+    caller: &lody_ports::VerifiedPrincipal,
+    request: &lody_ports::AcpAuthenticateRequest,
+    on_progress: &(dyn Fn(lody_ports::AcpAuthenticationProgress) + Send + Sync),
+) -> lody_ports::PortResult<lody_ports::AcpAuthenticateOutcome> {
+    if matches!(caller, lody_ports::VerifiedPrincipal::AgentSession { .. }) {
+        return Err(lody_ports::PortError::new(
+            lody_ports::PortErrorKind::Forbidden,
+            "agent session principal cannot authenticate host ACP providers",
+        ));
+    }
+    let cfg = match &request.action {
+        lody_ports::AcpAuthenticateAction::Start { config_id, .. } => {
+            Some(runtime.resolve_agent_config(&request.workspace_id, config_id)?)
+        }
+        lody_ports::AcpAuthenticateAction::Cancel { .. }
+        | lody_ports::AcpAuthenticateAction::SubmitCode { .. }
+        | lody_ports::AcpAuthenticateAction::SubmitInput { .. } => None,
+    };
+    let mut outcome =
+        runtime
+            .deps
+            .artifacts
+            .authenticate_acp(cfg.as_ref(), request, on_progress)?;
+    if outcome.disposition == "authenticated"
+        && let lody_ports::AcpAuthenticateAction::Start { config_id, .. } = &request.action
+    {
+        let refresh_req = lody_ports::AcpCapabilityRefreshRequest {
+            workspace_id: request.workspace_id.clone(),
+            config_id: config_id.clone(),
+            force: true,
+            read_model_options: false,
+        };
+        let noop = |_prog: lody_ports::AcpBinaryProgress| {};
+        let refreshed = runtime
+            .run_acp_capability_refresh(&refresh_req, &noop)
+            .map(|r| r.success)
+            .unwrap_or(false);
+        outcome.capabilities_refreshed = Some(refreshed);
+    }
+    Ok(outcome)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

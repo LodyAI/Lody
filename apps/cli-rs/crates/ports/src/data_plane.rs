@@ -1240,6 +1240,17 @@ pub enum RemoteRoomConnectionSyncStatus {
     Synced { generation: u64 },
 }
 
+/// Observer generation status for a room on a [`DataPlanePushSink`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoomObserverGeneration {
+    /// Sink does not track link/watcher generations.
+    Unsupported,
+    /// Generation-aware sink currently has no active uncancelled observer on a live link.
+    Inactive,
+    /// Generation-aware sink has an active observer bound to this monotonic link generation.
+    Active(u64),
+}
+
 pub trait DataPlanePushSink: Send + Sync {
     fn notify_room_updated(&self, workspace_id: &str, room: DataPlaneRoom);
     fn push_session_presence(&self, workspace_id: &str, session_id: &str, status: Option<Value>);
@@ -1249,6 +1260,15 @@ pub trait DataPlanePushSink: Send + Sync {
 
     /// Release a previously retained local observer subscription on a room.
     fn release_room_observer(&self, _workspace_id: &str, _room: DataPlaneRoom) {}
+
+    /// Returns the live link generation owning an active observer on `room`, if tracked.
+    fn room_observer_generation(
+        &self,
+        _workspace_id: &str,
+        _room: &DataPlaneRoom,
+    ) -> RoomObserverGeneration {
+        RoomObserverGeneration::Unsupported
+    }
 
     /// Request an on-demand catch-up pull for an observed room and wait up to
     /// `timeout_ms` for remote state to reach the local replica while retaining
@@ -1985,8 +2005,53 @@ pub struct RemoteSyncContext {
     pub ids: Arc<dyn IdGeneratorPort>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteMachinePresence {
+    Online,
+    Offline,
+    Unknown,
+}
+
 pub trait RemoteSyncHandle: DataPlanePushSink {
     fn shutdown(&self);
+
+    /// Three-state ephemeral presence status for `machine_id` within `workspace_id`.
+    fn machine_presence(&self, _workspace_id: &str, _machine_id: &str) -> RemoteMachinePresence {
+        RemoteMachinePresence::Unknown
+    }
+
+    /// Refreshes the workspace Meta stream from remote when possible.
+    fn refresh_workspace_meta(&self, _workspace_id: &str) -> PortResult<()> {
+        Ok(())
+    }
+
+    /// Bootstraps and subscribes to a remote machine's read-only `{ws}:mf:{machine_id}` flock.
+    fn ensure_remote_machine_flock_synced(
+        &self,
+        _workspace_id: &str,
+        _machine_id: &str,
+    ) -> PortResult<()> {
+        Err(PortError::capability_unavailable("remoteMachineFlockSync"))
+    }
+
+    /// Bootstraps and subscribes to a remote session's document stream `{ws}:s:{session_id}`.
+    fn ensure_remote_session_synced(
+        &self,
+        _workspace_id: &str,
+        _session_id: &str,
+    ) -> PortResult<()> {
+        Err(PortError::capability_unavailable("remoteSessionSync"))
+    }
+
+    /// Ensures SSE observation for `session_id` and flushes its session doc and workspace Meta
+    /// deltas to the cloud remote (best-effort bounded wait; transient errors retry in background).
+    fn dispatch_remote_session_rooms(
+        &self,
+        _workspace_id: &str,
+        _session_id: &str,
+    ) -> PortResult<()> {
+        Err(PortError::capability_unavailable("remoteSessionDispatch"))
+    }
 }
 
 pub trait RemoteSyncBridge: Send + Sync {

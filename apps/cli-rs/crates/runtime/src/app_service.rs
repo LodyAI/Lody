@@ -3,7 +3,7 @@ use crate::invocation_context::{
     resolve_session_workdir, revoke_preview_candidate_in_workspace,
 };
 use crate::{
-    DaemonRuntime, code_collab_rpc, machine_agent_config, startup_supervisors,
+    DaemonRuntime, acp_helpers, code_collab_rpc, machine_agent_config, startup_supervisors,
     ts_schedule_sync_gate,
 };
 use lody_app::{
@@ -12,10 +12,10 @@ use lody_app::{
     WorkspaceId,
 };
 use lody_ports::{
-    AcpAuthenticateAction, AcpAuthenticateOutcome, AcpAuthenticateRequest,
-    AcpAuthenticationProgress, AcpBinaryProgress, AcpCapabilityRefreshOutcome,
-    AcpCapabilityRefreshRequest, ClockPort, IdGeneratorPort, MachineMonitorSampler,
-    SessionAttachmentPort, SessionHistoryRpcPort, SessionLiveStatus, WorkspaceBundlePort,
+    AcpAuthenticateOutcome, AcpAuthenticateRequest, AcpAuthenticationProgress, AcpBinaryProgress,
+    AcpCapabilityRefreshOutcome, AcpCapabilityRefreshRequest, ClockPort, IdGeneratorPort,
+    MachineMonitorSampler, SessionAttachmentPort, SessionHistoryRpcPort, SessionLiveStatus,
+    WorkspaceBundlePort,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -134,49 +134,15 @@ impl ApplicationService for DaemonRuntime {
         request: &AcpAuthenticateRequest,
         on_progress: &(dyn Fn(AcpAuthenticationProgress) + Send + Sync),
     ) -> PortResult<AcpAuthenticateOutcome> {
-        if matches!(caller, VerifiedPrincipal::AgentSession { .. }) {
-            return Err(PortError::new(
-                PortErrorKind::Forbidden,
-                "agent session principal cannot authenticate host ACP providers",
-            ));
-        }
-        let cfg = match &request.action {
-            AcpAuthenticateAction::Start { config_id, .. } => {
-                Some(self.resolve_agent_config(&request.workspace_id, config_id)?)
-            }
-            AcpAuthenticateAction::Cancel { .. }
-            | AcpAuthenticateAction::SubmitCode { .. }
-            | AcpAuthenticateAction::SubmitInput { .. } => None,
-        };
-        let mut outcome =
-            self.deps
-                .artifacts
-                .authenticate_acp(cfg.as_ref(), request, on_progress)?;
-        if outcome.disposition == "authenticated"
-            && let AcpAuthenticateAction::Start { config_id, .. } = &request.action
-        {
-            let refresh_req = AcpCapabilityRefreshRequest {
-                workspace_id: request.workspace_id.clone(),
-                config_id: config_id.clone(),
-                force: true,
-                read_model_options: false,
-            };
-            let noop = |_prog: AcpBinaryProgress| {};
-            let refreshed = self
-                .run_acp_capability_refresh(&refresh_req, &noop)
-                .map(|r| r.success)
-                .unwrap_or(false);
-            outcome.capabilities_refreshed = Some(refreshed);
-        }
-        Ok(outcome)
+        acp_helpers::run_authenticate_acp(self, caller, request, on_progress)
     }
 
     fn set_data_plane_push_sink(&self, sink: Arc<dyn lody_ports::DataPlanePushSink>) {
-        *self.push_sink_slot.write() = Some(Arc::clone(&sink));
-        self.roost_history.attach_push_sink(Arc::clone(&sink));
-        if let Some(runner) = &self.loro_runner {
-            runner.set_push_sink(sink);
-        }
+        self.attach_data_plane_push_sink(sink);
+    }
+
+    fn set_remote_sync_handle(&self, handle: Arc<dyn lody_ports::RemoteSyncHandle>) {
+        self.attach_remote_sync_handle(handle);
     }
 
     fn notify_data_plane_room_changed(
@@ -184,13 +150,7 @@ impl ApplicationService for DaemonRuntime {
         workspace_id: &WorkspaceId,
         room: &lody_ports::DataPlaneRoom,
     ) {
-        if let lody_ports::DataPlaneRoom::RoostStream { session_id } = room {
-            self.roost_history
-                .notify_external_change(workspace_id, &lody_ports::SessionId(session_id.clone()));
-        }
-        if let Some(runner) = &self.loro_runner {
-            runner.notify_room_changed(workspace_id, room);
-        }
+        self.handle_data_plane_room_changed(workspace_id, room);
         ts_schedule_sync_gate::handle_schedule_room_changed(self, workspace_id, room);
     }
 

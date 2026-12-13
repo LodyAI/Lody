@@ -316,12 +316,28 @@ pub(crate) fn discover_cloud_catalog_blocking_for_data_dir(
     discover_cloud_catalog_blocking_with_local_e2ee(cfg, Some((data_dir, machine_id)))
 }
 
+fn build_convex_rpc_url(base_url: &str, kind: &str) -> String {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    let kind = kind.trim_start_matches('/');
+    if let Ok(mut parsed) = reqwest::Url::parse(trimmed) {
+        let path = parsed.path().trim_end_matches('/');
+        let next_path = if path == "/api" || path.ends_with("/api") {
+            format!("{path}/{kind}")
+        } else {
+            format!("{path}/api/{kind}")
+        };
+        parsed.set_path(&next_path);
+        return parsed.to_string();
+    }
+    format!("{trimmed}/api/{kind}")
+}
+
 fn discover_cloud_catalog_blocking_with_local_e2ee(
     cfg: &CloudSessionConfig,
     local_context: Option<(&Path, &str)>,
 ) -> PortResult<RemoteCatalogBootstrap> {
     let client = build_blocking_http_client(&cfg.network)?;
-    let url = format!("{}/api/query", cfg.convex_base_url);
+    let url = build_convex_rpc_url(&cfg.convex_base_url, "query");
     let resp = client
         .post(&url)
         .json(&json!({
@@ -591,7 +607,7 @@ impl ConvexAsyncClient {
         path: &str,
         args: Value,
     ) -> PortResult<Value> {
-        let url = format!("{}/api/{kind}", self.cfg.convex_base_url);
+        let url = build_convex_rpc_url(&self.cfg.convex_base_url, kind);
         let context = format!("convex {kind} {path}");
         let resp = self
             .http
@@ -635,7 +651,7 @@ impl ConvexAsyncClient {
     }
 
     pub async fn fetch_server_time_ms(&self) -> Option<u64> {
-        let url = format!("{}/api/time", self.cfg.api_base_url);
+        let url = build_convex_rpc_url(&self.cfg.api_base_url, "time");
         let resp = self.http.get(&url).send().await.ok()?;
         let val: Value = resp.json().await.ok()?;
         val.get("serverTimeMs")
@@ -845,5 +861,218 @@ mod tests {
         .expect("write invalid marker");
         let (_, unavailable) = local_e2ee_workspace_ids(dir.path(), "user-1", "machine-1");
         assert!(unavailable);
+    }
+
+    #[test]
+    fn build_convex_rpc_url_handles_api_suffix_without_truncating_prefixes_or_hosts() {
+        assert_eq!(
+            build_convex_rpc_url("https://api.lody.ai/api", "query"),
+            "https://api.lody.ai/api/query"
+        );
+        assert_eq!(
+            build_convex_rpc_url("https://api.lody.ai/api/", "mutation"),
+            "https://api.lody.ai/api/mutation"
+        );
+        assert_eq!(
+            build_convex_rpc_url("https://api.lody.ai", "action"),
+            "https://api.lody.ai/api/action"
+        );
+        assert_eq!(
+            build_convex_rpc_url("http://127.0.0.1:46666/", "query"),
+            "http://127.0.0.1:46666/api/query"
+        );
+        assert_eq!(
+            build_convex_rpc_url("https://self.example:8443/sub/api", "mutation"),
+            "https://self.example:8443/sub/api/mutation"
+        );
+        assert_eq!(
+            build_convex_rpc_url("https://self.example:8443/api-proxy/api", "action"),
+            "https://self.example:8443/api-proxy/api/action"
+        );
+        assert_eq!(
+            build_convex_rpc_url("https://self.example:8443/sub", "query"),
+            "https://self.example:8443/sub/api/query"
+        );
+        assert_eq!(
+            build_convex_rpc_url("https://self.example:8443/my-api", "query"),
+            "https://self.example:8443/my-api/api/query"
+        );
+        assert_eq!(
+            build_convex_rpc_url("https://self.example:8443/api-v2", "query"),
+            "https://self.example:8443/api-v2/api/query"
+        );
+        assert_eq!(
+            build_convex_rpc_url("https://self.example:8443/apis", "query"),
+            "https://self.example:8443/apis/api/query"
+        );
+        assert_eq!(
+            build_convex_rpc_url("https://self.example:8443/api/v2", "query"),
+            "https://self.example:8443/api/v2/api/query"
+        );
+        assert_eq!(
+            build_convex_rpc_url("https://api.lody.ai", "time"),
+            "https://api.lody.ai/api/time"
+        );
+        assert_eq!(
+            build_convex_rpc_url("https://api.lody.ai/api", "time"),
+            "https://api.lody.ai/api/time"
+        );
+    }
+
+    #[tokio::test]
+    async fn control_api_url_paths_route_without_double_api_over_loopback_http() {
+        use crate::{CloudEnvConfig, CloudSyncBridge, ConvexControlBackend};
+        use axum::extract::State;
+        use axum::http::Uri;
+        use axum::routing::post;
+        use axum::{Json, Router};
+        use lody_core::{LodyControlBackend as _, ServerProfile};
+        use lody_ports::{
+            BackendPort as _, ControlPlanePort as _, MachineId, RemoteSyncBridge as _,
+            VirtualClock, WorkspaceId,
+        };
+        use std::sync::Arc;
+        use tokio::net::TcpListener;
+
+        async fn rpc_capture(
+            State(seen): State<Arc<parking_lot::Mutex<Vec<String>>>>,
+            uri: Uri,
+            Json(body): Json<Value>,
+        ) -> Json<Value> {
+            seen.lock().push(uri.path().to_string());
+            let rpc_path = body.get("path").and_then(Value::as_str).unwrap_or("");
+            let value = match rpc_path {
+                "deviceAuth:listMyWorkspacesForCliToken" => json!({
+                    "valid": true,
+                    "userId": "u_loopback",
+                    "workspaces": []
+                }),
+                "machines:upsertMachineRegistrationFromCliToken" => json!({
+                    "success": true,
+                    "existing": false,
+                    "sharedWithTeam": false
+                }),
+                "machines:canUseMachineFromCliToken" => json!({
+                    "allowed": true
+                }),
+                _ => Value::Null,
+            };
+            Json(json!({ "status": "success", "value": value }))
+        }
+
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+        let app = Router::new()
+            .route("/api/query", post(rpc_capture))
+            .route("/api/mutation", post(rpc_capture))
+            .route("/sub/api/query", post(rpc_capture))
+            .route("/sub/api/mutation", post(rpc_capture))
+            .route("/my-api/api/query", post(rpc_capture))
+            .route("/my-api/api/mutation", post(rpc_capture))
+            .with_state(Arc::clone(&seen));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let server = tokio::spawn(async move {
+            drop(axum::serve(listener, app).await);
+        });
+
+        let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+        let ws = WorkspaceId("ws_loopback".to_string());
+        let mid = MachineId("m_loopback".to_string());
+        let uid = lody_ports::UserId("u_loopback".to_string());
+
+        for (control_suffix, expected_q, expected_m) in [
+            ("", "/api/query", "/api/mutation"),
+            ("/api", "/api/query", "/api/mutation"),
+            ("/sub/api", "/sub/api/query", "/sub/api/mutation"),
+            ("/my-api", "/my-api/api/query", "/my-api/api/mutation"),
+        ] {
+            seen.lock().clear();
+            let control_url = format!("{origin}{control_suffix}");
+            let doc = json!({
+                "schemaVersion": 1,
+                "instanceId": "inst-loopback",
+                "controlApiUrl": control_url,
+                "authIssuerUrl": origin,
+                "capabilities": { "features": { "capabilities": ["cloudSync"] } }
+            })
+            .to_string();
+            let profile =
+                ServerProfile::from_discovery_json(&origin, &doc, BackendNetworkPolicy::default())
+                    .unwrap();
+
+            let dir = tempfile::tempdir().unwrap();
+            let scoped_dir = profile.scoped_data_dir(dir.path());
+            fs::create_dir_all(&scoped_dir).unwrap();
+            fs::write(
+                scoped_dir.join("credentials.json"),
+                r#"{"token":"tok_loopback_synthetic","user":{"id":"u_loopback"}}"#,
+            )
+            .unwrap();
+
+            let env = CloudEnvConfig {
+                is_cloud_platform: true,
+                auth_url: Some(origin.clone()),
+                auth_site_url: Some(origin.clone()),
+                server_url: Some(origin.clone()),
+                loro_streams_ws_enabled: false,
+                https_proxy: None,
+                no_proxy: Vec::new(),
+            };
+            let bridge = CloudSyncBridge::from_profile_and_env(&profile, &env, &scoped_dir)
+                .unwrap()
+                .expect("bridge present");
+            assert_eq!(bridge.convex_base_url(), control_url);
+
+            let boot = tokio::task::spawn_blocking({
+                let b = Arc::clone(&bridge);
+                let d = scoped_dir.clone();
+                let m = mid.0.clone();
+                move || b.bootstrap_catalog(&d, &m).unwrap().unwrap()
+            })
+            .await
+            .unwrap();
+            assert_eq!(boot.user_id, "u_loopback");
+
+            let backend_port = bridge.backend_port(clock.clone()).unwrap();
+            tokio::task::spawn_blocking({
+                let bp = Arc::clone(&backend_port);
+                let w = ws.clone();
+                let m = mid.clone();
+                move || bp.control_plane().register_machine(&w, &m).unwrap()
+            })
+            .await
+            .unwrap();
+
+            let direct_backend = ConvexControlBackend::from_profile(
+                profile,
+                Some("tok_loopback_synthetic".to_string()),
+                clock.clone(),
+            )
+            .unwrap();
+            let dec = direct_backend
+                .auth_and_access()
+                .verify_machine_access(&lody_ports::MachineAccessCheck {
+                    workspace_id: ws.clone(),
+                    requester_user_id: uid.clone(),
+                    machine_id: Some(mid.clone()),
+                    local_project_id: None,
+                })
+                .await
+                .unwrap();
+            assert_eq!(dec, lody_ports::MachineAccessDecision::Allowed);
+            direct_backend
+                .auth_and_access()
+                .register_machine(&ws, &mid)
+                .await
+                .unwrap();
+
+            assert_eq!(
+                seen.lock().as_slice(),
+                [expected_q, expected_m, expected_q, expected_m]
+            );
+        }
+
+        server.abort();
     }
 }

@@ -41,14 +41,15 @@ pub use lody_ports::{
     PreparedProjectAdd, PreparedSessionImage, PreviewCandidateRecord, ProfileId,
     ProjectFileReadResult, ProjectLocalMemberProbe, ProjectSkillEntry, ProjectSkillGroupEntry,
     ProjectSkillsListing, ProjectSubmoduleProbe, RemoteCatalogBootstrap, RemoteCatalogWorkspace,
-    RemoteSyncBridge, RemoteSyncContext, RemoteSyncHandle, ResolveLocalAttachmentRequest,
-    ResolveLocalImageRequest, ResolvedLocalAttachment, RoomChangedNotifier, RoostRawEntryRecord,
-    SESSION_FILE_MAX_COUNT, SESSION_FILE_MAX_SIZE_BYTES, SESSION_IMAGE_MAX_SIZE_BYTES,
-    SESSION_LOCAL_IMAGE_MAX_SIZE_BYTES, ScannedFileEntry, ScannedFileIndex, ScheduleEditPatch,
-    ScheduleListResult, ScheduleProposalOutcome, ScheduleRecord, SendLocalFilesRequest,
-    SentLocalFileRecord, SequentialIdGenerator, SessionAttachmentPort, SessionHistoryReadResult,
-    SessionHistoryRpcPort, SessionHistorySubscriptionSink, SessionHistoryWriteResult, SessionId,
-    SessionLiveActivity, SessionLiveStatus, SessionMetaSnapshot, SteerVerdict, StorageLeaseMode,
+    RemoteMachinePresence, RemoteSyncBridge, RemoteSyncContext, RemoteSyncHandle,
+    ResolveLocalAttachmentRequest, ResolveLocalImageRequest, ResolvedLocalAttachment,
+    RoomChangedNotifier, RoomObserverGeneration, RoostRawEntryRecord, SESSION_FILE_MAX_COUNT,
+    SESSION_FILE_MAX_SIZE_BYTES, SESSION_IMAGE_MAX_SIZE_BYTES, SESSION_LOCAL_IMAGE_MAX_SIZE_BYTES,
+    ScannedFileEntry, ScannedFileIndex, ScheduleEditPatch, ScheduleListResult,
+    ScheduleProposalOutcome, ScheduleRecord, SendLocalFilesRequest, SentLocalFileRecord,
+    SequentialIdGenerator, SessionAttachmentPort, SessionHistoryReadResult, SessionHistoryRpcPort,
+    SessionHistorySubscriptionSink, SessionHistoryWriteResult, SessionId, SessionLiveActivity,
+    SessionLiveStatus, SessionMetaSnapshot, SteerVerdict, StorageLeaseMode,
     TERMINAL_MAX_PER_SESSION, TerminalAttachReplay, TerminalEventSink, TerminalOpenOutcome,
     TerminalOutboundEvent, TerminalSnapshot, TurnDiffSummary, TurnId, TurnTerminalOutcome, UserId,
     VerifiedPrincipal, VirtualClock, WorkspaceBundleExportSummary, WorkspaceBundleGap,
@@ -1284,6 +1285,7 @@ pub trait ApplicationService: Send + Sync {
         Err(PortError::capability_unavailable("acpAuthentication"))
     }
     fn set_data_plane_push_sink(&self, _sink: Arc<dyn DataPlanePushSink>) {}
+    fn set_remote_sync_handle(&self, _handle: Arc<dyn RemoteSyncHandle>) {}
     fn notify_data_plane_room_changed(&self, _workspace_id: &WorkspaceId, _room: &DataPlaneRoom) {}
     fn bootstrap_trusted_local_workspace_supervisor(
         &self,

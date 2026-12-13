@@ -3778,3 +3778,522 @@ async fn cloud_bridge_limits_permanent_sse_to_pending_local_and_releases_transie
     handle.shutdown();
     server.abort();
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn cloud_sync_bridge_isolates_workspace_401_and_shares_account_revocation() {
+    #[derive(Clone)]
+    struct RevocationState {
+        in_flight: Arc<AtomicU32>,
+        idle_tx: tokio::sync::watch::Sender<u32>,
+        catalog_revoked: Arc<AtomicBool>,
+        ws_a_token_revoked: Arc<AtomicBool>,
+        query_calls: Arc<AtomicU32>,
+        ws_a_401_tx: tokio::sync::watch::Sender<u32>,
+        ws_b_sse_tx: tokio::sync::watch::Sender<u32>,
+        catalog_401_tx: tokio::sync::watch::Sender<u32>,
+        origin: String,
+    }
+
+    async fn q_handler(
+        State(st): State<Arc<RevocationState>>,
+        Json(body): Json<Value>,
+    ) -> Response {
+        st.in_flight.fetch_add(1, Ordering::SeqCst);
+        st.query_calls.fetch_add(1, Ordering::SeqCst);
+        let path = body.get("path").and_then(Value::as_str).unwrap_or("");
+        let resp = match path {
+            "deviceAuth:listMyWorkspacesForCliToken" => {
+                if st.catalog_revoked.load(Ordering::SeqCst) {
+                    let n = st.catalog_401_tx.borrow().saturating_add(1);
+                    drop(st.catalog_401_tx.send(n));
+                    (
+                        StatusCode::UNAUTHORIZED,
+                        Json(json!({ "status": "error", "errorCode": "AUTH_REVOKED", "errorMessage": "cli token revoked" })),
+                    )
+                        .into_response()
+                } else {
+                    Json(json!({
+                        "status": "success",
+                        "value": {
+                            "valid": true,
+                            "userId": "u_bridge",
+                            "workspaces": [
+                                { "id": "ws_a", "name": "Workspace A" },
+                                { "id": "ws_b", "name": "Workspace B" }
+                            ]
+                        }
+                    }))
+                    .into_response()
+                }
+            }
+            "machines:canDelegateMachineUseFromCliToken" | "machines:canUseMachineFromCliToken" => {
+                let ws_id = body.pointer("/args/workspaceId").and_then(Value::as_str);
+                let allowed = ws_id == Some("ws_b") && !st.catalog_revoked.load(Ordering::SeqCst);
+                Json(json!({ "status": "success", "value": { "allowed": allowed } }))
+                    .into_response()
+            }
+            _ => (StatusCode::BAD_REQUEST, "unexpected query").into_response(),
+        };
+        if st.in_flight.fetch_sub(1, Ordering::SeqCst) == 1 {
+            let n = st.idle_tx.borrow().saturating_add(1);
+            drop(st.idle_tx.send(n));
+        }
+        resp
+    }
+
+    async fn m_handler() -> Json<Value> {
+        Json(json!({
+            "status": "success",
+            "value": { "success": true, "existing": true, "sharedWithTeam": false }
+        }))
+    }
+
+    async fn tok_handler(
+        State(st): State<Arc<RevocationState>>,
+        Json(body): Json<Value>,
+    ) -> Response {
+        st.in_flight.fetch_add(1, Ordering::SeqCst);
+        let ws = body
+            .get("workspaceId")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let resp = if ws == "ws_a" && st.ws_a_token_revoked.load(Ordering::SeqCst) {
+            let n = st.ws_a_401_tx.borrow().saturating_add(1);
+            drop(st.ws_a_401_tx.send(n));
+            (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "status": "error", "errorCode": "UNAUTHORIZED", "errorMessage": "ws_a gateway 401" })),
+            )
+                .into_response()
+        } else {
+            Json(json!({
+                "token": format!("stream_tok_{ws}"),
+                "expiresIn": 3600,
+                "gatewayBaseUrl": format!("{}/gw", st.origin),
+            }))
+            .into_response()
+        };
+        if st.in_flight.fetch_sub(1, Ordering::SeqCst) == 1 {
+            let n = st.idle_tx.borrow().saturating_add(1);
+            drop(st.idle_tx.send(n));
+        }
+        resp
+    }
+
+    #[derive(Deserialize)]
+    struct StreamQ {
+        live: Option<String>,
+    }
+
+    async fn stream_handler(
+        State(st): State<Arc<RevocationState>>,
+        axum::extract::Path(stream_id): axum::extract::Path<String>,
+        Query(q): Query<StreamQ>,
+    ) -> Response {
+        let mut h = HeaderMap::new();
+        if q.live.as_deref() == Some("sse") {
+            if stream_id.starts_with("ws_b:") {
+                let n = st.ws_b_sse_tx.borrow().saturating_add(1);
+                drop(st.ws_b_sse_tx.send(n));
+            }
+            h.insert(
+                axum::http::header::CONTENT_TYPE,
+                axum::http::header::HeaderValue::from_static("text/event-stream"),
+            );
+            return (StatusCode::OK, h, b":ok\n\n".to_vec()).into_response();
+        }
+        h.insert(
+            "stream-next-offset",
+            axum::http::header::HeaderValue::from_static("00000000000000000001"),
+        );
+        (StatusCode::OK, h, Vec::<u8>::new()).into_response()
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let (idle_tx, mut idle_rx) = tokio::sync::watch::channel(0u32);
+    let (ws_a_401_tx, mut ws_a_401_rx) = tokio::sync::watch::channel(0u32);
+    let (ws_b_sse_tx, mut ws_b_sse_rx) = tokio::sync::watch::channel(0u32);
+    let (catalog_401_tx, mut catalog_401_rx) = tokio::sync::watch::channel(0u32);
+    let state = Arc::new(RevocationState {
+        in_flight: Arc::new(AtomicU32::new(0)),
+        idle_tx,
+        catalog_revoked: Arc::new(AtomicBool::new(false)),
+        ws_a_token_revoked: Arc::new(AtomicBool::new(true)),
+        query_calls: Arc::new(AtomicU32::new(0)),
+        ws_a_401_tx,
+        ws_b_sse_tx,
+        catalog_401_tx,
+        origin: origin.clone(),
+    });
+    let app = Router::new()
+        .route("/api/query", post(q_handler))
+        .route("/api/mutation", post(m_handler))
+        .route("/api/loro-streams/token", post(tok_handler))
+        .route("/gw/ds/lody/{stream_id}", get(stream_handler))
+        .with_state(Arc::clone(&state));
+    let server = tokio::spawn(async move {
+        drop(axum::serve(listener, app).await);
+    });
+
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        temp.path().join("credentials.json"),
+        r#"{"token":"tok_b","user":{"id":"u_bridge"}}"#,
+    )
+    .unwrap();
+    let env = CloudEnvConfig {
+        is_cloud_platform: true,
+        auth_url: Some(origin.clone()),
+        auth_site_url: Some(origin.clone()),
+        server_url: Some(origin),
+        loro_streams_ws_enabled: false,
+        https_proxy: None,
+        no_proxy: Vec::new(),
+    };
+    let bridge = CloudSyncBridge::from_env_and_data_dir(env, temp.path()).expect("bridge");
+    let backend = bridge
+        .backend_port(Arc::new(VirtualClock::new(1_760_000_000_000)))
+        .expect("backend");
+    let bootstrap = tokio::task::spawn_blocking({
+        let b = Arc::clone(&bridge);
+        let p = temp.path().to_path_buf();
+        move || b.bootstrap_catalog(&p, "m_rem").unwrap().unwrap()
+    })
+    .await
+    .unwrap();
+
+    struct NoopSyncPort;
+    impl DataPlaneSyncPort for NoopSyncPort {
+        fn export_room_delta(
+            &self,
+            _: &WorkspaceId,
+            _: &DataPlaneRoom,
+            _: Option<&str>,
+        ) -> PortResult<DataPlaneSyncResult> {
+            Ok(DataPlaneSyncResult {
+                server_version: None,
+                payload: None,
+            })
+        }
+        fn import_room_delta(
+            &self,
+            _: &WorkspaceId,
+            _: &DataPlaneRoom,
+            _: DataPlaneDelta,
+        ) -> PortResult<Option<String>> {
+            Ok(None)
+        }
+        fn register_local_machine(
+            &self,
+            _: &WorkspaceId,
+            _: &LocalMachineRegistration,
+        ) -> PortResult<()> {
+            Ok(())
+        }
+    }
+    struct NoopSink;
+    impl DataPlanePushSink for NoopSink {
+        fn notify_room_updated(&self, _: &str, _: DataPlaneRoom) {}
+        fn push_session_presence(&self, _: &str, _: &str, _: Option<Value>) {}
+    }
+
+    #[derive(Default)]
+    struct BridgeEventVisitor {
+        message: Option<String>,
+        workspace_id: Option<String>,
+        parity_json: Option<String>,
+    }
+
+    impl lody_telemetry::tracing::field::Visit for BridgeEventVisitor {
+        fn record_str(&mut self, field: &lody_telemetry::tracing::field::Field, value: &str) {
+            match field.name() {
+                "message" => self.message = Some(value.to_string()),
+                "workspace_id" => self.workspace_id = Some(value.to_string()),
+                "parity_json" => self.parity_json = Some(value.to_string()),
+                _ => {}
+            }
+        }
+
+        fn record_debug(
+            &mut self,
+            field: &lody_telemetry::tracing::field::Field,
+            value: &dyn std::fmt::Debug,
+        ) {
+            let rendered = format!("{value:?}");
+            let unquoted = rendered
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or(&rendered)
+                .to_string();
+            match field.name() {
+                "message" if self.message.is_none() => self.message = Some(unquoted),
+                "workspace_id" if self.workspace_id.is_none() => self.workspace_id = Some(unquoted),
+                "parity_json" if self.parity_json.is_none() => self.parity_json = Some(unquoted),
+                _ => {}
+            }
+        }
+    }
+
+    struct BridgeEventSubscriber {
+        ws_a_stopped_tx: tokio::sync::watch::Sender<u32>,
+        bootstrapped_tx: tokio::sync::watch::Sender<u32>,
+        catalog_refused_tx: tokio::sync::watch::Sender<u32>,
+    }
+
+    impl lody_telemetry::tracing::Subscriber for BridgeEventSubscriber {
+        fn enabled(&self, _metadata: &lody_telemetry::tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(
+            &self,
+            _span: &lody_telemetry::tracing::span::Attributes<'_>,
+        ) -> lody_telemetry::tracing::span::Id {
+            lody_telemetry::tracing::span::Id::from_u64(1)
+        }
+
+        fn record(
+            &self,
+            _span: &lody_telemetry::tracing::span::Id,
+            _values: &lody_telemetry::tracing::span::Record<'_>,
+        ) {
+        }
+
+        fn record_follows_from(
+            &self,
+            _span: &lody_telemetry::tracing::span::Id,
+            _follows: &lody_telemetry::tracing::span::Id,
+        ) {
+        }
+
+        fn event(&self, event: &lody_telemetry::tracing::Event<'_>) {
+            let mut visitor = BridgeEventVisitor::default();
+            event.record(&mut visitor);
+            let msg = visitor.message.as_deref().unwrap_or("");
+            if msg == "cloud workspace bootstrap stopped due to terminal auth/permission error"
+                && visitor.workspace_id.as_deref() == Some("ws_a")
+            {
+                let next = self.ws_a_stopped_tx.borrow().saturating_add(1);
+                drop(self.ws_a_stopped_tx.send(next));
+            }
+            if event.metadata().target() == lody_telemetry::PARITY_TRACE_TARGET
+                && visitor
+                    .parity_json
+                    .as_deref()
+                    .is_some_and(|raw| raw.contains("cloud_stream_bootstrapped"))
+            {
+                let next = self.bootstrapped_tx.borrow().saturating_add(1);
+                drop(self.bootstrapped_tx.send(next));
+            }
+            if msg == "cloud catalog refresh refused; stopping catalog discovery" {
+                let next = self.catalog_refused_tx.borrow().saturating_add(1);
+                drop(self.catalog_refused_tx.send(next));
+            }
+        }
+
+        fn enter(&self, _span: &lody_telemetry::tracing::span::Id) {}
+        fn exit(&self, _span: &lody_telemetry::tracing::span::Id) {}
+    }
+
+    let (ws_a_stopped_tx, mut ws_a_stopped_rx) = tokio::sync::watch::channel(0u32);
+    let (bootstrapped_tx, mut bootstrapped_rx) = tokio::sync::watch::channel(0u32);
+    let (catalog_refused_tx, mut catalog_refused_rx) = tokio::sync::watch::channel(0u32);
+    let _sub_guard = lody_telemetry::tracing::subscriber::set_default(BridgeEventSubscriber {
+        ws_a_stopped_tx,
+        bootstrapped_tx,
+        catalog_refused_tx,
+    });
+
+    let handle = bridge
+        .start(RemoteSyncContext {
+            provider_check: None,
+            data_dir: temp.path().to_path_buf(),
+            machine_id: "m_rem".to_string(),
+            default_machine_name: "m_rem".to_string(),
+            cli_version: "1.0.0-test".to_string(),
+            os: "macos".to_string(),
+            bootstrap,
+            sync_port: Arc::new(NoopSyncPort),
+            local_push_sink: Arc::new(NoopSink),
+            room_changed_notifier: Arc::new(|_, _| {}),
+            machine_monitor_sampler: None,
+            clock: Arc::new(VirtualClock::new(1_760_000_000_000)),
+            ids: Arc::new(SequentialIdGenerator::new(1)),
+        })
+        .expect("start bridge");
+
+    // 1. Single-workspace 401 on ws_a stops ws_a without marking the account revoked; ws_b stays usable.
+    wait_watch_at_least(&mut ws_a_401_rx, 1, 30).await;
+    wait_watch_at_least(&mut ws_a_stopped_rx, 1, 30).await;
+    wait_watch_at_least(&mut ws_b_sse_rx, 1, 30).await;
+    wait_watch_at_least(&mut bootstrapped_rx, 1, 30).await;
+    wait_http_idle(&state.in_flight, &mut idle_rx, 30).await;
+
+    assert_eq!(
+        backend.control_plane().has_authenticated_session(),
+        Some(true)
+    );
+    let b_wsb = Arc::clone(&backend);
+    tokio::task::spawn_blocking(move || {
+        let cp = b_wsb.control_plane();
+        assert_eq!(
+            cp.authenticated_user_id().unwrap(),
+            Some(UserId("u_bridge".to_string()))
+        );
+        assert_eq!(
+            cp.verify_delegated_machine_access(&MachineAccessCheck {
+                workspace_id: WorkspaceId("ws_b".to_string()),
+                requester_user_id: UserId("u_bridge".to_string()),
+                machine_id: Some(MachineId("m_rem".to_string())),
+                local_project_id: None,
+            })
+            .unwrap(),
+            MachineAccessDecision::Allowed
+        );
+        assert!(
+            cp.verify_session_history_read(
+                &WorkspaceId("ws_b".to_string()),
+                &MachineId("m_rem".to_string()),
+                &SessionId("s_b".to_string()),
+                "u_bridge",
+            )
+            .unwrap()
+        );
+    })
+    .await
+    .unwrap();
+
+    // 2. Account-level catalog 401 flips shared auth_revoked -> backend short-circuits with 0 requests.
+    state.catalog_revoked.store(true, Ordering::SeqCst);
+    advance_virtual(Duration::from_secs(65)).await;
+    wait_watch_at_least(&mut catalog_401_rx, 1, 30).await;
+    wait_watch_at_least(&mut catalog_refused_rx, 1, 30).await;
+    wait_http_idle(&state.in_flight, &mut idle_rx, 30).await;
+    assert_eq!(
+        backend.control_plane().has_authenticated_session(),
+        Some(false),
+        "account-level catalog 401 must propagate shared revocation to BackendPort"
+    );
+    let queries_before_check = state.query_calls.load(Ordering::SeqCst);
+    assert_eq!(
+        backend.control_plane().authenticated_user_id().unwrap(),
+        None
+    );
+    assert_eq!(
+        state.query_calls.load(Ordering::SeqCst),
+        queries_before_check,
+        "revoked backend must short-circuit locally without network queries"
+    );
+
+    handle.shutdown();
+    server.abort();
+}
+
+#[tokio::test]
+async fn cloud_sync_bridge_from_profile_routes_both_control_and_sync_to_self_hosted() {
+    async fn profile_q_handler(
+        State(seen_tokens): State<Arc<parking_lot::Mutex<Vec<String>>>>,
+        Json(body): Json<Value>,
+    ) -> Json<Value> {
+        let path = body.get("path").and_then(Value::as_str).unwrap_or("");
+        match path {
+            "deviceAuth:listMyWorkspacesForCliToken" => {
+                if let Some(tok) = body.pointer("/args/token").and_then(Value::as_str) {
+                    seen_tokens.lock().push(tok.to_string());
+                }
+                Json(json!({
+                    "status": "success",
+                    "value": { "valid": true, "userId": "u_selfhost", "workspaces": [] }
+                }))
+            }
+            _ => Json(json!({ "status": "error", "errorMessage": "unexpected" })),
+        }
+    }
+
+    let seen_tokens = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+    let app = Router::new()
+        .route("/api/query", post(profile_q_handler))
+        .with_state(Arc::clone(&seen_tokens));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let server = tokio::spawn(async move {
+        drop(axum::serve(listener, app).await);
+    });
+
+    let profile = lody_backend::ServerProfile::from_discovery_json(
+        &origin,
+        &json!({
+            "schemaVersion": 1,
+            "instanceId": "inst_selfhost_sync",
+            "controlApiUrl": origin,
+            "authIssuerUrl": origin,
+            "capabilities": { "features": { "capabilities": ["cloudSync"] } }
+        })
+        .to_string(),
+        BackendNetworkPolicy::default(),
+    )
+    .expect("selfhost profile");
+
+    let base_dir = tempfile::tempdir().unwrap();
+    let scoped_dir = profile.scoped_data_dir(base_dir.path());
+    std::fs::create_dir_all(&scoped_dir).unwrap();
+    std::fs::write(
+        scoped_dir.join("credentials.json"),
+        r#"{"token":"tok_scoped_only","user":{"id":"u_selfhost"}}"#,
+    )
+    .unwrap();
+
+    // Cloud platform WITHOUT LODY_SERVER_URL: must use profile URLs, never canonical cloud.
+    let env_no_url = CloudEnvConfig {
+        is_cloud_platform: true,
+        auth_url: None,
+        auth_site_url: None,
+        server_url: None,
+        loro_streams_ws_enabled: false,
+        https_proxy: None,
+        no_proxy: Vec::new(),
+    };
+    let bridge = CloudSyncBridge::from_profile_and_env(&profile, &env_no_url, &scoped_dir)
+        .expect("from_profile_and_env")
+        .expect("bridge present");
+    assert_eq!(bridge.api_base_url(), origin);
+    assert!(!bridge.api_base_url().contains("lody.ai"));
+
+    let bootstrap = tokio::task::spawn_blocking({
+        let b = Arc::clone(&bridge);
+        let dir = scoped_dir.clone();
+        move || b.bootstrap_catalog(&dir, "m_sh").unwrap().unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(bootstrap.user_id, "u_selfhost");
+
+    let backend = bridge
+        .backend_port(Arc::new(VirtualClock::new(1_760_000_000_000)))
+        .expect("backend port");
+    let uid = tokio::task::spawn_blocking({
+        let b = Arc::clone(&backend);
+        move || b.control_plane().authenticated_user_id().unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(uid, Some(UserId("u_selfhost".to_string())));
+    assert_eq!(
+        seen_tokens.lock().as_slice(),
+        ["tok_scoped_only", "tok_scoped_only"]
+    );
+
+    // Conflicting HostEnv URL must return Conflict.
+    let env_conflict = CloudEnvConfig {
+        server_url: Some("https://lody.ai".to_string()),
+        ..env_no_url
+    };
+    let conflict = CloudSyncBridge::from_profile_and_env(&profile, &env_conflict, &scoped_dir);
+    assert_eq!(
+        conflict.err().expect("conflict error").kind,
+        PortErrorKind::Conflict
+    );
+
+    server.abort();
+}

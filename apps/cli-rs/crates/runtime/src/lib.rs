@@ -33,6 +33,7 @@ mod mcp_catalog;
 mod mcp_catalog_helpers;
 mod mcp_catalog_official_mcp;
 mod mcp_mounts;
+mod mcp_remote_dispatch;
 mod mcp_session_orchestration;
 mod mcp_session_read;
 mod mcp_session_read_helpers;
@@ -180,6 +181,8 @@ pub struct DaemonRuntime {
     data_plane: Option<Arc<dyn DataPlaneSyncPort>>,
     data_plane_slot: Arc<RwLock<Option<Arc<dyn DataPlaneSyncPort>>>>,
     push_sink_slot: Arc<RwLock<Option<Arc<dyn lody_ports::DataPlanePushSink>>>>,
+    remote_sync_handle: Arc<RwLock<Option<Arc<dyn lody_ports::RemoteSyncHandle>>>>,
+    pub(crate) remote_retry_state: Arc<mcp_remote_dispatch::RemoteRetryCoordinator>,
     store_mirror_sink: Arc<DaemonStoreMirrorSink>,
     store_mirror_sub: Arc<parking_lot::Mutex<Option<lody_agent::StoreMirrorSubscription>>>,
     e2ee_gateway: Arc<E2eeRemoteRpcGateway>,
@@ -271,6 +274,8 @@ impl DaemonRuntime {
             data_plane: None,
             data_plane_slot,
             push_sink_slot,
+            remote_sync_handle: Arc::new(RwLock::new(None)),
+            remote_retry_state: Arc::new(mcp_remote_dispatch::RemoteRetryCoordinator::default()),
             store_mirror_sink,
             store_mirror_sub: Arc::new(parking_lot::Mutex::new(None)),
             e2ee_gateway,
@@ -2105,6 +2110,7 @@ impl DaemonRuntime {
 
     pub async fn shutdown_with_budget(&self, budget: Duration) {
         self.root_cancel.cancel();
+        self.release_all_delegated_operation_watches();
         *self.store_mirror_sub.lock() = None;
         self.e2ee_gateway.stop_machine_sharing();
         if let Some(runner) = &self.loro_runner {
