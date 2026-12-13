@@ -2,10 +2,8 @@ use crate::e2ee_gateway::{
     E2eeLedgerDeviceRecord, E2eeWorkspaceTrustPort, E2eeWorkspaceTrustState,
 };
 use async_trait::async_trait;
-use lody_core::{
-    EXECUTION_INTENT_MAX_LEDGER_POSITION, MachineSharingReadHeadReply, MachineSharingScope,
-    MachineSharingV4,
-};
+use lody_core::e2ee::EXECUTION_INTENT_MAX_LEDGER_POSITION;
+use lody_core::{MachineSharingReadHeadReply, MachineSharingScope, MachineSharingV4};
 use lody_ports::{MachineId, PortError, PortErrorKind, PortResult, UserId, WorkspaceId};
 use loro_e2ee_core::ProtocolProfile;
 use loro_e2ee_core::protocol::ledger::{
@@ -250,10 +248,11 @@ impl LedgerE2eeWorkspaceTrust {
             }
 
             if let Some(local_dev) = active_local_machine {
+                let local_device_id = local_dev.device_id;
                 let generation_bytes = ledger
-                    .historical_device(&local_dev.device_id)
+                    .historical_device(&local_device_id)
                     .and_then(|rec| rec.generation_id)
-                    .unwrap_or(local_dev.device_id);
+                    .unwrap_or(local_device_id);
                 let generation = hex::encode(generation_bytes);
 
                 let same_revoked_generation = guard.workspaces.get(workspace_id).and_then(|prev| {
@@ -295,7 +294,7 @@ impl LedgerE2eeWorkspaceTrust {
                     let entry = VerifiedWorkspaceLedger {
                         ledger,
                         snapshot,
-                        local_device_id: local_dev.device_id,
+                        local_device_id,
                         generation,
                         revoked_reason: None,
                         rpc_secret_seeds,
