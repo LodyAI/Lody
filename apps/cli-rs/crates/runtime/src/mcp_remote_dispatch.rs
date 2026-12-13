@@ -1235,4 +1235,35 @@ impl DaemonRuntime {
             }
         }
     }
+
+    pub(crate) fn attach_remote_sync_handle(&self, handle: Arc<dyn RemoteSyncHandle>) {
+        *self.remote_sync_handle.write() = Some(handle);
+        if let Ok(active) = self.deps.inbox.list_active_operations()
+            && !active.is_empty()
+            && let Ok(rt) = tokio::runtime::Handle::try_current()
+        {
+            let this = self.clone();
+            drop(rt.spawn(async move {
+                for op in &active {
+                    this.recover_remote_active_operation_on_startup(op).await;
+                }
+                this.reconcile_active_operations_from_history();
+            }));
+        }
+    }
+
+    pub(crate) fn handle_data_plane_room_changed(
+        &self,
+        workspace_id: &WorkspaceId,
+        room: &DataPlaneRoom,
+    ) {
+        if let Some(runner) = &self.loro_runner {
+            runner.notify_room_changed(workspace_id, room);
+        }
+        if let DataPlaneRoom::Doc { doc_id } = room
+            && let Some(session_id) = doc_id.strip_prefix("session-")
+        {
+            self.reconcile_active_operations_for_session(workspace_id, session_id);
+        }
+    }
 }

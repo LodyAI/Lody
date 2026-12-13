@@ -132,42 +132,42 @@ impl CloudCoordinator {
             ));
         }
 
-        let deadline = tokio::time::Instant::now() + LINK_READY_WAIT;
-        loop {
-            if self.root_cancel.is_cancelled() {
-                return Err(PortError::new(
-                    PortErrorKind::Unavailable,
-                    "cloud sync coordinator is shutting down",
-                ));
-            }
-            let notified = self.link_ready_notify.notified();
-            if let Some(link) = self.workspace_link_for(workspace_id) {
-                if !link.cancel.is_cancelled() && !link.auth.is_revoked() {
-                    return Ok(link);
-                }
-                return Err(PortError::new(
-                    PortErrorKind::Unavailable,
-                    format!("workspace '{workspace_id}' cloud link is closed"),
-                ));
-            }
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                return Err(PortError::retryable(
-                    format!("workspace '{workspace_id}' cloud link is not ready yet"),
-                    None,
-                ));
-            }
-            tokio::select! {
-                _ = self.root_cancel.cancelled() => {
+        tokio::time::timeout(LINK_READY_WAIT, async {
+            loop {
+                if self.root_cancel.is_cancelled() {
                     return Err(PortError::new(
                         PortErrorKind::Unavailable,
                         "cloud sync coordinator is shutting down",
                     ));
                 }
-                _ = tokio::time::sleep(remaining) => {}
-                _ = notified => {}
+                let notified = self.link_ready_notify.notified();
+                if let Some(link) = self.workspace_link_for(workspace_id) {
+                    if !link.cancel.is_cancelled() && !link.auth.is_revoked() {
+                        return Ok(link);
+                    }
+                    return Err(PortError::new(
+                        PortErrorKind::Unavailable,
+                        format!("workspace '{workspace_id}' cloud link is closed"),
+                    ));
+                }
+                tokio::select! {
+                    _ = self.root_cancel.cancelled() => {
+                        return Err(PortError::new(
+                            PortErrorKind::Unavailable,
+                            "cloud sync coordinator is shutting down",
+                        ));
+                    }
+                    _ = notified => {}
+                }
             }
-        }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            Err(PortError::retryable(
+                format!("workspace '{workspace_id}' cloud link is not ready yet"),
+                None,
+            ))
+        })
     }
 
     pub(super) async fn refresh_workspace_meta(

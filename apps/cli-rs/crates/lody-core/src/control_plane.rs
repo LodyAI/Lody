@@ -2,8 +2,9 @@ use crate::profile::{BackendCapabilities, ServerProfile};
 use async_trait::async_trait;
 use lody_ports::{
     BlobUploadRequest, EntitlementStatus, IceServerConfig, IrohRelaySet, MachineAccessCheck,
-    MachineAccessDecision, MachineId, NegotiatedUploadPlan, PortResult, PullRequestAssociation,
-    ScmProviderKind, ScmRepoCredential, SessionId, StreamsSyncToken, UserId, WorkspaceId,
+    MachineAccessDecision, MachineId, NegotiatedUploadPlan, PortError, PortResult,
+    PullRequestAssociation, ScmProviderKind, ScmRepoCredential, SessionId, StreamsSyncToken,
+    UserId, WorkspaceId,
 };
 use serde::{Deserialize, Serialize};
 

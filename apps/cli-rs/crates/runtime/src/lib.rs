@@ -89,13 +89,12 @@ use lody_app::{
 };
 use lody_kernel::{ChildRejectReason, SessionPhase};
 use lody_ports::{
-    AcpAuthenticateAction, AcpAuthenticateOutcome, AcpAuthenticateRequest,
-    AcpAuthenticationProgress, AcpBinaryProgress, AcpCapabilityRefreshOutcome,
-    AcpCapabilityRefreshRequest, AcpLauncherPort, AdmittedTurnInput, AgentConfigRecord,
-    ArtifactRegistryPort, AutomationProgramContext, AutomationSandboxPort, AutomationStorePort,
-    AutomationWorkspaceScope, BackendPort, ClockPort, DataPlaneSyncPort, DiffStorePort, EnginePort,
-    GithubPollerClientPort, HistoryPort, IdGeneratorPort, InboxCategory, InboxStorePort,
-    MachineIdentityPort, MachineMonitorSampler, McpServerMount, PrPollerStorePort,
+    AcpAuthenticateOutcome, AcpAuthenticateRequest, AcpAuthenticationProgress, AcpBinaryProgress,
+    AcpCapabilityRefreshOutcome, AcpCapabilityRefreshRequest, AcpLauncherPort, AdmittedTurnInput,
+    AgentConfigRecord, ArtifactRegistryPort, AutomationProgramContext, AutomationSandboxPort,
+    AutomationStorePort, AutomationWorkspaceScope, BackendPort, ClockPort, DataPlaneSyncPort,
+    DiffStorePort, EnginePort, GithubPollerClientPort, HistoryPort, IdGeneratorPort, InboxCategory,
+    InboxStorePort, MachineIdentityPort, MachineMonitorSampler, McpServerMount, PrPollerStorePort,
     PreviewCandidateRecord, ProjectStorePort, PtyPort, ScheduleLedgerPort, ScheduleProposalInput,
     ScheduleRepoPort, SessionAttachmentPort, SessionHistoryRpcPort, SessionLiveStatus,
     StorageLeasePort, TerminalOpenSpec, WorkspaceBundlePort, WorktreePort,
@@ -2751,41 +2750,7 @@ impl ApplicationService for DaemonRuntime {
         request: &AcpAuthenticateRequest,
         on_progress: &(dyn Fn(AcpAuthenticationProgress) + Send + Sync),
     ) -> PortResult<AcpAuthenticateOutcome> {
-        if matches!(caller, VerifiedPrincipal::AgentSession { .. }) {
-            return Err(PortError::new(
-                PortErrorKind::Forbidden,
-                "agent session principal cannot authenticate host ACP providers",
-            ));
-        }
-        let cfg = match &request.action {
-            AcpAuthenticateAction::Start { config_id, .. } => {
-                Some(self.resolve_agent_config(&request.workspace_id, config_id)?)
-            }
-            AcpAuthenticateAction::Cancel { .. }
-            | AcpAuthenticateAction::SubmitCode { .. }
-            | AcpAuthenticateAction::SubmitInput { .. } => None,
-        };
-        let mut outcome =
-            self.deps
-                .artifacts
-                .authenticate_acp(cfg.as_ref(), request, on_progress)?;
-        if outcome.disposition == "authenticated"
-            && let AcpAuthenticateAction::Start { config_id, .. } = &request.action
-        {
-            let refresh_req = AcpCapabilityRefreshRequest {
-                workspace_id: request.workspace_id.clone(),
-                config_id: config_id.clone(),
-                force: true,
-                read_model_options: false,
-            };
-            let noop = |_prog: AcpBinaryProgress| {};
-            let refreshed = self
-                .run_acp_capability_refresh(&refresh_req, &noop)
-                .map(|r| r.success)
-                .unwrap_or(false);
-            outcome.capabilities_refreshed = Some(refreshed);
-        }
-        Ok(outcome)
+        acp_helpers::run_authenticate_acp(self, caller, request, on_progress)
     }
 
     fn set_data_plane_push_sink(&self, sink: Arc<dyn lody_ports::DataPlanePushSink>) {
@@ -2797,19 +2762,7 @@ impl ApplicationService for DaemonRuntime {
     }
 
     fn set_remote_sync_handle(&self, handle: Arc<dyn lody_ports::RemoteSyncHandle>) {
-        *self.remote_sync_handle.write() = Some(handle);
-        if let Ok(active) = self.deps.inbox.list_active_operations()
-            && !active.is_empty()
-            && let Ok(rt) = tokio::runtime::Handle::try_current()
-        {
-            let this = self.clone();
-            drop(rt.spawn(async move {
-                for op in &active {
-                    this.recover_remote_active_operation_on_startup(op).await;
-                }
-                this.reconcile_active_operations_from_history();
-            }));
-        }
+        self.attach_remote_sync_handle(handle);
     }
 
     fn notify_data_plane_room_changed(
@@ -2817,14 +2770,7 @@ impl ApplicationService for DaemonRuntime {
         workspace_id: &WorkspaceId,
         room: &lody_ports::DataPlaneRoom,
     ) {
-        if let Some(runner) = &self.loro_runner {
-            runner.notify_room_changed(workspace_id, room);
-        }
-        if let lody_ports::DataPlaneRoom::Doc { doc_id } = room
-            && let Some(session_id) = doc_id.strip_prefix("session-")
-        {
-            self.reconcile_active_operations_for_session(workspace_id, session_id);
-        }
+        self.handle_data_plane_room_changed(workspace_id, room);
     }
 
     fn bootstrap_trusted_local_workspace_supervisor(
