@@ -2525,8 +2525,7 @@ mod tests {
             );
             cfg.clock = Arc::clone(&e2ee_clock) as Arc<dyn loro_e2ee::E2eeClock>;
             let rt = E2eeRuntime::new(cfg);
-            let gid = rt
-                .create_group(*uid, member_id)
+            let gid = Box::pin(rt.create_group(*uid, member_id))
                 .await
                 .expect("create peer group");
             peers.push(((*ws).to_string(), rt, gid));
@@ -2677,8 +2676,7 @@ mod tests {
             let code = init["pairingCode"].as_str().expect("pairingCode");
             peer_rt.approve_pairing(code).await.expect("peer approve");
             assert_eq!(
-                peer_rt
-                    .rotate_epoch(RotationKind::PublishEpoch)
+                Box::pin(peer_rt.rotate_epoch(RotationKind::PublishEpoch))
                     .await
                     .expect("peer rotate"),
                 1
@@ -2854,9 +2852,7 @@ mod tests {
         let code = init_a["pairingCode"].as_str().expect("code");
         peers[0].1.approve_pairing(code).await.expect("approve A");
         assert_eq!(
-            peers[0]
-                .1
-                .rotate_epoch(RotationKind::PublishEpoch)
+            Box::pin(peers[0].1.rotate_epoch(RotationKind::PublishEpoch))
                 .await
                 .expect("rot A"),
             1

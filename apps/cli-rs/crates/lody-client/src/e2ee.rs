@@ -169,7 +169,7 @@ pub trait ClientE2eeEngine: Send + Sync {
         workspace_id: &WorkspaceId,
         _expected_genesis_hash: &str,
     ) -> PortResult<EncryptedContentAuthorization> {
-        Err(PortError::capability_unavailable(format!(
+        Err(PortError::capability_unavailable(&format!(
             "encrypted content authorization unavailable for '{}'",
             workspace_id.0
         )))

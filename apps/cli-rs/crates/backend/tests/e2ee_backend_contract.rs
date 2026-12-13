@@ -1045,8 +1045,7 @@ async fn convex_e2ee_backend_pairing_ledger_staging_mailbox_and_fail_closed_cont
     let setup_rt = E2eeRuntime::new(setup_cfg);
     let user_id = [0x11u8; 32];
     let member_id = [0x22u8; 16];
-    let group_id = setup_rt
-        .create_group(user_id, member_id)
+    let group_id = Box::pin(setup_rt.create_group(user_id, member_id))
         .await
         .expect("create_group");
     let setup_page = setup_cloud
@@ -1170,8 +1169,7 @@ async fn convex_e2ee_backend_pairing_ledger_staging_mailbox_and_fail_closed_cont
         .expect("approve_pairing");
     assert_eq!(admitted_dev_id, pending_session.device_id);
 
-    let completed_snap = rt_b
-        .complete_pairing(&pending_session, user_id, member_id)
+    let completed_snap = Box::pin(rt_b.complete_pairing(&pending_session, user_id, member_id))
         .await
         .expect("complete_pairing");
     assert_eq!(completed_snap.epoch, 0);
@@ -1192,8 +1190,7 @@ async fn convex_e2ee_backend_pairing_ledger_staging_mailbox_and_fail_closed_cont
     assert_eq!(p2.events[0].seq, 2);
 
     // Epoch rotation -> stageGroup + appendRecord + mailbox:put -> Peer B sync_ledger + sync_envelopes (with non-deleting mailbox ack -> Ok and keyring applied).
-    let new_epoch = rt_a
-        .rotate_epoch(RotationKind::PublishEpoch)
+    let new_epoch = Box::pin(rt_a.rotate_epoch(RotationKind::PublishEpoch))
         .await
         .expect("rotate_epoch");
     assert_eq!(new_epoch, 1);
