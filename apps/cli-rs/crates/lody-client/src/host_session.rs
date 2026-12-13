@@ -85,11 +85,17 @@ impl HostSessionGuard {
     }
 
     /// Updates runtime server scope and offline flag during `start()` without issuing any
-    /// reverse RPC on the transport loop.
+    /// reverse RPC on the transport loop, advancing session generation to fence pre-start work.
     pub(crate) fn observe_start(&self, server_id: &ServerId, read_only_offline: bool) {
         *self.server_id.write() = server_id.clone();
         self.read_only_offline
             .store(read_only_offline, Ordering::Release);
+        let mut guard = self.state.lock();
+        guard.generation = guard.generation.saturating_add(1);
+    }
+
+    pub(crate) fn current_generation(&self) -> u64 {
+        self.state.lock().generation
     }
 
     /// Defers reverse `host/auth-token` RPCs while `LodyClientRuntime::start` runs on the

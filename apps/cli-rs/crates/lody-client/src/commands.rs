@@ -227,41 +227,32 @@ pub(crate) async fn execute_command(
     }
 }
 
-fn auth_lifecycle_changed(
-    events_rx: &mut tokio::sync::broadcast::Receiver<crate::port::ClientEvent>,
+fn auth_session_consistent(
     runtime: &LodyClientRuntime,
+    before_generation: u64,
+    before_offline: bool,
 ) -> bool {
-    if !runtime.is_started() {
-        return true;
-    }
-    loop {
-        match events_rx.try_recv() {
-            Ok(ev) => {
-                if matches!(
-                    ev.kind,
-                    ClientEventKind::Status(ClientStatus::Starting | ClientStatus::Stopped)
-                ) {
-                    return true;
-                }
-            }
-            Err(tokio::sync::broadcast::error::TryRecvError::Empty) => return false,
-            Err(
-                tokio::sync::broadcast::error::TryRecvError::Lagged(_)
-                | tokio::sync::broadcast::error::TryRecvError::Closed,
-            ) => return true,
-        }
-    }
+    runtime.is_started()
+        && runtime.session_guard().current_generation() == before_generation
+        && runtime.read_only_offline() == before_offline
 }
 
 async fn resolve_auth_status_and_user(
     runtime: &LodyClientRuntime,
     server_id: &lody_core::ServerId,
 ) -> PortResult<(bool, Option<lody_ports::UserId>)> {
-    let mut status_events = runtime.event_bus().subscribe();
+    let before_generation = runtime.session_guard().current_generation();
+    let before_offline = runtime.read_only_offline();
+    if !runtime.is_started() {
+        return Err(PortError::new(
+            PortErrorKind::Unauthorized,
+            "host session state changed while auth status request was in flight",
+        ));
+    }
     let auth_access = runtime.control_backend().auth_and_access();
     if runtime.host_bridge().is_host_connected() {
         let maybe_tok = runtime.host_bridge().current_auth_token(server_id).await?;
-        if auth_lifecycle_changed(&mut status_events, runtime)
+        if !auth_session_consistent(runtime, before_generation, before_offline)
             || !runtime.host_bridge().is_host_connected()
         {
             return Err(PortError::new(
@@ -278,7 +269,7 @@ async fn resolve_auth_status_and_user(
             return Ok((false, None));
         };
         let user_id = auth_access.verify_bearer_user_id(&before_tok).await?;
-        if auth_lifecycle_changed(&mut status_events, runtime)
+        if !auth_session_consistent(runtime, before_generation, before_offline)
             || !runtime.host_bridge().is_host_connected()
         {
             return Err(PortError::new(
@@ -287,7 +278,7 @@ async fn resolve_auth_status_and_user(
             ));
         }
         let after_maybe_tok = runtime.host_bridge().current_auth_token(server_id).await?;
-        if auth_lifecycle_changed(&mut status_events, runtime)
+        if !auth_session_consistent(runtime, before_generation, before_offline)
             || !runtime.host_bridge().is_host_connected()
         {
             return Err(PortError::new(
@@ -310,7 +301,7 @@ async fn resolve_auth_status_and_user(
     let has_local = auth_access.has_local_auth_credential();
     let before_digest = auth_access.local_auth_credential_digest();
     let user_id = auth_access.current_user_id().await?;
-    if auth_lifecycle_changed(&mut status_events, runtime)
+    if !auth_session_consistent(runtime, before_generation, before_offline)
         || runtime.host_bridge().is_host_connected()
         || auth_access.has_local_auth_credential() != has_local
         || auth_access.local_auth_credential_digest() != before_digest

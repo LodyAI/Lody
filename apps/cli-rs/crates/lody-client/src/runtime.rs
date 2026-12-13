@@ -202,6 +202,10 @@ impl LodyClientRuntime {
         &self.host_bridge
     }
 
+    pub(crate) fn session_guard(&self) -> &Arc<HostSessionGuard> {
+        &self.session_guard
+    }
+
     pub(crate) fn clock(&self) -> &Arc<dyn ClockPort> {
         &self.clock
     }

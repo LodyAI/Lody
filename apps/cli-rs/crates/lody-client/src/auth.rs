@@ -119,6 +119,14 @@ impl AuthTokenProvider for LodyAuthTokenProvider {
         let before_server_id = self.server_id.read().clone();
         let before_host_connected = self.host_bridge.is_host_connected();
         let session_guard = self.remote_coordinator.session_guard();
+        let before_generation = session_guard.current_generation();
+        let before_offline = session_guard.is_read_only_offline();
+        if before_offline {
+            return Err(ClientError::Rejected(format!(
+                "plaintext streams token request blocked in read_only_offline mode for '{}'",
+                ws_id.0
+            )));
+        }
         session_guard
             .reject_if_fenced()
             .map_err(|err| ClientError::Rejected(err.to_string()))?;
@@ -129,7 +137,9 @@ impl AuthTokenProvider for LodyAuthTokenProvider {
                 .current_auth_token(&before_server_id)
                 .await
                 .map_err(|err| ClientError::Rejected(format!("host auth token failed: {err}")))?;
-            if self.server_id.read().clone() != before_server_id
+            if session_guard.current_generation() != before_generation
+                || session_guard.is_read_only_offline() != before_offline
+                || self.server_id.read().clone() != before_server_id
                 || !self.host_bridge.is_host_connected()
                 || !matches!(
                     self.e2ee_engine.workspace_security_mode(&ws_id),
@@ -185,7 +195,9 @@ impl AuthTokenProvider for LodyAuthTokenProvider {
         session_guard
             .reject_if_fenced()
             .map_err(|err| ClientError::Rejected(err.to_string()))?;
-        if self.server_id.read().clone() != before_server_id
+        if session_guard.current_generation() != before_generation
+            || session_guard.is_read_only_offline() != before_offline
+            || self.server_id.read().clone() != before_server_id
             || self.host_bridge.is_host_connected() != before_host_connected
         {
             return Err(ClientError::Rejected(format!(
@@ -199,7 +211,9 @@ impl AuthTokenProvider for LodyAuthTokenProvider {
                 .current_auth_token(&before_server_id)
                 .await
                 .map_err(|err| ClientError::Rejected(format!("host auth token failed: {err}")))?;
-            if self.server_id.read().clone() != before_server_id
+            if session_guard.current_generation() != before_generation
+                || session_guard.is_read_only_offline() != before_offline
+                || self.server_id.read().clone() != before_server_id
                 || !self.host_bridge.is_host_connected()
                 || after_host_token
                     .as_deref()

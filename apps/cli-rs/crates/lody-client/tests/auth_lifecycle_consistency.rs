@@ -622,6 +622,17 @@ async fn connected_auth_queries_discard_late_result_on_switch_signout_and_restar
     let rt_same = Arc::clone(&rt);
     let in_flight_same = tokio::spawn(async move { auth_json(&rt_same, "current_user").await });
     ent_same.notified().await;
+    for _ in 0..300 {
+        drop(
+            rt.execute(ClientCommand::Workspace {
+                action: "pin_security_mode".to_string(),
+                workspace_id: Some(ws_plain.clone()),
+                payload: json!({ "mode": "plaintext" }),
+            })
+            .await
+            .expect("ordinary event burst must not lag-fence auth status"),
+        );
+    }
     rt.set_active(Some(ws_plain)).await.expect("set_active");
     rel_same.notify_one();
 
@@ -841,6 +852,44 @@ async fn plaintext_fetch_token_discards_late_grant_on_switch_signout_and_mode_wi
         tok4.is_none() && err4.is_some(),
         "stale plaintext sync token across server_id switch must be discarded"
     );
+
+    // 3b. Same-server same-token stop/start into `read_only_offline=true` while mint is in flight -> discarded!
+    let (ent_off, rel_off) = backend.streams.arm_bearer_pause("tok-beta");
+    wire.lock().send_server_msg(ServerMessage::AuthTokenReq {
+        auth_id: 308,
+        namespace: ws.0.clone(),
+        remote_id: "origin".to_string(),
+        rejected_token: None,
+    });
+    ent_off.notified().await;
+    rt.stop().await.expect("stop for offline switch");
+    rt.start(ClientStartConfig {
+        server_profile: profile_for("srv-sync-2"),
+        base_data_dir: PathBuf::from("/tmp/lody-auth-live-sync"),
+        initial_workspace_id: None,
+        read_only_offline: true,
+    })
+    .await
+    .expect("restart read_only_offline with same server and token");
+    rel_off.notify_one();
+
+    let (auth_id8, tok8, err8, _) = wait_for_auth_reply(&wire).await;
+    assert_eq!(auth_id8, 308);
+    assert!(
+        tok8.is_none() && err8.is_some(),
+        "stale plaintext sync token across same-server/same-token switch to offline must be discarded"
+    );
+
+    // Restore online cleanly before standalone test step 5.
+    rt.stop().await.expect("stop offline");
+    rt.start(ClientStartConfig {
+        server_profile: profile_for("srv-sync-2"),
+        base_data_dir: PathBuf::from("/tmp/lody-auth-live-sync"),
+        initial_workspace_id: None,
+        read_only_offline: false,
+    })
+    .await
+    .expect("restore online");
 
     // 4. Host disconnect (`connected: true -> false`) while plaintext mint is in flight -> discarded.
     let (ent_disc, rel_disc) = backend.streams.arm_bearer_pause("tok-beta");
