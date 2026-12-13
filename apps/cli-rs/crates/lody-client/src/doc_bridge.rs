@@ -1,12 +1,12 @@
 use crate::auth::LodyAuthTokenProvider;
 use crate::e2ee::{ClientE2eeEngine, ClientSessionGate};
-use crate::encrypted_remote::EncryptedRemoteCoordinator;
+use crate::encrypted_remote::{EncryptedRemoteCoordinator, encryption_policy_for};
 use crate::error::map_client_err;
 use crate::event_bus::ClientEventBus;
 use crate::port::{ClientEventKind, E2eeState};
 use async_trait::async_trait;
 use lody_ports::{PortError, PortErrorKind, PortResult, WorkspaceId, WorkspaceSecurityMode};
-use loro_repo_client::loro_repo_types::{EncryptionPolicy, TxId};
+use loro_repo_client::loro_repo_types::TxId;
 use loro_repo_client::{
     DocHandle, DocRawBaseline, DocUpdatesDelta, NamespaceConfig, Observation, Observed, RepoClient,
 };
@@ -233,26 +233,21 @@ impl LodyExternalDocBridge {
         Ok((active, raw, key))
     }
 
-    fn doc_handle(&self, workspace_id: &WorkspaceId, raw_doc_id: &str) -> DocHandle {
+    fn doc_handle(&self, workspace_id: &WorkspaceId, raw_doc_id: &str) -> PortResult<DocHandle> {
         let mode = self.e2ee_engine.workspace_security_mode(workspace_id);
         let config = if let Some(ref coord) = self.remote_coordinator {
-            coord.namespace_config_for(&mode)
+            coord.namespace_config_for(&mode)?
         } else {
             let remote_id = self.state.lock().remote_id.clone();
             NamespaceConfig {
-                encryption: match mode {
-                    WorkspaceSecurityMode::Encrypted { .. } => EncryptionPolicy::Encrypted,
-                    WorkspaceSecurityMode::Plaintext | WorkspaceSecurityMode::Unknown => {
-                        EncryptionPolicy::Plaintext
-                    }
-                },
+                encryption: encryption_policy_for(&mode)?,
                 writer: None,
                 remote_id,
                 ..NamespaceConfig::default()
             }
         };
         let ns = self.repo_client.namespace(&workspace_id.0, config);
-        ns.doc(raw_doc_id, None)
+        Ok(ns.doc(raw_doc_id, None))
     }
 
     async fn doc_handle_prepared(
@@ -267,7 +262,7 @@ impl LodyExternalDocBridge {
                 .await?;
             return Ok(ns.doc(raw_doc_id, None));
         }
-        Ok(self.doc_handle(workspace_id, raw_doc_id))
+        self.doc_handle(workspace_id, raw_doc_id)
     }
 
     async fn open_inbound_checked(

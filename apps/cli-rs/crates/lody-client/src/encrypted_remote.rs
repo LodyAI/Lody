@@ -29,6 +29,18 @@ const FLOCK_EXCLUDE_PREFIXES: [&str; 2] = ["lody-migrations", "shortcut-local:"]
 const ROOST_CAPABILITY_V04: &str = "roost_v04";
 const ROOST_CAPABILITY_SYNC: &str = "roost_sync";
 
+/// Maps a pinned [`WorkspaceSecurityMode`] to [`EncryptionPolicy`], failing closed on [`WorkspaceSecurityMode::Unknown`].
+pub(crate) fn encryption_policy_for(mode: &WorkspaceSecurityMode) -> PortResult<EncryptionPolicy> {
+    match mode {
+        WorkspaceSecurityMode::Encrypted { .. } => Ok(EncryptionPolicy::Encrypted),
+        WorkspaceSecurityMode::Plaintext => Ok(EncryptionPolicy::Plaintext),
+        WorkspaceSecurityMode::Unknown => Err(PortError::new(
+            PortErrorKind::Forbidden,
+            "workspace security mode is unresolved; verify and pin workspace mode first",
+        )),
+    }
+}
+
 struct PendingEncryptedGrant {
     genesis_hash: String,
     credential_digest: [u8; 32],
@@ -146,19 +158,18 @@ impl EncryptedRemoteCoordinator {
         Ok(supported)
     }
 
-    pub(crate) fn namespace_config_for(&self, mode: &WorkspaceSecurityMode) -> NamespaceConfig {
+    pub(crate) fn namespace_config_for(
+        &self,
+        mode: &WorkspaceSecurityMode,
+    ) -> PortResult<NamespaceConfig> {
+        let encryption = encryption_policy_for(mode)?;
         let remote_id = self.remote_id_for(self.is_read_only_offline(), mode);
-        NamespaceConfig {
-            encryption: match mode {
-                WorkspaceSecurityMode::Encrypted { .. } => EncryptionPolicy::Encrypted,
-                WorkspaceSecurityMode::Plaintext | WorkspaceSecurityMode::Unknown => {
-                    EncryptionPolicy::Plaintext
-                }
-            },
+        Ok(NamespaceConfig {
+            encryption,
             writer: None,
             remote_id,
             ..NamespaceConfig::default()
-        }
+        })
     }
 
     /// Opens a [`Namespace`], registers [`LodyAuthTokenProvider`] when online, and configures the
@@ -172,7 +183,7 @@ impl EncryptedRemoteCoordinator {
         strict_network: bool,
     ) -> PortResult<Namespace> {
         let offline = self.is_read_only_offline();
-        let initial_config = self.namespace_config_for(mode);
+        let initial_config = self.namespace_config_for(mode)?;
         let ns = repo_client.namespace(&workspace_id.0, initial_config);
 
         if offline {
@@ -210,12 +221,7 @@ impl EncryptedRemoteCoordinator {
             None => Ok(repo_client.namespace(
                 &workspace_id.0,
                 NamespaceConfig {
-                    encryption: match mode {
-                        WorkspaceSecurityMode::Encrypted { .. } => EncryptionPolicy::Encrypted,
-                        WorkspaceSecurityMode::Plaintext | WorkspaceSecurityMode::Unknown => {
-                            EncryptionPolicy::Plaintext
-                        }
-                    },
+                    encryption: encryption_policy_for(mode)?,
                     writer: None,
                     remote_id: None,
                     ..NamespaceConfig::default()

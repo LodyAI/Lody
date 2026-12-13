@@ -19,9 +19,9 @@ use lody_ports::{
 use loro_e2ee::loro_e2ee_core::ProtocolProfile;
 use loro_e2ee::{MemE2eeStore, SimControlCloud};
 use loro_repo_client::loro_repo_types::{
-    ClientEnvelope, ClientRequest, EngineIdentity, KEYRING_SECRET_FRAME_TAG, RemoteConfig,
-    RoomKind, RpcResult, ServerMessage, TxId, UpdateOrigin, WireValue, decode_json_body,
-    decode_keyring_secret_frame, encode_length_prefixed,
+    ClientEnvelope, ClientRequest, EncryptionPolicy, EngineIdentity, KEYRING_SECRET_FRAME_TAG,
+    RemoteConfig, RoomKind, RpcResult, ServerMessage, TxId, UpdateOrigin, WireValue,
+    decode_json_body, decode_keyring_secret_frame, encode_length_prefixed,
 };
 use loro_repo_client::{AuthTokenProvider, ClientOptions, FramedStreamTransport, RepoClient};
 use parking_lot::Mutex;
@@ -209,6 +209,7 @@ impl LodyControlBackend for ScriptedControlBackend {
 struct TestWireServer {
     tx: u64,
     engine_capabilities: Vec<String>,
+    created_rooms: Vec<(String, RoomKind, String, EncryptionPolicy)>,
     configured_remotes: Vec<(String, RemoteConfig)>,
     registered_auth_providers: Vec<Vec<String>>,
     sync_requests: Vec<(String, Option<String>)>,
@@ -236,6 +237,7 @@ fn spawn_test_wire_server() -> (Arc<RepoClient>, Arc<Mutex<TestWireServer>>) {
     let state = Arc::new(Mutex::new(TestWireServer {
         tx: 0,
         engine_capabilities: Vec::new(),
+        created_rooms: Vec::new(),
         configured_remotes: Vec::new(),
         registered_auth_providers: Vec::new(),
         sync_requests: Vec::new(),
@@ -315,6 +317,19 @@ fn spawn_test_wire_server() -> (Arc<RepoClient>, Arc<Mutex<TestWireServer>>) {
                     }),
                     ClientRequest::ConfigureRemote { namespace, remote } => {
                         g.configured_remotes.push((namespace, remote));
+                        Some(RpcResult::Ack {
+                            tx_id: tx,
+                            room_tx_id: tx,
+                        })
+                    }
+                    ClientRequest::CreateRoom {
+                        namespace,
+                        room,
+                        encryption,
+                        ..
+                    } => {
+                        g.created_rooms
+                            .push((namespace, room.kind, room.id, encryption));
                         Some(RpcResult::Ack {
                             tx_id: tx,
                             room_tx_id: tx,
@@ -1635,4 +1650,233 @@ async fn encrypted_remote_cached_grant_hit_rejects_after_stop_start_without_pois
         .expect("restarted attach succeeds without fencing"),
     );
     assert_eq!(backend.e2ee_control.calls.lock().len(), 2);
+}
+
+#[tokio::test]
+async fn unpinned_pairing_and_doc_entry_never_open_plaintext_rooms_before_pinning_encrypted() {
+    let cloud = Arc::new(SimControlCloud::new(ProtocolProfile::LODY_V1));
+    let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let gw = "https://gw-pair-room.example/e2ee-streams";
+    let (admin, _, _, _) = make_client(Arc::clone(&cloud), Arc::clone(&clock), gw);
+    let (peer, peer_wire, _, peer_engine) = make_client(cloud, Arc::clone(&clock), gw);
+
+    let admin_dir = tempfile::tempdir().expect("admin tempdir");
+    let peer_dir = tempfile::tempdir().expect("peer tempdir");
+    for (rt, dir) in [(&admin, admin_dir.path()), (&peer, peer_dir.path())] {
+        rt.start(ClientStartConfig {
+            server_profile: test_profile(),
+            base_data_dir: dir.to_path_buf(),
+            initial_workspace_id: None,
+            read_only_offline: false,
+        })
+        .await
+        .expect("start runtime");
+    }
+
+    let ws = WorkspaceId("ws-pair-room".to_string());
+    let member_id_hex = "11".repeat(16);
+    let created = exec_e2ee(
+        &admin,
+        &ws,
+        "create_group",
+        json!({
+            "userId": "user-alice",
+            "membershipId": member_id_hex,
+        }),
+    )
+    .await
+    .expect("create_group");
+    let genesis_hash = created["genesisHash"]
+        .as_str()
+        .expect("genesisHash")
+        .to_string();
+
+    // Wire TodayManager against peer's unpinned RepoClient + E2EE engine as well.
+    let today_mgr = lody_client::today::TodayManager::new(Arc::clone(&clock) as Arc<dyn ClockPort>);
+    today_mgr.attach_repo_client(
+        Arc::clone(peer_engine.repo_client()),
+        Some(Arc::clone(&peer_engine) as Arc<dyn ClientE2eeEngine>),
+        Some("origin".to_string()),
+    );
+
+    // Initiate pairing while workspace security mode is still Unknown (before pinning Encrypted).
+    let pair_init = exec_e2ee(
+        &peer,
+        &ws,
+        "pair_initiate",
+        json!({
+            "genesisHash": genesis_hash,
+            "memberId": member_id_hex,
+            "deviceName": "Peer Mac",
+        }),
+    )
+    .await
+    .expect("pair_initiate on unpinned workspace");
+    let pairing_code = pair_init["pairingCode"]
+        .as_str()
+        .expect("pairingCode")
+        .to_string();
+    let peer_device_id = pair_init["deviceId"]
+        .as_str()
+        .expect("deviceId")
+        .to_string();
+
+    assert_eq!(
+        peer.e2ee_engine().workspace_security_mode(&ws),
+        WorkspaceSecurityMode::Unknown
+    );
+    assert!(
+        peer_wire.lock().created_rooms.is_empty(),
+        "pair_initiate on unpinned workspace must never create plaintext :dn or workspace rooms"
+    );
+
+    let note_err = exec_e2ee(
+        &peer,
+        &ws,
+        "write_device_note",
+        json!({
+            "deviceId": peer_device_id,
+            "by": "device",
+            "label": "Peer Mac",
+        }),
+    )
+    .await
+    .expect_err("write_device_note must fail closed while mode is Unknown");
+    assert_eq!(note_err.kind, PortErrorKind::Forbidden);
+
+    let doc_err = peer
+        .doc_bridge()
+        .open_doc("ws::ws-pair-room::today-user-alice-2026-12-13")
+        .await
+        .expect_err("doc_bridge open_doc must fail closed while mode is Unknown");
+    assert_eq!(doc_err.kind, PortErrorKind::Forbidden);
+
+    let today_err = today_mgr
+        .open_page_synced(&ws.0, "user-alice", "2026-12-13")
+        .await
+        .expect_err("TodayManager open_page_synced must fail closed while mode is Unknown");
+    assert_eq!(today_err.kind, PortErrorKind::Forbidden);
+    assert!(
+        peer_wire.lock().created_rooms.is_empty(),
+        "fail-closed guards must emit zero CreateRoom frames before pinning"
+    );
+
+    // Admin approves & publishes epoch 1, then peer completes pairing and syncs envelopes.
+    drop(
+        exec_e2ee(
+            &admin,
+            &ws,
+            "pair_approve",
+            json!({ "pairingCode": pairing_code }),
+        )
+        .await
+        .expect("pair_approve"),
+    );
+    let rot = exec_e2ee(
+        &admin,
+        &ws,
+        "rotate_epoch",
+        json!({ "kind": "publish_epoch" }),
+    )
+    .await
+    .expect("rotate_epoch");
+    assert_eq!(rot["epoch"], 1);
+
+    drop(
+        exec_e2ee(
+            &peer,
+            &ws,
+            "pair_complete",
+            json!({
+                "userId": "user-alice",
+                "memberId": member_id_hex,
+            }),
+        )
+        .await
+        .expect("pair_complete"),
+    );
+    drop(
+        exec_e2ee(&peer, &ws, "sync_envelopes", json!({}))
+            .await
+            .expect("sync_envelopes"),
+    );
+    assert_eq!(
+        peer.e2ee_engine().workspace_security_mode(&ws),
+        WorkspaceSecurityMode::Encrypted {
+            genesis_hash: genesis_hash.clone(),
+        }
+    );
+
+    // Real product paths open docs, sync workspace, and access device notes strictly Encrypted.
+    peer.set_active(Some(ws.clone())).await.expect("set_active");
+    assert!(
+        peer.doc_bridge()
+            .open_doc("today-user-alice-2026-12-13")
+            .await
+            .expect("open encrypted doc after sync_envelopes")
+            .is_empty()
+    );
+    peer.doc_bridge()
+        .apply_local_update("today-user-alice-2026-12-13", vec![7, 8, 9])
+        .await
+        .expect("encrypted local write after sync_envelopes");
+    drop(
+        peer.execute(ClientCommand::Workspace {
+            action: "sync".to_string(),
+            workspace_id: Some(ws.clone()),
+            payload: json!({}),
+        })
+        .await
+        .expect("sync encrypted workspace"),
+    );
+    drop(
+        exec_e2ee(
+            &peer,
+            &ws,
+            "write_device_note",
+            json!({
+                "deviceId": peer_device_id,
+                "by": "device",
+                "label": "Peer Mac",
+            }),
+        )
+        .await
+        .expect("write_device_note once pinned encrypted"),
+    );
+
+    let log = peer_wire.lock();
+    let ws_rooms: Vec<_> = log
+        .created_rooms
+        .iter()
+        .filter(|(ns, _, _, _)| ns == &ws.0)
+        .collect();
+    assert!(
+        !ws_rooms.is_empty(),
+        "expected encrypted rooms created after pinning"
+    );
+    assert!(
+        ws_rooms
+            .iter()
+            .all(|(_, _, _, policy)| *policy == EncryptionPolicy::Encrypted),
+        "all rooms in encrypted workspace must use EncryptionPolicy::Encrypted, got: {ws_rooms:?}"
+    );
+    assert!(ws_rooms.iter().any(|(_, kind, id, policy)| {
+        *kind == RoomKind::Flock
+            && id == "ws-pair-room:dn"
+            && *policy == EncryptionPolicy::Encrypted
+    }));
+    assert!(ws_rooms.iter().any(|(_, kind, id, policy)| {
+        *kind == RoomKind::LoroDoc
+            && id == "today-user-alice-2026-12-13"
+            && *policy == EncryptionPolicy::Encrypted
+    }));
+    assert!(
+        log.configured_remotes
+            .iter()
+            .any(|(ns, cfg)| ns == &ws.0 && cfg.encrypted)
+    );
+
+    drop(log);
+    admin.stop().await.expect("stop admin");
+    peer.stop().await.expect("stop peer");
 }
