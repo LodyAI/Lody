@@ -995,10 +995,16 @@ async fn remote_roost_session_history_syncs_on_demand_and_skips_local_workspace(
             &json!({
                 "id": "turn-roost-remote-1",
                 "role": "user",
-                "text": "question synced from roost cloud",
-                "timestamp": "2026-12-13T01:00:00.000Z",
                 "userId": "u_alice",
-                "status": "completed",
+                "status": "handled",
+                "read": true,
+                "timestamp": "2026-12-13T01:00:00.000Z",
+                "inputConfig": {
+                    "prompt": "question synced from roost cloud",
+                    "content": [{ "type": "text", "text": "question synced from roost cloud" }],
+                },
+                "items": [{ "type": "text", "text": "question synced from roost cloud" }],
+                "fileDiff": [],
             }),
         )
         .unwrap();
@@ -1045,6 +1051,25 @@ async fn remote_roost_session_history_syncs_on_demand_and_skips_local_workspace(
         "u_alice",
         Some("roost"),
     );
+    hub.roost_append_raw_entry(
+        &ws_local,
+        "sess-roost-local-1",
+        &json!({
+            "id": "turn-roost-local-1",
+            "role": "user",
+            "userId": "u_alice",
+            "status": "handled",
+            "read": true,
+            "timestamp": "2026-12-13T01:05:00.000Z",
+            "inputConfig": {
+                "prompt": "local roost question",
+                "content": [{ "type": "text", "text": "local roost question" }],
+            },
+            "items": [{ "type": "text", "text": "local roost question" }],
+            "fileDiff": [],
+        }),
+    )
+    .unwrap();
 
     let caller = VerifiedPrincipal::AgentSession {
         workspace_id: ws_cloud.clone(),
@@ -1067,7 +1092,13 @@ async fn remote_roost_session_history_syncs_on_demand_and_skips_local_workspace(
             .await
             .expect("cloud roost history"),
     );
-    assert_eq!(hist["items"].as_array().expect("items").len(), 1);
+    assert_eq!(hist["sessionId"], json!("sess-roost-remote-1"));
+    let items = hist["items"].as_array().expect("items");
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["id"], json!("turn-roost-remote-1"));
+    assert_eq!(items[0]["role"], json!("user"));
+    assert_eq!(items[0]["timestamp"], json!("2026-12-13T01:00:00.000Z"));
+    assert_eq!(items[0]["text"], json!("question synced from roost cloud"));
     assert_eq!(
         sink.synced_roost_sessions
             .lock()
@@ -1085,7 +1116,7 @@ async fn remote_roost_session_history_syncs_on_demand_and_skips_local_workspace(
         caller_pid: Some(1),
         account_id: Some(UserId("u_alice".to_string())),
     };
-    drop(
+    let local_hist = unwrap_read_json(
         runtime
             .query_async(
                 &host_caller,
@@ -1100,6 +1131,12 @@ async fn remote_roost_session_history_syncs_on_demand_and_skips_local_workspace(
             .await
             .expect("local roost history"),
     );
+    assert_eq!(local_hist["sessionId"], json!("sess-roost-local-1"));
+    let local_items = local_hist["items"].as_array().expect("local items");
+    assert_eq!(local_items.len(), 1);
+    assert_eq!(local_items[0]["id"], json!("turn-roost-local-1"));
+    assert_eq!(local_items[0]["role"], json!("user"));
+    assert_eq!(local_items[0]["text"], json!("local roost question"));
     assert_eq!(
         sink.synced_roost_sessions.lock().expect("synced").len(),
         1,
