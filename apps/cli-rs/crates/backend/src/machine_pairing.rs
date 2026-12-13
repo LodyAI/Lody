@@ -96,6 +96,20 @@ impl From<loro_e2ee::BackendError> for MachinePairingError {
                         detail: msg,
                     };
                 }
+                if msg.contains("HTTP 401") {
+                    return Self::Fatal {
+                        code: extract_paired_code(&msg).unwrap_or("e2ee_unauthorized"),
+                        kind: MachinePairingFatalKind::Unauthorized,
+                        detail: msg,
+                    };
+                }
+                if msg.contains("HTTP 403") {
+                    return Self::Fatal {
+                        code: extract_paired_code(&msg).unwrap_or("e2ee_unauthorized"),
+                        kind: MachinePairingFatalKind::Forbidden,
+                        detail: msg,
+                    };
+                }
                 if !msg.contains("HTTP 5") && msg.contains("ArgumentValidationError") {
                     return Self::Fatal {
                         code: "e2ee_pairing_invalid_command",
@@ -507,12 +521,31 @@ fn classify_claim_http_error(status: StatusCode, redacted_body: &str) -> Machine
 }
 
 /// Mirrors TS `rejectsOptionalField(error, 'includeBootstrap')` in
-/// `packages/cloud-api/src/index.ts#makeInlineMachineComplete`: matches only explicit
-/// `ArgumentValidationError` responses naming `includeBootstrap`, never 5xx/transport/auth/other fields.
+/// `packages/cloud-api/src/index.ts#makeInlineMachineComplete`, restricted to explicit
+/// `ArgumentValidationError` rejections of `includeBootstrap` itself — never 5xx,
+/// auth failures, `e2ee_*` refusals, or validator errors on another field whose prose mentions it.
 fn rejects_include_bootstrap_field(detail: &str) -> bool {
-    !detail.contains("HTTP 5")
-        && detail.contains("ArgumentValidationError")
-        && detail.contains("includeBootstrap")
+    if detail.contains("HTTP 5")
+        || detail.contains("HTTP 401")
+        || detail.contains("HTTP 403")
+        || has_e2ee_refusal_body(detail)
+        || !detail.contains("ArgumentValidationError")
+    {
+        return false;
+    }
+    [
+        "extra field `includeBootstrap`",
+        "extra field 'includeBootstrap'",
+        "extra field \"includeBootstrap\"",
+        "unknown field `includeBootstrap`",
+        "unknown field 'includeBootstrap'",
+        "unknown field \"includeBootstrap\"",
+        "unexpected field `includeBootstrap`",
+        "unexpected field 'includeBootstrap'",
+        "unexpected field \"includeBootstrap\"",
+    ]
+    .iter()
+    .any(|pattern| detail.contains(pattern))
 }
 
 impl ConvexE2eeBackend {
@@ -909,9 +942,11 @@ impl ConvexE2eeBackend {
                 .await
             {
                 Ok(reply) => reply,
-                Err(MachinePairingError::Fatal { ref detail, .. })
-                    if rejects_include_bootstrap_field(detail) =>
-                {
+                Err(MachinePairingError::Fatal {
+                    kind: MachinePairingFatalKind::Protocol,
+                    ref detail,
+                    ..
+                }) if rejects_include_bootstrap_field(detail) => {
                     self.inline_machine_complete_flag()
                         .store(false, Ordering::Release);
                     let mut plain_args = base_args;
@@ -1315,7 +1350,7 @@ mod tests {
                         StatusCode::OK,
                         Json(json!({
                             "status": "error",
-                            "errorMessage": "ArgumentValidationError: Object contains extra field `otherUnexpectedField` that is not in the validator."
+                            "errorMessage": "ArgumentValidationError: Object contains extra field `otherUnexpectedField` that is not in the validator (unlike includeBootstrap)."
                         })),
                     );
                 }
@@ -1727,7 +1762,45 @@ mod tests {
                 .load(Ordering::Acquire)
         );
 
-        // 5a-neg. Other validator field, permission denial, and persistent 503 must NOT trigger fallback.
+        // 5a-neg. Other validator field (even if mentioning includeBootstrap), 401 permission denial,
+        //         and persistent 503 must NOT trigger legacy fallback and must preserve return mappings.
+        assert!(!rejects_include_bootstrap_field(
+            "ArgumentValidationError: Object contains extra field `otherUnexpectedField` (mentioning includeBootstrap)."
+        ));
+        assert!(!rejects_include_bootstrap_field(
+            "HTTP 503 Service Unavailable: ArgumentValidationError: extra field `includeBootstrap`"
+        ));
+        assert!(!rejects_include_bootstrap_field(
+            "HTTP 401 Unauthorized: ArgumentValidationError: extra field `includeBootstrap`"
+        ));
+        assert!(!rejects_include_bootstrap_field(
+            "e2ee_pairing_expired: ArgumentValidationError: extra field `includeBootstrap`"
+        ));
+        assert!(rejects_include_bootstrap_field(
+            "e2eeMachinePairing:complete: ArgumentValidationError: Object contains extra field `includeBootstrap` that is not in the validator."
+        ));
+        assert!(matches!(
+            MachinePairingError::from(loro_e2ee::BackendError::Network(
+                "e2eeMachinePairing:complete: HTTP 503 Service Unavailable: ArgumentValidationError: extra field `includeBootstrap`"
+                    .to_string(),
+            )),
+            MachinePairingError::Retryable {
+                code: "e2ee_pairing_unavailable_retry_same_command",
+                ..
+            }
+        ));
+        assert!(matches!(
+            MachinePairingError::from(loro_e2ee::BackendError::Network(
+                "e2eeMachinePairing:complete: HTTP 401 Unauthorized: ArgumentValidationError: extra field `includeBootstrap`"
+                    .to_string(),
+            )),
+            MachinePairingError::Fatal {
+                code: "e2ee_unauthorized",
+                kind: MachinePairingFatalKind::Unauthorized,
+                ..
+            }
+        ));
+
         let before_other_val = state.lock().calls.len();
         state.lock().reject_other_validator_once = true;
         let other_val_err = backend
@@ -1739,16 +1812,25 @@ mod tests {
         assert!(matches!(
             other_val_err,
             MachinePairingError::Fatal {
+                code: "e2ee_pairing_invalid_command",
                 kind: MachinePairingFatalKind::Protocol,
                 ..
             }
         ));
+        assert_eq!(PortError::from(other_val_err).code, ErrorCode::InvalidInput);
         assert!(
             backend
                 .inline_machine_complete_flag()
                 .load(Ordering::Acquire)
         );
-        assert_eq!(state.lock().calls.len(), before_other_val + 1);
+        {
+            let g = state.lock();
+            assert_eq!(g.calls.len(), before_other_val + 1);
+            assert_eq!(
+                g.calls[before_other_val].2.get("includeBootstrap"),
+                Some(&Value::Bool(true))
+            );
+        }
 
         let before_unauth = state.lock().calls.len();
         state.lock().reject_complete_unauthorized_once = true;
@@ -1766,12 +1848,20 @@ mod tests {
                 ..
             }
         ));
+        assert_eq!(PortError::from(unauth_err).code, ErrorCode::Unauthorized);
         assert!(
             backend
                 .inline_machine_complete_flag()
                 .load(Ordering::Acquire)
         );
-        assert_eq!(state.lock().calls.len(), before_unauth + 1);
+        {
+            let g = state.lock();
+            assert_eq!(g.calls.len(), before_unauth + 1);
+            assert_eq!(
+                g.calls[before_unauth].2.get("includeBootstrap"),
+                Some(&Value::Bool(true))
+            );
+        }
 
         let before_503 = state.lock().calls.len();
         state.lock().gateway_503_before_ok = 10;
@@ -1788,6 +1878,10 @@ mod tests {
                 ..
             }
         ));
+        assert_eq!(
+            PortError::from(err_503).code,
+            ErrorCode::UpstreamUnavailable
+        );
         assert!(
             backend
                 .inline_machine_complete_flag()
@@ -1908,19 +2002,34 @@ mod tests {
         wrong_profile.discovery.control_api_url = "https://other.lody.test".to_string();
         assert!(verify_offer_matches_profile(&wrong_profile, &cmd.offer).is_err());
 
-        // 7. Claim budget exhaustion stops bounded loop at 8 attempts or 60s.
+        // 7. Claim budget exhaustion preserves both 8-attempt and 60s upper bounds:
+        //    on the deterministic VirtualClock backoff schedule (1.5s, 3s, 6s, 12s, 15s, 15s, 7.5s),
+        //    requests fire at 0, 1.5, 4.5, 10.5, 22.5, 37.5, 52.5s (7 attempts) and the 7th sleep
+        //    hits the 60s deadline before an 8th attempt can start.
         let before_budget_calls = state.lock().claim_calls.len();
+        let before_budget_ms = clock.now_monotonic_ms().as_u64();
+        let budget_delays_ms = Arc::new(parking_lot::Mutex::new(Vec::<u64>::new()));
         state.lock().claim_transient_failures = 100;
         let clock_exhaust = Arc::clone(&clock);
+        let delays_ref = Arc::clone(&budget_delays_ms);
         let budget_err = backend
             .machine_pairing_claim_with_sleeper(&cmd, &material, move |d| {
                 let ms = u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+                delays_ref.lock().push(ms);
                 clock_exhaust.advance_ms(ms);
                 std::future::ready(())
             })
             .await
             .expect_err("budget exhaustion must stop retry loop");
-        assert_eq!(state.lock().claim_calls.len() - before_budget_calls, 8);
+        assert_eq!(state.lock().claim_calls.len() - before_budget_calls, 7);
+        assert_eq!(
+            clock.now_monotonic_ms().as_u64() - before_budget_ms,
+            CLAIM_RETRY_BUDGET_MS
+        );
+        assert_eq!(
+            budget_delays_ms.lock().as_slice(),
+            &[1_500, 3_000, 6_000, 12_000, 15_000, 15_000, 7_500]
+        );
         let err_str = format!("{budget_err}");
         assert!(!err_str.contains(&hex::encode(cmd.offer.token)));
         assert!(!err_str.contains(&hex::encode(secret)));
@@ -1931,6 +2040,10 @@ mod tests {
                 ..
             }
         ));
+        assert_eq!(
+            PortError::from(budget_err).code,
+            ErrorCode::UpstreamUnavailable
+        );
 
         {
             let g = state.lock();
