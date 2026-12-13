@@ -663,11 +663,14 @@ import { AddLocalProjectDialogContainer } from '@/components/local-projects/add-
 import type { MobileNativeSelectOption } from '@/components/mobile/mobile-native-select';
 import {
   buildChildSessionsByParent,
-  buildSidebarOpenerRowResolver,
   getEffectiveSessionActivitySummary,
   getLatestPullRequestInfo,
   resolveSidebarLogicalParentRowId,
 } from '@/components/sessions/session-list-rows';
+import {
+  ALL_PARENT_RECORDS_ARE_ROWS,
+  buildSidebarParentLookup,
+} from '@/lib/session-opened-by-tree';
 import { useOnlineMachines } from '@/hooks/use-online-machines';
 import { getLocalProjectVisibilityKey as buildLocalProjectKey } from '@/lib/visible-local-project-index';
 import {
@@ -6008,14 +6011,17 @@ function WorkspaceChatLanding({
     () => (isMobile ? buildChildSessionsByParent(visibleAllActiveSessions) : new Map()),
     [isMobile, visibleAllActiveSessions]
   );
-  /* Precise opener id -> the LIST ROW to nest under. Needs the full active list
-     (child Tabs included), because a Tab that called `lody_session_create` has
-     no row of its own and the created Session must nest under the Tab's root.
-     Same resolver the desktop sidebar lists use — see
-     `sessions/session-list-rows.ts`. */
-  const mobileOpenerRowResolver = useMemo(
-    () => (isMobile ? buildSidebarOpenerRowResolver(visibleAllActiveSessions) : () => null),
-    [isMobile, visibleAllActiveSessions]
+  /* Relation records for the LIST ROW a conversation nests under: the same
+     active list the desktop sidebar reads (child Tabs included, so a Session a
+     Tab opened nests under the Tab's owner) plus the archived records, so an
+     archived ancestor is passed over. Same parent rule as every desktop list —
+     see `lib/session-opened-by-tree.ts`. */
+  const mobileParentLookup = useMemo(
+    () =>
+      isMobile
+        ? buildSidebarParentLookup(visibleAllActiveSessions, visibleArchivedSessions)
+        : buildSidebarParentLookup(),
+    [isMobile, visibleAllActiveSessions, visibleArchivedSessions]
   );
 
   /* Mobile home Chat tab — every non-archived conversation across the
@@ -6140,7 +6146,12 @@ function WorkspaceChatLanding({
              merged: the precise opener drives navigation, the row id drives
              nesting. See `lib/session-opened-by-tree.ts`. */
           openedBySessionId: session.openedBySessionId ?? null,
-          openedByRowSessionId: resolveSidebarLogicalParentRowId(session, mobileOpenerRowResolver),
+          openedByRowSessionId: resolveSidebarLogicalParentRowId(
+            session,
+            mobileParentLookup,
+            // The archived list's rows are archived; only the active list passes them over.
+            mobileHomeShowArchived ? ALL_PARENT_RECORDS_ARE_ROWS : undefined
+          ),
           projectKey,
           projectLabel,
           projectAvatarUrl,
@@ -6191,7 +6202,7 @@ function WorkspaceChatLanding({
     isMobile,
     myAccountId,
     mobileChildSessionsByParent,
-    mobileOpenerRowResolver,
+    mobileParentLookup,
     liveSessionStatuses,
     mobileHomeShowArchived,
     activeReadOnlyIds,
@@ -7109,7 +7120,11 @@ function WorkspaceChatLanding({
              id for nesting. An opener outside this project simply leaves the
              created Session as a top-level row (the tree's orphan fallback). */
           openedBySessionId: session.openedBySessionId ?? null,
-          openedByRowSessionId: resolveSidebarLogicalParentRowId(session, mobileOpenerRowResolver),
+          openedByRowSessionId: resolveSidebarLogicalParentRowId(
+            session,
+            mobileParentLookup,
+            mobileProjectShowArchived ? ALL_PARENT_RECORDS_ARE_ROWS : undefined
+          ),
           projectAvatarUrl,
           isWorktree: kind === 'local' && session.isWorktree === true,
           /* Owner avatar — see the home Chat-tab builder for rationale.
@@ -7124,7 +7139,7 @@ function WorkspaceChatLanding({
     chatScope,
     myAccountId,
     mobileChildSessionsByParent,
-    mobileOpenerRowResolver,
+    mobileParentLookup,
     liveSessionStatuses,
     mobileProjectContext,
     mobileProjectShowArchived,

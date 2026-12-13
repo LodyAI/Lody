@@ -411,7 +411,7 @@ import {
   currentWorkspaceSlugAtom,
   setWorkspaceContextAtom,
 } from '@/atoms';
-import { docMetaCacheScopeAtom } from '@/atoms/doc-meta';
+import { archivedSessionListAtom, docMetaCacheScopeAtom } from '@/atoms/doc-meta';
 import { sessionHasUnreadMessages } from '@/lib/session-read-receipt';
 import { useWorkspaceRouteTargetSlug } from '../providers/workspace-route-target';
 import { resolveWorkspaceDataScope } from '@/lib/workspace-data-scope';
@@ -590,8 +590,10 @@ import {
   buildOpenedBySessionTree,
   countOpenedByTreeRoots,
   getPinnedSessionTreeIds,
+  buildSidebarParentLookup,
   hasOpenedByTreeNesting,
   normalizeSessionRowId,
+  type SidebarParentLookup,
 } from '@/lib/session-opened-by-tree';
 import { pinSectionKey } from '@/components/pinned-rows-dnd';
 import { SessionInfoHoverCard } from '@/components/session-info-hover-card';
@@ -1319,6 +1321,8 @@ export type LocalProjectItemProps = {
    * whenever that opener is already a root.
    */
   resolveOpenerRowId?: (openerSessionId: string | null | undefined) => string | null;
+  /** Relation records for the shared parent rule (Tabs to owners, archived passed over). */
+  parentLookup?: SidebarParentLookup;
   /** Names the Machine of a Session that joined this group under its opener. */
   resolveMachineName?: (machineId: MachineId) => string | null;
   onToggleCollapsed: (machineId: MachineId, localProjectId: LocalProjectId) => void;
@@ -1409,6 +1413,7 @@ export const LocalProjectItem = memo(function LocalProjectItem({
   onToggleOpenedBySessions,
   // Default: nest on the precise opener, which is correct whenever it is a root.
   resolveOpenerRowId = normalizeSessionRowId,
+  parentLookup,
   resolveMachineName,
   onToggleCollapsed,
   onShowMore,
@@ -1431,7 +1436,7 @@ export const LocalProjectItem = memo(function LocalProjectItem({
       // opener: a Session created from a child Tab belongs under that Tab's
       // root Session, because child Tabs have no row here.
       getOpenedBySessionId: (session: SessionMeta) =>
-        resolveSidebarLogicalParentRowId(session, resolveOpenerRowId),
+        resolveSidebarLogicalParentRowId(session, parentLookup),
       isCollapsed: (openerId: string) => collapsedOpenedBySessionIds[openerId] === true,
       // Same contract as the other lists: this section is sorted by latest
       // activity, so an opener is ranked by its freshest opened Session.
@@ -1450,7 +1455,7 @@ export const LocalProjectItem = memo(function LocalProjectItem({
   }, [
     childSessionsByParent,
     collapsedOpenedBySessionIds,
-    resolveOpenerRowId,
+    parentLookup,
     sessionsForProject,
     revealedRows,
   ]);
@@ -1852,7 +1857,7 @@ export const LocalProjectItem = memo(function LocalProjectItem({
                   onMarkUnread={onMarkSessionUnread}
                   onRename={onRenameSession}
                   onSetParentConversation={onSetSessionParentConversation}
-                  currentParentId={resolveSidebarLogicalParentRowId(session, resolveOpenerRowId)}
+                  currentParentId={resolveSidebarLogicalParentRowId(session, parentLookup)}
                   onTogglePinned={onToggleSessionPinned}
                   onCopyUrl={onCopySessionUrl}
                   onShareWithTeam={onShareSessionWithTeam}
@@ -2532,6 +2537,14 @@ export function LoroAppSidebar({
     () => buildSidebarOpenerRowResolver(allActiveSessions),
     [allActiveSessions]
   );
+  // The parent rule walks Tabs to their owners and passes over archived
+  // ancestors, so it reads the archived records too; the Status view write
+  // planner applies the same rule to the metadata it reads.
+  const archivedSessionRecords = useAtomValue(archivedSessionListAtom);
+  const parentLookup = useMemo(
+    () => buildSidebarParentLookup(allActiveSessions, archivedSessionRecords),
+    [allActiveSessions, archivedSessionRecords]
+  );
   const resolveMachineName = useCallback(
     (machineId: MachineId) => machineMetaMap.get(machineId)?.name?.trim() || null,
     [machineMetaMap]
@@ -2553,6 +2566,7 @@ export function LoroAppSidebar({
           lineChangeScope: sessionSidebarCodeChangesOnly ? 'code' : 'all',
           liveSessionStatuses,
           resolveOpenerRowId,
+          parentLookup,
         },
         allActiveSessions
       ).map((task) => ({
@@ -2570,6 +2584,7 @@ export function LoroAppSidebar({
       liveSessionStatuses,
       machineMetaMap,
       resolveOpenerRowId,
+      parentLookup,
       scope,
       taskOwnerFilter,
       sessionSidebarCodeChangesOnly,
@@ -3245,7 +3260,7 @@ export function LoroAppSidebar({
             prUrl: prInfo.url,
             openedBySessionId: session.openedBySessionId ?? null,
             openerRootSessionId: resolveSidebarOpenerProvenanceRootId(session, resolveOpenerRowId),
-            openedByRowSessionId: resolveSidebarLogicalParentRowId(session, resolveOpenerRowId),
+            openedByRowSessionId: resolveSidebarLogicalParentRowId(session, parentLookup),
             sharing: sidebarRowSharingById.get(session.id),
           });
         }
@@ -3298,6 +3313,7 @@ export function LoroAppSidebar({
     projectGroupTasks,
     repoSessions,
     resolveOpenerRowId,
+    parentLookup,
     resolveSessionAuthor,
     sessionsListLoading,
     sessionById,
@@ -3403,7 +3419,7 @@ export function LoroAppSidebar({
       listed.set(session.id, session);
     }
     const getOpenedBySessionId = (session: SessionMeta) =>
-      resolveSidebarLogicalParentRowId(session, resolveOpenerRowId);
+      resolveSidebarLogicalParentRowId(session, parentLookup);
     const unscopedPinnedIds = getPinnedSessionTreeIds([...listed.values()], {
       getId: (session) => session.id,
       getOpenedBySessionId,
@@ -3435,7 +3451,7 @@ export function LoroAppSidebar({
     sessions,
     visibleLocalProjectMap,
     workspaceHistoryReadable,
-    resolveOpenerRowId,
+    parentLookup,
     pinnedSessionIds,
   ]);
   // The layout clock advances on the refresh tick and at each scheduled tier
@@ -3661,7 +3677,7 @@ export function LoroAppSidebar({
           // A project the sidebar does not render cannot host anything.
           isRenderedLocalProject: (projectKey) =>
             visibleLocalProjectMap.has(projectKey) || pendingLocalProjectRemovals.has(projectKey),
-          resolveOpenerRowId,
+          parentLookup,
           toTaskRows: buildSidebarTaskRows,
           latestMessageAt: (session) => getEffectiveLatestMessageAt(session, childSessionsByParent),
         }
@@ -3674,7 +3690,7 @@ export function LoroAppSidebar({
       naturalWorkspaceLocalProjectSessionsByKey,
       naturalWorkspaceRepoSessions,
       pendingLocalProjectRemovals,
-      resolveOpenerRowId,
+      parentLookup,
       sessions,
       sessionsListLoading,
       visibleLocalProjectMap,
@@ -4256,6 +4272,7 @@ export function LoroAppSidebar({
                               collapsedOpenedBySessionIds={collapsedOpenedBySessionIds}
                               onToggleOpenedBySessions={handleToggleOpenedBySessions}
                               resolveOpenerRowId={resolveOpenerRowId}
+                              parentLookup={parentLookup}
                               resolveMachineName={resolveMachineName}
                               onToggleCollapsed={toggleLocalProjectCollapsed}
                               onShowMore={handleShowMoreLocalProjectRows}
@@ -4817,7 +4834,7 @@ export function LoroAppSidebar({
           // the same group ranking, or arrow keys drift from the visible order.
           sessions: sessionsForProject.map((s) => ({
             id: s.id,
-            openedByRowSessionId: resolveSidebarLogicalParentRowId(s, resolveOpenerRowId),
+            openedByRowSessionId: resolveSidebarLogicalParentRowId(s, parentLookup),
             rootRankMs: getEffectiveLatestMessageAt(s, childSessionsByParent),
           })),
         });
@@ -4838,7 +4855,7 @@ export function LoroAppSidebar({
     localProjectCollapseState,
     localProjectsSectionCollapseState,
     projectGroupPlacement,
-    resolveOpenerRowId,
+    parentLookup,
     revealedRowsByGroup,
     workspaceLocalProjectSessionsByKey,
   ]);
