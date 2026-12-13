@@ -6,24 +6,72 @@ mod cases {
     #[cfg(feature = "connected")]
     #[tokio::test]
     async fn connected_assembly_wires_convex_e2ee_backend_factory_for_cloud_profile() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncWriteExt;
         use tokio::net::TcpListener;
 
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
         let origin = format!("http://{addr}");
+        let seen_paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_paths_srv = Arc::clone(&seen_paths);
 
         let server_task = tokio::spawn(async move {
-            if let Ok((mut stream, _)) = listener.accept().await {
-                let mut buf = [0u8; 4096];
-                drop(stream.read(&mut buf).await);
-                let body = r#"{"status":"success","value":[]}"#;
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                drop(stream.write_all(resp.as_bytes()).await);
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let paths = Arc::clone(&seen_paths_srv);
+                tokio::spawn(async move {
+                    let Some((_method, _req_path, bearer, body)) =
+                        read_test_http_req(&mut stream).await
+                    else {
+                        return;
+                    };
+                    let path = body.get("path").and_then(Value::as_str).unwrap_or("");
+                    let args = body.get("args").cloned().unwrap_or(Value::Null);
+                    let tok = bearer
+                        .or_else(|| {
+                            args["token"]
+                                .as_str()
+                                .or_else(|| args["cliToken"].as_str())
+                                .map(ToOwned::to_owned)
+                        })
+                        .unwrap_or_default();
+                    let (status, resp_body) = if tok != "bearer-connected-1" {
+                        ("401 Unauthorized", "unauthorized".to_string())
+                    } else {
+                        paths.lock().push(path.to_string());
+                        match path {
+                            "deviceAuth:listMyWorkspacesForCliToken" => (
+                                "200 OK",
+                                serde_json::to_string(&json!({
+                                    "status": "success",
+                                    "value": {
+                                        "valid": true,
+                                        "userId": "user-connected-1",
+                                        "workspaces": [],
+                                    }
+                                }))
+                                .expect("resp json"),
+                            ),
+                            "e2eeAccountPairing:pending" => (
+                                "200 OK",
+                                serde_json::to_string(&json!({
+                                    "status": "success",
+                                    "value": []
+                                }))
+                                .expect("resp json"),
+                            ),
+                            other => (
+                                "500 Internal Server Error",
+                                format!("unexpected path: {other}"),
+                            ),
+                        }
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    drop(stream.write_all(resp.as_bytes()).await);
+                });
             }
         });
 
@@ -75,6 +123,14 @@ mod cases {
             }
             ClientReply::Accepted => panic!("expected json reply"),
         }
+        let recorded = seen_paths.lock().clone();
+        assert!(
+            recorded
+                .iter()
+                .any(|p| p == "deviceAuth:listMyWorkspacesForCliToken")
+                && recorded.iter().any(|p| p == "e2eeAccountPairing:pending"),
+            "expected auth verify + pending pairing queries, got {recorded:?}"
+        );
 
         server_task.abort();
     }
@@ -136,7 +192,7 @@ mod cases {
     #[cfg(feature = "connected")]
     async fn read_test_http_req(
         stream: &mut tokio::net::TcpStream,
-    ) -> Option<(String, Option<String>, Value)> {
+    ) -> Option<(String, String, Option<String>, Value)> {
         use tokio::io::AsyncReadExt;
 
         let mut raw = Vec::new();
@@ -152,12 +208,9 @@ mod cases {
             }
         };
         let header_text = std::str::from_utf8(&raw[..header_end]).ok()?;
-        let req_path = header_text
-            .lines()
-            .next()
-            .and_then(|line| line.split_whitespace().nth(1))
-            .unwrap_or("")
-            .to_string();
+        let mut first_parts = header_text.lines().next().unwrap_or("").split_whitespace();
+        let method = first_parts.next().unwrap_or("").to_string();
+        let req_path = first_parts.next().unwrap_or("").to_string();
         let header_val = |name: &str| {
             header_text.lines().find_map(|line| {
                 let (k, v) = line.split_once(':')?;
@@ -177,8 +230,12 @@ mod cases {
             }
             raw.extend_from_slice(&tmp[..n]);
         }
-        let body = serde_json::from_slice(&raw[header_end..header_end + content_len]).ok()?;
-        Some((req_path, bearer, body))
+        let body = if content_len == 0 || req_path.starts_with("/streams/") {
+            Value::Null
+        } else {
+            serde_json::from_slice(&raw[header_end..header_end + content_len]).ok()?
+        };
+        Some((method, req_path, bearer, body))
     }
 
     #[derive(Default)]
@@ -262,10 +319,25 @@ mod cases {
                 let srv_state = Arc::clone(&hub_state);
                 let srv_origin = srv_origin.clone();
                 tokio::spawn(async move {
-                    let Some((req_path, bearer, body)) = read_test_http_req(&mut stream).await
+                    let Some((method, req_path, bearer, body)) =
+                        read_test_http_req(&mut stream).await
                     else {
                         return;
                     };
+                    if req_path.starts_with("/streams/") {
+                        let tok = bearer.unwrap_or_default();
+                        srv_state.lock().await.http_calls.push((req_path, tok));
+                        let resp = match method.as_str() {
+                            "PUT" | "POST" => {
+                                "HTTP/1.1 200 OK\r\nStream-Next-Offset: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            }
+                            _ => {
+                                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            }
+                        };
+                        drop(stream.write_all(resp.as_bytes()).await);
+                        return;
+                    }
                     if req_path == "/api/loro-streams/token" {
                         let tok = bearer.unwrap_or_default();
                         let ws = body
@@ -943,13 +1015,11 @@ mod cases {
                 .await
                 .expect("open encrypted doc A"),
         );
-        drop(
-            rt_a1
-                .doc_bridge()
-                .apply_local_update(doc_a, vec![7])
-                .await
-                .expect("local encrypted write A"),
-        );
+        rt_a1
+            .doc_bridge()
+            .apply_local_update(doc_a, vec![7])
+            .await
+            .expect("local encrypted write A");
         assert!(
             hub_state
                 .lock()
@@ -965,13 +1035,11 @@ mod cases {
         test_ws_sync(&rt_a1, &ws_a)
             .await
             .expect("same-account refresh sync continues");
-        drop(
-            rt_a1
-                .doc_bridge()
-                .apply_local_update(doc_a, vec![8])
-                .await
-                .expect("same-account refresh write continues"),
-        );
+        rt_a1
+            .doc_bridge()
+            .apply_local_update(doc_a, vec![8])
+            .await
+            .expect("same-account refresh write continues");
         assert!(
             hub_state
                 .lock()
@@ -1023,13 +1091,11 @@ mod cases {
                 .await
                 .expect("plaintext read unaffected when fenced"),
         );
-        drop(
-            rt_a1
-                .doc_bridge()
-                .apply_local_update(doc_plain, vec![2])
-                .await
-                .expect("plaintext write unaffected when fenced"),
-        );
+        rt_a1
+            .doc_bridge()
+            .apply_local_update(doc_plain, vec![2])
+            .await
+            .expect("plaintext write unaffected when fenced");
         rt_a1.stop().await.expect("stop a1");
         drop(rt_a1);
 
@@ -1805,12 +1871,10 @@ mod cases {
                 .expect("sync A"),
         );
         drop(rt.doc_bridge().open_doc(doc_a).await.expect("open E2EE A"));
-        drop(
-            rt.doc_bridge()
-                .apply_local_update(doc_a, vec![1])
-                .await
-                .expect("write E2EE A"),
-        );
+        rt.doc_bridge()
+            .apply_local_update(doc_a, vec![1])
+            .await
+            .expect("write E2EE A");
 
         // 2. Same-account profile/switch(readOnlyOffline=true) preserves offline unlock, doc read/write, and plaintext access with 0 HTTP calls.
         hub_state.lock().await.http_calls.clear();
@@ -1836,12 +1900,10 @@ mod cases {
                 .await
                 .expect("same-account offline open"),
         );
-        drop(
-            rt.doc_bridge()
-                .apply_local_update(doc_a, vec![2])
-                .await
-                .expect("same-account offline write"),
-        );
+        rt.doc_bridge()
+            .apply_local_update(doc_a, vec![2])
+            .await
+            .expect("same-account offline write");
         drop(
             rt.doc_bridge()
                 .open_doc(doc_plain)
@@ -1926,16 +1988,14 @@ mod cases {
                 .expect("online re-unlock A"),
         );
         *host_tok.lock() = Some("tok-beta-1".into());
-        drop(
-            Box::pin(rt.start(ClientStartConfig {
-                server_profile: profile,
-                base_data_dir: dir.path().to_path_buf(),
-                initial_workspace_id: None,
-                read_only_offline: true,
-            }))
-            .await
-            .expect("direct offline start without stop"),
-        );
+        Box::pin(rt.start(ClientStartConfig {
+            server_profile: profile,
+            base_data_dir: dir.path().to_path_buf(),
+            initial_workspace_id: None,
+            read_only_offline: true,
+        }))
+        .await
+        .expect("direct offline start without stop");
         for err in [
             test_e2ee_json(&rt, &ws_a, "unlock", json!({}))
                 .await
@@ -2202,12 +2262,10 @@ mod cases {
                 .await
                 .expect("open doc after same-account refresh"),
         );
-        drop(
-            rt.doc_bridge()
-                .apply_local_update("ws::ws-alpha::today-unlock-only", vec![7])
-                .await
-                .expect("write doc after same-account refresh"),
-        );
+        rt.doc_bridge()
+            .apply_local_update("ws::ws-alpha::today-unlock-only", vec![7])
+            .await
+            .expect("write doc after same-account refresh");
 
         // Switching to a different account B after unlock-only must still fence immediately.
         *host_tok.lock() = Some("tok-beta-1".into());
@@ -2391,7 +2449,8 @@ mod cases {
         assert_eq!(off_st["authenticated"], false);
         assert!(off_st["userId"].is_null());
 
-        // Plaintext LodyAuthTokenProvider + ConvexControlBackend + ConvexAsyncClient mints using live host token.
+        // Unverified standalone LodyAuthTokenProvider must still block unpinned plaintext streams auth;
+        // once connected runtime attaches & pins ws-plain as Plaintext with a Streams URL, sync mints via live host token.
         *host_tok.lock() = Some("tok-beta-1".into());
         let plain_bearer = lody_backend::shared_bearer_token(Some("tok-alpha-1".to_string()));
         let plain_backend = Arc::new(
@@ -2409,29 +2468,70 @@ mod cases {
                 token: Arc::clone(&host_tok),
                 kek: SharedKekPort::default(),
             }),
-            clock as Arc<dyn ClockPort>,
+            Arc::clone(&clock) as Arc<dyn ClockPort>,
         );
-        hub_state.lock().await.http_calls.clear();
-        let plain_grant = loro_repo_client::AuthTokenProvider::fetch_token(
+        let unverified_err = loro_repo_client::AuthTokenProvider::fetch_token(
             &plain_provider,
             &ws_plain.0,
             "origin",
             None,
         )
         .await
-        .expect("plaintext fetch_token uses live host token");
-        assert_eq!(
-            plain_grant.token.as_str(),
-            "plain-stream-tok-beta-1-ws-plain"
+        .expect_err("unverified LodyAuthTokenProvider must block streams auth");
+        assert!(
+            unverified_err
+                .to_string()
+                .contains("security mode is unverified"),
+            "unexpected unverified error: {unverified_err}"
+        );
+
+        let mut plain_profile = profile.clone();
+        plain_profile.discovery.streams_sync_url = Some(format!("{origin}/streams"));
+        let dir_plain = tempfile::tempdir().expect("dir_plain");
+        let (rt_plain, _) = start_connected_test_runtime(
+            dir_plain.path(),
+            "m-plain",
+            &plain_profile,
+            &clock,
+            Arc::clone(&host_tok),
+            SharedKekPort::default(),
+            Some("tok-alpha-1"),
+        )
+        .await;
+        hub_state.lock().await.http_calls.clear();
+        test_ws_attach_plain(&rt_plain, &ws_plain)
+            .await
+            .expect("attach verified plaintext workspace");
+        drop(
+            rt_plain
+                .doc_bridge()
+                .open_doc("ws::ws-plain::today-plain-live")
+                .await
+                .expect("open verified plaintext doc"),
+        );
+        test_ws_sync(&rt_plain, &ws_plain)
+            .await
+            .expect("plaintext sync uses live host token");
+        let plain_calls = hub_state.lock().await.http_calls.clone();
+        assert!(
+            plain_calls
+                .iter()
+                .any(|(p, t)| p == "/api/loro-streams/token" && t == "tok-beta-1"),
+            "expected /api/loro-streams/token with live tok-beta-1, got {plain_calls:?}"
         );
         assert!(
-            hub_state
-                .lock()
-                .await
-                .http_calls
+            !plain_calls
                 .iter()
-                .any(|(p, t)| p == "/api/loro-streams/token" && t == "tok-beta-1")
+                .any(|(p, t)| p == "/api/loro-streams/token" && t == "tok-alpha-1"),
+            "stale tok-alpha-1 must not be used for connected plaintext token mint: {plain_calls:?}"
         );
+        assert!(
+            plain_calls
+                .iter()
+                .any(|(p, t)| p.starts_with("/streams/") && t == "plain-stream-tok-beta-1-ws-plain"),
+            "expected /streams/ request carrying minted plaintext stream token: {plain_calls:?}"
+        );
+        rt_plain.stop().await.expect("stop plain");
 
         rt_con.stop().await.expect("stop con");
         srv_task.abort();
