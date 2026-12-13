@@ -1813,3 +1813,398 @@ async fn convex_control_backend_lists_e2ee_workspaces_and_describes_admission() 
 
     server.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_machine_pairing_port_and_cloud_contract() {
+    use lody_backend::ConvexE2eeBackend;
+    use lody_core::{
+        BackendCapabilities, E2eeMachineBootstrapReply, RemoteMachineCommandV2,
+        RemoteMachinePairingPort, RemoteMachinePairingState, ServerId, ServerProfile,
+        WellKnownDiscoveryDoc,
+    };
+    use lody_ports::{CapabilitySet, ErrorCode, MachineId, WorkspaceId};
+
+    #[derive(Default)]
+    struct RemotePairingMockState {
+        calls: Vec<(String, HeaderMap, Value)>,
+        reject_include_bootstrap: bool,
+        multi_workspace_bootstrap: bool,
+        revoked: bool,
+        key_revoked_refusal_once: bool,
+        gateway_502_once: bool,
+    }
+
+    async fn mock_remote_pairing_rpc(
+        State(st): State<Arc<parking_lot::Mutex<RemotePairingMockState>>>,
+        headers: HeaderMap,
+        Json(body): Json<Value>,
+    ) -> (StatusCode, Json<Value>) {
+        let path = body
+            .get("path")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let args = body.get("args").cloned().unwrap_or(Value::Null);
+        let mut guard = st.lock();
+        guard
+            .calls
+            .push((path.clone(), headers.clone(), args.clone()));
+
+        if guard.gateway_502_once {
+            guard.gateway_502_once = false;
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "error": "bad gateway" })),
+            );
+        }
+        if guard.key_revoked_refusal_once {
+            guard.key_revoked_refusal_once = false;
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": "e2ee_pairing_key_revoked" })),
+            );
+        }
+
+        let psid = args
+            .get("pairingSessionId")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let cred_ok =
+            args.get("credential").and_then(Value::as_str) == Some("de".repeat(32).as_str());
+        if !cred_ok {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({
+                    "status": "error",
+                    "errorData": { "code": "e2ee_device_revoked" },
+                    "errorMessage": "e2ee_device_revoked"
+                })),
+            );
+        }
+
+        match path.as_str() {
+            "e2eeMachinePairing:inspect" | "e2eeMachinePairing:authorizeExisting" => (
+                StatusCode::OK,
+                Json(json!({
+                    "status": "success",
+                    "value": {
+                        "pairingSessionId": psid,
+                        "status": "admitted",
+                        "expiresAt": 1_900_000_000_000u64,
+                        "material": null,
+                        "location": { "country": "SG", "city": null }
+                    }
+                })),
+            ),
+            "e2eeMachinePairing:cancel" => (
+                StatusCode::OK,
+                Json(json!({
+                    "status": "success",
+                    "value": {
+                        "pairingSessionId": psid,
+                        "status": "cancelled",
+                        "expiresAt": 1_900_000_000_000u64,
+                        "material": null,
+                        "noAdmissionReserved": true,
+                        "location": null
+                    }
+                })),
+            ),
+            "e2eeMachinePairing:complete" => {
+                if guard.reject_include_bootstrap && args.get("includeBootstrap").is_some() {
+                    return (
+                        StatusCode::OK,
+                        Json(json!({
+                            "status": "error",
+                            "errorMessage": "ArgumentValidationError: Object contains extra field `includeBootstrap` that is not in the validator."
+                        })),
+                    );
+                }
+                let mut val = json!({
+                    "pairingSessionId": psid,
+                    "status": "ready",
+                    "expiresAt": 1_900_000_000_000u64,
+                    "material": null,
+                    "location": null
+                });
+                if args.get("includeBootstrap").and_then(Value::as_bool) == Some(true) {
+                    val["bootstrap"] = json!({
+                        "status": "authorized",
+                        "userId": "acct_01TSVECT",
+                        "workspaces": [{
+                            "id": "ws_01TSVECT",
+                            "name": "TS Vector WS",
+                            "slug": null,
+                            "role": "member",
+                            "contentMode": "e2ee",
+                            "genesisHash": "aa".repeat(32)
+                        }]
+                    });
+                }
+                (
+                    StatusCode::OK,
+                    Json(json!({ "status": "success", "value": val })),
+                )
+            }
+            "e2eeMachinePairing:bootstrap" => {
+                if guard.revoked {
+                    return (
+                        StatusCode::OK,
+                        Json(json!({
+                            "status": "success",
+                            "value": {
+                                "status": "unauthorized",
+                                "reason": "revoked"
+                            }
+                        })),
+                    );
+                }
+                let mut workspaces = vec![json!({
+                    "id": "ws_01TSVECT",
+                    "name": "TS Vector WS",
+                    "slug": null,
+                    "role": "member",
+                    "contentMode": "e2ee",
+                    "genesisHash": "aa".repeat(32)
+                })];
+                if guard.multi_workspace_bootstrap {
+                    workspaces.push(json!({
+                        "id": "ws_extra",
+                        "name": "Extra WS",
+                        "slug": null,
+                        "role": "member",
+                        "contentMode": "e2ee",
+                        "genesisHash": "bb".repeat(32)
+                    }));
+                }
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "status": "success",
+                        "value": {
+                            "status": "authorized",
+                            "userId": "acct_01TSVECT",
+                            "workspaces": workspaces
+                        }
+                    })),
+                )
+            }
+            _ => (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "status": "error", "errorMessage": "unknown endpoint" })),
+            ),
+        }
+    }
+
+    let ts_raw = include_str!("../../lody-core/tests/fixtures/remote-pairing-v2-ts-vector.json");
+    let ts_vec: Value = serde_json::from_str(ts_raw).expect("parse ts vector");
+    let cmd = RemoteMachineCommandV2::decode_payload(
+        ts_vec["encodedCommandWithSecret"]
+            .as_str()
+            .expect("encodedCommandWithSecret"),
+    )
+    .expect("decode command");
+    let material = serde_json::from_value(ts_vec["material"].clone()).expect("material");
+
+    let state = Arc::new(parking_lot::Mutex::new(RemotePairingMockState::default()));
+    let app = Router::new()
+        .route("/api/query", post(mock_remote_pairing_rpc))
+        .route("/api/mutation", post(mock_remote_pairing_rpc))
+        .with_state(Arc::clone(&state));
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let origin = format!("http://{}", listener.local_addr().expect("addr"));
+    let server = tokio::spawn(async move {
+        drop(axum::serve(listener, app).await);
+    });
+
+    let profile = ServerProfile {
+        server_id: ServerId("test-remote-pairing".to_string()),
+        server_origin: origin.clone(),
+        discovery: WellKnownDiscoveryDoc {
+            schema_version: 1,
+            instance_id: "test-remote-pairing".to_string(),
+            control_api_url: origin.clone(),
+            auth_issuer_url: origin.clone(),
+            site_origin: Some(origin.clone()),
+            auth_methods: Vec::new(),
+            streams_sync_url: None,
+            blob_service_url: None,
+            artifact_mirror_url: None,
+            preview_tunnel_url: None,
+            iroh_relays: None,
+            capabilities: BackendCapabilities {
+                features: CapabilitySet::new([lody_ports::PlatformCapability::CloudSync]),
+                rpc_secret_v2: true,
+            },
+        },
+        network: BackendNetworkPolicy::default(),
+    };
+
+    let clock = Arc::new(VirtualClock::new(cmd.offer.expires_at - 10_000));
+    let cred = "de".repeat(32);
+    let backend = Arc::new(
+        ConvexE2eeBackend::from_profile(
+            profile,
+            "ws_01TSVECT",
+            Some("approver-bearer-secret".to_string()),
+            Some(cred.clone()),
+            Arc::clone(&clock) as Arc<dyn ClockPort>,
+        )
+        .expect("backend"),
+    );
+    let port: Arc<dyn RemoteMachinePairingPort> = backend.clone();
+    let ws = WorkspaceId("ws_01TSVECT".to_string());
+    let wrong_ws = WorkspaceId("ws_wrong".to_string());
+
+    // 1. Origin mismatch & workspace mismatch fail BEFORE making any HTTP calls.
+    let origin_err = port
+        .begin(&ws, &cmd.offer)
+        .await
+        .expect_err("untrusted https vs http profile must fail before network");
+    assert_eq!(origin_err.code, ErrorCode::Forbidden);
+    let claim_origin_err = port
+        .claim(&ws, &cmd, &material)
+        .await
+        .expect_err("untrusted claim origin must fail before network");
+    assert_eq!(claim_origin_err.code, ErrorCode::Forbidden);
+    let ws_err = port
+        .inspect(&wrong_ws, cmd.offer.pairing_session_id)
+        .await
+        .expect_err("wrong workspace must fail closed");
+    assert_eq!(ws_err.code, ErrorCode::Conflict);
+    assert_eq!(
+        state.lock().calls.len(),
+        0,
+        "origin/workspace guards must prevent network dispatch"
+    );
+
+    // 2. Approver inspect, authorizeExisting, cancel, and key-revoked refusal (without retry).
+    let inspected = port
+        .inspect(&ws, cmd.offer.pairing_session_id)
+        .await
+        .expect("inspect");
+    assert_eq!(inspected.status, RemoteMachinePairingState::Admitted);
+    let authorized = port
+        .authorize_existing(&ws, cmd.offer.pairing_session_id)
+        .await
+        .expect("authorizeExisting");
+    assert_eq!(authorized.status, RemoteMachinePairingState::Admitted);
+    let cancelled = port
+        .cancel(&ws, cmd.offer.pairing_session_id)
+        .await
+        .expect("cancel");
+    assert_eq!(cancelled.status, RemoteMachinePairingState::Cancelled);
+
+    state.lock().key_revoked_refusal_once = true;
+    let calls_before_refusal = state.lock().calls.len();
+    let revoked_err = port
+        .inspect(&ws, cmd.offer.pairing_session_id)
+        .await
+        .expect_err("e2ee_pairing_key_revoked in 503 body must not retry");
+    assert_eq!(revoked_err.code, ErrorCode::Unauthorized);
+    assert_eq!(state.lock().calls.len(), calls_before_refusal + 1);
+    assert!(!revoked_err.to_string().contains(&cred));
+    assert!(!revoked_err.to_string().contains("approver-bearer-secret"));
+
+    // 3. Machine complete (works without account bearer token!) + 502 gateway recovery + legacy fallback.
+    backend.set_auth_token(None);
+    state.lock().gateway_502_once = true;
+    let inline_reply = port
+        .complete(&ws, cmd.offer.pairing_session_id)
+        .await
+        .expect("complete after 502 retry");
+    assert_eq!(inline_reply.status.status, RemoteMachinePairingState::Ready);
+    assert!(matches!(
+        inline_reply.bootstrap,
+        Some(E2eeMachineBootstrapReply::Authorized { .. })
+    ));
+    inline_reply
+        .verify_complete_authorized(
+            "acct_01TSVECT",
+            "ws_01TSVECT",
+            cmd.offer.genesis_hash,
+            cmd.offer.pairing_session_id,
+        )
+        .expect("ready inline complete verifies single-workspace scope");
+    assert_eq!(
+        inline_reply
+            .verify_complete_authorized(
+                "acct_other",
+                "ws_01TSVECT",
+                cmd.offer.genesis_hash,
+                cmd.offer.pairing_session_id,
+            )
+            .expect_err("account mismatch must fail complete scope check")
+            .kind,
+        lody_ports::PortErrorKind::Unauthorized
+    );
+
+    state.lock().reject_include_bootstrap = true;
+    let legacy_reply = port
+        .complete(&ws, cmd.offer.pairing_session_id)
+        .await
+        .expect("complete legacy fallback");
+    assert!(legacy_reply.bootstrap.is_none());
+
+    // 4. Bootstrap authorized, multi-workspace conflict, and unauthorized replies.
+    let machine_id = MachineId("machine/ts-é".to_string());
+    let boot_ok = port
+        .bootstrap(&ws, &machine_id)
+        .await
+        .expect("bootstrap authorized");
+    boot_ok
+        .verify_workspace_scope(
+            Some("acct_01TSVECT"),
+            "ws_01TSVECT",
+            Some(cmd.offer.genesis_hash),
+        )
+        .expect("authorized bootstrap workspace scope");
+    let verified_ws = port
+        .bootstrap_verified(&ws, "acct_01TSVECT", cmd.offer.genesis_hash, &machine_id)
+        .await
+        .expect("bootstrap_verified succeeds");
+    assert_eq!(verified_ws.id, "ws_01TSVECT");
+    assert_eq!(
+        port.bootstrap_verified(&ws, "acct_other", cmd.offer.genesis_hash, &machine_id)
+            .await
+            .expect_err("wrong userId must fail bootstrap_verified")
+            .kind,
+        lody_ports::PortErrorKind::Unauthorized
+    );
+
+    state.lock().multi_workspace_bootstrap = true;
+    let multi_err = port
+        .bootstrap(&ws, &machine_id)
+        .await
+        .expect_err("multi-workspace bootstrap must fail closed");
+    assert_eq!(multi_err.code, ErrorCode::Conflict);
+    state.lock().multi_workspace_bootstrap = false;
+
+    state.lock().revoked = true;
+    let boot_revoked = port
+        .bootstrap(&ws, &machine_id)
+        .await
+        .expect("bootstrap unauthorized reply");
+    assert!(matches!(
+        boot_revoked,
+        E2eeMachineBootstrapReply::Unauthorized { .. }
+    ));
+    assert_eq!(
+        port.bootstrap_verified(&ws, "acct_01TSVECT", cmd.offer.genesis_hash, &machine_id)
+            .await
+            .expect_err("unauthorized bootstrap must fail bootstrap_verified")
+            .kind,
+        lody_ports::PortErrorKind::Unauthorized
+    );
+    let scope_err = boot_revoked
+        .verify_workspace_scope(Some("acct_01TSVECT"), "ws_01TSVECT", None)
+        .expect_err("unauthorized bootstrap must fail scope check");
+    assert!(
+        scope_err
+            .to_string()
+            .contains("e2ee_machine_service_revoked_pair_again")
+    );
+
+    server.abort();
+}

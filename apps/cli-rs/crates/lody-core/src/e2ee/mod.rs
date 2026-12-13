@@ -3,10 +3,12 @@
 //! - [`machine_sharing`][] — `MachineSharingV4` state machine (generation isolation, monotonic pin, RAM `<15m` clock fence, inline head validation)
 //! - [`rpc_secret`][] — `rpc-secret` v2 X-Wing HPKE Sealed Box + `E2EE_RPC_POLICIES` & 10-method `E2eeLocalOnlyMethod` remote denial table
 //! - [`encrypted_attachment`][] — 4 MiB AES-GCM chunked attachment streaming codec
+//! - [`remote_pairing`][] — Remote machine pairing v2 offers, command payloads, claim MAC, confirmation summaries, and bootstrap records
 
 pub mod encrypted_attachment;
 pub mod execution_intent;
 pub mod machine_sharing;
+pub mod remote_pairing;
 pub mod rpc_secret;
 
 use base64::Engine as _;
@@ -42,6 +44,23 @@ pub use machine_sharing::{
     OriginalFetchPlan, PendingRequestState, ReadFence, VerifiedCachedPolicy,
     extract_head_without_inline, machine_sharing_resource, open_machine_sharing_frame_v1,
     seal_machine_sharing_frame_v1_with_nonce, select_original_source, update_machine_sharing_state,
+};
+pub use remote_pairing::{
+    CHECKPOINT_INTERVAL, CoreMachineBootstrapV2, CoreRemoteMachineOfferV2,
+    DEVICE_CREDENTIAL_BINDING_DOMAIN, DeviceCredentialBinding, E2eeMachineBootstrapReply,
+    E2eeMachineBootstrapWorkspace, E2eeMachinePairingClaimRequest, E2eeMachinePairingCompleteReply,
+    LocalActivateRequestV2, LocalE2eePrepareResponseV2, LocalPrepareRequestV2,
+    MACHINE_BOOTSTRAP_V2_DOMAIN, MACHINE_OFFER_V2_DOMAIN, MACHINE_SUMMARY_V2_DOMAIN,
+    MachineBootstrapV2Envelope, MachineKeyProtection, MachineProtection, MachineSummaryInputV2,
+    MachineSummaryV2, PairingError, REMOTE_MACHINE_CLAIM_MAC_V1_DOMAIN,
+    REMOTE_MACHINE_MAX_EVIDENCE_BYTES, REMOTE_MACHINE_OFFER_V2_VERSION, RemoteMachineCommandV2,
+    RemoteMachineLocation, RemoteMachineOfferContext, RemoteMachineOfferV2,
+    RemoteMachinePairingState, RemoteMachineStatusV2, UnsignedMachineBootstrapV2,
+    UnsignedRemoteMachineOfferV2, compute_machine_summary_v2, decode_and_verify_device_evidence,
+    normalize_https_origin, remote_machine_claim_mac_v1, remote_machine_summary_v2,
+    validate_canonical_https_endpoint, verify_activate_matches_prepared,
+    verify_device_credential_binding, verify_machine_bootstrap_v2,
+    verify_remote_machine_claim_mac_v1, verify_remote_machine_offer_v2,
 };
 pub use rpc_secret::{
     E2EE_LOCAL_ONLY_METHODS, E2EE_RPC_POLICIES, E2eeFeatureTarget, E2eeLocalOnlyMethod,

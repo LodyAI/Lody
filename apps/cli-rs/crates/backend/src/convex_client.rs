@@ -222,6 +222,14 @@ pub fn build_async_http_client(
     network: &BackendNetworkPolicy,
     request_timeout: Option<Duration>,
 ) -> PortResult<reqwest::Client> {
+    build_async_http_client_with_redirect(network, request_timeout, true)
+}
+
+pub(crate) fn build_async_http_client_with_redirect(
+    network: &BackendNetworkPolicy,
+    request_timeout: Option<Duration>,
+    follow_redirects: bool,
+) -> PortResult<reqwest::Client> {
     let connect_timeout = Duration::from_millis(
         network
             .connect_timeout_ms
@@ -231,6 +239,9 @@ pub fn build_async_http_client(
     let mut builder = reqwest::Client::builder()
         .connect_timeout(connect_timeout)
         .user_agent("lody-cli-rs");
+    if !follow_redirects {
+        builder = builder.redirect(reqwest::redirect::Policy::none());
+    }
     if let Some(t) = request_timeout {
         builder = builder.timeout(t);
     }

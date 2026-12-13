@@ -2588,6 +2588,7 @@ dependencies = [
  "chacha20poly1305 0.10.1",
  "getrandom 0.3.4",
  "hex",
+ "hmac",
  "lody-ports",
  "lody-telemetry",
  "loro-e2ee-core",
