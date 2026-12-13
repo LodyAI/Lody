@@ -26,11 +26,12 @@ use crate::loro_local_project_delete::{
     LocalProjectDeleteCoordinator, process_delete_local_project_commands,
 };
 use crate::loro_session_lifecycle::{
-    ArchiveTombstoneMap, SessionSlotMap, WorkspaceMetaLifecycleState, clear_archive_tombstone,
-    dp_discard_legacy_flock_commands, dp_list_machine_sessions_checked, dp_read_session_meta_entry,
-    evict_archived_idle_slot, evict_slot_if_same, evict_unstarted_idle_slot,
-    execute_background_or_config_loro_action, execute_running_loro_action,
-    promote_first_queued_loro, wait_for_slot_drain_finish, workspace_slot_session_ids,
+    ArchiveTombstoneMap, SessionSlotMap, SupervisorWakeCallback, WorkspaceMetaLifecycleState,
+    clear_archive_tombstone, collect_active_session_ids, dp_discard_legacy_flock_commands,
+    dp_list_machine_sessions_checked, dp_read_session_meta_entry, evict_archived_idle_slot,
+    evict_slot_if_same, evict_unstarted_idle_slot, execute_background_or_config_loro_action,
+    execute_running_loro_action, notify_supervisor_wake, promote_first_queued_loro,
+    wait_for_slot_drain_finish, workspace_slot_session_ids,
 };
 use crate::loro_workdir::prepare_loro_turn_start;
 use crate::mcp_mounts::{external_mcp_digest, resolve_external_mcp};
@@ -86,6 +87,7 @@ pub(crate) struct LoroSessionRunner {
     push_sink: Arc<RwLock<Option<Arc<dyn DataPlanePushSink>>>>,
     roost_mutated: Arc<RwLock<Option<RoostMutatedCallback>>>,
     settlement_hook: Arc<RwLock<Option<TurnSettlementHook>>>,
+    supervisor_wake: Arc<RwLock<Option<SupervisorWakeCallback>>>,
     mcp_endpoint: Arc<RwLock<Option<McpHttpEndpointConfig>>>,
     mcp_stdio_mount_builder: Option<Arc<McpStdioMountBuilder>>,
     data_dir: Option<PathBuf>,
@@ -124,6 +126,7 @@ impl LoroSessionRunner {
             push_sink: Arc::new(RwLock::new(None)),
             roost_mutated: Arc::new(RwLock::new(None)),
             settlement_hook: Arc::new(RwLock::new(None)),
+            supervisor_wake: Arc::new(RwLock::new(None)),
             mcp_endpoint,
             mcp_stdio_mount_builder,
             data_dir: None,
@@ -2644,6 +2647,7 @@ impl LoroSessionRunner {
             settled_error_text,
             slot,
         );
+        notify_supervisor_wake(&self.supervisor_wake, workspace_id);
     }
 
     async fn flush_text_thought(

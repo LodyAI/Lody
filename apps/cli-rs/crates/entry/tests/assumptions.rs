@@ -2302,6 +2302,10 @@ fn live_daemon_machine_rpc_status_steer_and_local_project_control_parity_and_gua
     assert_eq!(tool_idle_code, 403, "{tool_idle_body}");
 }
 
+#[cfg(unix)]
+#[path = "assumptions/cold_start_supervisors.rs"]
+mod cold_start_supervisors;
+
 #[path = "assumptions/session_call_tool.rs"]
 mod session_call_tool;
 

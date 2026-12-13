@@ -2,6 +2,7 @@ use super::{
     ArchiveTombstoneMap, DaemonDependencies, LocalProjectDeleteCoordinator, LoroSessionRunner,
     RoostMutatedCallback,
 };
+use crate::loro_session_lifecycle::{SupervisorWakeCallback, collect_active_session_ids};
 use lody_ports::{DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort, WorkspaceId};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -75,6 +76,10 @@ impl LoroSessionRunner {
         *self.roost_mutated.write() = Some(cb);
     }
 
+    pub(crate) fn set_supervisor_wake_callback(&self, cb: SupervisorWakeCallback) {
+        *self.supervisor_wake.write() = Some(cb);
+    }
+
     #[cfg(test)]
     pub(crate) fn has_session(&self, workspace_id: &WorkspaceId, session_id: &str) -> bool {
         let key = (workspace_id.0.clone(), session_id.to_string());
@@ -88,15 +93,6 @@ impl LoroSessionRunner {
     }
 
     pub(crate) fn active_session_ids(&self) -> Vec<String> {
-        let now_ms = self.deps.clock.now_epoch_ms().as_u64();
-        let map = self.slots.lock();
-        let mut active = Vec::new();
-        for ((_, sid), slot) in &*map {
-            let guard = slot.lock();
-            if guard.state.is_busy() || guard.state.has_live_out_of_turn_work(now_ms) {
-                active.push(sid.clone());
-            }
-        }
-        active
+        collect_active_session_ids(&self.slots, self.deps.clock.now_epoch_ms().as_u64())
     }
 }

@@ -20,6 +20,7 @@ mod preview_ipc;
 mod project_ipc;
 pub mod runner;
 mod session_call_tool;
+mod startup_workspaces;
 pub mod terminal;
 
 use clap::{Parser, Subcommand};

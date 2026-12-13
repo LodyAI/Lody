@@ -2374,11 +2374,29 @@ async fn serve_local_daemon_inner(
                 rh.notify_room_updated(&ws.0, room.clone());
             }
         }));
+        let supervisor_started = crate::startup_workspaces::bootstrap_cold_start_supervisors(
+            &service,
+            &catalog_path,
+            &machine_id,
+            &default_user_id,
+        )
+        .await;
         for ws in initial_workspaces {
-            service.notify_data_plane_room_changed(&WorkspaceId(ws), &DataPlaneRoom::Meta);
+            if !supervisor_started.contains(&ws) {
+                service.notify_data_plane_room_changed(&WorkspaceId(ws), &DataPlaneRoom::Meta);
+            }
         }
         (Some(path), Some(broadcaster))
     } else {
+        drop(
+            crate::startup_workspaces::bootstrap_cold_start_supervisors(
+                &service,
+                &catalog_path,
+                &machine_id,
+                &default_user_id,
+            )
+            .await,
+        );
         (None, None)
     };
 

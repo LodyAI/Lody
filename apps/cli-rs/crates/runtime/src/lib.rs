@@ -40,6 +40,7 @@ mod runtime_workdir;
 pub mod schedule_runner;
 mod session_history_sink;
 pub mod sorbet_bridge;
+mod startup_supervisors;
 pub mod system_effects;
 pub mod task_scope;
 pub mod workspace;
@@ -2776,6 +2777,18 @@ impl ApplicationService for DaemonRuntime {
         if let Some(runner) = &self.loro_runner {
             runner.notify_room_changed(workspace_id, room);
         }
+    }
+
+    fn bootstrap_trusted_local_workspace_supervisor(
+        &self,
+        workspace_id: &WorkspaceId,
+        owner_user_id: &UserId,
+    ) -> PortResult<bool> {
+        startup_supervisors::bootstrap_trusted_local_workspace_supervisor(
+            self,
+            workspace_id,
+            owner_user_id,
+        )
     }
 
     fn machine_monitor_sampler(&self) -> Option<Arc<dyn MachineMonitorSampler>> {

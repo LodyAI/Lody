@@ -27,6 +27,16 @@ impl DaemonRuntime {
                 dp_for_hook,
             ),
         );
+        let workspaces_for_wake = Arc::clone(&self.workspaces);
+        runner.set_supervisor_wake_callback(Arc::new(move |ws| {
+            if let Some(wake) = workspaces_for_wake
+                .read()
+                .get(ws)
+                .and_then(|m| m.supervisor_wake().cloned())
+            {
+                wake.notify_one();
+            }
+        }));
         let roost_cb = Arc::clone(&self.roost_history);
         runner.set_roost_mutated_callback(Arc::new(move |ws, sid| {
             roost_cb.notify_external_change(ws, &SessionId(sid.to_string()));
