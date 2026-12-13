@@ -2483,6 +2483,7 @@ mod connected_interop {
             ts_verified_writeback["title"] == rust_title,
             ts_verified_writeback["mqCount"].as_u64()
         );
+        let doc_bootstrap_path = format!("{doc_stream_path}/bootstrap");
         let ts_doc_reads = {
             let gw = stream_gateway.lock();
             gw.events[ts_read_cursor..]
@@ -2490,7 +2491,7 @@ mod connected_interop {
                 .filter(|e| {
                     e.cred_role == "ts"
                         && e.method == "GET"
-                        && e.path == doc_stream_path
+                        && (e.path == doc_stream_path || e.path == doc_bootstrap_path)
                         && e.status == 200
                 })
                 .count()
