@@ -552,24 +552,34 @@ impl LoroSessionRunner {
                 tokio::task::spawn_blocking(move || dp.rpc_turn_state(&ws, &sid, &check_id))
                     .await
                     .map_err(|err| PortError::new(PortErrorKind::Internal, err.to_string()))??;
-            let mut map = self.rpc_pending_turns.lock();
-            let Some(list) = map.get_mut(&key) else {
+            let pop = {
+                let mut map = self.rpc_pending_turns.lock();
+                match map.get_mut(&key) {
+                    None => None,
+                    Some(list)
+                        if !list.front().is_some_and(|o| {
+                            o.turn.turn_id == id && o.expires_at == expires_at
+                        }) =>
+                    {
+                        Some(None)
+                    }
+                    Some(list) => {
+                        let offer = list.pop_front();
+                        if list.is_empty() {
+                            map.remove(&key);
+                        }
+                        Some(offer)
+                    }
+                }
+            };
+            let Some(head_opt) = pop else {
                 return Ok(None);
             };
-            if !list
-                .front()
-                .is_some_and(|o| o.turn.turn_id == id && o.expires_at == expires_at)
-            {
+            let Some(offer) = head_opt else {
                 continue;
-            }
-            let offer = list.pop_front();
-            if list.is_empty() {
-                map.remove(&key);
-            }
-            drop(map);
+            };
             if state == RpcTurnState::AwaitingHistory
                 && expires_at > self.deps.clock.now_epoch_ms().as_u64()
-                && let Some(offer) = offer
             {
                 if self
                     .settled_turn_outcome(workspace_id, session_id, &offer.turn.turn_id)
@@ -579,23 +589,32 @@ impl LoroSessionRunner {
                 }
                 if self.is_pre_start_canceled(workspace_id, session_id, &offer.turn.turn_id) {
                     let tid = offer.turn.turn_id;
-                    self.record_terminal_turn(workspace_id, session_id, &tid, "canceled", false);
-                    let is_roost = dp_read_session_meta_entry(
+                    if let Ok(Some(meta)) = dp_read_session_meta_entry(
                         std::sync::Arc::clone(&self.data_plane),
                         workspace_id.clone(),
                         session_id.to_string(),
                     )
                     .await
-                    .ok()
-                    .flatten()
-                    .is_some_and(|m| m.history_backend.as_deref() == Some("roost"));
-                    self.mark_canceled_pending_user_turn_if_owned(
-                        workspace_id,
-                        session_id,
-                        &tid,
-                        is_roost,
-                    )
-                    .await;
+                        && meta.machine_id == self.deps.machine_id.0
+                        && !meta.is_archived
+                        && !meta.is_deleted
+                    {
+                        let is_roost = meta.history_backend.as_deref() == Some("roost");
+                        self.record_terminal_turn(
+                            workspace_id,
+                            session_id,
+                            &tid,
+                            "canceled",
+                            false,
+                        );
+                        self.mark_canceled_pending_user_turn_if_owned(
+                            workspace_id,
+                            session_id,
+                            &tid,
+                            is_roost,
+                        )
+                        .await;
+                    }
                     continue;
                 }
                 return Ok(Some(offer.turn));

@@ -366,7 +366,11 @@ impl LoroSessionRunner {
         }
     }
 
-    async fn check_permission_replies(&self, workspace_id: &WorkspaceId, session_id: &str) {
+    pub(super) async fn check_permission_replies(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+    ) {
         let (owners, is_roost) = {
             let slots = self.slots.lock();
             let Some(slot) = slots.get(&(workspace_id.0.clone(), session_id.to_string())) else {
