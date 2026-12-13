@@ -123,7 +123,11 @@ fn compose_runtime(
     lease_mode: StorageLeaseMode,
     clock: Arc<dyn ClockPort>,
     ids: Arc<dyn IdGeneratorPort>,
-) -> PortResult<(DaemonRuntime, Arc<dyn DataPlaneSyncPort>)> {
+) -> PortResult<(
+    DaemonRuntime,
+    Arc<dyn DataPlaneSyncPort>,
+    Arc<LedgerE2eeWorkspaceTrust>,
+)> {
     let mut cfg = DaemonHostConfig::new(effective_data_dir, clock, ids);
     cfg.has_isolated_backend_profile = backend.is_some();
     cfg.host_env = Some(host_env.clone());
@@ -143,8 +147,12 @@ fn compose_runtime(
     let trust = build_production_e2ee_trust(MachineId(machine_id), runtime.e2ee_gateway());
     runtime
         .e2ee_gateway()
-        .set_trust_port(trust as Arc<dyn E2eeWorkspaceTrustPort>);
-    Ok(((*runtime).clone(), engine_hub as Arc<dyn DataPlaneSyncPort>))
+        .set_trust_port(Arc::clone(&trust) as Arc<dyn E2eeWorkspaceTrustPort>);
+    Ok((
+        (*runtime).clone(),
+        engine_hub as Arc<dyn DataPlaneSyncPort>,
+        trust,
+    ))
 }
 
 fn main() -> ExitCode {
@@ -411,7 +419,7 @@ fn main() -> ExitCode {
                 }
             };
             let exit_res = tokio_rt.block_on(async {
-                let (runtime, data_plane) = match compose_runtime(
+                let (runtime, data_plane, _e2ee_trust) = match compose_runtime(
                     &host_env,
                     effective_data_dir.clone(),
                     backend,
@@ -419,7 +427,7 @@ fn main() -> ExitCode {
                     Arc::clone(&clock),
                     Arc::clone(&ids),
                 ) {
-                    Ok((rt, dp)) => (Arc::new(rt), dp),
+                    Ok((rt, dp, trust)) => (Arc::new(rt), dp, trust),
                     Err(err) => return Err(err.to_string()),
                 };
                 let home_dir = host_env
@@ -538,7 +546,7 @@ fn main() -> ExitCode {
                 Arc::clone(&clock),
                 Arc::clone(&ids),
             ) {
-                Ok((rt, _)) => rt,
+                Ok((rt, _, _)) => rt,
                 Err(err) if err.kind == PortErrorKind::Conflict => {
                     if let Some(live_result) =
                         try_execute_via_live_daemon(&effective_data_dir, &action)
@@ -602,7 +610,7 @@ mod tests {
         let clock: Arc<dyn ClockPort> = Arc::new(VirtualClock::new(1_760_000_000_000));
         let ids: Arc<dyn IdGeneratorPort> = Arc::new(SequentialIdGenerator::default());
 
-        let (runtime, _dp) = compose_runtime(
+        let (runtime, _dp, trust) = compose_runtime(
             &host_env,
             data_dir.clone(),
             None,
@@ -620,6 +628,7 @@ mod tests {
         let local_machine = build_identity_store(&host_env, &data_dir, false, clock)
             .get_or_create_machine_id()
             .expect("resolve composed machine id");
+        assert_eq!(trust.local_machine_id(), &local_machine);
         let ws = WorkspaceId("ws-untrusted-smoke".to_string());
 
         let err_mismatch = runtime
@@ -650,16 +659,14 @@ mod tests {
             .expect_err("unconfigured workspace must fail closed");
         assert_eq!(err_untrusted.kind(), PortErrorKind::Forbidden);
 
-        let standalone_trust =
-            build_production_e2ee_trust(local_machine, runtime.e2ee_gateway());
         assert!(
-            standalone_trust
+            trust
                 .workspace_trust(&ws)
                 .expect("query unverified workspace trust")
                 .is_none()
         );
         assert!(
-            !standalone_trust
+            !trust
                 .verify_ledger_position(&ws, 0, &[0u8; 32])
                 .expect("unverified ledger position must return false")
         );

@@ -9,8 +9,8 @@ use lody_core::{
 use lody_ports::{MachineId, PortError, PortErrorKind, PortResult, UserId, WorkspaceId};
 use loro_e2ee_core::ProtocolProfile;
 use loro_e2ee_core::protocol::ledger::{
-    DeviceKind, DeviceStatus, LedgerStateSnapshot, LedgerTip, LedgerView,
-    RetainedStateExpectation, Role, UserId as LedgerUserId,
+    DeviceKind, DeviceStatus, LedgerStateSnapshot, LedgerTip, LedgerView, RetainedStateExpectation,
+    Role, UserId as LedgerUserId,
 };
 use parking_lot::RwLock;
 use std::collections::BTreeMap;
@@ -205,7 +205,9 @@ impl LedgerE2eeWorkspaceTrust {
     /// workspaces where `local_machine_id` is not an active admitted machine
     /// device. If an already-trusted workspace observes an advancing ledger
     /// that revokes or removes `local_machine_id`, revocation is latched and
-    /// retained keys are cleared before returning `Forbidden`.
+    /// retained keys are cleared before returning `AuthRevoked`. Re-admission
+    /// under a strictly newer `generation` clears revocation with fresh key
+    /// slots, whereas keeping the same revoked `generation` remains denied.
     pub fn apply_verified_ledger(
         &self,
         workspace_id: &WorkspaceId,
@@ -245,11 +247,6 @@ impl LedgerE2eeWorkspaceTrust {
                         format!("workspace E2EE ledger update is not a valid continuation: {err}"),
                     ));
                 }
-                if let Some(reason) = &prev.revoked_reason {
-                    return Err(PortError::auth_revoked(format!(
-                        "workspace E2EE trust remains revoked: {reason}"
-                    )));
-                }
             }
 
             if let Some(local_dev) = active_local_machine {
@@ -259,33 +256,55 @@ impl LedgerE2eeWorkspaceTrust {
                     .unwrap_or(local_dev.device_id);
                 let generation = hex::encode(generation_bytes);
 
-                let (rpc_secret_seeds, epoch_keys) = match guard.workspaces.get(workspace_id) {
-                    Some(prev) if prev.generation == generation => {
-                        (prev.rpc_secret_seeds.clone(), prev.epoch_keys.clone())
+                let same_revoked_generation = guard.workspaces.get(workspace_id).and_then(|prev| {
+                    prev.revoked_reason
+                        .as_ref()
+                        .filter(|_| prev.generation == generation)
+                        .cloned()
+                });
+
+                if let Some(reason) = same_revoked_generation {
+                    if let Some(existing) = guard.workspaces.get_mut(workspace_id) {
+                        existing.ledger = ledger;
+                        existing.snapshot = snapshot;
+                        existing.rpc_secret_seeds.clear();
+                        existing.epoch_keys.clear();
                     }
-                    Some(_) | None => (BTreeMap::new(), BTreeMap::new()),
-                };
+                    should_invalidate = true;
+                    Err(PortError::auth_revoked(format!(
+                        "workspace E2EE trust remains revoked under generation '{generation}': {reason}"
+                    )))
+                } else {
+                    let (rpc_secret_seeds, epoch_keys) = match guard.workspaces.get(workspace_id) {
+                        Some(prev)
+                            if prev.revoked_reason.is_none() && prev.generation == generation =>
+                        {
+                            (prev.rpc_secret_seeds.clone(), prev.epoch_keys.clone())
+                        }
+                        Some(_) | None => (BTreeMap::new(), BTreeMap::new()),
+                    };
 
-                let state = E2eeWorkspaceTrustState {
-                    workspace_id: workspace_id.clone(),
-                    genesis: ledger.genesis(),
-                    owner_membership_id: hex::encode(snapshot.owner),
-                    generation: generation.clone(),
-                    protocol_profile: ledger.profile().clone(),
-                };
+                    let state = E2eeWorkspaceTrustState {
+                        workspace_id: workspace_id.clone(),
+                        genesis: ledger.genesis(),
+                        owner_membership_id: hex::encode(snapshot.owner),
+                        generation: generation.clone(),
+                        protocol_profile: ledger.profile().clone(),
+                    };
 
-                let entry = VerifiedWorkspaceLedger {
-                    ledger,
-                    snapshot,
-                    local_device_id: local_dev.device_id,
-                    generation,
-                    revoked_reason: None,
-                    rpc_secret_seeds,
-                    epoch_keys,
-                };
-                guard.workspaces.insert(workspace_id.clone(), entry);
-                should_invalidate = true;
-                Ok(state)
+                    let entry = VerifiedWorkspaceLedger {
+                        ledger,
+                        snapshot,
+                        local_device_id: local_dev.device_id,
+                        generation,
+                        revoked_reason: None,
+                        rpc_secret_seeds,
+                        epoch_keys,
+                    };
+                    guard.workspaces.insert(workspace_id.clone(), entry);
+                    should_invalidate = true;
+                    Ok(state)
+                }
             } else if let Some(existing) = guard.workspaces.get_mut(workspace_id) {
                 existing.ledger = ledger;
                 existing.snapshot = snapshot;
@@ -936,7 +955,12 @@ mod tests {
             .apply_verified_ledger(&workspace_id, un_admitted_view)
             .expect_err("unadmitted local machine must be rejected");
         assert_eq!(err.kind, PortErrorKind::Unauthorized);
-        assert!(trust.workspace_trust(&workspace_id).expect("read").is_none());
+        assert!(
+            trust
+                .workspace_trust(&workspace_id)
+                .expect("read")
+                .is_none()
+        );
 
         // Admit another machine only — still must fail for `local_machine`.
         chain.append(
@@ -1007,10 +1031,7 @@ mod tests {
             .expect("admitted local machine succeeds");
         assert_eq!(state.genesis, chain.genesis);
         assert_eq!(state.owner_membership_id, hex::encode(owner_mem));
-        assert_eq!(
-            state.generation,
-            hex::encode(machine_dev.key_set.device_id)
-        );
+        assert_eq!(state.generation, hex::encode(machine_dev.key_set.device_id));
 
         // Owner personal device resolves as active owner.
         let owner_rec = trust
@@ -1061,7 +1082,11 @@ mod tests {
         );
         assert!(
             !trust
-                .verify_ledger_position(&workspace_id, EXECUTION_INTENT_MAX_LEDGER_POSITION + 1, &valid_head)
+                .verify_ledger_position(
+                    &workspace_id,
+                    EXECUTION_INTENT_MAX_LEDGER_POSITION + 1,
+                    &valid_head
+                )
                 .expect("unsafe int position fails")
         );
 
@@ -1115,11 +1140,11 @@ mod tests {
         let invalidations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let invalidations_hook = Arc::clone(&invalidations);
         let trust = Arc::new(
-            LedgerE2eeWorkspaceTrust::new(local_machine.clone()).with_cache_invalidation(
-                Arc::new(move || {
+            LedgerE2eeWorkspaceTrust::new(local_machine.clone()).with_cache_invalidation(Arc::new(
+                move || {
                     invalidations_hook.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                }),
-            ),
+                },
+            )),
         );
         let state = trust
             .apply_verified_ledger(&workspace_id, chain.verify_view())
@@ -1128,10 +1153,7 @@ mod tests {
         trust
             .set_epoch_key(&workspace_id, 1, Zeroizing::new(epoch_key))
             .expect("set epoch key");
-        assert_eq!(
-            invalidations.load(std::sync::atomic::Ordering::SeqCst),
-            1
-        );
+        assert_eq!(invalidations.load(std::sync::atomic::Ordering::SeqCst), 1);
 
         let gateway = build_gateway(
             local_machine.clone(),
@@ -1207,7 +1229,10 @@ mod tests {
             })
             .await
             .expect("member ping succeeds with verified Team sharing policy");
-        assert_eq!(member_auth.sharing_reason, MachineExecutionAllowReason::Team);
+        assert_eq!(
+            member_auth.sharing_reason,
+            MachineExecutionAllowReason::Team
+        );
 
         // Advancing the ledger to revoke the local machine latches revocation and scrubs keys.
         chain.append(
@@ -1221,10 +1246,7 @@ mod tests {
             .expect_err("revoking local machine returns AuthRevoked");
         assert_eq!(revoke_err.kind, PortErrorKind::Unauthorized);
         assert!(revoke_err.disposition().is_auth_revoked());
-        assert_eq!(
-            invalidations.load(std::sync::atomic::Ordering::SeqCst),
-            3
-        );
+        assert_eq!(invalidations.load(std::sync::atomic::Ordering::SeqCst), 3);
         assert!(
             trust
                 .workspace_epoch_key(&workspace_id, 1)
@@ -1237,5 +1259,141 @@ mod tests {
             .await
             .expect_err("revoked machine trust blocks subsequent remote RPC");
         assert!(post_revoke_err.disposition().is_auth_revoked());
+    }
+
+    #[test]
+    fn admit_revoke_and_readmit_with_new_generation_clears_revocation_while_old_stays_rejected() {
+        let profile = ProtocolProfile::lody_v1();
+        let local_machine = MachineId("machine-local-rejoin".to_string());
+        let workspace_id = WorkspaceId("ws-ledger-rejoin".to_string());
+        let owner_uid = ledger_user_id_from_account_id("owneracct01").expect("owner uid");
+        let owner_mem = [0x31u8; 16];
+
+        let owner = derive_test_device(0x21, &profile);
+        let machine_v1 = derive_test_device(0x22, &profile);
+        let machine_v2 = derive_test_device(0x23, &profile);
+        let recovery_dev = derive_test_device(0x24, &profile);
+        let recovery_dev_b = derive_test_device(0x25, &profile);
+
+        let mut chain = LedgerChainBuilder::new(&owner, owner_uid, owner_mem);
+        chain.append(
+            &owner,
+            Operation::AdmitDevice {
+                kind: DeviceKind::Machine,
+                key_bundle: machine_v1.key_set.bundle.clone(),
+                possession_digest: [0xC1u8; 32],
+                machine_id: Some(local_machine.0.clone()),
+                replaces: None,
+            },
+        );
+
+        let trust = LedgerE2eeWorkspaceTrust::new(local_machine.clone());
+        let state_v1 = trust
+            .apply_verified_ledger(&workspace_id, chain.verify_view())
+            .expect("initial machine_v1 admission succeeds");
+        assert_eq!(
+            state_v1.generation,
+            hex::encode(machine_v1.key_set.device_id)
+        );
+        trust
+            .set_epoch_key(&workspace_id, 1, Zeroizing::new([0x77u8; 32]))
+            .expect("attach gen1 epoch key");
+        trust
+            .set_rpc_secret_seed(&workspace_id, "key-gen1", Zeroizing::new([0x88u8; 32]))
+            .expect("attach gen1 rpc secret seed");
+
+        // Mark revoked while still on gen1 (same generation) -> subsequent continuation on same gen1 stays rejected.
+        trust.mark_workspace_revoked(&workspace_id, "client reported pending_wipe");
+        chain.append(
+            &owner,
+            Operation::AdmitDevice {
+                kind: DeviceKind::Recovery,
+                key_bundle: recovery_dev.key_set.bundle.clone(),
+                possession_digest: [0xC2u8; 32],
+                machine_id: None,
+                replaces: None,
+            },
+        );
+        let same_gen_err = trust
+            .apply_verified_ledger(&workspace_id, chain.verify_view())
+            .expect_err("advancing continuation under same revoked generation must stay rejected");
+        assert!(same_gen_err.disposition().is_auth_revoked());
+        assert!(
+            trust
+                .workspace_trust(&workspace_id)
+                .expect_err("workspace_trust stays revoked under old generation")
+                .disposition()
+                .is_auth_revoked()
+        );
+
+        // Revoke machine_v1 in the ledger, advance unrelated record while absent -> stays revoked.
+        chain.append(
+            &owner,
+            Operation::RevokeDevice {
+                target: machine_v1.key_set.device_id,
+            },
+        );
+        let ledger_revoke_err = trust
+            .apply_verified_ledger(&workspace_id, chain.verify_view())
+            .expect_err("ledger revocation returns AuthRevoked");
+        assert!(ledger_revoke_err.disposition().is_auth_revoked());
+
+        chain.append(
+            &owner,
+            Operation::AdmitDevice {
+                kind: DeviceKind::Recovery,
+                key_bundle: recovery_dev_b.key_set.bundle.clone(),
+                possession_digest: [0xC3u8; 32],
+                machine_id: None,
+                replaces: None,
+            },
+        );
+        assert!(
+            trust
+                .apply_verified_ledger(&workspace_id, chain.verify_view())
+                .expect_err("absent machine stays revoked")
+                .disposition()
+                .is_auth_revoked()
+        );
+
+        // Re-admit local machine with fresh keys -> new generation clears revocation without leaking old keys.
+        chain.append(
+            &owner,
+            Operation::AdmitDevice {
+                kind: DeviceKind::Machine,
+                key_bundle: machine_v2.key_set.bundle.clone(),
+                possession_digest: [0xC4u8; 32],
+                machine_id: Some(local_machine.0.clone()),
+                replaces: None,
+            },
+        );
+        let state_v2 = trust
+            .apply_verified_ledger(&workspace_id, chain.verify_view())
+            .expect("re-admission under new generation clears revocation");
+        assert_eq!(
+            state_v2.generation,
+            hex::encode(machine_v2.key_set.device_id)
+        );
+        assert_ne!(state_v2.generation, state_v1.generation);
+
+        let recovered = trust
+            .workspace_trust(&workspace_id)
+            .expect("workspace_trust succeeds after new-gen admission")
+            .expect("workspace_trust returns Some");
+        assert_eq!(recovered.generation, state_v2.generation);
+        assert!(
+            trust
+                .workspace_epoch_key(&workspace_id, 1)
+                .expect("read epoch key")
+                .is_none(),
+            "old generation epoch keys must not survive across re-admission"
+        );
+        assert!(
+            trust
+                .rpc_secret_seed_for_key(&workspace_id, "key-gen1")
+                .expect("read rpc secret seed")
+                .is_none(),
+            "old generation rpc_secret seeds must not survive across re-admission"
+        );
     }
 }
