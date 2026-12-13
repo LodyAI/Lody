@@ -268,8 +268,9 @@ export async function materializeProjectGroup(
         .slice(0, 4);
       if (!ready.length) throw new Error('Project group has unresolved member dependencies');
       await settleProjectTasks(
-        ready.map(async (id) => {
-          const member = run.members[id as keyof typeof run.members]!;
+        'worktree',
+        ready.map((id) => [id, run.members[id as keyof typeof run.members]!]),
+        async ([id, member]) => {
           const target = resolved.get(id)!;
           if (!target.isGit) {
             if (member.placement.kind !== 'root')
@@ -378,14 +379,16 @@ export async function materializeProjectGroup(
               path: member.path,
             })
           );
-        })
+        }
       );
     }
     const members = Object.entries(run.members);
     options.onProgress?.(encodeProjectPreparationProgress({ step: 'submodules' }));
     for (let offset = 0; offset < members.length; offset += 4) {
       await settleProjectTasks(
-        members.slice(offset, offset + 4).map(async ([id, member]) => {
+        'submodule',
+        members.slice(offset, offset + 4),
+        async ([id, member]) => {
           const target = resolved.get(id)!;
           if (!target.isGit) return;
           await getWorktreeManager({
@@ -401,7 +404,7 @@ export async function materializeProjectGroup(
                 : []
             )
           );
-        })
+        }
       );
     }
     // Scripts may depend on other members' output; retain the prior serial ordering.
@@ -422,11 +425,45 @@ export async function materializeProjectGroup(
 }
 
 /** Promise mutations cannot be cancelled; never release their owner on the first rejection. */
-async function settleProjectTasks(tasks: Promise<void>[]): Promise<void> {
-  const results = await Promise.allSettled(tasks);
-  const failures = results.flatMap((result) =>
-    result.status === 'rejected' ? [result.reason] : []
+async function settleProjectTasks(
+  stage: 'worktree' | 'submodule',
+  members: [string, SessionProjectMember][],
+  prepare: (entry: [string, SessionProjectMember]) => Promise<void>
+): Promise<void> {
+  const results = await Promise.allSettled(members.map(prepare));
+  const failures = results.flatMap((result, index) =>
+    result.status === 'rejected'
+      ? [{ path: members[index]![1].path, cause: result.reason as unknown }]
+      : []
   );
-  if (failures.length === 1) throw failures[0];
-  if (failures.length) throw new AggregateError(failures, 'Project member preparation failed');
+  if (failures.length === 1) throw failures[0]!.cause;
+  if (failures.length) {
+    const details = failures.map(
+      ({ path, cause }) =>
+        `${path.length > 120 ? '…' + path.slice(-119) : path}: ${publicProjectFailureReason(cause) ?? stage + ' preparation failed'}`
+    );
+    throw new AggregateError(
+      failures.map(({ cause }) => cause),
+      `Project member preparation failed (${details.join('; ')})`
+    );
+  }
+}
+
+function publicProjectFailureReason(cause: unknown): string | undefined {
+  if (!(cause instanceof Error)) return;
+  const message = cause.message;
+  if (
+    /^(?:Local project branch not found|Session restore branch not found|BRANCH_NOT_FOUND):/.test(
+      message
+    )
+  )
+    return 'branch not found';
+  if (message.includes('Local repository has no commit')) return 'repository has no commits';
+  if (/ENAMETOOLONG|filename too long/i.test(message)) return 'path too long';
+  if (/EACCES|EPERM|permission denied/i.test(message)) return 'permission denied';
+  if (/ENOSPC|no space left on device/i.test(message)) return 'no space left on device';
+  if (/Failed to fetch from origin/.test(message)) return 'fetch failed';
+  if (/Failed to clone bare repository/.test(message)) return 'clone failed';
+  if (/already (?:checked out at|used by worktree)/i.test(message)) return 'branch already in use';
+  return undefined;
 }

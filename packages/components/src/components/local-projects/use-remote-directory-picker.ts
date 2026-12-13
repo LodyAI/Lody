@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, CloudOff, Lock, type LucideIcon } from 'lucide-react';
+import { AlertTriangle, CloudOff, Lock, PowerOff, type LucideIcon } from 'lucide-react';
 import type {
   LocalProjectBrowseDirectoryEntry,
   LocalProjectBrowseDirectoryResult,
@@ -9,6 +9,7 @@ import type {
 } from '@lody/shared';
 import type { AddLocalProjectResult } from '@/lib/local-project-import';
 import { filterFuzzyOptions } from '@/lib/fuzzy-option-filter';
+import { LOCAL_AGENT_DISABLED_ERROR_CODE } from '@/lib/local-agent-enable';
 
 /**
  * Result wrapper for the injected directory-browsing operations. Keeps the
@@ -52,6 +53,8 @@ export interface RemoteDirectoryPickerMachine {
   ownership: RemoteDirectoryPickerMachineOwnership;
   supportsCreateDirectory?: boolean;
   supportsProjectFolderSelection?: boolean;
+  /** This computer, offline because the desktop's **Run local agent** is off. */
+  localAgentOff?: boolean;
 }
 
 export function canAddProjectsToPickerMachine(
@@ -164,11 +167,30 @@ export function getTailPriorityBreadcrumbs<T>(
   };
 }
 
+export type RemoteDirectoryBrowseErrorView = {
+  icon: LucideIcon;
+  title: string;
+  description: string;
+  /** The desktop's **Run local agent** setting is off; offer to turn it on. */
+  localAgentDisabled?: boolean;
+};
+
 export function describeBrowseError(
   code: string | undefined,
   fallback: string,
   t: (key: string, defaultValue: string) => string
-): { icon: LucideIcon; title: string; description: string } {
+): RemoteDirectoryBrowseErrorView {
+  if (code === LOCAL_AGENT_DISABLED_ERROR_CODE) {
+    return {
+      icon: PowerOff,
+      title: t('localAgent.disabled.title', 'Local agent is off'),
+      description: t(
+        'localAgent.disabled.description',
+        'Run local agent is off, so this computer cannot run agents or open its folders.'
+      ),
+      localAgentDisabled: true,
+    };
+  }
   if (code === 'access_denied') {
     return {
       icon: Lock,
@@ -415,8 +437,12 @@ export function useRemoteDirectoryPicker({
     void loadMachine(initialMachineId);
   }, [initialMachineId, loadMachine, machines]);
 
+  // A machine the user chose while it was coming online; opened once it is.
+  const [awaitedMachineId, setAwaitedMachineId] = useState<MachineId | null>(null);
+
   const selectMachine = useCallback(
     (machineId: MachineId) => {
+      setAwaitedMachineId(null);
       const machine = machines.find((item) => item.id === machineId);
       if (!machine || !canAddProjectsToPickerMachine(machine)) {
         setBlockedMachineId(machineId);
@@ -432,6 +458,13 @@ export function useRemoteDirectoryPicker({
     },
     [loadMachine, machines]
   );
+
+  useEffect(() => {
+    if (!awaitedMachineId || phase !== 'machine') return;
+    if (machines.some((item) => item.id === awaitedMachineId && item.online)) {
+      selectMachine(awaitedMachineId);
+    }
+  }, [awaitedMachineId, machines, phase, selectMachine]);
 
   const navigate = useCallback(
     (absolutePath: string) => {
@@ -686,6 +719,7 @@ export function useRemoteDirectoryPicker({
     cancelNewFolder,
     createFolder,
     selectMachine,
+    selectMachineWhenOnline: setAwaitedMachineId,
     navigate,
     entryClick,
     loadMore,

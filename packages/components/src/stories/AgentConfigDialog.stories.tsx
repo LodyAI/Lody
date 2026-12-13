@@ -1,6 +1,8 @@
 import * as stylex from '@stylexjs/stylex';
 import type { Meta, StoryObj } from '@storybook/react';
 import { useState } from 'react';
+import { createStore, Provider } from 'jotai';
+import { localProbeResultAtom } from '@/atoms/local-probe';
 import {
   ACP_CAPABILITY_CACHE_VERSION,
   getAcpCapabilityCacheKey,
@@ -615,6 +617,42 @@ export const NestedInSettings: Story = {
 export const Edit: Story = {
   render: () => <EditWrapper />,
 };
+
+function RuntimeUpdate({ phase }: { phase: 'available' | 'downloading' | 'failed' }) {
+  const [store] = useState(() => {
+    const store = createStore();
+    store.set(localProbeResultAtom, { ok: true, machineId });
+    return store;
+  });
+  const [installed, setInstalled] = useState(false);
+  return (
+    <Provider store={store}>
+      <AgentConfigDialog
+        open
+        onOpenChange={() => {}}
+        mode={{ kind: 'edit', config: existingConfig }}
+        machine={{
+          ...makeMachineWithClaudeCaps(),
+          protocolCapabilities: { machineAgentConfig: 1, managedRuntimeUpdates: 1 },
+        }}
+        onCheckBinaryStatus={async () => ({
+          status: 'installed',
+          version: installed ? '2.1.1' : '2.1.0',
+          runtimeUpdate: installed
+            ? undefined
+            : { targetVersion: '2.1.1', phase, percent: phase === 'downloading' ? 42 : undefined },
+        })}
+        onInstallBinary={async () => setInstalled(true)}
+        onSubmit={async () => {}}
+        onRefreshCapabilities={refreshCapabilities}
+      />
+    </Provider>
+  );
+}
+
+export const UpdateAvailable: Story = { render: () => <RuntimeUpdate phase="available" /> };
+export const BackgroundDownload: Story = { render: () => <RuntimeUpdate phase="downloading" /> };
+export const UpdateFailed: Story = { render: () => <RuntimeUpdate phase="failed" /> };
 
 /**
  * Title-generation selectors against a provider-scale catalog (~108 models):

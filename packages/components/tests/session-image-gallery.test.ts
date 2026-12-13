@@ -6,7 +6,7 @@ import {
   type FileDownloadResponse,
 } from '@lody/shared';
 import { collectSessionImageGalleryEntries } from '../src/lib/session-image-gallery';
-import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';
+import { OPS } from 'pdfjs-dist/legacy/build/pdf.mjs';
 import { createLocalPdfRangeTransport, PDF_RANGE_CHUNK_BYTES } from '../src/lib/pdf-file-preview';
 import { collectFileDownload } from '../src/lib/file-download';
 
@@ -198,9 +198,8 @@ describe('session-image-gallery', () => {
 
 describe('pdf-file-preview', () => {
   describe('local PDF range transport', () => {
-    it('opens a PDF whose cross-reference table is beyond the initial range', async () => {
+    async function loadSecondPage(requests: string[], fileChanged = false) {
       const data = makePaddedPdf();
-      const requests: string[] = [];
       const fetchImpl: typeof fetch = async (_input, init) => {
         const range = new Headers(init?.headers).get('Range');
         if (!range) throw new Error('Range header was not sent.');
@@ -208,32 +207,42 @@ describe('pdf-file-preview', () => {
         const match = range.match(/^bytes=(\d+)-(\d+)$/u);
         if (!match) throw new Error('Range header is invalid.');
         const begin = Number(match[1]);
+        if (fileChanged && begin === 2 * PDF_RANGE_CHUNK_BYTES)
+          return new Response(null, { status: 409 });
         const end = Math.min(Number(match[2]), data.length - 1);
         return new Response(data.subarray(begin, end + 1), {
           status: 206,
           headers: { 'Content-Range': `bytes ${begin}-${end}/${data.length}` },
         });
       };
+      const failure = Promise.withResolvers<never>();
       const transport = await createLocalPdfRangeTransport({
+        onError: failure.reject,
         url: 'lody-resource://file/padded-pdf',
         signal: new AbortController().signal,
         fetchImpl,
       });
-      const loadingTask = getDocument({
-        range: transport,
-        disableStream: true,
-        disableAutoFetch: true,
-        rangeChunkSize: PDF_RANGE_CHUNK_BYTES,
-      });
+      const loadingTask = transport.open(PDF_RANGE_CHUNK_BYTES);
 
       try {
-        const document = await loadingTask.promise;
-        expect(document.numPages).toBe(1);
+        const document = await Promise.race([loadingTask.promise, failure.promise]);
+        expect(document.numPages).toBe(2);
         expect((await document.getPage(1)).pageNumber).toBe(1);
+        const page = await document.getPage(2);
+        return await Promise.race([page.getOperatorList(), failure.promise]);
       } finally {
         await loadingTask.destroy();
       }
-
+    }
+    it('reports a stale resource during a later page read so the viewer can leave its loading state', async () => {
+      await expect(loadSecondPage([], true)).rejects.toThrow(
+        'PDF resource did not honor a byte range request'
+      );
+    });
+    it('loads a later page with a multi-chunk image while keeping individual resource reads bounded', async () => {
+      const requests: string[] = [];
+      const operators = await loadSecondPage(requests);
+      expect(operators.fnArray).toContain(OPS.paintImageXObject);
       expect(requests.length).toBeGreaterThan(1);
       expect(
         requests.every((range) => {
@@ -247,12 +256,17 @@ describe('pdf-file-preview', () => {
   function makePaddedPdf(): Uint8Array {
     const header = '%PDF-1.4\n';
     const content = 'BT /F1 20 Tf 72 700 Td (Paged PDF works) Tj ET';
+    const drawImage = 'q 360 0 0 360 0 0 cm /Im1 Do Q';
+    const pixels = 'x'.repeat(360 * 360 * 3);
     const objects = [
       '1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n',
-      '2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n',
+      '2 0 obj\n<< /Type /Pages /Kids [3 0 R 6 0 R] /Count 2 >>\nendobj\n',
       '3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n',
       '4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n',
       `5 0 obj\n<< /Length ${content.length} >>\nstream\n${content}\nendstream\nendobj\n`,
+      '6 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /Im1 8 0 R >> >> /Contents 7 0 R >>\nendobj\n',
+      `7 0 obj\n<< /Length ${drawImage.length} >>\nstream\n${drawImage}\nendstream\nendobj\n`,
+      `8 0 obj\n<< /Type /XObject /Subtype /Image /Width 360 /Height 360 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length ${pixels.length} >>\nstream\n${pixels}\nendstream\nendobj\n`,
     ];
     let offset = header.length;
     const offsets = objects.map((object) => {
@@ -262,8 +276,8 @@ describe('pdf-file-preview', () => {
     });
     const padding = `%${'x'.repeat(PDF_RANGE_CHUNK_BYTES)}\n`;
     const xrefOffset = offset + padding.length;
-    const xref = `xref\n0 6\n0000000000 65535 f \n${offsets.map((position) => `${String(position).padStart(10, '0')} 00000 n \n`).join('')}`;
-    const trailer = `trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF`;
+    const xref = `xref\n0 9\n0000000000 65535 f \n${offsets.map((position) => `${String(position).padStart(10, '0')} 00000 n \n`).join('')}`;
+    const trailer = `trailer\n<< /Size 9 /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF`;
     return new TextEncoder().encode(`${header}${objects.join('')}${padding}${xref}${trailer}`);
   }
 });

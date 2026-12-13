@@ -222,7 +222,12 @@ describe('MessageHandler file preview workspace lifecycle', () => {
       await (
         handler as unknown as {
           handleSessionFileSendLocal(
-            message: { type: 'session/file-send-local'; machineId: string; sessionId: string; paths: string[] },
+            message: {
+              type: 'session/file-send-local';
+              machineId: string;
+              sessionId: string;
+              paths: string[];
+            },
             context: { send(reply: unknown): void }
           ): Promise<void>;
         }
@@ -324,6 +329,15 @@ describe('MessageHandler file preview workspace lifecycle', () => {
     ['machine/status', {}, { success: true }],
     ['machine/ping', { requestId: 'synthetic' }, { success: true, message: 'pong' }],
     ['machine/acp-binary-status', { agentType: 'pi' }, { success: true, status: 'not-installed' }],
+    [
+      'machine/acp-binary-status',
+      { agentType: 'pi', includeRuntimeUpdate: true },
+      {
+        success: true,
+        status: 'not-installed',
+        runtimeUpdate: { targetVersion: expect.any(String), phase: 'available' },
+      },
+    ],
     ['session/live-status', { sessionId }, { success: true }],
     [
       'file/preview',

@@ -5026,11 +5026,17 @@ const SessionDetail = ({
   });
 
   const handleForkDestination = useCallback(
-    (source: SessionMeta, turnId: string, destination: SessionForkDestination = 'shared') => {
+    (
+      source: SessionMeta,
+      turnId: string,
+      destination: SessionForkDestination = 'shared',
+      draft?: string
+    ) => {
       void forkController.startFork(
         source,
         turnId,
-        destination === 'new-worktree' ? 'worktree' : 'tab'
+        destination === 'new-worktree' ? 'worktree' : 'tab',
+        { draft }
       );
     },
     [forkController.startFork]
@@ -7574,8 +7580,8 @@ const SessionDetail = ({
                     changesDiffStat={changesDiffStat}
                     onForkLastAssistant={
                       canForkSession(tabSession) && !isOptimisticTarget
-                        ? (turnId, destination) =>
-                            handleForkDestination(tabSession, turnId, destination)
+                        ? (turnId, destination, draft) =>
+                            handleForkDestination(tabSession, turnId, destination, draft)
                         : undefined
                     }
                     forkWorktreeAvailability={getForkWorktreeAvailability(tabSession)}
@@ -8435,8 +8441,8 @@ const SessionDetail = ({
                 changesDiffStat={changesDiffStat}
                 onForkLastAssistant={
                   canForkSession(tabSession) && !forkController.isOptimisticFork(tabSession.id)
-                    ? (turnId, destination) =>
-                        handleForkDestination(tabSession, turnId, destination)
+                    ? (turnId, destination, draft) =>
+                        handleForkDestination(tabSession, turnId, destination, draft)
                     : undefined
                 }
                 forkWorktreeAvailability={getForkWorktreeAvailability(tabSession)}

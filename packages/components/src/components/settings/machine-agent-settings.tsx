@@ -1560,14 +1560,13 @@ function MachineAgentSettingsView({
   );
 
   const handleRefreshConfig = useCallback<ProviderRefreshHandler>(
-    async (config, options) => {
-      await refreshCapabilities({
+    (config, options) =>
+      refreshCapabilities({
         machineId: config.machineId,
         configId: config.id,
         readModelOptions: true,
         onModelOptionsProgress: options?.onModelOptionsProgress,
-      });
-    },
+      }),
     [refreshCapabilities]
   );
 

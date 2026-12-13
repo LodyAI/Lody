@@ -627,6 +627,7 @@ describe('builtin agent static contracts', () => {
       runtimeName: 'grok-build',
       agentType: 'grok',
       displayName: 'Grok',
+      pathKey: 'grokPath',
     });
     expect(getManagedBuiltinRuntimeByRuntimeName('grok-build')?.agentType).toBe('grok');
     expect(classifyPermissionModeFace('always-approve')).toEqual({

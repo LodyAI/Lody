@@ -41,6 +41,7 @@ import {
   CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
   MACHINE_PROTOCOL_CAPABILITIES,
   getManagedBuiltinRuntimeByRuntimeName,
+  type MachineAcpBinaryStatusResponse,
   type ManagedBuiltinRuntimeName,
   PI_EXTENSIONS_PROTOCOL_VERSION,
 } from '@lody/shared';
@@ -143,6 +144,7 @@ export type EnsureManagedRuntimeOptions = {
 };
 
 type ManagedRuntimeInstallEntry = {
+  progress?: ManagedRuntimeProgressEvent;
   consumers: Set<object>;
   controller: AbortController;
   promise: Promise<ManagedRuntimeInstallation>;
@@ -643,6 +645,7 @@ export class ManagedAgentRuntimeManager {
   private readonly arch: string;
   private readonly nodeVersion: string;
   private readonly inFlight = new Map<string, ManagedRuntimeInstallEntry>();
+  private readonly failedInstalls = new Set<ManagedRuntimeName>();
   private readonly progressListeners = new Map<string, Set<ManagedRuntimeProgressCallback>>();
 
   constructor(options: ManagedAgentRuntimeManagerOptions = {}) {
@@ -661,6 +664,29 @@ export class ManagedAgentRuntimeManager {
 
   getTargetVersion(name: ManagedRuntimeName): string {
     return RUNTIMES[name].version;
+  }
+
+  getRuntimeUpdate(
+    name: ManagedRuntimeName,
+    status: ManagedRuntimeStatus
+  ): MachineAcpBinaryStatusResponse['runtimeUpdate'] {
+    if (
+      status.kind !== 'not-installed' &&
+      !(status.kind === 'installed' && status.updateAvailable)
+    ) {
+      return undefined;
+    }
+    const targetVersion = this.getTargetVersion(name);
+    const entry = this.inFlight.get(`${name}:${targetVersion}:${status.platformArch}`);
+    if (!entry || entry.controller.signal.aborted) {
+      return { targetVersion, phase: this.failedInstalls.has(name) ? 'failed' : 'available' };
+    }
+    const progress = entry.progress;
+    return {
+      targetVersion,
+      phase: progress?.phase === 'complete' ? 'publishing' : (progress?.phase ?? 'downloading'),
+      percent: progress?.percent,
+    };
   }
 
   getDiagnostics(name: ManagedRuntimeName): ManagedRuntimeDiagnostics {
@@ -1102,6 +1128,7 @@ export class ManagedAgentRuntimeManager {
     }
 
     if (!entry) {
+      this.failedInstalls.delete(name);
       const controller = new AbortController();
       let nextEntry!: ManagedRuntimeInstallEntry;
       const promise = this.downloadAndPublish(
@@ -1114,6 +1141,7 @@ export class ManagedAgentRuntimeManager {
         controller.signal
       )
         .catch((error: unknown) => {
+          if (!controller.signal.aborted) this.failedInstalls.add(name);
           if (error instanceof ManagedRuntimeError) {
             throw error;
           }
@@ -1236,6 +1264,8 @@ export class ManagedAgentRuntimeManager {
   }
 
   private emitProgress(key: string, event: ManagedRuntimeProgressEvent): void {
+    const entry = this.inFlight.get(key);
+    if (entry) entry.progress = event;
     const listeners = this.progressListeners.get(key);
     if (!listeners || listeners.size === 0) return;
     for (const listener of listeners) {

@@ -1723,6 +1723,11 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
   };
 
   const handleMachineAcpBinaryStatusResponse = (message: MachineAcpBinaryStatusResponse) => {
+    const update = message.status === 'not-installed' ? message.runtimeUpdate : undefined;
+    const active =
+      update && update.phase !== 'available' && update.phase !== 'failed'
+        ? update.phase
+        : undefined;
     handleMachineAcpBinaryProgress({
       type: 'machine/acp-binary-progress',
       machineId: message.machineId,
@@ -1732,10 +1737,11 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
           ? 'error'
           : message.status === 'not-applicable'
             ? 'installed'
-            : message.status,
+            : (active ?? message.status),
+      percent: active ? update?.percent : undefined,
       command: message.command,
       platformArch: message.platformArch,
-      version: message.version,
+      version: active ? update?.targetVersion : message.version,
       current: message.current,
       required: message.required,
       error: message.error,
@@ -3510,6 +3516,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       const client = await getMachineRpcClient(message.machineId);
       const response = await client.requestMachineAcpBinaryStatus({
         agentType: message.agentType,
+        includeRuntimeUpdate: message.includeRuntimeUpdate,
         timeoutMs: 30000,
       });
       handleMachineAcpBinaryStatusResponse(

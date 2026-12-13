@@ -19,6 +19,8 @@ Lody 中的 Skills 為唯讀功能：Lody 可以探索、顯示並參照 Skill�
 清單會依來源路徑分組，並顯示可用的中繼資料，例如名稱、描述、版本、作者、範圍與符號連結狀態。
 開啟某個 Skill 即可閱讀其渲染後的 `SKILL.md` 內容。
 
+技能作者可以在 `SKILL.md` 檔頭頂層的 `name: code-review` 旁加上 `display_name: 程式碼審查`。支援顯示名稱的機器會在清單中顯示「程式碼審查」。在輸入框中提及時仍用 `$code-review`。
+
 ## 專案 Skills 與全域 Skills
 
 - **專案 Skills**：來自本機專案內受識別的 Skill 目錄，或 GitHub 專案預設分支中的 Skill 目錄。
@@ -32,7 +34,7 @@ Session 所選機器上相容的全域 Skills。
 
 1. 為對話選擇專案與 Agent Config。
 2. 在輸入框中輸入 `$`。
-3. 繼續輸入以依 Skill 名稱篩選。
+3. 輸入技能名稱或顯示名稱的一部分來篩選。
 4. 使用方向鍵並按 `Enter`，或直接點擊該 Skill。
 
 輸入框會保留易讀的 `$skill-name` 標記。傳送訊息時，Lody 會將此參照展開為對應的 `SKILL.md` 路徑，

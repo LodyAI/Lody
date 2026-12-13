@@ -90,6 +90,26 @@ Alternatives considered:
   its stop signal is not forwarded inside session-execution-service, which remains
   follow-up work.
 
+### Inspecting a managed download
+
+The Provider list and editor need to observe downloads started by other callers, including
+the background updater. Joining an install merely to watch it would start work on
+open and keep another caller's download alive after cancellation. Instead, the
+manager exposes the last phase of the existing shared transfer. An unsuccessful
+attempt leaves one in-memory failure flag per runtime until retry or daemon exit.
+It retains no error text and never determines launch readiness.
+
+Published configurations omit all executable paths. The machine derives a
+display-only `usesManagedRuntime` flag from its own configuration. Without that
+flag the list cannot tell a custom executable from the shared installation.
+Rows and the editor share one observer until the last view closes.
+
+Both ends validate strict messages. Only a machine advertising `managedRuntimeUpdates`
+receives `includeRuntimeUpdate` on `machine/acp-binary-status`, and only an opted-in
+request can receive `runtimeUpdate`. A usable previous version stays installed
+during an update. A timed-out install request triggers a status read because the
+daemon can still be transferring bytes. Retry uses the same install owner.
+
 ## Evidence
 
 - `apps/cli/src/agent/acp-authentication.test.ts`: new tests assert the login

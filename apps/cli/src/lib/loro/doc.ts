@@ -3117,6 +3117,12 @@ export class LoroDocumentManager {
     }
   }
 
+  resumeTonboStreams(): void {
+    if (this.cleaningUp || !this.remoteStreamsAttached) return;
+    if (!this.connectionRecovery.resumeMetaStream()) return;
+    void this.remoteStreamsTokens?.legacy.getToken().catch(() => {});
+  }
+
   /**
    * Trigger transport reconnect to recover rooms that may have entered "disconnected"
    * state (e.g. after network interruption or system sleep).

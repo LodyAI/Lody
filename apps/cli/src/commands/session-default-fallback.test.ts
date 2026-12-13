@@ -287,7 +287,7 @@ function createFixture(
     command: 'create' | 'chat',
     dispatchConfig: ResolvedTurnDispatchConfig,
     turnId = userTurnId,
-    steerActiveTurn?: boolean
+    deliveryMode?: 'steer' | 'interrupt'
   ) =>
     runWithSessionCommandEnvironment(environment, () =>
       command === 'create'
@@ -318,7 +318,7 @@ function createFixture(
               userTurnId: turnId,
               chainDepth: 0,
               bypassSessionQuota: true,
-              ...(steerActiveTurn ? { deliveryMode: 'steer' as const } : {}),
+              ...(deliveryMode ? { deliveryMode } : {}),
             }
           )
     );
@@ -1998,7 +1998,7 @@ describe('agent chat to a busy target', () => {
     await fixture.seedChat(inputConfig);
     fixture.setActiveTurn('assistant:earlier-turn');
 
-    const result = await fixture.run('chat', {}, userTurnId, true);
+    const result = await fixture.run('chat', {}, userTurnId, 'steer');
 
     expect(result).toHaveProperty('delivery', 'steered');
     expect(fixture.steered).toEqual([
@@ -2013,12 +2013,17 @@ describe('agent chat to a busy target', () => {
     expect(fixture.dispatched).toEqual([]);
   });
 
-  it.each(['owner', 'member'] as const)(
-    'preserves encrypted %s steering policy with signed root provenance',
-    async (principal) => {
+  it.each([
+    ['owner', 'steer'],
+    ['member', 'steer'],
+    ['member', 'interrupt'],
+  ] as const)(
+    'preserves encrypted %s %s policy with signed root provenance',
+    async (principal, deliveryMode) => {
       const fixture = createFixture('codex', undefined, true);
       await fixture.seedChat(inputConfig);
       fixture.setActiveTurn('assistant:earlier-turn');
+      const cancel = vi.spyOn(fixture.environment.host, 'cancelSession');
       const origin = { sessionId: 'root-session', userTurnId: 'root-turn' };
       vi.spyOn(fixture.manager, 'isEncryptedWorkspace').mockReturnValue(true);
       const e2eeIntent = encodeE2eeIntentRecord({
@@ -2051,7 +2056,7 @@ describe('agent chat to a busy target', () => {
             {},
             undefined,
             undefined,
-            { userTurnId, chainDepth: 0, bypassSessionQuota: true, deliveryMode: 'steer' },
+            { userTurnId, chainDepth: 0, bypassSessionQuota: true, deliveryMode },
             {
               userId,
               author: {
@@ -2065,6 +2070,7 @@ describe('agent chat to a busy target', () => {
           )
         );
       const result = await run();
+      expect(cancel).not.toHaveBeenCalled();
       const turn = (await fixture.history()).find((entry) => entry.id === userTurnId);
       expect(turn).toMatchObject({
         derivedFrom: origin,
@@ -2088,13 +2094,44 @@ describe('agent chat to a busy target', () => {
     }
   );
 
+  it.each(['failed write', 'successor', 'lost reply', 'idle'] as const)(
+    'keeps an interrupt bound to a fresh durable follow-up and the observed turn on %s',
+    async (scenario) => {
+      const fixture = createFixture('codex');
+      await fixture.seedChat(inputConfig);
+      if (scenario !== 'idle') fixture.setActiveTurn('assistant:earlier-turn');
+      const host = fixture.environment.host;
+      const cancel = vi.spyOn(host, 'cancelSession').mockRejectedValue(new Error('lost reply'));
+      if (scenario === 'successor') {
+        const send = host.dispatchSession;
+        vi.spyOn(host, 'dispatchSession').mockImplementation(async (...args) => {
+          await send(...args);
+          fixture.setActiveTurn('assistant:newer-turn');
+        });
+      }
+      if (scenario === 'failed write') fixture.failNextDispatchPointer();
+      const result = fixture.run('chat', {}, userTurnId, 'interrupt');
+      if (scenario === 'failed write') {
+        await expect(result).rejects.toThrow('Synthetic dispatch-pointer write failed');
+        expect(fixture.dispatched).toHaveLength(0);
+      } else {
+        await expect(result).resolves.toHaveProperty(
+          'delivery',
+          scenario === 'idle' ? 'dispatched' : 'queued'
+        );
+        expect(fixture.dispatched.map((entry) => entry.id)).toEqual([userTurnId]);
+      }
+      expect(cancel).toHaveBeenCalledTimes(scenario === 'lost reply' ? 1 : 0);
+    }
+  );
+
   it('leaves a refused steer to the daemon instead of activating it twice', async () => {
     const fixture = createFixture('codex');
     await fixture.seedChat(inputConfig);
     fixture.setActiveTurn('assistant:earlier-turn');
     fixture.setSteerDisposition('unsupported');
 
-    const result = await fixture.run('chat', {}, userTurnId, true);
+    const result = await fixture.run('chat', {}, userTurnId, 'steer');
 
     expect(result).toHaveProperty('delivery', 'queued');
     expect(fixture.steered).toHaveLength(1);
@@ -2111,14 +2148,14 @@ describe('agent chat to a busy target', () => {
     fixture.setActiveTurn('assistant:earlier-turn');
     fixture.setSteerDisposition('stale-turn');
 
-    expect(await fixture.run('chat', {}, userTurnId, true)).not.toHaveProperty('delivery');
+    expect(await fixture.run('chat', {}, userTurnId, 'steer')).not.toHaveProperty('delivery');
   });
 
   it('dispatches ordinarily when the target is idle', async () => {
     const fixture = createFixture('codex');
     await fixture.seedChat(inputConfig);
 
-    const result = await fixture.run('chat', {}, userTurnId, true);
+    const result = await fixture.run('chat', {}, userTurnId, 'steer');
 
     expect(result).toHaveProperty('delivery', 'dispatched');
     expect(fixture.steered).toEqual([]);
@@ -2129,7 +2166,7 @@ describe('agent chat to a busy target', () => {
     const fixture = createFixture('codex');
     await fixture.seedChat(inputConfig);
     fixture.setActiveTurn('assistant:earlier-turn');
-    await fixture.run('chat', {}, userTurnId, true);
+    await fixture.run('chat', {}, userTurnId, 'steer');
 
     await fixture.run('chat', {}, userTurnId);
 
@@ -2144,10 +2181,10 @@ describe('agent chat to a busy target', () => {
   it('does not steer an already dispatched turn when its chat is retried', async () => {
     const fixture = createFixture('codex');
     await fixture.seedChat(inputConfig);
-    await fixture.run('chat', {}, userTurnId, true);
+    await fixture.run('chat', {}, userTurnId, 'steer');
     fixture.setActiveTurn(`assistant:${userTurnId}`);
 
-    const retried = await fixture.run('chat', {}, userTurnId, true);
+    const retried = await fixture.run('chat', {}, userTurnId, 'steer');
 
     expect(retried).not.toHaveProperty('delivery');
     expect(fixture.steered).toEqual([]);
@@ -2175,7 +2212,7 @@ describe('agent chat to a busy target', () => {
     });
     fixture.setActiveTurn('assistant:earlier-turn');
 
-    const result = await fixture.run('chat', {}, userTurnId, true);
+    const result = await fixture.run('chat', {}, userTurnId, 'steer');
 
     expect(result).toHaveProperty('delivery', 'steered');
     expect(fixture.steeredInputConfigs).toHaveLength(1);
@@ -2196,7 +2233,7 @@ describe('agent chat to a busy target', () => {
     await fixture.seedChat({ ...inputConfig, modelId: 'model-a', modeId: 'agent-auto-review' });
     fixture.setActiveTurn('assistant:earlier-turn');
 
-    await fixture.run('chat', { modelId: 'model-b' }, userTurnId, true);
+    await fixture.run('chat', { modelId: 'model-b' }, userTurnId, 'steer');
 
     expect(fixture.steeredInputConfigs[0]?.modelId).toBe('model-b');
   });
@@ -2221,7 +2258,7 @@ describe('agent chat to a remote busy target', () => {
     return {
       ...fixture,
       backend,
-      run: (steer = true) =>
+      run: (deliveryMode: 'steer' | 'interrupt' | false = 'steer') =>
         sendSessionChatResult(
           fixture.environment.auth,
           fixture.environment.workspace,
@@ -2235,7 +2272,7 @@ describe('agent chat to a remote busy target', () => {
             userTurnId,
             chainDepth: 0,
             bypassSessionQuota: true,
-            ...(steer ? { deliveryMode: 'steer' as const } : {}),
+            ...(deliveryMode ? { deliveryMode } : {}),
           }
         ),
     };
@@ -2270,6 +2307,59 @@ describe('agent chat to a remote busy target', () => {
       .spyOn(commandRuntime, 'withMachineRpcClient')
       .mockImplementation(async (_args, fn) => fn(client));
   }
+
+  it.each([
+    [1, 'accepted'],
+    [2, 'accepted'],
+    [2, 'already-terminal'],
+    [2, 'no reply'],
+    [2, 'different input'],
+  ] as const)(
+    'preserves the queue on remote interrupt with Inbox protocol v%s and dispatch %s',
+    async (version, disposition) => {
+      const fixture = await remoteFixture();
+      fixture.metadata.set(getMachineRoomId(machineId), {
+        ...fixture.metadata.get(getMachineRoomId(machineId)),
+        protocolCapabilities: { operationInbox: version },
+      });
+      const events: string[] = [];
+      const cancel = vi.fn(async () => {
+        events.push('interrupt');
+        return { success: true, sessionId };
+      });
+      const client = {
+        requestSessionDispatchTurn: async () => {
+          events.push('dispatch');
+          return disposition === 'no reply'
+            ? null
+            : {
+                sessionId,
+                userTurnId: disposition === 'different input' ? 'other' : userTurnId,
+                accepted: true,
+                disposition: disposition === 'different input' ? 'accepted' : disposition,
+              };
+        },
+        requestSessionCancel: cancel,
+      } as unknown as Parameters<Parameters<typeof commandRuntime.withMachineRpcClient>[1]>[0];
+      vi.spyOn(commandRuntime, 'withMachineRpcClient').mockImplementation(async (_args, fn) =>
+        fn(client)
+      );
+      const result = await fixture.run('interrupt');
+      expect((await fixture.history()).at(-1)?.status).toBe('pending');
+      if (version === 1 || disposition !== 'accepted') {
+        expect(events).toEqual(['dispatch']);
+        expect(result.delivery).toBe('queued');
+      } else {
+        expect(events).toEqual(['dispatch', 'interrupt']);
+        expect(cancel).toHaveBeenCalledWith(
+          expect.objectContaining({ sessionId, turnId: 'remote-assistant', pauseInbox: false })
+        );
+        expect(result.delivery).toBe('interrupt_requested');
+        await fixture.run('interrupt');
+        expect(cancel).toHaveBeenCalledTimes(1);
+      }
+    }
+  );
 
   it('uses the synced active assistant and records an applied steer without dispatch', async () => {
     const fixture = await remoteFixture();
@@ -2488,6 +2578,61 @@ describe('agent chat to a remote busy target', () => {
 });
 
 describe('MCP chat steering', () => {
+  it.each(['single', 'batch'] as const)(
+    'persists %s chat before interrupting only the observed turn and never interrupts again on retry',
+    async (kind) => {
+      const root = await mkdtemp(path.join(os.tmpdir(), 'lody-chat-interrupt-'));
+      roots.add(root);
+      vi.stubEnv('LODY_DATA_DIR', root);
+      const fixture = createFixture('codex');
+      await fixture.seedChat({ prompt: 'Running target', cliType: 'builtin', agentType: 'codex' });
+      const requester = 'interrupt-requester' as SessionId;
+      await fixture.seedChat(
+        { prompt: 'Coordinate', cliType: 'builtin', agentType: 'codex' },
+        requester
+      );
+      fixture.setActiveTurn('assistant:earlier-turn');
+      const observed: string[] = [];
+      const cancel = vi
+        .spyOn(fixture.environment.host, 'cancelSession')
+        .mockImplementation(async () => {
+          observed.push(...fixture.dispatched.map((turn) => turn.inputConfig!.prompt!));
+          return { success: true };
+        });
+      const operationId = 'chat-interrupt-' + kind;
+      const send = (deliveryMode: 'interrupt' | 'queue' = 'interrupt') =>
+        fixture.runMcp(requester, async () => {
+          const item = { sessionId, prompt: 'Change direction', deliveryMode };
+          if (kind === 'single')
+            return __lodyMcpServerInternals.startSessionChatOperation(
+              __lodyMcpServerInternals.SessionChatToolInputSchema.parse({ operationId, ...item })
+            );
+          return __lodyMcpServerInternals.startSessionChatManyOperation(
+            __lodyMcpServerInternals.SessionChatManyToolInputSchema.parse({
+              operationId,
+              items: [item],
+            })
+          );
+        });
+      const receipt = await send();
+      expect(receipt).toMatchObject(
+        kind === 'single'
+          ? { delivery: 'interrupt_requested' }
+          : { deliveries: [{ index: 0, delivery: 'interrupt_requested' }] }
+      );
+      expect(observed).toEqual(['Change direction']);
+      expect(cancel).toHaveBeenCalledWith(sessionId, 'assistant:earlier-turn');
+      fixture.setActiveTurn('assistant:successor');
+      const retry = await send();
+      expect(retry).not.toHaveProperty('delivery');
+      expect(retry).not.toHaveProperty('deliveries');
+      await expect(send('queue')).rejects.toThrow('already bound to different input');
+      expect(cancel).toHaveBeenCalledTimes(1);
+      expect(fixture.dispatched).toHaveLength(1);
+      expect(fixture.steered).toHaveLength(0);
+    }
+  );
+
   it('returns response-only delivery receipts from session_chat and session_chat_many', async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), 'lody-chat-receipt-'));
     roots.add(root);

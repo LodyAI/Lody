@@ -113,6 +113,7 @@ permission responses (`outcome.e2eeIntent`, kind `4`) verify at execution.
 
 ## Message schemas (message-schemas.ts)
 
+- Only machines advertising `managedRuntimeUpdates` accept `includeRuntimeUpdate`. Return `runtimeUpdate` only when requested.
 - Wire schemas are strict: unknown fields fail validation, never pass through.
   `.brand()` marks branded id types; transport-local DTOs stay separate from
   durable history shapes.

@@ -73,8 +73,8 @@ catalogs:
       specifier: 0.4.0
       version: 0.4.0
     '@loro-dev/streams-client':
-      specifier: 0.17.1
-      version: 0.17.1
+      specifier: 0.17.2
+      version: 0.17.2
     '@loro-dev/streams-crdt':
       specifier: 0.26.2
       version: 0.26.2
@@ -182,8 +182,8 @@ overrides:
   '@storybook/react-dom-shim@>=10.6.0 <10.6.2': 10.6.2
   '@storybook/builder-vite@>=10.6.0 <10.6.2': 10.6.2
   '@loro-dev/streams-crdt>@loro-dev/flock-wasm': ^0.5.0
-  '@loro-dev/streams-crdt>@loro-dev/streams-client': 0.17.1
-  '@loro-dev/roost>@loro-dev/streams-client': 0.17.1
+  '@loro-dev/streams-crdt>@loro-dev/streams-client': 0.17.2
+  '@loro-dev/roost>@loro-dev/streams-client': 0.17.2
   loro-repo>@loro-dev/flock-wasm: ^0.5.0
   loro-repo>@loro-dev/streams-crdt: 0.26.2
   '@opencode/codemode>effect': 4.0.2
@@ -389,7 +389,7 @@ importers:
         version: 0.5.0
       '@loro-dev/streams-client':
         specifier: 'catalog:'
-        version: 0.17.1(effect@4.0.2)
+        version: 0.17.2(effect@4.0.2)
       '@loro-dev/streams-crdt':
         specifier: 'catalog:'
         version: 0.26.2(@loro-dev/flock-wasm@0.5.0)(effect@4.0.2)(loro-crdt@1.20.0)
@@ -1505,7 +1505,7 @@ importers:
         version: 0.4.0(effect@4.0.2)
       '@loro-dev/streams-client':
         specifier: 'catalog:'
-        version: 0.17.1(effect@4.0.2)
+        version: 0.17.2(effect@4.0.2)
       '@loro-dev/streams-crdt':
         specifier: 'catalog:'
         version: 0.26.2(@loro-dev/flock-wasm@0.5.0)(effect@4.0.2)(loro-crdt@1.20.0)
@@ -1978,7 +1978,7 @@ importers:
         version: 0.2.0-next.11
       '@loro-dev/streams-client':
         specifier: 'catalog:'
-        version: 0.17.1(effect@4.0.2)
+        version: 0.17.2(effect@4.0.2)
       '@loro-dev/streams-crdt':
         specifier: 'catalog:'
         version: 0.26.2(@loro-dev/flock-wasm@0.5.0)(effect@4.0.2)(loro-crdt@1.20.0)
@@ -2023,7 +2023,7 @@ importers:
         version: 0.5.0
       '@loro-dev/streams-client':
         specifier: 'catalog:'
-        version: 0.17.1(effect@4.0.2)
+        version: 0.17.2(effect@4.0.2)
       '@loro-dev/streams-crdt':
         specifier: 'catalog:'
         version: 0.26.2(@loro-dev/flock-wasm@0.5.0)(effect@4.0.2)(loro-crdt@1.20.0)
@@ -2150,7 +2150,7 @@ importers:
         version: link:../shared
       '@loro-dev/streams-client':
         specifier: 'catalog:'
-        version: 0.17.1(effect@4.0.2)
+        version: 0.17.2(effect@4.0.2)
       '@noble/hashes':
         specifier: 2.2.0
         version: 2.2.0
@@ -4871,8 +4871,8 @@ packages:
     engines: {node: '>=22'}
     hasBin: true
 
-  '@loro-dev/streams-client@0.17.1':
-    resolution: {integrity: sha512-uZqEDwm54pbW5uQiYOf3V21vVP2Bc36tAPG4WpKbo+XWQ0+KkCtNS0SVdLsOEvzxeRlieVVMIKaebiCLFueupQ==}
+  '@loro-dev/streams-client@0.17.2':
+    resolution: {integrity: sha512-HbCwyxl1hr5V/KmhN5x19QEDeYNb3V0RHnsNUCS0/K0Kh+5gNsaw+8nQo4s7m2O1GSOYyDgxJW8cG2npBVXKXQ==}
     engines: {node: '>=18'}
     peerDependencies:
       effect: 4.0.2
@@ -17862,7 +17862,7 @@ snapshots:
 
   '@loro-dev/roost@0.4.0(effect@4.0.2)':
     dependencies:
-      '@loro-dev/streams-client': 0.17.1(effect@4.0.2)
+      '@loro-dev/streams-client': 0.17.2(effect@4.0.2)
       '@noble/curves': 2.4.0
       '@noble/hashes': 2.4.0
     transitivePeerDependencies:
@@ -17891,7 +17891,7 @@ snapshots:
       '@loro-dev/sqlite-riverrun-linux-x64-gnu': 0.5.0
       '@loro-dev/sqlite-riverrun-win32-x64': 0.5.0
 
-  '@loro-dev/streams-client@0.17.1(effect@4.0.2)':
+  '@loro-dev/streams-client@0.17.2(effect@4.0.2)':
     optionalDependencies:
       effect: 4.0.2
 
@@ -17899,7 +17899,7 @@ snapshots:
 
   '@loro-dev/streams-crdt@0.26.2(@loro-dev/flock-wasm@0.5.0)(effect@4.0.2)(loro-crdt@1.20.0)':
     dependencies:
-      '@loro-dev/streams-client': 0.17.1(effect@4.0.2)
+      '@loro-dev/streams-client': 0.17.2(effect@4.0.2)
       effect: 4.0.2
     optionalDependencies:
       '@loro-dev/flock-wasm': 0.5.0

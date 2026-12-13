@@ -863,6 +863,62 @@ describe('ManagedAgentRuntimeManager', () => {
     }
   });
 
+  it('shows background progress without a listener, keeps the previous launch on failure and switches after a verified retry', async () => {
+    const { archiveBytes, definition, originalArchive } = await installTinyCodexArchiveDefinition(
+      'background-codex.tar.zst'
+    );
+    try {
+      const command = await installCachedCodex({
+        version: '0.1.0',
+        installedAt: '2026-01-01T00:00:00.000Z',
+      });
+      const started = Promise.withResolvers<void>();
+      const transfer = Promise.withResolvers<Awaited<ReturnType<FetchImpl>>>();
+      const manager = new ManagedAgentRuntimeManager({
+        rootDir,
+        platform: 'linux',
+        arch: 'x64',
+        runtimeBaseUrl: 'https://runtime.example.test',
+        fetchImpl: vi
+          .fn<FetchImpl>()
+          .mockImplementationOnce(() => {
+            started.resolve();
+            return transfer.promise;
+          })
+          .mockImplementation(async () => ({
+            ok: true,
+            status: 200,
+            headers: new Headers(),
+            body: new Response(archiveBytes).body,
+          })),
+      });
+      const readUpdate = async () =>
+        manager.getRuntimeUpdate('codex', await manager.getRuntimeStatus('codex'));
+      const targetVersion = definition.version;
+      expect(await readUpdate()).toEqual({ targetVersion, phase: 'available' });
+      const install = manager.ensureCurrentRuntime('codex');
+      await started.promise;
+      expect(await readUpdate()).toEqual({ targetVersion, phase: 'downloading', percent: 0 });
+      await expect(manager.resolveRuntimeForLaunch('codex')).resolves.toMatchObject({
+        command,
+        version: '0.1.0',
+      });
+      transfer.reject(new Error('offline'));
+      await expect(install).rejects.toThrow('offline');
+      expect(await readUpdate()).toEqual({ targetVersion, phase: 'failed' });
+      await expect(manager.resolveRuntimeForLaunch('codex')).resolves.toMatchObject({ command });
+      const installed = await manager.ensureCurrentRuntime('codex');
+      expect(await readUpdate()).toBeUndefined();
+      await expect(manager.resolveRuntimeForLaunch('codex')).resolves.toMatchObject({
+        version: targetVersion,
+        command: installed.command,
+        updateAvailable: false,
+      });
+    } finally {
+      definition.platforms['linux-x64'] = originalArchive;
+    }
+  });
+
   it('keeps a shared runtime download alive when one consumer cancels', async () => {
     const { archiveBytes, definition, originalArchive } =
       await installTinyCodexArchiveDefinition('shared-codex.tar.zst');

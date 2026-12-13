@@ -19,6 +19,7 @@ export function buildAddLocalProjectMachineOptions({
   accessByMachineId,
   onlineMachineIds,
   localMachineId,
+  localAgentOffMachineId = null,
   currentUserId,
   security,
   ownerNameByUserId,
@@ -27,6 +28,8 @@ export function buildAddLocalProjectMachineOptions({
   accessByMachineId: ReadonlyMap<MachineId, MachineVisibilityAccess>;
   onlineMachineIds: ReadonlySet<MachineId>;
   localMachineId: MachineId | null;
+  /** This computer's machine while the desktop's Run local agent is off. */
+  localAgentOffMachineId?: MachineId | null;
   currentUserId: string | null;
   security: WorkspaceSecurityContext;
   ownerNameByUserId: ReadonlyMap<string, string>;
@@ -60,11 +63,15 @@ export function buildAddLocalProjectMachineOptions({
                 ? (ownerNameByUserId.get(resolved.ownerUserId) ?? null)
                 : null,
             };
+    const online = machineId === localMachineId || onlineMachineIds.has(machineId);
     options.push({
       id: machineId,
       name: meta.name || machineId,
-      online: machineId === localMachineId || onlineMachineIds.has(machineId),
+      online,
       ownership,
+      ...(machineId === localAgentOffMachineId && ownership.kind === 'own' && !online
+        ? { localAgentOff: true }
+        : {}),
       supportsProjectFolderSelection: machineSupportsProtocolCapability(
         meta,
         MACHINE_PROTOCOL_CAPABILITIES.projectFolderSelection,

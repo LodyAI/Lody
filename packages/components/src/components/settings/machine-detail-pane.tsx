@@ -39,6 +39,10 @@ import {
 } from '@lody/shared';
 import { AgentIcon } from '@/components/icons/agent-icon';
 import { sessionMetaCacheAtom } from '@/atoms/doc-meta';
+import { localCliStartingAtom, localMachineIdAtom } from '@/atoms/local-probe';
+import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
+import { currentWorkspaceIdAtom } from '@/atoms/workspace-context';
+import { useMachineAcpBinaryActions } from '@/hooks/use-machine-acp-binary-actions';
 import { listAddableProviders, type AgentConfigFormData } from './agent-config-dialog';
 import {
   Activity,
@@ -67,7 +71,7 @@ import { Tooltip } from '@lody/ui/tooltip';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { corner, radius, space } from '@lody/ui/tokens/scales.stylex';
 import { useIsMobile } from '@/hooks/use-mobile';
-import { useMachineOnlineStatus } from '@/hooks/use-machine-online-status';
+import { useMachineOnlineStatus, useRealOnlineMachineIds } from '@/hooks/use-machine-online-status';
 import { useOpenSettings } from '@/hooks/use-open-settings';
 import { useMachineActionState } from '@/hooks/use-machine-action-state';
 import { MobileSettingsDetailHeader } from '@/components/mobile/mobile-settings-layout';
@@ -383,6 +387,13 @@ function SupportedMachineProvidersSection({
 }: MachineProvidersSectionProps) {
   const { t } = useTranslation();
   const usageByConfig = useProviderUsage(machine.id, bare);
+  const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
+  const workspaceId = useAtomValue(currentWorkspaceIdAtom);
+  const localId = useAtomValue(localMachineIdAtom);
+  const starting = useAtomValue(localCliStartingAtom);
+  const online = useRealOnlineMachineIds();
+  const reachable = machine.id === localId ? !starting : online.has(machine.id);
+  const { checkBinaryStatus, installBinary } = useMachineAcpBinaryActions(runtime, workspaceId);
   const addButton = (
     <Tooltip.Root>
       <Tooltip.Trigger
@@ -424,6 +435,8 @@ function SupportedMachineProvidersSection({
         onEdit={onEditConfig}
         onDelete={onDeleteConfig}
         onRefresh={onRefreshConfig}
+        onCheckBinaryStatus={reachable && runtime && workspaceId ? checkBinaryStatus : undefined}
+        onInstallBinary={reachable && runtime && workspaceId ? installBinary : undefined}
         variant={bare ? 'card' : 'list'}
         usage={bare ? (usageByConfig.get(config.id) ?? EMPTY_USAGE) : undefined}
       />

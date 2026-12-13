@@ -1237,6 +1237,11 @@ export class LodyOperationStore {
       CREATE INDEX IF NOT EXISTS operations_active_owner
       ON operations (workspace_id, owner_machine_id, state, deadline_at);
 
+      CREATE INDEX IF NOT EXISTS operations_progress_owner
+      ON operations (workspace_id, owner_machine_id, created_at, requester_session_id, operation_id)
+      WHERE state = 'finished'
+        AND kind IN ('session_create', 'session_create_many', 'session_chat', 'session_chat_many');
+
       CREATE TABLE IF NOT EXISTS operation_retired_ids (
         requester_session_id TEXT NOT NULL,
         operation_id TEXT NOT NULL,
@@ -1353,6 +1358,7 @@ export class LodyOperationStore {
     const requiredObjects = new Set([
       'table:operations',
       'index:operations_active_owner',
+      'index:operations_progress_owner',
       'table:operation_retired_ids',
       'trigger:operations_retire_id',
       'trigger:operations_reject_retired_id',

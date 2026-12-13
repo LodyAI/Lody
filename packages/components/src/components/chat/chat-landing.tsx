@@ -1,3 +1,4 @@
+import { v4 as uuidv4 } from 'uuid';
 import {
   useWorkspaceNotificationQuery,
   useWorkspaceNotificationMutation,
@@ -1494,6 +1495,11 @@ function WorkspaceChatLanding({
   const [draftChoice, setDraftChoice] = useAtom(draftAgentChoiceAtomFamily(chatLandingDraftKey));
   const draftAgent = draftChoice?.kind === 'setup' ? draftChoice.target : null;
   const selectedAgent = draftAgent ?? ordinaryAgent;
+  const selectedConfig = useMemo<AgentConfigMeta | undefined>(
+    () =>
+      selectedAgent ? executorConfigs.find((cfg) => cfg.id === selectedAgent.agentId) : undefined,
+    [executorConfigs, selectedAgent]
+  );
   const setSelectedAgent = useCallback(
     (value: AgentSelection | null) => {
       setDraftChoice({ kind: 'manual' });
@@ -1640,6 +1646,7 @@ function WorkspaceChatLanding({
   // A new conversation starts from its target project's or machine's defaults.
   // Branch and worktree are not part of the project's identity, so they are left out.
   const mcpSelection = useSessionMcpSelection(undefined, {
+    agent: selectedConfig,
     disabled: submitting,
     defaultsTarget:
       contextType === 'local' && activeLocalProjectId
@@ -2161,11 +2168,6 @@ function WorkspaceChatLanding({
     visibleLocalProjectsLoading,
   ]);
 
-  const selectedConfig = useMemo<AgentConfigMeta | undefined>(
-    () =>
-      selectedAgent ? executorConfigs.find((cfg) => cfg.id === selectedAgent.agentId) : undefined,
-    [executorConfigs, selectedAgent]
-  );
   const selectedMachine = useMemo(
     () => (selectedAgent ? machines.get(selectedAgent.machineId) : undefined),
     [machines, selectedAgent]
@@ -3898,7 +3900,11 @@ function WorkspaceChatLanding({
         throw new Error('Initial session history missing effective items');
       }
       startFailureReason = 'session_create_failed';
-      void ensureCloudMachineAwake(selectedAgent.machineId, { reason: 'send' });
+      const userTurnId = uuidv4();
+      void ensureCloudMachineAwake(selectedAgent.machineId, {
+        reason: 'send',
+        telemetryTurn: { sessionId: sessionIdForStart, userTurnId },
+      });
       const { sessionId, historyEntry } = await startSession(
         {
           sessionId: sessionIdForStart,
@@ -3935,7 +3941,7 @@ function WorkspaceChatLanding({
             : {}),
           ...(pinSectionId ? { isPinned: true, pinSectionId } : {}),
         },
-        pendingHistoryEntry,
+        { ...pendingHistoryEntry, id: userTurnId },
         attachments
       );
       messageSubmitted(workspaceId, { id: sessionId, machineId: selectedAgent.machineId, project });
@@ -5143,6 +5149,7 @@ function WorkspaceChatLanding({
             agentType: selectedConfig?.agentType,
           }}
           onAgentConfigChange={setSelectedAgent}
+          offerAgentRefresh
           modelOptions={modelOptions}
           selectedModelId={selectedModelId}
           onModelChange={setSelectedModelName}
@@ -5412,6 +5419,7 @@ function WorkspaceChatLanding({
           allowedMachineIds={scopedMachineId ? [scopedMachineId] : []}
           agentLockMode="unlocked"
           onAgentConfigChange={setSelectedAgent}
+          offerAgentRefresh
           modelOptions={modelOptions}
           selectedModelId={selectedModelId}
           onModelChange={setSelectedModelName}

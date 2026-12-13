@@ -89,6 +89,32 @@ remain visible when a capability is missing; display labels never replace stored
 execution values. Multi-machine rows compare raw summaries before displaying a
 shared label, so equal model names do not hide different model IDs.
 
+## Refreshing provider models
+
+Each Provider row's refresh button, and the composer's Agent list for the
+selected Provider, request the model list and each model's options. A sign-in
+request or an explicitly empty model selector is a failed refresh, even when
+the machine answered. A provider without a model selector can still succeed.
+On failure, show when the previous list was cached for this machine, provider
+and runtime. Check the saved model choices directly, including registry and
+custom providers. An empty model selector overrides any legacy model array.
+The timestamp can predate a successful check that returned unchanged data.
+It describes the previous list even if the refresh replaced it with an empty one.
+
+## Built-in runtime status
+
+The Provider list shows the launchable version by the name and the download
+target alongside the update action. The machine marks each managed row with
+`usesManagedRuntime` because its published copy omits all executable paths.
+Older rows without that marker leave version checks to the editor, which reads
+the owner's configuration. The list never wakes a sleeping cloud machine.
+
+Rows and the editor share one status read per workspace runtime, machine and
+harness. Only a machine advertising `managedRuntimeUpdates` receives
+`includeRuntimeUpdate`. Observation pauses while hidden and stops with the last
+subscriber. Explicit installs recheck status even after a timeout.
+See [runtime selection](../../../../../apps/cli/src/agent/README.md#managed-runtimes).
+
 ## Provider sign-in
 
 Built-in providers share the browser handoff and waiting states. Codex displays a

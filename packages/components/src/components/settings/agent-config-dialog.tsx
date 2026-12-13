@@ -29,6 +29,7 @@ import {
   getAcpCapabilityCacheKey,
   getStaticBuiltinAcpCapabilities,
   getBuiltinTitleGenerationDefaults,
+  getManagedBuiltinRuntimeByAgentType,
   getRegistryAcpLaunchKind,
   hasBuiltinRuntimeOverrideValues,
   hasEmptyModelSelectOption,
@@ -45,7 +46,6 @@ import {
   machineSupportsPiExtensions,
   machineSupportsAntigravitySkipPermissions,
   type MachinePiExtensionsResponse,
-  isManagedBuiltinAgentType,
   isAcpCapabilityCacheEntryCurrent,
   parseCustomAcpCommandLine,
   serializeCustomAcpLaunchSpec,
@@ -62,7 +62,6 @@ import {
   type ManagedBuiltinAgentType,
   type BuiltinRuntimeOverrides,
   type CustomAcpLaunchSpec,
-  type MachineAcpBinaryProgressMessage,
   type MachineAcpBinaryStatusResponse,
   type MachineAcpCapabilitiesRefreshResponse,
   type MachineId,
@@ -102,10 +101,9 @@ import { Spinner } from '@lody/ui/spinner';
 import { AgentIcon } from '@/components/icons/agent-icon';
 import { capturePostHogEvent } from '@/lib/posthog-analytics';
 import { useKeyboardAwareScrollIntoView } from '@/hooks/use-keyboard-aware-scroll-into-view';
-import { useMachineAcpBinaryProgress } from '@/hooks/use-machine-acp-binary-progress';
+import { useAgentBinaryStatus, type BinaryActions } from './use-agent-binary-status';
 import type { AcpModelOptionsRefreshProgress } from '@/hooks/use-refresh-machine-acp-capabilities';
 import { formatModelOptionsProgressText } from './model-options-progress';
-import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { Button } from '@lody/ui/button';
 import { Dialog } from '@/ui/dialog';
 import { Collapsible } from '@lody/ui/collapsible';
@@ -461,6 +459,15 @@ const styles = stylex.create({
   note: { margin: 0, fontSize: '12px', lineHeight: 1.375, color: colors.secondaryLabel },
   /** A status inside the form: the region rung's fill, copy at the caption step. */
   status: { display: 'flex', flexDirection: 'column', gap: space[2], fontSize: '12px' },
+  runtimeRow: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    flexWrap: 'wrap',
+    gap: space[2],
+    fontSize: '12px',
+    overflowWrap: 'anywhere',
+  },
   statusText: { margin: 0, lineHeight: 1.375, color: colors.secondaryLabel },
   statusWarning: { margin: 0, lineHeight: 1.375, color: colors.warning },
   statusBusy: {
@@ -493,7 +500,6 @@ const styles = stylex.create({
     color: colors.warning,
   },
   warningBody: { minWidth: 0 },
-  answer: { alignSelf: 'flex-start' },
   /**
    * The injected-variables disclosure reads as a caption that opens, not a
    * control: a text trigger on the column's edge, colour on hover, a ring only
@@ -1238,24 +1244,10 @@ type RefreshArgs = {
   onModelOptionsProgress?: (progress: AcpModelOptionsRefreshProgress) => void;
 };
 
-/** Whether a registry agent's platform binary is present on the target machine. */
-export type AgentBinaryInstallStatus =
-  | 'not-applicable'
-  | 'unsupported-platform'
-  | 'incompatible-host'
-  | 'not-installed'
-  | 'installed';
+export type AgentBinaryInstallStatus = Exclude<MachineAcpBinaryStatusResponse['status'], 'error'>;
+export type { MachineAcpBinaryActionArgs as BinaryActionArgs } from '@/hooks/use-machine-acp-binary-actions';
 
-type AgentBinaryRuntimeStatus =
-  | AgentBinaryInstallStatus
-  | MachineAcpBinaryProgressMessage['status'];
-
-export type BinaryActionArgs = {
-  machineId: MachineId;
-  agentType: string;
-};
-
-export type AgentConfigDialogProps = {
+export type AgentConfigDialogProps = BinaryActions & {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   /** Fires when the open/close transition finishes — the caller's cleanup hook. */
@@ -1270,14 +1262,6 @@ export type AgentConfigDialogProps = {
     machineId: MachineId;
     configId?: AgentConfigId;
   }) => Promise<MachinePiExtensionsResponse>;
-  /** Check a registry binary or managed builtin runtime on the target machine. */
-  onCheckBinaryStatus?: (
-    args: BinaryActionArgs
-  ) => Promise<
-    Pick<MachineAcpBinaryStatusResponse, 'status' | 'command' | 'version' | 'current' | 'required'>
-  >;
-  /** Download + unpack the agent's platform binary. Rejects on failure. */
-  onInstallBinary?: (args: BinaryActionArgs) => Promise<void>;
   /** Raise the selected managed runtime above onboarding's background queue. */
   onManagedRuntimeSelected?: (agentType: ManagedBuiltinAgentType) => void;
 };
@@ -1820,34 +1804,6 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
   // last tested. Editing the command clears readiness until it is re-tested,
   // because a config-id cache row can still be stale after an unsaved command edit.
   const [testedCustomKey, setTestedCustomKey] = useState<string | null>(null);
-  // Bind the resolved status to the agent it was computed for. A bare status
-  // state would, on switching from a non-binary (or already-installed) provider
-  // to a different binary-only agent, briefly read as ready before the per-agent
-  // check runs — letting the capability probe (and its implicit ensureBinary
-  // download) fire and bypass the explicit Download confirmation. Deriving the
-  // status only when `agentType` matches forces 'unknown' (not ready) across the
-  // switch until the new agent is actually checked.
-  const [binaryState, setBinaryState] = useState<{
-    agentType: string;
-    status: AgentBinaryRuntimeStatus;
-    downloadedBytes?: number;
-    totalBytes?: number;
-    percent?: number;
-    version?: string;
-    command?: string;
-    current?: string;
-    required?: string;
-    error?: string;
-  } | null>(null);
-  const workspaceRuntime = useAtomValue(activeWorkspaceRuntimeAtom);
-  const liveBinaryState = useMachineAcpBinaryProgress(
-    workspaceRuntime,
-    machine.id,
-    formData.agentType
-  );
-  const effectiveBinaryState = liveBinaryState ?? binaryState;
-  const [installingBinary, setInstallingBinary] = useState(false);
-  const [binaryError, setBinaryError] = useState<string | null>(null);
   const [query, setQuery] = useState('');
   // For narrow viewports we run a 2-step flow: pick a type, then configure.
   // Edit mode skips the picker because the type is locked.
@@ -1877,9 +1833,6 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
       setBuiltinVerificationRevision((revision) => revision + 1);
       setVerifiedBuiltinContext(null);
       setPendingSubmitBuiltinContext(null);
-      setBinaryState(null);
-      setInstallingBinary(false);
-      setBinaryError(null);
       setQuery('');
       setMobileView(mode.kind === 'edit' ? 'form' : 'picker');
       titleDefaultsAppliedRef.current = false;
@@ -1917,8 +1870,11 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
         formData.agentType === 'minimax' ||
         formData.agentType === 'sorbet'));
   const deepseekEndpointMode = getDeepSeekEndpointMode(formData);
-  const isManagedBuiltin =
-    formData.cliType === 'builtin' && isManagedBuiltinAgentType(formData.agentType);
+  const managedRuntime =
+    formData.cliType === 'builtin'
+      ? getManagedBuiltinRuntimeByAgentType(formData.agentType)
+      : undefined;
+  const isManagedBuiltin = !!managedRuntime;
   const builtinVerificationContext = `${machine.id}:${builtinVerificationRevision}`;
   // Saving a changed Pi extension selection must publish a matching catalog,
   // including when removing the last extension. Use the same revision fence as
@@ -1973,24 +1929,7 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
       : authRequired &&
         ((isManagedBuiltin && formData.agentType !== 'pi' && formData.agentType !== 'devin') ||
           usesProtocolAuthentication);
-  const builtinRuntimeOverrideKey =
-    formData.cliType !== 'builtin'
-      ? null
-      : formData.agentType === 'antigravity'
-        ? 'antigravityPath'
-        : formData.agentType === 'codex'
-          ? 'codexPath'
-          : formData.agentType === 'claude'
-            ? 'claudeCodeExecutable'
-            : formData.agentType === 'kimi'
-              ? 'kimiPath'
-              : formData.agentType === 'devin'
-                ? 'devinPath'
-                : formData.agentType === 'grok'
-                  ? 'grokPath'
-                  : formData.agentType === 'pi'
-                    ? 'piPath'
-                    : null;
+  const builtinRuntimeOverrideKey = managedRuntime?.pathKey;
   const builtinRuntimeOverrideValue = builtinRuntimeOverrideKey
     ? (effectiveRuntimeOverrides?.[builtinRuntimeOverrideKey] ?? '')
     : '';
@@ -2048,22 +1987,21 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
   // agent. Built-in Codex/Claude download their managed runtime during refresh, so
   // the dialog should surface progress without blocking the initial selection.
   const binaryRequired = useMemo(() => {
-    if (isPreset) return false;
-    if (formData.cliType === 'builtin') {
-      return false;
-    }
-    if (formData.cliType !== 'registry') return false;
+    if (isPreset || formData.cliType !== 'registry') return false;
     const agent = REGISTRY_ACP_AGENTS.find((a) => a.id === formData.agentType);
     return agent ? getRegistryAcpLaunchKind(agent.distribution) === 'binary' : false;
   }, [isPreset, formData.cliType, formData.agentType]);
-  const binaryStatus: 'unknown' | AgentBinaryRuntimeStatus =
-    effectiveBinaryState && effectiveBinaryState.agentType === formData.agentType
-      ? effectiveBinaryState.status
-      : 'unknown';
-  const usesDefaultManagedRuntime =
-    formData.cliType === 'builtin' &&
-    isManagedBuiltinAgentType(formData.agentType) &&
-    !hasBuiltinRuntimeOverride;
+  const usesDefaultManagedRuntime = isManagedBuiltin && !hasBuiltinRuntimeOverride;
+  const binary = useAgentBinaryStatus({
+    machine,
+    agentType: formData.agentType,
+    enabled:
+      open && !shouldDeferRuntimeCheckForCloud && (binaryRequired || usesDefaultManagedRuntime),
+    managed: usesDefaultManagedRuntime,
+    onCheckBinaryStatus,
+    onInstallBinary,
+  });
+  const binaryStatus = binary.status;
   // Deferring hands the target daemon a durable `providerSetup` row, so it is
   // only safe once that daemon advertises the protocol. Derived here rather
   // than passed in: every host already gives us the target machine, and a
@@ -2169,29 +2107,23 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
   }, [buildSubmitPayload, formData, onSubmit, postHog]);
 
   useEffect(() => {
-    if (
-      !open ||
-      mode.kind !== 'create' ||
-      !usesDefaultManagedRuntime ||
-      !isManagedBuiltinAgentType(formData.agentType)
-    ) {
-      return;
+    if (open && mode.kind === 'create' && usesDefaultManagedRuntime) {
+      onManagedRuntimeSelected?.(managedRuntime.agentType);
     }
-    onManagedRuntimeSelected?.(formData.agentType);
-  }, [formData.agentType, mode.kind, onManagedRuntimeSelected, open, usesDefaultManagedRuntime]);
-  const binaryReady =
-    !binaryRequired || binaryStatus === 'installed' || binaryStatus === 'not-applicable';
+  }, [managedRuntime, mode.kind, onManagedRuntimeSelected, open, usesDefaultManagedRuntime]);
+  const binaryReady = binaryStatus === 'installed' || binaryStatus === 'not-applicable';
+  const missingRequiredBinary = binaryRequired && !binaryReady;
   const binaryStatusBlocksReady =
-    (binaryRequired && !binaryReady) ||
+    missingRequiredBinary ||
     (usesDefaultManagedRuntime &&
+      !binaryReady &&
       binaryStatus !== 'unknown' &&
-      binaryStatus !== 'installed' &&
-      binaryStatus !== 'not-applicable');
+      !(binary.checkFailed && binaryStatus === 'error'));
   // Custom: ready only when the exact current command has been tested this
   // session (cache can't be trusted alone — its key doesn't move with the
   // command). Builtin/registry: ready on cache hit, static builtin defaults, or
   // a manual probe, unless a live runtime check just proved the managed binary
-  // is missing/outdated.
+  // is missing or incompatible. An available update does not invalidate a usable runtime.
   const customReady = !!parsedCustomAcp && testedCustomKey === customAcpKey;
   const rawCapabilitiesReady = isCustom
     ? customReady
@@ -2207,92 +2139,19 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
   const builtinNeedsCredentialCheck =
     isManagedBuiltin &&
     (requiresBuiltinVerification ? !builtinVerified : !manuallyTested && !hasCachedCaps);
-  const binaryProgressActive =
-    binaryStatus === 'checking' ||
-    binaryStatus === 'downloading' ||
-    binaryStatus === 'verifying' ||
-    binaryStatus === 'extracting' ||
-    binaryStatus === 'publishing';
   const showBinaryPanel =
-    (binaryRequired && !binaryReady) ||
-    (usesDefaultManagedRuntime &&
-      binaryStatus !== 'unknown' &&
-      binaryStatus !== 'installed' &&
-      binaryStatus !== 'not-applicable');
+    binaryStatusBlocksReady || !!binary.installedVersion || binary.checkFailed;
   const incompatibleHostMessage =
     binaryStatus === 'incompatible-host'
       ? t(
           'settings.agent.dialog.nodeVersionRequired',
           'Kimi Code requires Node ≥{{required}}; this machine is using {{current}}.',
           {
-            required: effectiveBinaryState?.required ?? t('common.unknown', 'Unknown'),
-            current: effectiveBinaryState?.current ?? t('common.unknown', 'Unknown'),
+            required: binary.state?.required ?? t('common.unknown', 'Unknown'),
+            current: binary.state?.current ?? t('common.unknown', 'Unknown'),
           }
         )
       : null;
-
-  // Probe gates on the runtime being usable, so check registry binaries and
-  // managed builtins first. Kimi also reports the current/required Node version here.
-  useEffect(() => {
-    if (!open || shouldDeferRuntimeCheckForCloud) return undefined;
-    const agentType = formData.agentType;
-    const shouldCheckRuntimeStatus = binaryRequired || usesDefaultManagedRuntime;
-    if (!shouldCheckRuntimeStatus || !onCheckBinaryStatus) {
-      setBinaryState({ agentType, status: 'not-applicable' });
-      return undefined;
-    }
-    let cancelled = false;
-    setBinaryState({ agentType, status: 'checking' });
-    setBinaryError(null);
-    void (async () => {
-      try {
-        const result = await onCheckBinaryStatus({ machineId: machine.id, agentType });
-        if (!cancelled) {
-          setBinaryState({
-            agentType,
-            status: result.status,
-            command: result.command,
-            version: result.version,
-            current: result.current,
-            required: result.required,
-          });
-        }
-      } catch (error) {
-        if (!cancelled) {
-          setBinaryState({ agentType, status: 'not-installed' });
-          setBinaryError(error instanceof Error ? error.message : String(error));
-        }
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [
-    open,
-    shouldDeferRuntimeCheckForCloud,
-    binaryRequired,
-    usesDefaultManagedRuntime,
-    machine.id,
-    formData.agentType,
-    onCheckBinaryStatus,
-  ]);
-
-  const handleInstallBinary = async () => {
-    if (!onInstallBinary) return;
-    const agentType = formData.agentType;
-    setInstallingBinary(true);
-    setBinaryError(null);
-    try {
-      await onInstallBinary({ machineId: machine.id, agentType });
-      // Flipping to 'installed' unblocks the capability probe effect below.
-      setBinaryState({ agentType, status: 'installed' });
-    } catch (error) {
-      setBinaryState({ agentType, status: 'not-installed' });
-      setBinaryError(error instanceof Error ? error.message : String(error));
-    } finally {
-      setInstallingBinary(false);
-    }
-  };
 
   const selectedTitleModelId =
     typeof formData.titleGeneration?.configOptionValues?.model === 'string'
@@ -2360,7 +2219,7 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
     if (isCustom) return undefined;
     if (probeTick === 0) return undefined;
     // Don't launch a binary-distribution agent to probe it until it's installed.
-    if (binaryRequired && !binaryReady) return undefined;
+    if (missingRequiredBinary) return undefined;
     if (!formData.agentType.trim()) return undefined;
     let cancelled = false;
     setProbing(true);
@@ -2440,8 +2299,7 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
     probeTick,
     isPreset,
     isCustom,
-    binaryRequired,
-    binaryReady,
+    missingRequiredBinary,
     requiresBuiltinVerification,
     builtinVerificationContext,
     persistConfigBeforeMachineLaunch,
@@ -2755,7 +2613,9 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
         'Update Lody on the target machine to finish this provider setup.'
       );
     }
-    if (binaryRequired && !binaryReady) {
+    if (missingRequiredBinary) {
+      if (binary.checkFailed)
+        return t('agents.acpBinary.statusError', 'Could not check the agent download');
       if (binaryStatus === 'unsupported-platform') {
         return t(
           'settings.agent.dialog.binaryUnsupported',
@@ -2764,16 +2624,14 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
       }
       if (binaryStatus === 'error') {
         return (
-          effectiveBinaryState?.error ??
-          binaryError ??
+          binary.installError ??
           t('settings.agent.dialog.binaryDownloadFailed', 'The agent runtime download failed.')
         );
       }
       return formatBinaryStatusText(
         t,
-        binaryStatus,
-        effectiveBinaryState,
-        usesDefaultManagedRuntime
+        binary.progress?.status ?? binaryStatus,
+        binary.progress?.percent
       );
     }
     if (isCustom && !parsedCustomAcp) {
@@ -3442,6 +3300,16 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
             </div>
           )}
 
+          {showBinaryPanel && (
+            <AgentBinaryPanel
+              binary={binary}
+              runtimeName={usesDefaultManagedRuntime ? managedRuntime.displayName : undefined}
+              incompatibleHostMessage={incompatibleHostMessage}
+              backgroundSetup={backgroundBuiltinSetup}
+              probing={probing}
+            />
+          )}
+
           {builtinRuntimeOverrideKey && !activePreset && !hasIsolatedAccount ? (
             <div {...stylex.props(styles.stack)}>
               <Field
@@ -3695,86 +3563,6 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
                 }}
               />
             )}
-
-          {showBinaryPanel && (
-            <div {...stylex.props(surface.formBlock, styles.status)}>
-              {incompatibleHostMessage ? (
-                <p {...stylex.props(styles.statusWarning)}>{incompatibleHostMessage}</p>
-              ) : binaryStatus === 'unsupported-platform' ? (
-                <p {...stylex.props(styles.statusWarning)}>
-                  {t(
-                    'settings.agent.dialog.binaryUnsupported',
-                    "This agent isn't available for this machine's platform."
-                  )}
-                </p>
-              ) : binaryStatus === 'unknown' || binaryProgressActive ? (
-                <p {...stylex.props(styles.statusBusy)}>
-                  <Spinner size="small" />
-                  {formatBinaryStatusText(
-                    t,
-                    binaryStatus,
-                    effectiveBinaryState,
-                    usesDefaultManagedRuntime
-                  )}
-                </p>
-              ) : (
-                <div {...stylex.props(styles.status)}>
-                  <p {...stylex.props(styles.statusText)}>
-                    {binaryStatus === 'error'
-                      ? t(
-                          'settings.agent.dialog.binaryDownloadFailed',
-                          'The agent runtime download failed.'
-                        )
-                      : usesDefaultManagedRuntime
-                        ? backgroundBuiltinSetup
-                          ? t(
-                              'settings.agent.dialog.managedRuntimeQueuedAfterCreate',
-                              'The managed runtime is not downloaded or is out of date. Lody will download and verify it in the background after you add this provider.'
-                            )
-                          : t(
-                              'settings.agent.dialog.managedRuntimeNotInstalled',
-                              'The managed runtime is not downloaded or is out of date. Lody will download and verify it before creating this provider.'
-                            )
-                        : t(
-                            'settings.agent.dialog.binaryNotInstalled',
-                            'This agent must download a binary to this machine before it can be enabled.'
-                          )}
-                  </p>
-                  {(effectiveBinaryState?.error ?? binaryError) && (
-                    <p {...stylex.props(styles.statusWarning)}>
-                      {effectiveBinaryState?.error ?? binaryError}
-                    </p>
-                  )}
-                  {onInstallBinary &&
-                  (binaryStatus === 'not-installed' || binaryStatus === 'error') ? (
-                    <div {...stylex.props(styles.answer)}>
-                      <Button
-                        type="button"
-                        variant="secondary"
-                        size="small"
-                        disabled={installingBinary || probing}
-                        onClick={() => void handleInstallBinary()}
-                      >
-                        {installingBinary ? (
-                          <>
-                            <Spinner size="small" />
-                            {t('settings.agent.dialog.binaryDownloading', 'Downloading…')}
-                          </>
-                        ) : (
-                          <>
-                            <Download {...stylex.props(catalog.icon)} />
-                            {binaryStatus === 'error'
-                              ? t('settings.agent.dialog.binaryRetryDownload', 'Retry download')
-                              : t('settings.agent.dialog.binaryDownload', 'Download agent')}
-                          </>
-                        )}
-                      </Button>
-                    </div>
-                  ) : null}
-                </div>
-              )}
-            </div>
-          )}
 
           {/* The optional settings are one block — a card of ruled rows, each
               naming its setting and folding open in place — so they hold the
@@ -4169,16 +3957,108 @@ function OptionIcon({ option, className }: { option: AgentTypeOption; className?
   );
 }
 
+function AgentBinaryPanel({
+  binary,
+  runtimeName,
+  incompatibleHostMessage,
+  backgroundSetup,
+  probing,
+}: {
+  binary: ReturnType<typeof useAgentBinaryStatus>;
+  runtimeName?: string;
+  incompatibleHostMessage: string | null;
+  backgroundSetup: boolean;
+  probing: boolean;
+}) {
+  const { t } = useTranslation();
+  const { status, progress, targetVersion, installedVersion, checkFailed, failed, action } = binary;
+  const unsupported =
+    incompatibleHostMessage ??
+    (status === 'unsupported-platform'
+      ? t(
+          'settings.agent.dialog.binaryUnsupported',
+          "This agent isn't available for this machine's platform."
+        )
+      : null);
+  const busy = progress ?? (status === 'checking' || status === 'unknown' ? { status } : null);
+  const ActionIcon = checkFailed ? RefreshCw : Download;
+  return (
+    <div {...stylex.props(surface.formBlock, styles.runtimeRow)}>
+      <div role="status" {...stylex.props(styles.status)}>
+        {installedVersion && (
+          <p data-text-selectable {...stylex.props(surface.rowLabel)}>
+            {t('settings.agent.dialog.runtimeInstalled', '{{name}} {{version}} is installed', {
+              name: runtimeName,
+              version: installedVersion,
+            })}
+          </p>
+        )}
+        {unsupported ? (
+          <p {...stylex.props(styles.statusWarning)}>{unsupported}</p>
+        ) : checkFailed ? (
+          <p {...stylex.props(styles.statusWarning)}>
+            {t('agents.acpBinary.statusError', 'Could not check the agent download')}
+          </p>
+        ) : busy ? (
+          <p {...stylex.props(styles.statusBusy)}>
+            <Spinner size="small" />
+            {runtimeName && targetVersion ? (
+              <span>
+                {runtimeName} {targetVersion}
+              </span>
+            ) : null}
+            {formatBinaryStatusText(t, busy.status, progress?.percent)}
+          </p>
+        ) : failed ? (
+          <p {...stylex.props(styles.statusWarning)}>
+            {targetVersion && runtimeName ? `${runtimeName} ${targetVersion} · ` : null}
+            {t('settings.agent.dialog.binaryDownloadFailed', 'The agent runtime download failed.')}
+          </p>
+        ) : !installedVersion && status === 'not-installed' ? (
+          <p {...stylex.props(styles.statusText)}>
+            {runtimeName
+              ? backgroundSetup
+                ? t(
+                    'settings.agent.dialog.managedRuntimeQueuedAfterCreate',
+                    'The managed runtime is not downloaded or is out of date. Lody will download and verify it in the background after you add this provider.'
+                  )
+                : t(
+                    'settings.agent.dialog.runtimeMissing',
+                    '{{name}} is not installed on this machine.',
+                    { name: runtimeName }
+                  )
+              : t(
+                  'settings.agent.dialog.binaryNotInstalled',
+                  'This agent must download a binary to this machine before it can be enabled.'
+                )}
+          </p>
+        ) : null}
+      </div>
+      {action && (
+        <Button
+          type="button"
+          variant="secondary"
+          size="small"
+          disabled={probing && !checkFailed}
+          onClick={action.onClick}
+        >
+          <ActionIcon {...stylex.props(catalog.icon)} />
+          {action.label}
+        </Button>
+      )}
+    </div>
+  );
+}
+
 function formatBinaryStatusText(
   t: Translate,
-  status: 'unknown' | AgentBinaryRuntimeStatus,
-  state: { percent?: number } | null,
-  managedRuntime: boolean
+  status: ReturnType<typeof useAgentBinaryStatus>['status'],
+  percent?: number
 ): string {
   if (status === 'downloading') {
-    if (typeof state?.percent === 'number') {
+    if (typeof percent === 'number') {
       return t('settings.agent.dialog.binaryDownloadingPercent', 'Downloading… {{percent}}%', {
-        percent: Math.round(state.percent),
+        percent: Math.round(percent),
       });
     }
     return t('settings.agent.dialog.binaryDownloading', 'Downloading…');
@@ -4193,9 +4073,7 @@ function formatBinaryStatusText(
     return t('settings.agent.dialog.binaryPublishing', 'Installing runtime…');
   }
   if (status === 'not-installed') {
-    return managedRuntime
-      ? t('settings.agent.dialog.managedRuntimeDownloadRequired', 'Runtime download required…')
-      : t('settings.agent.dialog.binaryDownloadRequired', 'Agent download required…');
+    return t('settings.agent.dialog.binaryDownloadRequired', 'Agent download required…');
   }
   return t('settings.agent.dialog.binaryChecking', 'Checking download status…');
 }

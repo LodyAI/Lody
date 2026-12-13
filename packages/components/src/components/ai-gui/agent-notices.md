@@ -81,6 +81,10 @@ forced termination, and `sessionTerminationFailed` identifies failed termination
 Each has a localized title and guidance followed by the original diagnostic message.
 Older readers can still show the message as an ordinary warning.
 
+A timeout notice stays in history after a restart or a successful follow-up. Describe
+the forced stop as an attempt, without claiming the original task is still running.
+If resuming keeps failing, advise checking prior effects before continuing in a new session.
+
 The notice remains open in the conversation. It neither completes the assistant nor
 claims that sending the Stop RPC stopped the provider. Repeated Stop does not add
 another notice for the same turn and phase; a later turn can report the same error.

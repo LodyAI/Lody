@@ -33,9 +33,15 @@ afterEach(() => {
 describe('AgentWarningNotice', () => {
   it.each([
     ['sessionCancelFailed', 'Stop request failed', 'Lody will keep trying to end the task.'],
-    ['sessionStopTimedOut', 'Stopping took too long', 'Lody is trying to force it to end.'],
+    [
+      'sessionStopTimedOut',
+      'Stopping took too long',
+      'check what already ran and continue in a new session',
+    ],
     ['sessionTerminationFailed', 'Could not stop the task', 'The task may still be running'],
   ])('keeps %s visible with its raw error and recovery guidance', (source, title, guidance) => {
+    const error =
+      source === 'sessionStopTimedOut' ? 'ACP prompt cancellation timed out' : RAW_MESSAGE;
     act(() => {
       root.render(
         createElement(MessageRowView, {
@@ -48,7 +54,7 @@ describe('AgentWarningNotice', () => {
               {
                 type: 'system_notice',
                 name: 'agent_warning',
-                meta: { source, message: RAW_MESSAGE },
+                meta: { source, message: error },
               },
             ],
           },
@@ -58,7 +64,7 @@ describe('AgentWarningNotice', () => {
     const alert = container.querySelector('[role="alert"]');
     expect(alert?.textContent).toContain(title);
     expect(alert?.textContent).toContain(guidance);
-    expect(alert?.textContent).toContain(RAW_MESSAGE);
+    expect(alert?.textContent).toContain(error);
     expect(alert?.querySelector('dialog, details')).toBeNull();
   });
 });

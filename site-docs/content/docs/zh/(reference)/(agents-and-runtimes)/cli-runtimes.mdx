@@ -10,6 +10,12 @@ Lody 支持 [ACP Registry](https://agentclientprotocol.com/get-started/registry)
 
 <CliRuntimePreview locale="zh" />
 
+## 更新内置 Agent 的运行时
+
+打开 **设置 → AI Providers**，选择机器。对于由 Lody 管理的运行时，列表会在 Provider 名称旁显示已安装的版本。可以直接在列表中点击 **下载** 或 **更新至** 对应版本，查看目标版本和下载进度。下载失败时点击 **重试下载**。配置页也提供相同的操作。
+
+目标版本由这台机器上的 Lody CLI 指定。同一台机器上使用同一托管运行时的配置共享下载。正在运行的 Agent 会继续使用原版本，新版本通过校验后，下次启动 Agent 时生效。如果指定了自定义可执行文件路径，需要自行更新该文件。
+
 ## 内置 Lody Agent（Beta）
 
 Lody Agent 目前通过 **设置 → 偏好设置 → 开发者模式 → Beta 功能 → Lody Agent** 开启，使用随 Lody CLI 直接交付的原生 Agent 运行时。打开设置或开始对话时，不会从 npm

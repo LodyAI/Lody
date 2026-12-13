@@ -144,4 +144,41 @@ describe('buildAddLocalProjectMachineOptions', () => {
       ).toEqual({ kind: 'teammate', ownerName: null });
     }
   });
+  it('offers to turn the local agent on only for this computer while it is off', () => {
+    const thisComputer = machine('machine-this', 'My Mac', 'user-me');
+    const otherOwn = machine('machine-other', 'Old laptop', 'user-me');
+    const teammate = machine('machine-team', 'Build server', 'user-alex');
+    const args = {
+      visibleMachines: new Map([
+        [thisComputer.id, thisComputer],
+        [otherOwn.id, otherOwn],
+        [teammate.id, teammate],
+      ]),
+      accessByMachineId: new Map([
+        [thisComputer.id, access(thisComputer.id, 'user-me')],
+        [otherOwn.id, access(otherOwn.id, 'user-me')],
+        [teammate.id, access(teammate.id, 'user-alex')],
+      ]),
+      onlineMachineIds: new Set<MachineId>(),
+      localMachineId: null,
+      currentUserId: 'user-me',
+      security: plaintextSecurity,
+      ownerNameByUserId: new Map([['user-alex', 'Alex Chen']]),
+    };
+    const offerFor = (localAgentOffMachineId: MachineId | null, online = new Set<MachineId>()) =>
+      buildAddLocalProjectMachineOptions({
+        ...args,
+        localAgentOffMachineId,
+        onlineMachineIds: online,
+      })
+        .filter((item) => item.localAgentOff)
+        .map((item) => item.id);
+
+    expect(offerFor(thisComputer.id)).toEqual([thisComputer.id]);
+    // The agent is on (even if unhealthy): every offline row keeps its plain Offline state.
+    expect(offerFor(null)).toEqual([]);
+    // Never for a teammate's machine, nor once the machine is reachable some other way.
+    expect(offerFor(teammate.id)).toEqual([]);
+    expect(offerFor(thisComputer.id, new Set([thisComputer.id]))).toEqual([]);
+  });
 });

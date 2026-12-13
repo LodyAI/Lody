@@ -25,13 +25,23 @@ import {
 } from './deepseek-harness';
 
 export const MANAGED_BUILTIN_RUNTIMES = [
-  { runtimeName: 'antigravity', agentType: 'antigravity', displayName: 'Antigravity' },
-  { runtimeName: 'kimi-code', agentType: 'kimi', displayName: 'Kimi Code' },
-  { runtimeName: 'devin', agentType: 'devin', displayName: 'Devin' },
-  { runtimeName: 'grok-build', agentType: 'grok', displayName: 'Grok' },
-  { runtimeName: 'claude-code', agentType: 'claude', displayName: 'Claude Code' },
-  { runtimeName: 'codex', agentType: 'codex', displayName: 'Codex' },
-  { runtimeName: 'pi', agentType: 'pi', displayName: 'Pi' },
+  {
+    runtimeName: 'antigravity',
+    agentType: 'antigravity',
+    displayName: 'Antigravity',
+    pathKey: 'antigravityPath',
+  },
+  { runtimeName: 'kimi-code', agentType: 'kimi', displayName: 'Kimi Code', pathKey: 'kimiPath' },
+  { runtimeName: 'devin', agentType: 'devin', displayName: 'Devin', pathKey: 'devinPath' },
+  { runtimeName: 'grok-build', agentType: 'grok', displayName: 'Grok', pathKey: 'grokPath' },
+  {
+    runtimeName: 'claude-code',
+    agentType: 'claude',
+    displayName: 'Claude Code',
+    pathKey: 'claudeCodeExecutable',
+  },
+  { runtimeName: 'codex', agentType: 'codex', displayName: 'Codex', pathKey: 'codexPath' },
+  { runtimeName: 'pi', agentType: 'pi', displayName: 'Pi', pathKey: 'piPath' },
 ] as const;
 
 export type ManagedBuiltinRuntime = (typeof MANAGED_BUILTIN_RUNTIMES)[number];

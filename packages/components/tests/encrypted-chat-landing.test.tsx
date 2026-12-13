@@ -98,9 +98,10 @@ vi.mock('../src/hooks/useOrganization', () => ({ useOrganization: () => organiza
 /**
  * Sidebar row renders observed through React's devtools hook: a row rendered in a
  * commit when its fiber was reworked (not carried over) and its function ran.
+ * Vite 6 can suffix a memoized function with a number to distinguish the outer binding.
  */
 const sidebarRowRenders = vi.hoisted(() => {
-  const rowTypes = new Set(['UpdatedItemRow', 'SessionGroupRow']);
+  const rowName = /^(?:UpdatedItemRow|SessionGroupRow)\d*$/;
   type Fiber = {
     type: unknown;
     flags: number;
@@ -125,7 +126,7 @@ const sidebarRowRenders = vi.hoisted(() => {
       const stack: Fiber[] = [root.current];
       while (stack.length > 0) {
         const fiber = stack.pop()!;
-        if (typeof fiber.type === 'function' && rowTypes.has(fiber.type.name)) {
+        if (typeof fiber.type === 'function' && rowName.test(fiber.type.name)) {
           seen.add(fiber);
           if (!previous.has(fiber) && fiber.flags & PERFORMED_WORK)
             ids.push(fiber.memoizedProps.item?.id ?? fiber.memoizedProps.node?.item?.sessionId);

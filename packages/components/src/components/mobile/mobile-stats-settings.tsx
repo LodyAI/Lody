@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from 'react';
+import { type ReactNode, useCallback, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
 import { useOrganization } from '@/hooks/useOrganization';
@@ -7,6 +7,7 @@ import {
   UsageStackedAreaChart,
   type StackedAreaBucket,
 } from '@/components/settings/usage-stacked-area-chart';
+import { noCostEstimate, UsageCostLabel } from '@/components/settings/usage-cost-label';
 import { MobileSettingsSection } from '@/components/mobile/mobile-settings-row';
 import { useCountUp } from '@/hooks/use-count-up';
 import { stripRecommended } from '@/components/shared/acp-selector-options';
@@ -110,7 +111,7 @@ function HeroStat({
   ready,
   format,
 }: {
-  label: string;
+  label: ReactNode;
   value: number;
   ready: boolean;
   format: (value: number) => string;
@@ -224,9 +225,9 @@ export function MobileStatsSettings() {
               format={formatTokensCompact}
             />
             <HeroStat
-              label={t('workspace.usage.cost')}
+              label={<UsageCostLabel totals={activeTotals} />}
               value={activeTotals?.costUSD ?? 0}
-              ready={Boolean(activeTotals)}
+              ready={Boolean(activeTotals) && !noCostEstimate(activeTotals)}
               format={formatUSD}
             />
           </div>

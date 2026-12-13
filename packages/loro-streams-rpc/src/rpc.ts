@@ -602,6 +602,7 @@ export const LoroMachineAcpBinaryStatusRpcRequestSchema = BaseRpcRequestSchema.e
   params: z
     .object({
       agentType: z.string().trim().min(1),
+      includeRuntimeUpdate: z.literal(true).optional(),
     })
     .strict(),
 }).strict();
@@ -3949,6 +3950,7 @@ export class LoroStreamsMachineRpcClient {
 
   async requestMachineAcpBinaryStatus(options: {
     agentType: string;
+    includeRuntimeUpdate?: true;
     timeoutMs?: number;
   }): Promise<MachineAcpBinaryStatusResponse | null> {
     return (await this.sendRequest({
@@ -3956,6 +3958,7 @@ export class LoroStreamsMachineRpcClient {
       timeoutMs: options.timeoutMs ?? 30_000,
       params: {
         agentType: options.agentType,
+        ...(options.includeRuntimeUpdate && { includeRuntimeUpdate: true }),
       },
     })) as MachineAcpBinaryStatusResponse | null;
   }
@@ -4855,6 +4858,7 @@ export class LoroStreamsMachineRpcClient {
           timeoutMs: number;
           params: {
             agentType: string;
+            includeRuntimeUpdate?: true;
           };
         }
       | {

@@ -6,7 +6,12 @@ import { useTranslation } from 'react-i18next';
 import { currentWorkspaceSlugAtom } from '@/atoms';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { commands, getCommandKeybindings, useCommand } from '@/lib/commands';
-import { selectAndWriteLocalProject } from '@/lib/local-project-import';
+import {
+  LocalAgentDisabledError,
+  selectAndWriteLocalProject,
+  writeSelectedLocalProject,
+} from '@/lib/local-project-import';
+import { useEnableLocalAgent } from '@/hooks/use-enable-local-agent';
 import { useOpenSettings } from '@/hooks/use-open-settings';
 import { closeCurrentTabOrWindow } from '@/lib/desktop-tab-or-window-close';
 import { getIpcServices, onIpcEvent } from '@/lib/electron-ipc-client';
@@ -36,6 +41,7 @@ export function ElectronMenuHandler() {
   const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const { openSettings } = useOpenSettings();
+  const { offer: offerLocalAgent } = useEnableLocalAgent();
 
   // `workspace.openSettings` (the native menu's Settings item / ⌘, target) is defined in
   // `AppCommands` so it can carry a web ⌘, binding + show in the palette; the menu-action
@@ -84,11 +90,22 @@ export function ElectronMenuHandler() {
         ? services.localProjects.selectDirectory.bind(services.localProjects)
         : undefined;
       if (!importFn || !runtime) return;
+      const timeoutMessage = t('localProjects.add.timeout', 'The machine did not respond in time.');
       void selectAndWriteLocalProject({
         runtime,
         selectDirectory: importFn,
-        timeoutMessage: t('localProjects.add.timeout', 'The machine did not respond in time.'),
+        timeoutMessage,
       }).catch((error: unknown) => {
+        if (error instanceof LocalAgentDisabledError) {
+          const { rootPath } = error;
+          offerLocalAgent({
+            title: t('localAgent.disabled.addFolderTitle', "Couldn't add the folder"),
+            retry: async (machineId) => {
+              await writeSelectedLocalProject({ runtime, machineId, rootPath, timeoutMessage });
+            },
+          });
+          return;
+        }
         console.error('Failed to import local project', error);
         toast.error(error instanceof Error ? error.message : String(error));
       });

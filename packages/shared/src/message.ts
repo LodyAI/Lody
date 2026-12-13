@@ -567,6 +567,8 @@ export interface MachineAcpBinaryStatusRequest {
   machineId: MachineId;
   workspaceId: WorkspaceId;
   agentType: string;
+  /** Opt in only on machines advertising managedRuntimeUpdates. */
+  includeRuntimeUpdate?: true;
 }
 
 export interface MachineAcpBinaryStatusResponse {
@@ -584,7 +586,14 @@ export interface MachineAcpBinaryStatusResponse {
   command?: string;
   platformArch?: string;
   installPath?: string;
+  /** Launchable version when installed, otherwise the pin for a missing runtime. */
   version?: string;
+  /** Only present when this host can install a missing or replacement runtime. */
+  runtimeUpdate?: {
+    targetVersion: string;
+    phase: 'available' | 'downloading' | 'verifying' | 'extracting' | 'publishing' | 'failed';
+    percent?: number;
+  };
   current?: string;
   required?: string;
   error?: string;
@@ -1324,6 +1333,7 @@ export type LocalProjectControlRequest =
       localProjectId: LocalProjectId;
       skillDirs: string[];
       knownFingerprint?: string;
+      includeDisplayNames?: boolean;
       requestedByUserId?: string;
     }
   | {
@@ -1332,6 +1342,7 @@ export type LocalProjectControlRequest =
       machineId: MachineId;
       workspaceId: WorkspaceId;
       knownFingerprint?: string;
+      includeDisplayNames?: boolean;
       requestedByUserId?: string;
     }
   | {
@@ -1429,6 +1440,8 @@ export type LocalProjectControlErrorCode =
   | 'workspace_required'
   | 'workspace_not_found'
   | 'daemon_unavailable'
+  /** Desktop only: **Run local agent** is off, so there is no local machine to address. */
+  | 'local_agent_disabled'
   | 'access_denied'
   | 'local_project_not_found'
   | 'path_invalid'

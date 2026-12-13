@@ -87,6 +87,7 @@ function isProjectSkillsResult(value) {
             isObjectRecord(skill) &&
             typeof skill.id === 'string' &&
             typeof skill.name === 'string' &&
+            isOptionalString(skill.displayName) &&
             (typeof skill.description === 'undefined' || typeof skill.description === 'string') &&
             (typeof skill.version === 'undefined' || typeof skill.version === 'string') &&
             (typeof skill.author === 'undefined' || typeof skill.author === 'string') &&
@@ -435,6 +436,7 @@ function isLocalProjectControlRequest(value) {
       typeof value.localProjectId === 'string' &&
       isStringArray(value.skillDirs) &&
       isOptionalString(value.knownFingerprint) &&
+      isOptionalBoolean(value.includeDisplayNames) &&
       isOptionalString(value.requestedByUserId)
     );
   }
@@ -444,6 +446,7 @@ function isLocalProjectControlRequest(value) {
       isOptionalString(value.magpieGatewayUrl) &&
       typeof value.workspaceId === 'string' &&
       isOptionalString(value.knownFingerprint) &&
+      isOptionalBoolean(value.includeDisplayNames) &&
       isOptionalString(value.requestedByUserId)
     );
   }

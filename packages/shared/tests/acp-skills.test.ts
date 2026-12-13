@@ -8,6 +8,7 @@ import {
   DEFAULT_PROJECT_SKILL_DIR,
   applyProjectSkillsResultBudget,
   compareProjectSkillScope,
+  extractProjectSkillMetadata,
   getRegisteredGlobalSkillDirs,
   getRegisteredSkillDirs,
   getRegisteredSystemSkillDirs,
@@ -17,6 +18,18 @@ import {
 import { BUILTIN_AGENTS } from '../src/ai';
 
 describe('project skills helpers', () => {
+  it('keeps the invocation name separate from the optional display_name', () => {
+    expect(
+      extractProjectSkillMetadata(
+        '---\nname: review-code\ndisplay_name: "  代码审查  "\ndescription: Find regressions\n---',
+        'dir'
+      )
+    ).toEqual({ name: 'review-code', displayName: '代码审查', description: 'Find regressions' });
+    expect(extractProjectSkillMetadata("---\ndisplay_name: '  '\n---", 'dir')).toEqual({
+      name: 'dir',
+    });
+  });
+
   it('maps registered agents to provider-specific project directories', () => {
     const dirs = getRegisteredSkillDirs([
       { cliType: 'builtin', agentType: 'codex' },

@@ -20,6 +20,7 @@ import { useOrganization } from '@/hooks/useOrganization';
 import { prepareAndWriteLocalProject } from '@/lib/local-project-import';
 import { getLocalProjectVisibilityKey } from '@/lib/visible-local-project-index';
 import { useOpenSettings } from '@/hooks/use-open-settings';
+import { useLocalAgentOffMachineId } from '@/hooks/use-enable-local-agent';
 import {
   AddLocalProjectDialog,
   type AddLocalProjectDialogProps,
@@ -63,6 +64,7 @@ export function useAddLocalProjectMachines(): {
 } {
   const currentUserId = useAtomValue(userAtom)?.id ?? null;
   const localMachineId = useAtomValue(localMachineIdAtom);
+  const localAgentOffMachineId = useLocalAgentOffMachineId();
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const currentWorkspaceId = useAtomValue(currentWorkspaceIdAtom);
   const security = useWorkspaceSecurityContext(currentWorkspaceId ?? runtime?.workspaceId);
@@ -84,6 +86,7 @@ export function useAddLocalProjectMachines(): {
         accessByMachineId,
         onlineMachineIds,
         localMachineId,
+        localAgentOffMachineId,
         currentUserId,
         security,
         ownerNameByUserId,
@@ -93,6 +96,7 @@ export function useAddLocalProjectMachines(): {
       accessByMachineId,
       onlineMachineIds,
       localMachineId,
+      localAgentOffMachineId,
       currentUserId,
       security,
       ownerNameByUserId,
