@@ -107,13 +107,12 @@ fn validate_item(room_id: &str, turn_idx: usize, item_idx: usize, item: &Value) 
                 )));
             }
         }
-        "system_notice" => {
-            if !obj.get("name").is_some_and(Value::is_string) {
-                return Err(invalid_input(format!(
-                    "invalid Roost system_notice item {turn_idx}.{item_idx} in {room_id}: missing name"
-                )));
-            }
+        "system_notice" if !obj.get("name").is_some_and(Value::is_string) => {
+            return Err(invalid_input(format!(
+                "invalid Roost system_notice item {turn_idx}.{item_idx} in {room_id}: missing name"
+            )));
         }
+        "system_notice" => {}
         _ => {}
     }
     Ok(())
