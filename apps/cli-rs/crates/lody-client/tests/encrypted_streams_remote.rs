@@ -1473,3 +1473,165 @@ async fn encrypted_workspace_preserves_offline_and_transient_network_local_acces
     );
     assert_eq!(online_backend.streams.calls.load(Ordering::SeqCst), 0);
 }
+
+#[tokio::test]
+async fn encrypted_remote_cached_grant_hit_rejects_after_stop_start_without_poisoning_next_session()
+{
+    use tokio::sync::Notify;
+
+    struct PausingHostBridge {
+        token: Mutex<Option<String>>,
+        kek: Arc<MemoryKekCustody>,
+        arm: Mutex<Option<(usize, Arc<Notify>, Arc<Notify>)>>,
+    }
+
+    #[async_trait]
+    impl ClientHostBridge for PausingHostBridge {
+        async fn current_auth_token(&self, _server_id: &ServerId) -> PortResult<Option<String>> {
+            let pause_now = {
+                let mut g = self.arm.lock();
+                if let Some((rem, entered, release)) = g.as_mut() {
+                    if *rem <= 1 {
+                        let pair = (Arc::clone(entered), Arc::clone(release));
+                        *g = None;
+                        Some(pair)
+                    } else {
+                        *rem -= 1;
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some((entered, release)) = pause_now {
+                entered.notify_one();
+                release.notified().await;
+            }
+            Ok(self.token.lock().clone())
+        }
+
+        fn kek_custody(&self) -> Option<&dyn KekCustodyPort> {
+            Some(self.kek.as_ref())
+        }
+    }
+
+    let cloud = Arc::new(SimControlCloud::new());
+    let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let (repo_client, wire) = spawn_test_wire_server();
+    let backend = Arc::new(ScriptedControlBackend {
+        profile: test_profile(),
+        auth: MockAuthAccess,
+        streams: CountingStreamsTokens {
+            calls: AtomicUsize::new(0),
+        },
+        e2ee_control: ScriptedE2eeControl {
+            relays: IrohRelaySet {
+                urls: vec!["https://relay.lody.ai".to_string()],
+                bearer_token: None,
+            },
+            clock: Arc::clone(&clock),
+            default_gateway: Mutex::new("https://gw-1.example/e2ee-streams".to_string()),
+            calls: Mutex::new(Vec::new()),
+            scripted: Mutex::new(VecDeque::new()),
+        },
+    });
+    let host_bridge = Arc::new(PausingHostBridge {
+        token: Mutex::new(Some("host-bearer-1".to_string())),
+        kek: Arc::new(MemoryKekCustody::default()),
+        arm: Mutex::new(None),
+    });
+    let engine = Arc::new(
+        LoroE2eeRuntimeEngine::new(
+            Arc::clone(&repo_client),
+            Arc::clone(&backend) as Arc<dyn LodyControlBackend>,
+            Arc::clone(&host_bridge) as Arc<dyn ClientHostBridge>,
+            Arc::new(MemE2eeStore::new()),
+            Arc::clone(&clock) as Arc<dyn ClockPort>,
+        )
+        .with_blind_backend(cloud),
+    );
+    let rt = Arc::new(LodyClientRuntime::new(
+        repo_client,
+        Arc::clone(&backend) as Arc<dyn LodyControlBackend>,
+        Arc::clone(&host_bridge) as Arc<dyn ClientHostBridge>,
+        Arc::clone(&engine) as Arc<dyn ClientE2eeEngine>,
+        clock,
+    ));
+    let dir = tempfile::tempdir().expect("tempdir");
+    rt.start(ClientStartConfig {
+        server_profile: test_profile(),
+        base_data_dir: dir.path().to_path_buf(),
+        initial_workspace_id: None,
+        read_only_offline: false,
+    })
+    .await
+    .expect("start gen 1");
+
+    let ws = WorkspaceId("ws-cache-hit".to_string());
+    drop(
+        exec_e2ee(&rt, &ws, "create_group", json!({ "userId": "user-alice" }))
+            .await
+            .expect("create_group"),
+    );
+    drop(
+        rt.execute(ClientCommand::Workspace {
+            action: "attach".to_string(),
+            workspace_id: Some(ws.clone()),
+            payload: json!({}),
+        })
+        .await
+        .expect("attach seeds pending_grant cache"),
+    );
+    assert_eq!(backend.e2ee_control.calls.lock().len(), 1);
+
+    // Pause on call #3 of current_auth_token: inside finish_remote_op right on the cache-hit return path.
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    *host_bridge.arm.lock() = Some((3, Arc::clone(&entered), Arc::clone(&release)));
+    wire.lock().send_server_msg(ServerMessage::AuthTokenReq {
+        auth_id: 201,
+        namespace: ws.0.clone(),
+        remote_id: "origin".to_string(),
+        rejected_token: None,
+    });
+    entered.notified().await;
+
+    // Lifecycle stop + restart as next session before releasing the cached grant's finish_remote_op check.
+    rt.stop().await.expect("stop");
+    *host_bridge.token.lock() = Some("host-bearer-2".to_string());
+    rt.start(ClientStartConfig {
+        server_profile: test_profile(),
+        base_data_dir: dir.path().to_path_buf(),
+        initial_workspace_id: None,
+        read_only_offline: false,
+    })
+    .await
+    .expect("start gen 2");
+    release.notify_one();
+
+    let (auth_id, tok, err, _) = wait_for_auth_reply(&wire).await;
+    assert_eq!(auth_id, 201);
+    assert!(
+        tok.is_none(),
+        "stale cached AuthTokenGrant must never be returned across lifecycle restart"
+    );
+    assert!(err.is_some());
+    assert_eq!(backend.e2ee_control.calls.lock().len(), 1);
+
+    // Restarted session remains unfenced and healthy for fresh unlock + attach + fresh mint.
+    drop(
+        exec_e2ee(&rt, &ws, "unlock", json!({}))
+            .await
+            .expect("restarted unlock works"),
+    );
+    drop(
+        rt.execute(ClientCommand::Workspace {
+            action: "attach".to_string(),
+            workspace_id: Some(ws),
+            payload: json!({}),
+        })
+        .await
+        .expect("restarted attach succeeds without fencing"),
+    );
+    assert_eq!(backend.e2ee_control.calls.lock().len(), 2);
+}

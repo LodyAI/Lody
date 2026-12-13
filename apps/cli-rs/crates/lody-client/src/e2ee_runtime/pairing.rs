@@ -643,6 +643,8 @@ impl LoroE2eeRuntimeEngine {
         workspace_id: &WorkspaceId,
         payload: &Value,
     ) -> PortResult<Value> {
+        let gate = Arc::clone(&*self.session_gate.read());
+        let op_ticket = gate.begin_encrypted_op(true, true).await?;
         let pending = {
             let mut guard = self.workspaces.lock().await;
             let entry = guard.get_mut(workspace_id).ok_or_else(|| {
@@ -669,7 +671,13 @@ impl LoroE2eeRuntimeEngine {
         let rt = self
             .resolve_runtime_for_command(workspace_id, Some(pending.genesis))
             .await?;
-        match Box::pin(rt.complete_pairing(&pending.session, user_id, member_id)).await {
+        let complete_res =
+            Box::pin(rt.complete_pairing(&pending.session, user_id, member_id)).await;
+        if let Err(fence_err) = gate.finish_encrypted_op(&op_ticket, true).await {
+            drop(pending);
+            return Err(fence_err);
+        }
+        match complete_res {
             Ok(snap) => {
                 let genesis_hash = hex::encode(snap.genesis);
                 self.verify_and_pin_mode(
@@ -693,7 +701,9 @@ impl LoroE2eeRuntimeEngine {
             Err(err) => {
                 if !matches!(err, RuntimeError::PendingWipe { .. }) {
                     let mut guard = self.workspaces.lock().await;
-                    if let Some(entry) = guard.get_mut(workspace_id) {
+                    if let Some(entry) = guard.get_mut(workspace_id)
+                        && entry.pending_pairing.is_none()
+                    {
                         entry.pending_pairing = Some(pending);
                     }
                 }

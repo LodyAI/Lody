@@ -227,6 +227,28 @@ pub(crate) async fn execute_command(
     }
 }
 
+async fn resolve_auth_status_and_user(
+    runtime: &LodyClientRuntime,
+    server_id: &lody_core::ServerId,
+) -> PortResult<(bool, Option<lody_ports::UserId>)> {
+    let auth_access = runtime.control_backend().auth_and_access();
+    if runtime.host_bridge().is_host_connected() {
+        let maybe_tok = runtime.host_bridge().current_auth_token(server_id).await?;
+        let Some(tok) = maybe_tok
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok((false, None));
+        };
+        let user_id = auth_access.verify_bearer_user_id(tok).await?;
+        return Ok((true, user_id));
+    }
+    let has_local = auth_access.has_local_auth_credential();
+    let user_id = auth_access.current_user_id().await?;
+    Ok((has_local.unwrap_or(user_id.is_some()), user_id))
+}
+
 async fn execute_auth(
     runtime: &LodyClientRuntime,
     action: &str,
@@ -235,27 +257,17 @@ async fn execute_auth(
     let profile = runtime.control_backend().profile();
     match action {
         "current_token_status" => {
-            let token = runtime
-                .host_bridge()
-                .current_auth_token(&profile.server_id)
-                .await?;
-            let user_id = runtime
-                .control_backend()
-                .auth_and_access()
-                .current_user_id()
-                .await?;
+            let (authenticated, user_id) =
+                resolve_auth_status_and_user(runtime, &profile.server_id).await?;
             json_reply(json!({
                 "serverId": profile.server_id.as_str(),
-                "authenticated": token.is_some(),
+                "authenticated": authenticated,
                 "userId": user_id,
             }))
         }
         "current_user" => {
-            let user_id = runtime
-                .control_backend()
-                .auth_and_access()
-                .current_user_id()
-                .await?;
+            let (_authenticated, user_id) =
+                resolve_auth_status_and_user(runtime, &profile.server_id).await?;
             json_reply(json!({ "userId": user_id }))
         }
         "profile" | "get_profile" => json_reply(json!({

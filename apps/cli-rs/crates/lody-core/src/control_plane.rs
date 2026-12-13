@@ -91,6 +91,16 @@ pub trait StreamsTokenPort: Send + Sync {
         &self,
         workspace_id: &WorkspaceId,
     ) -> PortResult<StreamsSyncToken>;
+
+    /// Mints a short-lived sync token for `workspace_id` using an explicit host bearer token
+    /// without mutating backend-wide credentials.
+    async fn mint_streams_sync_token_with_bearer(
+        &self,
+        workspace_id: &WorkspaceId,
+        _bearer_token: &str,
+    ) -> PortResult<StreamsSyncToken> {
+        self.mint_streams_sync_token(workspace_id).await
+    }
 }
 
 /// Unverified encrypted workspace candidate returned by `e2eeMembers:workspaces`.

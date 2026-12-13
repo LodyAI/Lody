@@ -2053,4 +2053,5 @@ mod tests {
 }
 
 #[cfg(all(test, feature = "connected"))]
+#[path = "assembly_connected_tests.rs"]
 mod assembly_connected_tests;

@@ -16,6 +16,9 @@ struct HostSessionState {
     generation: u64,
     bound_token_digest: Option<[u8; 32]>,
     bound_user_id: Option<String>,
+    /// True only when the current active session bound a token retrieved from a connected
+    /// `DesktopHost`; `false` in standalone mode where `DesktopHost` was never attached.
+    bound_via_host: bool,
     /// Preserved across `reset_for_stop()` so an offline restart (`readOnlyOffline = true`) can
     /// confirm the host stayed on the same account without contacting remote auth servers.
     last_session_token_digest: Option<[u8; 32]>,
@@ -29,6 +32,7 @@ impl Default for HostSessionState {
             generation: 1,
             bound_token_digest: None,
             bound_user_id: None,
+            bound_via_host: false,
             last_session_token_digest: None,
             last_session_user_id: None,
             fenced_reason: None,
@@ -109,6 +113,7 @@ impl HostSessionGuard {
             if let Some(user_id) = guard.bound_user_id.take() {
                 guard.last_session_user_id = Some(user_id);
             }
+            guard.bound_via_host = false;
             guard.fenced_reason = None;
         }
         self.clear_remote_grants();
@@ -123,9 +128,29 @@ impl HostSessionGuard {
         }
     }
 
+    pub(crate) fn is_ticket_current(&self, ticket: &SessionOpTicket) -> bool {
+        self.state.lock().generation == ticket.generation
+    }
+
     fn fence(&self, reason: impl Into<String>) -> PortError {
         let msg = {
             let mut guard = self.state.lock();
+            guard.generation = guard.generation.saturating_add(1);
+            guard
+                .fenced_reason
+                .get_or_insert_with(|| reason.into())
+                .clone()
+        };
+        self.clear_remote_grants();
+        PortError::new(PortErrorKind::Unauthorized, msg)
+    }
+
+    fn fence_for_generation(&self, reason: impl Into<String>, expected_gen: u64) -> PortError {
+        let msg = {
+            let mut guard = self.state.lock();
+            if guard.generation != expected_gen {
+                return PortError::new(PortErrorKind::Unauthorized, SESSION_FENCE_MSG);
+            }
             guard.generation = guard.generation.saturating_add(1);
             guard
                 .fenced_reason
@@ -170,35 +195,79 @@ impl HostSessionGuard {
     }
 
     pub(crate) fn record_verified_user_inner(&self, user_id: &str) -> PortResult<()> {
-        self.reject_if_fenced_inner()?;
+        let expected_gen = self.state.lock().generation;
+        self.record_verified_user_for_generation(user_id, expected_gen)
+    }
+
+    fn record_verified_user_for_generation(
+        &self,
+        user_id: &str,
+        expected_gen: u64,
+    ) -> PortResult<()> {
         let trimmed = user_id.trim();
-        if trimmed.is_empty() {
-            return Err(self.fence("authenticated account ID is empty"));
-        }
-        let mut guard = self.state.lock();
-        if let Some(ref prev) = guard.bound_user_id {
-            if prev != trimmed {
-                drop(guard);
-                return Err(self.fence(
-                    "authenticated account identity changed; rebuild or reset E2EE runtime",
+        let mismatch = {
+            let mut guard = self.state.lock();
+            if guard.generation != expected_gen {
+                return Err(PortError::new(
+                    PortErrorKind::Unauthorized,
+                    SESSION_FENCE_MSG,
                 ));
             }
-        } else {
-            guard.bound_user_id = Some(trimmed.to_string());
-            guard.last_session_user_id = Some(trimmed.to_string());
+            if let Some(ref reason) = guard.fenced_reason {
+                let msg = reason.clone();
+                drop(guard);
+                self.clear_remote_grants();
+                return Err(PortError::new(PortErrorKind::Unauthorized, msg));
+            }
+            if trimmed.is_empty() {
+                true
+            } else if let Some(ref prev) = guard.bound_user_id {
+                prev != trimmed
+            } else {
+                guard.bound_user_id = Some(trimmed.to_string());
+                guard.last_session_user_id = Some(trimmed.to_string());
+                false
+            }
+        };
+        if mismatch {
+            let msg = if trimmed.is_empty() {
+                "authenticated account ID is empty"
+            } else {
+                "authenticated account identity changed; rebuild or reset E2EE runtime"
+            };
+            return Err(self.fence_for_generation(msg, expected_gen));
         }
         Ok(())
     }
 
-    async fn verify_active_backend_user(&self, require_online_token: bool) -> PortResult<()> {
+    async fn verify_active_backend_user(
+        &self,
+        require_online_token: bool,
+        expected_gen: u64,
+    ) -> PortResult<()> {
         let auth = self.control_backend.auth_and_access();
-        match auth.current_user_id().await {
-            Ok(Some(uid)) => self.record_verified_user_inner(&uid.0),
+        let res = auth.current_user_id().await;
+        let (stale_or_fenced, had_user) = {
+            let guard = self.state.lock();
+            if guard.generation != expected_gen {
+                (true, false)
+            } else {
+                (guard.fenced_reason.is_some(), guard.bound_user_id.is_some())
+            }
+        };
+        if stale_or_fenced {
+            return Err(PortError::new(
+                PortErrorKind::Unauthorized,
+                SESSION_FENCE_MSG,
+            ));
+        }
+        match res {
+            Ok(Some(uid)) => self.record_verified_user_for_generation(&uid.0, expected_gen),
             Ok(None) => {
-                let had_user = self.state.lock().bound_user_id.is_some();
                 if had_user || require_online_token {
-                    return Err(self.fence(
+                    return Err(self.fence_for_generation(
                         "backend account session expired or signed out; rebuild or reset E2EE runtime",
+                        expected_gen,
                     ));
                 }
                 Ok(())
@@ -209,7 +278,7 @@ impl HostSessionGuard {
                     PortErrorKind::Unauthorized | PortErrorKind::Forbidden
                 ) =>
             {
-                Err(self.fence(err.message))
+                Err(self.fence_for_generation(err.message, expected_gen))
             }
             Err(err) => {
                 if require_online_token {
@@ -228,10 +297,17 @@ impl HostSessionGuard {
         require_online_token: bool,
         check_verified_user: bool,
         offline: bool,
+        expected_gen: u64,
     ) -> PortResult<()> {
         let trimmed = raw_token.trim();
         let (bound_digest, bound_user, prior_digest, prior_user) = {
             let guard = self.state.lock();
+            if guard.generation != expected_gen {
+                return Err(PortError::new(
+                    PortErrorKind::Unauthorized,
+                    SESSION_FENCE_MSG,
+                ));
+            }
             (
                 guard.bound_token_digest,
                 guard.bound_user_id.clone(),
@@ -244,7 +320,7 @@ impl HostSessionGuard {
         match bound_digest {
             Some(prev) if prev == host_digest => {
                 if !offline && check_verified_user {
-                    self.verify_active_backend_user(require_online_token)
+                    self.verify_active_backend_user(require_online_token, expected_gen)
                         .await?;
                 }
                 Ok(())
@@ -253,41 +329,50 @@ impl HostSessionGuard {
                 if offline && !require_online_token {
                     // Offline mode cannot verify whether a changed host token belongs to the
                     // same verified account, so reject instead of exposing cached E2EE state.
-                    return Err(self.fence(SESSION_FENCE_MSG));
+                    return Err(self.fence_for_generation(SESSION_FENCE_MSG, expected_gen));
                 }
-                // Host token changed during an active session: verify before mutating backend.
                 let Some(expected_user) = bound_user else {
-                    if !auth.sync_bearer_token(Some(trimmed)) {
-                        return Err(self.fence(SESSION_FENCE_MSG));
-                    }
-                    self.clear_remote_grants();
-                    {
-                        let mut guard = self.state.lock();
-                        guard.bound_token_digest = Some(host_digest);
-                        guard.last_session_token_digest = Some(host_digest);
-                    }
-                    return self.verify_active_backend_user(require_online_token).await;
+                    // Prior session bound only a token digest (e.g. local unlock without online
+                    // identity verification), so swapping to another token cannot prove same-owner
+                    // continuity for unlocked group state and must fence.
+                    return Err(self.fence_for_generation(SESSION_FENCE_MSG, expected_gen));
                 };
-                match auth.verify_bearer_user_id(trimmed).await {
+                let verified = auth.verify_bearer_user_id(trimmed).await;
+                if self.state.lock().generation != expected_gen {
+                    return Err(PortError::new(
+                        PortErrorKind::Unauthorized,
+                        SESSION_FENCE_MSG,
+                    ));
+                }
+                match verified {
                     Ok(Some(uid)) if uid.0.trim() == expected_user => {
                         if auth.sync_bearer_token(Some(trimmed)) {
                             self.clear_remote_grants();
                             let mut guard = self.state.lock();
+                            if guard.generation != expected_gen {
+                                return Err(PortError::new(
+                                    PortErrorKind::Unauthorized,
+                                    SESSION_FENCE_MSG,
+                                ));
+                            }
                             guard.bound_token_digest = Some(host_digest);
+                            guard.bound_via_host = true;
                             guard.last_session_token_digest = Some(host_digest);
                             Ok(())
                         } else {
-                            Err(self.fence(SESSION_FENCE_MSG))
+                            Err(self.fence_for_generation(SESSION_FENCE_MSG, expected_gen))
                         }
                     }
-                    Ok(Some(_other_user)) | Ok(None) => Err(self.fence(SESSION_FENCE_MSG)),
+                    Ok(Some(_other_user)) | Ok(None) => {
+                        Err(self.fence_for_generation(SESSION_FENCE_MSG, expected_gen))
+                    }
                     Err(err)
                         if matches!(
                             err.kind,
                             PortErrorKind::Unauthorized | PortErrorKind::Forbidden
                         ) =>
                     {
-                        Err(self.fence(SESSION_FENCE_MSG))
+                        Err(self.fence_for_generation(SESSION_FENCE_MSG, expected_gen))
                     }
                     Err(err) => {
                         // Never fall back to cached grants when host token already diverged.
@@ -301,7 +386,7 @@ impl HostSessionGuard {
                     if let Some(prev_digest) = prior_digest
                         && prev_digest != host_digest
                     {
-                        return Err(self.fence(SESSION_FENCE_MSG));
+                        return Err(self.fence_for_generation(SESSION_FENCE_MSG, expected_gen));
                     }
                     if prior_digest.is_none()
                         && matches!(
@@ -309,9 +394,15 @@ impl HostSessionGuard {
                             Some(Some(startup_digest)) if startup_digest != host_digest
                         )
                     {
-                        return Err(self.fence(SESSION_FENCE_MSG));
+                        return Err(self.fence_for_generation(SESSION_FENCE_MSG, expected_gen));
                     }
                     let mut guard = self.state.lock();
+                    if guard.generation != expected_gen {
+                        return Err(PortError::new(
+                            PortErrorKind::Unauthorized,
+                            SESSION_FENCE_MSG,
+                        ));
+                    }
                     if let Some(ref reason) = guard.fenced_reason {
                         let msg = reason.clone();
                         drop(guard);
@@ -319,6 +410,7 @@ impl HostSessionGuard {
                         return Err(PortError::new(PortErrorKind::Unauthorized, msg));
                     }
                     guard.bound_token_digest = Some(host_digest);
+                    guard.bound_via_host = true;
                     guard.last_session_token_digest = Some(host_digest);
                     if prior_digest == Some(host_digest) && guard.bound_user_id.is_none() {
                         guard.bound_user_id = prior_user;
@@ -326,21 +418,37 @@ impl HostSessionGuard {
                     return Ok(());
                 }
 
+                if self.state.lock().generation != expected_gen {
+                    return Err(PortError::new(
+                        PortErrorKind::Unauthorized,
+                        SESSION_FENCE_MSG,
+                    ));
+                }
                 // Online first host token observation: align backend credential before verifying user.
                 if let Some(backend_state) = self.backend_digest_state()
                     && backend_state != Some(host_digest)
                     && !auth.sync_bearer_token(Some(trimmed))
                 {
-                    return Err(self.fence(
+                    return Err(self.fence_for_generation(
                         "host auth token does not match startup control backend credential; rebuild or switch profile",
+                        expected_gen,
                     ));
                 }
                 let switched_from_prior = prior_digest.is_some_and(|prev| prev != host_digest);
                 if check_verified_user || require_online_token || switched_from_prior {
-                    self.verify_active_backend_user(require_online_token || switched_from_prior)
-                        .await?;
+                    self.verify_active_backend_user(
+                        require_online_token || switched_from_prior,
+                        expected_gen,
+                    )
+                    .await?;
                 }
                 let mut guard = self.state.lock();
+                if guard.generation != expected_gen {
+                    return Err(PortError::new(
+                        PortErrorKind::Unauthorized,
+                        SESSION_FENCE_MSG,
+                    ));
+                }
                 if let Some(ref reason) = guard.fenced_reason {
                     let msg = reason.clone();
                     drop(guard);
@@ -348,15 +456,26 @@ impl HostSessionGuard {
                     return Err(PortError::new(PortErrorKind::Unauthorized, msg));
                 }
                 guard.bound_token_digest = Some(host_digest);
+                guard.bound_via_host = true;
                 guard.last_session_token_digest = Some(host_digest);
                 Ok(())
             }
         }
     }
 
-    async fn handle_host_token_absent(&self, require_online_token: bool) -> PortResult<()> {
+    async fn handle_host_token_absent(
+        &self,
+        require_online_token: bool,
+        expected_gen: u64,
+    ) -> PortResult<()> {
         let had_session = {
             let guard = self.state.lock();
+            if guard.generation != expected_gen {
+                return Err(PortError::new(
+                    PortErrorKind::Unauthorized,
+                    SESSION_FENCE_MSG,
+                ));
+            }
             guard.bound_token_digest.is_some()
                 || guard.bound_user_id.is_some()
                 || guard.last_session_token_digest.is_some()
@@ -365,13 +484,13 @@ impl HostSessionGuard {
         let auth = self.control_backend.auth_and_access();
         if had_session {
             drop(auth.sync_bearer_token(None));
-            return Err(self.fence(SESSION_FENCE_MSG));
+            return Err(self.fence_for_generation(SESSION_FENCE_MSG, expected_gen));
         }
         if !auth.sync_bearer_token(None)
             && self.has_e2ee_control()
             && matches!(self.backend_digest_state(), Some(Some(_)))
         {
-            return Err(self.fence(SESSION_FENCE_MSG));
+            return Err(self.fence_for_generation(SESSION_FENCE_MSG, expected_gen));
         }
         self.clear_remote_grants();
         if require_online_token {
@@ -381,6 +500,108 @@ impl HostSessionGuard {
             ));
         }
         Ok(())
+    }
+
+    async fn ensure_disconnected_host_session(
+        &self,
+        expected_gen: u64,
+        offline: bool,
+        require_online_token: bool,
+        check_verified_user: bool,
+    ) -> PortResult<SessionOpTicket> {
+        let (bound_via_host, bound_digest, bound_user, prior_digest, had_prior) = {
+            let guard = self.state.lock();
+            if guard.generation != expected_gen {
+                return Err(PortError::new(
+                    PortErrorKind::Unauthorized,
+                    SESSION_FENCE_MSG,
+                ));
+            }
+            (
+                guard.bound_via_host,
+                guard.bound_token_digest,
+                guard.bound_user_id.clone(),
+                guard.last_session_token_digest,
+                guard.last_session_token_digest.is_some() || guard.last_session_user_id.is_some(),
+            )
+        };
+        if bound_via_host {
+            if require_online_token {
+                self.clear_remote_grants();
+                return Err(PortError::new(
+                    PortErrorKind::Unavailable,
+                    "DesktopHost disconnected during active encrypted session",
+                ));
+            }
+            return Ok(self.snapshot_ticket());
+        }
+
+        // Standalone mode (no connected DesktopHost in this lifecycle generation).
+        let backend_state = self.backend_digest_state();
+        if offline && !require_online_token {
+            match backend_state {
+                Some(Some(curr_digest)) => {
+                    if let Some(prev) = bound_digest.or(prior_digest)
+                        && prev != curr_digest
+                    {
+                        return Err(self.fence_for_generation(SESSION_FENCE_MSG, expected_gen));
+                    }
+                    let mut guard = self.state.lock();
+                    if guard.generation != expected_gen {
+                        return Err(PortError::new(
+                            PortErrorKind::Unauthorized,
+                            SESSION_FENCE_MSG,
+                        ));
+                    }
+                    guard.bound_token_digest.get_or_insert(curr_digest);
+                    guard.last_session_token_digest.get_or_insert(curr_digest);
+                }
+                Some(None) => {
+                    if bound_digest.is_some() || had_prior {
+                        return Err(self.fence_for_generation(SESSION_FENCE_MSG, expected_gen));
+                    }
+                }
+                None => {}
+            }
+            return Ok(self.snapshot_ticket());
+        }
+
+        match backend_state {
+            Some(Some(curr_digest)) if bound_digest.is_some_and(|prev| prev != curr_digest) => {
+                if bound_user.is_none() {
+                    return Err(self.fence_for_generation(SESSION_FENCE_MSG, expected_gen));
+                }
+                self.verify_active_backend_user(require_online_token, expected_gen)
+                    .await?;
+            }
+            Some(None) if require_online_token || bound_digest.is_some() => {
+                if bound_digest.is_some() || had_prior {
+                    return Err(self.fence_for_generation(SESSION_FENCE_MSG, expected_gen));
+                }
+                return Err(PortError::new(
+                    PortErrorKind::Unauthorized,
+                    "no active auth token for encrypted session",
+                ));
+            }
+            _ => {}
+        }
+
+        if !offline && (check_verified_user || (require_online_token && bound_user.is_none())) {
+            self.verify_active_backend_user(require_online_token, expected_gen)
+                .await?;
+        }
+        if let Some(Some(curr_digest)) = self.backend_digest_state() {
+            let mut guard = self.state.lock();
+            if guard.generation != expected_gen {
+                return Err(PortError::new(
+                    PortErrorKind::Unauthorized,
+                    SESSION_FENCE_MSG,
+                ));
+            }
+            guard.bound_token_digest = Some(curr_digest);
+            guard.last_session_token_digest = Some(curr_digest);
+        }
+        Ok(self.snapshot_ticket())
     }
 
     pub(crate) async fn ensure_encrypted_session_consistent(
@@ -393,48 +614,29 @@ impl HostSessionGuard {
             return Ok(self.snapshot_ticket());
         }
         let offline = self.read_only_offline.load(Ordering::Acquire);
+        let expected_gen = self.state.lock().generation;
 
-        let server_id = self.server_id.read().clone();
         if !self.host_bridge.is_host_connected() {
-            let (bound, had_prior) = {
-                let guard = self.state.lock();
-                (
-                    guard.bound_token_digest.is_some(),
-                    guard.last_session_token_digest.is_some()
-                        || guard.last_session_user_id.is_some(),
+            return self
+                .ensure_disconnected_host_session(
+                    expected_gen,
+                    offline,
+                    require_online_token,
+                    check_verified_user,
                 )
-            };
-            if bound || (offline && !require_online_token && !had_prior) {
-                if require_online_token {
-                    self.clear_remote_grants();
-                    return Err(PortError::new(
-                        PortErrorKind::Unavailable,
-                        "DesktopHost disconnected during active encrypted session",
-                    ));
-                }
-                return Ok(self.snapshot_ticket());
-            }
-            if require_online_token && matches!(self.backend_digest_state(), Some(None)) {
-                return Err(PortError::new(
-                    PortErrorKind::Unauthorized,
-                    "no active auth token for encrypted session",
-                ));
-            }
-            if !offline && check_verified_user {
-                self.verify_active_backend_user(require_online_token)
-                    .await?;
-            }
-            if let Some(Some(startup_digest)) = self.backend_digest_state() {
-                let mut guard = self.state.lock();
-                guard.bound_token_digest.get_or_insert(startup_digest);
-                guard
-                    .last_session_token_digest
-                    .get_or_insert(startup_digest);
-            }
-            return Ok(self.snapshot_ticket());
+                .await;
         }
 
-        match self.host_bridge.current_auth_token(&server_id).await {
+        let server_id = self.server_id.read().clone();
+        let host_res = self.host_bridge.current_auth_token(&server_id).await;
+        if self.state.lock().generation != expected_gen {
+            return Err(PortError::new(
+                PortErrorKind::Unauthorized,
+                SESSION_FENCE_MSG,
+            ));
+        }
+
+        match host_res {
             Ok(maybe_token) => match maybe_token
                 .as_deref()
                 .and_then(|raw| Self::digest_non_empty(raw).map(|digest| (raw, digest)))
@@ -446,11 +648,13 @@ impl HostSessionGuard {
                         require_online_token,
                         check_verified_user,
                         offline,
+                        expected_gen,
                     )
                     .await?;
                 }
                 None => {
-                    self.handle_host_token_absent(require_online_token).await?;
+                    self.handle_host_token_absent(require_online_token, expected_gen)
+                        .await?;
                 }
             },
             Err(err)
@@ -459,7 +663,7 @@ impl HostSessionGuard {
                     PortErrorKind::Unauthorized | PortErrorKind::Forbidden
                 ) =>
             {
-                return Err(self.fence(err.message));
+                return Err(self.fence_for_generation(err.message, expected_gen));
             }
             Err(err) => {
                 let bound = {
@@ -479,10 +683,16 @@ impl HostSessionGuard {
                     && check_verified_user
                     && err.kind == PortErrorKind::CapabilityUnavailable
                 {
-                    self.verify_active_backend_user(require_online_token)
+                    self.verify_active_backend_user(require_online_token, expected_gen)
                         .await?;
                 }
             }
+        }
+        if self.state.lock().generation != expected_gen {
+            return Err(PortError::new(
+                PortErrorKind::Unauthorized,
+                SESSION_FENCE_MSG,
+            ));
         }
         Ok(self.snapshot_ticket())
     }
@@ -501,12 +711,22 @@ impl HostSessionGuard {
         ticket: &SessionOpTicket,
         require_online_token: bool,
     ) -> PortResult<()> {
+        if self.state.lock().generation != ticket.generation {
+            return Err(PortError::new(
+                PortErrorKind::Unauthorized,
+                SESSION_FENCE_MSG,
+            ));
+        }
         let now = self
             .ensure_encrypted_session_consistent(require_online_token, false)
             .await?;
-        if now.generation != ticket.generation
-            || (ticket.user_id.is_some() && now.user_id != ticket.user_id)
-        {
+        if now.generation != ticket.generation {
+            return Err(PortError::new(
+                PortErrorKind::Unauthorized,
+                SESSION_FENCE_MSG,
+            ));
+        }
+        if ticket.user_id.is_some() && now.user_id != ticket.user_id {
             self.clear_remote_grants();
             return Err(PortError::new(
                 PortErrorKind::Unauthorized,

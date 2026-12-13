@@ -115,27 +115,31 @@ impl AuthTokenProvider for LodyAuthTokenProvider {
             WorkspaceSecurityMode::Plaintext => {}
         }
 
-        let server_id = self.server_id.read().clone();
-        let host_token = self
-            .host_bridge
-            .current_auth_token(&server_id)
-            .await
-            .map_err(|err| ClientError::Rejected(format!("host auth token failed: {err}")))?;
-        let Some(_active_host_token) = host_token else {
-            return Err(ClientError::Rejected(format!(
-                "no active host auth token for server '{}'",
-                server_id.as_str()
-            )));
-        };
-
-        let sync_token = self
-            .control_backend
-            .streams_tokens()
-            .mint_streams_sync_token(&ws_id)
-            .await
-            .map_err(|err| {
-                ClientError::Rejected(format!("streams sync token mint failed: {err}"))
-            })?;
+        let streams_port = self.control_backend.streams_tokens();
+        let sync_token = if self.host_bridge.is_host_connected() {
+            let server_id = self.server_id.read().clone();
+            let host_token = self
+                .host_bridge
+                .current_auth_token(&server_id)
+                .await
+                .map_err(|err| ClientError::Rejected(format!("host auth token failed: {err}")))?;
+            let Some(active_host_token) = host_token
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return Err(ClientError::Rejected(format!(
+                    "no active host auth token for server '{}'",
+                    server_id.as_str()
+                )));
+            };
+            streams_port
+                .mint_streams_sync_token_with_bearer(&ws_id, active_host_token)
+                .await
+        } else {
+            streams_port.mint_streams_sync_token(&ws_id).await
+        }
+        .map_err(|err| ClientError::Rejected(format!("streams sync token mint failed: {err}")))?;
 
         if rejected_token.is_some_and(|rejected| rejected == sync_token.token) {
             return Err(ClientError::Rejected(format!(

@@ -127,7 +127,9 @@ impl ClientHostBridge for LiveTestHostBridge {
 }
 
 #[cfg(feature = "connected")]
-async fn read_test_http_req(stream: &mut tokio::net::TcpStream) -> Option<(Option<String>, Value)> {
+async fn read_test_http_req(
+    stream: &mut tokio::net::TcpStream,
+) -> Option<(String, Option<String>, Value)> {
     use tokio::io::AsyncReadExt;
 
     let mut raw = Vec::new();
@@ -143,6 +145,12 @@ async fn read_test_http_req(stream: &mut tokio::net::TcpStream) -> Option<(Optio
         }
     };
     let header_text = std::str::from_utf8(&raw[..header_end]).ok()?;
+    let req_path = header_text
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .unwrap_or("")
+        .to_string();
     let header_val = |name: &str| {
         header_text.lines().find_map(|line| {
             let (k, v) = line.split_once(':')?;
@@ -163,7 +171,7 @@ async fn read_test_http_req(stream: &mut tokio::net::TcpStream) -> Option<(Optio
         raw.extend_from_slice(&tmp[..n]);
     }
     let body = serde_json::from_slice(&raw[header_end..header_end + content_len]).ok()?;
-    Some((bearer, body))
+    Some((req_path, bearer, body))
 }
 
 #[derive(Default)]
@@ -178,6 +186,7 @@ struct ConnectedTestHub {
     fetched_creds: Vec<(String, String)>,
     published_creds: Vec<(String, String)>,
     http_calls: Vec<(String, String)>,
+    force_error_path: Option<&'static str>,
     pause: Option<(
         &'static str,
         Arc<tokio::sync::Notify>,
@@ -243,9 +252,41 @@ async fn spawn_connected_test_hub(
             let srv_state = Arc::clone(&hub_state);
             let srv_origin = srv_origin.clone();
             tokio::spawn(async move {
-                let Some((bearer, body)) = read_test_http_req(&mut stream).await else {
+                let Some((req_path, bearer, body)) = read_test_http_req(&mut stream).await else {
                     return;
                 };
+                if req_path == "/api/loro-streams/token" {
+                    let tok = bearer.unwrap_or_default();
+                    let ws = body
+                        .get("workspaceId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let valid = {
+                        let mut g = srv_state.lock().await;
+                        g.http_calls.push((req_path, tok.clone()));
+                        g.token_accounts.contains_key(&tok)
+                    };
+                    let (status, resp_body) = if valid {
+                        (
+                            "200 OK",
+                            serde_json::to_string(&json!({
+                                "token": format!("plain-stream-{tok}-{ws}"),
+                                "gatewayBaseUrl": format!("{srv_origin}/streams"),
+                                "expiresIn": 300,
+                            }))
+                            .expect("streams json"),
+                        )
+                    } else {
+                        ("401 Unauthorized", "unauthorized".to_string())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    drop(stream.write_all(resp.as_bytes()).await);
+                    return;
+                }
                 let path = body.get("path").and_then(Value::as_str).unwrap_or("");
                 let args = body.get("args").cloned().unwrap_or(Value::Null);
                 let tok = bearer
@@ -256,7 +297,7 @@ async fn spawn_connected_test_hub(
                             .map(ToOwned::to_owned)
                     })
                     .unwrap_or_default();
-                let (caller_acct, pause_wait) = {
+                let (caller_acct, pause_wait, forced_err) = {
                     let mut g = srv_state.lock().await;
                     g.http_calls.push((path.to_string(), tok.clone()));
                     let acct = g.token_accounts.get(&tok).copied().unwrap_or("");
@@ -265,11 +306,22 @@ async fn spawn_connected_test_hub(
                         .as_ref()
                         .filter(|(target, _, _)| *target == path)
                         .map(|(_, entered, release)| (Arc::clone(entered), Arc::clone(release)));
-                    (acct, p)
+                    let ferr = g.force_error_path.is_some_and(|target| target == path);
+                    (acct, p, ferr)
                 };
                 if let Some((entered, release)) = pause_wait {
                     entered.notify_one();
                     release.notified().await;
+                }
+                if forced_err {
+                    let msg = "forced test hub error";
+                    let resp = format!(
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        msg.len(),
+                        msg
+                    );
+                    drop(stream.write_all(resp.as_bytes()).await);
+                    return;
                 }
 
                 let reply_val: Value = match path {
@@ -1591,6 +1643,442 @@ async fn connected_runtime_aborts_inflight_discovery_pairing_and_stream_mint_on_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connected_stale_async_ops_never_poison_restarted_session_and_unlock_only_blocks_switch() {
+    use loro_e2ee::{RotationKind, SimControlCloud};
+    use tokio::sync::Notify;
+
+    let dir = tempfile::tempdir().expect("dir");
+    let cloud = Arc::new(SimControlCloud::default());
+    let mid = [0x22u8; 16];
+    let peers = setup_connected_test_peers(
+        &cloud,
+        "test-gen-stale",
+        &[("ws-alpha", [0x11u8; 32]), ("ws-beta", [0x33u8; 32])],
+        mid,
+    )
+    .await;
+    let hub_state = Arc::new(AsyncMutex::new(ConnectedTestHub {
+        groups: HashMap::from([
+            ("ws-alpha".into(), (peers[0].2, "acct-alpha")),
+            ("ws-beta".into(), (peers[1].2, "acct-beta")),
+        ]),
+        token_accounts: HashMap::from([
+            ("tok-alpha-1".into(), "acct-alpha"),
+            ("tok-beta-1".into(), "acct-beta"),
+        ]),
+        member_id: mid,
+        ..ConnectedTestHub::default()
+    }));
+    let (origin, srv_task) =
+        spawn_connected_test_hub(Arc::clone(&cloud), Arc::clone(&hub_state)).await;
+    let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let profile = connected_test_profile("test-gen-stale", &origin);
+    let ws_a = WorkspaceId("ws-alpha".into());
+    let ws_b = WorkspaceId("ws-beta".into());
+
+    let host_tok = Arc::new(Mutex::new(Some("tok-alpha-1".into())));
+    let (rt, _) = start_connected_test_runtime(
+        dir.path(),
+        "m-gen",
+        &profile,
+        &clock,
+        Arc::clone(&host_tok),
+        SharedKekPort::default(),
+        Some("tok-alpha-1"),
+    )
+    .await;
+
+    // 1. In-flight A current_user_id paused across stop() -> restart as B must reject late A without fencing B.
+    let ent_u = Arc::new(Notify::new());
+    let rel_u = Arc::new(Notify::new());
+    hub_state.lock().await.pause = Some((
+        "deviceAuth:listMyWorkspacesForCliToken",
+        Arc::clone(&ent_u),
+        Arc::clone(&rel_u),
+    ));
+    let rt_u = Arc::clone(&rt);
+    let ws_u = ws_a.clone();
+    let stale_a_ok = tokio::spawn(async move {
+        test_e2ee_json(&rt_u, &ws_u, "pair_discover_workspaces", json!({})).await
+    });
+    ent_u.notified().await;
+
+    rt.stop()
+        .await
+        .expect("stop after stale user check started");
+    hub_state.lock().await.pause = None;
+    *host_tok.lock() = Some("tok-beta-1".into());
+    rt.start(ClientStartConfig {
+        server_profile: profile.clone(),
+        base_data_dir: dir.path().to_path_buf(),
+        initial_workspace_id: None,
+        read_only_offline: false,
+    })
+    .await
+    .expect("restart B gen 2");
+
+    let init_b = test_e2ee_json(&rt, &ws_b, "pair_initiate", json!({}))
+        .await
+        .expect("B initiates before stale A returns");
+    assert_eq!(init_b["account"], "acct-beta");
+    rel_u.notify_one();
+    assert_eq!(
+        stale_a_ok
+            .await
+            .expect("join")
+            .expect_err("stale A discover must reject")
+            .kind,
+        PortErrorKind::Unauthorized
+    );
+    let disc_b = test_e2ee_json(&rt, &ws_b, "pair_discover_workspaces", json!({}))
+        .await
+        .expect("B remains unfenced after stale A completion");
+    assert_eq!(disc_b["workspaces"][0]["workspaceId"], "ws-beta");
+    rt.stop().await.expect("stop");
+
+    // 2. Late error in A's pair_complete after stop() -> restart as B must not reinsert A's pending_pairing into B!
+    *host_tok.lock() = Some("tok-alpha-1".into());
+    rt.start(ClientStartConfig {
+        server_profile: profile.clone(),
+        base_data_dir: dir.path().to_path_buf(),
+        initial_workspace_id: None,
+        read_only_offline: false,
+    })
+    .await
+    .expect("start A for pair_complete race");
+    let init_a = test_e2ee_json(&rt, &ws_a, "pair_initiate", json!({}))
+        .await
+        .expect("pair_initiate A");
+    peers[0]
+        .1
+        .approve_pairing(init_a["pairingCode"].as_str().expect("code"))
+        .await
+        .expect("approve A");
+    assert_eq!(
+        Box::pin(peers[0].1.rotate_epoch(RotationKind::PublishEpoch))
+            .await
+            .expect("rotate A"),
+        1
+    );
+    let ent_c = Arc::new(Notify::new());
+    let rel_c = Arc::new(Notify::new());
+    {
+        let mut g = hub_state.lock().await;
+        g.pause = Some((
+            "e2eeWorkspaces:history",
+            Arc::clone(&ent_c),
+            Arc::clone(&rel_c),
+        ));
+        g.force_error_path = Some("e2eeWorkspaces:history");
+    }
+    let rt_c = Arc::clone(&rt);
+    let ws_c = ws_a.clone();
+    let stale_complete =
+        tokio::spawn(async move { test_e2ee_json(&rt_c, &ws_c, "pair_complete", json!({})).await });
+    ent_c.notified().await;
+
+    rt.stop()
+        .await
+        .expect("stop A while pair_complete in flight");
+    {
+        let mut g = hub_state.lock().await;
+        g.pause = None;
+        g.force_error_path = None;
+    }
+    *host_tok.lock() = Some("tok-beta-1".into());
+    rt.start(ClientStartConfig {
+        server_profile: profile.clone(),
+        base_data_dir: dir.path().to_path_buf(),
+        initial_workspace_id: None,
+        read_only_offline: false,
+    })
+    .await
+    .expect("start B while A pair_complete finishes");
+    rel_c.notify_one();
+    assert_eq!(
+        stale_complete
+            .await
+            .expect("join")
+            .expect_err("stale pair_complete must reject")
+            .kind,
+        PortErrorKind::Unauthorized
+    );
+    // Verify B on ws-alpha still has no reinserted pending_pairing from A!
+    let b_complete_after = test_e2ee_json(&rt, &ws_a, "pair_complete", json!({}))
+        .await
+        .expect_err("A's failed pending_pairing must not be restored into B's workspace");
+    assert_eq!(b_complete_after.kind, PortErrorKind::Conflict);
+    rt.stop().await.expect("stop B");
+
+    // 3. Complete A properly, restart cleanly as A and ONLY unlock (bound_user_id == None) -> switching to B must fence!
+    *host_tok.lock() = Some("tok-alpha-1".into());
+    rt.start(ClientStartConfig {
+        server_profile: profile.clone(),
+        base_data_dir: dir.path().to_path_buf(),
+        initial_workspace_id: None,
+        read_only_offline: false,
+    })
+    .await
+    .expect("restart A to complete pairing");
+    let init_a2 = test_e2ee_json(&rt, &ws_a, "pair_initiate", json!({}))
+        .await
+        .expect("pair_initiate A2");
+    peers[0]
+        .1
+        .approve_pairing(init_a2["pairingCode"].as_str().expect("code2"))
+        .await
+        .expect("approve A2");
+    assert_eq!(
+        Box::pin(peers[0].1.rotate_epoch(RotationKind::PublishEpoch))
+            .await
+            .expect("rotate A2"),
+        2
+    );
+    drop(
+        test_e2ee_json(&rt, &ws_a, "pair_complete", json!({}))
+            .await
+            .expect("complete A2"),
+    );
+    drop(
+        test_e2ee_json(&rt, &ws_a, "sync_envelopes", json!({}))
+            .await
+            .expect("sync A2"),
+    );
+    rt.stop().await.expect("stop A2");
+
+    rt.start(ClientStartConfig {
+        server_profile: profile,
+        base_data_dir: dir.path().to_path_buf(),
+        initial_workspace_id: None,
+        read_only_offline: false,
+    })
+    .await
+    .expect("start A unlock-only session");
+    drop(
+        test_e2ee_json(&rt, &ws_a, "unlock", json!({}))
+            .await
+            .expect("unlock-only binds token digest without bound_user_id"),
+    );
+    *host_tok.lock() = Some("tok-beta-1".into());
+    for err in [
+        test_ws_sync(&rt, &ws_a)
+            .await
+            .expect_err("sync after unlock-only switch must fence"),
+        test_e2ee_json(&rt, &ws_a, "pair_discover_workspaces", json!({}))
+            .await
+            .map(|_| ())
+            .expect_err("discover after unlock-only switch must fence"),
+        rt.doc_bridge()
+            .open_doc("ws::ws-alpha::today-unlock-only")
+            .await
+            .map(|_| ())
+            .expect_err("doc open after unlock-only switch must fence"),
+    ] {
+        assert_eq!(err.kind, PortErrorKind::Unauthorized);
+    }
+
+    rt.stop().await.expect("stop final");
+    srv_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connected_standalone_mode_and_live_auth_status_and_plaintext_sync_follow_host_state() {
+    use loro_e2ee::SimControlCloud;
+
+    struct StandaloneHostBridge;
+
+    #[async_trait]
+    impl ClientHostBridge for StandaloneHostBridge {
+        fn is_host_connected(&self) -> bool {
+            false
+        }
+
+        async fn current_auth_token(&self, _server_id: &ServerId) -> PortResult<Option<String>> {
+            Err(PortError::capability_unavailable("host/auth-token"))
+        }
+    }
+
+    let dir_sa = tempfile::tempdir().expect("dir_sa");
+    let dir_con = tempfile::tempdir().expect("dir_con");
+    let cloud = Arc::new(SimControlCloud::default());
+    let mid = [0x22u8; 16];
+    let peers =
+        setup_connected_test_peers(&cloud, "test-sa-auth", &[("ws-alpha", [0x11u8; 32])], mid)
+            .await;
+    let hub_state = Arc::new(AsyncMutex::new(ConnectedTestHub {
+        groups: HashMap::from([("ws-alpha".into(), (peers[0].2, "acct-alpha"))]),
+        token_accounts: HashMap::from([
+            ("tok-alpha-1".into(), "acct-alpha"),
+            ("tok-beta-1".into(), "acct-beta"),
+        ]),
+        member_id: mid,
+        plaintext_workspaces: vec!["ws-plain"],
+        ..ConnectedTestHub::default()
+    }));
+    let (origin, srv_task) =
+        spawn_connected_test_hub(Arc::clone(&cloud), Arc::clone(&hub_state)).await;
+    let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let profile = connected_test_profile("test-sa-auth", &origin);
+    let ws_a = WorkspaceId("ws-alpha".into());
+    let ws_plain = WorkspaceId("ws-plain".into());
+
+    // 1. Standalone mode (is_host_connected == false): pair_discover_workspaces calls gate twice + pair_initiate + auth status all succeed!
+    let hub_sa = LoroEngineHub::open_dir(dir_sa.path(), MachineId("m-sa".into())).expect("hub sa");
+    let bearer_sa = lody_backend::shared_bearer_token(Some("tok-alpha-1".to_string()));
+    let backend_sa: Arc<dyn LodyControlBackend> = Arc::new(
+        lody_backend::ConvexControlBackend::from_profile_with_shared_token(
+            profile.clone(),
+            Arc::clone(&bearer_sa),
+            Some("tok-alpha-1".to_string()),
+            Arc::clone(&clock) as Arc<dyn ClockPort>,
+        )
+        .expect("backend sa"),
+    );
+    let (rt_sa, _) = build_connected_client_runtime_with_engine(ConnectedClientRuntimeConfig {
+        repo_client: hub_sa.engine().connect_in_process(ClientOptions::default()),
+        control_backend: backend_sa,
+        host_bridge: Arc::new(StandaloneHostBridge),
+        e2ee_store: Arc::new(
+            SqliteE2eeStore::open(dir_sa.path().join("e2ee.sqlite3")).expect("sqlite sa"),
+        ),
+        e2ee_verifier: None,
+        profile: profile.clone(),
+        shared_bearer: bearer_sa,
+        clock: Arc::clone(&clock) as Arc<dyn ClockPort>,
+    });
+    rt_sa
+        .start(ClientStartConfig {
+            server_profile: profile.clone(),
+            base_data_dir: dir_sa.path().to_path_buf(),
+            initial_workspace_id: None,
+            read_only_offline: false,
+        })
+        .await
+        .expect("start sa");
+
+    let ClientReply::Json { data: sa_stat, .. } = rt_sa
+        .execute(ClientCommand::Auth {
+            action: "current_token_status".into(),
+            payload: json!({}),
+        })
+        .await
+        .expect("sa current_token_status")
+    else {
+        panic!("json");
+    };
+    assert_eq!(sa_stat["authenticated"], true);
+    assert_eq!(sa_stat["userId"], "acct-alpha");
+
+    let sa_disc = test_e2ee_json(&rt_sa, &ws_a, "pair_discover_workspaces", json!({}))
+        .await
+        .expect(
+            "standalone pair_discover_workspaces must not falsely report DesktopHost disconnected",
+        );
+    assert_eq!(sa_disc["workspaces"][0]["workspaceId"], "ws-alpha");
+    let sa_init = test_e2ee_json(&rt_sa, &ws_a, "pair_initiate", json!({}))
+        .await
+        .expect("standalone follow-up pair_initiate succeeds");
+    assert_eq!(sa_init["account"], "acct-alpha");
+    rt_sa.stop().await.expect("stop sa");
+
+    // 2. Connected mode: startup bearer is stale "tok-alpha-1" while host holds "tok-beta-1":
+    // first current_token_status, current_user, and plaintext streams token mint all use live "tok-beta-1"!
+    let host_tok = Arc::new(Mutex::new(Some("tok-beta-1".into())));
+    let (rt_con, _) = start_connected_test_runtime(
+        dir_con.path(),
+        "m-con",
+        &profile,
+        &clock,
+        Arc::clone(&host_tok),
+        SharedKekPort::default(),
+        Some("tok-alpha-1"),
+    )
+    .await;
+
+    let ClientReply::Json { data: tok_st, .. } = rt_con
+        .execute(ClientCommand::Auth {
+            action: "current_token_status".into(),
+            payload: json!({}),
+        })
+        .await
+        .expect("connected current_token_status")
+    else {
+        panic!("json");
+    };
+    assert_eq!(tok_st["authenticated"], true);
+    assert_eq!(tok_st["userId"], "acct-beta");
+
+    let ClientReply::Json { data: cur_u, .. } = rt_con
+        .execute(ClientCommand::Auth {
+            action: "current_user".into(),
+            payload: json!({}),
+        })
+        .await
+        .expect("connected current_user")
+    else {
+        panic!("json");
+    };
+    assert_eq!(cur_u["userId"], "acct-beta");
+
+    // Host sign-out immediately reflects unauthenticated on status/user without restarting.
+    *host_tok.lock() = None;
+    let ClientReply::Json { data: off_st, .. } = rt_con
+        .execute(ClientCommand::Auth {
+            action: "current_token_status".into(),
+            payload: json!({}),
+        })
+        .await
+        .expect("signed-out status")
+    else {
+        panic!("json");
+    };
+    assert_eq!(off_st["authenticated"], false);
+    assert!(off_st["userId"].is_null());
+
+    // Plaintext LodyAuthTokenProvider + ConvexControlBackend + ConvexAsyncClient mints using live host token.
+    *host_tok.lock() = Some("tok-beta-1".into());
+    let plain_bearer = lody_backend::shared_bearer_token(Some("tok-alpha-1".to_string()));
+    let plain_backend = Arc::new(
+        lody_backend::ConvexControlBackend::from_profile_with_shared_token(
+            profile.clone(),
+            Arc::clone(&plain_bearer),
+            Some("tok-alpha-1".to_string()),
+            Arc::clone(&clock) as Arc<dyn ClockPort>,
+        )
+        .expect("plain backend"),
+    );
+    let plain_provider = lody_client::LodyAuthTokenProvider::new(
+        plain_backend as Arc<dyn LodyControlBackend>,
+        Arc::new(LiveTestHostBridge {
+            token: Arc::clone(&host_tok),
+            kek: SharedKekPort::default(),
+        }),
+        clock,
+    );
+    hub_state.lock().await.http_calls.clear();
+    let plain_grant = loro_repo_client::AuthTokenProvider::fetch_token(
+        &plain_provider,
+        &ws_plain.0,
+        "origin",
+        None,
+    )
+    .await
+    .expect("plaintext fetch_token uses live host token");
+    assert_eq!(plain_grant.token, "plain-stream-tok-beta-1-ws-plain");
+    assert!(
+        hub_state
+            .lock()
+            .await
+            .http_calls
+            .iter()
+            .any(|(p, t)| p == "/api/loro-streams/token" && t == "tok-beta-1")
+    );
+
+    rt_con.stop().await.expect("stop con");
+    srv_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn connected_offline_profile_switch_preserves_same_account_and_blocks_switched_or_signed_out_account()
  {
     use crate::ports::HostControlPort;
@@ -1828,5 +2316,441 @@ async fn connected_offline_profile_switch_preserves_same_account_and_blocks_swit
     }
     rt.stop().await.expect("stop");
 
+    srv_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connected_stale_async_ops_never_poison_restarted_session_and_unlock_only_blocks_switch() {
+    use loro_e2ee::{RotationKind, SimControlCloud};
+    use tokio::sync::Notify;
+
+    let dir = tempfile::tempdir().expect("dir");
+    let cloud = Arc::new(SimControlCloud::default());
+    let mid = [0x22u8; 16];
+    let peers = setup_connected_test_peers(
+        &cloud,
+        "test-gen-stale",
+        &[("ws-alpha", [0x11u8; 32]), ("ws-beta", [0x33u8; 32])],
+        mid,
+    )
+    .await;
+    let hub_state = Arc::new(AsyncMutex::new(ConnectedTestHub {
+        groups: HashMap::from([
+            ("ws-alpha".into(), (peers[0].2, "acct-alpha")),
+            ("ws-beta".into(), (peers[1].2, "acct-beta")),
+        ]),
+        token_accounts: HashMap::from([
+            ("tok-alpha-1".into(), "acct-alpha"),
+            ("tok-beta-1".into(), "acct-beta"),
+        ]),
+        member_id: mid,
+        ..ConnectedTestHub::default()
+    }));
+    let (origin, srv_task) =
+        spawn_connected_test_hub(Arc::clone(&cloud), Arc::clone(&hub_state)).await;
+    let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let profile = connected_test_profile("test-gen-stale", &origin);
+    let ws_a = WorkspaceId("ws-alpha".into());
+    let ws_b = WorkspaceId("ws-beta".into());
+
+    let host_tok = Arc::new(Mutex::new(Some("tok-alpha-1".into())));
+    let (rt, _) = start_connected_test_runtime(
+        dir.path(),
+        "m-gen",
+        &profile,
+        &clock,
+        Arc::clone(&host_tok),
+        SharedKekPort::default(),
+        Some("tok-alpha-1"),
+    )
+    .await;
+
+    // 1. In-flight A current_user_id paused across stop() -> restart as B must reject late A without fencing B.
+    let ent_u = Arc::new(Notify::new());
+    let rel_u = Arc::new(Notify::new());
+    hub_state.lock().await.pause = Some((
+        "deviceAuth:listMyWorkspacesForCliToken",
+        Arc::clone(&ent_u),
+        Arc::clone(&rel_u),
+    ));
+    let rt_u = Arc::clone(&rt);
+    let ws_u = ws_a.clone();
+    let stale_a_ok = tokio::spawn(async move {
+        test_e2ee_json(&rt_u, &ws_u, "pair_discover_workspaces", json!({})).await
+    });
+    ent_u.notified().await;
+
+    rt.stop()
+        .await
+        .expect("stop after stale user check started");
+    hub_state.lock().await.pause = None;
+    *host_tok.lock() = Some("tok-beta-1".into());
+    rt.start(ClientStartConfig {
+        server_profile: profile.clone(),
+        base_data_dir: dir.path().to_path_buf(),
+        initial_workspace_id: None,
+        read_only_offline: false,
+    })
+    .await
+    .expect("restart B gen 2");
+
+    let init_b = test_e2ee_json(&rt, &ws_b, "pair_initiate", json!({}))
+        .await
+        .expect("B initiates before stale A returns");
+    assert_eq!(init_b["account"], "acct-beta");
+    rel_u.notify_one();
+    assert_eq!(
+        stale_a_ok
+            .await
+            .expect("join")
+            .expect_err("stale A discover must reject")
+            .kind,
+        PortErrorKind::Unauthorized
+    );
+    let disc_b = test_e2ee_json(&rt, &ws_b, "pair_discover_workspaces", json!({}))
+        .await
+        .expect("B remains unfenced after stale A completion");
+    assert_eq!(disc_b["workspaces"][0]["workspaceId"], "ws-beta");
+    rt.stop().await.expect("stop");
+
+    // 2. Late error in A's pair_complete after stop() -> restart as B must not reinsert A's pending_pairing into B!
+    *host_tok.lock() = Some("tok-alpha-1".into());
+    rt.start(ClientStartConfig {
+        server_profile: profile.clone(),
+        base_data_dir: dir.path().to_path_buf(),
+        initial_workspace_id: None,
+        read_only_offline: false,
+    })
+    .await
+    .expect("start A for pair_complete race");
+    let init_a = test_e2ee_json(&rt, &ws_a, "pair_initiate", json!({}))
+        .await
+        .expect("pair_initiate A");
+    peers[0]
+        .1
+        .approve_pairing(init_a["pairingCode"].as_str().expect("code"))
+        .await
+        .expect("approve A");
+    assert_eq!(
+        Box::pin(peers[0].1.rotate_epoch(RotationKind::PublishEpoch))
+            .await
+            .expect("rotate A"),
+        1
+    );
+    let ent_c = Arc::new(Notify::new());
+    let rel_c = Arc::new(Notify::new());
+    {
+        let mut g = hub_state.lock().await;
+        g.pause = Some((
+            "e2eeWorkspaces:history",
+            Arc::clone(&ent_c),
+            Arc::clone(&rel_c),
+        ));
+        g.force_error_path = Some("e2eeWorkspaces:history");
+    }
+    let rt_c = Arc::clone(&rt);
+    let ws_c = ws_a.clone();
+    let stale_complete =
+        tokio::spawn(async move { test_e2ee_json(&rt_c, &ws_c, "pair_complete", json!({})).await });
+    ent_c.notified().await;
+
+    rt.stop()
+        .await
+        .expect("stop A while pair_complete in flight");
+    {
+        let mut g = hub_state.lock().await;
+        g.pause = None;
+        g.force_error_path = None;
+    }
+    *host_tok.lock() = Some("tok-beta-1".into());
+    rt.start(ClientStartConfig {
+        server_profile: profile.clone(),
+        base_data_dir: dir.path().to_path_buf(),
+        initial_workspace_id: None,
+        read_only_offline: false,
+    })
+    .await
+    .expect("start B while A pair_complete finishes");
+    rel_c.notify_one();
+    assert_eq!(
+        stale_complete
+            .await
+            .expect("join")
+            .expect_err("stale pair_complete must reject")
+            .kind,
+        PortErrorKind::Unauthorized
+    );
+    // Verify B on ws-alpha still has no reinserted pending_pairing from A!
+    let b_complete_after = test_e2ee_json(&rt, &ws_a, "pair_complete", json!({}))
+        .await
+        .expect_err("A's failed pending_pairing must not be restored into B's workspace");
+    assert_eq!(b_complete_after.kind, PortErrorKind::Conflict);
+    rt.stop().await.expect("stop B");
+
+    // 3. Complete A properly, restart cleanly as A and ONLY unlock (bound_user_id == None) -> switching to B must fence!
+    *host_tok.lock() = Some("tok-alpha-1".into());
+    rt.start(ClientStartConfig {
+        server_profile: profile.clone(),
+        base_data_dir: dir.path().to_path_buf(),
+        initial_workspace_id: None,
+        read_only_offline: false,
+    })
+    .await
+    .expect("restart A to complete pairing");
+    let init_a2 = test_e2ee_json(&rt, &ws_a, "pair_initiate", json!({}))
+        .await
+        .expect("pair_initiate A2");
+    peers[0]
+        .1
+        .approve_pairing(init_a2["pairingCode"].as_str().expect("code2"))
+        .await
+        .expect("approve A2");
+    assert_eq!(
+        Box::pin(peers[0].1.rotate_epoch(RotationKind::PublishEpoch))
+            .await
+            .expect("rotate A2"),
+        2
+    );
+    drop(
+        test_e2ee_json(&rt, &ws_a, "pair_complete", json!({}))
+            .await
+            .expect("complete A2"),
+    );
+    drop(
+        test_e2ee_json(&rt, &ws_a, "sync_envelopes", json!({}))
+            .await
+            .expect("sync A2"),
+    );
+    rt.stop().await.expect("stop A2");
+
+    rt.start(ClientStartConfig {
+        server_profile: profile,
+        base_data_dir: dir.path().to_path_buf(),
+        initial_workspace_id: None,
+        read_only_offline: false,
+    })
+    .await
+    .expect("start A unlock-only session");
+    drop(
+        test_e2ee_json(&rt, &ws_a, "unlock", json!({}))
+            .await
+            .expect("unlock-only binds token digest without bound_user_id"),
+    );
+    *host_tok.lock() = Some("tok-beta-1".into());
+    for err in [
+        test_ws_sync(&rt, &ws_a)
+            .await
+            .expect_err("sync after unlock-only switch must fence"),
+        test_e2ee_json(&rt, &ws_a, "pair_discover_workspaces", json!({}))
+            .await
+            .map(|_| ())
+            .expect_err("discover after unlock-only switch must fence"),
+        rt.doc_bridge()
+            .open_doc("ws::ws-alpha::today-unlock-only")
+            .await
+            .map(|_| ())
+            .expect_err("doc open after unlock-only switch must fence"),
+    ] {
+        assert_eq!(err.kind, PortErrorKind::Unauthorized);
+    }
+
+    rt.stop().await.expect("stop final");
+    srv_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connected_standalone_mode_and_live_auth_status_and_plaintext_sync_follow_host_state() {
+    use loro_e2ee::SimControlCloud;
+
+    struct StandaloneHostBridge;
+
+    #[async_trait]
+    impl ClientHostBridge for StandaloneHostBridge {
+        fn is_host_connected(&self) -> bool {
+            false
+        }
+
+        async fn current_auth_token(&self, _server_id: &ServerId) -> PortResult<Option<String>> {
+            Err(PortError::capability_unavailable("host/auth-token"))
+        }
+    }
+
+    let dir_sa = tempfile::tempdir().expect("dir_sa");
+    let dir_con = tempfile::tempdir().expect("dir_con");
+    let cloud = Arc::new(SimControlCloud::default());
+    let mid = [0x22u8; 16];
+    let peers =
+        setup_connected_test_peers(&cloud, "test-sa-auth", &[("ws-alpha", [0x11u8; 32])], mid)
+            .await;
+    let hub_state = Arc::new(AsyncMutex::new(ConnectedTestHub {
+        groups: HashMap::from([("ws-alpha".into(), (peers[0].2, "acct-alpha"))]),
+        token_accounts: HashMap::from([
+            ("tok-alpha-1".into(), "acct-alpha"),
+            ("tok-beta-1".into(), "acct-beta"),
+        ]),
+        member_id: mid,
+        plaintext_workspaces: vec!["ws-plain"],
+        ..ConnectedTestHub::default()
+    }));
+    let (origin, srv_task) =
+        spawn_connected_test_hub(Arc::clone(&cloud), Arc::clone(&hub_state)).await;
+    let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let profile = connected_test_profile("test-sa-auth", &origin);
+    let ws_a = WorkspaceId("ws-alpha".into());
+    let ws_plain = WorkspaceId("ws-plain".into());
+
+    // 1. Standalone mode (is_host_connected == false): pair_discover_workspaces calls gate twice + pair_initiate + auth status all succeed!
+    let hub_sa = LoroEngineHub::open_dir(dir_sa.path(), MachineId("m-sa".into())).expect("hub sa");
+    let bearer_sa = lody_backend::shared_bearer_token(Some("tok-alpha-1".to_string()));
+    let backend_sa: Arc<dyn LodyControlBackend> = Arc::new(
+        lody_backend::ConvexControlBackend::from_profile_with_shared_token(
+            profile.clone(),
+            Arc::clone(&bearer_sa),
+            Some("tok-alpha-1".to_string()),
+            Arc::clone(&clock) as Arc<dyn ClockPort>,
+        )
+        .expect("backend sa"),
+    );
+    let (rt_sa, _) = build_connected_client_runtime_with_engine(ConnectedClientRuntimeConfig {
+        repo_client: hub_sa.engine().connect_in_process(ClientOptions::default()),
+        control_backend: backend_sa,
+        host_bridge: Arc::new(StandaloneHostBridge),
+        e2ee_store: Arc::new(
+            SqliteE2eeStore::open(dir_sa.path().join("e2ee.sqlite3")).expect("sqlite sa"),
+        ),
+        e2ee_verifier: None,
+        profile: profile.clone(),
+        shared_bearer: bearer_sa,
+        clock: Arc::clone(&clock) as Arc<dyn ClockPort>,
+    });
+    rt_sa
+        .start(ClientStartConfig {
+            server_profile: profile.clone(),
+            base_data_dir: dir_sa.path().to_path_buf(),
+            initial_workspace_id: None,
+            read_only_offline: false,
+        })
+        .await
+        .expect("start sa");
+
+    let ClientReply::Json { data: sa_stat, .. } = rt_sa
+        .execute(ClientCommand::Auth {
+            action: "current_token_status".into(),
+            payload: json!({}),
+        })
+        .await
+        .expect("sa current_token_status")
+    else {
+        panic!("json");
+    };
+    assert_eq!(sa_stat["authenticated"], true);
+    assert_eq!(sa_stat["userId"], "acct-alpha");
+
+    let sa_disc = test_e2ee_json(&rt_sa, &ws_a, "pair_discover_workspaces", json!({}))
+        .await
+        .expect(
+            "standalone pair_discover_workspaces must not falsely report DesktopHost disconnected",
+        );
+    assert_eq!(sa_disc["workspaces"][0]["workspaceId"], "ws-alpha");
+    let sa_init = test_e2ee_json(&rt_sa, &ws_a, "pair_initiate", json!({}))
+        .await
+        .expect("standalone follow-up pair_initiate succeeds");
+    assert_eq!(sa_init["account"], "acct-alpha");
+    rt_sa.stop().await.expect("stop sa");
+
+    // 2. Connected mode: startup bearer is stale "tok-alpha-1" while host holds "tok-beta-1":
+    // first current_token_status, current_user, and plaintext streams token mint all use live "tok-beta-1"!
+    let host_tok = Arc::new(Mutex::new(Some("tok-beta-1".into())));
+    let (rt_con, _) = start_connected_test_runtime(
+        dir_con.path(),
+        "m-con",
+        &profile,
+        &clock,
+        Arc::clone(&host_tok),
+        SharedKekPort::default(),
+        Some("tok-alpha-1"),
+    )
+    .await;
+
+    let ClientReply::Json { data: tok_st, .. } = rt_con
+        .execute(ClientCommand::Auth {
+            action: "current_token_status".into(),
+            payload: json!({}),
+        })
+        .await
+        .expect("connected current_token_status")
+    else {
+        panic!("json");
+    };
+    assert_eq!(tok_st["authenticated"], true);
+    assert_eq!(tok_st["userId"], "acct-beta");
+
+    let ClientReply::Json { data: cur_u, .. } = rt_con
+        .execute(ClientCommand::Auth {
+            action: "current_user".into(),
+            payload: json!({}),
+        })
+        .await
+        .expect("connected current_user")
+    else {
+        panic!("json");
+    };
+    assert_eq!(cur_u["userId"], "acct-beta");
+
+    // Host sign-out immediately reflects unauthenticated on status/user without restarting.
+    *host_tok.lock() = None;
+    let ClientReply::Json { data: off_st, .. } = rt_con
+        .execute(ClientCommand::Auth {
+            action: "current_token_status".into(),
+            payload: json!({}),
+        })
+        .await
+        .expect("signed-out status")
+    else {
+        panic!("json");
+    };
+    assert_eq!(off_st["authenticated"], false);
+    assert!(off_st["userId"].is_null());
+
+    // Plaintext LodyAuthTokenProvider + ConvexControlBackend + ConvexAsyncClient mints using live host token.
+    *host_tok.lock() = Some("tok-beta-1".into());
+    let plain_bearer = lody_backend::shared_bearer_token(Some("tok-alpha-1".to_string()));
+    let plain_backend = Arc::new(
+        lody_backend::ConvexControlBackend::from_profile_with_shared_token(
+            profile.clone(),
+            Arc::clone(&plain_bearer),
+            Some("tok-alpha-1".to_string()),
+            Arc::clone(&clock) as Arc<dyn ClockPort>,
+        )
+        .expect("plain backend"),
+    );
+    let plain_provider = lody_client::LodyAuthTokenProvider::new(
+        plain_backend as Arc<dyn LodyControlBackend>,
+        Arc::new(LiveTestHostBridge {
+            token: Arc::clone(&host_tok),
+            kek: SharedKekPort::default(),
+        }),
+        clock,
+    );
+    hub_state.lock().await.http_calls.clear();
+    let plain_grant = loro_repo_client::AuthTokenProvider::fetch_token(
+        &plain_provider,
+        &ws_plain.0,
+        "origin",
+        None,
+    )
+    .await
+    .expect("plaintext fetch_token uses live host token");
+    assert_eq!(plain_grant.token, "plain-stream-tok-beta-1-ws-plain");
+    assert!(
+        hub_state
+            .lock()
+            .await
+            .http_calls
+            .iter()
+            .any(|(p, t)| p == "/api/loro-streams/token" && t == "tok-beta-1")
+    );
+
+    rt_con.stop().await.expect("stop con");
     srv_task.abort();
 }

@@ -1,5 +1,5 @@
 use crate::auth::LodyAuthTokenProvider;
-use crate::e2ee::ClientE2eeEngine;
+use crate::e2ee::{ClientE2eeEngine, SessionOpTicket};
 use crate::error::map_client_err;
 use crate::host_session::HostSessionGuard;
 use lody_core::LodyControlBackend;
@@ -103,6 +103,25 @@ impl EncryptedRemoteCoordinator {
         self.auth_registered_namespaces.lock().clear();
         self.per_ws_locks.lock().clear();
         *self.cached_roost_support.lock() = None;
+    }
+
+    async fn finish_remote_op(
+        &self,
+        workspace_id: &WorkspaceId,
+        op_ticket: &SessionOpTicket,
+        require_online_token: bool,
+    ) -> Result<(), ClientError> {
+        if let Err(fence_err) = self
+            .session_guard
+            .finish_op(op_ticket, require_online_token)
+            .await
+        {
+            if self.session_guard.is_ticket_current(op_ticket) {
+                self.clear_workspace(workspace_id);
+            }
+            return Err(ClientError::Rejected(fence_err.to_string()));
+        }
+        Ok(())
     }
 
     async fn resolve_roost_support(&self, repo_client: &RepoClient) -> PortResult<bool> {
@@ -377,7 +396,9 @@ impl EncryptedRemoteCoordinator {
             .finish_op(&op_ticket, strict_network)
             .await
         {
-            self.clear_workspace(workspace_id);
+            if self.session_guard.is_ticket_current(&op_ticket) {
+                self.clear_workspace(workspace_id);
+            }
             return Err(fence_err);
         }
         let grant = match mint_res {
@@ -422,7 +443,9 @@ impl EncryptedRemoteCoordinator {
             .finish_op(&op_ticket, strict_network)
             .await
         {
-            self.clear_workspace(workspace_id);
+            if self.session_guard.is_ticket_current(&op_ticket) {
+                self.clear_workspace(workspace_id);
+            }
             return Err(fence_err);
         }
 
@@ -524,6 +547,8 @@ impl EncryptedRemoteCoordinator {
             && cached.credential_digest == current_cred_digest
             && cached.expires_at_epoch_ms > now_ms
         {
+            self.finish_remote_op(workspace_id, &op_ticket, true)
+                .await?;
             return Ok(AuthTokenGrant {
                 token: cached.token,
                 expires_in_ms: Some(cached.expires_at_epoch_ms - now_ms),
@@ -538,15 +563,14 @@ impl EncryptedRemoteCoordinator {
         let mint_res = e2ee_port
             .mint_encrypted_content_grant(workspace_id, auth.credential.as_str(), rejected_token)
             .await;
-        if let Err(fence_err) = self.session_guard.finish_op(&op_ticket, true).await {
-            self.clear_workspace(workspace_id);
-            return Err(ClientError::Rejected(fence_err.to_string()));
-        }
+        self.finish_remote_op(workspace_id, &op_ticket, true)
+            .await?;
         let grant = mint_res.map_err(|err| {
             if matches!(
                 err.kind,
                 PortErrorKind::Forbidden | PortErrorKind::Unauthorized
-            ) {
+            ) && self.session_guard.is_ticket_current(&op_ticket)
+            {
                 self.clear_workspace(workspace_id);
             }
             ClientError::Rejected(format!(

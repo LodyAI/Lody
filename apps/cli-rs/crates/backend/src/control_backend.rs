@@ -477,12 +477,36 @@ impl StreamsTokenPort for ConvexControlBackend {
         &self,
         workspace_id: &WorkspaceId,
     ) -> PortResult<StreamsSyncToken> {
+        let token = self.require_token()?;
+        self.mint_streams_sync_token_inner(workspace_id, &token)
+            .await
+    }
+
+    async fn mint_streams_sync_token_with_bearer(
+        &self,
+        workspace_id: &WorkspaceId,
+        bearer_token: &str,
+    ) -> PortResult<StreamsSyncToken> {
+        let trimmed = bearer_token.trim();
+        if trimmed.is_empty() {
+            return Err(PortError::auth_revoked("missing backend auth token"));
+        }
+        self.mint_streams_sync_token_inner(workspace_id, trimmed)
+            .await
+    }
+}
+
+impl ConvexControlBackend {
+    async fn mint_streams_sync_token_inner(
+        &self,
+        workspace_id: &WorkspaceId,
+        token: &str,
+    ) -> PortResult<StreamsSyncToken> {
         if !self.profile.supports(PlatformCapability::CloudSync)
             && self.profile.streams_sync_url().is_none()
         {
             return Err(PortError::capability_unavailable("cloud_sync"));
         }
-        self.require_token()?;
         let machine_id = self
             .convex
             .config()
@@ -492,7 +516,7 @@ impl StreamsTokenPort for ConvexControlBackend {
             .unwrap_or("");
         let tok = self
             .convex
-            .fetch_loro_streams_token(&workspace_id.0, machine_id)
+            .fetch_loro_streams_token_with_bearer(&workspace_id.0, machine_id, Some(token))
             .await?;
         let sync_url = if tok.gateway_base_url.trim().is_empty() {
             self.profile

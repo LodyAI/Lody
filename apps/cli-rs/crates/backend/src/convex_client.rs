@@ -1292,13 +1292,27 @@ impl ConvexAsyncClient {
     pub async fn fetch_loro_streams_token(
         &self,
         workspace_id: &str,
-        _machine_id: &str,
+        machine_id: &str,
     ) -> PortResult<LoroStreamsAuthToken> {
+        self.fetch_loro_streams_token_with_bearer(workspace_id, machine_id, None)
+            .await
+    }
+
+    pub async fn fetch_loro_streams_token_with_bearer(
+        &self,
+        workspace_id: &str,
+        _machine_id: &str,
+        bearer: Option<&str>,
+    ) -> PortResult<LoroStreamsAuthToken> {
+        let token = bearer
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| self.cfg.credentials.token.trim());
         let url = format!("{}/api/loro-streams/token", self.cfg.auth_base_url);
         let resp = self
             .http
             .post(&url)
-            .bearer_auth(&self.cfg.credentials.token)
+            .bearer_auth(token)
             .json(&json!({
                 "workspaceId": workspace_id,
             }))
@@ -1308,7 +1322,10 @@ impl ConvexAsyncClient {
         if !resp.status().is_success() {
             let status = resp.status();
             let retry_after = parse_retry_after_ms(resp.headers());
-            let body = resp.text().await.unwrap_or_default();
+            let mut body = resp.text().await.unwrap_or_default();
+            if !token.is_empty() {
+                body = body.replace(token, "[redacted]");
+            }
             return Err(classify_non_success_convex_response(
                 "loro-streams token",
                 status,
