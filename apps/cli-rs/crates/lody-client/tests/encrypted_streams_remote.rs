@@ -278,6 +278,7 @@ struct TestWireServer {
     flocks: BTreeMap<(String, String), FlockRowList>,
     flock_scan_pause: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
     configure_remote_pause: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+    paused_remote_notify: Option<(String, Arc<tokio::sync::Notify>)>,
     configured_remotes: Vec<(String, RemoteConfig)>,
     registered_auth_providers: Vec<Vec<String>>,
     sync_requests: Vec<(String, Option<String>)>,
@@ -311,6 +312,7 @@ fn spawn_test_wire_server() -> (Arc<RepoClient>, Arc<Mutex<TestWireServer>>) {
         flocks: BTreeMap::new(),
         flock_scan_pause: None,
         configure_remote_pause: None,
+        paused_remote_notify: None,
         configured_remotes: Vec::new(),
         registered_auth_providers: Vec::new(),
         sync_requests: Vec::new(),
@@ -392,6 +394,13 @@ fn spawn_test_wire_server() -> (Arc<RepoClient>, Arc<Mutex<TestWireServer>>) {
                     ClientRequest::ConfigureRemote { namespace, remote } => {
                         if !remote.paused {
                             pause_before_send = g.configure_remote_pause.take();
+                        } else if g
+                            .paused_remote_notify
+                            .as_ref()
+                            .is_some_and(|(target_ns, _)| target_ns == &namespace)
+                            && let Some((_, notify)) = g.paused_remote_notify.take()
+                        {
+                            notify.notify_one();
                         }
                         g.configured_remotes.push((namespace, remote));
                         Some(RpcResult::Ack {
@@ -2547,6 +2556,27 @@ async fn stale_generation_failure_never_pauses_or_clears_new_session_and_preserv
             .expect("unlock before active write"),
     );
 
+    let ws0 = WorkspaceId("ws-0-stop-fence".to_string());
+    drop(
+        exec_e2ee(
+            &rt1,
+            &ws0,
+            "create_group",
+            json!({ "userId": "user-alice" }),
+        )
+        .await
+        .expect("create_group fence ws0"),
+    );
+    drop(
+        rt1.execute(ClientCommand::Workspace {
+            action: "attach".to_string(),
+            workspace_id: Some(ws0.clone()),
+            payload: json!({}),
+        })
+        .await
+        .expect("attach fence ws0"),
+    );
+
     let ent1 = Arc::new(Notify::new());
     let rel1 = Arc::new(Notify::new());
     wire1.lock().configure_remote_pause = Some((Arc::clone(&ent1), Arc::clone(&rel1)));
@@ -2563,16 +2593,13 @@ async fn stale_generation_failure_never_pauses_or_clears_new_session_and_preserv
     });
     ent1.notified().await;
 
-    // Drive stop() concurrently while active ns.configure_remote holds cfg_lock, then release write.
-    let stop_started = Arc::new(Notify::new());
+    // Drive stop() concurrently while active ns.configure_remote holds cfg_lock, then release once
+    // pause_remotes reaches ws0 (proving reset_for_stop() completed deterministically).
+    let ws0_paused = Arc::new(Notify::new());
+    wire1.lock().paused_remote_notify = Some((ws0.0.clone(), Arc::clone(&ws0_paused)));
     let rt1_stop = Arc::clone(&rt1);
-    let stop_started_tx = Arc::clone(&stop_started);
-    let stop_task = tokio::spawn(async move {
-        stop_started_tx.notify_one();
-        rt1_stop.stop().await
-    });
-    stop_started.notified().await;
-    tokio::task::yield_now().await;
+    let stop_task = tokio::spawn(async move { rt1_stop.stop().await });
+    ws0_paused.notified().await;
     rel1.notify_one();
 
     let (stop_res, attach_res) = tokio::join!(stop_task, stale_attach);
@@ -2585,8 +2612,9 @@ async fn stale_generation_failure_never_pauses_or_clears_new_session_and_preserv
         wire1
             .lock()
             .configured_remotes
-            .last()
-            .is_some_and(|(ns, r)| ns == &ws1.0 && r.paused),
+            .iter()
+            .rfind(|(ns, _)| ns == &ws1.0)
+            .is_some_and(|(_, r)| r.paused),
         "stop waiting on active configure_remote must leave remote paused"
     );
 
@@ -2603,13 +2631,15 @@ async fn stale_generation_failure_never_pauses_or_clears_new_session_and_preserv
         wire1
             .lock()
             .configured_remotes
-            .last()
-            .is_some_and(|(ns, r)| ns == &ws1.0 && r.paused),
+            .iter()
+            .rfind(|(ns, _)| ns == &ws1.0)
+            .is_some_and(|(_, r)| r.paused),
         "offline start must stay paused"
     );
 
     *host1.token.lock() = Some("host-bearer-a2".to_string());
     rt1.stop().await.expect("stop offline");
+    let gen2_cfg_start1 = wire1.lock().configured_remotes.len();
     rt1.start(ClientStartConfig {
         server_profile: test_profile(),
         base_data_dir: dir1.path().to_path_buf(),
@@ -2628,27 +2658,110 @@ async fn stale_generation_failure_never_pauses_or_clears_new_session_and_preserv
         rt1.execute(ClientCommand::Workspace {
             action: "sync".to_string(),
             workspace_id: Some(ws1.clone()),
-            payload: json!({}),
+            payload: json!({ "remoteId": "origin" }),
         })
         .await
         .is_ok(),
         "new session sync must succeed without being paused by stale generation"
     );
-    assert!(
-        wire1
-            .lock()
-            .configured_remotes
-            .last()
-            .is_some_and(|(ns, r)| ns == &ws1.0 && !r.paused),
-        "latest configured remote for ws1 must remain unpaused"
-    );
-    assert!(
-        wire1
-            .lock()
-            .sync_requests
+    {
+        let g = wire1.lock();
+        let gen2_ws1_cfgs: Vec<_> = g.configured_remotes[gen2_cfg_start1..]
             .iter()
-            .any(|(ns, rid)| ns == &ws1.0 && rid.as_deref() == Some("origin"))
+            .filter(|(ns, _)| ns == &ws1.0)
+            .collect();
+        assert!(
+            !gen2_ws1_cfgs.is_empty() && gen2_ws1_cfgs.iter().all(|(_, r)| !r.paused),
+            "new session must configure ws1 unpaused without any spurious pause-then-recover"
+        );
+        assert!(
+            g.sync_requests
+                .iter()
+                .any(|(ns, rid)| ns == &ws1.0 && rid.as_deref() == Some("origin"))
+        );
+    }
+
+    // 1c. Stale attach held in pre-write mint_pause while online gen2 sync configures ws1
+    //     must never pause or clear gen2 after gen2 configuration starts.
+    rt1.stop().await.expect("stop rt1 before 1c");
+    rt1.start(ClientStartConfig {
+        server_profile: test_profile(),
+        base_data_dir: dir1.path().to_path_buf(),
+        initial_workspace_id: None,
+        read_only_offline: false,
+    })
+    .await
+    .expect("start rt1 before 1c");
+    drop(
+        exec_e2ee(&rt1, &ws1, "unlock", json!({}))
+            .await
+            .expect("unlock rt1 before 1c"),
     );
+    let pre2_ent = Arc::new(Notify::new());
+    let pre2_rel = Arc::new(Notify::new());
+    *backend1.e2ee_control.mint_pause.lock() = Some((Arc::clone(&pre2_ent), Arc::clone(&pre2_rel)));
+    let rt1_pre2 = Arc::clone(&rt1);
+    let ws1_pre2 = ws1.clone();
+    let stale_pre2_attach = tokio::spawn(async move {
+        rt1_pre2
+            .execute(ClientCommand::Workspace {
+                action: "attach".to_string(),
+                workspace_id: Some(ws1_pre2),
+                payload: json!({}),
+            })
+            .await
+    });
+    pre2_ent.notified().await;
+    rt1.stop().await.expect("stop before gen2 race 1c");
+    let gen2_race_start1 = wire1.lock().configured_remotes.len();
+    rt1.start(ClientStartConfig {
+        server_profile: test_profile(),
+        base_data_dir: dir1.path().to_path_buf(),
+        initial_workspace_id: None,
+        read_only_offline: false,
+    })
+    .await
+    .expect("start gen2 race 1c");
+    drop(
+        exec_e2ee(&rt1, &ws1, "unlock", json!({}))
+            .await
+            .expect("unlock gen2 race 1c"),
+    );
+    let gen2_cfg_ent1 = Arc::new(Notify::new());
+    let gen2_cfg_rel1 = Arc::new(Notify::new());
+    wire1.lock().configure_remote_pause =
+        Some((Arc::clone(&gen2_cfg_ent1), Arc::clone(&gen2_cfg_rel1)));
+    let rt1_sync = Arc::clone(&rt1);
+    let ws1_sync = ws1.clone();
+    let gen2_sync = tokio::spawn(async move {
+        rt1_sync
+            .execute(ClientCommand::Workspace {
+                action: "sync".to_string(),
+                workspace_id: Some(ws1_sync),
+                payload: json!({ "remoteId": "origin" }),
+            })
+            .await
+    });
+    gen2_cfg_ent1.notified().await;
+    pre2_rel.notify_one();
+    gen2_cfg_rel1.notify_one();
+    let stale_pre2_err = stale_pre2_attach
+        .await
+        .expect("join stale_pre2_attach")
+        .expect_err("stale pre-write attach racing gen2 must reject");
+    assert_eq!(stale_pre2_err.kind, PortErrorKind::Unauthorized);
+    assert!(gen2_sync.await.expect("join gen2_sync 1c").is_ok());
+    {
+        let g = wire1.lock();
+        let race_cfgs: Vec<_> = g.configured_remotes[gen2_race_start1..]
+            .iter()
+            .filter(|(ns, _)| ns == &ws1.0)
+            .collect();
+        assert!(
+            !race_cfgs.is_empty() && race_cfgs.iter().all(|(_, r)| !r.paused),
+            "gen2 sync must not record any spurious paused configure after stale release"
+        );
+    }
     rt1.stop().await.expect("stop rt1 final");
 
     // 2. Old-gen fetch_encrypted_auth_token (gateway changed) paused during ConfigureRemote with
@@ -2686,6 +2799,27 @@ async fn stale_generation_failure_never_pauses_or_clears_new_session_and_preserv
         .expect("initial attach rt2"),
     );
 
+    let ws2_fence = WorkspaceId("ws-0-stop-fence-2".to_string());
+    drop(
+        exec_e2ee(
+            &rt2,
+            &ws2_fence,
+            "create_group",
+            json!({ "userId": "user-alice" }),
+        )
+        .await
+        .expect("create_group fence ws2"),
+    );
+    drop(
+        rt2.execute(ClientCommand::Workspace {
+            action: "attach".to_string(),
+            workspace_id: Some(ws2_fence.clone()),
+            payload: json!({}),
+        })
+        .await
+        .expect("attach fence ws2"),
+    );
+
     *backend2.e2ee_control.default_gateway.lock() = "https://gw-new.example/e2ee".to_string();
     let ent2 = Arc::new(Notify::new());
     let rel2 = Arc::new(Notify::new());
@@ -2698,15 +2832,11 @@ async fn stale_generation_failure_never_pauses_or_clears_new_session_and_preserv
     });
     ent2.notified().await;
 
-    let stop2_started = Arc::new(Notify::new());
+    let ws2_fence_paused = Arc::new(Notify::new());
+    wire2.lock().paused_remote_notify = Some((ws2_fence.0.clone(), Arc::clone(&ws2_fence_paused)));
     let rt2_stop = Arc::clone(&rt2);
-    let stop2_started_tx = Arc::clone(&stop2_started);
-    let stop2_task = tokio::spawn(async move {
-        stop2_started_tx.notify_one();
-        rt2_stop.stop().await
-    });
-    stop2_started.notified().await;
-    tokio::task::yield_now().await;
+    let stop2_task = tokio::spawn(async move { rt2_stop.stop().await });
+    ws2_fence_paused.notified().await;
     rel2.notify_one();
     stop2_task
         .await
@@ -2720,12 +2850,14 @@ async fn stale_generation_failure_never_pauses_or_clears_new_session_and_preserv
         wire2
             .lock()
             .configured_remotes
-            .last()
-            .is_some_and(|(ns, r)| ns == &ws2.0 && r.paused),
+            .iter()
+            .rfind(|(ns, _)| ns == &ws2.0)
+            .is_some_and(|(_, r)| r.paused),
         "stale fetch_encrypted_auth_token followed by stop must leave remote paused"
     );
 
     *host2.token.lock() = Some("host-bearer-a2".to_string());
+    let gen2_cfg_start2 = wire2.lock().configured_remotes.len();
     rt2.start(ClientStartConfig {
         server_profile: test_profile(),
         base_data_dir: dir2.path().to_path_buf(),
@@ -2744,7 +2876,7 @@ async fn stale_generation_failure_never_pauses_or_clears_new_session_and_preserv
         rt2.execute(ClientCommand::Workspace {
             action: "sync".to_string(),
             workspace_id: Some(ws2.clone()),
-            payload: json!({}),
+            payload: json!({ "remoteId": "origin" }),
         })
         .await
         .is_ok(),
@@ -2760,13 +2892,84 @@ async fn stale_generation_failure_never_pauses_or_clears_new_session_and_preserv
     let (auth_id_502, tok_502, err_502, _) = wait_for_auth_reply(&wire2).await;
     assert_eq!(auth_id_502, 502);
     assert!(tok_502.is_some() && err_502.is_none());
-    assert!(
-        wire2
-            .lock()
-            .configured_remotes
-            .last()
-            .is_some_and(|(ns, r)| ns == &ws2.0 && !r.paused)
+    {
+        let g = wire2.lock();
+        let gen2_ws2_cfgs: Vec<_> = g.configured_remotes[gen2_cfg_start2..]
+            .iter()
+            .filter(|(ns, _)| ns == &ws2.0)
+            .collect();
+        assert!(
+            !gen2_ws2_cfgs.is_empty() && gen2_ws2_cfgs.iter().all(|(_, r)| !r.paused),
+            "new session ws2 configurations must remain unpaused"
+        );
+        assert!(
+            g.sync_requests
+                .iter()
+                .any(|(ns, rid)| ns == &ws2.0 && rid.as_deref() == Some("origin"))
+        );
+    }
+
+    // 2b. Old-gen AuthTokenReq(503) paused pre-write in mint_pause across stop -> start(online),
+    //     then released only after gen2 sync enters configure_remote, never pauses gen2.
+    let ent_503 = Arc::new(Notify::new());
+    let rel_503 = Arc::new(Notify::new());
+    *backend2.e2ee_control.mint_pause.lock() = Some((Arc::clone(&ent_503), Arc::clone(&rel_503)));
+    wire2.lock().send_server_msg(ServerMessage::AuthTokenReq {
+        auth_id: 503,
+        namespace: ws2.0.clone(),
+        remote_id: "origin".to_string(),
+        rejected_token: Some("stale-tok-503".to_string()),
+    });
+    ent_503.notified().await;
+    rt2.stop().await.expect("stop rt2 before gen2 race 2b");
+    let gen2_race_start2 = wire2.lock().configured_remotes.len();
+    rt2.start(ClientStartConfig {
+        server_profile: test_profile(),
+        base_data_dir: dir2.path().to_path_buf(),
+        initial_workspace_id: None,
+        read_only_offline: false,
+    })
+    .await
+    .expect("start rt2 gen2 race 2b");
+    drop(
+        exec_e2ee(&rt2, &ws2, "unlock", json!({}))
+            .await
+            .expect("unlock rt2 gen2 race 2b"),
     );
+    let gen2_cfg_ent2 = Arc::new(Notify::new());
+    let gen2_cfg_rel2 = Arc::new(Notify::new());
+    wire2.lock().configure_remote_pause =
+        Some((Arc::clone(&gen2_cfg_ent2), Arc::clone(&gen2_cfg_rel2)));
+    let rt2_sync = Arc::clone(&rt2);
+    let ws2_sync = ws2.clone();
+    let gen2_sync2 = tokio::spawn(async move {
+        rt2_sync
+            .execute(ClientCommand::Workspace {
+                action: "sync".to_string(),
+                workspace_id: Some(ws2_sync),
+                payload: json!({ "remoteId": "origin" }),
+            })
+            .await
+    });
+    gen2_cfg_ent2.notified().await;
+    rel_503.notify_one();
+    gen2_cfg_rel2.notify_one();
+
+    let (auth_id_503, tok_503, err_503, _) = wait_for_auth_reply(&wire2).await;
+    assert_eq!(auth_id_503, 503);
+    assert!(tok_503.is_none() && err_503.is_some());
+    assert!(gen2_sync2.await.expect("join gen2_sync2 2b").is_ok());
+    {
+        let g = wire2.lock();
+        let race2_cfgs: Vec<_> = g.configured_remotes[gen2_race_start2..]
+            .iter()
+            .filter(|(ns, _)| ns == &ws2.0)
+            .collect();
+        assert!(
+            !race2_cfgs.is_empty() && race2_cfgs.iter().all(|(_, r)| !r.paused),
+            "gen2 sync after stale AuthTokenReq release must never pause-then-recover ws2"
+        );
+    }
 
     // 3. Cross-account restart never restores old account authorization.
     rt2.stop().await.expect("stop rt2 before account B");
