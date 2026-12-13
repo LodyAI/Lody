@@ -30,6 +30,7 @@ mod connected_interop {
     use std::path::{Path, PathBuf};
     use std::process::Stdio;
     use std::sync::Arc;
+    use std::time::Duration;
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::{TcpListener, TcpStream};
     use tokio::process::{Child, ChildStdin, ChildStdout, Command};
@@ -1196,20 +1197,67 @@ mod connected_interop {
         }
     }
 
+    const TS_BASELINE_COMMIT: &str = "3878436b569d637749037c9a0eaf06d582f6c6ea";
+    const TS_PEER_CALL_TIMEOUT: Duration = Duration::from_secs(60);
+    const TS_PEER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
+    macro_rules! ensure {
+        ($cond:expr, $($arg:tt)+) => {
+            if !$cond {
+                return Err(format!($($arg)+));
+            }
+        };
+    }
+
+    struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
+
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            if let Some(handle) = self.0.take() {
+                handle.abort();
+            }
+        }
+    }
+
     struct TsPeerClient {
         child: Child,
-        stdin: ChildStdin,
+        stdin: Option<ChildStdin>,
         stdout: BufReader<ChildStdout>,
         next_id: u64,
+        exited: bool,
+    }
+
+    impl Drop for TsPeerClient {
+        fn drop(&mut self) {
+            drop(self.stdin.take());
+            if !self.exited {
+                drop(self.child.start_kill());
+                drop(self.child.try_wait());
+            }
+        }
     }
 
     impl TsPeerClient {
-        fn spawn(repo_root: &Path, ts_dir: &Path) -> Self {
-            let ts_home = ts_dir.join("home");
-            std::fs::create_dir_all(&ts_home).expect("create ts home");
-            let hook_script = repo_root.join("apps/electron/scripts/node-test-ts-resolve.mjs");
-            let peer_script =
-                repo_root.join("apps/cli-rs/bins/lody-app-server/tests/fixtures/ts_e2ee_peer.mts");
+        fn spawn(
+            ts_worktree: &Path,
+            rust_repo_root: &Path,
+            ts_data_dir: &Path,
+        ) -> Result<Self, String> {
+            let ts_home = ts_data_dir.join("home");
+            std::fs::create_dir_all(&ts_home).map_err(|e| format!("create ts home failed: {e}"))?;
+            let hook_script = ts_worktree.join("apps/electron/scripts/node-test-ts-resolve.mjs");
+            let peer_script = rust_repo_root
+                .join("apps/cli-rs/bins/lody-app-server/tests/fixtures/ts_e2ee_peer.mts");
+            ensure!(
+                hook_script.exists(),
+                "missing TS baseline hook script at {}",
+                hook_script.display()
+            );
+            ensure!(
+                peer_script.exists(),
+                "missing peer fixture script at {}",
+                peer_script.display()
+            );
             let node_bin =
                 std::env::var("LODY_TEST_NODE_BIN").unwrap_or_else(|_| "node".to_string());
 
@@ -1219,27 +1267,35 @@ mod connected_interop {
                 .arg("--import")
                 .arg(&hook_script)
                 .arg(&peer_script)
-                .current_dir(repo_root)
+                .arg("--ts-root")
+                .arg(ts_worktree)
+                .current_dir(ts_worktree)
+                .kill_on_drop(true)
+                .env("E2EE_INTEROP_TS_WORKTREE", ts_worktree)
+                .env("E2EE_INTEROP_RUST_REPO_ROOT", rust_repo_root)
                 .env("HOME", &ts_home)
                 .env("USERPROFILE", &ts_home)
-                .env("XDG_DATA_HOME", ts_dir.join("xdg-data"))
-                .env("XDG_CONFIG_HOME", ts_dir.join("xdg-config"))
+                .env("XDG_DATA_HOME", ts_data_dir.join("xdg-data"))
+                .env("XDG_CONFIG_HOME", ts_data_dir.join("xdg-config"))
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::inherit());
 
-            let mut child = cmd.spawn().expect("spawn node ts_e2ee_peer.mts");
-            let stdin = child.stdin.take().expect("ts peer stdin");
-            let stdout = BufReader::new(child.stdout.take().expect("ts peer stdout"));
-            Self {
+            let mut child = cmd
+                .spawn()
+                .map_err(|e| format!("spawn node ts_e2ee_peer.mts failed: {e}"))?;
+            let stdin = child.stdin.take().ok_or("ts peer stdin missing")?;
+            let stdout = BufReader::new(child.stdout.take().ok_or("ts peer stdout missing")?);
+            Ok(Self {
                 child,
-                stdin,
+                stdin: Some(stdin),
                 stdout,
                 next_id: 1,
-            }
+                exited: false,
+            })
         }
 
-        async fn call(&mut self, op: &str, params: Value) -> Value {
+        async fn call(&mut self, op: &str, params: Value) -> Result<Value, String> {
             let id = self.next_id;
             self.next_id += 1;
             let req = json!({
@@ -1247,43 +1303,118 @@ mod connected_interop {
                 "op": op,
                 "params": params,
             });
-            let mut line = serde_json::to_string(&req).expect("serialize ts peer request");
+            let mut line = serde_json::to_string(&req)
+                .map_err(|e| format!("serialize ts peer request '{op}': {e}"))?;
             line.push('\n');
-            self.stdin
-                .write_all(line.as_bytes())
+
+            {
+                let stdin = self
+                    .stdin
+                    .as_mut()
+                    .ok_or_else(|| format!("ts peer stdin already closed before op '{op}'"))?;
+                tokio::time::timeout(TS_PEER_CALL_TIMEOUT, async {
+                    stdin
+                        .write_all(line.as_bytes())
+                        .await
+                        .map_err(|e| format!("write ts peer stdin during '{op}': {e}"))?;
+                    stdin
+                        .flush()
+                        .await
+                        .map_err(|e| format!("flush ts peer stdin during '{op}': {e}"))?;
+                    Ok::<(), String>(())
+                })
                 .await
-                .expect("write ts peer stdin");
-            self.stdin.flush().await.expect("flush ts peer stdin");
+                .map_err(|_| {
+                    format!(
+                        "timed out after {}s sending ts peer op '{op}'",
+                        TS_PEER_CALL_TIMEOUT.as_secs()
+                    )
+                })??;
+            }
 
             let mut resp_line = String::new();
-            let n = self
-                .stdout
-                .read_line(&mut resp_line)
-                .await
-                .expect("read ts peer stdout");
-            assert!(n > 0, "ts peer exited unexpectedly during op '{op}'");
-            let reply: Value =
-                serde_json::from_str(resp_line.trim()).expect("parse ts peer json reply");
-            assert_eq!(
-                reply.get("id").and_then(Value::as_u64),
-                Some(id),
-                "ts peer response id mismatch"
+            let n =
+                tokio::time::timeout(TS_PEER_CALL_TIMEOUT, self.stdout.read_line(&mut resp_line))
+                    .await
+                    .map_err(|_| {
+                        format!(
+                            "timed out after {}s waiting for ts peer reply to op '{op}'",
+                            TS_PEER_CALL_TIMEOUT.as_secs()
+                        )
+                    })?
+                    .map_err(|e| format!("read ts peer stdout during '{op}': {e}"))?;
+            ensure!(n > 0, "ts peer exited unexpectedly (EOF) during op '{op}'");
+
+            let reply: Value = serde_json::from_str(resp_line.trim())
+                .map_err(|e| format!("parse ts peer json reply during '{op}': {e}"))?;
+            ensure!(
+                reply.get("id").and_then(Value::as_u64) == Some(id),
+                "ts peer response id mismatch for op '{op}': expected {id}, got {:?}",
+                reply.get("id")
             );
-            assert_eq!(
-                reply.get("ok").and_then(Value::as_bool),
-                Some(true),
-                "ts peer op '{op}' failed: {}",
-                reply
-                    .get("error")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unknown error")
-            );
-            reply.get("result").cloned().unwrap_or(Value::Null)
+            if reply.get("ok").and_then(Value::as_bool) != Some(true) {
+                return Err(format!(
+                    "ts peer op '{op}' failed: {}",
+                    reply
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown error")
+                ));
+            }
+            Ok(reply.get("result").cloned().unwrap_or(Value::Null))
         }
 
-        async fn shutdown(mut self) {
-            let _res = self.call("shutdown", json!({})).await;
-            let _wait = self.child.wait().await;
+        async fn shutdown_or_kill(&mut self, graceful: bool) -> Result<(), String> {
+            if self.exited {
+                return Ok(());
+            }
+            let mut graceful_err: Option<String> = None;
+            if graceful {
+                match tokio::time::timeout(
+                    TS_PEER_SHUTDOWN_TIMEOUT,
+                    self.call("shutdown", json!({})),
+                )
+                .await
+                {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(err)) => graceful_err = Some(err),
+                    Err(_) => {
+                        graceful_err = Some(format!(
+                            "ts peer shutdown op timed out after {}s",
+                            TS_PEER_SHUTDOWN_TIMEOUT.as_secs()
+                        ));
+                    }
+                }
+            }
+            // Drop stdin immediately so EOF closes readline and runs closeAll even on error/hang.
+            drop(self.stdin.take());
+            match tokio::time::timeout(TS_PEER_SHUTDOWN_TIMEOUT, self.child.wait()).await {
+                Ok(Ok(status)) => {
+                    self.exited = true;
+                    if graceful && !status.success() {
+                        return Err(format!("ts peer exited with status {status}"));
+                    }
+                    if let Some(err) = graceful_err {
+                        return Err(err);
+                    }
+                    Ok(())
+                }
+                Ok(Err(err)) => {
+                    drop(self.child.kill().await);
+                    drop(self.child.wait().await);
+                    self.exited = true;
+                    Err(format!("waiting for ts peer exit failed: {err}"))
+                }
+                Err(_) => {
+                    drop(self.child.kill().await);
+                    drop(self.child.wait().await);
+                    self.exited = true;
+                    Err(format!(
+                        "ts peer did not exit within {}s on stdin EOF; sent SIGKILL",
+                        TS_PEER_SHUTDOWN_TIMEOUT.as_secs()
+                    ))
+                }
+            }
         }
     }
 
@@ -1313,91 +1444,167 @@ mod connected_interop {
             .expect("resolve repository root")
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn ts_and_rust_personal_devices_pair_verify_ledger_and_read_encrypted_doc_via_loopback_cloud()
-     {
-        let repo_root = repo_root_from_manifest();
-        let ts_root = tempfile::tempdir().expect("ts temp dir");
-        let rust_root = tempfile::tempdir().expect("rust temp dir");
-        let rust_data_dir = rust_root.path().join("rust-data");
-        std::fs::create_dir_all(&rust_data_dir).expect("create rust data dir");
+    fn verify_prepared_ts_worktree(rust_repo_root: &Path) -> Result<PathBuf, String> {
+        let raw = std::env::var_os("E2EE_INTEROP_TS_WORKTREE").ok_or_else(|| {
+            format!(
+                "Missing E2EE_INTEROP_TS_WORKTREE. Run explicitly with a frozen-installed {TS_BASELINE_COMMIT} TS checkout:\n  \
+                 node apps/cli-rs/bins/lody-app-server/tests/fixtures/ts_e2ee_interop.mjs --ts-dir <path-to-3878436b5>"
+            )
+        })?;
+        let ts_worktree = PathBuf::from(raw)
+            .canonicalize()
+            .map_err(|e| format!("canonicalize E2EE_INTEROP_TS_WORKTREE failed: {e}"))?;
+        ensure!(
+            ts_worktree != rust_repo_root,
+            "E2EE_INTEROP_TS_WORKTREE must be a detached {TS_BASELINE_COMMIT} worktree, not the Rust checkout ({})",
+            rust_repo_root.display()
+        );
+        ensure!(
+            ts_worktree.join("node_modules/.pnpm/lock.yaml").exists(),
+            "E2EE_INTEROP_TS_WORKTREE {} is missing node_modules/.pnpm/lock.yaml",
+            ts_worktree.display()
+        );
+        ensure!(
+            ts_worktree
+                .join("apps/electron/scripts/node-test-ts-resolve.mjs")
+                .exists(),
+            "E2EE_INTEROP_TS_WORKTREE {} is missing apps/electron/scripts/node-test-ts-resolve.mjs",
+            ts_worktree.display()
+        );
 
-        let bearer_token = "bearer-ts-rust-interop-1".to_string();
-        let account_id = "testacc01".to_string();
-        let workspace_id = "ws-interop-e2ee-1".to_string();
-        let bucket_id = "bkt-interop-1".to_string();
+        let head_out = std::process::Command::new("git")
+            .args(["-C", &ts_worktree.to_string_lossy(), "rev-parse", "HEAD"])
+            .output()
+            .map_err(|e| format!("git rev-parse in E2EE_INTEROP_TS_WORKTREE failed: {e}"))?;
+        ensure!(
+            head_out.status.success(),
+            "git rev-parse HEAD failed inside E2EE_INTEROP_TS_WORKTREE: {}",
+            String::from_utf8_lossy(&head_out.stderr)
+        );
+        let actual_head = String::from_utf8_lossy(&head_out.stdout).trim().to_string();
+        ensure!(
+            actual_head == TS_BASELINE_COMMIT,
+            "E2EE_INTEROP_TS_WORKTREE HEAD mismatch: got {actual_head}, expected {TS_BASELINE_COMMIT}"
+        );
 
-        let cloud_state = Arc::new(AsyncMutex::new(LoopbackCloudState::new(
-            bearer_token.clone(),
-            account_id.clone(),
-            bucket_id.clone(),
-        )));
+        let expected_lock_oid_out = std::process::Command::new("git")
+            .args([
+                "-C",
+                &rust_repo_root.to_string_lossy(),
+                "rev-parse",
+                &format!("{TS_BASELINE_COMMIT}:pnpm-lock.yaml"),
+            ])
+            .output()
+            .map_err(|e| format!("git rev-parse baseline pnpm-lock.yaml failed: {e}"))?;
+        ensure!(
+            expected_lock_oid_out.status.success(),
+            "missing baseline commit {TS_BASELINE_COMMIT} locally; fetch origin {TS_BASELINE_COMMIT}"
+        );
+        let expected_lock_oid = String::from_utf8_lossy(&expected_lock_oid_out.stdout)
+            .trim()
+            .to_string();
 
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind loopback convex");
-        let addr = listener.local_addr().expect("convex addr");
-        let origin = format!("http://{addr}");
+        let actual_lock_oid_out = std::process::Command::new("git")
+            .args([
+                "hash-object",
+                &ts_worktree.join("pnpm-lock.yaml").to_string_lossy(),
+            ])
+            .output()
+            .map_err(|e| format!("git hash-object pnpm-lock.yaml failed: {e}"))?;
+        ensure!(
+            actual_lock_oid_out.status.success(),
+            "git hash-object pnpm-lock.yaml failed: {}",
+            String::from_utf8_lossy(&actual_lock_oid_out.stderr)
+        );
+        let actual_lock_oid = String::from_utf8_lossy(&actual_lock_oid_out.stdout)
+            .trim()
+            .to_string();
+        ensure!(
+            actual_lock_oid == expected_lock_oid,
+            "TS baseline pnpm-lock.yaml mismatch: got {actual_lock_oid}, expected {expected_lock_oid} ({TS_BASELINE_COMMIT})"
+        );
 
-        let srv_state = Arc::clone(&cloud_state);
-        let server_task = tokio::spawn(async move {
-            loop {
-                let Ok((mut stream, _)) = listener.accept().await else {
-                    break;
-                };
-                let srv_state = Arc::clone(&srv_state);
-                tokio::spawn(async move {
-                    let Some((headers, body)) = read_http_request(&mut stream).await else {
-                        return;
-                    };
-                    let envelope = handle_convex_rpc(&srv_state, headers, body).await;
-                    let resp_body =
-                        serde_json::to_string(&envelope).expect("serialize convex reply");
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        resp_body.len(),
-                        resp_body
-                    );
-                    drop(stream.write_all(resp.as_bytes()).await);
-                });
-            }
-        });
+        Ok(ts_worktree)
+    }
 
-        let mut ts_peer = TsPeerClient::spawn(&repo_root, ts_root.path());
+    async fn run_interop_protocol(
+        ts_peer: &mut TsPeerClient,
+        ts_worktree: &Path,
+        rust_repo_root: &Path,
+        ts_root_dir: &Path,
+        rust_data_dir: &Path,
+        cloud_state: &Arc<AsyncMutex<LoopbackCloudState>>,
+        origin: &str,
+        bearer_token: &str,
+        account_id: &str,
+        workspace_id: &str,
+        bucket_id: &str,
+    ) -> Result<(), String> {
         let ts_init = ts_peer
             .call(
                 "init",
                 json!({
-                    "tempDir": ts_root.path().to_string_lossy(),
-                    "convexOrigin": origin.clone(),
-                    "bearerToken": bearer_token.clone(),
-                    "accountId": account_id.clone(),
-                    "workspaceId": workspace_id.clone(),
+                    "tempDir": ts_root_dir.to_string_lossy(),
+                    "convexOrigin": origin,
+                    "bearerToken": bearer_token,
+                    "accountId": account_id,
+                    "workspaceId": workspace_id,
                     "workspaceName": "TS-Rust E2EE Interop",
-                    "bucketId": bucket_id.clone(),
+                    "bucketId": bucket_id,
                 }),
             )
-            .await;
+            .await?;
+
+        let ts_worktree_str = ts_worktree.to_string_lossy().to_string();
+        let rust_repo_str = rust_repo_root.to_string_lossy().to_string();
+        let loaded_from = &ts_init["loadedFrom"];
+        ensure!(
+            loaded_from["tsRoot"] == ts_worktree_str,
+            "TS peer did not load from prepared {TS_BASELINE_COMMIT} worktree: got {}, expected {ts_worktree_str}",
+            loaded_from["tsRoot"]
+        );
+        ensure!(
+            loaded_from["streamsClientVersion"] == "0.17.2",
+            "TS peer @loro-dev/streams-client version mismatch: {:?}",
+            loaded_from["streamsClientVersion"]
+        );
+        ensure!(
+            loaded_from["sqliteRiverrunVersion"] == "0.5.0",
+            "TS peer @loro-dev/sqlite-riverrun version mismatch: {:?}",
+            loaded_from["sqliteRiverrunVersion"]
+        );
+        if let Some(mods) = loaded_from["workspaceModules"].as_object() {
+            for (rel, resolved) in mods {
+                let resolved_str = resolved.as_str().unwrap_or("");
+                ensure!(
+                    resolved_str.starts_with(&ts_worktree_str)
+                        && !resolved_str.starts_with(&rust_repo_str),
+                    "TS module '{rel}' resolved outside prepared {TS_BASELINE_COMMIT} worktree: {resolved_str}"
+                );
+            }
+        } else {
+            return Err("TS init missing loadedFrom.workspaceModules provenance".to_string());
+        }
 
         let genesis_hash = ts_init["genesisHash"]
             .as_str()
-            .expect("ts genesisHash")
+            .ok_or("ts genesisHash missing")?
             .to_string();
         let expected_member_id = ts_init["memberId"]
             .as_str()
-            .expect("ts memberId")
+            .ok_or("ts memberId missing")?
             .to_string();
         let user_id_hex = ts_init["userIdHex"]
             .as_str()
-            .expect("ts userIdHex")
+            .ok_or("ts userIdHex missing")?
             .to_string();
         let ts_device_id = ts_init["tsDeviceId"]
             .as_str()
-            .expect("ts deviceId")
+            .ok_or("ts deviceId missing")?
             .to_string();
         let streams_base_url = ts_init["streamsBaseUrl"]
             .as_str()
-            .expect("streamsBaseUrl")
+            .ok_or("streamsBaseUrl missing")?
             .to_string();
 
         cloud_state.lock().await.streams_base_url = Some(streams_base_url);
@@ -1405,12 +1612,12 @@ mod connected_interop {
         let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
         let profile = ServerProfile {
             server_id: ServerId("test-ts-rust-interop".to_string()),
-            server_origin: origin.clone(),
+            server_origin: origin.to_string(),
             discovery: WellKnownDiscoveryDoc {
                 schema_version: 1,
                 instance_id: "test-ts-rust-interop".to_string(),
-                control_api_url: origin.clone(),
-                auth_issuer_url: origin,
+                control_api_url: origin.to_string(),
+                auth_issuer_url: origin.to_string(),
                 site_origin: None,
                 auth_methods: Vec::new(),
                 streams_sync_url: None,
@@ -1426,25 +1633,24 @@ mod connected_interop {
             network: BackendNetworkPolicy::default(),
         };
 
-        let hub =
-            LoroEngineHub::open_dir(&rust_data_dir, MachineId("m-rust-interop-1".to_string()))
-                .expect("open rust LoroEngineHub");
+        let hub = LoroEngineHub::open_dir(rust_data_dir, MachineId("m-rust-interop-1".to_string()))
+            .map_err(|e| format!("open rust LoroEngineHub: {e}"))?;
         let repo_client = hub.engine().connect_in_process(ClientOptions::default());
         let host_bridge: Arc<dyn ClientHostBridge> = Arc::new(TestHostBridge {
-            token: bearer_token.clone(),
+            token: bearer_token.to_string(),
             kek: TestKekPort::default(),
         });
         let e2ee_store: Arc<dyn E2eeStore> = Arc::new(
             SqliteE2eeStore::open(&rust_data_dir.join("e2ee.sqlite3"))
-                .expect("open rust e2ee store"),
+                .map_err(|e| format!("open rust e2ee store: {e}"))?,
         );
         let control_backend: Arc<dyn LodyControlBackend> = Arc::new(
             ConvexControlBackend::from_profile(
                 profile.clone(),
-                Some(bearer_token.clone()),
+                Some(bearer_token.to_string()),
                 Arc::clone(&clock) as Arc<dyn ClockPort>,
             )
-            .expect("rust ConvexControlBackend"),
+            .map_err(|e| format!("rust ConvexControlBackend: {e}"))?,
         );
 
         let engine: Arc<LoroE2eeRuntimeEngine> = Arc::new_cyclic(|weak_engine| {
@@ -1453,7 +1659,7 @@ mod connected_interop {
                     engine: std::sync::Weak::clone(weak_engine),
                 });
             let factory_profile = profile.clone();
-            let factory_bearer = Some(bearer_token.clone());
+            let factory_bearer = Some(bearer_token.to_string());
             let factory_clock = Arc::clone(&clock) as Arc<dyn ClockPort>;
             let factory: BlindE2eeBackendFactory = Arc::new(move |ws_id: &WorkspaceId| {
                 ConvexE2eeBackend::from_profile_with_resolver(
@@ -1487,74 +1693,132 @@ mod connected_interop {
         rust_runtime
             .start(ClientStartConfig {
                 server_profile: profile,
-                base_data_dir: rust_data_dir.clone(),
+                base_data_dir: rust_data_dir.to_path_buf(),
                 initial_workspace_id: None,
                 read_only_offline: false,
             })
             .await
-            .expect("start rust LodyClientRuntime");
+            .map_err(|e| format!("start rust LodyClientRuntime: {e}"))?;
 
-        let ws = WorkspaceId(workspace_id.clone());
+        let outcome = run_interop_assertions(
+            ts_peer,
+            &hub,
+            &rust_runtime,
+            cloud_state,
+            account_id,
+            workspace_id,
+            &genesis_hash,
+            &expected_member_id,
+            &user_id_hex,
+            &ts_device_id,
+        )
+        .await;
+
+        let stop_res = rust_runtime.stop().await;
+        outcome?;
+        stop_res.map_err(|e| format!("stop rust runtime: {e}"))?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_interop_assertions(
+        ts_peer: &mut TsPeerClient,
+        hub: &LoroEngineHub,
+        rust_runtime: &Arc<LodyClientRuntime>,
+        cloud_state: &Arc<AsyncMutex<LoopbackCloudState>>,
+        account_id: &str,
+        workspace_id: &str,
+        genesis_hash: &str,
+        expected_member_id: &str,
+        user_id_hex: &str,
+        ts_device_id: &str,
+    ) -> Result<(), String> {
+        let ws = WorkspaceId(workspace_id.to_string());
 
         // 1. Pairing: Rust discovers workspace, initiates pairing without manual genesis/memberId,
         // TS approves via official @lody/e2ee-client workflow, and Rust completes pairing.
-        let discovered = exec_e2ee(&rust_runtime, &ws, "pair_discover_workspaces", json!({}))
+        let discovered = exec_e2ee(rust_runtime, &ws, "pair_discover_workspaces", json!({}))
             .await
-            .expect("pair_discover_workspaces");
-        assert_eq!(discovered["conflicts"], json!([]));
+            .map_err(|e| format!("pair_discover_workspaces: {e}"))?;
+        ensure!(
+            discovered["conflicts"] == json!([]),
+            "unexpected discovery conflicts: {}",
+            discovered["conflicts"]
+        );
         let discovered_list = discovered["workspaces"]
             .as_array()
-            .expect("workspaces array");
-        assert_eq!(discovered_list.len(), 1);
-        assert_eq!(discovered_list[0]["workspaceId"], workspace_id);
-        assert_eq!(discovered_list[0]["genesisHash"], genesis_hash);
-        assert_eq!(discovered_list[0]["membershipId"], expected_member_id);
-        assert_eq!(discovered_list[0]["trusted"], false);
-        assert_eq!(discovered_list[0]["admitted"], false);
-        assert_eq!(discovered_list[0]["readable"], false);
-
-        assert_eq!(
-            rust_runtime.e2ee_engine().workspace_security_mode(&ws),
-            WorkspaceSecurityMode::Unknown
+            .ok_or("workspaces array missing")?;
+        ensure!(
+            discovered_list.len() == 1,
+            "expected 1 discovered workspace, got {}",
+            discovered_list.len()
         );
-        rust_runtime
+        ensure!(
+            discovered_list[0]["workspaceId"] == workspace_id
+                && discovered_list[0]["genesisHash"] == genesis_hash
+                && discovered_list[0]["membershipId"] == expected_member_id
+                && discovered_list[0]["trusted"] == false
+                && discovered_list[0]["admitted"] == false
+                && discovered_list[0]["readable"] == false,
+            "unexpected discovery row: {}",
+            discovered_list[0]
+        );
+
+        ensure!(
+            rust_runtime.e2ee_engine().workspace_security_mode(&ws)
+                == WorkspaceSecurityMode::Unknown,
+            "workspace security mode must be Unknown before pairing"
+        );
+        let pre_pair_sync = rust_runtime
             .execute(ClientCommand::Workspace {
                 action: "sync".to_string(),
                 workspace_id: Some(ws.clone()),
                 payload: json!({}),
             })
-            .await
-            .expect_err("sync before pairing completion must fail closed");
+            .await;
+        ensure!(
+            pre_pair_sync.is_err(),
+            "sync before pairing completion must fail closed"
+        );
 
         let pair_init = exec_e2ee(
-            &rust_runtime,
+            rust_runtime,
             &ws,
             "pair_initiate",
             json!({ "deviceName": "Rust Interop Device" }),
         )
         .await
-        .expect("pair_initiate via discovery auto-binding");
-        assert_eq!(pair_init["genesisHash"], genesis_hash);
-        assert_eq!(pair_init["memberId"], expected_member_id);
-        assert_eq!(pair_init["account"], account_id);
+        .map_err(|e| format!("pair_initiate via discovery auto-binding: {e}"))?;
+        ensure!(
+            pair_init["genesisHash"] == genesis_hash
+                && pair_init["memberId"] == expected_member_id
+                && pair_init["account"] == account_id,
+            "pair_initiate returned unexpected binding: {pair_init}"
+        );
         let pairing_code = pair_init["pairingCode"]
             .as_str()
-            .expect("pairingCode")
+            .ok_or("pairingCode missing")?
             .to_string();
         let rust_device_id = pair_init["deviceId"]
             .as_str()
-            .expect("rust deviceId")
+            .ok_or("rust deviceId missing")?
             .to_string();
-        assert_ne!(rust_device_id, ts_device_id);
+        ensure!(
+            rust_device_id != ts_device_id,
+            "rust and ts device IDs must differ"
+        );
 
-        exec_e2ee(
-            &rust_runtime,
+        let pre_approval_complete = exec_e2ee(
+            rust_runtime,
             &ws,
             "pair_complete",
             json!({ "userIdHex": user_id_hex }),
         )
-        .await
-        .expect_err("pair_complete before TS approval must fail closed");
+        .await;
+        ensure!(
+            pre_approval_complete.is_err(),
+            "pair_complete before TS approval must fail closed"
+        );
 
         let _ts_approved = ts_peer
             .call(
@@ -1564,52 +1828,70 @@ mod connected_interop {
                     "workspaceId": workspace_id,
                 }),
             )
-            .await;
+            .await?;
 
         let completed = exec_e2ee(
-            &rust_runtime,
+            rust_runtime,
             &ws,
             "pair_complete",
             json!({ "userIdHex": user_id_hex }),
         )
         .await
-        .expect("pair_complete after TS approval");
-        assert_eq!(completed["genesisHash"], genesis_hash);
-        assert_eq!(completed["memberId"], expected_member_id);
-        assert_eq!(completed["state"]["phase"], "unlocked");
-        assert_eq!(
-            rust_runtime.e2ee_engine().workspace_security_mode(&ws),
-            WorkspaceSecurityMode::Encrypted {
-                genesis_hash: genesis_hash.clone(),
-            }
+        .map_err(|e| format!("pair_complete after TS approval: {e}"))?;
+        ensure!(
+            completed["genesisHash"] == genesis_hash
+                && completed["memberId"] == expected_member_id
+                && completed["state"]["phase"] == "unlocked",
+            "unexpected pair_complete state: {completed}"
+        );
+        ensure!(
+            rust_runtime.e2ee_engine().workspace_security_mode(&ws)
+                == WorkspaceSecurityMode::Encrypted {
+                    genesis_hash: genesis_hash.to_string(),
+                },
+            "workspace security mode must be Encrypted after pairing"
         );
 
-        let synced_envelopes = exec_e2ee(&rust_runtime, &ws, "sync_envelopes", json!({}))
+        let synced_envelopes = exec_e2ee(rust_runtime, &ws, "sync_envelopes", json!({}))
             .await
-            .expect("sync_envelopes after pair_complete");
-        assert_eq!(synced_envelopes["installedEpochs"], json!([0]));
+            .map_err(|e| format!("sync_envelopes after pair_complete: {e}"))?;
+        ensure!(
+            synced_envelopes["installedEpochs"] == json!([0]),
+            "expected installedEpochs [0], got {}",
+            synced_envelopes["installedEpochs"]
+        );
 
         // 2. Ledger: both TS and Rust independently verify the same active devices & genesis.
-        let rust_ledger = exec_e2ee(&rust_runtime, &ws, "sync_ledger", json!({}))
+        let rust_ledger = exec_e2ee(rust_runtime, &ws, "sync_ledger", json!({}))
             .await
-            .expect("rust sync_ledger");
-        assert_eq!(rust_ledger["genesisHash"], genesis_hash);
-        let rust_devices_reply = exec_e2ee(&rust_runtime, &ws, "list_devices", json!({}))
+            .map_err(|e| format!("rust sync_ledger: {e}"))?;
+        ensure!(
+            rust_ledger["genesisHash"] == genesis_hash,
+            "rust_ledger genesisHash mismatch: {}",
+            rust_ledger["genesisHash"]
+        );
+        let rust_devices_reply = exec_e2ee(rust_runtime, &ws, "list_devices", json!({}))
             .await
-            .expect("rust list_devices");
+            .map_err(|e| format!("rust list_devices: {e}"))?;
         let rust_devices = rust_devices_reply["devices"]
             .as_array()
-            .expect("rust devices array");
-        assert_eq!(rust_devices.len(), 2);
-        assert!(
+            .ok_or("rust devices array missing")?;
+        ensure!(
+            rust_devices.len() == 2,
+            "expected 2 active devices in Rust ledger, got {}",
+            rust_devices.len()
+        );
+        ensure!(
             rust_devices
                 .iter()
-                .any(|d| { d["deviceId"] == ts_device_id && d["membershipId"].as_str().is_some() })
+                .any(|d| d["deviceId"] == ts_device_id && d["membershipId"].as_str().is_some()),
+            "TS device missing from Rust list_devices: {rust_devices_reply}"
         );
-        assert!(
-            rust_devices.iter().any(|d| {
-                d["deviceId"] == rust_device_id && d["membershipId"].as_str().is_some()
-            })
+        ensure!(
+            rust_devices
+                .iter()
+                .any(|d| d["deviceId"] == rust_device_id && d["membershipId"].as_str().is_some()),
+            "Rust device missing from Rust list_devices: {rust_devices_reply}"
         );
 
         let ts_ledger = ts_peer
@@ -1620,10 +1902,10 @@ mod connected_interop {
                     "expectedRustDeviceId": rust_device_id,
                 }),
             )
-            .await;
-        assert!(
+            .await?;
+        ensure!(
             ts_ledger["recordCount"].as_u64().unwrap_or(0) >= 2,
-            "TS verified ledger must include genesis + admission records"
+            "TS verified ledger must include genesis + admission records: {ts_ledger}"
         );
 
         // 3. Encrypted content: TS publishes an encrypted Meta + LoroDoc session via loopback
@@ -1641,12 +1923,12 @@ mod connected_interop {
                     "messageText": secret_message,
                 }),
             )
-            .await;
+            .await?;
 
         rust_runtime
             .set_active(Some(ws.clone()))
             .await
-            .expect("set active workspace on rust runtime");
+            .map_err(|e| format!("set active workspace on rust runtime: {e}"))?;
 
         let sync_report_1 = rust_runtime
             .execute(ClientCommand::Workspace {
@@ -1655,15 +1937,17 @@ mod connected_interop {
                 payload: json!({}),
             })
             .await
-            .expect("rust encrypted workspace meta sync");
+            .map_err(|e| format!("rust encrypted workspace meta sync: {e}"))?;
         let ClientReply::Json {
             data: sync_json_1, ..
         } = sync_report_1
         else {
-            panic!("expected json reply from workspace sync");
+            return Err("expected json reply from workspace sync".to_string());
         };
-        assert_eq!(sync_json_1["workspaceId"], workspace_id);
-        assert_eq!(sync_json_1["blockedRooms"], 0);
+        ensure!(
+            sync_json_1["workspaceId"] == workspace_id && sync_json_1["blockedRooms"] == 0,
+            "unexpected meta sync reply: {sync_json_1}"
+        );
 
         let catalog_reply = rust_runtime
             .execute(ClientCommand::Workspace {
@@ -1672,12 +1956,14 @@ mod connected_interop {
                 payload: json!({}),
             })
             .await
-            .expect("list_catalog from decrypted meta flock");
+            .map_err(|e| format!("list_catalog from decrypted meta flock: {e}"))?;
         let ClientReply::Json { data: catalog, .. } = catalog_reply else {
-            panic!("expected json reply from list_catalog");
+            return Err("expected json reply from list_catalog".to_string());
         };
-        let sessions = catalog["sessions"].as_array().expect("catalog sessions");
-        assert!(
+        let sessions = catalog["sessions"]
+            .as_array()
+            .ok_or("catalog sessions missing")?;
+        ensure!(
             sessions
                 .iter()
                 .any(|s| s["sessionId"] == session_id && s["title"] == session_title),
@@ -1690,13 +1976,13 @@ mod connected_interop {
             .doc_bridge()
             .subscribe_updates(&doc_id)
             .await
-            .expect("subscribe updates on session doc");
+            .map_err(|e| format!("subscribe updates on session doc: {e}"))?;
         drop(
             rust_runtime
                 .doc_bridge()
                 .open_doc(&doc_id)
                 .await
-                .expect("open encrypted session doc"),
+                .map_err(|e| format!("open encrypted session doc: {e}"))?,
         );
 
         let sync_report_2 = rust_runtime
@@ -1706,15 +1992,18 @@ mod connected_interop {
                 payload: json!({}),
             })
             .await
-            .expect("rust encrypted workspace doc sync");
+            .map_err(|e| format!("rust encrypted workspace doc sync: {e}"))?;
         let ClientReply::Json {
             data: sync_json_2, ..
         } = sync_report_2
         else {
-            panic!("expected json reply from workspace doc sync");
+            return Err("expected json reply from workspace doc sync".to_string());
         };
-        assert_eq!(sync_json_2["blockedRooms"], 0);
-        assert!(
+        ensure!(
+            sync_json_2["blockedRooms"] == 0,
+            "doc sync left blockedRooms: {sync_json_2}"
+        );
+        ensure!(
             sync_json_2["pulledFrames"].as_u64().unwrap_or(0) >= 1 || updates_rx.try_recv().is_ok(),
             "Rust encrypted sync must pull peer encrypted frames: {sync_json_2}"
         );
@@ -1723,18 +2012,19 @@ mod connected_interop {
             .doc_bridge()
             .open_doc(&doc_id)
             .await
-            .expect("read decrypted session doc bytes via doc_bridge");
-        assert!(
+            .map_err(|e| format!("read decrypted session doc bytes via doc_bridge: {e}"))?;
+        ensure!(
             !decrypted_snapshot.is_empty(),
             "decrypted doc snapshot via doc_bridge must be non-empty"
         );
 
         let doc_fields = hub
             .read_session_doc_snapshot_fields(&ws, session_id)
-            .expect("decode decrypted LoroDoc snapshot")
-            .expect("session doc snapshot must exist");
-        let history_json = serde_json::to_string(&doc_fields.history).expect("history json");
-        assert!(
+            .map_err(|e| format!("decode decrypted LoroDoc snapshot: {e}"))?
+            .ok_or("session doc snapshot must exist")?;
+        let history_json = serde_json::to_string(&doc_fields.history)
+            .map_err(|e| format!("serialize history json: {e}"))?;
+        ensure!(
             history_json.contains("u_ts_1") && history_json.contains(secret_message),
             "Rust must read TS-encrypted document plaintext '{secret_message}', got: {history_json}"
         );
@@ -1742,13 +2032,96 @@ mod connected_interop {
         // Verify loopback content token calls used real distinct per-device credentials.
         let token_calls = cloud_state.lock().await.content_token_calls.clone();
         let unique_creds: BTreeSet<String> = token_calls.into_iter().map(|(_, c)| c).collect();
-        assert!(
+        ensure!(
             unique_creds.len() >= 2,
             "TS and Rust devices must mint encrypted content tokens with distinct device credentials"
         );
 
-        rust_runtime.stop().await.expect("stop rust runtime");
-        ts_peer.shutdown().await;
-        server_task.abort();
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "opt-in: run via node apps/cli-rs/bins/lody-app-server/tests/fixtures/ts_e2ee_interop.mjs --ts-dir <path-to-3878436b5>"]
+    async fn ts_and_rust_personal_devices_pair_verify_ledger_and_read_encrypted_doc_via_loopback_cloud()
+     {
+        let rust_repo_root = repo_root_from_manifest();
+        let ts_worktree = verify_prepared_ts_worktree(&rust_repo_root)
+            .expect("verify prepared 3878436b5 TS baseline worktree");
+
+        let ts_root = tempfile::tempdir().expect("ts temp dir");
+        let rust_root = tempfile::tempdir().expect("rust temp dir");
+        let rust_data_dir = rust_root.path().join("rust-data");
+        std::fs::create_dir_all(&rust_data_dir).expect("create rust data dir");
+
+        let bearer_token = "bearer-ts-rust-interop-1".to_string();
+        let account_id = "testacc01".to_string();
+        let workspace_id = "ws-interop-e2ee-1".to_string();
+        let bucket_id = "bkt-interop-1".to_string();
+
+        let cloud_state = Arc::new(AsyncMutex::new(LoopbackCloudState::new(
+            bearer_token.clone(),
+            account_id.clone(),
+            bucket_id.clone(),
+        )));
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback convex");
+        let addr = listener.local_addr().expect("convex addr");
+        let origin = format!("http://{addr}");
+
+        let srv_state = Arc::clone(&cloud_state);
+        let server_guard = AbortOnDrop(Some(tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let srv_state = Arc::clone(&srv_state);
+                tokio::spawn(async move {
+                    let Some((headers, body)) = read_http_request(&mut stream).await else {
+                        return;
+                    };
+                    let envelope = handle_convex_rpc(&srv_state, headers, body).await;
+                    let resp_body =
+                        serde_json::to_string(&envelope).expect("serialize convex reply");
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    drop(stream.write_all(resp.as_bytes()).await);
+                });
+            }
+        })));
+
+        let mut ts_peer = TsPeerClient::spawn(&ts_worktree, &rust_repo_root, ts_root.path())
+            .expect("spawn TS peer client against prepared 3878436b5 worktree");
+
+        let result = run_interop_protocol(
+            &mut ts_peer,
+            &ts_worktree,
+            &rust_repo_root,
+            ts_root.path(),
+            &rust_data_dir,
+            &cloud_state,
+            &origin,
+            &bearer_token,
+            &account_id,
+            &workspace_id,
+            &bucket_id,
+        )
+        .await;
+
+        let teardown = ts_peer.shutdown_or_kill(result.is_ok()).await;
+        drop(server_guard);
+
+        match (result, teardown) {
+            (Ok(()), Ok(())) => {}
+            (Err(err), Ok(())) => panic!("{err}"),
+            (Ok(()), Err(t_err)) => panic!("interop passed but TS peer teardown failed: {t_err}"),
+            (Err(err), Err(t_err)) => {
+                panic!("{err} (additionally TS peer teardown reported: {t_err})")
+            }
+        }
     }
 }

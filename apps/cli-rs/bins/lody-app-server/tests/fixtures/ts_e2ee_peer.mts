@@ -1,21 +1,153 @@
 import { createHash, randomBytes } from 'node:crypto';
+import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import readline from 'node:readline';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-const REPO_ROOT = path.resolve(__dirname, '../../../../../..');
+function resolveTsRootFromArgsOrEnv(): string {
+  for (let i = 2; i < process.argv.length; i += 1) {
+    const arg = process.argv[i];
+    if (arg === '--ts-root') {
+      const next = process.argv[i + 1];
+      if (!next) {
+        throw new Error('--ts-root requires a prepared 3878436b5 TS worktree path');
+      }
+      return next;
+    }
+    if (arg.startsWith('--ts-root=')) {
+      const val = arg.slice('--ts-root='.length);
+      if (!val) {
+        throw new Error('--ts-root= requires a prepared 3878436b5 TS worktree path');
+      }
+      return val;
+    }
+  }
+  const fromEnv = process.env.E2EE_INTEROP_TS_WORKTREE;
+  if (!fromEnv) {
+    throw new Error(
+      'Missing --ts-root / E2EE_INTEROP_TS_WORKTREE; refusing to load unpinned workspace TS modules'
+    );
+  }
+  return fromEnv;
+}
 
-const sharedReq = createRequire(path.join(REPO_ROOT, 'packages/shared/package.json'));
-const clientE2eeReq = createRequire(path.join(REPO_ROOT, 'packages/client-e2ee/package.json'));
+const RAW_TS_ROOT = resolveTsRootFromArgsOrEnv();
+if (!fsSync.existsSync(RAW_TS_ROOT)) {
+  throw new Error(`TS baseline root does not exist: ${RAW_TS_ROOT}`);
+}
+const TS_ROOT = fsSync.realpathSync(RAW_TS_ROOT);
+const TS_SOURCE_ROOT = process.env.E2EE_INTEROP_TS_SOURCE_DIR
+  ? fsSync.realpathSync(process.env.E2EE_INTEROP_TS_SOURCE_DIR)
+  : null;
+const RUST_REPO_ROOT = process.env.E2EE_INTEROP_RUST_REPO_ROOT
+  ? fsSync.realpathSync(process.env.E2EE_INTEROP_RUST_REPO_ROOT)
+  : null;
 
-const importFromRepo = (relPath: string) =>
-  import(pathToFileURL(path.join(REPO_ROOT, relPath)).href);
-const importPkg = (req: NodeRequire, specifier: string) =>
-  import(pathToFileURL(req.resolve(specifier)).href);
+if (RUST_REPO_ROOT && TS_ROOT === RUST_REPO_ROOT) {
+  throw new Error(
+    `Refusing to load TS modules from Rust checkout (${RUST_REPO_ROOT}); pass detached 3878436b5 worktree`
+  );
+}
+
+function isInsideDir(candidatePath: string, rootDir: string): boolean {
+  return candidatePath === rootDir || candidatePath.startsWith(rootDir + path.sep);
+}
+
+function assertWorkspacePathProvenance(resolvedFile: string, label: string): string {
+  const real = fsSync.realpathSync(resolvedFile);
+  if (!isInsideDir(real, TS_ROOT)) {
+    throw new Error(`Workspace module ${label} resolved outside TS baseline root: ${real}`);
+  }
+  if (RUST_REPO_ROOT && isInsideDir(real, RUST_REPO_ROOT)) {
+    throw new Error(`Workspace module ${label} leaked from Rust checkout: ${real}`);
+  }
+  return real;
+}
+
+function assertDependencyPathProvenance(resolvedFile: string, label: string): string {
+  const real = fsSync.realpathSync(resolvedFile);
+  const allowedByWorktree = isInsideDir(real, TS_ROOT);
+  const allowedBySource = TS_SOURCE_ROOT ? isInsideDir(real, TS_SOURCE_ROOT) : false;
+  if (!allowedByWorktree && !allowedBySource) {
+    throw new Error(
+      `Dependency ${label} resolved outside prepared 3878436b5 TS baseline (${TS_ROOT}${
+        TS_SOURCE_ROOT ? `, ${TS_SOURCE_ROOT}` : ''
+      }): ${real}`
+    );
+  }
+  if (RUST_REPO_ROOT && isInsideDir(real, RUST_REPO_ROOT)) {
+    throw new Error(`Dependency ${label} leaked from Rust checkout: ${real}`);
+  }
+  return real;
+}
+
+function findEnclosingPackageVersion(entryPath: string, expectedName: string): string {
+  let dir = path.dirname(entryPath);
+  for (;;) {
+    const pkgJsonPath = path.join(dir, 'package.json');
+    if (fsSync.existsSync(pkgJsonPath)) {
+      const pkg = JSON.parse(fsSync.readFileSync(pkgJsonPath, 'utf8')) as {
+        name?: string;
+        version?: string;
+      };
+      if (pkg.name === expectedName && pkg.version) {
+        return pkg.version;
+      }
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) {
+      throw new Error(`Could not locate package.json for ${expectedName} above ${entryPath}`);
+    }
+    dir = parent;
+  }
+}
+
+const sharedReq = createRequire(
+  assertWorkspacePathProvenance(path.join(TS_ROOT, 'packages/shared/package.json'), 'packages/shared/package.json')
+);
+const clientE2eeReq = createRequire(
+  assertWorkspacePathProvenance(
+    path.join(TS_ROOT, 'packages/client-e2ee/package.json'),
+    'packages/client-e2ee/package.json'
+  )
+);
+
+const resolvedWorkspaceModules: Record<string, string> = {};
+const resolvedPackages: Record<string, string> = {};
+
+const importFromTsBaseline = (relPath: string) => {
+  const realPath = assertWorkspacePathProvenance(path.join(TS_ROOT, relPath), relPath);
+  resolvedWorkspaceModules[relPath] = realPath;
+  return import(pathToFileURL(realPath).href);
+};
+const importPkg = (req: NodeRequire, specifier: string) => {
+  const realPath = assertDependencyPathProvenance(req.resolve(specifier), specifier);
+  resolvedPackages[specifier] = realPath;
+  return import(pathToFileURL(realPath).href);
+};
+
+const streamsClientEntry = assertDependencyPathProvenance(
+  sharedReq.resolve('@loro-dev/streams-client'),
+  '@loro-dev/streams-client'
+);
+const streamsClientVersion = findEnclosingPackageVersion(streamsClientEntry, '@loro-dev/streams-client');
+if (streamsClientVersion !== '0.17.2') {
+  throw new Error(
+    `@loro-dev/streams-client version mismatch: got ${streamsClientVersion}, expected 0.17.2 per 3878436b5`
+  );
+}
+const riverrunEntry = assertDependencyPathProvenance(
+  sharedReq.resolve('@loro-dev/sqlite-riverrun'),
+  '@loro-dev/sqlite-riverrun'
+);
+const sqliteRiverrunVersion = findEnclosingPackageVersion(riverrunEntry, '@loro-dev/sqlite-riverrun');
+if (sqliteRiverrunVersion !== '0.5.0') {
+  throw new Error(
+    `@loro-dev/sqlite-riverrun version mismatch: got ${sqliteRiverrunVersion}, expected 0.5.0 per 3878436b5`
+  );
+}
 
 const [
   effectMod,
@@ -43,20 +175,20 @@ const [
   importPkg(sharedReq, 'loro-crdt'),
   importPkg(sharedReq, '@loro-dev/loro-repo-client'),
   importPkg(sharedReq, '@loro-dev/sqlite-riverrun'),
-  importFromRepo('packages/cloud-api/src/index.ts'),
-  importFromRepo('packages/e2ee-core/src/protocol/index.ts'),
-  importFromRepo('packages/e2ee-core/src/services/index.ts'),
-  importFromRepo('packages/e2ee-core/src/adapters/node-sqlite/index.ts'),
-  importFromRepo('packages/e2ee-core/src/adapters/browser-crypto/index.ts'),
-  importFromRepo('packages/e2ee-core/src/internal/crypto/pq-signature-wasm.ts'),
-  importFromRepo('packages/e2ee-client/src/index.ts'),
-  importFromRepo('packages/e2ee-client/src/account-pairing.ts'),
-  importFromRepo('packages/e2ee-client/src/account-requester.ts'),
-  importFromRepo('packages/client-e2ee/src/network.ts'),
-  importFromRepo('packages/client-e2ee/src/account-pairing.ts'),
-  importFromRepo('packages/shared/src/node/native-repo.ts'),
-  importFromRepo('packages/shared/src/node/native-encrypted-workspace.ts'),
-  importFromRepo('packages/shared/src/node/native-docs.ts'),
+  importFromTsBaseline('packages/cloud-api/src/index.ts'),
+  importFromTsBaseline('packages/e2ee-core/src/protocol/index.ts'),
+  importFromTsBaseline('packages/e2ee-core/src/services/index.ts'),
+  importFromTsBaseline('packages/e2ee-core/src/adapters/node-sqlite/index.ts'),
+  importFromTsBaseline('packages/e2ee-core/src/adapters/browser-crypto/index.ts'),
+  importFromTsBaseline('packages/e2ee-core/src/internal/crypto/pq-signature-wasm.ts'),
+  importFromTsBaseline('packages/e2ee-client/src/index.ts'),
+  importFromTsBaseline('packages/e2ee-client/src/account-pairing.ts'),
+  importFromTsBaseline('packages/e2ee-client/src/account-requester.ts'),
+  importFromTsBaseline('packages/client-e2ee/src/network.ts'),
+  importFromTsBaseline('packages/client-e2ee/src/account-pairing.ts'),
+  importFromTsBaseline('packages/shared/src/node/native-repo.ts'),
+  importFromTsBaseline('packages/shared/src/node/native-encrypted-workspace.ts'),
+  importFromTsBaseline('packages/shared/src/node/native-docs.ts'),
 ]);
 
 const { Context, Effect, Layer, Result } = effectMod;
@@ -125,16 +257,26 @@ const unhex = (value: string): Uint8Array => new Uint8Array(Buffer.from(value, '
 const sha256Hex = (value: Uint8Array | string): string =>
   createHash('sha256').update(value).digest('hex');
 
-const nativeRepoHostLauncher = () => ({
-  command: process.execPath,
-  args: [
-    '--disable-warning=MODULE_TYPELESS_PACKAGE_JSON',
-    '--experimental-strip-types',
-    '--import',
-    path.join(REPO_ROOT, 'apps/electron/scripts/node-test-ts-resolve.mjs'),
-    path.join(REPO_ROOT, 'packages/shared/tests/fixtures/native-repo-host.mjs'),
-  ],
-});
+const nativeRepoHostLauncher = () => {
+  const hookPath = assertWorkspacePathProvenance(
+    path.join(TS_ROOT, 'apps/electron/scripts/node-test-ts-resolve.mjs'),
+    'apps/electron/scripts/node-test-ts-resolve.mjs'
+  );
+  const hostPath = assertWorkspacePathProvenance(
+    path.join(TS_ROOT, 'packages/shared/tests/fixtures/native-repo-host.mjs'),
+    'packages/shared/tests/fixtures/native-repo-host.mjs'
+  );
+  return {
+    command: process.execPath,
+    args: [
+      '--disable-warning=MODULE_TYPELESS_PACKAGE_JSON',
+      '--experimental-strip-types',
+      '--import',
+      hookPath,
+      hostPath,
+    ],
+  };
+};
 
 function createLoopbackConvexClient(origin: string, bearerToken: string) {
   const invoke = async (kind: 'query' | 'mutation' | 'action', ref: unknown, args: unknown) => {
@@ -884,6 +1026,14 @@ async function handleInit(params: {
     tsSigningPublicKey,
     streamsBaseUrl: streamsServer.baseUrl,
     bucketId,
+    loadedFrom: {
+      tsRoot: TS_ROOT,
+      tsSourceRoot: TS_SOURCE_ROOT,
+      streamsClientVersion,
+      sqliteRiverrunVersion,
+      workspaceModules: resolvedWorkspaceModules,
+      packages: resolvedPackages,
+    },
   };
 }
 
@@ -995,36 +1145,90 @@ async function handlePublishDoc(params: {
   };
 }
 
+let exitPromise: Promise<never> | null = null;
+let closeStarted = false;
+
+function closePeerResources(): Promise<void> {
+  if (closeStarted) return Promise.resolve();
+  closeStarted = true;
+  const closeFn = state.closeAll;
+  state.closeAll = null;
+  if (!closeFn) return Promise.resolve();
+  return Promise.race([
+    closeFn().catch(() => {}),
+    new Promise<void>((resolveTimer) => {
+      const timer = setTimeout(resolveTimer, 3_000);
+      timer.unref();
+    }),
+  ]);
+}
+
+function cleanupAndExit(code: number): Promise<never> {
+  if (exitPromise) return exitPromise;
+  exitPromise = (async () => {
+    await closePeerResources();
+    process.exit(code);
+  })();
+  return exitPromise;
+}
+
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
-for await (const line of rl) {
-  const trimmed = line.trim();
-  if (!trimmed) continue;
-  let req: { id: number; op: string; params?: Record<string, unknown> };
-  try {
-    req = JSON.parse(trimmed);
-  } catch (err) {
-    process.stdout.write(JSON.stringify({ id: 0, ok: false, error: String(err) }) + '\n');
-    continue;
-  }
-  try {
-    let result: unknown;
-    if (req.op === 'init') result = await handleInit(req.params as Parameters<typeof handleInit>[0]);
-    else if (req.op === 'approve_pairing')
-      result = await handleApprovePairing(req.params as Parameters<typeof handleApprovePairing>[0]);
-    else if (req.op === 'verify_ledger')
-      result = await handleVerifyLedger(req.params as Parameters<typeof handleVerifyLedger>[0]);
-    else if (req.op === 'publish_doc')
-      result = await handlePublishDoc(req.params as Parameters<typeof handlePublishDoc>[0]);
-    else if (req.op === 'shutdown') {
-      await state.closeAll?.();
-      process.stdout.write(JSON.stringify({ id: req.id, ok: true, result: { stopped: true } }) + '\n');
-      process.exit(0);
-    } else {
-      throw new Error(`unknown op: ${req.op}`);
+rl.once('close', () => {
+  void cleanupAndExit(0);
+});
+process.stdin.once('end', () => {
+  void cleanupAndExit(0);
+});
+process.once('SIGTERM', () => {
+  void cleanupAndExit(0);
+});
+process.once('SIGINT', () => {
+  void cleanupAndExit(0);
+});
+
+let exitCode = 0;
+try {
+  for await (const line of rl) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    let req: { id: number; op: string; params?: Record<string, unknown> };
+    try {
+      req = JSON.parse(trimmed);
+    } catch (err) {
+      process.stdout.write(JSON.stringify({ id: 0, ok: false, error: String(err) }) + '\n');
+      continue;
     }
-    process.stdout.write(JSON.stringify({ id: req.id, ok: true, result }) + '\n');
-  } catch (err) {
-    const message = err instanceof Error ? err.stack || err.message : String(err);
-    process.stdout.write(JSON.stringify({ id: req.id, ok: false, error: message }) + '\n');
+    try {
+      let result: unknown;
+      if (req.op === 'init') result = await handleInit(req.params as Parameters<typeof handleInit>[0]);
+      else if (req.op === 'approve_pairing')
+        result = await handleApprovePairing(req.params as Parameters<typeof handleApprovePairing>[0]);
+      else if (req.op === 'verify_ledger')
+        result = await handleVerifyLedger(req.params as Parameters<typeof handleVerifyLedger>[0]);
+      else if (req.op === 'publish_doc')
+        result = await handlePublishDoc(req.params as Parameters<typeof handlePublishDoc>[0]);
+      else if (req.op === 'shutdown') {
+        await closePeerResources();
+        await new Promise<void>((resolveWrite) => {
+          process.stdout.write(
+            JSON.stringify({ id: req.id, ok: true, result: { stopped: true } }) + '\n',
+            () => resolveWrite()
+          );
+        });
+        rl.close();
+        await cleanupAndExit(0);
+      } else {
+        throw new Error(`unknown op: ${req.op}`);
+      }
+      process.stdout.write(JSON.stringify({ id: req.id, ok: true, result }) + '\n');
+    } catch (err) {
+      const message = err instanceof Error ? err.stack || err.message : String(err);
+      process.stdout.write(JSON.stringify({ id: req.id, ok: false, error: message }) + '\n');
+    }
   }
+} catch (err) {
+  exitCode = 1;
+  process.stderr.write(`ts_e2ee_peer fatal loop error: ${String(err)}\n`);
+} finally {
+  await cleanupAndExit(exitCode);
 }
