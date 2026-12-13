@@ -2709,3 +2709,6 @@ async fn mcp_cancel_enforces_ownership_machine_stale_turn_subagent_and_stop_prot
 
     runtime.shutdown().await;
 }
+
+#[path = "session_tool_invocation.rs"]
+mod session_tool_invocation;

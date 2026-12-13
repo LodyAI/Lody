@@ -74,35 +74,6 @@ impl McpDispatcher {
         }
         process_single_jsonrpc(self, ctx, principal, parsed).await
     }
-
-    pub(crate) fn is_builtin_tool(name: &str) -> bool {
-        matches!(
-            name,
-            "lody_automation"
-                | "lody_catalog"
-                | "lody_help"
-                | "lody_operation"
-                | "lody_report_preview_candidate"
-                | "lody_schedule"
-                | "lody_session_cancel"
-                | "lody_session_chat"
-                | "lody_session_create"
-                | "lody_session_history"
-                | "lody_session_list"
-                | "lody_session_queue"
-                | "lody_session_status_many"
-        )
-    }
-
-    pub(crate) async fn call_builtin_tool(
-        &self,
-        ctx: &McpRequestContext,
-        principal: &VerifiedPrincipal,
-        tool_name: &str,
-        args: &Value,
-    ) -> Value {
-        execute_tool_call(self, ctx, principal, tool_name, args).await
-    }
 }
 
 /// Verified identity and workspace/session/turn scope bound to a minted MCP HTTP bearer token.

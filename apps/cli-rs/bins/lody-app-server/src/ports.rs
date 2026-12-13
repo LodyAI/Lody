@@ -774,6 +774,7 @@ pub trait AgentRunnerPort: Send + Sync {
     async fn session_call_tool(
         &self,
         params: SessionCallToolParams,
+        scope: Option<&RunnerInvocationScope>,
     ) -> PortResult<SessionCallToolResult>;
     async fn file_resolve_local(
         &self,
@@ -892,7 +893,28 @@ impl AgentRunnerPort for StubAgentRunnerPort {
     async fn session_call_tool(
         &self,
         params: SessionCallToolParams,
+        scope: Option<&RunnerInvocationScope>,
     ) -> PortResult<SessionCallToolResult> {
+        let Some(scope) = scope else {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "AgentRunner session/call-tool requires a bound invocation_token scope",
+            ));
+        };
+        if params.workspace_id != scope.workspace_id || params.session_id != scope.session_id {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "AgentRunner session/call-tool scope mismatch",
+            ));
+        }
+        if let (Some(bound_turn), Some(req_turn)) = (&scope.turn_id, &params.turn_id)
+            && req_turn != bound_turn
+        {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "AgentRunner session/call-tool turn mismatch",
+            ));
+        }
         Ok(SessionCallToolResult {
             ok: true,
             output: json!({

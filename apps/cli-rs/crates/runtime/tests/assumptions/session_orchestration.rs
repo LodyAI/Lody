@@ -2616,6 +2616,13 @@ async fn active_invocation_context_enforces_encrypted_principal_and_cancel_bound
             .expect("query without trust"),
         None
     );
+    assert_eq!(
+        runtime
+            .resolve_session_tool_invocation_context(&local_owner, &enc_ws, &enc_sid)
+            .expect_err("untrusted encrypted session/call-tool must fail")
+            .kind,
+        lody_ports::PortErrorKind::Forbidden
+    );
 
     // Wire verified E2EE workspace trust anchor matching genesis_hash.
     trust.set_workspace_trust(lody_runtime::E2eeWorkspaceTrustState {
@@ -2648,7 +2655,8 @@ async fn active_invocation_context_enforces_encrypted_principal_and_cancel_bound
         None
     );
 
-    // Verified EncryptedMember / trusted LocalHost can read active encrypted invocation context.
+    // Verified EncryptedMember / trusted LocalHost can read active encrypted invocation context;
+    // local session/call-tool admits trusted matching LocalHost and rejects remote EncryptedMember.
     let enc_member = VerifiedPrincipal::EncryptedMember {
         profile_id: lody_ports::ProfileId::local_default(),
         account_id: UserId("owner-u".to_string()),
@@ -2661,6 +2669,31 @@ async fn active_invocation_context_enforces_encrypted_principal_and_cancel_bound
         .expect("active encrypted invocation");
     assert_eq!(enc_ctx.source_turn_id, "t-enc-1");
     assert_eq!(enc_ctx.requester_user_id, "owner-u");
+    assert_eq!(
+        runtime
+            .resolve_session_tool_invocation_context(&local_owner, &enc_ws, &enc_sid)
+            .expect("trusted LocalHost matches encrypted owner")
+            .requester_user_id,
+        UserId("owner-u".to_string())
+    );
+    assert_eq!(
+        runtime
+            .resolve_session_tool_invocation_context(&enc_member, &enc_ws, &enc_sid)
+            .expect_err("remote EncryptedMember must not invoke local session/call-tool")
+            .kind,
+        lody_ports::PortErrorKind::Forbidden
+    );
+    assert_eq!(
+        runtime
+            .resolve_session_tool_invocation_context(
+                &local_owner,
+                &WorkspaceId("*".to_string()),
+                &enc_sid
+            )
+            .expect_err("wildcard workspaceId must be rejected")
+            .kind,
+        lody_ports::PortErrorKind::InvalidInput
+    );
 
     // Canceling immediately clears active invocation context.
     runtime
@@ -2686,6 +2719,13 @@ async fn active_invocation_context_enforces_encrypted_principal_and_cancel_bound
             .active_invocation_context(&enc_member, &enc_ws, &enc_sid)
             .expect("query after cancel"),
         None
+    );
+    assert_eq!(
+        runtime
+            .resolve_session_tool_invocation_context(&local_owner, &enc_ws, &enc_sid)
+            .expect_err("cancelled encrypted session/call-tool must fail")
+            .kind,
+        lody_ports::PortErrorKind::Forbidden
     );
 
     // Ordinary plaintext workspace keeps normal read behavior without E2EE trust.

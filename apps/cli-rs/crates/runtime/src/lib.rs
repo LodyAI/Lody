@@ -2974,4 +2974,13 @@ impl ApplicationService for DaemonRuntime {
             stop_process,
         )
     }
+
+    fn resolve_session_tool_invocation_context(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+    ) -> PortResult<lody_app::SessionToolInvocationContext> {
+        self.resolve_session_tool_invocation_context_sync(caller, workspace_id, session_id)
+    }
 }

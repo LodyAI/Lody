@@ -2285,7 +2285,7 @@ fn live_daemon_machine_rpc_status_steer_and_local_project_control_parity_and_gua
         false
     );
 
-    let (tool_idle_code, _) = send_unix_http(
+    let (tool_idle_code, tool_idle_body) = send_unix_http(
         control_sock,
         "POST",
         "/machine-rpc",
@@ -2299,8 +2299,11 @@ fn live_daemon_machine_rpc_status_steer_and_local_project_control_parity_and_gua
         })),
     )
     .unwrap();
-    assert_eq!(tool_idle_code, 409);
+    assert_eq!(tool_idle_code, 403, "{tool_idle_body}");
 }
+
+#[path = "assumptions/session_call_tool.rs"]
+mod session_call_tool;
 
 #[cfg(unix)]
 #[test]

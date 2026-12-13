@@ -1,21 +1,17 @@
 use crate::ipc::ServerState;
-use crate::mcp_http::{McpDispatcher, McpRequestContext};
 use lody_app::{
-    AppQuery, AppResponse, BranchListQuery, LocalProjectId, MachineId, PortError, PortErrorKind,
-    PortResult, SessionId, UserId, VerifiedPrincipal, WorkspaceId, WorkspaceSecurityMode,
+    AppQuery, AppResponse, BranchListQuery, LocalProjectId, PortError, PortErrorKind, PortResult,
+    SessionId, VerifiedPrincipal, WorkspaceId, WorkspaceSecurityMode,
 };
 use lody_wire::{
     LocalProjectBranchListPayloadWire, LocalProjectGitStatePayloadWire,
     LocalProjectGitStateRpcResponse, LocalProjectListBranchesRpcResponse,
     SessionPreviewConnectionWire, SessionPreviewRevokeResponse, SessionPreviewStatusResponse,
-    SessionPreviewTargetWire, SessionToolContentItemWire, SessionToolResultResponse,
+    SessionPreviewTargetWire,
 };
 use serde::Serialize;
-use serde_json::{Map, Value};
+use serde_json::Value;
 use std::sync::Arc;
-
-const MAX_CALL_TOOL_NAME_LEN: usize = 100;
-const MAX_CALL_TOOL_ARGS_BYTES: usize = 256 * 1024;
 
 pub(crate) enum MachineRpcOpOutcome {
     Ok(Value),
@@ -588,155 +584,6 @@ async fn handle_rpc_local_project_list_branches(
     Ok(MachineRpcOpOutcome::Ok(serialize_wire_value(resp)?))
 }
 
-async fn handle_rpc_session_call_tool(
-    st: &Arc<ServerState>,
-    caller: &VerifiedPrincipal,
-    workspace_id: WorkspaceId,
-    owner_session_id: Option<&str>,
-    params: &Value,
-) -> PortResult<MachineRpcOpOutcome> {
-    reject_wildcard_workspace(&workspace_id)?;
-    let sid_str = parse_nonempty_str(params, "sessionId")?;
-    let Some(owner) = owner_session_id else {
-        return Err(PortError::new(
-            PortErrorKind::Forbidden,
-            "Session tool scope mismatch: missing ownerSessionId",
-        ));
-    };
-    if owner != sid_str {
-        return Err(PortError::new(
-            PortErrorKind::Forbidden,
-            "Session tool scope mismatch",
-        ));
-    }
-
-    let tool_name = parse_nonempty_str(params, "name")?;
-    if tool_name.len() > MAX_CALL_TOOL_NAME_LEN {
-        return Err(PortError::new(
-            PortErrorKind::InvalidInput,
-            "params.name exceeds maximum length",
-        ));
-    }
-    if !McpDispatcher::is_builtin_tool(&tool_name) {
-        return Err(PortError::new(
-            PortErrorKind::InvalidInput,
-            format!("unknown built-in session tool '{tool_name}'"),
-        ));
-    }
-
-    let args = match params.get("arguments") {
-        None | Some(Value::Null) => Value::Object(Map::new()),
-        Some(v) if v.is_object() => {
-            let encoded = serde_json::to_vec(v).map_err(|err| {
-                PortError::from_source(PortErrorKind::InvalidInput, "invalid tool arguments", err)
-            })?;
-            if encoded.len() > MAX_CALL_TOOL_ARGS_BYTES {
-                return Err(PortError::new(
-                    PortErrorKind::InvalidInput,
-                    "params.arguments exceeds maximum size",
-                ));
-            }
-            v.clone()
-        }
-        Some(_) => {
-            return Err(PortError::new(
-                PortErrorKind::InvalidInput,
-                "params.arguments must be a JSON object",
-            ));
-        }
-    };
-
-    let session_id = SessionId(sid_str);
-    let service = Arc::clone(&st.service);
-    let caller_owned = caller.clone();
-    let ws_inv = workspace_id.clone();
-    let sid_inv = session_id.clone();
-    let active_ctx = tokio::task::spawn_blocking(move || {
-        service.active_invocation_context(&caller_owned, &ws_inv, &sid_inv)
-    })
-    .await
-    .map_err(|err| {
-        PortError::from_source(
-            PortErrorKind::Internal,
-            "active invocation join failed",
-            err,
-        )
-    })??;
-
-    let Some(active) = active_ctx.filter(|c| !c.requester_user_id.trim().is_empty()) else {
-        return Err(PortError::new(
-            PortErrorKind::Conflict,
-            "No active invocation context for session",
-        ));
-    };
-
-    let service = Arc::clone(&st.service);
-    let caller_owned = caller.clone();
-    let ws_dir = workspace_id.clone();
-    let sid_dir = session_id.clone();
-    let workdir = tokio::task::spawn_blocking(move || {
-        service.session_workdir(&caller_owned, &ws_dir, &sid_dir)
-    })
-    .await
-    .map_err(|err| {
-        PortError::from_source(PortErrorKind::Internal, "session workdir join failed", err)
-    })??;
-
-    let has_attachments = args
-        .as_object()
-        .is_some_and(|obj| obj.contains_key("attachments"));
-    let resolved_workdir = workdir.unwrap_or_default();
-    if has_attachments && resolved_workdir.trim().is_empty() {
-        return Err(PortError::new(
-            PortErrorKind::Unavailable,
-            "Requester Session workspace is unavailable",
-        ));
-    }
-
-    let mcp_ctx = McpRequestContext {
-        session_id: session_id.clone(),
-        workspace_id: workspace_id.clone(),
-        machine_id: st.machine_id.clone(),
-        workdir: resolved_workdir,
-    };
-    let agent_principal = VerifiedPrincipal::AgentSession {
-        workspace_id,
-        session_id,
-        machine_id: MachineId(st.machine_id.clone()),
-        account_id: Some(UserId(active.requester_user_id)),
-    };
-    let tool_res = st
-        .mcp_dispatcher
-        .call_builtin_tool(&mcp_ctx, &agent_principal, &tool_name, &args)
-        .await;
-
-    let content = tool_res
-        .get("content")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|item| {
-                    let text = item.get("text").and_then(Value::as_str)?;
-                    Some(SessionToolContentItemWire {
-                        kind: "text".to_string(),
-                        text: text.to_string(),
-                    })
-                })
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    let is_error = tool_res
-        .get("isError")
-        .and_then(Value::as_bool)
-        .filter(|b| *b);
-    let resp = SessionToolResultResponse {
-        kind: "session/tool-result".to_string(),
-        content,
-        is_error,
-    };
-    Ok(MachineRpcOpOutcome::Ok(serialize_wire_value(resp)?))
-}
-
 pub(crate) async fn dispatch_machine_rpc_op(
     st: &Arc<ServerState>,
     caller: &VerifiedPrincipal,
@@ -765,9 +612,6 @@ pub(crate) async fn dispatch_machine_rpc_op(
                 params,
             )
             .await,
-        ),
-        "session/call-tool" => Some(
-            handle_rpc_session_call_tool(st, caller, workspace_id, owner_session_id, params).await,
         ),
         "machine/agent-config" => {
             let action = params
