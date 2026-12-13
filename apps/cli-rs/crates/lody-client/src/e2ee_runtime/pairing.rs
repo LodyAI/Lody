@@ -7,13 +7,14 @@ use crate::e2ee::{ClientE2eeEngine, E2EE_REASON_PAIRING};
 use crate::port::E2eeState;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use lody_core::E2eeWorkspaceAdmissionDescriptor;
+use lody_core::{E2eeControlPort, E2eeDiscoveredWorkspace, E2eeWorkspaceAdmissionDescriptor};
 use lody_ports::{PortError, PortErrorKind, PortResult, WorkspaceId, WorkspaceSecurityMode};
 use loro_e2ee::RuntimeError;
 use loro_e2ee::loro_e2ee_core::GroupId;
 use loro_e2ee::loro_e2ee_core::protocol::ledger::types::{MembershipId, RequestId};
 use loro_e2ee::loro_e2ee_core::protocol::pairing::MemberOfferMode;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::fs::{read_to_string, symlink_metadata};
 
 fn is_valid_workspace_path_segment(id: &str) -> bool {
@@ -24,100 +25,100 @@ fn is_valid_workspace_path_segment(id: &str) -> bool {
 }
 
 impl LoroE2eeRuntimeEngine {
+    async fn resolve_authenticated_account(&self) -> PortResult<String> {
+        match self
+            .control_backend
+            .auth_and_access()
+            .current_user_id()
+            .await?
+        {
+            Some(uid) => {
+                let trimmed = uid.0.trim();
+                if trimmed.is_empty() {
+                    Err(PortError::new(
+                        PortErrorKind::Unauthorized,
+                        "authenticated account ID is empty",
+                    ))
+                } else {
+                    Ok(trimmed.to_string())
+                }
+            }
+            None => Err(PortError::new(
+                PortErrorKind::Unauthorized,
+                "authenticated account is required for E2EE pairing",
+            )),
+        }
+    }
+
+    /// Reads `<legacy_ts_data_dir>/e2ee/<sha256(account_id)>/<workspace_id>/binding.json` scoped
+    /// strictly to `account_id`.
+    ///
+    /// Mirrors `retained-binding.ts`: unreadable or malformed files return `None` so encrypted
+    /// workspace discovery isolates corrupt records to the owning opener instead of aborting.
     fn read_local_binding_genesis(
         &self,
+        account_id: &str,
         workspace_id: &WorkspaceId,
-    ) -> PortResult<Option<GroupId>> {
-        if !is_valid_workspace_path_segment(&workspace_id.0) {
-            return Ok(None);
+    ) -> Option<GroupId> {
+        if account_id.is_empty() || !is_valid_workspace_path_segment(&workspace_id.0) {
+            return None;
         }
-        let Some(root) = self.legacy_ts_data_dir.read().clone() else {
-            return Ok(None);
-        };
-        let Ok(accounts) = root.join("e2ee").read_dir() else {
-            return Ok(None);
-        };
-        let mut found: Option<GroupId> = None;
-        for account in accounts.flatten() {
-            let name = account.file_name();
-            let hash = name.as_encoded_bytes();
-            let is_account_hash = hash.len() == 64
-                && hash
-                    .iter()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b));
-            if !is_account_hash || !account.file_type().is_ok_and(|kind| kind.is_dir()) {
-                continue;
-            }
-            let binding_path = account.path().join(&workspace_id.0).join("binding.json");
-            let Ok(meta) = symlink_metadata(&binding_path) else {
-                continue;
-            };
-            if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 18_000 {
-                continue;
-            }
-            let Ok(raw) = read_to_string(&binding_path) else {
-                continue;
-            };
-            let Ok(val) = serde_json::from_str::<Value>(&raw) else {
-                continue;
-            };
-            let Some(genesis_str) = val
-                .get("genesisHash")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
-                continue;
-            };
-            let gid = decode_hex_32(genesis_str, "binding.json genesisHash")?;
-            if let Some(prev) = found
-                && prev != gid
-            {
-                return Err(PortError::new(
-                    PortErrorKind::Forbidden,
-                    format!(
-                        "conflicting local binding.json genesisHash records found for workspace '{}'",
-                        workspace_id.0
-                    ),
-                ));
-            }
-            found = Some(gid);
+        let root = self.legacy_ts_data_dir.read().clone()?;
+        let account_hash = hex::encode(Sha256::digest(account_id.as_bytes()));
+        let binding_path = root
+            .join("e2ee")
+            .join(account_hash)
+            .join(&workspace_id.0)
+            .join("binding.json");
+        let meta = symlink_metadata(&binding_path).ok()?;
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 18_000 {
+            return None;
         }
-        Ok(found)
+        let raw = read_to_string(&binding_path).ok()?;
+        let val = serde_json::from_str::<Value>(&raw).ok()?;
+        let genesis_str = val
+            .get("genesisHash")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        decode_hex_32(genesis_str, "binding.json genesisHash").ok()
     }
 
     async fn check_local_candidate_conflict(
         &self,
+        account_id: &str,
         workspace_id: &WorkspaceId,
         server_gid: GroupId,
-    ) -> PortResult<Option<String>> {
+    ) -> Option<String> {
         match self.pinned_mode(workspace_id) {
             Some(WorkspaceSecurityMode::Plaintext) => {
-                return Ok(Some(
+                return Some(
                     "workspace is locally pinned as plaintext while server lists it as encrypted"
                         .to_string(),
-                ));
+                );
             }
             Some(WorkspaceSecurityMode::Encrypted { genesis_hash }) => {
-                let pinned = decode_hex_32(&genesis_hash, "pinned genesis_hash")?;
+                let Ok(pinned) = decode_hex_32(&genesis_hash, "pinned genesis_hash") else {
+                    return Some("locally pinned genesisHash is invalid hex".to_string());
+                };
                 if pinned != server_gid {
-                    return Ok(Some(format!(
+                    return Some(format!(
                         "locally pinned genesisHash ({genesis_hash}) disagrees with server genesisHash ({})",
                         hex::encode(server_gid)
-                    )));
+                    ));
                 }
             }
             Some(WorkspaceSecurityMode::Unknown) | None => {}
         }
 
-        if let Some(legacy_gid) = self.read_local_binding_genesis(workspace_id)?
+        if let Some(legacy_gid) = self.read_local_binding_genesis(account_id, workspace_id)
             && legacy_gid != server_gid
         {
-            return Ok(Some(format!(
+            return Some(format!(
                 "local binding.json genesisHash ({}) disagrees with server genesisHash ({})",
                 hex::encode(legacy_gid),
                 hex::encode(server_gid)
-            )));
+            ));
         }
 
         let existing_rt = {
@@ -130,14 +131,101 @@ impl LoroE2eeRuntimeEngine {
             && let Some(scope) = rt.scope().await
             && scope.group_id != server_gid
         {
-            return Ok(Some(format!(
+            return Some(format!(
                 "loaded runtime genesisHash ({}) disagrees with server genesisHash ({})",
                 hex::encode(scope.group_id),
                 hex::encode(server_gid)
-            )));
+            ));
         }
 
-        Ok(None)
+        None
+    }
+
+    async fn discover_workspace_candidate(
+        &self,
+        e2ee_ctrl: &dyn E2eeControlPort,
+        account_id: &str,
+        item: &E2eeDiscoveredWorkspace,
+        verify_describe: bool,
+    ) -> Result<Value, String> {
+        if item.content_mode != "e2ee"
+            || item.content_mode_version != 1
+            || item.crypto_org_id != item.genesis_hash
+        {
+            return Err(
+                "server encrypted workspace listing has invalid descriptor fields".to_string(),
+            );
+        }
+        let server_gid = decode_hex_32(&item.genesis_hash, "genesisHash").map_err(|_| {
+            "server encrypted workspace listing has invalid genesisHash".to_string()
+        })?;
+
+        if let Some(reason) = self
+            .check_local_candidate_conflict(account_id, &item.workspace_id, server_gid)
+            .await
+        {
+            return Err(reason);
+        }
+
+        if verify_describe {
+            match e2ee_ctrl
+                .describe_workspace_admission(&item.workspace_id)
+                .await
+            {
+                Ok(E2eeWorkspaceAdmissionDescriptor::Encrypted {
+                    genesis_hash,
+                    crypto_org_id,
+                    activation,
+                    ..
+                }) => {
+                    if genesis_hash != item.genesis_hash
+                        || crypto_org_id != item.genesis_hash
+                        || activation != "control-only"
+                    {
+                        return Err(
+                            "e2eeWorkspaces:describe contradicts encrypted directory listing"
+                                .to_string(),
+                        );
+                    }
+                }
+                Ok(
+                    E2eeWorkspaceAdmissionDescriptor::Plaintext { .. }
+                    | E2eeWorkspaceAdmissionDescriptor::LegacyUnclassified { .. },
+                ) => {
+                    return Err(
+                        "e2eeWorkspaces:describe does not report encrypted mode".to_string()
+                    );
+                }
+                Err(err) if err.kind == PortErrorKind::CapabilityUnavailable => {}
+                Err(err) => return Err(err.message),
+            }
+        }
+
+        let has_local_pin = matches!(
+            self.pinned_mode(&item.workspace_id),
+            Some(WorkspaceSecurityMode::Encrypted { .. })
+        );
+        let has_local_binding = has_local_pin
+            || self
+                .read_local_binding_genesis(account_id, &item.workspace_id)
+                .is_some();
+
+        Ok(json!({
+            "workspaceId": item.workspace_id.0,
+            "name": item.name,
+            "slug": item.slug,
+            "role": item.role,
+            "contentMode": item.content_mode,
+            "contentModeVersion": item.content_mode_version,
+            "cryptoOrgId": item.crypto_org_id,
+            "genesisHash": item.genesis_hash,
+            "membershipId": item.membership_id,
+            "hasLocalBinding": has_local_binding,
+            "trusted": false,
+            "admitted": false,
+            "readable": false,
+            "executable": false,
+        }))
     }
 
     /// Discovers authenticated encrypted workspace candidates (`pair_discover_workspaces`) via
@@ -149,6 +237,7 @@ impl LoroE2eeRuntimeEngine {
         &self,
         payload: &Value,
     ) -> PortResult<Value> {
+        let account_id = self.resolve_authenticated_account().await?;
         let e2ee_ctrl = self
             .control_backend
             .e2ee_control()
@@ -167,117 +256,68 @@ impl LoroE2eeRuntimeEngine {
             if filter_ws.as_ref().is_some_and(|w| *w != item.workspace_id) {
                 continue;
             }
-            if item.content_mode != "e2ee"
-                || item.content_mode_version != 1
-                || item.crypto_org_id != item.genesis_hash
+            match self
+                .discover_workspace_candidate(e2ee_ctrl, &account_id, &item, verify_describe)
+                .await
             {
-                conflicts.push(json!({
-                    "workspaceId": item.workspace_id.0,
-                    "reason": "server encrypted workspace listing has invalid descriptor fields",
-                }));
-                continue;
-            }
-            let Ok(server_gid) = decode_hex_32(&item.genesis_hash, "genesisHash") else {
-                conflicts.push(json!({
-                    "workspaceId": item.workspace_id.0,
-                    "reason": "server encrypted workspace listing has invalid genesisHash",
-                }));
-                continue;
-            };
-
-            if let Some(reason) = self
-                .check_local_candidate_conflict(&item.workspace_id, server_gid)
-                .await?
-            {
-                conflicts.push(json!({
+                Ok(candidate) => workspaces.push(candidate),
+                Err(reason) => conflicts.push(json!({
                     "workspaceId": item.workspace_id.0,
                     "reason": reason,
-                }));
-                continue;
+                })),
             }
-
-            if verify_describe {
-                match e2ee_ctrl
-                    .describe_workspace_admission(&item.workspace_id)
-                    .await
-                {
-                    Ok(E2eeWorkspaceAdmissionDescriptor::Encrypted {
-                        genesis_hash,
-                        crypto_org_id,
-                        activation,
-                        ..
-                    }) => {
-                        if genesis_hash != item.genesis_hash
-                            || crypto_org_id != item.genesis_hash
-                            || activation != "control-only"
-                        {
-                            conflicts.push(json!({
-                                "workspaceId": item.workspace_id.0,
-                                "reason": "e2eeWorkspaces:describe contradicts encrypted directory listing",
-                            }));
-                            continue;
-                        }
-                    }
-                    Ok(
-                        E2eeWorkspaceAdmissionDescriptor::Plaintext { .. }
-                        | E2eeWorkspaceAdmissionDescriptor::LegacyUnclassified { .. },
-                    ) => {
-                        conflicts.push(json!({
-                            "workspaceId": item.workspace_id.0,
-                            "reason": "e2eeWorkspaces:describe does not report encrypted mode",
-                        }));
-                        continue;
-                    }
-                    Err(err) if err.kind == PortErrorKind::CapabilityUnavailable => {}
-                    Err(err)
-                        if matches!(
-                            err.kind,
-                            PortErrorKind::Forbidden
-                                | PortErrorKind::NotFound
-                                | PortErrorKind::Internal
-                        ) =>
-                    {
-                        conflicts.push(json!({
-                            "workspaceId": item.workspace_id.0,
-                            "reason": err.message,
-                        }));
-                        continue;
-                    }
-                    Err(err) => return Err(err),
-                }
-            }
-
-            let has_local_pin = matches!(
-                self.pinned_mode(&item.workspace_id),
-                Some(WorkspaceSecurityMode::Encrypted { .. })
-            );
-            let has_local_binding = has_local_pin
-                || self
-                    .read_local_binding_genesis(&item.workspace_id)?
-                    .is_some();
-
-            workspaces.push(json!({
-                "workspaceId": item.workspace_id.0,
-                "name": item.name,
-                "slug": item.slug,
-                "role": item.role,
-                "contentMode": item.content_mode,
-                "contentModeVersion": item.content_mode_version,
-                "cryptoOrgId": item.crypto_org_id,
-                "genesisHash": item.genesis_hash,
-                "membershipId": item.membership_id,
-                "hasLocalBinding": has_local_binding,
-                "trusted": false,
-                "admitted": false,
-                "readable": false,
-                "executable": false,
-            }));
         }
 
         Ok(json!({
             "workspaces": workspaces,
             "conflicts": conflicts,
         }))
+    }
+
+    async fn verify_describe_with_control(
+        &self,
+        e2ee_ctrl: &dyn E2eeControlPort,
+        workspace_id: &WorkspaceId,
+        known_gid: Option<GroupId>,
+        legacy_gid: Option<GroupId>,
+    ) -> PortResult<Option<GroupId>> {
+        match e2ee_ctrl.describe_workspace_admission(workspace_id).await {
+            Ok(E2eeWorkspaceAdmissionDescriptor::Encrypted {
+                genesis_hash,
+                crypto_org_id,
+                activation,
+                ..
+            }) => {
+                if crypto_org_id != genesis_hash || activation != "control-only" {
+                    return Err(PortError::new(
+                        PortErrorKind::Forbidden,
+                        "e2eeWorkspaces:describe returned unsupported encrypted descriptor",
+                    ));
+                }
+                let desc_gid = decode_hex_32(&genesis_hash, "describe.genesisHash")?;
+                if known_gid.is_some_and(|existing| existing != desc_gid)
+                    || legacy_gid.is_some_and(|local| local != desc_gid)
+                {
+                    return Err(PortError::new(
+                        PortErrorKind::Forbidden,
+                        "server genesisHash from e2eeWorkspaces:describe conflicts with local or input record",
+                    ));
+                }
+                Ok(Some(desc_gid))
+            }
+            Ok(
+                E2eeWorkspaceAdmissionDescriptor::Plaintext { .. }
+                | E2eeWorkspaceAdmissionDescriptor::LegacyUnclassified { .. },
+            ) => Err(PortError::new(
+                PortErrorKind::Forbidden,
+                format!(
+                    "workspace '{}' is not encrypted according to e2eeWorkspaces:describe",
+                    workspace_id.0
+                ),
+            )),
+            Err(err) if err.kind == PortErrorKind::CapabilityUnavailable => Ok(known_gid),
+            Err(err) => Err(err),
+        }
     }
 
     async fn resolve_pairing_binding_from_control(
@@ -300,45 +340,9 @@ impl LoroE2eeRuntimeEngine {
             };
         };
 
-        match e2ee_ctrl.describe_workspace_admission(workspace_id).await {
-            Ok(E2eeWorkspaceAdmissionDescriptor::Encrypted {
-                genesis_hash,
-                crypto_org_id,
-                activation,
-                ..
-            }) => {
-                if crypto_org_id != genesis_hash || activation != "control-only" {
-                    return Err(PortError::new(
-                        PortErrorKind::Forbidden,
-                        "e2eeWorkspaces:describe returned unsupported encrypted descriptor",
-                    ));
-                }
-                let desc_gid = decode_hex_32(&genesis_hash, "describe.genesisHash")?;
-                if known_gid.is_some_and(|existing| existing != desc_gid)
-                    || legacy_gid.is_some_and(|local| local != desc_gid)
-                {
-                    return Err(PortError::new(
-                        PortErrorKind::Forbidden,
-                        "server genesisHash from e2eeWorkspaces:describe conflicts with local record",
-                    ));
-                }
-                known_gid = Some(desc_gid);
-            }
-            Ok(
-                E2eeWorkspaceAdmissionDescriptor::Plaintext { .. }
-                | E2eeWorkspaceAdmissionDescriptor::LegacyUnclassified { .. },
-            ) => {
-                return Err(PortError::new(
-                    PortErrorKind::Forbidden,
-                    format!(
-                        "workspace '{}' is not encrypted according to e2eeWorkspaces:describe",
-                        workspace_id.0
-                    ),
-                ));
-            }
-            Err(err) if err.kind == PortErrorKind::CapabilityUnavailable => {}
-            Err(err) => return Err(err),
-        }
+        known_gid = self
+            .verify_describe_with_control(e2ee_ctrl, workspace_id, known_gid, legacy_gid)
+            .await?;
 
         match e2ee_ctrl.list_e2ee_workspaces().await {
             Ok(entries) => {
@@ -439,6 +443,7 @@ impl LoroE2eeRuntimeEngine {
         workspace_id: &WorkspaceId,
         payload: &Value,
     ) -> PortResult<Value> {
+        let account = self.resolve_authenticated_account().await?;
         let pinned_gid = match self.pinned_mode(workspace_id) {
             Some(WorkspaceSecurityMode::Plaintext) => {
                 return Err(PortError::new(
@@ -451,7 +456,7 @@ impl LoroE2eeRuntimeEngine {
             }
             Some(WorkspaceSecurityMode::Unknown) | None => None,
         };
-        let legacy_gid = self.read_local_binding_genesis(workspace_id)?;
+        let legacy_gid = self.read_local_binding_genesis(&account, workspace_id);
         let payload_gid = optional_str(payload, "genesisHash")
             .map(|raw| decode_hex_32(raw, "genesisHash"))
             .transpose()?;
@@ -478,18 +483,52 @@ impl LoroE2eeRuntimeEngine {
             .map(|raw| decode_hex_16(raw, "memberId"))
             .transpose()?;
 
-        if let Some(known_gid) = gid
-            && member_id.is_none()
+        // Inspect any already-loaded runtime passively without inserting one before server
+        // admission/binding verification completes.
+        let existing_rt = {
+            let guard = self.workspaces.lock().await;
+            guard
+                .get(workspace_id)
+                .map(|e| std::sync::Arc::clone(&e.runtime))
+        };
+        if let Some(rt) = existing_rt
+            && let Some(scope) = rt.scope().await
         {
-            let rt = self
-                .resolve_runtime_for_command(workspace_id, Some(known_gid))
-                .await?;
-            member_id = rt.member_id().await;
+            if gid.is_some_and(|expected| expected != scope.group_id)
+                || legacy_gid.is_some_and(|local| local != scope.group_id)
+            {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    format!(
+                        "loaded runtime group ({}) conflicts with local or input genesisHash",
+                        hex::encode(scope.group_id)
+                    ),
+                ));
+            }
+            if member_id.is_none() {
+                member_id = rt.member_id().await;
+            }
         }
 
-        let used_discovery = gid.is_none() || member_id.is_none();
         let (gid, member_id) = match (gid, member_id) {
-            (Some(known_gid), Some(known_member_id)) => (known_gid, known_member_id),
+            (Some(known_gid), Some(known_member_id)) => {
+                if pinned_gid.is_none()
+                    && let Some(e2ee_ctrl) = self.control_backend.e2ee_control()
+                {
+                    let verified_gid = self
+                        .verify_describe_with_control(
+                            e2ee_ctrl,
+                            workspace_id,
+                            Some(known_gid),
+                            legacy_gid,
+                        )
+                        .await?
+                        .unwrap_or(known_gid);
+                    (verified_gid, known_member_id)
+                } else {
+                    (known_gid, known_member_id)
+                }
+            }
             (partial_gid, partial_member_id) => {
                 self.resolve_pairing_binding_from_control(
                     workspace_id,
@@ -504,34 +543,17 @@ impl LoroE2eeRuntimeEngine {
         let rt = self
             .resolve_runtime_for_command(workspace_id, Some(gid))
             .await?;
-        let account = if let Some(explicit) = optional_str(payload, "account") {
-            explicit.to_string()
-        } else if used_discovery {
-            match self
-                .control_backend
-                .auth_and_access()
-                .current_user_id()
-                .await
-            {
-                Ok(Some(uid)) => uid.0,
-                Ok(None) => optional_str(payload, "userId")
-                    .unwrap_or("account@lody")
-                    .to_string(),
-                Err(err)
-                    if matches!(
-                        err.kind,
-                        PortErrorKind::Unauthorized | PortErrorKind::Forbidden
-                    ) =>
-                {
-                    return Err(err);
-                }
-                Err(_) => optional_str(payload, "userId")
-                    .unwrap_or("account@lody")
-                    .to_string(),
-            }
-        } else {
-            "account@lody".to_string()
-        };
+        let runtime_gid = rt.scope().await.map(|scope| scope.group_id);
+        if runtime_gid != Some(gid) {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                format!(
+                    "runtime group ({}) conflicts with verified pairing genesis ({})",
+                    runtime_gid.map_or_else(|| "none".to_string(), hex::encode),
+                    hex::encode(gid)
+                ),
+            ));
+        }
         let device_name = optional_str(payload, "deviceName").unwrap_or("lody-client");
         let ttl_ms = payload
             .get("ttlMs")

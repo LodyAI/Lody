@@ -2457,6 +2457,30 @@ mod tests {
                             }
                             json!({ "status": "published", "deliveredWorkspaces": delivered })
                         }
+                        "deviceAuth:listMyWorkspacesForCliToken" => {
+                            json!({ "valid": true, "userId": "user-connected-multi", "workspaces": [] })
+                        }
+                        "e2eeWorkspaces:describe" => {
+                            let ws_id = args
+                                .get("workspaceId")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            let gid = *srv_state
+                                .lock()
+                                .await
+                                .groups
+                                .get(ws_id)
+                                .expect("known workspace for describe");
+                            let gid_hex = loro_e2ee::to_lower_hex(&gid);
+                            json!({
+                                "workspaceId": ws_id,
+                                "contentMode": "e2ee",
+                                "contentModeVersion": 1,
+                                "cryptoOrgId": gid_hex,
+                                "genesisHash": gid_hex,
+                                "activation": "control-only",
+                            })
+                        }
                         other => panic!("unexpected path in loopback test: {other}"),
                     };
 
