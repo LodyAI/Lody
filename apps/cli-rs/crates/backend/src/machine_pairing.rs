@@ -96,21 +96,24 @@ impl From<loro_e2ee::BackendError> for MachinePairingError {
                         detail: msg,
                     };
                 }
-                if msg.contains("HTTP 401") {
+                let outer_status = outer_http_status_code(&msg);
+                if outer_status == Some(401) {
                     return Self::Fatal {
                         code: extract_paired_code(&msg).unwrap_or("e2ee_unauthorized"),
                         kind: MachinePairingFatalKind::Unauthorized,
                         detail: msg,
                     };
                 }
-                if msg.contains("HTTP 403") {
+                if outer_status == Some(403) {
                     return Self::Fatal {
                         code: extract_paired_code(&msg).unwrap_or("e2ee_unauthorized"),
                         kind: MachinePairingFatalKind::Forbidden,
                         detail: msg,
                     };
                 }
-                if !msg.contains("HTTP 5") && msg.contains("ArgumentValidationError") {
+                if !outer_status.is_some_and(|status| status >= 500)
+                    && msg.contains("ArgumentValidationError")
+                {
                     return Self::Fatal {
                         code: "e2ee_pairing_invalid_command",
                         kind: MachinePairingFatalKind::Protocol,
@@ -520,14 +523,36 @@ fn classify_claim_http_error(status: StatusCode, redacted_body: &str) -> Machine
     }
 }
 
+/// Extracts the outer HTTP status code when `detail` starts with `"<path> HTTP <NNN>..."`
+/// or `"HTTP <NNN>..."` before any `": "` body separator, ignoring body text such as
+/// `"upstream HTTP 401"` or `"downstream HTTP 503"`.
+fn outer_http_status_code(detail: &str) -> Option<u16> {
+    let header = detail.split(": ").next().unwrap_or(detail);
+    let after_http = if let Some(rest) = header.strip_prefix("HTTP ") {
+        rest
+    } else if let Some((target, rest)) = header.split_once(" HTTP ") {
+        if target.is_empty() || target.chars().any(char::is_whitespace) {
+            return None;
+        }
+        rest
+    } else {
+        return None;
+    };
+    let code_str = after_http.split_whitespace().next()?;
+    if code_str.len() == 3 && code_str.bytes().all(|b| b.is_ascii_digit()) {
+        code_str.parse::<u16>().ok()
+    } else {
+        None
+    }
+}
+
 /// Mirrors TS `rejectsOptionalField(error, 'includeBootstrap')` in
 /// `packages/cloud-api/src/index.ts#makeInlineMachineComplete`, restricted to explicit
-/// `ArgumentValidationError` rejections of `includeBootstrap` itself — never 5xx,
-/// auth failures, `e2ee_*` refusals, or validator errors on another field whose prose mentions it.
+/// `ArgumentValidationError` rejections of `includeBootstrap` itself — never outer 5xx/401/403,
+/// `e2ee_*` refusals, or validator errors on another field whose prose mentions it.
 fn rejects_include_bootstrap_field(detail: &str) -> bool {
-    if detail.contains("HTTP 5")
-        || detail.contains("HTTP 401")
-        || detail.contains("HTTP 403")
+    if outer_http_status_code(detail)
+        .is_some_and(|status| status >= 500 || matches!(status, 401 | 403))
         || has_e2ee_refusal_body(detail)
         || !detail.contains("ArgumentValidationError")
     {
@@ -615,9 +640,7 @@ impl ConvexE2eeBackend {
                     });
                 }
                 Err(loro_e2ee::BackendError::Network(ref detail))
-                    if (detail.contains("HTTP 502")
-                        || detail.contains("HTTP 503")
-                        || detail.contains("HTTP 504"))
+                    if matches!(outer_http_status_code(detail), Some(502 | 503 | 504))
                         && !has_e2ee_refusal_body(detail) =>
                 {
                     if let Some(delay_ms) = retries.next() {
@@ -1184,6 +1207,7 @@ mod tests {
         claim_redirect_once: bool,
         claim_error_echoing_secrets_once: bool,
         gateway_503_before_ok: usize,
+        body_http_503_once: bool,
         reject_other_validator_once: bool,
         reject_complete_unauthorized_once: bool,
         reject_include_bootstrap: bool,
@@ -1292,7 +1316,18 @@ mod tests {
             guard.gateway_503_before_ok -= 1;
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({ "error": "temporary gateway overload" })),
+                Json(json!({ "error": "temporary gateway overload: upstream HTTP 401" })),
+            );
+        }
+
+        if guard.body_http_503_once {
+            guard.body_http_503_once = false;
+            return (
+                StatusCode::OK,
+                Json(json!({
+                    "status": "error",
+                    "errorMessage": "downstream service returned HTTP 503"
+                })),
             );
         }
 
@@ -1763,15 +1798,28 @@ mod tests {
         );
 
         // 5a-neg. Other validator field (even if mentioning includeBootstrap), 401 permission denial,
-        //         and persistent 503 must NOT trigger legacy fallback and must preserve return mappings.
+        //         outer 503 containing body "upstream HTTP 401", and outer 200 body containing "HTTP 503"
+        //         must classify by outer status / structured field without misrouting or fallback.
+        assert_eq!(
+            outer_http_status_code(
+                "e2eeMachinePairing:complete HTTP 503 Service Unavailable (retry_after_ms=None): upstream HTTP 401"
+            ),
+            Some(503)
+        );
+        assert_eq!(
+            outer_http_status_code(
+                "e2eeMachinePairing:complete: downstream service returned HTTP 503"
+            ),
+            None
+        );
         assert!(!rejects_include_bootstrap_field(
             "ArgumentValidationError: Object contains extra field `otherUnexpectedField` (mentioning includeBootstrap)."
         ));
         assert!(!rejects_include_bootstrap_field(
-            "HTTP 503 Service Unavailable: ArgumentValidationError: extra field `includeBootstrap`"
+            "e2eeMachinePairing:complete HTTP 503 Service Unavailable (retry_after_ms=None): ArgumentValidationError: extra field `includeBootstrap`"
         ));
         assert!(!rejects_include_bootstrap_field(
-            "HTTP 401 Unauthorized: ArgumentValidationError: extra field `includeBootstrap`"
+            "e2eeMachinePairing:complete HTTP 401 Unauthorized: ArgumentValidationError: extra field `includeBootstrap`"
         ));
         assert!(!rejects_include_bootstrap_field(
             "e2ee_pairing_expired: ArgumentValidationError: extra field `includeBootstrap`"
@@ -1779,9 +1827,12 @@ mod tests {
         assert!(rejects_include_bootstrap_field(
             "e2eeMachinePairing:complete: ArgumentValidationError: Object contains extra field `includeBootstrap` that is not in the validator."
         ));
+        assert!(rejects_include_bootstrap_field(
+            "e2eeMachinePairing:complete: ArgumentValidationError: Object contains extra field `includeBootstrap` (upstream HTTP 401 / HTTP 503)."
+        ));
         assert!(matches!(
             MachinePairingError::from(loro_e2ee::BackendError::Network(
-                "e2eeMachinePairing:complete: HTTP 503 Service Unavailable: ArgumentValidationError: extra field `includeBootstrap`"
+                "e2eeMachinePairing:complete HTTP 503 Service Unavailable (retry_after_ms=None): ArgumentValidationError: extra field `includeBootstrap`"
                     .to_string(),
             )),
             MachinePairingError::Retryable {
@@ -1791,7 +1842,17 @@ mod tests {
         ));
         assert!(matches!(
             MachinePairingError::from(loro_e2ee::BackendError::Network(
-                "e2eeMachinePairing:complete: HTTP 401 Unauthorized: ArgumentValidationError: extra field `includeBootstrap`"
+                "e2eeMachinePairing:complete HTTP 503 Service Unavailable (retry_after_ms=None): upstream HTTP 401"
+                    .to_string(),
+            )),
+            MachinePairingError::Retryable {
+                code: "e2ee_pairing_unavailable_retry_same_command",
+                ..
+            }
+        ));
+        assert!(matches!(
+            MachinePairingError::from(loro_e2ee::BackendError::Network(
+                "e2eeMachinePairing:complete HTTP 401 Unauthorized: ArgumentValidationError: extra field `includeBootstrap`"
                     .to_string(),
             )),
             MachinePairingError::Fatal {
@@ -1898,6 +1959,29 @@ mod tests {
                     .all(|c| c.2.get("includeBootstrap").is_some())
             );
         }
+
+        // Body containing "HTTP 503" under outer HTTP 200 must NOT trigger gateway retry loop.
+        let before_body_503 = state.lock().calls.len();
+        state.lock().body_http_503_once = true;
+        let body_503_err = backend
+            .machine_pairing_complete_with_sleeper(cmd.offer.pairing_session_id, |_| {
+                std::future::ready(())
+            })
+            .await
+            .expect_err("outer 200 envelope with HTTP 503 body fails without gateway retries");
+        assert!(matches!(
+            body_503_err,
+            MachinePairingError::Retryable {
+                code: "e2ee_pairing_unavailable_retry_same_command",
+                ..
+            }
+        ));
+        assert!(
+            backend
+                .inline_machine_complete_flag()
+                .load(Ordering::Acquire)
+        );
+        assert_eq!(state.lock().calls.len(), before_body_503 + 1);
 
         let before_fallback = state.lock().calls.len();
         state.lock().reject_include_bootstrap = true;
