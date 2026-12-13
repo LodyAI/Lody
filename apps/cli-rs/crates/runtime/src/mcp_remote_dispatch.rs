@@ -440,8 +440,22 @@ fn verify_agent_config_machine_ownership(
     Ok(())
 }
 
+pub(crate) struct LockedMcpRetryCheck<'a> {
+    pub(crate) data_plane: &'a Arc<dyn DataPlaneSyncPort>,
+    pub(crate) workspace_id: &'a WorkspaceId,
+    pub(crate) invoking_session_id: &'a str,
+    pub(crate) operation_id: &'a str,
+    pub(crate) expected_kind: OperationKind,
+    pub(crate) expected_fingerprint: &'a str,
+    pub(crate) requester_uid: &'a UserId,
+    pub(crate) source_turn_id: Option<&'a str>,
+    pub(crate) is_remote: bool,
+    pub(crate) ack_label: &'static str,
+    pub(crate) now_ms: i64,
+}
+
 impl DaemonRuntime {
-    fn map_inbox_port_err(err: PortError) -> McpStructuredError {
+    pub(crate) fn map_inbox_port_err(err: PortError) -> McpStructuredError {
         let retryable = is_transient_port_error(&err);
         let mut mapped = map_port_err(err);
         mapped.retryable = retryable;
@@ -1940,6 +1954,66 @@ impl DaemonRuntime {
                 .log_warn_if_err(ack_label);
         }
         Ok(Some(op))
+    }
+
+    /// Reacquires `op_lock`, reloads the latest operation row (failing closed on inbox errors or
+    /// disappearance instead of reusing stale pre-lock Active state), re-verifies all 4 retry
+    /// identity invariants, and reconciles/acknowledges the retry.
+    pub(crate) async fn resolve_locked_mcp_operation_retry(
+        &self,
+        check: LockedMcpRetryCheck<'_>,
+    ) -> Result<Option<StoredOperationRecord>, McpStructuredError> {
+        let _op_guard = self
+            .acquire_mcp_op_lock(check.invoking_session_id, check.operation_id)
+            .await;
+        let existing_op = match self
+            .deps
+            .inbox
+            .get_operation_for_requester(check.invoking_session_id, check.operation_id)
+        {
+            Ok(Some(reloaded)) => reloaded,
+            Ok(None) => {
+                self.release_delegated_operation_watch(
+                    check.invoking_session_id,
+                    check.operation_id,
+                );
+                return Err(err_struct(
+                    "OPERATION_NOT_FOUND",
+                    format!("Operation '{}' not found", check.operation_id),
+                    false,
+                ));
+            }
+            Err(err) => {
+                return Err(Self::map_inbox_port_err(err));
+            }
+        };
+        if !lody_ports::operation_retry_identity_matches(
+            &existing_op,
+            &check.workspace_id.0,
+            check.expected_kind,
+            check.expected_fingerprint,
+            &check.requester_uid.0,
+            check.source_turn_id,
+        ) {
+            return Err(err_struct(
+                "OPERATION_ID_REUSED",
+                format!(
+                    "operationId '{}' was already used with different parameters",
+                    check.operation_id
+                ),
+                false,
+            ));
+        }
+        self.resolve_matched_mcp_operation_retry(
+            check.data_plane,
+            check.workspace_id,
+            existing_op,
+            check.is_remote,
+            check.requester_uid,
+            check.ack_label,
+            check.now_ms,
+        )
+        .await
     }
 
     /// Dispatches remote session/Meta rooms first (failing closed before marking `input_durable`

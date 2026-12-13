@@ -1133,11 +1133,21 @@ impl DaemonRuntime {
         };
 
         let mut deferred_retry_mismatch = false;
-        if let Ok(Some(mut existing_op)) = self
+        let precheck_op = match self
             .deps
             .inbox
             .get_operation_for_requester(&req.invoking_session_id.0, &operation_id)
         {
+            Ok(found) => found,
+            Err(err) => {
+                return Ok(AppResponse::McpOrchestration(
+                    McpOrchestrationOutcome::Error {
+                        error: Self::map_inbox_port_err(err),
+                    },
+                ));
+            }
+        };
+        if let Some(existing_op) = precheck_op {
             if !mcp_operation_reconcile::existing_operation_matches_retry_identity(
                 &existing_op,
                 &req.workspace_id.0,
@@ -1172,36 +1182,22 @@ impl DaemonRuntime {
                     if existing_op.state == OperationState::Finished
                         || existing_op.items.first().is_some_and(|it| it.input_durable)
                     {
-                        let _op_guard = self
-                            .acquire_mcp_op_lock(&req.invoking_session_id.0, &operation_id)
-                            .await;
-                        if let Ok(Some(reloaded)) = self
-                            .deps
-                            .inbox
-                            .get_operation_for_requester(&req.invoking_session_id.0, &operation_id)
-                        {
-                            existing_op = reloaded;
-                        }
-                        if !lody_ports::operation_retry_identity_matches(
-                            &existing_op,
-                            &req.workspace_id.0,
-                            OperationKind::SessionCreate,
-                            &candidate_fp,
-                            &requester_uid.0,
-                            trusted_source_turn_id.as_deref(),
-                        ) {
-                            return Ok(reused_operation_error(&operation_id));
-                        }
                         let now_ms = self.deps.clock.now_epoch_ms().as_i64();
                         match self
-                            .resolve_matched_mcp_operation_retry(
-                                &data_plane,
-                                &req.workspace_id,
-                                existing_op,
-                                is_remote,
-                                &requester_uid,
-                                "mcp_orchestration.ack_retry",
-                                now_ms,
+                            .resolve_locked_mcp_operation_retry(
+                                crate::mcp_remote_dispatch::LockedMcpRetryCheck {
+                                    data_plane: &data_plane,
+                                    workspace_id: &req.workspace_id,
+                                    invoking_session_id: &req.invoking_session_id.0,
+                                    operation_id: &operation_id,
+                                    expected_kind: OperationKind::SessionCreate,
+                                    expected_fingerprint: &candidate_fp,
+                                    requester_uid: &requester_uid,
+                                    source_turn_id: trusted_source_turn_id.as_deref(),
+                                    is_remote,
+                                    ack_label: "mcp_orchestration.ack_retry",
+                                    now_ms,
+                                },
                             )
                             .await
                         {
@@ -1963,11 +1959,21 @@ impl DaemonRuntime {
             ));
         }
 
-        if let Ok(Some(mut existing_op)) = self
+        let precheck_op = match self
             .deps
             .inbox
             .get_operation_for_requester(&req.invoking_session_id.0, &operation_id)
         {
+            Ok(found) => found,
+            Err(err) => {
+                return Ok(AppResponse::McpOrchestration(
+                    McpOrchestrationOutcome::Error {
+                        error: Self::map_inbox_port_err(err),
+                    },
+                ));
+            }
+        };
+        if let Some(existing_op) = precheck_op {
             if !mcp_operation_reconcile::existing_operation_matches_retry_identity(
                 &existing_op,
                 &req.workspace_id.0,
@@ -1998,36 +2004,22 @@ impl DaemonRuntime {
                 if existing_op.state == OperationState::Finished
                     || existing_op.items.first().is_some_and(|it| it.input_durable)
                 {
-                    let _op_guard = self
-                        .acquire_mcp_op_lock(&req.invoking_session_id.0, &operation_id)
-                        .await;
-                    if let Ok(Some(reloaded)) = self
-                        .deps
-                        .inbox
-                        .get_operation_for_requester(&req.invoking_session_id.0, &operation_id)
-                    {
-                        existing_op = reloaded;
-                    }
-                    if !lody_ports::operation_retry_identity_matches(
-                        &existing_op,
-                        &req.workspace_id.0,
-                        OperationKind::SessionChat,
-                        &candidate_fp,
-                        &requester_uid.0,
-                        trusted_source_turn_id.as_deref(),
-                    ) {
-                        return Ok(reused_operation_error(&operation_id));
-                    }
                     let now_ms = self.deps.clock.now_epoch_ms().as_i64();
                     match self
-                        .resolve_matched_mcp_operation_retry(
-                            &data_plane,
-                            &req.workspace_id,
-                            existing_op,
-                            is_remote,
-                            &requester_uid,
-                            "mcp_orchestration.ack_chat_retry",
-                            now_ms,
+                        .resolve_locked_mcp_operation_retry(
+                            crate::mcp_remote_dispatch::LockedMcpRetryCheck {
+                                data_plane: &data_plane,
+                                workspace_id: &req.workspace_id,
+                                invoking_session_id: &req.invoking_session_id.0,
+                                operation_id: &operation_id,
+                                expected_kind: OperationKind::SessionChat,
+                                expected_fingerprint: &candidate_fp,
+                                requester_uid: &requester_uid,
+                                source_turn_id: trusted_source_turn_id.as_deref(),
+                                is_remote,
+                                ack_label: "mcp_orchestration.ack_chat_retry",
+                                now_ms,
+                            },
                         )
                         .await
                     {

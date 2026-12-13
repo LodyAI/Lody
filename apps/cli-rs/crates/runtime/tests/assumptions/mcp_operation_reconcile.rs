@@ -14,7 +14,7 @@ use lody_ports::{
     VirtualClock, WellKnownDiscoveryDocument, build_operation_completion_value, format_iso_millis,
 };
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -24,6 +24,7 @@ use std::time::Duration;
 struct ReconcileTestInbox {
     inner: MemoryInbox,
     ops: Mutex<BTreeMap<(String, String), StoredOperationRecord>>,
+    get_overrides: Mutex<VecDeque<PortResult<Option<StoredOperationRecord>>>>,
     acked: Mutex<BTreeSet<(String, String)>>,
     receipts: Mutex<BTreeSet<(String, String)>>,
 }
@@ -151,6 +152,14 @@ impl InboxStorePort for ReconcileTestInbox {
         requester_session_id: &str,
         operation_id: &str,
     ) -> PortResult<Option<StoredOperationRecord>> {
+        if let Some(next) = self
+            .get_overrides
+            .lock()
+            .expect("get_overrides")
+            .pop_front()
+        {
+            return next;
+        }
         Ok(self
             .ops
             .lock()
@@ -2857,6 +2866,368 @@ async fn mcp_create_and_chat_enforce_source_turn_id_and_cross_account_reuse() {
         ),
         "OPERATION_ID_REUSED"
     );
+
+    runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn mcp_create_and_chat_in_lock_reload_rejects_error_and_missing_without_using_stale_active() {
+    let caller_mid = MachineId("machine-caller".to_string());
+    let remote_mid = MachineId("machine-remote".to_string());
+    let ws = WorkspaceId("ws-lock-reload".to_string());
+
+    let caller_hub = LoroEngineHub::in_memory(caller_mid.clone());
+    let remote_hub = LoroEngineHub::in_memory(remote_mid.clone());
+    let inbox = Arc::new(ReconcileTestInbox::default());
+    let clock = Arc::new(VirtualClock::new(1_770_000_000_000));
+
+    let fail_push = Arc::new(AtomicBool::new(false));
+    let push_attempts = Arc::new(AtomicUsize::new(0));
+    let (push_ok_tx, _push_ok_rx) = tokio::sync::watch::channel(0u64);
+
+    let (runtime, mut launch_rx) =
+        build_e2e_remote_runtime(&caller_hub, &inbox, Arc::clone(&clock));
+    let handle = Arc::new(ReconcileRemoteSyncHandle {
+        caller_hub: Arc::clone(&caller_hub),
+        remote_hub: Arc::clone(&remote_hub),
+        fail_push: Arc::clone(&fail_push),
+        push_attempts: Arc::clone(&push_attempts),
+        push_ok_tx,
+    });
+    runtime.set_data_plane_push_sink(Arc::clone(&handle) as Arc<dyn DataPlanePushSink>);
+    runtime.set_remote_sync_handle(Arc::clone(&handle) as Arc<dyn RemoteSyncHandle>);
+
+    caller_hub
+        .register_local_machine(
+            &ws,
+            &LocalMachineRegistration {
+                machine_id: caller_mid.0.clone(),
+                machine_name: "Caller".to_string(),
+                owner_user_id: "user-1".to_string(),
+                cli_version: "0.0.0-test".to_string(),
+                os: "macos".to_string(),
+            },
+        )
+        .expect("register caller");
+    remote_hub
+        .register_local_machine(
+            &ws,
+            &LocalMachineRegistration {
+                machine_id: remote_mid.0.clone(),
+                machine_name: "Remote".to_string(),
+                owner_user_id: "user-1".to_string(),
+                cli_version: "0.0.0-test".to_string(),
+                os: "linux".to_string(),
+            },
+        )
+        .expect("register remote");
+    let remote_mf = DataPlaneRoom::FlockDoc {
+        flock_doc_id: format!("{}:mf:{}", ws.0, remote_mid.0),
+    };
+    remote_hub
+        .flock_put_batch(
+            &ws,
+            &remote_mf,
+            &[(
+                &["agentConfig", "cfg-remote-1"],
+                &json!({
+                    "id": "cfg-remote-1",
+                    "name": "Remote Agent",
+                    "machineId": remote_mid.0,
+                    "cliType": "custom",
+                    "agentType": "custom",
+                    "enabled": true,
+                }),
+            )],
+        )
+        .expect("seed remote cfg");
+    handle.refresh_workspace_meta(&ws.0).expect("sync meta");
+
+    let mut seed_meta = BTreeMap::new();
+    seed_meta.insert("id".to_string(), json!("seed-sess-1"));
+    seed_meta.insert("machineId".to_string(), json!(caller_mid.0));
+    seed_meta.insert("userId".to_string(), json!("user-1"));
+    seed_meta.insert("cliType".to_string(), json!("custom"));
+    seed_meta.insert("agentType".to_string(), json!("custom"));
+    seed_meta.insert("agentConfigId".to_string(), json!("cfg-seed"));
+    seed_meta.insert("title".to_string(), json!("Seed"));
+    seed_meta.insert("historyBackend".to_string(), json!("loro"));
+    caller_hub
+        .create_loro_session_meta(&ws, "seed-sess-1", &seed_meta)
+        .expect("seed parent meta");
+
+    let host = VerifiedPrincipal::LocalHost {
+        caller_pid: None,
+        account_id: Some(UserId("user-1".to_string())),
+    };
+    runtime
+        .execute_async(
+            &host,
+            AppCommand::CreateSession {
+                workspace_id: ws.clone(),
+                session_id: SessionId("seed-sess-1".to_string()),
+                turn_id: TurnId("seed-turn-1".to_string()),
+                local_project_id: None,
+                base_branch: None,
+                use_worktree: false,
+                adapter_id: "seed-parent".to_string(),
+                custom_acp: None,
+                mcp_server_ids: Vec::new(),
+                prompt: "Activate parent".to_string(),
+            },
+        )
+        .await
+        .expect("activate parent");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while *launch_rx.borrow() < 1 {
+            if launch_rx.changed().await.is_err() {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("parent active");
+
+    let mut remote_meta = BTreeMap::new();
+    remote_meta.insert("id".to_string(), json!("remote-chat-target"));
+    remote_meta.insert("machineId".to_string(), json!(remote_mid.0));
+    remote_meta.insert("userId".to_string(), json!("user-1"));
+    remote_meta.insert("cliType".to_string(), json!("custom"));
+    remote_meta.insert("agentType".to_string(), json!("custom"));
+    remote_meta.insert("agentConfigId".to_string(), json!("cfg-remote-1"));
+    remote_meta.insert("title".to_string(), json!("Remote Target"));
+    remote_meta.insert("historyBackend".to_string(), json!("loro"));
+    remote_hub
+        .create_loro_session_meta(&ws, "remote-chat-target", &remote_meta)
+        .expect("seed remote target meta");
+    handle.refresh_workspace_meta(&ws.0).expect("sync meta 2");
+
+    let caller = VerifiedPrincipal::AgentSession {
+        workspace_id: ws.clone(),
+        session_id: SessionId("seed-sess-1".to_string()),
+        machine_id: caller_mid,
+        account_id: Some(UserId("user-1".to_string())),
+    };
+    let create_req = McpCreateRequest {
+        workspace_id: ws.clone(),
+        invoking_session_id: SessionId("seed-sess-1".to_string()),
+        operation_id: Some("op-lock-create".to_string()),
+        prompt: Some("Remote create".to_string()),
+        resume: None,
+        standalone: Some(false),
+        parent_conversation_id: None,
+        use_current_session_as_parent: Some(false),
+        work_context: Some(json!({ "kind": "chat" })),
+        agent_config_id: Some("cfg-remote-1".to_string()),
+        agent_role_id: None,
+        agent_role_machine_id: None,
+        title: None,
+        machine_id: Some(remote_mid.0.clone()),
+        delivery_mode: None,
+        mode_id: None,
+        model_id: None,
+        config_option_values: None,
+        mcp_server_ids: None,
+        deadline_seconds: None,
+        attachments: None,
+        items: None,
+        defaults: None,
+        wait: None,
+        session_id: None,
+        adapter_id: None,
+        source_turn_id: None,
+    };
+    let chat_req = McpChatRequest {
+        workspace_id: ws.clone(),
+        invoking_session_id: SessionId("seed-sess-1".to_string()),
+        session_id: "remote-chat-target".to_string(),
+        operation_id: Some("op-lock-chat".to_string()),
+        prompt: "Remote chat".to_string(),
+        delivery_mode: None,
+        steer_active_turn: None,
+        quotes: None,
+        mode_id: None,
+        model_id: None,
+        config_option_values: None,
+        mcp_server_ids: None,
+        deadline_seconds: None,
+        attachments: None,
+        items: None,
+        defaults: None,
+        wait: None,
+        source_turn_id: None,
+    };
+
+    // Establish durable active create & chat ops with remote target turns still processing.
+    let c_init = runtime
+        .execute_async(
+            &caller,
+            AppCommand::McpSessionCreate {
+                req: create_req.clone(),
+            },
+        )
+        .await
+        .expect("create active remote op");
+    let AppResponse::McpOrchestration(McpOrchestrationOutcome::Json { payload: c_payload }) =
+        c_init
+    else {
+        panic!("expected json create payload");
+    };
+    let create_child_sid = c_payload["items"][0]["target"]["sessionId"]
+        .as_str()
+        .expect("child sid")
+        .to_string();
+    let create_turn_id = c_payload["items"][0]["target"]["userTurnId"]
+        .as_str()
+        .expect("turn id")
+        .to_string();
+    remote_hub
+        .mutate_loro_session_doc(
+            &ws,
+            &create_child_sid,
+            false,
+            &LoroSessionDocMutation::SetUserTurnStatus {
+                turn_id: create_turn_id,
+                status: "processing".to_string(),
+                mark_read: true,
+            },
+        )
+        .expect("mark remote create processing");
+
+    let ch_init = runtime
+        .execute_async(
+            &caller,
+            AppCommand::McpSessionChat {
+                req: chat_req.clone(),
+            },
+        )
+        .await
+        .expect("chat active remote op");
+    let AppResponse::McpOrchestration(McpOrchestrationOutcome::Json {
+        payload: ch_payload,
+    }) = ch_init
+    else {
+        panic!("expected json chat payload");
+    };
+    let chat_turn_id = ch_payload["items"][0]["target"]["userTurnId"]
+        .as_str()
+        .expect("chat turn id")
+        .to_string();
+    remote_hub
+        .mutate_loro_session_doc(
+            &ws,
+            "remote-chat-target",
+            false,
+            &LoroSessionDocMutation::SetUserTurnStatus {
+                turn_id: chat_turn_id,
+                status: "processing".to_string(),
+                mark_read: true,
+            },
+        )
+        .expect("mark remote chat processing");
+
+    let active_create = inbox.get_op("seed-sess-1", "op-lock-create");
+    let active_chat = inbox.get_op("seed-sess-1", "op-lock-chat");
+    let pushes_before = push_attempts.load(Ordering::SeqCst);
+
+    // 1. In-lock reload Err on create must fail explicitly instead of reusing stale pre-lock Active.
+    {
+        let mut overrides = inbox.get_overrides.lock().expect("get_overrides");
+        overrides.push_back(Ok(Some(active_create.clone())));
+        overrides.push_back(Err(PortError::retryable(
+            "simulated inbox read failure under lock",
+            None,
+        )));
+    }
+    let err_create = runtime
+        .execute_async(
+            &caller,
+            AppCommand::McpSessionCreate {
+                req: create_req.clone(),
+            },
+        )
+        .await
+        .expect("create returns structured error");
+    match err_create {
+        AppResponse::McpOrchestration(McpOrchestrationOutcome::Error { error }) => {
+            assert_eq!(error.code, "UNAVAILABLE");
+            assert!(error.retryable);
+        }
+        other => panic!("expected Error on in-lock reload failure, got {other:?}"),
+    }
+    assert_eq!(push_attempts.load(Ordering::SeqCst), pushes_before);
+
+    // 2. In-lock reload Ok(None) on chat must fail explicitly instead of reusing stale pre-lock Active.
+    {
+        let mut overrides = inbox.get_overrides.lock().expect("get_overrides");
+        overrides.push_back(Ok(Some(active_chat.clone())));
+        overrides.push_back(Ok(None));
+    }
+    let missing_chat = runtime
+        .execute_async(
+            &caller,
+            AppCommand::McpSessionChat {
+                req: chat_req.clone(),
+            },
+        )
+        .await
+        .expect("chat returns structured error");
+    match missing_chat {
+        AppResponse::McpOrchestration(McpOrchestrationOutcome::Error { error }) => {
+            assert_eq!(error.code, "OPERATION_NOT_FOUND");
+        }
+        other => panic!("expected OPERATION_NOT_FOUND on missing reload, got {other:?}"),
+    }
+    assert_eq!(push_attempts.load(Ordering::SeqCst), pushes_before);
+
+    // 3. Cancel finishes while remote user turn is still `processing`: reloaded Finished wins over
+    //    stale pre-lock Active on both create and chat, with no remote push/resubscribe.
+    let mut cancelled_create = active_create.clone();
+    cancelled_create.state = OperationState::Finished;
+    cancelled_create.completion_json = Some(
+        json!({
+            "type": "cancelled",
+            "partial": { "items": [] },
+        })
+        .to_string(),
+    );
+    cancelled_create.finished_at = Some(format_iso_millis(1_770_000_005_000));
+
+    let mut cancelled_chat = active_chat.clone();
+    cancelled_chat.state = OperationState::Finished;
+    cancelled_chat.completion_json = Some(
+        json!({
+            "type": "cancelled",
+            "partial": { "items": [] },
+        })
+        .to_string(),
+    );
+    cancelled_chat.finished_at = Some(format_iso_millis(1_770_000_005_000));
+
+    {
+        let mut overrides = inbox.get_overrides.lock().expect("get_overrides");
+        overrides.push_back(Ok(Some(active_create)));
+        overrides.push_back(Ok(Some(cancelled_create)));
+        overrides.push_back(Ok(Some(active_chat)));
+        overrides.push_back(Ok(Some(cancelled_chat)));
+    }
+    for resp in [
+        runtime
+            .execute_async(&caller, AppCommand::McpSessionCreate { req: create_req })
+            .await
+            .expect("create sees cancelled under lock"),
+        runtime
+            .execute_async(&caller, AppCommand::McpSessionChat { req: chat_req })
+            .await
+            .expect("chat sees cancelled under lock"),
+    ] {
+        let AppResponse::McpOrchestration(McpOrchestrationOutcome::Json { payload }) = resp else {
+            panic!("expected cancelled finished snapshot, got {resp:?}");
+        };
+        assert_eq!(payload["state"], json!("finished"));
+        assert_eq!(payload["completion"]["type"], json!("cancelled"));
+    }
+    assert_eq!(push_attempts.load(Ordering::SeqCst), pushes_before);
 
     runtime.shutdown().await;
 }
