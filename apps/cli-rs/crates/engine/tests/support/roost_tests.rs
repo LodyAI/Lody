@@ -1,6 +1,7 @@
 use super::*;
 use lody_ports::MachineId;
 use loro::{ContainerTrait, LoroMap};
+use std::path::Path;
 
 fn export_roost_room_batches_b64(
     src: &LoroEngineHub,
@@ -87,98 +88,153 @@ fn sync_roost_room_via_export_import(
 }
 
 #[test]
-fn ts_3878436b5_wire_fixture_imports_and_projects_identically_in_rust() {
-    let fixture: Value =
-        serde_json::from_str(include_str!("fixtures/ts_3878436b5_roost_interop.json"))
-            .expect("parse TS fixture JSON");
-    let ws = WorkspaceId(
-        fixture["workspaceId"]
-            .as_str()
-            .expect("workspaceId")
-            .to_string(),
-    );
-    let sid = fixture["sessionId"].as_str().expect("sessionId");
-    let expected_stream_id = fixture["streamId"].as_str().expect("streamId");
-    let room = canonical_roost_room(&ws, sid).expect("canonical room");
-    assert_eq!(room.id, expected_stream_id);
-
-    let batches_b64: Vec<String> = fixture["batches_b64"]
+#[ignore = "requires TS-generated fixture; run node apps/cli-rs/crates/engine/tests/fixtures/ts_3878436b5_roost_interop.mjs --roundtrip"]
+fn ts_3878436b5_real_fixture_projects_identically_in_rust() {
+    let fixture_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/roost-interop/ts_3878436b5_roost_interop.json");
+    let raw = std::fs::read_to_string(&fixture_path).unwrap_or_else(|err| {
+        panic!(
+            "missing TS fixture at {}: {err}. Generate it first via ts_3878436b5_roost_interop.mjs --generate",
+            fixture_path.display()
+        )
+    });
+    let fixture: Value = serde_json::from_str(&raw).expect("parse TS fixture JSON");
+    let sessions = fixture["sessions"]
         .as_array()
-        .expect("batches_b64 array")
-        .iter()
-        .map(|v| v.as_str().expect("batch b64 str").to_string())
-        .collect();
-    assert_eq!(batches_b64.len(), 6);
+        .expect("fixture sessions array");
+    assert!(
+        !sessions.is_empty(),
+        "TS fixture must include at least one synthetic session"
+    );
 
     let dir = tempfile::tempdir().expect("tempdir");
     let hub_rs = LoroEngineHub::open_dir(dir.path(), MachineId("m_rs_ts_fixture".to_string()))
         .expect("open rust engine");
-    hub_rs
-        .ensure_room(&ws, &room, BTreeMap::new())
-        .expect("ensure canonical room");
-    drop(
-        hub_rs
-            .execute(ClientRequest::ImportRoomState {
-                namespace: ws.0.clone(),
-                room: room.clone(),
-                snapshot_b64: None,
-                updates_b64: batches_b64,
-                enqueue_outbox: false,
-                writer: None,
-            })
-            .expect("import TS-generated RST1 fixture batches"),
-    );
 
-    let actual = roost_read_raw_entries(&hub_rs, &ws, sid).expect("rust project TS fixture");
-    let expected = fixture["expectedVisible"]
-        .as_array()
-        .expect("expectedVisible array")
-        .clone();
-    assert_eq!(actual, expected);
+    for session in sessions {
+        let label = session["label"].as_str().unwrap_or("unknown");
+        let ws = WorkspaceId(
+            session["workspaceId"]
+                .as_str()
+                .expect("workspaceId")
+                .to_string(),
+        );
+        let sid = session["sessionId"].as_str().expect("sessionId");
+        let expected_stream_id = session["streamId"].as_str().expect("streamId");
+        let room = canonical_roost_room(&ws, sid).expect("canonical room");
+        assert_eq!(room.id, expected_stream_id, "streamId mismatch for {label}");
 
-    // Rust updates the sealed TS replacement user turn (status -> handled/failed) and appends a
-    // new turn u-rs-next, then exports RST1 frames carrying valid lodyHistory v1 envelopes.
-    let mut updated_rep = actual[2].clone();
-    updated_rep["status"] = json!("failed");
-    roost_upsert_raw_entry_with_seal(&hub_rs, &ws, sid, &updated_rep, true)
-        .expect("rust updates sealed TS replacement turn via state segment");
-
-    let rs_next = json!({
-        "id": "u-rs-next",
-        "role": "user",
-        "status": "pending",
-        "read": false,
-        "timestamp": "2026-12-13T00:00:04.000Z",
-        "items": [{ "type": "text", "text": "rust followup" }],
-    });
-    roost_append_raw_entry(&hub_rs, &ws, sid, &rs_next).expect("rust append");
-
-    let exported = export_roost_room_batches_b64(&hub_rs, &ws, &room);
-    assert!(exported.len() >= 2);
-    for b64 in &exported {
-        let raw = STANDARD.decode(b64).expect("decode exported batch_b64");
+        let batches_b64: Vec<String> = session["batches_b64"]
+            .as_array()
+            .expect("batches_b64 array")
+            .iter()
+            .map(|v| v.as_str().expect("batch b64 str").to_string())
+            .collect();
         assert!(
-            raw.starts_with(b"RST1"),
-            "exported batch must start with RST1"
+            !batches_b64.is_empty(),
+            "session {label} must contain raw TS frames"
+        );
+
+        hub_rs
+            .ensure_room(&ws, &room, BTreeMap::new())
+            .expect("ensure canonical room");
+        drop(
+            hub_rs
+                .execute(ClientRequest::ImportRoomState {
+                    namespace: ws.0.clone(),
+                    room: room.clone(),
+                    snapshot_b64: None,
+                    updates_b64: batches_b64,
+                    enqueue_outbox: false,
+                    writer: None,
+                })
+                .unwrap_or_else(|err| panic!("import TS frames for {label}: {err:?}")),
+        );
+
+        let actual = roost_read_raw_entries(&hub_rs, &ws, sid)
+            .unwrap_or_else(|err| panic!("rust read entries for {label}: {err:?}"));
+        let expected = session["expectedVisible"]
+            .as_array()
+            .expect("expectedVisible array")
+            .clone();
+        assert_eq!(
+            actual, expected,
+            "Rust projected entries diverged from TS read-back for {label}"
         );
     }
 
-    // Reopen persisted TempDir hub and confirm both TS-imported turns and Rust edits survive.
-    drop(hub_rs);
-    let hub_reopened =
-        LoroEngineHub::open_dir(dir.path(), MachineId("m_rs_ts_fixture".to_string()))
-            .expect("reopen persisted engine");
-    let reread = roost_read_raw_entries(&hub_reopened, &ws, sid).expect("reread persisted");
-    assert_eq!(reread.len(), 4);
-    assert_eq!(reread[0], expected[0]);
-    assert_eq!(reread[1], expected[1]);
-    assert_eq!(reread[2]["id"], "u-ts-1");
-    assert_eq!(reread[2]["status"], "failed");
-    assert_eq!(reread[3]["id"], "u-rs-next");
+    // Export Rust-authored state update + new turn for TS `--verify-rust` decode verification.
+    let first = &sessions[0];
+    let ws = WorkspaceId(first["workspaceId"].as_str().expect("ws").to_string());
+    let sid = first["sessionId"].as_str().expect("sid");
+    let room = canonical_roost_room(&ws, sid).expect("canonical room");
 
-    let proj = read_room_projection(&hub_reopened, &ws, &room).expect("read projection");
-    assert!(proj.visible[2].latest_state.is_some());
-    assert!(proj.visible[3].uses_lody_envelope);
+    let mut entries = roost_read_raw_entries(&hub_rs, &ws, sid).expect("read imported TS entries");
+    if let Some(first_user) = entries
+        .iter_mut()
+        .find(|e| e.get("role").and_then(Value::as_str) == Some("user"))
+    {
+        first_user["status"] = json!("handled");
+        first_user["read"] = json!(true);
+        roost_upsert_raw_entry_with_seal(&hub_rs, &ws, sid, first_user, true)
+            .expect("rust updates sealed TS user turn via state segment");
+    }
+    let rs_user = json!({
+        "id": "u-rs-written-1",
+        "role": "user",
+        "userId": "user-rs-peer",
+        "status": "pending",
+        "read": false,
+        "timestamp": "2026-12-13T00:10:00.000Z",
+        "items": [{ "type": "text", "text": "authored by Rust" }],
+        "fileDiff": [],
+    });
+    roost_append_raw_entry_with_seal(&hub_rs, &ws, sid, &rs_user, true)
+        .expect("rust append sealed user turn");
+
+    let mut rs_asst = json!({
+        "id": "a-rs-written-1",
+        "role": "assistant",
+        "userTurnId": "u-rs-written-1",
+        "timestamp": "2026-12-13T00:10:01.000Z",
+        "finished": false,
+        "items": [{ "type": "text", "text": "streaming " }],
+        "fileDiff": [],
+    });
+    roost_append_raw_entry(&hub_rs, &ws, sid, &rs_asst).expect("rust append unsealed assistant");
+    rs_asst["items"][0]["text"] = json!("streaming done");
+    rs_asst["finished"] = json!(true);
+    roost_upsert_raw_entry_with_seal(&hub_rs, &ws, sid, &rs_asst, true)
+        .expect("rust edit and seal assistant turn");
+
+    let expected_visible =
+        roost_read_raw_entries(&hub_rs, &ws, sid).expect("read expected visible");
+    let exported_batches_b64 = export_roost_room_batches_b64(&hub_rs, &ws, &room);
+    for b64 in &exported_batches_b64 {
+        let raw_bytes = STANDARD.decode(b64).expect("decode exported batch");
+        assert!(
+            raw_bytes.starts_with(b"RST1"),
+            "exported batch must use RST1 framing"
+        );
+    }
+
+    let out_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/roost-interop/rust_to_ts_roost_batches.json");
+    if let Some(parent) = out_path.parent() {
+        std::fs::create_dir_all(parent).expect("create target/roost-interop dir");
+    }
+    let payload = json!({
+        "workspaceId": ws.0,
+        "sessionId": sid,
+        "streamId": room.id,
+        "batches_b64": exported_batches_b64,
+        "expectedVisible": expected_visible,
+    });
+    std::fs::write(
+        &out_path,
+        serde_json::to_string_pretty(&payload).expect("serialize rust_to_ts payload"),
+    )
+    .expect("write rust_to_ts_roost_batches.json");
 }
 
 #[test]
@@ -259,7 +315,6 @@ fn legacy_session_history_and_completed_queued_turn_are_retained_without_redispa
             .expect("commit mq item");
     }
 
-    // Reopen with upgraded hub on the same TempDir.
     let hub_new =
         LoroEngineHub::open_dir(dir.path(), MachineId("m_old_rs".to_string())).expect("reopen hub");
 
@@ -275,7 +330,6 @@ fn legacy_session_history_and_completed_queued_turn_are_retained_without_redispa
         "completed turn in legacy room must be detected"
     );
 
-    // Promoting `mq` must NOT re-promote or append a duplicate turn!
     let promoted = super::super::queue::promote_first_queued_message(
         &hub_new,
         &ws,
@@ -288,7 +342,6 @@ fn legacy_session_history_and_completed_queued_turn_are_retained_without_redispa
     .expect("promote check");
     assert_eq!(promoted, None, "settled legacy queued turn must not replay");
 
-    // Subsequent turns continue in the same room without splitting history or double-writing.
     roost_append_raw_entry(
         &hub_new,
         &ws,

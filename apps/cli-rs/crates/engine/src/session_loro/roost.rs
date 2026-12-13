@@ -1494,7 +1494,8 @@ pub(super) fn roost_find_queued_turn_status(
                                 .push(content);
                         }
                     }
-                    Ok(Some(ParsedEnvelope::PermissionResponse { .. })) | Err(_) => {}
+                    Ok(Some(ParsedEnvelope::PermissionResponse { .. })) => {}
+                    Err(_err) => {}
                     Ok(None) => {
                         if let Ok(Some(candidate)) = classify_non_envelope_primary(turn, false) {
                             page_primaries.push(candidate);
@@ -2494,7 +2495,7 @@ pub(crate) fn roost_upsert_raw_entry_with_seal(
             && !st.sealed
             && st.owner_hex == local_owner_hex
         {
-            let _ = edit_existing_turn(
+            drop(edit_existing_turn(
                 hub,
                 workspace_id,
                 &room,
@@ -2503,7 +2504,7 @@ pub(crate) fn roost_upsert_raw_entry_with_seal(
                 st.next_seq,
                 Vec::new(),
                 true,
-            )?;
+            )?);
         }
         return Ok(RoostStoredEntry {
             roost_turn_id: found.roost_turn_id.clone(),
@@ -2564,7 +2565,7 @@ pub(crate) fn roost_upsert_raw_entry_with_seal(
                     .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?,
             }]
         };
-        let _ = edit_existing_turn(
+        drop(edit_existing_turn(
             hub,
             workspace_id,
             &room,
@@ -2573,7 +2574,7 @@ pub(crate) fn roost_upsert_raw_entry_with_seal(
             st.next_seq,
             ops,
             seal,
-        )?;
+        )?);
         return Ok(RoostStoredEntry {
             roost_turn_id: found.roost_turn_id.clone(),
             next_seq: found.next_seq,
@@ -2597,7 +2598,7 @@ pub(crate) fn roost_upsert_raw_entry_with_seal(
             }]
         })
         .unwrap_or_default();
-    let _ = create_lody_turn(
+    drop(create_lody_turn(
         hub,
         workspace_id,
         &room,
@@ -2607,7 +2608,7 @@ pub(crate) fn roost_upsert_raw_entry_with_seal(
         parents,
         &state_content,
         seal,
-    )?;
+    )?);
     Ok(RoostStoredEntry {
         roost_turn_id: found.roost_turn_id.clone(),
         next_seq: found.next_seq,
@@ -2645,5 +2646,5 @@ pub(crate) fn roost_replace_raw_entries(
 }
 
 #[cfg(test)]
-#[path = "roost_tests.rs"]
+#[path = "../../tests/support/roost_tests.rs"]
 mod tests;
