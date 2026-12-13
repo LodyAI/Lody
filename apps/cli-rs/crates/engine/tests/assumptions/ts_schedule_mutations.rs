@@ -1691,6 +1691,7 @@ fn apply_half_written_resume_to_doc(
 
 struct HalfWrittenResumeFixture {
     _temp: tempfile::TempDir,
+    data_dir: std::path::PathBuf,
     hub: Arc<LoroEngineHub>,
     clock: Arc<lody_ports::VirtualClock>,
     repo: EngineScheduleRepo,
@@ -1778,6 +1779,7 @@ fn setup_half_written_resume_state(tag: &str) -> HalfWrittenResumeFixture {
 
     HalfWrittenResumeFixture {
         _temp: temp,
+        data_dir,
         hub,
         clock,
         repo,
@@ -2072,4 +2074,169 @@ fn ts_half_written_resume_allows_delete_and_writes_tombstone() {
     fx.repo
         .delete_schedule(&fx.ws, &fx.owner, &fx.sched_id)
         .unwrap();
+}
+
+#[test]
+fn ts_half_written_resume_allows_pause_and_delete_when_admission_revoked_while_blocking_resume() {
+    let stranger = UserId("local:other_user".to_string());
+
+    // 1) Agent config marked `needsReview: true` still blocks resume but allows owner pause & delete.
+    {
+        let fx = setup_half_written_resume_state("revoked_cfg_pause");
+        let sr_room = RoomKey::flock(format!("{}:sr", fx.ws.0));
+        let mf_room = RoomKey::flock(format!("{}:mf:{}", fx.ws.0, fx.mid.0));
+        fx.hub
+            .flock_put(
+                &fx.ws,
+                &mf_room,
+                &["agentConfig", "agent_codex"],
+                &json!({
+                    "id": "agent_codex",
+                    "machineId": fx.mid.0,
+                    "cliType": "codex",
+                    "needsReview": true
+                }),
+            )
+            .unwrap();
+
+        assert_eq!(
+            fx.repo
+                .resume_schedule(&fx.ws, &fx.owner, &fx.sched_id, "req_hr_resume_revoked")
+                .unwrap_err()
+                .kind,
+            PortErrorKind::NotFound
+        );
+        assert_eq!(
+            fx.repo
+                .pause_schedule(&fx.ws, None, &stranger, &fx.sched_id, "req_hr_stranger_p")
+                .unwrap_err()
+                .kind,
+            PortErrorKind::Forbidden
+        );
+
+        fx.clock.advance_ms(5_000);
+        assert!(
+            fx.repo
+                .pause_schedule(
+                    &fx.ws,
+                    None,
+                    &fx.owner,
+                    &fx.sched_id,
+                    "req_hr_pause_revoked"
+                )
+                .unwrap()
+        );
+        let paused = fx.repo.get_schedule(&fx.ws, &fx.sched_id).unwrap().unwrap();
+        assert!(!paused.enabled);
+        assert_eq!(paused.activation_id, "req_hr_pause_revoked");
+        assert_eq!(paused.active_from, fx.resume_ms);
+        let row = fx
+            .hub
+            .flock_get_optional(&fx.ws, &sr_room, &["schedule", &fx.sched_id])
+            .unwrap()
+            .unwrap();
+        assert_eq!(row["enabled"], false);
+        assert_eq!(row["activationId"], "req_hr_pause_revoked");
+        let doc_json = read_schedule_doc_json(&fx.hub, &fx.ws, &fx.sched_id);
+        assert_eq!(doc_json["definition"]["enabled"], false);
+        assert_eq!(
+            doc_json["definition"]["activationId"],
+            "req_hr_pause_revoked"
+        );
+
+        assert_eq!(
+            fx.repo
+                .resume_schedule(&fx.ws, &fx.owner, &fx.sched_id, "req_hr_resume_post_p")
+                .unwrap_err()
+                .kind,
+            PortErrorKind::NotFound
+        );
+    }
+
+    // 2) `credentials.json` (cloud sign-in) still blocks resume, but allows half-written pause & delete.
+    {
+        let fx = setup_half_written_resume_state("cred_pause_del");
+        let cred_path = fx.data_dir.join("credentials.json");
+        std::fs::write(&cred_path, "{}").unwrap();
+
+        assert_eq!(
+            fx.repo
+                .resume_schedule(&fx.ws, &fx.owner, &fx.sched_id, "req_hr_resume_cred")
+                .unwrap_err()
+                .kind,
+            PortErrorKind::Unavailable
+        );
+        assert_eq!(
+            fx.repo
+                .delete_schedule(&fx.ws, &stranger, &fx.sched_id)
+                .unwrap_err()
+                .kind,
+            PortErrorKind::Forbidden
+        );
+
+        fx.clock.advance_ms(5_000);
+        assert!(
+            fx.repo
+                .pause_schedule(&fx.ws, None, &fx.owner, &fx.sched_id, "req_hr_pause_cred")
+                .unwrap()
+        );
+        assert!(
+            !fx.repo
+                .get_schedule(&fx.ws, &fx.sched_id)
+                .unwrap()
+                .unwrap()
+                .enabled
+        );
+        assert_eq!(
+            fx.repo
+                .resume_schedule(&fx.ws, &fx.owner, &fx.sched_id, "req_hr_resume_cred_2")
+                .unwrap_err()
+                .kind,
+            PortErrorKind::Unavailable
+        );
+    }
+
+    {
+        let fx = setup_half_written_resume_state("cred_del");
+        let sr_room = RoomKey::flock(format!("{}:sr", fx.ws.0));
+        let mf_room = RoomKey::flock(format!("{}:mf:{}", fx.ws.0, fx.mid.0));
+        std::fs::write(fx.data_dir.join("credentials.json"), "{}").unwrap();
+        fx.hub
+            .flock_put(
+                &fx.ws,
+                &mf_room,
+                &["agentConfig", "agent_codex"],
+                &json!({
+                    "id": "agent_codex",
+                    "machineId": fx.mid.0,
+                    "cliType": "codex",
+                    "needsReview": true
+                }),
+            )
+            .unwrap();
+
+        assert_eq!(
+            fx.repo
+                .resume_schedule(&fx.ws, &fx.owner, &fx.sched_id, "req_hr_resume_del")
+                .unwrap_err()
+                .kind,
+            PortErrorKind::Unavailable
+        );
+        fx.clock.advance_ms(5_000);
+        fx.repo
+            .delete_schedule(&fx.ws, &fx.owner, &fx.sched_id)
+            .unwrap();
+        let tomb = fx
+            .hub
+            .flock_get_optional(&fx.ws, &sr_room, &["tombstone", &fx.sched_id])
+            .unwrap()
+            .expect("delete must persist tombstone even when admission is revoked");
+        assert_eq!(tomb["actorId"], fx.owner.0);
+        assert!(
+            fx.repo
+                .get_schedule(&fx.ws, &fx.sched_id)
+                .unwrap()
+                .is_none()
+        );
+    }
 }

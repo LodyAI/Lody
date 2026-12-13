@@ -1021,7 +1021,7 @@ fn build_resumed_row_value(
     Ok(Value::Object(next_row_obj))
 }
 
-fn is_incomplete_resume_doc_state(
+pub(super) fn is_incomplete_resume_doc_state(
     row: &TsScheduleRegistryRow,
     doc: &ParsedTsScheduleDoc,
 ) -> Option<i64> {
@@ -2275,16 +2275,7 @@ impl EngineScheduleRepo {
                 ));
             }
             if !ts_doc_matches_registry_row(&row, &doc)
-                && self
-                    .prepare_incomplete_resume_row_value(
-                        workspace_id,
-                        author,
-                        &row,
-                        &doc,
-                        &flock_val,
-                        &doc_val,
-                    )?
-                    .is_none()
+                && is_incomplete_resume_doc_state(&row, &doc).is_none()
             {
                 return Err(PortError::new(
                     PortErrorKind::Conflict,

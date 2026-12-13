@@ -1047,17 +1047,7 @@ impl EngineScheduleRepo {
             return Ok(false);
         }
         let half_written_resume = if !ts_doc_matches_registry_row(&row, &doc) {
-            if self
-                .prepare_incomplete_resume_row_value(
-                    workspace_id,
-                    author,
-                    &row,
-                    &doc,
-                    flock_val,
-                    &doc_val,
-                )?
-                .is_none()
-            {
+            if crate::schedules_mutations::is_incomplete_resume_doc_state(&row, &doc).is_none() {
                 return Err(PortError::new(
                     PortErrorKind::Conflict,
                     "schedule summary and definition are out of sync; wait for sync and retry",
