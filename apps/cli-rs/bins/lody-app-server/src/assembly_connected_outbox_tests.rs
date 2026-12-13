@@ -47,7 +47,7 @@ mod cases {
                 || t.starts_with("stream-tok-alpha-b-")
                 || t.starts_with("plain-stream-tok-alpha-b-")
         };
-        let (rt_a, _) = start_connected_test_runtime(
+        let (rt_a, _) = Box::pin(start_connected_test_runtime(
             dir_a.path(),
             "m-outbox-a",
             &profile,
@@ -55,9 +55,9 @@ mod cases {
             host_a,
             SharedKekPort::default(),
             Some("tok-alpha-a"),
-        )
+        ))
         .await;
-        let (rt_b, _) = start_connected_test_runtime(
+        let (rt_b, _) = Box::pin(start_connected_test_runtime(
             dir_b.path(),
             "m-outbox-b",
             &profile,
@@ -65,7 +65,7 @@ mod cases {
             host_b,
             SharedKekPort::default(),
             Some("tok-alpha-b"),
-        )
+        ))
         .await;
         let host_ctrl_a = DefaultHostControlPort::new(
             dir_a.path().to_path_buf(),
@@ -92,7 +92,7 @@ mod cases {
                 Box::pin(peers[0].1.rotate_epoch(RotationKind::PublishEpoch))
                     .await
                     .expect("rotate"),
-                (i + 1) as u64
+                u32::try_from(i + 1).expect("epoch")
             );
             drop(
                 test_e2ee_json(rt, &ws_a, "pair_complete", json!({}))
