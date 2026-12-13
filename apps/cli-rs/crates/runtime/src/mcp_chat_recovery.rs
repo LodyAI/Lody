@@ -28,7 +28,7 @@ pub(super) struct ExistingChatRecoveryParams<'a> {
     pub(super) is_latest_user_turn: bool,
     pub(super) meta_latest_matches: bool,
     pub(super) now_ms: i64,
-    pub(super) local_runner_opt: Option<&'a Arc<LoroSessionRunner>>,
+    pub(super) local_runner_opt: Option<&'a LoroSessionRunner>,
 }
 
 impl DaemonRuntime {
