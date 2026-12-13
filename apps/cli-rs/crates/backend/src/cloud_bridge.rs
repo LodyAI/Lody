@@ -1,5 +1,6 @@
 mod agent_rpc;
 mod provider;
+mod remote_dispatch;
 use crate::cloud_config::{CloudEnvConfig, CloudSessionConfig};
 use crate::cloud_link::{
     SecretString, StreamBackoff, TokenSnapshot, WorkspaceCloudLink, WorkspaceTokenRefresher,
@@ -73,9 +74,12 @@ struct CloudCoordinator {
     sync_machines: Mutex<BTreeMap<String, CloudSyncMachine>>,
     rooms: Mutex<BTreeMap<(String, DataPlaneRoom), Arc<RoomSyncEntry>>>,
     synced_sessions: Mutex<BTreeSet<(String, String)>>,
+    synced_remote_flocks: Mutex<BTreeSet<(String, String)>>,
     bootstrap_inflight: Mutex<BTreeSet<String>>,
     known_cloud_workspaces: Mutex<BTreeSet<String>>,
     active_session_presence: Mutex<BTreeMap<(String, String), Value>>,
+    presence_states: Mutex<BTreeMap<String, remote_dispatch::WorkspacePresenceState>>,
+    link_ready_notify: Arc<tokio::sync::Notify>,
 }
 
 #[async_trait::async_trait]
@@ -141,9 +145,14 @@ impl CloudCoordinator {
         self.synced_sessions
             .lock()
             .retain(|(ws, _)| ws != workspace_id);
+        self.synced_remote_flocks
+            .lock()
+            .retain(|(ws, _)| ws != workspace_id);
         self.active_session_presence
             .lock()
             .retain(|(ws, _), _| ws != workspace_id);
+        self.presence_states.lock().remove(workspace_id);
+        self.link_ready_notify.notify_waiters();
     }
 
     async fn reconcile_cloud_catalog(self: &Arc<Self>, bootstrap: RemoteCatalogBootstrap) {
@@ -203,6 +212,7 @@ impl CloudCoordinator {
             &self.root_cancel,
         );
         map.insert(workspace_id.to_string(), Arc::clone(&link));
+        self.link_ready_notify.notify_waiters();
         link
     }
 
@@ -1288,6 +1298,8 @@ impl CloudCoordinator {
                 let auth_open = Arc::clone(&sse_link.auth);
                 let used_gen = snap.generation;
 
+                let pres_coord = Arc::clone(&sse_coord);
+                let pres_ws = sse_link.workspace_id.clone();
                 let res = sse_coord
                     .streams
                     .open_sse_once(
@@ -1298,7 +1310,10 @@ impl CloudCoordinator {
                             auth_open.mark_auth_healthy(used_gen);
                             *est_ref.lock() = Some(clock_open.now_monotonic_ms().as_u64());
                         },
-                        |_| async { Ok(()) },
+                        move |ev| {
+                            pres_coord.handle_presence_sse_event(&pres_ws, &ev);
+                            async { Ok(()) }
+                        },
                     )
                     .await;
 
@@ -1824,22 +1839,6 @@ impl DataPlanePushSink for CloudSyncHandle {
     }
 }
 
-impl RemoteSyncHandle for CloudSyncHandle {
-    fn shutdown(&self) {
-        self.root_cancel.cancel();
-        let links: Vec<Arc<WorkspaceCloudLink>> = self
-            .coordinator
-            .workspace_links
-            .lock()
-            .values()
-            .cloned()
-            .collect();
-        for link in links {
-            link.shutdown();
-        }
-    }
-}
-
 pub struct CloudSyncBridge {
     env: CloudEnvConfig,
     data_dir: PathBuf,
@@ -1915,9 +1914,12 @@ impl RemoteSyncBridge for CloudSyncBridge {
             sync_machines: Mutex::new(BTreeMap::new()),
             rooms: Mutex::new(BTreeMap::new()),
             synced_sessions: Mutex::new(BTreeSet::new()),
+            synced_remote_flocks: Mutex::new(BTreeSet::new()),
             bootstrap_inflight: Mutex::new(BTreeSet::new()),
             known_cloud_workspaces: Mutex::new(initial_workspaces),
             active_session_presence: Mutex::new(BTreeMap::new()),
+            presence_states: Mutex::new(BTreeMap::new()),
+            link_ready_notify: Arc::new(tokio::sync::Notify::new()),
         });
         let boot_coord = Arc::clone(&coordinator);
         rt.spawn(async move {

@@ -1,0 +1,1278 @@
+use super::*;
+use lody_app::{
+    AppCommand, AppQuery, AppResponse, ApplicationService as _, McpChatRequest, McpCreateRequest,
+    McpOperationGetRequest, McpOrchestrationOutcome,
+};
+use lody_engine::{LoroEngineHub, RepoEngineClient};
+use lody_ports::{
+    AcceptOperationOutcome, AcceptOperationRequest, AuthMethodDescriptor, BackendNetworkPolicy,
+    BackendPort, BackendProfile, CapabilitySet, ControlPlanePort, DataPlanePushSink, DataPlaneRoom,
+    DataPlaneSyncPort, LocalMachineRegistration, LocalProjectId, LocalProjectRecord,
+    MachineAccessCheck, MachineAccessDecision, MachineId, OperationItemError, OperationItemRecord,
+    OperationItemStatus, OperationState, PortError, PortErrorKind, PortResult, ProfileId,
+    ProjectStorePort, RemoteMachinePresence, RemoteSyncHandle, SequentialIdGenerator,
+    StorageLeaseMode, StoredOperationRecord, StreamsSyncToken, UserId, VirtualClock,
+    WellKnownDiscoveryDocument, WorkspaceId, WorkspaceSecurityMode,
+    build_operation_completion_value, format_iso_millis,
+};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+struct StubRemoteArtifacts(ManagedArtifactSource);
+
+impl ArtifactRegistryPort for StubRemoteArtifacts {
+    fn source(&self) -> &ManagedArtifactSource {
+        &self.0
+    }
+
+    fn ensure_installed(&self, _: &str, _: &str) -> PortResult<InstalledArtifact> {
+        Err(PortError::new(PortErrorKind::Unavailable, "noop"))
+    }
+}
+
+struct CountingRemoteAcpLauncher {
+    launches: Arc<AtomicUsize>,
+}
+
+impl AcpLauncherPort for CountingRemoteAcpLauncher {
+    fn launch_session(
+        &self,
+        _spec: AcpSpawnSpec,
+        _sink: Arc<dyn AcpEventSink>,
+    ) -> PortResult<Arc<dyn AcpSessionPort>> {
+        self.launches.fetch_add(1, Ordering::SeqCst);
+        Err(PortError::new(
+            PortErrorKind::Unavailable,
+            "local ACP must not launch for remote session",
+        ))
+    }
+}
+
+struct CallerLocalProjects(Vec<LocalProjectRecord>);
+
+impl ProjectStorePort for CallerLocalProjects {
+    fn for_workspace(&self, _: &WorkspaceId) -> Option<Box<dyn ProjectStorePort + '_>> {
+        Some(Box::new(CallerLocalProjects(self.0.clone())))
+    }
+
+    fn register_project(&self, name: &str, root: &Path) -> PortResult<LocalProjectRecord> {
+        Ok(LocalProjectRecord {
+            project_id: LocalProjectId("p_unused".to_string()),
+            name: name.to_string(),
+            root_path: root.to_path_buf(),
+            git_summary: None,
+        })
+    }
+
+    fn get_project(&self, id: &LocalProjectId) -> PortResult<Option<LocalProjectRecord>> {
+        Ok(self.0.iter().find(|p| &p.project_id == id).cloned())
+    }
+
+    fn list_projects(&self) -> PortResult<Vec<LocalProjectRecord>> {
+        Ok(self.0.clone())
+    }
+}
+
+struct RemoteTestControlPlane {
+    auth_user: Option<String>,
+    denied_machines: BTreeSet<String>,
+    denied_projects: BTreeSet<(String, String)>,
+    fail_kind: Option<PortErrorKind>,
+}
+
+impl ControlPlanePort for RemoteTestControlPlane {
+    fn verify_machine_access(
+        &self,
+        check: &MachineAccessCheck,
+    ) -> PortResult<MachineAccessDecision> {
+        self.verify_delegated_machine_access(check)
+    }
+
+    fn verify_delegated_machine_access(
+        &self,
+        check: &MachineAccessCheck,
+    ) -> PortResult<MachineAccessDecision> {
+        if let Some(kind) = self.fail_kind {
+            return Err(PortError::new(kind, "delegated access check failed"));
+        }
+        let Some(mid) = check.machine_id.as_ref() else {
+            return Ok(MachineAccessDecision::Allowed);
+        };
+        if self.denied_machines.contains(&mid.0) {
+            return Ok(MachineAccessDecision::Denied {
+                reason: "not_visible".to_string(),
+            });
+        }
+        if let Some(pid) = check.local_project_id.as_ref()
+            && self
+                .denied_projects
+                .contains(&(mid.0.clone(), pid.0.clone()))
+        {
+            return Ok(MachineAccessDecision::Denied {
+                reason: "project_not_shared".to_string(),
+            });
+        }
+        Ok(MachineAccessDecision::Allowed)
+    }
+
+    fn register_machine(&self, _: &WorkspaceId, _: &MachineId) -> PortResult<()> {
+        Ok(())
+    }
+
+    fn mint_streams_sync_token(&self, _: &WorkspaceId) -> PortResult<StreamsSyncToken> {
+        Err(PortError::new(PortErrorKind::Unavailable, "unused"))
+    }
+
+    fn verify_session_history_read(
+        &self,
+        _: &WorkspaceId,
+        _: &MachineId,
+        _: &SessionId,
+        _: &str,
+    ) -> PortResult<bool> {
+        Ok(true)
+    }
+
+    fn has_authenticated_session(&self) -> Option<bool> {
+        Some(self.auth_user.is_some())
+    }
+
+    fn authenticated_user_id(&self) -> PortResult<Option<UserId>> {
+        Ok(self.auth_user.clone().map(UserId))
+    }
+}
+
+struct RemoteTestBackend {
+    profile: BackendProfile,
+    cp: RemoteTestControlPlane,
+}
+
+impl RemoteTestBackend {
+    fn new(cp: RemoteTestControlPlane) -> Self {
+        Self {
+            profile: BackendProfile {
+                profile_id: ProfileId("prof-remote-test".to_string()),
+                server_origin: "https://example.invalid".to_string(),
+                discovery: WellKnownDiscoveryDocument {
+                    schema_version: 1,
+                    instance_id: "inst-remote-test".to_string(),
+                    control_api_url: "https://example.invalid/api".to_string(),
+                    auth_issuer_url: "https://example.invalid/auth".to_string(),
+                    site_origin: None,
+                    auth_methods: vec![AuthMethodDescriptor::PersonalAccessToken],
+                    streams_sync_url: None,
+                    blob_service_url: None,
+                    artifact_mirror_url: None,
+                    preview_tunnel_url: None,
+                    iroh_relays: None,
+                    capabilities: CapabilitySet::default(),
+                },
+                network: BackendNetworkPolicy::default(),
+            },
+            cp,
+        }
+    }
+}
+
+impl BackendPort for RemoteTestBackend {
+    fn profile(&self) -> &BackendProfile {
+        &self.profile
+    }
+
+    fn control_plane(&self) -> &dyn ControlPlanePort {
+        &self.cp
+    }
+}
+
+#[derive(Default)]
+struct InMemoryOperationInbox {
+    inner: MemoryInbox,
+    ops: Mutex<BTreeMap<(String, String), StoredOperationRecord>>,
+    acked: Mutex<BTreeSet<(String, String)>>,
+}
+
+impl InMemoryOperationInbox {
+    fn is_acked(&self, requester_sid: &str, op_id: &str) -> bool {
+        self.acked
+            .lock()
+            .expect("acked")
+            .contains(&(requester_sid.to_string(), op_id.to_string()))
+    }
+}
+
+impl InboxStorePort for InMemoryOperationInbox {
+    fn store_name(&self) -> &'static str {
+        self.inner.store_name()
+    }
+
+    fn admit_turn(&self, input: &AdmittedTurnInput) -> PortResult<AdmissionVerdict> {
+        self.inner.admit_turn(input)
+    }
+
+    fn claim_next_runnable(
+        &self,
+        ws: &WorkspaceId,
+        sid: &SessionId,
+    ) -> PortResult<Option<AdmittedTurnInput>> {
+        self.inner.claim_next_runnable(ws, sid)
+    }
+
+    fn update_submission_stage(
+        &self,
+        ws: &WorkspaceId,
+        sid: &SessionId,
+        tid: &TurnId,
+        stage: SubmissionStage,
+    ) -> PortResult<()> {
+        self.inner.update_submission_stage(ws, sid, tid, stage)
+    }
+
+    fn is_input_ended(&self, ws: &WorkspaceId, sid: &SessionId, tid: &TurnId) -> PortResult<bool> {
+        self.inner.is_input_ended(ws, sid, tid)
+    }
+
+    fn input_presence(
+        &self,
+        ws: &WorkspaceId,
+        sid: &SessionId,
+        tid: &TurnId,
+    ) -> PortResult<Option<lody_ports::InboxInputPresence>> {
+        self.inner.input_presence(ws, sid, tid)
+    }
+
+    fn set_inbox_paused(&self, ws: &WorkspaceId, sid: &SessionId, paused: bool) -> PortResult<()> {
+        self.inner.set_inbox_paused(ws, sid, paused)
+    }
+
+    fn erase_workspace_inbox(&self, ws: &WorkspaceId) -> PortResult<()> {
+        self.inner.erase_workspace_inbox(ws)
+    }
+
+    fn accept_or_match_operation(
+        &self,
+        req: &AcceptOperationRequest,
+    ) -> PortResult<AcceptOperationOutcome> {
+        let mut ops = self.ops.lock().expect("ops");
+        let key = (req.requester_session_id.0.clone(), req.operation_id.clone());
+        if let Some(existing) = ops.get(&key) {
+            if existing.fingerprint == req.fingerprint && existing.kind == req.kind {
+                return Ok(AcceptOperationOutcome::MatchedExisting(existing.clone()));
+            }
+            return Ok(AcceptOperationOutcome::ReusedConflict);
+        }
+        let rec = StoredOperationRecord {
+            workspace_id: req.workspace_id.0.clone(),
+            owner_machine_id: req.owner_machine_id.clone(),
+            requester_session_id: req.requester_session_id.0.clone(),
+            requester_user_id: req.requester_user_id.0.clone(),
+            operation_id: req.operation_id.clone(),
+            kind: req.kind,
+            fingerprint: req.fingerprint.clone(),
+            canonical_command_json: req.canonical_command_json.clone(),
+            frozen_config_json: req.frozen_config_json.clone(),
+            initiator_chain_depth: req.initiator_chain_depth,
+            created_at: format_iso_millis(req.created_at_ms),
+            deadline_at: format_iso_millis(req.deadline_at_ms),
+            state: OperationState::Active,
+            items: req.initial_items.clone(),
+            completion_json: None,
+            finished_at: None,
+        };
+        ops.insert(key, rec.clone());
+        Ok(AcceptOperationOutcome::Created(rec))
+    }
+
+    fn get_operation_for_requester(
+        &self,
+        requester_session_id: &str,
+        operation_id: &str,
+    ) -> PortResult<Option<StoredOperationRecord>> {
+        Ok(self
+            .ops
+            .lock()
+            .expect("ops")
+            .get(&(requester_session_id.to_string(), operation_id.to_string()))
+            .cloned())
+    }
+
+    fn update_operation_item_target(
+        &self,
+        requester_session_id: &str,
+        operation_id: &str,
+        item_index: u32,
+        target_session_id: Option<&str>,
+        user_turn_id: Option<&str>,
+        input_durable: bool,
+        _now_ms: i64,
+    ) -> PortResult<Option<StoredOperationRecord>> {
+        let mut ops = self.ops.lock().expect("ops");
+        let Some(op) = ops.get_mut(&(requester_session_id.to_string(), operation_id.to_string()))
+        else {
+            return Ok(None);
+        };
+        if let Some(item) = op.items.iter_mut().find(|it| it.index == item_index) {
+            if let Some(sid) = target_session_id {
+                item.target_session_id = Some(sid.to_string());
+            }
+            if let Some(tid) = user_turn_id {
+                item.user_turn_id = Some(tid.to_string());
+            }
+            item.input_durable = input_durable;
+        }
+        Ok(Some(op.clone()))
+    }
+
+    fn settle_operation_direct(
+        &self,
+        requester_session_id: &str,
+        operation_id: &str,
+        status: OperationItemStatus,
+        target_session_id: Option<&str>,
+        user_turn_id: Option<&str>,
+        assistant_turn_id: Option<&str>,
+        output_text: Option<&str>,
+        error: Option<&OperationItemError>,
+        standalone: bool,
+        _skip_receipt: bool,
+        now_ms: i64,
+    ) -> PortResult<Option<StoredOperationRecord>> {
+        let mut ops = self.ops.lock().expect("ops");
+        let Some(op) = ops.get_mut(&(requester_session_id.to_string(), operation_id.to_string()))
+        else {
+            return Ok(None);
+        };
+        if op.state == OperationState::Finished {
+            return Ok(Some(op.clone()));
+        }
+        if let Some(item) = op.items.first_mut() {
+            item.status = status;
+            item.standalone = standalone;
+            if let Some(sid) = target_session_id {
+                item.target_session_id = Some(sid.to_string());
+            }
+            if let Some(tid) = user_turn_id {
+                item.user_turn_id = Some(tid.to_string());
+            }
+            if let Some(aid) = assistant_turn_id {
+                item.assistant_turn_id = Some(aid.to_string());
+            }
+            if let Some(text) = output_text {
+                item.output_text = Some(text.to_string());
+            }
+            if let Some(err) = error {
+                item.error = Some(err.clone());
+            }
+            item.input_durable = true;
+        }
+        let completion_json =
+            serde_json::to_string(&build_operation_completion_value(&op.items))
+                .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+        op.state = OperationState::Finished;
+        op.completion_json = Some(completion_json);
+        op.finished_at = Some(format_iso_millis(now_ms));
+        Ok(Some(op.clone()))
+    }
+
+    fn acknowledge_operation_receipt(
+        &self,
+        requester_session_id: &str,
+        operation_id: &str,
+        _now_ms: i64,
+    ) -> PortResult<()> {
+        self.acked
+            .lock()
+            .expect("acked")
+            .insert((requester_session_id.to_string(), operation_id.to_string()));
+        Ok(())
+    }
+
+    fn list_active_operations(&self) -> PortResult<Vec<StoredOperationRecord>> {
+        Ok(self
+            .ops
+            .lock()
+            .expect("ops")
+            .values()
+            .filter(|op| op.state == OperationState::Active)
+            .cloned()
+            .collect())
+    }
+}
+
+struct BridgedRemoteSyncHandle {
+    caller_hub: Arc<LoroEngineHub>,
+    remote_hub: Arc<LoroEngineHub>,
+    presence: Mutex<BTreeMap<String, RemoteMachinePresence>>,
+    dispatched_sessions: Mutex<Vec<(String, String)>>,
+    flock_sync_calls: Mutex<Vec<(String, String)>>,
+    session_sync_calls: Mutex<Vec<(String, String)>>,
+    fail_flock_sync: Mutex<bool>,
+}
+
+impl BridgedRemoteSyncHandle {
+    fn new(caller_hub: Arc<LoroEngineHub>, remote_hub: Arc<LoroEngineHub>) -> Self {
+        Self {
+            caller_hub,
+            remote_hub,
+            presence: Mutex::new(BTreeMap::new()),
+            dispatched_sessions: Mutex::new(Vec::new()),
+            flock_sync_calls: Mutex::new(Vec::new()),
+            session_sync_calls: Mutex::new(Vec::new()),
+            fail_flock_sync: Mutex::new(false),
+        }
+    }
+
+    fn set_presence(&self, machine_id: &str, status: RemoteMachinePresence) {
+        self.presence
+            .lock()
+            .expect("presence")
+            .insert(machine_id.to_string(), status);
+    }
+
+    fn sync_room_from_remote(&self, ws: &WorkspaceId, room: &DataPlaneRoom) -> PortResult<()> {
+        let exported = self.remote_hub.export_room_delta(ws, room, None)?;
+        if let Some(payload) = exported.payload {
+            drop(self.caller_hub.import_room_delta(ws, room, payload)?);
+        }
+        Ok(())
+    }
+
+    fn sync_room_to_remote(&self, ws: &WorkspaceId, room: &DataPlaneRoom) -> PortResult<()> {
+        let exported = self.caller_hub.export_room_delta(ws, room, None)?;
+        if let Some(payload) = exported.payload {
+            drop(self.remote_hub.import_room_delta(ws, room, payload)?);
+        }
+        Ok(())
+    }
+}
+
+impl DataPlanePushSink for BridgedRemoteSyncHandle {
+    fn notify_room_updated(&self, _workspace_id: &str, _room: DataPlaneRoom) {}
+    fn push_session_presence(
+        &self,
+        _workspace_id: &str,
+        _session_id: &str,
+        _status: Option<Value>,
+    ) {
+    }
+}
+
+impl RemoteSyncHandle for BridgedRemoteSyncHandle {
+    fn shutdown(&self) {}
+
+    fn machine_presence(&self, _workspace_id: &str, machine_id: &str) -> RemoteMachinePresence {
+        self.presence
+            .lock()
+            .expect("presence")
+            .get(machine_id)
+            .copied()
+            .unwrap_or(RemoteMachinePresence::Unknown)
+    }
+
+    fn refresh_workspace_meta(&self, workspace_id: &str) -> PortResult<()> {
+        self.sync_room_from_remote(&WorkspaceId(workspace_id.to_string()), &DataPlaneRoom::Meta)
+    }
+
+    fn ensure_remote_machine_flock_synced(
+        &self,
+        workspace_id: &str,
+        machine_id: &str,
+    ) -> PortResult<()> {
+        if *self.fail_flock_sync.lock().expect("fail_flock_sync") {
+            return Err(PortError::retryable("flock sync unavailable", None));
+        }
+        self.flock_sync_calls
+            .lock()
+            .expect("flock_sync_calls")
+            .push((workspace_id.to_string(), machine_id.to_string()));
+        let room = DataPlaneRoom::FlockDoc {
+            flock_doc_id: format!("{workspace_id}:mf:{machine_id}"),
+        };
+        self.sync_room_from_remote(&WorkspaceId(workspace_id.to_string()), &room)
+    }
+
+    fn ensure_remote_session_synced(&self, workspace_id: &str, session_id: &str) -> PortResult<()> {
+        self.session_sync_calls
+            .lock()
+            .expect("session_sync_calls")
+            .push((workspace_id.to_string(), session_id.to_string()));
+        let room = DataPlaneRoom::Doc {
+            doc_id: format!("session-{session_id}"),
+        };
+        self.sync_room_from_remote(&WorkspaceId(workspace_id.to_string()), &room)
+    }
+
+    fn dispatch_remote_session_rooms(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+    ) -> PortResult<()> {
+        self.dispatched_sessions
+            .lock()
+            .expect("dispatched")
+            .push((workspace_id.to_string(), session_id.to_string()));
+        let ws = WorkspaceId(workspace_id.to_string());
+        let doc_room = DataPlaneRoom::Doc {
+            doc_id: format!("session-{session_id}"),
+        };
+        self.sync_room_to_remote(&ws, &doc_room)?;
+        self.sync_room_to_remote(&ws, &DataPlaneRoom::Meta)
+    }
+}
+
+fn setup_remote_env(
+    cp: RemoteTestControlPlane,
+    with_backend: bool,
+    encrypted: bool,
+) -> (
+    DaemonRuntime,
+    Arc<LoroEngineHub>,
+    Arc<LoroEngineHub>,
+    Arc<BridgedRemoteSyncHandle>,
+    Arc<InMemoryOperationInbox>,
+    Arc<AtomicUsize>,
+) {
+    let caller_mid = MachineId("machine-caller".to_string());
+    let remote_mid = MachineId("machine-remote".to_string());
+    let ws = WorkspaceId("ws-remote-1".to_string());
+
+    let caller_hub = LoroEngineHub::in_memory(caller_mid.clone());
+    let remote_hub = LoroEngineHub::in_memory(remote_mid.clone());
+    if encrypted {
+        caller_hub
+            .configure_workspace_e2ee(&ws, [7u8; 32], [9u8; 32], &[])
+            .expect("configure caller e2ee");
+    }
+
+    let engine = Arc::new(RepoEngineClient::new(Arc::clone(&caller_hub)));
+    let inbox = Arc::new(InMemoryOperationInbox::default());
+    let launches = Arc::new(AtomicUsize::new(0));
+    let caller_projects = Arc::new(CallerLocalProjects(vec![LocalProjectRecord {
+        project_id: LocalProjectId("caller-only-proj".to_string()),
+        name: "Caller Only Project".to_string(),
+        root_path: PathBuf::from("/tmp/caller-only"),
+        git_summary: None,
+    }]));
+
+    let backend: Option<Arc<dyn BackendPort>> =
+        with_backend.then(|| Arc::new(RemoteTestBackend::new(cp)) as Arc<dyn BackendPort>);
+
+    let runtime = DaemonRuntime::with_settling_timeout(
+        DaemonDependencies {
+            machine_id: caller_mid.clone(),
+            identity: Arc::new(StaticMachineIdentity(caller_mid.clone())),
+            default_cwd: PathBuf::from("/tmp/lody-remote-test"),
+            shell_command: ("/bin/sh".to_string(), vec!["-c".to_string()]),
+            agent_env_builder: Arc::new(|_| BTreeMap::new()),
+            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
+            storage_lease_mode: StorageLeaseMode::OnlineHost,
+            storage_lease: None,
+            engine,
+            history: Arc::new(MemoryHistory::default()),
+            inbox: Arc::clone(&inbox) as Arc<dyn InboxStorePort>,
+            projects: caller_projects,
+            schedule_repo: Arc::new(UnavailableScheduleRepo),
+            schedule_ledger: Arc::new(UnavailableScheduleLedger),
+            automation_store: Arc::new(UnavailableAutomationStore),
+            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
+            pr_poller_store: Arc::new(UnavailablePrPollerStore),
+            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
+            diff_store: Arc::new(RecordingDiff::default()),
+            artifacts: Arc::new(StubRemoteArtifacts(ManagedArtifactSource::Disabled)),
+            acp: Arc::new(CountingRemoteAcpLauncher {
+                launches: Arc::clone(&launches),
+            }),
+            pty: Arc::new(lody_ports::UnavailablePtyPort),
+            worktree: Arc::new(RecordingWorktree::default()),
+            backend,
+            clock: Arc::new(VirtualClock::new(1_770_000_000_000)),
+            ids: Arc::new(SequentialIdGenerator::default()),
+        },
+        Duration::from_millis(80),
+    )
+    .with_data_plane(Arc::clone(&caller_hub) as Arc<dyn DataPlaneSyncPort>);
+
+    let remote_handle = Arc::new(BridgedRemoteSyncHandle::new(
+        Arc::clone(&caller_hub),
+        Arc::clone(&remote_hub),
+    ));
+    runtime.set_remote_sync_handle(Arc::clone(&remote_handle) as Arc<dyn RemoteSyncHandle>);
+    runtime.set_data_plane_push_sink(Arc::clone(&remote_handle) as Arc<dyn DataPlanePushSink>);
+
+    // Register caller machine + seed active invoking session on caller.
+    caller_hub
+        .register_local_machine(
+            &ws,
+            &LocalMachineRegistration {
+                machine_id: caller_mid.0.clone(),
+                machine_name: "Caller Machine".to_string(),
+                owner_user_id: "user-1".to_string(),
+                cli_version: "0.0.0-test".to_string(),
+                os: "macos".to_string(),
+            },
+        )
+        .expect("register caller");
+
+    let mut seed_meta = BTreeMap::new();
+    seed_meta.insert("id".to_string(), json!("seed-sess-1"));
+    seed_meta.insert("machineId".to_string(), json!(caller_mid.0));
+    seed_meta.insert("userId".to_string(), json!("user-1"));
+    seed_meta.insert("cliType".to_string(), json!("custom"));
+    seed_meta.insert("agentType".to_string(), json!("custom"));
+    seed_meta.insert("agentConfigId".to_string(), json!("cfg-seed"));
+    seed_meta.insert("title".to_string(), json!("Seed Session"));
+    seed_meta.insert("historyBackend".to_string(), json!("loro"));
+    seed_meta.insert("status".to_string(), json!({ "type": "running" }));
+    seed_meta.insert("processingUserMsgId".to_string(), json!("seed-turn-1"));
+    caller_hub
+        .create_loro_session_meta(&ws, "seed-sess-1", &seed_meta)
+        .expect("create seed meta");
+
+    // Register remote machine + real remote project + agent config in remote hub only.
+    remote_hub
+        .register_local_machine(
+            &ws,
+            &LocalMachineRegistration {
+                machine_id: remote_mid.0.clone(),
+                machine_name: "Remote Executor".to_string(),
+                owner_user_id: "user-1".to_string(),
+                cli_version: "0.0.0-test".to_string(),
+                os: "linux".to_string(),
+            },
+        )
+        .expect("register remote");
+    let remote_mf = DataPlaneRoom::FlockDoc {
+        flock_doc_id: format!("{}:mf:{}", ws.0, remote_mid.0),
+    };
+    remote_hub
+        .flock_put_batch(
+            &ws,
+            &remote_mf,
+            &[
+                (
+                    vec!["localProject", "remote-proj-1"],
+                    json!({
+                        "id": "remote-proj-1",
+                        "name": "Remote Repo",
+                        "rootPath": "/srv/remote/repo",
+                        "machineId": remote_mid.0,
+                    }),
+                ),
+                (
+                    vec!["agentConfig", "cfg-remote-1"],
+                    json!({
+                        "id": "cfg-remote-1",
+                        "name": "Remote Mock Agent",
+                        "machineId": remote_mid.0,
+                        "cliType": "custom",
+                        "agentType": "custom",
+                        "enabled": true,
+                    }),
+                ),
+            ],
+        )
+        .expect("populate remote flock");
+
+    // Propagate remote machine registration in Meta to caller hub (as Meta SSE would).
+    remote_handle
+        .refresh_workspace_meta(&ws.0)
+        .expect("sync meta");
+    remote_handle.set_presence(&remote_mid.0, RemoteMachinePresence::Online);
+
+    (
+        runtime,
+        caller_hub,
+        remote_hub,
+        remote_handle,
+        inbox,
+        launches,
+    )
+}
+
+fn caller_principal(account: &str) -> VerifiedPrincipal {
+    VerifiedPrincipal::AgentSession {
+        workspace_id: WorkspaceId("ws-remote-1".to_string()),
+        session_id: SessionId("seed-sess-1".to_string()),
+        machine_id: MachineId("machine-caller".to_string()),
+        account_id: Some(UserId(account.to_string())),
+    }
+}
+
+fn make_create_req(
+    op_id: &str,
+    machine_id: Option<&str>,
+    project_id: Option<&str>,
+) -> McpCreateRequest {
+    let work_context = match project_id {
+        Some(pid) => json!({ "kind": "local", "projectId": pid }),
+        None => json!({ "kind": "chat" }),
+    };
+    McpCreateRequest {
+        workspace_id: WorkspaceId("ws-remote-1".to_string()),
+        invoking_session_id: SessionId("seed-sess-1".to_string()),
+        operation_id: Some(op_id.to_string()),
+        prompt: Some("Execute remote task".to_string()),
+        resume: None,
+        standalone: None,
+        parent_conversation_id: None,
+        use_current_session_as_parent: Some(false),
+        work_context: Some(work_context),
+        agent_config_id: Some("cfg-remote-1".to_string()),
+        agent_role_id: None,
+        agent_role_machine_id: None,
+        title: None,
+        machine_id: machine_id.map(ToOwned::to_owned),
+        delivery_mode: None,
+        mode_id: None,
+        model_id: None,
+        config_option_values: None,
+        mcp_server_ids: None,
+        deadline_seconds: None,
+        attachments: None,
+        items: None,
+        defaults: None,
+        wait: None,
+        session_id: None,
+        adapter_id: None,
+    }
+}
+
+fn make_chat_req(op_id: &str, session_id: &str, prompt: &str) -> McpChatRequest {
+    McpChatRequest {
+        workspace_id: WorkspaceId("ws-remote-1".to_string()),
+        invoking_session_id: SessionId("seed-sess-1".to_string()),
+        session_id: session_id.to_string(),
+        operation_id: Some(op_id.to_string()),
+        prompt: prompt.to_string(),
+        delivery_mode: None,
+        steer_active_turn: None,
+        quotes: None,
+        mode_id: None,
+        model_id: None,
+        config_option_values: None,
+        mcp_server_ids: None,
+        deadline_seconds: None,
+        attachments: None,
+        items: None,
+        defaults: None,
+        wait: None,
+    }
+}
+
+fn extract_json_payload(resp: AppResponse) -> Value {
+    match resp {
+        AppResponse::McpOrchestration(McpOrchestrationOutcome::Json { payload }) => payload,
+        other => panic!("expected Json payload, got {other:?}"),
+    }
+}
+
+fn extract_err_code(resp: AppResponse) -> (String, bool) {
+    match resp {
+        AppResponse::McpOrchestration(McpOrchestrationOutcome::Error { error }) => {
+            (error.code, error.retryable)
+        }
+        other => panic!("expected Error payload, got {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_create_chat_settle_idempotency_and_single_executor() {
+    let cp = RemoteTestControlPlane {
+        auth_user: Some("user-1".to_string()),
+        denied_machines: BTreeSet::new(),
+        denied_projects: BTreeSet::new(),
+        fail_kind: None,
+    };
+    let (runtime, caller_hub, remote_hub, remote_handle, inbox, launches) =
+        setup_remote_env(cp, true, false);
+    let ws = WorkspaceId("ws-remote-1".to_string());
+    let principal = caller_principal("user-1");
+
+    // 1. Remote create with target machine's local project.
+    let create_payload = extract_json_payload(
+        runtime
+            .execute(
+                &principal,
+                AppCommand::McpSessionCreate {
+                    req: make_create_req(
+                        "op-create-1",
+                        Some("machine-remote"),
+                        Some("remote-proj-1"),
+                    ),
+                },
+            )
+            .expect("execute remote create"),
+    );
+    let target_sid = create_payload["items"][0]["target"]["sessionId"]
+        .as_str()
+        .expect("target sessionId")
+        .to_string();
+    let turn1_id = create_payload["items"][0]["target"]["userTurnId"]
+        .as_str()
+        .expect("turn 1 id")
+        .to_string();
+    assert_eq!(create_payload["items"][0]["inputDurable"], json!(true));
+    assert_eq!(
+        launches.load(Ordering::SeqCst),
+        0,
+        "caller must not execute remote turn"
+    );
+
+    // Verify synced session metadata and doc on remote hub.
+    let remote_meta = remote_hub
+        .read_session_meta_fields_map(&ws, &target_sid)
+        .expect("read remote meta")
+        .expect("remote meta exists");
+    assert_eq!(remote_meta.get("machineId"), Some(&json!("machine-remote")));
+    assert_eq!(remote_meta.get("historyBackend"), Some(&json!("loro")));
+    assert_eq!(remote_meta.get("latestUserMsgId"), Some(&json!(turn1_id)));
+    assert_eq!(
+        remote_meta.get("project"),
+        Some(&json!({ "kind": "local", "localProjectId": "remote-proj-1" }))
+    );
+    assert!(
+        remote_meta
+            .get("createdAt")
+            .and_then(Value::as_str)
+            .is_some()
+    );
+
+    let remote_entries = remote_hub
+        .read_loro_session_history_entries(&ws, &target_sid)
+        .expect("read remote entries");
+    assert_eq!(remote_entries.len(), 1);
+    assert_eq!(remote_entries[0]["id"], json!(turn1_id));
+    assert_eq!(remote_entries[0]["status"], json!("pending"));
+    assert_eq!(remote_entries[0]["author"]["kind"], json!("agent"));
+
+    // 2. Retry create with same operationId is idempotent; different machineId is OPERATION_ID_REUSED.
+    let retry_payload = extract_json_payload(
+        runtime
+            .execute(
+                &principal,
+                AppCommand::McpSessionCreate {
+                    req: make_create_req(
+                        "op-create-1",
+                        Some("machine-remote"),
+                        Some("remote-proj-1"),
+                    ),
+                },
+            )
+            .expect("retry remote create"),
+    );
+    assert_eq!(
+        retry_payload["items"][0]["target"]["sessionId"],
+        json!(target_sid)
+    );
+    assert_eq!(
+        remote_hub
+            .read_loro_session_history_entries(&ws, &target_sid)
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let (reused_code, _) = extract_err_code(
+        runtime
+            .execute(
+                &principal,
+                AppCommand::McpSessionCreate {
+                    req: make_create_req(
+                        "op-create-1",
+                        Some("machine-caller"),
+                        Some("caller-only-proj"),
+                    ),
+                },
+            )
+            .expect("reused create"),
+    );
+    assert_eq!(reused_code, "OPERATION_ID_REUSED");
+
+    // 3. Simulate remote executor completing Turn 1 and caller receiving Doc room update.
+    remote_hub
+        .mutate_loro_session_doc(
+            &ws,
+            &target_sid,
+            false,
+            &lody_ports::LoroSessionDocMutation::SetUserTurnStatus {
+                turn_id: turn1_id.clone(),
+                status: "handled".to_string(),
+                mark_read: true,
+            },
+        )
+        .expect("mark turn 1 handled");
+    remote_hub
+        .mutate_loro_session_doc(
+            &ws,
+            &target_sid,
+            false,
+            &lody_ports::LoroSessionDocMutation::UpsertAssistantTurn {
+                turn_id: "asst-turn-1".to_string(),
+                user_turn_id: turn1_id.clone(),
+                text: "Remote turn 1 done".to_string(),
+                finished: true,
+                status: Some("completed".to_string()),
+                timestamp: "2026-12-13T10:00:05.000Z".to_string(),
+                items: None,
+                model_id: None,
+                model_name: None,
+                agent_config_id: None,
+                completed_at: Some("2026-12-13T10:00:05.000Z".to_string()),
+            },
+        )
+        .expect("write assistant turn 1");
+    remote_handle
+        .ensure_remote_session_synced(&ws.0, &target_sid)
+        .expect("sync assistant turn back to caller");
+    runtime.notify_data_plane_room_changed(
+        &ws,
+        &DataPlaneRoom::Doc {
+            doc_id: format!("session-{target_sid}"),
+        },
+    );
+
+    let op_snap = extract_json_payload(
+        runtime
+            .query(
+                &principal,
+                AppQuery::McpOperationGet {
+                    req: McpOperationGetRequest {
+                        workspace_id: ws.clone(),
+                        invoking_session_id: SessionId("seed-sess-1".to_string()),
+                        operation_id: "op-create-1".to_string(),
+                    },
+                },
+            )
+            .expect("operation get"),
+    );
+    assert_eq!(op_snap["state"], json!("finished"));
+    assert_eq!(
+        op_snap["completion"]["value"]["items"][0]["status"],
+        json!("succeeded")
+    );
+    assert_eq!(
+        op_snap["completion"]["value"]["items"][0]["output"],
+        json!("Remote turn 1 done")
+    );
+    assert!(inbox.is_acked("seed-sess-1", "op-create-1"));
+
+    // 4. Remote lody_session_chat sends Turn 2 while idle -> delivery="dispatched".
+    let chat_payload = extract_json_payload(
+        runtime
+            .execute(
+                &principal,
+                AppCommand::McpSessionChat {
+                    req: make_chat_req("op-chat-1", &target_sid, "Follow up on remote"),
+                },
+            )
+            .expect("execute remote chat"),
+    );
+    assert_eq!(chat_payload["delivery"], json!("dispatched"));
+    let turn2_id = chat_payload["items"][0]["target"]["userTurnId"]
+        .as_str()
+        .expect("turn 2 id")
+        .to_string();
+    assert_eq!(launches.load(Ordering::SeqCst), 0);
+
+    let remote_entries_after_chat = remote_hub
+        .read_loro_session_history_entries(&ws, &target_sid)
+        .expect("entries after chat");
+    assert_eq!(remote_entries_after_chat.len(), 3);
+    assert_eq!(remote_entries_after_chat[2]["id"], json!(turn2_id));
+    let remote_meta_after_chat = remote_hub
+        .read_session_meta_fields_map(&ws, &target_sid)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        remote_meta_after_chat.get("latestUserMsgId"),
+        Some(&json!(turn2_id))
+    );
+
+    // 5. While remote turn 2 is active ("processing"), another remote chat reports delivery="queued".
+    caller_hub
+        .mutate_loro_session_doc(
+            &ws,
+            &target_sid,
+            false,
+            &lody_ports::LoroSessionDocMutation::SetUserTurnStatus {
+                turn_id: turn2_id,
+                status: "processing".to_string(),
+                mark_read: true,
+            },
+        )
+        .expect("mark turn 2 processing");
+    let chat_busy = extract_json_payload(
+        runtime
+            .execute(
+                &principal,
+                AppCommand::McpSessionChat {
+                    req: make_chat_req("op-chat-2", &target_sid, "Queued remote follow up"),
+                },
+            )
+            .expect("queued remote chat"),
+    );
+    assert_eq!(chat_busy["delivery"], json!("queued"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_dispatch_enforces_official_permissions_presence_ownership_and_rejections() {
+    let principal = caller_principal("user-1");
+
+    // Offline machine -> MACHINE_OFFLINE (retryable=true) before acceptance.
+    {
+        let cp = RemoteTestControlPlane {
+            auth_user: Some("user-1".to_string()),
+            denied_machines: BTreeSet::new(),
+            denied_projects: BTreeSet::new(),
+            fail_kind: None,
+        };
+        let (runtime, _, _, remote_handle, inbox, _) = setup_remote_env(cp, true, false);
+        remote_handle.set_presence("machine-remote", RemoteMachinePresence::Offline);
+        let (code, retryable) = extract_err_code(
+            runtime
+                .execute(
+                    &principal,
+                    AppCommand::McpSessionCreate {
+                        req: make_create_req("op-offline", Some("machine-remote"), None),
+                    },
+                )
+                .unwrap(),
+        );
+        assert_eq!(code, "MACHINE_OFFLINE");
+        assert!(retryable);
+        assert!(inbox.list_active_operations().unwrap().is_empty());
+    }
+
+    // Unknown presence is NOT blocked as MACHINE_OFFLINE.
+    {
+        let cp = RemoteTestControlPlane {
+            auth_user: Some("user-1".to_string()),
+            denied_machines: BTreeSet::new(),
+            denied_projects: BTreeSet::new(),
+            fail_kind: None,
+        };
+        let (runtime, _, _, remote_handle, _, _) = setup_remote_env(cp, true, false);
+        remote_handle.set_presence("machine-remote", RemoteMachinePresence::Unknown);
+        let ok = extract_json_payload(
+            runtime
+                .execute(
+                    &principal,
+                    AppCommand::McpSessionCreate {
+                        req: make_create_req("op-unknown-pres", Some("machine-remote"), None),
+                    },
+                )
+                .unwrap(),
+        );
+        assert_eq!(ok["state"], json!("active"));
+    }
+
+    // Caller-only project must NEVER masquerade as remote project.
+    {
+        let cp = RemoteTestControlPlane {
+            auth_user: Some("user-1".to_string()),
+            denied_machines: BTreeSet::new(),
+            denied_projects: BTreeSet::new(),
+            fail_kind: None,
+        };
+        let (runtime, _, _, _, _, _) = setup_remote_env(cp, true, false);
+        let (code, _) = extract_err_code(
+            runtime
+                .execute(
+                    &principal,
+                    AppCommand::McpSessionCreate {
+                        req: make_create_req(
+                            "op-local-spoof",
+                            Some("machine-remote"),
+                            Some("caller-only-proj"),
+                        ),
+                    },
+                )
+                .unwrap(),
+        );
+        assert_eq!(code, "PROJECT_NOT_FOUND");
+    }
+
+    // Official backend denial and transient backend outage both fail closed.
+    {
+        let cp = RemoteTestControlPlane {
+            auth_user: Some("user-1".to_string()),
+            denied_machines: BTreeSet::new(),
+            denied_projects: BTreeSet::from([(
+                "machine-remote".to_string(),
+                "remote-proj-1".to_string(),
+            )]),
+            fail_kind: None,
+        };
+        let (runtime, _, _, _, _, _) = setup_remote_env(cp, true, false);
+        let (code, retryable) = extract_err_code(
+            runtime
+                .execute(
+                    &principal,
+                    AppCommand::McpSessionCreate {
+                        req: make_create_req(
+                            "op-denied",
+                            Some("machine-remote"),
+                            Some("remote-proj-1"),
+                        ),
+                    },
+                )
+                .unwrap(),
+        );
+        assert_eq!(code, "SESSION_PERMISSION_DENIED");
+        assert!(!retryable);
+    }
+    {
+        let cp = RemoteTestControlPlane {
+            auth_user: Some("user-1".to_string()),
+            denied_machines: BTreeSet::new(),
+            denied_projects: BTreeSet::new(),
+            fail_kind: Some(PortErrorKind::Unavailable),
+        };
+        let (runtime, _, _, _, _, _) = setup_remote_env(cp, true, false);
+        let (code, retryable) = extract_err_code(
+            runtime
+                .execute(
+                    &principal,
+                    AppCommand::McpSessionCreate {
+                        req: make_create_req(
+                            "op-outage",
+                            Some("machine-remote"),
+                            Some("remote-proj-1"),
+                        ),
+                    },
+                )
+                .unwrap(),
+        );
+        assert_eq!(code, "MACHINE_ACCESS_UNAVAILABLE");
+        assert!(retryable);
+    }
+
+    // Cross-account escalation is forbidden even if machine access check would return Allowed.
+    {
+        let cp = RemoteTestControlPlane {
+            auth_user: Some("different-account".to_string()),
+            denied_machines: BTreeSet::new(),
+            denied_projects: BTreeSet::new(),
+            fail_kind: None,
+        };
+        let (runtime, _, _, _, _, _) = setup_remote_env(cp, true, false);
+        let (code, _) = extract_err_code(
+            runtime
+                .execute(
+                    &principal,
+                    AppCommand::McpSessionCreate {
+                        req: make_create_req("op-cross-account", Some("machine-remote"), None),
+                    },
+                )
+                .unwrap(),
+        );
+        assert_eq!(code, "SESSION_PERMISSION_DENIED");
+    }
+
+    // Encrypted workspace and local-only (unconnected) composition stay UNSUPPORTED.
+    {
+        let cp = RemoteTestControlPlane {
+            auth_user: Some("user-1".to_string()),
+            denied_machines: BTreeSet::new(),
+            denied_projects: BTreeSet::new(),
+            fail_kind: None,
+        };
+        let (runtime, _, _, _, _, _) = setup_remote_env(cp, true, true);
+        let (code, _) = extract_err_code(
+            runtime
+                .execute(
+                    &principal,
+                    AppCommand::McpSessionCreate {
+                        req: make_create_req("op-e2ee", Some("machine-remote"), None),
+                    },
+                )
+                .unwrap(),
+        );
+        assert_eq!(code, "UNSUPPORTED");
+    }
+    {
+        let cp = RemoteTestControlPlane {
+            auth_user: Some("user-1".to_string()),
+            denied_machines: BTreeSet::new(),
+            denied_projects: BTreeSet::new(),
+            fail_kind: None,
+        };
+        let (runtime, _, _, _, _, _) = setup_remote_env(cp, false, false);
+        let (code, _) = extract_err_code(
+            runtime
+                .execute(
+                    &principal,
+                    AppCommand::McpSessionCreate {
+                        req: make_create_req("op-local-only", Some("machine-remote"), None),
+                    },
+                )
+                .unwrap(),
+        );
+        assert_eq!(code, "UNSUPPORTED");
+    }
+
+    // Unregistered machine -> MACHINE_NOT_FOUND; Roost/steer remote chat -> UNSUPPORTED.
+    {
+        let cp = RemoteTestControlPlane {
+            auth_user: Some("user-1".to_string()),
+            denied_machines: BTreeSet::new(),
+            denied_projects: BTreeSet::new(),
+            fail_kind: None,
+        };
+        let (runtime, caller_hub, _, _, _, _) = setup_remote_env(cp, true, false);
+        let (code, _) = extract_err_code(
+            runtime
+                .execute(
+                    &principal,
+                    AppCommand::McpSessionCreate {
+                        req: make_create_req("op-unreg", Some("machine-missing"), None),
+                    },
+                )
+                .unwrap(),
+        );
+        assert_eq!(code, "MACHINE_NOT_FOUND");
+
+        let ws = WorkspaceId("ws-remote-1".to_string());
+        let mut roost_meta = BTreeMap::new();
+        roost_meta.insert("id".to_string(), json!("remote-roost-1"));
+        roost_meta.insert("machineId".to_string(), json!("machine-remote"));
+        roost_meta.insert("userId".to_string(), json!("user-1"));
+        roost_meta.insert("agentConfigId".to_string(), json!("cfg-remote-1"));
+        roost_meta.insert("historyBackend".to_string(), json!("roost"));
+        caller_hub
+            .create_loro_session_meta(&ws, "remote-roost-1", &roost_meta)
+            .expect("seed roost meta");
+        let (roost_code, _) = extract_err_code(
+            runtime
+                .execute(
+                    &principal,
+                    AppCommand::McpSessionChat {
+                        req: make_chat_req("op-roost-chat", "remote-roost-1", "hi"),
+                    },
+                )
+                .unwrap(),
+        );
+        assert_eq!(roost_code, "UNSUPPORTED");
+
+        let mut loro_meta = BTreeMap::new();
+        loro_meta.insert("id".to_string(), json!("remote-loro-1"));
+        loro_meta.insert("machineId".to_string(), json!("machine-remote"));
+        loro_meta.insert("userId".to_string(), json!("user-1"));
+        loro_meta.insert("agentConfigId".to_string(), json!("cfg-remote-1"));
+        loro_meta.insert("historyBackend".to_string(), json!("loro"));
+        caller_hub
+            .create_loro_session_meta(&ws, "remote-loro-1", &loro_meta)
+            .expect("seed loro meta");
+        let mut steer_req = make_chat_req("op-steer-remote", "remote-loro-1", "hi");
+        steer_req.delivery_mode = Some("steer".to_string());
+        let (steer_code, _) = extract_err_code(
+            runtime
+                .execute(&principal, AppCommand::McpSessionChat { req: steer_req })
+                .unwrap(),
+        );
+        assert_eq!(steer_code, "UNSUPPORTED");
+    }
+}

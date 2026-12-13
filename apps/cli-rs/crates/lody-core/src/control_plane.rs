@@ -44,6 +44,14 @@ pub trait AuthAndAccessPort: Send + Sync {
         check: &MachineAccessCheck,
     ) -> PortResult<MachineAccessDecision>;
 
+    /// Verifies delegated machine access for both the CLI token user and `check.requester_user_id`.
+    async fn verify_delegated_machine_access(
+        &self,
+        _check: &MachineAccessCheck,
+    ) -> PortResult<MachineAccessDecision> {
+        Err(PortError::capability_unavailable("delegatedMachineAccess"))
+    }
+
     /// Registers a machine under `workspace_id`.
     async fn register_machine(
         &self,

@@ -2366,6 +2366,9 @@ async fn serve_local_daemon_inner(
             None => local_sink,
         };
         service.set_data_plane_push_sink(push_sink);
+        if let Some(ref rh) = started_remote {
+            service.set_remote_sync_handle(Arc::clone(rh));
+        }
         let svc_for_dp = Arc::clone(&service);
         let remote_for_dp = started_remote.clone();
         broadcaster.set_room_changed_callback(Arc::new(move |ws, room| {

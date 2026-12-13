@@ -1671,8 +1671,53 @@ pub struct RemoteSyncContext {
     pub ids: Arc<dyn IdGeneratorPort>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteMachinePresence {
+    Online,
+    Offline,
+    Unknown,
+}
+
 pub trait RemoteSyncHandle: DataPlanePushSink {
     fn shutdown(&self);
+
+    /// Three-state ephemeral presence status for `machine_id` within `workspace_id`.
+    fn machine_presence(&self, _workspace_id: &str, _machine_id: &str) -> RemoteMachinePresence {
+        RemoteMachinePresence::Unknown
+    }
+
+    /// Refreshes the workspace Meta stream from remote when possible.
+    fn refresh_workspace_meta(&self, _workspace_id: &str) -> PortResult<()> {
+        Ok(())
+    }
+
+    /// Bootstraps and subscribes to a remote machine's read-only `{ws}:mf:{machine_id}` flock.
+    fn ensure_remote_machine_flock_synced(
+        &self,
+        _workspace_id: &str,
+        _machine_id: &str,
+    ) -> PortResult<()> {
+        Err(PortError::capability_unavailable("remoteMachineFlockSync"))
+    }
+
+    /// Bootstraps and subscribes to a remote session's document stream `{ws}:s:{session_id}`.
+    fn ensure_remote_session_synced(
+        &self,
+        _workspace_id: &str,
+        _session_id: &str,
+    ) -> PortResult<()> {
+        Err(PortError::capability_unavailable("remoteSessionSync"))
+    }
+
+    /// Ensures SSE observation for `session_id` and flushes its session doc and workspace Meta
+    /// deltas to the cloud remote (best-effort bounded wait; transient errors retry in background).
+    fn dispatch_remote_session_rooms(
+        &self,
+        _workspace_id: &str,
+        _session_id: &str,
+    ) -> PortResult<()> {
+        Err(PortError::capability_unavailable("remoteSessionDispatch"))
+    }
 }
 
 pub trait RemoteSyncBridge: Send + Sync {

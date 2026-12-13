@@ -146,6 +146,14 @@ pub trait ControlPlanePort: Send + Sync {
         &self,
         check: &MachineAccessCheck,
     ) -> PortResult<MachineAccessDecision>;
+    /// Verifies delegated machine access for both the host's authenticated token user and
+    /// `check.requester_user_id` (fail-closed when unimplemented).
+    fn verify_delegated_machine_access(
+        &self,
+        _check: &MachineAccessCheck,
+    ) -> PortResult<MachineAccessDecision> {
+        Err(PortError::capability_unavailable("delegatedMachineAccess"))
+    }
     fn register_machine(
         &self,
         workspace_id: &WorkspaceId,

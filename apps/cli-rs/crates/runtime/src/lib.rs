@@ -31,6 +31,7 @@ mod mcp_catalog;
 mod mcp_catalog_helpers;
 mod mcp_catalog_official_mcp;
 mod mcp_mounts;
+mod mcp_remote_dispatch;
 mod mcp_session_orchestration;
 mod mcp_session_read;
 mod mcp_session_read_helpers;
@@ -178,6 +179,7 @@ pub struct DaemonRuntime {
     data_plane: Option<Arc<dyn DataPlaneSyncPort>>,
     data_plane_slot: Arc<RwLock<Option<Arc<dyn DataPlaneSyncPort>>>>,
     push_sink_slot: Arc<RwLock<Option<Arc<dyn lody_ports::DataPlanePushSink>>>>,
+    remote_sync_handle: Arc<RwLock<Option<Arc<dyn lody_ports::RemoteSyncHandle>>>>,
     store_mirror_sink: Arc<DaemonStoreMirrorSink>,
     store_mirror_sub: Arc<parking_lot::Mutex<Option<lody_agent::StoreMirrorSubscription>>>,
     e2ee_gateway: Arc<E2eeRemoteRpcGateway>,
@@ -269,6 +271,7 @@ impl DaemonRuntime {
             data_plane: None,
             data_plane_slot,
             push_sink_slot,
+            remote_sync_handle: Arc::new(RwLock::new(None)),
             store_mirror_sink,
             store_mirror_sub: Arc::new(parking_lot::Mutex::new(None)),
             e2ee_gateway,
@@ -2793,6 +2796,22 @@ impl ApplicationService for DaemonRuntime {
         }
     }
 
+    fn set_remote_sync_handle(&self, handle: Arc<dyn lody_ports::RemoteSyncHandle>) {
+        *self.remote_sync_handle.write() = Some(handle);
+        if let Ok(active) = self.deps.inbox.list_active_operations()
+            && !active.is_empty()
+            && let Ok(rt) = tokio::runtime::Handle::try_current()
+        {
+            let this = self.clone();
+            drop(rt.spawn(async move {
+                for op in &active {
+                    this.ensure_remote_operation_session_synced(op).await;
+                }
+                this.reconcile_active_operations_from_history();
+            }));
+        }
+    }
+
     fn notify_data_plane_room_changed(
         &self,
         workspace_id: &WorkspaceId,
@@ -2800,6 +2819,11 @@ impl ApplicationService for DaemonRuntime {
     ) {
         if let Some(runner) = &self.loro_runner {
             runner.notify_room_changed(workspace_id, room);
+        }
+        if let lody_ports::DataPlaneRoom::Doc { doc_id } = room
+            && let Some(session_id) = doc_id.strip_prefix("session-")
+        {
+            self.reconcile_active_operations_for_session(workspace_id, session_id);
         }
     }
 
