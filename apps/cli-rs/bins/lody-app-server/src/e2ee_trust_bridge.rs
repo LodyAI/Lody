@@ -586,8 +586,10 @@ mod tests {
     use serde_json::json;
     use std::sync::atomic::{AtomicU8, Ordering};
 
+    type TestStateV2Sink = Arc<dyn Fn(E2eeStateV2) + Send + Sync>;
+
     struct TestE2eeEngine {
-        sink_v2: RwLock<Option<Arc<dyn Fn(E2eeStateV2) + Send + Sync>>>,
+        sink_v2: RwLock<Option<TestStateV2Sink>>,
         states_v2: RwLock<BTreeMap<WorkspaceId, E2eeStateV2>>,
     }
 

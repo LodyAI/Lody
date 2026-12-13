@@ -2283,8 +2283,7 @@ mod tests {
             );
             cfg.clock = Arc::clone(&e2ee_clock) as Arc<dyn loro_e2ee::E2eeClock>;
             let rt = E2eeRuntime::new(cfg);
-            let gid = rt
-                .create_group(user_id, member_id)
+            let gid = Box::pin(rt.create_group(user_id, member_id))
                 .await
                 .expect("create peer group");
             peer_groups.push((ws.to_string(), rt, gid));
@@ -2507,7 +2506,7 @@ mod tests {
             },
         });
         let e2ee_store: Arc<dyn E2eeStore> =
-            Arc::new(SqliteE2eeStore::open(&dir.path().join("e2ee.sqlite3")).expect("sqlite"));
+            Arc::new(SqliteE2eeStore::open(dir.path().join("e2ee.sqlite3")).expect("sqlite"));
         let control_backend: Arc<dyn LodyControlBackend> = Arc::new(
             lody_backend::ConvexControlBackend::from_profile(
                 profile.clone(),
@@ -2565,8 +2564,7 @@ mod tests {
                 .approve_pairing(&pairing_code)
                 .await
                 .expect("peer approve");
-            let ep = peer_rt
-                .rotate_epoch(RotationKind::PublishEpoch)
+            let ep = Box::pin(peer_rt.rotate_epoch(RotationKind::PublishEpoch))
                 .await
                 .expect("peer rotate");
             assert_eq!(ep, 1);
