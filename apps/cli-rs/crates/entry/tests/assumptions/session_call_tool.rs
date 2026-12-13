@@ -273,6 +273,21 @@ fn live_daemon_machine_rpc_session_call_tool_parity_and_guards() {
             400,
         ),
         (
+            "lody_session_manage share excluded from session/call-tool",
+            json!({
+                "method": "session/call-tool",
+                "machineId": fixed_machine_id,
+                "workspaceId": "local",
+                "ownerSessionId": active_sid,
+                "params": {
+                    "sessionId": active_sid,
+                    "name": "lody_session_manage",
+                    "arguments": { "action": "share", "arguments": {} }
+                }
+            }),
+            400,
+        ),
+        (
             "non-object arguments",
             json!({
                 "method": "session/call-tool",
@@ -481,6 +496,31 @@ fn live_daemon_machine_rpc_session_call_tool_parity_and_guards() {
     assert_eq!(spoof_param_code, 400, "{spoof_param_body}");
     fs::write(other_barrier.join("release"), "done").unwrap();
 
+    // 7b. lody_session_manage (non-share action) succeeds over session/call-tool while active.
+    let (manage_code, manage_body) = send_unix_http(
+        control_sock,
+        "POST",
+        "/machine-rpc",
+        tok,
+        Some(&json!({
+            "method": "session/call-tool",
+            "machineId": fixed_machine_id,
+            "workspaceId": "local",
+            "ownerSessionId": active_sid,
+            "params": {
+                "sessionId": active_sid,
+                "name": "lody_session_manage",
+                "arguments": { "action": "pr_list", "arguments": {} }
+            }
+        })),
+    )
+    .unwrap();
+    assert_eq!(manage_code, 200, "{manage_body}");
+    let manage_json: Value = serde_json::from_str(&manage_body).unwrap();
+    assert_eq!(manage_json["ok"], true, "{manage_body}");
+    assert_eq!(manage_json["result"]["type"], "session/tool-result");
+    assert_eq!(manage_json["result"]["isError"], false);
+
     // 8. Release the active session's HOLD barrier; once idle, session/call-tool must reject.
     fs::write(barrier_dir.join("release"), "done").unwrap();
     let idle_deadline = Instant::now() + Duration::from_secs(10);
@@ -537,6 +577,9 @@ fn live_daemon_machine_rpc_session_call_tool_parity_and_guards() {
     )
     .unwrap();
     assert_eq!(idle_code, 403, "idle session must be rejected: {idle_body}");
+    let idle_json: Value = serde_json::from_str(&idle_body).unwrap();
+    assert_eq!(idle_json["ok"], false, "{idle_body}");
+    assert_eq!(idle_json["code"], "FORBIDDEN", "{idle_body}");
 }
 
 #[tokio::test]

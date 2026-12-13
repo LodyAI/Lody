@@ -17,22 +17,22 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 #[derive(Debug, Clone)]
-struct MachineEntry {
-    id: String,
-    name: String,
-    owner_user_id: Option<String>,
-    protocol_capabilities: Value,
+pub(super) struct MachineEntry {
+    pub(super) id: String,
+    pub(super) name: String,
+    pub(super) owner_user_id: Option<String>,
+    pub(super) protocol_capabilities: Value,
 }
 
 #[derive(Debug, Clone)]
-struct RawAgentConfig {
-    id: String,
-    name: String,
-    machine_id: String,
-    description: Option<String>,
-    cli_type: String,
-    agent_type: String,
-    runtime_overrides: Option<Value>,
+pub(super) struct RawAgentConfig {
+    pub(super) id: String,
+    pub(super) name: String,
+    pub(super) machine_id: String,
+    pub(super) description: Option<String>,
+    pub(super) cli_type: String,
+    pub(super) agent_type: String,
+    pub(super) runtime_overrides: Option<Value>,
 }
 
 #[derive(Debug, Clone)]
@@ -83,7 +83,7 @@ impl DaemonRuntime {
         }
     }
 
-    fn require_data_plane(&self) -> PortResult<&Arc<dyn DataPlaneSyncPort>> {
+    pub(super) fn require_data_plane(&self) -> PortResult<&Arc<dyn DataPlaneSyncPort>> {
         self.data_plane.as_ref().ok_or_else(|| {
             PortError::new(
                 PortErrorKind::Unavailable,
@@ -92,7 +92,7 @@ impl DaemonRuntime {
         })
     }
 
-    fn machine_presence_status(&self, machine_id: &str) -> &'static str {
+    pub(super) fn machine_presence_status(&self, machine_id: &str) -> &'static str {
         if machine_id == self.deps.machine_id.0 {
             "online"
         } else if !self.is_connected_composition() {
@@ -110,7 +110,7 @@ impl DaemonRuntime {
         }
     }
 
-    fn can_access_machine(
+    pub(super) fn can_access_machine(
         &self,
         workspace_id: &WorkspaceId,
         requester_user_id: &UserId,
@@ -148,7 +148,7 @@ impl DaemonRuntime {
         Ok(true)
     }
 
-    fn load_workspace_machines(
+    pub(super) fn load_workspace_machines(
         &self,
         dp: &dyn DataPlaneSyncPort,
         workspace_id: &WorkspaceId,
@@ -244,7 +244,7 @@ impl DaemonRuntime {
         Ok(machines)
     }
 
-    fn resolve_machine_filter(
+    pub(super) fn resolve_machine_filter(
         &self,
         selector: Option<&str>,
         authorized: &[MachineEntry],
@@ -269,7 +269,7 @@ impl DaemonRuntime {
         }
     }
 
-    fn load_machine_rate_limits(
+    pub(super) fn load_machine_rate_limits(
         &self,
         dp: &dyn DataPlaneSyncPort,
         workspace_id: &WorkspaceId,
@@ -296,7 +296,7 @@ impl DaemonRuntime {
         Ok(out)
     }
 
-    fn load_legacy_meta_agent_configs(
+    pub(super) fn load_legacy_meta_agent_configs(
         &self,
         dp: &dyn DataPlaneSyncPort,
         workspace_id: &WorkspaceId,
@@ -342,7 +342,7 @@ impl DaemonRuntime {
         Ok(out)
     }
 
-    fn load_machine_configs_and_caps(
+    pub(super) fn load_machine_configs_and_caps(
         &self,
         dp: &dyn DataPlaneSyncPort,
         workspace_id: &WorkspaceId,
@@ -1132,7 +1132,7 @@ impl DaemonRuntime {
         Ok((authorized, authorized_ids, rows))
     }
 
-    fn load_readable_agent_roles(
+    pub(super) fn load_readable_agent_roles(
         &self,
         dp: &dyn DataPlaneSyncPort,
         workspace_id: &WorkspaceId,

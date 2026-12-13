@@ -323,6 +323,14 @@ pub trait InboxStorePort: Send + Sync {
     ) -> PortResult<()> {
         Ok(())
     }
+    fn cancel_operation_for_requester(
+        &self,
+        _requester_session_id: &str,
+        _operation_id: &str,
+        _now_ms: i64,
+    ) -> PortResult<Option<(crate::operations::StoredOperationRecord, bool)>> {
+        Ok(None)
+    }
     fn expire_overdue_operations(&self, _now_ms: i64) -> PortResult<usize> {
         Ok(0)
     }

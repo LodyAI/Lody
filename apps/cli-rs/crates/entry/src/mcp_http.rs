@@ -598,6 +598,79 @@ fn builtin_mcp_tool_definitions() -> Value {
             }
         },
         {
+            "name": "lody_operation_cancel",
+            "description": "Cancel one owned asynchronous request; stopping its target turns is best-effort.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "operationId": { "type": "string", "minLength": 1 }
+                },
+                "required": ["operationId"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "lody_session_create_options",
+            "description": "Discover this Session/worktree mode and available machine, project and agent configuration choices.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "machineId": { "type": "string", "minLength": 1 },
+                    "repoQuery": { "type": "string", "minLength": 1 },
+                    "agentConfigQuery": { "type": "string", "minLength": 1 },
+                    "localProjectQuery": { "type": "string", "minLength": 1 }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "lody_session_manage",
+            "description": "Manage Sessions: rename, archive, settle, change logical parent, request a share link, and link, unlink or list pull requests (PR) of this Session.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["rename", "archive", "set_parent", "settle", "share", "pr_link", "pr_unlink", "pr_list"],
+                        "description": "archive{sessionId|sessionIds} | rename{sessionId?,title|items} | settle | set_parent | share | pr_link | pr_unlink | pr_list"
+                    },
+                    "arguments": {
+                        "type": "object",
+                        "description": "Fields of the chosen action."
+                    }
+                },
+                "required": ["action"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "lody_agent_role",
+            "description": "Propose a new agent Role or edits to a saved one; the user must press Save. Read Roles with lody_catalog.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["create", "update"] },
+                    "arguments": { "type": "object" }
+                },
+                "required": ["action"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "lody_mcp_configure",
+            "description": "Add an MCP server for later turns on explicit user request; user review and selection are required.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "minLength": 1, "maxLength": 128 },
+                    "description": { "type": "string", "minLength": 1, "maxLength": 1024 },
+                    "connection": { "type": "object" }
+                },
+                "required": ["name", "connection"],
+                "additionalProperties": false
+            }
+        },
+        {
             "name": "lody_session_queue",
             "description": "Inspect or withdraw pending queued inputs without cancelling an active turn.",
             "inputSchema": {
@@ -923,6 +996,25 @@ async fn execute_tool_call(
         "lody_operation" => {
             crate::mcp_session_orchestration::handle_lody_operation(service, ctx, caller, args)
                 .await
+        }
+        "lody_operation_cancel" => {
+            crate::mcp_session_orchestration::handle_lody_operation_cancel(
+                service, ctx, caller, args,
+            )
+            .await
+        }
+        "lody_session_create_options" => {
+            crate::mcp_extra_tools::handle_lody_session_create_options(service, ctx, caller, args)
+                .await
+        }
+        "lody_session_manage" => {
+            crate::mcp_extra_tools::handle_lody_session_manage(service, ctx, caller, args).await
+        }
+        "lody_agent_role" => {
+            crate::mcp_extra_tools::handle_lody_agent_role(service, ctx, caller, args).await
+        }
+        "lody_mcp_configure" => {
+            crate::mcp_extra_tools::handle_lody_mcp_configure(service, ctx, caller, args).await
         }
         "lody_session_queue" => {
             let Some(action) = args.get("action").and_then(Value::as_str) else {

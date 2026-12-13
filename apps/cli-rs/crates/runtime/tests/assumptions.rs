@@ -1932,6 +1932,8 @@ mod machine_agent_config;
 mod mcp_catalog;
 #[path = "assumptions/mcp_session_read.rs"]
 mod mcp_session_read;
+#[path = "assumptions/mcp_tools_extra.rs"]
+mod mcp_tools_extra;
 #[path = "assumptions/schedulers.rs"]
 mod schedulers;
 #[path = "assumptions/schedulers_ts_reconcile.rs"]
