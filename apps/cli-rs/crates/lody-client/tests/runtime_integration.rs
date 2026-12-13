@@ -19,13 +19,11 @@ use lody_ports::{
 };
 use loro_repo_client::loro_repo_types::{
     ClientEnvelope, ClientRequest, FlockEntry, FlockOp, FlockReadPage, FlockReadSelector,
-    FlockStateEntry, RemoteConfig, RemoteHealthState, RemoteStatus, RepoError, RoomKey, RoomKind,
-    RoostUpdateRef, RpcResult, ServerMessage, TxId, UpdateOrigin, WireValue, WritePrecondition,
-    decode_json_body, encode_length_prefixed,
+    FlockStateEntry, RemoteHealthState, RemoteStatus, RepoError, RoomKey, RoomKind, RoostUpdateRef,
+    RpcResult, ServerMessage, TxId, UpdateOrigin, WireValue, WritePrecondition, decode_json_body,
+    encode_length_prefixed,
 };
-use loro_repo_client::{
-    ClientError, ClientOptions, FramedStreamTransport, NamespaceConfig, RepoClient,
-};
+use loro_repo_client::{ClientOptions, FramedStreamTransport, RepoClient};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
@@ -254,6 +252,7 @@ struct ServerState {
     meta_subs: BTreeMap<(String, String), u64>,
     doc_update_subs: BTreeMap<(String, String), u64>,
     remotes: BTreeMap<(String, String), bool>,
+    fail_next_meta_write: Option<(String, String)>,
     auth_replies: VecDeque<ClientRequest>,
 }
 
@@ -272,6 +271,7 @@ impl ServerState {
             meta_subs: BTreeMap::new(),
             doc_update_subs: BTreeMap::new(),
             remotes: BTreeMap::new(),
+            fail_next_meta_write: None,
             auth_replies: VecDeque::new(),
         }
     }
@@ -349,6 +349,41 @@ impl InMemoryServerHandle {
                 _ => None,
             })
             .collect()
+    }
+
+    fn sync_rooms_calls_for(&self, namespace: &str) -> Vec<(Option<String>, Vec<RoomKey>, bool)> {
+        self.state
+            .lock()
+            .requests
+            .iter()
+            .filter_map(|env| match &env.request {
+                ClientRequest::SyncRooms {
+                    namespace: ns,
+                    remote_id,
+                    rooms,
+                    pull_only,
+                } if ns == namespace => Some((remote_id.clone(), rooms.clone(), *pull_only)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn has_configure_remote_for(&self, namespace: &str) -> bool {
+        self.state.lock().requests.iter().any(|env| {
+            matches!(
+                &env.request,
+                ClientRequest::ConfigureRemote { namespace: ns, .. } if ns == namespace
+            )
+        })
+    }
+
+    fn has_get_remote_status_for(&self, namespace: &str) -> bool {
+        self.state.lock().requests.iter().any(|env| {
+            matches!(
+                &env.request,
+                ClientRequest::GetRemoteStatus { namespace: ns, .. } if ns == namespace
+            )
+        })
     }
 }
 
@@ -683,6 +718,23 @@ fn handle_server_envelope(
                     });
                 }
                 _ => {}
+            }
+            if room.kind == RoomKind::Meta
+                && let Some((target_doc, target_field)) = guard.fail_next_meta_write.clone()
+                && ops.iter().any(|op| {
+                    matches!(
+                        op,
+                        FlockOp::Put { key, .. }
+                            if wire_key_strings(key)
+                                == ["m", target_doc.as_str(), target_field.as_str()]
+                    )
+                })
+            {
+                guard.fail_next_meta_write = None;
+                return Some(ServerMessage::Err {
+                    req_id,
+                    error: RepoError::Storage("injected meta publish failure".into()),
+                });
             }
             apply_flock_batch_ops(&mut guard, outbound_tx, req_id, namespace, room, ops)
         }
@@ -1255,9 +1307,10 @@ fn splice_json_path(root: &mut Value, path: &[Value], at: usize, del: usize, ite
     }
 }
 
-fn build_test_runtime(
+fn build_test_runtime_with_profile(
     e2ee_engine: Arc<dyn ClientE2eeEngine>,
     clock: Arc<VirtualClock>,
+    profile: ServerProfile,
 ) -> (
     Arc<LodyClientRuntime>,
     InMemoryServerHandle,
@@ -1265,7 +1318,7 @@ fn build_test_runtime(
 ) {
     let (repo_client, server) = spawn_in_memory_server();
     let backend = Arc::new(MockControlBackend {
-        profile: test_profile(),
+        profile,
         auth: MockAuthAccess {
             registered_machines: Mutex::new(Vec::new()),
         },
@@ -1289,6 +1342,17 @@ fn build_test_runtime(
         clock,
     ));
     (runtime, server, host_bridge)
+}
+
+fn build_test_runtime(
+    e2ee_engine: Arc<dyn ClientE2eeEngine>,
+    clock: Arc<VirtualClock>,
+) -> (
+    Arc<LodyClientRuntime>,
+    InMemoryServerHandle,
+    Arc<MockHostBridge>,
+) {
+    build_test_runtime_with_profile(e2ee_engine, clock, test_profile())
 }
 
 #[tokio::test]
@@ -1568,6 +1632,68 @@ async fn auth_token_provider_domains_projection_and_doc_bridge_end_to_end() {
     assert_eq!(deleted_data["deleted"], json!(true));
     assert_eq!(deleted_data["meta"]["title"], json!("To Delete"));
 
+    // Sending to a deleted session must reject without treating deleted as missing fields,
+    // without enqueueing into mq, without writing meta back, and without emitting queued events.
+    while events.try_recv().is_ok() {}
+    let deleted_send_err = runtime
+        .execute(ClientCommand::Extended {
+            namespace: "message".to_string(),
+            action: "send".to_string(),
+            schema_version: 1,
+            payload: json!({
+                "workspaceId": ws.0,
+                "sessionId": sid_del.0,
+                "turnId": "turn-after-delete",
+                "prompt": "must not enqueue deleted session",
+            }),
+        })
+        .await
+        .expect_err("sending to deleted session must conflict");
+    assert_eq!(deleted_send_err.kind, lody_ports::PortErrorKind::Conflict);
+    let after_del_send = runtime
+        .execute(ClientCommand::Session {
+            action: "get".to_string(),
+            workspace_id: ws.clone(),
+            session_id: Some(sid_del.clone()),
+            turn_id: None,
+            payload: json!({}),
+        })
+        .await
+        .expect("get deleted session after rejected send");
+    let ClientReply::Json {
+        data: after_del_send_data,
+        ..
+    } = after_del_send
+    else {
+        panic!("expected json reply");
+    };
+    assert_eq!(after_del_send_data["deleted"], json!(true));
+    assert!(
+        after_del_send_data["doc"]["mq"]
+            .as_array()
+            .is_none_or(Vec::is_empty)
+    );
+    assert!(after_del_send_data["meta"].get("latestUserMsgId").is_none());
+    assert!(
+        after_del_send_data["meta"]
+            .get("messageQueueUpdatedAt")
+            .is_none()
+    );
+    let mut saw_deleted_activity = false;
+    while let Ok(ev) = events.try_recv() {
+        if matches!(
+            ev.kind,
+            ClientEventKind::Session(SessionEvent::ActivityChanged { ref session_id, .. })
+                if session_id == &sid_del
+        ) {
+            saw_deleted_activity = true;
+        }
+    }
+    assert!(
+        !saw_deleted_activity,
+        "deleted session send must not emit activity notification"
+    );
+
     // Pre-existing latestUserMsgId without lastHandledUserMsgId must NOT drop first send of that turnId.
     let sid_pre = SessionId("sess-latest-pre".to_string());
     runtime
@@ -1613,6 +1739,152 @@ async fn auth_token_provider_domains_projection_and_doc_bridge_end_to_end() {
     assert_eq!(pre_mq.len(), 1);
     assert_eq!(pre_mq[0]["turnId"], json!("turn-pre-a"));
     assert_eq!(pre_mq[0]["prompt"], json!("must enqueue first turn"));
+
+    // Pre-seeded latestUserMsgId=A: if meta publish fails after inserting A into mq, retrying A
+    // (now at mq tail with latestUserMsgId == A) must still update messageQueueUpdatedAt and emit queued.
+    let sid_retry = SessionId("sess-latest-retry-interrupt".to_string());
+    runtime
+        .execute(ClientCommand::Session {
+            action: "create".to_string(),
+            workspace_id: ws.clone(),
+            session_id: Some(sid_retry.clone()),
+            turn_id: None,
+            payload: json!({
+                "title": "Interrupted Meta Retry",
+                "latestUserMsgId": "turn-retry-a",
+            }),
+        })
+        .await
+        .expect("create interrupted-retry session");
+    while events.try_recv().is_ok() {}
+    server.state.lock().fail_next_meta_write = Some((
+        "session-sess-latest-retry-interrupt".to_string(),
+        "messageQueueUpdatedAt".to_string(),
+    ));
+    let failed_send_err = runtime
+        .execute(ClientCommand::Extended {
+            namespace: "message".to_string(),
+            action: "send".to_string(),
+            schema_version: 1,
+            payload: json!({
+                "workspaceId": ws.0,
+                "sessionId": sid_retry.0,
+                "turnId": "turn-retry-a",
+                "prompt": "must publish meta on retry",
+            }),
+        })
+        .await
+        .expect_err("injected meta publish failure must fail first send");
+    assert_eq!(failed_send_err.kind, lody_ports::PortErrorKind::Internal);
+    let mid_retry_get = runtime
+        .execute(ClientCommand::Session {
+            action: "get".to_string(),
+            workspace_id: ws.clone(),
+            session_id: Some(sid_retry.clone()),
+            turn_id: None,
+            payload: json!({}),
+        })
+        .await
+        .expect("get session after failed meta publish");
+    let ClientReply::Json {
+        data: mid_retry_data,
+        ..
+    } = mid_retry_get
+    else {
+        panic!("expected json reply");
+    };
+    let mid_mq = mid_retry_data["doc"]["mq"]
+        .as_array()
+        .expect("mq array after enqueue before failed meta publish");
+    assert_eq!(mid_mq.len(), 1);
+    assert_eq!(mid_mq[0]["turnId"], json!("turn-retry-a"));
+    assert_eq!(
+        mid_retry_data["meta"]["latestUserMsgId"],
+        json!("turn-retry-a")
+    );
+    assert!(
+        mid_retry_data["meta"]
+            .get("messageQueueUpdatedAt")
+            .is_none()
+    );
+    let mut saw_queued_on_failure = false;
+    while let Ok(ev) = events.try_recv() {
+        if matches!(
+            ev.kind,
+            ClientEventKind::Session(SessionEvent::ActivityChanged {
+                ref session_id,
+                ref state,
+            }) if session_id == &sid_retry && state == "queued"
+        ) {
+            saw_queued_on_failure = true;
+        }
+    }
+    assert!(
+        !saw_queued_on_failure,
+        "failed meta publish must not emit queued event"
+    );
+
+    clock.advance_ms(5_000);
+    runtime
+        .execute(ClientCommand::Extended {
+            namespace: "message".to_string(),
+            action: "send".to_string(),
+            schema_version: 1,
+            payload: json!({
+                "workspaceId": ws.0,
+                "sessionId": sid_retry.0,
+                "turnId": "turn-retry-a",
+                "prompt": "must publish meta on retry",
+            }),
+        })
+        .await
+        .expect("retry after interrupted meta publish must succeed");
+    let after_retry_get = runtime
+        .execute(ClientCommand::Session {
+            action: "get".to_string(),
+            workspace_id: ws.clone(),
+            session_id: Some(sid_retry.clone()),
+            turn_id: None,
+            payload: json!({}),
+        })
+        .await
+        .expect("get session after retry");
+    let ClientReply::Json {
+        data: after_retry_data,
+        ..
+    } = after_retry_get
+    else {
+        panic!("expected json reply");
+    };
+    let after_retry_mq = after_retry_data["doc"]["mq"]
+        .as_array()
+        .expect("mq array after retry");
+    assert_eq!(after_retry_mq.len(), 1);
+    assert_eq!(after_retry_mq[0]["turnId"], json!("turn-retry-a"));
+    assert_eq!(
+        after_retry_data["meta"]["latestUserMsgId"],
+        json!("turn-retry-a")
+    );
+    assert_eq!(
+        after_retry_data["meta"]["messageQueueUpdatedAt"],
+        json!(clock.now_epoch_ms().as_u64())
+    );
+    let mut saw_queued_on_retry = false;
+    while let Ok(ev) = events.try_recv() {
+        if matches!(
+            ev.kind,
+            ClientEventKind::Session(SessionEvent::ActivityChanged {
+                ref session_id,
+                ref state,
+            }) if session_id == &sid_retry && state == "queued"
+        ) {
+            saw_queued_on_retry = true;
+        }
+    }
+    assert!(
+        saw_queued_on_retry,
+        "retry after interrupted meta publish must emit queued event"
+    );
 
     let _roost = runtime
         .execute(ClientCommand::History {
@@ -2094,94 +2366,119 @@ async fn doc_bridge_pins_workspace_and_today_manager_syncs_via_repo_client() {
 }
 
 #[tokio::test]
-async fn remote_status_tracks_configured_remotes_without_faking_online_state() {
-    let (repo_client, _server) = spawn_in_memory_server();
-    let local_ns = repo_client.namespace("ws-local", NamespaceConfig::default());
-    let online_ns = repo_client.namespace("ws-online", NamespaceConfig::default());
+async fn local_no_remote_session_create_and_send_syncs_meta_without_get_remote_status() {
+    let e2ee = Arc::new(PlaintextStubE2eeEngine::new());
+    let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let mut local_profile = test_profile();
+    local_profile.discovery.streams_sync_url = None;
+    let (runtime, server, _) =
+        build_test_runtime_with_profile(e2ee, Arc::clone(&clock), local_profile.clone());
+    let mut events = runtime.subscribe_events().await.expect("subscribe events");
 
-    let empty_batch = local_ns
-        .meta()
-        .batch(Vec::new(), None)
-        .await
-        .expect("empty meta batch");
-    assert_eq!(empty_batch.room_tx_id, TxId(0));
-
-    let local_statuses = local_ns
-        .remote_status(None)
-        .await
-        .expect("local remote status snapshot");
-    assert!(
-        local_statuses.is_empty(),
-        "local workspace without configured remote must return empty remote_status"
-    );
-
-    let missing_status_err = local_ns
-        .remote_status(Some("origin"))
-        .await
-        .expect_err("unconfigured target remote must return InvalidQuery");
-    assert!(matches!(
-        missing_status_err,
-        ClientError::Rpc(RepoError::InvalidQuery(_))
-    ));
-
-    let missing_sync_err = local_ns
-        .sync_rooms(vec![RoomKey::meta()], Some("origin"), true)
-        .await
-        .expect_err("sync_rooms for unconfigured target remote must return InvalidQuery");
-    assert!(matches!(
-        missing_sync_err,
-        ClientError::Rpc(RepoError::InvalidQuery(_))
-    ));
-
-    online_ns
-        .configure_remote(RemoteConfig {
-            remote_id: "origin".to_string(),
-            base_url: "https://streams.invalid".to_string(),
-            encrypted: false,
-            bucket: None,
-            space: None,
-            snapshot_zstd: false,
-            paused: false,
-            auth_token: None,
-            routes: Vec::new(),
-            shard_urls: None,
-            aad_domain: None,
+    runtime
+        .start(ClientStartConfig {
+            server_profile: local_profile,
+            base_data_dir: PathBuf::from("/tmp/lody-test-local-no-remote"),
+            initial_workspace_id: None,
+            read_only_offline: false,
         })
         .await
-        .expect("configure remote");
+        .expect("start local runtime");
 
-    let online_statuses = online_ns
-        .remote_status(None)
+    let ws_local = WorkspaceId("ws-local-no-remote".to_string());
+    runtime
+        .execute(ClientCommand::Workspace {
+            action: "pin_security_mode".to_string(),
+            workspace_id: Some(ws_local.clone()),
+            payload: json!({ "mode": "plaintext" }),
+        })
         .await
-        .expect("online remote status snapshot");
-    assert_eq!(online_statuses.len(), 1);
-    assert_eq!(online_statuses[0].namespace, "ws-online");
-    assert_eq!(online_statuses[0].remote_id, "origin");
-    assert_eq!(online_statuses[0].health, RemoteHealthState::Idle);
-    assert!(!online_statuses[0].paused);
+        .expect("pin local plaintext");
+    runtime
+        .set_active(Some(ws_local.clone()))
+        .await
+        .expect("set active local workspace");
 
-    assert!(
-        local_ns
-            .remote_status(None)
-            .await
-            .expect("local status stays isolated")
-            .is_empty()
+    let sid = SessionId("sess-local-1".to_string());
+    runtime
+        .execute(ClientCommand::Session {
+            action: "create".to_string(),
+            workspace_id: ws_local.clone(),
+            session_id: Some(sid.clone()),
+            turn_id: None,
+            payload: json!({ "title": "Local No Remote" }),
+        })
+        .await
+        .expect("local create must succeed without remote configured");
+
+    runtime
+        .execute(ClientCommand::Extended {
+            namespace: "message".to_string(),
+            action: "send".to_string(),
+            schema_version: 1,
+            payload: json!({
+                "workspaceId": ws_local.0,
+                "sessionId": sid.0,
+                "turnId": "turn-local-1",
+                "prompt": "local no-remote send",
+            }),
+        })
+        .await
+        .expect("local send must succeed without remote configured");
+
+    let got = runtime
+        .execute(ClientCommand::Session {
+            action: "get".to_string(),
+            workspace_id: ws_local.clone(),
+            session_id: Some(sid.clone()),
+            turn_id: None,
+            payload: json!({}),
+        })
+        .await
+        .expect("get local session");
+    let ClientReply::Json { data, .. } = got else {
+        panic!("expected json reply");
+    };
+    assert_eq!(data["deleted"], json!(false));
+    assert_eq!(data["meta"]["title"], json!("Local No Remote"));
+    assert_eq!(data["meta"]["latestUserMsgId"], json!("turn-local-1"));
+    assert_eq!(
+        data["meta"]["messageQueueUpdatedAt"],
+        json!(clock.now_epoch_ms().as_u64())
     );
+    let mq = data["doc"]["mq"].as_array().expect("local mq array");
+    assert_eq!(mq.len(), 1);
+    assert_eq!(mq[0]["turnId"], json!("turn-local-1"));
 
-    online_ns
-        .sync_rooms(vec![RoomKey::meta()], Some("origin"), true)
-        .await
-        .expect("sync_rooms succeeds for configured remote");
+    let mut saw_queued = false;
+    while let Ok(ev) = events.try_recv() {
+        if matches!(
+            ev.kind,
+            ClientEventKind::Session(SessionEvent::ActivityChanged {
+                ref session_id,
+                ref state,
+            }) if session_id == &sid && state == "queued"
+        ) {
+            saw_queued = true;
+        }
+    }
+    assert!(saw_queued, "local no-remote send must emit queued event");
 
-    online_ns
-        .remove_remote("origin")
-        .await
-        .expect("remove remote");
+    let sync_calls = server.sync_rooms_calls_for(&ws_local.0);
     assert!(
-        online_ns
-            .remote_status(None)
-            .await
-            .expect("status after remove_remote")
-            .is_empty()
+        sync_calls.len() >= 2,
+        "create and send must cold-pull meta via sync_rooms(None, true)"
     );
+    assert!(
+        sync_calls
+            .iter()
+            .all(|(remote_id, rooms, pull_only)| remote_id.is_none()
+                && rooms.as_slice() == [RoomKey::meta()]
+                && *pull_only)
+    );
+    assert!(!server.has_configure_remote_for(&ws_local.0));
+    assert!(!server.has_get_remote_status_for(&ws_local.0));
+    assert!(server.state.lock().remotes.is_empty());
+
+    runtime.stop().await.expect("stop");
 }
