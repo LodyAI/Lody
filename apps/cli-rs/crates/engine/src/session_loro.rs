@@ -1182,6 +1182,35 @@ pub(crate) fn roost_append_raw_entry(
     Ok(())
 }
 
+fn roost_edit_stored_raw_entry(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    session_id: &str,
+    roost_turn_id: &str,
+    expected_next_seq: u64,
+    entry: &Value,
+) -> PortResult<u64> {
+    let room = RoomKey::new(RoomKind::RoostStream, format!("session-{session_id}"));
+    let seed = hub.roost_writer_seed_b64().to_string();
+    let ops = vec![RoostWriteOp::Set {
+        path: vec!["rawEntry".to_string()],
+        value: value_to_wire(entry)?,
+    }];
+    let res = hub.execute(ClientRequest::RoostEditTurn {
+        namespace: workspace_id.0.clone(),
+        room,
+        writer_seed_b64: seed,
+        turn_id_hex: roost_turn_id.to_string(),
+        expected_next_seq,
+        ops,
+        writer: None,
+    })?;
+    Ok(match res {
+        RpcResult::RoostTurn { next_seq, .. } => next_seq,
+        _ => expected_next_seq,
+    })
+}
+
 pub(crate) fn roost_upsert_raw_entry_with_seal(
     hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,
@@ -1210,23 +1239,14 @@ pub(crate) fn roost_upsert_raw_entry_with_seal(
             }
             let room = RoomKey::new(RoomKind::RoostStream, format!("session-{session_id}"));
             let seed = hub.roost_writer_seed_b64().to_string();
-            let ops = vec![RoostWriteOp::Set {
-                path: vec!["rawEntry".to_string()],
-                value: value_to_wire(entry)?,
-            }];
-            let res = hub.execute(ClientRequest::RoostEditTurn {
-                namespace: workspace_id.0.clone(),
-                room: room.clone(),
-                writer_seed_b64: seed.clone(),
-                turn_id_hex: found.roost_turn_id.clone(),
-                expected_next_seq: found.next_seq,
-                ops,
-                writer: None,
-            })?;
-            let mut next_seq = match res {
-                RpcResult::RoostTurn { next_seq, .. } => next_seq,
-                _ => found.next_seq,
-            };
+            let mut next_seq = roost_edit_stored_raw_entry(
+                hub,
+                workspace_id,
+                session_id,
+                &found.roost_turn_id,
+                found.next_seq,
+                entry,
+            )?;
             let mut sealed = false;
             if seal
                 && let Ok(RpcResult::RoostTurn {
@@ -2396,34 +2416,81 @@ pub(crate) fn repair_user_turn_status_if_matches(
     }
     let is_roost = meta.history_backend.as_deref() == Some("roost");
     if is_roost {
-        let entries = roost_read_raw_entries(hub, workspace_id, session_id)?;
-        let Some(mut found) = entries
+        let stored = roost_read_stored_entries(hub, workspace_id, session_id)?;
+        let Some(mut found) = stored
             .into_iter()
             .rev()
-            .find(|e| e.get("id").and_then(Value::as_str) == Some(request.turn_id.as_str()))
+            .find(|s| s.entry.get("id").and_then(Value::as_str) == Some(request.turn_id.as_str()))
         else {
             return Ok(lody_ports::LoroUserTurnRepairOutcome {
                 applied: false,
                 is_roost: true,
             });
         };
-        if !lody_ports::is_user_turn_repair_candidate_entry(&found, request) {
+        if found.sealed
+            || found.roost_turn_id.is_empty()
+            || !lody_ports::is_user_turn_repair_candidate_entry(&found.entry, request)
+        {
             return Ok(lody_ports::LoroUserTurnRepairOutcome {
                 applied: false,
                 is_roost: true,
             });
         }
-        if let Some(obj) = found.as_object_mut() {
+        if let Some(obj) = found.entry.as_object_mut() {
             obj.insert("status".to_string(), json!(request.target_status));
             if request.mark_read {
                 obj.insert("read".to_string(), json!(true));
             }
         }
-        roost_upsert_raw_entry(hub, workspace_id, session_id, &found)?;
-        return Ok(lody_ports::LoroUserTurnRepairOutcome {
-            applied: true,
-            is_roost: true,
-        });
+        let target_turn_id_hex = found.roost_turn_id.clone();
+        let expected_seq = found.next_seq;
+        match roost_edit_stored_raw_entry(
+            hub,
+            workspace_id,
+            session_id,
+            &target_turn_id_hex,
+            expected_seq,
+            &found.entry,
+        ) {
+            Ok(_) => {
+                return Ok(lody_ports::LoroUserTurnRepairOutcome {
+                    applied: true,
+                    is_roost: true,
+                });
+            }
+            Err(err) => {
+                if err.kind == PortErrorKind::Conflict {
+                    return Ok(lody_ports::LoroUserTurnRepairOutcome {
+                        applied: false,
+                        is_roost: true,
+                    });
+                }
+                if let Ok(latest) = roost_read_stored_entries(hub, workspace_id, session_id) {
+                    let still_same_editable = latest
+                        .into_iter()
+                        .rev()
+                        .find(|s| {
+                            s.entry.get("id").and_then(Value::as_str)
+                                == Some(request.turn_id.as_str())
+                        })
+                        .is_some_and(|s| {
+                            !s.sealed
+                                && s.roost_turn_id == target_turn_id_hex
+                                && s.next_seq == expected_seq
+                                && lody_ports::is_user_turn_repair_candidate_entry(
+                                    &s.entry, request,
+                                )
+                        });
+                    if !still_same_editable {
+                        return Ok(lody_ports::LoroUserTurnRepairOutcome {
+                            applied: false,
+                            is_roost: true,
+                        });
+                    }
+                }
+                return Err(err);
+            }
+        }
     }
 
     let (room, doc) = load_session_doc(hub, workspace_id, session_id)?;
@@ -3012,6 +3079,184 @@ mod tests {
         assert_eq!(matching.len(), 1);
         assert_eq!(matching[0].entry.get("edited"), Some(&json!(true)));
         assert_eq!(matching[0].roost_turn_id, original_turn_id);
+    }
+
+    #[test]
+    fn roost_conditional_late_repair_updates_visible_status_and_rejects_sealed_and_stale_seq() {
+        let hub = LoroEngineHub::in_memory(MachineId("m_roost_cas".to_string()));
+        let ws = WorkspaceId("ws_roost_cas".to_string());
+        let sid = "s_roost_cas";
+        write_session_meta_entry(
+            &hub,
+            &ws,
+            sid,
+            true,
+            &BTreeMap::from([
+                ("id".to_string(), json!(sid)),
+                ("machineId".to_string(), json!("m_roost_cas")),
+                ("historyBackend".to_string(), json!("roost")),
+                ("userId".to_string(), json!("u_roost")),
+                ("cliType".to_string(), json!("custom")),
+                ("agentType".to_string(), json!("ok")),
+            ]),
+        )
+        .expect("seed roost meta");
+
+        // 1. Unsealed pending turn repairs cleanly and updates visible status + read flag.
+        roost_append_raw_entry(
+            &hub,
+            &ws,
+            sid,
+            &json!({
+                "id": "t_roost_open",
+                "role": "user",
+                "status": "pending",
+                "timestamp": "2026-01-01T00:00:01Z",
+            }),
+        )
+        .expect("append open roost turn");
+        let open_outcome = repair_user_turn_status_if_matches(
+            &hub,
+            &ws,
+            sid,
+            &lody_ports::LoroUserTurnStatusRepair {
+                turn_id: "t_roost_open".to_string(),
+                target_status: "handled".to_string(),
+                mark_read: true,
+                expected_machine_id: "m_roost_cas".to_string(),
+                fallback_is_roost: true,
+                expected_row_status: Some("pending".to_string()),
+                exact_row_status: true,
+                expected_turn_stamp: Some(json!("2026-01-01T00:00:01Z")),
+                check_turn_stamp: true,
+            },
+        )
+        .expect("repair unsealed roost turn");
+        assert!(open_outcome.applied && open_outcome.is_roost);
+        let stored_open = roost_read_stored_entries(&hub, &ws, sid)
+            .expect("read open entries")
+            .into_iter()
+            .find(|s| s.entry.get("id").and_then(Value::as_str) == Some("t_roost_open"))
+            .expect("open turn present");
+        assert_eq!(stored_open.entry.get("status"), Some(&json!("handled")));
+        assert_eq!(stored_open.entry.get("read"), Some(&json!(true)));
+
+        // 2. Sealed pending turn must return `applied: false` and preserve original pending status.
+        roost_append_raw_entry_with_seal(
+            &hub,
+            &ws,
+            sid,
+            &json!({
+                "id": "t_roost_sealed",
+                "role": "user",
+                "status": "pending",
+                "timestamp": "2026-01-01T00:00:02Z",
+            }),
+            true,
+        )
+        .expect("append sealed roost turn");
+        let sealed_outcome = repair_user_turn_status_if_matches(
+            &hub,
+            &ws,
+            sid,
+            &lody_ports::LoroUserTurnStatusRepair {
+                turn_id: "t_roost_sealed".to_string(),
+                target_status: "handled".to_string(),
+                mark_read: true,
+                expected_machine_id: "m_roost_cas".to_string(),
+                fallback_is_roost: true,
+                expected_row_status: Some("pending".to_string()),
+                exact_row_status: true,
+                expected_turn_stamp: Some(json!("2026-01-01T00:00:02Z")),
+                check_turn_stamp: true,
+            },
+        )
+        .expect("sealed roost turn repair check");
+        assert!(
+            !sealed_outcome.applied && sealed_outcome.is_roost,
+            "sealed Roost turn must not report applied=true"
+        );
+        let stored_sealed = roost_read_stored_entries(&hub, &ws, sid)
+            .expect("read sealed entries")
+            .into_iter()
+            .find(|s| s.entry.get("id").and_then(Value::as_str) == Some("t_roost_sealed"))
+            .expect("sealed turn present");
+        assert!(stored_sealed.sealed);
+        assert_eq!(stored_sealed.entry.get("status"), Some(&json!("pending")));
+
+        // 3. Stale `expected_next_seq` against the physical turn_id is rejected rather than
+        // overwriting a subsequent edit, and conditional repair sees the new status.
+        roost_append_raw_entry(
+            &hub,
+            &ws,
+            sid,
+            &json!({
+                "id": "t_roost_cas",
+                "role": "user",
+                "status": "pending",
+                "timestamp": "2026-01-01T00:00:03Z",
+            }),
+        )
+        .expect("append cas roost turn");
+        let initial_cas = roost_read_stored_entries(&hub, &ws, sid)
+            .expect("read initial cas")
+            .into_iter()
+            .find(|s| s.entry.get("id").and_then(Value::as_str) == Some("t_roost_cas"))
+            .expect("cas turn present");
+        roost_upsert_raw_entry(
+            &hub,
+            &ws,
+            sid,
+            &json!({
+                "id": "t_roost_cas",
+                "role": "user",
+                "status": "canceled",
+                "read": true,
+                "timestamp": "2026-01-01T00:00:03Z",
+            }),
+        )
+        .expect("concurrent cancel on roost turn");
+        assert!(
+            roost_edit_stored_raw_entry(
+                &hub,
+                &ws,
+                sid,
+                &initial_cas.roost_turn_id,
+                initial_cas.next_seq,
+                &json!({
+                    "id": "t_roost_cas",
+                    "role": "user",
+                    "status": "handled",
+                    "read": true,
+                }),
+            )
+            .is_err(),
+            "stale next_seq must be rejected by RoostEditTurn"
+        );
+        let cas_outcome = repair_user_turn_status_if_matches(
+            &hub,
+            &ws,
+            sid,
+            &lody_ports::LoroUserTurnStatusRepair {
+                turn_id: "t_roost_cas".to_string(),
+                target_status: "handled".to_string(),
+                mark_read: true,
+                expected_machine_id: "m_roost_cas".to_string(),
+                fallback_is_roost: true,
+                expected_row_status: Some("pending".to_string()),
+                exact_row_status: true,
+                expected_turn_stamp: Some(json!("2026-01-01T00:00:03Z")),
+                check_turn_stamp: true,
+            },
+        )
+        .expect("conditional repair after cancel");
+        assert!(!cas_outcome.applied && cas_outcome.is_roost);
+        let after_cas = roost_read_stored_entries(&hub, &ws, sid)
+            .expect("read after cas")
+            .into_iter()
+            .find(|s| s.entry.get("id").and_then(Value::as_str) == Some("t_roost_cas"))
+            .expect("cas turn present");
+        assert_eq!(after_cas.entry.get("status"), Some(&json!("canceled")));
     }
 
     #[test]

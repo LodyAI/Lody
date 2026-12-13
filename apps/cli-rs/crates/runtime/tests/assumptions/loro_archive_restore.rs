@@ -3448,6 +3448,24 @@ impl BlockingReadHistoryDataPlane {
             .map(|(_, desc)| desc.clone())
             .collect()
     }
+
+    fn maybe_wait_history_gate(&self, session_id: &str) {
+        let gate = {
+            let mut guard = self.history_gate.lock().expect("history_gate");
+            if guard
+                .as_ref()
+                .is_some_and(|gate| gate.session_id == session_id)
+            {
+                guard.take()
+            } else {
+                None
+            }
+        };
+        if let Some(gate) = gate {
+            let _ = gate.entered_tx.send(());
+            let _ = gate.release_rx.blocking_recv();
+        }
+    }
 }
 
 impl DataPlaneSyncPort for BlockingReadHistoryDataPlane {
@@ -3842,21 +3860,7 @@ impl DataPlaneSyncPort for BlockingReadHistoryDataPlane {
         let snapshot = self
             .inner
             .read_loro_session_history_entries(workspace_id, session_id);
-        let gate = {
-            let mut guard = self.history_gate.lock().expect("history_gate");
-            if guard
-                .as_ref()
-                .is_some_and(|gate| gate.session_id == session_id)
-            {
-                guard.take()
-            } else {
-                None
-            }
-        };
-        if let Some(gate) = gate {
-            let _ = gate.entered_tx.send(());
-            let _ = gate.release_rx.blocking_recv();
-        }
+        self.maybe_wait_history_gate(session_id);
         snapshot
     }
 
@@ -3900,7 +3904,9 @@ impl DataPlaneSyncPort for BlockingReadHistoryDataPlane {
         workspace_id: &WorkspaceId,
         session_id: &str,
     ) -> lody_ports::PortResult<Vec<Value>> {
-        self.inner.roost_read_raw_entries(workspace_id, session_id)
+        let snapshot = self.inner.roost_read_raw_entries(workspace_id, session_id);
+        self.maybe_wait_history_gate(session_id);
+        snapshot
     }
 
     fn roost_read_raw_entry_records(
@@ -4227,7 +4233,8 @@ async fn loro_late_repair_blocked_history_read_rechecks_ownership_and_status_zer
     );
     tokio::time::timeout(Duration::from_secs(3), entered_cancel)
         .await
-        .expect("history read did not block for cancel race");
+        .expect("history read did not block for cancel race")
+        .expect("entered_cancel channel closed");
 
     set_loro_session_machine_and_status(&hub_ts, &ws, sid_cancel, &ts_mid.0, json!("idle"), None);
     hub_ts
@@ -4255,7 +4262,8 @@ async fn loro_late_repair_blocked_history_read_rechecks_ownership_and_status_zer
     runtime_rust.notify_data_plane_room_changed(&ws, DataPlaneRoom::Meta);
     tokio::time::timeout(Duration::from_secs(3), meta_seen_cancel)
         .await
-        .expect("room_sync did not inspect new TS meta owner");
+        .expect("room_sync did not inspect new TS meta owner")
+        .expect("meta_seen_cancel channel closed");
     tokio::task::yield_now().await;
 
     release_cancel.send(()).expect("release cancel gate");
@@ -4348,7 +4356,8 @@ async fn loro_late_repair_blocked_history_read_rechecks_ownership_and_status_zer
     );
     tokio::time::timeout(Duration::from_secs(3), entered_proc)
         .await
-        .expect("history read did not block for processing race");
+        .expect("history read did not block for processing race")
+        .expect("entered_proc channel closed");
 
     set_loro_session_machine_and_status(
         &hub_ts,
@@ -4384,7 +4393,8 @@ async fn loro_late_repair_blocked_history_read_rechecks_ownership_and_status_zer
     release_proc.send(()).expect("release proc gate");
     tokio::time::timeout(Duration::from_secs(3), pending_watch_proc)
         .await
-        .expect("drain loop did not pass per-write recheck after gate release");
+        .expect("drain loop did not pass per-write recheck after gate release")
+        .expect("pending_watch_proc channel closed");
     assert!(
         dp_wrap.mutations_for_session(sid_proc).is_empty(),
         "per-write recheck must make zero doc writes even before Meta room notification: {:?}",
@@ -4462,7 +4472,8 @@ async fn loro_late_repair_blocked_history_read_rechecks_ownership_and_status_zer
     );
     tokio::time::timeout(Duration::from_secs(3), entered_first)
         .await
-        .expect("Read #1 did not enter blocked history gate");
+        .expect("Read #1 did not enter blocked history gate")
+        .expect("entered_first channel closed");
 
     assert_eq!(
         runtime_rust
@@ -4509,9 +4520,8 @@ async fn loro_late_repair_blocked_history_read_rechecks_ownership_and_status_zer
     release_first.send(()).expect("release Read #1 gate");
     tokio::time::timeout(Duration::from_secs(3), entered_second)
         .await
-        .expect(
-            "Read #2 (read_pending_loro_session_turns) did not block on stale pending snapshot",
-        );
+        .expect("Read #2 (read_pending_loro_session_turns) did not block on stale pending snapshot")
+        .expect("entered_second channel closed");
 
     set_loro_session_machine_and_status(
         &hub_ts,
@@ -4548,7 +4558,8 @@ async fn loro_late_repair_blocked_history_read_rechecks_ownership_and_status_zer
     release_second.send(()).expect("release Read #2 gate");
     let repair_outcome = tokio::time::timeout(Duration::from_secs(3), repair_watch_second)
         .await
-        .expect("repair_late_settled_turn did not invoke storage conditional repair");
+        .expect("repair_late_settled_turn did not invoke storage conditional repair")
+        .expect("repair_watch channel closed");
     assert!(
         !repair_outcome.applied,
         "conditional storage repair must reject stale write when Meta/Doc changed after Read #2 without Meta notify"
@@ -4905,6 +4916,405 @@ async fn loro_late_repair_skips_import_fence_and_missing_history_turns_even_with
         prompts,
         vec!["send_prompt:confirm normal turn after fenced skip"],
         "excluded pending turns must not dispatch or repair: {prompts:?}"
+    );
+
+    runtime_rust.shutdown().await;
+}
+
+#[tokio::test]
+async fn loro_late_repair_same_owner_canceled_row_never_overwritten() {
+    let dir_rust = tempfile::tempdir().expect("dir_rust");
+    let ws = WorkspaceId::from("ws-same-owner-canceled");
+    let rust_mid = MachineId::from("m-rust-same-owner-canceled");
+    let sid = "s-same-owner-canceled";
+
+    let hub_rust = lody_engine::LoroEngineHub::open_dir(dir_rust.path(), rust_mid.clone())
+        .expect("open rust hub");
+    seed_loro_session_with_agent(&hub_rust, &ws, &rust_mid, sid, false);
+    append_doc_pending_user_turn(
+        hub_rust.as_ref(),
+        &ws,
+        sid,
+        "t_same_cancel",
+        "canceled same owner",
+    );
+    hub_rust
+        .mutate_loro_session_doc(
+            &ws,
+            sid,
+            false,
+            &lody_ports::LoroSessionDocMutation::EnsureAssistantTurn {
+                assistant_id: "asst_same_cancel".to_string(),
+                user_turn_id: "t_same_cancel".to_string(),
+                timestamp: "2026-01-01T00:00:01.000Z".to_string(),
+                started_at: 3000,
+                model_info: None,
+            },
+        )
+        .expect("ensure same-owner assistant");
+    hub_rust
+        .mutate_loro_session_doc(
+            &ws,
+            sid,
+            false,
+            &lody_ports::LoroSessionDocMutation::FinishAssistantTurn {
+                assistant_id: "asst_same_cancel".to_string(),
+                ended_at: 3100,
+                error_text: None,
+            },
+        )
+        .expect("finish same-owner assistant");
+
+    let dp_wrap = Arc::new(BlockingReadHistoryDataPlane::new(Arc::clone(&hub_rust)));
+    let acp_state = Arc::new(RecordingAcpState::default());
+    let history = Arc::new(MemoryHistory::default());
+    let inbox: Arc<dyn InboxStorePort> = Arc::new(MemoryInbox::default());
+    let (runtime_rust, _repo_rust, push_sink_rust) = build_real_loro_runtime_with_hub_and_dp(
+        dir_rust.path(),
+        &rust_mid,
+        Arc::clone(&hub_rust),
+        Arc::clone(&dp_wrap) as Arc<dyn DataPlaneSyncPort>,
+        Arc::clone(&acp_state),
+        history,
+        inbox,
+    );
+    let caller = VerifiedPrincipal::user("u_host");
+    runtime_rust.start();
+
+    let (entered_rx, release_tx) = dp_wrap.arm_history_gate(sid);
+    runtime_rust.notify_data_plane_room_changed(
+        &ws,
+        DataPlaneRoom::Doc {
+            doc_id: format!("session-{sid}"),
+        },
+    );
+    tokio::time::timeout(Duration::from_secs(3), entered_rx)
+        .await
+        .expect("same-owner test did not block on history read")
+        .expect("entered_rx channel closed");
+
+    // Ownership remains on rust_mid (`ownership_lost == false`); only row status flips to canceled.
+    hub_rust
+        .mutate_loro_session_doc(
+            &ws,
+            sid,
+            false,
+            &lody_ports::LoroSessionDocMutation::SetUserTurnStatus {
+                turn_id: "t_same_cancel".to_string(),
+                status: "canceled".to_string(),
+                mark_read: true,
+            },
+        )
+        .expect("cancel row while same owner");
+
+    dp_wrap.clear_mutations();
+    let repair_watch = dp_wrap.arm_repair_attempt_watch(sid);
+    let pending_after_same = dp_wrap.arm_pending_turns_watch(sid);
+    let doc_signals_before = *push_sink_rust.doc_notify.subscribe().borrow();
+    release_tx.send(()).expect("release same-owner gate");
+    let outcome = tokio::time::timeout(Duration::from_secs(3), repair_watch)
+        .await
+        .expect("conditional repair not invoked")
+        .expect("repair_watch channel closed");
+    tokio::time::timeout(Duration::from_secs(3), pending_after_same)
+        .await
+        .expect("drain loop did not finish after same-owner canceled repair")
+        .expect("pending_watch channel closed");
+    assert!(
+        !outcome.applied,
+        "conditional repair must reject already-canceled row even when Meta ownership stayed on rust_mid"
+    );
+    assert!(
+        dp_wrap.mutations_for_session(sid).is_empty(),
+        "must apply zero repair writes for canceled same-owner row: {:?}",
+        dp_wrap.mutations_for_session(sid)
+    );
+    assert_eq!(
+        *push_sink_rust.doc_notify.subscribe().borrow(),
+        doc_signals_before,
+        "unapplied repair must not emit Doc repair notifications"
+    );
+
+    let caller_entry = hub_rust
+        .read_loro_session_history_entry(&ws, sid, "t_same_cancel")
+        .expect("read t_same_cancel")
+        .expect("t_same_cancel present");
+    assert_eq!(
+        caller_entry.get("status").and_then(Value::as_str),
+        Some("canceled"),
+        "same-owner canceled row must not be overwritten to handled: {caller_entry:?}"
+    );
+
+    let sink_after = Arc::new(RecordingAcpEventSink::default());
+    let probe_ctx = ProbeTurnCtx {
+        runtime: &runtime_rust,
+        hub: &hub_rust,
+        caller: &caller,
+        ws: &ws,
+        acp_state: &acp_state,
+        push_sink: &push_sink_rust,
+    };
+    run_probe_turn_inner(
+        &probe_ctx,
+        sid,
+        "t_after_same_owner_cancel",
+        "confirm same-owner valid turn executes",
+        Some(&sink_after),
+    )
+    .await;
+    let prompts: Vec<String> = acp_state
+        .actions
+        .lock()
+        .expect("actions")
+        .iter()
+        .filter(|a| a.starts_with("send_prompt:"))
+        .cloned()
+        .collect();
+    assert_eq!(
+        prompts,
+        vec!["send_prompt:confirm same-owner valid turn executes"],
+        "only follow-up valid turn should execute: {prompts:?}"
+    );
+
+    runtime_rust.shutdown().await;
+}
+
+#[tokio::test]
+async fn roost_late_repair_updates_visible_status_and_rejects_concurrent_cancel_without_notify() {
+    let dir_rust = tempfile::tempdir().expect("dir_rust");
+    let ws = WorkspaceId::from("ws-roost-late-repair");
+    let rust_mid = MachineId::from("m-rust-roost-late-repair");
+    let sid = "s-roost-late-repair";
+
+    let hub_rust = lody_engine::LoroEngineHub::open_dir(dir_rust.path(), rust_mid.clone())
+        .expect("open rust hub");
+    seed_loro_session_with_agent(&hub_rust, &ws, &rust_mid, sid, false);
+    hub_rust
+        .update_loro_session_meta_fields(
+            &ws,
+            sid,
+            &BTreeMap::from([("historyBackend".to_string(), json!("roost"))]),
+        )
+        .expect("set roost historyBackend");
+
+    // Seed unsealed pending user turn + ended assistant in Roost.
+    hub_rust
+        .mutate_loro_session_doc(
+            &ws,
+            sid,
+            true,
+            &lody_ports::LoroSessionDocMutation::AppendUserTurn {
+                turn_id: "t_roost_ok".to_string(),
+                user_id: "u_host".to_string(),
+                author: None,
+                status: "pending".to_string(),
+                text: "roost turn settled".to_string(),
+                items: None,
+                input_config: json!({
+                    "prompt": "roost turn settled",
+                    "cliType": "custom",
+                    "agentType": "ok",
+                    "agentConfigId": "cfg-1",
+                }),
+                timestamp: "2026-01-01T00:00:01.000Z".to_string(),
+            },
+        )
+        .expect("append roost user turn");
+    hub_rust
+        .mutate_loro_session_doc(
+            &ws,
+            sid,
+            true,
+            &lody_ports::LoroSessionDocMutation::EnsureAssistantTurn {
+                assistant_id: "asst_roost_ok".to_string(),
+                user_turn_id: "t_roost_ok".to_string(),
+                timestamp: "2026-01-01T00:00:01.100Z".to_string(),
+                started_at: 1000,
+                model_info: None,
+            },
+        )
+        .expect("ensure roost assistant");
+    hub_rust
+        .mutate_loro_session_doc(
+            &ws,
+            sid,
+            true,
+            &lody_ports::LoroSessionDocMutation::FinishAssistantTurn {
+                assistant_id: "asst_roost_ok".to_string(),
+                ended_at: 1100,
+                error_text: None,
+            },
+        )
+        .expect("finish roost assistant");
+
+    let dp_wrap = Arc::new(BlockingReadHistoryDataPlane::new(Arc::clone(&hub_rust)));
+    let acp_state = Arc::new(RecordingAcpState::default());
+    let history = Arc::new(MemoryHistory::default());
+    let inbox: Arc<dyn InboxStorePort> = Arc::new(MemoryInbox::default());
+    let (runtime_rust, _repo_rust, push_sink_rust) = build_real_loro_runtime_with_hub_and_dp(
+        dir_rust.path(),
+        &rust_mid,
+        Arc::clone(&hub_rust),
+        Arc::clone(&dp_wrap) as Arc<dyn DataPlaneSyncPort>,
+        Arc::clone(&acp_state),
+        history,
+        inbox,
+    );
+    runtime_rust.start();
+
+    let repair_ok_watch = dp_wrap.arm_repair_attempt_watch(sid);
+    let pending_ok_watch = dp_wrap.arm_pending_turns_watch(sid);
+    let doc_signals_before_ok = *push_sink_rust.doc_notify.subscribe().borrow();
+    runtime_rust.notify_data_plane_room_changed(
+        &ws,
+        DataPlaneRoom::Doc {
+            doc_id: format!("session-{sid}"),
+        },
+    );
+    let ok_outcome = tokio::time::timeout(Duration::from_secs(3), repair_ok_watch)
+        .await
+        .expect("roost repair not invoked")
+        .expect("repair_watch channel closed");
+    tokio::time::timeout(Duration::from_secs(3), pending_ok_watch)
+        .await
+        .expect("drain loop did not complete Phase 1")
+        .expect("pending_ok_watch channel closed");
+    assert!(ok_outcome.applied && ok_outcome.is_roost);
+    assert!(
+        *push_sink_rust.doc_notify.subscribe().borrow() > doc_signals_before_ok,
+        "applied Roost repair must notify Doc listeners once"
+    );
+    let ok_entries = hub_rust
+        .roost_read_raw_entries(&ws, sid)
+        .expect("read roost entries");
+    let repaired_ok = ok_entries
+        .iter()
+        .rev()
+        .find(|e| e.get("id").and_then(Value::as_str) == Some("t_roost_ok"))
+        .expect("t_roost_ok present");
+    assert_eq!(
+        repaired_ok.get("status").and_then(Value::as_str),
+        Some("handled"),
+        "visible Roost user row should repair to handled: {repaired_ok:?}"
+    );
+    assert_eq!(repaired_ok.get("read").and_then(Value::as_bool), Some(true));
+
+    // Phase 2: concurrent cancel during blocked `roost_read_raw_entries` rejects write without
+    // emitting repaired Doc notification or overwriting canceled row.
+    hub_rust
+        .mutate_loro_session_doc(
+            &ws,
+            sid,
+            true,
+            &lody_ports::LoroSessionDocMutation::AppendUserTurn {
+                turn_id: "t_roost_race".to_string(),
+                user_id: "u_host".to_string(),
+                author: None,
+                status: "pending".to_string(),
+                text: "roost turn race".to_string(),
+                items: None,
+                input_config: json!({
+                    "prompt": "roost turn race",
+                    "cliType": "custom",
+                    "agentType": "ok",
+                    "agentConfigId": "cfg-1",
+                }),
+                timestamp: "2026-01-01T00:00:02.000Z".to_string(),
+            },
+        )
+        .expect("append second roost user turn");
+    hub_rust
+        .mutate_loro_session_doc(
+            &ws,
+            sid,
+            true,
+            &lody_ports::LoroSessionDocMutation::EnsureAssistantTurn {
+                assistant_id: "asst_roost_race".to_string(),
+                user_turn_id: "t_roost_race".to_string(),
+                timestamp: "2026-01-01T00:00:02.100Z".to_string(),
+                started_at: 2000,
+                model_info: None,
+            },
+        )
+        .expect("ensure second roost assistant");
+    hub_rust
+        .mutate_loro_session_doc(
+            &ws,
+            sid,
+            true,
+            &lody_ports::LoroSessionDocMutation::FinishAssistantTurn {
+                assistant_id: "asst_roost_race".to_string(),
+                ended_at: 2100,
+                error_text: None,
+            },
+        )
+        .expect("finish second roost assistant");
+
+    let (entered_roost, release_roost) = dp_wrap.arm_history_gate(sid);
+    runtime_rust.notify_data_plane_room_changed(
+        &ws,
+        DataPlaneRoom::Doc {
+            doc_id: format!("session-{sid}"),
+        },
+    );
+    tokio::time::timeout(Duration::from_secs(3), entered_roost)
+        .await
+        .expect("roost_read_raw_entries did not block")
+        .expect("entered_roost channel closed");
+
+    hub_rust
+        .mutate_loro_session_doc(
+            &ws,
+            sid,
+            true,
+            &lody_ports::LoroSessionDocMutation::SetUserTurnStatus {
+                turn_id: "t_roost_race".to_string(),
+                status: "canceled".to_string(),
+                mark_read: true,
+            },
+        )
+        .expect("cancel roost row while blocked");
+
+    dp_wrap.clear_mutations();
+    let repair_race_watch = dp_wrap.arm_repair_attempt_watch(sid);
+    let pending_after_race = dp_wrap.arm_pending_turns_watch(sid);
+    let doc_signals_before_race = *push_sink_rust.doc_notify.subscribe().borrow();
+    release_roost.send(()).expect("release roost gate");
+
+    let race_outcome = tokio::time::timeout(Duration::from_secs(3), repair_race_watch)
+        .await
+        .expect("roost conditional repair not invoked")
+        .expect("repair_watch channel closed");
+    tokio::time::timeout(Duration::from_secs(3), pending_after_race)
+        .await
+        .expect("drain loop did not finish after rejected roost repair")
+        .expect("pending_watch channel closed");
+    assert!(
+        !race_outcome.applied && race_outcome.is_roost,
+        "canceled Roost row must not be repaired"
+    );
+    assert!(
+        dp_wrap.mutations_for_session(sid).is_empty(),
+        "rejected Roost repair must record zero applied mutations: {:?}",
+        dp_wrap.mutations_for_session(sid)
+    );
+    assert_eq!(
+        *push_sink_rust.doc_notify.subscribe().borrow(),
+        doc_signals_before_race,
+        "rejected Roost repair must not fire repaired Doc notification"
+    );
+    let after_race_entries = hub_rust
+        .roost_read_raw_entries(&ws, sid)
+        .expect("re-read roost entries");
+    let race_entry = after_race_entries
+        .iter()
+        .rev()
+        .find(|e| e.get("id").and_then(Value::as_str) == Some("t_roost_race"))
+        .expect("t_roost_race present");
+    assert_eq!(
+        race_entry.get("status").and_then(Value::as_str),
+        Some("canceled"),
+        "canceled Roost row must stay canceled: {race_entry:?}"
     );
 
     runtime_rust.shutdown().await;
