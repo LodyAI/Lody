@@ -2148,37 +2148,46 @@ fn append_doc_pending_user_turn(
     .expect("update latestUserMsgId");
 }
 
-async fn run_probe_turn(
-    runtime: &DaemonRuntime,
-    hub: &lody_engine::LoroEngineHub,
-    caller: &VerifiedPrincipal,
-    ws: &WorkspaceId,
+struct ProbeCtx<'a> {
+    runtime: &'a DaemonRuntime,
+    hub: &'a lody_engine::LoroEngineHub,
+    caller: &'a VerifiedPrincipal,
+    ws: &'a WorkspaceId,
+    acp_state: &'a RecordingAcpState,
+    push_sink: &'a WatchPushSink,
+}
+
+async fn run_probe_turn_inner(
+    ctx: &ProbeCtx<'_>,
     sid_probe: &SessionId,
     turn_id: &str,
     prompt: &str,
-    acp_state: &RecordingAcpState,
-    push_sink: &WatchPushSink,
-) {
-    let prompt_wait = acp_state.prompt_notify.subscribe_next();
+    existing_sink: Option<&Arc<dyn AcpEventSink>>,
+) -> Arc<dyn AcpEventSink> {
+    let prompt_wait = ctx.acp_state.prompt_notify.subscribe_next();
     assert_eq!(
-        runtime
+        ctx.runtime
             .dispatch_session_turn(
-                caller,
-                ws,
+                ctx.caller,
+                ctx.ws,
                 sid_probe,
                 make_loro_pending_turn(turn_id, prompt)
             )
             .expect("dispatch probe turn"),
         "accepted"
     );
-    let sink = wait_for_acp_sink(acp_state).await;
+    let sink = match existing_sink {
+        Some(warm) => Arc::clone(warm),
+        None => wait_for_acp_sink(ctx.acp_state).await,
+    };
     tokio::time::timeout(Duration::from_secs(2), prompt_wait)
         .await
         .expect("probe prompt sent");
     sink.on_acp_event(AcpInboundEvent::PromptFinished {
         stop_reason: "end_turn".to_string(),
     });
-    wait_until_loro_handled(hub, ws, &sid_probe.0, turn_id, push_sink).await;
+    wait_until_loro_handled(ctx.hub, ctx.ws, &sid_probe.0, turn_id, ctx.push_sink).await;
+    sink
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2241,21 +2250,20 @@ async fn loro_multi_machine_foreign_observe_only_and_handoff_preserves_state() {
         )
         .expect("foreign steer_session_rpc");
     assert!(!steer_foreign.applied);
-    assert_eq!(steer_foreign.disposition, "not-owned");
+    assert!(!steer_foreign.recovery_owned);
+    assert_eq!(steer_foreign.disposition, "no-active-turn");
 
     // Probe turn flushes runner work queues without sleep so we observe steady state.
-    run_probe_turn(
-        &runtime_rust,
-        &hub_rust,
-        &caller,
-        &ws,
-        &sid_probe,
-        "t_probe_1",
-        "probe flush 1",
-        &acp_state,
-        &push_sink_rust,
-    )
-    .await;
+    let probe_ctx = ProbeCtx {
+        runtime: &runtime_rust,
+        hub: &hub_rust,
+        caller: &caller,
+        ws: &ws,
+        acp_state: &acp_state,
+        push_sink: &push_sink_rust,
+    };
+    let probe_sink =
+        run_probe_turn_inner(&probe_ctx, &sid_probe, "t_probe_1", "probe flush 1", None).await;
 
     let foreign_meta = hub_rust
         .read_session_meta_entry(&ws, &sid_foreign.0)
@@ -2293,10 +2301,8 @@ async fn loro_multi_machine_foreign_observe_only_and_handoff_preserves_state() {
     });
     wait_until_loro_handled(&hub_rust, &ws, &sid_foreign.0, "t_ts_1", &push_sink_rust).await;
 
-    // 3. Switch ownership back to TS mid-launch + with an RPC queued turn: Rust must release locally without clobbering TS state or retaining queued turns.
-    let (gate_tx, gate_rx) = std::sync::mpsc::channel();
-    *acp_state.launch_gate.lock().expect("gate lock") = Some(gate_rx);
-    let entered_handoff = acp_state.launch_entered.subscribe_next();
+    // 3. Switch ownership back to TS mid-turn (reusing warm agent) + with an RPC queued turn: Rust must release locally without clobbering TS state or retaining queued turns.
+    let prompt_rust_active = acp_state.prompt_notify.subscribe_next();
     assert_eq!(
         runtime_rust
             .dispatch_session_turn(
@@ -2308,9 +2314,18 @@ async fn loro_multi_machine_foreign_observe_only_and_handoff_preserves_state() {
             .expect("dispatch active before handoff back"),
         "accepted"
     );
-    tokio::time::timeout(Duration::from_secs(2), entered_handoff)
+    tokio::time::timeout(Duration::from_secs(2), prompt_rust_active)
         .await
-        .expect("t_rust_active reached launch gate");
+        .expect("t_rust_active sent prompt on warm agent");
+    wait_until_live_state(
+        &runtime_rust,
+        &caller,
+        &ws,
+        &sid_foreign,
+        "running",
+        &push_sink_rust,
+    )
+    .await;
     assert_eq!(
         runtime_rust
             .dispatch_session_turn(
@@ -2334,7 +2349,6 @@ async fn loro_multi_machine_foreign_observe_only_and_handoff_preserves_state() {
     );
     sync_room_delta_between_hubs(&hub_ts, &hub_rust, &ws, &DataPlaneRoom::Meta);
     runtime_rust.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
-    gate_tx.send(()).expect("release launch gate");
 
     wait_until_live_state(
         &runtime_rust,
@@ -2345,16 +2359,12 @@ async fn loro_multi_machine_foreign_observe_only_and_handoff_preserves_state() {
         &push_sink_rust,
     )
     .await;
-    run_probe_turn(
-        &runtime_rust,
-        &hub_rust,
-        &caller,
-        &ws,
+    run_probe_turn_inner(
+        &probe_ctx,
         &sid_probe,
         "t_probe_2",
         "probe flush 2",
-        &acp_state,
-        &push_sink_rust,
+        Some(&probe_sink),
     )
     .await;
 
@@ -2384,16 +2394,12 @@ async fn loro_multi_machine_foreign_observe_only_and_handoff_preserves_state() {
         None,
     );
     runtime_rust.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
-    run_probe_turn(
-        &runtime_rust,
-        &hub_rust,
-        &caller,
-        &ws,
+    run_probe_turn_inner(
+        &probe_ctx,
         &sid_probe,
         "t_probe_3",
         "probe flush 3",
-        &acp_state,
-        &push_sink_rust,
+        Some(&probe_sink),
     )
     .await;
 
@@ -2496,15 +2502,20 @@ async fn loro_duplicate_notifications_rpc_during_prep_and_late_crdt_no_rerun() {
                 make_loro_pending_turn("t_d1", "dedup 1")
             )
             .expect("duplicate offer t_d1 after settlement"),
-        "duplicate"
+        "already-terminal"
     );
 
+    let probe_ctx = ProbeCtx {
+        runtime: &runtime,
+        hub: &hub,
+        caller: &caller,
+        ws: &ws,
+        acp_state: &acp_state,
+        push_sink: &push_sink,
+    };
     // 2. Run t_d2 then t_d3 so lastHandledUserMsgId advances to t_d3.
     for (tid, prompt) in [("t_d2", "rpc 2"), ("t_d3", "rpc 3")] {
-        run_probe_turn(
-            &runtime, &hub, &caller, &ws, &sid, tid, prompt, &acp_state, &push_sink,
-        )
-        .await;
+        run_probe_turn_inner(&probe_ctx, &sid, tid, prompt, Some(&sink_1)).await;
     }
 
     // 3. Simulate late CRDT reconnect flipping earlier settled `t_d2` back to `pending`: must repair, never re-run.
@@ -2522,10 +2533,7 @@ async fn loro_duplicate_notifications_rpc_during_prep_and_late_crdt_no_rerun() {
     runtime.notify_data_plane_room_changed(&ws, &doc_room);
     runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
 
-    run_probe_turn(
-        &runtime, &hub, &caller, &ws, &sid, "t_d4", "rpc 4", &acp_state, &push_sink,
-    )
-    .await;
+    run_probe_turn_inner(&probe_ctx, &sid, "t_d4", "rpc 4", Some(&sink_1)).await;
 
     let prompts: Vec<String> = acp_state
         .actions
@@ -2582,21 +2590,18 @@ async fn loro_targeted_cancel_isolates_active_turn_pre_start_and_queue() {
     seed_loro_session_with_agent(&hub, &ws, &mid, &sid.0, false);
     seed_loro_session_with_agent(&hub, &ws, &mid, &sid_probe.0, false);
 
+    let probe_ctx = ProbeCtx {
+        runtime: &runtime,
+        hub: &hub,
+        caller: &caller,
+        ws: &ws,
+        acp_state: &acp_state,
+        push_sink: &push_sink,
+    };
     // 1. Run t1 to completion.
-    run_probe_turn(
-        &runtime,
-        &hub,
-        &caller,
-        &ws,
-        &sid,
-        "t_c1",
-        "cancel base 1",
-        &acp_state,
-        &push_sink,
-    )
-    .await;
+    let sink = run_probe_turn_inner(&probe_ctx, &sid, "t_c1", "cancel base 1", None).await;
 
-    // 2. Start t_c2 (held active) and queue t_c3 in rpc_pending_turns.
+    // 2. Start t_c2 (held active, reusing warm agent) and queue t_c3 in rpc_pending_turns.
     let prompt_2 = acp_state.prompt_notify.subscribe_next();
     assert_eq!(
         runtime
@@ -2609,7 +2614,6 @@ async fn loro_targeted_cancel_isolates_active_turn_pre_start_and_queue() {
             .expect("dispatch t_c2"),
         "accepted"
     );
-    let sink_2 = wait_for_acp_sink(&acp_state).await;
     tokio::time::timeout(Duration::from_secs(2), prompt_2)
         .await
         .expect("t_c2 sent");
@@ -2671,16 +2675,12 @@ async fn loro_targeted_cancel_isolates_active_turn_pre_start_and_queue() {
         )
         .await
         .expect("cancel queued t_c3");
-    run_probe_turn(
-        &runtime,
-        &hub,
-        &caller,
-        &ws,
+    let _cancel_probe_sink = run_probe_turn_inner(
+        &probe_ctx,
         &sid_probe,
         "t_cancel_probe_1",
         "probe flush cancel",
-        &acp_state,
-        &push_sink,
+        None,
     )
     .await;
 
@@ -2701,7 +2701,7 @@ async fn loro_targeted_cancel_isolates_active_turn_pre_start_and_queue() {
         "neither stale t_c1 nor queued t_c3 cancel should interrupt active t_c2"
     );
 
-    sink_2.on_acp_event(AcpInboundEvent::PromptFinished {
+    sink.on_acp_event(AcpInboundEvent::PromptFinished {
         stop_reason: "end_turn".to_string(),
     });
     wait_until_loro_handled(&hub, &ws, &sid.0, "t_c2", &push_sink).await;
@@ -2779,11 +2779,10 @@ async fn loro_targeted_cancel_isolates_active_turn_pre_start_and_queue() {
     .expect("enqueue mq message");
     runtime.notify_data_plane_room_changed(&ws, &doc_room);
 
-    let sink_mq = wait_for_acp_sink(&acp_state).await;
     tokio::time::timeout(Duration::from_secs(2), prompt_mq)
         .await
         .expect("mq message promoted and launched after stale targeted cancel");
-    sink_mq.on_acp_event(AcpInboundEvent::PromptFinished {
+    sink.on_acp_event(AcpInboundEvent::PromptFinished {
         stop_reason: "end_turn".to_string(),
     });
     wait_until_loro_handled(&hub, &ws, &sid.0, "t_mq_after_stale", &push_sink).await;
@@ -2928,16 +2927,20 @@ async fn loro_foreign_observer_doc_updates_emit_zero_presence_and_handoff_clears
         "accepted"
     );
     runtime_rust.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
-    run_probe_turn(
-        &runtime_rust,
-        &hub_rust,
-        &caller,
-        &ws,
+    let probe_ctx = ProbeCtx {
+        runtime: &runtime_rust,
+        hub: &hub_rust,
+        caller: &caller,
+        ws: &ws,
+        acp_state: &acp_state,
+        push_sink: &push_sink_rust,
+    };
+    let probe_sink = run_probe_turn_inner(
+        &probe_ctx,
         &sid_probe,
         "t_pres_probe_1",
         "probe flush obs",
-        &acp_state,
-        &push_sink_rust,
+        None,
     )
     .await;
 
@@ -2973,16 +2976,12 @@ async fn loro_foreign_observer_doc_updates_emit_zero_presence_and_handoff_clears
     .await;
 
     // 3. Prior owner holding an execution slot clears presence ONCE on definitive handoff, then 0 on later Doc updates.
-    run_probe_turn(
-        &runtime_rust,
-        &hub_rust,
-        &caller,
-        &ws,
+    let _handoff_sink = run_probe_turn_inner(
+        &probe_ctx,
         &sid_handoff,
         "t_h1",
         "owned turn before handoff",
-        &acp_state,
-        &push_sink_rust,
+        None,
     )
     .await;
     wait_until_live_state(
@@ -3035,16 +3034,12 @@ async fn loro_foreign_observer_doc_updates_emit_zero_presence_and_handoff_clears
         "t_ts_2",
         4,
     );
-    run_probe_turn(
-        &runtime_rust,
-        &hub_rust,
-        &caller,
-        &ws,
+    run_probe_turn_inner(
+        &probe_ctx,
         &sid_probe,
         "t_pres_probe_2",
         "probe flush handoff",
-        &acp_state,
-        &push_sink_rust,
+        Some(&probe_sink),
     )
     .await;
 
