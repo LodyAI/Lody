@@ -1,13 +1,21 @@
 #![allow(clippy::too_many_lines)]
 
 #[cfg(feature = "connected")]
+#[path = "fixtures/streams_gateway.rs"]
+mod streams_gateway;
+
+#[cfg(feature = "connected")]
 mod connected_interop {
+    use super::streams_gateway::{
+        StreamGatewayState, contains_subslice, read_stream_snapshot, start_streams_gateway_proxy,
+        summarize_stream_appends,
+    };
     use async_trait::async_trait;
     use lody_backend::{ConvexControlBackend, ConvexE2eeBackend, DeviceCredentialResolver};
     use lody_client::{
         BlindE2eeBackendFactory, ClientCommand, ClientE2eeEngine, ClientHostBridge, ClientReply,
-        ClientStartConfig, KekCustodyPort, LodyClientPort, LodyClientRuntime,
-        LoroE2eeRuntimeEngine,
+        ClientStartConfig, E2EE_REASON_PENDING_WIPE, E2EE_REASON_REVOKED, KekCustodyPort,
+        LodyClientPort, LodyClientRuntime, LoroE2eeRuntimeEngine,
     };
     use lody_core::{
         BackendCapabilities, BackendNetworkPolicy, LodyControlBackend, ServerId, ServerProfile,
@@ -16,8 +24,8 @@ mod connected_interop {
     use lody_engine::LoroEngineHub;
     use lody_env::E2eeInteropTestEnv;
     use lody_ports::{
-        CapabilitySet, ClockPort, DataPlaneSyncPort, MachineId, PlatformCapability, PortResult,
-        SessionId, TurnId, VirtualClock, WorkspaceId, WorkspaceSecurityMode,
+        CapabilitySet, ClockPort, DataPlaneSyncPort, MachineId, PlatformCapability, PortErrorKind,
+        PortResult, SessionId, TurnId, VirtualClock, WorkspaceId, WorkspaceSecurityMode,
     };
     use loro_e2ee::loro_e2ee_core::ProtocolProfile;
     use loro_e2ee::loro_e2ee_core::protocol::epoch::envelope::envelope_routing;
@@ -129,6 +137,13 @@ mod connected_interop {
         }
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum ContentTokenCaller {
+        Ts,
+        Rust,
+        Unknown,
+    }
+
     #[derive(Clone)]
     struct LoopbackWorkspace {
         id: String,
@@ -139,6 +154,8 @@ mod connected_interop {
         records: Vec<Vec<u8>>,
         record_hashes: Vec<String>,
         valid_cred_hashes: BTreeSet<String>,
+        ts_cred_hashes: BTreeSet<String>,
+        rust_cred_hashes: BTreeSet<String>,
         pending_pair_cred_hashes: Vec<String>,
         seen_append_requests: HashMap<(String, String), (Vec<u8>, String)>,
     }
@@ -172,12 +189,15 @@ mod connected_interop {
         account_id: String,
         now_ms: u64,
         streams_base_url: Option<String>,
+        streams_gateway_url: Option<String>,
         bucket_id: String,
         workspaces: BTreeMap<String, LoopbackWorkspace>,
         account_pairings: HashMap<String, LoopbackPairing>,
         mailbox: BTreeMap<String, Vec<LoopbackEnvelope>>,
         staged_groups: HashMap<String, Value>,
         content_token_calls: Vec<(String, String)>,
+        content_token_attempts: Vec<(String, ContentTokenCaller)>,
+        stream_gateway: Arc<Mutex<StreamGatewayState>>,
     }
 
     impl LoopbackCloudState {
@@ -187,12 +207,15 @@ mod connected_interop {
                 account_id,
                 now_ms: 1_760_000_000_000,
                 streams_base_url: None,
+                streams_gateway_url: None,
                 bucket_id,
                 workspaces: BTreeMap::new(),
                 account_pairings: HashMap::new(),
                 mailbox: BTreeMap::new(),
                 staged_groups: HashMap::new(),
                 content_token_calls: Vec::new(),
+                content_token_attempts: Vec::new(),
+                stream_gateway: Arc::new(Mutex::new(StreamGatewayState::default())),
             }
         }
 
@@ -208,6 +231,20 @@ mod connected_interop {
             };
             let digest = hex::encode(Sha256::digest(&raw_bytes));
             ws.valid_cred_hashes.contains(&digest)
+        }
+
+        fn count_token_attempts(&self, ws_id: &str) -> (usize, usize) {
+            let rust_attempts = self
+                .content_token_attempts
+                .iter()
+                .filter(|(w, caller)| w == ws_id && *caller == ContentTokenCaller::Rust)
+                .count();
+            let unknown_attempts = self
+                .content_token_attempts
+                .iter()
+                .filter(|(w, caller)| w == ws_id && *caller == ContentTokenCaller::Unknown)
+                .count();
+            (rust_attempts, unknown_attempts)
         }
     }
 
@@ -302,8 +339,8 @@ mod connected_interop {
         let rec_hash_bytes = hash_record_bytes(&rec_bytes, &profile)
             .map_err(|e| err_envelope("INVALID_INPUT", &format!("bad record hash: {e}")))?;
         let rec_hash = hex::encode(rec_hash_bytes);
-        if rec_hash != req_id {
-            return Err(err_envelope("INVALID_INPUT", "requestId mismatch"));
+        if req_id.trim().is_empty() {
+            return Err(err_envelope("INVALID_INPUT", "missing requestId"));
         }
         if let Some((prev_bytes, prev_hash)) = ws
             .seen_append_requests
@@ -440,8 +477,10 @@ mod connected_interop {
                     .unwrap_or("")
                     .to_string();
                 let mut valid_cred_hashes = BTreeSet::new();
+                let mut ts_cred_hashes = BTreeSet::new();
                 if !cred_hash.is_empty() {
-                    valid_cred_hashes.insert(cred_hash);
+                    valid_cred_hashes.insert(cred_hash.clone());
+                    ts_cred_hashes.insert(cred_hash);
                 }
                 g.workspaces.insert(
                     ws_id.clone(),
@@ -454,6 +493,8 @@ mod connected_interop {
                         records: vec![genesis_bytes],
                         record_hashes: vec![genesis_hash.clone()],
                         valid_cred_hashes,
+                        ts_cred_hashes,
+                        rust_cred_hashes: BTreeSet::new(),
                         pending_pair_cred_hashes: Vec::new(),
                         seen_append_requests: HashMap::new(),
                     },
@@ -684,8 +725,9 @@ mod connected_interop {
                         .values_mut()
                         .find(|w| w.genesis_hash == row_genesis)
                     {
-                        ws.pending_pair_cred_hashes
-                            .push(hex::encode(row.credential_hash));
+                        let paired_cred_hash = hex::encode(row.credential_hash);
+                        ws.rust_cred_hashes.insert(paired_cred_hash.clone());
+                        ws.pending_pair_cred_hashes.push(paired_cred_hash);
                     }
                 }
                 let req_workspaces: Vec<Value> = args
@@ -1001,9 +1043,10 @@ mod connected_interop {
                 if !g.check_cred(ws_id, args.get("credential").and_then(Value::as_str)) {
                     return err_envelope("e2ee_invalid_credential", "bad credential");
                 }
-                let genesis = args.get("genesis").and_then(Value::as_str).unwrap_or("");
-                let epoch = args.get("epoch").and_then(Value::as_u64).unwrap_or(0) as u32;
-                let recipient = args.get("recipient").and_then(Value::as_str).unwrap_or("");
+                let slot = args.get("slot").unwrap_or(&Value::Null);
+                let genesis = slot.get("genesis").and_then(Value::as_str).unwrap_or("");
+                let epoch = slot.get("epoch").and_then(Value::as_u64).unwrap_or(0) as u32;
+                let recipient = slot.get("recipient").and_then(Value::as_str).unwrap_or("");
                 let list = g.mailbox.get(ws_id);
                 let matching: Vec<&LoopbackEnvelope> = list
                     .into_iter()
@@ -1101,12 +1144,16 @@ mod connected_interop {
                 }
                 let group = args.get("group").cloned().unwrap_or(Value::Null);
                 let key = format!(
-                    "{}:{}:{}:{}",
+                    "{}:{}:{}:{}:{}",
                     ws_id,
                     group.get("genesis").and_then(Value::as_str).unwrap_or(""),
                     group.get("epoch").and_then(Value::as_u64).unwrap_or(0),
                     group
                         .get("commitment")
+                        .and_then(Value::as_str)
+                        .unwrap_or(""),
+                    group
+                        .get("recordHash")
                         .and_then(Value::as_str)
                         .unwrap_or(""),
                 );
@@ -1126,12 +1173,16 @@ mod connected_interop {
                 }
                 let key_obj = args.get("key").unwrap_or(&Value::Null);
                 let key = format!(
-                    "{}:{}:{}:{}",
+                    "{}:{}:{}:{}:{}",
                     ws_id,
                     key_obj.get("genesis").and_then(Value::as_str).unwrap_or(""),
                     key_obj.get("epoch").and_then(Value::as_u64).unwrap_or(0),
                     key_obj
                         .get("commitment")
+                        .and_then(Value::as_str)
+                        .unwrap_or(""),
+                    key_obj
+                        .get("recordHash")
                         .and_then(Value::as_str)
                         .unwrap_or(""),
                 );
@@ -1150,12 +1201,16 @@ mod connected_interop {
                 }
                 let key_obj = args.get("key").unwrap_or(&Value::Null);
                 let key = format!(
-                    "{}:{}:{}:{}",
+                    "{}:{}:{}:{}:{}",
                     ws_id,
                     key_obj.get("genesis").and_then(Value::as_str).unwrap_or(""),
                     key_obj.get("epoch").and_then(Value::as_u64).unwrap_or(0),
                     key_obj
                         .get("commitment")
+                        .and_then(Value::as_str)
+                        .unwrap_or(""),
+                    key_obj
+                        .get("recordHash")
                         .and_then(Value::as_str)
                         .unwrap_or(""),
                 );
@@ -1173,22 +1228,57 @@ mod connected_interop {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
+                let cred_digest = match hex::decode(&cred) {
+                    Ok(raw_bytes) => Some(hex::encode(Sha256::digest(&raw_bytes))),
+                    Err(_) => None,
+                };
+                // Count synthetic caller attempts before credential validation so rejected
+                // requests are never hidden and TS renewals cannot be misattributed to Rust.
+                let caller = if let Some(ws) = g.workspaces.get(&ws_id) {
+                    match cred_digest.as_deref() {
+                        Some(d) if ws.rust_cred_hashes.contains(d) => ContentTokenCaller::Rust,
+                        Some(d) if ws.ts_cred_hashes.contains(d) => ContentTokenCaller::Ts,
+                        _ if args.get("cliToken").and_then(Value::as_str).is_some() => {
+                            ContentTokenCaller::Rust
+                        }
+                        _ => ContentTokenCaller::Unknown,
+                    }
+                } else if args.get("cliToken").and_then(Value::as_str).is_some() {
+                    ContentTokenCaller::Rust
+                } else {
+                    ContentTokenCaller::Unknown
+                };
+                g.content_token_attempts.push((ws_id.clone(), caller));
                 if !g.check_cred(&ws_id, Some(&cred)) {
                     return err_envelope("e2ee_invalid_credential", "bad content token credential");
                 }
-                let Some(gateway) = g.streams_base_url.clone() else {
+                let Some(gateway) = g
+                    .streams_gateway_url
+                    .clone()
+                    .or_else(|| g.streams_base_url.clone())
+                else {
                     return err_envelope(
                         "e2ee_content_configuration",
                         "streams gateway not configured yet",
                     );
                 };
+                let cred_role = match caller {
+                    ContentTokenCaller::Ts => "ts",
+                    ContentTokenCaller::Rust => "rust",
+                    ContentTokenCaller::Unknown => "unknown",
+                };
                 g.content_token_calls.push((ws_id.clone(), cred));
                 let idx = g.content_token_calls.len();
+                let token = format!("interop-stream-tok-{idx}");
+                g.stream_gateway
+                    .lock()
+                    .token_roles
+                    .insert(token.clone(), cred_role);
                 let bucket_id = g.bucket_id.clone();
                 let expires_in = 300u64;
                 let expires_at = g.now_ms + expires_in * 1_000;
                 ok_envelope(json!({
-                    "token": format!("interop-stream-tok-{idx}"),
+                    "token": token,
                     "bucketId": bucket_id,
                     "gatewayBaseUrl": gateway,
                     "expiresIn": expires_in,
@@ -1631,7 +1721,14 @@ mod connected_interop {
             .ok_or("streamsBaseUrl missing")?
             .to_string();
 
-        cloud.cloud_state.lock().await.streams_base_url = Some(streams_base_url);
+        let stream_gateway = Arc::clone(&cloud.cloud_state.lock().await.stream_gateway);
+        let (streams_gateway_url, streams_gateway_guard) =
+            start_streams_gateway_proxy(&streams_base_url, stream_gateway).await?;
+        {
+            let mut g = cloud.cloud_state.lock().await;
+            g.streams_base_url = Some(streams_base_url);
+            g.streams_gateway_url = Some(streams_gateway_url);
+        }
         let _attached = ts_peer.call("attach_workspace", json!({})).await?;
 
         let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
@@ -1744,6 +1841,7 @@ mod connected_interop {
         .await;
 
         let stop_res = rust_runtime.stop().await;
+        drop(streams_gateway_guard);
         outcome?;
         stop_res.map_err(|e| format!("stop rust runtime: {e}"))?;
         Ok(())
@@ -1783,8 +1881,13 @@ mod connected_interop {
                 && discovered_list[0]["trusted"] == false
                 && discovered_list[0]["admitted"] == false
                 && discovered_list[0]["readable"] == false,
-            "unexpected discovery row: {}",
-            discovered_list[0]
+            "unexpected discovery row (workspace_match={}, genesis_match={}, member_match={}, trusted={:?}, admitted={:?}, readable={:?})",
+            discovered_list[0]["workspaceId"] == cloud.workspace_id,
+            discovered_list[0]["genesisHash"] == expected.genesis_hash,
+            discovered_list[0]["membershipId"] == expected.member_id,
+            discovered_list[0]["trusted"].as_bool(),
+            discovered_list[0]["admitted"].as_bool(),
+            discovered_list[0]["readable"].as_bool()
         );
 
         ensure!(
@@ -1816,7 +1919,10 @@ mod connected_interop {
             pair_init["genesisHash"] == expected.genesis_hash
                 && pair_init["memberId"] == expected.member_id
                 && pair_init["account"] == cloud.account_id,
-            "pair_initiate returned unexpected binding: {pair_init}"
+            "pair_initiate returned unexpected binding (genesis_match={}, member_match={}, account_match={})",
+            pair_init["genesisHash"] == expected.genesis_hash,
+            pair_init["memberId"] == expected.member_id,
+            pair_init["account"] == cloud.account_id
         );
         let pairing_code = pair_init["pairingCode"]
             .as_str()
@@ -1843,7 +1949,7 @@ mod connected_interop {
             "pair_complete before TS approval must fail closed"
         );
 
-        let _ts_approved = ts_peer
+        let ts_approved = ts_peer
             .call(
                 "approve_pairing",
                 json!({
@@ -1852,20 +1958,88 @@ mod connected_interop {
                 }),
             )
             .await?;
+        let approved_outcomes = ts_approved["approval"]["workspaces"]
+            .as_array()
+            .ok_or("TS approve_pairing returned missing workspaces array")?;
+        ensure!(
+            approved_outcomes.len() == 1 && approved_outcomes[0]["outcome"] == "admitted",
+            "TS approve_pairing did not admit workspace (count={}, outcome_admitted={})",
+            approved_outcomes.len(),
+            approved_outcomes
+                .first()
+                .is_some_and(|w| w["outcome"] == "admitted")
+        );
 
-        let completed = exec_e2ee(
+        let completed = match exec_e2ee(
             rust_runtime,
             &ws,
             "pair_complete",
             json!({ "userIdHex": expected.user_id_hex }),
         )
         .await
-        .map_err(|e| format!("pair_complete after TS approval: {e}"))?;
+        {
+            Ok(val) => val,
+            Err(err) => {
+                let lookup_id = pair_init["lookupId"].as_str().unwrap_or("");
+                let g = cloud.cloud_state.lock().await;
+                let pairing_diag = g.account_pairings.get(lookup_id).map(|p| {
+                    let first = p.approvals.last();
+                    let first_invs = first
+                        .and_then(|a| a.get("invitations"))
+                        .and_then(Value::as_array);
+                    let first_inv = first_invs.and_then(|arr| arr.first());
+                    let preview_items = first_inv
+                        .and_then(|i| i.get("mailboxPreview"))
+                        .and_then(|m| m.get("items"))
+                        .and_then(Value::as_array)
+                        .map_or(0, Vec::len);
+                    (
+                        p.status == "approved",
+                        p.approvals.len(),
+                        first_invs.map_or(0, Vec::len),
+                        first_inv
+                            .and_then(|i| i.get("mailboxPreview"))
+                            .is_some_and(|m| !m.is_null()),
+                        preview_items,
+                    )
+                });
+                let mailbox_len = g.mailbox.get(cloud.workspace_id).map_or(0, Vec::len);
+                let (approved, approvals, invs, has_preview, preview_items) =
+                    pairing_diag.unwrap_or((false, 0, 0, false, 0));
+                return Err(format!(
+                    "pair_complete after TS approval: {err} [pairing_found={}, approved={}, approvals={}, invs={}, has_preview={}, preview_items={}, mailbox_len={}]",
+                    pairing_diag.is_some(),
+                    approved,
+                    approvals,
+                    invs,
+                    has_preview,
+                    preview_items,
+                    mailbox_len
+                ));
+            }
+        };
         ensure!(
             completed["genesisHash"] == expected.genesis_hash
                 && completed["memberId"] == expected.member_id
-                && completed["state"]["phase"] == "unlocked",
-            "unexpected pair_complete state: {completed}"
+                && completed["epoch"] == 0
+                && completed["state"]["phase"] == "unlocked"
+                && completed["state"]["installedEpochs"] == json!([0])
+                && completed["state"]["canSealWrites"] == true
+                && completed["state"]["sealEpoch"] == 0
+                && completed["state"]["awaitingKeys"] == false
+                && completed["state"]["revoked"] == false
+                && completed["state"]["pendingWipe"] == false,
+            "unexpected pair_complete state (genesis_match={}, member_match={}, epoch={:?}, phase={:?}, installed_epochs={}, can_seal={:?}, seal_epoch={:?}, awaiting_keys={:?}, revoked={:?}, pending_wipe={:?})",
+            completed["genesisHash"] == expected.genesis_hash,
+            completed["memberId"] == expected.member_id,
+            completed["epoch"].as_u64(),
+            completed["state"]["phase"].as_str(),
+            completed["state"]["installedEpochs"],
+            completed["state"]["canSealWrites"].as_bool(),
+            completed["state"]["sealEpoch"].as_u64(),
+            completed["state"]["awaitingKeys"].as_bool(),
+            completed["state"]["revoked"].as_bool(),
+            completed["state"]["pendingWipe"].as_bool()
         );
         ensure!(
             rust_runtime.e2ee_engine().workspace_security_mode(&ws)
@@ -1875,13 +2049,63 @@ mod connected_interop {
             "workspace security mode must be Encrypted after pairing"
         );
 
+        let pre_sync_status = exec_e2ee(rust_runtime, &ws, "status", json!({}))
+            .await
+            .map_err(|e| format!("status after pair_complete: {e}"))?;
+        ensure!(
+            pre_sync_status["phase"] == "unlocked"
+                && pre_sync_status["installedEpochs"] == json!([0])
+                && pre_sync_status["canSealWrites"] == true
+                && pre_sync_status["sealEpoch"] == 0
+                && pre_sync_status["awaitingKeys"] == false
+                && pre_sync_status["revoked"] == false
+                && pre_sync_status["pendingWipe"] == false,
+            "epoch 0 must be installed and usable immediately after pair_complete (phase={:?}, installed_epochs={}, can_seal={:?}, seal_epoch={:?}, awaiting_keys={:?}, revoked={:?}, pending_wipe={:?})",
+            pre_sync_status["phase"].as_str(),
+            pre_sync_status["installedEpochs"],
+            pre_sync_status["canSealWrites"].as_bool(),
+            pre_sync_status["sealEpoch"].as_u64(),
+            pre_sync_status["awaitingKeys"].as_bool(),
+            pre_sync_status["revoked"].as_bool(),
+            pre_sync_status["pendingWipe"].as_bool()
+        );
+
+        // `sync_envelopes["installedEpochs"]` reports epochs newly installed during that sync.
+        // Because `pair_complete` already installed epoch 0, re-syncing reports `[]` newly
+        // installed while snapshot `state["installedEpochs"]` and `status` still hold `[0]`.
         let synced_envelopes = exec_e2ee(rust_runtime, &ws, "sync_envelopes", json!({}))
             .await
             .map_err(|e| format!("sync_envelopes after pair_complete: {e}"))?;
         ensure!(
-            synced_envelopes["installedEpochs"] == json!([0]),
-            "expected installedEpochs [0], got {}",
-            synced_envelopes["installedEpochs"]
+            synced_envelopes["installedEpochs"] == json!([])
+                && synced_envelopes["failedIds"] == json!([])
+                && synced_envelopes["state"]["installedEpochs"] == json!([0])
+                && synced_envelopes["state"]["canSealWrites"] == true
+                && synced_envelopes["state"]["sealEpoch"] == 0
+                && synced_envelopes["state"]["revoked"] == false,
+            "unexpected sync_envelopes reply after pair_complete (newly_installed={}, failed_count={}, state_installed={}, can_seal={:?}, seal_epoch={:?}, revoked={:?})",
+            synced_envelopes["installedEpochs"],
+            synced_envelopes["failedIds"].as_array().map_or(0, Vec::len),
+            synced_envelopes["state"]["installedEpochs"],
+            synced_envelopes["state"]["canSealWrites"].as_bool(),
+            synced_envelopes["state"]["sealEpoch"].as_u64(),
+            synced_envelopes["state"]["revoked"].as_bool()
+        );
+        let post_sync_status = exec_e2ee(rust_runtime, &ws, "status", json!({}))
+            .await
+            .map_err(|e| format!("status after sync_envelopes: {e}"))?;
+        ensure!(
+            post_sync_status["phase"] == "unlocked"
+                && post_sync_status["installedEpochs"] == json!([0])
+                && post_sync_status["canSealWrites"] == true
+                && post_sync_status["sealEpoch"] == 0
+                && post_sync_status["revoked"] == false
+                && post_sync_status["pendingWipe"] == false,
+            "epoch 0 must remain installed and usable after sync_envelopes (phase={:?}, installed_epochs={}, can_seal={:?}, seal_epoch={:?})",
+            post_sync_status["phase"].as_str(),
+            post_sync_status["installedEpochs"],
+            post_sync_status["canSealWrites"].as_bool(),
+            post_sync_status["sealEpoch"].as_u64()
         );
 
         // 2. Ledger: both TS and Rust independently verify the same active devices & genesis.
@@ -1889,13 +2113,34 @@ mod connected_interop {
             .await
             .map_err(|e| format!("rust sync_ledger: {e}"))?;
         ensure!(
+            rust_ledger["genesisHash"] == expected.genesis_hash
+                && rust_ledger["epoch"] == 0
+                && rust_ledger["memberCount"] == 1
+                && rust_ledger["deviceCount"] == 2
+                && rust_ledger["rotationRequired"] == false
+                && rust_ledger["state"]["installedEpochs"] == json!([0])
+                && rust_ledger["state"]["revoked"] == false
+                && rust_ledger["state"]["pendingWipe"] == false,
+            "unexpected rust sync_ledger reply (genesis_match={}, epoch={:?}, members={:?}, devices={:?}, rotation_required={:?}, revoked={:?})",
             rust_ledger["genesisHash"] == expected.genesis_hash,
-            "rust_ledger genesisHash mismatch: {}",
-            rust_ledger["genesisHash"]
+            rust_ledger["epoch"].as_u64(),
+            rust_ledger["memberCount"].as_u64(),
+            rust_ledger["deviceCount"].as_u64(),
+            rust_ledger["rotationRequired"].as_bool(),
+            rust_ledger["state"]["revoked"].as_bool()
         );
         let rust_devices_reply = exec_e2ee(rust_runtime, &ws, "list_devices", json!({}))
             .await
             .map_err(|e| format!("rust list_devices: {e}"))?;
+        ensure!(
+            rust_devices_reply["state"]["revoked"] == false
+                && rust_devices_reply["state"]["pendingWipe"] == false
+                && rust_devices_reply["state"]["installedEpochs"] == json!([0]),
+            "unexpected list_devices state (revoked={:?}, pending_wipe={:?}, installed_epochs={})",
+            rust_devices_reply["state"]["revoked"].as_bool(),
+            rust_devices_reply["state"]["pendingWipe"].as_bool(),
+            rust_devices_reply["state"]["installedEpochs"]
+        );
         let rust_devices = rust_devices_reply["devices"]
             .as_array()
             .ok_or("rust devices array missing")?;
@@ -1904,18 +2149,18 @@ mod connected_interop {
             "expected 2 active devices in Rust ledger, got {}",
             rust_devices.len()
         );
+        let has_ts_device = rust_devices.iter().any(|d| {
+            d["deviceId"] == expected.ts_device_id && d["membershipId"] == expected.member_id
+        });
+        let has_rust_device = rust_devices
+            .iter()
+            .any(|d| d["deviceId"] == rust_device_id && d["membershipId"] == expected.member_id);
         ensure!(
-            rust_devices
-                .iter()
-                .any(|d| d["deviceId"] == expected.ts_device_id
-                    && d["membershipId"].as_str().is_some()),
-            "TS device missing from Rust list_devices: {rust_devices_reply}"
-        );
-        ensure!(
-            rust_devices
-                .iter()
-                .any(|d| d["deviceId"] == rust_device_id && d["membershipId"].as_str().is_some()),
-            "Rust device missing from Rust list_devices: {rust_devices_reply}"
+            has_ts_device && has_rust_device,
+            "Rust list_devices missing expected active devices (device_count={}, has_ts_device={}, has_rust_device={})",
+            rust_devices.len(),
+            has_ts_device,
+            has_rust_device
         );
 
         let ts_ledger = ts_peer
@@ -1927,9 +2172,12 @@ mod connected_interop {
                 }),
             )
             .await?;
+        let ts_active_count = ts_ledger["activeDeviceIds"].as_array().map_or(0, Vec::len);
         ensure!(
-            ts_ledger["recordCount"].as_u64().unwrap_or(0) >= 2,
-            "TS verified ledger must include genesis + admission records: {ts_ledger}"
+            ts_ledger["recordCount"].as_u64().unwrap_or(0) >= 2 && ts_active_count == 2,
+            "TS verified ledger must include genesis + admission records (record_count={:?}, active_device_count={})",
+            ts_ledger["recordCount"].as_u64(),
+            ts_active_count
         );
 
         // 3. Encrypted content: TS publishes an encrypted Meta + LoroDoc session via loopback
@@ -2091,6 +2339,40 @@ mod connected_interop {
         let rust_turn_id = "u_rs_1";
         let rust_marker = "encrypted-hello-from-rust-peer";
 
+        let streams_base_url = cloud
+            .cloud_state
+            .lock()
+            .await
+            .streams_base_url
+            .clone()
+            .ok_or("streams_base_url missing before writeback")?;
+        let meta_stream_id = format!("{}:meta", cloud.workspace_id);
+        let doc_stream_id = format!("{}:s:{rust_session_id}", cloud.workspace_id);
+        let meta_stream_path = format!("/ds/{}/{meta_stream_id}", cloud.bucket_id);
+        let doc_stream_path = format!("/ds/{}/{doc_stream_id}", cloud.bucket_id);
+
+        let meta_before =
+            read_stream_snapshot(&streams_base_url, cloud.bucket_id, &meta_stream_id, "-1")
+                .await
+                .map_err(|e| format!("read meta stream before rust writeback: {e}"))?;
+        ensure!(
+            meta_before.status == 200 && !meta_before.next_offset.is_empty(),
+            "meta stream must exist before rust writeback (status={}, has_offset={})",
+            meta_before.status,
+            !meta_before.next_offset.is_empty()
+        );
+        let doc_before =
+            read_stream_snapshot(&streams_base_url, cloud.bucket_id, &doc_stream_id, "-1")
+                .await
+                .map_err(|e| format!("read doc stream before rust writeback: {e}"))?;
+        ensure!(
+            doc_before.status == 404,
+            "writeback doc stream must not exist before rust create (status={})",
+            doc_before.status
+        );
+        let stream_gateway = Arc::clone(&cloud.cloud_state.lock().await.stream_gateway);
+        let gateway_write_cursor = stream_gateway.lock().events.len();
+
         rust_runtime
             .execute(ClientCommand::Session {
                 action: "create".to_string(),
@@ -2128,16 +2410,93 @@ mod connected_interop {
         else {
             return Err("expected json reply from writeback workspace sync".to_string());
         };
+        let sync_blocked = writeback_sync_json["blockedRooms"]
+            .as_u64()
+            .unwrap_or(u64::MAX);
+        let sync_pushed = writeback_sync_json["pushedFrames"].as_u64().unwrap_or(0);
         ensure!(
-            writeback_sync_json["blockedRooms"] == 0,
-            "writeback sync left blockedRooms: {writeback_sync_json}"
-        );
-        ensure!(
-            writeback_sync_json["pushedFrames"].as_u64().unwrap_or(0) >= 1,
-            "writeback sync must push encrypted frames: {writeback_sync_json}"
+            sync_blocked == 0,
+            "writeback sync left blockedRooms={sync_blocked} (sync_pushed={sync_pushed})"
         );
 
-        let _ts_verified_writeback = ts_peer
+        // Background live push (`loro-repo-engine` `wake_namespace`) may already drain
+        // encrypted outbox frames during `Session::create` / `send_message`, so explicit
+        // `Workspace::sync` can observe `pushedFrames=0`. Verify actual encrypted stream writes
+        // and non-empty ciphertext increments on the loopback cloud gateway BEFORE TS pulls.
+        let (
+            rust_meta_appends,
+            rust_meta_bytes,
+            rust_doc_appends,
+            rust_doc_bytes,
+            non_rust_writes,
+            ts_read_cursor,
+        ) = {
+            let gw = stream_gateway.lock();
+            let events = &gw.events[gateway_write_cursor..];
+            let (rust_meta_appends, rust_meta_bytes) =
+                summarize_stream_appends(events, &meta_stream_path);
+            let (rust_doc_appends, rust_doc_bytes) =
+                summarize_stream_appends(events, &doc_stream_path);
+            let non_rust_writes = events
+                .iter()
+                .filter(|e| (e.method == "POST" || e.method == "PUT") && e.cred_role != "rust")
+                .count();
+            (
+                rust_meta_appends,
+                rust_meta_bytes,
+                rust_doc_appends,
+                rust_doc_bytes,
+                non_rust_writes,
+                gw.events.len(),
+            )
+        };
+        ensure!(
+            rust_meta_appends >= 1 && rust_doc_appends >= 1 && non_rust_writes == 0,
+            "writeback must upload encrypted frames to both meta and doc streams with rust credential (sync_pushed={sync_pushed}, blocked_rooms={sync_blocked}, rust_meta_appends={rust_meta_appends}, rust_meta_bytes={rust_meta_bytes}, rust_doc_appends={rust_doc_appends}, rust_doc_bytes={rust_doc_bytes}, non_rust_writes={non_rust_writes})"
+        );
+
+        let meta_after = read_stream_snapshot(
+            &streams_base_url,
+            cloud.bucket_id,
+            &meta_stream_id,
+            &meta_before.next_offset,
+        )
+        .await
+        .map_err(|e| format!("read meta stream increment after rust writeback: {e}"))?;
+        ensure!(
+            meta_after.status == 200
+                && meta_after.next_offset != meta_before.next_offset
+                && !meta_after.body.is_empty(),
+            "meta stream must record non-empty increment after rust writeback (status={}, offset_advanced={}, delta_bytes={})",
+            meta_after.status,
+            meta_after.next_offset != meta_before.next_offset,
+            meta_after.body.len()
+        );
+        ensure!(
+            !contains_subslice(&meta_after.body, rust_title.as_bytes()),
+            "meta stream increment must contain ciphertext, not plaintext title"
+        );
+
+        let doc_after =
+            read_stream_snapshot(&streams_base_url, cloud.bucket_id, &doc_stream_id, "-1")
+                .await
+                .map_err(|e| format!("read doc stream after rust writeback: {e}"))?;
+        ensure!(
+            doc_after.status == 200
+                && !doc_after.next_offset.is_empty()
+                && !doc_after.body.is_empty(),
+            "writeback doc stream must exist with encrypted payload after rust writeback (status={}, has_offset={}, bytes={})",
+            doc_after.status,
+            !doc_after.next_offset.is_empty(),
+            doc_after.body.len()
+        );
+        ensure!(
+            !contains_subslice(&doc_after.body, rust_marker.as_bytes())
+                && !contains_subslice(&doc_after.body, rust_turn_id.as_bytes()),
+            "writeback doc stream must contain ciphertext, not plaintext turn/prompt"
+        );
+
+        let ts_verified_writeback = ts_peer
             .call(
                 "verify_rust_writeback",
                 json!({
@@ -2149,6 +2508,38 @@ mod connected_interop {
                 }),
             )
             .await?;
+        ensure!(
+            ts_verified_writeback["verified"] == true
+                && ts_verified_writeback["roomId"] == format!("session-{rust_session_id}")
+                && ts_verified_writeback["metaBlockedRooms"] == 0
+                && ts_verified_writeback["title"] == rust_title
+                && ts_verified_writeback["mqCount"] == 1
+                && ts_verified_writeback["matchedTurn"]["turnId"] == rust_turn_id
+                && ts_verified_writeback["matchedTurn"]["prompt"] == rust_marker,
+            "TS verify_rust_writeback returned unexpected result (verified={:?}, meta_blocked={:?}, meta_pulled={:?}, title_match={}, mq_count={:?})",
+            ts_verified_writeback["verified"].as_bool(),
+            ts_verified_writeback["metaBlockedRooms"].as_u64(),
+            ts_verified_writeback["metaPulledFrames"].as_u64(),
+            ts_verified_writeback["title"] == rust_title,
+            ts_verified_writeback["mqCount"].as_u64()
+        );
+        let doc_bootstrap_path = format!("{doc_stream_path}/bootstrap");
+        let ts_doc_reads = {
+            let gw = stream_gateway.lock();
+            gw.events[ts_read_cursor..]
+                .iter()
+                .filter(|e| {
+                    e.cred_role == "ts"
+                        && e.method == "GET"
+                        && (e.path == doc_stream_path || e.path == doc_bootstrap_path)
+                        && e.status == 200
+                })
+                .count()
+        };
+        ensure!(
+            ts_doc_reads >= 1,
+            "TS must pull encrypted writeback session doc stream via independent TS credential (ts_doc_reads={ts_doc_reads})"
+        );
 
         // Verify loopback content token calls used real distinct per-device credentials.
         let token_calls = cloud.cloud_state.lock().await.content_token_calls.clone();
@@ -2156,6 +2547,197 @@ mod connected_interop {
         ensure!(
             unique_creds.len() >= 2,
             "TS and Rust devices must mint encrypted content tokens with distinct device credentials"
+        );
+
+        // 5. Personal device revocation (TS revokes Rust): verify TS rotation and Rust fail-closed refusal.
+        Box::pin(verify_ts_revokes_rust_device(
+            ts_peer,
+            rust_runtime,
+            cloud,
+            expected,
+            &rust_device_id,
+            rust_session_id,
+        ))
+        .await?;
+
+        Ok(())
+    }
+
+    async fn verify_ts_revokes_rust_device(
+        ts_peer: &mut TsPeerClient,
+        rust_runtime: &Arc<LodyClientRuntime>,
+        cloud: &InteropCloudContext<'_>,
+        expected: &InteropExpectedIdentity<'_>,
+        rust_device_id: &str,
+        rust_session_id: &str,
+    ) -> Result<(), String> {
+        let ws = WorkspaceId(cloud.workspace_id.to_string());
+        let pre_status = exec_e2ee(rust_runtime, &ws, "status", json!({}))
+            .await
+            .map_err(|e| format!("status before TS revocation: {e}"))?;
+        ensure!(
+            pre_status["phase"] == "unlocked"
+                && pre_status["revoked"] == false
+                && pre_status["pendingWipe"] == false
+                && pre_status["canSealWrites"] == true
+                && pre_status["sealEpoch"] == 0
+                && pre_status["installedEpochs"] == json!([0]),
+            "unexpected pre-revocation Rust status: {pre_status}"
+        );
+        let (pre_ledger_len, (pre_rust_token_attempts, pre_unknown_token_attempts)) = {
+            let g = cloud.cloud_state.lock().await;
+            let len = g
+                .workspaces
+                .get(cloud.workspace_id)
+                .map_or(0, |w| w.records.len());
+            (len, g.count_token_attempts(cloud.workspace_id))
+        };
+        ensure!(
+            pre_ledger_len >= 2,
+            "expected at least 2 ledger records before revocation, got {pre_ledger_len}"
+        );
+        ensure!(
+            pre_rust_token_attempts >= 1 && pre_unknown_token_attempts == 0,
+            "expected >=1 attributed Rust token attempt and 0 unattributed attempts before revocation (rust={pre_rust_token_attempts}, unknown={pre_unknown_token_attempts})"
+        );
+
+        let revoke_reply = ts_peer
+            .call(
+                "revoke_device",
+                json!({
+                    "workspaceId": cloud.workspace_id,
+                    "targetDeviceId": rust_device_id,
+                }),
+            )
+            .await?;
+        let before_records = revoke_reply["beforeRecordCount"].as_u64().unwrap_or(0);
+        let after_records = revoke_reply["afterRecordCount"].as_u64().unwrap_or(0);
+        ensure!(
+            revoke_reply["beforeEpoch"] == 0
+                && revoke_reply["afterEpoch"] == 1
+                && after_records > before_records
+                && revoke_reply["afterDeviceIds"] == json!([expected.ts_device_id]),
+            "TS revoke_device must advance epoch 0->1 and leave only TS device active: {revoke_reply}"
+        );
+        let post_revoke_ledger_len = {
+            let g = cloud.cloud_state.lock().await;
+            g.workspaces
+                .get(cloud.workspace_id)
+                .map_or(0, |w| w.records.len())
+        };
+        ensure!(
+            post_revoke_ledger_len > pre_ledger_len,
+            "loopback ledger must advance after TS revocation (before={pre_ledger_len}, after={post_revoke_ledger_len})"
+        );
+
+        // Simulated cloud only validates client-side revocation here (it does not invalidate
+        // server-side credentials), so refusals below verify Rust client ledger replay & wipe.
+        let sync_ledger_err = match exec_e2ee(rust_runtime, &ws, "sync_ledger", json!({})).await {
+            Ok(unexpected) => {
+                return Err(format!(
+                    "revoked Rust sync_ledger must fail closed, got Ok({unexpected})"
+                ));
+            }
+            Err(err) => err,
+        };
+        let expected_pending_wipe = format!("{E2EE_REASON_PENDING_WIPE}device_revoked");
+        let expected_revoked = format!("{E2EE_REASON_REVOKED}device_revoked");
+        ensure!(
+            sync_ledger_err.kind == PortErrorKind::Forbidden
+                && sync_ledger_err.message == expected_pending_wipe,
+            "revoked Rust sync_ledger must fail with Forbidden('{expected_pending_wipe}'), got {:?}: {}",
+            sync_ledger_err.kind,
+            sync_ledger_err.message
+        );
+
+        let post_status = exec_e2ee(rust_runtime, &ws, "status", json!({}))
+            .await
+            .map_err(|e| format!("status after TS revocation: {e}"))?;
+        let revoked_or_pending_wipe = (post_status["phase"] == "revoked"
+            && post_status["pendingWipe"] == false)
+            || (post_status["phase"] == "pending_wipe" && post_status["pendingWipe"] == true);
+        ensure!(
+            revoked_or_pending_wipe
+                && post_status["revoked"] == true
+                && post_status["wipeReason"] == "device_revoked"
+                && post_status["canSealWrites"] == false
+                && post_status["sealingHeld"] == true
+                && post_status["receivingHeld"] == true
+                && post_status["sealEpoch"].is_null()
+                && post_status["installedEpochs"] == json!([]),
+            "unexpected Rust status after revocation sync_ledger: {post_status}"
+        );
+
+        let (mid_rust_token_attempts, mid_unknown_token_attempts) = cloud
+            .cloud_state
+            .lock()
+            .await
+            .count_token_attempts(cloud.workspace_id);
+        ensure!(
+            mid_rust_token_attempts == pre_rust_token_attempts && mid_unknown_token_attempts == 0,
+            "revocation sync_ledger/status stage must not trigger Rust or unattributed content token attempts (before={pre_rust_token_attempts}, mid={mid_rust_token_attempts}, unknown={mid_unknown_token_attempts})"
+        );
+
+        // Reuse previously succeeding Session.send_message & Workspace.sync paths and assert
+        // exact revocation refusal codes rather than generic network/transport errors.
+        let revoked_send_err = match rust_runtime
+            .execute(ClientCommand::Session {
+                action: "send_message".to_string(),
+                workspace_id: ws.clone(),
+                session_id: Some(SessionId(rust_session_id.to_string())),
+                turn_id: Some(TurnId("u_rs_revoked_after_1".to_string())),
+                payload: json!({ "prompt": "encrypted-msg-after-revocation-must-fail" }),
+            })
+            .await
+        {
+            Ok(unexpected) => {
+                return Err(format!(
+                    "revoked Rust Session.send_message must fail closed, got {unexpected:?}"
+                ));
+            }
+            Err(err) => err,
+        };
+        ensure!(
+            revoked_send_err.kind == PortErrorKind::Forbidden
+                && (revoked_send_err.message == expected_revoked
+                    || revoked_send_err.message == expected_pending_wipe),
+            "revoked Rust Session.send_message must fail with Forbidden revocation reason, got {:?}: {}",
+            revoked_send_err.kind,
+            revoked_send_err.message
+        );
+
+        let revoked_sync_err = match rust_runtime
+            .execute(ClientCommand::Workspace {
+                action: "sync".to_string(),
+                workspace_id: Some(ws),
+                payload: json!({}),
+            })
+            .await
+        {
+            Ok(unexpected) => {
+                return Err(format!(
+                    "revoked Rust Workspace.sync must fail closed, got {unexpected:?}"
+                ));
+            }
+            Err(err) => err,
+        };
+        ensure!(
+            revoked_sync_err.kind == PortErrorKind::Forbidden
+                && (revoked_sync_err.message == expected_revoked
+                    || revoked_sync_err.message == expected_pending_wipe),
+            "revoked Rust Workspace.sync must fail with Forbidden revocation reason, got {:?}: {}",
+            revoked_sync_err.kind,
+            revoked_sync_err.message
+        );
+
+        let (post_rust_token_attempts, post_unknown_token_attempts) = cloud
+            .cloud_state
+            .lock()
+            .await
+            .count_token_attempts(cloud.workspace_id);
+        ensure!(
+            post_rust_token_attempts == pre_rust_token_attempts && post_unknown_token_attempts == 0,
+            "revoked Rust device must not attempt content token requests after revocation refusal (before={pre_rust_token_attempts}, after={post_rust_token_attempts}, unknown={post_unknown_token_attempts})"
         );
 
         Ok(())

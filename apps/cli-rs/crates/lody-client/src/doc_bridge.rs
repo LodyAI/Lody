@@ -236,12 +236,17 @@ impl LodyExternalDocBridge {
     fn doc_handle(&self, workspace_id: &WorkspaceId, raw_doc_id: &str) -> PortResult<DocHandle> {
         let mode = self.e2ee_engine.workspace_security_mode(workspace_id);
         let config = if let Some(ref coord) = self.remote_coordinator {
-            coord.namespace_config_for(&mode)?
+            coord.namespace_config_for(workspace_id, &mode)?
         } else {
+            let writer = if matches!(mode, WorkspaceSecurityMode::Encrypted { .. }) {
+                self.e2ee_engine.writer_id_for_workspace(workspace_id)
+            } else {
+                None
+            };
             let remote_id = self.state.lock().remote_id.clone();
             NamespaceConfig {
                 encryption: encryption_policy_for(&mode)?,
-                writer: None,
+                writer,
                 remote_id,
                 ..NamespaceConfig::default()
             }

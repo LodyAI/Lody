@@ -1263,17 +1263,22 @@ impl TodayManager {
             .as_ref()
             .ok_or_else(|| PortError::capability_unavailable("today_repo_client"))?;
         let ws = WorkspaceId(workspace_id.to_string());
-        let encryption = match binding
-            .e2ee_engine
-            .as_ref()
-            .map(|e| e.workspace_security_mode(&ws))
-        {
-            Some(ref mode) => crate::encrypted_remote::encryption_policy_for(mode)?,
-            None => EncryptionPolicy::Plaintext,
+        let (encryption, writer) = match binding.e2ee_engine.as_ref() {
+            Some(e) => {
+                let mode = e.workspace_security_mode(&ws);
+                let encryption = crate::encrypted_remote::encryption_policy_for(&mode)?;
+                let writer = if encryption == EncryptionPolicy::Encrypted {
+                    e.writer_id_for_workspace(&ws)
+                } else {
+                    None
+                };
+                (encryption, writer)
+            }
+            None => (EncryptionPolicy::Plaintext, None),
         };
         let config = NamespaceConfig {
             encryption,
-            writer: None,
+            writer,
             remote_id: binding.remote_id.clone(),
             ..NamespaceConfig::default()
         };

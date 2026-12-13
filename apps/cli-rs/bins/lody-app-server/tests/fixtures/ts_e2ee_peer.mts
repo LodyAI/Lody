@@ -218,6 +218,7 @@ const {
   verifyLedger,
   hashRecordBytes,
   deviceIdHex,
+  transportKeyHex,
 } = e2eeCoreProto;
 const {
   CLIENT_IDENTITY_PURPOSES,
@@ -468,6 +469,7 @@ interface State {
     close: (...args: unknown[]) => Promise<void>;
     refresh: (...args: unknown[]) => Promise<unknown>;
     ledgerView: (id: string) => Promise<{ status: unknown; recordsHex: string[] }>;
+    revokeDeviceAndRotate: (id: string, transportKeyHex: string) => Promise<void>;
     contentStreamsToken: (id: string, rejected?: string) => Promise<{
       token: string;
       bucketId: string;
@@ -514,6 +516,7 @@ interface State {
   signatureSeed: Uint8Array | null;
   epoch0Key: Uint8Array | null;
   fatalErrors: string[];
+  approveDiagnostics: string[];
   closeAll: (() => Promise<void>) | null;
 }
 
@@ -539,6 +542,7 @@ const state: State = {
   signatureSeed: null,
   epoch0Key: null,
   fatalErrors: [],
+  approveDiagnostics: [],
   closeAll: null,
 };
 
@@ -548,9 +552,7 @@ async function terminateOwnedDetachedHosts(): Promise<void> {
   for (const pid of pids) {
     try {
       process.kill(pid, 'SIGTERM');
-    } catch {
-      // Ignore ESRCH if the host already exited.
-    }
+    } catch {}
   }
 }
 
@@ -626,7 +628,6 @@ async function handleInit(params: {
     throw new Error(`handleInit requires finite positive nowMs, got ${String(nowMs)}`);
   }
 
-  // Register teardown before allocating any sockets, scopes, or keys so init failures clean up too.
   registerEarlyCleanup();
   state.nowMs = nowMs;
   state.workspaceId = workspaceId;
@@ -814,7 +815,6 @@ async function handleInit(params: {
     sqliteSubmissionJournal({ path: path.join(sqliteDir, 'submissions.sqlite') })
   ).pipe(Layer.provideMerge(wsScopeLayer));
 
-  // Prepare the initial installation, credential packet, pairing original, and sealed epoch 0 key.
   await Effect.runPromise(
     Effect.scoped(
       Effect.gen(function* () {
@@ -1050,7 +1050,6 @@ async function handleInit(params: {
     pairingOrigLayer
   );
 
-  // Accept the workspace history into the host once before opening the workspace runtime.
   await Effect.runPromise(
     Effect.scoped(
       Effect.gen(function* () {
@@ -1171,6 +1170,7 @@ async function handleInit(params: {
     historyBatch: (items: unknown) => Effect.tryPromise(() => pairingPorts.historyBatch(items)),
     appendRecordsBatch: (items: unknown) =>
       Effect.tryPromise(() => pairingPorts.appendRecordsBatch(items)),
+    diagnostics: recordSanitizedDiag,
   });
   state.accountPairing = makeAccountPairing({
     store: makeMemoryAccountPairingStore(),
@@ -1180,6 +1180,7 @@ async function handleInit(params: {
     relay: pairingPorts.relay,
     approverWorkspaces,
     requesterWorkspaces: () => Effect.succeed([]),
+    diagnostics: recordSanitizedDiag,
   });
 
   state.genesis = genesis;
@@ -1213,7 +1214,6 @@ async function handleAttachWorkspace() {
   }
   const { workspaceId, genesisHash, genesis, deviceId, signatureSeed, epoch0Key, repoDir, tsSigningPublicKey } = state;
 
-  // Connect TS native repo engine and attach the encrypted workspace AFTER loopback Convex knows streamsBaseUrl.
   const nativeConn = await connectNativeRepo({ launcher: nativeRepoHostLauncher, dataDir: repoDir });
   state.nativeConn = nativeConn;
   const repoClient = nativeConn.client as {
@@ -1283,37 +1283,166 @@ async function handleAttachWorkspace() {
   return { attached: true };
 }
 
-async function handleApprovePairing(params: { pairingCode: string; workspaceId: string }) {
-  if (!state.accountPairing || !state.runtime) throw new Error('peer not initialized');
-  const preview = (await Effect.runPromise(
-    state.accountPairing.inspectAccountPairing(params.pairingCode) as never
-  )) as {
-    requestId: string;
-    workspaces: { workspaceId: string; name: string }[];
-  } | null;
-  if (!preview) throw new Error('inspectAccountPairing returned null');
-  if (!preview.workspaces.some((w) => w.workspaceId === params.workspaceId)) {
-    throw new Error(`pairing preview missing workspace ${params.workspaceId}`);
-  }
-  const approval = await Effect.runPromise(
-    state.accountPairing.approveAccountPairing({
-      pairingString: params.pairingCode,
-      requestId: preview.requestId,
-      workspaceIds: [params.workspaceId],
-    }) as never
-  );
-  await state.runtime.refresh(params.workspaceId, { keyMode: 'distribute' });
-  await state.nativeHandle?.refresh();
-  return {
-    requestId: preview.requestId,
-    approval,
-  };
+type ApproveStage = 'inspect' | 'approve' | 'refresh' | 'native_refresh';
+
+const KNOWN_APPROVE_STAGES: ReadonlySet<string> = new Set([
+  'inspect',
+  'approve',
+  'refresh',
+  'native_refresh',
+]);
+const KNOWN_ERROR_NAMES: ReadonlySet<string> = new Set([
+  'Error',
+  'BackendError',
+  'BackendRefusal',
+  'E2eeAccessRefusal',
+  'MemberInvitationRefusedError',
+  'LedgerFeedError',
+  'LedgerLogError',
+  'AccountPairingError',
+  'E2eeError',
+]);
+const KNOWN_ERROR_REASONS: ReadonlySet<string> = new Set([
+  'invalid-response',
+  'unavailable',
+  'unauthorized',
+  'invalid-input',
+  'corrupt',
+  'conflict',
+  'closed',
+  'scope-mismatch',
+  'unsupported',
+  'storage',
+]);
+const KNOWN_ERROR_CODES: ReadonlySet<string> = new Set([
+  'e2ee_pairing_relay_failed',
+  'e2ee_pairing-unavailable',
+  'e2ee_pairing-rate-limited',
+  'e2ee_pairing-used',
+  'e2ee_pairing-expired',
+  'e2ee_pairing-tampered',
+  'e2ee_key_not_sent',
+  'e2ee_unauthorized',
+  'e2ee_invalid_credential',
+  'pairing-unavailable',
+  'pairing-rate-limited',
+  'pairing-used',
+  'pairing-expired',
+  'pairing-tampered',
+  'native-unavailable',
+  'read-too-large',
+  'invalid-frame',
+  'conflict',
+  'storage',
+  'corrupt',
+  'invalid-input',
+  'unauthorized',
+  'unavailable',
+  'not-admitted',
+  'awaiting-delivery',
+  'inspect_null',
+  'preview_missing_workspace',
+]);
+
+const KNOWN_PAIRING_DIAG_TAGS: ReadonlySet<string> = new Set([
+  'account-pairing-identity',
+  'account-pairing-approver',
+  'account-pairing-store',
+  'account-pairing-refresh',
+  'account-pairing-original',
+  'account-pairing-sign',
+  'account-pairing-prepare-delivery',
+  'account-pairing-key-delivery',
+  'account-pairing-activate',
+  'account-pairing-release',
+]);
+const KNOWN_OUTCOMES: ReadonlySet<string> = new Set([
+  'admitted',
+  'not-admitted',
+  'awaiting-delivery',
+]);
+
+function pickKnown(value: unknown, allowlist: ReadonlySet<string>): string {
+  return typeof value === 'string' && allowlist.has(value) ? value : 'Unknown';
 }
 
-async function handleVerifyLedger(params: { workspaceId: string; expectedRustDeviceId: string }) {
+function recordSanitizedDiag(tag: string, cause: unknown): void {
+  const errObj = cause as { name?: unknown; reason?: unknown; code?: unknown } | null;
+  const safeTag = pickKnown(tag, KNOWN_PAIRING_DIAG_TAGS);
+  const safeName = pickKnown(errObj?.name, KNOWN_ERROR_NAMES);
+  const safeReason =
+    errObj?.reason === undefined ? 'none' : pickKnown(errObj.reason, KNOWN_ERROR_REASONS);
+  const safeCode =
+    errObj?.code === undefined ? 'none' : pickKnown(errObj.code, KNOWN_ERROR_CODES);
+  if (state.approveDiagnostics.length < 16) {
+    state.approveDiagnostics.push(`${safeTag}:${safeName}:${safeReason}:${safeCode}`);
+  }
+}
+
+function formatSanitizedStageError(stage: ApproveStage, err: unknown): Error {
+  const errObj = err as { name?: unknown; reason?: unknown; code?: unknown } | null;
+  const safeStage = pickKnown(stage, KNOWN_APPROVE_STAGES);
+  const errName = pickKnown(errObj?.name, KNOWN_ERROR_NAMES);
+  const reason =
+    errObj?.reason === undefined ? 'none' : pickKnown(errObj.reason, KNOWN_ERROR_REASONS);
+  const code = errObj?.code === undefined ? 'none' : pickKnown(errObj.code, KNOWN_ERROR_CODES);
+  const diags = state.approveDiagnostics.join(',');
+  return new Error(
+    `approve_pairing stage=${safeStage} failed (name=${errName}, reason=${reason}, code=${code}, diags=[${diags}])`
+  );
+}
+
+async function handleApprovePairing(params: { pairingCode: string; workspaceId: string }) {
+  if (!state.accountPairing || !state.runtime) throw new Error('peer not initialized');
+  state.approveDiagnostics.length = 0;
+  let stage: ApproveStage = 'inspect';
+  try {
+    const preview = (await Effect.runPromise(
+      state.accountPairing.inspectAccountPairing(params.pairingCode) as never
+    )) as {
+      requestId: string;
+      workspaces: { workspaceId: string; name: string }[];
+    } | null;
+    if (!preview) {
+      throw Object.assign(new Error('inspect_null'), { code: 'inspect_null' });
+    }
+    if (!preview.workspaces.some((w) => w.workspaceId === params.workspaceId)) {
+      throw Object.assign(new Error('preview_missing_workspace'), {
+        code: 'preview_missing_workspace',
+      });
+    }
+    stage = 'approve';
+    const approval = (await Effect.runPromise(
+      state.accountPairing.approveAccountPairing({
+        pairingString: params.pairingCode,
+        requestId: preview.requestId,
+        workspaceIds: [params.workspaceId],
+      }) as never
+    )) as { workspaces?: { workspaceId: string; outcome: string }[] };
+    const wsOutcome = approval?.workspaces?.find((w) => w.workspaceId === params.workspaceId)?.outcome;
+    if (wsOutcome !== 'admitted') {
+      throw Object.assign(new Error('approval_outcome_rejected'), {
+        code: pickKnown(wsOutcome, KNOWN_OUTCOMES),
+      });
+    }
+    stage = 'refresh';
+    await state.runtime.refresh(params.workspaceId, { keyMode: 'distribute' });
+    stage = 'native_refresh';
+    await state.nativeHandle?.refresh();
+    state.approveDiagnostics.length = 0;
+    return {
+      requestId: preview.requestId,
+      approval,
+    };
+  } catch (err) {
+    throw formatSanitizedStageError(stage, err);
+  }
+}
+
+async function verifyWorkspaceLedger(workspaceId: string) {
   if (!state.runtime) throw new Error('peer not initialized');
-  await state.runtime.refresh(params.workspaceId);
-  const lv = await state.runtime.ledgerView(params.workspaceId);
+  await state.runtime.refresh(workspaceId);
+  const lv = await state.runtime.ledgerView(workspaceId);
   const genesis = Result.getOrThrow(Bytes.genesisHash(unhex(state.genesisHash)));
   const records = lv.recordsHex.map(unhex);
   const view = Result.getOrThrow(
@@ -1323,18 +1452,82 @@ async function handleVerifyLedger(params: { workspaceId: string; expectedRustDev
       checkpoint: { head: hashRecordBytes(records.at(-1)!), length: records.length },
     })
   );
-  const activeDeviceIds = [...view.inspectState().devices.values()].map((d: { deviceId: unknown }) =>
+  return {
+    records,
+    view,
+    inspected: view.inspectState() as {
+      epoch: { number: number };
+      devices: { values(): Iterable<{ deviceId: unknown }> };
+    },
+  };
+}
+
+async function handleVerifyLedger(params: { workspaceId: string; expectedRustDeviceId: string }) {
+  const { records, inspected } = await verifyWorkspaceLedger(params.workspaceId);
+  const activeDeviceIds = [...inspected.devices.values()].map((d: { deviceId: unknown }) =>
     deviceIdHex(d.deviceId)
   );
   if (!activeDeviceIds.includes(state.tsDeviceId)) {
-    throw new Error(`TS device ${state.tsDeviceId} missing from TS verified ledger`);
+    throw new Error('TS device missing from TS verified ledger');
   }
   if (!activeDeviceIds.includes(params.expectedRustDeviceId)) {
-    throw new Error(`Rust device ${params.expectedRustDeviceId} missing from TS verified ledger`);
+    throw new Error('expected Rust device missing from TS verified ledger');
   }
   return {
     recordCount: records.length,
     activeDeviceIds,
+  };
+}
+
+async function handleRevokeDevice(params: { workspaceId: string; targetDeviceId: string }) {
+  if (!state.runtime) throw new Error('peer not initialized');
+  const before = await verifyWorkspaceLedger(params.workspaceId);
+  const beforeEpoch = before.inspected.epoch.number;
+  if (beforeEpoch !== 0) {
+    throw new Error(`expected epoch 0 before TS device revocation, got ${beforeEpoch}`);
+  }
+  const beforeDevices = [...before.inspected.devices.values()];
+  const beforeDeviceIds = beforeDevices.map((d) => deviceIdHex(d.deviceId));
+  const target = beforeDevices.find((d) => deviceIdHex(d.deviceId) === params.targetDeviceId);
+  if (!target) {
+    throw new Error(
+      `target Rust device ${params.targetDeviceId} missing from active ledger before revocation`
+    );
+  }
+  const targetTransportKey = transportKeyHex(target);
+  await state.runtime.revokeDeviceAndRotate(params.workspaceId, targetTransportKey);
+  await state.runtime.refresh(params.workspaceId, { keyMode: 'distribute' });
+
+  const after = await verifyWorkspaceLedger(params.workspaceId);
+  const afterEpoch = after.inspected.epoch.number;
+  const afterDeviceIds = [...after.inspected.devices.values()].map((d) => deviceIdHex(d.deviceId));
+  if (afterEpoch !== beforeEpoch + 1 || afterEpoch !== 1) {
+    throw new Error(
+      `expected TS ledger epoch to advance from 0 to 1 after revocation, got ${beforeEpoch} -> ${afterEpoch}`
+    );
+  }
+  if (afterDeviceIds.length !== 1 || afterDeviceIds[0] !== state.tsDeviceId) {
+    throw new Error(
+      `expected TS verified active devices to contain only TS device ${state.tsDeviceId}, got ${JSON.stringify(afterDeviceIds)}`
+    );
+  }
+  if (afterDeviceIds.includes(params.targetDeviceId)) {
+    throw new Error(
+      `revoked Rust device ${params.targetDeviceId} remained active in TS verified ledger`
+    );
+  }
+  if (after.records.length <= before.records.length) {
+    throw new Error(
+      `expected revocation to append to ledger (before=${before.records.length}, after=${after.records.length})`
+    );
+  }
+  return {
+    beforeEpoch,
+    afterEpoch,
+    beforeRecordCount: before.records.length,
+    afterRecordCount: after.records.length,
+    beforeDeviceIds,
+    afterDeviceIds,
   };
 }
 
@@ -1407,11 +1600,20 @@ async function handleVerifyRustWriteback(params: {
 }) {
   if (!state.nativeConn) throw new Error('native connection not initialized');
   const repoClient = state.nativeConn.client as {
-    flockScan: (
+    flockReadMany: (
       ws: string,
       room: unknown,
-      query?: { prefix?: readonly string[] }
-    ) => Promise<readonly { key: readonly unknown[]; value: unknown; deleted?: boolean }[]>;
+      selectors: readonly (
+        | { kind: 'key'; key: readonly unknown[] }
+        | { kind: 'prefix'; prefix: readonly unknown[] }
+      )[],
+      budget: { maxRows: number; maxBytes: number }
+    ) => Promise<{
+      txId: number;
+      roomTxId: number;
+      results: readonly (readonly { key: readonly unknown[]; deleted: boolean; value: unknown }[])[];
+      readSet: string;
+    }>;
     syncNamespace: (
       ws: string,
       remoteId: string
@@ -1428,38 +1630,64 @@ async function handleVerifyRustWriteback(params: {
     throw new Error(`TS encrypted writeback meta sync left blockedRooms=${metaReport.blockedRooms}`);
   }
 
-  const metaEntries = await repoClient.flockScan(workspaceId, META_ROOM, { prefix: ['m', roomId] });
-  const titleEntry = metaEntries.find(
-    (row) => !row.deleted && row.key[0] === 'm' && row.key[1] === roomId && row.key[2] === 'title'
+  const metaRead = await repoClient.flockReadMany(
+    workspaceId,
+    META_ROOM,
+    [
+      { kind: 'key', key: ['e', roomId] },
+      { kind: 'prefix', prefix: ['m', roomId] },
+    ],
+    { maxRows: 4096, maxBytes: 1024 * 1024 }
   );
-  if (!titleEntry || titleEntry.value !== expectedTitle) {
+  if (!Array.isArray(metaRead.results) || metaRead.results.length !== 2) {
+    throw new Error(`Unexpected Meta Flock readMany results shape for ${roomId}`);
+  }
+  const [existsRows, metaRows] = metaRead.results;
+  const existsEntry = existsRows.find(
+    (row) => row.key.length === 2 && row.key[0] === 'e' && row.key[1] === roomId
+  );
+  if (!existsEntry || existsEntry.deleted || existsEntry.value !== true) {
+    throw new Error(`TS decrypted Meta Flock missing live existence entry for ${roomId}`);
+  }
+  const titleEntry = metaRows.find(
+    (row) => row.key.length === 3 && row.key[0] === 'm' && row.key[1] === roomId && row.key[2] === 'title'
+  );
+  if (!titleEntry || titleEntry.deleted || titleEntry.value !== expectedTitle) {
     throw new Error(
-      `TS decrypted Meta Flock missing Rust writeback title '${expectedTitle}', got: ${JSON.stringify(metaEntries)}`
+      `TS decrypted Meta Flock missing or mismatched title for ${roomId} (found=${Boolean(titleEntry)}, deleted=${titleEntry?.deleted ?? false})`
     );
   }
 
   const historyPort = createNativeRemoteHistoryPort(state.nativeConn.client, workspaceId, roomId);
   const mqValue = await historyPort.readPath(['mq']);
   if (!Array.isArray(mqValue)) {
-    throw new Error(`Expected array mq in Rust writeback session doc ${roomId}, got: ${String(mqValue)}`);
+    throw new Error(`Expected array mq in Rust writeback session doc ${roomId}, got: ${typeof mqValue}`);
   }
-  const matchedTurn = mqValue.find(
-    (entry: unknown) =>
-      entry &&
-      typeof entry === 'object' &&
-      (entry as { turnId?: unknown }).turnId === expectedTurnId &&
-      (entry as { prompt?: unknown }).prompt === expectedPrompt
-  );
-  if (!matchedTurn) {
+  if (mqValue.length !== 1) {
     throw new Error(
-      `TS decrypted LoroDoc missing Rust writeback marker (${expectedTurnId} / ${expectedPrompt}), got: ${JSON.stringify(mqValue)}`
+      `Expected exactly 1 message in Rust writeback session doc ${roomId} mq, got ${mqValue.length}`
+    );
+  }
+  const matchedTurn = mqValue[0];
+  if (
+    !matchedTurn ||
+    typeof matchedTurn !== 'object' ||
+    (matchedTurn as { turnId?: unknown }).turnId !== expectedTurnId ||
+    (matchedTurn as { prompt?: unknown }).prompt !== expectedPrompt
+  ) {
+    throw new Error(
+      `TS decrypted LoroDoc mq entry mismatch in ${roomId} (turnId_match=${Boolean(matchedTurn && typeof matchedTurn === 'object' && (matchedTurn as { turnId?: unknown }).turnId === expectedTurnId)})`
     );
   }
   if (state.fatalErrors.length > 0) {
     throw new Error(`TS native encrypted workspace failed: ${state.fatalErrors.join('; ')}`);
   }
   return {
+    verified: true,
     roomId,
+    metaBlockedRooms: metaReport.blockedRooms,
+    metaPulledFrames: metaReport.pulledFrames,
+    mqCount: mqValue.length,
     title: titleEntry.value,
     matchedTurn,
   };
@@ -1526,6 +1754,8 @@ try {
         result = await handleApprovePairing(req.params as Parameters<typeof handleApprovePairing>[0]);
       else if (req.op === 'verify_ledger')
         result = await handleVerifyLedger(req.params as Parameters<typeof handleVerifyLedger>[0]);
+      else if (req.op === 'revoke_device')
+        result = await handleRevokeDevice(req.params as Parameters<typeof handleRevokeDevice>[0]);
       else if (req.op === 'publish_doc')
         result = await handlePublishDoc(req.params as Parameters<typeof handlePublishDoc>[0]);
       else if (req.op === 'verify_rust_writeback')

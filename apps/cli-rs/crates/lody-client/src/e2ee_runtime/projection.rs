@@ -103,11 +103,26 @@ fn device_notes_namespace(
         &workspace_id.0,
         NamespaceConfig {
             encryption: EncryptionPolicy::Encrypted,
-            writer: None,
+            writer: engine.writer_id_for_workspace(workspace_id),
             remote_id,
             ..NamespaceConfig::default()
         },
     ))
+}
+
+fn writable_device_notes_namespace(
+    engine: &LoroE2eeRuntimeEngine,
+    workspace_id: &WorkspaceId,
+) -> PortResult<loro_repo_client::Namespace> {
+    let mode = engine.workspace_security_mode(workspace_id);
+    let ns = device_notes_namespace(engine, workspace_id, &mode)?;
+    if engine.writer_id_for_workspace(workspace_id).is_none() {
+        return Err(PortError::new(
+            PortErrorKind::Unavailable,
+            "e2ee workspace is locked; unlock before writing device notes",
+        ));
+    }
+    Ok(ns)
 }
 
 async fn load_device_notes(
@@ -788,8 +803,10 @@ impl LoroE2eeRuntimeEngine {
         }
         let by = optional_str(payload, "by").unwrap_or("approver");
         let cleaned_label = optional_str(payload, "label").and_then(clean_device_label);
+        let gate = Arc::clone(&*self.session_gate.read());
+        let op_ticket = gate.begin_encrypted_op(false, false).await?;
         let mode = self.workspace_security_mode(workspace_id);
-        let ns = device_notes_namespace(self, workspace_id, &mode)?;
+        drop(writable_device_notes_namespace(self, workspace_id)?);
         let existing = load_device_notes(self, workspace_id, &mode).await;
 
         let op: FlockOp = match by {
@@ -833,6 +850,8 @@ impl LoroE2eeRuntimeEngine {
             }
         };
 
+        gate.finish_encrypted_op(&op_ticket, false).await?;
+        let ns = writable_device_notes_namespace(self, workspace_id)?;
         let flock = ns.flock(device_notes_flock_id(workspace_id));
         flock
             .batch(vec![op], None)

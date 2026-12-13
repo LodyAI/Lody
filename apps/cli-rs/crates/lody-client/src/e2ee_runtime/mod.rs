@@ -258,6 +258,18 @@ impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
         self.pins.read().get(workspace_id).cloned()
     }
 
+    fn writer_id_for_workspace(&self, workspace_id: &WorkspaceId) -> Option<String> {
+        if matches!(
+            self.workspace_security_mode(workspace_id),
+            WorkspaceSecurityMode::Encrypted { .. }
+        ) && self.unlocked_workspaces.read().contains(workspace_id)
+        {
+            Some(DEFAULT_WRITER_ID.to_string())
+        } else {
+            None
+        }
+    }
+
     fn verify_and_pin_mode(
         &self,
         workspace_id: &WorkspaceId,
