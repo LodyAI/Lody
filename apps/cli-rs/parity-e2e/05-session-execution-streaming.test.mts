@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
 import test from 'node:test';
 import {
   Flock,
@@ -624,6 +626,130 @@ test('05.4 Roost history RPC (read/write/subscription) & session/resume across d
       resumedText.includes('resumed=true') && resumedText.includes('After Restart'),
       `expected session/resume across restart, got: ${resumedText}`
     );
+  } finally {
+    dp.close();
+    await daemon.stop();
+  }
+});
+
+test('05.5 Switching configs of the same agent type hands off prior messages once and keeps the new session', async () => {
+  const daemon = await startDaemon();
+  const dp = await daemon.connectDataPlane();
+  try {
+    const { workspaceId, machineId, userId, tmpRoot } = daemon;
+    const project = await daemon.projectControl({
+      type: 'local-project/add',
+      machineId,
+      rootPath: createGitFixtureRepo(tmpRoot),
+      workspace: workspaceId,
+    });
+    assert.equal(project.status, 200);
+    const localProjectId = project.json.result.localProjectId;
+    const peer = 'switch-client';
+    const trace = path.join(tmpRoot, 'prompts.jsonl');
+    const adapter = path.join(import.meta.dirname, 'agent-switch-acp.mjs');
+    await registerMockAcpV2(
+      daemon,
+      dp,
+      ['A', 'B'].map((agent) => ({
+        id: 'cfg-' + agent,
+        name: 'Mock ' + agent,
+        args: [adapter, agent, trace],
+      }))
+    );
+
+    const sid = crypto.randomUUID();
+    const docId = 'session-' + sid;
+    const session = { scope: 'doc' as const, docId };
+    const metaRoom = { scope: 'meta' as const };
+    await dp.join(workspaceId, peer, metaRoom);
+    await dp.join(workspaceId, peer, session);
+    const meta = new Flock(peer);
+    meta.set(['e', docId], true);
+    const initial = {
+      id: sid,
+      machineId,
+      userId,
+      title: 'Config switch',
+      cliType: 'custom',
+      agentType: 'mock-parity-v2',
+      agentConfigId: 'cfg-A',
+      isArchived: false,
+      createdAt: new Date().toISOString(),
+      status: { type: 'initializing' },
+      historyBackend: 'loro',
+      project: { kind: 'local', localProjectId, useWorktree: false },
+    };
+    for (const [key, value] of Object.entries(initial)) meta.set(['m', docId, key], value);
+
+    let doc = new LoroDoc();
+    for (const [index, config] of ['cfg-A', 'cfg-B', 'cfg-B'].entries()) {
+      const id = 'turn-' + (index + 1);
+      const prompt = 'question-' + (index + 1);
+      const from = doc.version();
+      appendSessionUserTurn(doc, sid, id, prompt, {
+        userId,
+        inputBlocks: [{ type: 'text', text: prompt }],
+      });
+      const history = doc.getList('history');
+      history
+        .get(history.length - 1)
+        .get('inputConfig')
+        .set('agentConfigId', config);
+      doc.commit();
+      dp.sendUpdate(workspaceId, peer, session, {
+        kind: 'doc-update',
+        dataBase64: Buffer.from(doc.export({ mode: 'update', from })).toString('base64'),
+      });
+      meta.set(['m', docId, 'latestUserMsgId'], id);
+      dp.sendUpdate(workspaceId, peer, metaRoom, { kind: 'flock-json', bundle: meta.exportJson() });
+      doc = await waitUntil(
+        async () => {
+          const snapshot = await dp.join(workspaceId, 'reader', metaRoom);
+          const state = new Flock('reader');
+          state.importJson(snapshot.payload.bundle);
+          if (state.get(['m', docId, 'lastHandledUserMsgId']) !== id) return null;
+          const current = await dp.join(workspaceId, 'reader', session);
+          const next = new LoroDoc();
+          next.import(Buffer.from(current.payload.dataBase64, 'base64'));
+          return next
+            .toJSON()
+            .history.some((r: any) => r.role === 'assistant' && r.userTurnId === id && r.finished)
+            ? next
+            : null;
+        },
+        'finished ' + id,
+        25_000
+      );
+    }
+    const history: any[] = doc.toJSON().history;
+    assert.deepEqual(
+      history.filter((r) => r.role !== 'system').map((r) => extractTextFromItems(r.items)),
+      ['question-1', 'reply-A-1', 'question-2', 'reply-B-1', 'question-3', 'reply-B-2']
+    );
+    const prompts = readFileSync(trace, 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line));
+    const switches = history
+      .flatMap((r) => r.items)
+      .filter((item) => item.name === 'agent_switched');
+    assert.deepEqual(
+      {
+        inputs: prompts.map(({ agent, text }) => [agent, text.match(/question-\d|reply-[AB]-\d/g)]),
+        switches: switches.map(({ meta }) => [meta.fromAgentConfigId, meta.toAgentConfigId]),
+      },
+      {
+        inputs: [
+          ['A', ['question-1']],
+          ['B', ['question-1', 'reply-A-1', 'question-2']],
+          ['B', ['question-3']],
+        ],
+        switches: [['cfg-A', 'cfg-B']],
+      }
+    );
+    assert.notEqual(prompts[0].sessionId, prompts[1].sessionId);
+    assert.equal(prompts[1].sessionId, prompts[2].sessionId);
   } finally {
     dp.close();
     await daemon.stop();
