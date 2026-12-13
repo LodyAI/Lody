@@ -1,6 +1,8 @@
 #[cfg(test)]
 mod cases {
     use super::super::*;
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
     use lody_ports::{SequentialIdGenerator, VirtualClock};
 
     #[cfg(feature = "connected")]
@@ -725,6 +727,65 @@ mod cases {
     }
 
     #[cfg(feature = "connected")]
+    struct TestLoroDocAuthor {
+        today: TodayManager,
+        workspace_id: String,
+        user_id: String,
+        date: String,
+    }
+
+    #[cfg(feature = "connected")]
+    impl TestLoroDocAuthor {
+        fn new(clock: &Arc<VirtualClock>, workspace_id: &str, user_id: &str, date: &str) -> Self {
+            let today = TodayManager::new(Arc::clone(clock) as Arc<dyn ClockPort>);
+            drop(
+                today
+                    .open_page(workspace_id, user_id, date, None)
+                    .expect("open helper today page"),
+            );
+            Self {
+                today,
+                workspace_id: workspace_id.to_string(),
+                user_id: user_id.to_string(),
+                date: date.to_string(),
+            }
+        }
+
+        fn next_update(&self, text: &str) -> Vec<u8> {
+            let res = self
+                .today
+                .run_command(
+                    &self.workspace_id,
+                    &self.user_id,
+                    &self.date,
+                    TodayCommand::InsertFirst {
+                        text: Some(text.to_string()),
+                        parent_id: None,
+                    },
+                )
+                .expect("insert helper today node");
+            assert!(res.changed, "helper TodayCommand must mutate LoroDoc");
+            self.today
+                .export_all_updates_bytes(&self.workspace_id, &self.user_id, &self.date)
+                .expect("export helper loro updates")
+        }
+    }
+
+    #[cfg(feature = "connected")]
+    fn decode_today_doc_texts(clock: &Arc<VirtualClock>, snapshot: &[u8]) -> Vec<String> {
+        assert!(
+            !snapshot.is_empty(),
+            "decoded LoroDoc snapshot bytes must be non-empty"
+        );
+        let b64 = BASE64_STANDARD.encode(snapshot);
+        let reader = TodayManager::new(Arc::clone(clock) as Arc<dyn ClockPort>);
+        let payload = reader
+            .open_page("ws-verify", "user-verify", "2026-12-13", Some(&b64))
+            .expect("open today page from snapshot");
+        payload.visible.into_iter().map(|row| row.text).collect()
+    }
+
+    #[cfg(feature = "connected")]
     async fn test_ws_sync(rt: &LodyClientRuntime, ws: &WorkspaceId) -> PortResult<()> {
         drop(
             rt.execute(ClientCommand::Workspace {
@@ -1011,6 +1072,8 @@ mod cases {
                 .await
                 .expect("sync_envelopes A"),
         );
+        let author_a = TestLoroDocAuthor::new(&clock, "ws-alpha", "acct-alpha", "2026-12-13");
+        let author_plain = TestLoroDocAuthor::new(&clock, "ws-plain", "acct-alpha", "2026-12-13");
         drop(
             rt_a1
                 .doc_bridge()
@@ -1020,9 +1083,18 @@ mod cases {
         );
         rt_a1
             .doc_bridge()
-            .apply_local_update(doc_a, vec![7])
+            .apply_local_update(doc_a, author_a.next_update("alpha-write-1"))
             .await
             .expect("local encrypted write A");
+        let snap_a1 = rt_a1
+            .doc_bridge()
+            .open_doc(doc_a)
+            .await
+            .expect("read back encrypted doc A after write 1");
+        assert_eq!(
+            decode_today_doc_texts(&clock, &snap_a1),
+            vec!["alpha-write-1".to_string()]
+        );
         assert!(
             hub_state
                 .lock()
@@ -1040,9 +1112,20 @@ mod cases {
             .expect("same-account refresh sync continues");
         rt_a1
             .doc_bridge()
-            .apply_local_update(doc_a, vec![8])
+            .apply_local_update(doc_a, author_a.next_update("alpha-refresh-2"))
             .await
             .expect("same-account refresh write continues");
+        let snap_a2 = rt_a1
+            .doc_bridge()
+            .open_doc(doc_a)
+            .await
+            .expect("read back encrypted doc A after write 2");
+        let texts_a2 = decode_today_doc_texts(&clock, &snap_a2);
+        assert!(
+            texts_a2.iter().any(|t| t == "alpha-write-1")
+                && texts_a2.iter().any(|t| t == "alpha-refresh-2"),
+            "expected both encrypted updates in doc A, got {texts_a2:?}"
+        );
         assert!(
             hub_state
                 .lock()
@@ -1055,6 +1138,7 @@ mod cases {
         // 2. Cross-account host switch ("tok-beta-1") fences immediately with zero HTTP calls on acct-alpha, while plaintext read+write keep working.
         *host_token.lock() = Some("tok-beta-1".into());
         hub_state.lock().await.http_calls.clear();
+        let rejected_a = TestLoroDocAuthor::new(&clock, "ws-alpha", "acct-beta", "2026-12-13");
         for err in [
             test_ws_sync(&rt_a1, &ws_a)
                 .await
@@ -1067,7 +1151,7 @@ mod cases {
                 .expect_err("read rejected"),
             rt_a1
                 .doc_bridge()
-                .apply_local_update(doc_a, vec![1])
+                .apply_local_update(doc_a, rejected_a.next_update("alpha-fenced-reject"))
                 .await
                 .map(|_| ())
                 .expect_err("write rejected"),
@@ -1096,9 +1180,18 @@ mod cases {
         );
         rt_a1
             .doc_bridge()
-            .apply_local_update(doc_plain, vec![2])
+            .apply_local_update(doc_plain, author_plain.next_update("plain-write-1"))
             .await
             .expect("plaintext write unaffected when fenced");
+        let snap_plain = rt_a1
+            .doc_bridge()
+            .open_doc(doc_plain)
+            .await
+            .expect("read back plaintext doc");
+        assert_eq!(
+            decode_today_doc_texts(&clock, &snap_plain),
+            vec!["plain-write-1".to_string()]
+        );
         rt_a1.stop().await.expect("stop a1");
         drop(rt_a1);
 
@@ -1151,12 +1244,17 @@ mod cases {
                 .await
                 .expect("unlock restarted same runtime"),
         );
-        drop(
-            rt_out
-                .doc_bridge()
-                .open_doc(doc_a)
-                .await
-                .expect("open doc after stop->start refresh on same runtime"),
+        let snap_restarted = rt_out
+            .doc_bridge()
+            .open_doc(doc_a)
+            .await
+            .expect("open doc after stop->start refresh on same runtime");
+        let texts_restarted = decode_today_doc_texts(&clock, &snap_restarted);
+        assert!(
+            texts_restarted.iter().any(|t| t == "alpha-write-1")
+                && texts_restarted.iter().any(|t| t == "alpha-refresh-2")
+                && !texts_restarted.iter().any(|t| t == "alpha-fenced-reject"),
+            "unexpected persisted encrypted doc texts after restart: {texts_restarted:?}"
         );
         rt_out.stop().await.expect("stop restarted");
         drop(rt_out);
@@ -1873,11 +1971,21 @@ mod cases {
                 .await
                 .expect("sync A"),
         );
+        let author_off = TestLoroDocAuthor::new(&clock, "ws-alpha", "acct-alpha", "2026-12-13");
         drop(rt.doc_bridge().open_doc(doc_a).await.expect("open E2EE A"));
         rt.doc_bridge()
-            .apply_local_update(doc_a, vec![1])
+            .apply_local_update(doc_a, author_off.next_update("offline-write-1"))
             .await
             .expect("write E2EE A");
+        let snap_off_1 = rt
+            .doc_bridge()
+            .open_doc(doc_a)
+            .await
+            .expect("read back E2EE A before offline switch");
+        assert_eq!(
+            decode_today_doc_texts(&clock, &snap_off_1),
+            vec!["offline-write-1".to_string()]
+        );
 
         // 2. Same-account profile/switch(readOnlyOffline=true) preserves offline unlock, doc read/write, and plaintext access with 0 HTTP calls.
         hub_state.lock().await.http_calls.clear();
@@ -1897,16 +2005,30 @@ mod cases {
                 .kind,
             PortErrorKind::Unavailable
         );
-        drop(
-            rt.doc_bridge()
-                .open_doc(doc_a)
-                .await
-                .expect("same-account offline open"),
+        let snap_off_read = rt
+            .doc_bridge()
+            .open_doc(doc_a)
+            .await
+            .expect("same-account offline open");
+        assert_eq!(
+            decode_today_doc_texts(&clock, &snap_off_read),
+            vec!["offline-write-1".to_string()]
         );
         rt.doc_bridge()
-            .apply_local_update(doc_a, vec![2])
+            .apply_local_update(doc_a, author_off.next_update("offline-write-2"))
             .await
             .expect("same-account offline write");
+        let snap_off_2 = rt
+            .doc_bridge()
+            .open_doc(doc_a)
+            .await
+            .expect("read back same-account offline write");
+        let texts_off_2 = decode_today_doc_texts(&clock, &snap_off_2);
+        assert!(
+            texts_off_2.iter().any(|t| t == "offline-write-1")
+                && texts_off_2.iter().any(|t| t == "offline-write-2"),
+            "expected both offline writes in doc A, got {texts_off_2:?}"
+        );
         drop(
             rt.doc_bridge()
                 .open_doc(doc_plain)
@@ -1922,6 +2044,7 @@ mod cases {
                 .await
                 .expect("switched-account offline switch"),
         );
+        let rejected_off = TestLoroDocAuthor::new(&clock, "ws-alpha", "acct-beta", "2026-12-13");
         for err in [
             test_e2ee_json(&rt, &ws_a, "pair_discover_workspaces", json!({}))
                 .await
@@ -1937,7 +2060,7 @@ mod cases {
                 .map(|_| ())
                 .expect_err("switched open rejected"),
             rt.doc_bridge()
-                .apply_local_update(doc_a, vec![3])
+                .apply_local_update(doc_a, rejected_off.next_update("switched-offline-reject"))
                 .await
                 .map(|_| ())
                 .expect_err("switched write rejected"),
@@ -1967,7 +2090,7 @@ mod cases {
                 .map(|_| ())
                 .expect_err("signed-out open rejected"),
             rt.doc_bridge()
-                .apply_local_update(doc_a, vec![4])
+                .apply_local_update(doc_a, rejected_off.next_update("signed-out-offline-reject"))
                 .await
                 .map(|_| ())
                 .expect_err("signed-out write rejected"),
@@ -1978,7 +2101,7 @@ mod cases {
             assert_eq!(err.kind, PortErrorKind::Unauthorized);
         }
 
-        // 5. Re-unlock online as A, switch host to B, and call direct rt.start(read_only_offline=true) without stop() -> cleared unlocked state and rejected.
+        // 5. Re-unlock online as A, verify persisted content excluded rejected writes, switch host to B, and call direct rt.start(read_only_offline=true) without stop() -> cleared unlocked state and rejected.
         *host_tok.lock() = Some("tok-alpha-1".into());
         drop(
             Box::pin(host_ctrl.switch_profile(switch_params(false)))
@@ -1989,6 +2112,23 @@ mod cases {
             test_e2ee_json(&rt, &ws_a, "unlock", json!({}))
                 .await
                 .expect("online re-unlock A"),
+        );
+        let snap_off_online = rt
+            .doc_bridge()
+            .open_doc(doc_a)
+            .await
+            .expect("read back E2EE A after online re-unlock");
+        let texts_off_online = decode_today_doc_texts(&clock, &snap_off_online);
+        assert!(
+            texts_off_online.iter().any(|t| t == "offline-write-1")
+                && texts_off_online.iter().any(|t| t == "offline-write-2")
+                && !texts_off_online
+                    .iter()
+                    .any(|t| t == "switched-offline-reject")
+                && !texts_off_online
+                    .iter()
+                    .any(|t| t == "signed-out-offline-reject"),
+            "unexpected offline E2EE doc A texts after re-unlock: {texts_off_online:?}"
         );
         *host_tok.lock() = Some("tok-beta-1".into());
         Box::pin(rt.start(ClientStartConfig {
@@ -2010,7 +2150,10 @@ mod cases {
                 .map(|_| ())
                 .expect_err("direct start open rejected"),
             rt.doc_bridge()
-                .apply_local_update(doc_a, vec![5])
+                .apply_local_update(
+                    doc_a,
+                    rejected_off.next_update("direct-start-offline-reject"),
+                )
                 .await
                 .map(|_| ())
                 .expect_err("direct start write rejected"),
@@ -2259,6 +2402,7 @@ mod cases {
         test_ws_sync(&rt, &ws_a)
             .await
             .expect("same-account refresh after unlock-only must succeed");
+        let author_unlock = TestLoroDocAuthor::new(&clock, "ws-alpha", "acct-alpha", "2026-12-13");
         drop(
             rt.doc_bridge()
                 .open_doc("ws::ws-alpha::today-unlock-only")
@@ -2266,9 +2410,21 @@ mod cases {
                 .expect("open doc after same-account refresh"),
         );
         rt.doc_bridge()
-            .apply_local_update("ws::ws-alpha::today-unlock-only", vec![7])
+            .apply_local_update(
+                "ws::ws-alpha::today-unlock-only",
+                author_unlock.next_update("unlock-only-write-1"),
+            )
             .await
             .expect("write doc after same-account refresh");
+        let snap_unlock = rt
+            .doc_bridge()
+            .open_doc("ws::ws-alpha::today-unlock-only")
+            .await
+            .expect("read back unlock-only doc");
+        assert_eq!(
+            decode_today_doc_texts(&clock, &snap_unlock),
+            vec!["unlock-only-write-1".to_string()]
+        );
 
         // Switching to a different account B after unlock-only must still fence immediately.
         *host_tok.lock() = Some("tok-beta-1".into());
