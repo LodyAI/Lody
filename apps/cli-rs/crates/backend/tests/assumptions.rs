@@ -30,6 +30,9 @@ use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
+#[path = "assumptions/roost_transport.rs"]
+mod roost_transport;
+
 #[derive(Clone)]
 struct MockControlServerState {
     expected_token: String,

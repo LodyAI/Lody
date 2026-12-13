@@ -15,6 +15,8 @@ use std::sync::Arc;
 
 #[path = "assumptions/agent_switch_handover.rs"]
 mod agent_switch_handover;
+#[path = "assumptions/roost_transport.rs"]
+mod roost_transport;
 #[path = "assumptions/ts_schedule_mutations.rs"]
 mod ts_schedule_mutations;
 #[path = "assumptions/ts_schedules.rs"]

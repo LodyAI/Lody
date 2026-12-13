@@ -7,6 +7,7 @@ pub mod hub;
 pub mod lody_routes;
 pub mod projects;
 pub mod repo_client;
+pub mod roost_transport;
 pub mod schedules;
 mod schedules_mutations;
 mod session_loro;

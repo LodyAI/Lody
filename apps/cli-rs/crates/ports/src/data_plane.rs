@@ -812,6 +812,24 @@ pub enum DataPlaneRoom {
         #[serde(rename = "flockDocId")]
         flock_doc_id: String,
     },
+    RoostStream {
+        #[serde(rename = "sessionId")]
+        session_id: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoostExportFramesBatch {
+    pub frames: Vec<Vec<u8>>,
+    pub next_cursor: u64,
+    pub has_more: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoostImportFramesOutcome {
+    pub changed: bool,
+    pub remote_changes_applied: bool,
+    pub latest_cursor: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1527,6 +1545,59 @@ pub trait DataPlaneSyncPort: Send + Sync {
         _entries: &[Value],
     ) -> PortResult<()> {
         Ok(())
+    }
+
+    fn roost_is_plaintext_sync_allowed(&self, _workspace_id: &WorkspaceId) -> PortResult<bool> {
+        Ok(false)
+    }
+
+    fn roost_read_sync_index(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _session_id: &str,
+        _index_name: &str,
+        _key: &[u8],
+    ) -> PortResult<Option<Vec<u8>>> {
+        Ok(None)
+    }
+
+    fn roost_cas_sync_index(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _session_id: &str,
+        _index_name: &str,
+        _key: &[u8],
+        _expected: Option<&[u8]>,
+        _new_value: &[u8],
+    ) -> PortResult<bool> {
+        Ok(false)
+    }
+
+    fn roost_export_local_frames(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _session_id: &str,
+        after_cursor: u64,
+        _max_bytes: usize,
+    ) -> PortResult<RoostExportFramesBatch> {
+        Ok(RoostExportFramesBatch {
+            frames: Vec::new(),
+            next_cursor: after_cursor,
+            has_more: false,
+        })
+    }
+
+    fn roost_import_remote_frames(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _session_id: &str,
+        _frames: &[Vec<u8>],
+    ) -> PortResult<RoostImportFramesOutcome> {
+        Ok(RoostImportFramesOutcome {
+            changed: false,
+            remote_changes_applied: false,
+            latest_cursor: 0,
+        })
     }
 
     /// Returns the workspace security mode visible to the data plane.

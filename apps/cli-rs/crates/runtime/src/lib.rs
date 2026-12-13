@@ -2798,6 +2798,10 @@ impl ApplicationService for DaemonRuntime {
         workspace_id: &WorkspaceId,
         room: &lody_ports::DataPlaneRoom,
     ) {
+        if let lody_ports::DataPlaneRoom::RoostStream { session_id } = room {
+            self.roost_history
+                .notify_external_change(workspace_id, &lody_ports::SessionId(session_id.clone()));
+        }
         if let Some(runner) = &self.loro_runner {
             runner.notify_room_changed(workspace_id, room);
         }

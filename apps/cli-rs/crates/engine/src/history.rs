@@ -3,8 +3,8 @@ use crate::session_loro::{
     RoostStoredEntry, roost_read_stored_entries, roost_upsert_raw_entry_with_seal,
 };
 use lody_ports::{
-    HistoryPort, HistoryTurnRecord, PortError, PortErrorKind, PortResult, SessionId, TurnId,
-    WorkspaceId,
+    DataPlaneRoom, HistoryPort, HistoryTurnRecord, PortError, PortErrorKind, PortResult, SessionId,
+    TurnId, WorkspaceId,
 };
 use parking_lot::RwLock;
 use serde_json::{Value, json};
@@ -211,6 +211,12 @@ impl HistoryPort for RoostHistoryStore {
             key,
             TrackedRoostTurn {
                 sealed: stored.sealed,
+            },
+        );
+        self.hub.notify_push_sink(
+            &workspace_id.0,
+            DataPlaneRoom::RoostStream {
+                session_id: session_id.0.clone(),
             },
         );
         Ok(())

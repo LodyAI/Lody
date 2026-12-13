@@ -58,6 +58,7 @@ fn room_backoff_label(room: &DataPlaneRoom) -> String {
         DataPlaneRoom::Meta => "meta".to_string(),
         DataPlaneRoom::Doc { doc_id } => format!("doc:{doc_id}"),
         DataPlaneRoom::FlockDoc { flock_doc_id } => format!("flock:{flock_doc_id}"),
+        DataPlaneRoom::RoostStream { session_id } => format!("roost:{session_id}"),
     }
 }
 
@@ -65,6 +66,7 @@ struct CloudCoordinator {
     ctx: RemoteSyncContext,
     convex: Arc<ConvexAsyncClient>,
     streams: StreamsHttpClient,
+    roost: Arc<crate::roost_transport::RoostTransportCoordinator>,
     monitor: Arc<CloudMachineMonitor>,
     presence_instance_id: String,
     root_cancel: CancellationToken,
@@ -133,6 +135,7 @@ impl CloudCoordinator {
         if let Some(link) = self.workspace_links.lock().remove(workspace_id) {
             link.shutdown();
         }
+        self.roost.remove_workspace(workspace_id);
         self.ctx
             .sync_port
             .clear_remote_workspace_bootstrap(&WorkspaceId(workspace_id.to_string()))
@@ -389,6 +392,7 @@ impl CloudCoordinator {
                         .ok()
                         .or_else(|| Some(vb.to_string()))
                 }
+                DataPlaneRoom::RoostStream { .. } => None,
             },
         }
     }
@@ -665,6 +669,13 @@ impl CloudCoordinator {
     }
 
     async fn push_room_delta(self: &Arc<Self>, workspace_id: &str, room: DataPlaneRoom) {
+        if let DataPlaneRoom::RoostStream { session_id } = room {
+            let link = self.workspace_link_for(workspace_id);
+            self.roost
+                .push_session_now(workspace_id, &session_id, link)
+                .await;
+            return;
+        }
         if let Some((link, entry)) = self.mark_room_dirty(workspace_id, &room) {
             // RPC callers still await their own flush before replying.
             self.flush_room_push(workspace_id, &room, &entry, &link, false)
@@ -820,6 +831,7 @@ impl CloudCoordinator {
 
         if matches!(room, DataPlaneRoom::Meta) {
             self.ensure_machine_sessions_synced(workspace_id).await;
+            self.roost.flush_offline_workspace(Arc::clone(&link));
         }
 
         (self.ctx.room_changed_notifier)(&WorkspaceId(workspace_id.to_string()), room);
@@ -1269,12 +1281,18 @@ impl CloudCoordinator {
             let needs_sync = (info.latest_user_msg_id.is_some()
                 && info.latest_user_msg_id != info.last_handled_user_msg_id)
                 || info.message_queue_updated_at.is_some();
+            let is_roost = info.history_backend.as_deref() == Some("roost");
+            let sid = info.session_id.clone();
             self.spawn_session_doc_sync(
                 Arc::clone(&link),
                 &snap.gateway_base_url,
                 info.session_id,
                 needs_sync,
             );
+            if is_roost {
+                self.roost
+                    .ensure_session_synced(Arc::clone(&link), &snap.gateway_base_url, sid);
+            }
         }
 
         for (session_id, fields) in workspace_meta_rows {
@@ -1287,12 +1305,18 @@ impl CloudCoordinator {
             if is_archived || is_deleted {
                 continue;
             }
+            let is_roost = fields.get("historyBackend").and_then(Value::as_str) == Some("roost");
+            let sid = session_id.clone();
             self.spawn_session_doc_sync(
                 Arc::clone(&link),
                 &snap.gateway_base_url,
                 session_id,
                 false,
             );
+            if is_roost {
+                self.roost
+                    .ensure_session_synced(Arc::clone(&link), &snap.gateway_base_url, sid);
+            }
         }
     }
 
@@ -1754,6 +1778,7 @@ impl CloudCoordinator {
         self.spawn_presence_tasks(Arc::clone(&link));
         self.spawn_agent_rpc(Arc::clone(&link));
         self.ensure_machine_sessions_synced(workspace_id).await;
+        self.roost.flush_offline_workspace(Arc::clone(&link));
         let queued_offline = self.take_offline_rooms(workspace_id);
         for offline_room in queued_offline {
             let coord = Arc::clone(self);
@@ -1936,6 +1961,13 @@ struct CloudSyncHandle {
 
 impl DataPlanePushSink for CloudSyncHandle {
     fn notify_room_updated(&self, workspace_id: &str, room: DataPlaneRoom) {
+        if let DataPlaneRoom::RoostStream { session_id } = room {
+            let link = self.coordinator.workspace_link_for(workspace_id);
+            self.coordinator
+                .roost
+                .notify_session_dirty(workspace_id, &session_id, link);
+            return;
+        }
         let Some((link, entry)) = self.coordinator.mark_room_dirty(workspace_id, &room) else {
             return;
         };
@@ -2073,10 +2105,21 @@ impl RemoteSyncBridge for CloudSyncBridge {
             .iter()
             .map(|workspace| workspace.workspace_id.clone())
             .collect();
+        let roost = Arc::new(crate::roost_transport::RoostTransportCoordinator::new(
+            Arc::clone(&ctx.sync_port),
+            Arc::clone(&ctx.clock),
+            ctx.room_changed_notifier.clone(),
+            Arc::clone(&ctx.local_push_sink),
+            streams.clone(),
+            &cfg.network,
+            Arc::clone(&convex),
+            ctx.machine_id.clone(),
+        )?);
         let coordinator = Arc::new(CloudCoordinator {
             ctx,
             convex,
             streams,
+            roost,
             monitor,
             presence_instance_id,
             root_cancel: root_cancel.clone(),

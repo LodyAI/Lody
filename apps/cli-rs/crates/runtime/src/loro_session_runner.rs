@@ -1121,6 +1121,27 @@ impl LoroSessionRunner {
                     .await;
                 self.schedule_session_drain(workspace_id, session_id);
             }
+            DataPlaneRoom::RoostStream { session_id } => {
+                self.wake_history_sync_slot(&workspace_id, &session_id);
+                if let Ok(Some(meta)) = dp_read_session_meta_entry(
+                    Arc::clone(&self.data_plane),
+                    workspace_id.clone(),
+                    session_id.clone(),
+                )
+                .await
+                {
+                    if meta.is_archived {
+                        self.archive_session(&workspace_id, &session_id).await;
+                        return;
+                    }
+                    if meta.machine_id != mid {
+                        return;
+                    }
+                }
+                self.check_permission_replies(&workspace_id, &session_id)
+                    .await;
+                self.schedule_session_drain(workspace_id, session_id);
+            }
         }
     }
 
