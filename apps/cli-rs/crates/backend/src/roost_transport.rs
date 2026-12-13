@@ -15,7 +15,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
@@ -292,6 +292,8 @@ struct RoostSessionEntry {
     dirty: AtomicBool,
     push_queued: AtomicBool,
     retry_scheduled: AtomicBool,
+    hole_repair_attempts: AtomicU32,
+    resume_after_hole_offset: Mutex<Option<String>>,
     lock: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -527,6 +529,8 @@ impl RoostTransportCoordinator {
             dirty: AtomicBool::new(false),
             push_queued: AtomicBool::new(false),
             retry_scheduled: AtomicBool::new(false),
+            hole_repair_attempts: AtomicU32::new(0),
+            resume_after_hole_offset: Mutex::new(None),
             lock: Arc::new(tokio::sync::Mutex::new(())),
         });
         guard.insert(key, Arc::clone(&entry));
@@ -856,7 +860,6 @@ impl RoostTransportCoordinator {
         session_id: &str,
         entry: &RoostSessionEntry,
         link: &WorkspaceCloudLink,
-        hole_repair_attempts: &mut u32,
     ) -> PortResult<CatchupOutcome> {
         if !self.is_plaintext_allowed(workspace_id).await? {
             return Err(PortError::capability_unavailable(
@@ -864,13 +867,17 @@ impl RoostTransportCoordinator {
             ));
         }
         let stream_url = entry.stream_url.lock().clone();
-        let mut offset = self
+        let mut durable_offset = self
             .read_inbound_offset(workspace_id, session_id, &entry.stream_id)
             .await?;
+        let mut offset = entry
+            .resume_after_hole_offset
+            .lock()
+            .clone()
+            .unwrap_or_else(|| durable_offset.clone());
         let mut reset_used = false;
         let mut checked_pending_deps = false;
-        let mut had_pending_dependencies = false;
-        let mut durable_offset_deferred = false;
+        let mut had_pending_dependencies = entry.resume_after_hole_offset.lock().is_some();
         loop {
             if link.cancel.is_cancelled() || link.auth.is_revoked() {
                 return Ok(CatchupOutcome {
@@ -886,14 +893,18 @@ impl RoostTransportCoordinator {
                     self.ensure_stream_with_auth_retry(link, &stream_url)
                         .await?;
                     offset = "-1".to_string();
-                    self.persist_index_value(
-                        workspace_id,
-                        session_id,
-                        ROOST_INBOUND_OFFSET_INDEX_TABLE,
-                        roost_inbound_offset_key(&entry.stream_id),
-                        offset.as_bytes().to_vec(),
-                    )
-                    .await?;
+                    entry.hole_repair_attempts.store(0, Ordering::SeqCst);
+                    *entry.resume_after_hole_offset.lock() = None;
+                    if durable_offset != "-1" {
+                        self.persist_index_value(
+                            workspace_id,
+                            session_id,
+                            ROOST_INBOUND_OFFSET_INDEX_TABLE,
+                            roost_inbound_offset_key(&entry.stream_id),
+                            offset.as_bytes().to_vec(),
+                        )
+                        .await?;
+                    }
                     return Ok(CatchupOutcome {
                         offset,
                         hole_exhausted: false,
@@ -908,9 +919,11 @@ impl RoostTransportCoordinator {
                     }
                     reset_used = true;
                     offset = "-1".to_string();
+                    durable_offset = "-1".to_string();
+                    entry.hole_repair_attempts.store(0, Ordering::SeqCst);
+                    *entry.resume_after_hole_offset.lock() = None;
                     checked_pending_deps = false;
                     had_pending_dependencies = false;
-                    durable_offset_deferred = false;
                     self.persist_index_value(
                         workspace_id,
                         session_id,
@@ -935,10 +948,10 @@ impl RoostTransportCoordinator {
                     let offset_changed = next_offset != offset;
                     if offset_changed {
                         offset = next_offset;
-                        if had_pending_dependencies {
-                            // Never advance durable cursor past incomplete dependencies; hold until
-                            // a later page resolves the turn or hole repair resets cleanly.
-                            durable_offset_deferred = true;
+                        if had_pending_dependencies
+                            || entry.resume_after_hole_offset.lock().is_some()
+                        {
+                            *entry.resume_after_hole_offset.lock() = Some(offset.clone());
                         } else {
                             self.persist_index_value(
                                 workspace_id,
@@ -948,18 +961,8 @@ impl RoostTransportCoordinator {
                                 offset.as_bytes().to_vec(),
                             )
                             .await?;
-                            durable_offset_deferred = false;
+                            durable_offset = offset.clone();
                         }
-                    } else if durable_offset_deferred && !had_pending_dependencies {
-                        self.persist_index_value(
-                            workspace_id,
-                            session_id,
-                            ROOST_INBOUND_OFFSET_INDEX_TABLE,
-                            roost_inbound_offset_key(&entry.stream_id),
-                            offset.as_bytes().to_vec(),
-                        )
-                        .await?;
-                        durable_offset_deferred = false;
                     }
                     if up_to_date || !offset_changed {
                         if !checked_pending_deps {
@@ -969,51 +972,55 @@ impl RoostTransportCoordinator {
                             had_pending_dependencies = probe.has_pending_dependencies;
                         }
                         if !had_pending_dependencies {
-                            *hole_repair_attempts = 0;
+                            entry.hole_repair_attempts.store(0, Ordering::SeqCst);
+                            *entry.resume_after_hole_offset.lock() = None;
+                            if offset != durable_offset {
+                                self.persist_index_value(
+                                    workspace_id,
+                                    session_id,
+                                    ROOST_INBOUND_OFFSET_INDEX_TABLE,
+                                    roost_inbound_offset_key(&entry.stream_id),
+                                    offset.as_bytes().to_vec(),
+                                )
+                                .await?;
+                            }
                             return Ok(CatchupOutcome {
                                 offset,
                                 hole_exhausted: false,
                             });
                         }
-                        if *hole_repair_attempts < self.max_hole_repairs {
-                            *hole_repair_attempts += 1;
+                        let attempts = entry.hole_repair_attempts.load(Ordering::SeqCst);
+                        if attempts < self.max_hole_repairs {
+                            let next_attempt = attempts + 1;
+                            entry
+                                .hole_repair_attempts
+                                .store(next_attempt, Ordering::SeqCst);
                             self.hole_repairs_triggered.fetch_add(1, Ordering::SeqCst);
                             lody_telemetry::tracing::warn!(
                                 workspace_id = workspace_id,
                                 session_id = session_id,
-                                attempt = *hole_repair_attempts,
+                                attempt = next_attempt,
                                 max_attempts = self.max_hole_repairs,
-                                "roost stream reached upToDate with pending dependencies; resetting cursor for hole repair"
+                                "roost stream reached upToDate with pending dependencies; resetting in-memory cursor for hole repair"
                             );
+                            // Keep pre-hole durable cursor intact on disk while retrying from -1 in memory.
+                            *entry.resume_after_hole_offset.lock() = Some("-1".to_string());
                             offset = "-1".to_string();
                             checked_pending_deps = false;
                             had_pending_dependencies = false;
-                            durable_offset_deferred = false;
                             reset_used = false;
-                            self.persist_index_value(
-                                workspace_id,
-                                session_id,
-                                ROOST_INBOUND_OFFSET_INDEX_TABLE,
-                                roost_inbound_offset_key(&entry.stream_id),
-                                offset.as_bytes().to_vec(),
-                            )
-                            .await?;
                             continue;
                         }
-                        // Preserve retryable state (-1) instead of advancing cursor past missing parent frames.
-                        self.persist_index_value(
-                            workspace_id,
-                            session_id,
-                            ROOST_INBOUND_OFFSET_INDEX_TABLE,
-                            roost_inbound_offset_key(&entry.stream_id),
-                            b"-1".to_vec(),
-                        )
-                        .await?;
+                        // Quota exhausted: keep pre-hole durable cursor untouched (neither marking
+                        // unstored frames consumed nor clobbering clean checkpoints to -1) and cache
+                        // tail resume offset in memory so wakeups do not replay from -1.
+                        *entry.resume_after_hole_offset.lock() = Some(offset.clone());
                         lody_telemetry::tracing::warn!(
                             workspace_id = workspace_id,
                             session_id = session_id,
-                            attempts = *hole_repair_attempts,
-                            "roost stream still has pending dependencies after max hole repair attempts"
+                            attempts = attempts,
+                            resume_offset = %offset,
+                            "roost stream still has pending dependencies after max hole repair attempts; pausing automatic reset"
                         );
                         return Ok(CatchupOutcome {
                             offset,
@@ -1387,15 +1394,8 @@ impl RoostTransportCoordinator {
                     PortError::new(PortErrorKind::Unavailable, "roost join semaphore closed")
                 })?;
                 let _guard = entry.lock.lock().await;
-                let mut hole_attempts = 0u32;
                 let out = coord
-                    .catchup_session_internal(
-                        &ws_owned,
-                        &sid_owned,
-                        &entry,
-                        &link,
-                        &mut hole_attempts,
-                    )
+                    .catchup_session_internal(&ws_owned, &sid_owned, &entry, &link)
                     .await?;
                 if out.hole_exhausted {
                     Err(PortError::retryable(
@@ -1918,7 +1918,6 @@ impl RoostTransportCoordinator {
                 }
             };
 
-            let mut hole_repair_attempts = 0u32;
             let mut offset = loop {
                 if state.cancel.is_cancelled()
                     || link.cancel.is_cancelled()
@@ -1956,13 +1955,7 @@ impl RoostTransportCoordinator {
                 let catchup_res = {
                     let _guard = entry.lock.lock().await;
                     coord
-                        .catchup_session_internal(
-                            &ws,
-                            &session_id,
-                            &entry,
-                            &link,
-                            &mut hole_repair_attempts,
-                        )
+                        .catchup_session_internal(&ws, &session_id, &entry, &link)
                         .await
                 };
                 match catchup_res {
@@ -2074,7 +2067,10 @@ impl RoostTransportCoordinator {
                 let established_at = Mutex::new(None::<u64>);
                 let import_failed = Arc::new(AtomicBool::new(false));
                 let hole_repair_needed = Arc::new(AtomicBool::new(false));
-                let settled_clean = Arc::new(AtomicBool::new(false));
+                let room_has_pending_deps = Arc::new(AtomicBool::new(
+                    entry.hole_repair_attempts.load(Ordering::SeqCst) > 0
+                        || entry.resume_after_hole_offset.lock().is_some(),
+                ));
                 let est_ref = &established_at;
                 let clock_open = Arc::clone(&coord.clock);
                 let auth_open = Arc::clone(&link.auth);
@@ -2087,7 +2083,7 @@ impl RoostTransportCoordinator {
                 let entry_cb = Arc::clone(&entry);
                 let import_failed_cb = Arc::clone(&import_failed);
                 let hole_repair_cb = Arc::clone(&hole_repair_needed);
-                let settled_clean_cb = Arc::clone(&settled_clean);
+                let room_has_pending_deps_cb = Arc::clone(&room_has_pending_deps);
 
                 let res = coord
                     .streams
@@ -2107,7 +2103,7 @@ impl RoostTransportCoordinator {
                             let entry_cb = Arc::clone(&entry_cb);
                             let import_failed_cb = Arc::clone(&import_failed_cb);
                             let hole_repair_cb = Arc::clone(&hole_repair_cb);
-                            let settled_clean_cb = Arc::clone(&settled_clean_cb);
+                            let room_has_pending_deps_cb = Arc::clone(&room_has_pending_deps_cb);
                             async move {
                                 if ev.event_type == "control" {
                                     if !hole_repair_cb.load(Ordering::SeqCst)
@@ -2125,16 +2121,23 @@ impl RoostTransportCoordinator {
                                             }
                                         };
                                         if changed {
-                                            let _guard = entry_cb.lock.lock().await;
-                                            coord_cb
-                                                .persist_index_value(
-                                                    &ws_cb,
-                                                    &sid_cb,
-                                                    ROOST_INBOUND_OFFSET_INDEX_TABLE,
-                                                    roost_inbound_offset_key(&entry_cb.stream_id),
-                                                    next.as_bytes().to_vec(),
-                                                )
-                                                .await?;
+                                            if room_has_pending_deps_cb.load(Ordering::SeqCst) {
+                                                *entry_cb.resume_after_hole_offset.lock() =
+                                                    Some(next.to_string());
+                                            } else {
+                                                let _guard = entry_cb.lock.lock().await;
+                                                coord_cb
+                                                    .persist_index_value(
+                                                        &ws_cb,
+                                                        &sid_cb,
+                                                        ROOST_INBOUND_OFFSET_INDEX_TABLE,
+                                                        roost_inbound_offset_key(
+                                                            &entry_cb.stream_id,
+                                                        ),
+                                                        next.as_bytes().to_vec(),
+                                                    )
+                                                    .await?;
+                                            }
                                         }
                                     }
                                 } else if ev.event_type == "data"
@@ -2151,14 +2154,52 @@ impl RoostTransportCoordinator {
                                     match import_res {
                                         Ok(outcome) => {
                                             if outcome.has_pending_dependencies {
-                                                hole_repair_cb.store(true, Ordering::SeqCst);
-                                                import_failed_cb.store(true, Ordering::SeqCst);
-                                                return Err(PortError::retryable(
-                                                    "roost sse import has pending dependencies",
-                                                    None,
-                                                ));
+                                                room_has_pending_deps_cb
+                                                    .store(true, Ordering::SeqCst);
+                                                if entry_cb
+                                                    .hole_repair_attempts
+                                                    .load(Ordering::SeqCst)
+                                                    < coord_cb.max_hole_repairs
+                                                {
+                                                    hole_repair_cb.store(true, Ordering::SeqCst);
+                                                    import_failed_cb.store(true, Ordering::SeqCst);
+                                                    return Err(PortError::retryable(
+                                                        "roost sse import has pending dependencies",
+                                                        None,
+                                                    ));
+                                                }
+                                                // Quota exhausted: keep SSE open so subsequent frames
+                                                // arrive immediately without reconnect backoff, while
+                                                // holding durable cursor before the unstored gap.
+                                            } else {
+                                                room_has_pending_deps_cb
+                                                    .store(false, Ordering::SeqCst);
+                                                entry_cb
+                                                    .hole_repair_attempts
+                                                    .store(0, Ordering::SeqCst);
+                                                let had_resume = entry_cb
+                                                    .resume_after_hole_offset
+                                                    .lock()
+                                                    .take()
+                                                    .is_some();
+                                                if had_resume {
+                                                    let latest = offset_cb.lock().clone();
+                                                    if latest != "-1" {
+                                                        let _guard = entry_cb.lock.lock().await;
+                                                        coord_cb
+                                                            .persist_index_value(
+                                                                &ws_cb,
+                                                                &sid_cb,
+                                                                ROOST_INBOUND_OFFSET_INDEX_TABLE,
+                                                                roost_inbound_offset_key(
+                                                                    &entry_cb.stream_id,
+                                                                ),
+                                                                latest.as_bytes().to_vec(),
+                                                            )
+                                                            .await?;
+                                                    }
+                                                }
                                             }
-                                            settled_clean_cb.store(true, Ordering::SeqCst);
                                         }
                                         Err(err) => {
                                             import_failed_cb.store(true, Ordering::SeqCst);
@@ -2177,46 +2218,47 @@ impl RoostTransportCoordinator {
                     return;
                 }
 
-                let needs_hole_repair = hole_repair_needed.load(Ordering::SeqCst);
-                if settled_clean.load(Ordering::SeqCst) && !needs_hole_repair {
-                    hole_repair_attempts = 0;
-                }
-                let trigger_hole_repair =
-                    needs_hole_repair && hole_repair_attempts < coord.max_hole_repairs;
-                if matches!(res, Ok(SseOutcome::StreamGone)) || trigger_hole_repair {
-                    if trigger_hole_repair {
-                        hole_repair_attempts += 1;
+                let stream_gone = matches!(res, Ok(SseOutcome::StreamGone));
+                let trigger_hole_repair = hole_repair_needed.load(Ordering::SeqCst)
+                    && entry.hole_repair_attempts.load(Ordering::SeqCst) < coord.max_hole_repairs;
+                if stream_gone || trigger_hole_repair {
+                    if stream_gone {
+                        entry.hole_repair_attempts.store(0, Ordering::SeqCst);
+                        *entry.resume_after_hole_offset.lock() = None;
+                        let reset_res = {
+                            let _guard = entry.lock.lock().await;
+                            coord
+                                .persist_index_value(
+                                    &ws,
+                                    &session_id,
+                                    ROOST_INBOUND_OFFSET_INDEX_TABLE,
+                                    roost_inbound_offset_key(&entry.stream_id),
+                                    b"-1".to_vec(),
+                                )
+                                .await
+                        };
+                        if let Err(err) = reset_res {
+                            let now_mono = coord.clock.now_monotonic_ms().as_u64();
+                            let delay =
+                                backoff.on_connection_closed(None, now_mono, err.retry_after_ms());
+                            tokio::select! {
+                                _ = state.cancel.cancelled() => return,
+                                _ = link.cancel.cancelled() => return,
+                                _ = tokio::time::sleep(delay) => {}
+                            }
+                            continue;
+                        }
+                    } else {
+                        let attempt = entry.hole_repair_attempts.fetch_add(1, Ordering::SeqCst) + 1;
                         coord.hole_repairs_triggered.fetch_add(1, Ordering::SeqCst);
+                        *entry.resume_after_hole_offset.lock() = Some("-1".to_string());
                         lody_telemetry::tracing::warn!(
                             workspace_id = %ws,
                             session_id = %session_id,
-                            attempt = hole_repair_attempts,
+                            attempt = attempt,
                             max_attempts = coord.max_hole_repairs,
-                            "roost sse import detected pending dependencies; resetting cursor for hole repair"
+                            "roost sse import detected pending dependencies; resetting in-memory cursor for hole repair"
                         );
-                    }
-                    let reset_res = {
-                        let _guard = entry.lock.lock().await;
-                        coord
-                            .persist_index_value(
-                                &ws,
-                                &session_id,
-                                ROOST_INBOUND_OFFSET_INDEX_TABLE,
-                                roost_inbound_offset_key(&entry.stream_id),
-                                b"-1".to_vec(),
-                            )
-                            .await
-                    };
-                    if let Err(err) = reset_res {
-                        let now_mono = coord.clock.now_monotonic_ms().as_u64();
-                        let delay =
-                            backoff.on_connection_closed(None, now_mono, err.retry_after_ms());
-                        tokio::select! {
-                            _ = state.cancel.cancelled() => return,
-                            _ = link.cancel.cancelled() => return,
-                            _ = tokio::time::sleep(delay) => {}
-                        }
-                        continue;
                     }
                     let _repair_permit = tokio::select! {
                         _ = state.cancel.cancelled() => return,
@@ -2229,13 +2271,7 @@ impl RoostTransportCoordinator {
                     let catchup_after_gone = {
                         let _guard = entry.lock.lock().await;
                         coord
-                            .catchup_session_internal(
-                                &ws,
-                                &session_id,
-                                &entry,
-                                &link,
-                                &mut hole_repair_attempts,
-                            )
+                            .catchup_session_internal(&ws, &session_id, &entry, &link)
                             .await
                     };
                     match catchup_after_gone {

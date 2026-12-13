@@ -40,6 +40,98 @@ struct RoostConvexReq {
     path: String,
 }
 
+struct NoopSink;
+impl DataPlanePushSink for NoopSink {
+    fn notify_room_updated(&self, _: &str, _: DataPlaneRoom) {}
+    fn push_session_presence(&self, _: &str, _: &str, _: Option<Value>) {}
+}
+
+type TestIndexMap = Mutex<BTreeMap<(String, String, Vec<u8>), Vec<u8>>>;
+
+fn test_read_sync_index(
+    map: &TestIndexMap,
+    sid: &str,
+    table: &str,
+    key: &[u8],
+) -> PortResult<Option<Vec<u8>>> {
+    Ok(map
+        .lock()
+        .get(&(sid.to_string(), table.to_string(), key.to_vec()))
+        .cloned())
+}
+
+fn test_cas_sync_index(
+    map: &TestIndexMap,
+    sid: &str,
+    table: &str,
+    key: &[u8],
+    expected: Option<&[u8]>,
+    new_value: &[u8],
+) -> PortResult<bool> {
+    let mut g = map.lock();
+    let k = (sid.to_string(), table.to_string(), key.to_vec());
+    if g.get(&k).map(Vec::as_slice) != expected {
+        return Ok(false);
+    }
+    g.insert(k, new_value.to_vec());
+    Ok(true)
+}
+
+macro_rules! test_roost_port_base {
+    ($ws:literal) => {
+        fn import_room_delta(
+            &self,
+            _: &WorkspaceId,
+            _: &DataPlaneRoom,
+            _: DataPlaneDelta,
+        ) -> PortResult<Option<String>> {
+            Ok(None)
+        }
+        fn merge_imported_delta_versions(
+            &self,
+            _: &DataPlaneRoom,
+            _: Option<&str>,
+            _: &[DataPlaneDelta],
+        ) -> PortResult<Option<String>> {
+            Ok(None)
+        }
+        fn export_room_delta(
+            &self,
+            _: &WorkspaceId,
+            _: &DataPlaneRoom,
+            _: Option<&str>,
+        ) -> PortResult<DataPlaneSyncResult> {
+            Ok(DataPlaneSyncResult {
+                server_version: None,
+                payload: None,
+            })
+        }
+        fn roost_is_plaintext_sync_allowed(&self, ws: &WorkspaceId) -> PortResult<bool> {
+            Ok(ws.0 == $ws)
+        }
+        fn roost_read_sync_index(
+            &self,
+            _: &WorkspaceId,
+            sid: &str,
+            table: &str,
+            key: &[u8],
+        ) -> PortResult<Option<Vec<u8>>> {
+            test_read_sync_index(&self.indexes, sid, table, key)
+        }
+        fn roost_cas_sync_index(
+            &self,
+            _: &WorkspaceId,
+            sid: &str,
+            table: &str,
+            key: &[u8],
+            expected: Option<&[u8]>,
+            new_value: &[u8],
+        ) -> PortResult<bool> {
+            test_cas_sync_index(&self.indexes, sid, table, key, expected, new_value)
+        }
+    };
+}
+
 #[test]
 fn roost_history_stream_routing_and_ts_vector_framing() {
     assert_eq!(
@@ -796,66 +888,7 @@ async fn roost_transport_bounds_resident_sse_concurrent_joins_expires_idle_and_r
     }
 
     impl DataPlaneSyncPort for BoundedSyncPort {
-        fn import_room_delta(
-            &self,
-            _: &WorkspaceId,
-            _: &DataPlaneRoom,
-            _: DataPlaneDelta,
-        ) -> PortResult<Option<String>> {
-            Ok(None)
-        }
-        fn merge_imported_delta_versions(
-            &self,
-            _: &DataPlaneRoom,
-            _: Option<&str>,
-            _: &[DataPlaneDelta],
-        ) -> PortResult<Option<String>> {
-            Ok(None)
-        }
-        fn export_room_delta(
-            &self,
-            _: &WorkspaceId,
-            _: &DataPlaneRoom,
-            _: Option<&str>,
-        ) -> PortResult<DataPlaneSyncResult> {
-            Ok(DataPlaneSyncResult {
-                server_version: None,
-                payload: None,
-            })
-        }
-        fn roost_is_plaintext_sync_allowed(&self, workspace_id: &WorkspaceId) -> PortResult<bool> {
-            Ok(workspace_id.0 == "ws_bound")
-        }
-        fn roost_read_sync_index(
-            &self,
-            _ws: &WorkspaceId,
-            sid: &str,
-            table: &str,
-            key: &[u8],
-        ) -> PortResult<Option<Vec<u8>>> {
-            Ok(self
-                .indexes
-                .lock()
-                .get(&(sid.to_string(), table.to_string(), key.to_vec()))
-                .cloned())
-        }
-        fn roost_cas_sync_index(
-            &self,
-            _ws: &WorkspaceId,
-            sid: &str,
-            table: &str,
-            key: &[u8],
-            expected: Option<&[u8]>,
-            new_value: &[u8],
-        ) -> PortResult<bool> {
-            let mut g = self.indexes.lock();
-            let k = (sid.to_string(), table.to_string(), key.to_vec());
-            if g.get(&k).map(Vec::as_slice) != expected {
-                return Ok(false);
-            }
-            g.insert(k, new_value.to_vec());
-            Ok(true)
-        }
+        test_roost_port_base!("ws_bound");
         fn roost_export_local_frames(
             &self,
             _ws: &WorkspaceId,
@@ -901,12 +934,6 @@ async fn roost_transport_bounds_resident_sse_concurrent_joins_expires_idle_and_r
                 latest_cursor: entry.len() as u64,
             })
         }
-    }
-
-    struct NoopSink;
-    impl DataPlanePushSink for NoopSink {
-        fn notify_room_updated(&self, _: &str, _: DataPlaneRoom) {}
-        fn push_session_presence(&self, _: &str, _: &str, _: Option<Value>) {}
     }
 
     struct InFlightJoinGuard(Arc<BoundedServerState>);
@@ -1233,68 +1260,7 @@ async fn roost_transport_enforces_hard_cap_64_defers_without_busy_retry_and_prom
     }
 
     impl DataPlaneSyncPort for HardCapSyncPort {
-        fn import_room_delta(
-            &self,
-            _: &WorkspaceId,
-            _: &DataPlaneRoom,
-            _: DataPlaneDelta,
-        ) -> PortResult<Option<String>> {
-            Ok(None)
-        }
-        fn merge_imported_delta_versions(
-            &self,
-            _: &DataPlaneRoom,
-            _: Option<&str>,
-            _: &[DataPlaneDelta],
-        ) -> PortResult<Option<String>> {
-            Ok(None)
-        }
-        fn export_room_delta(
-            &self,
-            _: &WorkspaceId,
-            _: &DataPlaneRoom,
-            _: Option<&str>,
-        ) -> PortResult<DataPlaneSyncResult> {
-            Ok(DataPlaneSyncResult {
-                server_version: None,
-                payload: None,
-            })
-        }
-        fn roost_is_plaintext_sync_allowed(&self, workspace_id: &WorkspaceId) -> PortResult<bool> {
-            Ok(workspace_id.0 == "ws_hardcap")
-        }
-        fn roost_read_sync_index(
-            &self,
-            _ws: &WorkspaceId,
-            sid: &str,
-            table: &str,
-            key: &[u8],
-        ) -> PortResult<Option<Vec<u8>>> {
-            Ok(self
-                .indexes
-                .lock()
-                .get(&(sid.to_string(), table.to_string(), key.to_vec()))
-                .cloned())
-        }
-        fn roost_cas_sync_index(
-            &self,
-            _ws: &WorkspaceId,
-            sid: &str,
-            table: &str,
-            key: &[u8],
-            expected: Option<&[u8]>,
-            new_value: &[u8],
-        ) -> PortResult<bool> {
-            let mut map = self.indexes.lock();
-            let k = (sid.to_string(), table.to_string(), key.to_vec());
-            let cur = map.get(&k).map(Vec::as_slice);
-            if cur == expected {
-                map.insert(k, new_value.to_vec());
-                Ok(true)
-            } else {
-                Ok(false)
-            }
-        }
+        test_roost_port_base!("ws_hardcap");
         fn roost_import_remote_frames(
             &self,
             _ws: &WorkspaceId,
@@ -1318,12 +1284,6 @@ async fn roost_transport_enforces_hard_cap_64_defers_without_busy_retry_and_prom
                 latest_cursor: 1,
             })
         }
-    }
-
-    struct NoopSink;
-    impl DataPlanePushSink for NoopSink {
-        fn notify_room_updated(&self, _: &str, _: DataPlaneRoom) {}
-        fn push_session_presence(&self, _: &str, _: &str, _: Option<Value>) {}
     }
 
     struct JoinGuard(Arc<HardCapServerState>);
@@ -1688,11 +1648,7 @@ async fn roost_cloud_bridge_ignores_stale_message_queue_watermark_and_bounds_70_
             table: &str,
             key: &[u8],
         ) -> PortResult<Option<Vec<u8>>> {
-            Ok(self
-                .indexes
-                .lock()
-                .get(&(sid.to_string(), table.to_string(), key.to_vec()))
-                .cloned())
+            test_read_sync_index(&self.indexes, sid, table, key)
         }
         fn roost_cas_sync_index(
             &self,
@@ -1703,15 +1659,7 @@ async fn roost_cloud_bridge_ignores_stale_message_queue_watermark_and_bounds_70_
             expected: Option<&[u8]>,
             new_value: &[u8],
         ) -> PortResult<bool> {
-            let mut map = self.indexes.lock();
-            let k = (sid.to_string(), table.to_string(), key.to_vec());
-            let cur = map.get(&k).map(Vec::as_slice);
-            if cur == expected {
-                map.insert(k, new_value.to_vec());
-                Ok(true)
-            } else {
-                Ok(false)
-            }
+            test_cas_sync_index(&self.indexes, sid, table, key, expected, new_value)
         }
         fn roost_import_remote_frames(
             &self,
@@ -2187,67 +2135,7 @@ async fn roost_transport_repairs_catchup_and_sse_holes_with_bounded_retries_and_
     }
 
     impl DataPlaneSyncPort for HoleSyncPort {
-        fn import_room_delta(
-            &self,
-            _: &WorkspaceId,
-            _: &DataPlaneRoom,
-            _: DataPlaneDelta,
-        ) -> PortResult<Option<String>> {
-            Ok(None)
-        }
-        fn merge_imported_delta_versions(
-            &self,
-            _: &DataPlaneRoom,
-            _: Option<&str>,
-            _: &[DataPlaneDelta],
-        ) -> PortResult<Option<String>> {
-            Ok(None)
-        }
-        fn export_room_delta(
-            &self,
-            _: &WorkspaceId,
-            _: &DataPlaneRoom,
-            _: Option<&str>,
-        ) -> PortResult<DataPlaneSyncResult> {
-            Ok(DataPlaneSyncResult {
-                server_version: None,
-                payload: None,
-            })
-        }
-        fn roost_is_plaintext_sync_allowed(&self, ws: &WorkspaceId) -> PortResult<bool> {
-            Ok(ws.0 == "ws_hole")
-        }
-        fn roost_read_sync_index(
-            &self,
-            _: &WorkspaceId,
-            sid: &str,
-            table: &str,
-            key: &[u8],
-        ) -> PortResult<Option<Vec<u8>>> {
-            Ok(self
-                .indexes
-                .lock()
-                .get(&(sid.to_string(), table.to_string(), key.to_vec()))
-                .cloned())
-        }
-        fn roost_cas_sync_index(
-            &self,
-            _: &WorkspaceId,
-            sid: &str,
-            table: &str,
-            key: &[u8],
-            expected: Option<&[u8]>,
-            new_value: &[u8],
-        ) -> PortResult<bool> {
-            let mut map = self.indexes.lock();
-            let k = (sid.to_string(), table.to_string(), key.to_vec());
-            if map.get(&k).map(Vec::as_slice) == expected {
-                map.insert(k, new_value.to_vec());
-                Ok(true)
-            } else {
-                Ok(false)
-            }
-        }
+        test_roost_port_base!("ws_hole");
         fn roost_import_remote_frames(
             &self,
             _: &WorkspaceId,
@@ -2285,12 +2173,6 @@ async fn roost_transport_repairs_catchup_and_sse_holes_with_bounded_retries_and_
                 latest_cursor: entry.len() as u64,
             })
         }
-    }
-
-    struct NoopSink;
-    impl DataPlanePushSink for NoopSink {
-        fn notify_room_updated(&self, _: &str, _: DataPlaneRoom) {}
-        fn push_session_presence(&self, _: &str, _: &str, _: Option<Value>) {}
     }
 
     async fn h_get(
@@ -2553,11 +2435,51 @@ async fn roost_transport_repairs_catchup_and_sse_holes_with_bounded_retries_and_
                 &key_stuck,
             )
             .unwrap(),
-        Some(b"-1".to_vec()),
-        "exhausted hole must preserve -1 cursor rather than advancing past incomplete turn"
+        None,
+        "exhausted hole must not advance durable cursor past incomplete turn"
     );
 
-    // Once parent arrives, a subsequent retry heals from the preserved -1 cursor.
+    // Repeating read while exhausted must pull incrementally from tip instead of resetting to -1.
+    let c2_again = Arc::clone(&coord);
+    let rt2_again = rt.clone();
+    let l2_again = Arc::clone(&link);
+    let gw2_again = gw.clone();
+    let stuck_again = tokio::task::spawn_blocking(move || {
+        c2_again.sync_session_for_read_blocking(
+            &rt2_again,
+            "ws_hole",
+            "s-hole-stuck",
+            l2_again,
+            &gw2_again,
+            5_000,
+            5_000,
+        )
+    })
+    .await
+    .unwrap();
+    assert!(
+        stuck_again
+            .expect_err("repeated read with unresolved hole must stay retryable error")
+            .disposition
+            .is_retryable()
+    );
+    assert_eq!(
+        coord.hole_repairs_triggered(),
+        1 + u64::from(ROOST_MAX_HOLE_REPAIRS),
+        "wakeup after exhaustion must not re-run hole repair resets"
+    );
+    assert_eq!(
+        st.catchup_offsets.lock().get("s-hole-stuck").cloned(),
+        Some(vec![
+            "-1".to_string(),
+            "-1".to_string(),
+            "-1".to_string(),
+            "00000000000000000001".to_string(),
+        ]),
+        "wakeup after exhaustion must pull incrementally instead of full -1 download"
+    );
+
+    // Once parent arrives at the tail, a subsequent retry heals and advances durable cursor.
     st.stuck_parent_available.store(true, Ordering::SeqCst);
     let c2_heal = Arc::clone(&coord);
     let rt2_heal = rt.clone();
@@ -2629,4 +2551,342 @@ async fn roost_transport_repairs_catchup_and_sse_holes_with_bounded_retries_and_
     root_cancel.cancel();
     link.shutdown();
     server.abort();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn roost_transport_keeps_sse_alive_and_delivers_new_messages_after_hole_repair_exhausted() {
+    use lody_backend::cloud_config::CloudSessionConfig;
+    use lody_backend::cloud_link::{SecretString, TokenSnapshot, WorkspaceCloudLink};
+    use lody_backend::convex_client::ConvexAsyncClient;
+    use lody_backend::loro_streams::StreamsHttpClient;
+    use lody_backend::roost_transport::{
+        ROOST_MAX_CONCURRENT_JOINS, ROOST_MAX_HOLE_REPAIRS, ROOST_MAX_RESIDENT_ROOMS,
+        RoostTransportCoordinator,
+    };
+    use lody_ports::BackendNetworkPolicy;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::sync::broadcast;
+    use tokio_util::sync::CancellationToken;
+
+    struct LiveSseSyncPort {
+        indexes: Mutex<BTreeMap<(String, String, Vec<u8>), Vec<u8>>>,
+        imported: Mutex<Vec<Vec<u8>>>,
+        msg_imported_tx: watch::Sender<u32>,
+        import_calls_tx: watch::Sender<u32>,
+    }
+    impl DataPlaneSyncPort for LiveSseSyncPort {
+        test_roost_port_base!("ws_live");
+        fn roost_import_remote_frames(
+            &self,
+            _: &WorkspaceId,
+            _sid: &str,
+            frames: &[Vec<u8>],
+        ) -> PortResult<RoostImportFramesOutcome> {
+            let mut list = self.imported.lock();
+            let before = list.len();
+            for f in frames {
+                if !list.contains(f) {
+                    list.push(f.clone());
+                }
+            }
+            let changed = list.len() > before;
+            // Missing Create for `broken-child` never arrives, keeping pending deps true.
+            let has_pending_dependencies = list.iter().any(|f| f == b"broken-child");
+            let count = list.len() as u32;
+            drop(list);
+            let next_call = self.import_calls_tx.borrow().saturating_add(1);
+            let _ok = self.import_calls_tx.send(next_call).is_ok();
+            if changed {
+                let _ok = self.msg_imported_tx.send(count).is_ok();
+            }
+            Ok(RoostImportFramesOutcome {
+                changed,
+                remote_changes_applied: changed,
+                has_pending_dependencies,
+                latest_cursor: u64::from(count),
+            })
+        }
+    }
+
+    let (sse_connect_tx, mut sse_connect_rx) = watch::channel(0u32);
+    let (msg_imported_tx, mut msg_imported_rx) = watch::channel(0u32);
+    let (import_calls_tx, mut import_calls_rx) = watch::channel(0u32);
+    let (sse_push_tx, _) = broadcast::channel::<String>(32);
+    let items = Arc::new(Mutex::new(vec![b"init-msg".to_vec()]));
+    let catchup_offsets = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sse_offsets = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server_cancel = CancellationToken::new();
+    let srv = {
+        let items = Arc::clone(&items);
+        let catchup_offsets = Arc::clone(&catchup_offsets);
+        let sse_offsets = Arc::clone(&sse_offsets);
+        let sse_push_tx = sse_push_tx.clone();
+        let sse_connect_tx = sse_connect_tx.clone();
+        let cancel = server_cancel.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = tokio::select! {
+                    _ = cancel.cancelled() => return,
+                    res = listener.accept() => match res {
+                        Ok(p) => p,
+                        Err(_) => return,
+                    }
+                };
+                let (items, catchup_offsets, sse_offsets, sse_push_tx, sse_connect_tx, cancel) = (
+                    Arc::clone(&items),
+                    Arc::clone(&catchup_offsets),
+                    Arc::clone(&sse_offsets),
+                    sse_push_tx.clone(),
+                    sse_connect_tx.clone(),
+                    cancel.clone(),
+                );
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 2048];
+                    while let Ok(n) = sock.read(&mut tmp).await {
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() > 16384 {
+                            break;
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&buf);
+                    let query = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .and_then(|t| t.split_once('?').map(|(_, q)| q))
+                        .unwrap_or("");
+                    let (mut is_sse, mut offset) = (false, "-1".to_string());
+                    for pair in query.split('&') {
+                        if let Some((k, v)) = pair.split_once('=') {
+                            if k == "live" && v == "sse" {
+                                is_sse = true;
+                            } else if k == "offset" {
+                                offset = v.to_string();
+                            }
+                        }
+                    }
+                    if is_sse {
+                        let mut rx = sse_push_tx.subscribe();
+                        sse_offsets.lock().push(offset);
+                        let next_c = sse_connect_tx.borrow().saturating_add(1);
+                        let _ok = sse_connect_tx.send(next_c).is_ok();
+                        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n\r\n:open\n\n";
+                        if sock.write_all(head.as_bytes()).await.is_err()
+                            || sock.flush().await.is_err()
+                        {
+                            return;
+                        }
+                        loop {
+                            tokio::select! {
+                                _ = cancel.cancelled() => return,
+                                ev = rx.recv() => match ev {
+                                    Ok(chunk) => {
+                                        if sock.write_all(chunk.as_bytes()).await.is_err()
+                                            || sock.flush().await.is_err()
+                                        {
+                                            return;
+                                        }
+                                    }
+                                    Err(_) => return,
+                                }
+                            }
+                        }
+                    } else {
+                        catchup_offsets.lock().push(offset.clone());
+                        let snap = items.lock().clone();
+                        let start = offset
+                            .parse::<isize>()
+                            .ok()
+                            .map_or(0, |v| if v < 0 { 0 } else { v as usize });
+                        let body = if start >= snap.len() {
+                            Vec::new()
+                        } else {
+                            encode_items(&snap[start..])
+                        };
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nStream-Next-Offset: {:020}\r\nStream-Up-To-Date: true\r\nConnection: close\r\n\r\n",
+                            body.len(),
+                            snap.len()
+                        );
+                        if sock.write_all(head.as_bytes()).await.is_ok() && !body.is_empty() {
+                            drop(sock.write_all(&body).await);
+                        }
+                        drop(sock.shutdown().await);
+                    }
+                });
+            }
+        })
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        temp.path().join("credentials.json"),
+        json!({ "token": "cli_tok", "user": { "id": "u_live" } }).to_string(),
+    )
+    .unwrap();
+    let env = CloudEnvConfig {
+        is_cloud_platform: true,
+        auth_url: Some(origin.clone()),
+        auth_site_url: Some(origin.clone()),
+        server_url: Some(origin.clone()),
+        loro_streams_ws_enabled: false,
+        https_proxy: None,
+        no_proxy: Vec::new(),
+    };
+    let cfg = CloudSessionConfig::resolve(&env, temp.path()).unwrap();
+    let convex = Arc::new(ConvexAsyncClient::new(cfg).unwrap());
+    let network = BackendNetworkPolicy::default();
+    let streams_http = StreamsHttpClient::new(&network).unwrap();
+    let sync_port = Arc::new(LiveSseSyncPort {
+        indexes: Mutex::new(BTreeMap::new()),
+        imported: Mutex::new(Vec::new()),
+        msg_imported_tx,
+        import_calls_tx,
+    });
+    let virtual_clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let coord = Arc::new(
+        RoostTransportCoordinator::with_limits(
+            Arc::clone(&sync_port) as Arc<dyn DataPlaneSyncPort>,
+            Arc::clone(&virtual_clock) as Arc<dyn ClockPort>,
+            Arc::new(|_, _| {}),
+            Arc::new(NoopSink),
+            streams_http,
+            &network,
+            convex,
+            "m_live".to_string(),
+            30_000,
+            ROOST_MAX_RESIDENT_ROOMS,
+            ROOST_MAX_CONCURRENT_JOINS,
+        )
+        .unwrap()
+        .with_hole_repair_limit(ROOST_MAX_HOLE_REPAIRS),
+    );
+    let root_cancel = CancellationToken::new();
+    let gw = format!("{origin}/gw");
+    let link = WorkspaceCloudLink::new(
+        "ws_live",
+        TokenSnapshot {
+            token: SecretString::new("tok_live"),
+            gateway_base_url: gw.clone(),
+            generation: 1,
+            exp_ms: 1_760_003_600_000,
+        },
+        Arc::clone(&virtual_clock) as Arc<dyn ClockPort>,
+        &root_cancel,
+    );
+    let rt = tokio::runtime::Handle::current();
+
+    // 1. Clean initial boot checkpoints offset 00000000000000000001 and opens SSE #1.
+    let (c1, rt1, l1, gw1) = (
+        Arc::clone(&coord),
+        rt.clone(),
+        Arc::clone(&link),
+        gw.clone(),
+    );
+    tokio::task::spawn_blocking(move || {
+        c1.sync_session_for_read_blocking(&rt1, "ws_live", "s-sse-live", l1, &gw1, 5_000, 30_000)
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    wait_watch_at_least(&mut sse_connect_rx, 1, 30).await;
+    wait_watch_at_least(&mut msg_imported_rx, 1, 30).await;
+
+    // 2. Push unrepairable broken frame over SSE #1 -> triggers max=2 repairs, then keeps SSE #2 alive.
+    items.lock().push(b"broken-child".to_vec());
+    let broken_b64 = STANDARD.encode(encode_items(&[b"broken-child".to_vec()]));
+    drop(sse_push_tx.send(format!(
+        "event: data\ndata: {broken_b64}\n\nevent: control\ndata: {{\"streamNextOffset\":\"00000000000000000002\"}}\n\n"
+    )));
+    wait_watch_at_least(&mut sse_connect_rx, 2, 30).await;
+    assert_eq!(
+        coord.hole_repairs_triggered(),
+        u64::from(ROOST_MAX_HOLE_REPAIRS)
+    );
+    assert_eq!(
+        *catchup_offsets.lock(),
+        vec!["-1".to_string(), "-1".to_string(), "-1".to_string()]
+    );
+
+    // 3. New healthy messages delivered immediately over open SSE #2 (0 reconnects, durable cursor kept clean).
+    for (seq, raw) in [
+        (3u32, b"normal-after-hole-1".to_vec()),
+        (4u32, b"normal-after-hole-2".to_vec()),
+    ] {
+        items.lock().push(raw.clone());
+        let b64 = STANDARD.encode(encode_items(&[raw]));
+        drop(sse_push_tx.send(format!(
+            "event: data\ndata: {b64}\n\nevent: control\ndata: {{\"streamNextOffset\":\"{seq:020}\"}}\n\n"
+        )));
+        wait_watch_at_least(&mut msg_imported_rx, seq, 30).await;
+    }
+    // Fence so control event `00000000000000000004` is strictly processed before step 4.
+    let calls_before = *import_calls_rx.borrow();
+    let init_b64 = STANDARD.encode(encode_items(&[b"init-msg".to_vec()]));
+    drop(sse_push_tx.send(format!("event: data\ndata: {init_b64}\n\n")));
+    wait_watch_at_least(&mut import_calls_rx, calls_before + 1, 30).await;
+
+    assert_eq!(*sse_connect_rx.borrow(), 2);
+    assert_eq!(
+        *sse_offsets.lock(),
+        vec![
+            "00000000000000000001".to_string(),
+            "00000000000000000002".to_string(),
+        ]
+    );
+    assert_eq!(
+        coord.hole_repairs_triggered(),
+        u64::from(ROOST_MAX_HOLE_REPAIRS)
+    );
+    assert_eq!(
+        *sync_port.imported.lock(),
+        vec![
+            b"init-msg".to_vec(),
+            b"broken-child".to_vec(),
+            b"normal-after-hole-1".to_vec(),
+            b"normal-after-hole-2".to_vec(),
+        ]
+    );
+    let key_live = roost_inbound_offset_key("ws_live:sh:s-sse-live");
+    assert_eq!(
+        sync_port
+            .roost_read_sync_index(
+                &WorkspaceId("ws_live".to_string()),
+                "s-sse-live",
+                ROOST_INBOUND_OFFSET_INDEX_TABLE,
+                &key_live,
+            )
+            .unwrap(),
+        Some(b"00000000000000000001".to_vec())
+    );
+
+    // 4. Subsequent wakeup catchup pulls incrementally from offset 4 instead of full -1 replay.
+    let (cw, rtw, lw, gww) = (coord, rt, link.clone(), gw);
+    let wakeup_res = tokio::task::spawn_blocking(move || {
+        cw.sync_session_for_read_blocking(&rtw, "ws_live", "s-sse-live", lw, &gww, 5_000, 30_000)
+    })
+    .await
+    .unwrap();
+    assert!(
+        wakeup_res
+            .expect_err("unresolved hole stays retryable")
+            .disposition
+            .is_retryable()
+    );
+    assert_eq!(
+        catchup_offsets.lock().last().map(String::as_str),
+        Some("00000000000000000004")
+    );
+
+    server_cancel.cancel();
+    root_cancel.cancel();
+    link.shutdown();
+    srv.abort();
 }

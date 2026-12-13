@@ -8,13 +8,15 @@ use lody_ports::{
 use loro_repo_engine::{ClientRequest, EncryptionPolicy, RepoError, RoomKey, RoomKind, RpcResult};
 use loro_repo_types::{RoostIndexEntry, RoostIndexKey, RoostQuery};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 const RST1_MAGIC: &[u8; 4] = b"RST1";
 pub const MAX_ROOST_FRAME_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_ROOST_BATCH_UPDATES: usize = 4096;
 pub const MAX_ROOST_BATCH_BYTES: usize = 64 * 1024 * 1024;
 const EVENTS_PAGE_LIMIT: usize = 256;
+const ROOST_PENDING_TURNS_INDEX_TABLE: &str = "lody_streams_explicit_cursor_v1";
+const ROOST_PENDING_TURNS_INDEX_KEY: &[u8] = b"lody-roost-pending-turns-v1";
 
 /// Builds the immutable local `RoomKind::RoostStream` key `session-{session_id}`.
 pub fn roost_session_room_key(session_id: &str) -> PortResult<RoomKey> {
@@ -277,6 +279,149 @@ fn roost_events_head_cursor(
     parse_u64_field(data.get("cursor"), "cursor")
 }
 
+fn extract_roost_frame_turn_id_hex(frame: &[u8]) -> Option<String> {
+    if frame.len() < 17 || frame[0] != 1 {
+        return None;
+    }
+    Some(hex::encode(&frame[1..17]))
+}
+
+fn turn_header_is_incomplete(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    room: &RoomKey,
+    turn_id_hex: &str,
+) -> PortResult<bool> {
+    let Some(data) = roost_query_optional(
+        hub,
+        workspace_id,
+        room,
+        RoostQuery::Header {
+            turn_id: turn_id_hex.to_string(),
+        },
+    )?
+    else {
+        return Ok(false);
+    };
+    Ok(data.get("status").and_then(Value::as_str) == Some("incomplete"))
+}
+
+fn roost_read_index_in_room(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    room: &RoomKey,
+    table: &str,
+    key: &[u8],
+) -> PortResult<Option<Vec<u8>>> {
+    let Some(data) = roost_query_optional(
+        hub,
+        workspace_id,
+        room,
+        RoostQuery::IndexRead {
+            keys: vec![RoostIndexKey {
+                table: table.to_string(),
+                key_b64: STANDARD.encode(key),
+            }],
+        },
+    )?
+    else {
+        return Ok(None);
+    };
+    let Some(values) = data.get("values_b64").and_then(Value::as_array) else {
+        return Err(PortError::new(
+            PortErrorKind::Internal,
+            "missing values_b64 in roost IndexRead",
+        ));
+    };
+    let Some(first) = values.first() else {
+        return Ok(None);
+    };
+    if first.is_null() {
+        return Ok(None);
+    }
+    let b64 = first.as_str().ok_or_else(|| {
+        PortError::new(
+            PortErrorKind::Internal,
+            "non-string value in roost IndexRead values_b64",
+        )
+    })?;
+    STANDARD.decode(b64).map(Some).map_err(|err| {
+        PortError::new(
+            PortErrorKind::Internal,
+            format!("invalid roost index value base64: {err}"),
+        )
+    })
+}
+
+fn detect_and_update_pending_turns(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    room: &RoomKey,
+    frames: &[Vec<u8>],
+) -> PortResult<bool> {
+    let prev_raw = roost_read_index_in_room(
+        hub,
+        workspace_id,
+        room,
+        ROOST_PENDING_TURNS_INDEX_TABLE,
+        ROOST_PENDING_TURNS_INDEX_KEY,
+    )?;
+    let prev_list: Vec<String> = prev_raw
+        .as_deref()
+        .and_then(|bytes| serde_json::from_slice::<Vec<String>>(bytes).ok())
+        .unwrap_or_default();
+
+    let mut candidates: BTreeSet<String> = prev_list.iter().cloned().collect();
+    for frame in frames {
+        if let Some(tid) = extract_roost_frame_turn_id_hex(frame) {
+            candidates.insert(tid);
+        }
+    }
+
+    let mut next_pending: Vec<String> = Vec::new();
+    for tid in candidates {
+        if turn_header_is_incomplete(hub, workspace_id, room, &tid)? {
+            next_pending.push(tid);
+        }
+    }
+
+    if next_pending != prev_list {
+        hub.ensure_room(workspace_id, room, BTreeMap::new())?;
+        let key_b64 = STANDARD.encode(ROOST_PENDING_TURNS_INDEX_KEY);
+        let new_val_b64 = if next_pending.is_empty() {
+            None
+        } else {
+            let bytes = serde_json::to_vec(&next_pending).map_err(|err| {
+                PortError::new(
+                    PortErrorKind::Internal,
+                    format!("encode pending roost turns: {err}"),
+                )
+            })?;
+            Some(STANDARD.encode(bytes))
+        };
+        drop(hub.execute(ClientRequest::RoostCompareAndWriteIndex {
+            namespace: workspace_id.0.clone(),
+            room: room.clone(),
+            expected: vec![RoostIndexEntry {
+                table: ROOST_PENDING_TURNS_INDEX_TABLE.to_string(),
+                key_b64: key_b64.clone(),
+                value_b64: prev_raw.as_deref().map(|b| STANDARD.encode(b)),
+            }],
+            changes: vec![RoostIndexEntry {
+                table: ROOST_PENDING_TURNS_INDEX_TABLE.to_string(),
+                key_b64,
+                value_b64: new_val_b64,
+            }],
+            event_keys: Vec::new(),
+        })?);
+    }
+
+    if !next_pending.is_empty() {
+        return Ok(true);
+    }
+    room_has_incomplete_turns(hub, workspace_id, room)
+}
+
 fn room_has_incomplete_turns(
     hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,
@@ -373,44 +518,7 @@ pub fn roost_read_sync_index(
 ) -> PortResult<Option<Vec<u8>>> {
     require_plaintext_sync(hub, workspace_id)?;
     let room = crate::session_loro::resolve_roost_active_room(hub, workspace_id, session_id)?;
-    let Some(data) = roost_query_optional(
-        hub,
-        workspace_id,
-        &room,
-        RoostQuery::IndexRead {
-            keys: vec![RoostIndexKey {
-                table: table.to_string(),
-                key_b64: STANDARD.encode(key),
-            }],
-        },
-    )?
-    else {
-        return Ok(None);
-    };
-    let Some(values) = data.get("values_b64").and_then(Value::as_array) else {
-        return Err(PortError::new(
-            PortErrorKind::Internal,
-            "missing values_b64 in roost IndexRead",
-        ));
-    };
-    let Some(first) = values.first() else {
-        return Ok(None);
-    };
-    if first.is_null() {
-        return Ok(None);
-    }
-    let b64 = first.as_str().ok_or_else(|| {
-        PortError::new(
-            PortErrorKind::Internal,
-            "non-string value in roost IndexRead values_b64",
-        )
-    })?;
-    STANDARD.decode(b64).map(Some).map_err(|err| {
-        PortError::new(
-            PortErrorKind::Internal,
-            format!("invalid roost index value base64: {err}"),
-        )
-    })
+    roost_read_index_in_room(hub, workspace_id, &room, table, key)
 }
 
 /// Atomically updates an opaque cursor value in the Roost stream room's local index table.
@@ -555,7 +663,8 @@ pub fn roost_import_remote_frames(
     let room = crate::session_loro::resolve_roost_active_room(hub, workspace_id, session_id)?;
     if frames.is_empty() {
         let latest_cursor = roost_events_head_cursor(hub, workspace_id, &room)?;
-        let has_pending_dependencies = room_has_incomplete_turns(hub, workspace_id, &room)?;
+        let has_pending_dependencies =
+            detect_and_update_pending_turns(hub, workspace_id, &room, &[])?;
         return Ok(RoostImportFramesOutcome {
             changed: false,
             remote_changes_applied: false,
@@ -611,8 +720,9 @@ pub fn roost_import_remote_frames(
     flush_chunk(&mut chunk)?;
 
     let after_cursor = roost_events_head_cursor(hub, workspace_id, &room)?;
-    let has_pending_dependencies = room_has_incomplete_turns(hub, workspace_id, &room)?;
     if after_cursor <= before_cursor {
+        let has_pending_dependencies =
+            detect_and_update_pending_turns(hub, workspace_id, &room, frames)?;
         return Ok(RoostImportFramesOutcome {
             changed: false,
             remote_changes_applied: false,
@@ -662,6 +772,8 @@ pub fn roost_import_remote_frames(
         scan_cursor = page_next_cursor;
     }
 
+    let has_pending_dependencies =
+        detect_and_update_pending_turns(hub, workspace_id, &room, frames)?;
     Ok(RoostImportFramesOutcome {
         changed: true,
         remote_changes_applied,
