@@ -1865,7 +1865,7 @@ async fn remote_machine_pairing_port_and_cloud_contract() {
         )
         .expect("backend"),
     );
-    let port: Arc<dyn RemoteMachinePairingPort> = Arc::clone(&backend);
+    let port: Arc<dyn RemoteMachinePairingPort> = backend.clone();
     let ws = WorkspaceId("ws_01TSVECT".to_string());
     let wrong_ws = WorkspaceId("ws_wrong".to_string());
 
@@ -1874,17 +1874,17 @@ async fn remote_machine_pairing_port_and_cloud_contract() {
         .begin(&ws, &cmd.offer)
         .await
         .expect_err("untrusted https vs http profile must fail before network");
-    assert_eq!(origin_err.code, Some(ErrorCode::Forbidden));
+    assert_eq!(origin_err.code, ErrorCode::Forbidden);
     let claim_origin_err = port
         .claim(&ws, &cmd, &material)
         .await
         .expect_err("untrusted claim origin must fail before network");
-    assert_eq!(claim_origin_err.code, Some(ErrorCode::Forbidden));
+    assert_eq!(claim_origin_err.code, ErrorCode::Forbidden);
     let ws_err = port
         .inspect(&wrong_ws, cmd.offer.pairing_session_id)
         .await
         .expect_err("wrong workspace must fail closed");
-    assert_eq!(ws_err.code, Some(ErrorCode::Conflict));
+    assert_eq!(ws_err.code, ErrorCode::Conflict);
     assert_eq!(
         state.lock().calls.len(),
         0,
@@ -1914,7 +1914,7 @@ async fn remote_machine_pairing_port_and_cloud_contract() {
         .inspect(&ws, cmd.offer.pairing_session_id)
         .await
         .expect_err("e2ee_pairing_key_revoked in 503 body must not retry");
-    assert_eq!(revoked_err.code, Some(ErrorCode::Unauthorized));
+    assert_eq!(revoked_err.code, ErrorCode::Unauthorized);
     assert_eq!(state.lock().calls.len(), calls_before_refusal + 1);
     assert!(!revoked_err.to_string().contains(&cred));
     assert!(!revoked_err.to_string().contains("approver-bearer-secret"));
@@ -1990,7 +1990,7 @@ async fn remote_machine_pairing_port_and_cloud_contract() {
         .bootstrap(&ws, &machine_id)
         .await
         .expect_err("multi-workspace bootstrap must fail closed");
-    assert_eq!(multi_err.code, Some(ErrorCode::Conflict));
+    assert_eq!(multi_err.code, ErrorCode::Conflict);
     state.lock().multi_workspace_bootstrap = false;
 
     state.lock().revoked = true;

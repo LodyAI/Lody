@@ -38,6 +38,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
+use zeroize::Zeroize as _;
 
 const E2EE_HISTORY_MAX_PAGE_RECORDS: u32 = 129;
 const E2EE_MAILBOX_FETCH_LIMIT: u32 = 100;
@@ -363,18 +364,40 @@ impl ConvexE2eeBackend {
         &self.no_redirect_http
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_loopback_transport_urls(
+        &self,
+        control_url: impl Into<String>,
+        ingress_url: impl Into<String>,
+    ) {
+        *self.loopback_transport_urls.write() = Some((control_url.into(), ingress_url.into()));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn loopback_ingress_url(&self) -> Option<String> {
+        self.loopback_transport_urls
+            .read()
+            .as_ref()
+            .map(|(_, ingress)| ingress.clone())
+    }
+
     pub(crate) fn inline_machine_complete_flag(&self) -> &AtomicBool {
         &self.inline_machine_complete_supported
     }
 
     pub(crate) fn redact_known_secrets(&self, mut text: String, extra: &[SecretString]) -> String {
+        fn replace_and_zeroize(buf: &mut String, secret: &str) {
+            if !secret.is_empty() && buf.contains(secret) {
+                let next = buf.replace(secret, "[redacted]");
+                buf.zeroize();
+                *buf = next;
+            }
+        }
         if let Some(ref tok) = self.auth_token() {
-            text = text.replace(tok.expose_secret(), "[redacted]");
+            replace_and_zeroize(&mut text, tok.expose_secret());
         }
         for secret in extra {
-            if !secret.is_empty() {
-                text = text.replace(secret.expose_secret(), "[redacted]");
-            }
+            replace_and_zeroize(&mut text, secret.expose_secret());
         }
         let static_creds: Vec<SecretString> = self
             .workspace_credentials
@@ -383,14 +406,21 @@ impl ConvexE2eeBackend {
             .cloned()
             .collect();
         for cred in &static_creds {
-            if !cred.is_empty() {
-                text = text.replace(cred.expose_secret(), "[redacted]");
-            }
+            replace_and_zeroize(&mut text, cred.expose_secret());
         }
         if let Some(cli_tok) = self.cli_token() {
-            text = text.replace(cli_tok.expose_secret(), "[redacted]");
+            replace_and_zeroize(&mut text, cli_tok.expose_secret());
         }
         text
+    }
+
+    pub(crate) fn ensure_auth_token(&self) -> Result<(), BackendError> {
+        if self.auth_token.read().is_none() {
+            return Err(BackendError::Unauthorized(
+                "missing backend auth token".into(),
+            ));
+        }
+        Ok(())
     }
 
     pub(crate) fn require_auth_token(&self) -> Result<SecretString, BackendError> {

@@ -27,6 +27,7 @@ use serde_json::{Value, json};
 use std::future::Future;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
+use zeroize::Zeroize as _;
 
 const CLAIM_RETRY_BASE_MS: u64 = 1_500;
 const CLAIM_RETRY_MAX_MS: u64 = 15_000;
@@ -506,19 +507,10 @@ fn rejects_include_bootstrap_field(detail: &str) -> bool {
 impl ConvexE2eeBackend {
     fn ingress_transport_base(&self) -> Result<String, MachinePairingError> {
         #[cfg(test)]
-        if let Some((_, ref ingress)) = *self.loopback_transport_urls.read() {
-            return Ok(ingress.clone());
+        if let Some(ingress) = self.loopback_ingress_url() {
+            return Ok(ingress);
         }
         resolve_profile_ingress_origin(self.profile())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_loopback_transport_urls(
-        &self,
-        control_url: impl Into<String>,
-        ingress_url: impl Into<String>,
-    ) {
-        *self.loopback_transport_urls.write() = Some((control_url.into(), ingress_url.into()));
     }
 
     async fn build_device_access_args(
@@ -559,7 +551,8 @@ impl ConvexE2eeBackend {
         F: FnMut(Duration) -> Fut,
         Fut: Future<Output = ()>,
     {
-        for attempt in 0..=GATEWAY_RETRY_DELAYS_MS.len() {
+        let mut retries = GATEWAY_RETRY_DELAYS_MS.iter().copied();
+        loop {
             match self
                 .call_convex_with_redactions(
                     kind,
@@ -578,21 +571,22 @@ impl ConvexE2eeBackend {
                     });
                 }
                 Err(loro_e2ee::BackendError::Network(ref detail))
-                    if attempt < GATEWAY_RETRY_DELAYS_MS.len()
-                        && (detail.contains("HTTP 502")
-                            || detail.contains("HTTP 503")
-                            || detail.contains("HTTP 504"))
+                    if (detail.contains("HTTP 502")
+                        || detail.contains("HTTP 503")
+                        || detail.contains("HTTP 504"))
                         && !has_e2ee_refusal_body(detail) =>
                 {
-                    sleep_fn(Duration::from_millis(GATEWAY_RETRY_DELAYS_MS[attempt])).await;
+                    if let Some(delay_ms) = retries.next() {
+                        sleep_fn(Duration::from_millis(delay_ms)).await;
+                    } else {
+                        return Err(MachinePairingError::from(loro_e2ee::BackendError::Network(
+                            detail.clone(),
+                        )));
+                    }
                 }
                 Err(other) => return Err(MachinePairingError::from(other)),
             }
         }
-        Err(MachinePairingError::Retryable {
-            code: "e2ee_pairing_unavailable_retry_same_command",
-            detail: format!("{path} exhausted transient gateway retries"),
-        })
     }
 
     /// Initiates a remote machine pairing session (`e2eeMachinePairing:begin`) as an approved personal device.
@@ -600,7 +594,7 @@ impl ConvexE2eeBackend {
         &self,
         offer: &RemoteMachineOfferV2,
     ) -> Result<RemoteMachineStatusV2, MachinePairingError> {
-        drop(self.require_auth_token()?);
+        self.ensure_auth_token()?;
         validate_offer_for_backend(self, offer)?;
         let genesis_hex = hex::encode(offer.genesis_hash);
         let (mut args, cred, auth) = self.build_device_access_args(Some(&genesis_hex)).await?;
@@ -642,7 +636,7 @@ impl ConvexE2eeBackend {
         &self,
         pairing_session_id: [u8; 16],
     ) -> Result<RemoteMachineStatusV2, MachinePairingError> {
-        drop(self.require_auth_token()?);
+        self.ensure_auth_token()?;
         let psid_hex = hex::encode(pairing_session_id);
         let (mut args, cred, auth) = self.build_device_access_args(None).await?;
         if let Some(obj) = args.as_object_mut() {
@@ -674,7 +668,7 @@ impl ConvexE2eeBackend {
         &self,
         pairing_session_id: [u8; 16],
     ) -> Result<RemoteMachineStatusV2, MachinePairingError> {
-        drop(self.require_auth_token()?);
+        self.ensure_auth_token()?;
         let psid_hex = hex::encode(pairing_session_id);
         let (mut args, cred, auth) = self.build_device_access_args(None).await?;
         if let Some(obj) = args.as_object_mut() {
@@ -706,7 +700,7 @@ impl ConvexE2eeBackend {
         &self,
         pairing_session_id: [u8; 16],
     ) -> Result<RemoteMachineStatusV2, MachinePairingError> {
-        drop(self.require_auth_token()?);
+        self.ensure_auth_token()?;
         let psid_hex = hex::encode(pairing_session_id);
         let (mut args, cred, auth) = self.build_device_access_args(None).await?;
         if let Some(obj) = args.as_object_mut() {
@@ -772,7 +766,7 @@ impl ConvexE2eeBackend {
                 detail: format!("machine-pairing claim transport failed: {e}"),
             })?;
         let status = resp.status();
-        let raw_body = resp
+        let mut raw_body = resp
             .text()
             .await
             .map_err(|e| MachinePairingError::Retryable {
@@ -781,11 +775,15 @@ impl ConvexE2eeBackend {
             })?;
 
         if !status.is_success() {
-            let redacted_body = self.redact_known_secrets(raw_body, &redactions);
-            return Err(classify_claim_http_error(status, &redacted_body));
+            let mut redacted_body = self.redact_known_secrets(raw_body, &redactions);
+            let err = classify_claim_http_error(status, &redacted_body);
+            redacted_body.zeroize();
+            return Err(err);
         }
 
-        let parsed: RemoteMachineStatusV2 = serde_json::from_str(&raw_body).map_err(|e| {
+        let decode_res = serde_json::from_str::<RemoteMachineStatusV2>(&raw_body);
+        raw_body.zeroize();
+        let parsed = decode_res.map_err(|e| {
             let safe_err = self.redact_known_secrets(e.to_string(), &redactions);
             MachinePairingError::Fatal {
                 code: "e2ee_pairing_invalid_command",
@@ -793,7 +791,6 @@ impl ConvexE2eeBackend {
                 detail: format!("decode claim status reply: {safe_err}"),
             }
         })?;
-        drop(raw_body);
         validate_claim_status_reply(&parsed, &command.offer.pairing_session_id, material)?;
         Ok(parsed)
     }
@@ -947,10 +944,9 @@ impl ConvexE2eeBackend {
             });
         }
         if let Some(ref boot @ E2eeMachineBootstrapReply::Authorized { .. }) = reply.bootstrap {
-            drop(
-                boot.verify_workspace_scope(None, self.workspace_id(), None)
-                    .map_err(port_err_to_pairing_err)?,
-            );
+            boot.verify_workspace_scope(None, self.workspace_id(), None)
+                .map(|_| ())
+                .map_err(port_err_to_pairing_err)?;
         }
         Ok(reply)
     }
@@ -993,11 +989,10 @@ impl ConvexE2eeBackend {
             )
             .await?;
         if let E2eeMachineBootstrapReply::Authorized { .. } = reply {
-            drop(
-                reply
-                    .verify_workspace_scope(None, self.workspace_id(), None)
-                    .map_err(port_err_to_pairing_err)?,
-            );
+            reply
+                .verify_workspace_scope(None, self.workspace_id(), None)
+                .map(|_| ())
+                .map_err(port_err_to_pairing_err)?;
         }
         Ok(reply)
     }
@@ -1598,7 +1593,7 @@ mod tests {
         let claim_status = backend
             .machine_pairing_claim_with_sleeper(&cmd, &material, move |d| {
                 let ms = u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
-                clock_ref.advance_millis(ms);
+                clock_ref.advance_ms(ms);
                 std::future::ready(())
             })
             .await
@@ -1783,7 +1778,7 @@ mod tests {
         let budget_err = backend
             .machine_pairing_claim_with_sleeper(&cmd, &material, move |d| {
                 let ms = u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
-                clock_exhaust.advance_millis(ms);
+                clock_exhaust.advance_ms(ms);
                 std::future::ready(())
             })
             .await
