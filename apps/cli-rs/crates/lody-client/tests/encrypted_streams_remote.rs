@@ -2727,30 +2727,26 @@ async fn stale_generation_failure_never_pauses_or_clears_new_session_and_preserv
             .await
             .expect("unlock gen2 race 1c"),
     );
-    let gen2_cfg_ent1 = Arc::new(Notify::new());
-    let gen2_cfg_rel1 = Arc::new(Notify::new());
-    wire1.lock().configure_remote_pause =
-        Some((Arc::clone(&gen2_cfg_ent1), Arc::clone(&gen2_cfg_rel1)));
-    let rt1_sync = Arc::clone(&rt1);
-    let ws1_sync = ws1.clone();
-    let gen2_sync = tokio::spawn(async move {
-        rt1_sync
-            .execute(ClientCommand::Workspace {
-                action: "sync".to_string(),
-                workspace_id: Some(ws1_sync),
-                payload: json!({ "remoteId": "origin" }),
-            })
-            .await
-    });
-    gen2_cfg_ent1.notified().await;
+    let mut gen2_sync = Box::pin(rt1.execute(ClientCommand::Workspace {
+        action: "sync".to_string(),
+        workspace_id: Some(ws1.clone()),
+        payload: json!({ "remoteId": "origin" }),
+    }));
+    let gen2_pending = std::future::poll_fn(|cx| {
+        std::task::Poll::Ready(std::future::Future::poll(gen2_sync.as_mut(), cx).is_pending())
+    })
+    .await;
+    assert!(
+        gen2_pending,
+        "gen2 sync must reach ws_lock wait before releasing stale attach"
+    );
     pre2_rel.notify_one();
-    gen2_cfg_rel1.notify_one();
-    let stale_pre2_err = stale_pre2_attach
-        .await
+    let (stale_pre2_res, gen2_sync_res) = tokio::join!(stale_pre2_attach, gen2_sync);
+    let stale_pre2_err = stale_pre2_res
         .expect("join stale_pre2_attach")
         .expect_err("stale pre-write attach racing gen2 must reject");
     assert_eq!(stale_pre2_err.kind, PortErrorKind::Unauthorized);
-    assert!(gen2_sync.await.expect("join gen2_sync 1c").is_ok());
+    assert!(gen2_sync_res.is_ok());
     {
         let g = wire1.lock();
         let race_cfgs: Vec<_> = g.configured_remotes[gen2_race_start1..]
@@ -2936,29 +2932,26 @@ async fn stale_generation_failure_never_pauses_or_clears_new_session_and_preserv
             .await
             .expect("unlock rt2 gen2 race 2b"),
     );
-    let gen2_cfg_ent2 = Arc::new(Notify::new());
-    let gen2_cfg_rel2 = Arc::new(Notify::new());
-    wire2.lock().configure_remote_pause =
-        Some((Arc::clone(&gen2_cfg_ent2), Arc::clone(&gen2_cfg_rel2)));
-    let rt2_sync = Arc::clone(&rt2);
-    let ws2_sync = ws2.clone();
-    let gen2_sync2 = tokio::spawn(async move {
-        rt2_sync
-            .execute(ClientCommand::Workspace {
-                action: "sync".to_string(),
-                workspace_id: Some(ws2_sync),
-                payload: json!({ "remoteId": "origin" }),
-            })
-            .await
-    });
-    gen2_cfg_ent2.notified().await;
+    let mut gen2_sync2 = Box::pin(rt2.execute(ClientCommand::Workspace {
+        action: "sync".to_string(),
+        workspace_id: Some(ws2.clone()),
+        payload: json!({ "remoteId": "origin" }),
+    }));
+    let gen2_pending2 = std::future::poll_fn(|cx| {
+        std::task::Poll::Ready(std::future::Future::poll(gen2_sync2.as_mut(), cx).is_pending())
+    })
+    .await;
+    assert!(
+        gen2_pending2,
+        "gen2 sync must reach ws_lock wait before releasing stale AuthTokenReq"
+    );
     rel_503.notify_one();
-    gen2_cfg_rel2.notify_one();
 
-    let (auth_id_503, tok_503, err_503, _) = wait_for_auth_reply(&wire2).await;
+    let ((auth_id_503, tok_503, err_503, _), gen2_sync2_res) =
+        tokio::join!(wait_for_auth_reply(&wire2), gen2_sync2);
     assert_eq!(auth_id_503, 503);
     assert!(tok_503.is_none() && err_503.is_some());
-    assert!(gen2_sync2.await.expect("join gen2_sync2 2b").is_ok());
+    assert!(gen2_sync2_res.is_ok());
     {
         let g = wire2.lock();
         let race2_cfgs: Vec<_> = g.configured_remotes[gen2_race_start2..]
