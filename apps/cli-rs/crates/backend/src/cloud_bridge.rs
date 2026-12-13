@@ -622,20 +622,13 @@ impl CloudCoordinator {
                 };
                 match room {
                     DataPlaneRoom::Doc { doc_id } => {
-                        if let Some(sid) = doc_id.strip_prefix("session-") {
-                            let url =
-                                session_doc_stream_url(&snap.gateway_base_url, workspace_id, sid);
-                            self.register_room_entry(workspace_id, room.clone(), url, false, false)
-                        } else if let Some(sched_id) = doc_id.strip_prefix("schedule-") {
-                            let url = schedule_doc_stream_url(
-                                &snap.gateway_base_url,
-                                workspace_id,
-                                sched_id,
-                            );
-                            self.register_room_entry(workspace_id, room.clone(), url, false, false)
+                        let url = if let Some(sid) = doc_id.strip_prefix("session-") {
+                            session_doc_stream_url(&snap.gateway_base_url, workspace_id, sid)
                         } else {
-                            return None;
-                        }
+                            let sched_id = doc_id.strip_prefix("schedule-")?;
+                            schedule_doc_stream_url(&snap.gateway_base_url, workspace_id, sched_id)
+                        };
+                        self.register_room_entry(workspace_id, room.clone(), url, false, false)
                     }
                     DataPlaneRoom::FlockDoc { flock_doc_id }
                         if flock_doc_id == &format!("{workspace_id}:sr") =>

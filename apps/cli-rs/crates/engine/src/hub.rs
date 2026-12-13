@@ -82,6 +82,8 @@ pub struct WorkspaceE2eeState {
 }
 
 type SessionDocLockMap = Mutex<BTreeMap<(String, String), Arc<Mutex<()>>>>;
+type RemoteRoomGenerationKey = (String, RoomKind, String);
+type RemoteRoomGenerationMap = RwLock<BTreeMap<RemoteRoomGenerationKey, (u64, bool)>>;
 
 pub struct LoroEngineHub {
     engine: Arc<RepoEngine>,
@@ -93,7 +95,7 @@ pub struct LoroEngineHub {
     created_rooms: RwLock<BTreeSet<(String, RoomKind, String)>>,
     remote_sync_pending_rooms: RwLock<BTreeSet<(String, RoomKind, String)>>,
     remote_bootstrapped_rooms: RwLock<BTreeSet<(String, RoomKind, String)>>,
-    remote_room_generations: RwLock<BTreeMap<(String, RoomKind, String), (u64, bool)>>,
+    remote_room_generations: RemoteRoomGenerationMap,
     next_sync_generation: AtomicU64,
     workspace_e2ee: RwLock<BTreeMap<WorkspaceId, WorkspaceE2eeState>>,
     pub(crate) agents: Mutex<BTreeMap<WorkspaceId, crate::agent_store::AgentStore>>,
