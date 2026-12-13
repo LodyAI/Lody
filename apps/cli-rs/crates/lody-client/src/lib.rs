@@ -28,7 +28,7 @@ pub use e2ee::{
     E2EE_REASON_UPGRADE_REQUIRED, E2eeStateV2, PlaintextStubE2eeEngine,
 };
 pub use e2ee_adapter::{ClockPortE2eeClock, ControlBackendE2eeAdapter, HostBridgeKekAdapter};
-pub use e2ee_runtime::{LoroE2eeRuntimeEngine, encode_key_bundle_cbor};
+pub use e2ee_runtime::{BlindE2eeBackendFactory, LoroE2eeRuntimeEngine, encode_key_bundle_cbor};
 pub use host_bridge::{
     ClientHostBridge, KekCustodyPort, PasskeyAssertionOutcome, PasskeyAssertionPort,
     PasskeyRegistrationOutcome, RemoteFeatureRpcReply, RemoteMachineRpcPort,

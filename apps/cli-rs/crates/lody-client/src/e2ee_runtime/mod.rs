@@ -44,6 +44,9 @@ pub(super) const DEFAULT_OFFER_TTL_MS: u64 = 86_400_000;
 
 pub(super) type E2eeEventSink = Arc<dyn Fn(E2eeState) + Send + Sync>;
 pub(super) type E2eeEventSinkV2 = Arc<dyn Fn(E2eeStateV2) + Send + Sync>;
+/// Workspace-scoped factory producing an optional blind [`E2eeBackend`] transport.
+pub type BlindE2eeBackendFactory =
+    Arc<dyn Fn(&WorkspaceId) -> Option<Arc<dyn E2eeBackend>> + Send + Sync>;
 
 /// Real E2EE 0.21 client engine implementing [`ClientE2eeEngine`] over [`loro_e2ee::E2eeRuntime`],
 /// consuming `E2eeRuntime::status_snapshot()` as its single source of truth.
@@ -54,6 +57,7 @@ pub struct LoroE2eeRuntimeEngine {
     pub(super) clock: Arc<dyn ClockPort>,
     pub(super) store: Arc<dyn E2eeStore>,
     pub(super) blind_backend: Option<Arc<dyn E2eeBackend>>,
+    pub(super) blind_backend_factory: Option<BlindE2eeBackendFactory>,
     pub(super) remote_rpc: Option<Arc<dyn RemoteMachineRpcPort>>,
     pub(super) keyring_sync: Arc<RepoClientKeyringSync>,
     pub(super) wiper: Arc<RepoClientNamespaceWiper>,
@@ -98,6 +102,7 @@ impl LoroE2eeRuntimeEngine {
             clock,
             store,
             blind_backend: None,
+            blind_backend_factory: None,
             remote_rpc: None,
             keyring_sync,
             wiper,
@@ -117,6 +122,14 @@ impl LoroE2eeRuntimeEngine {
     #[must_use]
     pub fn with_blind_backend(mut self, blind_backend: Arc<dyn E2eeBackend>) -> Self {
         self.blind_backend = Some(blind_backend);
+        self
+    }
+
+    /// Attaches a workspace-scoped factory constructing a blind [`E2eeBackend`] when no
+    /// explicit single-instance `blind_backend` was injected.
+    #[must_use]
+    pub fn with_blind_backend_factory(mut self, factory: BlindE2eeBackendFactory) -> Self {
+        self.blind_backend_factory = Some(factory);
         self
     }
 
@@ -154,11 +167,16 @@ impl LoroE2eeRuntimeEngine {
         &self.keyring_sync
     }
 
-    pub(super) fn control_adapter(&self) -> ControlBackendE2eeAdapter {
+    pub(super) fn control_adapter(&self, workspace_id: &WorkspaceId) -> ControlBackendE2eeAdapter {
         let mut backend_adapter =
             ControlBackendE2eeAdapter::from_control_backend(Arc::clone(&self.control_backend));
-        if let Some(ref blind) = self.blind_backend {
-            backend_adapter = backend_adapter.with_blind_backend(Arc::clone(blind));
+        let resolved_blind = self
+            .blind_backend
+            .as_ref()
+            .map(Arc::clone)
+            .or_else(|| self.blind_backend_factory.as_ref().and_then(|f| f(workspace_id)));
+        if let Some(blind) = resolved_blind {
+            backend_adapter = backend_adapter.with_blind_backend(blind);
         }
         backend_adapter
     }

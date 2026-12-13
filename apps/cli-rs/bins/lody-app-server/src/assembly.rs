@@ -22,8 +22,9 @@ use lody_app_protocol::{
 };
 use lody_client::today::{TodayCommand, TodayManager};
 use lody_client::{
-    ClientCommand, ClientE2eeEngine, ClientEvent, ClientHostBridge, ClientReply, ClientStartConfig,
-    ExternalDocBridgePort, LodyClientPort, LodyClientRuntime, LoroE2eeRuntimeEngine,
+    BlindE2eeBackendFactory, ClientCommand, ClientE2eeEngine, ClientEvent, ClientHostBridge,
+    ClientReply, ClientStartConfig, ExternalDocBridgePort, LodyClientPort, LodyClientRuntime,
+    LoroE2eeRuntimeEngine,
 };
 use lody_core::{
     AuthAndAccessPort, BackendCapabilities, BackendNetworkPolicy, E2eeControlPort,
@@ -1518,6 +1519,8 @@ pub struct AppServerAssemblyConfig {
     pub ids: Arc<dyn IdGeneratorPort>,
     pub reverse_rpc_timeout: Duration,
     pub server_profile: Option<ServerProfile>,
+    pub bearer_token: Option<String>,
+    pub e2ee_device_credential: Option<String>,
     pub repo_client: Option<Arc<RepoClient>>,
     pub control_backend: Option<Arc<dyn LodyControlBackend>>,
     pub e2ee_store: Option<Arc<dyn E2eeStore>>,
@@ -1546,6 +1549,8 @@ impl AppServerAssemblyConfig {
             ids,
             reverse_rpc_timeout: Duration::from_secs(10),
             server_profile: None,
+            bearer_token: None,
+            e2ee_device_credential: None,
             repo_client: None,
             control_backend: None,
             e2ee_store: None,
@@ -1570,7 +1575,32 @@ pub fn build_client_runtime_with_e2ee(
     e2ee_verifier: Option<Arc<dyn LedgerVerifier>>,
     clock: Arc<dyn ClockPort>,
 ) -> Arc<LodyClientRuntime> {
-    if e2ee_blind_backend.is_none() && e2ee_verifier.is_none() {
+    build_client_runtime_with_e2ee_and_factory(
+        repo_client,
+        control_backend,
+        host_bridge,
+        e2ee_store,
+        e2ee_blind_backend,
+        None,
+        e2ee_verifier,
+        clock,
+    )
+}
+
+pub(crate) fn build_client_runtime_with_e2ee_and_factory(
+    repo_client: Arc<RepoClient>,
+    control_backend: Arc<dyn LodyControlBackend>,
+    host_bridge: Arc<dyn ClientHostBridge>,
+    e2ee_store: Arc<dyn E2eeStore>,
+    e2ee_blind_backend: Option<Arc<dyn E2eeBackend>>,
+    e2ee_blind_backend_factory: Option<BlindE2eeBackendFactory>,
+    e2ee_verifier: Option<Arc<dyn LedgerVerifier>>,
+    clock: Arc<dyn ClockPort>,
+) -> Arc<LodyClientRuntime> {
+    if e2ee_blind_backend.is_none()
+        && e2ee_blind_backend_factory.is_none()
+        && e2ee_verifier.is_none()
+    {
         return Arc::new(LodyClientRuntime::with_e2ee_runtime(
             repo_client,
             control_backend,
@@ -1589,6 +1619,9 @@ pub fn build_client_runtime_with_e2ee(
     );
     if let Some(blind) = e2ee_blind_backend {
         engine = engine.with_blind_backend(blind);
+    }
+    if let Some(factory) = e2ee_blind_backend_factory {
+        engine = engine.with_blind_backend_factory(factory);
     }
     if let Some(verifier) = e2ee_verifier {
         engine = engine.with_verifier(verifier);
@@ -1686,13 +1719,73 @@ pub async fn build_assembled_server_state(
     if let Some(ref profile) = resolved_profile {
         daemon_config.has_isolated_backend_profile = !profile.server_id.is_official_cloud();
     }
-    let control_backend: Arc<dyn LodyControlBackend> =
-        config
-            .control_backend
-            .unwrap_or_else(|| match resolved_profile {
-                Some(profile) => Arc::new(LocalAppServerControlBackend::new(profile)),
-                None => Arc::new(LocalAppServerControlBackend::default_local()),
-            });
+    #[cfg(feature = "connected")]
+    let resolved_bearer_token = config.bearer_token.clone().or_else(|| {
+        resolved_profile
+            .as_ref()
+            .and_then(|profile| lody_backend::load_server_bearer_token(&config.data_dir, profile))
+    });
+    let control_backend: Arc<dyn LodyControlBackend> = match config.control_backend {
+        Some(backend) => backend,
+        None => match resolved_profile.clone() {
+            Some(profile) => {
+                #[cfg(feature = "connected")]
+                {
+                    Arc::new(lody_backend::ConvexControlBackend::from_profile(
+                        profile,
+                        resolved_bearer_token.clone(),
+                        Arc::clone(&config.clock),
+                    )?)
+                }
+                #[cfg(not(feature = "connected"))]
+                {
+                    Arc::new(LocalAppServerControlBackend::new(profile))
+                }
+            }
+            None => Arc::new(LocalAppServerControlBackend::default_local()),
+        },
+    };
+    #[cfg(feature = "connected")]
+    let e2ee_blind_backend_factory: Option<BlindE2eeBackendFactory> =
+        if config.e2ee_blind_backend.is_none() {
+            resolved_profile
+                .as_ref()
+                .filter(|profile| {
+                    profile
+                        .discovery
+                        .capabilities
+                        .supports(lody_ports::PlatformCapability::CloudSync)
+                })
+                .map(|profile| {
+                    let factory_profile = profile.clone();
+                    let factory_bearer = resolved_bearer_token.clone();
+                    let factory_cred = config.e2ee_device_credential.clone();
+                    let factory_clock = Arc::clone(&config.clock);
+                    Arc::new(move |ws_id: &WorkspaceId| {
+                        match lody_backend::ConvexE2eeBackend::from_profile(
+                            factory_profile.clone(),
+                            ws_id.0.clone(),
+                            factory_bearer.clone(),
+                            factory_cred.clone(),
+                            Arc::clone(&factory_clock),
+                        ) {
+                            Ok(backend) => Some(Arc::new(backend) as Arc<dyn E2eeBackend>),
+                            Err(err) => {
+                                lody_telemetry::tracing::warn!(
+                                    workspace_id = %ws_id.0,
+                                    error = %err,
+                                    "failed to construct ConvexE2eeBackend for workspace"
+                                );
+                                None
+                            }
+                        }
+                    }) as BlindE2eeBackendFactory
+                })
+        } else {
+            None
+        };
+    #[cfg(not(feature = "connected"))]
+    let e2ee_blind_backend_factory: Option<BlindE2eeBackendFactory> = None;
     if daemon_config.backend.is_none() && has_backend_profile {
         daemon_config.backend = Some(Arc::new(AppServerControlBackendPortAdapter::new(
             Arc::clone(&control_backend),
@@ -1714,12 +1807,13 @@ pub async fn build_assembled_server_state(
         }
     };
 
-    let client_runtime = build_client_runtime_with_e2ee(
+    let client_runtime = build_client_runtime_with_e2ee_and_factory(
         repo_client,
         Arc::clone(&control_backend),
         host_bridge,
         e2ee_store,
         config.e2ee_blind_backend,
+        e2ee_blind_backend_factory,
         config.e2ee_verifier,
         Arc::clone(&config.clock),
     );
@@ -1866,5 +1960,105 @@ mod tests {
         assert_eq!(post_shut.kind, PortErrorKind::Unavailable);
         assert_eq!(factory.start_calls.load(Ordering::SeqCst), 1);
         assert!(controller.active_runtime().is_none());
+    }
+
+    #[cfg(feature = "connected")]
+    #[tokio::test]
+    async fn connected_assembly_wires_convex_e2ee_backend_factory_for_cloud_profile() {
+        use lody_core::{BackendCapabilities, BackendNetworkPolicy, ServerId, WellKnownDiscoveryDoc};
+        use lody_ports::CapabilitySet;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let origin = format!("http://{addr}");
+
+        let server_task = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                drop(stream.read(&mut buf).await);
+                let body = r#"{"status":"success","value":[]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                drop(stream.write_all(resp.as_bytes()).await);
+            }
+        });
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+        let ids = Arc::new(SequentialIdGenerator::new(1));
+        let profile = ServerProfile {
+            server_id: ServerId("test-connected-e2ee".to_string()),
+            server_origin: origin.clone(),
+            discovery: WellKnownDiscoveryDoc {
+                schema_version: 1,
+                instance_id: "test-connected-e2ee".to_string(),
+                control_api_url: origin.clone(),
+                auth_issuer_url: origin,
+                site_origin: None,
+                auth_methods: Vec::new(),
+                streams_sync_url: None,
+                blob_service_url: None,
+                artifact_mirror_url: None,
+                preview_tunnel_url: None,
+                iroh_relays: None,
+                capabilities: BackendCapabilities {
+                    features: CapabilitySet::new([lody_ports::PlatformCapability::CloudSync]),
+                    rpc_secret_v2: false,
+                },
+            },
+            network: BackendNetworkPolicy::default(),
+        };
+
+        let mut cfg = AppServerAssemblyConfig::new(
+            dir.path().to_path_buf(),
+            "host-connected-test".to_string(),
+            None,
+            clock,
+            ids,
+        );
+        let start_profile = profile.clone();
+        cfg.server_profile = Some(profile);
+        cfg.bearer_token = Some("bearer-connected-1".to_string());
+        cfg.e2ee_device_credential = Some("ab".repeat(32));
+        cfg.initial_agent_subsystem_enabled = false;
+        cfg.daemon_config.use_storage_lease = false;
+
+        let state = build_assembled_server_state(cfg)
+            .await
+            .expect("build connected assembled server state");
+        state
+            .ports
+            .client_port
+            .start(ClientStartConfig {
+                server_profile: start_profile,
+                base_data_dir: dir.path().to_path_buf(),
+                initial_workspace_id: None,
+                read_only_offline: false,
+            })
+            .await
+            .expect("start connected client runtime");
+        let reply = state
+            .ports
+            .client_port
+            .execute(ClientCommand::E2ee {
+                action: "pair_list_pending".to_string(),
+                workspace_id: WorkspaceId("ws-connected-1".to_string()),
+                payload: json!({}),
+            })
+            .await
+            .expect("connected pair_list_pending should reach loopback Convex server instead of Unsupported");
+        match reply {
+            ClientReply::Json { data, .. } => {
+                assert_eq!(data["pending"], json!([]));
+            }
+            ClientReply::Accepted => panic!("expected json reply"),
+        }
+
+        server_task.abort();
     }
 }

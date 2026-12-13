@@ -51,7 +51,7 @@ pub(super) fn build_runtime_config(
         .server_id
         .as_str()
         .to_string();
-    let backend_adapter = engine.control_adapter();
+    let backend_adapter = engine.control_adapter(workspace_id);
     let kek_adapter = Arc::new(engine.kek_adapter(workspace_id, "lody-host-kek"));
     let mut cfg = E2eeRuntimeConfig::new(
         server_id,
