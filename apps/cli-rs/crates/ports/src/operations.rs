@@ -153,7 +153,6 @@ impl OperationItemRecord {
     /// Formats this item for TS `LodyOperationSnapshot` (`active.items[]` and `completion.value.items[]`).
     pub fn to_public_json(&self) -> Value {
         let mut obj = serde_json::Map::new();
-        obj.insert("status".to_string(), json!(self.status.as_wire_str()));
         let mut target = serde_json::Map::new();
         if let Some(sid) = &self.target_session_id {
             target.insert("sessionId".to_string(), json!(sid));
@@ -161,20 +160,75 @@ impl OperationItemRecord {
         if let Some(uid) = &self.user_turn_id {
             target.insert("userTurnId".to_string(), json!(uid));
         }
-        if !target.is_empty() {
-            obj.insert("target".to_string(), Value::Object(target));
-        }
-        if let Some(aid) = &self.assistant_turn_id {
-            obj.insert("assistantTurnId".to_string(), json!(aid));
-        }
-        if let Some(text) = &self.output_text {
-            obj.insert("output".to_string(), json!({ "text": text }));
-        }
-        if let Some(err) = &self.error {
-            obj.insert("error".to_string(), json!(err));
-        }
-        if self.standalone {
-            obj.insert("standalone".to_string(), json!(true));
+        let has_target = !target.is_empty();
+
+        match self.status {
+            OperationItemStatus::Accepted => {
+                obj.insert("status".to_string(), json!("active"));
+                if has_target {
+                    obj.insert("target".to_string(), Value::Object(target));
+                }
+                obj.insert("inputDurable".to_string(), json!(self.input_durable));
+            }
+            OperationItemStatus::Succeeded => {
+                obj.insert("status".to_string(), json!("succeeded"));
+                if has_target {
+                    obj.insert("target".to_string(), Value::Object(target));
+                }
+                if self.standalone {
+                    obj.insert("standalone".to_string(), json!(true));
+                } else {
+                    if let Some(aid) = &self.assistant_turn_id {
+                        obj.insert("assistantTurnId".to_string(), json!(aid));
+                    }
+                    if let Some(text) = &self.output_text {
+                        obj.insert("output".to_string(), json!({ "text": text }));
+                    }
+                }
+            }
+            OperationItemStatus::Failed => {
+                obj.insert("status".to_string(), json!("failed"));
+                if has_target {
+                    obj.insert("target".to_string(), Value::Object(target));
+                }
+                let err = self.error.as_ref().map_or_else(
+                    || OperationItemError {
+                        code: "OPERATION_FAILED".to_string(),
+                        message: "Operation item failed".to_string(),
+                        retryable: false,
+                    },
+                    Clone::clone,
+                );
+                obj.insert("error".to_string(), json!(err));
+            }
+            OperationItemStatus::TimedOut => {
+                obj.insert("status".to_string(), json!("failed"));
+                if has_target {
+                    obj.insert("target".to_string(), Value::Object(target));
+                }
+                let message = self
+                    .error
+                    .as_ref()
+                    .map(|e| e.message.as_str())
+                    .filter(|m| !m.trim().is_empty())
+                    .unwrap_or(
+                        "Target Turn was not terminal when the Operation deadline was enforced.",
+                    );
+                obj.insert(
+                    "error".to_string(),
+                    json!({
+                        "code": "TARGET_TIMEOUT",
+                        "message": message,
+                        "retryable": false,
+                    }),
+                );
+            }
+            OperationItemStatus::Cancelled => {
+                obj.insert("status".to_string(), json!("cancelled"));
+                if has_target {
+                    obj.insert("target".to_string(), Value::Object(target));
+                }
+            }
         }
         Value::Object(obj)
     }

@@ -1,9 +1,12 @@
 use crate::loro_session_runner::LoroTurnSettlement;
 use crate::mcp_session_read_helpers::{
-    NormalizedSessionMeta, assistant_output_text, iso_from_ms, non_empty_str,
-    resolve_logical_parent_id, resolve_root_conversation_id,
+    NormalizedSessionMeta, iso_from_ms, non_empty_str, resolve_logical_parent_id,
+    resolve_root_conversation_id,
 };
 use crate::{DaemonDependencies, DaemonRuntime};
+
+#[path = "mcp_operation_reconcile.rs"]
+mod mcp_operation_reconcile;
 use lody_app::{
     AppCommand, AppResponse, McpChatRequest, McpCreateRequest, McpOperationGetRequest,
     McpOperationListRequest, McpOrchestrationOutcome, McpStructuredError,
@@ -14,9 +17,10 @@ use lody_ports::{
     DataPlaneSyncPort, LoroSessionDocMutation, OPERATION_DEFAULT_DEADLINE_MS,
     OPERATION_MAX_DEADLINE_MS, OPERATION_MIN_DEADLINE_MS, OperationItemError, OperationItemRecord,
     OperationItemStatus, OperationKind, OperationState, PortError, PortErrorKind, PortResult,
-    SessionId, SteerVerdict, StoredOperationRecord, TurnId, UserId, VerifiedPrincipal, WorkspaceId,
+    SessionId, SteerVerdict, TurnId, UserId, VerifiedPrincipal, WorkspaceId,
 };
 use lody_telemetry::ResultObserveExt as _;
+use mcp_operation_reconcile::find_assistant_preview_in_entries;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -24,8 +28,6 @@ use std::sync::Arc;
 
 pub(crate) type McpOpLockMap =
     Arc<parking_lot::Mutex<BTreeMap<(String, String), std::sync::Weak<tokio::sync::Mutex<()>>>>>;
-
-const MAX_OUTPUT_PREVIEW_BYTES: usize = 48 * 1024;
 
 fn ok_json(payload: Value) -> AppResponse {
     AppResponse::McpOrchestration(McpOrchestrationOutcome::Json { payload })
@@ -101,39 +103,6 @@ fn deterministic_uuid_v4(namespace: &str) -> String {
         b[14],
         b[15]
     )
-}
-
-fn truncate_utf8_bytes(raw: &str, max_bytes: usize) -> String {
-    if raw.len() <= max_bytes {
-        return raw.to_string();
-    }
-    let mut end = max_bytes;
-    while end > 0 && !raw.is_char_boundary(end) {
-        end -= 1;
-    }
-    raw[..end].to_string()
-}
-
-fn extract_raw_assistant_text(entry: &Value) -> Option<String> {
-    if let Some(text) = assistant_output_text(entry) {
-        return Some(text);
-    }
-    match entry.get("text") {
-        Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
-        Some(Value::Array(arr)) => {
-            let parts: Vec<&str> = arr
-                .iter()
-                .filter_map(|item| item.get("text").and_then(Value::as_str))
-                .filter(|s| !s.is_empty())
-                .collect();
-            if parts.is_empty() {
-                None
-            } else {
-                Some(parts.join(""))
-            }
-        }
-        _ => None,
-    }
 }
 
 fn canonicalize_json(val: &Value) -> Value {
@@ -576,30 +545,6 @@ fn build_delegated_author(
     Value::Object(obj)
 }
 
-fn find_assistant_preview_in_entries(
-    entries: &[Value],
-    assistant_id: Option<&str>,
-    turn_ids: &[String],
-) -> (Option<String>, Option<String>) {
-    for entry in entries.iter().rev() {
-        if entry.get("role").and_then(Value::as_str) != Some("assistant") {
-            continue;
-        }
-        let eid = entry.get("id").and_then(Value::as_str);
-        let id_matches = assistant_id.is_some_and(|aid| !aid.is_empty() && eid == Some(aid))
-            || entry
-                .get("userTurnId")
-                .and_then(Value::as_str)
-                .is_some_and(|u| turn_ids.iter().any(|t| t == u));
-        if id_matches {
-            let preview = extract_raw_assistant_text(entry)
-                .map(|text| truncate_utf8_bytes(&text, MAX_OUTPUT_PREVIEW_BYTES));
-            return (eid.map(ToOwned::to_owned), preview);
-        }
-    }
-    (None, None)
-}
-
 pub(crate) fn build_turn_settlement_hook(
     deps: Arc<DaemonDependencies>,
     data_plane: Arc<dyn DataPlaneSyncPort>,
@@ -610,6 +555,7 @@ pub(crate) fn build_turn_settlement_hook(
         let settle_fut = async move {
             let now_ms = deps.clock.now_epoch_ms().as_i64();
             let mut output_text: Option<String> = None;
+            let mut found_aid: Option<String> = None;
             if event.succeeded {
                 let meta_backend = data_plane
                     .read_session_meta_entry(&event.workspace_id, &event.session_id)
@@ -625,11 +571,12 @@ pub(crate) fn build_turn_settlement_hook(
                         .read_loro_session_history_entries(&event.workspace_id, &event.session_id)
                         .unwrap_or_default()
                 };
-                let (_, preview) = find_assistant_preview_in_entries(
+                let (matched_aid, preview) = find_assistant_preview_in_entries(
                     &entries,
                     Some(event.assistant_id.as_str()),
                     &event.turn_ids,
                 );
+                found_aid = matched_aid;
                 output_text = preview;
             }
 
@@ -667,11 +614,11 @@ pub(crate) fn build_turn_settlement_hook(
                 )
             };
 
-            let assistant_opt = if event.succeeded || !event.assistant_id.is_empty() {
-                Some(event.assistant_id.as_str())
-            } else {
-                None
-            };
+            let trimmed_aid = event.assistant_id.trim();
+            let resolved_aid = (!trimmed_aid.is_empty())
+                .then(|| trimmed_aid.to_string())
+                .or(found_aid);
+            let assistant_opt = resolved_aid.as_deref();
             for tid in &event.turn_ids {
                 deps.inbox
                     .settle_operation_by_target(
@@ -728,177 +675,6 @@ impl DaemonRuntime {
         for op in &active {
             drop(self.reconcile_single_active_operation(data_plane, op, true));
         }
-    }
-
-    pub(super) fn reconcile_single_active_operation(
-        &self,
-        data_plane: &Arc<dyn DataPlaneSyncPort>,
-        op: &StoredOperationRecord,
-        on_startup: bool,
-    ) -> Option<StoredOperationRecord> {
-        if op.state != OperationState::Active {
-            return None;
-        }
-        let item = op.items.first()?;
-        let target_sid = item.target_session_id.as_deref()?;
-        let user_turn_id = item.user_turn_id.as_deref()?;
-        let ws = WorkspaceId(op.workspace_id.clone());
-
-        let meta = data_plane
-            .read_session_meta_entry(&ws, target_sid)
-            .ok()
-            .flatten();
-        let raw_meta = data_plane
-            .read_session_meta_fields_map(&ws, target_sid)
-            .ok()
-            .flatten();
-        let is_roost = meta.as_ref().and_then(|m| m.history_backend.as_deref()) == Some("roost");
-        let entries = if is_roost {
-            data_plane
-                .roost_read_raw_entries(&ws, target_sid)
-                .unwrap_or_default()
-        } else {
-            data_plane
-                .read_loro_session_history_entries(&ws, target_sid)
-                .unwrap_or_default()
-        };
-
-        let user_status = entries
-            .iter()
-            .rev()
-            .find(|e| {
-                e.get("role").and_then(Value::as_str) == Some("user")
-                    && e.get("id").and_then(Value::as_str) == Some(user_turn_id)
-            })
-            .and_then(|e| e.get("status").and_then(Value::as_str))
-            .map(ToOwned::to_owned);
-        let expected_aid = format!("assistant-{user_turn_id}");
-        let assistant_entry = entries.iter().rev().find(|e| {
-            e.get("role").and_then(Value::as_str) == Some("assistant")
-                && (e.get("userTurnId").and_then(Value::as_str) == Some(user_turn_id)
-                    || e.get("id").and_then(Value::as_str) == Some(expected_aid.as_str()))
-        });
-        let assistant_status = assistant_entry
-            .and_then(|e| e.get("status").and_then(Value::as_str))
-            .map(ToOwned::to_owned);
-        let turn_ids = vec![user_turn_id.to_string()];
-        let (found_aid, preview) =
-            find_assistant_preview_in_entries(&entries, Some(expected_aid.as_str()), &turn_ids);
-
-        let is_archived = raw_meta
-            .as_ref()
-            .and_then(|m| m.get("isArchived"))
-            .and_then(Value::as_bool)
-            == Some(true);
-        let roost_delivery_unknown = is_roost && {
-            let meta_unknown = raw_meta
-                .as_ref()
-                .and_then(|m| m.get("steerTurnStatuses"))
-                .and_then(|s| s.get(user_turn_id))
-                .and_then(Value::as_str)
-                == Some("delivery_unknown");
-            let op_key = format!("steer:{user_turn_id}");
-            let ledger_entry = raw_meta
-                .as_ref()
-                .and_then(|m| m.get("steerOperationLedger"))
-                .and_then(|l| l.get(&op_key));
-            let ledger_settled_unknown = ledger_entry.is_some_and(|e| {
-                e.get("phase").and_then(Value::as_str) == Some("settled")
-                    && e.get("delivery").and_then(Value::as_str) == Some("unknown")
-            });
-            user_status.as_deref() == Some("delivery_unknown")
-                || ledger_settled_unknown
-                || (on_startup && meta_unknown)
-        };
-
-        let assistant_finished = assistant_entry
-            .and_then(|e| e.get("finished"))
-            .and_then(Value::as_bool)
-            == Some(true);
-        let (status, op_err) = if roost_delivery_unknown {
-            (
-                OperationItemStatus::Failed,
-                Some(OperationItemError {
-                    code: "STEER_DELIVERY_UNKNOWN".to_string(),
-                    message: "Steer delivery outcome is unknown; refusing automatic replay"
-                        .to_string(),
-                    retryable: false,
-                }),
-            )
-        } else {
-            match user_status.as_deref().or(assistant_status.as_deref()) {
-                Some("handled" | "completed") => (OperationItemStatus::Succeeded, None),
-                Some("failed") => (
-                    OperationItemStatus::Failed,
-                    Some(OperationItemError {
-                        code: "TARGET_FAILED".to_string(),
-                        message: "Target turn failed".to_string(),
-                        retryable: true,
-                    }),
-                ),
-                Some("canceled" | "cancelled") => (
-                    OperationItemStatus::Cancelled,
-                    Some(OperationItemError {
-                        code: "TARGET_CANCELLED".to_string(),
-                        message: "Target turn was cancelled".to_string(),
-                        retryable: false,
-                    }),
-                ),
-                _ if assistant_finished => (OperationItemStatus::Succeeded, None),
-                _ if item.input_durable && is_archived => (
-                    OperationItemStatus::Cancelled,
-                    Some(OperationItemError {
-                        code: "TARGET_ARCHIVED".to_string(),
-                        message: "Target session was archived before turn finished".to_string(),
-                        retryable: false,
-                    }),
-                ),
-                _ => return None,
-            }
-        };
-
-        let now_ms = self.deps.clock.now_epoch_ms().as_i64();
-        let output_opt = if status == OperationItemStatus::Succeeded {
-            preview.as_deref()
-        } else {
-            None
-        };
-        let assistant_id_opt = if status == OperationItemStatus::Succeeded {
-            found_aid.as_deref()
-        } else {
-            None
-        };
-        let settled_out = match self.deps.inbox.settle_operation_direct(
-            &op.requester_session_id,
-            &op.operation_id,
-            status,
-            Some(target_sid),
-            Some(user_turn_id),
-            assistant_id_opt,
-            output_opt,
-            op_err.as_ref(),
-            item.standalone,
-            false,
-            now_ms,
-        ) {
-            Ok(updated) => updated,
-            Err(err) => {
-                Err::<(), _>(err).log_warn_if_err("mcp_orchestration.reconcile_settle");
-                None
-            }
-        };
-        if settled_out
-            .as_ref()
-            .is_some_and(|o| o.state == OperationState::Finished)
-        {
-            self.release_delegated_operation_watch(&op.requester_session_id, &op.operation_id);
-            if !item.standalone
-                && let Some(runner) = &self.loro_runner
-            {
-                runner.schedule_session_drain(ws, op.requester_session_id.clone());
-            }
-        }
-        settled_out
     }
 
     async fn resolve_invoking_state(
