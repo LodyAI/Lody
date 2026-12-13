@@ -77,15 +77,11 @@ export const localSessionControl = await import(
 export const localProjectControl = await import(
   path.join(REPO_ROOT, 'packages/shared/src/node/local-project-control.ts')
 );
-export const localIpc = await import(
-  path.join(REPO_ROOT, 'packages/shared/src/node/local-ipc.ts')
-);
+export const localIpc = await import(path.join(REPO_ROOT, 'packages/shared/src/node/local-ipc.ts'));
 export const localDataPlane = await import(
   path.join(REPO_ROOT, 'packages/shared/src/local-loro-data-plane.ts')
 );
-export const presenceShared = await import(
-  path.join(REPO_ROOT, 'packages/shared/src/presence.ts')
-);
+export const presenceShared = await import(path.join(REPO_ROOT, 'packages/shared/src/presence.ts'));
 export const machineMonitorShared = await import(
   path.join(REPO_ROOT, 'packages/shared/src/machine-monitor.ts')
 );
@@ -262,7 +258,10 @@ export class DataPlaneTestClient {
   async join(
     workspaceId: string,
     peerId: string,
-    room: { scope: 'meta' } | { scope: 'doc'; docId: string } | { scope: 'flock-doc'; flockDocId: string }
+    room:
+      | { scope: 'meta' }
+      | { scope: 'doc'; docId: string }
+      | { scope: 'flock-doc'; flockDocId: string }
   ): Promise<DataPlaneMessage> {
     const requestId = `req-${crypto.randomUUID().slice(0, 8)}`;
     this.send({
@@ -282,7 +281,10 @@ export class DataPlaneTestClient {
   sendUpdate(
     workspaceId: string,
     peerId: string,
-    room: { scope: 'meta' } | { scope: 'doc'; docId: string } | { scope: 'flock-doc'; flockDocId: string },
+    room:
+      | { scope: 'meta' }
+      | { scope: 'doc'; docId: string }
+      | { scope: 'flock-doc'; flockDocId: string },
     payload: { kind: 'doc-update'; dataBase64: string } | { kind: 'flock-json'; bundle: unknown }
   ): void {
     this.send({
@@ -308,7 +310,10 @@ export class DataPlaneTestClient {
   leave(
     workspaceId: string,
     peerId: string,
-    room: { scope: 'meta' } | { scope: 'doc'; docId: string } | { scope: 'flock-doc'; flockDocId: string }
+    room:
+      | { scope: 'meta' }
+      | { scope: 'doc'; docId: string }
+      | { scope: 'flock-doc'; flockDocId: string }
   ): void {
     this.send({
       type: 'leave',
@@ -364,9 +369,14 @@ export interface DaemonHandle {
   ) => Promise<{ status: number; frames: any[]; final: any }>;
   projectControl: (payload: Record<string, unknown>) => Promise<{ status: number; json: any }>;
   machineRpc: (payload: Record<string, unknown>) => Promise<{ status: number; json: any }>;
-  controlPost: (reqPath: string, payload: Record<string, unknown>) => Promise<{ status: number; json: any }>;
+  controlPost: (
+    reqPath: string,
+    payload: Record<string, unknown>
+  ) => Promise<{ status: number; json: any }>;
   connectDataPlane: () => Promise<DataPlaneTestClient>;
-  stop: (options?: { preserveTmp?: boolean }) => Promise<{ exitCode: number | null; signal: string | null }>;
+  stop: (options?: {
+    preserveTmp?: boolean;
+  }) => Promise<{ exitCode: number | null; signal: string | null }>;
 }
 
 export interface StartDaemonOptions {
@@ -376,7 +386,11 @@ export interface StartDaemonOptions {
   tmpRoot?: string;
   homeDir?: string;
   dataDir?: string;
-  beforeStart?: (ctx: { tmpRoot: string; homeDir: string; dataDir: string }) => void | Promise<void>;
+  beforeStart?: (ctx: {
+    tmpRoot: string;
+    homeDir: string;
+    dataDir: string;
+  }) => void | Promise<void>;
   waitForReady?: boolean;
   startupTimeoutMs?: number;
   /** Explicit TS CLI entry (for example an external `dist-dev/index.js`); overrides the in-tree build. */
@@ -480,20 +494,22 @@ export async function startDaemon(options: StartDaemonOptions = {}): Promise<Dae
 
   let exitResult: { exitCode: number | null; signal: string | null } | null = null;
   let spawnErrorMessage: string | null = null;
-  const exitedPromise = new Promise<{ exitCode: number | null; signal: string | null }>((resolve) => {
-    let settled = false;
-    const settle = (res: { exitCode: number | null; signal: string | null }) => {
-      if (settled) return;
-      settled = true;
-      exitResult = res;
-      resolve(res);
-    };
-    child.once('exit', (code, signal) => settle({ exitCode: code, signal }));
-    child.once('error', (spawnErr) => {
-      spawnErrorMessage = spawnErr instanceof Error ? spawnErr.message : String(spawnErr);
-      settle({ exitCode: null, signal: null });
-    });
-  });
+  const exitedPromise = new Promise<{ exitCode: number | null; signal: string | null }>(
+    (resolve) => {
+      let settled = false;
+      const settle = (res: { exitCode: number | null; signal: string | null }) => {
+        if (settled) return;
+        settled = true;
+        exitResult = res;
+        resolve(res);
+      };
+      child.once('exit', (code, signal) => settle({ exitCode: code, signal }));
+      child.once('error', (spawnErr) => {
+        spawnErrorMessage = spawnErr instanceof Error ? spawnErr.message : String(spawnErr);
+        settle({ exitCode: null, signal: null });
+      });
+    }
+  );
   const hasExited = () => exitResult !== null;
 
   const terminateChild = async () => {
@@ -535,7 +551,10 @@ export async function startDaemon(options: StartDaemonOptions = {}): Promise<Dae
       const payload = body === undefined ? undefined : JSON.stringify(body);
       const reqHeaders: Record<string, string> = {
         ...(payload !== undefined
-          ? { 'content-type': 'application/json', 'content-length': String(Buffer.byteLength(payload)) }
+          ? {
+              'content-type': 'application/json',
+              'content-length': String(Buffer.byteLength(payload)),
+            }
           : {}),
         ...headers,
       };
@@ -577,30 +596,33 @@ export async function startDaemon(options: StartDaemonOptions = {}): Promise<Dae
           fail(new Error(`UDS request timed out after ${boundedMs}ms (${method} ${reqPath})`));
         }, boundedMs);
       }
-      req = http.request({ socketPath, agent: false, method, path: reqPath, headers: reqHeaders }, (res) => {
-        resStream = res;
-        let bodyText = '';
-        res.setEncoding('utf8').on('data', (chunk) => {
-          bodyText += chunk;
-        });
-        res.on('error', (err) => fail(err));
-        res.on('aborted', () => fail(new Error(`UDS response aborted (${method} ${reqPath})`)));
-        res.on('close', () => {
-          if (!settled && !res.complete) {
-            fail(new Error(`UDS response closed before completion (${method} ${reqPath})`));
-          }
-        });
-        res.on('end', () => {
-          if (settled) return;
-          settled = true;
-          cleanup();
-          let json: any = null;
-          try {
-            json = bodyText ? JSON.parse(bodyText) : null;
-          } catch {}
-          resolve({ status: res.statusCode ?? 0, bodyText, json });
-        });
-      });
+      req = http.request(
+        { socketPath, agent: false, method, path: reqPath, headers: reqHeaders },
+        (res) => {
+          resStream = res;
+          let bodyText = '';
+          res.setEncoding('utf8').on('data', (chunk) => {
+            bodyText += chunk;
+          });
+          res.on('error', (err) => fail(err));
+          res.on('aborted', () => fail(new Error(`UDS response aborted (${method} ${reqPath})`)));
+          res.on('close', () => {
+            if (!settled && !res.complete) {
+              fail(new Error(`UDS response closed before completion (${method} ${reqPath})`));
+            }
+          });
+          res.on('end', () => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            let json: any = null;
+            try {
+              json = bodyText ? JSON.parse(bodyText) : null;
+            } catch {}
+            resolve({ status: res.statusCode ?? 0, bodyText, json });
+          });
+        }
+      );
       req.on('error', (err) => fail(err));
       if (payload !== undefined) req.write(payload);
       req.end();
@@ -615,14 +637,24 @@ export async function startDaemon(options: StartDaemonOptions = {}): Promise<Dae
           );
         }
         if (!fs.existsSync(runJsonPath)) return null;
-        const parsed = JSON.parse(fs.readFileSync(runJsonPath, 'utf8')) as DaemonRunInfo & { pid?: number };
+        const parsed = JSON.parse(fs.readFileSync(runJsonPath, 'utf8')) as DaemonRunInfo & {
+          pid?: number;
+        };
         if (child.pid && parsed.pid !== child.pid) {
           return null;
         }
-        if (!parsed.socketPath || !parsed.controlSocketPath || !parsed.dataPlaneSocketPath || !parsed.token) {
+        if (
+          !parsed.socketPath ||
+          !parsed.controlSocketPath ||
+          !parsed.dataPlaneSocketPath ||
+          !parsed.token
+        ) {
           return null;
         }
-        if (!fs.existsSync(parsed.controlSocketPath) || !fs.existsSync(parsed.dataPlaneSocketPath)) {
+        if (
+          !fs.existsSync(parsed.controlSocketPath) ||
+          !fs.existsSync(parsed.dataPlaneSocketPath)
+        ) {
           return null;
         }
         return parsed;
@@ -794,7 +826,11 @@ export async function startDaemon(options: StartDaemonOptions = {}): Promise<Dae
                     }
                   } catch {}
                 }
-                resolve({ status: res.statusCode ?? 0, frames, final: frames[frames.length - 1] ?? null });
+                resolve({
+                  status: res.statusCode ?? 0,
+                  frames,
+                  final: frames[frames.length - 1] ?? null,
+                });
                 return;
               }
               let parsed: any = null;
@@ -806,7 +842,11 @@ export async function startDaemon(options: StartDaemonOptions = {}): Promise<Dae
                 : parsed !== null
                   ? [parsed]
                   : [];
-              resolve({ status: res.statusCode ?? 0, frames: list, final: list[list.length - 1] ?? parsed });
+              resolve({
+                status: res.statusCode ?? 0,
+                frames: list,
+                final: list[list.length - 1] ?? parsed,
+              });
             });
           }
         );

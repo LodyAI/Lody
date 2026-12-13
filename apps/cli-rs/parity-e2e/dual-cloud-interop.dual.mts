@@ -206,7 +206,11 @@ async function restartExecutorNode(
   let restarted: DaemonHandle | null = null;
   try {
     restarted = await startFn(cloud, executor.target, executor.machineId, dirs);
-    assert.equal(restarted.machineId, executor.machineId, 'executor machine id changed across restart');
+    assert.equal(
+      restarted.machineId,
+      executor.machineId,
+      'executor machine id changed across restart'
+    );
     assert.notEqual(
       restarted.runInfo.pid,
       previousDaemonPid,
@@ -357,7 +361,9 @@ function isTitleGenerationPrompt(entry: AcpPromptTraceEntry): boolean {
 /** Extract only the current turn's request text, stripping any prepended replay context. */
 function extractCurrentRequestText(entry: Pick<AcpPromptTraceEntry, 'blocks'>): string {
   const textBlocks = entry.blocks
-    .filter((b): b is { type: 'text'; text: string } => b.type === 'text' && typeof b.text === 'string')
+    .filter(
+      (b): b is { type: 'text'; text: string } => b.type === 'text' && typeof b.text === 'string'
+    )
     .map((b) => b.text);
   const currentReqMarker = '=== Current Request ===';
   const endContextMarker = '=== End of Previous Context ===';
@@ -367,9 +373,16 @@ function extractCurrentRequestText(entry: Pick<AcpPromptTraceEntry, 'blocks'>): 
   if (markerBlockIdx !== -1) {
     const markerBlock = textBlocks[markerBlockIdx]!;
     const afterInSameBlock = markerBlock.includes(currentReqMarker)
-      ? markerBlock.slice(markerBlock.lastIndexOf(currentReqMarker) + currentReqMarker.length).trim()
-      : markerBlock.slice(markerBlock.lastIndexOf(endContextMarker) + endContextMarker.length).trim();
-    const trailing = textBlocks.slice(markerBlockIdx + 1).join('\n').trim();
+      ? markerBlock
+          .slice(markerBlock.lastIndexOf(currentReqMarker) + currentReqMarker.length)
+          .trim()
+      : markerBlock
+          .slice(markerBlock.lastIndexOf(endContextMarker) + endContextMarker.length)
+          .trim();
+    const trailing = textBlocks
+      .slice(markerBlockIdx + 1)
+      .join('\n')
+      .trim();
     return [afterInSameBlock, trailing].filter(Boolean).join('\n');
   }
   return textBlocks.join('\n').trim();
@@ -394,10 +407,7 @@ function isMachineOnlineInFakeCloud(cloud: Cloud, machineId: string): boolean {
 class McpToolError extends Error {
   readonly code: string;
   readonly retryable: boolean;
-  constructor(
-    message: string,
-    opts: { code?: string; retryable?: boolean; cause?: unknown } = {}
-  ) {
+  constructor(message: string, opts: { code?: string; retryable?: boolean; cause?: unknown } = {}) {
     super(message, opts.cause ? { cause: opts.cause } : undefined);
     this.name = 'McpToolError';
     this.code = opts.code ?? 'MCP_TOOL_ERROR';
@@ -517,12 +527,11 @@ async function createMcpClient(
   return { callTool };
 }
 
-function readOperationError(payload: any): { code?: string; message?: string; retryable?: boolean } | null {
+function readOperationError(
+  payload: any
+): { code?: string; message?: string; retryable?: boolean } | null {
   if (payload?.completion?.error) return payload.completion.error;
-  const item =
-    payload?.items?.[0] ??
-    payload?.completion?.value?.items?.[0] ??
-    null;
+  const item = payload?.items?.[0] ?? payload?.completion?.value?.items?.[0] ?? null;
   if (item?.error) return item.error;
   if (item?.status === 'failed' || item?.status === 'cancelled') {
     return { code: String(item.status).toUpperCase(), message: JSON.stringify(item) };
@@ -538,9 +547,7 @@ async function resolveOperationTarget(
   const extract = (payload: any) => {
     const err = readOperationError(payload);
     if (err) {
-      throw new WaitAbortError(
-        `${label} operation failed: ${JSON.stringify(err)}`
-      );
+      throw new WaitAbortError(`${label} operation failed: ${JSON.stringify(err)}`);
     }
     const target =
       payload?.items?.[0]?.target ??
@@ -581,31 +588,38 @@ async function resolveOperationTarget(
     };
   }
   if (!immediate.operationId) {
-    throw new Error(`${label} returned neither target ids nor operationId: ${JSON.stringify(initialPayload)}`);
+    throw new Error(
+      `${label} returned neither target ids nor operationId: ${JSON.stringify(initialPayload)}`
+    );
   }
   const opId = immediate.operationId;
-  return await waitUntil(async () => {
-    try {
-      const snapshot = await mcp.callTool('lody_operation', {
-        action: 'get',
-        arguments: { operationId: opId },
-      });
-      const resolved = extract(snapshot);
-      if (resolved.sessionId && resolved.userTurnId) {
-        return {
-          sessionId: resolved.sessionId,
-          userTurnId: resolved.userTurnId,
-          operationId: opId,
-        };
+  return await waitUntil(
+    async () => {
+      try {
+        const snapshot = await mcp.callTool('lody_operation', {
+          action: 'get',
+          arguments: { operationId: opId },
+        });
+        const resolved = extract(snapshot);
+        if (resolved.sessionId && resolved.userTurnId) {
+          return {
+            sessionId: resolved.sessionId,
+            userTurnId: resolved.userTurnId,
+            operationId: opId,
+          };
+        }
+        return null;
+      } catch (err) {
+        if (err instanceof McpToolError && !err.retryable) {
+          throw new WaitAbortError(err.message);
+        }
+        throw err;
       }
-      return null;
-    } catch (err) {
-      if (err instanceof McpToolError && !err.retryable) {
-        throw new WaitAbortError(err.message);
-      }
-      throw err;
-    }
-  }, `${label} operation target ready`, TURN_TIMEOUT_MS, 150);
+    },
+    `${label} operation target ready`,
+    TURN_TIMEOUT_MS,
+    150
+  );
 }
 
 async function waitForMcpHistoryReply<T>(
@@ -614,22 +628,27 @@ async function waitForMcpHistoryReply<T>(
   checkItems: (items: any[]) => T | null,
   label: string
 ): Promise<T> {
-  return await waitUntil(async () => {
-    let historyRes: any;
-    try {
-      historyRes = await mcp.callTool('lody_session_history', {
-        sessionId,
-        limit: 20,
-      });
-    } catch (err) {
-      if (err instanceof McpToolError && !err.retryable) {
-        throw new WaitAbortError(err.message);
+  return await waitUntil(
+    async () => {
+      let historyRes: any;
+      try {
+        historyRes = await mcp.callTool('lody_session_history', {
+          sessionId,
+          limit: 20,
+        });
+      } catch (err) {
+        if (err instanceof McpToolError && !err.retryable) {
+          throw new WaitAbortError(err.message);
+        }
+        throw err;
       }
-      throw err;
-    }
-    const items = Array.isArray(historyRes?.items) ? historyRes.items : [];
-    return checkItems(items);
-  }, label, TURN_TIMEOUT_MS, 200);
+      const items = Array.isArray(historyRes?.items) ? historyRes.items : [];
+      return checkItems(items);
+    },
+    label,
+    TURN_TIMEOUT_MS,
+    200
+  );
 }
 
 async function runDirection(callerTarget: ParityTarget, executorTarget: ParityTarget) {
@@ -676,12 +695,16 @@ async function runDirection(callerTarget: ParityTarget, executorTarget: ParityTa
       `${executorTarget} executor online in fake cloud presence`,
       TURN_TIMEOUT_MS
     );
-    await waitUntil(async () => {
-      const snap = await callerDp!.join(cloud.wsId, peer, { scope: 'meta' });
-      const metaView = new Flock(peer);
-      if (snap.payload?.bundle) metaView.importJson(snap.payload.bundle);
-      return Boolean(metaView.get(['m', `machine-${executor.machineId}`, 'id']));
-    }, `${callerTarget} caller observed ${executorTarget} machine in synced meta`, TURN_TIMEOUT_MS);
+    await waitUntil(
+      async () => {
+        const snap = await callerDp!.join(cloud.wsId, peer, { scope: 'meta' });
+        const metaView = new Flock(peer);
+        if (snap.payload?.bundle) metaView.importJson(snap.payload.bundle);
+        return Boolean(metaView.get(['m', `machine-${executor.machineId}`, 'id']));
+      },
+      `${callerTarget} caller observed ${executorTarget} machine in synced meta`,
+      TURN_TIMEOUT_MS
+    );
 
     // Step 1: Seed an independent active session on caller itself to obtain its real HTTP MCP server.
     const seedSid = crypto.randomUUID();
@@ -721,16 +744,21 @@ async function runDirection(callerTarget: ParityTarget, executorTarget: ParityTa
     });
     callerDp.sendUpdate(cloud.wsId, peer, { scope: 'meta' }, metaBundle(seedMeta));
 
-    const lodyHttp = await waitUntil(() => {
-      if (!fs.existsSync(mcpDumpPath)) return null;
-      const raw = fs.readFileSync(mcpDumpPath, 'utf8').trim();
-      if (!raw) return null;
-      const servers = JSON.parse(raw) as any[];
-      return (
-        servers.find((s) => s?.name === 'lody' && s?.type === 'http' && typeof s?.url === 'string') ??
-        null
-      );
-    }, `${callerTarget} seed session exported lody HTTP MCP server`, TURN_TIMEOUT_MS);
+    const lodyHttp = await waitUntil(
+      () => {
+        if (!fs.existsSync(mcpDumpPath)) return null;
+        const raw = fs.readFileSync(mcpDumpPath, 'utf8').trim();
+        if (!raw) return null;
+        const servers = JSON.parse(raw) as any[];
+        return (
+          servers.find(
+            (s) => s?.name === 'lody' && s?.type === 'http' && typeof s?.url === 'string'
+          ) ?? null
+        );
+      },
+      `${callerTarget} seed session exported lody HTTP MCP server`,
+      TURN_TIMEOUT_MS
+    );
 
     await waitUntil(
       () =>
@@ -741,7 +769,9 @@ async function runDirection(callerTarget: ParityTarget, executorTarget: ParityTa
               h.role === 'assistant' &&
               h.userTurnId === seedTurnId &&
               Array.isArray(h.items) &&
-              h.items.some((i: any) => i?.type === 'thought' && String(i.text).includes('HOLDING_TURN'))
+              h.items.some(
+                (i: any) => i?.type === 'thought' && String(i.text).includes('HOLDING_TURN')
+              )
           ) &&
         readPromptLog(caller.promptLog).some((entry) => isUserDispatchForSession(entry, seedSid)),
       `${callerTarget} seed session entered active HOLDING_TURN`,
@@ -751,7 +781,11 @@ async function runDirection(callerTarget: ParityTarget, executorTarget: ParityTa
     const callerSeedPrompts = readPromptLog(caller.promptLog).filter((entry) =>
       isUserDispatchForSession(entry, seedSid)
     );
-    assert.equal(callerSeedPrompts.length, 1, `${callerTarget} seed session must receive 1 user dispatch`);
+    assert.equal(
+      callerSeedPrompts.length,
+      1,
+      `${callerTarget} seed session must receive 1 user dispatch`
+    );
     assert.ok(
       extractCurrentRequestText(callerSeedPrompts[0]!).includes('HOLD_FOR_CANCEL'),
       `${callerTarget} seed prompt log did not record seed turn`
@@ -835,7 +869,9 @@ async function runDirection(callerTarget: ParityTarget, executorTarget: ParityTa
       titlePromptsTurn1.length <= 1,
       `expected at most 1 title-generation prompt on executor turn 1, got ${titlePromptsTurn1.length}: ${JSON.stringify(titlePromptsTurn1)}`
     );
-    const dispatchesTurn1 = promptsAfterTurn1.filter((entry) => isUserDispatchForSession(entry, sid));
+    const dispatchesTurn1 = promptsAfterTurn1.filter((entry) =>
+      isUserDispatchForSession(entry, sid)
+    );
     assert.equal(
       dispatchesTurn1.length,
       1,
@@ -873,12 +909,15 @@ async function runDirection(callerTarget: ParityTarget, executorTarget: ParityTa
       `caller ${callerTarget} generated too many titles on turn 1 (${callerTitlePromptsTurn1.length})`
     );
     assert.equal(
-      callerTitlePromptsTurn1.filter((entry) => entry.text.includes(marker1) || entry.text.includes(marker2)).length,
+      callerTitlePromptsTurn1.filter(
+        (entry) => entry.text.includes(marker1) || entry.text.includes(marker2)
+      ).length,
       0,
       `caller ${callerTarget} generated a title for delegated session ${sid} on turn 1`
     );
     assert.equal(
-      callerPromptsAfterTurn1.filter((entry) => extractCurrentRequestText(entry).includes(marker1)).length,
+      callerPromptsAfterTurn1.filter((entry) => extractCurrentRequestText(entry).includes(marker1))
+        .length,
       0,
       `caller ${callerTarget} received delegated marker ${marker1} on turn 1`
     );
@@ -977,7 +1016,9 @@ async function runDirection(callerTarget: ParityTarget, executorTarget: ParityTa
       allTitlePrompts.length <= 1,
       `expected at most 1 title-generation prompt on executor across both turns, got ${allTitlePrompts.length}: ${JSON.stringify(allTitlePrompts)}`
     );
-    const allDispatches = allExecutorPrompts.filter((entry) => isUserDispatchForSession(entry, sid));
+    const allDispatches = allExecutorPrompts.filter((entry) =>
+      isUserDispatchForSession(entry, sid)
+    );
     assert.equal(
       allDispatches.length,
       2,
@@ -988,7 +1029,9 @@ async function runDirection(callerTarget: ParityTarget, executorTarget: ParityTa
       promptEntry1.instanceId,
       'turn 1 session/prompt trace entry changed across restart'
     );
-    const dispatchesAfterRestart = allDispatches.filter((entry) => entry.ppid === executorDaemonPid2);
+    const dispatchesAfterRestart = allDispatches.filter(
+      (entry) => entry.ppid === executorDaemonPid2
+    );
     assert.equal(
       dispatchesAfterRestart.length,
       1,
@@ -1049,7 +1092,9 @@ async function runDirection(callerTarget: ParityTarget, executorTarget: ParityTa
       `caller ${callerTarget} generated unexpected extra titles (${callerTitlePrompts.length}): ${JSON.stringify(callerTitlePrompts)}`
     );
     assert.equal(
-      callerTitlePrompts.filter((entry) => entry.text.includes(marker1) || entry.text.includes(marker2)).length,
+      callerTitlePrompts.filter(
+        (entry) => entry.text.includes(marker1) || entry.text.includes(marker2)
+      ).length,
       0,
       `caller ${callerTarget} generated a title for delegated session ${sid}`
     );
@@ -1126,7 +1171,9 @@ test('dual.3 regression: extractCurrentRequestText ignores turn 1 marker inside 
   assert.ok(!twoBlockReplay.includes(m1));
 
   const singleBlockReplay = extractCurrentRequestText({
-    blocks: [{ type: 'text', text: `${replayPrefix}\n\n=== Current Request ===\nSecond turn ${m2}` }],
+    blocks: [
+      { type: 'text', text: `${replayPrefix}\n\n=== Current Request ===\nSecond turn ${m2}` },
+    ],
   });
   assert.ok(singleBlockReplay.includes(m2));
   assert.ok(!singleBlockReplay.includes(m1));
@@ -1262,9 +1309,13 @@ test('dual.4 regression: startDaemon readiness failure kills only its child, cle
 
   let unrelated: ChildProcess | null = null;
   try {
-    unrelated = spawn(process.execPath, ['-e', "process.on('SIGTERM', () => process.exit(0)); setInterval(() => {}, 1000);"], {
-      stdio: 'ignore',
-    });
+    unrelated = spawn(
+      process.execPath,
+      ['-e', "process.on('SIGTERM', () => process.exit(0)); setInterval(() => {}, 1000);"],
+      {
+        stdio: 'ignore',
+      }
+    );
     assert.ok(unrelated.pid && isPidAlive(unrelated.pid));
 
     await assert.rejects(
@@ -1322,7 +1373,12 @@ test('dual.4b regression: startDaemon cancels hanging /state headers or body und
   const hangHeadersEntry = path.join(fixtureDir, 'hang-headers-daemon.mjs');
   const hangBodyEntry = path.join(fixtureDir, 'hang-body-daemon.mjs');
 
-  const writeHangScript = (entryPath: string, mode: 'headers' | 'body', seenPath: string, evidenceTag: string) => {
+  const writeHangScript = (
+    entryPath: string,
+    mode: 'headers' | 'body',
+    seenPath: string,
+    evidenceTag: string
+  ) => {
     const handler =
       mode === 'headers'
         ? `fs.writeFileSync(${JSON.stringify(seenPath)}, 'headers-seen'); /* leave open until aborted */`
@@ -1382,7 +1438,11 @@ test('dual.4b regression: startDaemon cancels hanging /state headers or body und
         return true;
       }
     );
-    assert.equal(fs.existsSync(seenHeadersFile), true, 'child must have received /state request before timeout');
+    assert.equal(
+      fs.existsSync(seenHeadersFile),
+      true,
+      'child must have received /state request before timeout'
+    );
 
     await assert.rejects(
       () =>
@@ -1398,7 +1458,11 @@ test('dual.4b regression: startDaemon cancels hanging /state headers or body und
         return true;
       }
     );
-    assert.equal(fs.existsSync(seenBodyFile), true, 'child must have flushed partial /state body before abort');
+    assert.equal(
+      fs.existsSync(seenBodyFile),
+      true,
+      'child must have flushed partial /state body before abort'
+    );
 
     const records = fs
       .readFileSync(recordFile, 'utf8')
@@ -1407,9 +1471,17 @@ test('dual.4b regression: startDaemon cancels hanging /state headers or body und
       .map((line) => JSON.parse(line) as { pid: number; tmpRoot: string });
     assert.equal(records.length, 2);
     assert.equal(isPidAlive(records[0]!.pid), false, 'header-hanging child must be killed');
-    assert.equal(fs.existsSync(records[0]!.tmpRoot), false, 'header-hanging owned tmpRoot must be removed');
+    assert.equal(
+      fs.existsSync(records[0]!.tmpRoot),
+      false,
+      'header-hanging owned tmpRoot must be removed'
+    );
     assert.equal(isPidAlive(records[1]!.pid), false, 'body-hanging child must be killed');
-    assert.equal(fs.existsSync(records[1]!.tmpRoot), false, 'body-hanging owned tmpRoot must be removed');
+    assert.equal(
+      fs.existsSync(records[1]!.tmpRoot),
+      false,
+      'body-hanging owned tmpRoot must be removed'
+    );
   } finally {
     fs.rmSync(fixtureDir, { recursive: true, force: true });
   }
@@ -1598,7 +1670,11 @@ test('dual.6 regression: startDaemon returns full handle with hostPort and clean
       '',
     ].join('\n');
 
-  fs.writeFileSync(readyEntry, buildFakeScript({ startupStage: 'ready', machineId: 'ready-mid-6' }), 'utf8');
+  fs.writeFileSync(
+    readyEntry,
+    buildFakeScript({ startupStage: 'ready', machineId: 'ready-mid-6' }),
+    'utf8'
+  );
   fs.writeFileSync(missingMidEntry, buildFakeScript({ startupStage: 'ready' }), 'utf8');
 
   let daemon: DaemonHandle | null = null;
@@ -1608,7 +1684,10 @@ test('dual.6 regression: startDaemon returns full handle with hostPort and clean
       nodeEntry: readyEntry,
       startupTimeoutMs: 5_000,
     });
-    assert.ok(Number.isInteger(daemon.hostPort) && daemon.hostPort > 0, 'hostPort must be defined and positive');
+    assert.ok(
+      Number.isInteger(daemon.hostPort) && daemon.hostPort > 0,
+      'hostPort must be defined and positive'
+    );
     assert.equal(daemon.machineId, 'ready-mid-6');
     assert.ok(daemon.terminalSocketPath.endsWith('lody-oss-terminal.sock'));
     const readyTmp = daemon.tmpRoot;
@@ -1639,7 +1718,11 @@ test('dual.6 regression: startDaemon returns full handle with hostPort and clean
       .map((line) => JSON.parse(line) as { pid: number; tmpRoot: string });
     assert.equal(records.length, 2);
     assert.equal(isPidAlive(records[1]!.pid), false, 'post-readiness failing child must be killed');
-    assert.equal(fs.existsSync(records[1]!.tmpRoot), false, 'owned tmpRoot must be removed on post-readiness failure');
+    assert.equal(
+      fs.existsSync(records[1]!.tmpRoot),
+      false,
+      'owned tmpRoot must be removed on post-readiness failure'
+    );
   } finally {
     if (daemon) await daemon.stop().catch(() => {});
     fs.rmSync(fixtureDir, { recursive: true, force: true });
@@ -1734,7 +1817,10 @@ test('dual.8 regression: resolveOperationTarget fails immediately on terminal op
         'lody_session_create (rust -> node)'
       ),
     (err: Error) => {
-      assert.ok(err instanceof WaitAbortError, 'must abort waitUntil immediately instead of polling to timeout');
+      assert.ok(
+        err instanceof WaitAbortError,
+        'must abort waitUntil immediately instead of polling to timeout'
+      );
       assert.match(err.message, /ended \(finished\) without target ids/);
       return true;
     }
