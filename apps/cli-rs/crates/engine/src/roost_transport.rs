@@ -1,11 +1,12 @@
 use crate::hub::{LoroEngineHub, map_v2_err, wire_to_value};
+use crate::session_loro::resolve_roost_active_room;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use lody_ports::{
     PortError, PortErrorKind, PortResult, RoostExportFramesBatch, RoostImportFramesOutcome,
     WorkspaceId, WorkspaceSecurityMode,
 };
-use loro_repo_engine::{ClientRequest, EncryptionPolicy, RepoError, RoomKey, RoomKind, RpcResult};
+use loro_repo_engine::{ClientRequest, EncryptionPolicy, RepoError, RoomKey, RpcResult};
 use loro_repo_types::{RoostIndexEntry, RoostIndexKey, RoostQuery};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -16,18 +17,15 @@ pub const MAX_ROOST_BATCH_UPDATES: usize = 4096;
 pub const MAX_ROOST_BATCH_BYTES: usize = 64 * 1024 * 1024;
 const EVENTS_PAGE_LIMIT: usize = 256;
 
-/// Builds the immutable local `RoomKind::RoostStream` key `session-{session_id}`.
-pub fn roost_session_room_key(session_id: &str) -> PortResult<RoomKey> {
-    if session_id.trim().is_empty() || session_id != session_id.trim() {
-        return Err(PortError::new(
-            PortErrorKind::InvalidInput,
-            "invalid roost session id",
-        ));
-    }
-    Ok(RoomKey::new(
-        RoomKind::RoostStream,
-        format!("session-{session_id}"),
-    ))
+/// Resolves the active local `RoomKind::RoostStream` key via `resolve_roost_active_room`:
+/// canonical `{workspaceId}:sh:{sessionId}` for new sessions, read-fallback to legacy
+/// `session-{sessionId}` for pre-upgrade sessions without migration or dual-write.
+pub fn roost_active_room_key(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    session_id: &str,
+) -> PortResult<RoomKey> {
+    resolve_roost_active_room(hub, workspace_id, session_id)
 }
 
 fn push_varint(out: &mut Vec<u8>, mut value: u64) {
@@ -277,6 +275,70 @@ fn roost_events_head_cursor(
     parse_u64_field(data.get("cursor"), "cursor")
 }
 
+fn room_has_incomplete_turns(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    room: &RoomKey,
+) -> PortResult<bool> {
+    const NIL_TURN_ID_HEX: &str = "00000000000000000000000000000000";
+    if let Some(nil_data) = roost_query_optional(
+        hub,
+        workspace_id,
+        room,
+        RoostQuery::Header {
+            turn_id: NIL_TURN_ID_HEX.to_string(),
+        },
+    )? && nil_data.get("status").and_then(Value::as_str) == Some("incomplete")
+    {
+        return Ok(true);
+    }
+    let mut after = NIL_TURN_ID_HEX.to_string();
+    loop {
+        let Some(data) = roost_query_optional(
+            hub,
+            workspace_id,
+            room,
+            RoostQuery::Headers {
+                before: None,
+                after: Some(after.clone()),
+                limit: EVENTS_PAGE_LIMIT,
+            },
+        )?
+        else {
+            return Ok(false);
+        };
+        let Some(headers) = data.get("headers").and_then(Value::as_array) else {
+            return Ok(false);
+        };
+        if headers.is_empty() {
+            return Ok(false);
+        }
+        let mut last_turn_id = None;
+        for item in headers {
+            if item.get("status").and_then(Value::as_str) == Some("incomplete") {
+                return Ok(true);
+            }
+            if let Some(tid) = item.get("turn_id").and_then(Value::as_str).or_else(|| {
+                item.get("header")
+                    .and_then(|h| h.get("turn_id"))
+                    .and_then(Value::as_str)
+            }) {
+                last_turn_id = Some(tid.to_string());
+            }
+        }
+        if headers.len() < EVENTS_PAGE_LIMIT {
+            return Ok(false);
+        }
+        let Some(next_after) = last_turn_id else {
+            return Ok(false);
+        };
+        if next_after == after {
+            return Ok(false);
+        }
+        after = next_after;
+    }
+}
+
 /// Fail-closed check: plaintext cloud Roost stream sync requires a plaintext workspace.
 pub fn roost_is_plaintext_sync_allowed(
     hub: &LoroEngineHub,
@@ -299,7 +361,7 @@ fn require_plaintext_sync(hub: &LoroEngineHub, workspace_id: &WorkspaceId) -> Po
     Ok(())
 }
 
-/// Reads an opaque cursor value from the Roost stream room's local index table.
+/// Reads an opaque cursor value from the active Roost stream room's local index table.
 pub fn roost_read_sync_index(
     hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,
@@ -308,7 +370,7 @@ pub fn roost_read_sync_index(
     key: &[u8],
 ) -> PortResult<Option<Vec<u8>>> {
     require_plaintext_sync(hub, workspace_id)?;
-    let room = roost_session_room_key(session_id)?;
+    let room = resolve_roost_active_room(hub, workspace_id, session_id)?;
     let Some(data) = roost_query_optional(
         hub,
         workspace_id,
@@ -349,7 +411,7 @@ pub fn roost_read_sync_index(
     })
 }
 
-/// Atomically updates an opaque cursor value in the Roost stream room's local index table.
+/// Atomically updates an opaque cursor value in the active Roost stream room's local index table.
 pub fn roost_cas_sync_index(
     hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,
@@ -360,7 +422,7 @@ pub fn roost_cas_sync_index(
     new_value: &[u8],
 ) -> PortResult<bool> {
     require_plaintext_sync(hub, workspace_id)?;
-    let room = roost_session_room_key(session_id)?;
+    let room = resolve_roost_active_room(hub, workspace_id, session_id)?;
     hub.ensure_room(workspace_id, &room, BTreeMap::new())?;
     let key_b64 = STANDARD.encode(key);
     let res = hub.execute(ClientRequest::RoostCompareAndWriteIndex {
@@ -398,7 +460,7 @@ pub fn roost_export_local_frames(
     max_bytes: usize,
 ) -> PortResult<RoostExportFramesBatch> {
     require_plaintext_sync(hub, workspace_id)?;
-    let room = roost_session_room_key(session_id)?;
+    let room = resolve_roost_active_room(hub, workspace_id, session_id)?;
     let mut scan_cursor = after_cursor;
     let mut last_committed_cursor = after_cursor;
     let mut frames = Vec::new();
@@ -476,7 +538,8 @@ pub fn roost_export_local_frames(
     }
 }
 
-/// Imports remote raw Roost frames into the local `session-{session_id}` RoostStream room.
+/// Imports remote raw Roost frames into the active local `RoostStream` room
+/// (`{workspaceId}:sh:{sessionId}` for new sessions, `session-{sessionId}` fallback for legacy).
 ///
 /// Uses `ImportRoomState { enqueue_outbox: false }` so imported updates emit `Origin::Remote`
 /// events and are deduplicated idempotently by `loro-roost`.
@@ -487,12 +550,14 @@ pub fn roost_import_remote_frames(
     frames: &[Vec<u8>],
 ) -> PortResult<RoostImportFramesOutcome> {
     require_plaintext_sync(hub, workspace_id)?;
-    let room = roost_session_room_key(session_id)?;
+    let room = resolve_roost_active_room(hub, workspace_id, session_id)?;
     if frames.is_empty() {
         let latest_cursor = roost_events_head_cursor(hub, workspace_id, &room)?;
+        let has_pending_dependencies = room_has_incomplete_turns(hub, workspace_id, &room)?;
         return Ok(RoostImportFramesOutcome {
             changed: false,
             remote_changes_applied: false,
+            has_pending_dependencies,
             latest_cursor,
         });
     }
@@ -544,10 +609,12 @@ pub fn roost_import_remote_frames(
     flush_chunk(&mut chunk)?;
 
     let after_cursor = roost_events_head_cursor(hub, workspace_id, &room)?;
+    let has_pending_dependencies = room_has_incomplete_turns(hub, workspace_id, &room)?;
     if after_cursor <= before_cursor {
         return Ok(RoostImportFramesOutcome {
             changed: false,
             remote_changes_applied: false,
+            has_pending_dependencies,
             latest_cursor: after_cursor,
         });
     }
@@ -596,6 +663,7 @@ pub fn roost_import_remote_frames(
     Ok(RoostImportFramesOutcome {
         changed: true,
         remote_changes_applied,
+        has_pending_dependencies,
         latest_cursor: after_cursor,
     })
 }

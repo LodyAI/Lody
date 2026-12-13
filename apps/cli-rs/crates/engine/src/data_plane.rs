@@ -479,6 +479,20 @@ pub(crate) fn build_flock_import_request(
     Ok((req, delta_vv, compact_len))
 }
 
+fn room_key_for_workspace(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    room: &DataPlaneRoom,
+) -> RoomKey {
+    match room {
+        DataPlaneRoom::RoostStream { session_id } => {
+            crate::session_loro::resolve_roost_active_room(hub, workspace_id, session_id)
+                .unwrap_or_else(|_| room_key_for(room))
+        }
+        _ => room_key_for(room),
+    }
+}
+
 fn room_key_for(room: &DataPlaneRoom) -> RoomKey {
     match room {
         DataPlaneRoom::Meta => RoomKey::meta(),
@@ -950,7 +964,11 @@ impl DataPlaneSyncPort for LoroEngineHub {
         workspace_id: &WorkspaceId,
         room: &DataPlaneRoom,
     ) -> PortResult<()> {
-        LoroEngineHub::mark_remote_room_sync_pending(self, workspace_id, &room_key_for(room));
+        LoroEngineHub::mark_remote_room_sync_pending(
+            self,
+            workspace_id,
+            &room_key_for_workspace(self, workspace_id, room),
+        );
         Ok(())
     }
 
@@ -959,7 +977,11 @@ impl DataPlaneSyncPort for LoroEngineHub {
         workspace_id: &WorkspaceId,
         room: &DataPlaneRoom,
     ) -> PortResult<()> {
-        LoroEngineHub::mark_remote_room_bootstrapped(self, workspace_id, &room_key_for(room));
+        LoroEngineHub::mark_remote_room_bootstrapped(
+            self,
+            workspace_id,
+            &room_key_for_workspace(self, workspace_id, room),
+        );
         Ok(())
     }
 

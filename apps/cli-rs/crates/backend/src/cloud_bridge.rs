@@ -1601,8 +1601,12 @@ impl CloudCoordinator {
                 SessionWatcherDemand::OwnerPending(true),
             );
             if is_roost {
-                self.roost
-                    .ensure_session_synced(Arc::clone(&link), &snap.gateway_base_url, sid);
+                self.roost.request_session_watcher(
+                    Arc::clone(&link),
+                    &snap.gateway_base_url,
+                    sid,
+                    crate::roost_transport::RoostWatcherDemand::OwnerPending(true),
+                );
             }
         }
 
@@ -1626,6 +1630,8 @@ impl CloudCoordinator {
                 SessionWatcherDemand::OwnerPending(false),
             );
         }
+        self.roost
+            .sync_owner_pending_set(workspace_id, &pending_ids);
     }
 
     async fn post_with_auth_retry(
@@ -2341,33 +2347,42 @@ impl DataPlanePushSink for CloudSyncHandle {
     }
 
     fn retain_room_observer(&self, workspace_id: &str, room: DataPlaneRoom) {
-        let DataPlaneRoom::Doc { doc_id } = room else {
-            return;
-        };
-        let Some(sid) = doc_id.strip_prefix("session-") else {
-            return;
-        };
         let Some(link) = self.coordinator.workspace_link_for(workspace_id) else {
             return;
         };
         let Ok(snap) = link.auth.current() else {
             return;
         };
-        self.coordinator.request_session_watcher(
-            link,
-            &snap.gateway_base_url,
-            sid.to_string(),
-            SessionWatcherDemand::RetainObserver,
-        );
+        match room {
+            DataPlaneRoom::Doc { doc_id } => {
+                let Some(sid) = doc_id.strip_prefix("session-") else {
+                    return;
+                };
+                self.coordinator.request_session_watcher(
+                    Arc::clone(&link),
+                    &snap.gateway_base_url,
+                    sid.to_string(),
+                    SessionWatcherDemand::RetainObserver,
+                );
+                self.coordinator.roost.retain_doc_observer_if_roost(
+                    link,
+                    snap.gateway_base_url,
+                    sid.to_string(),
+                );
+            }
+            DataPlaneRoom::RoostStream { session_id } => {
+                self.coordinator.roost.request_session_watcher(
+                    link,
+                    &snap.gateway_base_url,
+                    session_id,
+                    crate::roost_transport::RoostWatcherDemand::RetainObserver,
+                );
+            }
+            _ => {}
+        }
     }
 
     fn release_room_observer(&self, workspace_id: &str, room: DataPlaneRoom) {
-        let DataPlaneRoom::Doc { doc_id } = room else {
-            return;
-        };
-        let Some(sid) = doc_id.strip_prefix("session-") else {
-            return;
-        };
         let Some(link) = self.coordinator.workspace_link_for(workspace_id) else {
             return;
         };
@@ -2376,12 +2391,31 @@ impl DataPlanePushSink for CloudSyncHandle {
             .current()
             .map(|s| s.gateway_base_url)
             .unwrap_or_default();
-        self.coordinator.request_session_watcher(
-            link,
-            &gw,
-            sid.to_string(),
-            SessionWatcherDemand::ReleaseObserver,
-        );
+        match room {
+            DataPlaneRoom::Doc { doc_id } => {
+                let Some(sid) = doc_id.strip_prefix("session-") else {
+                    return;
+                };
+                self.coordinator
+                    .roost
+                    .release_doc_observer_if_roost(Arc::clone(&link), &gw, sid);
+                self.coordinator.request_session_watcher(
+                    link,
+                    &gw,
+                    sid.to_string(),
+                    SessionWatcherDemand::ReleaseObserver,
+                );
+            }
+            DataPlaneRoom::RoostStream { session_id } => {
+                self.coordinator.roost.request_session_watcher(
+                    link,
+                    &gw,
+                    session_id,
+                    crate::roost_transport::RoostWatcherDemand::ReleaseObserver,
+                );
+            }
+            _ => {}
+        }
     }
 
     fn sync_room_for_read_blocking(
@@ -2391,6 +2425,21 @@ impl DataPlanePushSink for CloudSyncHandle {
         timeout_ms: u64,
         retain_ms: u64,
     ) -> PortResult<()> {
+        if let DataPlaneRoom::RoostStream { session_id } = &room {
+            let Some(link) = self.coordinator.workspace_link_for(workspace_id) else {
+                return Ok(());
+            };
+            let Ok(snap) = link.auth.current() else {
+                return Ok(());
+            };
+            return self.coordinator.roost.sync_session_for_read_blocking(
+                link,
+                &snap.gateway_base_url,
+                session_id,
+                timeout_ms,
+                retain_ms,
+            );
+        }
         let DataPlaneRoom::Doc { doc_id } = &room else {
             return Ok(());
         };

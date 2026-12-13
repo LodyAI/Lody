@@ -528,10 +528,10 @@ pub(crate) fn read_loro_session_history_entry(
 mod roost;
 use roost::roost_find_queued_turn_status;
 pub(crate) use roost::{
-    RoostExportRead, RoostStoredEntry, extract_roost_export_entry, roost_append_raw_entry,
-    roost_export_visible_entries, roost_read_raw_entries, roost_read_raw_entry_records,
-    roost_read_stored_entries, roost_replace_raw_entries, roost_upsert_raw_entry,
-    roost_upsert_raw_entry_with_seal,
+    RoostExportRead, RoostStoredEntry, extract_roost_export_entry, resolve_roost_active_room,
+    roost_append_raw_entry, roost_export_visible_entries, roost_read_raw_entries,
+    roost_read_raw_entry_records, roost_read_stored_entries, roost_replace_raw_entries,
+    roost_upsert_raw_entry, roost_upsert_raw_entry_with_seal,
 };
 
 mod admission;

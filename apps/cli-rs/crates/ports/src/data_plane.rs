@@ -829,6 +829,7 @@ pub struct RoostExportFramesBatch {
 pub struct RoostImportFramesOutcome {
     pub changed: bool,
     pub remote_changes_applied: bool,
+    pub has_pending_dependencies: bool,
     pub latest_cursor: u64,
 }
 
@@ -1615,6 +1616,7 @@ pub trait DataPlaneSyncPort: Send + Sync {
         Ok(RoostImportFramesOutcome {
             changed: false,
             remote_changes_applied: false,
+            has_pending_dependencies: false,
             latest_cursor: 0,
         })
     }
