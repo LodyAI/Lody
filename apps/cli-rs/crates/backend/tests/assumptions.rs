@@ -3804,8 +3804,7 @@ async fn cloud_sync_bridge_isolates_workspace_401_and_shares_account_revocation(
         let resp = match path {
             "deviceAuth:listMyWorkspacesForCliToken" => {
                 if st.catalog_revoked.load(Ordering::SeqCst) {
-                    let n = st.catalog_401_tx.borrow().saturating_add(1);
-                    drop(st.catalog_401_tx.send(n));
+                    st.catalog_401_tx.send_modify(|n| *n = n.saturating_add(1));
                     (
                         StatusCode::UNAUTHORIZED,
                         Json(json!({ "status": "error", "errorCode": "AUTH_REVOKED", "errorMessage": "cli token revoked" })),
@@ -3835,8 +3834,7 @@ async fn cloud_sync_bridge_isolates_workspace_401_and_shares_account_revocation(
             _ => (StatusCode::BAD_REQUEST, "unexpected query").into_response(),
         };
         if st.in_flight.fetch_sub(1, Ordering::SeqCst) == 1 {
-            let n = st.idle_tx.borrow().saturating_add(1);
-            drop(st.idle_tx.send(n));
+            st.idle_tx.send_modify(|n| *n = n.saturating_add(1));
         }
         resp
     }
@@ -3858,8 +3856,7 @@ async fn cloud_sync_bridge_isolates_workspace_401_and_shares_account_revocation(
             .and_then(Value::as_str)
             .unwrap_or("");
         let resp = if ws == "ws_a" && st.ws_a_token_revoked.load(Ordering::SeqCst) {
-            let n = st.ws_a_401_tx.borrow().saturating_add(1);
-            drop(st.ws_a_401_tx.send(n));
+            st.ws_a_401_tx.send_modify(|n| *n = n.saturating_add(1));
             (
                 StatusCode::UNAUTHORIZED,
                 Json(json!({ "status": "error", "errorCode": "UNAUTHORIZED", "errorMessage": "ws_a gateway 401" })),
@@ -3874,8 +3871,7 @@ async fn cloud_sync_bridge_isolates_workspace_401_and_shares_account_revocation(
             .into_response()
         };
         if st.in_flight.fetch_sub(1, Ordering::SeqCst) == 1 {
-            let n = st.idle_tx.borrow().saturating_add(1);
-            drop(st.idle_tx.send(n));
+            st.idle_tx.send_modify(|n| *n = n.saturating_add(1));
         }
         resp
     }
@@ -3893,8 +3889,7 @@ async fn cloud_sync_bridge_isolates_workspace_401_and_shares_account_revocation(
         let mut h = HeaderMap::new();
         if q.live.as_deref() == Some("sse") {
             if stream_id.starts_with("ws_b:") {
-                let n = st.ws_b_sse_tx.borrow().saturating_add(1);
-                drop(st.ws_b_sse_tx.send(n));
+                st.ws_b_sse_tx.send_modify(|n| *n = n.saturating_add(1));
             }
             h.insert(
                 axum::http::header::CONTENT_TYPE,
@@ -4074,8 +4069,8 @@ async fn cloud_sync_bridge_isolates_workspace_401_and_shares_account_revocation(
             if msg == "cloud workspace bootstrap stopped due to terminal auth/permission error"
                 && visitor.workspace_id.as_deref() == Some("ws_a")
             {
-                let next = self.ws_a_stopped_tx.borrow().saturating_add(1);
-                drop(self.ws_a_stopped_tx.send(next));
+                self.ws_a_stopped_tx
+                    .send_modify(|next| *next = next.saturating_add(1));
             }
             if event.metadata().target() == lody_telemetry::PARITY_TRACE_TARGET
                 && visitor
@@ -4083,12 +4078,12 @@ async fn cloud_sync_bridge_isolates_workspace_401_and_shares_account_revocation(
                     .as_deref()
                     .is_some_and(|raw| raw.contains("cloud_stream_bootstrapped"))
             {
-                let next = self.bootstrapped_tx.borrow().saturating_add(1);
-                drop(self.bootstrapped_tx.send(next));
+                self.bootstrapped_tx
+                    .send_modify(|next| *next = next.saturating_add(1));
             }
             if msg == "cloud catalog refresh refused; stopping catalog discovery" {
-                let next = self.catalog_refused_tx.borrow().saturating_add(1);
-                drop(self.catalog_refused_tx.send(next));
+                self.catalog_refused_tx
+                    .send_modify(|next| *next = next.saturating_add(1));
             }
         }
 
