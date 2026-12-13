@@ -403,7 +403,12 @@ mod cases {
             };
             if let Some(gate) = taken_gate {
                 gate.entered_tx.send_modify(|n| *n = n.wrapping_add(1));
-                drop(gate.release_rx.recv());
+                if let Err(err) = gate.release_rx.recv() {
+                    return Err(PortError::new(
+                        PortErrorKind::Unavailable,
+                        format!("push gate closed: {err}"),
+                    ));
+                }
             }
             self.pushes.fetch_add(1, Ordering::SeqCst);
             Ok(())
