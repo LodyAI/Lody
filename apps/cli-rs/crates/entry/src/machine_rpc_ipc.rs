@@ -1,8 +1,8 @@
 use crate::error_map;
 use crate::history_ipc::{execute_history_read_value, execute_history_write_value};
+use crate::host::dispatch_machine_rpc_value;
 #[cfg(test)]
 use crate::host::parse_dispatch_turn_payload;
-use crate::host::{dispatch_machine_rpc_value, execute_machine_status};
 use crate::ipc::{ServerState, check_token};
 use crate::machine_rpc_ops::{MachineRpcOpOutcome, dispatch_machine_rpc_op};
 use axum::Json;
@@ -105,6 +105,56 @@ fn validate_local_project_control_params(
     }
 }
 
+const STRICT_OUTER_KEYS: &[&str] = &[
+    "machineId",
+    "workspaceId",
+    "ownerSessionId",
+    "timeoutMs",
+    "method",
+    "params",
+];
+
+/// Strict outer-envelope check shared by `code-collab/*` and `machine/agent-config`: only
+/// known keys (plus `extra_keys`), explicit `machineId`/`workspaceId`, positive `timeoutMs`.
+/// Non-empty string shapes are already enforced by `handle_machine_rpc`.
+pub(crate) fn validate_strict_outer_envelope(
+    payload: &Value,
+    extra_keys: &[&str],
+) -> PortResult<()> {
+    let Some(obj) = payload.as_object() else {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "request body must be a JSON object",
+        ));
+    };
+    if let Some(key) = obj
+        .keys()
+        .find(|k| !STRICT_OUTER_KEYS.contains(&k.as_str()) && !extra_keys.contains(&k.as_str()))
+    {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            format!("unexpected request field '{key}'"),
+        ));
+    }
+    for key in ["machineId", "workspaceId"] {
+        if obj.get(key).is_none_or(Value::is_null) {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                format!("missing {key}"),
+            ));
+        }
+    }
+    if let Some(timeout_val) = obj.get("timeoutMs")
+        && timeout_val.as_u64().is_none_or(|n| n == 0)
+    {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "timeoutMs must be a positive integer",
+        ));
+    }
+    Ok(())
+}
+
 fn require_nonempty_param(params: &Value, key: &str) -> PortResult<()> {
     match params.get(key).and_then(Value::as_str) {
         Some(raw) if !raw.trim().is_empty() => Ok(()),
@@ -129,16 +179,16 @@ pub(crate) async fn handle_machine_rpc(
             "request body must be a JSON object",
         ));
     }
-    let explicit_machine_id = match parse_optional_nonempty_str(&payload, "machineId") {
+    match parse_optional_nonempty_str(&payload, "machineId") {
         Ok(Some(req_machine)) if req_machine != st.machine_id => {
             return rpc_port_err(&PortError::with_code(
                 ErrorCode::MachineIdMismatch,
                 "machine_id_mismatch",
             ));
         }
-        Ok(id) => id,
+        Ok(_) => {}
         Err(err) => return rpc_port_err(&err),
-    };
+    }
     let method = match parse_optional_nonempty_str(&payload, "method") {
         Ok(Some(m)) => m,
         Ok(None) => {
@@ -198,28 +248,14 @@ pub(crate) async fn handle_machine_rpc(
             crate::machine_agent_config_ipc::handle_agent_config_rpc(
                 &st,
                 &payload,
-                explicit_machine_id.as_deref(),
                 explicit_workspace_id.as_deref(),
                 owner_session_id.as_deref(),
                 &params,
             )
             .await
         }
-        "machine/status" => {
-            match execute_machine_status(
-                Arc::clone(&st.service),
-                &st.machine_id,
-                caller,
-                &params,
-                None,
-            )
-            .await
-            {
-                Ok(val) => rpc_ok(val),
-                Err(err) => rpc_port_err(&err),
-            }
-        }
-        "session/live-status"
+        "machine/status"
+        | "session/live-status"
         | "session/dispatch-turn"
         | "session/cancel"
         | "session/steer"

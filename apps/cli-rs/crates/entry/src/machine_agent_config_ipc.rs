@@ -2,70 +2,26 @@
 
 use crate::host::dispatch_machine_rpc_value;
 use crate::ipc::ServerState;
-use crate::machine_rpc_ipc::{rpc_err_200, rpc_ok, rpc_port_err};
+use crate::machine_rpc_ipc::{rpc_err_200, rpc_ok, rpc_port_err, validate_strict_outer_envelope};
 use axum::response::Response;
 use lody_app::{PortError, PortErrorKind, PortResult, UserId, VerifiedPrincipal, WorkspaceId};
 use serde_json::Value;
 use std::sync::Arc;
 
-const ALLOWED_OUTER_KEYS: &[&str] = &[
-    "machineId",
-    "workspaceId",
-    "ownerSessionId",
-    "timeoutMs",
-    "method",
-    "params",
-    "userId",
-];
-
 fn validate_outer_envelope(
     st: &ServerState,
     payload: &Value,
-    explicit_machine_id: Option<&str>,
     explicit_workspace_id: Option<&str>,
     owner_session_id: Option<&str>,
 ) -> PortResult<String> {
-    if explicit_machine_id.is_none() {
-        return Err(PortError::new(
-            PortErrorKind::InvalidInput,
-            "missing machineId",
-        ));
-    }
-    let Some(workspace_id) = explicit_workspace_id else {
-        return Err(PortError::new(
-            PortErrorKind::InvalidInput,
-            "missing workspaceId",
-        ));
-    };
+    validate_strict_outer_envelope(payload, &["userId"])?;
     if owner_session_id.is_some() {
         return Err(PortError::new(
             PortErrorKind::Forbidden,
             "ownerSessionId cannot invoke machine/agent-config",
         ));
     }
-    let Some(obj) = payload.as_object() else {
-        return Err(PortError::new(
-            PortErrorKind::InvalidInput,
-            "request body must be a JSON object",
-        ));
-    };
-    for key in obj.keys() {
-        if !ALLOWED_OUTER_KEYS.contains(&key.as_str()) {
-            return Err(PortError::new(
-                PortErrorKind::InvalidInput,
-                format!("unexpected request field '{key}'"),
-            ));
-        }
-    }
-    if let Some(timeout_val) = obj.get("timeoutMs")
-        && timeout_val.as_u64().is_none_or(|n| n == 0)
-    {
-        return Err(PortError::new(
-            PortErrorKind::InvalidInput,
-            "timeoutMs must be a positive integer",
-        ));
-    }
-    if let Some(user_val) = obj.get("userId")
+    if let Some(user_val) = payload.get("userId")
         && !user_val.is_null()
     {
         let Some(raw) = user_val.as_str() else {
@@ -81,27 +37,23 @@ fn validate_outer_envelope(
             ));
         }
     }
-    Ok(workspace_id.to_string())
+    explicit_workspace_id
+        .map(str::to_string)
+        .ok_or_else(|| PortError::new(PortErrorKind::InvalidInput, "missing workspaceId"))
 }
 
 pub(crate) async fn handle_agent_config_rpc(
     st: &Arc<ServerState>,
     payload: &Value,
-    explicit_machine_id: Option<&str>,
     explicit_workspace_id: Option<&str>,
     owner_session_id: Option<&str>,
     params: &Value,
 ) -> Response {
-    let workspace_id = match validate_outer_envelope(
-        st,
-        payload,
-        explicit_machine_id,
-        explicit_workspace_id,
-        owner_session_id,
-    ) {
-        Ok(ws) => ws,
-        Err(err) => return rpc_port_err(&err),
-    };
+    let workspace_id =
+        match validate_outer_envelope(st, payload, explicit_workspace_id, owner_session_id) {
+            Ok(ws) => ws,
+            Err(err) => return rpc_port_err(&err),
+        };
 
     let caller = VerifiedPrincipal::LocalHost {
         caller_pid: None,

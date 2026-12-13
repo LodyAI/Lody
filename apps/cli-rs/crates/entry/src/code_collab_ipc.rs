@@ -1,14 +1,12 @@
 use crate::error_map;
 use crate::ipc::ServerState;
-use axum::Json;
-use axum::http::StatusCode;
-use axum::response::IntoResponse;
+use crate::machine_rpc_ipc::{rpc_err_200, rpc_ok, validate_strict_outer_envelope};
 use lody_app::{
     CodeCollabRpcPort, PortError, PortErrorKind, PortResult, SessionId, VerifiedPrincipal,
     WorkspaceId,
 };
-use lody_wire::{LocalMachineRpcErrResponse, LocalMachineRpcOkResponse};
-use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::Arc;
 
@@ -22,21 +20,42 @@ fn invalid_input(msg: impl Into<String>) -> PortError {
     PortError::new(PortErrorKind::InvalidInput, msg)
 }
 
-fn ok_response<T: Serialize>(result: T) -> axum::response::Response {
-    (StatusCode::OK, Json(LocalMachineRpcOkResponse::new(result))).into_response()
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct FileIndexParams {
+    session_id: String,
+    root_id: Option<String>,
 }
 
-fn err_200(error: impl Into<String>) -> axum::response::Response {
-    (
-        StatusCode::OK,
-        Json(LocalMachineRpcErrResponse {
-            ok: false,
-            error: error.into(),
-            code: None,
-            data: None,
-        }),
-    )
-        .into_response()
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ListDirParams {
+    session_id: String,
+    root_id: Option<String>,
+    path: String,
+    limit: Option<usize>,
+    cursor: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SearchFilesParams {
+    session_id: String,
+    root_id: Option<String>,
+    query: String,
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct OpenTextParams {
+    session_id: String,
+    root_id: Option<String>,
+    path: String,
+}
+
+fn parse_params<T: DeserializeOwned>(params: &Value) -> PortResult<T> {
+    T::deserialize(params).map_err(|e| invalid_input(format!("invalid params: {e}")))
 }
 
 fn is_valid_member_id(id: &str) -> bool {
@@ -53,28 +72,15 @@ fn is_valid_member_id(id: &str) -> bool {
     bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-fn parse_optional_root_id(map: &serde_json::Map<String, Value>) -> PortResult<Option<String>> {
-    let Some(val) = map.get("rootId") else {
-        return Ok(None);
-    };
-    let Some(raw) = val.as_str() else {
-        return Err(invalid_input("params.rootId must be a string"));
-    };
-    if raw == "main" {
-        return Ok(Some(raw.to_string()));
+fn validate_root_id(root_id: Option<&str>) -> PortResult<()> {
+    match root_id {
+        None | Some("main") => Ok(()),
+        Some(raw) if raw.strip_prefix("member:").is_some_and(is_valid_member_id) => Ok(()),
+        Some(_) => Err(invalid_input("params.rootId is invalid")),
     }
-    if let Some(member_id) = raw.strip_prefix("member:")
-        && is_valid_member_id(member_id)
-    {
-        return Ok(Some(raw.to_string()));
-    }
-    Err(invalid_input("params.rootId is invalid"))
 }
 
-fn parse_required_session_id(map: &serde_json::Map<String, Value>) -> PortResult<SessionId> {
-    let Some(raw) = map.get("sessionId").and_then(Value::as_str) else {
-        return Err(invalid_input("missing params.sessionId"));
-    };
+fn session_id(raw: &str) -> PortResult<SessionId> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(invalid_input("params.sessionId must not be empty"));
@@ -82,99 +88,22 @@ fn parse_required_session_id(map: &serde_json::Map<String, Value>) -> PortResult
     Ok(SessionId(trimmed.to_string()))
 }
 
-fn reject_unknown_keys(
-    map: &serde_json::Map<String, Value>,
-    allowed: &[&str],
-    context: &str,
-) -> PortResult<()> {
-    for key in map.keys() {
-        if !allowed.contains(&key.as_str()) {
-            return Err(invalid_input(format!(
-                "unexpected key '{key}' in {context}"
-            )));
-        }
+fn validate_limit(limit: Option<usize>, max: usize) -> PortResult<()> {
+    match limit {
+        Some(n) if n == 0 || n > max => Err(invalid_input(format!(
+            "params.limit must be between 1 and {max}"
+        ))),
+        _ => Ok(()),
+    }
+}
+
+fn validate_max_chars(value: &str, key: &str, max: usize) -> PortResult<()> {
+    if value.chars().count() > max {
+        return Err(invalid_input(format!(
+            "params.{key} exceeds {max} characters"
+        )));
     }
     Ok(())
-}
-
-fn validate_outer_envelope(payload: &Value) -> PortResult<()> {
-    let Some(obj) = payload.as_object() else {
-        return Err(invalid_input("request body must be a JSON object"));
-    };
-    reject_unknown_keys(
-        obj,
-        &[
-            "machineId",
-            "workspaceId",
-            "ownerSessionId",
-            "timeoutMs",
-            "method",
-            "params",
-        ],
-        "request",
-    )?;
-    let has_machine_id = obj
-        .get("machineId")
-        .and_then(Value::as_str)
-        .is_some_and(|s| !s.trim().is_empty());
-    if !has_machine_id {
-        return Err(invalid_input("missing machineId"));
-    }
-    let has_workspace_id = obj
-        .get("workspaceId")
-        .and_then(Value::as_str)
-        .is_some_and(|s| !s.trim().is_empty());
-    if !has_workspace_id {
-        return Err(invalid_input("missing workspaceId"));
-    }
-    if let Some(timeout_val) = obj.get("timeoutMs") {
-        let valid = timeout_val.as_u64().is_some_and(|v| v > 0);
-        if !valid {
-            return Err(invalid_input("timeoutMs must be a positive integer"));
-        }
-    }
-    if !obj.get("params").is_some_and(Value::is_object) {
-        return Err(invalid_input("params must be a JSON object"));
-    }
-    Ok(())
-}
-
-fn parse_bounded_usize(
-    map: &serde_json::Map<String, Value>,
-    key: &str,
-    min: usize,
-    max: usize,
-) -> PortResult<Option<usize>> {
-    let Some(val) = map.get(key) else {
-        return Ok(None);
-    };
-    let Some(n) = val.as_u64().and_then(|v| usize::try_from(v).ok()) else {
-        return Err(invalid_input(format!(
-            "params.{key} must be an integer between {min} and {max}"
-        )));
-    };
-    if n < min || n > max {
-        return Err(invalid_input(format!(
-            "params.{key} must be between {min} and {max}"
-        )));
-    }
-    Ok(Some(n))
-}
-
-fn parse_optional_cursor(map: &serde_json::Map<String, Value>) -> PortResult<Option<String>> {
-    let Some(val) = map.get("cursor") else {
-        return Ok(None);
-    };
-    let Some(raw) = val.as_str() else {
-        return Err(invalid_input("params.cursor must be a string"));
-    };
-    let char_len = raw.chars().count();
-    if char_len == 0 || char_len > MAX_CURSOR_LEN {
-        return Err(invalid_input(format!(
-            "params.cursor length must be between 1 and {MAX_CURSOR_LEN}"
-        )));
-    }
-    Ok(Some(raw.to_string()))
 }
 
 async fn run_blocking_rpc<T, F>(rpc: Arc<dyn CodeCollabRpcPort>, op: F) -> axum::response::Response
@@ -185,10 +114,10 @@ where
         + 'static,
 {
     match tokio::task::spawn_blocking(move || op(rpc)).await {
-        Ok(Ok(Ok(val))) => ok_response(val),
-        Ok(Ok(Err(rpc_err))) => ok_response(rpc_err),
-        Ok(Err(port_err)) => err_200(port_err.message),
-        Err(join_err) => err_200(join_err.to_string()),
+        Ok(Ok(Ok(val))) => rpc_ok(val),
+        Ok(Ok(Err(rpc_err))) => rpc_ok(rpc_err),
+        Ok(Err(port_err)) => rpc_err_200(port_err.message),
+        Err(join_err) => rpc_err_200(join_err.to_string()),
     }
 }
 
@@ -201,164 +130,114 @@ pub(crate) async fn handle_code_collab_machine_rpc(
     payload: &Value,
     params: &Value,
 ) -> axum::response::Response {
-    if let Err(err) = validate_outer_envelope(payload) {
+    if let Err(err) = validate_strict_outer_envelope(payload, &[]) {
         return error_map::http_json_error(&err);
     }
-    let Some(params_map) = params.as_object() else {
+    if !payload.get("params").is_some_and(Value::is_object) {
         return error_map::http_json_error(&invalid_input("params must be a JSON object"));
-    };
+    }
     let Some(rpc) = st.service.code_collab_rpc() else {
-        return err_200("code_collab_unavailable");
+        return rpc_err_200("code_collab_unavailable");
     };
+    match dispatch_code_collab(rpc, caller, workspace_id, owner_session_id, method, params) {
+        Ok(fut) => fut.await,
+        Err(err) => error_map::http_json_error(&err),
+    }
+}
 
-    match method {
+type RpcFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = axum::response::Response> + Send>>;
+
+fn dispatch_code_collab(
+    rpc: Arc<dyn CodeCollabRpcPort>,
+    caller: VerifiedPrincipal,
+    workspace_id: WorkspaceId,
+    owner_session_id: Option<String>,
+    method: &str,
+    params: &Value,
+) -> PortResult<RpcFuture> {
+    Ok(match method {
         "code-collab/get-file-index" => {
-            if let Err(err) = reject_unknown_keys(params_map, &["sessionId", "rootId"], "params") {
-                return error_map::http_json_error(&err);
-            }
-            let session_id = match parse_required_session_id(params_map) {
-                Ok(id) => id,
-                Err(err) => return error_map::http_json_error(&err),
-            };
-            let root_id = match parse_optional_root_id(params_map) {
-                Ok(r) => r,
-                Err(err) => return error_map::http_json_error(&err),
-            };
-            run_blocking_rpc(rpc, move |port| {
+            let p: FileIndexParams = parse_params(params)?;
+            validate_root_id(p.root_id.as_deref())?;
+            let sid = session_id(&p.session_id)?;
+            Box::pin(run_blocking_rpc(rpc, move |port| {
                 port.get_file_index(
                     &caller,
                     &workspace_id,
-                    &session_id,
+                    &sid,
                     owner_session_id.as_deref(),
-                    root_id.as_deref(),
+                    p.root_id.as_deref(),
                 )
-            })
-            .await
+            }))
         }
         "code-collab/list-dir" => {
-            if let Err(err) = reject_unknown_keys(
-                params_map,
-                &["sessionId", "rootId", "path", "limit", "cursor"],
-                "params",
-            ) {
-                return error_map::http_json_error(&err);
+            let p: ListDirParams = parse_params(params)?;
+            let sid = session_id(&p.session_id)?;
+            validate_root_id(p.root_id.as_deref())?;
+            validate_max_chars(&p.path, "path", MAX_LIST_DIR_PATH_LEN)?;
+            validate_limit(p.limit, MAX_LIST_DIR_LIMIT)?;
+            if let Some(cursor) = &p.cursor {
+                let len = cursor.chars().count();
+                if len == 0 || len > MAX_CURSOR_LEN {
+                    return Err(invalid_input(format!(
+                        "params.cursor length must be between 1 and {MAX_CURSOR_LEN}"
+                    )));
+                }
             }
-            let session_id = match parse_required_session_id(params_map) {
-                Ok(id) => id,
-                Err(err) => return error_map::http_json_error(&err),
-            };
-            let root_id = match parse_optional_root_id(params_map) {
-                Ok(r) => r,
-                Err(err) => return error_map::http_json_error(&err),
-            };
-            let Some(path_str) = params_map.get("path").and_then(Value::as_str) else {
-                return error_map::http_json_error(&invalid_input("missing params.path"));
-            };
-            if path_str.chars().count() > MAX_LIST_DIR_PATH_LEN {
-                return error_map::http_json_error(&invalid_input(format!(
-                    "params.path exceeds {MAX_LIST_DIR_PATH_LEN} characters"
-                )));
-            }
-            let limit = match parse_bounded_usize(params_map, "limit", 1, MAX_LIST_DIR_LIMIT) {
-                Ok(l) => l,
-                Err(err) => return error_map::http_json_error(&err),
-            };
-            let cursor = match parse_optional_cursor(params_map) {
-                Ok(c) => c,
-                Err(err) => return error_map::http_json_error(&err),
-            };
-            let path_owned = path_str.to_string();
-            run_blocking_rpc(rpc, move |port| {
+            Box::pin(run_blocking_rpc(rpc, move |port| {
                 port.list_dir(
                     &caller,
                     &workspace_id,
-                    &session_id,
+                    &sid,
                     owner_session_id.as_deref(),
-                    root_id.as_deref(),
-                    &path_owned,
-                    limit,
-                    cursor.as_deref(),
+                    p.root_id.as_deref(),
+                    &p.path,
+                    p.limit,
+                    p.cursor.as_deref(),
                 )
-            })
-            .await
+            }))
         }
         "code-collab/search-files" => {
-            if let Err(err) = reject_unknown_keys(
-                params_map,
-                &["sessionId", "rootId", "query", "limit"],
-                "params",
-            ) {
-                return error_map::http_json_error(&err);
-            }
-            let session_id = match parse_required_session_id(params_map) {
-                Ok(id) => id,
-                Err(err) => return error_map::http_json_error(&err),
-            };
-            let root_id = match parse_optional_root_id(params_map) {
-                Ok(r) => r,
-                Err(err) => return error_map::http_json_error(&err),
-            };
-            let Some(query_str) = params_map.get("query").and_then(Value::as_str) else {
-                return error_map::http_json_error(&invalid_input("missing params.query"));
-            };
-            if query_str.chars().count() > MAX_SEARCH_QUERY_LEN {
-                return error_map::http_json_error(&invalid_input(format!(
-                    "params.query exceeds {MAX_SEARCH_QUERY_LEN} characters"
-                )));
-            }
-            let limit = match parse_bounded_usize(params_map, "limit", 1, MAX_SEARCH_LIMIT) {
-                Ok(l) => l,
-                Err(err) => return error_map::http_json_error(&err),
-            };
-            let query_owned = query_str.to_string();
-            run_blocking_rpc(rpc, move |port| {
+            let p: SearchFilesParams = parse_params(params)?;
+            let sid = session_id(&p.session_id)?;
+            validate_root_id(p.root_id.as_deref())?;
+            validate_max_chars(&p.query, "query", MAX_SEARCH_QUERY_LEN)?;
+            validate_limit(p.limit, MAX_SEARCH_LIMIT)?;
+            Box::pin(run_blocking_rpc(rpc, move |port| {
                 port.search_files(
                     &caller,
                     &workspace_id,
-                    &session_id,
+                    &sid,
                     owner_session_id.as_deref(),
-                    root_id.as_deref(),
-                    &query_owned,
-                    limit,
+                    p.root_id.as_deref(),
+                    &p.query,
+                    p.limit,
                 )
-            })
-            .await
+            }))
         }
         "code-collab/open-text" => {
-            if let Err(err) =
-                reject_unknown_keys(params_map, &["sessionId", "rootId", "path"], "params")
-            {
-                return error_map::http_json_error(&err);
+            let p: OpenTextParams = parse_params(params)?;
+            let sid = session_id(&p.session_id)?;
+            validate_root_id(p.root_id.as_deref())?;
+            if p.path.is_empty() {
+                return Err(invalid_input("params.path must not be empty"));
             }
-            let session_id = match parse_required_session_id(params_map) {
-                Ok(id) => id,
-                Err(err) => return error_map::http_json_error(&err),
-            };
-            let root_id = match parse_optional_root_id(params_map) {
-                Ok(r) => r,
-                Err(err) => return error_map::http_json_error(&err),
-            };
-            let Some(path_str) = params_map.get("path").and_then(Value::as_str) else {
-                return error_map::http_json_error(&invalid_input("missing params.path"));
-            };
-            if path_str.is_empty() {
-                return error_map::http_json_error(&invalid_input("params.path must not be empty"));
-            }
-            let path_owned = path_str.to_string();
-            run_blocking_rpc(rpc, move |port| {
+            Box::pin(run_blocking_rpc(rpc, move |port| {
                 port.open_text(
                     &caller,
                     &workspace_id,
-                    &session_id,
+                    &sid,
                     owner_session_id.as_deref(),
-                    root_id.as_deref(),
-                    &path_owned,
+                    p.root_id.as_deref(),
+                    &p.path,
                 )
-            })
-            .await
+            }))
         }
-        _ => error_map::http_json_error(&invalid_input(format!(
-            "unsupported machine-rpc method '{method}'"
-        ))),
-    }
+        _ => {
+            return Err(invalid_input(format!(
+                "unsupported machine-rpc method '{method}'"
+            )));
+        }
+    })
 }
