@@ -1,5 +1,5 @@
 import { useTranslation } from 'react-i18next';
-import { useMemo, useState, useRef, useSyncExternalStore, type FormEvent } from 'react';
+import { useMemo, useState, useSyncExternalStore, type FormEvent, type ReactNode } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import {
   ArrowUpRight,
@@ -14,6 +14,8 @@ import {
   X,
 } from 'lucide-react';
 import { Button } from '@lody/ui/button';
+import { Input } from '@lody/ui/input';
+import { Select } from '@lody/ui/select';
 import { Switch } from '@lody/ui/switch';
 import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
 import {
@@ -63,13 +65,16 @@ import {
   useHasPluginInstallationSettings,
 } from '../../plugins/shell-surfaces';
 import { CompactRow, CompactSection } from './compact-layout';
+import { Field, FormMessage } from './form-primitives';
 import { MachineSettingsLink } from './machine-settings-link';
 import { SettingsPageLead, useSettingsPane } from './settings-page-header';
-import { settingsEditorDialogStyles } from './surface';
+import { settingsEditorDialogStyles, settingsSurface } from './surface';
 import { settingsType as type } from './type.stylex';
 import { WorkflowSharingSetting } from './workflow-sharing-setting';
 
 type Value = string | number | boolean;
+/** One declared field of a plugin manifest, as the setup dialog renders it. */
+type SetupField = NonNullable<PluginManifest['config']>[string];
 
 export interface PluginInspection {
   manifest: PluginManifest;
@@ -285,6 +290,19 @@ const styles = stylex.create({
     flexWrap: 'wrap',
     gap: space[1.5],
   },
+  /** A declared field's well fills the dialog the way the surrounding text does. */
+  setupInput: { width: '100%' },
+  /** A workflow grant's actions close its group; the status reads first, at the start. */
+  workflowActions: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    justifyContent: 'flex-end',
+    gap: space[1.5],
+    paddingInline: space[4],
+    paddingBlock: space[2],
+  },
+  workflowStatus: { marginInlineEnd: 'auto' },
   pageStack: {
     display: 'flex',
     flexDirection: 'column',
@@ -776,7 +794,6 @@ function Inspection({
   perform,
 }: Parameters<typeof PluginInspector>[0]) {
   const { t } = useTranslation();
-  const dirty = useRef(new Set<string>());
   const [form, setForm] = useState<'enable' | 'configure' | undefined>(initialForm);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -821,26 +838,11 @@ function Inspection({
         action === 'configure' ? activeProject || undefined : undefined
       );
       setForm(undefined);
-      dirty.current.clear();
     } catch (e) {
       setError(e instanceof Error ? e.message : t('settings.plugins.failed'));
     } finally {
       setBusy(false);
     }
-  }
-
-  function submit(e: FormEvent<HTMLFormElement>) {
-    e.preventDefault();
-    if (!form) return;
-    const data = new FormData(e.currentTarget);
-    const changes: Record<string, Value> = Object.create(null);
-    for (const [k, f] of shown) {
-      if (configured.includes(k) && !dirty.current.has(k)) continue;
-      const v = data.get(k);
-      if (f.type === 'boolean') changes[k] = v === 'on';
-      else if (typeof v === 'string' && v !== '') changes[k] = f.type === 'number' ? Number(v) : v;
-    }
-    void run(form, changes);
   }
 
   const phaseText = (() => {
@@ -1147,112 +1149,42 @@ function Inspection({
           <Dialog.Root
             open
             onOpenChange={(open) => {
-              if (!open && !busy) {
-                dirty.current.clear();
-                setForm(undefined);
-              }
+              if (!open && !busy) setForm(undefined);
             }}
           >
             <Dialog.Content>
-              <form
+              <PluginSetupForm
                 key={JSON.stringify([form, activeProject])}
-                {...stylex.props(styles.dialogForm)}
-                onChange={(e) => {
-                  const target = e.target;
-                  if (target instanceof HTMLInputElement || target instanceof HTMLSelectElement)
-                    dirty.current.add(target.name);
-                }}
-                onSubmit={submit}
-              >
-                <Dialog.Title>
-                  {form === 'enable'
+                title={
+                  form === 'enable'
                     ? (p.manifest.onboarding?.title ?? t('settings.plugins.setup'))
-                    : t('settings.plugins.configuration')}
-                </Dialog.Title>
-                {form === 'enable' && p.manifest.onboarding?.summary && (
-                  <p {...stylex.props(styles.metaLine)}>{p.manifest.onboarding.summary}</p>
-                )}
-                {form === 'configure' &&
-                projects?.length &&
-                Object.values(p.manifest.config ?? {}).some((f) => f.scope === 'project') ? (
-                  <select
-                    aria-label={t('settings.plugins.configuration')}
-                    value={activeProject}
-                    onChange={(e) => {
-                      dirty.current.clear();
-                      setProjectId(e.target.value);
-                    }}
-                  >
-                    <option value="">{p.manifest.title}</option>
-                    {projects.map((project) => (
-                      <option key={project.id} value={project.id}>
-                        {project.name}
-                      </option>
-                    ))}
-                  </select>
-                ) : null}
-                {shown.map(([k, f]) => {
-                  const value = f.type === 'secret' ? undefined : (preferences[k] ?? f.default);
-                  const required = f.required && !configured.includes(k);
-                  return (
-                    <label key={k}>
-                      {f.label}
-                      {f.type === 'boolean' ? (
-                        <input type="checkbox" name={k} defaultChecked={value === true} />
-                      ) : f.type === 'select' ? (
-                        <select name={k} required={required} defaultValue={String(value ?? '')}>
-                          <option value="" />
-                          {f.options.map((o) => (
-                            <option key={o.value} value={o.value}>
-                              {o.label}
-                            </option>
-                          ))}
-                        </select>
-                      ) : (
-                        <input
-                          name={k}
-                          type={
-                            f.type === 'secret'
-                              ? 'password'
-                              : f.type === 'number'
-                                ? 'number'
-                                : 'text'
-                          }
-                          autoComplete={f.type === 'secret' ? 'new-password' : undefined}
-                          defaultValue={String(value ?? '')}
-                          required={required}
-                          {...(f.type === 'number'
-                            ? { min: f.min, max: f.max, step: f.step ?? 'any' }
-                            : { placeholder: f.placeholder })}
-                        />
-                      )}{' '}
-                      {f.description}
-                    </label>
-                  );
-                })}
-                {error && (
-                  <p role="alert" {...stylex.props(styles.alertText)}>
-                    {error}
-                  </p>
-                )}
-                <div {...stylex.props(styles.dialogActions)}>
-                  <Button variant="secondary" type="submit" disabled={busy}>
-                    {form === 'enable'
-                      ? t('settings.plugins.saveEnable')
-                      : t('settings.plugins.save')}
-                  </Button>
-                  <Button
-                    variant="secondary"
-                    type="button"
-                    onClick={() => {
-                      dirty.current.clear();
-                      setForm(undefined);
-                    }}
-                  >
-                    {t('settings.plugins.cancel')}
-                  </Button>
-                </div>
-              </form>
+                    : t('settings.plugins.configuration')
+                }
+                summary={form === 'enable' ? p.manifest.onboarding?.summary : undefined}
+                submitLabel={
+                  form === 'enable' ? t('settings.plugins.saveEnable') : t('settings.plugins.save')
+                }
+                shown={shown}
+                preferences={preferences}
+                configured={configured}
+                projects={
+                  form === 'configure' &&
+                  projects?.length &&
+                  Object.values(p.manifest.config ?? {}).some((f) => f.scope === 'project')
+                    ? projects
+                    : undefined
+                }
+                activeProject={activeProject}
+                projectFallbackLabel={p.manifest.title}
+                onChooseProject={setProjectId}
+                busy={busy}
+                disabled={pluginSafeMode()}
+                error={error}
+                onSubmit={(changes) => {
+                  if (form) void run(form, changes);
+                }}
+                onCancel={() => setForm(undefined)}
+              />
             </Dialog.Content>
           </Dialog.Root>
         )}
@@ -1281,6 +1213,160 @@ function Inspection({
         ))}
       </div>
     </section>
+  );
+}
+
+/**
+ * The declared fields of the dialog that enables or configures one plugin.
+ *
+ * The draft lives here so the form's `key` — the step and the chosen project —
+ * remounts it: values from one project never carry into another's edit. A field
+ * the machine has not stored yet is stated explicitly, so an untouched default
+ * still reaches the plugin; after that only what the reader changed is written.
+ */
+function PluginSetupForm({
+  title,
+  summary,
+  submitLabel,
+  shown,
+  preferences,
+  configured,
+  projects,
+  activeProject,
+  projectFallbackLabel,
+  onChooseProject,
+  busy,
+  disabled,
+  error,
+  onSubmit,
+  onCancel,
+}: {
+  title: ReactNode;
+  summary?: string;
+  submitLabel: string;
+  shown: readonly (readonly [string, SetupField])[];
+  preferences: Readonly<Record<string, Value>>;
+  configured: readonly string[];
+  projects?: readonly { id: string; name: string }[];
+  activeProject: string;
+  projectFallbackLabel: string;
+  onChooseProject: (projectId: string) => void;
+  busy: boolean;
+  disabled: boolean;
+  error: string;
+  onSubmit: (changes: Record<string, Value>) => void;
+  onCancel: () => void;
+}) {
+  const { t } = useTranslation();
+  const [draft, setDraft] = useState<Record<string, string | boolean>>({});
+  const locked = busy || disabled;
+  const edit = (key: string, value: string | boolean) =>
+    setDraft((current) => ({ ...current, [key]: value }));
+  const projectItems = [
+    { value: '', label: projectFallbackLabel },
+    ...(projects ?? []).map((project) => ({ value: project.id, label: project.name })),
+  ];
+
+  const submit = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const changes: Record<string, Value> = {};
+    for (const [key, field] of shown) {
+      const edited = draft[key];
+      if (configured.includes(key) && edited === undefined) continue;
+      const value = edited ?? preferences[key] ?? ('default' in field ? field.default : undefined);
+      if (field.type === 'boolean') changes[key] = value === true;
+      else if (value !== undefined && value !== null && value !== '')
+        changes[key] = field.type === 'number' ? Number(value) : String(value);
+    }
+    onSubmit(changes);
+  };
+
+  return (
+    <form {...stylex.props(styles.dialogForm)} onSubmit={submit}>
+      <Dialog.Title>{title}</Dialog.Title>
+      {summary ? <p {...stylex.props(styles.metaLine)}>{summary}</p> : null}
+      {projects ? (
+        <Select.Root
+          items={projectItems}
+          value={activeProject}
+          disabled={locked}
+          onValueChange={(next) => onChooseProject(next ?? '')}
+        >
+          <Select.Trigger aria-label={t('settings.plugins.configuration')}>
+            <Select.Value />
+          </Select.Trigger>
+          <Select.Content>
+            {projectItems.map((item) => (
+              <Select.Item key={item.value} value={item.value}>
+                {item.label}
+              </Select.Item>
+            ))}
+          </Select.Content>
+        </Select.Root>
+      ) : null}
+      {shown.map(([key, field]) => {
+        const id = `plugin-setup-${key}`;
+        const value =
+          draft[key] ?? preferences[key] ?? ('default' in field ? field.default : undefined);
+        return (
+          <Field key={key} label={field.label} htmlFor={id} hint={field.description}>
+            {field.type === 'boolean' ? (
+              <Switch
+                id={id}
+                checked={value === true}
+                disabled={locked}
+                onCheckedChange={(checked) => edit(key, checked)}
+              />
+            ) : field.type === 'select' ? (
+              <Select.Root
+                items={field.options.map((option) => ({
+                  value: option.value,
+                  label: option.label,
+                }))}
+                value={typeof value === 'string' && value !== '' ? value : null}
+                disabled={locked}
+                onValueChange={(next) => edit(key, next ?? '')}
+              >
+                <Select.Trigger id={id}>
+                  <Select.Value />
+                </Select.Trigger>
+                <Select.Content>
+                  {field.options.map((option) => (
+                    <Select.Item key={option.value} value={option.value}>
+                      {option.label}
+                    </Select.Item>
+                  ))}
+                </Select.Content>
+              </Select.Root>
+            ) : (
+              <Input
+                id={id}
+                type={
+                  field.type === 'number' ? 'number' : field.type === 'secret' ? 'password' : 'text'
+                }
+                autoComplete={field.type === 'secret' ? 'new-password' : undefined}
+                value={String(value ?? '')}
+                disabled={locked}
+                xstyle={styles.setupInput}
+                {...(field.type === 'number'
+                  ? { min: field.min, max: field.max, step: field.step ?? 'any' }
+                  : { placeholder: field.placeholder })}
+                onChange={(event) => edit(key, event.currentTarget.value)}
+              />
+            )}
+          </Field>
+        );
+      })}
+      {error ? <FormMessage tone="error">{error}</FormMessage> : null}
+      <div {...stylex.props(styles.dialogActions)}>
+        <Button variant="secondary" type="submit" disabled={busy}>
+          {submitLabel}
+        </Button>
+        <Button variant="secondary" type="button" disabled={busy} onClick={onCancel}>
+          {t('settings.plugins.cancel')}
+        </Button>
+      </div>
+    </form>
   );
 }
 
@@ -1330,90 +1416,142 @@ export function WorkflowApproval({
       setBusy(false);
     }
   };
+  const locked = busy || pluginSafeMode();
+  const operationItems = (
+    [
+      'sessions.create',
+      'sessions.send',
+      'sessions.respondInteraction',
+      'sessions.requestStop',
+      'sessions.requestArchive',
+      'sessionFork',
+    ] as const
+  )
+    .filter((candidate) =>
+      entry.dev.manifest.permissions?.includes(
+        candidate === 'sessions.respondInteraction' ? 'sessions.approve' : 'sessions.write'
+      )
+    )
+    .map((candidate) => ({ value: candidate, label: candidate }));
+  const roleItems = [
+    { value: '', label: t('settings.plugins.workflowSelectRole') },
+    { value: '*', label: t('settings.plugins.workflowAllRoles') },
+    ...(entry.dev.manifest.agentRoles ?? []).map((item) => ({
+      value: `plugin:${entry.pluginId}:${item.id}`,
+      label: item.name,
+    })),
+  ];
+  const projectItems = [
+    { value: '', label: t('settings.plugins.workflowSelect') },
+    { value: '*', label: t('settings.plugins.workflowAllProjects') },
+    ...available.map(({ project }) => ({
+      value: project.id,
+      label: `${project.name} (${project.id})`,
+    })),
+  ];
+  const grantable = Boolean(role) && (id === '*' || available.some((p) => p.project.id === id));
+  const labelId = (part: string) => `plugin-workflow-${entry.pluginId}-${part}`;
+
   return (
-    <fieldset disabled={busy || pluginSafeMode()}>
-      <legend>{t('settings.plugins.workflowTitle')}</legend>
-      {entry.declaredGrant && (
-        <p>
+    <CompactSection
+      boxed
+      title={t('settings.plugins.workflowTitle')}
+      description={t('settings.plugins.workflowScope', {
+        plugin: entry.pluginId,
+        machine: machineName ?? entry.machineId,
+      })}
+    >
+      {entry.declaredGrant ? (
+        <p {...stylex.props(settingsSurface.cardNote)}>
           Active: {entry.declaredGrant.allowed_ops.join(', ')} · Projects:{' '}
           {JSON.stringify(entry.declaredGrant.allowed_project_ids)} · Roles:{' '}
           {JSON.stringify(entry.declaredGrant.allowed_role_ids)}
         </p>
-      )}
-      <label>
-        {t('settings.plugins.workflowOperation')}{' '}
-        <select value={op} onChange={(e) => setOp(e.target.value as typeof op)}>
-          {(
-            [
-              'sessions.create',
-              'sessions.send',
-              'sessions.respondInteraction',
-              'sessions.requestStop',
-              'sessions.requestArchive',
-              'sessionFork',
-            ] as const
-          )
-            .filter((o) =>
-              entry.dev.manifest.permissions?.includes(
-                o === 'sessions.respondInteraction' ? 'sessions.approve' : 'sessions.write'
-              )
-            )
-            .map((o) => (
-              <option key={o}>{o}</option>
+      ) : null}
+      <CompactRow label={t('settings.plugins.workflowOperation')} labelId={labelId('operation')}>
+        <Select.Root
+          items={operationItems}
+          value={op}
+          disabled={locked}
+          onValueChange={(next) => {
+            if (next) setOp(next as typeof op);
+          }}
+        >
+          <Select.Trigger aria-labelledby={labelId('operation')}>
+            <Select.Value />
+          </Select.Trigger>
+          <Select.Content>
+            {operationItems.map((item) => (
+              <Select.Item key={item.value} value={item.value}>
+                {item.label}
+              </Select.Item>
             ))}
-        </select>
-      </label>
-      <label>
-        {t('settings.plugins.workflowRole')}{' '}
-        <select value={role} onChange={(e) => setRole(e.target.value)}>
-          <option value="">{t('settings.plugins.workflowSelectRole')}</option>
-          <option value="*">{t('settings.plugins.workflowAllRoles')}</option>
-          {entry.dev.manifest.agentRoles?.map((r) => (
-            <option key={r.id} value={`plugin:${entry.pluginId}:${r.id}`}>
-              {r.name}
-            </option>
-          ))}
-        </select>
-      </label>
-      <p>
-        {t('settings.plugins.workflowScope', {
-          plugin: entry.pluginId,
-          machine: machineName ?? entry.machineId,
-        })}
-      </p>
-      <label>
-        {t('settings.plugins.workflowProject')}{' '}
-        <select
+          </Select.Content>
+        </Select.Root>
+      </CompactRow>
+      <CompactRow label={t('settings.plugins.workflowRole')} labelId={labelId('role')}>
+        <Select.Root
+          items={roleItems}
+          value={role}
+          disabled={locked}
+          onValueChange={(next) => setRole(next ?? '')}
+        >
+          <Select.Trigger aria-labelledby={labelId('role')}>
+            <Select.Value />
+          </Select.Trigger>
+          <Select.Content>
+            {roleItems.map((item) => (
+              <Select.Item key={item.value} value={item.value}>
+                {item.label}
+              </Select.Item>
+            ))}
+          </Select.Content>
+        </Select.Root>
+      </CompactRow>
+      <CompactRow label={t('settings.plugins.workflowProject')} labelId={labelId('project')}>
+        <Select.Root
+          items={projectItems}
           value={id}
-          onChange={(e) => {
-            setId(e.target.value);
+          disabled={locked}
+          onValueChange={(next) => {
+            setId(next ?? '');
             status('');
           }}
         >
-          <option value="">{t('settings.plugins.workflowSelect')}</option>
-          <option value="*">{t('settings.plugins.workflowAllProjects')}</option>
-          {available.map(({ project }) => (
-            <option key={project.id} value={project.id}>
-              {project.name} ({project.id})
-            </option>
-          ))}
-        </select>
-      </label>
-      <Button
-        disabled={!role || (id !== '*' && !available.some((p) => p.project.id === id))}
-        onClick={() => void change('grant')}
-      >
-        {t('settings.plugins.workflowGrant')}
-      </Button>
-      <Button
-        disabled={!entry.declaredGrant}
-        variant="secondary"
-        onClick={() => void change('revoke')}
-      >
-        {t('settings.plugins.workflowRevoke')}
-      </Button>
-      <p role="status">{message}</p>
-    </fieldset>
+          <Select.Trigger aria-labelledby={labelId('project')}>
+            <Select.Value />
+          </Select.Trigger>
+          <Select.Content>
+            {projectItems.map((item) => (
+              <Select.Item key={item.value} value={item.value}>
+                {item.label}
+              </Select.Item>
+            ))}
+          </Select.Content>
+        </Select.Root>
+      </CompactRow>
+      <div {...stylex.props(styles.workflowActions)}>
+        <p role="status" {...stylex.props(styles.metaLine, styles.workflowStatus)}>
+          {message}
+        </p>
+        <Button
+          size="small"
+          variant="primary"
+          disabled={locked || !grantable}
+          onClick={() => void change('grant')}
+        >
+          {t('settings.plugins.workflowGrant')}
+        </Button>
+        <Button
+          size="small"
+          variant="secondary"
+          disabled={locked || !entry.declaredGrant}
+          onClick={() => void change('revoke')}
+        >
+          {t('settings.plugins.workflowRevoke')}
+        </Button>
+      </div>
+    </CompactSection>
   );
 }
 

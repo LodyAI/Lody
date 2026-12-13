@@ -585,6 +585,84 @@ it('surfaces unfinished work separately from failed cleanup and wires recovery a
   }
 });
 
+it('writes a setup field the plugin has not stored, then only the fields a reader edited', async () => {
+  await import('../src/i18n');
+  const { PluginInspector } = await import('../src/components/settings/plugin-inspector');
+  const { pluginManifestSchema } = await import('@lody/shared/plugins/manifest-schema');
+  const manifest = pluginManifestSchema.parse({
+    id: 'workflow-monitor',
+    sdk: '^1.0.0',
+    version: '1.0.0',
+    title: 'Workflow Monitor',
+    machine: 'internal',
+    config: {
+      endpoint: { type: 'string', label: 'Endpoint', scope: 'client' },
+      verbose: { type: 'boolean', label: 'Verbose', scope: 'client' },
+    },
+  });
+  const writes: Array<{ action: string; changes?: Record<string, unknown> }> = [];
+  const container = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(container);
+  const renderInspector = (overrides: {
+    configured?: string[];
+    preferences?: Record<string, string | boolean>;
+  }) =>
+    root.render(
+      <PluginInspector
+        canControl
+        perform={async (action, changes) => {
+          writes.push({ action, changes });
+        }}
+        inspection={{
+          manifest,
+          lifecycle: 'Stopped',
+          registrations: [],
+          diagnostics: [],
+          logs: [],
+          preferences: {},
+          configured: [],
+          ...overrides,
+        }}
+      />
+    );
+  const button = (text: string) =>
+    [...document.querySelectorAll('button')].find((node) => node.textContent?.trim() === text);
+  const submit = async () => {
+    const form = document.querySelector('form')!;
+    await act(async () => {
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+  };
+  try {
+    await act(async () => renderInspector({}));
+    await act(async () => button('Configure')?.click());
+    expect(document.body.textContent).toContain('Configuration');
+    // A field the machine never stored is stated, so its default reaches the plugin.
+    await submit();
+    expect(writes).toEqual([{ action: 'configure', changes: { verbose: false } }]);
+
+    writes.length = 0;
+    await act(async () =>
+      renderInspector({ configured: ['verbose'], preferences: { verbose: true } })
+    );
+    await act(async () => button('Configure')?.click());
+    const endpoint = document.querySelector<HTMLInputElement>('input[id="plugin-setup-endpoint"]')!;
+    const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+    await act(async () => {
+      setValue.call(endpoint, 'https://example.test');
+      endpoint.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await submit();
+    // The stored switch keeps its value: only the edited field is written.
+    expect(writes).toEqual([
+      { action: 'configure', changes: { endpoint: 'https://example.test' } },
+    ]);
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+  }
+});
+
 it('renders plugin cards with author/stage badges, toggles host switch, and opens preferences dialog with secondary switch', async () => {
   await import('../src/i18n');
   const { Provider, createStore } = await import('jotai');
