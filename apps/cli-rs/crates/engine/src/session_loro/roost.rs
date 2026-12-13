@@ -1460,17 +1460,20 @@ pub(super) fn roost_find_queued_turn_status(
             read_raw_turn_batch(hub, workspace_id, &room, &turn_ids, &mut raw_turns)?;
             let mut page_primaries = Vec::new();
             for turn in raw_turns {
-                match parse_lody_envelope(&turn) {
-                    Ok(Some(ParsedEnvelope::Supersession { supersedes })) => {
+                let Ok(envelope_opt) = parse_lody_envelope(&turn) else {
+                    continue;
+                };
+                match envelope_opt {
+                    Some(ParsedEnvelope::Supersession { supersedes }) => {
                         if turn.sealed && turn.body_verified {
                             superseded.extend(supersedes);
                         }
                     }
-                    Ok(Some(ParsedEnvelope::Message {
+                    Some(ParsedEnvelope::Message {
                         business_id,
                         segment_id,
                         content,
-                    })) => {
+                    }) => {
                         if is_primary_segment_id(&segment_id) {
                             if content.is_object() {
                                 page_primaries.push(PrimaryTurnCandidate {
@@ -1494,9 +1497,8 @@ pub(super) fn roost_find_queued_turn_status(
                                 .push(content);
                         }
                     }
-                    Ok(Some(ParsedEnvelope::PermissionResponse { .. })) => {}
-                    Err(_err) => {}
-                    Ok(None) => {
+                    Some(ParsedEnvelope::PermissionResponse { .. }) => {}
+                    None => {
                         if let Ok(Some(candidate)) = classify_non_envelope_primary(turn, false) {
                             page_primaries.push(candidate);
                         }
@@ -2359,6 +2361,151 @@ fn build_direct_object_edit_ops(
     Ok(ops)
 }
 
+fn resolve_parents_for_new_turn(
+    projection: &RoomProjectionState,
+    entry: &Value,
+) -> Vec<RoostParentRef> {
+    if entry.get("role").and_then(Value::as_str) == Some("assistant") {
+        if let Some(user_turn_id) = entry
+            .get("userTurnId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && let Some(user_primary) = projection
+                .visible
+                .iter()
+                .rev()
+                .find(|p| entry_business_id(&p.entry) == Some(user_turn_id))
+            && let Some(hash) = &user_primary.sealed_hash
+        {
+            return vec![RoostParentRef {
+                id: user_primary.roost_turn_id.clone(),
+                hash_hex: hash.clone(),
+            }];
+        }
+        return Vec::new();
+    }
+    if let Some((id, hash)) = &projection.latest_sealed_primary {
+        return vec![RoostParentRef {
+            id: id.clone(),
+            hash_hex: hash.clone(),
+        }];
+    }
+    Vec::new()
+}
+
+fn append_with_projection(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    room: &RoomKey,
+    projection: &RoomProjectionState,
+    entry: &Value,
+    seal: bool,
+) -> PortResult<RoostStoredEntry> {
+    if !entry.is_object() {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "Roost turn entry must be a JSON object",
+        ));
+    }
+    let seed = hub.roost_writer_seed_b64().to_string();
+    let local_owner_hex = derive_roost_owner_hex(&seed)?;
+    let target_id = entry_business_id(entry);
+
+    if let Some(tid) = target_id
+        && let Some(existing) = projection
+            .visible
+            .iter()
+            .rev()
+            .find(|p| entry_business_id(&p.entry) == Some(tid))
+    {
+        if existing.entry == *entry {
+            if seal
+                && !existing.sealed
+                && existing.latest_state.is_none()
+                && existing.owner_hex == local_owner_hex
+            {
+                let (_next_seq, _sealed) = edit_existing_turn(
+                    hub,
+                    workspace_id,
+                    room,
+                    &seed,
+                    &existing.roost_turn_id,
+                    existing.next_seq,
+                    Vec::new(),
+                    true,
+                )?;
+                return Ok(RoostStoredEntry {
+                    roost_turn_id: existing.roost_turn_id.clone(),
+                    entry: entry.clone(),
+                });
+            }
+            return Ok(RoostStoredEntry {
+                roost_turn_id: existing.roost_turn_id.clone(),
+                entry: existing.entry.clone(),
+            });
+        }
+        return Err(PortError::new(
+            PortErrorKind::Conflict,
+            format!("Roost turn '{tid}' already exists with different content"),
+        ));
+    }
+
+    let Some(business_id) = target_id else {
+        let content_json = serde_json::to_string(entry)
+            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+        let parents = resolve_parents_for_new_turn(projection, entry);
+        let (turn_id_hex, next_seq, _) = execute_batch(
+            hub,
+            workspace_id,
+            room,
+            &seed,
+            vec![RoostBatchWrite::Create {
+                parents,
+                content_json,
+            }],
+        )?;
+        if seal {
+            let (_next_seq, _sealed) = edit_existing_turn(
+                hub,
+                workspace_id,
+                room,
+                &seed,
+                &turn_id_hex,
+                next_seq,
+                Vec::new(),
+                true,
+            )?;
+        }
+        return Ok(RoostStoredEntry {
+            roost_turn_id: turn_id_hex,
+            entry: entry.clone(),
+        });
+    };
+
+    let segment_id = choose_primary_segment_id(
+        projection.used_segments_by_business.get(business_id),
+        business_id,
+        entry,
+    );
+    let parents = resolve_parents_for_new_turn(projection, entry);
+    let (turn_id_hex, _next_seq, _sealed) = create_lody_turn(
+        hub,
+        workspace_id,
+        room,
+        &seed,
+        business_id,
+        &segment_id,
+        parents,
+        entry,
+        seal,
+    )?;
+    Ok(RoostStoredEntry {
+        roost_turn_id: turn_id_hex,
+        entry: entry.clone(),
+    })
+}
+
 fn roost_append_raw_entry_with_seal(
     hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,
@@ -2369,7 +2516,16 @@ fn roost_append_raw_entry_with_seal(
     let room = resolve_roost_active_room(hub, workspace_id, session_id)?;
     hub.ensure_room(workspace_id, &room, BTreeMap::new())?;
     let (meta, expected_meta_bytes) =
-        roost_index::ensure_roost_index_caught_up(hub, workspace_id, &room)?;
+        match roost_index::ensure_roost_index_caught_up(hub, workspace_id, &room)? {
+            roost_index::IndexCatchupOutcome::Ready {
+                meta,
+                expected_meta_bytes,
+            } => (meta, expected_meta_bytes),
+            roost_index::IndexCatchupOutcome::UseFullProjection => {
+                let projection = read_room_projection(hub, workspace_id, &room)?;
+                return append_with_projection(hub, workspace_id, &room, &projection, entry, seal);
+            }
+        };
     let (existing_opt, used_segments) = match entry_business_id(entry) {
         Some(tid) => roost_index::lookup_projected_by_business(hub, workspace_id, &room, tid)?,
         None => (None, HashSet::new()),
@@ -2378,10 +2534,12 @@ fn roost_append_raw_entry_with_seal(
         hub,
         workspace_id,
         &room,
-        &meta,
-        &expected_meta_bytes,
-        existing_opt,
-        &used_segments,
+        roost_index::IndexedAppendState {
+            meta: &meta,
+            expected_meta_bytes: &expected_meta_bytes,
+            existing_opt,
+            used_segments: &used_segments,
+        },
         entry,
         seal,
     )
@@ -2406,36 +2564,82 @@ pub(crate) fn roost_upsert_raw_entry_with_seal(
 ) -> PortResult<RoostStoredEntry> {
     let room = resolve_roost_active_room(hub, workspace_id, session_id)?;
     hub.ensure_room(workspace_id, &room, BTreeMap::new())?;
-    let (meta, expected_meta_bytes) =
-        roost_index::ensure_roost_index_caught_up(hub, workspace_id, &room)?;
-    let Some(tid) = entry_business_id(entry) else {
-        return roost_index::append_indexed_entry(
-            hub,
-            workspace_id,
-            &room,
-            &meta,
-            &expected_meta_bytes,
-            None,
-            &HashSet::new(),
-            entry,
-            seal,
-        );
-    };
-    let (existing_opt, used_segments) =
-        roost_index::lookup_projected_by_business(hub, workspace_id, &room, tid)?;
-    let Some(found) = existing_opt else {
-        return roost_index::append_indexed_entry(
-            hub,
-            workspace_id,
-            &room,
-            &meta,
-            &expected_meta_bytes,
-            None,
-            &used_segments,
-            entry,
-            seal,
-        );
-    };
+    let (found, used_segments, tid) =
+        match roost_index::ensure_roost_index_caught_up(hub, workspace_id, &room)? {
+            roost_index::IndexCatchupOutcome::Ready {
+                meta,
+                expected_meta_bytes,
+            } => {
+                let Some(tid) = entry_business_id(entry) else {
+                    return roost_index::append_indexed_entry(
+                        hub,
+                        workspace_id,
+                        &room,
+                        roost_index::IndexedAppendState {
+                            meta: &meta,
+                            expected_meta_bytes: &expected_meta_bytes,
+                            existing_opt: None,
+                            used_segments: &HashSet::new(),
+                        },
+                        entry,
+                        seal,
+                    );
+                };
+                let (existing_opt, used_segments) =
+                    roost_index::lookup_projected_by_business(hub, workspace_id, &room, tid)?;
+                let Some(found) = existing_opt else {
+                    return roost_index::append_indexed_entry(
+                        hub,
+                        workspace_id,
+                        &room,
+                        roost_index::IndexedAppendState {
+                            meta: &meta,
+                            expected_meta_bytes: &expected_meta_bytes,
+                            existing_opt: None,
+                            used_segments: &used_segments,
+                        },
+                        entry,
+                        seal,
+                    );
+                };
+                (found, used_segments, tid)
+            }
+            roost_index::IndexCatchupOutcome::UseFullProjection => {
+                let projection = read_room_projection(hub, workspace_id, &room)?;
+                let Some(tid) = entry_business_id(entry) else {
+                    return append_with_projection(
+                        hub,
+                        workspace_id,
+                        &room,
+                        &projection,
+                        entry,
+                        seal,
+                    );
+                };
+                let Some(found) = projection
+                    .visible
+                    .iter()
+                    .rev()
+                    .find(|p| entry_business_id(&p.entry) == Some(tid))
+                    .cloned()
+                else {
+                    return append_with_projection(
+                        hub,
+                        workspace_id,
+                        &room,
+                        &projection,
+                        entry,
+                        seal,
+                    );
+                };
+                let used_segments = projection
+                    .used_segments_by_business
+                    .get(tid)
+                    .cloned()
+                    .unwrap_or_default();
+                (found, used_segments, tid)
+            }
+        };
 
     let seed = hub.roost_writer_seed_b64().to_string();
     let local_owner_hex = derive_roost_owner_hex(&seed)?;

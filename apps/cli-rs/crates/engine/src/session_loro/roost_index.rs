@@ -12,7 +12,15 @@ const IDX_META_KEY: &[u8] = b"state";
 const IDX_VERSION: u32 = 1;
 const EVENTS_PAGE_LIMIT: usize = 128;
 const MAX_CAS_RETRIES: usize = 8;
-const CAS_CHUNK_LIMIT: usize = 800;
+const MAX_ATOMIC_INDEX_CHANGES: usize = 1001;
+
+pub(super) enum IndexCatchupOutcome {
+    Ready {
+        meta: RsIndexMeta,
+        expected_meta_bytes: Option<Vec<u8>>,
+    },
+    UseFullProjection,
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub(super) struct RsIndexMeta {
@@ -72,6 +80,15 @@ fn decode_json_bytes<T: DeserializeOwned>(bytes: &[u8]) -> Option<T> {
         Ok(val) => Some(val),
         Err(_err) => None,
     }
+}
+
+fn decode_index_json<T: DeserializeOwned>(bytes: &[u8], table: &str) -> PortResult<T> {
+    serde_json::from_slice(bytes).map_err(|e| {
+        PortError::new(
+            PortErrorKind::Internal,
+            format!("corrupt roost index entry in {table}: {e}"),
+        )
+    })
 }
 
 fn push_sorted_unique(vec: &mut Vec<String>, item: String) {
@@ -155,41 +172,31 @@ fn cas_index(
     }
 }
 
-fn cas_index_with_meta(
+fn cas_index_single(
     hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,
     room: &RoomKey,
     expected_meta: &Option<Vec<u8>>,
-    data_changes: Vec<RoostIndexEntry>,
+    mut data_changes: Vec<RoostIndexEntry>,
     new_meta_bytes: &[u8],
 ) -> PortResult<bool> {
+    if data_changes.len() + 1 > MAX_ATOMIC_INDEX_CHANGES {
+        return Err(PortError::new(
+            PortErrorKind::Internal,
+            "single atomic roost index CAS exceeds upstream batch limit",
+        ));
+    }
     let expected = vec![index_entry(
         IDX_META_TABLE,
         IDX_META_KEY,
         expected_meta.as_deref(),
     )];
-    let meta_change = index_entry(IDX_META_TABLE, IDX_META_KEY, Some(new_meta_bytes));
-    if data_changes.len() + 1 <= CAS_CHUNK_LIMIT {
-        let mut all = data_changes;
-        all.push(meta_change);
-        return cas_index(hub, workspace_id, room, expected, all);
-    }
-    let total = data_changes.len();
-    let mut iter = data_changes.chunks(CAS_CHUNK_LIMIT).peekable();
-    while let Some(chunk) = iter.next() {
-        let is_last = iter.peek().is_none();
-        let mut batch = chunk.to_vec();
-        if is_last {
-            batch.push(meta_change.clone());
-        }
-        if !cas_index(hub, workspace_id, room, expected.clone(), batch)? {
-            return Ok(false);
-        }
-    }
-    if total == 0 {
-        return cas_index(hub, workspace_id, room, expected, vec![meta_change]);
-    }
-    Ok(true)
+    data_changes.push(index_entry(
+        IDX_META_TABLE,
+        IDX_META_KEY,
+        Some(new_meta_bytes),
+    ));
+    cas_index(hub, workspace_id, room, expected, data_changes)
 }
 
 fn recompute_latest_sealed_primary(
@@ -319,9 +326,10 @@ fn load_biz_entries(
         .collect();
     let vals = index_read_batch(hub, workspace_id, room, &keys)?;
     for (id, val_opt) in missing.into_iter().zip(vals) {
-        let entry = val_opt
-            .and_then(|bytes| decode_json_bytes::<RsBizIndex>(&bytes))
-            .unwrap_or_default();
+        let entry = match val_opt {
+            Some(bytes) => decode_index_json::<RsBizIndex>(&bytes, IDX_BIZ_TABLE)?,
+            None => RsBizIndex::default(),
+        };
         biz_map.insert(id, entry);
     }
     Ok(())
@@ -348,9 +356,8 @@ fn load_turn_entries(
         .collect();
     let vals = index_read_batch(hub, workspace_id, room, &keys)?;
     for (id, val_opt) in missing.into_iter().zip(vals) {
-        if let Some(bytes) = val_opt
-            && let Some(info) = decode_json_bytes::<RsTurnIndex>(&bytes)
-        {
+        if let Some(bytes) = val_opt {
+            let info = decode_index_json::<RsTurnIndex>(&bytes, IDX_TURN_TABLE)?;
             turn_map.insert(id, info);
         }
     }
@@ -386,9 +393,10 @@ fn load_vec_entries(
         .collect();
     let vals = index_read_batch(hub, workspace_id, room, &keys)?;
     for (id, val_opt) in missing.into_iter().zip(vals) {
-        let entry = val_opt
-            .and_then(|bytes| decode_json_bytes::<Vec<String>>(&bytes))
-            .unwrap_or_default();
+        let entry = match val_opt {
+            Some(bytes) => decode_index_json::<Vec<String>>(&bytes, table)?,
+            None => Vec::new(),
+        };
         map.insert(id, entry);
     }
     Ok(())
@@ -398,7 +406,7 @@ pub(super) fn ensure_roost_index_caught_up(
     hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,
     room: &RoomKey,
-) -> PortResult<(RsIndexMeta, Option<Vec<u8>>)> {
+) -> PortResult<IndexCatchupOutcome> {
     for _attempt in 0..MAX_CAS_RETRIES {
         let raw_meta_opt = index_read_batch(
             hub,
@@ -433,8 +441,7 @@ pub(super) fn ensure_roost_index_caught_up(
             ),
         };
 
-        let mut progressed = false;
-        let mut cas_conflict = false;
+        let mut page_limit = EVENTS_PAGE_LIMIT;
         loop {
             let Some(ev_val) = roost_read_query(
                 hub,
@@ -442,37 +449,55 @@ pub(super) fn ensure_roost_index_caught_up(
                 room,
                 RoostQuery::Events {
                     after: meta.event_cursor.to_string(),
-                    limit: EVENTS_PAGE_LIMIT,
+                    limit: page_limit,
                 },
             )?
             else {
-                return Ok((meta, expected_meta_bytes));
+                return Ok(IndexCatchupOutcome::Ready {
+                    meta,
+                    expected_meta_bytes,
+                });
             };
             let events = ev_val
                 .get("events")
                 .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
+                .ok_or_else(|| {
+                    PortError::new(
+                        PortErrorKind::Internal,
+                        "roost events response missing events array",
+                    )
+                })?;
             let next_cursor = ev_val
                 .get("next_cursor")
                 .and_then(Value::as_str)
                 .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(meta.event_cursor);
+                .ok_or_else(|| {
+                    PortError::new(
+                        PortErrorKind::Internal,
+                        "roost events response missing valid next_cursor",
+                    )
+                })?;
             let has_more = ev_val
                 .get("has_more")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
 
             if events.is_empty() && !has_more {
-                return Ok((meta, expected_meta_bytes));
+                return Ok(IndexCatchupOutcome::Ready {
+                    meta,
+                    expected_meta_bytes,
+                });
             }
             if events.is_empty() && next_cursor == meta.event_cursor {
-                return Ok((meta, expected_meta_bytes));
+                return Ok(IndexCatchupOutcome::Ready {
+                    meta,
+                    expected_meta_bytes,
+                });
             }
 
             let mut unique_turn_ids = Vec::new();
             let mut seen_turn_ids = HashSet::new();
-            for item in &events {
+            for item in events {
                 if let Some(change) = item.get("change")
                     && change.get("kind").and_then(Value::as_str) == Some("changed")
                     && let Some(tid) = change.get("turn_id").and_then(Value::as_str)
@@ -498,43 +523,45 @@ pub(super) fn ensure_roost_index_caught_up(
 
             for turn in raw_turns {
                 let parsed = parse_lody_envelope(&turn);
-                match &parsed {
-                    Ok(Some(ParsedEnvelope::Supersession { supersedes })) => {
-                        if turn.sealed && turn.body_verified {
-                            sup_targets_to_load.extend(supersedes.iter().cloned());
+                if let Ok(env_opt) = &parsed {
+                    match env_opt {
+                        Some(ParsedEnvelope::Supersession { supersedes }) => {
+                            if turn.sealed && turn.body_verified {
+                                sup_targets_to_load.extend(supersedes.iter().cloned());
+                            }
+                        }
+                        Some(ParsedEnvelope::PermissionResponse { content, .. }) => {
+                            if turn.sealed
+                                && turn.body_verified
+                                && let Some(obj) = content.as_object()
+                                && let Some(asst_id) = obj
+                                    .get("assistantBusinessId")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                            {
+                                needed_perm_assts.insert(asst_id.to_string());
+                            }
+                        }
+                        Some(ParsedEnvelope::Message {
+                            business_id,
+                            segment_id,
+                            ..
+                        }) => {
+                            needed_biz.insert(business_id.clone());
+                            if let Some((primary_hex, _, _)) = parse_state_segment_id(segment_id) {
+                                needed_state_primaries.insert(primary_hex.to_string());
+                            }
+                        }
+                        None => {
+                            if let Ok(Some(cand)) =
+                                classify_non_envelope_primary(turn.clone(), false)
+                                && let Some(biz) = &cand.business_id
+                            {
+                                needed_biz.insert(biz.clone());
+                            }
                         }
                     }
-                    Ok(Some(ParsedEnvelope::PermissionResponse { content, .. })) => {
-                        if turn.sealed
-                            && turn.body_verified
-                            && let Some(obj) = content.as_object()
-                            && let Some(asst_id) = obj
-                                .get("assistantBusinessId")
-                                .and_then(Value::as_str)
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                        {
-                            needed_perm_assts.insert(asst_id.to_string());
-                        }
-                    }
-                    Ok(Some(ParsedEnvelope::Message {
-                        business_id,
-                        segment_id,
-                        ..
-                    })) => {
-                        needed_biz.insert(business_id.clone());
-                        if let Some((primary_hex, _, _)) = parse_state_segment_id(segment_id) {
-                            needed_state_primaries.insert(primary_hex.to_string());
-                        }
-                    }
-                    Ok(None) => {
-                        if let Ok(Some(cand)) = classify_non_envelope_primary(turn.clone(), false)
-                            && let Some(biz) = &cand.business_id
-                        {
-                            needed_biz.insert(biz.clone());
-                        }
-                    }
-                    Err(_err) => {}
                 }
                 parsed_turns.push((turn, parsed));
             }
@@ -576,6 +603,7 @@ pub(super) fn ensure_roost_index_caught_up(
                 &mut perm_map,
             )?;
 
+            let mut candidate_meta = meta.clone();
             let mut dirty_turns: HashSet<String> = HashSet::new();
             let mut need_recompute_sealed = false;
 
@@ -596,7 +624,9 @@ pub(super) fn ensure_roost_index_caught_up(
                         dirty_turns.insert(tid_key);
                         if turn.sealed && turn.body_verified {
                             for target_tid in supersedes {
-                                if meta.latest_sealed_id.as_deref() == Some(target_tid.as_str()) {
+                                if candidate_meta.latest_sealed_id.as_deref()
+                                    == Some(target_tid.as_str())
+                                {
                                     need_recompute_sealed = true;
                                 }
                                 let mut target_biz_opt = None;
@@ -690,13 +720,13 @@ pub(super) fn ensure_roost_index_caught_up(
                             }
                             if !prev_superseded
                                 && let Some(hash) = valid_seal
-                                && meta
+                                && candidate_meta
                                     .latest_sealed_id
                                     .as_deref()
                                     .is_none_or(|cur| tid_key.as_str() >= cur)
                             {
-                                meta.latest_sealed_id = Some(tid_key);
-                                meta.latest_sealed_hash = Some(hash);
+                                candidate_meta.latest_sealed_id = Some(tid_key);
+                                candidate_meta.latest_sealed_hash = Some(hash);
                             }
                         } else if let Some((primary_hex, _, _)) =
                             parse_state_segment_id(&segment_id)
@@ -759,13 +789,13 @@ pub(super) fn ensure_roost_index_caught_up(
                             }
                             if !prev_superseded
                                 && let Some(hash) = valid_seal
-                                && meta
+                                && candidate_meta
                                     .latest_sealed_id
                                     .as_deref()
                                     .is_none_or(|cur| tid_key.as_str() >= cur)
                             {
-                                meta.latest_sealed_id = Some(tid_key);
-                                meta.latest_sealed_hash = Some(hash);
+                                candidate_meta.latest_sealed_id = Some(tid_key);
+                                candidate_meta.latest_sealed_hash = Some(hash);
                             }
                         } else {
                             let next_info = RsTurnIndex {
@@ -798,18 +828,18 @@ pub(super) fn ensure_roost_index_caught_up(
             if need_recompute_sealed {
                 match recompute_latest_sealed_primary(hub, workspace_id, room, &turn_map)? {
                     Some((id, hash)) => {
-                        meta.latest_sealed_id = Some(id);
-                        meta.latest_sealed_hash = Some(hash);
+                        candidate_meta.latest_sealed_id = Some(id);
+                        candidate_meta.latest_sealed_hash = Some(hash);
                     }
                     None => {
-                        meta.latest_sealed_id = None;
-                        meta.latest_sealed_hash = None;
+                        candidate_meta.latest_sealed_id = None;
+                        candidate_meta.latest_sealed_hash = None;
                     }
                 }
             }
 
-            meta.event_cursor = next_cursor;
-            let new_meta_bytes = encode_json_bytes(&meta)?;
+            candidate_meta.event_cursor = next_cursor;
+            let new_meta_bytes = encode_json_bytes(&candidate_meta)?;
             let mut changes = Vec::new();
             for tid in dirty_turns {
                 if let Some(info) = turn_map.get(&tid) {
@@ -848,7 +878,15 @@ pub(super) fn ensure_roost_index_caught_up(
                 }
             }
 
-            let committed = cas_index_with_meta(
+            if changes.len() + 1 > MAX_ATOMIC_INDEX_CHANGES {
+                if events.len() > 1 {
+                    page_limit = (events.len() / 2).max(1);
+                    continue;
+                }
+                return Ok(IndexCatchupOutcome::UseFullProjection);
+            }
+
+            let committed = cas_index_single(
                 hub,
                 workspace_id,
                 room,
@@ -857,20 +895,18 @@ pub(super) fn ensure_roost_index_caught_up(
                 &new_meta_bytes,
             )?;
             if !committed {
-                cas_conflict = true;
                 break;
             }
+            meta = candidate_meta;
             expected_meta_bytes = Some(new_meta_bytes);
-            progressed = true;
+            page_limit = EVENTS_PAGE_LIMIT;
             if !has_more {
-                return Ok((meta, expected_meta_bytes));
+                return Ok(IndexCatchupOutcome::Ready {
+                    meta,
+                    expected_meta_bytes,
+                });
             }
         }
-
-        if cas_conflict || progressed {
-            continue;
-        }
-        return Ok((meta, expected_meta_bytes));
     }
 
     Err(PortError::new(
@@ -898,9 +934,7 @@ pub(super) fn lookup_projected_by_business(
     let Some(biz_bytes) = values.first().and_then(|v| v.as_ref()) else {
         return Ok((None, HashSet::new()));
     };
-    let Some(biz) = decode_json_bytes::<RsBizIndex>(biz_bytes) else {
-        return Ok((None, HashSet::new()));
-    };
+    let biz = decode_index_json::<RsBizIndex>(biz_bytes, IDX_BIZ_TABLE)?;
     let used_segments: HashSet<String> = biz.used_segments.into_iter().collect();
     let superseded_set: HashSet<String> = biz.superseded_turn_ids.into_iter().collect();
     let active_primaries: Vec<String> = biz
@@ -912,13 +946,12 @@ pub(super) fn lookup_projected_by_business(
         return Ok((None, used_segments));
     };
 
-    let perm_turn_ids: Vec<String> = values
-        .get(1)
-        .and_then(|v| v.as_ref())
-        .and_then(|bytes| decode_json_bytes::<Vec<String>>(bytes))
-        .unwrap_or_default();
+    let perm_turn_ids: Vec<String> = match values.get(1).and_then(|v| v.as_ref()) {
+        Some(bytes) => decode_index_json::<Vec<String>>(bytes, IDX_PERM_TABLE)?,
+        None => Vec::new(),
+    };
 
-    let state_turn_ids: Vec<String> = index_read_batch(
+    let state_turn_ids: Vec<String> = match index_read_batch(
         hub,
         workspace_id,
         room,
@@ -927,8 +960,10 @@ pub(super) fn lookup_projected_by_business(
     .into_iter()
     .next()
     .flatten()
-    .and_then(|bytes| decode_json_bytes::<Vec<String>>(&bytes))
-    .unwrap_or_default();
+    {
+        Some(bytes) => decode_index_json::<Vec<String>>(&bytes, IDX_STATE_TABLE)?,
+        None => Vec::new(),
+    };
 
     let mut fetch_ids = Vec::with_capacity(1 + state_turn_ids.len() + perm_turn_ids.len());
     fetch_ids.push(target_primary_id.clone());
@@ -943,11 +978,17 @@ pub(super) fn lookup_projected_by_business(
     let mut permission_responses: HashMap<(String, String), Value> = HashMap::new();
 
     for turn in raw_turns {
-        match parse_lody_envelope(&turn) {
-            Ok(Some(ParsedEnvelope::PermissionResponse {
+        let Ok(envelope_opt) = parse_lody_envelope(&turn) else {
+            if turn.turn_id == target_primary_id {
+                primary_cand = None;
+            }
+            continue;
+        };
+        match envelope_opt {
+            Some(ParsedEnvelope::PermissionResponse {
                 request_id,
                 content,
-            })) => {
+            }) => {
                 if !turn.sealed || !turn.body_verified {
                     continue;
                 }
@@ -966,11 +1007,11 @@ pub(super) fn lookup_projected_by_business(
                         .or_insert_with(|| outcome.clone());
                 }
             }
-            Ok(Some(ParsedEnvelope::Message {
+            Some(ParsedEnvelope::Message {
                 business_id: env_biz,
                 segment_id,
                 content,
-            })) => {
+            }) => {
                 if turn.turn_id == target_primary_id
                     && is_primary_segment_id(&segment_id)
                     && content.is_object()
@@ -998,12 +1039,14 @@ pub(super) fn lookup_projected_by_business(
                     });
                 }
             }
-            Ok(None) if turn.turn_id == target_primary_id => {
-                if let Ok(Some(cand)) = classify_non_envelope_primary(turn, false) {
+            Some(ParsedEnvelope::Supersession { .. }) => {}
+            None => {
+                if turn.turn_id == target_primary_id
+                    && let Ok(Some(cand)) = classify_non_envelope_primary(turn, false)
+                {
                     primary_cand = Some(cand);
                 }
             }
-            Ok(Some(_)) | Ok(None) | Err(_err) => {}
         }
     }
 
@@ -1170,7 +1213,7 @@ fn try_record_created_turn_fast_path(
     }
 
     let new_meta_bytes = encode_json_bytes(&next_meta)?;
-    let _committed = cas_index_with_meta(
+    let _committed = cas_index_single(
         hub,
         workspace_id,
         room,
@@ -1181,17 +1224,60 @@ fn try_record_created_turn_fast_path(
     Ok(())
 }
 
+pub(super) struct IndexedAppendState<'a> {
+    pub(super) meta: &'a RsIndexMeta,
+    pub(super) expected_meta_bytes: &'a Option<Vec<u8>>,
+    pub(super) existing_opt: Option<ProjectedRoostEntry>,
+    pub(super) used_segments: &'a HashSet<String>,
+}
+
 pub(super) fn append_indexed_entry(
     hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,
     room: &RoomKey,
-    meta: &RsIndexMeta,
-    expected_meta_bytes: &Option<Vec<u8>>,
-    existing_opt: Option<ProjectedRoostEntry>,
-    used_segments: &HashSet<String>,
+    state: IndexedAppendState<'_>,
     entry: &Value,
     seal: bool,
 ) -> PortResult<RoostStoredEntry> {
+    append_indexed_entry_inner(hub, workspace_id, room, state, entry, seal, None)
+}
+
+#[cfg(test)]
+pub(super) fn append_indexed_entry_with_interleave(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    room: &RoomKey,
+    state: IndexedAppendState<'_>,
+    entry: &Value,
+    seal: bool,
+    after_create: &mut dyn FnMut() -> PortResult<()>,
+) -> PortResult<RoostStoredEntry> {
+    append_indexed_entry_inner(
+        hub,
+        workspace_id,
+        room,
+        state,
+        entry,
+        seal,
+        Some(after_create),
+    )
+}
+
+fn append_indexed_entry_inner(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    room: &RoomKey,
+    state: IndexedAppendState<'_>,
+    entry: &Value,
+    seal: bool,
+    after_create: Option<&mut dyn FnMut() -> PortResult<()>>,
+) -> PortResult<RoostStoredEntry> {
+    let IndexedAppendState {
+        meta,
+        expected_meta_bytes,
+        existing_opt,
+        used_segments,
+    } = state;
     if !entry.is_object() {
         return Err(PortError::new(
             PortErrorKind::InvalidInput,
@@ -1252,8 +1338,11 @@ pub(super) fn append_indexed_entry(
                     content_json,
                 }],
             )?;
-        if seal {
-            let (_next_seq, _sealed, _b, seal_through) = edit_existing_turn_with_cursor(
+        if let Some(hook) = after_create {
+            hook()?;
+        }
+        let fast_path_contiguous = if seal {
+            let (_next_seq, _sealed, seal_before, seal_through) = edit_existing_turn_with_cursor(
                 hub,
                 workspace_id,
                 room,
@@ -1263,22 +1352,28 @@ pub(super) fn append_indexed_entry(
                 Vec::new(),
                 true,
             )?;
+            let contiguous = seal_before == through_cursor;
             through_cursor = seal_through;
+            contiguous
+        } else {
+            true
+        };
+        if fast_path_contiguous {
+            try_record_created_turn_fast_path(
+                hub,
+                workspace_id,
+                room,
+                meta,
+                expected_meta_bytes,
+                before_cursor,
+                through_cursor,
+                &turn_id_hex,
+                None,
+                None,
+                RsTurnKind::NonEnvelopePrimary,
+                seal,
+            )?;
         }
-        try_record_created_turn_fast_path(
-            hub,
-            workspace_id,
-            room,
-            meta,
-            expected_meta_bytes,
-            before_cursor,
-            through_cursor,
-            &turn_id_hex,
-            None,
-            None,
-            RsTurnKind::NonEnvelopePrimary,
-            seal,
-        )?;
         return Ok(RoostStoredEntry {
             roost_turn_id: turn_id_hex,
             entry: entry.clone(),
