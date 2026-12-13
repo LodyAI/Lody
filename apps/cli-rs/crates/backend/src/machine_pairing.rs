@@ -640,7 +640,7 @@ impl ConvexE2eeBackend {
                     });
                 }
                 Err(loro_e2ee::BackendError::Network(ref detail))
-                    if matches!(outer_http_status_code(detail), Some(502 | 503 | 504))
+                    if matches!(outer_http_status_code(detail), Some(502..=504))
                         && !has_e2ee_refusal_body(detail) =>
                 {
                     if let Some(delay_ms) = retries.next() {
