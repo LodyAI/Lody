@@ -13,6 +13,8 @@ const state = vi.hoisted(() => ({
   publishedService: null as string | null,
   autostart: [] as string[],
   progress: [] as { status: string; location?: { country: string | null; city: string | null } }[],
+  keyInstalled: true,
+  retryingAfterError: false,
 }));
 
 vi.mock('@/lib/cli-platform', () => ({ getCliPlatformKind: () => 'cloud' }));
@@ -38,7 +40,8 @@ vi.mock('@/lib/e2ee/remote-pairing', () => ({
       workspaceId: 'ws-1',
       machineId: 'synthetic-machine',
       summary: 'ABCD-1234',
-      ready: true as const,
+      keyInstalled: state.keyInstalled,
+      retryingAfterError: state.retryingAfterError,
     };
   },
 }));
@@ -91,6 +94,8 @@ describe('machine pair command', () => {
     state.publishedService = null;
     state.autostart = [];
     state.progress = [];
+    state.keyInstalled = true;
+    state.retryingAfterError = false;
     process.exitCode = undefined;
     errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
     logSpy = vi.spyOn(console, 'log').mockImplementation(() => undefined);
@@ -117,6 +122,36 @@ describe('machine pair command', () => {
     expect(process.exitCode).toBe(0);
   });
 
+  it('starts the service at approval when the key has not arrived, and says it keeps waiting', async () => {
+    state.keyInstalled = false;
+    state.publishedService = '/managed/service';
+    const { machinePairCommand } = await import('./machine-pair');
+
+    await machinePairCommand.parseAsync(['--offer', 'synthetic-offer'], { from: 'user' });
+
+    expect(recordedMode()).toEqual({ version: 1, pairedWorkspaces: ['acct-1/ws-1'] });
+    expect(state.autostart).toEqual([`/managed/service ${dataDir}`]);
+    expect(state.runnerArgs).toEqual([['--paired-workspace', 'acct-1/ws-1']]);
+    expect(output()).not.toContain('Current workspace key installed');
+    expect(output()).toMatch(
+      /Running in the background, waiting for the workspace key \(PID 4242\)/
+    );
+    expect(process.exitCode).toBe(0);
+  });
+
+  it('starts the service when finishing setup after approval hit a temporary error', async () => {
+    state.keyInstalled = false;
+    state.retryingAfterError = true;
+    const { machinePairCommand } = await import('./machine-pair');
+
+    await machinePairCommand.parseAsync(['--offer', 'synthetic-offer'], { from: 'user' });
+
+    expect(recordedMode()).toEqual({ version: 1, pairedWorkspaces: ['acct-1/ws-1'] });
+    expect(state.runnerArgs).toEqual([['--paired-workspace', 'acct-1/ws-1']]);
+    expect(output()).toContain('Lody is continuing in the background');
+    expect(process.exitCode).toBe(0);
+  });
+
   it('switches nothing while a Host runs: no mode record, no autostart, only the explicit command', async () => {
     state.publishedService = '/managed/service';
     state.host = { mode: 'daemon', pid: 77, instanceId: 'old' } as LocalCliHostRecord;
@@ -125,7 +160,6 @@ describe('machine pair command', () => {
 
     await machinePairCommand.parseAsync(['--offer', 'synthetic-offer'], { from: 'user' });
 
-    // A later reboot, crash restart or upgrade must keep running the account daemon.
     expect(fs.existsSync(path.join(dataDir, 'daemon-service.json'))).toBe(false);
     expect(state.autostart).toEqual([]);
     expect(state.runnerArgs).toEqual([]);

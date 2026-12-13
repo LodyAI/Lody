@@ -13,6 +13,8 @@ import { FakeProcessTable } from '@lody/shared/node/process-testing';
 import { registerDaemonAutostart } from './daemon-autostart';
 import { buildDaemonStartPassthroughArgs } from './daemon-start-options';
 import { formatDaemonBackendStatus, type DaemonStatusPalette } from './daemon-status-format';
+import { pairedWorkspacesWaitingForKey, recordPairedWorkspaceService } from './daemon-service-mode';
+import { cliE2eeIdentityDirectory } from '@/lib/e2ee/retained-binding';
 import { releaseScopedMallocArenaLimit, withDaemonMallocArenaLimit } from '@/utils/malloc-arena';
 import {
   DAEMON_RUNNER_READY_TIMEOUT_MS,
@@ -305,6 +307,34 @@ describe('buildDaemonStartPassthroughArgs', () => {
         ['--debug']
       )
     ).toEqual(['--machine-name', 'build-host', '--paired-workspace', 'acct-1/ws-1', '--debug']);
+  });
+});
+
+describe('paired workspace key wait in daemon status', () => {
+  it('lists an approved workspace until its key is installed, and nothing for an unreadable mode', () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lody-key-wait-'));
+    tempDirs.push(dataDir);
+    vi.stubEnv('LODY_DATA_DIR', dataDir);
+    try {
+      expect(pairedWorkspacesWaitingForKey()).toEqual([]);
+      recordPairedWorkspaceService('acct-1/ws-1');
+      expect(pairedWorkspacesWaitingForKey()).toEqual([]);
+
+      const identity = cliE2eeIdentityDirectory('acct-1', 'ws-1');
+      fs.mkdirSync(identity, { recursive: true });
+      const pending = path.join(identity, 'remote-activation.json');
+      fs.writeFileSync(pending, '{}');
+      expect(pairedWorkspacesWaitingForKey()).toEqual(['acct-1/ws-1']);
+
+      fs.rmSync(pending);
+      expect(pairedWorkspacesWaitingForKey()).toEqual([]);
+
+      fs.writeFileSync(pending, '{}');
+      fs.writeFileSync(path.join(dataDir, 'daemon-service.json'), 'not json');
+      expect(pairedWorkspacesWaitingForKey()).toEqual([]);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 });
 
