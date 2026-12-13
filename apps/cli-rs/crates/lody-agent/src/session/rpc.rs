@@ -1,6 +1,7 @@
 //! JSON-RPC channel, pending waiter tables, and session-scoped HTTP MCP bridge client.
 
 use super::process::{ProcessSupervisor, WriteErrorSink, serialize_json_line};
+use super::terminal::AcpTerminalManager;
 use super::{ConnEffect, ConnPhase, ConnState, enqueue_write_effects, execute_effects};
 use lody_ports::{AcpEventSink, AcpFailure, AcpPhase, McpHttpHeader, SteerVerdict};
 use lody_telemetry::ResultObserveExt as _;
@@ -14,6 +15,7 @@ use std::time::Duration;
 pub(crate) const STEER_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
 pub(crate) const JSONRPC_INVALID_REQUEST_CODE: i64 = -32600;
 pub(crate) const JSONRPC_METHOD_NOT_FOUND_CODE: i64 = -32601;
+pub(crate) const JSONRPC_INVALID_PARAMS_CODE: i64 = -32602;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum RpcId {
@@ -285,6 +287,7 @@ pub(crate) struct RpcChannel {
     pub sink: Arc<dyn AcpEventSink>,
     pub next_rpc_id: AtomicU64,
     pub mcp_client: McpBridgeClient,
+    pub terminal_manager: Option<Arc<AcpTerminalManager>>,
 }
 
 impl RpcChannel {
@@ -293,12 +296,22 @@ impl RpcChannel {
         state: Arc<Mutex<ConnState>>,
         sink: Arc<dyn AcpEventSink>,
     ) -> Arc<Self> {
+        Self::new_with_terminal(supervisor, state, sink, None)
+    }
+
+    pub(crate) fn new_with_terminal(
+        supervisor: Arc<ProcessSupervisor>,
+        state: Arc<Mutex<ConnState>>,
+        sink: Arc<dyn AcpEventSink>,
+        terminal_manager: Option<Arc<AcpTerminalManager>>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             supervisor,
             state,
             sink,
             next_rpc_id: AtomicU64::new(1),
             mcp_client: McpBridgeClient::new(),
+            terminal_manager,
         })
     }
 
@@ -509,6 +522,10 @@ impl RpcChannel {
             }
             target
         };
+
+        if let Some(tm) = &self.terminal_manager {
+            tm.dispose_all();
+        }
 
         if let Some((ver, sid)) = close_target
             && ver == lody_ports::AcpProtocolVersion::V2

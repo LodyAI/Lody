@@ -2,7 +2,10 @@
 
 use super::process::SignalOnDrop;
 use super::router::route_session_update;
-use super::rpc::{JSONRPC_INVALID_REQUEST_CODE, RpcChannel, RpcId, SteerWaiter};
+use super::rpc::{
+    JSONRPC_INVALID_PARAMS_CODE, JSONRPC_INVALID_REQUEST_CODE, RpcChannel, RpcId, SteerWaiter,
+};
+use super::terminal::{TerminalRpcError, TerminalWaitRegistration, terminate_pid_tree};
 use super::{ConnEffect, ConnEvent, ConnPhase, classify_prompt_rpc_error, execute_effects};
 use crate::extensions::{normalize_lody_extension_method, parse_session_activity_update};
 use lody_ports::{AcpFailure, AcpInboundEvent, AcpProtocolVersion, SteerVerdict};
@@ -121,6 +124,10 @@ fn finalize_leader_exit(rpc: &RpcChannel, exit_code: Option<i32>, stderr_tail: S
             stderr_bytes = stderr_tail.len(),
             "acp process exited unexpectedly"
         );
+    }
+
+    if let Some(tm) = &rpc.terminal_manager {
+        tm.dispose_all();
     }
 
     execute_effects(&rpc.supervisor, rpc.sink.as_ref(), effects);
@@ -474,6 +481,11 @@ fn handle_remote_cancel_request(rpc: &RpcChannel, params: &Value, callbacks: &Re
     let Some(raw_req_id) = params.get("requestId").or_else(|| params.get("id")) else {
         return;
     };
+    if let Some(tm) = &rpc.terminal_manager
+        && let Some(rpc_id) = RpcId::from_value(Some(raw_req_id))
+    {
+        tm.cancel_wait_request(&rpc_id);
+    }
     let req_id = raw_req_id
         .as_str()
         .map(ToOwned::to_owned)
@@ -534,6 +546,187 @@ fn handle_permission_request(rpc: &RpcChannel, raw_id: Value, params: &Value) {
         title,
         options,
     }));
+}
+
+fn write_terminal_ok(rpc: &RpcChannel, raw_id: Value, result: Value) {
+    rpc.write_json(&json!({
+        "jsonrpc": "2.0",
+        "id": raw_id,
+        "result": result,
+    }))
+    .log_warn_if_err("acp.terminal_reply_write");
+}
+
+fn write_terminal_err(rpc: &RpcChannel, raw_id: Value, err: TerminalRpcError) {
+    let mut err_obj = serde_json::Map::new();
+    err_obj.insert("code".to_string(), json!(err.code));
+    err_obj.insert("message".to_string(), json!(err.message));
+    if let Some(data) = err.data {
+        err_obj.insert("data".to_string(), data);
+    }
+    rpc.write_json(&json!({
+        "jsonrpc": "2.0",
+        "id": raw_id,
+        "error": Value::Object(err_obj),
+    }))
+    .log_warn_if_err("acp.terminal_err_reply_write");
+}
+
+fn handle_terminal_request(rpc: &Arc<RpcChannel>, method: &str, raw_id: Value, params: Value) {
+    let Some(tm) = rpc.terminal_manager.clone() else {
+        rpc.reply_method_not_found(raw_id, method);
+        return;
+    };
+
+    let expected_sid = {
+        let st = rpc.state.lock();
+        if st.protocol_version() != Some(AcpProtocolVersion::V1) {
+            drop(st);
+            rpc.reply_method_not_found(raw_id, method);
+            return;
+        }
+        match &st.phase {
+            ConnPhase::Ready { session_id, .. }
+            | ConnPhase::InTurn { session_id, .. }
+            | ConnPhase::Cancelling { session_id, .. } => session_id.clone(),
+            ConnPhase::Closing { .. } | ConnPhase::Closed { .. } => {
+                drop(st);
+                write_terminal_err(
+                    rpc,
+                    raw_id,
+                    TerminalRpcError::invalid_params("ACP session is closing or closed"),
+                );
+                return;
+            }
+            _ => {
+                drop(st);
+                write_terminal_err(
+                    rpc,
+                    raw_id,
+                    TerminalRpcError::invalid_params("ACP session is not active yet."),
+                );
+                return;
+            }
+        }
+    };
+
+    let Some(got_sid) = params
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    else {
+        write_terminal_err(
+            rpc,
+            raw_id,
+            TerminalRpcError::invalid_params("Missing or invalid sessionId"),
+        );
+        return;
+    };
+    if got_sid != expected_sid {
+        write_terminal_err(
+            rpc,
+            raw_id,
+            TerminalRpcError::invalid_params(format!(
+                "ACP session mismatch for terminal request: {got_sid}"
+            )),
+        );
+        return;
+    }
+
+    match method {
+        "terminal/create" => {
+            let rpc_clone = Arc::clone(rpc);
+            thread::spawn(move || match tm.create(&params) {
+                Ok(terminal_id) => {
+                    write_terminal_ok(&rpc_clone, raw_id, json!({ "terminalId": terminal_id }))
+                }
+                Err(err) => write_terminal_err(&rpc_clone, raw_id, err),
+            });
+        }
+        "terminal/output" => {
+            let rpc_clone = Arc::clone(rpc);
+            thread::spawn(move || match tm.output(&params) {
+                Ok(res) => match serde_json::to_value(res) {
+                    Ok(val) => write_terminal_ok(&rpc_clone, raw_id, val),
+                    Err(e) => write_terminal_err(
+                        &rpc_clone,
+                        raw_id,
+                        TerminalRpcError::internal(e.to_string()),
+                    ),
+                },
+                Err(err) => write_terminal_err(&rpc_clone, raw_id, err),
+            });
+        }
+        "terminal/wait_for_exit" => {
+            let Some(rpc_id) = RpcId::from_value(Some(&raw_id)) else {
+                write_terminal_err(
+                    rpc,
+                    raw_id,
+                    TerminalRpcError {
+                        code: JSONRPC_INVALID_PARAMS_CODE,
+                        message: "Missing or invalid JSON-RPC request id".to_string(),
+                        data: None,
+                    },
+                );
+                return;
+            };
+            match tm.register_wait_for_exit(&params, rpc_id) {
+                Ok(TerminalWaitRegistration::Immediate(status)) => {
+                    match serde_json::to_value(status) {
+                        Ok(val) => write_terminal_ok(rpc, raw_id, val),
+                        Err(e) => write_terminal_err(
+                            rpc,
+                            raw_id,
+                            TerminalRpcError::internal(e.to_string()),
+                        ),
+                    }
+                }
+                Ok(TerminalWaitRegistration::Pending(rx)) => {
+                    let rpc_clone = Arc::clone(rpc);
+                    thread::spawn(move || match rx.recv() {
+                        Ok(Ok(status)) => match serde_json::to_value(status) {
+                            Ok(val) => write_terminal_ok(&rpc_clone, raw_id, val),
+                            Err(e) => write_terminal_err(
+                                &rpc_clone,
+                                raw_id,
+                                TerminalRpcError::internal(e.to_string()),
+                            ),
+                        },
+                        Ok(Err(err)) => write_terminal_err(&rpc_clone, raw_id, err),
+                        Err(_) => write_terminal_err(
+                            &rpc_clone,
+                            raw_id,
+                            TerminalRpcError::internal("Terminal wait disconnected"),
+                        ),
+                    });
+                }
+                Err(err) => write_terminal_err(rpc, raw_id, err),
+            }
+        }
+        "terminal/kill" => match tm.prepare_kill(&params) {
+            Ok(Some(pid)) => {
+                let rpc_clone = Arc::clone(rpc);
+                thread::spawn(move || {
+                    terminate_pid_tree(pid);
+                    write_terminal_ok(&rpc_clone, raw_id, json!({}));
+                });
+            }
+            Ok(None) => write_terminal_ok(rpc, raw_id, json!({})),
+            Err(err) => write_terminal_err(rpc, raw_id, err),
+        },
+        "terminal/release" => match tm.prepare_release(&params) {
+            Ok(Some(pid)) => {
+                let rpc_clone = Arc::clone(rpc);
+                thread::spawn(move || {
+                    terminate_pid_tree(pid);
+                    write_terminal_ok(&rpc_clone, raw_id, json!({}));
+                });
+            }
+            Ok(None) => write_terminal_ok(rpc, raw_id, json!({})),
+            Err(err) => write_terminal_err(rpc, raw_id, err),
+        },
+        _ => rpc.reply_method_not_found(raw_id, method),
+    }
 }
 
 fn handle_mcp_message(rpc: &Arc<RpcChannel>, raw_id: Value, params: Value) {
@@ -655,6 +848,15 @@ fn run_stdout_reader(stdout: ChildStdout, rpc: Arc<RpcChannel>, callbacks: Reade
                         }))
                         .log_warn_if_err("acp.elicitation_decline_reply_write");
                     }
+                }
+            }
+            "terminal/create"
+            | "terminal/output"
+            | "terminal/release"
+            | "terminal/wait_for_exit"
+            | "terminal/kill" => {
+                if let Some(raw_id) = msg.get("id").filter(|id| !id.is_null()).cloned() {
+                    handle_terminal_request(&rpc, normalized_method, raw_id, params);
                 }
             }
             _ => {
