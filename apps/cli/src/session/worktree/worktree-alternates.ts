@@ -69,7 +69,27 @@ const parseAlternateLine = (rawLine: string): string | null => {
   return trimmed;
 };
 
-export function parseGitmodulesPaths(content: string): string[] {
+const isolateSiblingFailure = <A>(
+  program: Effect.Effect<A, WorktreeGitExecutionFailed | WorktreeGitCommandFailed>,
+  fallback: A,
+  context: string
+) =>
+  program.pipe(
+    Effect.catchCause((cause) => {
+      const error = Cause.findErrorOption(cause);
+      if (
+        cause.reasons.length === 1 &&
+        Option.isSome(error) &&
+        (error.value instanceof WorktreeGitExecutionFailed ||
+          error.value instanceof WorktreeGitCommandFailed)
+      ) {
+        return Effect.as(Effect.logWarning(`${context}: ${error.value.message}`), fallback);
+      }
+      return Effect.failCause(cause);
+    })
+  );
+
+const parseGitmodulesPaths = (content: string): string[] => {
   const paths: string[] = [];
   let inSubmoduleSection = false;
   for (const rawLine of content.split(/\r?\n/)) {
@@ -91,7 +111,7 @@ export function parseGitmodulesPaths(content: string): string[] {
     if (value) paths.push(value);
   }
   return paths;
-}
+};
 
 const isRelativePathWithoutSymlinks = Effect.fnUntraced(function* (
   filesystem: FileSystem.FileSystem,
@@ -142,14 +162,18 @@ const resolveCommonGitDir = Effect.fnUntraced(function* (
 const recordAlternatesForGitDir = Effect.fnUntraced(function* (
   filesystem: FileSystem.FileSystem,
   gitDir: string,
+  allowedRoots: readonly string[],
   seen: Set<string>,
   candidates: AlternateCandidate[]
 ) {
+  if (!allowedRoots.some((root) => isPathInside(gitDir, root))) return;
+  if (!(yield* isRelativePathWithoutSymlinks(filesystem, gitDir, 'objects/info/alternates')))
+    return;
   const alternatesPath = path.join(gitDir, 'objects', 'info', 'alternates');
-  if (yield* isSymlink(filesystem, alternatesPath)) return;
   const stat = yield* optionalFile(filesystem.stat(alternatesPath), undefined);
   if (stat?.type !== 'File') return;
   const realAlternates = yield* realPathOrResolved(filesystem, alternatesPath);
+  if (!isPathInside(realAlternates, gitDir)) return;
   if (seen.has(realAlternates)) return;
   seen.add(realAlternates);
   candidates.push({ gitDir, alternatesPath: realAlternates });
@@ -158,6 +182,7 @@ const recordAlternatesForGitDir = Effect.fnUntraced(function* (
 const collectModuleDirAlternates = (
   filesystem: FileSystem.FileSystem,
   dir: string,
+  allowedRoots: readonly string[],
   depth: number,
   seen: Set<string>,
   candidates: AlternateCandidate[]
@@ -165,7 +190,7 @@ const collectModuleDirAlternates = (
   Effect.gen(function* () {
     if (depth > MAX_MODULES_SCAN_DEPTH) return;
     if (yield* isSymlink(filesystem, dir)) return;
-    yield* recordAlternatesForGitDir(filesystem, dir, seen, candidates);
+    yield* recordAlternatesForGitDir(filesystem, dir, allowedRoots, seen, candidates);
     const entries = yield* optionalFile(filesystem.readDirectory(dir), [] as string[]);
     for (const entry of entries) {
       if (
@@ -182,13 +207,21 @@ const collectModuleDirAlternates = (
       if (yield* isSymlink(filesystem, child)) continue;
       const stat = yield* optionalFile(filesystem.stat(child), undefined);
       if (stat?.type !== 'Directory') continue;
-      yield* collectModuleDirAlternates(filesystem, child, depth + 1, seen, candidates);
+      yield* collectModuleDirAlternates(
+        filesystem,
+        child,
+        allowedRoots,
+        depth + 1,
+        seen,
+        candidates
+      );
     }
   });
 
 const collectSubmoduleWorktreeAlternates = (
   filesystem: FileSystem.FileSystem,
   repoRoot: string,
+  allowedRoots: readonly string[],
   depth: number,
   seen: Set<string>,
   candidates: AlternateCandidate[]
@@ -210,9 +243,16 @@ const collectSubmoduleWorktreeAlternates = (
       if (subStat?.type !== 'Directory') continue;
       const subGitDir = yield* resolveWorktreeGitDir(filesystem, subDir);
       if (subGitDir) {
-        yield* recordAlternatesForGitDir(filesystem, subGitDir, seen, candidates);
+        yield* recordAlternatesForGitDir(filesystem, subGitDir, allowedRoots, seen, candidates);
       }
-      yield* collectSubmoduleWorktreeAlternates(filesystem, subDir, depth + 1, seen, candidates);
+      yield* collectSubmoduleWorktreeAlternates(
+        filesystem,
+        subDir,
+        allowedRoots,
+        depth + 1,
+        seen,
+        candidates
+      );
     }
   });
 
@@ -250,123 +290,147 @@ export const dissociateSiblingWorktreeAlternates = Effect.fn('dissociateSiblingW
     const seen = new Set<string>();
     const candidates: AlternateCandidate[] = [];
 
-    const adminEntries = yield* optionalFile(
-      filesystem.readDirectory(adminWorktreesDir),
-      [] as string[]
+    const adminEntries = yield* isolateSiblingFailure(
+      optionalFile(filesystem.readDirectory(adminWorktreesDir), [] as string[]),
+      [] as string[],
+      `Failed to scan worktree admin directory ${adminWorktreesDir} before removing worktree ${options.sessionId}`
     );
     for (const entry of adminEntries) {
-      const entryDir = path.join(adminWorktreesDir, entry);
-      if (yield* isSymlink(filesystem, entryDir)) continue;
-      const entryReal = yield* realPathOrResolved(filesystem, entryDir);
-      if (matchesVanishingRoot(entryReal)) continue;
-      const modulesDir = path.join(entryReal, 'modules');
-      const modulesStat = yield* optionalFile(filesystem.stat(modulesDir), undefined);
-      if (modulesStat?.type === 'Directory') {
-        yield* collectModuleDirAlternates(filesystem, modulesDir, 0, seen, candidates);
-      }
+      yield* isolateSiblingFailure(
+        Effect.gen(function* () {
+          const entryDir = path.join(adminWorktreesDir, entry);
+          if (yield* isSymlink(filesystem, entryDir)) return;
+          const entryReal = yield* realPathOrResolved(filesystem, entryDir);
+          if (matchesVanishingRoot(entryReal)) return;
+          const modulesDir = path.join(entryReal, 'modules');
+          const modulesStat = yield* optionalFile(filesystem.stat(modulesDir), undefined);
+          if (modulesStat?.type === 'Directory') {
+            yield* collectModuleDirAlternates(
+              filesystem,
+              modulesDir,
+              [adminWorktreesDir],
+              0,
+              seen,
+              candidates
+            );
+          }
+        }),
+        undefined,
+        `Failed to inspect sibling admin worktree ${entry} before removing worktree ${options.sessionId}`
+      );
     }
 
     const worktreesDirReal = yield* realPathOrResolved(filesystem, options.worktreesDir);
-    const siblingEntries = yield* optionalFile(
-      filesystem.readDirectory(worktreesDirReal),
-      [] as string[]
+    const siblingEntries = yield* isolateSiblingFailure(
+      optionalFile(filesystem.readDirectory(worktreesDirReal), [] as string[]),
+      [] as string[],
+      `Failed to scan sibling worktrees in ${worktreesDirReal} before removing worktree ${options.sessionId}`
     );
     for (const entry of siblingEntries) {
       if (entry === options.sessionId || !SAFE_SESSION_ID_RE.test(entry)) continue;
-      const entryDir = path.join(worktreesDirReal, entry);
-      if (yield* isSymlink(filesystem, entryDir)) continue;
-      const siblingRoot = options.worktreeSubdirectory
-        ? path.join(entryDir, options.worktreeSubdirectory)
-        : entryDir;
-      if (yield* isSymlink(filesystem, siblingRoot)) continue;
-      const stat = yield* optionalFile(filesystem.stat(siblingRoot), undefined);
-      if (stat?.type !== 'Directory') continue;
-      const siblingReal = yield* realPathOrResolved(filesystem, siblingRoot);
-      if (matchesVanishingRoot(siblingReal)) continue;
+      yield* isolateSiblingFailure(
+        Effect.gen(function* () {
+          const entryDir = path.join(worktreesDirReal, entry);
+          if (yield* isSymlink(filesystem, entryDir)) return;
+          const siblingRoot = options.worktreeSubdirectory
+            ? path.join(entryDir, options.worktreeSubdirectory)
+            : entryDir;
+          if (yield* isSymlink(filesystem, siblingRoot)) return;
+          const stat = yield* optionalFile(filesystem.stat(siblingRoot), undefined);
+          if (stat?.type !== 'Directory') return;
+          const siblingReal = yield* realPathOrResolved(filesystem, siblingRoot);
+          if (matchesVanishingRoot(siblingReal)) return;
 
-      const siblingGitDir = yield* resolveWorktreeGitDir(filesystem, siblingReal);
-      if (siblingGitDir && !matchesVanishingRoot(siblingGitDir)) {
-        yield* recordAlternatesForGitDir(filesystem, siblingGitDir, seen, candidates);
-      }
-      yield* collectSubmoduleWorktreeAlternates(filesystem, siblingReal, 0, seen, candidates);
+          const allowedRoots = [siblingReal, adminWorktreesDir];
+          const siblingGitDir = yield* resolveWorktreeGitDir(filesystem, siblingReal);
+          if (siblingGitDir && !matchesVanishingRoot(siblingGitDir)) {
+            yield* recordAlternatesForGitDir(
+              filesystem,
+              siblingGitDir,
+              allowedRoots,
+              seen,
+              candidates
+            );
+          }
+          yield* collectSubmoduleWorktreeAlternates(
+            filesystem,
+            siblingReal,
+            allowedRoots,
+            0,
+            seen,
+            candidates
+          );
+        }),
+        undefined,
+        `Failed to inspect sibling worktree ${entry} before removing worktree ${options.sessionId}`
+      );
     }
 
     let dissociatedCount = 0;
     for (const candidate of candidates) {
-      const rawContent = yield* optionalFile(
-        filesystem.readFileString(candidate.alternatesPath),
-        null
-      );
-      if (rawContent === null) continue;
+      const dissociated = yield* isolateSiblingFailure(
+        Effect.gen(function* () {
+          const rawContent = yield* optionalFile(
+            filesystem.readFileString(candidate.alternatesPath),
+            null
+          );
+          if (rawContent === null) return false;
 
-      const lines = rawContent.split('\n');
-      const objectsDir = path.join(candidate.gitDir, 'objects');
-      const keptLines: string[] = [];
-      let matched = false;
-      let remainingActive = 0;
+          const lines = rawContent.split('\n');
+          const objectsDir = path.join(candidate.gitDir, 'objects');
+          const keptLines: string[] = [];
+          let matched = false;
+          let remainingActive = 0;
 
-      for (let i = 0; i < lines.length; i += 1) {
-        const line = lines[i]!;
-        if (i === lines.length - 1 && line === '') continue;
-        const parsed = parseAlternateLine(line);
-        if (!parsed) {
-          keptLines.push(line);
-          continue;
-        }
-        const resolved = yield* realPathOrResolved(filesystem, path.resolve(objectsDir, parsed));
-        if (matchesVanishingRoot(resolved)) {
-          matched = true;
-          continue;
-        }
-        remainingActive += 1;
-        keptLines.push(line);
-      }
-
-      if (!matched) continue;
-
-      const repacked = yield* git
-        .run({
-          args: ['--git-dir', candidate.gitDir, 'repack', '-a', '-d', '-q'],
-          cwd: candidate.gitDir,
-        })
-        .pipe(
-          Effect.as(true),
-          Effect.catchCause((cause) => {
-            const error = Cause.findErrorOption(cause);
-            if (
-              cause.reasons.length === 1 &&
-              Option.isSome(error) &&
-              error.value instanceof WorktreeGitCommandFailed
-            ) {
-              return Effect.as(
-                Effect.logWarning(
-                  `Failed to repack sibling alternates in ${candidate.gitDir} before removing worktree ${options.sessionId}: ${error.value.message}`
-                ),
-                false
-              );
+          for (let i = 0; i < lines.length; i += 1) {
+            const line = lines[i]!;
+            if (i === lines.length - 1 && line === '') continue;
+            const parsed = parseAlternateLine(line);
+            if (!parsed) {
+              keptLines.push(line);
+              continue;
             }
-            return Effect.failCause(cause);
-          })
-        );
-      if (!repacked) continue;
+            const resolved = yield* realPathOrResolved(
+              filesystem,
+              path.resolve(objectsDir, parsed)
+            );
+            if (matchesVanishingRoot(resolved)) {
+              matched = true;
+              continue;
+            }
+            remainingActive += 1;
+            keptLines.push(line);
+          }
 
-      if (remainingActive === 0) {
-        yield* optionalFile(filesystem.remove(candidate.alternatesPath), undefined);
-      } else {
-        const tmpPath = `${candidate.alternatesPath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-        yield* filesystem.writeFileString(tmpPath, `${keptLines.join('\n')}\n`).pipe(
-          Effect.andThen(filesystem.rename(tmpPath, candidate.alternatesPath)),
-          Effect.catchCause((cause) =>
-            optionalFile(filesystem.remove(tmpPath), undefined).pipe(
-              Effect.andThen(Effect.failCause(Cause.map(cause, filesystemFailure)))
-            )
-          )
-        );
-      }
-      dissociatedCount += 1;
-      yield* Effect.logInfo(
-        `Dissociated sibling alternates in ${candidate.gitDir} before removing worktree ${options.sessionId}`
+          if (!matched) return false;
+
+          yield* git.run({
+            args: ['--git-dir', candidate.gitDir, 'repack', '-a', '-d', '-q'],
+            cwd: candidate.gitDir,
+          });
+
+          if (remainingActive === 0) {
+            yield* optionalFile(filesystem.remove(candidate.alternatesPath), undefined);
+          } else {
+            const tmpPath = `${candidate.alternatesPath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+            yield* filesystem.writeFileString(tmpPath, `${keptLines.join('\n')}\n`).pipe(
+              Effect.andThen(filesystem.rename(tmpPath, candidate.alternatesPath)),
+              Effect.catchCause((cause) =>
+                optionalFile(filesystem.remove(tmpPath), undefined).pipe(
+                  Effect.andThen(Effect.failCause(Cause.map(cause, filesystemFailure)))
+                )
+              )
+            );
+          }
+          yield* Effect.logInfo(
+            `Dissociated sibling alternates in ${candidate.gitDir} before removing worktree ${options.sessionId}`
+          );
+          return true;
+        }),
+        false,
+        `Failed to dissociate sibling alternates in ${candidate.gitDir} before removing worktree ${options.sessionId}`
       );
+      if (dissociated) dissociatedCount += 1;
     }
 
     return dissociatedCount;

@@ -79,7 +79,8 @@ export const probeWorkdirGitStatusEffect = (
           if (
             cause.reasons.length !== 1 ||
             Option.isNone(error) ||
-            !(error.value instanceof WorktreeGitCommandFailed)
+            !(error.value instanceof WorktreeGitCommandFailed) ||
+            (error.value.code === 128 && /not a git repository/i.test(error.value.stderr))
           ) {
             return Effect.failCause(cause);
           }
