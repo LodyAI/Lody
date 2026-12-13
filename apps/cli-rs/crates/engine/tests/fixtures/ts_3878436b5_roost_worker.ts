@@ -565,16 +565,27 @@ async function verifyUnsealedForeignRejectedControl(): Promise<void> {
     } as SessionTurn)
   ).rejects.toThrow(/Cannot replace unsealed foreign Roost turn a-unsealed-ctrl/);
 
-  // Force a foreign-owner state segment onto unsealed `u-unsealed-ctrl` and verify
-  // `roost-node-session.ts` `effectiveStatesForEntry` filters it out because primary is unsealed.
-  await observerHistory.acceptState({
-    businessId: 'u-unsealed-ctrl',
-    primaryTurnId: obsUser!.primary.turnId,
-    suffix: 'ctrl-unsealed-foreign',
-    content: fromApplicationJson({ ...unsealedUser, status: 'handled', read: true }),
-    parents: [],
-    seal: true,
-  });
+  // `@loro-dev/roost` `acceptState` rejects writing a state segment onto an unsealed primary.
+  await expect(
+    observerHistory.acceptState({
+      businessId: 'u-unsealed-ctrl',
+      primaryTurnId: obsUser!.primary.turnId,
+      suffix: 'ctrl-unsealed-foreign',
+      content: fromApplicationJson({ ...unsealedUser, status: 'handled', read: true }),
+      parents: [],
+      seal: true,
+    })
+  ).rejects.toThrow(/state target primary turn must exist locally and be sealed/);
+
+  await observerHistory.catchUpIndex();
+  const [obsUserAfter] = await observerHistory.readVisibleByBusinessId('u-unsealed-ctrl');
+  const [obsAsstAfter] = await observerHistory.readVisibleByBusinessId('a-unsealed-ctrl');
+  expect(obsUserAfter?.primary.sealed).toBe(false);
+  expect(obsAsstAfter?.primary.sealed).toBe(false);
+  expect(obsUserAfter?.states).toHaveLength(0);
+  expect(obsAsstAfter?.states).toHaveLength(0);
+  expect(await observerHistory.latestSealedTurn()).toBeNull();
+
   const ctrlBatches = await exportStreamBatches(observerAdapter.stream(ctrlStreamId));
   const nodeCtrlEntries = await assertForeignStateVisibleInFreshNodeBackend(
     ctrlStreamId,
@@ -584,8 +595,11 @@ async function verifyUnsealedForeignRejectedControl(): Promise<void> {
     0x63
   );
   const ctrlUser = nodeCtrlEntries.find((entry) => entry.id === 'u-unsealed-ctrl');
+  const ctrlAsst = nodeCtrlEntries.find((entry) => entry.id === 'a-unsealed-ctrl');
   expect(ctrlUser?.status).toBe('pending');
   expect(ctrlUser?.read).toBe(false);
+  expect(ctrlAsst?.finished).toBe(true);
+  expect(ctrlAsst?.items).toEqual([{ type: 'text', text: 'streaming done' }]);
 }
 
 async function verifyRustFixture(inputPath: string): Promise<void> {
