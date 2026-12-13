@@ -2928,4 +2928,45 @@ impl ApplicationService for DaemonRuntime {
             "tokio runtime unavailable for remote E2EE RPC",
         ))
     }
+
+    fn resolve_session_tool_invocation_context(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+    ) -> PortResult<lody_app::SessionToolInvocationContext> {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+                return tokio::task::block_in_place(|| {
+                    handle.block_on(self.resolve_session_tool_invocation_context_async(
+                        caller,
+                        workspace_id,
+                        session_id,
+                    ))
+                });
+            }
+            if let Some(rt) = &self.owned_tokio {
+                return rt.block_on(self.resolve_session_tool_invocation_context_async(
+                    caller,
+                    workspace_id,
+                    session_id,
+                ));
+            }
+            return Err(PortError::new(
+                PortErrorKind::Internal,
+                "session tool invocation context resolution requires multi-threaded or owned tokio runtime",
+            ));
+        }
+        if let Some(rt) = &self.owned_tokio {
+            return rt.block_on(self.resolve_session_tool_invocation_context_async(
+                caller,
+                workspace_id,
+                session_id,
+            ));
+        }
+        Err(PortError::new(
+            PortErrorKind::Internal,
+            "tokio runtime unavailable for session tool invocation context",
+        ))
+    }
 }

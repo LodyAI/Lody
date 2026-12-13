@@ -1996,3 +1996,497 @@ fn live_daemon_machine_rpc_status_steer_and_local_project_control_parity_and_gua
         "no-active-turn"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn live_daemon_machine_rpc_session_call_tool_parity_and_guards() {
+    let lody_bin = build_workspace_binary("lody", "lody");
+    let acp_bin = build_workspace_binary("lody-scripted-acp", "lody-scripted-acp");
+
+    let sandbox = tempfile::tempdir().unwrap();
+    let data_dir = sandbox.path().join("d-call-tool");
+    let home_dir = sandbox.path().join("h-call-tool");
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::create_dir_all(&home_dir).unwrap();
+
+    let fixed_machine_id = "machine-rpc-call-tool-fixed";
+    let restore_out = Command::new(&lody_bin)
+        .args(["machine", "restore-id", fixed_machine_id, "--json"])
+        .env("LODY_DATA_DIR", &data_dir)
+        .env("HOME", &home_dir)
+        .env("LODY_PLATFORM", "local")
+        .output()
+        .expect("run machine restore-id");
+    assert!(restore_out.status.success());
+
+    let event_log = sandbox.path().join("call-tool-acp-events.jsonl");
+    let child = Command::new(&lody_bin)
+        .args(["daemon", "run"])
+        .env("LODY_DATA_DIR", &data_dir)
+        .env("HOME", &home_dir)
+        .env("LODY_PLATFORM", "local")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn lody daemon");
+    let _guard = DaemonGuard {
+        child,
+        data_dir: data_dir.clone(),
+    };
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let meta = loop {
+        if let Some(m) = lody_entry::probe_live_daemon(&data_dir) {
+            break m;
+        }
+        assert!(Instant::now() < deadline, "daemon did not become ready");
+        std::thread::yield_now();
+    };
+    let control_sock = Path::new(&meta.control_socket_path);
+    let tok = meta.token.as_deref();
+
+    // 1. Self-claimed ownerSessionId for a nonexistent session must fail closed (never self-authorize).
+    let (missing_code, missing_body) = send_unix_http(
+        control_sock,
+        "POST",
+        "/machine-rpc",
+        tok,
+        Some(&json!({
+            "method": "session/call-tool",
+            "machineId": fixed_machine_id,
+            "workspaceId": "local",
+            "ownerSessionId": "nonexistent-call-tool-sid",
+            "params": {
+                "sessionId": "nonexistent-call-tool-sid",
+                "name": "lody_session_status_many",
+                "arguments": { "sessionIds": ["nonexistent-call-tool-sid"] }
+            }
+        })),
+    )
+    .unwrap();
+    assert_eq!(missing_code, 403, "{missing_body}");
+    let missing_json: Value = serde_json::from_str(&missing_body).unwrap();
+    assert_eq!(missing_json["ok"], false);
+    assert_eq!(missing_json["code"], "forbidden");
+
+    // 2. Start a real active session held inside a turn.
+    let barrier_dir = sandbox.path().join("call-tool-barrier");
+    fs::create_dir_all(&barrier_dir).unwrap();
+    let active_sid = "call-tool-live-sess-1";
+    let (create_code, create_body) = send_unix_http(
+        control_sock,
+        "POST",
+        "/session-control",
+        tok,
+        Some(&json!({
+            "type": "session/create",
+            "workspaceId": "local",
+            "sessionId": active_sid,
+            "userTurnId": "turn-call-hold-1",
+            "acpSessionConfig": {
+                "cliType": "custom",
+                "customAcp": {
+                    "command": acp_bin,
+                    "args": [&event_log],
+                },
+                "prompt": format!("[SCRIPTED:HOLD:{}]", barrier_dir.display()),
+            }
+        })),
+    )
+    .unwrap();
+    assert_eq!(create_code, 200, "{create_body}");
+
+    let entered_path = barrier_dir.join("entered");
+    let hold_deadline = Instant::now() + Duration::from_secs(10);
+    while !entered_path.exists() {
+        assert!(
+            Instant::now() < hold_deadline,
+            "scripted ACP did not enter HOLD barrier"
+        );
+        std::thread::yield_now();
+    }
+
+    // 3. Legitimate call: lody_session_status_many returns real active state via session/tool-result.
+    let (ok_code, ok_body) = send_unix_http(
+        control_sock,
+        "POST",
+        "/machine-rpc",
+        tok,
+        Some(&json!({
+            "method": "session/call-tool",
+            "machineId": fixed_machine_id,
+            "workspaceId": "local",
+            "ownerSessionId": active_sid,
+            "params": {
+                "sessionId": active_sid,
+                "name": "lody_session_status_many",
+                "arguments": { "sessionIds": [active_sid] }
+            }
+        })),
+    )
+    .unwrap();
+    assert_eq!(ok_code, 200, "{ok_body}");
+    let ok_json: Value = serde_json::from_str(&ok_body).unwrap();
+    assert_eq!(ok_json["ok"], true, "{ok_body}");
+    assert_eq!(
+        ok_json["result"]["type"], "session/tool-result",
+        "{ok_body}"
+    );
+    assert_eq!(ok_json["result"]["isError"], false, "{ok_body}");
+    let content_text = ok_json["result"]["content"][0]["text"]
+        .as_str()
+        .expect("session/tool-result text");
+    let status_payload: Value = serde_json::from_str(content_text).expect("parse status payload");
+    let item = &status_payload["items"][0];
+    assert_eq!(item["sessionId"], active_sid, "{status_payload}");
+    assert_eq!(item["ok"], true, "{status_payload}");
+    assert_eq!(
+        item["value"]["execution"]["executionState"], "busy",
+        "{status_payload}"
+    );
+    assert_eq!(
+        item["value"]["execution"]["phase"], "running",
+        "{status_payload}"
+    );
+    assert_eq!(
+        item["value"]["execution"]["activeTurnId"], "turn-call-hold-1",
+        "{status_payload}"
+    );
+
+    // 4. Real side-effecting call: lody_report_preview_candidate persists candidate observable via /session-control.
+    let (preview_code, preview_body) = send_unix_http(
+        control_sock,
+        "POST",
+        "/machine-rpc",
+        tok,
+        Some(&json!({
+            "method": "session/call-tool",
+            "machineId": fixed_machine_id,
+            "workspaceId": "local",
+            "ownerSessionId": active_sid,
+            "params": {
+                "sessionId": active_sid,
+                "name": "lody_report_preview_candidate",
+                "arguments": {
+                    "host": "127.0.0.1",
+                    "port": 4321,
+                    "protocol": "http",
+                    "path": "/preview"
+                }
+            }
+        })),
+    )
+    .unwrap();
+    assert_eq!(preview_code, 200, "{preview_body}");
+    let preview_json: Value = serde_json::from_str(&preview_body).unwrap();
+    assert_eq!(preview_json["ok"], true, "{preview_body}");
+    assert_eq!(
+        preview_json["result"]["type"], "session/tool-result",
+        "{preview_body}"
+    );
+    assert_eq!(preview_json["result"]["isError"], false, "{preview_body}");
+    let preview_tool_out: Value = serde_json::from_str(
+        preview_json["result"]["content"][0]["text"]
+            .as_str()
+            .expect("preview tool text"),
+    )
+    .unwrap();
+    assert_eq!(preview_tool_out["ok"], true, "{preview_tool_out}");
+    assert_eq!(
+        preview_tool_out["candidate"]["sessionId"], active_sid,
+        "{preview_tool_out}"
+    );
+    assert_eq!(preview_tool_out["candidate"]["port"], 4321);
+
+    // 5. Tool-level failure returns session/tool-result with isError: true.
+    let (tool_err_code, tool_err_body) = send_unix_http(
+        control_sock,
+        "POST",
+        "/machine-rpc",
+        tok,
+        Some(&json!({
+            "method": "session/call-tool",
+            "machineId": fixed_machine_id,
+            "workspaceId": "local",
+            "ownerSessionId": active_sid,
+            "params": {
+                "sessionId": active_sid,
+                "name": "lody_session_status_many",
+                "arguments": { "sessionIds": [] }
+            }
+        })),
+    )
+    .unwrap();
+    assert_eq!(tool_err_code, 200, "{tool_err_body}");
+    let tool_err_json: Value = serde_json::from_str(&tool_err_body).unwrap();
+    assert_eq!(tool_err_json["ok"], true, "{tool_err_body}");
+    assert_eq!(tool_err_json["result"]["type"], "session/tool-result");
+    assert_eq!(tool_err_json["result"]["isError"], true);
+    let err_payload: Value = serde_json::from_str(
+        tool_err_json["result"]["content"][0]["text"]
+            .as_str()
+            .expect("tool err text"),
+    )
+    .unwrap();
+    assert_eq!(
+        err_payload["error"]["code"], "INVALID_INPUT",
+        "{err_payload}"
+    );
+
+    // 6. Disallowed / nonexistent tools, malformed params, and missing workdir for attachments fail explicitly.
+    for (label, req_payload, expected_status) in [
+        (
+            "nonexistent tool",
+            json!({
+                "method": "session/call-tool",
+                "machineId": fixed_machine_id,
+                "workspaceId": "local",
+                "ownerSessionId": active_sid,
+                "params": { "sessionId": active_sid, "name": "nonexistent_tool", "arguments": {} }
+            }),
+            400,
+        ),
+        (
+            "non-session host tool",
+            json!({
+                "method": "session/call-tool",
+                "machineId": fixed_machine_id,
+                "workspaceId": "local",
+                "ownerSessionId": active_sid,
+                "params": { "sessionId": active_sid, "name": "read_file", "arguments": { "path": "a" } }
+            }),
+            400,
+        ),
+        (
+            "lody_help excluded from session/call-tool",
+            json!({
+                "method": "session/call-tool",
+                "machineId": fixed_machine_id,
+                "workspaceId": "local",
+                "ownerSessionId": active_sid,
+                "params": { "sessionId": active_sid, "name": "lody_help", "arguments": {} }
+            }),
+            400,
+        ),
+        (
+            "non-object arguments",
+            json!({
+                "method": "session/call-tool",
+                "machineId": fixed_machine_id,
+                "workspaceId": "local",
+                "ownerSessionId": active_sid,
+                "params": { "sessionId": active_sid, "name": "lody_session_list", "arguments": ["bad"] }
+            }),
+            400,
+        ),
+        (
+            "extra params.userId field rejected",
+            json!({
+                "method": "session/call-tool",
+                "machineId": fixed_machine_id,
+                "workspaceId": "local",
+                "ownerSessionId": active_sid,
+                "params": { "sessionId": active_sid, "name": "lody_session_list", "arguments": {}, "userId": "spoof" }
+            }),
+            400,
+        ),
+        (
+            "missing ownerSessionId",
+            json!({
+                "method": "session/call-tool",
+                "machineId": fixed_machine_id,
+                "workspaceId": "local",
+                "params": { "sessionId": active_sid, "name": "lody_session_list", "arguments": {} }
+            }),
+            403,
+        ),
+        (
+            "mismatched ownerSessionId",
+            json!({
+                "method": "session/call-tool",
+                "machineId": fixed_machine_id,
+                "workspaceId": "local",
+                "ownerSessionId": "other-session-id",
+                "params": { "sessionId": active_sid, "name": "lody_session_list", "arguments": {} }
+            }),
+            403,
+        ),
+        (
+            "wrong workspaceId",
+            json!({
+                "method": "session/call-tool",
+                "machineId": fixed_machine_id,
+                "workspaceId": "ws-other",
+                "ownerSessionId": active_sid,
+                "params": { "sessionId": active_sid, "name": "lody_session_list", "arguments": {} }
+            }),
+            403,
+        ),
+        (
+            "wrong machineId",
+            json!({
+                "method": "session/call-tool",
+                "machineId": "other-machine",
+                "workspaceId": "local",
+                "ownerSessionId": active_sid,
+                "params": { "sessionId": active_sid, "name": "lody_session_list", "arguments": {} }
+            }),
+            403,
+        ),
+        (
+            "attachments without session workdir",
+            json!({
+                "method": "session/call-tool",
+                "machineId": fixed_machine_id,
+                "workspaceId": "local",
+                "ownerSessionId": active_sid,
+                "params": {
+                    "sessionId": active_sid,
+                    "name": "lody_session_chat",
+                    "arguments": { "sessionId": active_sid, "prompt": "hi", "attachments": [] }
+                }
+            }),
+            503,
+        ),
+    ] {
+        let (code, body) = send_unix_http(
+            control_sock,
+            "POST",
+            "/machine-rpc",
+            tok,
+            Some(&req_payload),
+        )
+        .unwrap();
+        assert_eq!(code, expected_status, "case '{label}' body={body}");
+        let parsed: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["ok"], false, "case '{label}' body={body}");
+    }
+
+    // Wrong local IPC token rejected.
+    let (unauth_code, _) = send_unix_http(
+        control_sock,
+        "POST",
+        "/machine-rpc",
+        Some("wrong-token"),
+        Some(&json!({
+            "method": "session/call-tool",
+            "machineId": fixed_machine_id,
+            "workspaceId": "local",
+            "ownerSessionId": active_sid,
+            "params": { "sessionId": active_sid, "name": "lody_session_list", "arguments": {} }
+        })),
+    )
+    .unwrap();
+    assert_eq!(unauth_code, 401);
+
+    // 7. Session driven by a different local userId is rejected in local platform mode.
+    let other_barrier = sandbox.path().join("call-tool-other-user-barrier");
+    fs::create_dir_all(&other_barrier).unwrap();
+    let other_sid = "call-tool-other-user-sess";
+    let (other_create_code, other_create_body) = send_unix_http(
+        control_sock,
+        "POST",
+        "/session-control",
+        tok,
+        Some(&json!({
+            "type": "session/create",
+            "workspaceId": "local",
+            "sessionId": other_sid,
+            "userTurnId": "turn-other-user-1",
+            "userId": "different-local-user",
+            "acpSessionConfig": {
+                "cliType": "custom",
+                "customAcp": {
+                    "command": acp_bin,
+                    "args": [&event_log],
+                },
+                "prompt": format!("[SCRIPTED:HOLD:{}]", other_barrier.display()),
+            }
+        })),
+    )
+    .unwrap();
+    assert_eq!(other_create_code, 200, "{other_create_body}");
+    let other_entered = other_barrier.join("entered");
+    let other_deadline = Instant::now() + Duration::from_secs(10);
+    while !other_entered.exists() {
+        assert!(
+            Instant::now() < other_deadline,
+            "other-user ACP did not enter HOLD"
+        );
+        std::thread::yield_now();
+    }
+    let (other_user_code, other_user_body) = send_unix_http(
+        control_sock,
+        "POST",
+        "/machine-rpc",
+        tok,
+        Some(&json!({
+            "method": "session/call-tool",
+            "machineId": fixed_machine_id,
+            "workspaceId": "local",
+            "ownerSessionId": other_sid,
+            "params": { "sessionId": other_sid, "name": "lody_session_list", "arguments": {} }
+        })),
+    )
+    .unwrap();
+    assert_eq!(other_user_code, 403, "{other_user_body}");
+    fs::write(other_barrier.join("release"), "done").unwrap();
+
+    // 8. Release the active session's HOLD barrier; once idle, session/call-tool must reject.
+    fs::write(barrier_dir.join("release"), "done").unwrap();
+    let idle_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let (hist_code, hist_body) = send_unix_http(
+            control_sock,
+            "POST",
+            "/session-control",
+            tok,
+            Some(&json!({
+                "type": "session/history",
+                "workspaceId": "local",
+                "sessionId": active_sid,
+            })),
+        )
+        .unwrap();
+        let handled = hist_code == 200
+            && serde_json::from_str::<Value>(&hist_body)
+                .ok()
+                .and_then(|v| {
+                    v["responses"][0]["items"].as_array().map(|items| {
+                        items.iter().any(|item| {
+                            item["id"] == "turn-call-hold-1" && item["status"] == "handled"
+                        })
+                    })
+                })
+                .unwrap_or(false);
+        if handled {
+            break;
+        }
+        assert!(
+            Instant::now() < idle_deadline,
+            "session did not settle after barrier release"
+        );
+        std::thread::yield_now();
+    }
+
+    let (idle_code, idle_body) = send_unix_http(
+        control_sock,
+        "POST",
+        "/machine-rpc",
+        tok,
+        Some(&json!({
+            "method": "session/call-tool",
+            "machineId": fixed_machine_id,
+            "workspaceId": "local",
+            "ownerSessionId": active_sid,
+            "params": {
+                "sessionId": active_sid,
+                "name": "lody_session_status_many",
+                "arguments": { "sessionIds": [active_sid] }
+            }
+        })),
+    )
+    .unwrap();
+    assert_eq!(idle_code, 403, "idle session must be rejected: {idle_body}");
+}

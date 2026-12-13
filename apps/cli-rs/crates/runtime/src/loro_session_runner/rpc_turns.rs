@@ -1,8 +1,10 @@
 use super::{LoroSessionRunner, active_turn_id};
+use lody_kernel::{SessionPhase, TurnOutcome};
 use lody_ports::{
     LoroPendingUserTurn, PortError, PortErrorKind, PortResult, RpcTurnState, WorkspaceId,
 };
 use std::collections::{BTreeMap, VecDeque};
+use std::path::PathBuf;
 
 // Match the TS watcher. Offers may arrive even before their session metadata.
 const OFFER_LIFETIME_MS: u64 = 10 * 60_000;
@@ -145,5 +147,50 @@ impl LoroSessionRunner {
             };
         self.schedule_session_drain(workspace_id.clone(), session_id.to_owned());
         Ok(disposition.to_owned())
+    }
+
+    pub(crate) fn inspect_active_invocation(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+    ) -> Option<(String, String, Option<PathBuf>)> {
+        let now_ms = self.deps.clock.now_epoch_ms().as_u64();
+        let map = self.slots.lock();
+        let slot = map.get(&(workspace_id.0.clone(), session_id.to_string()))?;
+        let guard = slot.lock();
+        let (turn_id, req_uid) = match &guard.state.phase {
+            SessionPhase::Preparing { invocation, .. } => (
+                invocation.turn_id.clone(),
+                invocation.requester_user_id.clone(),
+            ),
+            SessionPhase::Running(r) if !r.cancelling => (
+                r.invocation.turn_id.clone(),
+                r.invocation.requester_user_id.clone(),
+            ),
+            SessionPhase::Settling {
+                invocation,
+                outcome,
+                ..
+            } if !matches!(outcome, TurnOutcome::Canceled) => (
+                invocation.turn_id.clone(),
+                invocation.requester_user_id.clone(),
+            ),
+            SessionPhase::Idle {
+                retained_turn: Some(r),
+                warm_agent: Some(_),
+                ..
+            } if guard.state.has_live_out_of_turn_work(now_ms) => (
+                r.invocation.turn_id.clone(),
+                r.invocation.requester_user_id.clone(),
+            ),
+            _ => return None,
+        };
+        let uid = if req_uid.trim().is_empty() {
+            guard.state.default_requester_user_id.clone()
+        } else {
+            req_uid
+        };
+        let workdir = guard.warm.as_ref().map(|w| w.cwd.clone());
+        Some((turn_id, uid, workdir))
     }
 }

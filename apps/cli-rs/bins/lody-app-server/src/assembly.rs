@@ -737,35 +737,90 @@ impl AgentRunnerPort for DaemonAgentRunnerPort {
     async fn session_call_tool(
         &self,
         params: SessionCallToolParams,
+        scope: Option<&RunnerInvocationScope>,
     ) -> PortResult<SessionCallToolResult> {
         let runtime = self.require_runtime()?;
-        let caller = self.agent_session_caller(
-            WorkspaceId(params.workspace_id.clone()),
-            SessionId(params.session_id.clone()),
-        );
-        let statuses = runtime
-            .query_async(
-                &caller,
-                AppQuery::GetSessionStatuses {
-                    workspace_id: WorkspaceId(params.workspace_id.clone()),
-                    session_ids: vec![SessionId(params.session_id.clone())],
-                },
+        let (dispatcher, _) = self.require_mcp_dispatcher()?;
+        let scope = scope.ok_or_else(|| {
+            PortError::new(
+                PortErrorKind::Forbidden,
+                "AgentRunner session/call-tool requires a bound invocation_token scope",
             )
-            .await;
-        let known_status = match statuses {
-            Ok(AppResponse::SessionStatuses { statuses }) => statuses.into_iter().next(),
-            _ => None,
+        })?;
+        if params.workspace_id != scope.workspace_id || params.session_id != scope.session_id {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "AgentRunner session/call-tool scope mismatch",
+            ));
+        }
+        if let Some(req_tid) = params.turn_id.as_deref() {
+            if req_tid.trim().is_empty() {
+                return Err(PortError::new(
+                    PortErrorKind::InvalidInput,
+                    "AgentRunner turnId must not be empty",
+                ));
+            }
+            if let Some(bound_tid) = &scope.turn_id
+                && req_tid != bound_tid
+            {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "AgentRunner invocation_token turn mismatch",
+                ));
+            }
+        }
+        let ws_id = WorkspaceId(scope.workspace_id.clone());
+        let session_id = SessionId(scope.session_id.clone());
+        let machine_id = match self.controller.active_machine_id() {
+            Some(mid) if !mid.trim().is_empty() => mid,
+            _ => {
+                let probe_caller = VerifiedPrincipal::AgentSession {
+                    workspace_id: ws_id.clone(),
+                    session_id: session_id.clone(),
+                    machine_id: MachineId("local".to_string()),
+                    account_id: None,
+                };
+                match runtime
+                    .query_async(&probe_caller, AppQuery::DaemonStatus)
+                    .await?
+                {
+                    AppResponse::DaemonStatus(v) => v.machine_id.0,
+                    _ => {
+                        return Err(PortError::new(
+                            PortErrorKind::Internal,
+                            "unexpected response to DaemonStatus query",
+                        ));
+                    }
+                }
+            }
         };
+        let caller = VerifiedPrincipal::AgentSession {
+            workspace_id: ws_id.clone(),
+            session_id: session_id.clone(),
+            machine_id: MachineId(machine_id.clone()),
+            account_id: None,
+        };
+        let effective_turn_id = params.turn_id.as_deref().or(scope.turn_id.as_deref());
+        let normalized_args = if params.arguments.is_null() {
+            json!({})
+        } else {
+            params.arguments
+        };
+        let out = lody_entry::execute_session_call_tool(lody_entry::SessionCallToolRequest {
+            service: runtime as Arc<dyn ApplicationService>,
+            dispatcher: &dispatcher,
+            caller: &caller,
+            expected_machine_id: &machine_id,
+            workspace_id: ws_id,
+            session_id,
+            expected_turn_id: effective_turn_id,
+            tool_name: &params.tool_name,
+            arguments: &normalized_args,
+        })
+        .await?;
         Ok(SessionCallToolResult {
-            ok: true,
-            output: json!({
-                "workspaceId": params.workspace_id,
-                "sessionId": params.session_id,
-                "turnId": params.turn_id,
-                "toolName": params.tool_name,
-                "arguments": params.arguments,
-                "sessionKnown": known_status.is_some(),
-            }),
+            ok: !out.is_error,
+            output: out.into_machine_rpc_result(),
         })
     }
 

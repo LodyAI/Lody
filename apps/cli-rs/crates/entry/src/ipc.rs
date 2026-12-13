@@ -261,7 +261,7 @@ fn resolve_socket_paths(data_dir: &Path) -> io::Result<(PathBuf, PathBuf)> {
 
 pub(crate) struct ServerState {
     pub(crate) service: Arc<dyn ApplicationService>,
-    mcp_dispatcher: Arc<crate::mcp_http::McpDispatcher>,
+    pub(crate) mcp_dispatcher: Arc<crate::mcp_http::McpDispatcher>,
     data_plane: Option<crate::data_plane::DataPlaneBroadcaster>,
     pub(crate) machine_id: String,
     pub(crate) local_user_id: String,

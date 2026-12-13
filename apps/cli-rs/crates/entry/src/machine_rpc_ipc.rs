@@ -215,6 +215,19 @@ pub(crate) async fn handle_machine_rpc(
                 Err(err) => rpc_port_err(&err),
             }
         }
+        "session/call-tool" => {
+            match crate::session_call_tool::handle_machine_rpc_session_call_tool(
+                &st,
+                &workspace_id,
+                owner_session_id.as_deref(),
+                &params,
+            )
+            .await
+            {
+                Ok(val) => rpc_ok(val),
+                Err(err) => rpc_port_err(&err),
+            }
+        }
         // Unencrypted local `/machine-rpc` mirrors TS `dispatchLocalMachineRpc`:
         // encrypted-ingress-only operations return `200 { ok: false, error: "e2ee_feature_unavailable" }`.
         "local-project/control" => {
