@@ -445,24 +445,15 @@ impl DaemonRuntime {
         self.remote_sync_handle.read().clone()
     }
 
-    async fn verify_remote_preconditions(
+    async fn verify_remote_backend_and_identity(
         &self,
-        data_plane: &Arc<dyn DataPlaneSyncPort>,
         workspace_id: &WorkspaceId,
         requester_uid: &UserId,
-        target_machine_id: &str,
-    ) -> Result<Arc<dyn RemoteSyncHandle>, McpStructuredError> {
+    ) -> Result<(), McpStructuredError> {
         let Some(backend) = self.deps.backend.as_ref().map(Arc::clone) else {
             return Err(err_struct(
                 "UNSUPPORTED",
                 "Remote machine dispatch requires a connected cloud backend",
-                false,
-            ));
-        };
-        let Some(remote_handle) = self.remote_sync_handle_cloned() else {
-            return Err(err_struct(
-                "UNSUPPORTED",
-                "Remote machine dispatch requires an active cloud sync handle",
                 false,
             ));
         };
@@ -524,6 +515,16 @@ impl DaemonRuntime {
             ));
         }
 
+        Ok(())
+    }
+
+    async fn verify_remote_sync_handle_and_machine(
+        &self,
+        data_plane: &Arc<dyn DataPlaneSyncPort>,
+        workspace_id: &WorkspaceId,
+        target_machine_id: &str,
+        remote_handle: &Arc<dyn RemoteSyncHandle>,
+    ) -> Result<(), McpStructuredError> {
         if remote_handle.machine_presence(&workspace_id.0, target_machine_id)
             == RemoteMachinePresence::Offline
         {
@@ -535,7 +536,7 @@ impl DaemonRuntime {
         }
 
         if !is_machine_registered_in_meta(data_plane, workspace_id, target_machine_id) {
-            let rh = Arc::clone(&remote_handle);
+            let rh = Arc::clone(remote_handle);
             let ws = workspace_id.0.clone();
             drop(tokio::task::spawn_blocking(move || rh.refresh_workspace_meta(&ws)).await);
             if !is_machine_registered_in_meta(data_plane, workspace_id, target_machine_id) {
@@ -547,6 +548,39 @@ impl DaemonRuntime {
             }
         }
 
+        Ok(())
+    }
+
+    async fn verify_remote_preconditions(
+        &self,
+        data_plane: &Arc<dyn DataPlaneSyncPort>,
+        workspace_id: &WorkspaceId,
+        requester_uid: &UserId,
+        target_machine_id: &str,
+    ) -> Result<Arc<dyn RemoteSyncHandle>, McpStructuredError> {
+        if self.deps.backend.is_none() {
+            return Err(err_struct(
+                "UNSUPPORTED",
+                "Remote machine dispatch requires a connected cloud backend",
+                false,
+            ));
+        }
+        let Some(remote_handle) = self.remote_sync_handle_cloned() else {
+            return Err(err_struct(
+                "UNSUPPORTED",
+                "Remote machine dispatch requires an active cloud sync handle",
+                false,
+            ));
+        };
+        self.verify_remote_backend_and_identity(workspace_id, requester_uid)
+            .await?;
+        self.verify_remote_sync_handle_and_machine(
+            data_plane,
+            workspace_id,
+            target_machine_id,
+            &remote_handle,
+        )
+        .await?;
         Ok(remote_handle)
     }
 
@@ -952,8 +986,7 @@ impl DaemonRuntime {
         ctx: &RemoteOpTargetContext,
     ) -> Result<(), McpStructuredError> {
         let requester_uid = UserId(op.requester_user_id.clone());
-        let remote_handle = self
-            .verify_remote_preconditions(data_plane, ws, &requester_uid, &ctx.expected_machine_id)
+        self.verify_remote_backend_and_identity(ws, &requester_uid)
             .await?;
 
         let meta_fields = data_plane
@@ -1022,6 +1055,31 @@ impl DaemonRuntime {
         }
         let agent_cfg_id = ctx.cmd_agent_config_id.clone().or(meta_agent_cfg);
 
+        self.verify_remote_delegated_access(
+            ws,
+            &requester_uid,
+            &ctx.expected_machine_id,
+            local_project_id.as_deref(),
+        )
+        .await?;
+
+        // Backend and ownership/permission invariants passed; an unattached sync handle during
+        // daemon startup or transient disconnect must leave accepted ops pending rather than fail.
+        let Some(remote_handle) = self.remote_sync_handle_cloned() else {
+            return Err(err_struct(
+                "SYNC_UNAVAILABLE",
+                "Remote machine dispatch sync handle is not ready yet",
+                true,
+            ));
+        };
+        self.verify_remote_sync_handle_and_machine(
+            data_plane,
+            ws,
+            &ctx.expected_machine_id,
+            &remote_handle,
+        )
+        .await?;
+
         self.sync_remote_machine_flock(&remote_handle, ws, &ctx.expected_machine_id)
             .await?;
 
@@ -1038,13 +1096,7 @@ impl DaemonRuntime {
             verify_agent_config_machine_ownership(&cfg, &ctx.expected_machine_id, cfg_id)?;
         }
 
-        self.verify_remote_delegated_access(
-            ws,
-            &requester_uid,
-            &ctx.expected_machine_id,
-            local_project_id.as_deref(),
-        )
-        .await
+        Ok(())
     }
 
     fn release_watch_if_matching_sink(&self, entry: HeldRemoteWatch) {
@@ -1372,6 +1424,26 @@ impl DaemonRuntime {
             }
         }
 
+        let now_ms = self.deps.clock.now_epoch_ms().as_i64();
+        if let Some(deadline_ms) = parse_iso_ms(&latest_op.deadline_at)
+            && now_ms >= deadline_ms
+        {
+            self.deps
+                .inbox
+                .expire_overdue_operations(now_ms)
+                .log_warn_if_err("mcp_remote_dispatch.expire_recovery_deadline");
+            self.sync_held_delegated_operation_watches();
+            if let Ok(Some(expired)) = self
+                .deps
+                .inbox
+                .get_operation_for_requester(&op.requester_session_id, &op.operation_id)
+                && expired.state != OperationState::Active
+            {
+                self.release_delegated_operation_watch(&op.requester_session_id, &op.operation_id);
+                return Ok(expired);
+            }
+        }
+
         let meta_opt = dp
             .read_session_meta_fields_map(&ws, &ctx.target_sid)
             .ok()
@@ -1407,10 +1479,12 @@ impl DaemonRuntime {
                     .revalidate_active_remote_operation_before_push(&dp, &ws, &latest_op, &ctx)
                     .await
                 {
-                    self.release_delegated_operation_watch(
-                        &op.requester_session_id,
-                        &op.operation_id,
-                    );
+                    if !err.retryable {
+                        self.release_delegated_operation_watch(
+                            &op.requester_session_id,
+                            &op.operation_id,
+                        );
+                    }
                     return Err(err);
                 }
                 if !ctx.standalone {
@@ -1545,19 +1619,30 @@ impl DaemonRuntime {
         &self,
         op: &StoredOperationRecord,
     ) {
+        if self.root_cancel.is_cancelled() {
+            return;
+        }
         let Ok(_permit) = self.remote_retry_state.recovery_semaphore.acquire().await else {
             return;
         };
+        if self.root_cancel.is_cancelled() {
+            return;
+        }
         let _op_guard = self
             .acquire_mcp_op_lock(&op.requester_session_id, &op.operation_id)
             .await;
-        let current = self
+        if self.root_cancel.is_cancelled() {
+            return;
+        }
+        let current = match self
             .deps
             .inbox
             .get_operation_for_requester(&op.requester_session_id, &op.operation_id)
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| op.clone());
+        {
+            Ok(Some(found)) => found,
+            Ok(None) => return,
+            Err(_) => op.clone(),
+        };
         match self.recover_remote_active_operation(&current, true).await {
             Ok(updated) => {
                 if self.remote_op_needs_recovery_retry(&updated) {
