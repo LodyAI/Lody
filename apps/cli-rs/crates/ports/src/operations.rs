@@ -314,6 +314,33 @@ impl StoredOperationRecord {
     }
 }
 
+pub fn extract_frozen_source_turn_id(frozen_config_json: &str) -> Option<String> {
+    let parsed: Value = serde_json::from_str(frozen_config_json).ok()?;
+    parsed
+        .get("sourceTurnId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+pub fn operation_retry_identity_matches(
+    existing: &StoredOperationRecord,
+    workspace_id: &str,
+    kind: OperationKind,
+    fingerprint: &str,
+    requester_user_id: &str,
+    source_turn_id: Option<&str>,
+) -> bool {
+    let normalized_source = source_turn_id.map(str::trim).filter(|s| !s.is_empty());
+    existing.workspace_id == workspace_id
+        && existing.kind == kind
+        && existing.fingerprint == fingerprint
+        && existing.requester_user_id == requester_user_id
+        && extract_frozen_source_turn_id(&existing.frozen_config_json).as_deref()
+            == normalized_source
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AcceptOperationRequest {
     pub workspace_id: WorkspaceId,

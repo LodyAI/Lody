@@ -1007,6 +1007,11 @@ pub enum LoroSessionDocMutation {
         status: String,
         mark_read: bool,
     },
+    /// Conditionally promotes an unstarted `pending_apply` user turn to `pending`
+    /// (`onlyPendingApply`), returning `Some("promoted")` on match or `None` if settled/vetoed.
+    PromotePendingApplyUserTurn {
+        turn_id: String,
+    },
     EnsureAssistantTurn {
         assistant_id: String,
         user_turn_id: String,

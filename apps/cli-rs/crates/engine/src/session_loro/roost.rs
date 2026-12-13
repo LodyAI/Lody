@@ -12,6 +12,7 @@ use loro_repo_types::{
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::OnceLock;
 
@@ -882,14 +883,25 @@ fn collect_state_patches(
 fn build_roost_message_state_content(
     primary_entry: &Value,
     primary_turn_id: &str,
+    expected_business_id: Option<&str>,
     next_entry: &Value,
 ) -> Value {
     if !primary_entry.is_object() || !next_entry.is_object() {
         return next_entry.clone();
     }
+    let target: Cow<'_, Value> = match expected_business_id {
+        Some(biz_id) if next_entry.get("id").and_then(Value::as_str) != Some(biz_id) => {
+            let mut cloned = next_entry.clone();
+            if let Some(obj) = cloned.as_object_mut() {
+                obj.insert("id".to_string(), json!(biz_id));
+            }
+            Cow::Owned(cloned)
+        }
+        _ => Cow::Borrowed(next_entry),
+    };
     let mut path = Vec::new();
     let mut patches = Vec::new();
-    collect_state_patches(primary_entry, next_entry, &mut path, &mut patches);
+    collect_state_patches(primary_entry, target.as_ref(), &mut path, &mut patches);
     json!({
         "format": "lody-message-state",
         "version": 1,
@@ -1181,25 +1193,29 @@ fn classify_non_envelope_primary(
 }
 
 fn apply_latest_valid_state<'a>(
-    primary_entry: &Value,
-    primary_turn_id: &str,
-    expected_business_id: Option<&str>,
+    primary: &PrimaryTurnCandidate,
     expected_role: Option<&str>,
     states_newest_first: impl Iterator<Item = &'a Value>,
 ) -> Value {
+    let expected_business_id = primary.business_id.as_deref();
     for state_content in states_newest_first {
         let Ok(candidate) =
-            apply_roost_message_state(primary_entry, primary_turn_id, state_content)
+            apply_roost_message_state(&primary.primary_entry, &primary.turn_id, state_content)
         else {
             continue;
         };
         if !candidate.is_object() {
             continue;
         }
-        if let Some(expected_biz) = expected_business_id
-            && entry_business_id(&candidate) != Some(expected_biz)
-        {
-            continue;
+        if let Some(expected_biz) = expected_business_id {
+            let matches_id = if primary.uses_lody_envelope {
+                candidate.get("id").and_then(Value::as_str) == Some(expected_biz)
+            } else {
+                entry_business_id(&candidate) == Some(expected_biz)
+            };
+            if !matches_id {
+                continue;
+            }
         }
         if let Some(expected_role) = expected_role
             && candidate.get("role").and_then(Value::as_str) != Some(expected_role)
@@ -1208,7 +1224,33 @@ fn apply_latest_valid_state<'a>(
         }
         return candidate;
     }
-    primary_entry.clone()
+    primary.primary_entry.clone()
+}
+
+/// Applies valid state segments, overlays verified permission outcomes onto
+/// entries with an explicit raw `id`, and finally normalizes the envelope
+/// `businessId` as `id` (matching TS `projectVisibleEntries` + `normalizeRoostSessionEntry`).
+fn project_roost_candidate<'a>(
+    primary: &PrimaryTurnCandidate,
+    states_newest_first: impl Iterator<Item = &'a Value>,
+    permission_responses: Option<&HashMap<(String, String), Value>>,
+) -> Value {
+    let primary_role = primary
+        .primary_entry
+        .get("role")
+        .and_then(Value::as_str)
+        .filter(|r| matches!(*r, "user" | "assistant" | "system"));
+    let mut projected_entry = apply_latest_valid_state(primary, primary_role, states_newest_first);
+    if let Some(perms) = permission_responses {
+        overlay_permission_responses(&mut projected_entry, perms);
+    }
+    if primary.uses_lody_envelope
+        && let Some(biz_id) = primary.business_id.as_deref()
+        && let Some(obj) = projected_entry.as_object_mut()
+    {
+        obj.insert("id".to_string(), json!(biz_id));
+    }
+    projected_entry
 }
 
 fn project_raw_turns(
@@ -1320,26 +1362,15 @@ fn project_raw_turns(
         if superseded_turn_ids.contains(&primary.turn_id) {
             continue;
         }
-        let primary_role = primary
-            .primary_entry
-            .get("role")
-            .and_then(Value::as_str)
-            .filter(|r| matches!(*r, "user" | "assistant" | "system"))
-            .map(ToOwned::to_owned);
-
         let states = states_by_primary
             .remove(&primary.turn_id)
             .unwrap_or_default();
         let latest_state = states.last().cloned();
-        let mut projected_entry = apply_latest_valid_state(
-            &primary.primary_entry,
-            &primary.turn_id,
-            primary.business_id.as_deref(),
-            primary_role.as_deref(),
+        let projected_entry = project_roost_candidate(
+            &primary,
             states.iter().rev().map(|s| &s.content),
+            Some(&permission_responses),
         );
-
-        overlay_permission_responses(&mut projected_entry, &permission_responses);
 
         if primary.sealed
             && let Some(hash) = &primary.sealed_hash
@@ -1532,21 +1563,11 @@ pub(super) fn roost_find_queued_turn_status(
                 if superseded.contains(&primary.turn_id) {
                     continue;
                 }
-                let expected_role = primary
-                    .primary_entry
-                    .get("role")
-                    .and_then(Value::as_str)
-                    .filter(|r| matches!(*r, "user" | "assistant" | "system"));
-                let projected = match states_newest_first.get(&primary.turn_id) {
-                    Some(states) => apply_latest_valid_state(
-                        &primary.primary_entry,
-                        &primary.turn_id,
-                        primary.business_id.as_deref(),
-                        expected_role,
-                        states.iter(),
-                    ),
-                    None => primary.primary_entry,
-                };
+                let states = states_newest_first
+                    .get(&primary.turn_id)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let projected = project_roost_candidate(&primary, states.iter(), None);
                 let role = projected.get("role").and_then(Value::as_str);
                 if role == Some("assistant")
                     && projected.get("userTurnId").and_then(Value::as_str) == Some(queued_turn_id)
@@ -2856,8 +2877,12 @@ pub(crate) fn roost_upsert_raw_entry_with_seal(
     }
 
     // Sealed or foreign-owned primary: write or update a writer-scoped `state` segment.
-    let state_content =
-        build_roost_message_state_content(&found.primary_entry, &found.roost_turn_id, entry);
+    let state_content = build_roost_message_state_content(
+        &found.primary_entry,
+        &found.roost_turn_id,
+        found.uses_lody_envelope.then_some(tid),
+        entry,
+    );
     if let Some(st) = &found.latest_state
         && !st.sealed
         && st.owner_hex == local_owner_hex

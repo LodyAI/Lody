@@ -3,7 +3,7 @@ use lody_ports::{
     AcceptOperationOutcome, AcceptOperationRequest, OperationItemError, OperationItemRecord,
     OperationItemStatus, OperationKind, OperationState, PortError, PortErrorKind, PortResult,
     SettledOperationNotice, StoredOperationRecord, build_operation_completion_value,
-    format_iso_millis,
+    extract_frozen_source_turn_id, format_iso_millis, operation_retry_identity_matches,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
@@ -206,7 +206,15 @@ pub(crate) fn accept_or_match_operation(
 
     if let Some(existing) = query_operation(&tx, &req.requester_session_id.0, &req.operation_id)? {
         tx.commit().map_err(map_sql_err)?;
-        if existing.kind == req.kind && existing.fingerprint == req.fingerprint {
+        let req_source_turn = extract_frozen_source_turn_id(&req.frozen_config_json);
+        if operation_retry_identity_matches(
+            &existing,
+            &req.workspace_id.0,
+            req.kind,
+            &req.fingerprint,
+            &req.requester_user_id.0,
+            req_source_turn.as_deref(),
+        ) {
             return Ok(AcceptOperationOutcome::MatchedExisting(existing));
         }
         return Ok(AcceptOperationOutcome::ReusedConflict);

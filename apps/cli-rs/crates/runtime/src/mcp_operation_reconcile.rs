@@ -2,7 +2,7 @@ use crate::DaemonRuntime;
 use crate::mcp_session_read_helpers::assistant_output_text;
 use lody_ports::{
     DataPlaneSyncPort, LoroMetaSessionInfo, OperationItemError, OperationItemRecord,
-    OperationItemStatus, OperationState, StoredOperationRecord, WorkspaceId,
+    OperationItemStatus, OperationKind, OperationState, StoredOperationRecord, WorkspaceId,
 };
 use lody_telemetry::ResultObserveExt as _;
 use serde_json::{Map, Value};
@@ -10,6 +10,37 @@ use std::sync::Arc;
 
 pub(super) const MAX_OUTPUT_PREVIEW_BYTES: usize = 48 * 1024;
 const MAX_STEER_HANDOFF_HOPS: usize = 16;
+
+pub(super) fn existing_operation_matches_retry_identity(
+    existing: &StoredOperationRecord,
+    workspace_id: &str,
+    kind: OperationKind,
+    requester_user_id: &str,
+    source_turn_id: Option<&str>,
+) -> bool {
+    let normalized_source = source_turn_id.map(str::trim).filter(|s| !s.is_empty());
+    existing.workspace_id == workspace_id
+        && existing.kind == kind
+        && existing.requester_user_id == requester_user_id
+        && lody_ports::extract_frozen_source_turn_id(&existing.frozen_config_json).as_deref()
+            == normalized_source
+}
+
+pub(crate) fn parse_canonical_command_object(raw: &str) -> Option<Value> {
+    match serde_json::from_str::<Value>(raw) {
+        Ok(val @ Value::Object(_)) => Some(val),
+        Ok(_) | Err(_) => None,
+    }
+}
+
+pub(super) fn build_frozen_config_json(mut base: Value, source_turn_id: Option<&str>) -> String {
+    if let Some(st) = source_turn_id.map(str::trim).filter(|s| !s.is_empty())
+        && let Some(obj) = base.as_object_mut()
+    {
+        obj.insert("sourceTurnId".to_string(), Value::String(st.to_string()));
+    }
+    base.to_string()
+}
 
 pub(super) fn truncate_utf8_bytes(raw: &str, max_bytes: usize) -> String {
     if raw.len() <= max_bytes {

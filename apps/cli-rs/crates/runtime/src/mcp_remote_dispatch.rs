@@ -21,7 +21,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-const REMOTE_PRE_START_BUSY_WINDOW_MS: i64 = 60_000;
 const MIN_REMOTE_PUSH_BACKOFF_MS: u64 = 1_000;
 const MAX_REMOTE_PUSH_BACKOFF_MS: u64 = 30_000;
 const MAX_CONCURRENT_REMOTE_RECOVERY: usize = 4;
@@ -53,12 +52,16 @@ pub(crate) struct RemoteRetryCoordinator {
     reconnect_tx: tokio::sync::watch::Sender<u64>,
     deadline_tx: tokio::sync::watch::Sender<u64>,
     recovery_semaphore: tokio::sync::Semaphore,
+    #[cfg(test)]
+    retry_exit_tx: tokio::sync::watch::Sender<u64>,
 }
 
 impl Default for RemoteRetryCoordinator {
     fn default() -> Self {
         let (reconnect_tx, _reconnect_rx) = tokio::sync::watch::channel(0u64);
         let (deadline_tx, _deadline_rx) = tokio::sync::watch::channel(0u64);
+        #[cfg(test)]
+        let (retry_exit_tx, _retry_exit_rx) = tokio::sync::watch::channel(0u64);
         Self {
             inflight: parking_lot::Mutex::new(BTreeSet::new()),
             held_session_watches: parking_lot::Mutex::new(BTreeMap::new()),
@@ -66,6 +69,8 @@ impl Default for RemoteRetryCoordinator {
             reconnect_tx,
             deadline_tx,
             recovery_semaphore: tokio::sync::Semaphore::new(MAX_CONCURRENT_REMOTE_RECOVERY),
+            #[cfg(test)]
+            retry_exit_tx,
         }
     }
 }
@@ -157,6 +162,10 @@ struct InflightRetryGuard {
 impl Drop for InflightRetryGuard {
     fn drop(&mut self) {
         self.state.inflight.lock().remove(&self.key);
+        #[cfg(test)]
+        self.state
+            .retry_exit_tx
+            .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
     }
 }
 
@@ -216,40 +225,21 @@ fn is_machine_registered_in_meta(
     )
 }
 
-fn remote_session_is_busy(meta: &NormalizedSessionMeta, entries: &[Value], now_ms: i64) -> bool {
-    if meta.processing_user_msg_id.is_some() {
-        return true;
-    }
-    for entry in entries.iter().rev() {
-        match entry.get("role").and_then(Value::as_str) {
-            Some("user") => {
-                if matches!(
-                    entry.get("status").and_then(Value::as_str),
-                    Some("processing")
-                ) {
-                    return true;
-                }
-            }
-            Some("assistant") => {
-                let unfinished = entry.get("finished").and_then(Value::as_bool) == Some(false)
-                    || matches!(
-                        entry.get("status").and_then(Value::as_str),
-                        Some("streaming" | "running" | "initializing")
-                    );
-                if unfinished {
-                    return true;
-                }
-            }
-            _ => {}
-        }
-    }
-    if meta.latest_user_msg_id.is_some()
-        && meta.latest_user_msg_id != meta.last_handled_user_msg_id
-        && now_ms.saturating_sub(meta.last_activity_ms) < REMOTE_PRE_START_BUSY_WINDOW_MS
-    {
-        return true;
-    }
-    false
+fn assistant_entry_is_terminal(entry: &Value) -> bool {
+    entry.get("finished").and_then(Value::as_bool) == Some(true)
+        || entry.get("endedAt").is_some_and(Value::is_number)
+}
+
+/// Aligns remote ordinary queue `delivery` (`"queued"` vs `"dispatched"`) with TS
+/// `apps/cli/src/commands/session.ts:5115-5119,5290-5295` and `packages/shared/src/schema.ts:1174-1195`:
+/// checks only the latest `assistant` entry, which is active unless `finished === true` or
+/// numeric `endedAt` is present.
+fn remote_session_is_busy(entries: &[Value]) -> bool {
+    entries
+        .iter()
+        .rev()
+        .find(|entry| entry.get("role").and_then(Value::as_str) == Some("assistant"))
+        .is_some_and(|entry| !assistant_entry_is_terminal(entry))
 }
 
 /// Validates that `local_project_id` exists, is not deleted, and belongs to `target_machine_id`
@@ -440,8 +430,22 @@ fn verify_agent_config_machine_ownership(
     Ok(())
 }
 
+pub(crate) struct LockedMcpRetryCheck<'a> {
+    pub(crate) data_plane: &'a Arc<dyn DataPlaneSyncPort>,
+    pub(crate) workspace_id: &'a WorkspaceId,
+    pub(crate) invoking_session_id: &'a str,
+    pub(crate) operation_id: &'a str,
+    pub(crate) expected_kind: OperationKind,
+    pub(crate) expected_fingerprint: &'a str,
+    pub(crate) requester_uid: &'a UserId,
+    pub(crate) source_turn_id: Option<&'a str>,
+    pub(crate) is_remote: bool,
+    pub(crate) ack_label: &'static str,
+    pub(crate) now_ms: i64,
+}
+
 impl DaemonRuntime {
-    fn map_inbox_port_err(err: PortError) -> McpStructuredError {
+    pub(crate) fn map_inbox_port_err(err: PortError) -> McpStructuredError {
         let retryable = is_transient_port_error(&err);
         let mut mapped = map_port_err(err);
         mapped.retryable = retryable;
@@ -1064,8 +1068,7 @@ impl DaemonRuntime {
             )
             .await
             .unwrap_or_default();
-        let now_ms = self.deps.clock.now_epoch_ms().as_i64();
-        let target_busy = remote_session_is_busy(target_meta, &entries, now_ms);
+        let target_busy = remote_session_is_busy(&entries);
 
         Ok(RemoteChatTarget {
             target_machine_id: target_machine_id.to_string(),
@@ -1942,6 +1945,70 @@ impl DaemonRuntime {
         Ok(Some(op))
     }
 
+    /// Reacquires `op_lock`, reloads the latest operation row (failing closed on inbox errors or
+    /// disappearance instead of reusing stale pre-lock Active state), re-verifies all 4 retry
+    /// identity invariants, and reconciles/acknowledges the retry.
+    pub(crate) async fn resolve_locked_mcp_operation_retry(
+        &self,
+        check: LockedMcpRetryCheck<'_>,
+    ) -> Result<Option<StoredOperationRecord>, McpStructuredError> {
+        let _op_guard = self
+            .acquire_mcp_op_lock(check.invoking_session_id, check.operation_id)
+            .await;
+        let existing_op = match self
+            .deps
+            .inbox
+            .get_operation_for_requester(check.invoking_session_id, check.operation_id)
+        {
+            Ok(Some(reloaded)) => reloaded,
+            Ok(None) => {
+                self.release_delegated_operation_watch(
+                    check.invoking_session_id,
+                    check.operation_id,
+                );
+                return Err(err_struct(
+                    "OPERATION_NOT_FOUND",
+                    format!("Operation '{}' not found", check.operation_id),
+                    false,
+                ));
+            }
+            Err(err) => {
+                return Err(Self::map_inbox_port_err(err));
+            }
+        };
+        if !lody_ports::operation_retry_identity_matches(
+            &existing_op,
+            &check.workspace_id.0,
+            check.expected_kind,
+            check.expected_fingerprint,
+            &check.requester_uid.0,
+            check.source_turn_id,
+        ) || crate::mcp_session_orchestration::parse_canonical_command_object(
+            &existing_op.canonical_command_json,
+        )
+        .is_none()
+        {
+            return Err(err_struct(
+                "OPERATION_ID_REUSED",
+                format!(
+                    "operationId '{}' was already used with different parameters",
+                    check.operation_id
+                ),
+                false,
+            ));
+        }
+        self.resolve_matched_mcp_operation_retry(
+            check.data_plane,
+            check.workspace_id,
+            existing_op,
+            check.is_remote,
+            check.requester_uid,
+            check.ack_label,
+            check.now_ms,
+        )
+        .await
+    }
+
     /// Dispatches remote session/Meta rooms first (failing closed before marking `input_durable`
     /// or settling standalone), or immediately marks local writes durable.
     #[allow(clippy::too_many_arguments)]
@@ -2158,6 +2225,27 @@ impl DaemonRuntime {
         }));
     }
 
+    #[cfg(test)]
+    pub(crate) async fn wait_for_bounded_remote_op_retry_exit_after<F: FnOnce()>(
+        &self,
+        requester_session_id: &str,
+        operation_id: &str,
+        schedule: F,
+    ) {
+        let key = (requester_session_id.to_string(), operation_id.to_string());
+        let mut exit_rx = self.remote_retry_state.retry_exit_tx.subscribe();
+        schedule();
+        loop {
+            drop(exit_rx.borrow_and_update());
+            if !self.remote_retry_state.inflight.lock().contains(&key) {
+                return;
+            }
+            if exit_rx.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
     pub(crate) fn attach_data_plane_push_sink(&self, sink: Arc<dyn DataPlanePushSink>) {
         *self.push_sink_slot.write() = Some(Arc::clone(&sink));
         self.roost_history.attach_push_sink(Arc::clone(&sink));
@@ -2344,20 +2432,18 @@ mod tests {
         coord.bump_deadline_epoch();
         drop(r1.borrow_and_update());
         drop(d1.borrow_and_update());
-        let mut idle_r1 = false;
-        tokio::select! {
+        let idle_r1 = tokio::select! {
             biased;
             _ = r1.changed() => panic!("seen reconnect epoch must not busy-wait"),
-            _ = tokio::task::yield_now() => { idle_r1 = true; }
-        }
+            () = tokio::task::yield_now() => true,
+        };
         assert!(idle_r1);
 
-        let mut idle_d1 = false;
-        tokio::select! {
+        let idle_d1 = tokio::select! {
             biased;
             _ = d1.changed() => panic!("seen deadline epoch must not busy-wait"),
-            _ = tokio::task::yield_now() => { idle_d1 = true; }
-        }
+            () = tokio::task::yield_now() => true,
+        };
         assert!(idle_d1);
 
         // Unobserved subscriber r2 still wakes immediately on the earlier bump.
@@ -2464,6 +2550,51 @@ mod tests {
         drop(guard2);
         assert!(coord.deadline_reaper_state.lock().active_token.is_none());
         coord.held_session_watches.lock().remove(&watch_key);
+    }
+
+    #[test]
+    fn remote_session_is_busy_matches_ts_active_assistant_contract() {
+        let now_ms = 1_770_000_010_000i64;
+
+        // 1. User-only pending or processing entries with no assistant entry -> idle (dispatched).
+        assert!(!remote_session_is_busy(&[
+            json!({ "role": "user", "id": "u1", "status": "pending" }),
+        ]));
+        assert!(!remote_session_is_busy(&[
+            json!({ "role": "user", "id": "u1", "status": "processing" }),
+        ]));
+
+        // 2. Latest assistant finished === true OR numeric endedAt -> idle (dispatched).
+        assert!(!remote_session_is_busy(&[
+            json!({ "role": "user", "id": "u1", "status": "handled" }),
+            json!({ "role": "assistant", "id": "a1", "finished": true }),
+        ]));
+        assert!(!remote_session_is_busy(&[
+            json!({ "role": "user", "id": "u1", "status": "handled" }),
+            json!({ "role": "assistant", "id": "a1", "endedAt": now_ms - 1_000 }),
+        ]));
+
+        // 3. Status strings like `failed`/`completed` without `finished: true` or numeric `endedAt`
+        //    are still treated as unfinished per TS `resolveActiveAssistantTurnId` -> busy (queued).
+        assert!(remote_session_is_busy(&[
+            json!({ "role": "assistant", "id": "a1", "status": "failed" }),
+        ]));
+        assert!(remote_session_is_busy(&[
+            json!({ "role": "assistant", "id": "a1", "status": "completed" }),
+        ]));
+
+        // 4. Explicit unfinished assistant entry -> busy (queued).
+        assert!(remote_session_is_busy(&[
+            json!({ "role": "user", "id": "u1", "status": "handled" }),
+            json!({ "role": "assistant", "id": "a1", "finished": false }),
+        ]));
+
+        // 5. Earlier unfinished assistant followed by newer terminal assistant -> idle (dispatched).
+        assert!(!remote_session_is_busy(&[
+            json!({ "role": "assistant", "id": "a0", "finished": false }),
+            json!({ "role": "user", "id": "u1", "status": "handled" }),
+            json!({ "role": "assistant", "id": "a1", "endedAt": now_ms }),
+        ]));
     }
 }
 

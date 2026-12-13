@@ -623,11 +623,9 @@ mod cases {
         let ok_settled = runtime
             .recover_remote_active_operation(&op, true)
             .await
-            .ok();
-        assert_eq!(
-            ok_settled.as_ref().map(|r| r.state),
-            Some(OperationState::Finished)
-        );
+            .expect("normal expire must succeed cleanly");
+        assert_eq!(ok_settled.state, OperationState::Finished);
+        assert_eq!(ok_settled.items[0].status, OperationItemStatus::TimedOut);
         assert_eq!(pushes.load(Ordering::SeqCst), 0);
         runtime.shutdown().await;
     }
@@ -661,11 +659,13 @@ mod cases {
         let res = runtime.recover_remote_active_operation(&op, true).await;
         assert!(hook_rx.changed().await.is_ok());
         assert_eq!(clock.now_epoch_ms().as_i64(), deadline_ms);
+        let settled = res.expect("post-revalidation clock recheck must succeed cleanly");
         assert_eq!(
-            res.ok().map(|r| r.state),
-            Some(OperationState::Finished),
+            settled.state,
+            OperationState::Finished,
             "post-revalidation clock recheck must settle overdue operation"
         );
+        assert_eq!(settled.items[0].status, OperationItemStatus::TimedOut);
         assert_eq!(
             pushes.load(Ordering::SeqCst),
             0,

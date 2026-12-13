@@ -521,7 +521,6 @@ function unlinkSymlinks(paths) {
         unlinkSync(linkPath);
       }
     } catch {
-      // Best-effort unlink before removing temporary worktree.
     }
   }
 }

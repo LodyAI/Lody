@@ -823,6 +823,37 @@ fn mutate_roost_session_entries(
             }
             Ok(None)
         }
+        LoroSessionDocMutation::PromotePendingApplyUserTurn { turn_id } => {
+            let entries = roost_read_raw_entries(hub, workspace_id, session_id)?;
+            let copies: Vec<Value> = entries
+                .into_iter()
+                .filter(|e| {
+                    e.get("role").and_then(Value::as_str) == Some("user")
+                        && e.get("id").and_then(Value::as_str) == Some(turn_id.as_str())
+                })
+                .collect();
+            let all_requeueable = copies.iter().all(|c| {
+                matches!(
+                    c.get("status").and_then(Value::as_str),
+                    Some("pending_apply" | "pending" | "seen")
+                )
+            });
+            let Some(canonical) = copies.last() else {
+                return Ok(None);
+            };
+            if !all_requeueable
+                || canonical.get("status").and_then(Value::as_str) != Some("pending_apply")
+            {
+                return Ok(None);
+            }
+            let mut updated = canonical.clone();
+            if let Some(obj) = updated.as_object_mut() {
+                obj.insert("status".to_string(), json!("pending"));
+                obj.insert("read".to_string(), json!(false));
+            }
+            roost_upsert_raw_entry(hub, workspace_id, session_id, &updated)?;
+            Ok(Some("promoted".to_string()))
+        }
         LoroSessionDocMutation::EnsureAssistantTurn {
             assistant_id,
             user_turn_id,
@@ -1235,6 +1266,42 @@ pub(crate) fn mutate_loro_session_doc(
                     map.insert("read", true)
                         .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
                 }
+            }
+        }
+        LoroSessionDocMutation::PromotePendingApplyUserTurn { turn_id } => {
+            let mut copies: Vec<(LoroMap, Option<String>)> = Vec::new();
+            for idx in 0..history.len() {
+                if let Some(ValueOrContainer::Container(c)) = history.get(idx)
+                    && let Ok(map) = c.into_map()
+                {
+                    let entry = loro_to_json(&map.get_deep_value());
+                    if entry.get("role").and_then(Value::as_str) == Some("user")
+                        && entry.get("id").and_then(Value::as_str) == Some(turn_id.as_str())
+                    {
+                        let status = entry
+                            .get("status")
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned);
+                        copies.push((map, status));
+                    }
+                }
+            }
+            let all_requeueable = copies
+                .iter()
+                .all(|(_, st)| matches!(st.as_deref(), Some("pending_apply" | "pending" | "seen")));
+            let canonical_is_pending_apply = copies
+                .last()
+                .is_some_and(|(_, st)| st.as_deref() == Some("pending_apply"));
+            if all_requeueable && canonical_is_pending_apply {
+                for (map, st) in copies {
+                    if st.as_deref() == Some("pending_apply") {
+                        map.insert("status", "pending")
+                            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                        map.insert("read", false)
+                            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                    }
+                }
+                returned_id = Some("promoted".to_string());
             }
         }
         LoroSessionDocMutation::EnsureAssistantTurn {

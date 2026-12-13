@@ -409,21 +409,36 @@ async fn wait_until_loro_handled(
     expected_turn_id: &str,
     push_sink: &WatchPushSink,
 ) {
-    tokio::time::timeout(Duration::from_secs(3), async {
+    let mut last_observed = "missing".to_string();
+    let res = tokio::time::timeout(Duration::from_secs(3), async {
         let mut rx = push_sink.meta_notify.subscribe();
         loop {
-            if let Ok(Some(info)) = hub.read_session_meta_entry(ws, sid)
-                && info.last_handled_user_msg_id.as_deref() == Some(expected_turn_id)
-            {
-                return;
+            match hub.read_session_meta_entry(ws, sid) {
+                Ok(Some(info)) => {
+                    if info.last_handled_user_msg_id.as_deref() == Some(expected_turn_id) {
+                        return;
+                    }
+                    last_observed = format!(
+                        "last_handled={:?}, processing={:?}, latest={:?}, last_canceled={:?}",
+                        info.last_handled_user_msg_id,
+                        info.processing_user_msg_id,
+                        info.latest_user_msg_id,
+                        info.last_canceled_turn
+                    );
+                }
+                Ok(None) => last_observed = "none".to_string(),
+                Err(err) => last_observed = format!("err={err}"),
             }
             if rx.changed().await.is_err() {
                 panic!("meta notify closed");
             }
         }
     })
-    .await
-    .expect("timed out waiting for Loro session turn handled");
+    .await;
+    assert!(
+        res.is_ok(),
+        "timed out waiting for Loro session '{sid}' turn '{expected_turn_id}' handled ({last_observed})"
+    );
 }
 
 async fn wait_until_live_state(
@@ -2209,6 +2224,9 @@ async fn run_probe_turn_inner(
     tokio::time::timeout(Duration::from_secs(2), prompt_wait)
         .await
         .expect("probe prompt sent");
+    sink.on_acp_event(AcpInboundEvent::MessageChunk {
+        text: format!("reply:{turn_id}"),
+    });
     sink.on_acp_event(AcpInboundEvent::PromptFinished {
         stop_reason: "end_turn".to_string(),
     });
@@ -2515,6 +2533,9 @@ async fn loro_duplicate_notifications_rpc_during_prep_and_late_crdt_no_rerun() {
     tokio::time::timeout(Duration::from_secs(2), prompt_1)
         .await
         .expect("t_d1 prompt sent");
+    sink_1.on_acp_event(AcpInboundEvent::MessageChunk {
+        text: "reply:t_d1".to_string(),
+    });
     sink_1.on_acp_event(AcpInboundEvent::PromptFinished {
         stop_reason: "end_turn".to_string(),
     });
@@ -2737,6 +2758,9 @@ async fn loro_targeted_cancel_isolates_active_turn_pre_start_and_queue() {
         "neither stale t_c1 nor queued t_c3 cancel should interrupt active t_c2"
     );
 
+    sink.on_acp_event(AcpInboundEvent::MessageChunk {
+        text: "reply:t_c2".to_string(),
+    });
     sink.on_acp_event(AcpInboundEvent::PromptFinished {
         stop_reason: "end_turn".to_string(),
     });
@@ -2798,11 +2822,11 @@ async fn loro_targeted_cancel_isolates_active_turn_pre_start_and_queue() {
             item: json!({
                 "id": "mq_after_stale",
                 "userTurnId": "t_mq_after_stale",
-                "text": "queued promotes after stale idle cancel",
+                "task": "queued promotes after stale idle cancel",
                 "paused": false,
                 "isEditing": false,
                 "userId": "u_host",
-                "inputConfig": {
+                "acpSessionConfig": {
                     "prompt": "queued promotes after stale idle cancel",
                     "cliType": "custom",
                     "agentType": "ok",
@@ -2818,6 +2842,9 @@ async fn loro_targeted_cancel_isolates_active_turn_pre_start_and_queue() {
     tokio::time::timeout(Duration::from_secs(2), prompt_mq)
         .await
         .expect("mq message promoted and launched after stale targeted cancel");
+    sink.on_acp_event(AcpInboundEvent::MessageChunk {
+        text: "reply:t_mq_after_stale".to_string(),
+    });
     sink.on_acp_event(AcpInboundEvent::PromptFinished {
         stop_reason: "end_turn".to_string(),
     });
@@ -2851,41 +2878,45 @@ async fn loro_targeted_cancel_isolates_active_turn_pre_start_and_queue() {
     runtime.shutdown().await;
 }
 
+struct ForeignAssistantStream<'a> {
+    sid: &'a str,
+    assistant_id: &'a str,
+    user_turn_id: &'a str,
+    chunks: usize,
+}
+
 fn stream_foreign_assistant_chunks(
     hub_ts: &lody_engine::LoroEngineHub,
     hub_rust: &lody_engine::LoroEngineHub,
     runtime_rust: &DaemonRuntime,
     ws: &WorkspaceId,
-    sid: &str,
-    assistant_id: &str,
-    user_turn_id: &str,
-    chunks: usize,
+    stream: ForeignAssistantStream<'_>,
 ) {
     let doc_room = DataPlaneRoom::Doc {
-        doc_id: format!("session-{sid}"),
+        doc_id: format!("session-{}", stream.sid),
     };
     hub_ts
         .mutate_loro_session_doc(
             ws,
-            sid,
+            stream.sid,
             false,
             &lody_ports::LoroSessionDocMutation::EnsureAssistantTurn {
-                assistant_id: assistant_id.to_string(),
-                user_turn_id: user_turn_id.to_string(),
+                assistant_id: stream.assistant_id.to_string(),
+                user_turn_id: stream.user_turn_id.to_string(),
                 timestamp: "2026-12-12T10:01:00.000Z".to_string(),
                 started_at: 1000,
                 model_info: None,
             },
         )
         .expect("seed foreign assistant turn");
-    for i in 0..chunks {
+    for i in 0..stream.chunks {
         hub_ts
             .mutate_loro_session_doc(
                 ws,
-                sid,
+                stream.sid,
                 false,
                 &lody_ports::LoroSessionDocMutation::AppendAssistantText {
-                    assistant_id: assistant_id.to_string(),
+                    assistant_id: stream.assistant_id.to_string(),
                     text: format!("chunk {i} "),
                 },
             )
@@ -2943,10 +2974,12 @@ async fn loro_foreign_observer_doc_updates_emit_zero_presence_and_handoff_clears
         &hub_rust,
         &runtime_rust,
         &ws,
-        &sid_obs.0,
-        "a_obs_1",
-        "t_obs_1",
-        5,
+        ForeignAssistantStream {
+            sid: &sid_obs.0,
+            assistant_id: "a_obs_1",
+            user_turn_id: "t_obs_1",
+            chunks: 5,
+        },
     );
     runtime_rust.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
 
@@ -3065,10 +3098,12 @@ async fn loro_foreign_observer_doc_updates_emit_zero_presence_and_handoff_clears
         &hub_rust,
         &runtime_rust,
         &ws,
-        &sid_handoff.0,
-        "a_ts_2",
-        "t_ts_2",
-        4,
+        ForeignAssistantStream {
+            sid: &sid_handoff.0,
+            assistant_id: "a_ts_2",
+            user_turn_id: "t_ts_2",
+            chunks: 4,
+        },
     );
     run_probe_turn_inner(
         &probe_ctx,
@@ -3462,8 +3497,12 @@ impl BlockingReadHistoryDataPlane {
             }
         };
         if let Some(gate) = gate {
-            let _ = gate.entered_tx.send(());
-            let _ = gate.release_rx.blocking_recv();
+            gate.entered_tx
+                .send(())
+                .expect("history gate entered receiver dropped");
+            gate.release_rx
+                .blocking_recv()
+                .expect("history gate release sender dropped");
         }
     }
 }
@@ -3747,8 +3786,12 @@ impl DataPlaneSyncPort for BlockingReadHistoryDataPlane {
             }
         };
         if let Some(gate) = gate {
-            let _ = gate.entered_tx.send(());
-            let _ = gate.release_rx.blocking_recv();
+            gate.entered_tx
+                .send(())
+                .expect("pending gate entered receiver dropped");
+            gate.release_rx
+                .blocking_recv()
+                .expect("pending gate release sender dropped");
         }
         let mut guard = self.pending_watch.lock().expect("pending_watch");
         if guard
@@ -3756,7 +3799,10 @@ impl DataPlaneSyncPort for BlockingReadHistoryDataPlane {
             .is_some_and(|watch| watch.session_id == session_id)
             && let Some(watch) = guard.take()
         {
-            let _ = watch.seen_tx.send(());
+            watch
+                .seen_tx
+                .send(())
+                .expect("pending watch receiver dropped");
         }
         res
     }
@@ -3846,7 +3892,10 @@ impl DataPlaneSyncPort for BlockingReadHistoryDataPlane {
                 watch.session_id == session_id && info.machine_id == watch.expected_machine_id
             }) && let Some(watch) = guard.take()
             {
-                let _ = watch.seen_tx.send(());
+                watch
+                    .seen_tx
+                    .send(())
+                    .expect("meta takeover watch receiver dropped");
             }
         }
         res
@@ -4067,7 +4116,10 @@ impl DataPlaneSyncPort for BlockingReadHistoryDataPlane {
             .is_some_and(|watch| watch.session_id == session_id)
             && let Some(watch) = guard.take()
         {
-            let _ = watch.seen_tx.send(outcome);
+            watch
+                .seen_tx
+                .send(outcome)
+                .expect("repair attempt watch receiver dropped");
         }
         Ok(outcome)
     }
@@ -4750,8 +4802,24 @@ async fn loro_restart_finished_without_ended_at_repairs_late_pending_to_failed_w
         .cloned()
         .collect();
     assert_eq!(
-        prompts,
-        vec!["send_prompt:confirm after failed repair"],
+        prompts.len(),
+        1,
+        "late t_fin with finished:true assistant must never re-run: {prompts:?}"
+    );
+    let body = prompts[0]
+        .strip_prefix("send_prompt:")
+        .expect("send_prompt prefix");
+    let (prev_ctx, current_req) = body
+        .split_once("\n\n=== End of Previous Context ===\n\n=== Current Request ===\n")
+        .expect("cold-start context delimiter");
+    assert!(
+        prev_ctx.starts_with("=== Previous Conversation Context ===\n")
+            && !prev_ctx.contains("=== Current Request ===")
+            && !prev_ctx.contains("confirm after failed repair"),
+        "expected cold-start context without current request leakage: {prompts:?}"
+    );
+    assert_eq!(
+        current_req, "confirm after failed repair",
         "late t_fin with finished:true assistant must never re-run: {prompts:?}"
     );
 
@@ -4917,8 +4985,24 @@ async fn loro_late_repair_skips_import_fence_and_missing_history_turns_even_with
         .cloned()
         .collect();
     assert_eq!(
-        prompts,
-        vec!["send_prompt:confirm normal turn after fenced skip"],
+        prompts.len(),
+        1,
+        "excluded pending turns must not dispatch or repair: {prompts:?}"
+    );
+    let body = prompts[0]
+        .strip_prefix("send_prompt:")
+        .expect("send_prompt prefix");
+    let (prev_ctx, current_req) = body
+        .split_once("\n\n=== End of Previous Context ===\n\n=== Current Request ===\n")
+        .expect("cold-start context delimiter");
+    assert!(
+        prev_ctx.starts_with("=== Previous Conversation Context ===\n")
+            && !prev_ctx.contains("=== Current Request ===")
+            && !prev_ctx.contains("confirm normal turn after fenced skip"),
+        "expected cold-start context without current request leakage: {prompts:?}"
+    );
+    assert_eq!(
+        current_req, "confirm normal turn after fenced skip",
         "excluded pending turns must not dispatch or repair: {prompts:?}"
     );
 
@@ -5076,8 +5160,24 @@ async fn loro_late_repair_same_owner_canceled_row_never_overwritten() {
         .cloned()
         .collect();
     assert_eq!(
-        prompts,
-        vec!["send_prompt:confirm same-owner valid turn executes"],
+        prompts.len(),
+        1,
+        "only follow-up valid turn should execute: {prompts:?}"
+    );
+    let body = prompts[0]
+        .strip_prefix("send_prompt:")
+        .expect("send_prompt prefix");
+    let (prev_ctx, current_req) = body
+        .split_once("\n\n=== End of Previous Context ===\n\n=== Current Request ===\n")
+        .expect("cold-start context delimiter");
+    assert!(
+        prev_ctx.starts_with("=== Previous Conversation Context ===\n")
+            && !prev_ctx.contains("=== Current Request ===")
+            && !prev_ctx.contains("confirm same-owner valid turn executes"),
+        "expected cold-start context without current request leakage: {prompts:?}"
+    );
+    assert_eq!(
+        current_req, "confirm same-owner valid turn executes",
         "only follow-up valid turn should execute: {prompts:?}"
     );
 

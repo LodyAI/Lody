@@ -738,6 +738,7 @@ impl Harness {
             session_id: SessionId(caller_sid.to_string()),
             machine_id: self.mid.0.clone(),
             workdir: self.default_cwd.display().to_string(),
+            source_turn_id: None,
         };
         let resp = self
             .dispatcher
@@ -2254,6 +2255,7 @@ async fn concurrent_steer_single_delivery_crash_retry_guards_and_startup_reconci
                 session_id: SessionId("sess_caller".to_string()),
                 machine_id: h.mid.0.clone(),
                 workdir: h.default_cwd.display().to_string(),
+                source_turn_id: None,
             },
             json!({
                 "jsonrpc": "2.0",

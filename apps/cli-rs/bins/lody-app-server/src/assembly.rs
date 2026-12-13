@@ -672,6 +672,7 @@ impl AgentRunnerPort for DaemonAgentRunnerPort {
             workspace_id: WorkspaceId("local".to_string()),
             machine_id,
             workdir: self.workspace_root.to_string_lossy().into_owned(),
+            source_turn_id: None,
         };
         let resp = dispatcher
             .dispatch_jsonrpc(
@@ -740,6 +741,7 @@ impl AgentRunnerPort for DaemonAgentRunnerPort {
             workspace_id: ws_id,
             machine_id,
             workdir: self.workspace_root.to_string_lossy().into_owned(),
+            source_turn_id: None,
         };
         let resp = dispatcher
             .dispatch_jsonrpc(

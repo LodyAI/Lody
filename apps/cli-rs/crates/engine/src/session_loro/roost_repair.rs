@@ -367,6 +367,7 @@ pub(in crate::session_loro) fn roost_test_append_cancel_state_with_seed(
     let state_content = build_roost_message_state_content(
         &found.primary_entry,
         &found.roost_turn_id,
+        found.uses_lody_envelope.then_some(business_id),
         canceled_entry,
     );
     let (state_turn_id, _next_seq, _sealed) = create_lody_turn(

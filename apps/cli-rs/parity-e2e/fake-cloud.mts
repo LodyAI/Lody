@@ -109,6 +109,9 @@ export async function startFakeCloudServer(opts: {
     if (convexPath.includes('canDelegateMachineUseFromCliToken')) {
       return { allowed: true };
     }
+    if (convexPath.includes('canRequestSessionReadFromCliToken')) {
+      return { allowed: true };
+    }
     if (convexPath.includes('listWorkspaceRepositoriesForCliToken')) {
       return { valid: true, repositories: [] };
     }
@@ -227,9 +230,7 @@ export async function startFakeCloudServer(opts: {
             method,
             url: reqPathWithQuery,
             authorization:
-              typeof req.headers.authorization === 'string'
-                ? req.headers.authorization
-                : undefined,
+              typeof req.headers.authorization === 'string' ? req.headers.authorization : undefined,
             tokenGeneration,
           });
           if (authDecision === 'unauthorized') {
@@ -248,7 +249,13 @@ export async function startFakeCloudServer(opts: {
               ? undefined
               : await readBody(req);
           const forwardHeaders = new Headers();
-          for (const key of ['content-type', 'accept', 'if-none-match', 'stream-ttl', 'stream-seq']) {
+          for (const key of [
+            'content-type',
+            'accept',
+            'if-none-match',
+            'stream-ttl',
+            'stream-seq',
+          ]) {
             const val = req.headers[key];
             if (typeof val === 'string') forwardHeaders.set(key, val);
           }
@@ -335,11 +342,17 @@ export async function startFakeCloudServer(opts: {
           const boundary = 'lodyparityboundary';
           const parts: Buffer[] = [];
           parts.push(
-            Buffer.from(`--${boundary}\r\nContent-Type: application/octet-stream\r\n\r\n\r\n`, 'utf8')
+            Buffer.from(
+              `--${boundary}\r\nContent-Type: application/octet-stream\r\n\r\n\r\n`,
+              'utf8'
+            )
           );
           for (const chunk of entry.bodies) {
             parts.push(
-              Buffer.from(`--${boundary}\r\nContent-Type: application/octet-stream\r\n\r\n`, 'utf8'),
+              Buffer.from(
+                `--${boundary}\r\nContent-Type: application/octet-stream\r\n\r\n`,
+                'utf8'
+              ),
               Buffer.from(chunk),
               Buffer.from('\r\n', 'utf8')
             );

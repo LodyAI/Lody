@@ -33,6 +33,8 @@ pub struct McpCreateRequest {
     pub wait: Option<bool>,
     pub session_id: Option<String>,
     pub adapter_id: Option<String>,
+    #[serde(default, skip_deserializing)]
+    pub source_turn_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,6 +57,8 @@ pub struct McpChatRequest {
     pub items: Option<Value>,
     pub defaults: Option<Value>,
     pub wait: Option<bool>,
+    #[serde(default, skip_deserializing)]
+    pub source_turn_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

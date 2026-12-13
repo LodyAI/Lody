@@ -22,6 +22,7 @@ const MAX_TRACKED_TURNS_PER_SESSION: usize = 256;
 pub(super) struct RpcOffer {
     turn: LoroPendingUserTurn,
     expires_at: u64,
+    accept_seq: u64,
 }
 
 pub(super) type RpcPendingTurnMap = BTreeMap<(String, String), VecDeque<RpcOffer>>;
@@ -130,6 +131,56 @@ impl LoroSessionRunner {
         self.rpc_pending_turns
             .lock()
             .remove(&(workspace_id.to_string(), session_id.to_string()));
+    }
+
+    pub(super) fn clear_rpc_pending_turns_before_ownership_loss(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        pre_read_seq: u64,
+    ) -> bool {
+        let key = (workspace_id.0.clone(), session_id.to_string());
+        let has_newer = {
+            let mut map = self.rpc_pending_turns.lock();
+            let Some(list) = map.get_mut(&key) else {
+                return false;
+            };
+            list.retain(|offer| offer.accept_seq > pre_read_seq);
+            if list.is_empty() {
+                map.remove(&key);
+                false
+            } else {
+                true
+            }
+        };
+        if !has_newer {
+            return false;
+        }
+        let recheck_seq = self.rpc_offer_seq.load(std::sync::atomic::Ordering::SeqCst);
+        // Only clear newer offers when current Meta explicitly reports loss, archive, or deletion;
+        // transient read errors or missing rows keep post-return offers for the rescan re-check.
+        let explicitly_unowned_now = matches!(
+            self.data_plane
+                .read_session_meta_entry(workspace_id, session_id),
+            Ok(Some(info))
+                if info.machine_id != self.deps.machine_id.0
+                    || info.is_archived
+                    || info.is_deleted
+        );
+        if !explicitly_unowned_now {
+            return true;
+        }
+        let mut map = self.rpc_pending_turns.lock();
+        let Some(list) = map.get_mut(&key) else {
+            return false;
+        };
+        list.retain(|offer| offer.accept_seq > recheck_seq);
+        if list.is_empty() {
+            map.remove(&key);
+            false
+        } else {
+            true
+        }
     }
 
     pub(super) fn has_rpc_pending_turn(&self, workspace_id: &str, session_id: &str) -> bool {
@@ -873,9 +924,14 @@ impl LoroSessionRunner {
                     if list.iter().any(|o| o.turn.turn_id == turn.turn_id) {
                         "duplicate"
                     } else {
+                        let accept_seq = self
+                            .rpc_offer_seq
+                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                            + 1;
                         list.push_back(RpcOffer {
                             turn,
                             expires_at: now.saturating_add(OFFER_LIFETIME_MS),
+                            accept_seq,
                         });
                         "accepted"
                     }

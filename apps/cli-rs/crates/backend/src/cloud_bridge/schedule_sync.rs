@@ -559,8 +559,10 @@ mod tests {
         {
             return;
         }
-        if let Some(tx) = opened_tx {
-            drop(tx.send(true));
+        if let Some(tx) = opened_tx
+            && tx.send(true).is_err()
+        {
+            return;
         }
         if let Some(hold) = hold_rx {
             drop(hold.wait_for(|v| *v).await);
@@ -623,7 +625,9 @@ mod tests {
                         return;
                     };
                     if target.contains("/bootstrap") {
-                        drop(boot_hit_tx.send(true));
+                        if boot_hit_tx.send(true).is_err() {
+                            return;
+                        }
                         drop(allow_boot.wait_for(|v| *v).await);
                         drop(
                             sock.write_all(

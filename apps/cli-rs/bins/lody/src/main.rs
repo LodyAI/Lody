@@ -599,6 +599,7 @@ fn main() -> ExitCode {
                 workspace_id: WorkspaceId(mcp_env.workspace_id),
                 machine_id: mcp_env.machine_id,
                 workdir: mcp_env.workdir,
+                source_turn_id: None,
             };
             match run_mcp_stdio_bridge(
                 &effective_data_dir,

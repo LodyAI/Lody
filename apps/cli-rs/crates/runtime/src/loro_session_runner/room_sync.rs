@@ -6,8 +6,8 @@ use crate::loro_cancel::{
 use crate::loro_local_project_delete::process_delete_local_project_commands;
 use crate::loro_session_lifecycle::{
     clear_archive_tombstone, dp_discard_legacy_flock_commands, dp_list_machine_sessions_checked,
-    dp_read_session_meta_entry, evict_archived_idle_slot, evict_slot_if_same,
-    wait_for_slot_drain_finish, workspace_slot_session_ids,
+    dp_read_session_meta_entry, evict_archived_idle_slot, evict_slot_and_take_rescan,
+    evict_slot_if_same, wait_for_slot_drain_finish, workspace_slot_session_ids,
 };
 use lody_kernel::{KernelEvent, SessionPhase};
 use lody_ports::{DataPlaneRoom, WorkspaceId};
@@ -63,8 +63,9 @@ impl LoroSessionRunner {
                 // drop the lease handle without calling `release_worktree`.
                 drop(guard.worktree_lease.take());
             }
-            evict_slot_if_same(&self.slots, workspace_id, session_id, &slot);
-            self.push_presence(&workspace_id.0, session_id, None);
+            if evict_slot_if_same(&self.slots, workspace_id, session_id, &slot) {
+                self.push_presence(&workspace_id.0, session_id, None);
+            }
         }
     }
 
@@ -95,14 +96,16 @@ impl LoroSessionRunner {
             .get(&(workspace_id.0.clone(), session_id.to_string()))
             .cloned();
         if let Some(slot) = slot_opt {
-            {
+            let retire_lock = {
                 let mut guard = slot.lock();
                 guard.ownership_lost = true;
                 guard.turn_cancel.cancel();
                 guard.resolve_cancel_waiters();
                 guard.drain_wake.notify_one();
                 guard.resolved_workdir = None;
-            }
+                Arc::clone(&guard.retire_lock)
+            };
+            let _retire_guard = retire_lock.lock().await;
             drop(self.step_slot(
                 &slot,
                 session_id,
@@ -119,12 +122,19 @@ impl LoroSessionRunner {
                 guard.resolved_workdir = None;
                 drop(guard.worktree_lease.take());
             }
-            evict_slot_if_same(&self.slots, workspace_id, session_id, &slot);
-            self.push_presence(&workspace_id.0, session_id, None);
+            let (evicted, rescan_requested) =
+                evict_slot_and_take_rescan(&self.slots, workspace_id, session_id, &slot);
+            if evicted {
+                self.push_presence(&workspace_id.0, session_id, None);
+                if rescan_requested {
+                    self.reschedule_if_owned_in_meta(workspace_id, session_id)
+                        .await;
+                }
+            }
         }
     }
 
-    fn clear_startup_recovery_for_session(&self, workspace_id: &str, session_id: &str) {
+    pub(super) fn clear_startup_recovery_for_session(&self, workspace_id: &str, session_id: &str) {
         self.startup_recovered_sessions
             .lock()
             .retain(|(ws, sid, _)| !(ws == workspace_id && sid == session_id));

@@ -251,7 +251,7 @@ impl WallTimeoutGuard {
                     cancel_rx.recv_timeout(timeout),
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout)
                 ) {
-                    drop(timeout_tx.send(true));
+                    timeout_tx.send_replace(true);
                 }
             })
             .expect("spawn wall timeout guard");
@@ -305,16 +305,33 @@ async fn wait_watch_until<T: Send + Sync>(
     }
 }
 
-#[derive(Default)]
 struct InMemoryOperationInbox {
     inner: MemoryInbox,
     ops: Mutex<BTreeMap<(String, String), StoredOperationRecord>>,
     acked: Mutex<BTreeSet<(String, String)>>,
     receipts: Mutex<BTreeSet<(String, String)>>,
-    notify: tokio::sync::Notify,
+    ops_epoch_tx: tokio::sync::watch::Sender<u64>,
+}
+
+impl Default for InMemoryOperationInbox {
+    fn default() -> Self {
+        let (ops_epoch_tx, _) = tokio::sync::watch::channel(0u64);
+        Self {
+            inner: MemoryInbox::default(),
+            ops: Mutex::default(),
+            acked: Mutex::default(),
+            receipts: Mutex::default(),
+            ops_epoch_tx,
+        }
+    }
 }
 
 impl InMemoryOperationInbox {
+    fn bump_ops_epoch(&self) {
+        self.ops_epoch_tx
+            .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+    }
+
     fn is_acked(&self, requester_sid: &str, op_id: &str) -> bool {
         self.acked
             .lock()
@@ -340,8 +357,9 @@ impl InMemoryOperationInbox {
     {
         let guard = WallTimeoutGuard::new(Duration::from_secs(5));
         let mut timeout_rx = guard.timeout_rx.clone();
+        let mut ops_epoch_rx = self.ops_epoch_tx.subscribe();
         loop {
-            let notified = self.notify.notified();
+            drop(ops_epoch_rx.borrow_and_update());
             if let Some(op) = self
                 .ops
                 .lock()
@@ -356,7 +374,9 @@ impl InMemoryOperationInbox {
                 panic!("timed out waiting for operation transition");
             }
             tokio::select! {
-                () = notified => {}
+                changed = ops_epoch_rx.changed() => {
+                    changed.expect("operation inbox watch open");
+                }
                 expired = timeout_rx.wait_for(|v| *v) => {
                     drop(expired);
                     if let Some(op) = self
@@ -456,7 +476,7 @@ impl InboxStorePort for InMemoryOperationInbox {
         };
         ops.insert(key, rec.clone());
         drop(ops);
-        self.notify.notify_waiters();
+        self.bump_ops_epoch();
         Ok(AcceptOperationOutcome::Created(rec))
     }
 
@@ -499,7 +519,7 @@ impl InboxStorePort for InMemoryOperationInbox {
         }
         let out = Some(op.clone());
         drop(ops);
-        self.notify.notify_waiters();
+        self.bump_ops_epoch();
         Ok(out)
     }
 
@@ -559,7 +579,7 @@ impl InboxStorePort for InMemoryOperationInbox {
         }
         let out = Some(op.clone());
         drop(ops);
-        self.notify.notify_waiters();
+        self.bump_ops_epoch();
         Ok(out)
     }
 
@@ -601,7 +621,7 @@ impl InboxStorePort for InMemoryOperationInbox {
         }
         drop(ops);
         if expired > 0 {
-            self.notify.notify_waiters();
+            self.bump_ops_epoch();
         }
         Ok(expired)
     }
@@ -1330,6 +1350,7 @@ fn make_create_req(
         wait: None,
         session_id: None,
         adapter_id: None,
+        source_turn_id: None,
     }
 }
 
@@ -1352,6 +1373,7 @@ fn make_chat_req(op_id: &str, session_id: &str, prompt: &str) -> McpChatRequest 
         items: None,
         defaults: None,
         wait: None,
+        source_turn_id: None,
     }
 }
 
@@ -1379,7 +1401,7 @@ async fn remote_create_chat_settle_idempotency_and_single_executor() {
         denied_projects: BTreeSet::new(),
         fail_kind: None,
     };
-    let (runtime, caller_hub, remote_hub, remote_handle, inbox, launches) =
+    let (runtime, _, remote_hub, remote_handle, inbox, launches) =
         setup_remote_env(cp, true, false).await;
     let ws = WorkspaceId("ws-remote-1".to_string());
     let principal = caller_principal("user-1");
@@ -1559,6 +1581,23 @@ async fn remote_create_chat_settle_idempotency_and_single_executor() {
         .to_string();
     assert_eq!(launches.load(Ordering::SeqCst), 0);
 
+    // Retry same remote chat op-chat-1 -> idempotent, no duplicate entry, still single executor.
+    let chat_retry = extract_json_payload(
+        runtime
+            .execute(
+                &principal,
+                AppCommand::McpSessionChat {
+                    req: make_chat_req("op-chat-1", &target_sid, "Follow up on remote"),
+                },
+            )
+            .expect("retry remote chat"),
+    );
+    assert_eq!(
+        chat_retry["items"][0]["target"]["userTurnId"],
+        json!(turn2_id)
+    );
+    assert_eq!(launches.load(Ordering::SeqCst), 0);
+
     let remote_entries_after_chat = remote_hub
         .read_loro_session_history_entries(&ws, &target_sid)
         .expect("entries after chat");
@@ -1573,19 +1612,58 @@ async fn remote_create_chat_settle_idempotency_and_single_executor() {
         Some(&json!(turn2_id))
     );
 
-    // 5. While remote turn 2 is active ("processing"), another remote chat reports delivery="queued".
-    caller_hub
+    // 5. User "processing" + lagging Meta alone (no unfinished assistant entry) still reports "dispatched"
+    //    per TS `resolveActiveAssistantTurnId`, while an unfinished remote assistant turn reports "queued".
+    remote_hub
         .mutate_loro_session_doc(
             &ws,
             &target_sid,
             false,
             &lody_ports::LoroSessionDocMutation::SetUserTurnStatus {
-                turn_id: turn2_id,
+                turn_id: turn2_id.clone(),
                 status: "processing".to_string(),
                 mark_read: true,
             },
         )
-        .expect("mark turn 2 processing");
+        .expect("mark turn 2 processing on remote");
+    let mut lagging_proc_patch = BTreeMap::new();
+    lagging_proc_patch.insert("processingUserMsgId".to_string(), json!(turn2_id));
+    remote_hub
+        .update_loro_session_meta_fields(&ws, &target_sid, &lagging_proc_patch)
+        .expect("seed lagging processingUserMsgId");
+    let chat_proc_only = extract_json_payload(
+        runtime
+            .execute(
+                &principal,
+                AppCommand::McpSessionChat {
+                    req: make_chat_req(
+                        "op-chat-processing-only",
+                        &target_sid,
+                        "Processing user only remote follow up",
+                    ),
+                },
+            )
+            .expect("chat with only user processing"),
+    );
+    assert_eq!(chat_proc_only["delivery"], json!("dispatched"));
+    assert_eq!(launches.load(Ordering::SeqCst), 0);
+
+    // Create real unfinished assistant entry via remote session doc mutation (without finishing it),
+    // then sync via prepare_remote_chat_target and verify next chat reports delivery="queued".
+    remote_hub
+        .mutate_loro_session_doc(
+            &ws,
+            &target_sid,
+            false,
+            &lody_ports::LoroSessionDocMutation::EnsureAssistantTurn {
+                assistant_id: "asst-turn-2".to_string(),
+                user_turn_id: turn2_id,
+                timestamp: "2026-12-13T10:01:00.000Z".to_string(),
+                started_at: 1_770_000_005_000,
+                model_info: None,
+            },
+        )
+        .expect("create unfinished remote assistant entry");
     let chat_busy = extract_json_payload(
         runtime
             .execute(
@@ -1597,6 +1675,7 @@ async fn remote_create_chat_settle_idempotency_and_single_executor() {
             .expect("queued remote chat"),
     );
     assert_eq!(chat_busy["delivery"], json!("queued"));
+    assert_eq!(launches.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
