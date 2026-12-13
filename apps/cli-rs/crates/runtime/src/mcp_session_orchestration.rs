@@ -694,7 +694,7 @@ pub(crate) fn build_turn_settlement_hook(
 }
 
 impl DaemonRuntime {
-    async fn acquire_mcp_op_lock(
+    pub(crate) async fn acquire_mcp_op_lock(
         &self,
         requester_session_id: &str,
         operation_id: &str,

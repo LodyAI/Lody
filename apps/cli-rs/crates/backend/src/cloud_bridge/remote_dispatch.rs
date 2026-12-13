@@ -338,14 +338,14 @@ impl CloudCoordinator {
 
         // Start bounded session watcher after initial doc + Meta push succeeds (long-lived
         // retention is held separately via RetainObserver while delegated ops remain active).
-        let _ = self.request_session_watcher(
+        drop(self.request_session_watcher(
             Arc::clone(&link),
             &snap.gateway_base_url,
             session_id.to_string(),
             super::SessionWatcherDemand::TransientLease {
                 retain_ms: super::TRANSIENT_SESSION_RETAIN_MS,
             },
-        );
+        ));
         self.ctx
             .local_push_sink
             .notify_room_updated(workspace_id, doc_room);

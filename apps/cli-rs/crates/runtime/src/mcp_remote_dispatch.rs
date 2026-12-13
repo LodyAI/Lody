@@ -5,8 +5,10 @@ use crate::DaemonRuntime;
 use crate::mcp_session_orchestration::{
     err_struct, map_port_err, normalize_mcp_server_ids, resolve_agent_config,
 };
-use crate::mcp_session_read_helpers::{NormalizedSessionMeta, parse_iso_ms};
-use lody_app::{McpStructuredError, SessionId, UserId, WorkspaceId};
+use crate::mcp_session_read_helpers::{
+    NormalizedSessionMeta, normalize_meta_from_fields, parse_iso_ms,
+};
+use lody_app::{McpStructuredError, UserId, WorkspaceId};
 use lody_ports::{
     DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort, LocalProjectId, MachineAccessCheck,
     MachineAccessDecision, MachineId, OperationItemError, OperationItemStatus, OperationKind,
@@ -444,7 +446,7 @@ impl DaemonRuntime {
         if !is_machine_registered_in_meta(data_plane, workspace_id, target_machine_id) {
             let rh = Arc::clone(&remote_handle);
             let ws = workspace_id.0.clone();
-            let _ = tokio::task::spawn_blocking(move || rh.refresh_workspace_meta(&ws)).await;
+            drop(tokio::task::spawn_blocking(move || rh.refresh_workspace_meta(&ws)).await);
             if !is_machine_registered_in_meta(data_plane, workspace_id, target_machine_id) {
                 return Err(err_struct(
                     "MACHINE_NOT_FOUND",
@@ -863,10 +865,10 @@ impl DaemonRuntime {
             .verify_remote_preconditions(data_plane, ws, &requester_uid, &ctx.expected_machine_id)
             .await?;
 
-        let meta_entry = data_plane
-            .read_session_meta_entry(ws, &ctx.target_sid)
+        let meta_fields = data_plane
+            .read_session_meta_fields_map(ws, &ctx.target_sid)
             .map_err(map_port_err)?;
-        let Some(meta) = meta_entry.as_ref() else {
+        let Some(fields) = meta_fields.as_ref() else {
             return Err(err_struct(
                 "SESSION_NOT_FOUND",
                 format!(
@@ -876,7 +878,11 @@ impl DaemonRuntime {
                 false,
             ));
         };
-        let normalized_meta = NormalizedSessionMeta::from_entry(meta);
+        let normalized_meta = normalize_meta_from_fields(
+            &ctx.target_sid,
+            fields,
+            self.deps.clock.now_epoch_ms().as_i64(),
+        );
         if normalized_meta.machine_id != ctx.expected_machine_id {
             return Err(err_struct(
                 "SESSION_PERMISSION_DENIED",
@@ -929,12 +935,12 @@ impl DaemonRuntime {
             .await?;
 
         if let Some(pid) = local_project_id.as_deref() {
-            let _ = verify_remote_local_project_ownership(
+            drop(verify_remote_local_project_ownership(
                 data_plane,
                 ws,
                 &ctx.expected_machine_id,
                 pid,
-            )?;
+            )?);
         }
         if let Some(cfg_id) = agent_cfg_id.as_deref() {
             let cfg = resolve_agent_config(data_plane, ws, &ctx.expected_machine_id, cfg_id)?;
@@ -1165,8 +1171,9 @@ impl DaemonRuntime {
         if let Some(rh) = self.remote_sync_handle_cloned() {
             let rh_meta = Arc::clone(&rh);
             let ws_meta = op.workspace_id.clone();
-            let _ =
-                tokio::task::spawn_blocking(move || rh_meta.refresh_workspace_meta(&ws_meta)).await;
+            drop(
+                tokio::task::spawn_blocking(move || rh_meta.refresh_workspace_meta(&ws_meta)).await,
+            );
         }
         self.sync_remote_session_for_read(
             &ws,
@@ -1186,10 +1193,16 @@ impl DaemonRuntime {
         }
 
         let meta_opt = dp
-            .read_session_meta_entry(&ws, &ctx.target_sid)
+            .read_session_meta_fields_map(&ws, &ctx.target_sid)
             .ok()
             .flatten()
-            .map(|e| NormalizedSessionMeta::from_entry(&e));
+            .map(|fields| {
+                normalize_meta_from_fields(
+                    &ctx.target_sid,
+                    &fields,
+                    self.deps.clock.now_epoch_ms().as_i64(),
+                )
+            });
         let entries = dp
             .read_loro_session_history_entries(&ws, &ctx.target_sid)
             .unwrap_or_default();
@@ -1703,7 +1716,7 @@ impl DaemonRuntime {
                 return current;
             }
             if !current.items.first().is_some_and(|it| it.input_durable) {
-                let _ = self.recover_remote_active_operation(&current, true).await;
+                drop(self.recover_remote_active_operation(&current, true).await);
                 return self
                     .deps
                     .inbox

@@ -90,12 +90,13 @@ use lody_app::{
 };
 use lody_kernel::{ChildRejectReason, SessionPhase};
 use lody_ports::{
-    AcpAuthenticateOutcome, AcpAuthenticateRequest, AcpAuthenticationProgress, AcpBinaryProgress,
-    AcpCapabilityRefreshOutcome, AcpCapabilityRefreshRequest, AcpLauncherPort, AdmittedTurnInput,
-    AgentConfigRecord, ArtifactRegistryPort, AutomationProgramContext, AutomationSandboxPort,
-    AutomationStorePort, AutomationWorkspaceScope, BackendPort, ClockPort, DataPlaneSyncPort,
-    DiffStorePort, EnginePort, GithubPollerClientPort, HistoryPort, IdGeneratorPort, InboxCategory,
-    InboxStorePort, MachineIdentityPort, MachineMonitorSampler, McpServerMount, PrPollerStorePort,
+    AcpAuthenticateAction, AcpAuthenticateOutcome, AcpAuthenticateRequest,
+    AcpAuthenticationProgress, AcpBinaryProgress, AcpCapabilityRefreshOutcome,
+    AcpCapabilityRefreshRequest, AcpLauncherPort, AdmittedTurnInput, AgentConfigRecord,
+    ArtifactRegistryPort, AutomationProgramContext, AutomationSandboxPort, AutomationStorePort,
+    AutomationWorkspaceScope, BackendPort, ClockPort, DataPlaneSyncPort, DiffStorePort, EnginePort,
+    GithubPollerClientPort, HistoryPort, IdGeneratorPort, InboxCategory, InboxStorePort,
+    MachineIdentityPort, MachineMonitorSampler, McpServerMount, PrPollerStorePort,
     PreviewCandidateRecord, ProjectStorePort, PtyPort, ScheduleLedgerPort, ScheduleProposalInput,
     ScheduleRepoPort, SessionAttachmentPort, SessionHistoryRpcPort, SessionLiveStatus,
     StorageLeasePort, TerminalOpenSpec, WorkspaceBundlePort, WorktreePort,
