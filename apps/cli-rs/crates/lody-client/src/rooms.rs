@@ -1,8 +1,11 @@
 use lody_ports::{MachineId, PortError, PortErrorKind, PortResult, SessionId, WorkspaceId};
 use loro_repo_client::loro_repo_types::{
-    FlockEntry, FlockKey, FlockOp, RoomKey, WirePatch, WirePath, WireValue,
+    DocNodeKind, DocRootContainerKind, DocSchema, FlockEntry, FlockKey, FlockOp, RepoError,
+    RoomKey, WirePatch, WirePath, WirePatternSeg, WireValue,
 };
+use loro_repo_client::{ClientError, DocHandle, Namespace};
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 pub(crate) const SESSION_DOC_PREFIX: &str = "session-";
 pub(crate) const LEGACY_SESSION_COMMENT_DOC_PREFIX: &str = "session-comment-";
@@ -42,6 +45,50 @@ pub(crate) fn device_notes_flock_id(workspace_id: &WorkspaceId) -> String {
 /// Canonical session LoroDoc room id (`session-{sessionId}`).
 pub(crate) fn session_doc_id(session_id: &SessionId) -> String {
     format!("{SESSION_DOC_PREFIX}{}", session_id.0)
+}
+
+/// Canonical session `DocSchema` aligned with TS `sessionDocSchema` so `mq` is created
+/// and resolved as a `MovableList` root and string fields stay atomic values.
+pub(crate) fn session_doc_schema() -> DocSchema {
+    DocSchema {
+        roots: BTreeMap::from([
+            ("session".to_string(), DocRootContainerKind::Map),
+            ("history".to_string(), DocRootContainerKind::List),
+            ("mq".to_string(), DocRootContainerKind::MovableList),
+            ("meta".to_string(), DocRootContainerKind::Map),
+            ("control".to_string(), DocRootContainerKind::Map),
+            ("humanInputReceipts".to_string(), DocRootContainerKind::Map),
+            ("cancelRequest".to_string(), DocRootContainerKind::Map),
+            ("forkOperation".to_string(), DocRootContainerKind::Map),
+            ("notification".to_string(), DocRootContainerKind::Map),
+            ("preview".to_string(), DocRootContainerKind::Map),
+            (
+                "externalHistoryCursor".to_string(),
+                DocRootContainerKind::Map,
+            ),
+            ("acpRuntimeConfig".to_string(), DocRootContainerKind::Map),
+        ]),
+        rules: Vec::new(),
+        default_object: Some(DocNodeKind::Map),
+        default_array: Some(DocNodeKind::List),
+        default_string: Some(DocNodeKind::Value),
+        cid_patterns: vec![vec![WirePatternSeg::Key("mq".into()), WirePatternSeg::Any]],
+    }
+}
+
+/// Opens a session [`DocHandle`] with the canonical `MovableList`-backed `mq` schema.
+pub(crate) fn session_doc(ns: &Namespace, session_id: &SessionId) -> DocHandle {
+    let schema = session_doc_schema();
+    let roots = schema.roots.clone();
+    ns.doc(session_doc_id(session_id), Some(schema))
+        .with_root_containers(roots)
+}
+
+pub(crate) fn is_path_not_found_client_error(err: &ClientError) -> bool {
+    matches!(
+        err,
+        ClientError::Rpc(RepoError::InvalidPatch(msg)) if msg == "path not found"
+    )
 }
 
 /// Canonical schedule LoroDoc room id (`schedule-{scheduleId}`).
