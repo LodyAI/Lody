@@ -18,8 +18,9 @@ use lody_ports::{
     SessionId, StreamsSyncToken, UserId, VirtualClock, WorkspaceId, WorkspaceSecurityMode,
 };
 use loro_repo_client::loro_repo_types::{
-    ClientEnvelope, ClientRequest, FlockEntry, FlockReadPage, FlockStateEntry, RoomKind,
-    RoostUpdateRef, RpcResult, ServerMessage, TxId, UpdateOrigin, WireValue, decode_json_body,
+    ClientEnvelope, ClientRequest, FlockEntry, FlockOp, FlockReadPage, FlockReadSelector,
+    FlockStateEntry, RemoteHealthState, RemoteStatus, RepoError, RoomKey, RoomKind, RoostUpdateRef,
+    RpcResult, ServerMessage, TxId, UpdateOrigin, WireValue, WritePrecondition, decode_json_body,
     encode_length_prefixed,
 };
 use loro_repo_client::{ClientOptions, FramedStreamTransport, RepoClient};
@@ -250,6 +251,8 @@ struct ServerState {
     ephemeral: BTreeMap<(String, String, String), BTreeMap<String, Value>>,
     meta_subs: BTreeMap<(String, String), u64>,
     doc_update_subs: BTreeMap<(String, String), u64>,
+    remotes: BTreeMap<(String, String), bool>,
+    fail_next_meta_write: Option<(String, String)>,
     auth_replies: VecDeque<ClientRequest>,
 }
 
@@ -267,6 +270,8 @@ impl ServerState {
             ephemeral: BTreeMap::new(),
             meta_subs: BTreeMap::new(),
             doc_update_subs: BTreeMap::new(),
+            remotes: BTreeMap::new(),
+            fail_next_meta_write: None,
             auth_replies: VecDeque::new(),
         }
     }
@@ -324,11 +329,19 @@ impl InMemoryServerHandle {
                 | ClientRequest::LoroExportRaw { namespace: ns, .. }
                 | ClientRequest::LoroImportRaw { namespace: ns, .. }
                 | ClientRequest::FlockScan { namespace: ns, .. }
+                | ClientRequest::FlockScanPage { namespace: ns, .. }
+                | ClientRequest::FlockReadMany { namespace: ns, .. }
                 | ClientRequest::FlockGet { namespace: ns, .. }
                 | ClientRequest::FlockBatch { namespace: ns, .. }
+                | ClientRequest::FlockBatchConditional { namespace: ns, .. }
                 | ClientRequest::RoostRead { namespace: ns, .. }
                 | ClientRequest::RoostWriteBatch { namespace: ns, .. }
+                | ClientRequest::ConfigureRemote { namespace: ns, .. }
+                | ClientRequest::RemoveRemote { namespace: ns, .. }
+                | ClientRequest::DropNamespace { namespace: ns, .. }
+                | ClientRequest::GetRemoteStatus { namespace: ns, .. }
                 | ClientRequest::SyncNamespace { namespace: ns, .. }
+                | ClientRequest::SyncRooms { namespace: ns, .. }
                     if ns == namespace =>
                 {
                     Some(format!("{:?}", env.request))
@@ -336,6 +349,41 @@ impl InMemoryServerHandle {
                 _ => None,
             })
             .collect()
+    }
+
+    fn sync_rooms_calls_for(&self, namespace: &str) -> Vec<(Option<String>, Vec<RoomKey>, bool)> {
+        self.state
+            .lock()
+            .requests
+            .iter()
+            .filter_map(|env| match &env.request {
+                ClientRequest::SyncRooms {
+                    namespace: ns,
+                    remote_id,
+                    rooms,
+                    pull_only,
+                } if ns == namespace => Some((remote_id.clone(), rooms.clone(), *pull_only)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn has_configure_remote_for(&self, namespace: &str) -> bool {
+        self.state.lock().requests.iter().any(|env| {
+            matches!(
+                &env.request,
+                ClientRequest::ConfigureRemote { namespace: ns, .. } if ns == namespace
+            )
+        })
+    }
+
+    fn has_get_remote_status_for(&self, namespace: &str) -> bool {
+        self.state.lock().requests.iter().any(|env| {
+            matches!(
+                &env.request,
+                ClientRequest::GetRemoteStatus { namespace: ns, .. } if ns == namespace
+            )
+        })
     }
 }
 
@@ -390,6 +438,120 @@ fn spawn_in_memory_server() -> (Arc<RepoClient>, InMemoryServerHandle) {
     (repo_client, handle)
 }
 
+fn wire_key_strings(key: &[WireValue]) -> Vec<String> {
+    key.iter()
+        .filter_map(|wv| serde_json::to_value(wv).ok())
+        .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+        .collect()
+}
+
+fn to_flock_state_entry(k: &[String], v: &Value) -> FlockStateEntry {
+    FlockStateEntry {
+        key: k
+            .iter()
+            .map(|s| serde_json::from_value(Value::String(s.clone())).expect("key part"))
+            .collect(),
+        value: serde_json::from_value(v.clone()).expect("val"),
+        deleted: false,
+    }
+}
+
+fn apply_flock_batch_ops(
+    guard: &mut ServerState,
+    outbound_tx: &mpsc::UnboundedSender<ServerMessage>,
+    req_id: u64,
+    namespace: String,
+    room: RoomKey,
+    ops: Vec<FlockOp>,
+) -> Option<ServerMessage> {
+    let _ = guard
+        .flocks
+        .entry((namespace.clone(), room.id.clone()))
+        .or_default();
+    if ops.is_empty() {
+        let tx = guard.next_tx();
+        let rtx = guard.room_tx(&namespace, &room.id);
+        return Some(ServerMessage::Ok {
+            req_id,
+            data: RpcResult::Ack {
+                tx_id: tx,
+                room_tx_id: rtx,
+            },
+        });
+    }
+    let table = guard
+        .flocks
+        .entry((namespace.clone(), room.id.clone()))
+        .or_default();
+    let mut delta_entries = Vec::new();
+    for op in ops {
+        match op {
+            FlockOp::Put { key, value } => {
+                let strs = wire_key_strings(&key);
+                let val = serde_json::to_value(&value).unwrap_or(Value::Null);
+                table.insert(strs, val);
+                delta_entries.push(FlockStateEntry {
+                    key,
+                    value,
+                    deleted: false,
+                });
+            }
+            FlockOp::Delete { key } => {
+                let strs = wire_key_strings(&key);
+                table.remove(&strs);
+                delta_entries.push(FlockStateEntry {
+                    key,
+                    value: WireValue::default(),
+                    deleted: true,
+                });
+            }
+        }
+    }
+    let tx = guard.next_tx();
+    let prev_rtx = guard.room_tx(&namespace, &room.id);
+    let rtx = guard.bump_room_tx(&namespace, &room.id);
+    if room.kind == RoomKind::Meta
+        && let Some(sub_id) = guard.meta_subs.get(&(namespace, room.id)).copied()
+        && let Ok(changes) =
+            serde_json::to_value(&delta_entries).and_then(serde_json::from_value::<WireValue>)
+    {
+        let _sent = outbound_tx.send(ServerMessage::FlockChanges {
+            sub_id,
+            from_room_tx_id: prev_rtx,
+            tx_id: tx,
+            room_tx_id: rtx,
+            changes,
+            gap: false,
+            origin: UpdateOrigin::Local,
+        });
+    }
+    Some(ServerMessage::Ok {
+        req_id,
+        data: RpcResult::Ack {
+            tx_id: tx,
+            room_tx_id: rtx,
+        },
+    })
+}
+
+fn build_remote_status(namespace: String, remote_id: String, paused: bool) -> RemoteStatus {
+    RemoteStatus {
+        namespace,
+        remote_id,
+        health: if paused {
+            RemoteHealthState::Paused
+        } else {
+            RemoteHealthState::Idle
+        },
+        paused,
+        pending_outbox: 0,
+        unsealed_outbox: 0,
+        sealed_outbox: 0,
+        blocked_rooms: Vec::new(),
+        last_error: None,
+    }
+}
+
 fn handle_server_envelope(
     state: &Arc<Mutex<ServerState>>,
     outbound_tx: &mpsc::UnboundedSender<ServerMessage>,
@@ -408,7 +570,9 @@ fn handle_server_envelope(
         | ClientRequest::Unsubscribe { .. }
         | ClientRequest::EphemeralSet { .. }
         | ClientRequest::TextIndexDefine { .. }
-        | ClientRequest::TextIndexDrop { .. } => {
+        | ClientRequest::TextIndexDrop { .. }
+        | ClientRequest::SetSnapshotPolicy { .. }
+        | ClientRequest::SetLiveTransport { .. } => {
             let tx = guard.next_tx();
             Some(ServerMessage::Ok {
                 req_id,
@@ -418,7 +582,102 @@ fn handle_server_envelope(
                 },
             })
         }
-        ClientRequest::SyncNamespace { .. } | ClientRequest::SyncRooms { .. } => {
+        ClientRequest::ConfigureRemote { namespace, remote } => {
+            if let Err(error) = remote.validate() {
+                return Some(ServerMessage::Err { req_id, error });
+            }
+            guard
+                .remotes
+                .insert((namespace, remote.remote_id), remote.paused);
+            let tx = guard.next_tx();
+            Some(ServerMessage::Ok {
+                req_id,
+                data: RpcResult::Ack {
+                    tx_id: tx,
+                    room_tx_id: tx,
+                },
+            })
+        }
+        ClientRequest::RemoveRemote {
+            namespace,
+            remote_id,
+        } => {
+            guard.remotes.remove(&(namespace, remote_id));
+            let tx = guard.next_tx();
+            Some(ServerMessage::Ok {
+                req_id,
+                data: RpcResult::Ack {
+                    tx_id: tx,
+                    room_tx_id: tx,
+                },
+            })
+        }
+        ClientRequest::DropNamespace { namespace } => {
+            guard.remotes.retain(|(ns, _), _| ns != &namespace);
+            guard.room_txs.retain(|(ns, _), _| ns != &namespace);
+            guard.flocks.retain(|(ns, _), _| ns != &namespace);
+            guard.docs_json.retain(|(ns, _), _| ns != &namespace);
+            guard.docs_raw.retain(|(ns, _), _| ns != &namespace);
+            guard.roost_turns.retain(|(ns, _), _| ns != &namespace);
+            guard.meta_subs.retain(|(ns, _), _| ns != &namespace);
+            guard.doc_update_subs.retain(|(ns, _), _| ns != &namespace);
+            let tx = guard.next_tx();
+            Some(ServerMessage::Ok {
+                req_id,
+                data: RpcResult::Ack {
+                    tx_id: tx,
+                    room_tx_id: tx,
+                },
+            })
+        }
+        ClientRequest::GetRemoteStatus {
+            namespace,
+            remote_id,
+        } => {
+            let statuses = match remote_id {
+                Some(target) => {
+                    let Some(&paused) = guard.remotes.get(&(namespace.clone(), target.clone()))
+                    else {
+                        return Some(ServerMessage::Err {
+                            req_id,
+                            error: RepoError::InvalidQuery(format!(
+                                "remote '{target}' is not configured"
+                            )),
+                        });
+                    };
+                    vec![build_remote_status(namespace, target, paused)]
+                }
+                None => guard
+                    .remotes
+                    .iter()
+                    .filter(|((ns, _), _)| ns == &namespace)
+                    .map(|((ns, rid), &paused)| {
+                        build_remote_status(ns.clone(), rid.clone(), paused)
+                    })
+                    .collect(),
+            };
+            Some(ServerMessage::Ok {
+                req_id,
+                data: RpcResult::RemoteStatusSnapshot { statuses },
+            })
+        }
+        ClientRequest::SyncNamespace {
+            namespace,
+            remote_id,
+        }
+        | ClientRequest::SyncRooms {
+            namespace,
+            remote_id,
+            ..
+        } => {
+            if let Some(target) = remote_id
+                && !guard.remotes.contains_key(&(namespace, target.clone()))
+            {
+                return Some(ServerMessage::Err {
+                    req_id,
+                    error: RepoError::InvalidQuery(format!("remote '{target}' is not configured")),
+                });
+            }
             let tx = guard.next_tx();
             Some(ServerMessage::Ok {
                 req_id,
@@ -434,67 +693,150 @@ fn handle_server_envelope(
             namespace,
             room,
             ops,
+            precondition,
             ..
         } => {
-            let table = guard
-                .flocks
-                .entry((namespace.clone(), room.id.clone()))
-                .or_default();
-            let mut delta_entries = Vec::new();
-            for op in ops {
-                match op {
-                    loro_repo_client::loro_repo_types::FlockOp::Put { key, value } => {
-                        let strs: Vec<String> = key
-                            .iter()
-                            .filter_map(|wv| serde_json::to_value(wv).ok())
-                            .filter_map(|v| v.as_str().map(ToOwned::to_owned))
-                            .collect();
-                        let val = serde_json::to_value(&value).unwrap_or(Value::Null);
-                        table.insert(strs, val);
-                        delta_entries.push(FlockStateEntry {
-                            key,
-                            value,
-                            deleted: false,
-                        });
-                    }
-                    loro_repo_client::loro_repo_types::FlockOp::Delete { key } => {
-                        let strs: Vec<String> = key
-                            .iter()
-                            .filter_map(|wv| serde_json::to_value(wv).ok())
-                            .filter_map(|v| v.as_str().map(ToOwned::to_owned))
-                            .collect();
-                        table.remove(&strs);
-                        delta_entries.push(FlockStateEntry {
-                            key,
-                            value: WireValue::default(),
-                            deleted: true,
-                        });
-                    }
+            let cur_rtx = guard.room_tx(&namespace, &room.id);
+            match precondition {
+                Some(WritePrecondition::Cas {
+                    expected_room_tx_id,
+                }) if cur_rtx != expected_room_tx_id => {
+                    return Some(ServerMessage::Err {
+                        req_id,
+                        error: RepoError::PreconditionFailed {
+                            expected: expected_room_tx_id,
+                            actual: cur_rtx,
+                        },
+                    });
                 }
+                Some(WritePrecondition::Rebase { .. }) => {
+                    return Some(ServerMessage::Err {
+                        req_id,
+                        error: RepoError::Unsupported(
+                            "rebase precondition is only supported on loro_doc rooms".into(),
+                        ),
+                    });
+                }
+                _ => {}
             }
-            let tx = guard.next_tx();
-            let prev_rtx = guard.room_tx(&namespace, &room.id);
-            let rtx = guard.bump_room_tx(&namespace, &room.id);
             if room.kind == RoomKind::Meta
-                && let Some(sub_id) = guard.meta_subs.get(&(namespace, room.id)).copied()
-                && let Ok(changes) = serde_json::to_value(&delta_entries)
-                    .and_then(serde_json::from_value::<WireValue>)
+                && let Some((target_doc, target_field)) = guard.fail_next_meta_write.clone()
+                && ops.iter().any(|op| {
+                    matches!(
+                        op,
+                        FlockOp::Put { key, .. }
+                            if wire_key_strings(key)
+                                == ["m", target_doc.as_str(), target_field.as_str()]
+                    )
+                })
             {
-                let _sent = outbound_tx.send(ServerMessage::FlockChanges {
-                    sub_id,
-                    from_room_tx_id: prev_rtx,
-                    tx_id: tx,
-                    room_tx_id: rtx,
-                    changes,
-                    gap: false,
-                    origin: UpdateOrigin::Local,
+                guard.fail_next_meta_write = None;
+                return Some(ServerMessage::Err {
+                    req_id,
+                    error: RepoError::Storage("injected meta publish failure".into()),
                 });
             }
+            apply_flock_batch_ops(&mut guard, outbound_tx, req_id, namespace, room, ops)
+        }
+        ClientRequest::FlockBatchConditional {
+            namespace,
+            room,
+            ops,
+            read_set,
+            ..
+        } => {
+            let cur_rtx = guard.room_tx(&namespace, &room.id);
+            let prefix = format!("mock-readset:{namespace}:{}:", room.id);
+            let Some(expected_rtx) = read_set
+                .strip_prefix(&prefix)
+                .and_then(|s| s.parse::<u64>().ok())
+                .map(TxId)
+            else {
+                return Some(ServerMessage::Err {
+                    req_id,
+                    error: RepoError::InvalidPatch("invalid mock read_set".into()),
+                });
+            };
+            if cur_rtx != expected_rtx {
+                return Some(ServerMessage::Err {
+                    req_id,
+                    error: RepoError::PreconditionFailed {
+                        expected: expected_rtx,
+                        actual: cur_rtx,
+                    },
+                });
+            }
+            apply_flock_batch_ops(&mut guard, outbound_tx, req_id, namespace, room, ops)
+        }
+        ClientRequest::FlockReadMany {
+            namespace,
+            room,
+            selectors,
+            budget,
+        } => {
+            if selectors.len() > 128 {
+                return Some(ServerMessage::Err {
+                    req_id,
+                    error: RepoError::InvalidPatch("at most 128 read selectors".into()),
+                });
+            }
+            if budget.max_rows == 0 || budget.max_bytes == 0 {
+                return Some(ServerMessage::Err {
+                    req_id,
+                    error: RepoError::BudgetExceeded("read_many budget exhausted".into()),
+                });
+            }
+            let table = guard.flocks.get(&(namespace.clone(), room.id.clone()));
+            let mut results = Vec::with_capacity(selectors.len());
+            let mut row_count = 0usize;
+            let mut byte_count = 0usize;
+            for selector in selectors {
+                let mut rows = Vec::new();
+                match selector {
+                    FlockReadSelector::Key { key } => {
+                        let target = wire_key_strings(&key);
+                        if target.is_empty() {
+                            return Some(ServerMessage::Err {
+                                req_id,
+                                error: RepoError::InvalidPatch("empty flock key".into()),
+                            });
+                        }
+                        if let Some(table) = table
+                            && let Some((k, v)) = table.get_key_value(&target)
+                        {
+                            row_count += 1;
+                            rows.push(to_flock_state_entry(k, v));
+                        }
+                    }
+                    FlockReadSelector::Prefix { prefix } => {
+                        let pref = wire_key_strings(&prefix);
+                        if let Some(table) = table {
+                            for (k, v) in table.iter().filter(|(k, _)| k.starts_with(&pref)) {
+                                row_count += 1;
+                                rows.push(to_flock_state_entry(k, v));
+                            }
+                        }
+                    }
+                }
+                byte_count += serde_json::to_vec(&rows).map(|b| b.len()).unwrap_or(0);
+                if row_count > budget.max_rows || byte_count > budget.max_bytes {
+                    return Some(ServerMessage::Err {
+                        req_id,
+                        error: RepoError::BudgetExceeded("read_many budget exhausted".into()),
+                    });
+                }
+                results.push(rows);
+            }
+            let tx = guard.next_tx();
+            let rtx = guard.room_tx(&namespace, &room.id);
+            let read_set = format!("mock-readset:{namespace}:{}:{}", room.id, rtx.0);
             Some(ServerMessage::Ok {
                 req_id,
-                data: RpcResult::Ack {
+                data: RpcResult::FlockReadMany {
                     tx_id: tx,
                     room_tx_id: rtx,
+                    results,
+                    read_set,
                 },
             })
         }
@@ -677,12 +1019,27 @@ fn handle_server_envelope(
             namespace,
             room,
             patch,
+            precondition,
             ..
         } => {
+            let cur_rtx = guard.room_tx(&namespace, &room.id);
+            if let Some(WritePrecondition::Cas {
+                expected_room_tx_id,
+            }) = precondition
+                && cur_rtx != expected_room_tx_id
+            {
+                return Some(ServerMessage::Err {
+                    req_id,
+                    error: RepoError::PreconditionFailed {
+                        expected: expected_room_tx_id,
+                        actual: cur_rtx,
+                    },
+                });
+            }
             let ops = serde_json::to_value(patch).expect("patch json");
             let doc = guard
                 .docs_json
-                .entry((namespace, room.id))
+                .entry((namespace.clone(), room.id.clone()))
                 .or_insert_with(|| json!({}));
             if let Some(arr) = ops.as_array() {
                 for op in arr {
@@ -707,11 +1064,12 @@ fn handle_server_envelope(
                 }
             }
             let tx = guard.next_tx();
+            let rtx = guard.bump_room_tx(&namespace, &room.id);
             Some(ServerMessage::Ok {
                 req_id,
                 data: RpcResult::Ack {
                     tx_id: tx,
-                    room_tx_id: tx,
+                    room_tx_id: rtx,
                 },
             })
         }
@@ -724,15 +1082,16 @@ fn handle_server_envelope(
             let segs = path_json.as_array().cloned().unwrap_or_default();
             let val = guard
                 .docs_json
-                .get(&(namespace, room.id))
+                .get(&(namespace.clone(), room.id.clone()))
                 .map(|root| read_json_path(root, &segs))
                 .unwrap_or(Value::Null);
             let tx = guard.next_tx();
+            let rtx = guard.room_tx(&namespace, &room.id);
             Some(ServerMessage::Ok {
                 req_id,
                 data: RpcResult::DocSnapshot {
                     tx_id: tx,
-                    room_tx_id: tx,
+                    room_tx_id: rtx,
                     value: serde_json::from_value(val).expect("wv"),
                 },
             })
@@ -882,16 +1241,10 @@ fn handle_server_envelope(
                 },
             },
         }),
-        _ => {
-            let tx = guard.next_tx();
-            Some(ServerMessage::Ok {
-                req_id,
-                data: RpcResult::Ack {
-                    tx_id: tx,
-                    room_tx_id: tx,
-                },
-            })
-        }
+        other => Some(ServerMessage::Err {
+            req_id,
+            error: RepoError::Unsupported(format!("unhandled mock request: {other:?}")),
+        }),
     }
 }
 
@@ -954,9 +1307,10 @@ fn splice_json_path(root: &mut Value, path: &[Value], at: usize, del: usize, ite
     }
 }
 
-fn build_test_runtime(
+fn build_test_runtime_with_profile(
     e2ee_engine: Arc<dyn ClientE2eeEngine>,
     clock: Arc<VirtualClock>,
+    profile: ServerProfile,
 ) -> (
     Arc<LodyClientRuntime>,
     InMemoryServerHandle,
@@ -964,7 +1318,7 @@ fn build_test_runtime(
 ) {
     let (repo_client, server) = spawn_in_memory_server();
     let backend = Arc::new(MockControlBackend {
-        profile: test_profile(),
+        profile,
         auth: MockAuthAccess {
             registered_machines: Mutex::new(Vec::new()),
         },
@@ -988,6 +1342,17 @@ fn build_test_runtime(
         clock,
     ));
     (runtime, server, host_bridge)
+}
+
+fn build_test_runtime(
+    e2ee_engine: Arc<dyn ClientE2eeEngine>,
+    clock: Arc<VirtualClock>,
+) -> (
+    Arc<LodyClientRuntime>,
+    InMemoryServerHandle,
+    Arc<MockHostBridge>,
+) {
+    build_test_runtime_with_profile(e2ee_engine, clock, test_profile())
 }
 
 #[tokio::test]
@@ -1172,6 +1537,146 @@ async fn auth_token_provider_domains_projection_and_doc_bridge_end_to_end() {
         })
         .await
         .expect("send message");
+
+    // Replaying session create after rename must preserve renamed title, fill only missing fields, and keep mq intact.
+    runtime
+        .execute(ClientCommand::Session {
+            action: "rename".to_string(),
+            workspace_id: ws.clone(),
+            session_id: Some(sid.clone()),
+            turn_id: None,
+            payload: json!({ "title": "Renamed Session" }),
+        })
+        .await
+        .expect("rename session");
+    runtime
+        .execute(ClientCommand::Session {
+            action: "create".to_string(),
+            workspace_id: ws.clone(),
+            session_id: Some(sid.clone()),
+            turn_id: None,
+            payload: json!({ "title": "Stale Retry Title", "topic": "filled-missing" }),
+        })
+        .await
+        .expect("replay create on active session");
+    let after_replay = runtime
+        .execute(ClientCommand::Session {
+            action: "get".to_string(),
+            workspace_id: ws.clone(),
+            session_id: Some(sid.clone()),
+            turn_id: None,
+            payload: json!({}),
+        })
+        .await
+        .expect("get session after replay create");
+    let ClientReply::Json {
+        data: replay_data, ..
+    } = after_replay
+    else {
+        panic!("expected json reply");
+    };
+    assert_eq!(replay_data["deleted"], json!(false));
+    assert_eq!(replay_data["meta"]["title"], json!("Renamed Session"));
+    assert_eq!(replay_data["meta"]["topic"], json!("filled-missing"));
+    assert_eq!(replay_data["doc"]["mq"][0]["turnId"], json!("turn-1"));
+
+    // Deleted session must reject create replay with Conflict and stay deleted.
+    let sid_del = SessionId("sess-deleted".to_string());
+    runtime
+        .execute(ClientCommand::Session {
+            action: "create".to_string(),
+            workspace_id: ws.clone(),
+            session_id: Some(sid_del.clone()),
+            turn_id: None,
+            payload: json!({ "title": "To Delete" }),
+        })
+        .await
+        .expect("create deleted-target session");
+    runtime
+        .execute(ClientCommand::Session {
+            action: "delete".to_string(),
+            workspace_id: ws.clone(),
+            session_id: Some(sid_del.clone()),
+            turn_id: None,
+            payload: json!({}),
+        })
+        .await
+        .expect("delete session");
+    let deleted_create_err = runtime
+        .execute(ClientCommand::Session {
+            action: "create".to_string(),
+            workspace_id: ws.clone(),
+            session_id: Some(sid_del.clone()),
+            turn_id: None,
+            payload: json!({ "title": "Must Not Resurrect" }),
+        })
+        .await
+        .expect_err("replaying create on deleted session must conflict");
+    assert_eq!(deleted_create_err.kind, lody_ports::PortErrorKind::Conflict);
+    let after_del_get = runtime
+        .execute(ClientCommand::Session {
+            action: "get".to_string(),
+            workspace_id: ws.clone(),
+            session_id: Some(sid_del),
+            turn_id: None,
+            payload: json!({}),
+        })
+        .await
+        .expect("get deleted session");
+    let ClientReply::Json {
+        data: deleted_data, ..
+    } = after_del_get
+    else {
+        panic!("expected json reply");
+    };
+    assert_eq!(deleted_data["deleted"], json!(true));
+    assert_eq!(deleted_data["meta"]["title"], json!("To Delete"));
+
+    // Pre-existing latestUserMsgId without lastHandledUserMsgId must NOT drop first send of that turnId.
+    let sid_pre = SessionId("sess-latest-pre".to_string());
+    runtime
+        .execute(ClientCommand::Session {
+            action: "create".to_string(),
+            workspace_id: ws.clone(),
+            session_id: Some(sid_pre.clone()),
+            turn_id: None,
+            payload: json!({ "title": "Pre-seeded", "latestUserMsgId": "turn-pre-a" }),
+        })
+        .await
+        .expect("create pre-seeded latestUserMsgId session");
+    runtime
+        .execute(ClientCommand::Extended {
+            namespace: "message".to_string(),
+            action: "send".to_string(),
+            schema_version: 1,
+            payload: json!({
+                "workspaceId": ws.0,
+                "sessionId": sid_pre.0,
+                "turnId": "turn-pre-a",
+                "prompt": "must enqueue first turn",
+            }),
+        })
+        .await
+        .expect("first send matching pre-seeded latestUserMsgId must enqueue");
+    let after_pre_get = runtime
+        .execute(ClientCommand::Session {
+            action: "get".to_string(),
+            workspace_id: ws.clone(),
+            session_id: Some(sid_pre),
+            turn_id: None,
+            payload: json!({}),
+        })
+        .await
+        .expect("get pre-seeded session");
+    let ClientReply::Json { data: pre_data, .. } = after_pre_get else {
+        panic!("expected json reply");
+    };
+    let pre_mq = pre_data["doc"]["mq"]
+        .as_array()
+        .expect("mq array after first send");
+    assert_eq!(pre_mq.len(), 1);
+    assert_eq!(pre_mq[0]["turnId"], json!("turn-pre-a"));
+    assert_eq!(pre_mq[0]["prompt"], json!("must enqueue first turn"));
 
     let _roost = runtime
         .execute(ClientCommand::History {
@@ -1648,6 +2153,462 @@ async fn doc_bridge_pins_workspace_and_today_manager_syncs_via_repo_client() {
         .expect("hydrate persisted page on mgr_b");
     assert_eq!(hydrated.visible.len(), 1);
     assert_eq!(hydrated.visible[0].text, "persisted via repo client");
+
+    runtime.stop().await.expect("stop");
+}
+
+#[tokio::test]
+async fn local_no_remote_session_create_and_send_syncs_meta_without_get_remote_status() {
+    let e2ee = Arc::new(PlaintextStubE2eeEngine::new());
+    let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let mut local_profile = test_profile();
+    local_profile.discovery.streams_sync_url = None;
+    let (runtime, server, _) =
+        build_test_runtime_with_profile(e2ee, Arc::clone(&clock), local_profile.clone());
+    let mut events = runtime.subscribe_events().await.expect("subscribe events");
+
+    runtime
+        .start(ClientStartConfig {
+            server_profile: local_profile,
+            base_data_dir: PathBuf::from("/tmp/lody-test-local-no-remote"),
+            initial_workspace_id: None,
+            read_only_offline: false,
+        })
+        .await
+        .expect("start local runtime");
+
+    let ws_local = WorkspaceId("ws-local-no-remote".to_string());
+    runtime
+        .execute(ClientCommand::Workspace {
+            action: "pin_security_mode".to_string(),
+            workspace_id: Some(ws_local.clone()),
+            payload: json!({ "mode": "plaintext" }),
+        })
+        .await
+        .expect("pin local plaintext");
+    runtime
+        .set_active(Some(ws_local.clone()))
+        .await
+        .expect("set active local workspace");
+
+    let sid = SessionId("sess-local-1".to_string());
+    runtime
+        .execute(ClientCommand::Session {
+            action: "create".to_string(),
+            workspace_id: ws_local.clone(),
+            session_id: Some(sid.clone()),
+            turn_id: None,
+            payload: json!({ "title": "Local No Remote" }),
+        })
+        .await
+        .expect("local create must succeed without remote configured");
+
+    runtime
+        .execute(ClientCommand::Extended {
+            namespace: "message".to_string(),
+            action: "send".to_string(),
+            schema_version: 1,
+            payload: json!({
+                "workspaceId": ws_local.0,
+                "sessionId": sid.0,
+                "turnId": "turn-local-1",
+                "prompt": "local no-remote send",
+            }),
+        })
+        .await
+        .expect("local send must succeed without remote configured");
+
+    let got = runtime
+        .execute(ClientCommand::Session {
+            action: "get".to_string(),
+            workspace_id: ws_local.clone(),
+            session_id: Some(sid.clone()),
+            turn_id: None,
+            payload: json!({}),
+        })
+        .await
+        .expect("get local session");
+    let ClientReply::Json { data, .. } = got else {
+        panic!("expected json reply");
+    };
+    assert_eq!(data["deleted"], json!(false));
+    assert_eq!(data["meta"]["title"], json!("Local No Remote"));
+    assert_eq!(data["meta"]["latestUserMsgId"], json!("turn-local-1"));
+    assert_eq!(
+        data["meta"]["messageQueueUpdatedAt"],
+        json!(clock.now_epoch_ms().as_u64())
+    );
+    let mq = data["doc"]["mq"].as_array().expect("local mq array");
+    assert_eq!(mq.len(), 1);
+    assert_eq!(mq[0]["turnId"], json!("turn-local-1"));
+
+    let mut saw_queued = false;
+    while let Ok(ev) = events.try_recv() {
+        if matches!(
+            ev.kind,
+            ClientEventKind::Session(SessionEvent::ActivityChanged {
+                ref workspace_id,
+                ref session_id,
+                ref state,
+            }) if workspace_id == &ws_local && session_id == &sid && state == "queued"
+        ) {
+            saw_queued = true;
+        }
+    }
+    assert!(saw_queued, "local no-remote send must emit queued event");
+
+    let sync_calls = server.sync_rooms_calls_for(&ws_local.0);
+    assert!(
+        sync_calls.len() >= 2,
+        "create and send must cold-pull meta via sync_rooms(None, true)"
+    );
+    assert!(
+        sync_calls
+            .iter()
+            .all(|(remote_id, rooms, pull_only)| remote_id.is_none()
+                && rooms.as_slice() == [RoomKey::meta()]
+                && *pull_only)
+    );
+    assert!(!server.has_configure_remote_for(&ws_local.0));
+    assert!(!server.has_get_remote_status_for(&ws_local.0));
+    assert!(server.state.lock().remotes.is_empty());
+
+    runtime.stop().await.expect("stop");
+}
+
+#[tokio::test]
+async fn deleted_session_rejects_send_and_interrupted_meta_retry_publishes_receipt() {
+    let e2ee = Arc::new(PlaintextStubE2eeEngine::new());
+    let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let (runtime, server, _) = build_test_runtime(e2ee, Arc::clone(&clock));
+    let mut events = runtime.subscribe_events().await.expect("subscribe events");
+
+    runtime
+        .start(ClientStartConfig {
+            server_profile: test_profile(),
+            base_data_dir: PathBuf::from("/tmp/lody-test-mq-regression"),
+            initial_workspace_id: None,
+            read_only_offline: false,
+        })
+        .await
+        .expect("start runtime");
+
+    let ws = WorkspaceId("ws-mq-regression".to_string());
+    runtime
+        .execute(ClientCommand::Workspace {
+            action: "pin_security_mode".to_string(),
+            workspace_id: Some(ws.clone()),
+            payload: json!({ "mode": "plaintext" }),
+        })
+        .await
+        .expect("pin plaintext");
+    runtime
+        .set_active(Some(ws.clone()))
+        .await
+        .expect("set active workspace");
+
+    // 1. Deleted session must reject message.send with Conflict without enqueueing, writing meta, or notifying.
+    let sid_del = SessionId("sess-deleted-send".to_string());
+    runtime
+        .execute(ClientCommand::Session {
+            action: "create".to_string(),
+            workspace_id: ws.clone(),
+            session_id: Some(sid_del.clone()),
+            turn_id: None,
+            payload: json!({ "title": "Deleted Before Send" }),
+        })
+        .await
+        .expect("create deleted session");
+    runtime
+        .execute(ClientCommand::Session {
+            action: "delete".to_string(),
+            workspace_id: ws.clone(),
+            session_id: Some(sid_del.clone()),
+            turn_id: None,
+            payload: json!({}),
+        })
+        .await
+        .expect("delete session");
+    while events.try_recv().is_ok() {}
+    let deleted_send_err = runtime
+        .execute(ClientCommand::Extended {
+            namespace: "message".to_string(),
+            action: "send".to_string(),
+            schema_version: 1,
+            payload: json!({
+                "workspaceId": ws.0,
+                "sessionId": sid_del.0,
+                "turnId": "turn-after-delete",
+                "prompt": "must not enqueue deleted session",
+            }),
+        })
+        .await
+        .expect_err("sending to deleted session must conflict");
+    assert_eq!(deleted_send_err.kind, lody_ports::PortErrorKind::Conflict);
+    let after_del_send = runtime
+        .execute(ClientCommand::Session {
+            action: "get".to_string(),
+            workspace_id: ws.clone(),
+            session_id: Some(sid_del.clone()),
+            turn_id: None,
+            payload: json!({}),
+        })
+        .await
+        .expect("get deleted session after rejected send");
+    let ClientReply::Json {
+        data: after_del_send_data,
+        ..
+    } = after_del_send
+    else {
+        panic!("expected json reply");
+    };
+    assert_eq!(after_del_send_data["deleted"], json!(true));
+    assert!(
+        after_del_send_data["doc"]["mq"]
+            .as_array()
+            .is_none_or(Vec::is_empty)
+    );
+    assert!(after_del_send_data["meta"].get("latestUserMsgId").is_none());
+    assert!(
+        after_del_send_data["meta"]
+            .get("messageQueueUpdatedAt")
+            .is_none()
+    );
+    let mut saw_deleted_activity = false;
+    while let Ok(ev) = events.try_recv() {
+        if matches!(
+            ev.kind,
+            ClientEventKind::Session(SessionEvent::ActivityChanged {
+                ref workspace_id,
+                ref session_id,
+                ..
+            }) if workspace_id == &ws && session_id == &sid_del
+        ) {
+            saw_deleted_activity = true;
+        }
+    }
+    assert!(
+        !saw_deleted_activity,
+        "deleted session send must not emit activity notification"
+    );
+
+    // Deleting after a queued turn also must reject retry of that queued turn.
+    let sid_del_queued = SessionId("sess-deleted-after-enqueue".to_string());
+    runtime
+        .execute(ClientCommand::Session {
+            action: "create".to_string(),
+            workspace_id: ws.clone(),
+            session_id: Some(sid_del_queued.clone()),
+            turn_id: None,
+            payload: json!({ "title": "Queued Then Deleted" }),
+        })
+        .await
+        .expect("create queued-then-deleted session");
+    runtime
+        .execute(ClientCommand::Extended {
+            namespace: "message".to_string(),
+            action: "send".to_string(),
+            schema_version: 1,
+            payload: json!({
+                "workspaceId": ws.0,
+                "sessionId": sid_del_queued.0,
+                "turnId": "turn-before-delete",
+                "prompt": "queued before delete",
+            }),
+        })
+        .await
+        .expect("enqueue before delete");
+    runtime
+        .execute(ClientCommand::Session {
+            action: "delete".to_string(),
+            workspace_id: ws.clone(),
+            session_id: Some(sid_del_queued.clone()),
+            turn_id: None,
+            payload: json!({}),
+        })
+        .await
+        .expect("delete after enqueue");
+    while events.try_recv().is_ok() {}
+    let retry_deleted_err = runtime
+        .execute(ClientCommand::Extended {
+            namespace: "message".to_string(),
+            action: "send".to_string(),
+            schema_version: 1,
+            payload: json!({
+                "workspaceId": ws.0,
+                "sessionId": sid_del_queued.0,
+                "turnId": "turn-before-delete",
+                "prompt": "queued before delete",
+            }),
+        })
+        .await
+        .expect_err("retrying queued turn on deleted session must conflict");
+    assert_eq!(retry_deleted_err.kind, lody_ports::PortErrorKind::Conflict);
+    let mut saw_retry_deleted_activity = false;
+    while let Ok(ev) = events.try_recv() {
+        if matches!(
+            ev.kind,
+            ClientEventKind::Session(SessionEvent::ActivityChanged {
+                ref workspace_id,
+                ref session_id,
+                ..
+            }) if workspace_id == &ws && session_id == &sid_del_queued
+        ) {
+            saw_retry_deleted_activity = true;
+        }
+    }
+    assert!(
+        !saw_retry_deleted_activity,
+        "deleted session retry must not emit activity notification"
+    );
+
+    // 2. Pre-seeded latestUserMsgId=A: if meta publish fails after inserting A into mq, retrying A
+    // (now at mq tail with latestUserMsgId == A) must still update messageQueueUpdatedAt and emit queued.
+    let sid_retry = SessionId("sess-latest-retry-interrupt".to_string());
+    runtime
+        .execute(ClientCommand::Session {
+            action: "create".to_string(),
+            workspace_id: ws.clone(),
+            session_id: Some(sid_retry.clone()),
+            turn_id: None,
+            payload: json!({
+                "title": "Interrupted Meta Retry",
+                "latestUserMsgId": "turn-retry-a",
+            }),
+        })
+        .await
+        .expect("create interrupted-retry session");
+    while events.try_recv().is_ok() {}
+    server.state.lock().fail_next_meta_write = Some((
+        "session-sess-latest-retry-interrupt".to_string(),
+        "messageQueueUpdatedAt".to_string(),
+    ));
+    let failed_send_err = runtime
+        .execute(ClientCommand::Extended {
+            namespace: "message".to_string(),
+            action: "send".to_string(),
+            schema_version: 1,
+            payload: json!({
+                "workspaceId": ws.0,
+                "sessionId": sid_retry.0,
+                "turnId": "turn-retry-a",
+                "prompt": "must publish meta on retry",
+            }),
+        })
+        .await
+        .expect_err("injected meta publish failure must fail first send");
+    assert_eq!(failed_send_err.kind, lody_ports::PortErrorKind::Internal);
+    let mid_retry_get = runtime
+        .execute(ClientCommand::Session {
+            action: "get".to_string(),
+            workspace_id: ws.clone(),
+            session_id: Some(sid_retry.clone()),
+            turn_id: None,
+            payload: json!({}),
+        })
+        .await
+        .expect("get session after failed meta publish");
+    let ClientReply::Json {
+        data: mid_retry_data,
+        ..
+    } = mid_retry_get
+    else {
+        panic!("expected json reply");
+    };
+    let mid_mq = mid_retry_data["doc"]["mq"]
+        .as_array()
+        .expect("mq array after enqueue before failed meta publish");
+    assert_eq!(mid_mq.len(), 1);
+    assert_eq!(mid_mq[0]["turnId"], json!("turn-retry-a"));
+    assert_eq!(
+        mid_retry_data["meta"]["latestUserMsgId"],
+        json!("turn-retry-a")
+    );
+    assert!(
+        mid_retry_data["meta"]
+            .get("messageQueueUpdatedAt")
+            .is_none()
+    );
+    let mut saw_queued_on_failure = false;
+    while let Ok(ev) = events.try_recv() {
+        if matches!(
+            ev.kind,
+            ClientEventKind::Session(SessionEvent::ActivityChanged {
+                ref workspace_id,
+                ref session_id,
+                ref state,
+            }) if workspace_id == &ws && session_id == &sid_retry && state == "queued"
+        ) {
+            saw_queued_on_failure = true;
+        }
+    }
+    assert!(
+        !saw_queued_on_failure,
+        "failed meta publish must not emit queued event"
+    );
+
+    clock.advance_ms(5_000);
+    runtime
+        .execute(ClientCommand::Extended {
+            namespace: "message".to_string(),
+            action: "send".to_string(),
+            schema_version: 1,
+            payload: json!({
+                "workspaceId": ws.0,
+                "sessionId": sid_retry.0,
+                "turnId": "turn-retry-a",
+                "prompt": "must publish meta on retry",
+            }),
+        })
+        .await
+        .expect("retry after interrupted meta publish must succeed");
+    let after_retry_get = runtime
+        .execute(ClientCommand::Session {
+            action: "get".to_string(),
+            workspace_id: ws.clone(),
+            session_id: Some(sid_retry.clone()),
+            turn_id: None,
+            payload: json!({}),
+        })
+        .await
+        .expect("get session after retry");
+    let ClientReply::Json {
+        data: after_retry_data,
+        ..
+    } = after_retry_get
+    else {
+        panic!("expected json reply");
+    };
+    let after_retry_mq = after_retry_data["doc"]["mq"]
+        .as_array()
+        .expect("mq array after retry");
+    assert_eq!(after_retry_mq.len(), 1);
+    assert_eq!(after_retry_mq[0]["turnId"], json!("turn-retry-a"));
+    assert_eq!(
+        after_retry_data["meta"]["latestUserMsgId"],
+        json!("turn-retry-a")
+    );
+    assert_eq!(
+        after_retry_data["meta"]["messageQueueUpdatedAt"],
+        json!(clock.now_epoch_ms().as_u64())
+    );
+    let mut saw_queued_on_retry = false;
+    while let Ok(ev) = events.try_recv() {
+        if matches!(
+            ev.kind,
+            ClientEventKind::Session(SessionEvent::ActivityChanged {
+                ref workspace_id,
+                ref session_id,
+                ref state,
+            }) if workspace_id == &ws && session_id == &sid_retry && state == "queued"
+        ) {
+            saw_queued_on_retry = true;
+        }
+    }
+    assert!(
+        saw_queued_on_retry,
+        "retry after interrupted meta publish must emit queued event"
+    );
 
     runtime.stop().await.expect("stop");
 }
