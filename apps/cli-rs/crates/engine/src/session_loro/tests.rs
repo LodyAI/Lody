@@ -874,6 +874,90 @@ mod cases {
     }
 
     #[test]
+    fn roost_conditional_late_repair_rejects_concurrent_cancel_state_segment_at_cursor() {
+        let hub = LoroEngineHub::in_memory(MachineId("m_cursor_race".to_string()));
+        let ws = WorkspaceId("ws-cursor-race".to_string());
+        let sid = "sess-cursor-race";
+        write_session_meta_entry(
+            &hub,
+            &ws,
+            sid,
+            true,
+            &BTreeMap::from([
+                ("id".to_string(), json!(sid)),
+                ("machineId".to_string(), json!("m_cursor_race")),
+                ("historyBackend".to_string(), json!("roost")),
+                ("userId".to_string(), json!("u_race")),
+                ("cliType".to_string(), json!("custom")),
+                ("agentType".to_string(), json!("ok")),
+            ]),
+        )
+        .expect("seed race meta");
+
+        let stored = roost_append_raw_entry_with_seal(
+            &hub,
+            &ws,
+            sid,
+            &json!({
+                "id": "t_race_cancel",
+                "role": "user",
+                "status": "pending",
+                "read": false,
+                "timestamp": "2026-01-01T00:00:05Z",
+            }),
+            false,
+        )
+        .expect("append unsealed race turn");
+        let seq_before = roost_test_turn_next_seq(&hub, &ws, sid, &stored.roost_turn_id)
+            .expect("read seq_before");
+        let foreign_seed_b64 = STANDARD.encode([0x43u8; 32]);
+        let request = lody_ports::LoroUserTurnStatusRepair {
+            turn_id: "t_race_cancel".to_string(),
+            target_status: "handled".to_string(),
+            mark_read: true,
+            expected_machine_id: "m_cursor_race".to_string(),
+            fallback_is_roost: true,
+            expected_row_status: Some("pending".to_string()),
+            exact_row_status: true,
+            expected_turn_stamp: Some(json!("2026-01-01T00:00:05Z")),
+            check_turn_stamp: true,
+        };
+
+        // Inject a foreign writer's valid `lody-message-state` cancel segment right after
+        // the initial projection read so `t_race_cancel`'s primary `next_seq` is unchanged
+        // while the room event cursor advances.
+        let outcome = roost_test_repair_with_after_read_hook(&hub, &ws, sid, &request, &mut || {
+            roost_test_append_cancel_state_with_seed(
+                &hub,
+                &ws,
+                sid,
+                &foreign_seed_b64,
+                "t_race_cancel",
+                &json!({
+                    "id": "t_race_cancel",
+                    "role": "user",
+                    "status": "canceled",
+                    "read": true,
+                    "timestamp": "2026-01-01T00:00:05Z",
+                }),
+            )?;
+            Ok(())
+        })
+        .expect("cursor race must fail cleanly as unapplied");
+        assert!(!outcome.applied && outcome.is_roost);
+
+        let seq_after = roost_test_turn_next_seq(&hub, &ws, sid, &stored.roost_turn_id)
+            .expect("read seq_after");
+        assert_eq!(
+            seq_after, seq_before,
+            "stale event_cursor must reject write before mutating primary turn"
+        );
+        let visible = roost_read_raw_entries(&hub, &ws, sid).expect("read visible");
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0]["status"], json!("canceled"));
+    }
+
+    #[test]
     fn meta_session_info_parses_local_worktree_branch_and_routing_fields() {
         let mut fields = serde_json::Map::new();
         fields.insert("machineId".into(), json!("m1"));

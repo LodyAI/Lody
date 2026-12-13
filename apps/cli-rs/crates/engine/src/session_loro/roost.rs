@@ -19,10 +19,12 @@ mod roost_index;
 #[path = "roost_repair.rs"]
 mod roost_repair;
 
-pub(super) use roost_repair::repair_roost_user_turn_status_if_matches;
+pub(in crate::session_loro) use roost_repair::repair_roost_user_turn_status_if_matches;
 #[cfg(test)]
-pub(super) use roost_repair::{
-    roost_test_create_turn_with_seed, roost_test_edit_turn_at_seq, roost_test_seed_legacy_raw_turn,
+pub(in crate::session_loro) use roost_repair::{
+    roost_test_append_cancel_state_with_seed, roost_test_create_turn_with_seed,
+    roost_test_edit_turn_at_seq, roost_test_repair_with_after_read_hook,
+    roost_test_seed_legacy_raw_turn,
 };
 
 pub(crate) struct RoostStoredEntry {
@@ -60,7 +62,10 @@ fn is_valid_session_segment(id: &str) -> bool {
 }
 
 /// Canonical Roost session history room key (`{workspaceId}:sh:{sessionId}`).
-fn canonical_roost_room(workspace_id: &WorkspaceId, session_id: &str) -> PortResult<RoomKey> {
+pub(super) fn canonical_roost_room(
+    workspace_id: &WorkspaceId,
+    session_id: &str,
+) -> PortResult<RoomKey> {
     if !is_valid_space_id(&workspace_id.0) {
         return Err(PortError::new(
             PortErrorKind::InvalidInput,
@@ -83,7 +88,7 @@ fn canonical_roost_room(workspace_id: &WorkspaceId, session_id: &str) -> PortRes
     Ok(RoomKey::new(RoomKind::RoostStream, stream_id))
 }
 
-fn legacy_roost_room(session_id: &str) -> RoomKey {
+pub(super) fn legacy_roost_room(session_id: &str) -> RoomKey {
     RoomKey::new(RoomKind::RoostStream, format!("session-{session_id}"))
 }
 
@@ -109,6 +114,14 @@ fn roost_room_has_turns(
         .get("headers")
         .and_then(Value::as_array)
         .is_some_and(|arr| !arr.is_empty()))
+}
+
+fn roost_room_exists(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    room: &RoomKey,
+) -> PortResult<bool> {
+    Ok(roost_read_query(hub, workspace_id, room, RoostQuery::Changes)?.is_some())
 }
 
 #[cfg(test)]
@@ -2166,12 +2179,13 @@ fn choose_state_segment_id(
     unreachable!()
 }
 
-fn execute_batch_with_cursor(
+fn execute_batch_with_precondition(
     hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,
     room: &RoomKey,
     seed: &str,
     writes: Vec<RoostBatchWrite>,
+    expected_event_cursor: Option<u64>,
 ) -> PortResult<(String, u64, bool, u64, u64)> {
     let res = hub.execute(ClientRequest::RoostWriteBatch {
         namespace: workspace_id.0.clone(),
@@ -2179,7 +2193,7 @@ fn execute_batch_with_cursor(
         writer_seed_b64: seed.to_string(),
         writes,
         index_puts: Vec::new(),
-        expected_event_cursor: None,
+        expected_event_cursor: expected_event_cursor.map(|cursor| cursor.to_string()),
         expected_indexes: Vec::new(),
         receipt_checks: Vec::new(),
         commit_metadata: None,
@@ -2232,6 +2246,16 @@ fn execute_batch_with_cursor(
         .iter()
         .any(|u| u.turn_id_hex == turn_id_hex && u.seq > 0);
     Ok((turn_id_hex, next_seq, sealed, before_cursor, through_cursor))
+}
+
+fn execute_batch_with_cursor(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    room: &RoomKey,
+    seed: &str,
+    writes: Vec<RoostBatchWrite>,
+) -> PortResult<(String, u64, bool, u64, u64)> {
+    execute_batch_with_precondition(hub, workspace_id, room, seed, writes, None)
 }
 
 fn execute_batch(
@@ -2306,10 +2330,11 @@ fn create_lody_turn(
     Ok((turn_id_hex, next_seq, sealed))
 }
 
-fn edit_existing_turn_with_cursor(
+fn edit_existing_turn_with_precondition(
     writer: RoostRoomWriter<'_>,
     turn_id_hex: &str,
     expected_next_seq: u64,
+    expected_event_cursor: Option<u64>,
     ops: Vec<RoostBatchWriteOp>,
     seal: bool,
 ) -> PortResult<(u64, bool, u64, u64)> {
@@ -2333,14 +2358,43 @@ fn edit_existing_turn_with_cursor(
     if writes.is_empty() {
         return Ok((expected_next_seq, false, 0, 0));
     }
-    let (_, next_seq, _, before, through) = execute_batch_with_cursor(
+    let (_, next_seq, _, before, through) = execute_batch_with_precondition(
         writer.hub,
         writer.workspace_id,
         writer.room,
         writer.seed,
         writes,
+        expected_event_cursor,
     )?;
     Ok((next_seq, seal, before, through))
+}
+
+fn edit_existing_turn_with_cursor(
+    writer: RoostRoomWriter<'_>,
+    turn_id_hex: &str,
+    expected_next_seq: u64,
+    ops: Vec<RoostBatchWriteOp>,
+    seal: bool,
+) -> PortResult<(u64, bool, u64, u64)> {
+    edit_existing_turn_with_precondition(writer, turn_id_hex, expected_next_seq, None, ops, seal)
+}
+
+fn edit_existing_turn_at_cursor(
+    writer: RoostRoomWriter<'_>,
+    turn_id_hex: &str,
+    expected_next_seq: u64,
+    expected_event_cursor: u64,
+    ops: Vec<RoostBatchWriteOp>,
+) -> PortResult<u64> {
+    let (next_seq, _sealed, _before, _through) = edit_existing_turn_with_precondition(
+        writer,
+        turn_id_hex,
+        expected_next_seq,
+        Some(expected_event_cursor),
+        ops,
+        false,
+    )?;
+    Ok(next_seq)
 }
 
 fn edit_existing_turn(
