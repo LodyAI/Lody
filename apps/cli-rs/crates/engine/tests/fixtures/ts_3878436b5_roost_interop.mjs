@@ -29,7 +29,7 @@ import {
   unlinkSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const TS_BASELINE_COMMIT = '3878436b569d637749037c9a0eaf06d582f6c6ea';
@@ -193,6 +193,7 @@ function assertTsBaselineDirValid(tsDir) {
   const cliNodeModules = join(resolvedTsDir, 'apps', 'cli', 'node_modules');
   const sharedNodeModules = join(resolvedTsDir, 'packages', 'shared', 'node_modules');
   const cliVitestPkg = join(cliNodeModules, 'vitest', 'package.json');
+  const sharedFlockWasmPkg = join(sharedNodeModules, '@loro-dev', 'flock-wasm', 'package.json');
   const sharedRoostPkg = join(sharedNodeModules, '@loro-dev', 'roost', 'package.json');
   const cliRoostNodePkg = join(cliNodeModules, '@loro-dev', 'roost-node', 'package.json');
   const sharedRepoEnginePkg = join(
@@ -211,6 +212,9 @@ function assertTsBaselineDirValid(tsDir) {
     !existsSync(cliNodeModules) ? 'apps/cli/node_modules' : null,
     !existsSync(sharedNodeModules) ? 'packages/shared/node_modules' : null,
     !existsSync(cliVitestPkg) ? 'apps/cli/node_modules/vitest/package.json' : null,
+    !existsSync(sharedFlockWasmPkg)
+      ? 'packages/shared/node_modules/@loro-dev/flock-wasm/package.json'
+      : null,
     !existsSync(sharedRoostPkg)
       ? 'packages/shared/node_modules/@loro-dev/roost/package.json'
       : null,
@@ -260,12 +264,15 @@ function assertTsBaselineDirValid(tsDir) {
 
 function resolveMirroredTarget(srcEntry, entryName, sourceRoot, worktreeDir, acpCoreRealDir) {
   const realSrc = existsSync(srcEntry) ? realpathSync(srcEntry) : srcEntry;
-  const sourcePackagesPrefix = join(sourceRoot, 'packages') + '/';
+  const sourcePackagesDir = join(sourceRoot, 'packages');
+  const sourcePackagesRoot = existsSync(sourcePackagesDir)
+    ? realpathSync(sourcePackagesDir)
+    : sourcePackagesDir;
   if (entryName === 'acp-extension-core' || realSrc === acpCoreRealDir) {
     return acpCoreRealDir;
   }
-  if (realSrc.startsWith(sourcePackagesPrefix)) {
-    const relPkg = realSrc.slice(sourcePackagesPrefix.length).split('/')[0];
+  if (dirname(realSrc) === sourcePackagesRoot && existsSync(join(realSrc, 'package.json'))) {
+    const relPkg = basename(realSrc);
     const worktreePkg = join(worktreeDir, 'packages', relPkg);
     if (existsSync(join(worktreePkg, 'package.json'))) {
       return worktreePkg;
@@ -276,8 +283,10 @@ function resolveMirroredTarget(srcEntry, entryName, sourceRoot, worktreeDir, acp
 
 /**
  * Mirrors installed node_modules directories from `sourceRoot` (never mutated) into the detached
- * `3878436b5` `worktreeDir`, repointing `@lody/*` and non-gitlink `packages/*` workspace packages
- * to `worktreeDir/packages/*` and `acp-extension-core` to the prepared `9fc8d81d3...` checkout.
+ * `3878436b5` `worktreeDir`, repointing actual `packages/<name>` workspace packages (where
+ * `dirname(realSrc)` is `<sourceRoot>/packages` and `package.json` exists) to `worktreeDir/packages/*`
+ * and `acp-extension-core` to the prepared `9fc8d81d3...` checkout while leaving all external and
+ * scoped dependencies (such as `@loro-dev/*`) on their resolved `realSrc`.
  */
 function mirrorNodeModules(
   srcDir,
@@ -292,18 +301,25 @@ function mirrorNodeModules(
   for (const entry of readdirSync(srcDir)) {
     const srcEntry = join(srcDir, entry);
     const dstEntry = join(dstDir, entry);
-    if (entry === '@lody') {
+    const entryStat = lstatSync(srcEntry, { throwIfNoEntry: false });
+    if (entry.startsWith('@') && entryStat?.isDirectory()) {
       mkdirSync(dstEntry, { recursive: true });
       for (const pkgName of readdirSync(srcEntry)) {
         const pkgSrc = join(srcEntry, pkgName);
         if (!existsSync(pkgSrc)) continue;
         const pkgDst = join(dstEntry, pkgName);
-        const worktreePkg = join(worktreeDir, 'packages', pkgName);
-        const target = existsSync(join(worktreePkg, 'package.json'))
-          ? worktreePkg
-          : realpathSync(pkgSrc);
+        const target = resolveMirroredTarget(
+          pkgSrc,
+          `${entry}/${pkgName}`,
+          sourceRoot,
+          worktreeDir,
+          acpCoreRealDir
+        );
         if (!existsSync(pkgDst)) {
-          symlinkSync(target, pkgDst, 'dir');
+          const targetType = statSync(target, { throwIfNoEntry: false })?.isDirectory()
+            ? 'dir'
+            : 'file';
+          symlinkSync(target, pkgDst, targetType);
           createdSymlinks.push(pkgDst);
         }
       }
@@ -382,6 +398,122 @@ function linkWorkspaceNodeModules(worktreeDir, deps) {
   return createdSymlinks;
 }
 
+function assertMirroredPackageMatches(srcPkgJson, dstPkgJson, label) {
+  if (!existsSync(srcPkgJson)) {
+    fail(`TS baseline is missing expected dependency manifest for ${label}: ${srcPkgJson}`);
+  }
+  if (!existsSync(dstPkgJson)) {
+    fail(`Mirrored worktree is missing dependency manifest for ${label}: ${dstPkgJson}`);
+  }
+  const srcReal = realpathSync(srcPkgJson);
+  const dstReal = realpathSync(dstPkgJson);
+  if (srcReal !== dstReal) {
+    fail(`Mirrored dependency realpath mismatch for ${label}: expected ${srcReal}, got ${dstReal}`);
+  }
+}
+
+function assertMirroredNodeModulesValid(worktreeDir, deps) {
+  assertMirroredPackageMatches(
+    join(
+      deps.sourceRoot,
+      'packages',
+      'shared',
+      'node_modules',
+      '@loro-dev',
+      'flock-wasm',
+      'package.json'
+    ),
+    join(
+      worktreeDir,
+      'packages',
+      'shared',
+      'node_modules',
+      '@loro-dev',
+      'flock-wasm',
+      'package.json'
+    ),
+    'packages/shared @loro-dev/flock-wasm'
+  );
+  const cliFlockWasmSrc = join(
+    deps.sourceRoot,
+    'apps',
+    'cli',
+    'node_modules',
+    '@loro-dev',
+    'flock-wasm',
+    'package.json'
+  );
+  if (existsSync(cliFlockWasmSrc)) {
+    assertMirroredPackageMatches(
+      cliFlockWasmSrc,
+      join(worktreeDir, 'apps', 'cli', 'node_modules', '@loro-dev', 'flock-wasm', 'package.json'),
+      'apps/cli @loro-dev/flock-wasm'
+    );
+  }
+
+  const mirroredRoots = ['node_modules', join('apps', 'cli', 'node_modules')];
+  const packagesDir = join(deps.sourceRoot, 'packages');
+  if (existsSync(packagesDir)) {
+    for (const pkg of readdirSync(packagesDir)) {
+      const srcNmRel = join('packages', pkg, 'node_modules');
+      if (
+        existsSync(join(deps.sourceRoot, srcNmRel)) &&
+        existsSync(join(worktreeDir, 'packages', pkg))
+      ) {
+        mirroredRoots.push(srcNmRel);
+      }
+    }
+  }
+
+  const worktreePackagesRealDir = realpathSync(join(worktreeDir, 'packages'));
+  for (const nmRel of mirroredRoots) {
+    const srcScopeDir = join(deps.sourceRoot, nmRel, '@loro-dev');
+    if (!existsSync(srcScopeDir)) continue;
+    const dstScopeDir = join(worktreeDir, nmRel, '@loro-dev');
+    if (!existsSync(dstScopeDir)) {
+      fail(`Mirrored scope directory missing for ${nmRel}/@loro-dev: ${dstScopeDir}`);
+    }
+    const dstScopeReal = realpathSync(dstScopeDir);
+    if (dirname(dstScopeReal) === worktreePackagesRealDir) {
+      fail(
+        `Mirrored scope directory ${nmRel}/@loro-dev was wrongly redirected to workspace package ${dstScopeReal}`
+      );
+    }
+    for (const pkgName of readdirSync(srcScopeDir)) {
+      const srcPkgJson = join(srcScopeDir, pkgName, 'package.json');
+      if (!existsSync(srcPkgJson)) continue;
+      assertMirroredPackageMatches(
+        srcPkgJson,
+        join(dstScopeDir, pkgName, 'package.json'),
+        `${nmRel}/@loro-dev/${pkgName}`
+      );
+    }
+  }
+
+  const cliSharedSrc = join(deps.cliNodeModules, '@lody', 'shared', 'package.json');
+  if (existsSync(cliSharedSrc)) {
+    const expectedWorktreeShared = realpathSync(
+      join(worktreeDir, 'packages', 'shared', 'package.json')
+    );
+    const dstSharedPkg = join(
+      worktreeDir,
+      'apps',
+      'cli',
+      'node_modules',
+      '@lody',
+      'shared',
+      'package.json'
+    );
+    if (!existsSync(dstSharedPkg) || realpathSync(dstSharedPkg) !== expectedWorktreeShared) {
+      fail(
+        `Workspace package @lody/shared must resolve to ${expectedWorktreeShared}, got ${
+          existsSync(dstSharedPkg) ? realpathSync(dstSharedPkg) : 'missing'
+        }`
+      );
+    }
+  }
+}
+
 function unlinkSymlinks(paths) {
   for (const linkPath of [...paths].reverse()) {
     try {
@@ -426,6 +558,7 @@ function runWorkerInTsBaseline(mode, extraEnv, deps) {
       }
     );
     createdSymlinks = linkWorkspaceNodeModules(worktreeDir, deps);
+    assertMirroredNodeModulesValid(worktreeDir, deps);
     const vitestBin = join(deps.cliNodeModules, 'vitest', 'vitest.mjs');
     const workerTarget = join(
       worktreeDir,
