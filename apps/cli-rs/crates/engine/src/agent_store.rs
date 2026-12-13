@@ -560,6 +560,63 @@ impl LoroEngineHub {
         })
     }
 
+    pub(crate) fn owner_list_unmigrated_agent_configs(
+        &self,
+        ws: &WorkspaceId,
+    ) -> PortResult<Vec<Value>> {
+        if !self.is_ordinary_workspace(ws) {
+            return Ok(Vec::new());
+        }
+        let path = self.owner_path(ws)?;
+        let stores = self.agents.lock();
+        if let Some(store) = stores.get(ws)
+            && store.migrated
+        {
+            return Ok(Vec::new());
+        }
+        let root = self.data_dir().ok_or_else(unavailable)?;
+        let store = AgentStore::load(root, ws, &self.machine_id().0, &path)?;
+        if store.migrated
+            || (!path.try_exists().map_err(|_| unavailable())? && store.rows.is_empty())
+        {
+            return Ok(Vec::new());
+        }
+        Ok(store
+            .rows
+            .iter()
+            .filter(|r| {
+                r["key"][0] == "agentConfig"
+                    && r["key"][1].as_str().is_some_and(|id| {
+                        !store.deleted.contains(id) && !store.has_pending_review(id)
+                    })
+            })
+            .map(|r| r["value"].clone())
+            .collect())
+    }
+
+    fn publish_machine_protocol_capabilities(&self, ws: &WorkspaceId, mid: &str) -> PortResult<()> {
+        let meta = RoomKey::meta();
+        let machine = format!("machine-{mid}");
+        let key = ["m", &machine, "protocolCapabilities"];
+        if let Some(mut caps) = self.flock_get_optional(ws, &meta, &key)?
+            && caps.is_object()
+        {
+            let orig = caps.clone();
+            for cap_key in [
+                "machineAgentConfig",
+                "machineDiskStatus",
+                "rpcSecretV2",
+                "providerSetup",
+            ] {
+                caps[cap_key] = json!(1)
+            }
+            if orig != caps {
+                self.flock_put(ws, &meta, &key, &caps)?;
+            }
+        }
+        Ok(())
+    }
+
     fn collect_legacy_meta_agent_configs(
         &self,
         ws: &WorkspaceId,
@@ -796,25 +853,7 @@ impl LoroEngineHub {
                 self.flock_put(ws, &room, &[family, &id], &v)?;
             }
         }
-        let meta = RoomKey::meta();
-        let machine = format!("machine-{mid}");
-        let key = ["m", &machine, "protocolCapabilities"];
-        if let Some(mut caps) = self.flock_get_optional(ws, &meta, &key)?
-            && caps.is_object()
-        {
-            let orig = caps.clone();
-            for key in [
-                "machineAgentConfig",
-                "machineDiskStatus",
-                "rpcSecretV2",
-                "providerSetup",
-            ] {
-                caps[key] = json!(1)
-            }
-            if orig != caps {
-                self.flock_put(ws, &meta, &key, &caps)?;
-            }
-        }
+        self.publish_machine_protocol_capabilities(ws, mid)?;
         Ok(result)
     }
 }

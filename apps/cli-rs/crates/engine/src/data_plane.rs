@@ -955,6 +955,20 @@ impl DataPlaneSyncPort for LoroEngineHub {
         Ok(None)
     }
 
+    fn read_unmigrated_private_machine_agent_configs(
+        &self,
+        workspace_id: &WorkspaceId,
+        machine_id: &str,
+    ) -> PortResult<Vec<Value>> {
+        if machine_id == self.machine_id().0
+            && self.data_dir().is_some()
+            && self.is_ordinary_workspace(workspace_id)
+        {
+            return self.owner_list_unmigrated_agent_configs(workspace_id);
+        }
+        Ok(Vec::new())
+    }
+
     fn read_agent_config(
         &self,
         workspace_id: &WorkspaceId,

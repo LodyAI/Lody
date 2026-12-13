@@ -514,3 +514,103 @@ fn encrypted_workspace_blocks_private_store_and_locked_shared_launch() {
         "locked encrypted workspace without keys must never launch shared records"
     );
 }
+
+#[test]
+fn unmigrated_private_enumeration_and_migrated_empty_store_authority() {
+    use lody_ports::DataPlaneSyncPort;
+    use sha2::{Digest, Sha256};
+
+    let temp = tempfile::tempdir().unwrap();
+    let ws = WorkspaceId("ordinary-authority".into());
+    let mid = MachineId("agent-host".into());
+    let meta_room = RoomKey::meta();
+    let mf_room = RoomKey::flock(format!("{}:mf:{}", ws.0, mid.0));
+    let store_path = temp.path().join("agent-configs").join(format!(
+        "{}.json",
+        hex::encode(Sha256::digest(json!([ws.0, mid.0]).to_string().as_bytes()))
+    ));
+    let hub = LoroEngineHub::open_dir(temp.path(), mid.clone()).unwrap();
+
+    // 1. After `list` establishes `migrated: true` empty private store, late Flock-only writes are rejected.
+    assert_eq!(
+        hub.control_machine_agents(&ws, json!({ "action": "list" }))
+            .unwrap()["ok"],
+        true
+    );
+    assert!(store_path.exists());
+    hub.flock_put(
+        &ws,
+        &mf_room,
+        &["agentConfig", "cfg-late-shared"],
+        &json!({
+            "id": "cfg-late-shared",
+            "machineId": mid.0,
+            "name": "Late Shared Agent",
+            "cliType": "custom",
+            "agentType": "mock-parity-v2",
+            "customAcp": { "command": "/bin/late-shared" },
+            "env": {},
+        }),
+    )
+    .unwrap();
+    assert!(
+        hub.read_agent_config(&ws, &mid.0, "cfg-late-shared")
+            .unwrap()
+            .is_none(),
+        "migrated:true empty private store must remain strictly authoritative over late Flock rows"
+    );
+    assert!(
+        hub.read_unmigrated_private_machine_agent_configs(&ws, &mid.0)
+            .unwrap()
+            .is_empty()
+    );
+
+    // 2. Unknown securityMode in Meta keeps private store & Meta fallback blocked.
+    let ws_unknown = WorkspaceId("ws_unknown".into());
+    hub.flock_put(
+        &ws_unknown,
+        &meta_room,
+        &["workspace", "securityMode"],
+        &json!({ "mode": "unknown" }),
+    )
+    .unwrap();
+    hub.flock_put(
+        &ws_unknown,
+        &meta_room,
+        &["e", "agent-meta-only"],
+        &json!(true),
+    )
+    .unwrap();
+    hub.flock_put(
+        &ws_unknown,
+        &meta_room,
+        &["m", "agent-meta-only"],
+        &json!({
+            "id": "meta-only",
+            "machineId": mid.0,
+            "name": "Unknown Meta",
+            "cliType": "custom",
+            "agentType": "custom-u",
+            "customAcp": { "command": "/bin/unknown" },
+            "env": {},
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        hub.control_machine_agents(&ws_unknown, json!({ "action": "list" }))
+            .expect_err("unknown workspace securityMode must block control_agents")
+            .kind,
+        PortErrorKind::Unavailable
+    );
+    assert!(
+        hub.read_agent_config(&ws_unknown, &mid.0, "meta-only")
+            .unwrap()
+            .is_none(),
+        "unknown workspace securityMode must not fall back to shared/meta configs"
+    );
+    assert!(
+        hub.read_unmigrated_private_machine_agent_configs(&ws_unknown, &mid.0)
+            .unwrap()
+            .is_empty()
+    );
+}

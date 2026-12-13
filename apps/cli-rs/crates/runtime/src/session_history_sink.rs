@@ -1459,6 +1459,16 @@ pub(crate) async fn resolve_loro_turn_config(
             let legacy_bundle = export_flock_room_bundle(dp.as_ref(), &ws, &DataPlaneRoom::Meta)?;
             let mut configs = legacy_meta_agent_configs(&legacy_bundle)?;
             configs.extend(machine_flock_agent_configs(&machine_bundle)?);
+            for raw in dp.read_unmigrated_private_machine_agent_configs(&ws, &machine_id)? {
+                if let Some(config_id) = raw
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    configs.entry(config_id.to_string()).or_insert(raw);
+                }
+            }
             let candidate_ids: Vec<String> = configs.keys().cloned().collect();
             for config_id in candidate_ids {
                 match dp.read_agent_config(&ws, &machine_id, &config_id)? {

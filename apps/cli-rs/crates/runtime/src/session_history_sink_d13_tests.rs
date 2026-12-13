@@ -665,4 +665,302 @@ mod cases {
             Some("real-val")
         );
     }
+
+    #[tokio::test]
+    async fn resolve_loro_turn_config_unmigrated_v1_enumeration_matrix() {
+        use lody_engine::LoroEngineHub;
+        use lody_ports::{ErrorCode, MachineId};
+        use sha2::{Digest, Sha256};
+
+        let temp = tempfile::tempdir().unwrap();
+        let ws = WorkspaceId("ws-unmigrated-matrix".to_string());
+        let mid = MachineId("m-matrix".to_string());
+        let mf_room = DataPlaneRoom::FlockDoc {
+            flock_doc_id: format!("{}:mf:{}", ws.0, mid.0),
+        };
+        let store_path = temp.path().join("agent-configs").join(format!(
+            "{}.json",
+            hex::encode(Sha256::digest(json!([ws.0, mid.0]).to_string().as_bytes()))
+        ));
+        std::fs::create_dir_all(store_path.parent().unwrap()).unwrap();
+        let open = || LoroEngineHub::open_dir(temp.path(), mid.clone()).unwrap();
+
+        let write_unmigrated = |rows: Value, deleted: Value, pending_review: Value| {
+            std::fs::write(
+                &store_path,
+                serde_json::to_vec(&json!({
+                    "version": 1,
+                    "migrated": false,
+                    "sequence": 1,
+                    "rows": rows,
+                    "revisions": {},
+                    "deleted": deleted,
+                    "pendingReview": pending_review,
+                    "awaiting": {},
+                    "approved": {},
+                    "operations": [],
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        };
+
+        // Case 1: Legal empty v1 (migrated:false, rows:[]) with no shared Flock -> NotFound.
+        write_unmigrated(json!([]), json!([]), json!([]));
+        let dp_empty: Arc<dyn DataPlaneSyncPort> = open();
+        assert_eq!(
+            resolve_loro_turn_config(
+                &dp_empty,
+                &mid.0,
+                &ws,
+                &test_meta(&mid.0, None, "custom", "custom-matrix"),
+                &test_turn(None, None, None),
+            )
+            .await
+            .expect_err("empty unmigrated store with empty Flock must fail NotFound")
+            .code(),
+            ErrorCode::NotFound
+        );
+        drop(dp_empty);
+
+        // Case 2: Only private A in unmigrated v1 rows -> explicit A AND default both resolve A!
+        let cfg_a = json!({
+            "id": "cfg-a",
+            "machineId": mid.0,
+            "name": "Private A",
+            "cliType": "custom",
+            "agentType": "custom-matrix",
+            "customAcp": { "command": "/bin/acp-a", "args": [] },
+            "env": { "KEY_A": "private-a" },
+        });
+        write_unmigrated(
+            json!([
+                { "key": ["agentConfig", "cfg-a"], "value": cfg_a },
+                {
+                    "key": ["providerSetup", "setup-ignore"],
+                    "value": {
+                        "status": "queued",
+                        "attempt": 1,
+                        "config": {
+                            "id": "setup-ignore",
+                            "machineId": mid.0,
+                            "name": "Setup Only",
+                            "cliType": "custom",
+                            "agentType": "custom-matrix",
+                            "customAcp": { "command": "/bin/setup-only" },
+                            "env": {},
+                        }
+                    }
+                }
+            ]),
+            json!([]),
+            json!([]),
+        );
+        let dp_a: Arc<dyn DataPlaneSyncPort> = open();
+        let explicit_a = resolve_loro_turn_config(
+            &dp_a,
+            &mid.0,
+            &ws,
+            &test_meta(&mid.0, Some("cfg-a"), "custom", "custom-matrix"),
+            &test_turn(None, None, None),
+        )
+        .await
+        .expect("explicit private A in unmigrated v1 resolves");
+        assert_eq!(explicit_a.id, "cfg-a");
+        assert_eq!(
+            explicit_a.env.get("KEY_A").map(String::as_str),
+            Some("private-a")
+        );
+        let default_a = resolve_loro_turn_config(
+            &dp_a,
+            &mid.0,
+            &ws,
+            &test_meta(&mid.0, None, "custom", "custom-matrix"),
+            &test_turn(None, None, None),
+        )
+        .await
+        .expect("sole private A in unmigrated v1 resolves on default selection");
+        assert_eq!(default_a.id, "cfg-a");
+        assert_eq!(
+            default_a.custom_acp.as_ref().map(|c| &c.command),
+            Some(&PathBuf::from("/bin/acp-a"))
+        );
+
+        // Case 3: Private A + Shared B (same type) -> explicit A & B work; default is Conflict (ambiguous) and never migrates!
+        let hub = open();
+        hub.flock_put_batch(
+            &ws,
+            &mf_room,
+            &[(
+                &["agentConfig", "cfg-b"],
+                &json!({
+                    "id": "cfg-b",
+                    "machineId": mid.0,
+                    "name": "Shared B",
+                    "cliType": "custom",
+                    "agentType": "custom-matrix",
+                    "customAcp": { "command": "/bin/acp-b", "args": [] },
+                    "env": { "KEY_B": "shared-b" },
+                }),
+            )],
+        )
+        .unwrap();
+        let dp_ab: Arc<dyn DataPlaneSyncPort> = hub.clone();
+        assert_eq!(
+            resolve_loro_turn_config(
+                &dp_ab,
+                &mid.0,
+                &ws,
+                &test_meta(&mid.0, Some("cfg-a"), "custom", "custom-matrix"),
+                &test_turn(None, None, None),
+            )
+            .await
+            .unwrap()
+            .id,
+            "cfg-a"
+        );
+        assert_eq!(
+            resolve_loro_turn_config(
+                &dp_ab,
+                &mid.0,
+                &ws,
+                &test_meta(&mid.0, Some("cfg-b"), "custom", "custom-matrix"),
+                &test_turn(None, None, None),
+            )
+            .await
+            .unwrap()
+            .id,
+            "cfg-b"
+        );
+        let conflict_err = resolve_loro_turn_config(
+            &dp_ab,
+            &mid.0,
+            &ws,
+            &test_meta(&mid.0, None, "custom", "custom-matrix"),
+            &test_turn(None, None, None),
+        )
+        .await
+        .expect_err("private A + same-type shared B must reject default selection as Conflict");
+        assert_eq!(conflict_err.code(), ErrorCode::Conflict);
+        let still_unmigrated: Value =
+            serde_json::from_slice(&std::fs::read(&store_path).unwrap()).unwrap();
+        assert_eq!(still_unmigrated["migrated"], false);
+
+        // Case 4: Same ID collision (shared cfg-b overwritten by private cfg-b) resolves uniquely when cfg-a is absent/deleted.
+        hub.flock_put_batch(
+            &ws,
+            &mf_room,
+            &[(
+                &["agentConfig", "cfg-a"],
+                &json!({
+                    "id": "cfg-a",
+                    "machineId": mid.0,
+                    "name": "Shared Stale A",
+                    "cliType": "custom",
+                    "agentType": "custom-matrix",
+                    "customAcp": { "command": "/bin/shared-stale-a" },
+                    "env": {},
+                }),
+            )],
+        )
+        .unwrap();
+        write_unmigrated(
+            json!([
+                {
+                    "key": ["agentConfig", "cfg-b"],
+                    "value": {
+                        "id": "cfg-b",
+                        "machineId": mid.0,
+                        "name": "Private Override B",
+                        "cliType": "custom",
+                        "agentType": "custom-matrix",
+                        "customAcp": { "command": "/bin/private-b" },
+                        "env": {},
+                    }
+                }
+            ]),
+            json!(["cfg-a"]),
+            json!([]),
+        );
+        let dp_collision: Arc<dyn DataPlaneSyncPort> = open();
+        assert_eq!(
+            resolve_loro_turn_config(
+                &dp_collision,
+                &mid.0,
+                &ws,
+                &test_meta(&mid.0, Some("cfg-a"), "custom", "custom-matrix"),
+                &test_turn(None, None, None),
+            )
+            .await
+            .expect_err("deleted cfg-a in unmigrated store must not resurrect from Flock")
+            .code(),
+            ErrorCode::NotFound
+        );
+        let only_b = resolve_loro_turn_config(
+            &dp_collision,
+            &mid.0,
+            &ws,
+            &test_meta(&mid.0, None, "custom", "custom-matrix"),
+            &test_turn(None, None, None),
+        )
+        .await
+        .expect("same-ID private B overrides shared B without ambiguity");
+        assert_eq!(only_b.id, "cfg-b");
+        assert_eq!(
+            only_b.custom_acp.as_ref().map(|c| &c.command),
+            Some(&PathBuf::from("/bin/private-b"))
+        );
+
+        // Case 5: Re-seed A+B, migrate via `list`, reopen -> exact same explicit ok + default Conflict behavior!
+        write_unmigrated(
+            json!([{ "key": ["agentConfig", "cfg-a"], "value": cfg_a }]),
+            json!([]),
+            json!([]),
+        );
+        let hub_before_mig = open();
+        hub_before_mig
+            .control_machine_agents(&ws, json!({ "action": "list" }))
+            .unwrap();
+        drop(hub_before_mig);
+        let dp_after_mig: Arc<dyn DataPlaneSyncPort> = open();
+        assert_eq!(
+            resolve_loro_turn_config(
+                &dp_after_mig,
+                &mid.0,
+                &ws,
+                &test_meta(&mid.0, Some("cfg-a"), "custom", "custom-matrix"),
+                &test_turn(None, None, None),
+            )
+            .await
+            .unwrap()
+            .id,
+            "cfg-a"
+        );
+        assert_eq!(
+            resolve_loro_turn_config(
+                &dp_after_mig,
+                &mid.0,
+                &ws,
+                &test_meta(&mid.0, Some("cfg-b"), "custom", "custom-matrix"),
+                &test_turn(None, None, None),
+            )
+            .await
+            .unwrap()
+            .id,
+            "cfg-b"
+        );
+        assert_eq!(
+            resolve_loro_turn_config(
+                &dp_after_mig,
+                &mid.0,
+                &ws,
+                &test_meta(&mid.0, None, "custom", "custom-matrix"),
+                &test_turn(None, None, None),
+            )
+            .await
+            .expect_err("post-migration default selection still rejects A+B with Conflict")
+            .code(),
+            ErrorCode::Conflict
+        );
+    }
 }
