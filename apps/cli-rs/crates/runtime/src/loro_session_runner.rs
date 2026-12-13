@@ -476,13 +476,7 @@ impl LoroSessionRunner {
         if let Some(req_tid) = target_turn_id
             && !any_applied
             && self
-                .cancel_pending_or_queued_target(
-                    workspace_id,
-                    session_id,
-                    req_tid,
-                    pause_inbox,
-                    &mut paused_workspaces,
-                )
+                .cancel_pending_or_queued_target(workspace_id, session_id, req_tid, pause_inbox)
                 .await
         {
             any_applied = true;
@@ -1046,6 +1040,20 @@ impl LoroSessionRunner {
             if self.shutdown_token.is_cancelled() || slot.lock().ownership_lost {
                 break;
             }
+            let check_late_doc = std::mem::take(&mut slot.lock().doc_repair_requested)
+                || self.has_terminal_turns(&workspace_id, &session_id);
+            if check_late_doc {
+                self.reconcile_late_settled_doc_entries(
+                    &workspace_id,
+                    &session_id,
+                    &meta,
+                    is_roost,
+                )
+                .await;
+            }
+            if self.shutdown_token.is_cancelled() || slot.lock().ownership_lost {
+                break;
+            }
             let pending = dp_read_pending_turns(
                 Arc::clone(&self.data_plane),
                 workspace_id.clone(),
@@ -1162,6 +1170,7 @@ impl LoroSessionRunner {
                     (false, archived, rescan)
                 } else {
                     let more_pending = guard.drain_rescan_requested
+                        || guard.doc_repair_requested
                         || self
                             .data_plane
                             .read_pending_loro_session_turns(&workspace_id, &session_id)

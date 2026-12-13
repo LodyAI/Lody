@@ -368,6 +368,9 @@ impl LoroSessionRunner {
                 }
                 self.check_permission_replies(&workspace_id, &session_id)
                     .await;
+                self.slot_for(&workspace_id, &session_id)
+                    .lock()
+                    .doc_repair_requested = true;
                 self.schedule_session_drain(workspace_id, session_id);
             }
         }

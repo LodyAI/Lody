@@ -2518,18 +2518,28 @@ async fn loro_duplicate_notifications_rpc_during_prep_and_late_crdt_no_rerun() {
         run_probe_turn_inner(&probe_ctx, &sid, tid, prompt, Some(&sink_1)).await;
     }
 
-    // 3. Simulate late CRDT reconnect flipping earlier settled `t_d2` back to `pending`: must repair, never re-run.
+    // 3. Simulate late CRDT reconnect syncing a `pending` user row for earlier RPC-settled `t_d2`: must repair to `handled`, never re-run.
     hub.mutate_loro_session_doc(
         &ws,
         &sid.0,
         false,
-        &lody_ports::LoroSessionDocMutation::SetUserTurnStatus {
+        &lody_ports::LoroSessionDocMutation::AppendUserTurn {
             turn_id: "t_d2".to_string(),
+            user_id: "u_host".to_string(),
+            author: None,
             status: "pending".to_string(),
-            mark_read: false,
+            text: "rpc 2".to_string(),
+            items: None,
+            input_config: json!({
+                "prompt": "rpc 2",
+                "cliType": "custom",
+                "agentType": "ok",
+                "agentConfigId": "cfg-1",
+            }),
+            timestamp: "2026-12-12T10:02:00.000Z".to_string(),
         },
     )
-    .expect("simulate stale pending status on t_d2");
+    .expect("simulate late CRDT pending user row for settled t_d2");
     runtime.notify_data_plane_room_changed(&ws, &doc_room);
     runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
 

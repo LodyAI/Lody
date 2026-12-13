@@ -367,6 +367,122 @@ impl LoroSessionRunner {
         );
     }
 
+    pub(super) fn has_terminal_turns(&self, workspace_id: &WorkspaceId, session_id: &str) -> bool {
+        self.terminal_turns
+            .lock()
+            .get(&(workspace_id.0.clone(), session_id.to_string()))
+            .is_some_and(|map| !map.outcomes.is_empty())
+    }
+
+    /// Reconcile late-arriving CRDT user turns (`pending` / `seen` / `processing` or unread legacy)
+    /// that already settled via the RPC fast-path or have terminal evidence in Doc/Meta.
+    pub(super) async fn reconcile_late_settled_doc_entries(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        meta: &lody_ports::LoroMetaSessionInfo,
+        is_roost: bool,
+    ) {
+        let dp = std::sync::Arc::clone(&self.data_plane);
+        let ws = workspace_id.clone();
+        let sid = session_id.to_string();
+        let entries = match tokio::task::spawn_blocking(move || {
+            if is_roost {
+                dp.roost_read_raw_entries(&ws, &sid)
+            } else {
+                dp.read_loro_session_history_entries(&ws, &sid)
+            }
+        })
+        .await
+        {
+            Ok(Ok(entries)) => entries,
+            Ok(Err(err)) => {
+                Err::<(), _>(err).log_warn_if_err("loro_runner.read_history_for_late_repair");
+                return;
+            }
+            Err(err) => {
+                lody_telemetry::tracing::warn!(
+                    session_id,
+                    error = %err,
+                    "loro_runner.read_history_for_late_repair_join"
+                );
+                return;
+            }
+        };
+
+        let mut last_positions: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut completed_assistants: BTreeSet<&str> = BTreeSet::new();
+        for (idx, entry) in entries.iter().enumerate() {
+            if let Some(id) = entry.get("id").and_then(serde_json::Value::as_str) {
+                last_positions.insert(id, idx);
+            }
+            let finished_assistant = entry.get("role").and_then(serde_json::Value::as_str)
+                == Some("assistant")
+                && (entry.get("finished").and_then(serde_json::Value::as_bool) == Some(true)
+                    || entry
+                        .get("endedAt")
+                        .is_some_and(serde_json::Value::is_number));
+            if finished_assistant
+                && let Some(uid) = entry.get("userTurnId").and_then(serde_json::Value::as_str)
+            {
+                completed_assistants.insert(uid);
+            }
+        }
+
+        let mut to_repair: Vec<(String, &'static str)> = Vec::new();
+        for (idx, entry) in entries.iter().enumerate() {
+            if entry.get("role").and_then(serde_json::Value::as_str) != Some("user") {
+                continue;
+            }
+            let Some(turn_id) = entry.get("id").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            if last_positions.get(turn_id) != Some(&idx) {
+                continue;
+            }
+            if entry
+                .pointer("/inputConfig/_lodyDeliveryKind")
+                .and_then(serde_json::Value::as_str)
+                == Some("steer")
+            {
+                continue;
+            }
+            if meta.processing_user_msg_id.as_deref() == Some(turn_id) {
+                continue;
+            }
+            let awaiting = match entry.get("status").and_then(serde_json::Value::as_str) {
+                Some("pending" | "seen" | "processing") => true,
+                None => entry.get("read").and_then(serde_json::Value::as_bool) == Some(false),
+                _ => false,
+            };
+            if !awaiting {
+                continue;
+            }
+            let terminal = self
+                .settled_turn_outcome(workspace_id, session_id, turn_id)
+                .map(|(status, _)| status)
+                .or_else(|| {
+                    self.is_pre_start_canceled(workspace_id, session_id, turn_id)
+                        .then_some("canceled")
+                })
+                .or_else(|| completed_assistants.contains(turn_id).then_some("handled"))
+                .or_else(|| {
+                    (meta.last_handled_user_msg_id.as_deref() == Some(turn_id)).then_some("failed")
+                });
+            if let Some(status) = terminal {
+                to_repair.push((turn_id.to_string(), status));
+            }
+        }
+
+        for (turn_id, status) in to_repair {
+            if self.shutdown_token.is_cancelled() {
+                return;
+            }
+            self.repair_late_settled_turn(workspace_id, session_id, &turn_id, status, is_roost)
+                .await;
+        }
+    }
+
     pub(super) async fn handle_empty_targets_targeted_cancel(
         &self,
         workspace_id: &WorkspaceId,
@@ -406,22 +522,12 @@ impl LoroSessionRunner {
                 paused_inbox,
             };
         };
-        let mut paused_workspaces = Vec::new();
         let applied = self
-            .cancel_pending_or_queued_target(
-                workspace_id,
-                session_id,
-                req_tid,
-                pause_inbox,
-                &mut paused_workspaces,
-            )
+            .cancel_pending_or_queued_target(workspace_id, session_id, req_tid, pause_inbox)
             .await;
-        for ws in &paused_workspaces {
-            persist_pause_inbox_and_mq(&self.deps, ws, session_id);
-        }
         CancelOutcome {
             applied,
-            paused_inbox: !paused_workspaces.is_empty(),
+            paused_inbox: false,
         }
     }
 
@@ -430,8 +536,7 @@ impl LoroSessionRunner {
         workspace_id: &WorkspaceId,
         session_id: &str,
         target_turn_id: &str,
-        pause_inbox: bool,
-        paused_workspaces: &mut Vec<WorkspaceId>,
+        user_stop: bool,
     ) -> bool {
         if workspace_id.0 == "*" || workspace_id.0.is_empty() {
             return false;
@@ -516,12 +621,9 @@ impl LoroSessionRunner {
                 session_id,
                 vec![tid.clone()],
                 &format!("assistant-{tid}"),
-                pause_inbox,
+                user_stop,
                 "Turn cancelled before start",
             ));
-        }
-        if pause_inbox && !paused_workspaces.iter().any(|w| w == workspace_id) {
-            paused_workspaces.push(workspace_id.clone());
         }
         true
     }
