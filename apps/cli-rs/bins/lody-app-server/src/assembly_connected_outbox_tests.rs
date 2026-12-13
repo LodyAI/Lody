@@ -5,6 +5,45 @@ mod cases {
     use lody_ports::VirtualClock;
 
     #[cfg(feature = "connected")]
+    fn assert_empty_loro_today_snapshot(clock: &Arc<VirtualClock>, snapshot: &[u8], context: &str) {
+        assert!(
+            !snapshot.is_empty(),
+            "{context}: expected non-empty LoroDoc snapshot bytes"
+        );
+        let reader = TodayManager::new(Arc::clone(clock) as Arc<dyn ClockPort>);
+        let blank = reader
+            .open_page("ws-verify", "user-verify", "2026-12-13", None)
+            .expect("open blank verify page");
+        assert!(
+            blank.is_empty && blank.visible.is_empty(),
+            "{context}: verify baseline page must start empty"
+        );
+        let empty_updates = reader
+            .export_all_updates_bytes("ws-verify", "user-verify", "2026-12-13")
+            .expect("export blank updates");
+        let payload = reader
+            .apply_remote_update("ws-verify", "user-verify", "2026-12-13", snapshot)
+            .unwrap_or_else(|err| {
+                panic!("{context}: invalid Loro snapshot encoding: {err}");
+            });
+        assert!(
+            payload.is_empty && payload.visible.is_empty(),
+            "{context}: expected empty decoded Today doc, got visible={:?}",
+            payload.visible
+        );
+        let imported_updates = reader
+            .export_all_updates_bytes("ws-verify", "user-verify", "2026-12-13")
+            .expect("export imported updates");
+        assert_eq!(
+            imported_updates,
+            empty_updates,
+            "{context}: expected zero Loro updates in empty doc (got {} bytes vs blank {})",
+            imported_updates.len(),
+            empty_updates.len()
+        );
+    }
+
+    #[cfg(feature = "connected")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn connected_e2ee_outbox_retains_online_failure_and_offline_edits_and_replays_to_peer_on_reconnect()
      {
@@ -124,20 +163,10 @@ mod cases {
                 "expected distinct device registrations for peer A and peer B"
             );
         }
-        assert!(
-            rt_a.doc_bridge()
-                .open_doc(doc_a)
-                .await
-                .expect("open A")
-                .is_empty()
-        );
-        assert!(
-            rt_b.doc_bridge()
-                .open_doc(doc_a)
-                .await
-                .expect("open B")
-                .is_empty()
-        );
+        let snap_a_init = rt_a.doc_bridge().open_doc(doc_a).await.expect("open A");
+        assert_empty_loro_today_snapshot(&clock, &snap_a_init, "peer A initial open_doc");
+        let snap_b_init = rt_b.doc_bridge().open_doc(doc_a).await.expect("open B");
+        assert_empty_loro_today_snapshot(&clock, &snap_b_init, "peer B initial open_doc");
 
         // 1. Online transient /streams/ 503 failure keeps writes queued in A's outbox without reaching B.
         hub_state.lock().await.streams_fail_post_status = Some(503);
@@ -186,12 +215,15 @@ mod cases {
         Box::pin(test_ws_sync(&rt_b, &ws_a))
             .await
             .expect("peer B sync before replay");
-        assert!(
-            rt_b.doc_bridge()
-                .open_doc(doc_a)
-                .await
-                .expect("B doc empty")
-                .is_empty()
+        let snap_b_pre_replay = rt_b
+            .doc_bridge()
+            .open_doc(doc_a)
+            .await
+            .expect("B doc empty");
+        assert_empty_loro_today_snapshot(
+            &clock,
+            &snap_b_pre_replay,
+            "peer B open_doc before replay",
         );
 
         // 2. Drain all in-flight hub HTTP calls, switch A offline (0 peer-A HTTP calls across transition + edits), and queue second edits locally.
