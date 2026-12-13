@@ -121,6 +121,7 @@ import {
   resolveSessionPresenceLastOutputAtMs,
   resolveSessionPullRequests,
   statusViewTier,
+  type MachineId,
 } from '@lody/shared';
 import { useStatusViewWritable } from '@/hooks/use-status-view-writable';
 import { useOrganization } from '@/hooks/useOrganization';
@@ -267,6 +268,7 @@ import {
   canMachineRunScheduledMessages,
   canUserRunScheduleOnMachine,
   isHostedCloudMachineTarget,
+  mapCloudMachineOperationError,
 } from '@/lib/cloud-machines';
 import { useDelayedFlag } from '@/hooks/use-delayed-flag';
 import { resolveSessionStatusStripState } from './session-status-strip';
@@ -3271,6 +3273,22 @@ export const SessionChatInterface = memo(
     const isSessionCloudMachineSleeping =
       sessionCloudDisplay?.displayState === 'asleep' ||
       sessionCloudDisplay?.displayState === 'stopping';
+    const handleWakeSessionCloudMachine = useCallback(
+      async (machineId: MachineId) => {
+        try {
+          await ensureCloudMachineAwake(machineId, { reason: 'manual', force: true });
+        } catch (error) {
+          toast.error(
+            mapCloudMachineOperationError(
+              error,
+              t('cloudMachines.compute.wakeFailed', 'Could not wake cloud machine.'),
+              t
+            )
+          );
+        }
+      },
+      [ensureCloudMachineAwake, t]
+    );
 
     const browserOnline = useAtomValue(browserOnlineAtom);
     const externalHistorySyncLabel = isExternalHistoryRefreshing
@@ -4617,6 +4635,10 @@ export const SessionChatInterface = memo(
           agentType: session.agentType,
         };
         const replacementUserTurnId = uuidv4();
+        void ensureCloudMachineAwake(session.machineId, {
+          reason: 'send',
+          telemetryTurn: { sessionId: session.id, userTurnId: replacementUserTurnId },
+        });
         try {
           const response = await runtime.requestSessionEditAndResend(
             session.machineId,
@@ -4652,6 +4674,7 @@ export const SessionChatInterface = memo(
         captureSessionEvent,
         currentUser?.id,
         editableLastUserMessageId,
+        ensureCloudMachineAwake,
         guardNewBillableTurn,
         runtime,
         session.agentType,
@@ -8910,6 +8933,9 @@ export const SessionChatInterface = memo(
                             : null
                         }
                         compactMachineInfo={isMobile}
+                        onWakeCloudMachine={
+                          sessionCloudMachine ? handleWakeSessionCloudMachine : undefined
+                        }
                         goal={latestGoal}
                         goalCommands={goalCommands}
                         goalPendingCommand={
