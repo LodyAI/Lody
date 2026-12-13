@@ -409,21 +409,36 @@ async fn wait_until_loro_handled(
     expected_turn_id: &str,
     push_sink: &WatchPushSink,
 ) {
-    tokio::time::timeout(Duration::from_secs(3), async {
+    let mut last_observed = "missing".to_string();
+    let res = tokio::time::timeout(Duration::from_secs(3), async {
         let mut rx = push_sink.meta_notify.subscribe();
         loop {
-            if let Ok(Some(info)) = hub.read_session_meta_entry(ws, sid)
-                && info.last_handled_user_msg_id.as_deref() == Some(expected_turn_id)
-            {
-                return;
+            match hub.read_session_meta_entry(ws, sid) {
+                Ok(Some(info)) => {
+                    if info.last_handled_user_msg_id.as_deref() == Some(expected_turn_id) {
+                        return;
+                    }
+                    last_observed = format!(
+                        "last_handled={:?}, processing={:?}, latest={:?}, last_canceled={:?}",
+                        info.last_handled_user_msg_id,
+                        info.processing_user_msg_id,
+                        info.latest_user_msg_id,
+                        info.last_canceled_turn
+                    );
+                }
+                Ok(None) => last_observed = "none".to_string(),
+                Err(err) => last_observed = format!("err={err}"),
             }
             if rx.changed().await.is_err() {
                 panic!("meta notify closed");
             }
         }
     })
-    .await
-    .expect("timed out waiting for Loro session turn handled");
+    .await;
+    assert!(
+        res.is_ok(),
+        "timed out waiting for Loro session '{sid}' turn '{expected_turn_id}' handled ({last_observed})"
+    );
 }
 
 async fn wait_until_live_state(
@@ -2209,6 +2224,9 @@ async fn run_probe_turn_inner(
     tokio::time::timeout(Duration::from_secs(2), prompt_wait)
         .await
         .expect("probe prompt sent");
+    sink.on_acp_event(AcpInboundEvent::MessageChunk {
+        text: format!("reply:{turn_id}"),
+    });
     sink.on_acp_event(AcpInboundEvent::PromptFinished {
         stop_reason: "end_turn".to_string(),
     });
@@ -2515,6 +2533,9 @@ async fn loro_duplicate_notifications_rpc_during_prep_and_late_crdt_no_rerun() {
     tokio::time::timeout(Duration::from_secs(2), prompt_1)
         .await
         .expect("t_d1 prompt sent");
+    sink_1.on_acp_event(AcpInboundEvent::MessageChunk {
+        text: "reply:t_d1".to_string(),
+    });
     sink_1.on_acp_event(AcpInboundEvent::PromptFinished {
         stop_reason: "end_turn".to_string(),
     });
@@ -2737,6 +2758,9 @@ async fn loro_targeted_cancel_isolates_active_turn_pre_start_and_queue() {
         "neither stale t_c1 nor queued t_c3 cancel should interrupt active t_c2"
     );
 
+    sink.on_acp_event(AcpInboundEvent::MessageChunk {
+        text: "reply:t_c2".to_string(),
+    });
     sink.on_acp_event(AcpInboundEvent::PromptFinished {
         stop_reason: "end_turn".to_string(),
     });
@@ -2798,11 +2822,11 @@ async fn loro_targeted_cancel_isolates_active_turn_pre_start_and_queue() {
             item: json!({
                 "id": "mq_after_stale",
                 "userTurnId": "t_mq_after_stale",
-                "text": "queued promotes after stale idle cancel",
+                "task": "queued promotes after stale idle cancel",
                 "paused": false,
                 "isEditing": false,
                 "userId": "u_host",
-                "inputConfig": {
+                "acpSessionConfig": {
                     "prompt": "queued promotes after stale idle cancel",
                     "cliType": "custom",
                     "agentType": "ok",
@@ -2818,6 +2842,9 @@ async fn loro_targeted_cancel_isolates_active_turn_pre_start_and_queue() {
     tokio::time::timeout(Duration::from_secs(2), prompt_mq)
         .await
         .expect("mq message promoted and launched after stale targeted cancel");
+    sink.on_acp_event(AcpInboundEvent::MessageChunk {
+        text: "reply:t_mq_after_stale".to_string(),
+    });
     sink.on_acp_event(AcpInboundEvent::PromptFinished {
         stop_reason: "end_turn".to_string(),
     });
