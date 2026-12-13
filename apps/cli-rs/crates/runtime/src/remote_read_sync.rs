@@ -3,6 +3,7 @@ use lody_ports::{DataPlaneRoom, WorkspaceId};
 
 pub(crate) const REMOTE_READ_SYNC_TIMEOUT_MS: u64 = 8_000;
 pub(crate) const TRANSIENT_DOC_ROOM_RETAIN_MS: u64 = 120_000;
+pub(crate) const TRANSIENT_ROOST_ROOM_RETAIN_MS: u64 = 300_000;
 
 fn is_cloud_workspace(workspace_id: &WorkspaceId) -> bool {
     let ws = workspace_id.0.trim();
@@ -101,6 +102,50 @@ impl DaemonRuntime {
                 session_id = trimmed_sid,
                 error = %join_err,
                 "on-demand remote session sync blocking task aborted"
+            );
+        }
+    }
+
+    /// Pulls a plaintext cloud Roost `:sh:` history stream on demand before reading Roost entries.
+    pub(crate) async fn sync_remote_roost_history_for_read(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+    ) {
+        let trimmed_sid = session_id.trim();
+        if trimmed_sid.is_empty() || !is_cloud_workspace(workspace_id) {
+            return;
+        }
+        let Some(sink) = self.push_sink_slot.read().clone() else {
+            return;
+        };
+        let ws = workspace_id.clone();
+        let sid = trimmed_sid.to_string();
+        let join = tokio::task::spawn_blocking(move || {
+            let room = DataPlaneRoom::RoostStream {
+                session_id: sid.clone(),
+            };
+            if let Err(err) = sink.sync_room_for_read_blocking(
+                &ws.0,
+                room,
+                REMOTE_READ_SYNC_TIMEOUT_MS,
+                TRANSIENT_ROOST_ROOM_RETAIN_MS,
+            ) {
+                lody_telemetry::tracing::debug!(
+                    workspace_id = ws.0.as_str(),
+                    session_id = sid.as_str(),
+                    error = %err,
+                    "on-demand remote roost history sync failed"
+                );
+            }
+        })
+        .await;
+        if let Err(join_err) = join {
+            lody_telemetry::tracing::debug!(
+                workspace_id = workspace_id.0.as_str(),
+                session_id = trimmed_sid,
+                error = %join_err,
+                "on-demand remote roost history sync blocking task aborted"
             );
         }
     }

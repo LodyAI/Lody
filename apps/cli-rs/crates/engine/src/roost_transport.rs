@@ -308,7 +308,7 @@ pub fn roost_read_sync_index(
     key: &[u8],
 ) -> PortResult<Option<Vec<u8>>> {
     require_plaintext_sync(hub, workspace_id)?;
-    let room = roost_session_room_key(session_id)?;
+    let room = crate::session_loro::resolve_roost_active_room(hub, workspace_id, session_id)?;
     let Some(data) = roost_query_optional(
         hub,
         workspace_id,
@@ -360,7 +360,7 @@ pub fn roost_cas_sync_index(
     new_value: &[u8],
 ) -> PortResult<bool> {
     require_plaintext_sync(hub, workspace_id)?;
-    let room = roost_session_room_key(session_id)?;
+    let room = crate::session_loro::resolve_roost_active_room(hub, workspace_id, session_id)?;
     hub.ensure_room(workspace_id, &room, BTreeMap::new())?;
     let key_b64 = STANDARD.encode(key);
     let res = hub.execute(ClientRequest::RoostCompareAndWriteIndex {
@@ -398,7 +398,7 @@ pub fn roost_export_local_frames(
     max_bytes: usize,
 ) -> PortResult<RoostExportFramesBatch> {
     require_plaintext_sync(hub, workspace_id)?;
-    let room = roost_session_room_key(session_id)?;
+    let room = crate::session_loro::resolve_roost_active_room(hub, workspace_id, session_id)?;
     let mut scan_cursor = after_cursor;
     let mut last_committed_cursor = after_cursor;
     let mut frames = Vec::new();
@@ -476,7 +476,8 @@ pub fn roost_export_local_frames(
     }
 }
 
-/// Imports remote raw Roost frames into the local `session-{session_id}` RoostStream room.
+/// Imports remote raw Roost frames into the active `RoostStream` room
+/// (`{workspaceId}:sh:{sessionId}`, or legacy `session-{sessionId}` fallback without migration).
 ///
 /// Uses `ImportRoomState { enqueue_outbox: false }` so imported updates emit `Origin::Remote`
 /// events and are deduplicated idempotently by `loro-roost`.
@@ -487,7 +488,7 @@ pub fn roost_import_remote_frames(
     frames: &[Vec<u8>],
 ) -> PortResult<RoostImportFramesOutcome> {
     require_plaintext_sync(hub, workspace_id)?;
-    let room = roost_session_room_key(session_id)?;
+    let room = crate::session_loro::resolve_roost_active_room(hub, workspace_id, session_id)?;
     if frames.is_empty() {
         let latest_cursor = roost_events_head_cursor(hub, workspace_id, &room)?;
         return Ok(RoostImportFramesOutcome {

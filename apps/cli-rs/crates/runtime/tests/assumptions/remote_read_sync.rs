@@ -948,3 +948,169 @@ async fn remote_session_sync_validates_auth_and_preserves_local_offline_and_roos
     );
     assert_eq!(offline_hist["items"].as_array().expect("items").len(), 1);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_roost_session_history_syncs_on_demand_and_skips_local_workspace() {
+    struct RoostOnDemandSink {
+        hub: Arc<LoroEngineHub>,
+        synced_roost_sessions: Mutex<Vec<(String, String, u64)>>,
+        remote_frame_to_deliver: Mutex<Option<Vec<u8>>>,
+    }
+
+    impl DataPlanePushSink for RoostOnDemandSink {
+        fn notify_room_updated(&self, _ws: &str, _room: DataPlaneRoom) {}
+        fn push_session_presence(&self, _ws: &str, _sid: &str, _status: Option<Value>) {}
+        fn sync_room_for_read_blocking(
+            &self,
+            workspace_id: &str,
+            room: DataPlaneRoom,
+            _timeout_ms: u64,
+            retain_ms: u64,
+        ) -> PortResult<()> {
+            if let DataPlaneRoom::RoostStream { session_id } = room {
+                self.synced_roost_sessions.lock().expect("synced").push((
+                    workspace_id.to_string(),
+                    session_id.clone(),
+                    retain_ms,
+                ));
+                if let Some(frame) = self.remote_frame_to_deliver.lock().expect("frame").take() {
+                    let ws = WorkspaceId(workspace_id.to_string());
+                    self.hub
+                        .roost_import_remote_frames(&ws, &session_id, &[frame])?;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    let ws_cloud = WorkspaceId("ws_roost_read_1".to_string());
+    let ws_local = WorkspaceId("local".to_string());
+
+    // Build peer frame on isolated hub via official Roost write -> export.
+    let peer_hub = LoroEngineHub::in_memory(MachineId("m_peer".to_string()));
+    peer_hub
+        .roost_append_raw_entry(
+            &ws_cloud,
+            "sess-roost-remote-1",
+            &json!({
+                "id": "turn-roost-remote-1",
+                "role": "user",
+                "text": "question synced from roost cloud",
+                "timestamp": "2026-12-13T01:00:00.000Z",
+                "userId": "u_alice",
+                "status": "completed",
+            }),
+        )
+        .unwrap();
+    let exported = peer_hub
+        .roost_export_local_frames(&ws_cloud, "sess-roost-remote-1", 0, 256 * 1024)
+        .unwrap();
+    assert_eq!(exported.frames.len(), 1);
+
+    let backend = Arc::new(RemoteReadTestBackend {
+        cp: RemoteReadTestControlPlane {
+            allowed_history_reads: BTreeSet::from([(
+                ws_cloud.0.clone(),
+                "sess-roost-remote-1".to_string(),
+            )]),
+        },
+    });
+    let inbox = Arc::new(RemoteOpInbox::default());
+    let (runtime, hub, _clock) = build_remote_sync_runtime(
+        "m_caller",
+        1_760_000_000_000,
+        inbox,
+        Some(Arc::clone(&backend) as Arc<dyn BackendPort>),
+    );
+    let sink = Arc::new(RoostOnDemandSink {
+        hub: Arc::clone(&hub),
+        synced_roost_sessions: Mutex::new(Vec::new()),
+        remote_frame_to_deliver: Mutex::new(Some(exported.frames[0].clone())),
+    });
+    runtime.set_data_plane_push_sink(Arc::clone(&sink) as Arc<dyn DataPlanePushSink>);
+
+    seed_session_meta_entry(
+        &hub,
+        &ws_cloud,
+        "sess-caller-r",
+        "m_caller",
+        "u_alice",
+        Some("roost"),
+    );
+    seed_session_meta_entry(
+        &hub,
+        &ws_cloud,
+        "sess-roost-remote-1",
+        "m_peer",
+        "u_alice",
+        Some("roost"),
+    );
+    seed_session_meta_entry(
+        &hub,
+        &ws_local,
+        "sess-roost-local-1",
+        "m_caller",
+        "u_alice",
+        Some("roost"),
+    );
+
+    let caller = VerifiedPrincipal::AgentSession {
+        workspace_id: ws_cloud.clone(),
+        session_id: SessionId("sess-caller-r".to_string()),
+        machine_id: MachineId("m_caller".to_string()),
+        account_id: Some(UserId("u_alice".to_string())),
+    };
+    let hist = unwrap_read_json(
+        runtime
+            .query_async(
+                &caller,
+                AppQuery::McpGetSessionHistory {
+                    workspace_id: ws_cloud.clone(),
+                    params: McpSessionHistoryQuery {
+                        session_id: Some("sess-roost-remote-1".to_string()),
+                        ..Default::default()
+                    },
+                },
+            )
+            .await
+            .expect("cloud roost history"),
+    );
+    assert_eq!(hist["items"].as_array().expect("items").len(), 1);
+    assert_eq!(
+        sink.synced_roost_sessions
+            .lock()
+            .expect("synced")
+            .as_slice(),
+        &[(
+            ws_cloud.0.clone(),
+            "sess-roost-remote-1".to_string(),
+            300_000
+        )]
+    );
+
+    // Local workspace Roost read must NOT invoke remote push sink.
+    let host_caller = VerifiedPrincipal::LocalHost {
+        caller_pid: Some(1),
+        account_id: Some(UserId("u_alice".to_string())),
+    };
+    drop(
+        runtime
+            .query_async(
+                &host_caller,
+                AppQuery::McpGetSessionHistory {
+                    workspace_id: ws_local,
+                    params: McpSessionHistoryQuery {
+                        session_id: Some("sess-roost-local-1".to_string()),
+                        ..Default::default()
+                    },
+                },
+            )
+            .await
+            .expect("local roost history"),
+    );
+    assert_eq!(
+        sink.synced_roost_sessions.lock().expect("synced").len(),
+        1,
+        "local workspace roost reads must not issue remote catchup calls"
+    );
+}

@@ -9,18 +9,22 @@ use lody_ports::{
     ErrorDisposition, PortError, PortErrorKind, PortResult, RoomChangedNotifier, WorkspaceId,
     encode_uri_component,
 };
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use reqwest::StatusCode;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 
 pub const ROOST_INBOUND_OFFSET_INDEX_TABLE: &str = "lody_streams_explicit_cursor_v1";
 pub const ROOST_OUTBOUND_CURSOR_INDEX_TABLE: &str = "lody_roost_outbound_cursor_v1";
 pub const ROOST_OUTBOUND_BATCH_MAX_BYTES: usize = 256 * 1024;
+pub const ROOST_IDLE_UNSUBSCRIBE_MS: u64 = 5 * 60_000;
+pub const ROOST_MAX_RESIDENT_ROOMS: usize = 64;
+pub const ROOST_MAX_CONCURRENT_JOINS: usize = 4;
 const ROOST_HISTORY_BUCKET_ID: &str = "lody";
 const MAX_ROOST_STREAM_ID_BYTES: usize = 512;
 const MAX_ROOST_SPACE_ID_BYTES: usize = 128;
@@ -119,10 +123,28 @@ impl WorkspaceTokenRefresher for ConvexTokenRefresher {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoostSessionDemand {
+    OwnerPending(bool),
+    RetainObserver,
+    ReleaseObserver,
+    TransientRead { retain_ms: u64 },
+}
+
+struct RoostSseState {
+    cancel: CancellationToken,
+    owner_pending: AtomicBool,
+    local_observers: AtomicUsize,
+    sse_after_boot: AtomicBool,
+    last_accessed_mono_ms: AtomicU64,
+    idle_until_mono_ms: Mutex<Option<u64>>,
+    wake: Arc<tokio::sync::Notify>,
+    boot_signal: Arc<(Mutex<Option<PortResult<()>>>, Condvar)>,
+}
+
 struct RoostSessionEntry {
     stream_id: String,
     stream_url: Mutex<String>,
-    sse_started: AtomicBool,
     dirty: AtomicBool,
     push_queued: AtomicBool,
     retry_scheduled: AtomicBool,
@@ -161,10 +183,15 @@ pub struct RoostTransportCoordinator {
     refresher: Arc<ConvexTokenRefresher>,
     machine_id: String,
     sessions: Mutex<BTreeMap<(String, String), Arc<RoostSessionEntry>>>,
+    sse_watchers: Mutex<BTreeMap<(String, String), Arc<RoostSseState>>>,
     pending_offline_sessions: Mutex<BTreeMap<String, BTreeSet<String>>>,
+    join_semaphore: Arc<tokio::sync::Semaphore>,
+    idle_unsubscribe_ms: u64,
+    max_resident_rooms: usize,
 }
 
 impl RoostTransportCoordinator {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         sync_port: Arc<dyn DataPlaneSyncPort>,
         clock: Arc<dyn ClockPort>,
@@ -174,6 +201,35 @@ impl RoostTransportCoordinator {
         network: &BackendNetworkPolicy,
         convex: Arc<ConvexAsyncClient>,
         machine_id: String,
+    ) -> PortResult<Self> {
+        Self::with_limits(
+            sync_port,
+            clock,
+            room_changed_notifier,
+            local_push_sink,
+            streams,
+            network,
+            convex,
+            machine_id,
+            ROOST_IDLE_UNSUBSCRIBE_MS,
+            ROOST_MAX_RESIDENT_ROOMS,
+            ROOST_MAX_CONCURRENT_JOINS,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_limits(
+        sync_port: Arc<dyn DataPlaneSyncPort>,
+        clock: Arc<dyn ClockPort>,
+        room_changed_notifier: RoomChangedNotifier,
+        local_push_sink: Arc<dyn DataPlanePushSink>,
+        streams: StreamsHttpClient,
+        network: &BackendNetworkPolicy,
+        convex: Arc<ConvexAsyncClient>,
+        machine_id: String,
+        idle_unsubscribe_ms: u64,
+        max_resident_rooms: usize,
+        max_concurrent_joins: usize,
     ) -> PortResult<Self> {
         let catchup_http = build_async_http_client(network, Some(Duration::from_secs(20)))?;
         let refresher = Arc::new(ConvexTokenRefresher {
@@ -190,11 +246,54 @@ impl RoostTransportCoordinator {
             refresher,
             machine_id,
             sessions: Mutex::new(BTreeMap::new()),
+            sse_watchers: Mutex::new(BTreeMap::new()),
             pending_offline_sessions: Mutex::new(BTreeMap::new()),
+            join_semaphore: Arc::new(tokio::sync::Semaphore::new(max_concurrent_joins.max(1))),
+            idle_unsubscribe_ms,
+            max_resident_rooms,
         })
     }
 
+    pub fn active_sse_count(&self) -> usize {
+        self.sse_watchers
+            .lock()
+            .values()
+            .filter(|state| !state.cancel.is_cancelled())
+            .count()
+    }
+
+    pub fn owner_pending_session_ids(&self, workspace_id: &str) -> Vec<String> {
+        self.sse_watchers
+            .lock()
+            .iter()
+            .filter(|((ws, _), state)| {
+                ws == workspace_id
+                    && !state.cancel.is_cancelled()
+                    && state.owner_pending.load(Ordering::SeqCst)
+            })
+            .map(|((_, sid), _)| sid.clone())
+            .collect()
+    }
+
     pub fn remove_workspace(&self, workspace_id: &str) {
+        let removed: Vec<Arc<RoostSseState>> = {
+            let mut watchers = self.sse_watchers.lock();
+            let keys: Vec<(String, String)> = watchers
+                .keys()
+                .filter(|(ws, _)| ws == workspace_id)
+                .cloned()
+                .collect();
+            let mut out = Vec::with_capacity(keys.len());
+            for key in keys {
+                if let Some(state) = watchers.remove(&key) {
+                    out.push(state);
+                }
+            }
+            out
+        };
+        for state in removed {
+            Self::cancel_and_signal_boot(&state, "roost workspace removed");
+        }
         self.sessions.lock().retain(|(ws, _), _| ws != workspace_id);
         self.pending_offline_sessions.lock().remove(workspace_id);
     }
@@ -232,7 +331,6 @@ impl RoostTransportCoordinator {
         let entry = Arc::new(RoostSessionEntry {
             stream_id,
             stream_url: Mutex::new(url),
-            sse_started: AtomicBool::new(false),
             dirty: AtomicBool::new(false),
             push_queued: AtomicBool::new(false),
             retry_scheduled: AtomicBool::new(false),
@@ -874,11 +972,6 @@ impl RoostTransportCoordinator {
                     return;
                 }
             };
-        self.ensure_sse_loop_started(
-            Arc::clone(&link),
-            session_id.to_string(),
-            Arc::clone(&entry),
-        );
         entry.dirty.store(true, Ordering::SeqCst);
         if entry.push_queued.swap(true, Ordering::SeqCst) {
             return;
@@ -914,11 +1007,6 @@ impl RoostTransportCoordinator {
         else {
             return;
         };
-        self.ensure_sse_loop_started(
-            Arc::clone(&link),
-            session_id.to_string(),
-            Arc::clone(&entry),
-        );
         entry.dirty.store(true, Ordering::SeqCst);
         self.flush_session_push(workspace_id, session_id, &entry, &link, false)
             .await;
@@ -930,20 +1018,116 @@ impl RoostTransportCoordinator {
         gateway_base_url: &str,
         session_id: String,
     ) {
-        let workspace_id = link.workspace_id.clone();
-        let entry = match self.get_or_register_entry(&workspace_id, &session_id, gateway_base_url) {
-            Ok(e) => e,
-            Err(err) => {
-                lody_telemetry::tracing::warn!(
-                    workspace_id = %workspace_id,
-                    session_id = %session_id,
-                    error = %err,
-                    "refusing invalid roost history stream route"
-                );
-                return;
+        drop(self.request_session_sync(
+            link,
+            gateway_base_url,
+            session_id,
+            RoostSessionDemand::TransientRead {
+                retain_ms: self.idle_unsubscribe_ms,
+            },
+        ));
+    }
+
+    pub fn request_session_sync(
+        self: &Arc<Self>,
+        link: Arc<WorkspaceCloudLink>,
+        gateway_base_url: &str,
+        session_id: String,
+        demand: RoostSessionDemand,
+    ) -> bool {
+        self.request_session_sync_inner(link, gateway_base_url, session_id, demand)
+            .is_some()
+    }
+
+    pub fn sync_session_for_read_blocking(
+        self: &Arc<Self>,
+        rt: &tokio::runtime::Handle,
+        workspace_id: &str,
+        session_id: &str,
+        link: Arc<WorkspaceCloudLink>,
+        gateway_base_url: &str,
+        timeout_ms: u64,
+        retain_ms: u64,
+    ) -> PortResult<()> {
+        let ws = WorkspaceId(workspace_id.to_string());
+        if !self.sync_port.roost_is_plaintext_sync_allowed(&ws)? {
+            return Err(PortError::capability_unavailable(
+                "plaintext roost stream sync is disabled for encrypted workspaces",
+            ));
+        }
+        let entry = self.get_or_register_entry(workspace_id, session_id, gateway_base_url)?;
+        let key = (workspace_id.to_string(), session_id.to_string());
+        let already_booted = self
+            .sse_watchers
+            .lock()
+            .get(&key)
+            .is_some_and(|w| !w.cancel.is_cancelled() && w.boot_signal.0.lock().is_some());
+
+        let watcher = self.request_session_sync_inner(
+            Arc::clone(&link),
+            gateway_base_url,
+            session_id.to_string(),
+            RoostSessionDemand::TransientRead { retain_ms },
+        );
+        if timeout_ms == 0 {
+            return Ok(());
+        }
+
+        if let Some(state) = watcher {
+            if !already_booted {
+                let mut guard = state.boot_signal.0.lock();
+                if guard.is_none()
+                    && state
+                        .boot_signal
+                        .1
+                        .wait_for(&mut guard, Duration::from_millis(timeout_ms))
+                        .timed_out()
+                {
+                    lody_telemetry::tracing::debug!(
+                        workspace_id = workspace_id,
+                        session_id = session_id,
+                        "on-demand initial roost sync timed out waiting for catchup"
+                    );
+                }
+                return Ok(());
             }
-        };
-        self.ensure_sse_loop_started(link, session_id, entry);
+        }
+
+        let pull_done = Arc::new((Mutex::new(None::<PortResult<()>>), Condvar::new()));
+        let done_cb = Arc::clone(&pull_done);
+        let coord = Arc::clone(self);
+        let ws_owned = workspace_id.to_string();
+        let sid_owned = session_id.to_string();
+        rt.spawn(async move {
+            let res = async {
+                let _permit = coord.join_semaphore.acquire().await.map_err(|_| {
+                    PortError::new(PortErrorKind::Unavailable, "roost join semaphore closed")
+                })?;
+                let _guard = entry.lock.lock().await;
+                coord
+                    .catchup_session_locked(&ws_owned, &sid_owned, &entry, &link)
+                    .await
+                    .map(|_| ())
+            }
+            .await;
+            let mut g = done_cb.0.lock();
+            *g = Some(res);
+            done_cb.1.notify_all();
+        });
+        let mut guard = pull_done.0.lock();
+        if guard.is_none()
+            && pull_done
+                .1
+                .wait_for(&mut guard, Duration::from_millis(timeout_ms))
+                .timed_out()
+        {
+            lody_telemetry::tracing::debug!(
+                workspace_id = workspace_id,
+                session_id = session_id,
+                "on-demand roost re-pull timed out waiting for catchup"
+            );
+        }
+        Ok(())
     }
 
     pub fn flush_offline_workspace(self: &Arc<Self>, link: Arc<WorkspaceCloudLink>) {
@@ -954,30 +1138,333 @@ impl RoostTransportCoordinator {
         }
     }
 
-    fn ensure_sse_loop_started(
+    fn signal_boot(state: &RoostSseState, res: PortResult<()>) {
+        let mut slot = state.boot_signal.0.lock();
+        if slot.is_none() {
+            *slot = Some(res);
+            state.boot_signal.1.notify_all();
+        }
+    }
+
+    fn cancel_and_signal_boot(state: &RoostSseState, reason: &str) {
+        state.cancel.cancel();
+        state.wake.notify_one();
+        Self::signal_boot(
+            state,
+            Err(PortError::new(PortErrorKind::Unavailable, reason)),
+        );
+    }
+
+    fn watcher_needs_stay_alive(&self, state: &RoostSseState) -> bool {
+        if state.owner_pending.load(Ordering::SeqCst)
+            || state.local_observers.load(Ordering::SeqCst) > 0
+        {
+            return true;
+        }
+        let now_mono = self.clock.now_monotonic_ms().as_u64();
+        let mut guard = state.idle_until_mono_ms.lock();
+        match *guard {
+            Some(deadline) if deadline > now_mono => true,
+            Some(_) => {
+                *guard = None;
+                false
+            }
+            None => false,
+        }
+    }
+
+    fn release_watcher_on_exit(&self, ws: &str, sid: &str, expected: &Arc<RoostSseState>) {
+        let key = (ws.to_string(), sid.to_string());
+        {
+            let mut watchers = self.sse_watchers.lock();
+            if watchers
+                .get(&key)
+                .is_some_and(|cur| Arc::ptr_eq(cur, expected))
+            {
+                watchers.remove(&key);
+            }
+        }
+        Self::cancel_and_signal_boot(expected, "roost session watcher exited");
+    }
+
+    fn maybe_release_watcher(&self, ws: &str, sid: &str, expected: &Arc<RoostSseState>) {
+        if self.watcher_needs_stay_alive(expected) {
+            return;
+        }
+        let key = (ws.to_string(), sid.to_string());
+        let removed = {
+            let mut watchers = self.sse_watchers.lock();
+            if watchers
+                .get(&key)
+                .is_some_and(|cur| Arc::ptr_eq(cur, expected))
+                && !self.watcher_needs_stay_alive(expected)
+            {
+                watchers.remove(&key)
+            } else {
+                None
+            }
+        };
+        if let Some(watcher) = removed {
+            Self::cancel_and_signal_boot(&watcher, "roost session watcher released");
+        }
+    }
+
+    fn apply_demand_to_existing(
+        &self,
+        state: &RoostSseState,
+        demand: RoostSessionDemand,
+        now_mono: u64,
+    ) {
+        match demand {
+            RoostSessionDemand::OwnerPending(pending) => {
+                state.owner_pending.store(pending, Ordering::SeqCst);
+                if pending {
+                    state
+                        .last_accessed_mono_ms
+                        .store(now_mono, Ordering::SeqCst);
+                    state.sse_after_boot.store(true, Ordering::SeqCst);
+                } else if state.local_observers.load(Ordering::SeqCst) == 0 {
+                    let deadline = now_mono.saturating_add(self.idle_unsubscribe_ms);
+                    let mut guard = state.idle_until_mono_ms.lock();
+                    *guard = Some(guard.map_or(deadline, |prev| prev.min(deadline)));
+                    state.wake.notify_one();
+                }
+            }
+            RoostSessionDemand::RetainObserver => {
+                state.local_observers.fetch_add(1, Ordering::SeqCst);
+                state
+                    .last_accessed_mono_ms
+                    .store(now_mono, Ordering::SeqCst);
+                state.sse_after_boot.store(true, Ordering::SeqCst);
+            }
+            RoostSessionDemand::ReleaseObserver => {
+                if state.local_observers.load(Ordering::SeqCst) > 0 {
+                    state.local_observers.fetch_sub(1, Ordering::SeqCst);
+                }
+                if state.local_observers.load(Ordering::SeqCst) == 0
+                    && !state.owner_pending.load(Ordering::SeqCst)
+                {
+                    let deadline = now_mono.saturating_add(self.idle_unsubscribe_ms);
+                    let mut guard = state.idle_until_mono_ms.lock();
+                    if guard.is_none() {
+                        *guard = Some(deadline);
+                    }
+                    state.wake.notify_one();
+                }
+            }
+            RoostSessionDemand::TransientRead { retain_ms } => {
+                state
+                    .last_accessed_mono_ms
+                    .store(now_mono, Ordering::SeqCst);
+                if retain_ms > 0 {
+                    state.sse_after_boot.store(true, Ordering::SeqCst);
+                    let deadline = now_mono.saturating_add(retain_ms);
+                    let mut guard = state.idle_until_mono_ms.lock();
+                    *guard = Some(guard.map_or(deadline, |prev| prev.max(deadline)));
+                    state.wake.notify_one();
+                }
+            }
+        }
+    }
+
+    fn request_session_sync_inner(
+        self: &Arc<Self>,
+        link: Arc<WorkspaceCloudLink>,
+        gateway_base_url: &str,
+        session_id: String,
+        demand: RoostSessionDemand,
+    ) -> Option<Arc<RoostSseState>> {
+        if link.cancel.is_cancelled() || link.auth.is_revoked() {
+            return None;
+        }
+        let workspace_id = link.workspace_id.clone();
+        let entry = match self.get_or_register_entry(&workspace_id, &session_id, gateway_base_url) {
+            Ok(e) => e,
+            Err(err) => {
+                lody_telemetry::tracing::warn!(
+                    workspace_id = %workspace_id,
+                    session_id = %session_id,
+                    error = %err,
+                    "refusing invalid roost history stream route"
+                );
+                return None;
+            }
+        };
+
+        let key = (workspace_id.clone(), session_id.clone());
+        let now_mono = self.clock.now_monotonic_ms().as_u64();
+        let mut evicted: Vec<Arc<RoostSseState>> = Vec::new();
+        let mut spawn_state: Option<Arc<RoostSseState>> = None;
+
+        let state = {
+            let mut watchers = self.sse_watchers.lock();
+            watchers.retain(|_, cur| !cur.cancel.is_cancelled());
+            if let Some(existing) = watchers.get(&key) {
+                self.apply_demand_to_existing(existing, demand, now_mono);
+                Arc::clone(existing)
+            } else {
+                if matches!(
+                    demand,
+                    RoostSessionDemand::OwnerPending(false) | RoostSessionDemand::ReleaseObserver
+                ) {
+                    return None;
+                }
+                if self.max_resident_rooms == 0 {
+                    return None;
+                }
+                while watchers.len() >= self.max_resident_rooms {
+                    let victim_key = watchers
+                        .iter()
+                        .filter(|(_, w)| {
+                            !w.owner_pending.load(Ordering::SeqCst)
+                                && w.local_observers.load(Ordering::SeqCst) == 0
+                        })
+                        .min_by_key(|(_, w)| w.last_accessed_mono_ms.load(Ordering::SeqCst))
+                        .map(|(k, _)| k.clone());
+                    let Some(vk) = victim_key else {
+                        if matches!(demand, RoostSessionDemand::TransientRead { .. }) {
+                            for ev in evicted {
+                                Self::cancel_and_signal_boot(&ev, "roost watcher evicted");
+                            }
+                            return None;
+                        }
+                        break;
+                    };
+                    if let Some(v) = watchers.remove(&vk) {
+                        evicted.push(v);
+                    }
+                }
+                let idle_until = match demand {
+                    RoostSessionDemand::TransientRead { retain_ms } => {
+                        Some(now_mono.saturating_add(retain_ms))
+                    }
+                    _ => None,
+                };
+                let sse_after_boot = !matches!(
+                    demand,
+                    RoostSessionDemand::TransientRead { retain_ms } if retain_ms == 0
+                );
+                let created = Arc::new(RoostSseState {
+                    cancel: link.cancel.child_token(),
+                    owner_pending: AtomicBool::new(matches!(
+                        demand,
+                        RoostSessionDemand::OwnerPending(true)
+                    )),
+                    local_observers: AtomicUsize::new(usize::from(matches!(
+                        demand,
+                        RoostSessionDemand::RetainObserver
+                    ))),
+                    sse_after_boot: AtomicBool::new(sse_after_boot),
+                    last_accessed_mono_ms: AtomicU64::new(now_mono),
+                    idle_until_mono_ms: Mutex::new(idle_until),
+                    wake: Arc::new(tokio::sync::Notify::new()),
+                    boot_signal: Arc::new((Mutex::new(None), Condvar::new())),
+                });
+                watchers.insert(key.clone(), Arc::clone(&created));
+                spawn_state = Some(Arc::clone(&created));
+                created
+            }
+        };
+
+        for ev in evicted {
+            Self::cancel_and_signal_boot(&ev, "roost watcher evicted by LRU limit");
+        }
+
+        if let Some(created) = spawn_state {
+            self.spawn_sse_loop(link, session_id, entry, created);
+        } else if matches!(
+            demand,
+            RoostSessionDemand::OwnerPending(false) | RoostSessionDemand::ReleaseObserver
+        ) {
+            self.maybe_release_watcher(&workspace_id, &session_id, &state);
+        }
+
+        Some(state)
+    }
+
+    fn spawn_sse_loop(
         self: &Arc<Self>,
         link: Arc<WorkspaceCloudLink>,
         session_id: String,
         entry: Arc<RoostSessionEntry>,
+        state: Arc<RoostSseState>,
     ) {
-        if entry
-            .sse_started
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
-        {
-            return;
+        struct WatcherExitGuard {
+            coord: Arc<RoostTransportCoordinator>,
+            ws: String,
+            sid: String,
+            state: Arc<RoostSseState>,
         }
+        impl Drop for WatcherExitGuard {
+            fn drop(&mut self) {
+                self.coord
+                    .release_watcher_on_exit(&self.ws, &self.sid, &self.state);
+            }
+        }
+
+        let reaper_coord = Arc::clone(self);
+        let reaper_ws = link.workspace_id.clone();
+        let reaper_sid = session_id.clone();
+        let reaper_state = Arc::clone(&state);
+        let reaper_link = Arc::clone(&link);
+        reaper_link.spawn(async move {
+            loop {
+                if reaper_state.cancel.is_cancelled() {
+                    return;
+                }
+                let deadline_opt = *reaper_state.idle_until_mono_ms.lock();
+                if let Some(deadline) = deadline_opt {
+                    let now = reaper_coord.clock.now_monotonic_ms().as_u64();
+                    if now >= deadline {
+                        reaper_coord.maybe_release_watcher(&reaper_ws, &reaper_sid, &reaper_state);
+                        if reaper_state.cancel.is_cancelled() {
+                            return;
+                        }
+                    } else {
+                        tokio::select! {
+                            _ = reaper_state.cancel.cancelled() => return,
+                            _ = reaper_state.wake.notified() => {}
+                            _ = tokio::time::sleep(Duration::from_millis(deadline - now)) => {}
+                        }
+                        continue;
+                    }
+                }
+                tokio::select! {
+                    _ = reaper_state.cancel.cancelled() => return,
+                    _ = reaper_state.wake.notified() => {}
+                }
+            }
+        });
+
         let coord = Arc::clone(self);
         let spawn_link = Arc::clone(&link);
         spawn_link.spawn(async move {
             let ws = link.workspace_id.clone();
+            let _exit_guard = WatcherExitGuard {
+                coord: Arc::clone(&coord),
+                ws: ws.clone(),
+                sid: session_id.clone(),
+                state: Arc::clone(&state),
+            };
             let mut backoff = StreamBackoff::new(StreamBackoff::seed_for(
                 0x524F_4F53_5453_5345,
                 &[&coord.machine_id, &ws, &session_id],
             ));
 
+            let permit = tokio::select! {
+                _ = state.cancel.cancelled() => return,
+                _ = link.cancel.cancelled() => return,
+                res = coord.join_semaphore.acquire() => match res {
+                    Ok(p) => p,
+                    Err(_) => return,
+                }
+            };
+
             let mut offset = loop {
-                if link.cancel.is_cancelled() || link.auth.is_revoked() {
+                if state.cancel.is_cancelled()
+                    || link.cancel.is_cancelled()
+                    || link.auth.is_revoked()
+                {
                     return;
                 }
                 match coord.is_plaintext_allowed(&ws).await {
@@ -988,6 +1475,12 @@ impl RoostTransportCoordinator {
                             session_id = %session_id,
                             "plaintext roost stream sync disabled for encrypted workspace"
                         );
+                        Self::signal_boot(
+                            &state,
+                            Err(PortError::capability_unavailable(
+                                "plaintext roost stream sync is disabled for encrypted workspaces",
+                            )),
+                        );
                         return;
                     }
                     Err(err) => {
@@ -997,6 +1490,7 @@ impl RoostTransportCoordinator {
                             error = %err,
                             "roost plaintext policy check failed"
                         );
+                        Self::signal_boot(&state, Err(err));
                         return;
                     }
                 }
@@ -1008,6 +1502,7 @@ impl RoostTransportCoordinator {
                 };
                 match catchup_res {
                     Ok(off) => {
+                        Self::signal_boot(&state, Ok(()));
                         let push_res = {
                             let _guard = entry.lock.lock().await;
                             coord
@@ -1030,6 +1525,7 @@ impl RoostTransportCoordinator {
                             || err.kind == PortErrorKind::Forbidden
                             || err.kind == PortErrorKind::CapabilityUnavailable =>
                     {
+                        Self::signal_boot(&state, Err(err));
                         return;
                     }
                     Err(err) => {
@@ -1040,12 +1536,20 @@ impl RoostTransportCoordinator {
                         let now_mono = coord.clock.now_monotonic_ms().as_u64();
                         let delay = backoff.on_connection_closed(None, now_mono, retry_after);
                         tokio::select! {
+                            _ = state.cancel.cancelled() => return,
                             _ = link.cancel.cancelled() => return,
                             _ = tokio::time::sleep(delay) => {}
                         }
                     }
                 }
             };
+            drop(permit);
+
+            if !state.sse_after_boot.load(Ordering::SeqCst)
+                || !coord.watcher_needs_stay_alive(&state)
+            {
+                return;
+            }
 
             backoff = StreamBackoff::new(StreamBackoff::seed_for(
                 0x524F_4F53_5453_5345,
@@ -1053,7 +1557,10 @@ impl RoostTransportCoordinator {
             ));
 
             loop {
-                if link.cancel.is_cancelled() || link.auth.is_revoked() {
+                if state.cancel.is_cancelled()
+                    || link.cancel.is_cancelled()
+                    || link.auth.is_revoked()
+                {
                     return;
                 }
                 match coord.is_plaintext_allowed(&ws).await {
@@ -1075,6 +1582,7 @@ impl RoostTransportCoordinator {
                         let now_mono = coord.clock.now_monotonic_ms().as_u64();
                         let delay = backoff.on_connection_closed(None, now_mono, retry_after);
                         tokio::select! {
+                            _ = state.cancel.cancelled() => return,
                             _ = link.cancel.cancelled() => return,
                             _ = tokio::time::sleep(delay) => {}
                         }
@@ -1107,7 +1615,7 @@ impl RoostTransportCoordinator {
                     .open_crdt_sse_once(
                         &sse_url,
                         snap.token.expose_secret(),
-                        &link.cancel,
+                        &state.cancel,
                         move || {
                             auth_open.mark_auth_healthy(used_gen);
                             *est_ref.lock() = Some(clock_open.now_monotonic_ms().as_u64());
@@ -1170,7 +1678,7 @@ impl RoostTransportCoordinator {
                     .await;
 
                 offset = next_offset_holder.lock().clone();
-                if link.cancel.is_cancelled() {
+                if state.cancel.is_cancelled() || link.cancel.is_cancelled() {
                     return;
                 }
 
@@ -1192,6 +1700,7 @@ impl RoostTransportCoordinator {
                         let delay =
                             backoff.on_connection_closed(None, now_mono, err.retry_after_ms());
                         tokio::select! {
+                            _ = state.cancel.cancelled() => return,
                             _ = link.cancel.cancelled() => return,
                             _ = tokio::time::sleep(delay) => {}
                         }
@@ -1228,6 +1737,7 @@ impl RoostTransportCoordinator {
                             let delay = backoff.on_connection_closed(None, now_mono, retry_after);
                             if !delay.is_zero() {
                                 tokio::select! {
+                                    _ = state.cancel.cancelled() => return,
                                     _ = link.cancel.cancelled() => return,
                                     _ = tokio::time::sleep(delay) => {}
                                 }
@@ -1276,6 +1786,7 @@ impl RoostTransportCoordinator {
                 };
                 if !reconnect_delay.is_zero() {
                     tokio::select! {
+                        _ = state.cancel.cancelled() => return,
                         _ = link.cancel.cancelled() => return,
                         _ = tokio::time::sleep(reconnect_delay) => {}
                     }

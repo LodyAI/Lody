@@ -114,7 +114,7 @@ fn roost_room_exists(
 ///    while canonical does not), keeping pre-upgrade Rust history unified and
 ///    preventing re-dispatch of already-completed queued turns.
 /// 3. Otherwise use canonical `{workspaceId}:sh:{sessionId}` for new sessions.
-fn resolve_roost_active_room(
+pub(crate) fn resolve_roost_active_room(
     hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,
     session_id: &str,

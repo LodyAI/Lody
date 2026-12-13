@@ -1581,6 +1581,7 @@ impl CloudCoordinator {
         .unwrap_or_default();
 
         let mut pending_ids = BTreeSet::new();
+        let mut roost_pending_ids = BTreeSet::new();
         for info in machine_sessions {
             if info.is_archived || info.is_deleted {
                 continue;
@@ -1591,11 +1592,22 @@ impl CloudCoordinator {
             if !needs_sync {
                 continue;
             }
-            pending_ids.insert(info.session_id.clone());
+            let is_roost = info.history_backend.as_deref() == Some("roost");
+            let sid = info.session_id.clone();
+            pending_ids.insert(sid.clone());
+            if is_roost {
+                roost_pending_ids.insert(sid.clone());
+                drop(self.roost.request_session_sync(
+                    Arc::clone(&link),
+                    &snap.gateway_base_url,
+                    sid.clone(),
+                    crate::roost_transport::RoostSessionDemand::OwnerPending(true),
+                ));
+            }
             self.request_session_watcher(
                 Arc::clone(&link),
                 &snap.gateway_base_url,
-                info.session_id,
+                sid,
                 SessionWatcherDemand::OwnerPending(true),
             );
         }
@@ -1619,6 +1631,16 @@ impl CloudCoordinator {
                 sid,
                 SessionWatcherDemand::OwnerPending(false),
             );
+        }
+        for sid in self.roost.owner_pending_session_ids(workspace_id) {
+            if !roost_pending_ids.contains(&sid) {
+                drop(self.roost.request_session_sync(
+                    Arc::clone(&link),
+                    &snap.gateway_base_url,
+                    sid,
+                    crate::roost_transport::RoostSessionDemand::OwnerPending(false),
+                ));
+            }
         }
     }
 
@@ -2335,33 +2357,37 @@ impl DataPlanePushSink for CloudSyncHandle {
     }
 
     fn retain_room_observer(&self, workspace_id: &str, room: DataPlaneRoom) {
-        let DataPlaneRoom::Doc { doc_id } = room else {
-            return;
-        };
-        let Some(sid) = doc_id.strip_prefix("session-") else {
-            return;
-        };
         let Some(link) = self.coordinator.workspace_link_for(workspace_id) else {
             return;
         };
         let Ok(snap) = link.auth.current() else {
             return;
         };
-        self.coordinator.request_session_watcher(
-            link,
-            &snap.gateway_base_url,
-            sid.to_string(),
-            SessionWatcherDemand::RetainObserver,
-        );
+        match room {
+            DataPlaneRoom::Doc { doc_id } => {
+                let Some(sid) = doc_id.strip_prefix("session-") else {
+                    return;
+                };
+                self.coordinator.request_session_watcher(
+                    link,
+                    &snap.gateway_base_url,
+                    sid.to_string(),
+                    SessionWatcherDemand::RetainObserver,
+                );
+            }
+            DataPlaneRoom::RoostStream { session_id } => {
+                drop(self.coordinator.roost.request_session_sync(
+                    link,
+                    &snap.gateway_base_url,
+                    session_id,
+                    crate::roost_transport::RoostSessionDemand::RetainObserver,
+                ));
+            }
+            _ => {}
+        }
     }
 
     fn release_room_observer(&self, workspace_id: &str, room: DataPlaneRoom) {
-        let DataPlaneRoom::Doc { doc_id } = room else {
-            return;
-        };
-        let Some(sid) = doc_id.strip_prefix("session-") else {
-            return;
-        };
         let Some(link) = self.coordinator.workspace_link_for(workspace_id) else {
             return;
         };
@@ -2370,12 +2396,28 @@ impl DataPlanePushSink for CloudSyncHandle {
             .current()
             .map(|s| s.gateway_base_url)
             .unwrap_or_default();
-        self.coordinator.request_session_watcher(
-            link,
-            &gw,
-            sid.to_string(),
-            SessionWatcherDemand::ReleaseObserver,
-        );
+        match room {
+            DataPlaneRoom::Doc { doc_id } => {
+                let Some(sid) = doc_id.strip_prefix("session-") else {
+                    return;
+                };
+                self.coordinator.request_session_watcher(
+                    link,
+                    &gw,
+                    sid.to_string(),
+                    SessionWatcherDemand::ReleaseObserver,
+                );
+            }
+            DataPlaneRoom::RoostStream { session_id } => {
+                drop(self.coordinator.roost.request_session_sync(
+                    link,
+                    &gw,
+                    session_id,
+                    crate::roost_transport::RoostSessionDemand::ReleaseObserver,
+                ));
+            }
+            _ => {}
+        }
     }
 
     fn sync_room_for_read_blocking(
@@ -2385,16 +2427,27 @@ impl DataPlanePushSink for CloudSyncHandle {
         timeout_ms: u64,
         retain_ms: u64,
     ) -> PortResult<()> {
-        let DataPlaneRoom::Doc { doc_id } = &room else {
-            return Ok(());
-        };
-        let Some(sid) = doc_id.strip_prefix("session-") else {
-            return Ok(());
-        };
         let Some(link) = self.coordinator.workspace_link_for(workspace_id) else {
             return Ok(());
         };
         let Ok(snap) = link.auth.current() else {
+            return Ok(());
+        };
+        if let DataPlaneRoom::RoostStream { session_id } = room {
+            return self.coordinator.roost.sync_session_for_read_blocking(
+                &self.rt,
+                workspace_id,
+                &session_id,
+                link,
+                &snap.gateway_base_url,
+                timeout_ms,
+                retain_ms,
+            );
+        }
+        let DataPlaneRoom::Doc { doc_id } = &room else {
+            return Ok(());
+        };
+        let Some(sid) = doc_id.strip_prefix("session-") else {
             return Ok(());
         };
         let already_booted = {

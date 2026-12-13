@@ -315,7 +315,7 @@ fn roost_transport_two_isolated_hubs_sync_bidirectionally_without_echo_or_duplic
     }
     assert!(ts_all_frames.len() >= 2);
 
-    // Rust imports TS peer's frames -> entries appear under RoomKind::RoostStream ("session-sess-roost-01").
+    // Rust imports TS peer's frames -> entries appear under canonical `{ws}:sh:{sid}` room.
     let rust_import = hub_rust
         .roost_import_remote_frames(&ws, &sid.0, &ts_all_frames)
         .unwrap();
@@ -335,7 +335,7 @@ fn roost_transport_two_isolated_hubs_sync_bidirectionally_without_echo_or_duplic
         .unwrap();
     assert!(rust_no_echo.frames.is_empty());
 
-    // Cursor CAS survives hub close/reopen on dir_rust with immutable RoomKind::RoostStream storage key.
+    // Cursor CAS survives hub close/reopen on dir_rust under active canonical `{ws}:sh:{sid}` room.
     let table = "lody_streams_explicit_cursor_v1";
     let key = b"cursor_key_test1";
     assert!(
@@ -362,4 +362,208 @@ fn roost_transport_two_isolated_hubs_sync_bidirectionally_without_echo_or_duplic
     );
     let rust_entries = reopened.roost_read_raw_entries(&ws, &sid.0).unwrap();
     assert_eq!(rust_entries.len(), 2);
+}
+
+#[test]
+fn roost_transport_routes_new_and_legacy_rooms_without_migration_or_duplicate_dispatch() {
+    use loro_repo_engine::{ClientRequest, RepoError};
+    use loro_repo_types::RoostQuery;
+
+    fn room_exists(hub: &LoroEngineHub, ws: &WorkspaceId, room: &RoomKey) -> bool {
+        match hub.engine().execute(ClientRequest::RoostRead {
+            namespace: ws.0.clone(),
+            room: room.clone(),
+            query: RoostQuery::Changes,
+        }) {
+            Ok(_) => true,
+            Err(RepoError::RoomNotFound(_)) => false,
+            Err(err) => panic!("unexpected RoostRead error checking room existence: {err}"),
+        }
+    }
+
+    let ws = WorkspaceId("ws-room-parity".to_string());
+    let uid = UserId("u_alice".to_string());
+
+    // 1. New session: local write -> export -> peer import -> canonical `{ws}:sh:{sid}` only, no legacy room,
+    //    and completed/queued turn stays durable (`is_user_turn_durable` true) so it is never re-dispatched.
+    let new_dir_a = tempfile::tempdir().unwrap();
+    let new_dir_b = tempfile::tempdir().unwrap();
+    let hub_a =
+        LoroEngineHub::open_dir(new_dir_a.path(), MachineId("m_new_a".to_string())).unwrap();
+    let hub_b =
+        LoroEngineHub::open_dir(new_dir_b.path(), MachineId("m_new_b".to_string())).unwrap();
+    let store_a = RoostHistoryStore::new(Arc::clone(&hub_a));
+    let store_b = RoostHistoryStore::new(Arc::clone(&hub_b));
+    let new_sid = SessionId("sess-new-canonical".to_string());
+    let canonical_new = RoomKey::new(RoomKind::RoostStream, format!("{}:sh:{}", ws.0, new_sid.0));
+    let legacy_new = roost_session_room_key(&new_sid.0).unwrap();
+
+    store_a
+        .upsert_turn_record(
+            &ws,
+            &new_sid,
+            &HistoryTurnRecord {
+                turn_id: TurnId("turn_done_new".to_string()),
+                author_user_id: Some(uid.clone()),
+                user_prompt: "run diagnostics".to_string(),
+                assistant_blocks: vec![HistoryBlock::Text {
+                    text: "all green".to_string(),
+                }],
+                outcome: Some(TurnTerminalOutcome::Finished),
+            },
+        )
+        .unwrap();
+    assert!(room_exists(&hub_a, &ws, &canonical_new));
+    assert!(!room_exists(&hub_a, &ws, &legacy_new));
+
+    let exported_new = hub_a
+        .roost_export_local_frames(&ws, &new_sid.0, 0, 256 * 1024)
+        .unwrap();
+    assert!(!exported_new.frames.is_empty());
+    let imported_b = hub_b
+        .roost_import_remote_frames(&ws, &new_sid.0, &exported_new.frames)
+        .unwrap();
+    assert!(imported_b.changed);
+    assert!(room_exists(&hub_b, &ws, &canonical_new));
+    assert!(!room_exists(&hub_b, &ws, &legacy_new));
+    assert!(
+        store_b
+            .is_user_turn_durable(&ws, &new_sid, &TurnId("turn_done_new".to_string()))
+            .unwrap()
+    );
+    assert_eq!(store_b.read_session_turns(&ws, &new_sid).unwrap().len(), 1);
+
+    // 2. Legacy pre-upgrade session: history already stored in `session-{sid}` while canonical does not exist.
+    //    Export, peer round-trip, import, sync index, and `is_user_turn_durable` all stay in `session-{sid}`
+    //    without migrating or double-writing to `{ws}:sh:{sid}`.
+    let legacy_dir = tempfile::tempdir().unwrap();
+    let peer_dir = tempfile::tempdir().unwrap();
+    let hub_legacy =
+        LoroEngineHub::open_dir(legacy_dir.path(), MachineId("m_legacy".to_string())).unwrap();
+    let hub_peer =
+        LoroEngineHub::open_dir(peer_dir.path(), MachineId("m_peer".to_string())).unwrap();
+    let store_legacy = RoostHistoryStore::new(Arc::clone(&hub_legacy));
+    let legacy_sid = SessionId("sess-legacy-01".to_string());
+    let legacy_room = roost_session_room_key(&legacy_sid.0).unwrap();
+    let canonical_legacy = RoomKey::new(
+        RoomKind::RoostStream,
+        format!("{}:sh:{}", ws.0, legacy_sid.0),
+    );
+
+    // Seed pre-upgrade completed turn frames directly into `session-sess-legacy-01`.
+    let pre_dir = tempfile::tempdir().unwrap();
+    let hub_pre =
+        LoroEngineHub::open_dir(pre_dir.path(), MachineId("m_legacy".to_string())).unwrap();
+    let store_pre = RoostHistoryStore::new(Arc::clone(&hub_pre));
+    store_pre
+        .upsert_turn_record(
+            &ws,
+            &legacy_sid,
+            &HistoryTurnRecord {
+                turn_id: TurnId("turn_legacy_done".to_string()),
+                author_user_id: Some(uid.clone()),
+                user_prompt: "legacy question".to_string(),
+                assistant_blocks: vec![HistoryBlock::Text {
+                    text: "legacy answer".to_string(),
+                }],
+                outcome: Some(TurnTerminalOutcome::Finished),
+            },
+        )
+        .unwrap();
+    let pre_frames = hub_pre
+        .roost_export_local_frames(&ws, &legacy_sid.0, 0, 256 * 1024)
+        .unwrap()
+        .frames;
+    let pre_rst1 = pack_rst1_frames(&pre_frames).unwrap();
+    drop(
+        hub_legacy
+            .execute(ClientRequest::ImportRoomState {
+                namespace: ws.0.clone(),
+                room: legacy_room.clone(),
+                snapshot_b64: None,
+                updates_b64: vec![STANDARD.encode(&pre_rst1)],
+                enqueue_outbox: false,
+                writer: None,
+            })
+            .unwrap(),
+    );
+    assert!(room_exists(&hub_legacy, &ws, &legacy_room));
+    assert!(!room_exists(&hub_legacy, &ws, &canonical_legacy));
+
+    // Write another local turn on legacy host -> must append to legacy room and export cleanly.
+    store_legacy
+        .upsert_turn_record(
+            &ws,
+            &legacy_sid,
+            &HistoryTurnRecord {
+                turn_id: TurnId("turn_legacy_local_2".to_string()),
+                author_user_id: Some(uid),
+                user_prompt: "follow-up".to_string(),
+                assistant_blocks: Vec::new(),
+                outcome: None,
+            },
+        )
+        .unwrap();
+    assert!(!room_exists(&hub_legacy, &ws, &canonical_legacy));
+    let exported_legacy = hub_legacy
+        .roost_export_local_frames(&ws, &legacy_sid.0, 0, 256 * 1024)
+        .unwrap();
+    assert!(!exported_legacy.frames.is_empty());
+
+    // Peer imports legacy session's frames cleanly.
+    let mut peer_seed = pre_frames;
+    peer_seed.extend(exported_legacy.frames);
+    assert!(
+        hub_peer
+            .roost_import_remote_frames(&ws, &legacy_sid.0, &peer_seed)
+            .unwrap()
+            .changed
+    );
+
+    // Peer writes assistant reply; legacy host imports reply into `session-{sid}` (no migration/no dups).
+    hub_peer
+        .mutate_loro_session_doc(
+            &ws,
+            &legacy_sid.0,
+            true,
+            &LoroSessionDocMutation::EnsureAssistantTurn {
+                assistant_id: "asst_legacy_reply".to_string(),
+                user_turn_id: "turn_legacy_local_2".to_string(),
+                timestamp: "2026-12-13T00:05:00Z".to_string(),
+                started_at: 1_760_000_300_000,
+                model_info: None,
+            },
+        )
+        .unwrap();
+    let peer_reply_frames = hub_peer
+        .roost_export_local_frames(&ws, &legacy_sid.0, 0, 256 * 1024)
+        .unwrap()
+        .frames;
+    let legacy_import = hub_legacy
+        .roost_import_remote_frames(&ws, &legacy_sid.0, &peer_reply_frames)
+        .unwrap();
+    assert!(legacy_import.changed);
+    assert!(!room_exists(&hub_legacy, &ws, &canonical_legacy));
+
+    // Completed turn remains visible & durable on legacy host (never re-dispatched) alongside peer reply.
+    assert!(
+        store_legacy
+            .is_user_turn_durable(&ws, &legacy_sid, &TurnId("turn_legacy_done".to_string()))
+            .unwrap()
+    );
+    let legacy_entries = hub_legacy
+        .roost_read_raw_entries(&ws, &legacy_sid.0)
+        .unwrap();
+    let legacy_ids: Vec<&str> = legacy_entries
+        .iter()
+        .filter_map(|v| v.get("id").and_then(Value::as_str))
+        .collect();
+    assert_eq!(
+        legacy_ids,
+        vec![
+            "turn_legacy_done",
+            "turn_legacy_local_2",
+            "asst_legacy_reply"
+        ]
+    );
 }

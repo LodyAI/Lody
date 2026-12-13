@@ -1,4 +1,4 @@
-use super::wait_watch_at_least;
+use super::{advance_virtual, wait_watch_at_least};
 use axum::body::Bytes;
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -61,7 +61,7 @@ fn roost_history_stream_routing_and_ts_vector_framing() {
     assert_eq!(decode_items(&clear_batch), vec![item1, item2]);
 }
 
-#[tokio::test(flavor = "current_thread", start_paused = true)]
+#[tokio::test(flavor = "current_thread")]
 async fn cloud_bridge_syncs_plaintext_roost_history_stream_with_catchup_dedup_410_and_isolation() {
     struct RoostServerState {
         origin: String,
@@ -74,6 +74,7 @@ async fn cloud_bridge_syncs_plaintext_roost_history_stream_with_catchup_dedup_41
         sh_offline_posts: AtomicU32,
         sh_offline_post_tx: watch::Sender<u32>,
         doc_sse_count_tx: watch::Sender<u32>,
+        meta_sse_count_tx: watch::Sender<u32>,
         encrypted_sh_requests: AtomicU32,
         initial_ts_items: Vec<Vec<u8>>,
         after_410_ts_items: Vec<Vec<u8>>,
@@ -341,6 +342,18 @@ async fn cloud_bridge_syncs_plaintext_roost_history_stream_with_catchup_dedup_41
             );
             return Ok((h, b":ok\n\n".to_vec()));
         }
+        if stream_id == "ws_interop:meta" {
+            if q.live.as_deref() == Some("sse") {
+                let next = st.meta_sse_count_tx.borrow().saturating_add(1);
+                let _ok = st.meta_sse_count_tx.send(next).is_ok();
+            }
+            let mut h = HeaderMap::new();
+            h.insert(
+                axum::http::header::CONTENT_TYPE,
+                axum::http::HeaderValue::from_static("text/event-stream"),
+            );
+            return Ok((h, b":meta-ok\n\n".to_vec()));
+        }
         if stream_id == "ws_interop:s:sess-roost-1" {
             if q.live.as_deref() == Some("sse") {
                 let next = st.doc_sse_count_tx.borrow().saturating_add(1);
@@ -468,6 +481,7 @@ async fn cloud_bridge_syncs_plaintext_roost_history_stream_with_catchup_dedup_41
     let (sh_post_count_tx, mut sh_post_count_rx) = watch::channel(0u32);
     let (sh_offline_post_tx, mut sh_offline_post_rx) = watch::channel(0u32);
     let (doc_sse_count_tx, mut doc_sse_count_rx) = watch::channel(0u32);
+    let (meta_sse_count_tx, mut meta_sse_count_rx) = watch::channel(0u32);
     let (imported_tx, mut imported_rx) = watch::channel(0u32);
     let (live_imported_tx, mut live_imported_rx) = watch::channel(false);
     let (reconnect_imported_tx, mut reconnect_imported_rx) = watch::channel(false);
@@ -490,6 +504,7 @@ async fn cloud_bridge_syncs_plaintext_roost_history_stream_with_catchup_dedup_41
         sh_offline_posts: AtomicU32::new(0),
         sh_offline_post_tx,
         doc_sse_count_tx,
+        meta_sse_count_tx,
         encrypted_sh_requests: AtomicU32::new(0),
         initial_ts_items,
         after_410_ts_items,
@@ -588,10 +603,41 @@ async fn cloud_bridge_syncs_plaintext_roost_history_stream_with_catchup_dedup_41
         },
     );
 
-    // Wait for control doc (:s:), catch-up + 410 reset + live SSE on :sh:, and offline flush.
+    // Wait for workspace connection (:meta SSE + offline HTTP push) WITHOUT triggering idle session SSE.
+    wait_watch_at_least(&mut meta_sse_count_rx, 1, 30).await;
+    wait_watch_at_least(&mut sh_offline_post_rx, 1, 30).await;
+    assert_eq!(
+        *doc_sse_count_rx.borrow(),
+        0,
+        "idle historical session must not auto-subscribe :s: SSE on startup"
+    );
+    assert!(
+        state.sh_sse_offsets.lock().is_empty(),
+        "idle historical session and HTTP offline flush must not open :sh: SSE on startup"
+    );
+
+    // Demand observation on sess-roost-1 -> catches up + 410 reset + live SSE; encrypted ws remains blocked.
+    handle.retain_room_observer(
+        "ws_interop",
+        DataPlaneRoom::Doc {
+            doc_id: "session-sess-roost-1".to_string(),
+        },
+    );
+    handle.retain_room_observer(
+        "ws_interop",
+        DataPlaneRoom::RoostStream {
+            session_id: "sess-roost-1".to_string(),
+        },
+    );
+    handle.retain_room_observer(
+        "ws_encrypted",
+        DataPlaneRoom::RoostStream {
+            session_id: "sess-roost-1".to_string(),
+        },
+    );
+
     wait_watch_at_least(&mut doc_sse_count_rx, 1, 30).await;
     wait_watch_at_least(&mut imported_rx, 3, 30).await;
-    wait_watch_at_least(&mut sh_offline_post_rx, 1, 30).await;
     live_imported_rx.wait_for(|v| *v).await.unwrap();
 
     assert_eq!(
@@ -671,6 +717,7 @@ async fn cloud_bridge_syncs_plaintext_roost_history_stream_with_catchup_dedup_41
     let sse_before_reconnect = *sh_sse_count_rx.borrow();
     let post_count_before_reconnect = *sh_post_count_rx.borrow();
 
+    let meta_before_reconnect = *meta_sse_count_rx.borrow();
     let handle2 = bridge
         .start(RemoteSyncContext {
             provider_check: None,
@@ -689,6 +736,18 @@ async fn cloud_bridge_syncs_plaintext_roost_history_stream_with_catchup_dedup_41
         })
         .unwrap();
 
+    wait_watch_at_least(&mut meta_sse_count_rx, meta_before_reconnect + 1, 30).await;
+    assert!(
+        state.sh_sse_offsets.lock().is_empty(),
+        "reconnect must not bulk-subscribe idle :sh: streams before demand"
+    );
+    handle2.retain_room_observer(
+        "ws_interop",
+        DataPlaneRoom::RoostStream {
+            session_id: "sess-roost-1".to_string(),
+        },
+    );
+
     wait_watch_at_least(&mut sh_sse_count_rx, sse_before_reconnect + 1, 30).await;
     reconnect_imported_rx.wait_for(|v| *v).await.unwrap();
     assert_eq!(
@@ -703,5 +762,441 @@ async fn cloud_bridge_syncs_plaintext_roost_history_stream_with_catchup_dedup_41
     );
 
     handle2.shutdown();
+    server.abort();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn roost_transport_bounds_resident_sse_concurrent_joins_expires_idle_and_recatches_up() {
+    use lody_backend::cloud_config::CloudSessionConfig;
+    use lody_backend::cloud_link::{SecretString, TokenSnapshot, WorkspaceCloudLink};
+    use lody_backend::convex_client::ConvexAsyncClient;
+    use lody_backend::loro_streams::StreamsHttpClient;
+    use lody_backend::roost_transport::{RoostSessionDemand, RoostTransportCoordinator};
+    use lody_ports::BackendNetworkPolicy;
+    use std::sync::atomic::AtomicUsize;
+    use tokio::sync::Notify;
+    use tokio_util::sync::CancellationToken;
+
+    struct BoundedServerState {
+        streams: Mutex<BTreeMap<String, Vec<Vec<u8>>>>,
+        posted: Mutex<Vec<(String, Vec<Vec<u8>>)>>,
+        post_tx: watch::Sender<u32>,
+        in_flight_joins: AtomicUsize,
+        peak_in_flight_joins: AtomicUsize,
+        joins_entered_tx: watch::Sender<u32>,
+        hold_joins: AtomicBool,
+        release_joins: Notify,
+    }
+
+    struct BoundedSyncPort {
+        indexes: Mutex<BTreeMap<(String, String, Vec<u8>), Vec<u8>>>,
+        outbound: Mutex<BTreeMap<String, Vec<Vec<u8>>>>,
+        imported: Mutex<BTreeMap<String, Vec<Vec<u8>>>>,
+    }
+
+    impl DataPlaneSyncPort for BoundedSyncPort {
+        fn import_room_delta(
+            &self,
+            _: &WorkspaceId,
+            _: &DataPlaneRoom,
+            _: DataPlaneDelta,
+        ) -> PortResult<Option<String>> {
+            Ok(None)
+        }
+        fn merge_imported_delta_versions(
+            &self,
+            _: &DataPlaneRoom,
+            _: Option<&str>,
+            _: &[DataPlaneDelta],
+        ) -> PortResult<Option<String>> {
+            Ok(None)
+        }
+        fn export_room_delta(
+            &self,
+            _: &WorkspaceId,
+            _: &DataPlaneRoom,
+            _: Option<&str>,
+        ) -> PortResult<DataPlaneSyncResult> {
+            Ok(DataPlaneSyncResult {
+                server_version: None,
+                payload: None,
+            })
+        }
+        fn roost_is_plaintext_sync_allowed(&self, workspace_id: &WorkspaceId) -> PortResult<bool> {
+            Ok(workspace_id.0 == "ws_bound")
+        }
+        fn roost_read_sync_index(
+            &self,
+            _ws: &WorkspaceId,
+            sid: &str,
+            table: &str,
+            key: &[u8],
+        ) -> PortResult<Option<Vec<u8>>> {
+            Ok(self
+                .indexes
+                .lock()
+                .get(&(sid.to_string(), table.to_string(), key.to_vec()))
+                .cloned())
+        }
+        fn roost_cas_sync_index(
+            &self,
+            _ws: &WorkspaceId,
+            sid: &str,
+            table: &str,
+            key: &[u8],
+            expected: Option<&[u8]>,
+            new_value: &[u8],
+        ) -> PortResult<bool> {
+            let mut g = self.indexes.lock();
+            let k = (sid.to_string(), table.to_string(), key.to_vec());
+            if g.get(&k).map(Vec::as_slice) != expected {
+                return Ok(false);
+            }
+            g.insert(k, new_value.to_vec());
+            Ok(true)
+        }
+        fn roost_export_local_frames(
+            &self,
+            _ws: &WorkspaceId,
+            sid: &str,
+            after_cursor: u64,
+            _max_bytes: usize,
+        ) -> PortResult<RoostExportFramesBatch> {
+            let g = self.outbound.lock();
+            let items = g.get(sid).cloned().unwrap_or_default();
+            let start = usize::try_from(after_cursor).unwrap_or(items.len());
+            if start >= items.len() {
+                return Ok(RoostExportFramesBatch {
+                    frames: Vec::new(),
+                    next_cursor: items.len() as u64,
+                    has_more: false,
+                });
+            }
+            Ok(RoostExportFramesBatch {
+                frames: items[start..].to_vec(),
+                next_cursor: items.len() as u64,
+                has_more: false,
+            })
+        }
+        fn roost_import_remote_frames(
+            &self,
+            _ws: &WorkspaceId,
+            sid: &str,
+            frames: &[Vec<u8>],
+        ) -> PortResult<RoostImportFramesOutcome> {
+            let mut g = self.imported.lock();
+            let entry = g.entry(sid.to_string()).or_default();
+            let mut changed = false;
+            for f in frames {
+                if !entry.contains(f) {
+                    entry.push(f.clone());
+                    changed = true;
+                }
+            }
+            Ok(RoostImportFramesOutcome {
+                changed,
+                remote_changes_applied: changed,
+                latest_cursor: entry.len() as u64,
+            })
+        }
+    }
+
+    struct NoopSink;
+    impl DataPlanePushSink for NoopSink {
+        fn notify_room_updated(&self, _: &str, _: DataPlaneRoom) {}
+        fn push_session_presence(&self, _: &str, _: &str, _: Option<Value>) {}
+    }
+
+    struct InFlightJoinGuard(Arc<BoundedServerState>);
+    impl Drop for InFlightJoinGuard {
+        fn drop(&mut self) {
+            self.0.in_flight_joins.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    async fn h_get(
+        State(st): State<Arc<BoundedServerState>>,
+        axum::extract::Path(stream_id): axum::extract::Path<String>,
+        Query(q): Query<RoostTestStreamQuery>,
+    ) -> Result<(HeaderMap, Vec<u8>), StatusCode> {
+        if q.live.as_deref() == Some("sse") {
+            let mut h = HeaderMap::new();
+            h.insert(
+                axum::http::header::CONTENT_TYPE,
+                axum::http::HeaderValue::from_static("text/event-stream"),
+            );
+            return Ok((h, b":keepalive\n\n".to_vec()));
+        }
+        let cur = st.in_flight_joins.fetch_add(1, Ordering::SeqCst) + 1;
+        let _guard = InFlightJoinGuard(Arc::clone(&st));
+        st.peak_in_flight_joins.fetch_max(cur, Ordering::SeqCst);
+        let next_n = st.joins_entered_tx.borrow().saturating_add(1);
+        let _ok = st.joins_entered_tx.send(next_n).is_ok();
+        if st.hold_joins.load(Ordering::SeqCst) {
+            st.release_joins.notified().await;
+        }
+        let items = st
+            .streams
+            .lock()
+            .get(&stream_id)
+            .cloned()
+            .unwrap_or_default();
+        let off = q
+            .offset
+            .as_deref()
+            .and_then(|s| s.parse::<isize>().ok())
+            .unwrap_or(-1);
+        let start = if off < 0 { 0 } else { off as usize };
+        let mut h = HeaderMap::new();
+        h.insert(
+            "stream-next-offset",
+            axum::http::HeaderValue::from_str(&items.len().to_string()).unwrap(),
+        );
+        h.insert(
+            "stream-up-to-date",
+            axum::http::HeaderValue::from_static("true"),
+        );
+        if start >= items.len() {
+            return Ok((h, Vec::new()));
+        }
+        Ok((h, encode_items(&items[start..])))
+    }
+
+    async fn h_post(
+        State(st): State<Arc<BoundedServerState>>,
+        axum::extract::Path(stream_id): axum::extract::Path<String>,
+        body: Bytes,
+    ) -> StatusCode {
+        if !body.is_empty() {
+            let items = decode_items(&body);
+            st.posted.lock().push((stream_id, items));
+            let next_n = st.post_tx.borrow().saturating_add(1);
+            let _ok = st.post_tx.send(next_n).is_ok();
+        }
+        StatusCode::OK
+    }
+
+    let (post_tx, mut post_rx) = watch::channel(0u32);
+    let (joins_entered_tx, mut joins_entered_rx) = watch::channel(0u32);
+    let mut initial_streams = BTreeMap::new();
+    for idx in 0..6 {
+        initial_streams.insert(
+            format!("ws_bound:sh:s-{idx}"),
+            vec![format!("init-{idx}").into_bytes()],
+        );
+    }
+    let st = Arc::new(BoundedServerState {
+        streams: Mutex::new(initial_streams),
+        posted: Mutex::new(Vec::new()),
+        post_tx,
+        in_flight_joins: AtomicUsize::new(0),
+        peak_in_flight_joins: AtomicUsize::new(0),
+        joins_entered_tx,
+        hold_joins: AtomicBool::new(true),
+        release_joins: Notify::new(),
+    });
+    let app = Router::new()
+        .route(
+            "/gw/ds/lody/{stream_id}",
+            get(h_get).post(h_post).put(h_post),
+        )
+        .with_state(Arc::clone(&st));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        drop(axum::serve(listener, app).await);
+    });
+
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        temp.path().join("credentials.json"),
+        json!({ "token": "cli_tok", "user": { "id": "u_1" } }).to_string(),
+    )
+    .unwrap();
+    let env = CloudEnvConfig {
+        is_cloud_platform: true,
+        auth_url: Some(origin.clone()),
+        auth_site_url: Some(origin.clone()),
+        server_url: Some(origin.clone()),
+        loro_streams_ws_enabled: false,
+        https_proxy: None,
+        no_proxy: Vec::new(),
+    };
+    let cfg = CloudSessionConfig::resolve(&env, temp.path()).unwrap();
+    let convex = Arc::new(ConvexAsyncClient::new(cfg).unwrap());
+    let network = BackendNetworkPolicy::default();
+    let streams_http = StreamsHttpClient::new(&network).unwrap();
+    let sync_port = Arc::new(BoundedSyncPort {
+        indexes: Mutex::new(BTreeMap::new()),
+        outbound: Mutex::new(BTreeMap::from([(
+            "s-write-only".to_string(),
+            vec![b"local-post-no-sse".to_vec()],
+        )])),
+        imported: Mutex::new(BTreeMap::new()),
+    });
+    let virtual_clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let clock: Arc<dyn ClockPort> = Arc::clone(&virtual_clock) as Arc<dyn ClockPort>;
+    let coord = Arc::new(
+        RoostTransportCoordinator::with_limits(
+            Arc::clone(&sync_port) as Arc<dyn DataPlaneSyncPort>,
+            clock,
+            Arc::new(|_, _| {}),
+            Arc::new(NoopSink),
+            streams_http,
+            &network,
+            convex,
+            "m_bound".to_string(),
+            5_000,
+            3,
+            2,
+        )
+        .unwrap(),
+    );
+    let root_cancel = CancellationToken::new();
+    let link = WorkspaceCloudLink::new(
+        "ws_bound",
+        TokenSnapshot {
+            token: SecretString::new("tok_roost"),
+            gateway_base_url: format!("{origin}/gw"),
+            generation: 1,
+            exp_ms: 1_760_003_600_000,
+        },
+        Arc::clone(&virtual_clock) as Arc<dyn ClockPort>,
+        &root_cancel,
+    );
+
+    // 1. Outbound HTTP write works independently without spawning any resident SSE watcher.
+    coord.notify_session_dirty("ws_bound", "s-write-only", Some(Arc::clone(&link)));
+    wait_watch_at_least(&mut post_rx, 1, 30).await;
+    assert_eq!(coord.active_sse_count(), 0);
+    assert_eq!(
+        st.posted.lock().as_slice(),
+        &[(
+            "ws_bound:sh:s-write-only".to_string(),
+            vec![b"local-post-no-sse".to_vec()]
+        )]
+    );
+
+    st.hold_joins.store(false, Ordering::SeqCst);
+    let rt = tokio::runtime::Handle::current();
+
+    // 2. LRU resident SSE cap = 3 across N = 6 sessions.
+    for idx in 0..6 {
+        virtual_clock.advance_ms(10);
+        let coord_c = Arc::clone(&coord);
+        let rt_c = rt.clone();
+        let link_c = Arc::clone(&link);
+        let gw_c = format!("{origin}/gw");
+        tokio::task::spawn_blocking(move || {
+            coord_c.sync_session_for_read_blocking(
+                &rt_c,
+                "ws_bound",
+                &format!("s-{idx}"),
+                link_c,
+                &gw_c,
+                5_000,
+                5_000,
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            coord.active_sse_count() <= 3,
+            "resident SSE count exceeded cap=3 after session s-{idx}: {}",
+            coord.active_sse_count()
+        );
+    }
+    assert_eq!(coord.active_sse_count(), 3);
+
+    // 3. Advancing past idle_unsubscribe_ms (5_000ms) reaps all unpinned idle watchers.
+    virtual_clock.advance_ms(5_050);
+    advance_virtual(Duration::from_millis(5_050)).await;
+    for _ in 0..32 {
+        if coord.active_sse_count() == 0 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        coord.active_sse_count(),
+        0,
+        "all idle SSE rooms must unsubscribe after idle timeout"
+    );
+
+    // 4. Re-accessing an evicted/unsubscribed session (`s-0`) catches up new remote updates.
+    st.streams
+        .lock()
+        .get_mut("ws_bound:sh:s-0")
+        .unwrap()
+        .push(b"missed-while-idle".to_vec());
+    let coord_r = Arc::clone(&coord);
+    let rt_r = rt.clone();
+    let link_r = Arc::clone(&link);
+    let gw_r = format!("{origin}/gw");
+    tokio::task::spawn_blocking(move || {
+        coord_r
+            .sync_session_for_read_blocking(&rt_r, "ws_bound", "s-0", link_r, &gw_r, 5_000, 5_000)
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        sync_port.imported.lock().get("s-0").cloned(),
+        Some(vec![b"init-0".to_vec(), b"missed-while-idle".to_vec()])
+    );
+
+    // 5. Concurrent join setup bound (`max_concurrent_joins = 2`) with cap=10 so LRU does not cancel in-flight joins.
+    let cfg_conc = CloudSessionConfig::resolve(&env, temp.path()).unwrap();
+    let convex_conc = Arc::new(ConvexAsyncClient::new(cfg_conc).unwrap());
+    let streams_conc = StreamsHttpClient::new(&network).unwrap();
+    let coord_conc = Arc::new(
+        RoostTransportCoordinator::with_limits(
+            Arc::clone(&sync_port) as Arc<dyn DataPlaneSyncPort>,
+            Arc::clone(&virtual_clock) as Arc<dyn ClockPort>,
+            Arc::new(|_, _| {}),
+            Arc::new(NoopSink),
+            streams_conc,
+            &network,
+            convex_conc,
+            "m_bound_conc".to_string(),
+            5_000,
+            10,
+            2,
+        )
+        .unwrap(),
+    );
+    let joins_before = *joins_entered_rx.borrow();
+    st.peak_in_flight_joins.store(0, Ordering::SeqCst);
+    st.hold_joins.store(true, Ordering::SeqCst);
+    for idx in 0..5 {
+        assert!(coord_conc.request_session_sync(
+            Arc::clone(&link),
+            &format!("{origin}/gw"),
+            format!("s-{idx}"),
+            RoostSessionDemand::TransientRead { retain_ms: 5_000 },
+        ));
+    }
+    wait_watch_at_least(&mut joins_entered_rx, joins_before + 2, 30).await;
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        st.peak_in_flight_joins.load(Ordering::SeqCst),
+        2,
+        "at most max_concurrent_joins=2 catchup joins may enter simultaneously"
+    );
+    assert_eq!(
+        *joins_entered_rx.borrow(),
+        joins_before + 2,
+        "remaining joins must queue behind semaphore until a slot finishes"
+    );
+    st.hold_joins.store(false, Ordering::SeqCst);
+    st.release_joins.notify_waiters();
+    wait_watch_at_least(&mut joins_entered_rx, joins_before + 5, 30).await;
+    assert_eq!(st.peak_in_flight_joins.load(Ordering::SeqCst), 2);
+
+    root_cancel.cancel();
+    link.shutdown();
     server.abort();
 }
