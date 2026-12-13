@@ -552,9 +552,7 @@ async function terminateOwnedDetachedHosts(): Promise<void> {
   for (const pid of pids) {
     try {
       process.kill(pid, 'SIGTERM');
-    } catch {
-      // Ignore ESRCH if the host already exited.
-    }
+    } catch {}
   }
 }
 
@@ -630,7 +628,6 @@ async function handleInit(params: {
     throw new Error(`handleInit requires finite positive nowMs, got ${String(nowMs)}`);
   }
 
-  // Register teardown before allocating any sockets, scopes, or keys so init failures clean up too.
   registerEarlyCleanup();
   state.nowMs = nowMs;
   state.workspaceId = workspaceId;
@@ -818,7 +815,6 @@ async function handleInit(params: {
     sqliteSubmissionJournal({ path: path.join(sqliteDir, 'submissions.sqlite') })
   ).pipe(Layer.provideMerge(wsScopeLayer));
 
-  // Prepare the initial installation, credential packet, pairing original, and sealed epoch 0 key.
   await Effect.runPromise(
     Effect.scoped(
       Effect.gen(function* () {
@@ -1054,7 +1050,6 @@ async function handleInit(params: {
     pairingOrigLayer
   );
 
-  // Accept the workspace history into the host once before opening the workspace runtime.
   await Effect.runPromise(
     Effect.scoped(
       Effect.gen(function* () {
@@ -1219,7 +1214,6 @@ async function handleAttachWorkspace() {
   }
   const { workspaceId, genesisHash, genesis, deviceId, signatureSeed, epoch0Key, repoDir, tsSigningPublicKey } = state;
 
-  // Connect TS native repo engine and attach the encrypted workspace AFTER loopback Convex knows streamsBaseUrl.
   const nativeConn = await connectNativeRepo({ launcher: nativeRepoHostLauncher, dataDir: repoDir });
   state.nativeConn = nativeConn;
   const repoClient = nativeConn.client as {
@@ -1615,8 +1609,8 @@ async function handleVerifyRustWriteback(params: {
       )[],
       budget: { maxRows: number; maxBytes: number }
     ) => Promise<{
-      txId: string;
-      roomTxId: string;
+      txId: number;
+      roomTxId: number;
       results: readonly (readonly { key: readonly unknown[]; deleted: boolean; value: unknown }[])[];
       readSet: string;
     }>;
