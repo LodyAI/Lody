@@ -1930,6 +1930,8 @@ mod loro_worktree_terminal;
 mod machine_agent_config;
 #[path = "assumptions/mcp_catalog.rs"]
 mod mcp_catalog;
+#[path = "assumptions/mcp_operation_reconcile.rs"]
+mod mcp_operation_reconcile;
 #[path = "assumptions/mcp_remote_dispatch.rs"]
 mod mcp_remote_dispatch;
 #[path = "assumptions/mcp_session_read.rs"]

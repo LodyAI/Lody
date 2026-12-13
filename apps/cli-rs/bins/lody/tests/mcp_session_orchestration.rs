@@ -2188,6 +2188,18 @@ async fn concurrent_steer_single_delivery_crash_retry_guards_and_startup_reconci
             },
         )
         .expect("append reconciled assistant text");
+    h.hub
+        .mutate_loro_session_doc(
+            &h.ws,
+            "sess_reconcile_target",
+            false,
+            &LoroSessionDocMutation::FinishAssistantTurn {
+                assistant_id: "assistant-turn_reconcile_1".to_string(),
+                ended_at: 1_760_000_002_000,
+                error_text: None,
+            },
+        )
+        .expect("finish reconciled assistant turn");
 
     let op_id_reconcile = "op_reconcile_restart";
     drop(
