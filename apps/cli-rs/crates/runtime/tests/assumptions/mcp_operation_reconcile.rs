@@ -2257,9 +2257,11 @@ async fn remote_push_failure_preserves_retry_and_restart_without_settling_pendin
 
 #[tokio::test]
 async fn mcp_create_and_chat_enforce_source_turn_id_and_cross_account_reuse() {
+    type RecordedSinks = Arc<Mutex<Vec<(String, Arc<dyn AcpEventSink>)>>>;
+
     struct MultiTurnAcpLauncher {
         prompt_tx: tokio::sync::watch::Sender<u64>,
-        sinks: Arc<Mutex<Vec<(String, Arc<dyn AcpEventSink>)>>>,
+        sinks: RecordedSinks,
     }
 
     struct MultiTurnAcpSession {
@@ -2323,7 +2325,7 @@ async fn mcp_create_and_chat_enforce_source_turn_id_and_cross_account_reuse() {
     let inbox = Arc::new(ReconcileTestInbox::default());
     let clock = Arc::new(VirtualClock::new(1_770_000_000_000));
     let (prompt_tx, mut prompt_rx) = tokio::sync::watch::channel(0u64);
-    let sinks: Arc<Mutex<Vec<(String, Arc<dyn AcpEventSink>)>>> = Arc::new(Mutex::new(Vec::new()));
+    let sinks: RecordedSinks = Arc::new(Mutex::new(Vec::new()));
 
     let runtime = DaemonRuntime::with_settling_timeout(
         DaemonDependencies {
@@ -2881,6 +2883,42 @@ async fn mcp_create_and_chat_enforce_source_turn_id_and_cross_account_reuse() {
                 )
                 .await
                 .expect("unscoped caller cannot claim scoped op"),
+        ),
+        "OPERATION_ID_REUSED"
+    );
+
+    // 7. Unparseable canonical_command_json on an existing operation fails closed as
+    //    OPERATION_ID_REUSED before target lookup/preparation rather than entering selector normalization.
+    inbox.seed_active_op(&AcceptOperationRequest {
+        workspace_id: ws.clone(),
+        owner_machine_id: mid.0.clone(),
+        requester_session_id: SessionId("seed-unscoped".to_string()),
+        requester_user_id: UserId("user-1".to_string()),
+        operation_id: "op-corrupt-canonical".to_string(),
+        kind: OperationKind::SessionCreate,
+        fingerprint: "non-matching-fingerprint".to_string(),
+        canonical_command_json: "{corrupt-json".to_string(),
+        frozen_config_json: json!({
+            "targetMachineId": mid.0,
+            "agentConfigId": "cfg-local",
+        })
+        .to_string(),
+        initiator_chain_depth: 1,
+        created_at_ms: 1_770_000_000_000,
+        deadline_at_ms: 1_770_000_060_000,
+        initial_items: Vec::new(),
+    });
+    let mut corrupt_req = make_create("seed-unscoped", "op-corrupt-canonical", None);
+    corrupt_req.machine_id = Some("missing-remote-machine".to_string());
+    assert_eq!(
+        expect_err_code(
+            runtime
+                .execute_async(
+                    &unscoped_u1,
+                    AppCommand::McpSessionCreate { req: corrupt_req }
+                )
+                .await
+                .expect("corrupt canonical_command_json must fail closed"),
         ),
         "OPERATION_ID_REUSED"
     );
