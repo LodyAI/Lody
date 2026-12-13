@@ -1,3 +1,5 @@
+mod roost_import;
+
 use crate::data_plane::build_flock_import_request;
 use crate::hub::{LoroEngineHub, map_v2_err};
 use crate::session_loro::{RoostExportRead, loro_to_json, roost_export_visible_entries};
@@ -352,11 +354,7 @@ fn inspect_session_attachments(
 }
 
 fn flock_meta_field_str(meta: &mut Flock, doc_id: &str, field: &str) -> Option<String> {
-    let val = meta.get(vec![
-        Value::String("m".to_string()),
-        Value::String(doc_id.to_string()),
-        Value::String(field.to_string()),
-    ])?;
+    let val = flock_meta_field_value(meta, doc_id, field)?;
     let trimmed = val.as_str()?.trim();
     if trimmed.is_empty() {
         None
@@ -1060,10 +1058,32 @@ impl LoroEngineHub {
             &provisional_policy,
         )?;
 
+        let mut seen_room_ids = BTreeSet::new();
+        for entry in &request.rooms {
+            if !seen_room_ids.insert(entry.id.as_str()) {
+                return Err(PortError::new(
+                    PortErrorKind::InvalidInput,
+                    format!("Duplicate room id in bundle: {}", entry.id),
+                ));
+            }
+        }
+
         let mut titles = BTreeMap::new();
         let mut planned_rooms = Vec::new();
-        let mut gaps = request.gaps.clone();
-        let mut has_unsupported_roost_writes = false;
+        let gaps = request.gaps.clone();
+        let session_docs_by_id: BTreeMap<String, &[u8]> = request
+            .rooms
+            .iter()
+            .filter(|room| {
+                room.model == WorkspaceBundleRoomModel::Loro && room.codec == "session/v1"
+            })
+            .map(|room| {
+                (
+                    map_bundle_room_id(&room.id, source_ws, target_ws),
+                    room.bytes.as_slice(),
+                )
+            })
+            .collect();
 
         for entry in &request.rooms {
             if entry.model == WorkspaceBundleRoomModel::Meta {
@@ -1077,11 +1097,19 @@ impl LoroEngineHub {
             })?;
             let is_roost = entry.model == WorkspaceBundleRoomModel::Roost;
             let target_id = if is_roost {
-                entry
-                    .id
-                    .strip_prefix(BUNDLE_ROOST_ROOM_PREFIX)
-                    .unwrap_or(&entry.id)
-                    .to_string()
+                let Some(doc_id) = entry.id.strip_prefix(BUNDLE_ROOST_ROOM_PREFIX) else {
+                    return Err(PortError::new(
+                        PortErrorKind::InvalidInput,
+                        format!("Invalid Roost room id: {}", entry.id),
+                    ));
+                };
+                if !doc_id.starts_with("session-") || doc_id.len() <= "session-".len() {
+                    return Err(PortError::new(
+                        PortErrorKind::InvalidInput,
+                        format!("Invalid Roost room id: {}", entry.id),
+                    ));
+                }
+                doc_id.to_string()
             } else {
                 map_bundle_room_id(&entry.id, source_ws, target_ws)
             };
@@ -1111,18 +1139,6 @@ impl LoroEngineHub {
                 continue;
             }
 
-            if is_roost
-                && target_meta
-                    .get(vec![
-                        Value::String("e".to_string()),
-                        Value::String(target_id.clone()),
-                    ])
-                    .is_some()
-            {
-                planned_rooms.push(make_room("skip", None, Some("roost-exists"), None));
-                continue;
-            }
-
             let existence_key = if entry.model == WorkspaceBundleRoomModel::Flock {
                 "ef"
             } else {
@@ -1140,15 +1156,42 @@ impl LoroEngineHub {
                 continue;
             }
 
+            let is_resumed_roost = is_roost && request.resume_roost_room_ids.contains(&entry.id);
+            if is_roost
+                && !is_resumed_roost
+                && (target_meta
+                    .get(vec![
+                        Value::String("e".to_string()),
+                        Value::String(target_id.clone()),
+                    ])
+                    .and_then(|v| v.as_bool())
+                    == Some(true)
+                    || roost_import::target_session_doc_has_history(
+                        self,
+                        workspace_id,
+                        &target_id,
+                    )?)
+            {
+                planned_rooms.push(make_room("skip", None, Some("roost-exists"), None));
+                continue;
+            }
+
             if is_roost {
-                has_unsupported_roost_writes = true;
-                gaps.push(WorkspaceBundleGap {
-                    id: entry.id.clone(),
-                    kind: "roost".to_string(),
-                    reason:
-                        "Roost turn rewrite into Loro history is not supported in Rust daemon yet"
-                            .to_string(),
-                });
+                drop(roost_import::parse_and_validate_roost_turns(
+                    &entry.id,
+                    &entry.bytes,
+                )?);
+                if let Some(session_bytes) = session_docs_by_id.get(&target_id)
+                    && roost_import::bundled_session_doc_has_history(&target_id, session_bytes)?
+                {
+                    return Err(PortError::new(
+                        PortErrorKind::Conflict,
+                        format!(
+                            "bundle session '{}' contains non-empty Loro history alongside {}",
+                            target_id, entry.id
+                        ),
+                    ));
+                }
                 planned_rooms.push(make_room("merge", Some("new"), None, None));
                 continue;
             }
@@ -1252,14 +1295,37 @@ impl LoroEngineHub {
             room.plan.label = label;
         }
 
-        let withheld_meta_ids: Vec<String> = planned_rooms
+        let merged_session_doc_ids: BTreeSet<&str> = planned_rooms
             .iter()
             .filter(|room| {
-                room.plan.action == "skip"
-                    && room.plan.reason.as_deref() != Some("deleted-in-target")
+                room.model == WorkspaceBundleRoomModel::Loro
+                    && room.codec == "session/v1"
+                    && room.plan.action == "merge"
             })
-            .map(|room| room.plan.id.clone())
+            .map(|room| room.target_id.as_str())
             .collect();
+        let mut withheld_meta_set = BTreeSet::new();
+        for room in &planned_rooms {
+            if room.plan.action == "skip"
+                && room.plan.reason.as_deref() != Some("deleted-in-target")
+            {
+                withheld_meta_set.insert(room.plan.id.clone());
+                if room.model == WorkspaceBundleRoomModel::Roost
+                    && room.plan.reason.as_deref() == Some("roost-exists")
+                    && (!merged_session_doc_ids.contains(room.target_id.as_str())
+                        || flock_meta_field_str(
+                            &mut target_meta,
+                            &room.target_id,
+                            "historyBackend",
+                        )
+                        .as_deref()
+                            == Some("loro"))
+                {
+                    withheld_meta_set.insert(room.target_id.clone());
+                }
+            }
+        }
+        let withheld_meta_ids: Vec<String> = withheld_meta_set.into_iter().collect();
         let withheld_set: BTreeSet<&str> = withheld_meta_ids.iter().map(String::as_str).collect();
 
         let mut merged_meta = open_flock_from_bytes(Some(&target_meta_bytes), &peer_id)?;
@@ -1324,7 +1390,7 @@ impl LoroEngineHub {
             },
             ordered_rooms: planned_rooms,
             withheld_meta_ids,
-            has_unsupported_roost_writes,
+            has_unsupported_roost_writes: false,
         })
     }
 
@@ -1437,10 +1503,9 @@ impl LoroEngineHub {
                 let bundle = filter_flock_export_bundle(request.bytes, &peer_id, &policy)?;
                 self.import_flock_bundle_into_engine(workspace_id, &room, bundle)
             }
-            WorkspaceBundleRoomModel::Roost => Err(PortError::new(
-                PortErrorKind::Unavailable,
-                "Roost turn rewrite into Loro history is not supported in Rust daemon yet",
-            )),
+            WorkspaceBundleRoomModel::Roost => {
+                roost_import::apply_roost_turns_import(self, workspace_id, request)
+            }
         }
     }
 
@@ -1631,6 +1696,7 @@ mod tests {
                         },
                     ],
                     gaps: Vec::new(),
+                    resume_roost_room_ids: BTreeSet::new(),
                 },
             )
             .expect("plan");

@@ -3,6 +3,7 @@
 use crate::error::PortResult;
 use crate::identity::WorkspaceId;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::path::Path;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -178,6 +179,7 @@ pub struct WorkspaceBundleImportPlanRequest {
     pub actor_user_id: String,
     pub rooms: Vec<WorkspaceBundleImportRoomInput>,
     pub gaps: Vec<WorkspaceBundleGap>,
+    pub resume_roost_room_ids: BTreeSet<String>,
 }
 
 /// Planned room entry paired with target room routing metadata.
