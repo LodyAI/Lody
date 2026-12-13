@@ -1612,19 +1612,58 @@ async fn remote_create_chat_settle_idempotency_and_single_executor() {
         Some(&json!(turn2_id))
     );
 
-    // 5. While remote turn 2 is active ("processing"), another remote chat reports delivery="queued".
-    caller_hub
+    // 5. User "processing" + lagging Meta alone (no unfinished assistant entry) still reports "dispatched"
+    //    per TS `resolveActiveAssistantTurnId`, while an unfinished remote assistant turn reports "queued".
+    remote_hub
         .mutate_loro_session_doc(
             &ws,
             &target_sid,
             false,
             &lody_ports::LoroSessionDocMutation::SetUserTurnStatus {
-                turn_id: turn2_id,
+                turn_id: turn2_id.clone(),
                 status: "processing".to_string(),
                 mark_read: true,
             },
         )
-        .expect("mark turn 2 processing");
+        .expect("mark turn 2 processing on remote");
+    let mut lagging_proc_patch = BTreeMap::new();
+    lagging_proc_patch.insert("processingUserMsgId".to_string(), json!(turn2_id));
+    remote_hub
+        .update_loro_session_meta_fields(&ws, &target_sid, &lagging_proc_patch)
+        .expect("seed lagging processingUserMsgId");
+    let chat_proc_only = extract_json_payload(
+        runtime
+            .execute(
+                &principal,
+                AppCommand::McpSessionChat {
+                    req: make_chat_req(
+                        "op-chat-processing-only",
+                        &target_sid,
+                        "Processing user only remote follow up",
+                    ),
+                },
+            )
+            .expect("chat with only user processing"),
+    );
+    assert_eq!(chat_proc_only["delivery"], json!("dispatched"));
+    assert_eq!(launches.load(Ordering::SeqCst), 0);
+
+    // Create real unfinished assistant entry via remote session doc mutation (without finishing it),
+    // then sync via prepare_remote_chat_target and verify next chat reports delivery="queued".
+    remote_hub
+        .mutate_loro_session_doc(
+            &ws,
+            &target_sid,
+            false,
+            &lody_ports::LoroSessionDocMutation::EnsureAssistantTurn {
+                assistant_id: "asst-turn-2".to_string(),
+                user_turn_id: turn2_id,
+                timestamp: "2026-12-13T10:01:00.000Z".to_string(),
+                started_at: 1_770_000_005_000,
+                model_info: None,
+            },
+        )
+        .expect("create unfinished remote assistant entry");
     let chat_busy = extract_json_payload(
         runtime
             .execute(
@@ -1636,6 +1675,7 @@ async fn remote_create_chat_settle_idempotency_and_single_executor() {
             .expect("queued remote chat"),
     );
     assert_eq!(chat_busy["delivery"], json!("queued"));
+    assert_eq!(launches.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
