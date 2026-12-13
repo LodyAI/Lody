@@ -11,6 +11,7 @@
 use super::{decode_base64url_unpadded, decode_hex_array};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use hmac::{Hmac, KeyInit, Mac};
 use lody_ports::{PortError, PortErrorKind, PortResult};
 use loro_e2ee_core::ProtocolProfile;
 use loro_e2ee_core::pq_sig::{P384_PK_LEN, P384_SIG_LEN};
@@ -25,6 +26,7 @@ pub use loro_e2ee_core::protocol::pairing::{
     verify_device_credential_binding, verify_machine_bootstrap_v2, verify_remote_machine_offer_v2,
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::fmt;
 use url::Url;
@@ -40,7 +42,6 @@ pub const REMOTE_MACHINE_CLAIM_MAC_V1_DOMAIN: &str = "lody-e2ee/remote-machine-c
 pub const REMOTE_MACHINE_MAX_EVIDENCE_BYTES: usize = 16_384;
 
 const MAX_LOCATION_FIELD_UTF16: usize = 80;
-const SHA256_BLOCK_BYTES: usize = 64;
 
 fn map_pairing_err(err: PairingError) -> PortError {
     let kind = match err {
@@ -162,42 +163,47 @@ fn validate_machine_id_len(raw: &str) -> PortResult<()> {
     Ok(())
 }
 
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= std::hint::black_box(x ^ y);
-    }
-    std::hint::black_box(diff) == 0
+fn take_required_key(map: &mut Map<String, Value>, key: &str) -> PortResult<Value> {
+    map.remove(key).ok_or_else(|| {
+        PortError::new(
+            PortErrorKind::InvalidInput,
+            format!("missing required field '{key}'"),
+        )
+    })
 }
 
-fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
-    let mut key_block = Zeroizing::new([0u8; SHA256_BLOCK_BYTES]);
-    if key.len() > SHA256_BLOCK_BYTES {
-        let hashed = Sha256::digest(key);
-        key_block[..32].copy_from_slice(&hashed);
-    } else {
-        key_block[..key.len()].copy_from_slice(key);
+fn take_required_str(map: &mut Map<String, Value>, key: &str) -> PortResult<String> {
+    match take_required_key(map, key)? {
+        Value::String(s) => Ok(s),
+        _ => Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            format!("field '{key}' must be a string"),
+        )),
     }
+}
 
-    let mut ipad = Zeroizing::new([0x36u8; SHA256_BLOCK_BYTES]);
-    let mut opad = Zeroizing::new([0x5cu8; SHA256_BLOCK_BYTES]);
-    for i in 0..SHA256_BLOCK_BYTES {
-        ipad[i] ^= key_block[i];
-        opad[i] ^= key_block[i];
+fn take_required_nullable_str(
+    map: &mut Map<String, Value>,
+    key: &str,
+) -> PortResult<Option<String>> {
+    match take_required_key(map, key)? {
+        Value::Null => Ok(None),
+        Value::String(s) => Ok(Some(s)),
+        _ => Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            format!("field '{key}' must be a string or null"),
+        )),
     }
+}
 
-    let mut inner = Sha256::new();
-    inner.update(&*ipad);
-    inner.update(data);
-    let inner_digest = inner.finalize();
-
-    let mut outer = Sha256::new();
-    outer.update(&*opad);
-    outer.update(inner_digest);
-    outer.finalize().into()
+fn reject_unknown_keys(map: &Map<String, Value>, ctx: &str) -> PortResult<()> {
+    if !map.is_empty() {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            format!("unexpected unknown field(s) in {ctx}"),
+        ));
+    }
+    Ok(())
 }
 
 /// Serde wire representation matching `MachineProtection` (`"os-keystore" | "file"`).
@@ -242,8 +248,7 @@ pub enum RemoteMachinePairingState {
 }
 
 /// Optional coarse location reported by the relay in `RemoteMachineStatusV2`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RemoteMachineLocation {
     pub country: Option<String>,
     pub city: Option<String>,
@@ -262,6 +267,21 @@ impl RemoteMachineLocation {
             }
         }
         Ok(())
+    }
+}
+
+impl<'de> Deserialize<'de> for RemoteMachineLocation {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut obj = match Value::deserialize(deserializer)? {
+            Value::Object(map) => map,
+            _ => return Err(serde::de::Error::custom("location must be a JSON object")),
+        };
+        let country = take_required_nullable_str(&mut obj, "country").map_err(serde_err)?;
+        let city = take_required_nullable_str(&mut obj, "city").map_err(serde_err)?;
+        reject_unknown_keys(&obj, "location").map_err(serde_err)?;
+        let loc = Self { country, city };
+        loc.validate().map_err(serde_err)?;
+        Ok(loc)
     }
 }
 
@@ -691,12 +711,12 @@ impl RemoteMachineCommandV2 {
             }
         };
         let claim_secret = match obj.remove("claimSecret") {
-            None | Some(serde_json::Value::Null) => None,
+            None => None,
             Some(serde_json::Value::String(hex_str)) => Some(decode_hex_array(&hex_str)?),
             Some(_) => {
                 return Err(PortError::new(
                     PortErrorKind::InvalidInput,
-                    "claimSecret must be 64 lowercase hex characters",
+                    "claimSecret must be 64 lowercase hex characters when present",
                 ));
             }
         };
@@ -760,48 +780,18 @@ impl fmt::Debug for RemoteMachineStatusV2 {
     }
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct RemoteMachineStatusV2Wire {
     pairing_session_id: String,
     status: RemoteMachinePairingState,
     expires_at: u64,
     material: Option<LocalE2eePrepareResponseV2>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     no_admission_reserved: Option<bool>,
     location: Option<RemoteMachineLocation>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     claim_mac: Option<String>,
-}
-
-impl TryFrom<RemoteMachineStatusV2Wire> for RemoteMachineStatusV2 {
-    type Error = PortError;
-
-    fn try_from(wire: RemoteMachineStatusV2Wire) -> Result<Self, Self::Error> {
-        let pairing_session_id = decode_hex_array(&wire.pairing_session_id)?;
-        if wire.expires_at == 0 || wire.expires_at > (1u64 << 53) - 1 {
-            return Err(PortError::new(
-                PortErrorKind::InvalidInput,
-                "expiresAt must be a positive safe integer millisecond timestamp",
-            ));
-        }
-        if let Some(loc) = &wire.location {
-            loc.validate()?;
-        }
-        let claim_mac = match wire.claim_mac {
-            Some(hex_str) => Some(decode_hex_array(&hex_str)?),
-            None => None,
-        };
-        Ok(Self {
-            pairing_session_id,
-            status: wire.status,
-            expires_at: wire.expires_at,
-            material: wire.material,
-            no_admission_reserved: wire.no_admission_reserved,
-            location: wire.location,
-            claim_mac,
-        })
-    }
 }
 
 impl From<&RemoteMachineStatusV2> for RemoteMachineStatusV2Wire {
@@ -826,8 +816,73 @@ impl Serialize for RemoteMachineStatusV2 {
 
 impl<'de> Deserialize<'de> for RemoteMachineStatusV2 {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let wire = RemoteMachineStatusV2Wire::deserialize(deserializer)?;
-        Self::try_from(wire).map_err(serde_err)
+        let mut obj = match Value::deserialize(deserializer)? {
+            Value::Object(map) => map,
+            _ => {
+                return Err(serde::de::Error::custom(
+                    "remote machine status must be a JSON object",
+                ));
+            }
+        };
+
+        let psid_raw = take_required_str(&mut obj, "pairingSessionId").map_err(serde_err)?;
+        let pairing_session_id = decode_hex_array(&psid_raw).map_err(serde_err)?;
+
+        let status_val = take_required_key(&mut obj, "status").map_err(serde_err)?;
+        let status: RemoteMachinePairingState =
+            serde_json::from_value(status_val).map_err(serde::de::Error::custom)?;
+
+        let expires_val = take_required_key(&mut obj, "expiresAt").map_err(serde_err)?;
+        let expires_at = expires_val
+            .as_u64()
+            .filter(|&ts| ts > 0 && ts <= (1u64 << 53) - 1)
+            .ok_or_else(|| {
+                serde::de::Error::custom(
+                    "expiresAt must be a positive safe integer millisecond timestamp",
+                )
+            })?;
+
+        let material = match take_required_key(&mut obj, "material").map_err(serde_err)? {
+            Value::Null => None,
+            val => Some(serde_json::from_value(val).map_err(serde::de::Error::custom)?),
+        };
+
+        let no_admission_reserved = match obj.remove("noAdmissionReserved") {
+            None => None,
+            Some(Value::Bool(flag)) => Some(flag),
+            Some(_) => {
+                return Err(serde::de::Error::custom(
+                    "noAdmissionReserved must be a boolean when present",
+                ));
+            }
+        };
+
+        let location = match take_required_key(&mut obj, "location").map_err(serde_err)? {
+            Value::Null => None,
+            val => Some(serde_json::from_value(val).map_err(serde::de::Error::custom)?),
+        };
+
+        let claim_mac = match obj.remove("claimMac") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(hex_str)) => Some(decode_hex_array(&hex_str).map_err(serde_err)?),
+            Some(_) => {
+                return Err(serde::de::Error::custom(
+                    "claimMac must be 64 lowercase hex characters or null",
+                ));
+            }
+        };
+
+        reject_unknown_keys(&obj, "RemoteMachineStatusV2").map_err(serde_err)?;
+
+        Ok(Self {
+            pairing_session_id,
+            status,
+            expires_at,
+            material,
+            no_admission_reserved,
+            location,
+            claim_mac,
+        })
     }
 }
 
@@ -861,13 +916,12 @@ impl RemoteMachineStatusV2 {
     }
 }
 
-/// Computes `remoteMachineClaimMacV1` binding staged `material` to `(pairingSessionId, genesisHash)` via `claimSecret`.
-pub fn remote_machine_claim_mac_v1(
+fn new_claim_mac(
     claim_secret: &[u8; 32],
     pairing_session_id: &[u8; 16],
     genesis_hash: &[u8; 32],
     material: &LocalE2eePrepareResponseV2,
-) -> PortResult<[u8; 32]> {
+) -> PortResult<Hmac<Sha256>> {
     let mat_session_hex = hex::encode(material.pairing_session_id);
     let mat_device_hex = hex::encode(material.device_id);
     let mat_evidence_hex = hex::encode(&material.possession_evidence);
@@ -896,10 +950,24 @@ pub fn remote_machine_claim_mac_v1(
     let mac_input = format!(
         "{REMOTE_MACHINE_CLAIM_MAC_V1_DOMAIN}{psid_hex}\0{genesis_hex}\0{material_digest_hex}"
     );
-    Ok(hmac_sha256(claim_secret, mac_input.as_bytes()))
+    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(claim_secret)
+        .map_err(|_| PortError::new(PortErrorKind::InvalidInput, "invalid claimSecret length"))?;
+    mac.update(mac_input.as_bytes());
+    Ok(mac)
 }
 
-/// Verifies a `remoteMachineClaimMacV1` tag in constant time.
+/// Computes `remoteMachineClaimMacV1` binding staged `material` to `(pairingSessionId, genesisHash)` via `claimSecret`.
+pub fn remote_machine_claim_mac_v1(
+    claim_secret: &[u8; 32],
+    pairing_session_id: &[u8; 16],
+    genesis_hash: &[u8; 32],
+    material: &LocalE2eePrepareResponseV2,
+) -> PortResult<[u8; 32]> {
+    let mac = new_claim_mac(claim_secret, pairing_session_id, genesis_hash, material)?;
+    Ok(mac.finalize().into_bytes().into())
+}
+
+/// Verifies a `remoteMachineClaimMacV1` tag in constant time using `hmac 0.13` (`Mac::verify_slice`).
 pub fn verify_remote_machine_claim_mac_v1(
     claim_secret: &[u8; 32],
     pairing_session_id: &[u8; 16],
@@ -907,9 +975,8 @@ pub fn verify_remote_machine_claim_mac_v1(
     material: &LocalE2eePrepareResponseV2,
     claim_mac: &[u8; 32],
 ) -> PortResult<bool> {
-    let expected =
-        remote_machine_claim_mac_v1(claim_secret, pairing_session_id, genesis_hash, material)?;
-    Ok(ct_eq(&expected, claim_mac))
+    let mac = new_claim_mac(claim_secret, pairing_session_id, genesis_hash, material)?;
+    Ok(mac.verify_slice(claim_mac).is_ok())
 }
 
 /// Computes the 64-hex / 8-group confirmation summary matching TS `remoteMachineSummaryV2`,
@@ -952,8 +1019,8 @@ impl fmt::Debug for MachineBootstrapV2Envelope {
     }
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct MachineBootstrapV2Wire {
     account_id: String,
     workspace_id: String,
@@ -961,35 +1028,9 @@ struct MachineBootstrapV2Wire {
     device_id: String,
     machine_id: String,
     deployment_url: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     ingress_url: Option<String>,
     signature: String,
-}
-
-impl TryFrom<MachineBootstrapV2Wire> for MachineBootstrapV2Envelope {
-    type Error = PortError;
-
-    fn try_from(wire: MachineBootstrapV2Wire) -> Result<Self, Self::Error> {
-        let data = UnsignedMachineBootstrapV2 {
-            account_id: wire.account_id,
-            workspace_id: wire.workspace_id,
-            genesis_hash: decode_hex_array(&wire.genesis_hash)?,
-            device_id: decode_hex_array(&wire.device_id)?,
-            machine_id: wire.machine_id,
-            deployment_url: validate_canonical_https_endpoint(
-                &wire.deployment_url,
-                "deploymentUrl",
-            )?,
-            ingress_url: wire
-                .ingress_url
-                .as_deref()
-                .map(|u| validate_canonical_https_endpoint(u, "ingressUrl"))
-                .transpose()?,
-        };
-        data.validate().map_err(map_pairing_err)?;
-        let signature = decode_hex_array(&wire.signature)?;
-        Ok(Self { data, signature })
-    }
 }
 
 impl From<&MachineBootstrapV2Envelope> for MachineBootstrapV2Wire {
@@ -1015,8 +1056,56 @@ impl Serialize for MachineBootstrapV2Envelope {
 
 impl<'de> Deserialize<'de> for MachineBootstrapV2Envelope {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let wire = MachineBootstrapV2Wire::deserialize(deserializer)?;
-        Self::try_from(wire).map_err(serde_err)
+        let mut obj = match Value::deserialize(deserializer)? {
+            Value::Object(map) => map,
+            _ => {
+                return Err(serde::de::Error::custom(
+                    "machine bootstrap record must be a JSON object",
+                ));
+            }
+        };
+        let account_id = take_required_str(&mut obj, "accountId").map_err(serde_err)?;
+        let workspace_id = take_required_str(&mut obj, "workspaceId").map_err(serde_err)?;
+        let genesis_hash =
+            decode_hex_array(&take_required_str(&mut obj, "genesisHash").map_err(serde_err)?)
+                .map_err(serde_err)?;
+        let device_id =
+            decode_hex_array(&take_required_str(&mut obj, "deviceId").map_err(serde_err)?)
+                .map_err(serde_err)?;
+        let machine_id = take_required_str(&mut obj, "machineId").map_err(serde_err)?;
+        let deployment_url = validate_canonical_https_endpoint(
+            &take_required_str(&mut obj, "deploymentUrl").map_err(serde_err)?,
+            "deploymentUrl",
+        )
+        .map_err(serde_err)?;
+        let ingress_url = match obj.remove("ingressUrl") {
+            None => None,
+            Some(Value::String(u)) => {
+                Some(validate_canonical_https_endpoint(&u, "ingressUrl").map_err(serde_err)?)
+            }
+            Some(_) => {
+                return Err(serde::de::Error::custom(
+                    "ingressUrl must be a canonical HTTPS origin string when present",
+                ));
+            }
+        };
+        let signature =
+            decode_hex_array(&take_required_str(&mut obj, "signature").map_err(serde_err)?)
+                .map_err(serde_err)?;
+        reject_unknown_keys(&obj, "MachineBootstrapV2").map_err(serde_err)?;
+
+        let data = UnsignedMachineBootstrapV2 {
+            account_id,
+            workspace_id,
+            genesis_hash,
+            device_id,
+            machine_id,
+            deployment_url,
+            ingress_url,
+        };
+        data.validate()
+            .map_err(|err| serde_err::<D::Error>(map_pairing_err(err)))?;
+        Ok(Self { data, signature })
     }
 }
 
@@ -1269,27 +1358,47 @@ mod tests {
 
     #[test]
     fn cross_verifies_ts_command_claim_mac_status_and_policy_rejections() {
-        // Synthetic vector generated directly from TS WebCrypto APIs implementing e2ee-remote-pairing.ts@3878436b5.
-        const TS_ENCODED_WITH_SECRET: &str = "eyJ2ZXJzaW9uIjoyLCJhY2NvdW50SWQiOiJhY2N0XzAxVFNWRUNUIiwid29ya3NwYWNlSWQiOiJ3c18wMVRTVkVDVCIsImdlbmVzaXNIYXNoIjoiYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYSIsIm1lbWJlcnNoaXBJZCI6ImJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiIiwiYXBwcm92ZXJEZXZpY2VJZCI6ImNjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2MiLCJhcHByb3ZlclNpZ25pbmdQdWJsaWNLZXkiOiIwNGVkNzhkY2ExOWQwNDI2MTAwMDM2YmE4MTQwMDMzY2MyOWYwMDk2ZGU1OWRkZjA5YzRmMzVhYWM4YWM1MTZlZTY2MzFhMTE5ZWVlZWRmY2M4MThlZDgxMGU5ZDdkMTQ5OTQ2NTIwZDIwZTM3YzNhOTA2MzAzYmJjMWY3ZDliNzg3MTQyYzY3ODI1MDA0NzE1Y2ZlNTE3OGUwZmVlYWM1ZWRiNTJkODhlNTQyMzFjN2UyZjE3YzEzZWRlYWNjM2IzYSIsImNoZWNrcG9pbnRQb3NpdGlvbiI6MjU4LCJjaGVja3BvaW50SGFzaCI6ImRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGQiLCJwYWlyaW5nU2Vzc2lvbklkIjoiZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWUiLCJkZXBsb3ltZW50VXJsIjoiaHR0cHM6Ly9hcGkubG9keS50ZXN0IiwiaW5ncmVzc1VybCI6Imh0dHBzOi8vc3RyZWFtcy5sb2R5LnRlc3QiLCJleHBpcmVzQXQiOjE5MDAwMDAwMDAwMDAsInRva2VuIjoiMTIxMjEyMTIxMjEyMTIxMjEyMTIxMjEyMTIxMjEyMTIxMjEyMTIxMjEyMTIxMjEyMTIxMjEyMTIxMjEyMTIxMiIsInNpZ25hdHVyZSI6ImZhYmQ4OGRiZTYxNzcxYTE3ZmMzZTM2MWM0OTM0ZjliYzZhM2ZiMTY3OGYzMTk0NDI0ZDM1NWYwYmJmMzMyN2M5NGQzMDEyNTIwNTcwZjE1OTNjYzM0ZjcwNTdmMzc1YjNmMjA0NmY3Y2I1ZTQwOWI1NzUzYzQwZGMzMTkzMzg5NDcxN2VkYTc0OGJiYzU0YjliOThhMmFhNDA0YTdiNDM1ODEzZDkxYjExNDViNTRhYzM5YmM5Zjk5ZDY3NjU0NiIsImNsYWltU2VjcmV0IjoiY2RjZGNkY2RjZGNkY2RjZGNkY2RjZGNkY2RjZGNkY2RjZGNkY2RjZGNkY2RjZGNkY2RjZGNkY2RjZGNkY2RjZCJ9";
-        const TS_ENCODED_WITHOUT_SECRET: &str = "eyJ2ZXJzaW9uIjoyLCJhY2NvdW50SWQiOiJhY2N0XzAxVFNWRUNUIiwid29ya3NwYWNlSWQiOiJ3c18wMVRTVkVDVCIsImdlbmVzaXNIYXNoIjoiYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYSIsIm1lbWJlcnNoaXBJZCI6ImJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiIiwiYXBwcm92ZXJEZXZpY2VJZCI6ImNjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2MiLCJhcHByb3ZlclNpZ25pbmdQdWJsaWNLZXkiOiIwNGVkNzhkY2ExOWQwNDI2MTAwMDM2YmE4MTQwMDMzY2MyOWYwMDk2ZGU1OWRkZjA5YzRmMzVhYWM4YWM1MTZlZTY2MzFhMTE5ZWVlZWRmY2M4MThlZDgxMGU5ZDdkMTQ5OTQ2NTIwZDIwZTM3YzNhOTA2MzAzYmJjMWY3ZDliNzg3MTQyYzY3ODI1MDA0NzE1Y2ZlNTE3OGUwZmVlYWM1ZWRiNTJkODhlNTQyMzFjN2UyZjE3YzEzZWRlYWNjM2IzYSIsImNoZWNrcG9pbnRQb3NpdGlvbiI6MjU4LCJjaGVja3BvaW50SGFzaCI6ImRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGQiLCJwYWlyaW5nU2Vzc2lvbklkIjoiZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWUiLCJkZXBsb3ltZW50VXJsIjoiaHR0cHM6Ly9hcGkubG9keS50ZXN0IiwiaW5ncmVzc1VybCI6Imh0dHBzOi8vc3RyZWFtcy5sb2R5LnRlc3QiLCJleHBpcmVzQXQiOjE5MDAwMDAwMDAwMDAsInRva2VuIjoiMTIxMjEyMTIxMjEyMTIxMjEyMTIxMjEyMTIxMjEyMTIxMjEyMTIxMjEyMTIxMjEyMTIxMjEyMTIxMjEyMTIxMiIsInNpZ25hdHVyZSI6ImZhYmQ4OGRiZTYxNzcxYTE3ZmMzZTM2MWM0OTM0ZjliYzZhM2ZiMTY3OGYzMTk0NDI0ZDM1NWYwYmJmMzMyN2M5NGQzMDEyNTIwNTcwZjE1OTNjYzM0ZjcwNTdmMzc1YjNmMjA0NmY3Y2I1ZTQwOWI1NzUzYzQwZGMzMTkzMzg5NDcxN2VkYTc0OGJiYzU0YjliOThhMmFhNDA0YTdiNDM1ODEzZDkxYjExNDViNTRhYzM5YmM5Zjk5ZDY3NjU0NiJ9";
-        const TS_EXPECTED_CLAIM_MAC: &str =
-            "5a6f9397e9791a7c121958376c793fb43a9dda29ea12ddb41f37b9250bf52a8e";
-        const TS_EXPECTED_SUMMARY: &str =
-            "61045954 4e0cf2aa 35816e6c 117068c9 860f711a b92065a3 f59649a4 066c0e8b";
+        let ts_vector: Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/remote-pairing-v2-ts-vector.json"
+        ))
+        .expect("parse TS remote-pairing-v2 vector");
 
-        let cmd = RemoteMachineCommandV2::decode_payload(TS_ENCODED_WITH_SECRET)
+        let encoded_with_secret = ts_vector["encodedCommandWithSecret"]
+            .as_str()
+            .expect("encodedCommandWithSecret");
+        let encoded_without_secret = ts_vector["encodedCommandWithoutSecret"]
+            .as_str()
+            .expect("encodedCommandWithoutSecret");
+        let expected_secret_hex = ts_vector["claimSecret"].as_str().expect("claimSecret");
+        let expected_claim_mac = ts_vector["claimMac"].as_str().expect("claimMac");
+        let expected_summary = ts_vector["summary"].as_str().expect("summary");
+
+        let cmd = RemoteMachineCommandV2::decode_payload(encoded_with_secret)
             .expect("decode and verify TS offer+secret");
         assert_eq!(cmd.offer.account_id, "acct_01TSVECT");
         assert_eq!(cmd.offer.workspace_id, "ws_01TSVECT");
         assert_eq!(cmd.offer.checkpoint_position, 258);
         let secret = cmd.claim_secret.expect("claimSecret");
-        assert_eq!(hex::encode(secret), "cd".repeat(32));
+        assert_eq!(hex::encode(secret), expected_secret_hex);
         assert_eq!(
-            RemoteMachineCommandV2::decode_payload(TS_ENCODED_WITHOUT_SECRET)
+            RemoteMachineCommandV2::decode_payload(encoded_without_secret)
                 .expect("decode without secret")
                 .claim_secret,
             None
         );
+
+        // TS-verified negative command cases (including `"claimSecret": null`).
+        for bad in ts_vector["invalidCommandCases"]
+            .as_array()
+            .expect("invalidCommandCases")
+        {
+            let name = bad["name"].as_str().expect("name");
+            let encoded = bad["encodedPayload"].as_str().expect("encodedPayload");
+            assert!(
+                RemoteMachineCommandV2::decode_payload(encoded).is_err(),
+                "invalid command case {name} must be rejected"
+            );
+        }
 
         let reencoded = cmd.encode_payload().expect("re-encode command");
         assert_eq!(
@@ -1299,11 +1408,11 @@ mod tests {
 
         // Reject padded base64url and redact pairing secrets in Debug output.
         assert!(
-            RemoteMachineCommandV2::decode_payload(&format!("{TS_ENCODED_WITH_SECRET}==")).is_err()
+            RemoteMachineCommandV2::decode_payload(&format!("{encoded_with_secret}==")).is_err()
         );
         let debug_str = format!("{cmd:?}");
         assert!(!debug_str.contains(&"12".repeat(32)));
-        assert!(!debug_str.contains(&"cd".repeat(32)));
+        assert!(!debug_str.contains(expected_secret_hex));
         assert!(!debug_str.contains(&hex::encode(cmd.offer.signature)));
         assert!(debug_str.contains("[REDACTED]"));
 
@@ -1312,7 +1421,7 @@ mod tests {
             expected_account_id: Some("acct_01TSVECT"),
             expected_workspace_id: Some("ws_01TSVECT"),
             pinned_genesis_hash: Some(cmd.offer.genesis_hash),
-            now_epoch_ms: 1_899_999_999_999,
+            now_epoch_ms: cmd.offer.expires_at - 1,
         };
         cmd.offer
             .verify_for_context(&ctx_ok)
@@ -1321,7 +1430,7 @@ mod tests {
         assert_eq!(
             cmd.offer
                 .verify_for_context(&RemoteMachineOfferContext {
-                    now_epoch_ms: 1_900_000_000_000,
+                    now_epoch_ms: cmd.offer.expires_at,
                     ..ctx_ok
                 })
                 .expect_err("expired offer must fail")
@@ -1359,26 +1468,10 @@ mod tests {
             PortErrorKind::Conflict
         );
 
-        let vec_raw: Value = serde_json::from_str(include_str!(
-            "../../../../../../packages/e2ee-core/test/machine-pairing-v2-vector.json"
-        ))
-        .expect("parse vector");
-        let material_json = json!({
-            "ok": true,
-            "version": 2,
-            "type": "prepare",
-            "machineId": "machine/ts-é",
-            "pairingSessionId": "ee".repeat(16),
-            "deviceId": "99".repeat(32),
-            "possessionEvidenceHex": vec_raw["machineSummary"]["possessionEvidenceHex"],
-            "credentialHash": "77".repeat(32),
-            "bindingSignature": "88".repeat(96),
-            "protection": "os-keystore",
-        });
         let material: LocalE2eePrepareResponseV2 =
-            serde_json::from_value(material_json.clone()).expect("material");
+            serde_json::from_value(ts_vector["material"].clone()).expect("material");
         let summary = cmd.offer.summary(&material).expect("summary");
-        assert_eq!(summary, TS_EXPECTED_SUMMARY);
+        assert_eq!(summary, expected_summary);
 
         let computed_mac = remote_machine_claim_mac_v1(
             &secret,
@@ -1387,47 +1480,70 @@ mod tests {
             &material,
         )
         .expect("compute claimMac");
-        assert_eq!(hex::encode(computed_mac), TS_EXPECTED_CLAIM_MAC);
+        assert_eq!(hex::encode(computed_mac), expected_claim_mac);
 
-        let status: RemoteMachineStatusV2 = serde_json::from_value(json!({
-            "pairingSessionId": "ee".repeat(16),
-            "status": "claimed",
-            "expiresAt": 1_900_000_000_000u64,
-            "material": material_json,
-            "location": { "country": "SG", "city": null },
-            "claimMac": TS_EXPECTED_CLAIM_MAC,
-        }))
-        .expect("status parse");
-        status
-            .verify_claim_mac(&secret, &cmd.offer.genesis_hash)
-            .expect("status claimMac verifies");
+        // Verify TS valid & invalid status cases (exact required/nullable/optional semantics).
+        for valid in ts_vector["validStatusCases"]
+            .as_array()
+            .expect("validStatusCases")
+        {
+            let name = valid["name"].as_str().expect("name");
+            let parsed: RemoteMachineStatusV2 = serde_json::from_value(valid["status"].clone())
+                .unwrap_or_else(|e| panic!("valid status {name} failed: {e}"));
+            if parsed.claim_mac.is_some() {
+                parsed
+                    .verify_claim_mac(&secret, &cmd.offer.genesis_hash)
+                    .expect("status claimMac verifies");
+                assert!(
+                    parsed.verify_claim_mac(&secret, &[0x01u8; 32]).is_err(),
+                    "claimMac must fail for wrong workspace genesis"
+                );
+                let mut tampered = parsed.clone();
+                tampered.claim_mac = Some([0x00u8; 32]);
+                assert!(
+                    tampered
+                        .verify_claim_mac(&secret, &cmd.offer.genesis_hash)
+                        .is_err()
+                );
+            }
+        }
+        for bad in ts_vector["invalidStatusCases"]
+            .as_array()
+            .expect("invalidStatusCases")
+        {
+            let name = bad["name"].as_str().expect("name");
+            assert!(
+                serde_json::from_value::<RemoteMachineStatusV2>(bad["status"].clone()).is_err(),
+                "invalid status case {name} must be rejected"
+            );
+        }
 
+        // Verify TS machine bootstrap v2 with/without ingressUrl & reject null ingressUrl.
+        let boot_pk = hex::decode(
+            ts_vector["machineSigningPublicKey"]
+                .as_str()
+                .expect("boot pk"),
+        )
+        .expect("pk hex");
+        let _boot_with = MachineBootstrapV2Envelope::verify_from_json_value(
+            ts_vector["bootstrapWithIngress"].clone(),
+            &boot_pk,
+        )
+        .expect("ts bootstrap with ingress");
+        let _boot_without = MachineBootstrapV2Envelope::verify_from_json_value(
+            ts_vector["bootstrapWithoutIngress"].clone(),
+            &boot_pk,
+        )
+        .expect("ts bootstrap without ingress");
+        let mut null_ingress = ts_vector["bootstrapWithoutIngress"].clone();
+        null_ingress["ingressUrl"] = json!(null);
         assert!(
-            status.verify_claim_mac(&secret, &[0x01u8; 32]).is_err(),
-            "claimMac must fail for wrong workspace genesis"
+            MachineBootstrapV2Envelope::verify_from_json_value(null_ingress, &boot_pk).is_err(),
+            "bootstrap with null ingressUrl must fail"
         );
-        let mut tampered_status = status.clone();
-        tampered_status.claim_mac = Some([0x00u8; 32]);
-        assert!(
-            tampered_status
-                .verify_claim_mac(&secret, &cmd.offer.genesis_hash)
-                .is_err()
-        );
-
-        let mut bad_offer: Value = serde_json::to_value(&cmd.offer).expect("offer json");
-        bad_offer["version"] = json!(1);
-        assert!(RemoteMachineOfferV2::verify_from_json_value(bad_offer).is_err());
-
-        let mut bad_url: Value = serde_json::to_value(&cmd.offer).expect("offer json");
-        bad_url["deploymentUrl"] = json!("http://api.lody.test");
-        assert!(RemoteMachineOfferV2::verify_from_json_value(bad_url).is_err());
 
         let mut bad_trailing_slash: Value = serde_json::to_value(&cmd.offer).expect("offer json");
         bad_trailing_slash["deploymentUrl"] = json!("https://api.lody.test/");
         assert!(RemoteMachineOfferV2::verify_from_json_value(bad_trailing_slash).is_err());
-
-        let mut unknown_field: Value = serde_json::to_value(&cmd.offer).expect("offer json");
-        unknown_field["extra"] = json!(true);
-        assert!(RemoteMachineOfferV2::verify_from_json_value(unknown_field).is_err());
     }
 }
