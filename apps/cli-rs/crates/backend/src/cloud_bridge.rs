@@ -6,7 +6,9 @@ use crate::cloud_link::{
 };
 use crate::cloud_monitor::CloudMachineMonitor;
 use crate::convex_client::{
-    ConvexAsyncClient, LoroStreamsAuthToken, discover_cloud_catalog_blocking_for_data_dir,
+    CloudCatalogDiscovery, ConvexAsyncClient, LoroStreamsAuthToken,
+    discover_cloud_catalog_blocking_for_data_dir,
+    discover_cloud_catalog_with_e2ee_blocking_for_data_dir,
 };
 use crate::loro_streams::{
     StreamsHttpClient, decode_items, durable_stream_url, machine_flock_stream_url, meta_stream_url,
@@ -2169,6 +2171,21 @@ impl CloudSyncBridge {
             env,
             data_dir: data_dir.to_path_buf(),
         }))
+    }
+
+    /// Discovers plaintext mounts alongside unverified E2EE pairing candidates and any
+    /// local-vs-server mode conflicts using the active cloud session configuration.
+    pub fn discover_catalog_with_e2ee(
+        &self,
+        data_dir: &Path,
+        machine_id: &str,
+    ) -> PortResult<Option<CloudCatalogDiscovery>> {
+        let Some(cfg) = CloudSessionConfig::resolve(&self.env, data_dir) else {
+            return Ok(None);
+        };
+        let discovery =
+            discover_cloud_catalog_with_e2ee_blocking_for_data_dir(&cfg, data_dir, machine_id)?;
+        Ok(Some(discovery))
     }
 }
 

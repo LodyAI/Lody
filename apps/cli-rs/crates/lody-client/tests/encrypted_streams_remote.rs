@@ -1,0 +1,1637 @@
+use async_trait::async_trait;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use lody_client::{
+    ClientCommand, ClientE2eeEngine, ClientHostBridge, ClientReply, ClientStartConfig,
+    KekCustodyPort, LodyAuthTokenProvider, LodyClientPort, LodyClientRuntime,
+    LoroE2eeRuntimeEngine, PlaintextStubE2eeEngine,
+};
+use lody_core::{
+    AuthAndAccessPort, BackendCapabilities, BackendNetworkPolicy, E2eeControlPort,
+    EncryptedContentTokenGrant, LodyControlBackend, ServerId, ServerProfile, StreamsTokenPort,
+    WellKnownDiscoveryDoc,
+};
+use lody_ports::{
+    AuthMethodDescriptor, CapabilitySet, ClockPort, IrohRelaySet, MachineAccessCheck,
+    MachineAccessDecision, MachineId, PlatformCapability, PortError, PortErrorKind, PortResult,
+    StreamsSyncToken, UserId, VirtualClock, WorkspaceId, WorkspaceSecurityMode,
+};
+use loro_e2ee::{MemE2eeStore, SimControlCloud};
+use loro_repo_client::loro_repo_types::{
+    ClientEnvelope, ClientRequest, EngineIdentity, KEYRING_SECRET_FRAME_TAG, RemoteConfig,
+    RoomKind, RpcResult, ServerMessage, TxId, UpdateOrigin, WireValue, decode_json_body,
+    decode_keyring_secret_frame, encode_length_prefixed,
+};
+use loro_repo_client::{AuthTokenProvider, ClientOptions, FramedStreamTransport, RepoClient};
+use parking_lot::Mutex;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+use tokio::sync::{mpsc, watch};
+
+#[derive(Default)]
+struct MemoryKekCustody {
+    stored: Mutex<BTreeMap<(String, String), Vec<u8>>>,
+}
+
+#[async_trait]
+impl KekCustodyPort for MemoryKekCustody {
+    async fn load_kek(&self, namespace: &str, key_id: &str) -> PortResult<Option<Vec<u8>>> {
+        Ok(self
+            .stored
+            .lock()
+            .get(&(namespace.to_string(), key_id.to_string()))
+            .cloned())
+    }
+
+    async fn store_kek(&self, namespace: &str, key_id: &str, wrapped_kek: &[u8]) -> PortResult<()> {
+        self.stored.lock().insert(
+            (namespace.to_string(), key_id.to_string()),
+            wrapped_kek.to_vec(),
+        );
+        Ok(())
+    }
+
+    async fn delete_kek(&self, namespace: &str, key_id: &str) -> PortResult<()> {
+        self.stored
+            .lock()
+            .remove(&(namespace.to_string(), key_id.to_string()));
+        Ok(())
+    }
+}
+
+struct TestHostBridge {
+    token: Option<String>,
+    kek: Arc<MemoryKekCustody>,
+}
+
+#[async_trait]
+impl ClientHostBridge for TestHostBridge {
+    async fn current_auth_token(&self, _server_id: &ServerId) -> PortResult<Option<String>> {
+        Ok(self.token.clone())
+    }
+
+    fn kek_custody(&self) -> Option<&dyn KekCustodyPort> {
+        Some(self.kek.as_ref())
+    }
+}
+
+struct MockAuthAccess;
+
+#[async_trait]
+impl AuthAndAccessPort for MockAuthAccess {
+    async fn verify_machine_access(
+        &self,
+        _check: &MachineAccessCheck,
+    ) -> PortResult<MachineAccessDecision> {
+        Ok(MachineAccessDecision::Allowed)
+    }
+
+    async fn register_machine(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _machine_id: &MachineId,
+    ) -> PortResult<()> {
+        Ok(())
+    }
+
+    async fn current_user_id(&self) -> PortResult<Option<UserId>> {
+        Ok(Some(UserId("user-alice".to_string())))
+    }
+}
+
+struct CountingStreamsTokens {
+    calls: AtomicUsize,
+}
+
+#[async_trait]
+impl StreamsTokenPort for CountingStreamsTokens {
+    async fn mint_streams_sync_token(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> PortResult<StreamsSyncToken> {
+        let count = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+        Ok(StreamsSyncToken {
+            token: format!("plain-tok-{}-{count}", workspace_id.0),
+            sync_url: "https://plaintext-streams.invalid".to_string(),
+            expires_at_epoch_ms: 1_760_999_999_000,
+        })
+    }
+}
+
+struct ScriptedE2eeControl {
+    relays: IrohRelaySet,
+    clock: Arc<VirtualClock>,
+    default_gateway: Mutex<String>,
+    calls: Mutex<Vec<(WorkspaceId, String, Option<String>)>>,
+    scripted: Mutex<VecDeque<PortResult<EncryptedContentTokenGrant>>>,
+}
+
+#[async_trait]
+impl E2eeControlPort for ScriptedE2eeControl {
+    async fn mint_encrypted_content_token(
+        &self,
+        workspace_id: &WorkspaceId,
+        credential: &str,
+    ) -> PortResult<StreamsSyncToken> {
+        let grant = self
+            .mint_encrypted_content_grant(workspace_id, credential, None)
+            .await?;
+        Ok(StreamsSyncToken {
+            token: grant.token,
+            sync_url: grant.gateway_base_url,
+            expires_at_epoch_ms: grant.expires_at_epoch_ms,
+        })
+    }
+
+    async fn mint_encrypted_content_grant(
+        &self,
+        workspace_id: &WorkspaceId,
+        credential: &str,
+        rejected_token: Option<&str>,
+    ) -> PortResult<EncryptedContentTokenGrant> {
+        let call_idx = {
+            let mut guard = self.calls.lock();
+            guard.push((
+                workspace_id.clone(),
+                credential.to_string(),
+                rejected_token.map(ToOwned::to_owned),
+            ));
+            guard.len()
+        };
+        if let Some(next) = self.scripted.lock().pop_front() {
+            return next;
+        }
+        let now_ms = self.clock.now_epoch_ms().as_u64();
+        let gateway = self.default_gateway.lock().clone();
+        Ok(EncryptedContentTokenGrant {
+            token: format!("enc-tok-{}-{call_idx}", workspace_id.0),
+            gateway_base_url: gateway,
+            bucket_id: Some(format!("bkt-{}", workspace_id.0)),
+            expires_at_epoch_ms: now_ms.saturating_add(120_000),
+        })
+    }
+
+    fn iroh_relays(&self) -> Option<&IrohRelaySet> {
+        Some(&self.relays)
+    }
+}
+
+struct ScriptedControlBackend {
+    profile: ServerProfile,
+    auth: MockAuthAccess,
+    streams: CountingStreamsTokens,
+    e2ee_control: ScriptedE2eeControl,
+}
+
+impl LodyControlBackend for ScriptedControlBackend {
+    fn profile(&self) -> &ServerProfile {
+        &self.profile
+    }
+
+    fn auth_and_access(&self) -> &dyn AuthAndAccessPort {
+        &self.auth
+    }
+
+    fn streams_tokens(&self) -> &dyn StreamsTokenPort {
+        &self.streams
+    }
+
+    fn e2ee_control(&self) -> Option<&dyn E2eeControlPort> {
+        Some(&self.e2ee_control)
+    }
+}
+
+struct TestWireServer {
+    tx: u64,
+    engine_capabilities: Vec<String>,
+    configured_remotes: Vec<(String, RemoteConfig)>,
+    registered_auth_providers: Vec<Vec<String>>,
+    sync_requests: Vec<(String, Option<String>)>,
+    auth_replies: VecDeque<ClientRequest>,
+    docs_raw: BTreeMap<(String, String), Vec<u8>>,
+    room_tx: BTreeMap<(String, String), u64>,
+    doc_subs: BTreeMap<(String, String), u64>,
+    pending_remote_doc_pushes: VecDeque<(String, String, Vec<u8>)>,
+    outbound_tx: mpsc::UnboundedSender<ServerMessage>,
+    auth_reply_notify: watch::Sender<u64>,
+    doc_sub_notify: watch::Sender<u64>,
+}
+
+impl TestWireServer {
+    fn send_server_msg(&self, msg: ServerMessage) {
+        let _sent = self.outbound_tx.send(msg);
+    }
+}
+
+fn spawn_test_wire_server() -> (Arc<RepoClient>, Arc<Mutex<TestWireServer>>) {
+    let (client_io, server_io) = duplex(512 * 1024);
+    let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<ServerMessage>();
+    let (auth_reply_notify, _) = watch::channel(0u64);
+    let (doc_sub_notify, _) = watch::channel(0u64);
+    let state = Arc::new(Mutex::new(TestWireServer {
+        tx: 0,
+        engine_capabilities: Vec::new(),
+        configured_remotes: Vec::new(),
+        registered_auth_providers: Vec::new(),
+        sync_requests: Vec::new(),
+        auth_replies: VecDeque::new(),
+        docs_raw: BTreeMap::new(),
+        room_tx: BTreeMap::new(),
+        doc_subs: BTreeMap::new(),
+        pending_remote_doc_pushes: VecDeque::new(),
+        outbound_tx: outbound_tx.clone(),
+        auth_reply_notify,
+        doc_sub_notify,
+    }));
+    let state_bg = Arc::clone(&state);
+
+    tokio::spawn(async move {
+        let (mut reader, mut writer) = tokio::io::split(server_io);
+        let writer_task = tokio::spawn(async move {
+            while let Some(msg) = outbound_rx.recv().await {
+                let Ok(frame) = encode_length_prefixed(&msg) else {
+                    continue;
+                };
+                if writer.write_all(&frame).await.is_err() || writer.flush().await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let mut len_buf = [0u8; 4];
+        while reader.read_exact(&mut len_buf).await.is_ok() {
+            let len = u32::from_be_bytes(len_buf) as usize;
+            let mut body = vec![0u8; len];
+            if reader.read_exact(&mut body).await.is_err() {
+                break;
+            }
+            if body.first() == Some(&KEYRING_SECRET_FRAME_TAG) {
+                let Ok((k_env, _)) = decode_keyring_secret_frame(&body) else {
+                    continue;
+                };
+                let tx = {
+                    let mut g = state_bg.lock();
+                    g.tx += 1;
+                    TxId(g.tx)
+                };
+                let _sent = outbound_tx.send(ServerMessage::Ok {
+                    req_id: k_env.req_id,
+                    data: RpcResult::Ack {
+                        tx_id: tx,
+                        room_tx_id: tx,
+                    },
+                });
+                continue;
+            }
+
+            let Ok(env) = decode_json_body::<ClientEnvelope>(&body) else {
+                continue;
+            };
+            let req_id = env.req_id;
+            let (maybe_data, post_msgs) = {
+                let mut g = state_bg.lock();
+                g.tx += 1;
+                let tx = TxId(g.tx);
+                let mut trailing = Vec::new();
+                let resp = match env.request {
+                    ClientRequest::AuthTokenReply { .. } => {
+                        g.auth_replies.push_back(env.request);
+                        let next = g.auth_reply_notify.borrow().saturating_add(1);
+                        let _sent = g.auth_reply_notify.send(next);
+                        None
+                    }
+                    ClientRequest::EngineInfo => Some(RpcResult::EngineInfo {
+                        identity: EngineIdentity {
+                            protocol_version: 1,
+                            version: "test".to_string(),
+                            build: "test".to_string(),
+                            capabilities: g.engine_capabilities.clone(),
+                        },
+                    }),
+                    ClientRequest::ConfigureRemote { namespace, remote } => {
+                        g.configured_remotes.push((namespace, remote));
+                        Some(RpcResult::Ack {
+                            tx_id: tx,
+                            room_tx_id: tx,
+                        })
+                    }
+                    ClientRequest::RegisterAuthProvider { domains, .. } => {
+                        g.registered_auth_providers.push(domains);
+                        Some(RpcResult::Ack {
+                            tx_id: tx,
+                            room_tx_id: tx,
+                        })
+                    }
+                    ClientRequest::SyncNamespace {
+                        namespace,
+                        remote_id,
+                    } => {
+                        g.sync_requests.push((namespace.clone(), remote_id));
+                        let mut deferred = VecDeque::new();
+                        while let Some((ns, doc_id, payload)) =
+                            g.pending_remote_doc_pushes.pop_front()
+                        {
+                            if ns == namespace
+                                && let Some(&sub_id) = g.doc_subs.get(&(ns.clone(), doc_id.clone()))
+                            {
+                                let prev_rtx =
+                                    *g.room_tx.get(&(ns.clone(), doc_id.clone())).unwrap_or(&0);
+                                let next_rtx = prev_rtx + 1;
+                                g.room_tx.insert((ns, doc_id), next_rtx);
+                                let changes: WireValue = serde_json::from_value(json!([
+                                    { "update": BASE64_STANDARD.encode(&payload) }
+                                ]))
+                                .expect("wire changes");
+                                trailing.push(ServerMessage::FlockChanges {
+                                    sub_id,
+                                    from_room_tx_id: TxId(prev_rtx),
+                                    tx_id: tx,
+                                    room_tx_id: TxId(next_rtx),
+                                    changes,
+                                    gap: false,
+                                    origin: UpdateOrigin::Remote,
+                                });
+                            } else {
+                                deferred.push_back((ns, doc_id, payload));
+                            }
+                        }
+                        g.pending_remote_doc_pushes = deferred;
+                        Some(RpcResult::SyncReport {
+                            tx_id: tx,
+                            pushed_frames: 1,
+                            pulled_frames: 1,
+                            blocked_rooms: 0,
+                        })
+                    }
+                    ClientRequest::LoroExportRaw { namespace, room } => {
+                        let key = (namespace, room.id);
+                        let bytes = g.docs_raw.get(&key).cloned().unwrap_or_default();
+                        let rtx = *g.room_tx.get(&key).unwrap_or(&0);
+                        Some(RpcResult::RawBytes {
+                            tx_id: tx,
+                            room_tx_id: TxId(rtx),
+                            bytes_b64: BASE64_STANDARD.encode(bytes),
+                        })
+                    }
+                    ClientRequest::LoroImportRaw {
+                        namespace,
+                        room,
+                        bytes_b64,
+                        ..
+                    } => {
+                        let bytes = BASE64_STANDARD.decode(&bytes_b64).unwrap_or_default();
+                        let key = (namespace, room.id);
+                        g.docs_raw.insert(key.clone(), bytes);
+                        let next_rtx = *g.room_tx.get(&key).unwrap_or(&0) + 1;
+                        g.room_tx.insert(key, next_rtx);
+                        Some(RpcResult::Ack {
+                            tx_id: tx,
+                            room_tx_id: TxId(next_rtx),
+                        })
+                    }
+                    ClientRequest::DocSubscribeUpdates { namespace, room } => {
+                        let sub_id = g.tx;
+                        let key = (namespace, room.id);
+                        let rtx = *g.room_tx.get(&key).unwrap_or(&0);
+                        g.doc_subs.insert(key, sub_id);
+                        let next = g.doc_sub_notify.borrow().saturating_add(1);
+                        let _sent = g.doc_sub_notify.send(next);
+                        Some(RpcResult::Subscribed {
+                            sub_id,
+                            tx_id: tx,
+                            room_tx_id: TxId(rtx),
+                            snapshot: WireValue::default(),
+                        })
+                    }
+                    ClientRequest::FlockSubscribeChanges { .. } => Some(RpcResult::Subscribed {
+                        sub_id: g.tx,
+                        tx_id: tx,
+                        room_tx_id: TxId(0),
+                        snapshot: WireValue::default(),
+                    }),
+                    _ => Some(RpcResult::Ack {
+                        tx_id: tx,
+                        room_tx_id: tx,
+                    }),
+                };
+                (resp, trailing)
+            };
+            if let Some(data) = maybe_data
+                && outbound_tx
+                    .send(ServerMessage::Ok { req_id, data })
+                    .is_err()
+            {
+                break;
+            }
+            for msg in post_msgs {
+                if outbound_tx.send(msg).is_err() {
+                    break;
+                }
+            }
+        }
+        writer_task.abort();
+    });
+
+    let repo_client = RepoClient::new(
+        Box::new(FramedStreamTransport::new(client_io)),
+        ClientOptions::default(),
+    );
+    (repo_client, state)
+}
+
+fn test_profile() -> ServerProfile {
+    ServerProfile {
+        server_id: ServerId::official_cloud(),
+        server_origin: "https://lody.ai".to_string(),
+        discovery: WellKnownDiscoveryDoc {
+            schema_version: 1,
+            instance_id: "inst-e2ee-remote-test".to_string(),
+            control_api_url: "https://api.lody.ai/api".to_string(),
+            auth_issuer_url: "https://lody.ai".to_string(),
+            site_origin: Some("https://lody.ai".to_string()),
+            auth_methods: vec![AuthMethodDescriptor::BrowserTokenExchange],
+            streams_sync_url: Some("https://plaintext-streams.invalid".to_string()),
+            blob_service_url: None,
+            artifact_mirror_url: None,
+            preview_tunnel_url: None,
+            iroh_relays: Some(IrohRelaySet {
+                urls: vec!["https://relay.lody.ai".to_string()],
+                bearer_token: None,
+            }),
+            capabilities: BackendCapabilities {
+                features: CapabilitySet::new([PlatformCapability::CloudSync]),
+                rpc_secret_v2: false,
+            },
+        },
+        network: BackendNetworkPolicy::default(),
+    }
+}
+
+fn make_client(
+    cloud: Arc<SimControlCloud>,
+    clock: Arc<VirtualClock>,
+    default_gateway: &str,
+) -> (
+    Arc<LodyClientRuntime>,
+    Arc<Mutex<TestWireServer>>,
+    Arc<ScriptedControlBackend>,
+    Arc<LoroE2eeRuntimeEngine>,
+) {
+    let (repo_client, wire) = spawn_test_wire_server();
+    let backend = Arc::new(ScriptedControlBackend {
+        profile: test_profile(),
+        auth: MockAuthAccess,
+        streams: CountingStreamsTokens {
+            calls: AtomicUsize::new(0),
+        },
+        e2ee_control: ScriptedE2eeControl {
+            relays: IrohRelaySet {
+                urls: vec!["https://relay.lody.ai".to_string()],
+                bearer_token: None,
+            },
+            clock: Arc::clone(&clock),
+            default_gateway: Mutex::new(default_gateway.to_string()),
+            calls: Mutex::new(Vec::new()),
+            scripted: Mutex::new(VecDeque::new()),
+        },
+    });
+    let kek = Arc::new(MemoryKekCustody::default());
+    let host_bridge = Arc::new(TestHostBridge {
+        token: Some("host-bearer-1".to_string()),
+        kek,
+    });
+    let store = Arc::new(MemE2eeStore::new());
+    let engine = Arc::new(
+        LoroE2eeRuntimeEngine::new(
+            Arc::clone(&repo_client),
+            Arc::clone(&backend) as Arc<dyn LodyControlBackend>,
+            Arc::clone(&host_bridge) as Arc<dyn ClientHostBridge>,
+            store,
+            Arc::clone(&clock) as Arc<dyn ClockPort>,
+        )
+        .with_blind_backend(cloud),
+    );
+    let runtime = Arc::new(LodyClientRuntime::new(
+        repo_client,
+        Arc::clone(&backend) as Arc<dyn LodyControlBackend>,
+        host_bridge,
+        Arc::clone(&engine) as Arc<dyn ClientE2eeEngine>,
+        clock,
+    ));
+    (runtime, wire, backend, engine)
+}
+
+async fn exec_e2ee(
+    runtime: &LodyClientRuntime,
+    workspace_id: &WorkspaceId,
+    action: &str,
+    payload: Value,
+) -> PortResult<Value> {
+    let ClientReply::Json { data, .. } = runtime
+        .execute(ClientCommand::E2ee {
+            workspace_id: workspace_id.clone(),
+            action: action.to_string(),
+            payload,
+        })
+        .await?
+    else {
+        panic!("expected json reply from E2EE command");
+    };
+    Ok(data)
+}
+
+async fn wait_for_auth_reply(
+    wire: &Arc<Mutex<TestWireServer>>,
+) -> (u64, Option<String>, Option<String>, Option<u64>) {
+    let mut rx = wire.lock().auth_reply_notify.subscribe();
+    loop {
+        if let Some(ClientRequest::AuthTokenReply {
+            auth_id,
+            token,
+            error,
+            expires_in_ms,
+        }) = wire.lock().auth_replies.pop_front()
+        {
+            return (auth_id, token, error, expires_in_ms);
+        }
+        rx.changed().await.expect("auth reply channel open");
+    }
+}
+
+async fn wait_for_doc_sub(wire: &Arc<Mutex<TestWireServer>>, ns: &str, room_id: &str) {
+    let mut rx = wire.lock().doc_sub_notify.subscribe();
+    loop {
+        if wire
+            .lock()
+            .doc_subs
+            .contains_key(&(ns.to_string(), room_id.to_string()))
+        {
+            return;
+        }
+        rx.changed().await.expect("doc_sub channel open");
+    }
+}
+
+fn assert_has_ts_exclusion_routes(cfg: &RemoteConfig) {
+    let find_rule = |kind: RoomKind, pfx: &str, skip: bool| {
+        cfg.routes.iter().position(|r| {
+            r.kind == kind && r.skip == skip && r.strip_prefix.as_deref() == Some(pfx)
+        })
+    };
+    let doc_session_idx =
+        find_rule(RoomKind::LoroDoc, "session-", false).expect("session- doc route");
+    let comment_idx =
+        find_rule(RoomKind::LoroDoc, "session-comment-", true).expect("session-comment- skip");
+    let shortcut_work_idx =
+        find_rule(RoomKind::LoroDoc, "shortcut-working:", true).expect("shortcut-working: skip");
+    assert!(
+        comment_idx < doc_session_idx && shortcut_work_idx < doc_session_idx,
+        "LoroDoc exclusions must precede session- and {{id}} rules"
+    );
+
+    let flock_fallback_idx = cfg
+        .routes
+        .iter()
+        .position(|r| r.kind == RoomKind::Flock && !r.skip && r.stream_id == "{id}")
+        .expect("flock fallback");
+    let mig_idx =
+        find_rule(RoomKind::Flock, "lody-migrations", true).expect("lody-migrations skip");
+    let shortcut_local_idx =
+        find_rule(RoomKind::Flock, "shortcut-local:", true).expect("shortcut-local: skip");
+    assert!(
+        mig_idx < flock_fallback_idx && shortcut_local_idx < flock_fallback_idx,
+        "Flock exclusions must precede fallback rules"
+    );
+}
+
+#[tokio::test]
+async fn encrypted_workspace_configures_isolated_remote_aad_routes_and_auth_refresh() {
+    let cloud = Arc::new(SimControlCloud::new());
+    let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let (runtime, wire, backend, _) = make_client(
+        cloud,
+        Arc::clone(&clock),
+        "https://gw-1.example/e2ee-streams",
+    );
+    wire.lock().engine_capabilities = vec!["roost_v04".to_string(), "roost_sync".to_string()];
+
+    runtime
+        .start(ClientStartConfig {
+            server_profile: test_profile(),
+            base_data_dir: PathBuf::from("/tmp/lody-e2ee-remote-1"),
+            initial_workspace_id: None,
+            read_only_offline: false,
+        })
+        .await
+        .expect("start");
+
+    let ws = WorkspaceId("ws-enc".to_string());
+    let created = exec_e2ee(&runtime, &ws, "create_group", json!({ "userId": "alice" }))
+        .await
+        .expect("create_group");
+    let genesis_hash = created["genesisHash"]
+        .as_str()
+        .expect("genesisHash")
+        .to_string();
+
+    runtime
+        .execute(ClientCommand::Workspace {
+            action: "attach".to_string(),
+            workspace_id: Some(ws.clone()),
+            payload: json!({}),
+        })
+        .await
+        .expect("attach encrypted workspace");
+
+    let sync_reply = runtime
+        .execute(ClientCommand::Workspace {
+            action: "sync".to_string(),
+            workspace_id: Some(ws.clone()),
+            payload: json!({}),
+        })
+        .await
+        .expect("sync encrypted workspace");
+    let ClientReply::Json {
+        data: sync_json, ..
+    } = sync_reply
+    else {
+        panic!("expected json sync reply");
+    };
+    assert_eq!(sync_json["workspaceId"], ws.0);
+    assert_eq!(sync_json["pushedFrames"], 1);
+
+    runtime
+        .set_active(Some(ws.clone()))
+        .await
+        .expect("set_active");
+    runtime
+        .doc_bridge()
+        .apply_local_update("today-alice-2026-12-12", vec![11, 22, 33])
+        .await
+        .expect("encrypted write");
+    assert_eq!(
+        runtime
+            .doc_bridge()
+            .open_doc("today-alice-2026-12-12")
+            .await
+            .expect("encrypted read"),
+        vec![11, 22, 33]
+    );
+
+    assert_eq!(backend.streams.calls.load(Ordering::SeqCst), 0);
+    {
+        let log = wire.lock();
+        assert!(
+            log.registered_auth_providers
+                .iter()
+                .any(|domains| domains == &vec![ws.0.clone()])
+        );
+        let (_, cfg) = log
+            .configured_remotes
+            .iter()
+            .find(|(ns, _)| ns == &ws.0)
+            .expect("configured remote for ws-enc");
+        assert_eq!(cfg.remote_id, "origin");
+        assert!(cfg.encrypted);
+        assert_eq!(cfg.base_url, "https://gw-1.example/e2ee-streams");
+        assert_eq!(cfg.bucket.as_deref(), Some("bkt-ws-enc"));
+        assert_eq!(cfg.space.as_deref(), Some("ws-enc"));
+        assert_eq!(
+            cfg.aad_domain.as_deref(),
+            Some(format!("lody-e2ee:{genesis_hash}").as_str())
+        );
+        assert_eq!(cfg.auth_token, None);
+        assert_has_ts_exclusion_routes(cfg);
+        assert!(
+            cfg.routes
+                .iter()
+                .any(|r| r.kind == RoomKind::Meta && r.stream_id == "ws-enc:meta")
+        );
+        assert!(cfg.routes.iter().any(|r| {
+            r.kind == RoomKind::LoroDoc
+                && r.strip_prefix.as_deref() == Some("session-")
+                && r.stream_id == "ws-enc:s:{rest}"
+        }));
+        assert!(cfg.routes.iter().any(|r| {
+            r.kind == RoomKind::LoroDoc
+                && r.strip_prefix.as_deref() == Some("today-")
+                && r.stream_id == "ws-enc:td:{head}:{tail}"
+        }));
+        assert!(cfg.routes.iter().any(|r| {
+            r.kind == RoomKind::RoostStream
+                && r.strip_prefix.as_deref() == Some("ws-enc:sh:")
+                && r.stream_id == "ws-enc:sh:{rest}"
+        }));
+        assert!(log.sync_requests.iter().any(|(ns, _)| ns == &ws.0));
+    }
+
+    // Initial AuthTokenReq consumes prefetched grant without extra backend call.
+    assert_eq!(backend.e2ee_control.calls.lock().len(), 1);
+    wire.lock().send_server_msg(ServerMessage::AuthTokenReq {
+        auth_id: 101,
+        namespace: ws.0.clone(),
+        remote_id: "origin".to_string(),
+        rejected_token: None,
+    });
+    let (auth_id, tok1, err1, exp1) = wait_for_auth_reply(&wire).await;
+    assert_eq!(auth_id, 101);
+    assert_eq!(tok1.as_deref(), Some("enc-tok-ws-enc-1"));
+    assert!(err1.is_none());
+    assert_eq!(exp1, Some(120_000));
+    assert_eq!(backend.e2ee_control.calls.lock().len(), 1);
+
+    // Rejected token forwards rejectedToken and updates RemoteConfig on gateway change.
+    *backend.e2ee_control.default_gateway.lock() = "https://gw-2.example/e2ee-streams".to_string();
+    wire.lock().send_server_msg(ServerMessage::AuthTokenReq {
+        auth_id: 102,
+        namespace: ws.0.clone(),
+        remote_id: "origin".to_string(),
+        rejected_token: tok1.clone(),
+    });
+    let (auth_id2, tok2, err2, _) = wait_for_auth_reply(&wire).await;
+    assert_eq!(auth_id2, 102);
+    assert_eq!(tok2.as_deref(), Some("enc-tok-ws-enc-2"));
+    assert!(err2.is_none());
+    let recorded_calls = backend.e2ee_control.calls.lock().clone();
+    assert_eq!(
+        recorded_calls.last().cloned(),
+        Some((ws.clone(), recorded_calls[0].1.clone(), tok1))
+    );
+    assert!(
+        wire.lock().configured_remotes.iter().any(|(ns, cfg)| {
+            ns == &ws.0 && cfg.base_url == "https://gw-2.example/e2ee-streams"
+        })
+    );
+
+    // Replaying the same rejected token back from backend must fail closed.
+    backend
+        .e2ee_control
+        .scripted
+        .lock()
+        .push_back(Ok(EncryptedContentTokenGrant {
+            token: "enc-tok-ws-enc-2".to_string(),
+            gateway_base_url: "https://gw-2.example/e2ee-streams".to_string(),
+            bucket_id: Some("bkt-ws-enc".to_string()),
+            expires_at_epoch_ms: clock.now_epoch_ms().as_u64() + 60_000,
+        }));
+    wire.lock().send_server_msg(ServerMessage::AuthTokenReq {
+        auth_id: 103,
+        namespace: ws.0.clone(),
+        remote_id: "origin".to_string(),
+        rejected_token: tok2,
+    });
+    let (auth_id3, tok3, err3, _) = wait_for_auth_reply(&wire).await;
+    assert_eq!(auth_id3, 103);
+    assert!(tok3.is_none());
+    assert!(err3.is_some());
+    assert_eq!(backend.streams.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn encrypted_workspace_key_timing_and_multi_workspace_isolation() {
+    let cloud = Arc::new(SimControlCloud::new());
+    let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let (admin, _, _, _) = make_client(
+        Arc::clone(&cloud),
+        Arc::clone(&clock),
+        "https://gw-a.example",
+    );
+    let (peer, peer_wire, peer_backend, peer_engine) = make_client(
+        Arc::clone(&cloud),
+        Arc::clone(&clock),
+        "https://gw-a.example",
+    );
+
+    for rt in [&admin, &peer] {
+        rt.start(ClientStartConfig {
+            server_profile: test_profile(),
+            base_data_dir: PathBuf::from("/tmp/lody-e2ee-isolation"),
+            initial_workspace_id: None,
+            read_only_offline: false,
+        })
+        .await
+        .expect("start");
+    }
+
+    let ws_a = WorkspaceId("ws-a".to_string());
+    let ws_b = WorkspaceId("ws-b".to_string());
+    let ws_plain = WorkspaceId("ws-plain".to_string());
+
+    let member_id_hex = hex::encode([0x11u8; 16]);
+    let created_a = exec_e2ee(
+        &admin,
+        &ws_a,
+        "create_group",
+        json!({ "userId": "alice", "memberId": member_id_hex }),
+    )
+    .await
+    .expect("create ws-a");
+    let genesis_a = created_a["genesisHash"]
+        .as_str()
+        .expect("genesis_a")
+        .to_string();
+
+    // Paired/pinned peer BEFORE pairing completion cannot configure encrypted remote or mint tokens.
+    let pair_init = exec_e2ee(
+        &peer,
+        &ws_a,
+        "pair_initiate",
+        json!({
+            "genesisHash": genesis_a,
+            "account": "alice@lody",
+            "deviceName": "Laptop",
+            "memberId": member_id_hex,
+        }),
+    )
+    .await
+    .expect("pair_initiate");
+    exec_e2ee(
+        &admin,
+        &ws_a,
+        "pair_approve",
+        json!({ "pairingCode": pair_init["pairingCode"] }),
+    )
+    .await
+    .expect("pair_approve");
+    let blocked_sync = peer
+        .execute(ClientCommand::Workspace {
+            action: "sync".to_string(),
+            workspace_id: Some(ws_a.clone()),
+            payload: json!({}),
+        })
+        .await
+        .expect_err("pre-completion peer must fail closed");
+    assert_eq!(blocked_sync.kind, PortErrorKind::Unavailable);
+    assert!(peer_backend.e2ee_control.calls.lock().is_empty());
+    assert!(peer_wire.lock().configured_remotes.is_empty());
+
+    // Complete pairing (ledger + keys installed) -> encrypted remote & sync succeed.
+    exec_e2ee(
+        &peer,
+        &ws_a,
+        "pair_complete",
+        json!({ "userId": "alice@lody", "memberId": member_id_hex }),
+    )
+    .await
+    .expect("pair_complete");
+    peer.execute(ClientCommand::Workspace {
+        action: "sync".to_string(),
+        workspace_id: Some(ws_a.clone()),
+        payload: json!({}),
+    })
+    .await
+    .expect("post-completion encrypted sync");
+
+    // Second encrypted workspace ws-b + third plaintext workspace ws-plain on same peer runtime.
+    let created_b = exec_e2ee(&peer, &ws_b, "create_group", json!({ "userId": "alice" }))
+        .await
+        .expect("create ws-b");
+    let genesis_b = created_b["genesisHash"]
+        .as_str()
+        .expect("genesis_b")
+        .to_string();
+    assert_ne!(genesis_a, genesis_b);
+
+    *peer_backend.e2ee_control.default_gateway.lock() = "https://gw-b.example".to_string();
+    peer.execute(ClientCommand::Workspace {
+        action: "sync".to_string(),
+        workspace_id: Some(ws_b.clone()),
+        payload: json!({}),
+    })
+    .await
+    .expect("sync ws-b");
+
+    peer.execute(ClientCommand::Workspace {
+        action: "pin_security_mode".to_string(),
+        workspace_id: Some(ws_plain.clone()),
+        payload: json!({ "mode": "plaintext" }),
+    })
+    .await
+    .expect("pin plaintext");
+    peer.execute(ClientCommand::Workspace {
+        action: "sync".to_string(),
+        workspace_id: Some(ws_plain.clone()),
+        payload: json!({}),
+    })
+    .await
+    .expect("sync ws-plain");
+
+    // Credentials, genesis bindings, gateways, and buckets stay isolated across workspaces.
+    let calls = peer_backend.e2ee_control.calls.lock().clone();
+    let cred_a = calls
+        .iter()
+        .find(|(w, _, _)| w == &ws_a)
+        .map(|(_, c, _)| c.clone())
+        .expect("cred_a");
+    let cred_b = calls
+        .iter()
+        .find(|(w, _, _)| w == &ws_b)
+        .map(|(_, c, _)| c.clone())
+        .expect("cred_b");
+    assert_ne!(cred_a, cred_b);
+    assert_eq!(peer_backend.streams.calls.load(Ordering::SeqCst), 0);
+    assert!(!calls.iter().any(|(w, _, _)| w == &ws_plain));
+
+    let auth_a = peer_engine
+        .authorize_encrypted_content(&ws_a, &genesis_a)
+        .await
+        .expect("auth a");
+    assert_eq!(auth_a.workspace_id, ws_a);
+    let wrong_genesis = peer_engine
+        .authorize_encrypted_content(&ws_a, &genesis_b)
+        .await
+        .expect_err("wrong genesis rejected");
+    assert_eq!(wrong_genesis.kind, PortErrorKind::Forbidden);
+
+    {
+        let log = peer_wire.lock();
+        let cfg_a = log
+            .configured_remotes
+            .iter()
+            .find(|(ns, _)| ns == &ws_a.0)
+            .map(|(_, c)| c.clone())
+            .expect("cfg a");
+        let cfg_b = log
+            .configured_remotes
+            .iter()
+            .find(|(ns, _)| ns == &ws_b.0)
+            .map(|(_, c)| c.clone())
+            .expect("cfg b");
+        let cfg_p = log
+            .configured_remotes
+            .iter()
+            .find(|(ns, _)| ns == &ws_plain.0)
+            .map(|(_, c)| c.clone())
+            .expect("cfg plain");
+        assert_eq!(cfg_a.bucket.as_deref(), Some("bkt-ws-a"));
+        assert_eq!(cfg_b.bucket.as_deref(), Some("bkt-ws-b"));
+        assert_eq!(cfg_p.bucket.as_deref(), Some("lody"));
+        assert_eq!(cfg_a.base_url, "https://gw-a.example");
+        assert_eq!(cfg_b.base_url, "https://gw-b.example");
+        assert_eq!(cfg_p.base_url, "https://plaintext-streams.invalid");
+        assert!(!cfg_p.encrypted);
+        assert!(cfg_p.aad_domain.is_none());
+        // Engine advertises no Roost capabilities -> neither encrypted nor plaintext includes Roost.
+        for cfg in [&cfg_a, &cfg_b, &cfg_p] {
+            assert_has_ts_exclusion_routes(cfg);
+            assert!(
+                !cfg.routes.iter().any(|r| r.kind == RoomKind::RoostStream),
+                "roost_stream route must be absent when engine lacks roost capabilities"
+            );
+        }
+    }
+
+    // Account/session restart clears pinned buckets; next session does not reuse old bucket.
+    peer.stop().await.expect("stop before account switch");
+    peer.start(ClientStartConfig {
+        server_profile: test_profile(),
+        base_data_dir: PathBuf::from("/tmp/lody-e2ee-account-2"),
+        initial_workspace_id: None,
+        read_only_offline: false,
+    })
+    .await
+    .expect("restart for second account");
+    peer_backend
+        .e2ee_control
+        .scripted
+        .lock()
+        .push_back(Ok(EncryptedContentTokenGrant {
+            token: "tok-acct2".to_string(),
+            gateway_base_url: "https://gw-a.example".to_string(),
+            bucket_id: Some("bkt-account-2".to_string()),
+            expires_at_epoch_ms: clock.now_epoch_ms().as_u64() + 120_000,
+        }));
+    peer.execute(ClientCommand::Workspace {
+        action: "sync".to_string(),
+        workspace_id: Some(ws_a.clone()),
+        payload: json!({}),
+    })
+    .await
+    .expect("second session accepts new account bucket after clear_all");
+    let latest_ws_a = peer_wire
+        .lock()
+        .configured_remotes
+        .iter()
+        .rev()
+        .find(|(ns, _)| ns == &ws_a.0)
+        .and_then(|(_, c)| c.bucket.clone());
+    assert_eq!(latest_ws_a.as_deref(), Some("bkt-account-2"));
+
+    // Plaintext workspace uses StreamsTokenPort when challenged by server.
+    peer_wire
+        .lock()
+        .send_server_msg(ServerMessage::AuthTokenReq {
+            auth_id: 201,
+            namespace: ws_plain.0.clone(),
+            remote_id: "origin".to_string(),
+            rejected_token: None,
+        });
+    let (rid, rtok, rerr, _) = wait_for_auth_reply(&peer_wire).await;
+    assert_eq!(rid, 201);
+    assert_eq!(rtok.as_deref(), Some("plain-tok-ws-plain-1"));
+    assert!(rerr.is_none());
+    assert_eq!(peer_backend.streams.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn encrypted_remote_rejects_bad_config_revocation_and_never_falls_back_to_plaintext() {
+    let cloud = Arc::new(SimControlCloud::new());
+    let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let (admin, _, _, _) =
+        make_client(Arc::clone(&cloud), Arc::clone(&clock), "https://gw.example");
+    let (peer, peer_wire, peer_backend, _) =
+        make_client(Arc::clone(&cloud), Arc::clone(&clock), "https://gw.example");
+
+    for rt in [&admin, &peer] {
+        rt.start(ClientStartConfig {
+            server_profile: test_profile(),
+            base_data_dir: PathBuf::from("/tmp/lody-e2ee-fail-closed"),
+            initial_workspace_id: None,
+            read_only_offline: false,
+        })
+        .await
+        .expect("start");
+    }
+
+    let ws = WorkspaceId("ws-reject".to_string());
+    let member_id_hex = hex::encode([0x22u8; 16]);
+    let created = exec_e2ee(
+        &admin,
+        &ws,
+        "create_group",
+        json!({ "userId": "alice", "memberId": member_id_hex }),
+    )
+    .await
+    .expect("create");
+    let genesis_hash = created["genesisHash"]
+        .as_str()
+        .expect("genesis")
+        .to_string();
+
+    let pair_init = exec_e2ee(
+        &peer,
+        &ws,
+        "pair_initiate",
+        json!({
+            "genesisHash": genesis_hash,
+            "account": "alice@lody",
+            "deviceName": "Peer",
+            "memberId": member_id_hex,
+        }),
+    )
+    .await
+    .expect("pair_init");
+    let peer_device_id = pair_init["deviceId"].as_str().expect("dev id").to_string();
+    exec_e2ee(
+        &admin,
+        &ws,
+        "pair_approve",
+        json!({ "pairingCode": pair_init["pairingCode"] }),
+    )
+    .await
+    .expect("pair_approve");
+    exec_e2ee(
+        &peer,
+        &ws,
+        "pair_complete",
+        json!({ "userId": "alice@lody", "memberId": member_id_hex }),
+    )
+    .await
+    .expect("pair_complete");
+
+    // 1. Bad bucket ("lody" or None), unsafe gateway, empty gateway, missing expiration, and
+    // TTL > 900s (TTL=901 via injected clock) all fail closed without configure_remote.
+    let bad_grants = vec![
+        EncryptedContentTokenGrant {
+            token: "tok-bad-lody".to_string(),
+            gateway_base_url: "https://gw.example".to_string(),
+            bucket_id: Some("lody".to_string()),
+            expires_at_epoch_ms: clock.now_epoch_ms().as_u64() + 60_000,
+        },
+        EncryptedContentTokenGrant {
+            token: "tok-no-bkt".to_string(),
+            gateway_base_url: "https://gw.example".to_string(),
+            bucket_id: None,
+            expires_at_epoch_ms: clock.now_epoch_ms().as_u64() + 60_000,
+        },
+        EncryptedContentTokenGrant {
+            token: "tok-bad-http".to_string(),
+            gateway_base_url: "http://insecure.example/e2ee-streams".to_string(),
+            bucket_id: Some("bkt-ok".to_string()),
+            expires_at_epoch_ms: clock.now_epoch_ms().as_u64() + 60_000,
+        },
+        EncryptedContentTokenGrant {
+            token: "tok-empty-gw".to_string(),
+            gateway_base_url: String::new(),
+            bucket_id: Some("bkt-ok".to_string()),
+            expires_at_epoch_ms: clock.now_epoch_ms().as_u64() + 60_000,
+        },
+        EncryptedContentTokenGrant {
+            token: "tok-missing-exp".to_string(),
+            gateway_base_url: "https://gw.example".to_string(),
+            bucket_id: Some("bkt-ok".to_string()),
+            expires_at_epoch_ms: 0,
+        },
+        EncryptedContentTokenGrant {
+            token: "tok-ttl-901".to_string(),
+            gateway_base_url: "https://gw.example".to_string(),
+            bucket_id: Some("bkt-ok".to_string()),
+            expires_at_epoch_ms: clock.now_epoch_ms().as_u64() + 901_000,
+        },
+    ];
+    for grant in bad_grants {
+        peer_backend
+            .e2ee_control
+            .scripted
+            .lock()
+            .push_back(Ok(grant));
+        let err = peer
+            .execute(ClientCommand::Workspace {
+                action: "sync".to_string(),
+                workspace_id: Some(ws.clone()),
+                payload: json!({}),
+            })
+            .await
+            .expect_err("bad encrypted grant must fail closed");
+        assert_eq!(err.kind, PortErrorKind::Forbidden);
+    }
+    assert!(peer_wire.lock().configured_remotes.is_empty());
+    assert_eq!(peer_backend.streams.calls.load(Ordering::SeqCst), 0);
+
+    // 2. Configure legitimately, then inject bucketId drift on refresh -> rejected.
+    peer_backend
+        .e2ee_control
+        .scripted
+        .lock()
+        .push_back(Ok(EncryptedContentTokenGrant {
+            token: "tok-valid-initial".to_string(),
+            gateway_base_url: "https://gw.example".to_string(),
+            bucket_id: Some("bkt-ws-reject".to_string()),
+            expires_at_epoch_ms: clock.now_epoch_ms().as_u64() + 60_000,
+        }));
+    peer.execute(ClientCommand::Workspace {
+        action: "sync".to_string(),
+        workspace_id: Some(ws.clone()),
+        payload: json!({}),
+    })
+    .await
+    .expect("valid sync");
+    assert_eq!(peer_wire.lock().configured_remotes.len(), 1);
+
+    peer_backend
+        .e2ee_control
+        .scripted
+        .lock()
+        .push_back(Ok(EncryptedContentTokenGrant {
+            token: "tok-drift".to_string(),
+            gateway_base_url: "https://gw.example".to_string(),
+            bucket_id: Some("bkt-drifted".to_string()),
+            expires_at_epoch_ms: clock.now_epoch_ms().as_u64() + 60_000,
+        }));
+    peer_wire
+        .lock()
+        .send_server_msg(ServerMessage::AuthTokenReq {
+            auth_id: 301,
+            namespace: ws.0.clone(),
+            remote_id: "origin".to_string(),
+            rejected_token: Some("tok-valid-initial".to_string()),
+        });
+    let (aid, atok, aerr, _) = wait_for_auth_reply(&peer_wire).await;
+    assert_eq!(aid, 301);
+    assert!(atok.is_none());
+    assert!(aerr.is_some());
+
+    // 3. Re-sync cleanly, then revoke peer device -> sync, doc_bridge, and AuthTokenReq fail closed.
+    peer.execute(ClientCommand::Workspace {
+        action: "sync".to_string(),
+        workspace_id: Some(ws.clone()),
+        payload: json!({}),
+    })
+    .await
+    .expect("resync after clear");
+    exec_e2ee(
+        &admin,
+        &ws,
+        "revoke_device",
+        json!({ "targetDeviceId": peer_device_id }),
+    )
+    .await
+    .expect("revoke peer");
+    let revoked_err = exec_e2ee(&peer, &ws, "sync_ledger", json!({}))
+        .await
+        .expect_err("peer observes revocation");
+    assert_eq!(revoked_err.kind, PortErrorKind::Forbidden);
+    assert!(
+        revoked_err.message.contains("pending_wipe") || revoked_err.message.contains("revoked")
+    );
+
+    let sync_after_revoke = peer
+        .execute(ClientCommand::Workspace {
+            action: "sync".to_string(),
+            workspace_id: Some(ws.clone()),
+            payload: json!({}),
+        })
+        .await
+        .expect_err("sync rejected after revoke");
+    assert_eq!(sync_after_revoke.kind, PortErrorKind::Forbidden);
+
+    let doc_after_revoke = peer
+        .doc_bridge()
+        .open_doc(&format!("ws::{}::notes", ws.0))
+        .await
+        .expect_err("doc_bridge rejected after revoke");
+    assert_eq!(doc_after_revoke.kind, PortErrorKind::Forbidden);
+
+    peer_wire
+        .lock()
+        .send_server_msg(ServerMessage::AuthTokenReq {
+            auth_id: 302,
+            namespace: ws.0.clone(),
+            remote_id: "origin".to_string(),
+            rejected_token: None,
+        });
+    let (aid2, tok2, err2, _) = wait_for_auth_reply(&peer_wire).await;
+    assert_eq!(aid2, 302);
+    assert!(tok2.is_none());
+    assert!(err2.is_some());
+    assert_eq!(peer_backend.streams.calls.load(Ordering::SeqCst), 0);
+
+    // 4. PlaintextStubE2eeEngine + standalone LodyAuthTokenProvider never fall back to StreamsTokenPort.
+    let stub_e2ee = Arc::new(PlaintextStubE2eeEngine::new());
+    stub_e2ee
+        .verify_and_pin_mode(&ws, &WorkspaceSecurityMode::Encrypted { genesis_hash })
+        .expect("pin encrypted on stub");
+    let (stub_repo, stub_wire) = spawn_test_wire_server();
+    let stub_runtime = Arc::new(LodyClientRuntime::new(
+        stub_repo,
+        Arc::clone(&peer_backend) as Arc<dyn LodyControlBackend>,
+        Arc::new(TestHostBridge {
+            token: Some("host-bearer-1".to_string()),
+            kek: Arc::new(MemoryKekCustody::default()),
+        }),
+        stub_e2ee,
+        Arc::clone(&clock) as Arc<dyn ClockPort>,
+    ));
+    stub_runtime
+        .start(ClientStartConfig {
+            server_profile: test_profile(),
+            base_data_dir: PathBuf::from("/tmp/lody-e2ee-stub"),
+            initial_workspace_id: None,
+            read_only_offline: false,
+        })
+        .await
+        .expect("start stub runtime");
+    let stub_err = stub_runtime
+        .execute(ClientCommand::Workspace {
+            action: "sync".to_string(),
+            workspace_id: Some(ws.clone()),
+            payload: json!({}),
+        })
+        .await
+        .expect_err("stub runtime blocks encrypted sync");
+    assert_eq!(stub_err.kind, PortErrorKind::CapabilityUnavailable);
+    assert!(stub_wire.lock().configured_remotes.is_empty());
+
+    let standalone_auth = LodyAuthTokenProvider::new(
+        Arc::clone(&peer_backend) as Arc<dyn LodyControlBackend>,
+        Arc::new(TestHostBridge {
+            token: Some("host-bearer-1".to_string()),
+            kek: Arc::new(MemoryKekCustody::default()),
+        }),
+        clock,
+    );
+    let auth_err = standalone_auth
+        .fetch_token(&ws.0, "origin", None)
+        .await
+        .expect_err("unverified workspace blocked in standalone AuthTokenProvider");
+    assert!(auth_err.to_string().contains("unverified"));
+    assert_eq!(peer_backend.streams.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn encrypted_workspace_preserves_offline_and_transient_network_local_access() {
+    let cloud = Arc::new(SimControlCloud::new());
+    let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let (rt_offline, offline_wire, offline_backend, _) =
+        make_client(Arc::clone(&cloud), Arc::clone(&clock), "https://gw.example");
+
+    rt_offline
+        .start(ClientStartConfig {
+            server_profile: test_profile(),
+            base_data_dir: PathBuf::from("/tmp/lody-e2ee-offline"),
+            initial_workspace_id: None,
+            read_only_offline: true,
+        })
+        .await
+        .expect("start offline");
+    let ws = WorkspaceId("ws-local".to_string());
+    exec_e2ee(
+        &rt_offline,
+        &ws,
+        "create_group",
+        json!({ "userId": "alice" }),
+    )
+    .await
+    .expect("create local unlocked group");
+    rt_offline
+        .set_active(Some(ws.clone()))
+        .await
+        .expect("attach offline");
+    rt_offline
+        .doc_bridge()
+        .apply_local_update("today-alice-2026-12-12", vec![7, 8, 9])
+        .await
+        .expect("offline local write");
+    assert_eq!(
+        rt_offline
+            .doc_bridge()
+            .open_doc("today-alice-2026-12-12")
+            .await
+            .expect("offline local read"),
+        vec![7, 8, 9]
+    );
+    assert!(offline_wire.lock().configured_remotes.is_empty());
+    assert!(offline_backend.e2ee_control.calls.lock().is_empty());
+    assert_eq!(offline_backend.streams.calls.load(Ordering::SeqCst), 0);
+
+    // Online runtime with transient control-plane network outage stays usable locally via local
+    // unlocked keys, fails strictly on explicit Workspace::sync, and recovers once network resumes.
+    let (rt_online, online_wire, online_backend, _) =
+        make_client(cloud, clock, "https://gw.example");
+    rt_online
+        .start(ClientStartConfig {
+            server_profile: test_profile(),
+            base_data_dir: PathBuf::from("/tmp/lody-e2ee-outage"),
+            initial_workspace_id: None,
+            read_only_offline: false,
+        })
+        .await
+        .expect("start online");
+    exec_e2ee(
+        &rt_online,
+        &ws,
+        "create_group",
+        json!({ "userId": "alice" }),
+    )
+    .await
+    .expect("create group");
+
+    online_backend
+        .e2ee_control
+        .scripted
+        .lock()
+        .push_back(Err(PortError::retryable(
+            "gateway temporarily unreachable",
+            None,
+        )));
+    rt_online
+        .set_active(Some(ws.clone()))
+        .await
+        .expect("local attach survives transient network outage");
+
+    online_backend
+        .e2ee_control
+        .scripted
+        .lock()
+        .push_back(Err(PortError::retryable("still unreachable", None)));
+    rt_online
+        .doc_bridge()
+        .apply_local_update("today-alice-2026-12-12", vec![4, 5, 6])
+        .await
+        .expect("local write succeeds during transient outage");
+    online_backend
+        .e2ee_control
+        .scripted
+        .lock()
+        .push_back(Err(PortError::retryable("still unreachable", None)));
+    assert_eq!(
+        rt_online
+            .doc_bridge()
+            .open_doc("today-alice-2026-12-12")
+            .await
+            .expect("local read succeeds during transient outage"),
+        vec![4, 5, 6]
+    );
+
+    online_backend
+        .e2ee_control
+        .scripted
+        .lock()
+        .push_back(Err(PortError::retryable(
+            "still unreachable on subscribe",
+            None,
+        )));
+    let mut sub_rx = rt_online
+        .doc_bridge()
+        .subscribe_updates("ws::ws-local::today-alice-2026-12-12")
+        .await
+        .expect("subscribe succeeds locally during outage");
+    wait_for_doc_sub(&online_wire, &ws.0, "today-alice-2026-12-12").await;
+    assert!(online_wire.lock().configured_remotes.is_empty());
+
+    online_backend
+        .e2ee_control
+        .scripted
+        .lock()
+        .push_back(Err(PortError::retryable("explicit sync must fail", None)));
+    let sync_err = rt_online
+        .execute(ClientCommand::Workspace {
+            action: "sync".to_string(),
+            workspace_id: Some(ws.clone()),
+            payload: json!({}),
+        })
+        .await
+        .expect_err("explicit sync fails loudly during outage");
+    assert_eq!(sync_err.kind, PortErrorKind::Unavailable);
+
+    // Network recovers -> sync configures encrypted remote and the existing doc subscription
+    // immediately receives the remote delta without timing-based polling.
+    online_wire.lock().pending_remote_doc_pushes.push_back((
+        ws.0.clone(),
+        "today-alice-2026-12-12".to_string(),
+        vec![99, 88, 77],
+    ));
+    rt_online
+        .execute(ClientCommand::Workspace {
+            action: "sync".to_string(),
+            workspace_id: Some(ws.clone()),
+            payload: json!({}),
+        })
+        .await
+        .expect("sync recovers after outage");
+    assert_eq!(online_wire.lock().configured_remotes.len(), 1);
+    assert_eq!(
+        sub_rx
+            .recv()
+            .await
+            .expect("existing doc subscription receives remote update after recovery"),
+        vec![99, 88, 77]
+    );
+    assert_eq!(online_backend.streams.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn encrypted_remote_cached_grant_hit_rejects_after_stop_start_without_poisoning_next_session()
+{
+    use tokio::sync::Notify;
+
+    struct PausingHostBridge {
+        token: Mutex<Option<String>>,
+        kek: Arc<MemoryKekCustody>,
+        arm: Mutex<Option<(usize, Arc<Notify>, Arc<Notify>)>>,
+    }
+
+    #[async_trait]
+    impl ClientHostBridge for PausingHostBridge {
+        async fn current_auth_token(&self, _server_id: &ServerId) -> PortResult<Option<String>> {
+            let pause_now = {
+                let mut g = self.arm.lock();
+                if let Some((rem, entered, release)) = g.as_mut() {
+                    if *rem <= 1 {
+                        let pair = (Arc::clone(entered), Arc::clone(release));
+                        *g = None;
+                        Some(pair)
+                    } else {
+                        *rem -= 1;
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some((entered, release)) = pause_now {
+                entered.notify_one();
+                release.notified().await;
+            }
+            Ok(self.token.lock().clone())
+        }
+
+        fn kek_custody(&self) -> Option<&dyn KekCustodyPort> {
+            Some(self.kek.as_ref())
+        }
+    }
+
+    let cloud = Arc::new(SimControlCloud::new());
+    let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let (repo_client, wire) = spawn_test_wire_server();
+    let backend = Arc::new(ScriptedControlBackend {
+        profile: test_profile(),
+        auth: MockAuthAccess,
+        streams: CountingStreamsTokens {
+            calls: AtomicUsize::new(0),
+        },
+        e2ee_control: ScriptedE2eeControl {
+            relays: IrohRelaySet {
+                urls: vec!["https://relay.lody.ai".to_string()],
+                bearer_token: None,
+            },
+            clock: Arc::clone(&clock),
+            default_gateway: Mutex::new("https://gw-1.example/e2ee-streams".to_string()),
+            calls: Mutex::new(Vec::new()),
+            scripted: Mutex::new(VecDeque::new()),
+        },
+    });
+    let host_bridge = Arc::new(PausingHostBridge {
+        token: Mutex::new(Some("host-bearer-1".to_string())),
+        kek: Arc::new(MemoryKekCustody::default()),
+        arm: Mutex::new(None),
+    });
+    let engine = Arc::new(
+        LoroE2eeRuntimeEngine::new(
+            Arc::clone(&repo_client),
+            Arc::clone(&backend) as Arc<dyn LodyControlBackend>,
+            Arc::clone(&host_bridge) as Arc<dyn ClientHostBridge>,
+            Arc::new(MemE2eeStore::new()),
+            Arc::clone(&clock) as Arc<dyn ClockPort>,
+        )
+        .with_blind_backend(cloud),
+    );
+    let rt = Arc::new(LodyClientRuntime::new(
+        repo_client,
+        Arc::clone(&backend) as Arc<dyn LodyControlBackend>,
+        Arc::clone(&host_bridge) as Arc<dyn ClientHostBridge>,
+        Arc::clone(&engine) as Arc<dyn ClientE2eeEngine>,
+        clock,
+    ));
+    let dir = tempfile::tempdir().expect("tempdir");
+    rt.start(ClientStartConfig {
+        server_profile: test_profile(),
+        base_data_dir: dir.path().to_path_buf(),
+        initial_workspace_id: None,
+        read_only_offline: false,
+    })
+    .await
+    .expect("start gen 1");
+
+    let ws = WorkspaceId("ws-cache-hit".to_string());
+    drop(
+        exec_e2ee(&rt, &ws, "create_group", json!({ "userId": "user-alice" }))
+            .await
+            .expect("create_group"),
+    );
+    drop(
+        rt.execute(ClientCommand::Workspace {
+            action: "attach".to_string(),
+            workspace_id: Some(ws.clone()),
+            payload: json!({}),
+        })
+        .await
+        .expect("attach seeds pending_grant cache"),
+    );
+    assert_eq!(backend.e2ee_control.calls.lock().len(), 1);
+
+    // Pause on call #3 of current_auth_token: inside finish_remote_op right on the cache-hit return path.
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    *host_bridge.arm.lock() = Some((3, Arc::clone(&entered), Arc::clone(&release)));
+    wire.lock().send_server_msg(ServerMessage::AuthTokenReq {
+        auth_id: 201,
+        namespace: ws.0.clone(),
+        remote_id: "origin".to_string(),
+        rejected_token: None,
+    });
+    entered.notified().await;
+
+    // Lifecycle stop + restart as next session before releasing the cached grant's finish_remote_op check.
+    rt.stop().await.expect("stop");
+    *host_bridge.token.lock() = Some("host-bearer-2".to_string());
+    rt.start(ClientStartConfig {
+        server_profile: test_profile(),
+        base_data_dir: dir.path().to_path_buf(),
+        initial_workspace_id: None,
+        read_only_offline: false,
+    })
+    .await
+    .expect("start gen 2");
+    release.notify_one();
+
+    let (auth_id, tok, err, _) = wait_for_auth_reply(&wire).await;
+    assert_eq!(auth_id, 201);
+    assert!(
+        tok.is_none(),
+        "stale cached AuthTokenGrant must never be returned across lifecycle restart"
+    );
+    assert!(err.is_some());
+    assert_eq!(backend.e2ee_control.calls.lock().len(), 1);
+
+    // Restarted session remains unfenced and healthy for fresh unlock + attach + fresh mint.
+    drop(
+        exec_e2ee(&rt, &ws, "unlock", json!({}))
+            .await
+            .expect("restarted unlock works"),
+    );
+    drop(
+        rt.execute(ClientCommand::Workspace {
+            action: "attach".to_string(),
+            workspace_id: Some(ws),
+            payload: json!({}),
+        })
+        .await
+        .expect("restarted attach succeeds without fencing"),
+    );
+    assert_eq!(backend.e2ee_control.calls.lock().len(), 2);
+}

@@ -1,7 +1,7 @@
 //! Connected Convex HTTP implementation of [`loro_e2ee::E2eeBackend`] aligned with
 //! `packages/cloud-api/src/e2ee-{workspaces,account-pairing,epoch-staging,device}.ts`.
 
-use crate::cloud_link::SecretString;
+use crate::cloud_link::{SecretString, SharedBearerToken};
 use crate::convex_client::build_async_http_client;
 use crate::parse_retry_after_ms;
 use async_trait::async_trait;
@@ -115,7 +115,7 @@ pub struct ConvexE2eeBackend {
     workspace_id: String,
     convex_base_url: String,
     http: reqwest::Client,
-    auth_token: RwLock<Option<SecretString>>,
+    auth_token: SharedBearerToken,
     cli_token: RwLock<Option<SecretString>>,
     workspace_credentials: RwLock<BTreeMap<String, SecretString>>,
     credential_resolver: Option<Arc<dyn DeviceCredentialResolver>>,
@@ -174,7 +174,7 @@ impl ConvexE2eeBackend {
             workspace_id,
             convex_base_url,
             http,
-            auth_token: RwLock::new(sanitize_secret(config.auth_token)),
+            auth_token: Arc::new(RwLock::new(sanitize_secret(config.auth_token))),
             cli_token: RwLock::new(sanitize_secret(config.cli_token)),
             workspace_credentials: RwLock::new(workspace_credentials),
             credential_resolver: None,
@@ -236,6 +236,13 @@ impl ConvexE2eeBackend {
     /// Updates the account bearer token used for `Authorization: Bearer` headers.
     pub fn set_auth_token(&self, auth_token: Option<String>) {
         *self.auth_token.write() = sanitize_secret(auth_token);
+    }
+
+    /// Replaces the account bearer token slot with a shared live slot synchronized by the host.
+    #[must_use]
+    pub fn with_shared_auth_token(mut self, auth_token: SharedBearerToken) -> Self {
+        self.auth_token = auth_token;
+        self
     }
 
     /// Updates the explicit device credential scoped solely to `self.workspace_id`.
@@ -306,6 +313,15 @@ impl ConvexE2eeBackend {
             Some(token),
         )
         .await
+    }
+
+    /// Queries and validates `e2eeWorkspaces:describe` into [`lody_core::E2eeWorkspaceAdmissionDescriptor`].
+    pub async fn describe_workspace_admission(
+        &self,
+    ) -> Result<lody_core::E2eeWorkspaceAdmissionDescriptor, BackendError> {
+        let val = self.describe_workspace().await?;
+        crate::convex_client::parse_workspace_admission_descriptor(&self.workspace_id, val)
+            .map_err(|err| BackendError::Protocol(err.message))
     }
 
     /// Queries `e2eeWorkspaces:ledgerHead` (untrusted refresh hint) for the bound workspace.

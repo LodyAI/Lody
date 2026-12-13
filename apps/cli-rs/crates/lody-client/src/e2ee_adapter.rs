@@ -2,7 +2,10 @@ use crate::host_bridge::ClientHostBridge;
 use async_trait::async_trait;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
-use lody_core::{E2eeControlPort, LodyControlBackend};
+use lody_core::{
+    E2eeControlPort, E2eeDiscoveredWorkspace, E2eeWorkspaceAdmissionDescriptor,
+    EncryptedContentTokenGrant, LodyControlBackend,
+};
 use lody_ports::{IrohRelaySet, PortError, PortResult, StreamsSyncToken, WorkspaceId};
 use loro_e2ee::loro_e2ee_core::{DeviceId, GroupId};
 use loro_e2ee::{
@@ -120,6 +123,39 @@ impl ControlBackendE2eeAdapter {
             .ok_or_else(|| PortError::capability_unavailable("e2ee_control"))?;
         port.mint_encrypted_content_token(workspace_id, credential)
             .await
+    }
+
+    /// Mints an encrypted-content access grant carrying gateway URL and isolated bucket ID.
+    pub async fn mint_encrypted_content_grant(
+        &self,
+        workspace_id: &WorkspaceId,
+        credential: &str,
+        rejected_token: Option<&str>,
+    ) -> PortResult<EncryptedContentTokenGrant> {
+        let port = self
+            .e2ee_port()
+            .ok_or_else(|| PortError::capability_unavailable("e2ee_control"))?;
+        port.mint_encrypted_content_grant(workspace_id, credential, rejected_token)
+            .await
+    }
+
+    /// Lists authenticated encrypted workspace candidates via [`E2eeControlPort`].
+    pub async fn list_e2ee_workspaces(&self) -> PortResult<Vec<E2eeDiscoveredWorkspace>> {
+        let port = self
+            .e2ee_port()
+            .ok_or_else(|| PortError::capability_unavailable("e2ee_workspace_discovery"))?;
+        port.list_e2ee_workspaces().await
+    }
+
+    /// Queries and validates `e2eeWorkspaces:describe` via [`E2eeControlPort`].
+    pub async fn describe_workspace_admission(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> PortResult<E2eeWorkspaceAdmissionDescriptor> {
+        let port = self
+            .e2ee_port()
+            .ok_or_else(|| PortError::capability_unavailable("e2ee_workspace_describe"))?;
+        port.describe_workspace_admission(workspace_id).await
     }
 
     /// Returns relay endpoints exposed by [`E2eeControlPort`].

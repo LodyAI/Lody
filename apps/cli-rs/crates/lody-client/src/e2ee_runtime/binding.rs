@@ -1,7 +1,7 @@
 use super::{DEFAULT_KEK_ID, DEFAULT_WRITER_ID, LoroE2eeRuntimeEngine};
 use crate::e2ee::{
     ClientE2eeEngine, E2EE_REASON_AWAITING_KEYS, E2EE_REASON_PENDING_WIPE, E2EE_REASON_REVOKED,
-    E2EE_REASON_SEALING_HELD, E2EE_REASON_UPGRADE_REQUIRED,
+    E2EE_REASON_SEALING_HELD, E2EE_REASON_UPGRADE_REQUIRED, EncryptedContentAuthorization,
 };
 use crate::e2ee_adapter::ClockPortE2eeClock;
 use crate::port::E2eeState;
@@ -140,6 +140,20 @@ pub(super) async fn seal_outbound_bytes(
     workspace_id: &WorkspaceId,
     plaintext: &[u8],
 ) -> PortResult<Vec<u8>> {
+    match engine.workspace_security_mode(workspace_id) {
+        WorkspaceSecurityMode::Plaintext => return Ok(plaintext.to_vec()),
+        WorkspaceSecurityMode::Unknown => {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                format!(
+                    "workspace '{}' security mode is unverified; local write blocked",
+                    workspace_id.0
+                ),
+            ));
+        }
+        WorkspaceSecurityMode::Encrypted { .. } => {}
+    }
+
     drop(open_inbound_bytes(engine, workspace_id, &[]).await?);
     if let WorkspaceSecurityMode::Encrypted { genesis_hash } =
         engine.workspace_security_mode(workspace_id)
@@ -193,6 +207,8 @@ pub(super) async fn open_inbound_bytes(
             ),
         )),
         WorkspaceSecurityMode::Encrypted { genesis_hash } => {
+            let gate = Arc::clone(&*engine.session_gate.read());
+            gate.ensure_encrypted_session(false, false).await?;
             let gid = decode_hex_32(&genesis_hash, "genesis_hash")?;
             let rt = resolve_runtime_for_command(engine, workspace_id, Some(gid)).await?;
             let snap = rt
@@ -917,6 +933,86 @@ pub(super) async fn resolve_active_device_credential_hex(
     )
     .map_err(|e| map_runtime_err(&e))?;
     Ok(Zeroizing::new(hex::encode(*raw_cred)))
+}
+
+pub(super) async fn authorize_encrypted_content(
+    engine: &LoroE2eeRuntimeEngine,
+    workspace_id: &WorkspaceId,
+    expected_genesis_hash: &str,
+) -> PortResult<EncryptedContentAuthorization> {
+    let expected_gid = decode_hex_32(expected_genesis_hash, "genesis_hash")?;
+    let pinned_genesis = match engine.pinned_mode(workspace_id) {
+        Some(WorkspaceSecurityMode::Encrypted { genesis_hash }) => {
+            if decode_hex_32(&genesis_hash, "genesis_hash")? != expected_gid {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "e2ee workspace genesis_hash mismatch against pinned mode",
+                ));
+            }
+            genesis_hash
+        }
+        Some(WorkspaceSecurityMode::Plaintext | WorkspaceSecurityMode::Unknown) => {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                format!("workspace '{}' is not pinned as encrypted", workspace_id.0),
+            ));
+        }
+        None => {
+            return Err(PortError::new(
+                PortErrorKind::NotFound,
+                format!("workspace '{}' is not pinned yet", workspace_id.0),
+            ));
+        }
+    };
+
+    let gate = Arc::clone(&*engine.session_gate.read());
+    gate.ensure_encrypted_session(false, false).await?;
+
+    let rt = resolve_runtime_for_command(engine, workspace_id, Some(expected_gid)).await?;
+    let mut snap = rt
+        .status_snapshot()
+        .await
+        .map_err(|e| map_runtime_err(&e))?;
+    if !snap.locked
+        && snap.pending_wipe.is_none()
+        && snap.wiped_reason.is_none()
+        && snap.upgrade_required.is_none()
+        && (!snap.can_seal_writes
+            || snap.installed_epochs.is_empty()
+            || snap
+                .active_epoch
+                .is_some_and(|e| !snap.installed_epochs.contains(&e)))
+    {
+        drop(rt.sync_keyring().await);
+        snap = rt
+            .status_snapshot()
+            .await
+            .map_err(|e| map_runtime_err(&e))?;
+    }
+
+    if snap.installed_epochs.is_empty() {
+        let msg = format!(
+            "{E2EE_REASON_AWAITING_KEYS}no usable epoch key installed for workspace '{}'",
+            workspace_id.0
+        );
+        engine.emit_state(E2eeState::PinRejected {
+            workspace_id: workspace_id.clone(),
+            reason: msg.clone(),
+        });
+        return Err(PortError::new(PortErrorKind::Forbidden, msg));
+    }
+
+    let credential =
+        resolve_active_device_credential_hex(engine, workspace_id, Some(&pinned_genesis)).await?;
+
+    Ok(EncryptedContentAuthorization {
+        workspace_id: workspace_id.clone(),
+        genesis_hash: pinned_genesis,
+        credential,
+        active_epoch: snap.active_epoch,
+        installed_epochs: snap.installed_epochs,
+        can_seal_writes: snap.can_seal_writes,
+    })
 }
 
 pub(super) fn require_str<'a>(payload: &'a Value, key: &str) -> PortResult<&'a str> {

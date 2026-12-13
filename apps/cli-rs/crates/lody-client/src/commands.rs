@@ -125,6 +125,7 @@ const ADMITTED_E2EE_ACTIONS: &[&str] = &[
     "create_group",
     "sync_ledger",
     "sync_envelopes",
+    "pair_discover_workspaces",
     "pair_initiate",
     "pair_approve",
     "pair_complete",
@@ -226,6 +227,93 @@ pub(crate) async fn execute_command(
     }
 }
 
+fn auth_session_consistent(
+    runtime: &LodyClientRuntime,
+    before_generation: u64,
+    before_offline: bool,
+) -> bool {
+    runtime.is_started()
+        && runtime.session_guard().current_generation() == before_generation
+        && runtime.read_only_offline() == before_offline
+}
+
+async fn resolve_auth_status_and_user(
+    runtime: &LodyClientRuntime,
+    server_id: &lody_core::ServerId,
+) -> PortResult<(bool, Option<lody_ports::UserId>)> {
+    let before_generation = runtime.session_guard().current_generation();
+    let before_offline = runtime.read_only_offline();
+    if !runtime.is_started() {
+        return Err(PortError::new(
+            PortErrorKind::Unauthorized,
+            "host session state changed while auth status request was in flight",
+        ));
+    }
+    let auth_access = runtime.control_backend().auth_and_access();
+    if runtime.host_bridge().is_host_connected() {
+        let maybe_tok = runtime.host_bridge().current_auth_token(server_id).await?;
+        if !auth_session_consistent(runtime, before_generation, before_offline)
+            || !runtime.host_bridge().is_host_connected()
+        {
+            return Err(PortError::new(
+                PortErrorKind::Unauthorized,
+                "host session state changed while auth status request was in flight",
+            ));
+        }
+        let Some(before_tok) = maybe_tok
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+        else {
+            return Ok((false, None));
+        };
+        let user_id = auth_access.verify_bearer_user_id(&before_tok).await?;
+        if !auth_session_consistent(runtime, before_generation, before_offline)
+            || !runtime.host_bridge().is_host_connected()
+        {
+            return Err(PortError::new(
+                PortErrorKind::Unauthorized,
+                "host session state changed while auth status request was in flight",
+            ));
+        }
+        let after_maybe_tok = runtime.host_bridge().current_auth_token(server_id).await?;
+        if !auth_session_consistent(runtime, before_generation, before_offline)
+            || !runtime.host_bridge().is_host_connected()
+        {
+            return Err(PortError::new(
+                PortErrorKind::Unauthorized,
+                "host session state changed while auth status request was in flight",
+            ));
+        }
+        let after_tok = after_maybe_tok
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if after_tok != Some(before_tok.as_str()) {
+            return Err(PortError::new(
+                PortErrorKind::Unauthorized,
+                "host auth token changed or signed out while auth status request was in flight",
+            ));
+        }
+        return Ok((true, user_id));
+    }
+    let has_local = auth_access.has_local_auth_credential();
+    let before_digest = auth_access.local_auth_credential_digest();
+    let user_id = auth_access.current_user_id().await?;
+    if !auth_session_consistent(runtime, before_generation, before_offline)
+        || runtime.host_bridge().is_host_connected()
+        || auth_access.has_local_auth_credential() != has_local
+        || auth_access.local_auth_credential_digest() != before_digest
+    {
+        return Err(PortError::new(
+            PortErrorKind::Unauthorized,
+            "auth session state changed while auth status request was in flight",
+        ));
+    }
+    Ok((has_local.unwrap_or(user_id.is_some()), user_id))
+}
+
 async fn execute_auth(
     runtime: &LodyClientRuntime,
     action: &str,
@@ -234,27 +322,17 @@ async fn execute_auth(
     let profile = runtime.control_backend().profile();
     match action {
         "current_token_status" => {
-            let token = runtime
-                .host_bridge()
-                .current_auth_token(&profile.server_id)
-                .await?;
-            let user_id = runtime
-                .control_backend()
-                .auth_and_access()
-                .current_user_id()
-                .await?;
+            let (authenticated, user_id) =
+                resolve_auth_status_and_user(runtime, &profile.server_id).await?;
             json_reply(json!({
                 "serverId": profile.server_id.as_str(),
-                "authenticated": token.is_some(),
+                "authenticated": authenticated,
                 "userId": user_id,
             }))
         }
         "current_user" => {
-            let user_id = runtime
-                .control_backend()
-                .auth_and_access()
-                .current_user_id()
-                .await?;
+            let (_authenticated, user_id) =
+                resolve_auth_status_and_user(runtime, &profile.server_id).await?;
             json_reply(json!({ "userId": user_id }))
         }
         "profile" | "get_profile" => json_reply(json!({
@@ -329,7 +407,7 @@ async fn execute_workspace(
         }
         "sync" => {
             let ws_id = require_workspace_id(runtime, workspace_id)?;
-            let ns = runtime.open_namespace(&ws_id).await?;
+            let ns = runtime.open_namespace_for_sync(&ws_id).await?;
             let remote_id = optional_str(&payload, "remoteId");
             let report = ns
                 .sync_all(remote_id)

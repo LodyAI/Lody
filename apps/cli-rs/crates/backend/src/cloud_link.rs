@@ -49,6 +49,18 @@ impl fmt::Display for SecretString {
     }
 }
 
+/// Shared mutable slot holding the active bearer token for synchronized control/E2EE backends.
+pub type SharedBearerToken = Arc<RwLock<Option<SecretString>>>;
+
+/// Constructs a [`SharedBearerToken`] initialized from an optional trimmed startup bearer token.
+pub fn shared_bearer_token(initial: Option<String>) -> SharedBearerToken {
+    let cleaned = initial
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(SecretString::new);
+    Arc::new(RwLock::new(cleaned))
+}
+
 /// Snapshot of the current workspace Loro Streams token and its generation counter.
 #[derive(Debug, Clone)]
 pub struct TokenSnapshot {

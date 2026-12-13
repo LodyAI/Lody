@@ -248,6 +248,10 @@ impl PasskeyAssertionPort for RemoteDesktopHostBridge {
 
 #[async_trait]
 impl ClientHostBridge for RemoteDesktopHostBridge {
+    fn is_host_connected(&self) -> bool {
+        self.coordinator.has_active_host()
+    }
+
     async fn current_auth_token(&self, server_id: &ServerId) -> PortResult<Option<String>> {
         let res = self
             .auth_token(HostAuthTokenParams {
@@ -666,6 +670,7 @@ impl HostControlPort for DefaultHostControlPort {
         let server_id_str = profile.server_id.as_str().to_string();
         let initial_ws = params.initial_workspace_id.clone();
 
+        self.client_port.stop().await?;
         self.client_port
             .start(ClientStartConfig {
                 server_profile: profile,
@@ -701,6 +706,10 @@ impl HostControlPort for DefaultHostControlPort {
             initial_workspace_id: params.workspace_id.clone(),
             read_only_offline: params.read_only_offline,
         })?;
+        let was_running = self.state.lock().running;
+        if was_running {
+            self.client_port.stop().await?;
+        }
         self.client_port
             .start(ClientStartConfig {
                 server_profile: profile,

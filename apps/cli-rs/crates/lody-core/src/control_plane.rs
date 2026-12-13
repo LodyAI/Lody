@@ -2,8 +2,9 @@ use crate::profile::{BackendCapabilities, ServerProfile};
 use async_trait::async_trait;
 use lody_ports::{
     BlobUploadRequest, EntitlementStatus, IceServerConfig, IrohRelaySet, MachineAccessCheck,
-    MachineAccessDecision, MachineId, NegotiatedUploadPlan, PortResult, PullRequestAssociation,
-    ScmProviderKind, ScmRepoCredential, SessionId, StreamsSyncToken, UserId, WorkspaceId,
+    MachineAccessDecision, MachineId, NegotiatedUploadPlan, PortError, PortResult,
+    PullRequestAssociation, ScmProviderKind, ScmRepoCredential, SessionId, StreamsSyncToken,
+    UserId, WorkspaceId,
 };
 use serde::{Deserialize, Serialize};
 
@@ -59,6 +60,27 @@ pub trait AuthAndAccessPort: Send + Sync {
     fn has_local_auth_credential(&self) -> Option<bool> {
         None
     }
+
+    /// Verifies the authenticated account user ID associated with `bearer_token` against the
+    /// control plane without mutating active backend credentials.
+    async fn verify_bearer_user_id(&self, _bearer_token: &str) -> PortResult<Option<UserId>> {
+        self.current_user_id().await
+    }
+
+    /// Reports whether the backend tracks local bearer credentials (`None` = untracked/mock;
+    /// `Some(None)` = managed without active token; `Some(Some(digest))` = active token SHA-256).
+    fn local_auth_credential_digest(&self) -> Option<Option<[u8; 32]>> {
+        None
+    }
+
+    /// Updates mutable control/E2EE bearer state cleanly after session verification
+    /// (`false` if the backend holds an immutable startup credential).
+    fn sync_bearer_token(&self, _bearer_token: Option<&str>) -> bool {
+        false
+    }
+
+    /// Restores the backend's initial startup bearer credential on runtime lifecycle reset.
+    fn restore_startup_bearer_token(&self) {}
 }
 
 /// Sync-token minting port for Loro Streams rooms.
@@ -69,9 +91,78 @@ pub trait StreamsTokenPort: Send + Sync {
         &self,
         workspace_id: &WorkspaceId,
     ) -> PortResult<StreamsSyncToken>;
+
+    /// Mints a short-lived sync token for `workspace_id` using an explicit host bearer token
+    /// without mutating backend-wide credentials.
+    async fn mint_streams_sync_token_with_bearer(
+        &self,
+        workspace_id: &WorkspaceId,
+        _bearer_token: &str,
+    ) -> PortResult<StreamsSyncToken> {
+        self.mint_streams_sync_token(workspace_id).await
+    }
 }
 
-/// Encrypted-workspace control-plane port (content tokens and Iroh relays).
+/// Unverified encrypted workspace candidate returned by `e2eeMembers:workspaces`.
+///
+/// Advisory directory/pairing discovery metadata only; never grants trust, ledger authority,
+/// read access, or execution authority.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct E2eeDiscoveredWorkspace {
+    pub workspace_id: WorkspaceId,
+    pub name: String,
+    pub slug: String,
+    pub content_mode: String,
+    pub content_mode_version: u64,
+    pub crypto_org_id: String,
+    pub genesis_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub membership_id: Option<String>,
+    pub role: String,
+}
+
+/// Server-reported workspace admission descriptor from `e2eeWorkspaces:describe`.
+///
+/// Routing metadata only; retained local pins and verified ledgers remain authoritative.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum E2eeWorkspaceAdmissionDescriptor {
+    Plaintext {
+        workspace_id: WorkspaceId,
+    },
+    Encrypted {
+        workspace_id: WorkspaceId,
+        crypto_org_id: String,
+        genesis_hash: String,
+        activation: String,
+    },
+    LegacyUnclassified {
+        workspace_id: WorkspaceId,
+    },
+}
+
+/// Encrypted Loro Streams content grant returned by [`E2eeControlPort::mint_encrypted_content_grant`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct EncryptedContentTokenGrant {
+    pub token: String,
+    pub gateway_base_url: String,
+    pub bucket_id: Option<String>,
+    pub expires_at_epoch_ms: u64,
+}
+
+impl std::fmt::Debug for EncryptedContentTokenGrant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EncryptedContentTokenGrant")
+            .field("token", &"[REDACTED]")
+            .field("gateway_base_url", &self.gateway_base_url)
+            .field("bucket_id", &self.bucket_id)
+            .field("expires_at_epoch_ms", &self.expires_at_epoch_ms)
+            .finish()
+    }
+}
+
+/// Encrypted-workspace control-plane port (content tokens, workspace discovery, and Iroh relays).
 #[async_trait]
 pub trait E2eeControlPort: Send + Sync {
     /// Mints an encrypted-content access token backed by the caller's E2EE credential.
@@ -80,6 +171,40 @@ pub trait E2eeControlPort: Send + Sync {
         workspace_id: &WorkspaceId,
         credential: &str,
     ) -> PortResult<StreamsSyncToken>;
+
+    /// Mints an encrypted-content access grant carrying gateway URL and optional isolated bucket ID,
+    /// optionally forwarding a rejected token so retries avoid reusing invalidated credentials.
+    async fn mint_encrypted_content_grant(
+        &self,
+        workspace_id: &WorkspaceId,
+        credential: &str,
+        _rejected_token: Option<&str>,
+    ) -> PortResult<EncryptedContentTokenGrant> {
+        let tok = self
+            .mint_encrypted_content_token(workspace_id, credential)
+            .await?;
+        Ok(EncryptedContentTokenGrant {
+            token: tok.token,
+            gateway_base_url: tok.sync_url,
+            bucket_id: None,
+            expires_at_epoch_ms: tok.expires_at_epoch_ms,
+        })
+    }
+
+    /// Lists authenticated encrypted workspace candidates (`e2eeMembers:workspaces`) for account pairing.
+    async fn list_e2ee_workspaces(&self) -> PortResult<Vec<E2eeDiscoveredWorkspace>> {
+        Err(PortError::capability_unavailable(
+            "e2ee_workspace_discovery",
+        ))
+    }
+
+    /// Queries `e2eeWorkspaces:describe` for `workspace_id` and validates the v1 descriptor.
+    async fn describe_workspace_admission(
+        &self,
+        _workspace_id: &WorkspaceId,
+    ) -> PortResult<E2eeWorkspaceAdmissionDescriptor> {
+        Err(PortError::capability_unavailable("e2ee_workspace_describe"))
+    }
 
     /// Returns relay endpoints configured for this control plane.
     fn iroh_relays(&self) -> Option<&IrohRelaySet>;

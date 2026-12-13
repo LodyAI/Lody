@@ -1652,7 +1652,7 @@ struct ConnectedClientRuntimeConfig {
     e2ee_store: Arc<dyn E2eeStore>,
     e2ee_verifier: Option<Arc<dyn LedgerVerifier>>,
     profile: ServerProfile,
-    bearer_token: Option<String>,
+    shared_bearer: lody_backend::SharedBearerToken,
     clock: Arc<dyn ClockPort>,
 }
 
@@ -1667,7 +1667,7 @@ fn build_connected_client_runtime_with_engine(
         e2ee_store,
         e2ee_verifier,
         profile,
-        bearer_token,
+        shared_bearer,
         clock,
     } = cfg;
     let engine: Arc<LoroE2eeRuntimeEngine> = Arc::new_cyclic(|weak_engine| {
@@ -1676,17 +1676,19 @@ fn build_connected_client_runtime_with_engine(
                 engine: std::sync::Weak::clone(weak_engine),
             });
         let factory_profile = profile;
-        let factory_bearer = bearer_token;
+        let factory_shared_bearer = Arc::clone(&shared_bearer);
         let factory_clock = Arc::clone(&clock);
         let factory: BlindE2eeBackendFactory = Arc::new(move |ws_id: &WorkspaceId| {
             match lody_backend::ConvexE2eeBackend::from_profile_with_resolver(
                 factory_profile.clone(),
                 ws_id.0.clone(),
-                factory_bearer.clone(),
+                None,
                 Arc::clone(&resolver),
                 Arc::clone(&factory_clock),
             ) {
-                Ok(backend) => Some(Arc::new(backend) as Arc<dyn E2eeBackend>),
+                Ok(backend) => Some(Arc::new(
+                    backend.with_shared_auth_token(Arc::clone(&factory_shared_bearer)),
+                ) as Arc<dyn E2eeBackend>),
                 Err(err) => {
                     lody_telemetry::tracing::warn!(
                         workspace_id = %ws_id.0,
@@ -1816,17 +1818,22 @@ pub async fn build_assembled_server_state(
             .as_ref()
             .and_then(|profile| lody_backend::load_server_bearer_token(&config.data_dir, profile))
     });
+    #[cfg(feature = "connected")]
+    let shared_bearer = lody_backend::shared_bearer_token(resolved_bearer_token.clone());
     let control_backend: Arc<dyn LodyControlBackend> = match config.control_backend {
         Some(backend) => backend,
         None => match resolved_profile.clone() {
             Some(profile) => {
                 #[cfg(feature = "connected")]
                 {
-                    Arc::new(lody_backend::ConvexControlBackend::from_profile(
-                        profile,
-                        resolved_bearer_token.clone(),
-                        Arc::clone(&config.clock),
-                    )?)
+                    Arc::new(
+                        lody_backend::ConvexControlBackend::from_profile_with_shared_token(
+                            profile,
+                            Arc::clone(&shared_bearer),
+                            resolved_bearer_token.clone(),
+                            Arc::clone(&config.clock),
+                        )?,
+                    )
                 }
                 #[cfg(not(feature = "connected"))]
                 {
@@ -1875,7 +1882,7 @@ pub async fn build_assembled_server_state(
             e2ee_store,
             e2ee_verifier: config.e2ee_verifier,
             profile: cloud_profile,
-            bearer_token: resolved_bearer_token,
+            shared_bearer,
             clock: Arc::clone(&config.clock),
         })
     } else {
@@ -2043,647 +2050,8 @@ mod tests {
         assert_eq!(factory.start_calls.load(Ordering::SeqCst), 1);
         assert!(controller.active_runtime().is_none());
     }
-
-    #[cfg(feature = "connected")]
-    #[tokio::test]
-    async fn connected_assembly_wires_convex_e2ee_backend_factory_for_cloud_profile() {
-        use lody_core::{
-            BackendCapabilities, BackendNetworkPolicy, ServerId, WellKnownDiscoveryDoc,
-        };
-        use lody_ports::CapabilitySet;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let addr = listener.local_addr().expect("addr");
-        let origin = format!("http://{addr}");
-
-        let server_task = tokio::spawn(async move {
-            if let Ok((mut stream, _)) = listener.accept().await {
-                let mut buf = [0u8; 4096];
-                drop(stream.read(&mut buf).await);
-                let body = r#"{"status":"success","value":[]}"#;
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                drop(stream.write_all(resp.as_bytes()).await);
-            }
-        });
-
-        let dir = tempfile::tempdir().expect("tempdir");
-        let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
-        let ids = Arc::new(SequentialIdGenerator::new(1));
-        let profile = ServerProfile {
-            server_id: ServerId("test-connected-e2ee".to_string()),
-            server_origin: origin.clone(),
-            discovery: WellKnownDiscoveryDoc {
-                schema_version: 1,
-                instance_id: "test-connected-e2ee".to_string(),
-                control_api_url: origin.clone(),
-                auth_issuer_url: origin,
-                site_origin: None,
-                auth_methods: Vec::new(),
-                streams_sync_url: None,
-                blob_service_url: None,
-                artifact_mirror_url: None,
-                preview_tunnel_url: None,
-                iroh_relays: None,
-                capabilities: BackendCapabilities {
-                    features: CapabilitySet::new([lody_ports::PlatformCapability::CloudSync]),
-                    rpc_secret_v2: false,
-                },
-            },
-            network: BackendNetworkPolicy::default(),
-        };
-
-        let mut cfg = AppServerAssemblyConfig::new(
-            dir.path().to_path_buf(),
-            "host-connected-test".to_string(),
-            None,
-            clock,
-            ids,
-        );
-        let start_profile = profile.clone();
-        cfg.server_profile = Some(profile);
-        cfg.bearer_token = Some("bearer-connected-1".to_string());
-        cfg.initial_agent_subsystem_enabled = false;
-        cfg.daemon_config.use_storage_lease = false;
-
-        let state = build_assembled_server_state(cfg)
-            .await
-            .expect("build connected assembled server state");
-        state
-            .ports
-            .client_port
-            .start(ClientStartConfig {
-                server_profile: start_profile,
-                base_data_dir: dir.path().to_path_buf(),
-                initial_workspace_id: None,
-                read_only_offline: false,
-            })
-            .await
-            .expect("start connected client runtime");
-        let reply = state
-            .ports
-            .client_port
-            .execute(ClientCommand::E2ee {
-                action: "pair_list_pending".to_string(),
-                workspace_id: WorkspaceId("ws-connected-1".to_string()),
-                payload: json!({}),
-            })
-            .await
-            .expect("connected pair_list_pending should reach loopback Convex server instead of Unsupported");
-        match reply {
-            ClientReply::Json { data, .. } => {
-                assert_eq!(data["pending"], json!([]));
-            }
-            ClientReply::Accepted => panic!("expected json reply"),
-        }
-
-        server_task.abort();
-    }
-
-    #[cfg(feature = "connected")]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn connected_runtime_derives_per_workspace_credentials_syncs_envelopes_and_approves_two_workspaces()
-     {
-        use lody_client::KekCustodyPort;
-        use lody_core::{
-            BackendCapabilities, BackendNetworkPolicy, ServerId, WellKnownDiscoveryDoc,
-        };
-        use lody_ports::CapabilitySet;
-        use loro_e2ee::loro_e2ee_core::ProtocolProfile;
-        use loro_e2ee::loro_e2ee_core::protocol::epoch::envelope::envelope_routing;
-        use loro_e2ee::loro_e2ee_core::protocol::ledger::{
-            decode_device_evidence_key_bundle, hash_record_bytes,
-        };
-        use loro_e2ee::loro_e2ee_core::protocol::pairing::decode_pairing_request;
-        use loro_e2ee::{
-            AccountPairingInvitationDto, AccountPairingPublishRequest, AccountPairingSubmitRequest,
-            BackendError, DirectKeyringSync, E2eeBackend, E2eeRuntime, E2eeRuntimeConfig,
-            MemE2eeStore, MemKekCustody, MockE2eeClock, RotationKind, SimControlCloud,
-        };
-        use sha2::{Digest, Sha256};
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
-
-        struct TestKekPort {
-            blobs: Mutex<HashMap<(String, String), Vec<u8>>>,
-        }
-
-        #[async_trait]
-        impl KekCustodyPort for TestKekPort {
-            async fn load_kek(&self, namespace: &str, key_id: &str) -> PortResult<Option<Vec<u8>>> {
-                Ok(self
-                    .blobs
-                    .lock()
-                    .get(&(namespace.to_string(), key_id.to_string()))
-                    .cloned())
-            }
-
-            async fn store_kek(
-                &self,
-                namespace: &str,
-                key_id: &str,
-                wrapped_kek: &[u8],
-            ) -> PortResult<()> {
-                self.blobs.lock().insert(
-                    (namespace.to_string(), key_id.to_string()),
-                    wrapped_kek.to_vec(),
-                );
-                Ok(())
-            }
-
-            async fn delete_kek(&self, namespace: &str, key_id: &str) -> PortResult<()> {
-                self.blobs
-                    .lock()
-                    .remove(&(namespace.to_string(), key_id.to_string()));
-                Ok(())
-            }
-        }
-
-        struct TestHostBridge {
-            token: String,
-            kek: TestKekPort,
-        }
-
-        #[async_trait]
-        impl ClientHostBridge for TestHostBridge {
-            async fn current_auth_token(
-                &self,
-                _server_id: &ServerId,
-            ) -> PortResult<Option<String>> {
-                Ok(Some(self.token.clone()))
-            }
-
-            fn kek_custody(&self) -> Option<&dyn KekCustodyPort> {
-                Some(&self.kek)
-            }
-        }
-
-        #[derive(Default)]
-        struct LoopbackHub {
-            groups: HashMap<String, [u8; 32]>,
-            cred_hashes: HashMap<[u8; 32], String>,
-            device_ids: HashMap<[u8; 32], [u8; 32]>,
-            fetched_creds: Vec<(String, String)>,
-            published_creds: Vec<(String, String)>,
-        }
-
-        async fn read_http_json(stream: &mut tokio::net::TcpStream) -> Option<Value> {
-            let mut raw = Vec::new();
-            let mut tmp = [0u8; 2048];
-            let header_end = loop {
-                let n = stream.read(&mut tmp).await.ok()?;
-                if n == 0 {
-                    return None;
-                }
-                raw.extend_from_slice(&tmp[..n]);
-                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-                    break pos + 4;
-                }
-            };
-            let header_text = std::str::from_utf8(&raw[..header_end]).ok()?;
-            let content_len = header_text
-                .lines()
-                .find_map(|line| {
-                    let (k, v) = line.split_once(':')?;
-                    k.eq_ignore_ascii_case("content-length")
-                        .then(|| v.trim().parse::<usize>().ok())
-                        .flatten()
-                })
-                .unwrap_or(0);
-            while raw.len() < header_end + content_len {
-                let n = stream.read(&mut tmp).await.ok()?;
-                if n == 0 {
-                    break;
-                }
-                raw.extend_from_slice(&tmp[..n]);
-            }
-            serde_json::from_slice(&raw[header_end..header_end + content_len]).ok()
-        }
-
-        let dir = tempfile::tempdir().expect("tempdir");
-        let cloud_sim = Arc::new(SimControlCloud::default());
-        let e2ee_clock = Arc::new(MockE2eeClock::new(1_760_000_000_000));
-        let user_id = [0x11u8; 32];
-        let member_id = [0x22u8; 16];
-
-        let mut peer_groups = Vec::new();
-        for ws in ["ws-alpha", "ws-beta"] {
-            let mut cfg = E2eeRuntimeConfig::new(
-                "test-connected-multi",
-                ws,
-                Arc::clone(&cloud_sim) as Arc<dyn E2eeBackend>,
-                Arc::new(MemE2eeStore::new()),
-                Arc::new(MemKekCustody::new(format!("kek-{ws}"))),
-                Arc::new(DirectKeyringSync::new()),
-            );
-            cfg.clock = Arc::clone(&e2ee_clock) as Arc<dyn loro_e2ee::E2eeClock>;
-            let rt = E2eeRuntime::new(cfg);
-            let gid = Box::pin(rt.create_group(user_id, member_id))
-                .await
-                .expect("create peer group");
-            peer_groups.push((ws.to_string(), rt, gid));
-        }
-
-        let hub_state = Arc::new(AsyncMutex::new(LoopbackHub {
-            groups: peer_groups
-                .iter()
-                .map(|(ws, _, gid)| (ws.clone(), *gid))
-                .collect(),
-            ..LoopbackHub::default()
-        }));
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let addr = listener.local_addr().expect("addr");
-        let origin = format!("http://{addr}");
-
-        let srv_cloud = Arc::clone(&cloud_sim);
-        let srv_state = Arc::clone(&hub_state);
-        let server_task = tokio::spawn(async move {
-            loop {
-                let Ok((mut stream, _)) = listener.accept().await else {
-                    break;
-                };
-                let srv_cloud = Arc::clone(&srv_cloud);
-                let srv_state = Arc::clone(&srv_state);
-                tokio::spawn(async move {
-                    let Some(body) = read_http_json(&mut stream).await else {
-                        return;
-                    };
-                    let path = body.get("path").and_then(Value::as_str).unwrap_or("");
-                    let args = body.get("args").cloned().unwrap_or(Value::Null);
-
-                    let reply_val: Value = match path {
-                        "e2eeAccountPairing:submit" => {
-                            let req: AccountPairingSubmitRequest =
-                                serde_json::from_value(args).expect("submit req");
-                            let raw_req = loro_e2ee::from_hex(&req.request_hex).expect("req hex");
-                            let decoded =
-                                decode_pairing_request(&raw_req).expect("decode pairing req");
-                            {
-                                let mut g = srv_state.lock().await;
-                                for row in &decoded.rows {
-                                    let kb =
-                                        decode_device_evidence_key_bundle(&row.possession_evidence)
-                                            .expect("decode possession evidence key bundle");
-                                    let dev_id = kb.device_id(&ProtocolProfile::LODY_V1);
-                                    g.device_ids.insert(row.genesis, dev_id);
-                                    g.cred_hashes.insert(
-                                        row.genesis,
-                                        loro_e2ee::to_lower_hex(&row.credential_hash),
-                                    );
-                                }
-                            }
-                            let res = srv_cloud.pairing_submit(req).await.expect("submit");
-                            serde_json::to_value(res).expect("submit json")
-                        }
-                        "e2eeAccountPairing:claim" => {
-                            let lookup_id =
-                                args.get("lookupId").and_then(Value::as_str).unwrap_or("");
-                            let res = srv_cloud.pairing_claim(lookup_id).await.expect("claim");
-                            serde_json::to_value(res).expect("claim json")
-                        }
-                        "e2eeWorkspaces:history" => {
-                            let ws_id = args
-                                .get("workspaceId")
-                                .and_then(Value::as_str)
-                                .unwrap_or("");
-                            let from_idx =
-                                args.get("fromIndex").and_then(Value::as_u64).unwrap_or(0);
-                            let gid = *srv_state
-                                .lock()
-                                .await
-                                .groups
-                                .get(ws_id)
-                                .expect("known workspace");
-                            let all = srv_cloud
-                                .fetch_ledger_events(&gid, 0, 128)
-                                .await
-                                .expect("sim ledger");
-                            let total = all.events.len() as u64;
-                            let start = (from_idx as usize).min(all.events.len());
-                            let slice = &all.events[start..];
-                            let records_hex: Vec<String> = slice
-                                .iter()
-                                .map(|ev| loro_e2ee::to_lower_hex(&ev.signed_event_cbor))
-                                .collect();
-                            let head_hash = all
-                                .events
-                                .last()
-                                .map(|ev| {
-                                    let h = hash_record_bytes(
-                                        &ev.signed_event_cbor,
-                                        &ProtocolProfile::LODY_V1,
-                                    )
-                                    .expect("hash");
-                                    loro_e2ee::to_lower_hex(&h)
-                                })
-                                .unwrap_or_default();
-                            json!({
-                                "workspaceId": ws_id,
-                                "genesisHash": loro_e2ee::to_lower_hex(&gid),
-                                "checkpoint": { "headHash": head_hash, "length": total },
-                                "startIndex": start,
-                                "recordsHex": records_hex,
-                                "position": format!("p1:{ws_id}:{total}:{head_hash}"),
-                                "nextCursor": null,
-                            })
-                        }
-                        "e2eeMailbox:fetch" => {
-                            let ws_id = args
-                                .get("workspaceId")
-                                .and_then(Value::as_str)
-                                .unwrap_or("");
-                            let epoch =
-                                args.get("epoch").and_then(Value::as_u64).unwrap_or(0) as u32;
-                            let supplied_cred =
-                                args.get("credential").and_then(Value::as_str).unwrap_or("");
-                            let (gid, expected_hash, dev_id) = {
-                                let mut g = srv_state.lock().await;
-                                g.fetched_creds
-                                    .push((ws_id.to_string(), supplied_cred.to_string()));
-                                let gid = *g.groups.get(ws_id).expect("ws gid");
-                                let h = g.cred_hashes.get(&gid).cloned().expect("cred hash");
-                                let d = *g.device_ids.get(&gid).expect("device_id");
-                                (gid, h, d)
-                            };
-                            let cred_raw = loro_e2ee::from_hex(supplied_cred).expect("cred hex");
-                            let got_hash = loro_e2ee::to_lower_hex(&Sha256::digest(&cred_raw));
-                            assert_eq!(got_hash, expected_hash, "fetch credential hash mismatch");
-                            let page = srv_cloud
-                                .fetch_envelopes(&gid, &dev_id, None)
-                                .await
-                                .expect("fetch env");
-                            let items: Vec<Value> = page
-                                .envelopes
-                                .into_iter()
-                                .filter(|e| e.epoch == epoch)
-                                .map(|e| {
-                                    let r = envelope_routing(&e.envelope_cbor).expect("routing");
-                                    json!({
-                                        "sender": loro_e2ee::to_lower_hex(&r.sender_device_id),
-                                        "frameHex": loro_e2ee::to_lower_hex(&e.envelope_cbor),
-                                    })
-                                })
-                                .collect();
-                            json!({ "items": items, "next": null })
-                        }
-                        "e2eeAccountPairing:publish" => {
-                            let invs = args
-                                .get("invitations")
-                                .and_then(Value::as_array)
-                                .cloned()
-                                .unwrap_or_default();
-                            let mut delivered = Vec::new();
-                            let mut g = srv_state.lock().await;
-                            for inv in invs {
-                                let ws = inv
-                                    .get("workspaceId")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("")
-                                    .to_string();
-                                let cred = inv
-                                    .get("credential")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("")
-                                    .to_string();
-                                delivered.push(ws.clone());
-                                g.published_creds.push((ws, cred));
-                            }
-                            json!({ "status": "published", "deliveredWorkspaces": delivered })
-                        }
-                        other => panic!("unexpected path in loopback test: {other}"),
-                    };
-
-                    let resp_body =
-                        serde_json::to_string(&json!({ "status": "success", "value": reply_val }))
-                            .expect("resp json");
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        resp_body.len(),
-                        resp_body
-                    );
-                    drop(stream.write_all(resp.as_bytes()).await);
-                });
-            }
-        });
-
-        let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
-        let profile = ServerProfile {
-            server_id: ServerId("test-connected-multi".to_string()),
-            server_origin: origin.clone(),
-            discovery: WellKnownDiscoveryDoc {
-                schema_version: 1,
-                instance_id: "test-connected-multi".to_string(),
-                control_api_url: origin.clone(),
-                auth_issuer_url: origin,
-                site_origin: None,
-                auth_methods: Vec::new(),
-                streams_sync_url: None,
-                blob_service_url: None,
-                artifact_mirror_url: None,
-                preview_tunnel_url: None,
-                iroh_relays: None,
-                capabilities: BackendCapabilities {
-                    features: CapabilitySet::new([lody_ports::PlatformCapability::CloudSync]),
-                    rpc_secret_v2: false,
-                },
-            },
-            network: BackendNetworkPolicy::default(),
-        };
-
-        let hub = LoroEngineHub::open_dir(dir.path(), MachineId("m-connected-test".to_string()))
-            .expect("open hub");
-        let repo_client = hub.engine().connect_in_process(ClientOptions::default());
-        let host_bridge: Arc<dyn ClientHostBridge> = Arc::new(TestHostBridge {
-            token: "bearer-connected-multi".to_string(),
-            kek: TestKekPort {
-                blobs: Mutex::new(HashMap::new()),
-            },
-        });
-        let e2ee_store: Arc<dyn E2eeStore> =
-            Arc::new(SqliteE2eeStore::open(dir.path().join("e2ee.sqlite3")).expect("sqlite"));
-        let control_backend: Arc<dyn LodyControlBackend> = Arc::new(
-            lody_backend::ConvexControlBackend::from_profile(
-                profile.clone(),
-                Some("bearer-connected-multi".to_string()),
-                Arc::clone(&clock) as Arc<dyn ClockPort>,
-            )
-            .expect("control backend"),
-        );
-
-        let (client_rt, engine) =
-            build_connected_client_runtime_with_engine(ConnectedClientRuntimeConfig {
-                repo_client,
-                control_backend,
-                host_bridge,
-                e2ee_store,
-                e2ee_verifier: None,
-                profile: profile.clone(),
-                bearer_token: Some("bearer-connected-multi".to_string()),
-                clock: Arc::clone(&clock) as Arc<dyn ClockPort>,
-            });
-
-        client_rt
-            .start(ClientStartConfig {
-                server_profile: profile.clone(),
-                base_data_dir: dir.path().to_path_buf(),
-                initial_workspace_id: None,
-                read_only_offline: false,
-            })
-            .await
-            .expect("start connected client runtime");
-
-        for (ws_name, peer_rt, gid) in &peer_groups {
-            let ws = WorkspaceId(ws_name.clone());
-            let gid_hex = hex::encode(gid);
-            let init_reply = client_rt
-                .execute(ClientCommand::E2ee {
-                    action: "pair_initiate".to_string(),
-                    workspace_id: ws.clone(),
-                    payload: json!({
-                        "genesisHash": gid_hex,
-                        "memberId": hex::encode(member_id),
-                    }),
-                })
-                .await
-                .expect("pair_initiate");
-            let pairing_code = match init_reply {
-                ClientReply::Json { data, .. } => data["pairingCode"]
-                    .as_str()
-                    .expect("pairingCode")
-                    .to_string(),
-                ClientReply::Accepted => panic!("expected json"),
-            };
-
-            peer_rt
-                .approve_pairing(&pairing_code)
-                .await
-                .expect("peer approve");
-            let ep = Box::pin(peer_rt.rotate_epoch(RotationKind::PublishEpoch))
-                .await
-                .expect("peer rotate");
-            assert_eq!(ep, 1);
-
-            drop(
-                client_rt
-                    .execute(ClientCommand::E2ee {
-                        action: "pair_complete".to_string(),
-                        workspace_id: ws.clone(),
-                        payload: json!({
-                            "userId": hex::encode(user_id),
-                            "memberId": hex::encode(member_id),
-                        }),
-                    })
-                    .await
-                    .expect("pair_complete"),
-            );
-
-            let sync_reply = client_rt
-                .execute(ClientCommand::E2ee {
-                    action: "sync_envelopes".to_string(),
-                    workspace_id: ws,
-                    payload: json!({}),
-                })
-                .await
-                .expect("sync_envelopes through connected runtime");
-            match sync_reply {
-                ClientReply::Json { data, .. } => {
-                    assert_eq!(data["installedEpochs"], json!([1]));
-                    assert_eq!(data["state"]["phase"], "unlocked");
-                }
-                ClientReply::Accepted => panic!("expected json"),
-            }
-        }
-
-        let fetched = hub_state.lock().await.fetched_creds.clone();
-        let cred_alpha = fetched
-            .iter()
-            .find(|(w, _)| w == "ws-alpha")
-            .expect("alpha cred")
-            .1
-            .clone();
-        let cred_beta = fetched
-            .iter()
-            .find(|(w, _)| w == "ws-beta")
-            .expect("beta cred")
-            .1
-            .clone();
-        assert_ne!(
-            cred_alpha, cred_beta,
-            "each workspace must derive distinct credential"
-        );
-
-        // Multi-workspace pairing_publish via connected RuntimeDeviceCredentialResolver sends per-workspace credentials.
-        let resolver: Arc<dyn lody_backend::DeviceCredentialResolver> =
-            Arc::new(RuntimeDeviceCredentialResolver {
-                engine: Arc::downgrade(&engine),
-            });
-        let publish_backend = lody_backend::ConvexE2eeBackend::from_profile_with_resolver(
-            profile,
-            "ws-alpha",
-            Some("bearer-connected-multi".to_string()),
-            resolver,
-            Arc::clone(&clock) as Arc<dyn ClockPort>,
-        )
-        .expect("publish backend");
-
-        let multi_req = AccountPairingPublishRequest {
-            lookup_id: "lookup-multi-conn".to_string(),
-            approval_hex: "aa".repeat(32),
-            approval_tag_hex: "bb".repeat(32),
-            invitations: vec![
-                AccountPairingInvitationDto {
-                    workspace_id: "ws-alpha".to_string(),
-                    device_id: None,
-                    epoch: None,
-                    genesis_hash: hex::encode(peer_groups[0].2),
-                    admission_record_hex: None,
-                    delivery: None,
-                },
-                AccountPairingInvitationDto {
-                    workspace_id: "ws-beta".to_string(),
-                    device_id: None,
-                    epoch: None,
-                    genesis_hash: hex::encode(peer_groups[1].2),
-                    admission_record_hex: None,
-                    delivery: None,
-                },
-            ],
-        };
-        publish_backend
-            .pairing_publish(multi_req.clone())
-            .await
-            .expect("multi-workspace publish");
-        let published = hub_state.lock().await.published_creds.clone();
-        assert_eq!(
-            published,
-            vec![
-                ("ws-alpha".to_string(), cred_alpha),
-                ("ws-beta".to_string(), cred_beta),
-            ]
-        );
-
-        // Locking ws-beta fails closed instead of leaking or reusing ws-alpha's credential.
-        drop(
-            client_rt
-                .execute(ClientCommand::E2ee {
-                    action: "lock".to_string(),
-                    workspace_id: WorkspaceId("ws-beta".to_string()),
-                    payload: json!({}),
-                })
-                .await
-                .expect("lock ws-beta"),
-        );
-        assert!(matches!(
-            publish_backend.pairing_publish(multi_req).await,
-            Err(BackendError::Unauthorized(_))
-        ));
-
-        server_task.abort();
-    }
 }
+
+#[cfg(all(test, feature = "connected"))]
+#[path = "assembly_connected_tests.rs"]
+mod assembly_connected_tests;

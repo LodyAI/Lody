@@ -6,6 +6,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, RwLock};
+use zeroize::Zeroizing;
 
 /// Canonical `E2eeState::PinRejected.reason` prefix for Red Line 3 (`upgrade_required`).
 pub const E2EE_REASON_UPGRADE_REQUIRED: &str = "upgrade_required:";
@@ -73,6 +74,54 @@ pub enum E2eeStateV2 {
     },
 }
 
+/// Internal session-identity ticket captured before an async encrypted operation.
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionOpTicket {
+    pub generation: u64,
+    pub user_id: Option<String>,
+    pub token_digest: Option<[u8; 32]>,
+}
+
+/// Internal session-identity consistency gate attached by [`crate::LodyClientRuntime`].
+#[doc(hidden)]
+#[async_trait]
+pub trait ClientSessionGate: Send + Sync {
+    fn reject_if_fenced(&self) -> PortResult<()>;
+
+    fn record_verified_user(&self, user_id: &str) -> PortResult<()>;
+
+    fn record_verified_user_for_ticket(
+        &self,
+        _ticket: &SessionOpTicket,
+        user_id: &str,
+    ) -> PortResult<()> {
+        self.record_verified_user(user_id)
+    }
+
+    fn is_read_only_offline(&self) -> bool {
+        false
+    }
+
+    async fn ensure_encrypted_session(
+        &self,
+        require_online_token: bool,
+        check_verified_user: bool,
+    ) -> PortResult<()>;
+
+    async fn begin_encrypted_op(
+        &self,
+        require_online_token: bool,
+        check_verified_user: bool,
+    ) -> PortResult<SessionOpTicket>;
+
+    async fn finish_encrypted_op(
+        &self,
+        ticket: &SessionOpTicket,
+        require_online_token: bool,
+    ) -> PortResult<()>;
+}
+
 /// Client-side E2EE content engine contract with workspace security-mode pinning.
 #[async_trait]
 pub trait ClientE2eeEngine: Send + Sync {
@@ -127,6 +176,14 @@ pub trait ClientE2eeEngine: Send + Sync {
     /// (always carrying `epoch` on unlock or `active_epoch` change).
     fn attach_event_sink_v2(&self, _sink: Arc<dyn Fn(E2eeStateV2) + Send + Sync>) {}
 
+    /// Attaches the runtime's host-session identity consistency gate.
+    #[doc(hidden)]
+    fn attach_session_gate(&self, _gate: Arc<dyn ClientSessionGate>) {}
+
+    /// Clears in-memory unlocked session state during runtime lifecycle stop/restart.
+    #[doc(hidden)]
+    async fn reset_session_state(&self) {}
+
     /// Returns the current strongly typed V2 E2EE state snapshot for `workspace_id`, if known.
     async fn state_v2(&self, _workspace_id: &WorkspaceId) -> PortResult<Option<E2eeStateV2>> {
         Ok(None)
@@ -140,6 +197,43 @@ pub trait ClientE2eeEngine: Send + Sync {
         _payload: Value,
     ) -> PortResult<ClientReply> {
         Err(PortError::capability_unavailable("e2ee_engine"))
+    }
+
+    /// Verifies live workspace admission, ledger integrity, and installed epoch keys,
+    /// returning the zeroized active device credential scoped to `(workspace_id, expected_genesis_hash)`.
+    async fn authorize_encrypted_content(
+        &self,
+        workspace_id: &WorkspaceId,
+        _expected_genesis_hash: &str,
+    ) -> PortResult<EncryptedContentAuthorization> {
+        Err(PortError::capability_unavailable(&format!(
+            "encrypted content authorization unavailable for '{}'",
+            workspace_id.0
+        )))
+    }
+}
+
+/// Verified, unlocked encrypted-workspace credential lease bound to `(workspace_id, genesis_hash)`.
+#[derive(Clone)]
+pub struct EncryptedContentAuthorization {
+    pub workspace_id: WorkspaceId,
+    pub genesis_hash: String,
+    pub credential: Zeroizing<String>,
+    pub active_epoch: Option<u32>,
+    pub installed_epochs: Vec<u32>,
+    pub can_seal_writes: bool,
+}
+
+impl std::fmt::Debug for EncryptedContentAuthorization {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EncryptedContentAuthorization")
+            .field("workspace_id", &self.workspace_id)
+            .field("genesis_hash", &self.genesis_hash)
+            .field("credential", &"[REDACTED]")
+            .field("active_epoch", &self.active_epoch)
+            .field("installed_epochs", &self.installed_epochs)
+            .field("can_seal_writes", &self.can_seal_writes)
+            .finish()
     }
 }
 
