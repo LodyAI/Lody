@@ -396,9 +396,10 @@ macro_rules! open_standard_daemon_host {
                 projects: ::std::sync::Arc::new(lody_engine::FlockProjectStore::local(
                     ::std::sync::Arc::clone(&engine_hub),
                 )),
-                schedule_repo: ::std::sync::Arc::new(lody_engine::EngineScheduleRepo::new(
-                    ::std::sync::Arc::clone(&engine_hub),
-                ))
+                schedule_repo: ::std::sync::Arc::new(
+                    lody_engine::EngineScheduleRepo::new(::std::sync::Arc::clone(&engine_hub))
+                        .with_clock(::std::sync::Arc::clone(&ctx.clock)),
+                )
                     as ::std::sync::Arc<dyn lody_ports::ScheduleRepoPort>,
                 schedule_ledger,
                 automation_store,
