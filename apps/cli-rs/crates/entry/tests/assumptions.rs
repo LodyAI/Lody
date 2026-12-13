@@ -11,6 +11,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
+#[path = "assumptions/machine_agent_config.rs"]
+mod machine_agent_config;
+
 fn build_workspace_binary(pkg: &str, bin_stem: &str) -> PathBuf {
     static BUILT: std::sync::OnceLock<
         std::sync::Mutex<std::collections::HashMap<String, PathBuf>>,

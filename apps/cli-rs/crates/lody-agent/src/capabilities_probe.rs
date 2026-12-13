@@ -362,6 +362,7 @@ pub(crate) fn probe_acp_capabilities(
         &rpc,
         &NegotiateOptions {
             include_auth_elicitation: true,
+            terminal_enabled: false,
             session_hint: None,
             timeout: launch.handshake_timeout,
         },

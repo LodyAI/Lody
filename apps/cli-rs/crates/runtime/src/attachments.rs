@@ -326,16 +326,23 @@ impl SessionAttachmentPort for LocalSessionAttachmentStore {
         }
 
         let base_root = self.root_dir().join("session-files");
-        let canonical_base = fs::canonicalize(&base_root).unwrap_or(base_root.clone());
 
         for sid in candidate_sids {
             let images_dir = base_root.join(&sid).join("images");
+            let Ok(canonical_images_dir) = fs::canonicalize(&images_dir) else {
+                continue;
+            };
             for (_, ext) in ALLOWED_IMAGE_MIME_TYPES {
                 let candidate = images_dir.join(format!("{safe_image_id}.{ext}"));
                 if candidate.is_file() {
                     let canonical = fs::canonicalize(&candidate)
                         .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
-                    if canonical.starts_with(&canonical_base) {
+                    if canonical.starts_with(&canonical_images_dir)
+                        && let Ok(meta) = fs::metadata(&canonical)
+                        && meta.is_file()
+                        && meta.len() > 0
+                        && meta.len() <= SESSION_LOCAL_IMAGE_MAX_SIZE_BYTES
+                    {
                         return Ok(canonical);
                     }
                 }

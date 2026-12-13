@@ -9,11 +9,11 @@ use lody_ports::{
     McpServerMount, McpServerTransport, StorageLeaseMode,
 };
 use lody_wire::{
-    MachineAcpBinaryStatusResponse, MachineDiskInfoWire, MachineLifecycleCapabilityWire,
-    MachinePingResponse, MachineResourceInfoWire, MachineStatusResponse,
-    ManagedDaemonUpdateStatusWire, SessionCancelResponse, SessionDispatchTurnResponse,
-    SessionLiveActivityWire, SessionLiveStateWire, SessionLiveStatusErrResponse,
-    SessionLiveStatusOkResponse,
+    MachineAcpBinaryStatusResponse, MachineAgentConfigRpcResult, MachineDiskInfoWire,
+    MachineLifecycleCapabilityWire, MachinePingResponse, MachineResourceInfoWire,
+    MachineStatusResponse, ManagedDaemonUpdateStatusWire, SessionCancelResponse,
+    SessionDispatchTurnResponse, SessionLiveActivityWire, SessionLiveStateWire,
+    SessionLiveStatusErrResponse, SessionLiveStatusOkResponse,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -1045,6 +1045,21 @@ pub async fn dispatch_machine_rpc_value(
                 None => lody_wire::SessionActiveInvocationContextResponse::inactive(sid_str),
             };
             serialize_wire(resp)
+        }
+        "machine/agent-config" => {
+            if session_id_hint.is_some() {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "agent session principal cannot invoke machine/agent-config",
+                ));
+            }
+            let params_owned = params.clone();
+            let outcome = tokio::task::spawn_blocking(move || {
+                service.control_machine_agent_config(&caller, &workspace_id, params_owned)
+            })
+            .await
+            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
+            serialize_wire(MachineAgentConfigRpcResult::operation(outcome))
         }
         other => Err(PortError::new(
             PortErrorKind::InvalidInput,
