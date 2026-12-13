@@ -2,15 +2,17 @@ use super::*;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn resolve_session_tool_invocation_context_enforces_account_parity_across_modes() {
-    use lody_app::{ApplicationService, PortErrorKind};
+    use lody_app::{ApplicationService, PortErrorKind, SessionToolAccountBinding};
     use lody_ports::{
         BackendNetworkPolicy, BackendPort, BackendProfile, ControlPlanePort, MachineAccessCheck,
         MachineAccessDecision, ProfileId, StreamsSyncToken, WellKnownDiscoveryDocument,
     };
+    use parking_lot::Mutex;
     use std::sync::atomic::AtomicBool;
 
     struct ToggleAuthControlPlane {
         authenticated: Arc<AtomicBool>,
+        login_user: Arc<Mutex<Option<String>>>,
     }
 
     impl ControlPlanePort for ToggleAuthControlPlane {
@@ -48,6 +50,13 @@ async fn resolve_session_tool_invocation_context_enforces_account_parity_across_
 
         fn has_authenticated_session(&self) -> Option<bool> {
             Some(self.authenticated.load(Ordering::SeqCst))
+        }
+
+        fn authenticated_user_id(&self) -> PortResult<Option<UserId>> {
+            if !self.authenticated.load(Ordering::SeqCst) {
+                return Ok(None);
+            }
+            Ok(self.login_user.lock().clone().map(UserId))
         }
     }
 
@@ -110,6 +119,7 @@ async fn resolve_session_tool_invocation_context_enforces_account_parity_across_
     // 1. Connected composition checks both authenticated login presence and caller parity.
     let acp_conn = Arc::new(LiveAcpState::default());
     let authenticated = Arc::new(AtomicBool::new(true));
+    let login_user = Arc::new(Mutex::new(Some("u-owner".to_string())));
     let backend: Arc<dyn BackendPort> = Arc::new(StubBackend {
         profile: BackendProfile {
             profile_id: ProfileId("connected-test".to_string()),
@@ -132,6 +142,7 @@ async fn resolve_session_tool_invocation_context_enforces_account_parity_across_
         },
         cp: Arc::new(ToggleAuthControlPlane {
             authenticated: Arc::clone(&authenticated),
+            login_user: Arc::clone(&login_user),
         }),
     });
     let (conn_rt, _hub_conn) = build_with_backend("m-conn", Arc::clone(&acp_conn), Some(backend));
@@ -256,6 +267,12 @@ async fn resolve_session_tool_invocation_context_enforces_account_parity_across_
 
     // Unauthenticated connected backend rejects even matching owner account.
     authenticated.store(false, Ordering::SeqCst);
+    assert_eq!(
+        conn_rt
+            .resolve_session_tool_account_binding()
+            .expect("unauthenticated binding"),
+        SessionToolAccountBinding::Unauthenticated
+    );
     let unauth_err = conn_rt
         .resolve_session_tool_invocation_context(&localhost_owner, &conn_ws, &conn_sid)
         .expect_err("unauthenticated backend must reject LocalHost");
@@ -264,6 +281,87 @@ async fn resolve_session_tool_invocation_context_enforces_account_parity_across_
         .resolve_session_tool_invocation_context(&agent_owner, &conn_ws, &conn_sid)
         .expect_err("unauthenticated backend must reject AgentSession");
     assert_eq!(unauth_agent_err.kind, PortErrorKind::Unauthorized);
+
+    // Account switch A -> B: current login B replaces old owner A on connected host.
+    authenticated.store(true, Ordering::SeqCst);
+    let switched_uid = UserId("u-switched".to_string());
+    *login_user.lock() = Some(switched_uid.0.clone());
+    assert_eq!(
+        conn_rt
+            .resolve_session_tool_account_binding()
+            .expect("switched binding"),
+        SessionToolAccountBinding::Authenticated(switched_uid.clone())
+    );
+    let switched_sid = SessionId("s-switched".to_string());
+    let switched_prompt = acp_conn.prompt_notify.subscribe_next();
+    conn_rt
+        .execute_async(
+            &VerifiedPrincipal::LocalHost {
+                caller_pid: None,
+                account_id: Some(switched_uid.clone()),
+            },
+            AppCommand::CreateSession {
+                workspace_id: conn_ws.clone(),
+                session_id: switched_sid.clone(),
+                turn_id: TurnId("t-switched".to_string()),
+                local_project_id: None,
+                base_branch: None,
+                use_worktree: false,
+                adapter_id: "claude".to_string(),
+                custom_acp: None,
+                mcp_server_ids: Vec::new(),
+                prompt: "switched turn".to_string(),
+            },
+        )
+        .await
+        .expect("create switched session");
+    switched_prompt.await;
+    // Stale account A caller or turn under account A must fail under login B.
+    let stale_caller_err = conn_rt
+        .resolve_session_tool_invocation_context(&localhost_owner, &conn_ws, &switched_sid)
+        .expect_err("stale owner caller A must fail under login B");
+    assert_eq!(stale_caller_err.kind, PortErrorKind::Forbidden);
+    let old_turn_err = conn_rt
+        .resolve_session_tool_invocation_context(
+            &VerifiedPrincipal::LocalHost {
+                caller_pid: None,
+                account_id: Some(switched_uid.clone()),
+            },
+            &conn_ws,
+            &conn_sid,
+        )
+        .expect_err("login B must not invoke account A active turn");
+    assert_eq!(old_turn_err.kind, PortErrorKind::Forbidden);
+    assert_eq!(
+        conn_rt
+            .resolve_session_tool_invocation_context(
+                &VerifiedPrincipal::LocalHost {
+                    caller_pid: None,
+                    account_id: Some(switched_uid.clone()),
+                },
+                &conn_ws,
+                &switched_sid,
+            )
+            .expect("login B LocalHost on login B turn must succeed")
+            .requester_user_id,
+        switched_uid
+    );
+    assert_eq!(
+        conn_rt
+            .resolve_session_tool_invocation_context(
+                &VerifiedPrincipal::AgentSession {
+                    workspace_id: conn_ws.clone(),
+                    session_id: switched_sid.clone(),
+                    machine_id: MachineId("m-conn".to_string()),
+                    account_id: Some(switched_uid.clone()),
+                },
+                &conn_ws,
+                &switched_sid,
+            )
+            .expect("login B AgentSession on login B turn must succeed")
+            .requester_user_id,
+        switched_uid
+    );
 
     // 2. Local-only composition rejects missing account and active-turn mismatch.
     let acp_local = Arc::new(LiveAcpState::default());

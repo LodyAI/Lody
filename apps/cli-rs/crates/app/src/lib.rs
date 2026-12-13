@@ -101,6 +101,17 @@ pub struct SessionToolInvocationContext {
     pub fallback_workdir: PathBuf,
 }
 
+/// Trusted daemon account source for `session/call-tool`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionToolAccountBinding {
+    /// Pure local-only daemon without a connected backend; binds to local daemon identity.
+    LocalOnly,
+    /// Connected backend with a verified current login account (ignores stale machine owner).
+    Authenticated(UserId),
+    /// Connected backend with no active login session (must fail closed).
+    Unauthenticated,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
 pub enum AppCommand {
@@ -1136,6 +1147,9 @@ pub trait ApplicationService: Send + Sync {
         _stop_process: bool,
     ) -> PortResult<bool> {
         Err(PortError::capability_unavailable("session/preview-revoke"))
+    }
+    fn resolve_session_tool_account_binding(&self) -> PortResult<SessionToolAccountBinding> {
+        Ok(SessionToolAccountBinding::LocalOnly)
     }
     fn resolve_session_tool_invocation_context(
         &self,

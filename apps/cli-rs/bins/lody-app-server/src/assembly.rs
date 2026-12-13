@@ -1225,6 +1225,10 @@ impl ControlPlanePort for AppServerControlBackendPortAdapter {
             Ok(None) | Err(_) => Some(false),
         }
     }
+
+    fn authenticated_user_id(&self) -> PortResult<Option<UserId>> {
+        Self::run_sync(self.control.auth_and_access().current_user_id())
+    }
 }
 
 impl EntitlementPort for AppServerControlBackendPortAdapter {

@@ -904,6 +904,13 @@ impl ControlPlanePort for ControlBackendPortAdapter {
     fn has_authenticated_session(&self) -> Option<bool> {
         self.control.auth_and_access().has_local_auth_credential()
     }
+
+    fn authenticated_user_id(&self) -> PortResult<Option<UserId>> {
+        if self.control.auth_and_access().has_local_auth_credential() == Some(false) {
+            return Ok(None);
+        }
+        Self::run_sync(self.control.auth_and_access().current_user_id())
+    }
 }
 
 impl EntitlementPort for ControlBackendPortAdapter {
