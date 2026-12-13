@@ -1,7 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
 import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
-import { createRequire } from 'node:module';
 import path from 'node:path';
 import readline from 'node:readline';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -104,21 +103,24 @@ function findEnclosingPackageVersion(entryPath: string, expectedName: string): s
   }
 }
 
-const sharedReq = createRequire(
-  assertWorkspacePathProvenance(path.join(TS_ROOT, 'packages/shared/package.json'), 'packages/shared/package.json')
-);
-const e2eeCoreReq = createRequire(
+const sharedPkgUrl = pathToFileURL(
+  assertWorkspacePathProvenance(
+    path.join(TS_ROOT, 'packages/shared/package.json'),
+    'packages/shared/package.json'
+  )
+).href;
+const e2eeCorePkgUrl = pathToFileURL(
   assertWorkspacePathProvenance(
     path.join(TS_ROOT, 'packages/e2ee-core/package.json'),
     'packages/e2ee-core/package.json'
   )
-);
-const clientE2eeReq = createRequire(
+).href;
+const clientE2eePkgUrl = pathToFileURL(
   assertWorkspacePathProvenance(
     path.join(TS_ROOT, 'packages/client-e2ee/package.json'),
     'packages/client-e2ee/package.json'
   )
-);
+).href;
 
 const resolvedWorkspaceModules: Record<string, string> = {};
 const resolvedPackages: Record<string, string> = {};
@@ -128,26 +130,22 @@ const importFromTsBaseline = (relPath: string) => {
   resolvedWorkspaceModules[relPath] = realPath;
   return import(pathToFileURL(realPath).href);
 };
-const importPkg = (req: NodeRequire, specifier: string) => {
-  const realPath = assertDependencyPathProvenance(req.resolve(specifier), specifier);
+const resolveEsmPkg = (parentUrl: string, specifier: string) =>
+  assertDependencyPathProvenance(fileURLToPath(import.meta.resolve(specifier, parentUrl)), specifier);
+const importPkg = (parentUrl: string, specifier: string) => {
+  const realPath = resolveEsmPkg(parentUrl, specifier);
   resolvedPackages[specifier] = realPath;
   return import(pathToFileURL(realPath).href);
 };
 
-const streamsClientEntry = assertDependencyPathProvenance(
-  e2eeCoreReq.resolve('@loro-dev/streams-client'),
-  '@loro-dev/streams-client'
-);
+const streamsClientEntry = resolveEsmPkg(e2eeCorePkgUrl, '@loro-dev/streams-client');
 const streamsClientVersion = findEnclosingPackageVersion(streamsClientEntry, '@loro-dev/streams-client');
 if (streamsClientVersion !== '0.17.2') {
   throw new Error(
     `@loro-dev/streams-client version mismatch: got ${streamsClientVersion}, expected 0.17.2 per 3878436b5`
   );
 }
-const riverrunEntry = assertDependencyPathProvenance(
-  sharedReq.resolve('@loro-dev/sqlite-riverrun'),
-  '@loro-dev/sqlite-riverrun'
-);
+const riverrunEntry = resolveEsmPkg(sharedPkgUrl, '@loro-dev/sqlite-riverrun');
 const sqliteRiverrunVersion = findEnclosingPackageVersion(riverrunEntry, '@loro-dev/sqlite-riverrun');
 if (sqliteRiverrunVersion !== '0.5.0') {
   throw new Error(
@@ -177,12 +175,12 @@ const [
   nativeEncryptedMod,
   nativeDocsMod,
 ] = await Promise.all([
-  importPkg(sharedReq, 'effect'),
-  importPkg(clientE2eeReq, 'convex/server'),
-  importPkg(sharedReq, 'loro-crdt'),
-  importPkg(sharedReq, '@loro-dev/loro-repo-client'),
-  importPkg(sharedReq, '@loro-dev/loro-repo-engine'),
-  importPkg(sharedReq, '@loro-dev/sqlite-riverrun'),
+  importPkg(sharedPkgUrl, 'effect'),
+  importPkg(clientE2eePkgUrl, 'convex/server'),
+  importPkg(sharedPkgUrl, 'loro-crdt'),
+  importPkg(sharedPkgUrl, '@loro-dev/loro-repo-client'),
+  importPkg(sharedPkgUrl, '@loro-dev/loro-repo-engine'),
+  importPkg(sharedPkgUrl, '@loro-dev/sqlite-riverrun'),
   importFromTsBaseline('packages/cloud-api/src/index.ts'),
   importFromTsBaseline('packages/e2ee-core/src/protocol/index.ts'),
   importFromTsBaseline('packages/e2ee-core/src/services/index.ts'),

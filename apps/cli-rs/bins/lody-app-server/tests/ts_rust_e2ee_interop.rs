@@ -1668,7 +1668,7 @@ mod connected_interop {
             kek: TestKekPort::default(),
         });
         let e2ee_store: Arc<dyn E2eeStore> = Arc::new(
-            SqliteE2eeStore::open(&dirs.rust_data_dir.join("e2ee.sqlite3"))
+            SqliteE2eeStore::open(dirs.rust_data_dir.join("e2ee.sqlite3"))
                 .map_err(|e| format!("open rust e2ee store: {e}"))?,
         );
         let control_backend: Arc<dyn LodyControlBackend> = Arc::new(
