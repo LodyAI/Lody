@@ -283,7 +283,9 @@ pub(crate) enum SlotCancelPrecheck {
     InFlightPreSubmit {
         waiter: Option<oneshot::Receiver<()>>,
     },
-    Proceed { was_cancelling: bool },
+    Proceed {
+        was_cancelling: bool,
+    },
 }
 
 pub(crate) fn precheck_slot_cancel(

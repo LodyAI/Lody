@@ -1004,9 +1004,7 @@ impl LoroSessionRunner {
             .ok()
             .flatten()
             .is_some_and(|info| {
-                info.machine_id == self.deps.machine_id.0
-                    && !info.is_archived
-                    && !info.is_deleted
+                info.machine_id == self.deps.machine_id.0 && !info.is_archived && !info.is_deleted
             });
             if restored {
                 self.schedule_session_drain(workspace_id.clone(), session_id.to_string());
@@ -1444,24 +1442,31 @@ impl LoroSessionRunner {
             });
         });
 
-        let Some(fresh_meta) = self
-            .lookup_owned_session_meta(workspace_id, session_id)
-            .await
-        else {
-            self.release_foreign_session(workspace_id, session_id).await;
-            roost_steer::clear_slot_active_assistant_id(slot);
-            return;
+        let fresh_meta = match dp_read_session_meta_entry(
+            Arc::clone(&self.data_plane),
+            workspace_id.clone(),
+            session_id.to_string(),
+        )
+        .await
+        {
+            Ok(Some(meta)) => {
+                if meta.machine_id != self.deps.machine_id.0 || meta.is_deleted {
+                    self.release_foreign_session(workspace_id, session_id).await;
+                    roost_steer::clear_slot_active_assistant_id(slot);
+                    return;
+                }
+                if meta.is_archived {
+                    self.archive_session(workspace_id, session_id).await;
+                    roost_steer::clear_slot_active_assistant_id(slot);
+                    return;
+                }
+                meta
+            }
+            Ok(None) | Err(_) => {
+                roost_steer::clear_slot_active_assistant_id(slot);
+                return;
+            }
         };
-        if fresh_meta.is_deleted {
-            self.release_foreign_session(workspace_id, session_id).await;
-            roost_steer::clear_slot_active_assistant_id(slot);
-            return;
-        }
-        if fresh_meta.is_archived {
-            self.archive_session(workspace_id, session_id).await;
-            roost_steer::clear_slot_active_assistant_id(slot);
-            return;
-        }
         if slot.lock().ownership_lost
             || slot.lock().state.is_archived()
             || self.shutdown_token.is_cancelled()

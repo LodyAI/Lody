@@ -64,8 +64,20 @@ impl LoroSessionRunner {
                 drop(guard.worktree_lease.take());
             }
             evict_slot_if_same(&self.slots, workspace_id, session_id, &slot);
+            self.push_presence(&workspace_id.0, session_id, None);
         }
-        self.push_presence(&workspace_id.0, session_id, None);
+    }
+
+    fn has_local_session_runtime_state(&self, workspace_id: &str, session_id: &str) -> bool {
+        self.slots
+            .lock()
+            .contains_key(&(workspace_id.to_string(), session_id.to_string()))
+            || self.has_rpc_pending_turn(workspace_id, session_id)
+            || self
+                .startup_recovered_sessions
+                .lock()
+                .iter()
+                .any(|(ws, sid, _)| ws == workspace_id && sid == session_id)
     }
 
     /// Tears down local runtime state for a session that belongs to another machine or was deleted,
@@ -108,8 +120,8 @@ impl LoroSessionRunner {
                 drop(guard.worktree_lease.take());
             }
             evict_slot_if_same(&self.slots, workspace_id, session_id, &slot);
+            self.push_presence(&workspace_id.0, session_id, None);
         }
-        self.push_presence(&workspace_id.0, session_id, None);
     }
 
     fn clear_startup_recovery_for_session(&self, workspace_id: &str, session_id: &str) {
@@ -201,8 +213,24 @@ impl LoroSessionRunner {
                         Ok(Some(info)) if info.machine_id == mid && info.is_archived => {
                             self.archive_session(&workspace_id, &sid).await;
                         }
-                        Ok(None) | Ok(Some(_)) => {
+                        Ok(Some(_)) => {
                             self.release_foreign_session(&workspace_id, &sid).await;
+                        }
+                        Ok(None) => {
+                            let established_slot = self
+                                .slots
+                                .lock()
+                                .get(&(workspace_id.0.clone(), sid.clone()))
+                                .is_some_and(|slot| {
+                                    let guard = slot.lock();
+                                    guard.warm.is_some()
+                                        || guard.state.is_busy()
+                                        || guard.idle_pump.is_some()
+                                        || guard.in_flight_turn_id.is_some()
+                                });
+                            if established_slot {
+                                self.release_foreign_session(&workspace_id, &sid).await;
+                            }
                         }
                         Err(_) => {}
                     }
@@ -228,12 +256,16 @@ impl LoroSessionRunner {
                         continue;
                     }
                     if info.is_deleted {
-                        self.release_foreign_session(&workspace_id, &info.session_id)
-                            .await;
+                        if self.has_local_session_runtime_state(&workspace_id.0, &info.session_id) {
+                            self.release_foreign_session(&workspace_id, &info.session_id)
+                                .await;
+                        }
                         continue;
                     }
                     if info.is_archived {
-                        self.archive_session(&workspace_id, &info.session_id).await;
+                        if self.has_local_session_runtime_state(&workspace_id.0, &info.session_id) {
+                            self.archive_session(&workspace_id, &info.session_id).await;
+                        }
                         continue;
                     }
                     if let Some(tombstones) = self.archived_sessions.read().as_ref() {
@@ -288,12 +320,16 @@ impl LoroSessionRunner {
                     Ok(None) | Err(_) => return,
                 };
                 if meta.machine_id != mid || meta.is_deleted {
-                    self.release_foreign_session(&workspace_id, &session_id)
-                        .await;
+                    if self.has_local_session_runtime_state(&workspace_id.0, &session_id) {
+                        self.release_foreign_session(&workspace_id, &session_id)
+                            .await;
+                    }
                     return;
                 }
                 if meta.is_archived {
-                    self.archive_session(&workspace_id, &session_id).await;
+                    if self.has_local_session_runtime_state(&workspace_id.0, &session_id) {
+                        self.archive_session(&workspace_id, &session_id).await;
+                    }
                     return;
                 }
                 self.wake_history_sync_slot(&workspace_id, &session_id);

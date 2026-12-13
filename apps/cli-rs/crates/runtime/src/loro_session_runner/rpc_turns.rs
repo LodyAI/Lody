@@ -449,13 +449,13 @@ impl LoroSessionRunner {
         {
             return false;
         }
-        let is_roost = meta_opt
-            .as_ref()
-            .and_then(|m| m.history_backend.as_deref())
-            == Some("roost");
+        let is_roost =
+            meta_opt.as_ref().and_then(|m| m.history_backend.as_deref()) == Some("roost");
 
         let mut matched_ids = Vec::new();
-        for offer in self.remove_matching_rpc_pending_turns(workspace_id, session_id, target_turn_id) {
+        for offer in
+            self.remove_matching_rpc_pending_turns(workspace_id, session_id, target_turn_id)
+        {
             matched_ids.push(offer.turn_id);
         }
 
