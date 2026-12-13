@@ -105,21 +105,26 @@ async function openRealManager(
   }
 }
 
+async function exportStreamBatches(stream: {
+  latestTurnHeaders(limit: bigint): Promise<Array<{ turnId: Uint8Array; nextSeq: bigint }>>;
+  exportUpdates(turnId: Uint8Array, fromSeq: bigint, limit: bigint): Promise<Uint8Array>;
+}): Promise<Uint8Array[]> {
+  const headers = await stream.latestTurnHeaders(256n);
+  const batches: Uint8Array[] = [];
+  for (const header of [...headers].reverse()) {
+    batches.push(
+      await stream.exportUpdates(header.turnId, 0n, header.nextSeq > 0n ? header.nextSeq : 1n)
+    );
+  }
+  return batches;
+}
+
 async function exportStreamBatchesB64(stream: {
   latestTurnHeaders(limit: bigint): Promise<Array<{ turnId: Uint8Array; nextSeq: bigint }>>;
   exportUpdates(turnId: Uint8Array, fromSeq: bigint, limit: bigint): Promise<Uint8Array>;
 }): Promise<string[]> {
-  const headers = await stream.latestTurnHeaders(256n);
-  const batchesB64: string[] = [];
-  for (const header of [...headers].reverse()) {
-    const bytes = await stream.exportUpdates(
-      header.turnId,
-      0n,
-      header.nextSeq > 0n ? header.nextSeq : 1n
-    );
-    batchesB64.push(Buffer.from(bytes).toString('base64'));
-  }
-  return batchesB64;
+  const batches = await exportStreamBatches(stream);
+  return batches.map((bytes) => Buffer.from(bytes).toString('base64'));
 }
 
 const deterministicSeed = (byteVal: number): Uint8Array => new Uint8Array(32).fill(byteVal);
@@ -375,6 +380,149 @@ function assertRustWrittenEntriesDecoded(
   });
 }
 
+async function assertForeignStateVisibleInFreshNodeBackend(
+  streamId: string,
+  workspaceId: WorkspaceId,
+  sessionId: SessionId,
+  rawBatches: readonly Uint8Array[],
+  seedByte: number
+): Promise<Array<Record<string, unknown>>> {
+  const freshDir = await mkdtemp(join(tmpdir(), 'lody-roost-node-reopen-'));
+  cleanups.push(() => rm(freshDir, { recursive: true, force: true }));
+  const freshDbPath = join(freshDir, 'reopen.db');
+  const freshSeed = deterministicSeed(seedByte);
+  const freshOwner = await acquireRoostStreamsSyncOwner({ dbPath: freshDbPath, seed: freshSeed });
+  cleanups.push(() => freshOwner.release());
+  const freshStream = freshOwner.client.stream(streamId);
+  for (const batch of rawBatches) {
+    await freshStream.importBatch(batch);
+  }
+  const freshFactory = createRoostNodeSessionBackendFactory({ dbPath: freshDbPath, seed: freshSeed });
+  const { manager: freshManager } = await openRealManager(workspaceId, freshFactory);
+  const freshDoc = await freshManager.getOrCreateSessionDoc(sessionId, { skipAutoRead: true });
+  const freshBackend = await freshFactory(freshDoc, { historyBackend: 'roost' });
+  cleanups.push(async () => freshBackend.dispose?.());
+  await freshBackend.initialize({ skipAutoRead: false });
+  return JSON.parse(JSON.stringify(await freshBackend.readHistory())) as Array<
+    Record<string, unknown>
+  >;
+}
+
+async function verifyUnsealedForeignRejectedControl(): Promise<void> {
+  const ctrlWs = 'ws-ts-unsealed-ctrl' as WorkspaceId;
+  const ctrlSid = 'sess-ts-unsealed-ctrl' as SessionId;
+  const ctrlStreamId = getLoroSessionHistoryStreamId(ctrlWs, ctrlSid);
+  const hostDir = await mkdtemp(join(tmpdir(), 'lody-roost-unsealed-ctrl-'));
+  const conn = await connectNativeRepo({ dataDir: hostDir, launcher });
+  cleanups.push(async () => {
+    await conn.close().catch(() => undefined);
+    await rm(hostDir, { recursive: true, force: true }).catch(() => undefined);
+  });
+
+  const peerAdapter = new RepoRoostNativeClient(conn.client, ctrlWs, deterministicSeed(0x61));
+  const observerAdapter = new RepoRoostNativeClient(conn.client, ctrlWs, deterministicSeed(0x62));
+  cleanups.push(async () => {
+    await peerAdapter.closeAsync();
+    await observerAdapter.closeAsync();
+  });
+
+  await peerAdapter.ensureRoom(ctrlStreamId);
+  const peerHistory = new NodeLodyHistory(
+    peerAdapter.stream(ctrlStreamId) as unknown as LodyNodeHost,
+    peerAdapter.owner
+  );
+  const observerHistory = new NodeLodyHistory(
+    observerAdapter.stream(ctrlStreamId) as unknown as LodyNodeHost,
+    observerAdapter.owner
+  );
+  const observerHandle = createNativeRoostSessionHandle(observerAdapter, ctrlWs, ctrlSid);
+  cleanups.push(async () => observerHandle.close());
+
+  const unsealedUser = {
+    id: 'u-unsealed-ctrl',
+    role: 'user',
+    userId: 'user-rs-peer',
+    status: 'pending',
+    read: false,
+    timestamp: '2026-12-13T00:20:00.000Z',
+    items: [{ type: 'text', text: 'unsealed control user' }],
+    fileDiff: [],
+  };
+  await peerHistory.accept(
+    {
+      kind: 'message',
+      businessId: 'u-unsealed-ctrl',
+      segmentId: 'primary',
+      parents: [],
+      content: fromApplicationJson(unsealedUser),
+    },
+    { seal: false }
+  );
+
+  const unsealedAsst = {
+    id: 'a-unsealed-ctrl',
+    role: 'assistant',
+    userTurnId: 'u-unsealed-ctrl',
+    timestamp: '2026-12-13T00:20:01.000Z',
+    finished: true,
+    items: [{ type: 'text', text: 'streaming done' }],
+    fileDiff: [],
+  };
+  await peerHistory.accept(
+    {
+      kind: 'message',
+      businessId: 'a-unsealed-ctrl',
+      segmentId: 'primary',
+      parents: [],
+      content: fromApplicationJson(unsealedAsst),
+    },
+    { seal: false }
+  );
+
+  await observerHistory.catchUpIndex();
+  const [obsUser] = await observerHistory.readVisibleByBusinessId('u-unsealed-ctrl');
+  const [obsAsst] = await observerHistory.readVisibleByBusinessId('a-unsealed-ctrl');
+  expect(obsUser?.primary.sealed).toBe(false);
+  expect(obsAsst?.primary.sealed).toBe(false);
+  expect(await observerHistory.latestSealedTurn()).toBeNull();
+
+  await expect(
+    observerHandle.replaceTurn('u-unsealed-ctrl', {
+      ...unsealedUser,
+      status: 'handled',
+      read: true,
+    } as SessionTurn)
+  ).rejects.toThrow(/Cannot replace unsealed foreign Roost turn u-unsealed-ctrl/);
+  await expect(
+    observerHandle.replaceTurn('a-unsealed-ctrl', {
+      ...unsealedAsst,
+      items: [{ type: 'text', text: 'rejected foreign edit' }],
+    } as SessionTurn)
+  ).rejects.toThrow(/Cannot replace unsealed foreign Roost turn a-unsealed-ctrl/);
+
+  // Force a foreign-owner state segment onto unsealed `u-unsealed-ctrl` and verify
+  // `roost-node-session.ts` `effectiveStatesForEntry` filters it out because primary is unsealed.
+  await observerHistory.acceptState({
+    businessId: 'u-unsealed-ctrl',
+    primaryTurnId: obsUser!.primary.turnId,
+    suffix: 'ctrl-unsealed-foreign',
+    content: fromApplicationJson({ ...unsealedUser, status: 'handled', read: true }),
+    parents: [],
+    seal: true,
+  });
+  const ctrlBatches = await exportStreamBatches(observerAdapter.stream(ctrlStreamId));
+  const nodeCtrlEntries = await assertForeignStateVisibleInFreshNodeBackend(
+    ctrlStreamId,
+    ctrlWs,
+    ctrlSid,
+    ctrlBatches,
+    0x63
+  );
+  const ctrlUser = nodeCtrlEntries.find((entry) => entry.id === 'u-unsealed-ctrl');
+  expect(ctrlUser?.status).toBe('pending');
+  expect(ctrlUser?.read).toBe(false);
+}
+
 async function verifyRustFixture(inputPath: string): Promise<void> {
   const fixture = JSON.parse(await readFile(inputPath, 'utf8')) as {
     readonly workspaceId: WorkspaceId;
@@ -388,7 +536,7 @@ async function verifyRustFixture(inputPath: string): Promise<void> {
   expect(fixture.firstUserId).toBeTruthy();
   const rawBatches = fixture.batches_b64.map((b64) => new Uint8Array(Buffer.from(b64, 'base64')));
 
-  // 1. Decode via `apps/cli/src/session/roost-node-session.ts`.
+  // 1. Decode via `apps/cli/src/session/roost-node-session.ts` and observe Rust seals directly.
   const nodeDir = await mkdtemp(join(tmpdir(), 'lody-roost-node-verify-'));
   cleanups.push(() => rm(nodeDir, { recursive: true, force: true }));
   const nodeDbPath = join(nodeDir, 'verify.db');
@@ -411,7 +559,71 @@ async function verifyRustFixture(inputPath: string): Promise<void> {
   expect(nodeActual).toEqual(fixture.expectedVisible);
   assertRustWrittenEntriesDecoded(nodeActual, fixture.firstUserId);
 
-  // 2. Decode via `packages/shared/src/node/native-roost-session.ts`.
+  const nodeHistory = new NodeLodyHistory(
+    nodeStream as unknown as LodyNodeHost,
+    nodeOwner.owner
+  );
+  await nodeHistory.catchUpIndex();
+  const [nodeRsUserVisible] = await nodeHistory.readVisibleByBusinessId('u-rs-written-1');
+  const [nodeRsAsstVisible] = await nodeHistory.readVisibleByBusinessId('a-rs-written-1');
+  expect(nodeRsUserVisible?.primary.sealed).toBe(true);
+  expect(nodeRsAsstVisible?.primary.sealed).toBe(true);
+  const nodeRsUserHeader = await nodeStream.readTurnHeader(nodeRsUserVisible!.primary.turnId);
+  const nodeRsAsstHeader = await nodeStream.readTurnHeader(nodeRsAsstVisible!.primary.turnId);
+  expect(nodeRsUserHeader.kind).toBe('found');
+  expect(nodeRsAsstHeader.kind).toBe('found');
+  if (nodeRsUserHeader.kind === 'found') {
+    expect(nodeRsUserHeader.turn.sealed).not.toBeNull();
+  }
+  if (nodeRsAsstHeader.kind === 'found') {
+    expect(nodeRsAsstHeader.turn.sealed).not.toBeNull();
+  }
+  const nodeLatestSealed = await nodeHistory.latestSealedTurn();
+  expect(nodeLatestSealed).not.toBeNull();
+  expect(
+    Buffer.from(nodeLatestSealed!.id).equals(Buffer.from(nodeRsAsstVisible!.primary.turnId))
+  ).toBe(true);
+
+  // Foreign writer (0x51 != Rust) applies state updates onto Rust's user and assistant turns;
+  // `roost-node-session.ts` accepts foreign state only if Rust genuinely sealed both primaries.
+  const rsUserInitial = nodeActual.find((entry) => entry.id === 'u-rs-written-1')!;
+  const rsAsstInitial = nodeActual.find((entry) => entry.id === 'a-rs-written-1')!;
+  await nodeHistory.acceptState({
+    businessId: 'u-rs-written-1',
+    primaryTurnId: nodeRsUserVisible!.primary.turnId,
+    suffix: 'ts-node-seal-probe-u',
+    content: fromApplicationJson({ ...rsUserInitial, status: 'handled', read: true }),
+    parents: [],
+    seal: true,
+  });
+  await nodeHistory.acceptState({
+    businessId: 'a-rs-written-1',
+    primaryTurnId: nodeRsAsstVisible!.primary.turnId,
+    suffix: 'ts-node-seal-probe-a',
+    content: fromApplicationJson({
+      ...rsAsstInitial,
+      items: [{ type: 'text', text: 'streaming done + ts node state' }],
+    }),
+    parents: [],
+    seal: true,
+  });
+  const nodeUpdatedBatches = await exportStreamBatches(nodeStream);
+  const nodeAfterForeign = await assertForeignStateVisibleInFreshNodeBackend(
+    fixture.streamId,
+    fixture.workspaceId,
+    fixture.sessionId,
+    nodeUpdatedBatches,
+    0x53
+  );
+  const nodeUpdatedUser = nodeAfterForeign.find((entry) => entry.id === 'u-rs-written-1');
+  const nodeUpdatedAsst = nodeAfterForeign.find((entry) => entry.id === 'a-rs-written-1');
+  expect(nodeUpdatedUser?.status).toBe('handled');
+  expect(nodeUpdatedUser?.read).toBe(true);
+  expect(nodeUpdatedAsst?.items).toEqual([
+    { type: 'text', text: 'streaming done + ts node state' },
+  ]);
+
+  // 2. Decode via `packages/shared/src/node/native-roost-session.ts` and probe seal via `replaceTurn`.
   const nativeDir = await mkdtemp(join(tmpdir(), 'lody-roost-native-verify-'));
   const conn = await connectNativeRepo({ dataDir: nativeDir, launcher });
   cleanups.push(async () => {
@@ -433,6 +645,44 @@ async function verifyRustFixture(inputPath: string): Promise<void> {
   >;
   expect(nativeActual).toEqual(fixture.expectedVisible);
   assertRustWrittenEntriesDecoded(nativeActual, fixture.firstUserId);
+
+  const nativeHistory = new NodeLodyHistory(
+    adapter.stream(fixture.streamId) as unknown as LodyNodeHost,
+    adapter.owner
+  );
+  await nativeHistory.catchUpIndex();
+  const [nativeRsAsstVisible] = await nativeHistory.readVisibleByBusinessId('a-rs-written-1');
+  expect(nativeRsAsstVisible?.primary.sealed).toBe(true);
+  const nativeLatestSealed = await nativeHistory.latestSealedTurn();
+  expect(nativeLatestSealed).not.toBeNull();
+  expect(
+    Buffer.from(nativeLatestSealed!.id).equals(Buffer.from(nativeRsAsstVisible!.primary.turnId))
+  ).toBe(true);
+
+  const nativeUserInitial = nativeActual.find((entry) => entry.id === 'u-rs-written-1')!;
+  const nativeAsstInitial = nativeActual.find((entry) => entry.id === 'a-rs-written-1')!;
+  await handle.replaceTurn('u-rs-written-1', {
+    ...nativeUserInitial,
+    status: 'handled',
+    read: true,
+  } as SessionTurn);
+  await handle.replaceTurn('a-rs-written-1', {
+    ...nativeAsstInitial,
+    items: [{ type: 'text', text: 'streaming done + ts native state' }],
+  } as SessionTurn);
+  const nativeAfterReplace = JSON.parse(JSON.stringify(await handle.readSnapshot())) as Array<
+    Record<string, unknown>
+  >;
+  const nativeUpdatedUser = nativeAfterReplace.find((entry) => entry.id === 'u-rs-written-1');
+  const nativeUpdatedAsst = nativeAfterReplace.find((entry) => entry.id === 'a-rs-written-1');
+  expect(nativeUpdatedUser?.status).toBe('handled');
+  expect(nativeUpdatedUser?.read).toBe(true);
+  expect(nativeUpdatedAsst?.items).toEqual([
+    { type: 'text', text: 'streaming done + ts native state' },
+  ]);
+
+  // 3. Negative control: verify unsealed foreign turns actually fail TS observation & foreign edits.
+  await verifyUnsealedForeignRejectedControl();
 }
 
 describe('TS 3878436b5 real Roost interop worker', () => {
