@@ -785,7 +785,7 @@ async fn ts_subset_positive_executes_once_with_prepared_loro_and_restart_idempot
 
     let start_ms: i64 = 1_776_000_070_000;
     let clock = Arc::new(VirtualClock::new(start_ms as u64));
-    let (runtime, ledger, repo, acp) = env.open_runtime(&hub, Arc::clone(&clock), None);
+    let (runtime, ledger, _repo, acp) = env.open_runtime(&hub, Arc::clone(&clock), None);
 
     tick_schedules(&runtime, &env.ws, &env.owner, start_ms).await;
 
@@ -1124,7 +1124,7 @@ async fn ts_subset_preexisting_prepared_run_recovers_without_duplicate_dispatch(
     .unwrap();
 
     let clock = Arc::new(VirtualClock::new((slot_ms + 5_000) as u64));
-    let (runtime, ledger, repo, acp) = env.open_runtime(&hub, Arc::clone(&clock), None);
+    let (runtime, ledger, _repo, acp) = env.open_runtime(&hub, Arc::clone(&clock), None);
     let fp = compute_ts_definition_fingerprint(&def, prompt);
     let preexisting = json!({
         "runKey": run_key,
@@ -1334,7 +1334,7 @@ async fn ts_subset_pause_revoke_and_missing_agent_config_never_launch() {
         let fp = compute_ts_definition_fingerprint(&def, prompt);
 
         let clock = Arc::new(VirtualClock::new((slot_ms + 5_000) as u64));
-        let (runtime, ledger, repo, acp) = env.open_runtime(&hub, Arc::clone(&clock), None);
+        let (runtime, ledger, _repo, acp) = env.open_runtime(&hub, Arc::clone(&clock), None);
 
         let prepared_payload = json!({
             "runKey": run_key,
@@ -2195,7 +2195,7 @@ async fn ts_shared_sqlite_preserves_unimported_ts_runs_and_dispatched_sessions_a
         .unwrap();
 
         let clock = Arc::new(VirtualClock::new(dispatch_now as u64));
-        let (runtime, ledger, repo, acp) = env.open_runtime(&hub, Arc::clone(&clock), None);
+        let (runtime, ledger, _repo, acp) = env.open_runtime(&hub, Arc::clone(&clock), None);
         tick_schedules(&runtime, &env.ws, &env.owner, dispatch_now).await;
 
         wait_for_run_state(
