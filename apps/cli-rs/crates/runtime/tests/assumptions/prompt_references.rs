@@ -1,5 +1,4 @@
 use super::*;
-use lody_app::ApplicationService as _;
 use lody_ports::{LocalImageSource, PrepareAttachmentRequest, PrepareLocalImageRequest};
 
 fn append_loro_user_turn_doc_update(
