@@ -129,6 +129,13 @@ mod connected_interop {
         }
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum ContentTokenCaller {
+        Ts,
+        Rust,
+        Unknown,
+    }
+
     #[derive(Clone)]
     struct LoopbackWorkspace {
         id: String,
@@ -139,6 +146,8 @@ mod connected_interop {
         records: Vec<Vec<u8>>,
         record_hashes: Vec<String>,
         valid_cred_hashes: BTreeSet<String>,
+        ts_cred_hashes: BTreeSet<String>,
+        rust_cred_hashes: BTreeSet<String>,
         pending_pair_cred_hashes: Vec<String>,
         seen_append_requests: HashMap<(String, String), (Vec<u8>, String)>,
     }
@@ -178,6 +187,7 @@ mod connected_interop {
         mailbox: BTreeMap<String, Vec<LoopbackEnvelope>>,
         staged_groups: HashMap<String, Value>,
         content_token_calls: Vec<(String, String)>,
+        content_token_attempts: Vec<(String, ContentTokenCaller)>,
     }
 
     impl LoopbackCloudState {
@@ -193,6 +203,7 @@ mod connected_interop {
                 mailbox: BTreeMap::new(),
                 staged_groups: HashMap::new(),
                 content_token_calls: Vec::new(),
+                content_token_attempts: Vec::new(),
             }
         }
 
@@ -208,6 +219,20 @@ mod connected_interop {
             };
             let digest = hex::encode(Sha256::digest(&raw_bytes));
             ws.valid_cred_hashes.contains(&digest)
+        }
+
+        fn count_token_attempts(&self, ws_id: &str) -> (usize, usize) {
+            let rust_attempts = self
+                .content_token_attempts
+                .iter()
+                .filter(|(w, caller)| w == ws_id && *caller == ContentTokenCaller::Rust)
+                .count();
+            let unknown_attempts = self
+                .content_token_attempts
+                .iter()
+                .filter(|(w, caller)| w == ws_id && *caller == ContentTokenCaller::Unknown)
+                .count();
+            (rust_attempts, unknown_attempts)
         }
     }
 
@@ -440,8 +465,10 @@ mod connected_interop {
                     .unwrap_or("")
                     .to_string();
                 let mut valid_cred_hashes = BTreeSet::new();
+                let mut ts_cred_hashes = BTreeSet::new();
                 if !cred_hash.is_empty() {
-                    valid_cred_hashes.insert(cred_hash);
+                    valid_cred_hashes.insert(cred_hash.clone());
+                    ts_cred_hashes.insert(cred_hash);
                 }
                 g.workspaces.insert(
                     ws_id.clone(),
@@ -454,6 +481,8 @@ mod connected_interop {
                         records: vec![genesis_bytes],
                         record_hashes: vec![genesis_hash.clone()],
                         valid_cred_hashes,
+                        ts_cred_hashes,
+                        rust_cred_hashes: BTreeSet::new(),
                         pending_pair_cred_hashes: Vec::new(),
                         seen_append_requests: HashMap::new(),
                     },
@@ -684,8 +713,9 @@ mod connected_interop {
                         .values_mut()
                         .find(|w| w.genesis_hash == row_genesis)
                     {
-                        ws.pending_pair_cred_hashes
-                            .push(hex::encode(row.credential_hash));
+                        let paired_cred_hash = hex::encode(row.credential_hash);
+                        ws.rust_cred_hashes.insert(paired_cred_hash.clone());
+                        ws.pending_pair_cred_hashes.push(paired_cred_hash);
                     }
                 }
                 let req_workspaces: Vec<Value> = args
@@ -1186,6 +1216,27 @@ mod connected_interop {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
+                let cred_digest = match hex::decode(&cred) {
+                    Ok(raw_bytes) => Some(hex::encode(Sha256::digest(&raw_bytes))),
+                    Err(_) => None,
+                };
+                // Count synthetic caller attempts before credential validation so rejected
+                // requests are never hidden and TS renewals cannot be misattributed to Rust.
+                let caller = if let Some(ws) = g.workspaces.get(&ws_id) {
+                    match cred_digest.as_deref() {
+                        Some(d) if ws.rust_cred_hashes.contains(d) => ContentTokenCaller::Rust,
+                        Some(d) if ws.ts_cred_hashes.contains(d) => ContentTokenCaller::Ts,
+                        _ if args.get("cliToken").and_then(Value::as_str).is_some() => {
+                            ContentTokenCaller::Rust
+                        }
+                        _ => ContentTokenCaller::Unknown,
+                    }
+                } else if args.get("cliToken").and_then(Value::as_str).is_some() {
+                    ContentTokenCaller::Rust
+                } else {
+                    ContentTokenCaller::Unknown
+                };
+                g.content_token_attempts.push((ws_id.clone(), caller));
                 if !g.check_cred(&ws_id, Some(&cred)) {
                     return err_envelope("e2ee_invalid_credential", "bad content token credential");
                 }
@@ -2356,17 +2407,21 @@ mod connected_interop {
                 && pre_status["installedEpochs"] == json!([0]),
             "unexpected pre-revocation Rust status: {pre_status}"
         );
-        let (pre_ledger_len, pre_token_calls) = {
+        let (pre_ledger_len, (pre_rust_token_attempts, pre_unknown_token_attempts)) = {
             let g = cloud.cloud_state.lock().await;
             let len = g
                 .workspaces
                 .get(cloud.workspace_id)
                 .map_or(0, |w| w.records.len());
-            (len, g.content_token_calls.len())
+            (len, g.count_token_attempts(cloud.workspace_id))
         };
         ensure!(
             pre_ledger_len >= 2,
             "expected at least 2 ledger records before revocation, got {pre_ledger_len}"
+        );
+        ensure!(
+            pre_rust_token_attempts >= 1 && pre_unknown_token_attempts == 0,
+            "expected >=1 attributed Rust token attempt and 0 unattributed attempts before revocation (rust={pre_rust_token_attempts}, unknown={pre_unknown_token_attempts})"
         );
 
         let revoke_reply = ts_peer
@@ -2436,6 +2491,16 @@ mod connected_interop {
             "unexpected Rust status after revocation sync_ledger: {post_status}"
         );
 
+        let (mid_rust_token_attempts, mid_unknown_token_attempts) = cloud
+            .cloud_state
+            .lock()
+            .await
+            .count_token_attempts(cloud.workspace_id);
+        ensure!(
+            mid_rust_token_attempts == pre_rust_token_attempts && mid_unknown_token_attempts == 0,
+            "revocation sync_ledger/status stage must not trigger Rust or unattributed content token attempts (before={pre_rust_token_attempts}, mid={mid_rust_token_attempts}, unknown={mid_unknown_token_attempts})"
+        );
+
         // Reuse previously succeeding Session.send_message & Workspace.sync paths and assert
         // exact revocation refusal codes rather than generic network/transport errors.
         let revoked_send_err = match rust_runtime
@@ -2488,10 +2553,14 @@ mod connected_interop {
             revoked_sync_err.message
         );
 
-        let post_token_calls = cloud.cloud_state.lock().await.content_token_calls.len();
+        let (post_rust_token_attempts, post_unknown_token_attempts) = cloud
+            .cloud_state
+            .lock()
+            .await
+            .count_token_attempts(cloud.workspace_id);
         ensure!(
-            post_token_calls == pre_token_calls,
-            "revoked Rust device must not request new content tokens after revocation (before={pre_token_calls}, after={post_token_calls})"
+            post_rust_token_attempts == pre_rust_token_attempts && post_unknown_token_attempts == 0,
+            "revoked Rust device must not attempt content token requests after revocation refusal (before={pre_rust_token_attempts}, after={post_rust_token_attempts}, unknown={post_unknown_token_attempts})"
         );
 
         Ok(())
