@@ -74,23 +74,26 @@ fn has_local_e2ee_workspace_marker(
     match std::fs::read_to_string(&encrypted_path) {
         Ok(raw) => match serde_json::from_str::<Value>(&raw) {
             Ok(catalog) => {
-                let uid_match = catalog.pointer("/identity/userId").and_then(Value::as_str)
-                    == Some(auth_user_id);
-                let mid_match = catalog
+                // Fail closed if an existing `.e2ee` catalog lacks a complete v1 identity/machine/workspaces schema
+                // (e.g. `{}` test/corrupt marker) or matches the current user/machine and includes `workspace_id`.
+                let Some(uid) = catalog.pointer("/identity/userId").and_then(Value::as_str) else {
+                    return true;
+                };
+                let Some(mid) = catalog
                     .pointer("/machine/machineId")
                     .and_then(Value::as_str)
-                    == Some(machine_id);
-                if uid_match
-                    && mid_match
-                    && catalog
-                        .get("workspaces")
-                        .and_then(Value::as_array)
-                        .is_some_and(|items| {
-                            items.iter().any(|ws| {
-                                ws.get("workspaceId").and_then(Value::as_str)
-                                    == Some(workspace_id.0.as_str())
-                            })
-                        })
+                else {
+                    return true;
+                };
+                let Some(items) = catalog.get("workspaces").and_then(Value::as_array) else {
+                    return true;
+                };
+                if uid == auth_user_id
+                    && mid == machine_id
+                    && items.iter().any(|ws| {
+                        ws.get("workspaceId").and_then(Value::as_str)
+                            == Some(workspace_id.0.as_str())
+                    })
                 {
                     return true;
                 }

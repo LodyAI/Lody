@@ -704,6 +704,29 @@ fn query_schedule_runs(
     .collect()
 }
 
+fn assert_no_schedule_runs(db_path: &Path, ws: &WorkspaceId, schedule_id: &str, stage: &str) {
+    let rows = query_schedule_runs(db_path, ws, schedule_id);
+    if !rows.is_empty() {
+        let sanitized: Vec<Value> = rows
+            .iter()
+            .map(|(run_key, state, payload)| {
+                json!({
+                    "runKey": run_key,
+                    "state": state,
+                    "plannedAt": payload.get("plannedAt").cloned().unwrap_or(Value::Null),
+                    "scheduledFor": payload.get("scheduledFor").cloned().unwrap_or(Value::Null),
+                    "errorCode": payload.get("errorCode").cloned().unwrap_or(Value::Null),
+                })
+            })
+            .collect();
+        panic!(
+            "{stage}: expected no schedule_runs rows for '{schedule_id}', found {}: {}",
+            rows.len(),
+            serde_json::to_string(&sanitized).unwrap_or_default()
+        );
+    }
+}
+
 async fn tick_schedules(
     runtime: &DaemonRuntime,
     ws: &WorkspaceId,
@@ -2619,7 +2642,12 @@ async fn ts_connected_plaintext_sync_gate_requires_sr_and_doc_current_connection
     // 1. Neither :sr nor schedule-<id> is synced -> must NOT plan or dispatch.
     tick_schedules(&runtime, &env.ws, &env.owner, now_ms).await;
     assert_eq!(acp.launches().len(), 0);
-    assert!(query_schedule_runs(&env.schedules_db_path(), &env.ws, "sched-cloud-1").is_empty());
+    assert_no_schedule_runs(
+        &env.schedules_db_path(),
+        &env.ws,
+        "sched-cloud-1",
+        "unsynced initial gate",
+    );
 
     // Seed a preserved SessionPrepared run (as if prepared before disconnect).
     let run_key = lody_kernel::schedule_run_key("sched-cloud-1", "act-cloud-1", slot_ms);
@@ -2964,7 +2992,12 @@ async fn ts_connected_plaintext_rejects_e2ee_wrong_author_wrong_machine_and_inva
         "sched-wrong-machine",
         "sched-elevated",
     ] {
-        assert!(query_schedule_runs(&env.schedules_db_path(), &env.ws, blocked_id).is_empty());
+        assert_no_schedule_runs(
+            &env.schedules_db_path(),
+            &env.ws,
+            blocked_id,
+            "connected target/eligibility filter",
+        );
     }
     assert_eq!(
         ledger.get_run(&rk).unwrap().unwrap().state,
@@ -3036,8 +3069,36 @@ async fn ts_connected_plaintext_rejects_e2ee_wrong_author_wrong_machine_and_inva
     );
     tick_schedules(&runtime, &env.ws, &env.owner, now_ms + 2_000).await;
     assert_eq!(acp.launches().len(), 0);
-    assert!(
-        query_schedule_runs(&env.schedules_db_path(), &env.ws, "sched-e2ee-blocked").is_empty()
+    assert_no_schedule_runs(
+        &env.schedules_db_path(),
+        &env.ws,
+        "sched-e2ee-blocked",
+        "e2ee catalog marker `{}` must block planning",
+    );
+
+    // Structured encrypted catalog for the same account/machine/workspace must also block planning.
+    fs::write(
+        env.data_dir.join("workspace-catalog.json.e2ee"),
+        serde_json::to_string_pretty(&json!({
+            "schemaVersion": 1,
+            "identity": { "userId": env.owner },
+            "machine": { "machineId": env.mid.0 },
+            "workspaces": [{
+                "workspaceId": env.ws.0,
+                "contentMode": "e2ee",
+                "state": "active"
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    tick_schedules(&runtime, &env.ws, &env.owner, now_ms + 3_000).await;
+    assert_eq!(acp.launches().len(), 0);
+    assert_no_schedule_runs(
+        &env.schedules_db_path(),
+        &env.ws,
+        "sched-e2ee-blocked",
+        "structured e2ee catalog entry must block planning",
     );
 
     runtime.shutdown().await;
@@ -3124,12 +3185,19 @@ async fn ts_connected_plaintext_remote_pause_during_disconnect_never_fires_acros
             .unwrap()
     );
 
-    // Before first interval slot is due: synced, ticks cleanly with zero launches.
-    let clock = Arc::new(VirtualClock::new((active_from + 1_000) as u64));
+    // Before `activeFrom` is due: synced, ticks cleanly with zero planned runs or launches.
+    let pre_active_ms = active_from - 1_000;
+    let clock = Arc::new(VirtualClock::new(pre_active_ms as u64));
     let (runtime, _ledger, _repo, acp) =
         env.open_runtime(&hub, Arc::clone(&clock), Some(DummyBackend::new()));
-    tick_schedules(&runtime, &env.ws, &env.owner, active_from + 1_000).await;
+    tick_schedules(&runtime, &env.ws, &env.owner, pre_active_ms).await;
     assert_eq!(acp.launches().len(), 0);
+    assert_no_schedule_runs(
+        &env.schedules_db_path(),
+        &env.ws,
+        "sched-pause-catchup",
+        "pre-activeFrom baseline tick",
+    );
 
     // Disconnect starts a fresh sync generation on both rooms; slot_1 becomes due while offline.
     let sr_g2 = hub
@@ -3143,8 +3211,11 @@ async fn ts_connected_plaintext_remote_pause_during_disconnect_never_fires_acros
     // Catch-up batch 1 (no `upToDate: true` yet): both rooms stay Syncing with stale enabled=true.
     tick_schedules(&runtime, &env.ws, &env.owner, due_ms).await;
     assert_eq!(acp.launches().len(), 0);
-    assert!(
-        query_schedule_runs(&env.schedules_db_path(), &env.ws, "sched-pause-catchup").is_empty()
+    assert_no_schedule_runs(
+        &env.schedules_db_path(),
+        &env.ws,
+        "sched-pause-catchup",
+        "catch-up batch 1 (both Syncing)",
     );
 
     // Catch-up batch 2: :sr receives intermediate non-pause update while still Syncing (no `upToDate: true`).
@@ -3164,8 +3235,11 @@ async fn ts_connected_plaintext_remote_pause_during_disconnect_never_fires_acros
     );
     tick_schedules(&runtime, &env.ws, &env.owner, due_ms + 5_000).await;
     assert_eq!(acp.launches().len(), 0);
-    assert!(
-        query_schedule_runs(&env.schedules_db_path(), &env.ws, "sched-pause-catchup").is_empty()
+    assert_no_schedule_runs(
+        &env.schedules_db_path(),
+        &env.ws,
+        "sched-pause-catchup",
+        "catch-up batch 2 (intermediate update while Syncing)",
     );
 
     // Catch-up batch 3: :sr finishes sync (`upToDate: true`) with remote pause (`enabled: false`),
@@ -3212,8 +3286,11 @@ async fn ts_connected_plaintext_remote_pause_during_disconnect_never_fires_acros
     );
     tick_schedules(&runtime, &env.ws, &env.owner, due_ms + 10_000).await;
     assert_eq!(acp.launches().len(), 0);
-    assert!(
-        query_schedule_runs(&env.schedules_db_path(), &env.ws, "sched-pause-catchup").is_empty()
+    assert_no_schedule_runs(
+        &env.schedules_db_path(),
+        &env.ws,
+        "sched-pause-catchup",
+        "catch-up batch 3 (:sr Synced paused, doc still Syncing)",
     );
 
     // Final batch: schedule doc catches up with `enabled: false` + `upToDate: true`.
@@ -3233,8 +3310,11 @@ async fn ts_connected_plaintext_remote_pause_during_disconnect_never_fires_acros
     tick_schedules(&runtime, &env.ws, &env.owner, due_ms + 20_000).await;
     tick_schedules(&runtime, &env.ws, &env.owner, due_ms + 80_000).await;
     assert_eq!(acp.launches().len(), 0);
-    assert!(
-        query_schedule_runs(&env.schedules_db_path(), &env.ws, "sched-pause-catchup").is_empty()
+    assert_no_schedule_runs(
+        &env.schedules_db_path(),
+        &env.ws,
+        "sched-pause-catchup",
+        "final batch (both Synced paused)",
     );
 
     runtime.shutdown().await;
