@@ -779,18 +779,21 @@ impl ConvexE2eeBackend {
                 code: "e2ee_pairing_unavailable_retry_same_command",
                 detail: format!("machine-pairing claim body interrupted: {e}"),
             })?;
-        let redacted_body = self.redact_known_secrets(raw_body, &redactions);
 
         if !status.is_success() {
+            let redacted_body = self.redact_known_secrets(raw_body, &redactions);
             return Err(classify_claim_http_error(status, &redacted_body));
         }
 
-        let parsed: RemoteMachineStatusV2 =
-            serde_json::from_str(&redacted_body).map_err(|e| MachinePairingError::Fatal {
+        let parsed: RemoteMachineStatusV2 = serde_json::from_str(&raw_body).map_err(|e| {
+            let safe_err = self.redact_known_secrets(e.to_string(), &redactions);
+            MachinePairingError::Fatal {
                 code: "e2ee_pairing_invalid_command",
                 kind: MachinePairingFatalKind::Protocol,
-                detail: format!("decode claim status reply: {e}"),
-            })?;
+                detail: format!("decode claim status reply: {safe_err}"),
+            }
+        })?;
+        drop(raw_body);
         validate_claim_status_reply(&parsed, &command.offer.pairing_session_id, material)?;
         Ok(parsed)
     }
@@ -1138,6 +1141,7 @@ mod tests {
         site_origin_hits: usize,
         claim_transient_failures: usize,
         claim_redirect_once: bool,
+        claim_error_echoing_secrets_once: bool,
         gateway_503_before_ok: usize,
         reject_include_bootstrap: bool,
         return_other_machine_material: bool,
@@ -1418,6 +1422,22 @@ mod tests {
             );
             return (StatusCode::FOUND, h, Json(json!({ "redirect": true })));
         }
+        if guard.claim_error_echoing_secrets_once {
+            guard.claim_error_echoing_secrets_once = false;
+            return (
+                StatusCode::BAD_REQUEST,
+                resp_headers,
+                Json(json!({
+                    "error": "rejected",
+                    "echoed": {
+                        "token": body["token"],
+                        "claimMac": body.get("claimMac").cloned().unwrap_or(Value::Null),
+                        "possessionEvidenceHex": body["material"]["possessionEvidenceHex"],
+                        "bindingSignature": body["material"]["bindingSignature"],
+                    }
+                })),
+            );
+        }
         if guard.claim_transient_failures > 0 {
             guard.claim_transient_failures -= 1;
             return (
@@ -1584,17 +1604,22 @@ mod tests {
             .await
             .expect("claim after 2 retries");
         assert_eq!(claim_status.status, RemoteMachinePairingState::Claimed);
+        assert_eq!(claim_status.material.as_ref(), Some(&material));
+        let expected_mac = remote_machine_claim_mac_v1(
+            &cmd.claim_secret.expect("secret"),
+            &cmd.offer.pairing_session_id,
+            &cmd.offer.genesis_hash,
+            &material,
+        )
+        .expect("mac");
+        assert_eq!(claim_status.claim_mac, Some(expected_mac));
+        let claim_status_debug = format!("{claim_status:?}");
+        assert!(!claim_status_debug.contains(&hex::encode(expected_mac)));
+        assert!(!claim_status_debug.contains(&hex::encode(material.binding_signature)));
+        assert!(!claim_status_debug.contains(&hex::encode(&material.possession_evidence)));
         let claim_calls = state.lock().claim_calls.clone();
         assert_eq!(claim_calls.len(), 3);
-        let expected_mac_hex = hex::encode(
-            remote_machine_claim_mac_v1(
-                &cmd.claim_secret.expect("secret"),
-                &cmd.offer.pairing_session_id,
-                &cmd.offer.genesis_hash,
-                &material,
-            )
-            .expect("mac"),
-        );
+        let expected_mac_hex = hex::encode(expected_mac);
         assert_eq!(
             expected_mac_hex,
             ts_vec["claimMac"].as_str().expect("ts mac")
@@ -1610,6 +1635,19 @@ mod tests {
                 "claimMac must match TS computation"
             );
         }
+
+        // 2b. HTTP error body echoing pairing secrets must be redacted in returned errors.
+        state.lock().claim_error_echoing_secrets_once = true;
+        let echoed_err = backend
+            .machine_pairing_claim_once(&cmd, &material)
+            .await
+            .expect_err("400 error echoing secrets must fail");
+        let echoed_err_text = format!("{echoed_err} | {echoed_err:?}");
+        assert!(echoed_err_text.contains("[redacted]"));
+        assert!(!echoed_err_text.contains(&hex::encode(cmd.offer.token)));
+        assert!(!echoed_err_text.contains(&expected_mac_hex));
+        assert!(!echoed_err_text.contains(&hex::encode(material.binding_signature)));
+        assert!(!echoed_err_text.contains(&hex::encode(&material.possession_evidence)));
 
         // Verify approver did not leak claimSecret and routing separation held.
         let calls = state.lock().calls.clone();
