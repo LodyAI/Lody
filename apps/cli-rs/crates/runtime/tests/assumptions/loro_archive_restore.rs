@@ -232,7 +232,9 @@ impl lody_ports::DataPlanePushSink for WatchPushSink {
     fn notify_room_updated(&self, _workspace_id: &str, room: DataPlaneRoom) {
         match room {
             DataPlaneRoom::Meta => self.meta_notify.signal(),
-            DataPlaneRoom::Doc { .. } => self.doc_notify.signal(),
+            DataPlaneRoom::Doc { .. } | DataPlaneRoom::RoostStream { .. } => {
+                self.doc_notify.signal();
+            }
             DataPlaneRoom::FlockDoc { .. } => {}
         }
     }
