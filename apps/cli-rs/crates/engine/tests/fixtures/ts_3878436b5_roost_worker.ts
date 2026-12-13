@@ -81,7 +81,7 @@ afterEach(async () => {
 async function openRealManager(
   workspaceId: WorkspaceId,
   sessionHistoryFactory?: ReturnType<typeof createRoostNodeSessionBackendFactory>
-): Promise<{ readonly manager: LoroDocumentManager }> {
+): Promise<{ readonly manager: LoroDocumentManager; readonly close: () => Promise<void> }> {
   const prevEnv = { ...process.env };
   const tempDir = await mkdtemp(join(tmpdir(), 'lody-roost-interop-docmgr-'));
   const logger = silentLogger();
@@ -93,10 +93,17 @@ async function openRealManager(
   applyLocalPlatformEnv();
 
   let manager: LoroDocumentManager | undefined;
-  cleanups.push(async () => {
-    if (manager) await manager.cleanUp({ fast: false, preserveSessionStatus: true });
-    await rm(tempDir, { recursive: true, force: true });
-  });
+  let closed = false;
+  const close = async (): Promise<void> => {
+    if (closed) return;
+    closed = true;
+    try {
+      if (manager) await manager.cleanUp({ fast: false, preserveSessionStatus: true });
+    } finally {
+      await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  };
+  cleanups.push(close);
 
   try {
     manager = await LoroDocumentManager.create(workspaceId, 'user-ts-interop', logger, {
@@ -106,7 +113,7 @@ async function openRealManager(
       cloudBilling: null,
       sessionHistoryFactory,
     });
-    return { manager };
+    return { manager, close };
   } finally {
     process.env = prevEnv;
   }
@@ -431,30 +438,39 @@ async function assertForeignStateVisibleInFreshNodeBackend(
   workspaceId: WorkspaceId,
   sessionId: SessionId,
   rawBatches: readonly Uint8Array[],
-  seedByte: number
+  seedByte: number,
+  options?: { readonly skipAutoRead?: boolean }
 ): Promise<Array<Record<string, unknown>>> {
   const freshDir = await mkdtemp(join(tmpdir(), 'lody-roost-node-reopen-'));
-  cleanups.push(() => rm(freshDir, { recursive: true, force: true }));
   const freshDbPath = join(freshDir, 'reopen.db');
   const freshSeed = deterministicSeed(seedByte);
   const freshOwner = await acquireRoostStreamsSyncOwner({ dbPath: freshDbPath, seed: freshSeed });
-  cleanups.push(() => freshOwner.release());
-  const freshStream = freshOwner.client.stream(streamId);
-  for (const batch of rawBatches) {
-    await freshStream.importBatch(batch);
+  let freshBackend: { dispose?: () => void | Promise<void> } | undefined;
+  let closeFreshManager: (() => Promise<void>) | undefined;
+  try {
+    const freshStream = freshOwner.client.stream(streamId);
+    for (const batch of rawBatches) {
+      await freshStream.importBatch(batch);
+    }
+    const freshFactory = createRoostNodeSessionBackendFactory({
+      dbPath: freshDbPath,
+      seed: freshSeed,
+    });
+    const opened = await openRealManager(workspaceId, freshFactory);
+    closeFreshManager = opened.close;
+    const freshDoc = await opened.manager.getOrCreateSessionDoc(sessionId, { skipAutoRead: true });
+    const initializedBackend = await freshFactory(freshDoc, { historyBackend: 'roost' });
+    freshBackend = initializedBackend;
+    await initializedBackend.initialize({ skipAutoRead: options?.skipAutoRead ?? true });
+    return JSON.parse(JSON.stringify(await initializedBackend.readHistory())) as Array<
+      Record<string, unknown>
+    >;
+  } finally {
+    await Promise.resolve(freshBackend?.dispose?.()).catch(() => undefined);
+    await closeFreshManager?.().catch(() => undefined);
+    await Promise.resolve(freshOwner.release()).catch(() => undefined);
+    await rm(freshDir, { recursive: true, force: true }).catch(() => undefined);
   }
-  const freshFactory = createRoostNodeSessionBackendFactory({
-    dbPath: freshDbPath,
-    seed: freshSeed,
-  });
-  const { manager: freshManager } = await openRealManager(workspaceId, freshFactory);
-  const freshDoc = await freshManager.getOrCreateSessionDoc(sessionId, { skipAutoRead: true });
-  const freshBackend = await freshFactory(freshDoc, { historyBackend: 'roost' });
-  cleanups.push(async () => freshBackend.dispose?.());
-  await freshBackend.initialize({ skipAutoRead: false });
-  return JSON.parse(JSON.stringify(await freshBackend.readHistory())) as Array<
-    Record<string, unknown>
-  >;
 }
 
 async function verifyUnsealedForeignRejectedControl(): Promise<void> {
@@ -597,11 +613,17 @@ async function verifyRustFixture(inputPath: string): Promise<void> {
     await nodeStream.importBatch(batch);
   }
   const factory = createRoostNodeSessionBackendFactory({ dbPath: nodeDbPath, seed: nodeSeed });
-  const { manager } = await openRealManager(fixture.workspaceId, factory);
+  const { manager, close: closeManager } = await openRealManager(fixture.workspaceId, factory);
   const sessionDoc = await manager.getOrCreateSessionDoc(fixture.sessionId, { skipAutoRead: true });
   const backend = await factory(sessionDoc, { historyBackend: 'roost' });
-  cleanups.push(async () => backend.dispose?.());
-  await backend.initialize({ skipAutoRead: false });
+  let backendDisposed = false;
+  const disposeBackend = async (): Promise<void> => {
+    if (backendDisposed) return;
+    backendDisposed = true;
+    await backend.dispose?.();
+  };
+  cleanups.push(disposeBackend);
+  await backend.initialize({ skipAutoRead: true });
   const nodeActual = JSON.parse(JSON.stringify(await backend.readHistory())) as Array<
     Record<string, unknown>
   >;
@@ -629,6 +651,25 @@ async function verifyRustFixture(inputPath: string): Promise<void> {
   expect(
     Buffer.from(nodeLatestSealed!.id).equals(Buffer.from(nodeRsAsstVisible!.primary.turnId))
   ).toBe(true);
+
+  // Release the first workspace manager/presence owner before opening a fresh manager for the same workspace.
+  await disposeBackend();
+  await closeManager();
+
+  // With `skipAutoRead: false`, Node's `RoostSessionBackend.initialize` marks a sealed pending
+  // user turn (`u-rs-written-1`) as `seen`/`read: true` on open (unlike read-only `skipAutoRead: true`,
+  // `native-roost-session.ts`, or unsealed foreign turns checked in `verifyUnsealedForeignRejectedControl`).
+  const nodeAutoReadEntries = await assertForeignStateVisibleInFreshNodeBackend(
+    fixture.streamId,
+    fixture.workspaceId,
+    fixture.sessionId,
+    rawBatches,
+    0x54,
+    { skipAutoRead: false }
+  );
+  const autoReadRsUser = nodeAutoReadEntries.find((entry) => entry.id === 'u-rs-written-1');
+  expect(autoReadRsUser?.status).toBe('seen');
+  expect(autoReadRsUser?.read).toBe(true);
 
   // Foreign writer (0x51 != Rust) applies state updates onto Rust's user and assistant turns;
   // `roost-node-session.ts` accepts foreign state only if Rust genuinely sealed both primaries.

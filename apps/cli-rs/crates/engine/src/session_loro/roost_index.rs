@@ -1075,21 +1075,12 @@ pub(super) fn lookup_indexed_business(
         });
     };
 
-    let primary_role = primary
-        .primary_entry
-        .get("role")
-        .and_then(Value::as_str)
-        .filter(|r| matches!(*r, "user" | "assistant" | "system"))
-        .map(ToOwned::to_owned);
     let latest_state = states.last().cloned();
-    let mut projected_entry = apply_latest_valid_state(
-        &primary.primary_entry,
-        &primary.turn_id,
-        primary.business_id.as_deref(),
-        primary_role.as_deref(),
+    let projected_entry = project_roost_candidate(
+        &primary,
         states.iter().rev().map(|s| &s.content),
+        Some(&permission_responses),
     );
-    overlay_permission_responses(&mut projected_entry, &permission_responses);
 
     Ok(IndexedBusinessLookup {
         existing: Some(ProjectedRoostEntry {
