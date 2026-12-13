@@ -356,17 +356,6 @@ impl AuthAndAccessPort for ConvexControlBackend {
     }
 
     async fn current_user_id(&self) -> PortResult<Option<UserId>> {
-        if let Some(uid) = self
-            .convex
-            .config()
-            .credentials
-            .user_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return Ok(Some(UserId(uid.to_string())));
-        }
         let Some(token) = self.optional_token() else {
             return Ok(None);
         };
