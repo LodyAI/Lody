@@ -1001,9 +1001,10 @@ mod connected_interop {
                 if !g.check_cred(ws_id, args.get("credential").and_then(Value::as_str)) {
                     return err_envelope("e2ee_invalid_credential", "bad credential");
                 }
-                let genesis = args.get("genesis").and_then(Value::as_str).unwrap_or("");
-                let epoch = args.get("epoch").and_then(Value::as_u64).unwrap_or(0) as u32;
-                let recipient = args.get("recipient").and_then(Value::as_str).unwrap_or("");
+                let slot = args.get("slot").unwrap_or(&Value::Null);
+                let genesis = slot.get("genesis").and_then(Value::as_str).unwrap_or("");
+                let epoch = slot.get("epoch").and_then(Value::as_u64).unwrap_or(0) as u32;
+                let recipient = slot.get("recipient").and_then(Value::as_str).unwrap_or("");
                 let list = g.mailbox.get(ws_id);
                 let matching: Vec<&LoopbackEnvelope> = list
                     .into_iter()
@@ -1101,12 +1102,16 @@ mod connected_interop {
                 }
                 let group = args.get("group").cloned().unwrap_or(Value::Null);
                 let key = format!(
-                    "{}:{}:{}:{}",
+                    "{}:{}:{}:{}:{}",
                     ws_id,
                     group.get("genesis").and_then(Value::as_str).unwrap_or(""),
                     group.get("epoch").and_then(Value::as_u64).unwrap_or(0),
                     group
                         .get("commitment")
+                        .and_then(Value::as_str)
+                        .unwrap_or(""),
+                    group
+                        .get("recordHash")
                         .and_then(Value::as_str)
                         .unwrap_or(""),
                 );
@@ -1126,12 +1131,16 @@ mod connected_interop {
                 }
                 let key_obj = args.get("key").unwrap_or(&Value::Null);
                 let key = format!(
-                    "{}:{}:{}:{}",
+                    "{}:{}:{}:{}:{}",
                     ws_id,
                     key_obj.get("genesis").and_then(Value::as_str).unwrap_or(""),
                     key_obj.get("epoch").and_then(Value::as_u64).unwrap_or(0),
                     key_obj
                         .get("commitment")
+                        .and_then(Value::as_str)
+                        .unwrap_or(""),
+                    key_obj
+                        .get("recordHash")
                         .and_then(Value::as_str)
                         .unwrap_or(""),
                 );
@@ -1150,12 +1159,16 @@ mod connected_interop {
                 }
                 let key_obj = args.get("key").unwrap_or(&Value::Null);
                 let key = format!(
-                    "{}:{}:{}:{}",
+                    "{}:{}:{}:{}:{}",
                     ws_id,
                     key_obj.get("genesis").and_then(Value::as_str).unwrap_or(""),
                     key_obj.get("epoch").and_then(Value::as_u64).unwrap_or(0),
                     key_obj
                         .get("commitment")
+                        .and_then(Value::as_str)
+                        .unwrap_or(""),
+                    key_obj
+                        .get("recordHash")
                         .and_then(Value::as_str)
                         .unwrap_or(""),
                 );
