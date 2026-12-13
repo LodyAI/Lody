@@ -102,6 +102,8 @@ export function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+class WaitAbortError extends Error {}
+
 export async function waitUntil<T>(
   check: () => T | null | undefined | false | Promise<T | null | undefined | false>,
   label: string,
@@ -115,6 +117,7 @@ export async function waitUntil<T>(
       const value = await check();
       if (value) return value;
     } catch (err) {
+      if (err instanceof WaitAbortError) throw err;
       lastError = err;
     }
     await sleep(intervalMs);
@@ -362,52 +365,62 @@ export function resolveRustBinary(name: string): string {
 export async function startDaemon(options: StartDaemonOptions = {}): Promise<DaemonHandle> {
   const target = options.target ?? getParityTarget();
   const platform = options.platform ?? 'local';
+  const ownsTmpRoot = !options.tmpRoot;
   const tmpRoot = options.tmpRoot ?? fs.mkdtempSync('/tmp/lp-');
   const homeDir = options.homeDir ?? path.join(tmpRoot, 'h');
   const dataDir = options.dataDir ?? path.join(tmpRoot, 'd');
-  fs.mkdirSync(homeDir, { recursive: true });
-  fs.mkdirSync(dataDir, { recursive: true });
-
-  if (options.beforeStart) {
-    await options.beforeStart({ tmpRoot, homeDir, dataDir });
-  }
-
-  const hostPort = await getFreePort();
-  const env: Record<string, string> = {};
-  for (const [k, v] of Object.entries(process.env)) {
-    if (v === undefined) continue;
-    if (k.startsWith('LODY_') || k.startsWith('VITE_')) continue;
-    env[k] = v;
-  }
-  env.HOME = homeDir;
-  env.LODY_PLATFORM = platform;
-  env.LODY_DATA_DIR = dataDir;
-  env.LODY_E2E = '1';
-  env.LODY_E2E_LOCAL_CLI_HOST_PORT = String(hostPort);
-  if (options.extraEnv) {
-    Object.assign(env, options.extraEnv);
-  }
 
   let command: string;
   let args: string[];
-  if (target === 'node') {
-    const entry =
-      options.nodeEntry ??
-      (platform === 'cloud'
-        ? path.join(REPO_ROOT, 'apps/cli/dist/index.js')
-        : path.join(REPO_ROOT, 'apps/cli/dist-dev/index.js'));
-    if (!fs.existsSync(entry)) {
-      throw new Error(`Node CLI build missing at ${entry}`);
+  let env: Record<string, string>;
+  try {
+    fs.mkdirSync(homeDir, { recursive: true });
+    fs.mkdirSync(dataDir, { recursive: true });
+
+    if (options.beforeStart) {
+      await options.beforeStart({ tmpRoot, homeDir, dataDir });
     }
-    command = process.execPath;
-    args = [entry, 'start'];
-  } else {
-    const rustBin = options.rustBin ?? resolveRustBinary('lody');
-    if (!fs.existsSync(rustBin)) {
-      throw new Error(`Rust CLI binary missing at ${rustBin}`);
+
+    const hostPort = await getFreePort();
+    env = {};
+    for (const [k, v] of Object.entries(process.env)) {
+      if (v === undefined) continue;
+      if (k.startsWith('LODY_') || k.startsWith('VITE_')) continue;
+      env[k] = v;
     }
-    command = rustBin;
-    args = ['start'];
+    env.HOME = homeDir;
+    env.LODY_PLATFORM = platform;
+    env.LODY_DATA_DIR = dataDir;
+    env.LODY_E2E = '1';
+    env.LODY_E2E_LOCAL_CLI_HOST_PORT = String(hostPort);
+    if (options.extraEnv) {
+      Object.assign(env, options.extraEnv);
+    }
+
+    if (target === 'node') {
+      const entry =
+        options.nodeEntry ??
+        (platform === 'cloud'
+          ? path.join(REPO_ROOT, 'apps/cli/dist/index.js')
+          : path.join(REPO_ROOT, 'apps/cli/dist-dev/index.js'));
+      if (!fs.existsSync(entry)) {
+        throw new Error(`Node CLI build missing at ${entry}`);
+      }
+      command = process.execPath;
+      args = [entry, 'start'];
+    } else {
+      const rustBin = options.rustBin ?? resolveRustBinary('lody');
+      if (!fs.existsSync(rustBin)) {
+        throw new Error(`Rust CLI binary missing at ${rustBin}`);
+      }
+      command = rustBin;
+      args = ['start'];
+    }
+  } catch (preSpawnErr) {
+    if (ownsTmpRoot) {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+    throw preSpawnErr;
   }
 
   const child = spawn(command, args, {
@@ -424,44 +437,39 @@ export async function startDaemon(options: StartDaemonOptions = {}): Promise<Dae
     err += chunk;
   });
 
+  let exitResult: { exitCode: number | null; signal: string | null } | null = null;
+  let spawnError: Error | null = null;
   const exitedPromise = new Promise<{ exitCode: number | null; signal: string | null }>((resolve) => {
-    child.once('exit', (code, signal) => resolve({ exitCode: code, signal }));
+    let settled = false;
+    const settle = (res: { exitCode: number | null; signal: string | null }) => {
+      if (settled) return;
+      settled = true;
+      exitResult = res;
+      resolve(res);
+    };
+    child.once('exit', (code, signal) => settle({ exitCode: code, signal }));
+    child.once('error', (spawnErr) => {
+      spawnError = spawnErr instanceof Error ? spawnErr : new Error(String(spawnErr));
+      settle({ exitCode: null, signal: null });
+    });
   });
-  let exited = false;
-  void exitedPromise.then(() => {
-    exited = true;
-  });
+  const hasExited = () => exitResult !== null;
+
+  const terminateChild = async () => {
+    if (!hasExited()) {
+      child.kill('SIGTERM');
+    }
+    return await Promise.race([
+      exitedPromise,
+      sleep(10_000).then(() => {
+        if (!hasExited()) child.kill('SIGKILL');
+        return exitedPromise;
+      }),
+    ]);
+  };
 
   const startupTimeoutMs = options.startupTimeoutMs ?? 20_000;
   const runJsonPath = path.join(dataDir, 'run', 'daemon.json');
-
-  const runInfo = await waitUntil<DaemonRunInfo>(
-    () => {
-      if (exited) {
-        throw new Error(`Daemon (${target}) exited prematurely.\nSTDOUT:\n${out.slice(-2000)}\nSTDERR:\n${err.slice(-2000)}`);
-      }
-      if (!fs.existsSync(runJsonPath)) return null;
-      const parsed = JSON.parse(fs.readFileSync(runJsonPath, 'utf8')) as DaemonRunInfo & { pid?: number };
-      if (child.pid && parsed.pid !== child.pid) {
-        return null;
-      }
-      if (!parsed.socketPath || !parsed.controlSocketPath || !parsed.dataPlaneSocketPath || !parsed.token) {
-        return null;
-      }
-      if (!fs.existsSync(parsed.controlSocketPath) || !fs.existsSync(parsed.dataPlaneSocketPath)) {
-        return null;
-      }
-      return parsed;
-    },
-    `daemon.json (${target})`,
-    startupTimeoutMs
-  );
-
-  const defaultAuthHeaders = (): Record<string, string> => ({
-    'x-lody-local-token': runInfo.token,
-    'x-lody-local-control': '1',
-    authorization: `Bearer ${runInfo.token}`,
-  });
 
   const requestUds = (
     socketPath: string,
@@ -496,76 +504,140 @@ export async function startDaemon(options: StartDaemonOptions = {}): Promise<Dae
       req.end();
     });
 
-  const getHealthz = async (authenticated = true) => {
-    const res = await requestUds(
-      runInfo.socketPath,
-      'GET',
-      '/healthz',
-      undefined,
-      authenticated ? defaultAuthHeaders() : {}
-    );
-    return { status: res.status, json: res.json };
-  };
+  let runInfo!: DaemonRunInfo;
+  let defaultAuthHeaders!: () => Record<string, string>;
+  let getHealthz!: (authenticated?: boolean) => Promise<{ status: number; json: any }>;
+  let getState!: (authenticated?: boolean) => Promise<{ status: number; json: any }>;
+  let machineId!: string;
+  let userId!: string;
+  let workspaceId!: string;
 
-  const getState = async (authenticated = true) => {
-    const res = await requestUds(
-      runInfo.socketPath,
-      'GET',
-      '/state',
-      undefined,
-      authenticated ? defaultAuthHeaders() : {}
-    );
-    return { status: res.status, json: res.json };
-  };
-
-  let stateJson: any = null;
-  if (options.waitForReady !== false) {
-    stateJson = await waitUntil(
-      async () => {
-        const st = await getState(true);
-        if (st.status !== 200 || !st.json) return null;
-        const stage = st.json.startupStage ?? st.json.state?.startupStage;
-        const mid = st.json.machineId ?? st.json.state?.machineId;
-        if (!mid) return null;
-        if (stage && stage !== 'ready') return null;
-        return st.json;
+  try {
+    runInfo = await waitUntil<DaemonRunInfo>(
+      () => {
+        if (hasExited()) {
+          throw new WaitAbortError(
+            `Daemon (${target}) exited prematurely (${JSON.stringify(exitResult)}${spawnError ? ` spawnError=${spawnError.message}` : ''}).\nSTDOUT:\n${out.slice(-2000)}\nSTDERR:\n${err.slice(-2000)}`
+          );
+        }
+        if (!fs.existsSync(runJsonPath)) return null;
+        const parsed = JSON.parse(fs.readFileSync(runJsonPath, 'utf8')) as DaemonRunInfo & { pid?: number };
+        if (child.pid && parsed.pid !== child.pid) {
+          return null;
+        }
+        if (!parsed.socketPath || !parsed.controlSocketPath || !parsed.dataPlaneSocketPath || !parsed.token) {
+          return null;
+        }
+        if (!fs.existsSync(parsed.controlSocketPath) || !fs.existsSync(parsed.dataPlaneSocketPath)) {
+          return null;
+        }
+        return parsed;
       },
-      `daemon /state ready (${target})`,
+      `daemon.json (${target})`,
       startupTimeoutMs
     );
-  } else {
-    const st = await getState(true);
-    stateJson = st.json;
-  }
 
-  const machineId: string =
-    stateJson?.machineId ??
-    stateJson?.state?.machineId ??
-    fs.readFileSync(path.join(dataDir, 'machine-id'), 'utf8').trim();
+    defaultAuthHeaders = (): Record<string, string> => ({
+      'x-lody-local-token': runInfo.token,
+      'x-lody-local-control': '1',
+      authorization: `Bearer ${runInfo.token}`,
+    });
 
-  let userId =
-    (typeof stateJson?.userId === 'string' && stateJson.userId) ||
-    (typeof stateJson?.state?.userId === 'string' && stateJson.state.userId) ||
-    '';
-  if (!userId) {
-    const localIdPath = path.join(dataDir, 'local-identity.json');
-    if (fs.existsSync(localIdPath)) {
+    getHealthz = async (authenticated = true) => {
+      const res = await requestUds(
+        runInfo.socketPath,
+        'GET',
+        '/healthz',
+        undefined,
+        authenticated ? defaultAuthHeaders() : {}
+      );
+      return { status: res.status, json: res.json };
+    };
+
+    getState = async (authenticated = true) => {
+      const res = await requestUds(
+        runInfo.socketPath,
+        'GET',
+        '/state',
+        undefined,
+        authenticated ? defaultAuthHeaders() : {}
+      );
+      return { status: res.status, json: res.json };
+    };
+
+    let stateJson: any = null;
+    if (options.waitForReady !== false) {
+      stateJson = await waitUntil(
+        async () => {
+          if (hasExited()) {
+            throw new WaitAbortError(
+              `Daemon (${target}) exited before /state ready (${JSON.stringify(exitResult)}).\nSTDOUT:\n${out.slice(-2000)}\nSTDERR:\n${err.slice(-2000)}`
+            );
+          }
+          const st = await getState(true);
+          if (st.status !== 200 || !st.json) return null;
+          const stage = st.json.startupStage ?? st.json.state?.startupStage;
+          const mid = st.json.machineId ?? st.json.state?.machineId;
+          if (!mid) return null;
+          if (stage && stage !== 'ready') return null;
+          return st.json;
+        },
+        `daemon /state ready (${target})`,
+        startupTimeoutMs
+      );
+    } else {
+      const st = await getState(true);
+      stateJson = st.json;
+    }
+
+    machineId =
+      stateJson?.machineId ??
+      stateJson?.state?.machineId ??
+      fs.readFileSync(path.join(dataDir, 'machine-id'), 'utf8').trim();
+
+    userId =
+      (typeof stateJson?.userId === 'string' && stateJson.userId) ||
+      (typeof stateJson?.state?.userId === 'string' && stateJson.state.userId) ||
+      '';
+    if (!userId) {
+      const localIdPath = path.join(dataDir, 'local-identity.json');
+      if (fs.existsSync(localIdPath)) {
+        try {
+          const parsed = JSON.parse(fs.readFileSync(localIdPath, 'utf8'));
+          if (typeof parsed.userId === 'string') userId = parsed.userId;
+        } catch {}
+      }
+    }
+    if (!userId) userId = 'local:parity-user';
+
+    workspaceId = 'local';
+    const catalogPath = path.join(dataDir, 'workspace-catalog.json');
+    if (fs.existsSync(catalogPath)) {
       try {
-        const parsed = JSON.parse(fs.readFileSync(localIdPath, 'utf8'));
-        if (typeof parsed.userId === 'string') userId = parsed.userId;
+        const cat = JSON.parse(fs.readFileSync(catalogPath, 'utf8'));
+        const activeWs = (cat.workspaces ?? []).find((w: any) => w.state !== 'archived');
+        if (activeWs?.workspaceId) workspaceId = activeWs.workspaceId;
       } catch {}
     }
-  }
-  if (!userId) userId = 'local:parity-user';
-
-  let workspaceId = 'local';
-  const catalogPath = path.join(dataDir, 'workspace-catalog.json');
-  if (fs.existsSync(catalogPath)) {
-    try {
-      const cat = JSON.parse(fs.readFileSync(catalogPath, 'utf8'));
-      const activeWs = (cat.workspaces ?? []).find((w: any) => w.state !== 'archived');
-      if (activeWs?.workspaceId) workspaceId = activeWs.workspaceId;
-    } catch {}
+  } catch (startupErr) {
+    const wasRunning = !hasExited();
+    const finalExit = await terminateChild().catch(() => exitResult);
+    if (ownsTmpRoot) {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+    const baseMsg = startupErr instanceof Error ? startupErr.message : String(startupErr);
+    const hasLogs = baseMsg.includes('STDOUT:') || baseMsg.includes('STDERR:');
+    const evidence = [
+      `target=${target}`,
+      `pid=${child.pid ?? 'none'}`,
+      `wasRunningOnFailure=${wasRunning}`,
+      `exit=${JSON.stringify(finalExit)}`,
+      ...(spawnError ? [`spawnError=${spawnError.message}`] : []),
+    ].join(' ');
+    const logTail = hasLogs ? '' : `\nSTDOUT:\n${out.slice(-3000)}\nSTDERR:\n${err.slice(-3000)}`;
+    throw new Error(`${baseMsg}\n[startDaemon failure: ${evidence}]${logTail}`, {
+      cause: startupErr,
+    });
   }
 
   const sessionControl = async (
@@ -700,16 +772,7 @@ export async function startDaemon(options: StartDaemonOptions = {}): Promise<Dae
   };
 
   const stop = async (stopOpts: { preserveTmp?: boolean } = {}) => {
-    if (!exited) {
-      child.kill('SIGTERM');
-    }
-    const result = await Promise.race([
-      exitedPromise,
-      sleep(10_000).then(() => {
-        if (!exited) child.kill('SIGKILL');
-        return exitedPromise;
-      }),
-    ]);
+    const result = await terminateChild();
     if (!stopOpts.preserveTmp) {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
@@ -842,10 +905,17 @@ export async function registerMockAcpV2(
 export function createMockAcpV2Script(dir: string): string {
   const scriptPath = path.join(dir, 'mock-acp-v2.mjs');
   const script = `
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import readline from 'node:readline';
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
+const processInstanceId = crypto.randomUUID();
+function appendPromptTrace(entry) {
+  const tracePath = process.env.PARITY_ACP_PROMPT_LOG_PATH;
+  if (!tracePath) return;
+  fs.appendFileSync(tracePath, JSON.stringify(entry) + '\\n', 'utf8');
+}
 let currentModel = 'v2-pro';
 let appliedOpts = { model: 'v2-pro', mode: 'agent', reasoning_effort: 'low', 'fast-mode': 'off', plan_mode: false };
 let pendingAuthId = null;
@@ -1064,6 +1134,21 @@ rl.on('line', (line) => {
     const imageCount = blocks.filter((b) => b.type === 'image').length;
     const msgId = 'u-msg-' + turnCounter;
     activeTurn = msgId;
+    appendPromptTrace({
+      method: msg.method,
+      rpcId: msg.id ?? null,
+      sessionId: msg.params?.sessionId ?? null,
+      pid: process.pid,
+      ppid: process.ppid,
+      instanceId: processInstanceId,
+      turnCounter,
+      resumed,
+      blocks: blocks.map((b) =>
+        b && b.type === 'text' ? { type: 'text', text: String(b.text ?? '') } : { type: b?.type ?? 'unknown' }
+      ),
+      text,
+      receivedAtMs: Date.now(),
+    });
     send({
       jsonrpc: '2.0',
       method: 'session/update',
