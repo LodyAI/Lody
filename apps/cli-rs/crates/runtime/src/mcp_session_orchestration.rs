@@ -17,7 +17,7 @@ use lody_ports::{
     DataPlaneSyncPort, LoroSessionDocMutation, OPERATION_DEFAULT_DEADLINE_MS,
     OPERATION_MAX_DEADLINE_MS, OPERATION_MIN_DEADLINE_MS, OperationItemError, OperationItemRecord,
     OperationItemStatus, OperationKind, OperationState, PortError, PortErrorKind, PortResult,
-    SessionId, SteerVerdict, StoredOperationRecord, TurnId, UserId, VerifiedPrincipal, WorkspaceId,
+    SessionId, SteerVerdict, TurnId, UserId, VerifiedPrincipal, WorkspaceId,
 };
 use lody_telemetry::ResultObserveExt as _;
 use mcp_operation_reconcile::find_assistant_preview_in_entries;

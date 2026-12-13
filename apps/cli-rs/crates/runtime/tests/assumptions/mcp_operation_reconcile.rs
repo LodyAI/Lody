@@ -203,6 +203,36 @@ impl InboxStorePort for ReconcileTestInbox {
         Ok(Some(op.clone()))
     }
 
+    fn update_operation_item_target(
+        &self,
+        requester_session_id: &str,
+        operation_id: &str,
+        item_index: u32,
+        target_session_id: Option<&str>,
+        user_turn_id: Option<&str>,
+        input_durable: bool,
+        _now_ms: i64,
+    ) -> PortResult<Option<StoredOperationRecord>> {
+        let mut ops = self.ops.lock().expect("ops");
+        let Some(op) = ops.get_mut(&(requester_session_id.to_string(), operation_id.to_string()))
+        else {
+            return Ok(None);
+        };
+        if op.state != OperationState::Active {
+            return Ok(Some(op.clone()));
+        }
+        if let Some(item) = op.items.get_mut(item_index as usize) {
+            if let Some(sid) = target_session_id {
+                item.target_session_id = Some(sid.to_string());
+            }
+            if let Some(tid) = user_turn_id {
+                item.user_turn_id = Some(tid.to_string());
+            }
+            item.input_durable = input_durable;
+        }
+        Ok(Some(op.clone()))
+    }
+
     fn expire_overdue_operations(&self, now_ms: i64) -> PortResult<usize> {
         let now_iso = format_iso_millis(now_ms);
         let mut expired = 0usize;
@@ -305,7 +335,7 @@ fn setup_reconcile_runtime() -> (
             pty: Arc::new(lody_ports::UnavailablePtyPort),
             worktree: Arc::new(RecordingWorktree::default()),
             backend: None,
-            clock: Arc::clone(&clock),
+            clock: clock.clone(),
             ids: Arc::new(SequentialIdGenerator::default()),
         },
         Duration::from_millis(80),
@@ -963,4 +993,458 @@ async fn terminal_empty_text_failed_cancelled_standalone_missing_id_and_deadline
     // Repeated query remains idempotent even after completion.
     let to_again = query_op_json(&runtime, &ws, "op-timeout").await;
     assert_eq!(to_again["completion"], to_done["completion"]);
+}
+
+#[tokio::test]
+async fn non_durable_input_strict_assistant_match_and_steer_no_successor() {
+    let (runtime, hub, inbox, _clock) = setup_reconcile_runtime();
+    let ws = WorkspaceId("ws-reconcile-1".to_string());
+    seed_session_meta(&hub, &ws, "sess-caller", "loro");
+
+    // 1. `inputDurable = false`: assistant arriving out of order without matching durable user row must NOT settle.
+    seed_session_meta(&hub, &ws, "child-nondurable-ooo", "loro");
+    seed_op(
+        &inbox,
+        &ws,
+        "op-nondurable-ooo",
+        "child-nondurable-ooo",
+        "turn-nd-1",
+        false,
+        false,
+    );
+    hub.mutate_loro_session_doc(
+        &ws,
+        "child-nondurable-ooo",
+        false,
+        &LoroSessionDocMutation::EnsureAssistantTurn {
+            assistant_id: "asst-nd-1".to_string(),
+            user_turn_id: "turn-nd-1".to_string(),
+            timestamp: "2026-12-13T10:00:01.000Z".to_string(),
+            started_at: 1_770_000_001_000,
+            model_info: None,
+        },
+    )
+    .expect("ensure nondurable assistant");
+    hub.mutate_loro_session_doc(
+        &ws,
+        "child-nondurable-ooo",
+        false,
+        &LoroSessionDocMutation::AppendAssistantText {
+            assistant_id: "asst-nd-1".to_string(),
+            text: "premature reply".to_string(),
+        },
+    )
+    .expect("append nondurable text");
+    hub.mutate_loro_session_doc(
+        &ws,
+        "child-nondurable-ooo",
+        false,
+        &LoroSessionDocMutation::FinishAssistantTurn {
+            assistant_id: "asst-nd-1".to_string(),
+            ended_at: 1_770_000_002_000,
+            error_text: None,
+        },
+    )
+    .expect("finish nondurable assistant");
+    let wait_user = query_op_json(&runtime, &ws, "op-nondurable-ooo").await;
+    assert_eq!(wait_user["state"], json!("active"));
+    assert_eq!(wait_user["items"][0]["inputDurable"], json!(false));
+
+    hub.mutate_loro_session_doc(
+        &ws,
+        "child-nondurable-ooo",
+        false,
+        &LoroSessionDocMutation::AppendUserTurn {
+            turn_id: "turn-nd-1".to_string(),
+            user_id: "user-1".to_string(),
+            author: None,
+            status: "handled".to_string(),
+            text: "confirmed input".to_string(),
+            items: None,
+            input_config: json!({}),
+            timestamp: "2026-12-13T10:00:00.000Z".to_string(),
+        },
+    )
+    .expect("append handled user turn");
+    let nd_done = query_op_json(&runtime, &ws, "op-nondurable-ooo").await;
+    assert_eq!(nd_done["state"], json!("finished"));
+    assert_eq!(
+        nd_done["completion"]["value"]["items"][0]["status"],
+        json!("succeeded")
+    );
+    assert_eq!(
+        nd_done["completion"]["value"]["items"][0]["assistantTurnId"],
+        json!("asst-nd-1")
+    );
+
+    // 2. `inputDurable = false` without target metadata does not promote; promotes and waits once meta exists.
+    seed_op(
+        &inbox,
+        &ws,
+        "op-no-meta",
+        "child-no-meta",
+        "turn-nometa-1",
+        false,
+        false,
+    );
+    hub.mutate_loro_session_doc(
+        &ws,
+        "child-no-meta",
+        false,
+        &LoroSessionDocMutation::AppendUserTurn {
+            turn_id: "turn-nometa-1".to_string(),
+            user_id: "user-1".to_string(),
+            author: None,
+            status: "handled".to_string(),
+            text: "hello".to_string(),
+            items: None,
+            input_config: json!({}),
+            timestamp: "2026-12-13T10:00:00.000Z".to_string(),
+        },
+    )
+    .expect("append user without meta");
+    let no_meta = query_op_json(&runtime, &ws, "op-no-meta").await;
+    assert_eq!(no_meta["state"], json!("active"));
+    assert_eq!(no_meta["items"][0]["inputDurable"], json!(false));
+
+    seed_session_meta(&hub, &ws, "child-no-meta", "loro");
+    let promoted = query_op_json(&runtime, &ws, "op-no-meta").await;
+    assert_eq!(promoted["state"], json!("active"));
+    assert_eq!(promoted["items"][0]["inputDurable"], json!(true));
+
+    // 3. `standalone = true` with `inputDurable = false`: stays active until target meta + user turn confirm durability.
+    seed_session_meta(&hub, &ws, "child-sa-nd", "loro");
+    seed_op(
+        &inbox,
+        &ws,
+        "op-sa-nd",
+        "child-sa-nd",
+        "turn-sa-nd-1",
+        true,
+        false,
+    );
+    let sa_waiting = query_op_json(&runtime, &ws, "op-sa-nd").await;
+    assert_eq!(sa_waiting["state"], json!("active"));
+    assert_eq!(sa_waiting["items"][0]["inputDurable"], json!(false));
+
+    hub.mutate_loro_session_doc(
+        &ws,
+        "child-sa-nd",
+        false,
+        &LoroSessionDocMutation::AppendUserTurn {
+            turn_id: "turn-sa-nd-1".to_string(),
+            user_id: "user-1".to_string(),
+            author: None,
+            status: "handled".to_string(),
+            text: "standalone input".to_string(),
+            items: None,
+            input_config: json!({}),
+            timestamp: "2026-12-13T10:00:00.000Z".to_string(),
+        },
+    )
+    .expect("append standalone durable user turn");
+    let sa_done = query_op_json(&runtime, &ws, "op-sa-nd").await;
+    assert_eq!(sa_done["state"], json!("finished"));
+    assert_eq!(
+        sa_done["completion"]["value"]["items"][0]["status"],
+        json!("succeeded")
+    );
+    assert_eq!(
+        sa_done["completion"]["value"]["items"][0]["standalone"],
+        json!(true)
+    );
+
+    // 4. Conflicting `userTurnId` is never claimed even if `assistant-{userTurnId}` matches.
+    seed_session_meta(&hub, &ws, "child-conflict", "loro");
+    seed_op(
+        &inbox,
+        &ws,
+        "op-conflict",
+        "child-conflict",
+        "turn-conflict-1",
+        false,
+        true,
+    );
+    hub.mutate_loro_session_doc(
+        &ws,
+        "child-conflict",
+        false,
+        &LoroSessionDocMutation::EnsureAssistantTurn {
+            assistant_id: "assistant-turn-conflict-1".to_string(),
+            user_turn_id: "turn-OTHER".to_string(),
+            timestamp: "2026-12-13T10:00:01.000Z".to_string(),
+            started_at: 1_770_000_001_000,
+            model_info: None,
+        },
+    )
+    .expect("ensure conflicting assistant");
+    hub.mutate_loro_session_doc(
+        &ws,
+        "child-conflict",
+        false,
+        &LoroSessionDocMutation::AppendAssistantText {
+            assistant_id: "assistant-turn-conflict-1".to_string(),
+            text: "wrong turn reply".to_string(),
+        },
+    )
+    .expect("append conflicting text");
+    hub.mutate_loro_session_doc(
+        &ws,
+        "child-conflict",
+        false,
+        &LoroSessionDocMutation::FinishAssistantTurn {
+            assistant_id: "assistant-turn-conflict-1".to_string(),
+            ended_at: 1_770_000_002_000,
+            error_text: None,
+        },
+    )
+    .expect("finish conflicting assistant");
+    let conflict_snap = query_op_json(&runtime, &ws, "op-conflict").await;
+    assert_eq!(conflict_snap["state"], json!("active"));
+
+    hub.mutate_loro_session_doc(
+        &ws,
+        "child-conflict",
+        false,
+        &LoroSessionDocMutation::EnsureAssistantTurn {
+            assistant_id: "asst-real-conflict-1".to_string(),
+            user_turn_id: "turn-conflict-1".to_string(),
+            timestamp: "2026-12-13T10:00:03.000Z".to_string(),
+            started_at: 1_770_000_003_000,
+            model_info: None,
+        },
+    )
+    .expect("ensure real assistant");
+    hub.mutate_loro_session_doc(
+        &ws,
+        "child-conflict",
+        false,
+        &LoroSessionDocMutation::AppendAssistantText {
+            assistant_id: "asst-real-conflict-1".to_string(),
+            text: "matched turn reply".to_string(),
+        },
+    )
+    .expect("append real text");
+    hub.mutate_loro_session_doc(
+        &ws,
+        "child-conflict",
+        false,
+        &LoroSessionDocMutation::FinishAssistantTurn {
+            assistant_id: "asst-real-conflict-1".to_string(),
+            ended_at: 1_770_000_004_000,
+            error_text: None,
+        },
+    )
+    .expect("finish real assistant");
+    let conflict_done = query_op_json(&runtime, &ws, "op-conflict").await;
+    assert_eq!(conflict_done["state"], json!("finished"));
+    assert_eq!(
+        conflict_done["completion"]["value"]["items"][0]["assistantTurnId"],
+        json!("asst-real-conflict-1")
+    );
+    assert_eq!(
+        conflict_done["completion"]["value"]["items"][0]["output"]["text"],
+        json!("matched turn reply")
+    );
+
+    // 5. Steer handoff with NO successor assistant: canceled/failed unstarted steer keeps original assistant (TS :400-409).
+    seed_session_meta(&hub, &ws, "child-steer-lost", "loro");
+    seed_op(
+        &inbox,
+        &ws,
+        "op-steer-lost",
+        "child-steer-lost",
+        "turn-steer-lost-base",
+        false,
+        true,
+    );
+    let mut lost_ledger = BTreeMap::new();
+    lost_ledger.insert(
+        "steerOperationLedger".to_string(),
+        json!({
+            "steer:turn-steer-lost-succ": {
+                "expectedTurnId": "asst-steer-lost-base",
+                "delivery": "applied",
+                "userTurnId": "turn-steer-lost-succ",
+            }
+        }),
+    );
+    hub.update_loro_session_meta_fields(&ws, "child-steer-lost", &lost_ledger)
+        .expect("set lost steer ledger");
+    hub.mutate_loro_session_doc(
+        &ws,
+        "child-steer-lost",
+        false,
+        &LoroSessionDocMutation::EnsureAssistantTurn {
+            assistant_id: "asst-steer-lost-base".to_string(),
+            user_turn_id: "turn-steer-lost-base".to_string(),
+            timestamp: "2026-12-13T10:00:01.000Z".to_string(),
+            started_at: 1_770_000_001_000,
+            model_info: None,
+        },
+    )
+    .expect("ensure lost base assistant");
+    hub.mutate_loro_session_doc(
+        &ws,
+        "child-steer-lost",
+        false,
+        &LoroSessionDocMutation::AppendAssistantText {
+            assistant_id: "asst-steer-lost-base".to_string(),
+            text: "base wins".to_string(),
+        },
+    )
+    .expect("append lost base text");
+    hub.mutate_loro_session_doc(
+        &ws,
+        "child-steer-lost",
+        false,
+        &LoroSessionDocMutation::FinishAssistantTurn {
+            assistant_id: "asst-steer-lost-base".to_string(),
+            ended_at: 1_770_000_002_000,
+            error_text: None,
+        },
+    )
+    .expect("finish lost base assistant");
+    hub.mutate_loro_session_doc(
+        &ws,
+        "child-steer-lost",
+        false,
+        &LoroSessionDocMutation::AppendUserTurn {
+            turn_id: "turn-steer-lost-succ".to_string(),
+            user_id: "user-1".to_string(),
+            author: None,
+            status: "canceled".to_string(),
+            text: "late steer".to_string(),
+            items: None,
+            input_config: json!({}),
+            timestamp: "2026-12-13T10:00:02.500Z".to_string(),
+        },
+    )
+    .expect("append canceled unstarted steer");
+    let lost_done = query_op_json(&runtime, &ws, "op-steer-lost").await;
+    assert_eq!(lost_done["state"], json!("finished"));
+    assert_eq!(
+        lost_done["completion"]["value"]["items"][0]["status"],
+        json!("succeeded")
+    );
+    assert_eq!(
+        lost_done["completion"]["value"]["items"][0]["assistantTurnId"],
+        json!("asst-steer-lost-base")
+    );
+    assert_eq!(
+        lost_done["completion"]["value"]["items"][0]["output"]["text"],
+        json!("base wins")
+    );
+
+    // 6. Steer handoff with processing successor user row waits until successor assistant arrives, then fails/succeeds with it.
+    seed_session_meta(&hub, &ws, "child-steer-wait", "loro");
+    seed_op(
+        &inbox,
+        &ws,
+        "op-steer-wait",
+        "child-steer-wait",
+        "turn-steer-w-base",
+        false,
+        true,
+    );
+    let mut wait_ledger = BTreeMap::new();
+    wait_ledger.insert(
+        "steerOperationLedger".to_string(),
+        json!({
+            "steer:turn-steer-w-succ": {
+                "expectedTurnId": "asst-steer-w-base",
+                "delivery": "applied",
+                "userTurnId": "turn-steer-w-succ",
+            }
+        }),
+    );
+    hub.update_loro_session_meta_fields(&ws, "child-steer-wait", &wait_ledger)
+        .expect("set wait steer ledger");
+    hub.mutate_loro_session_doc(
+        &ws,
+        "child-steer-wait",
+        false,
+        &LoroSessionDocMutation::EnsureAssistantTurn {
+            assistant_id: "asst-steer-w-base".to_string(),
+            user_turn_id: "turn-steer-w-base".to_string(),
+            timestamp: "2026-12-13T10:00:01.000Z".to_string(),
+            started_at: 1_770_000_001_000,
+            model_info: None,
+        },
+    )
+    .expect("ensure wait base assistant");
+    hub.mutate_loro_session_doc(
+        &ws,
+        "child-steer-wait",
+        false,
+        &LoroSessionDocMutation::FinishAssistantTurn {
+            assistant_id: "asst-steer-w-base".to_string(),
+            ended_at: 1_770_000_002_000,
+            error_text: None,
+        },
+    )
+    .expect("finish wait base assistant");
+    hub.mutate_loro_session_doc(
+        &ws,
+        "child-steer-wait",
+        false,
+        &LoroSessionDocMutation::AppendUserTurn {
+            turn_id: "turn-steer-w-succ".to_string(),
+            user_id: "user-1".to_string(),
+            author: None,
+            status: "processing".to_string(),
+            text: "active steer".to_string(),
+            items: None,
+            input_config: json!({}),
+            timestamp: "2026-12-13T10:00:02.500Z".to_string(),
+        },
+    )
+    .expect("append processing steer user");
+    let wait_snap = query_op_json(&runtime, &ws, "op-steer-wait").await;
+    assert_eq!(wait_snap["state"], json!("active"));
+
+    hub.mutate_loro_session_doc(
+        &ws,
+        "child-steer-wait",
+        false,
+        &LoroSessionDocMutation::EnsureAssistantTurn {
+            assistant_id: "asst-steer-w-succ".to_string(),
+            user_turn_id: "turn-steer-w-succ".to_string(),
+            timestamp: "2026-12-13T10:00:03.000Z".to_string(),
+            started_at: 1_770_000_003_000,
+            model_info: None,
+        },
+    )
+    .expect("ensure wait successor assistant");
+    hub.mutate_loro_session_doc(
+        &ws,
+        "child-steer-wait",
+        false,
+        &LoroSessionDocMutation::AppendAssistantText {
+            assistant_id: "asst-steer-w-succ".to_string(),
+            text: "successor arrived".to_string(),
+        },
+    )
+    .expect("append wait successor text");
+    hub.mutate_loro_session_doc(
+        &ws,
+        "child-steer-wait",
+        false,
+        &LoroSessionDocMutation::FinishAssistantTurn {
+            assistant_id: "asst-steer-w-succ".to_string(),
+            ended_at: 1_770_000_004_000,
+            error_text: None,
+        },
+    )
+    .expect("finish wait successor assistant");
+    let wait_done = query_op_json(&runtime, &ws, "op-steer-wait").await;
+    assert_eq!(wait_done["state"], json!("finished"));
+    assert_eq!(
+        wait_done["completion"]["value"]["items"][0]["assistantTurnId"],
+        json!("asst-steer-w-succ")
+    );
+    assert_eq!(
+        wait_done["completion"]["value"]["items"][0]["output"]["text"],
+        json!("successor arrived")
+    );
 }
