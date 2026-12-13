@@ -165,6 +165,22 @@ impl InFlightRegistry {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct HostTarget<'a> {
+    platform: &'a str,
+    arch: &'a str,
+    is_musl: bool,
+}
+
+fn current_host_target() -> HostTarget<'static> {
+    let (platform, arch) = host_platform_and_arch();
+    HostTarget {
+        platform,
+        arch,
+        is_musl: is_host_musl_libc(platform, arch),
+    }
+}
+
 pub(crate) fn target_manifest_version_for_agent(agent_type: &str) -> Option<String> {
     match resolve_archive_for_agent(agent_type) {
         Ok(Ok(archive)) => Some(archive.version),
@@ -184,6 +200,88 @@ fn host_platform_and_arch() -> (&'static str, &'static str) {
         other => other,
     };
     (platform, arch)
+}
+
+fn classify_proc_maps_musl(proc_maps: &str) -> Option<bool> {
+    let mut saw_glibc = false;
+    for line in proc_maps.lines() {
+        let Some(path) = line.split_whitespace().nth(5) else {
+            continue;
+        };
+        if !path.starts_with('/') {
+            continue;
+        }
+        let file_name = path.rsplit('/').next().unwrap_or("");
+        if file_name.starts_with("ld-musl-") || file_name.starts_with("libc.musl-") {
+            return Some(true);
+        }
+        if file_name.starts_with("ld-linux-")
+            || file_name == "libc.so.6"
+            || (file_name.starts_with("libc-") && file_name.ends_with(".so"))
+        {
+            saw_glibc = true;
+        }
+    }
+    if saw_glibc { Some(false) } else { None }
+}
+
+fn detect_linux_musl(
+    proc_maps: Option<&str>,
+    sys_root: &Path,
+    arch: &str,
+    compiled_musl: bool,
+) -> bool {
+    if let Some(maps) = proc_maps
+        && let Some(is_musl) = classify_proc_maps_musl(maps)
+    {
+        return is_musl;
+    }
+    if sys_root.join("etc/alpine-release").exists() {
+        return true;
+    }
+    let musl_linker_exists = match arch {
+        "x64" => sys_root.join("lib/ld-musl-x86_64.so.1").exists(),
+        "arm64" => sys_root.join("lib/ld-musl-aarch64.so.1").exists(),
+        _ => false,
+    };
+    let glibc_runtime_exists = [
+        "lib64/ld-linux-x86-64.so.2",
+        "lib/ld-linux-aarch64.so.1",
+        "lib/x86_64-linux-gnu/libc.so.6",
+        "lib/aarch64-linux-gnu/libc.so.6",
+        "lib64/libc.so.6",
+        "usr/lib/libc.so.6",
+        "usr/lib64/libc.so.6",
+        "lib/libc.so.6",
+    ]
+    .iter()
+    .any(|rel| sys_root.join(rel).exists());
+
+    if musl_linker_exists && !glibc_runtime_exists {
+        return true;
+    }
+    if glibc_runtime_exists {
+        return false;
+    }
+    compiled_musl
+}
+
+/// Host libc does not change for the life of this process; probe once on Linux
+/// so capability refreshes and binary status checks do not repeatedly scan `/proc/self/maps`.
+fn is_host_musl_libc(platform: &str, arch: &str) -> bool {
+    if platform != "linux" {
+        return false;
+    }
+    static IS_MUSL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *IS_MUSL.get_or_init(|| {
+        let proc_maps = fs::read_to_string("/proc/self/maps");
+        detect_linux_musl(
+            proc_maps.as_deref().ok(),
+            Path::new("/"),
+            arch,
+            cfg!(target_env = "musl"),
+        )
+    })
 }
 
 fn sanitize_segment(segment: &str) -> String {
@@ -262,21 +360,62 @@ fn map_runtime_name(agent_type: &str) -> Option<&'static str> {
     }
 }
 
-fn resolve_archive_for_agent(agent_type: &str) -> Result<Result<ResolvedArchive, String>, String> {
+fn resolve_multi_platform_archive(
+    runtime_name: &'static str,
+    manifest_json: &str,
+    cmd: &str,
+    strip_components: u32,
+    host: HostTarget<'_>,
+) -> Result<Result<ResolvedArchive, String>, String> {
+    let base_platform_arch = format!("{}-{}", host.platform, host.arch);
+    if !matches!(host.platform, "darwin" | "linux" | "win32")
+        || !matches!(host.arch, "arm64" | "x64")
+    {
+        return Ok(Err(base_platform_arch));
+    }
+    let supports_musl_suffix = matches!(runtime_name, "claude-code" | "antigravity");
+    let platform_arch = if host.platform == "linux" && supports_musl_suffix && host.is_musl {
+        format!("{base_platform_arch}-musl")
+    } else {
+        base_platform_arch
+    };
+    let manifest: MultiPlatformManifest =
+        serde_json::from_str(manifest_json).map_err(|e| format!("invalid manifest: {e}"))?;
+    let Some(entry) = manifest.artifacts.get(&platform_arch) else {
+        return Ok(Err(platform_arch));
+    };
+    Ok(Ok(ResolvedArchive {
+        runtime_name,
+        version: manifest.version,
+        platform_arch,
+        is_node_package: false,
+        min_node_version: None,
+        file_name: entry.file_name.clone(),
+        sha256: entry.sha256.clone(),
+        size: entry.size,
+        cmd: cmd.to_string(),
+        strip_components,
+        executable_sha256: entry.executable_sha256.clone(),
+        executable_size: entry.executable_size,
+    }))
+}
+
+fn resolve_archive_with_host(
+    agent_type: &str,
+    host: HostTarget<'_>,
+) -> Result<Result<ResolvedArchive, String>, String> {
     let Some(runtime_name) = map_runtime_name(agent_type) else {
         return Err(format!("Unknown managed ACP agent: {agent_type}"));
     };
-    let (platform, arch) = host_platform_and_arch();
-    let is_windows = platform == "win32";
-    let platform_arch = format!("{platform}-{arch}");
+    let is_windows = host.platform == "win32";
 
     match runtime_name {
         "kimi-code" | "pi" => {
             if runtime_name == "pi"
-                && (!matches!(platform, "darwin" | "linux" | "win32")
-                    || !matches!(arch, "arm64" | "x64"))
+                && (!matches!(host.platform, "darwin" | "linux" | "win32")
+                    || !matches!(host.arch, "arm64" | "x64"))
             {
-                return Ok(Err(platform_arch));
+                return Ok(Err(format!("{}-{}", host.platform, host.arch)));
             }
             let raw = if runtime_name == "kimi-code" {
                 KIMI_MANIFEST_JSON
@@ -301,10 +440,6 @@ fn resolve_archive_for_agent(agent_type: &str) -> Result<Result<ResolvedArchive,
             }))
         }
         _ => {
-            if !matches!(platform, "darwin" | "linux" | "win32") || !matches!(arch, "arm64" | "x64")
-            {
-                return Ok(Err(platform_arch));
-            }
             let (raw, cmd, strip_components) = match runtime_name {
                 "antigravity" => (
                     ANTIGRAVITY_MANIFEST_JSON,
@@ -341,27 +476,13 @@ fn resolve_archive_for_agent(agent_type: &str) -> Result<Result<ResolvedArchive,
                 ),
                 _ => return Err(format!("Unknown managed ACP agent: {agent_type}")),
             };
-            let manifest: MultiPlatformManifest =
-                serde_json::from_str(raw).map_err(|e| format!("invalid manifest: {e}"))?;
-            let Some(entry) = manifest.artifacts.get(&platform_arch) else {
-                return Ok(Err(platform_arch));
-            };
-            Ok(Ok(ResolvedArchive {
-                runtime_name,
-                version: manifest.version,
-                platform_arch,
-                is_node_package: false,
-                min_node_version: None,
-                file_name: entry.file_name.clone(),
-                sha256: entry.sha256.clone(),
-                size: entry.size,
-                cmd: cmd.to_string(),
-                strip_components,
-                executable_sha256: entry.executable_sha256.clone(),
-                executable_size: entry.executable_size,
-            }))
+            resolve_multi_platform_archive(runtime_name, raw, cmd, strip_components, host)
         }
     }
+}
+
+fn resolve_archive_for_agent(agent_type: &str) -> Result<Result<ResolvedArchive, String>, String> {
+    resolve_archive_with_host(agent_type, current_host_target())
 }
 
 fn read_install_dir(
@@ -509,6 +630,14 @@ fn check_host_node_compat(min_node: Option<&str>) -> Option<(String, String)> {
 }
 
 pub(crate) fn query_acp_binary_status(install_root: &Path, agent_type: &str) -> AcpBinaryStatus {
+    query_acp_binary_status_with_host(install_root, agent_type, current_host_target())
+}
+
+fn query_acp_binary_status_with_host(
+    install_root: &Path,
+    agent_type: &str,
+    host: HostTarget<'_>,
+) -> AcpBinaryStatus {
     if crate::launch::builtin::find_builtin_spec(agent_type)
         .is_some_and(|s| s.runtime_name.is_none())
     {
@@ -524,7 +653,7 @@ pub(crate) fn query_acp_binary_status(install_root: &Path, agent_type: &str) -> 
             error: None,
         };
     }
-    let archive = match resolve_archive_for_agent(agent_type) {
+    let archive = match resolve_archive_with_host(agent_type, host) {
         Ok(Ok(a)) => a,
         Ok(Err(platform_arch)) => {
             return AcpBinaryStatus {
@@ -1166,7 +1295,27 @@ pub(crate) fn install_acp_binary_deduped(
     agent_type: &str,
     on_progress: &(dyn Fn(AcpBinaryProgress) + Send + Sync),
 ) -> AcpBinaryInstallOutcome {
-    let archive = match resolve_archive_for_agent(agent_type) {
+    install_acp_binary_deduped_with_host(
+        registry,
+        source,
+        install_root,
+        proxy_url,
+        agent_type,
+        current_host_target(),
+        on_progress,
+    )
+}
+
+fn install_acp_binary_deduped_with_host(
+    registry: &InFlightRegistry,
+    source: &ManagedArtifactSource,
+    install_root: &Path,
+    proxy_url: Option<&str>,
+    agent_type: &str,
+    host: HostTarget<'_>,
+    on_progress: &(dyn Fn(AcpBinaryProgress) + Send + Sync),
+) -> AcpBinaryInstallOutcome {
+    let archive = match resolve_archive_with_host(agent_type, host) {
         Ok(Ok(a)) => a,
         Ok(Err(platform_arch)) => {
             on_progress(AcpBinaryProgress {
@@ -1377,4 +1526,362 @@ pub(crate) fn install_acp_binary_deduped(
         .expect("in-flight lock")
         .remove(&key);
     outcome
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn linux_host(arch: &'static str, is_musl: bool) -> HostTarget<'static> {
+        HostTarget {
+            platform: "linux",
+            arch,
+            is_musl,
+        }
+    }
+
+    #[test]
+    fn resolves_musl_archives_only_for_claude_code_and_antigravity_on_linux_musl() {
+        let claude_manifest: MultiPlatformManifest =
+            serde_json::from_str(CLAUDE_MANIFEST_JSON).unwrap();
+        let agy_manifest: MultiPlatformManifest =
+            serde_json::from_str(ANTIGRAVITY_MANIFEST_JSON).unwrap();
+
+        for (agent, arch, expected_key, expected_file) in [
+            (
+                "claude",
+                "x64",
+                "linux-x64-musl",
+                claude_manifest.artifacts["linux-x64-musl"]
+                    .file_name
+                    .as_str(),
+            ),
+            (
+                "claude-code",
+                "arm64",
+                "linux-arm64-musl",
+                claude_manifest.artifacts["linux-arm64-musl"]
+                    .file_name
+                    .as_str(),
+            ),
+            (
+                "antigravity",
+                "x64",
+                "linux-x64-musl",
+                agy_manifest.artifacts["linux-x64-musl"].file_name.as_str(),
+            ),
+            (
+                "antigravity",
+                "arm64",
+                "linux-arm64-musl",
+                agy_manifest.artifacts["linux-arm64-musl"]
+                    .file_name
+                    .as_str(),
+            ),
+        ] {
+            let resolved = resolve_archive_with_host(agent, linux_host(arch, true))
+                .expect("known agent")
+                .expect("musl archive present");
+            assert_eq!(resolved.platform_arch, expected_key);
+            assert_eq!(resolved.file_name, expected_file);
+        }
+
+        // Non-musl Linux keeps glibc archive keys.
+        let claude_glibc = resolve_archive_with_host("claude-code", linux_host("x64", false))
+            .unwrap()
+            .unwrap();
+        assert_eq!(claude_glibc.platform_arch, "linux-x64");
+        assert_eq!(
+            claude_glibc.file_name,
+            claude_manifest.artifacts["linux-x64"].file_name
+        );
+
+        let agy_glibc = resolve_archive_with_host("antigravity", linux_host("arm64", false))
+            .unwrap()
+            .unwrap();
+        assert_eq!(agy_glibc.platform_arch, "linux-arm64");
+        assert_eq!(
+            agy_glibc.file_name,
+            agy_manifest.artifacts["linux-arm64"].file_name
+        );
+
+        // Other runtimes are unaffected by musl host detection.
+        for (agent, expected_platform) in [
+            ("codex", "linux-x64"),
+            ("grok", "linux-x64"),
+            ("grok-build", "linux-arm64"),
+            ("devin", "linux-x64"),
+            ("pi", "node"),
+            ("kimi", "node"),
+            ("kimi-code", "node"),
+        ] {
+            let arch = if agent == "grok-build" {
+                "arm64"
+            } else {
+                "x64"
+            };
+            let resolved = resolve_archive_with_host(agent, linux_host(arch, true))
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                resolved.platform_arch, expected_platform,
+                "{agent} must not append -musl"
+            );
+        }
+
+        // Non-Linux hosts never select -musl even if is_musl flag were set.
+        for (platform, arch, expected) in [
+            ("darwin", "arm64", "darwin-arm64"),
+            ("darwin", "x64", "darwin-x64"),
+            ("win32", "x64", "win32-x64"),
+            ("win32", "arm64", "win32-arm64"),
+        ] {
+            let resolved = resolve_archive_with_host(
+                "claude-code",
+                HostTarget {
+                    platform,
+                    arch,
+                    is_musl: true,
+                },
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(resolved.platform_arch, expected);
+        }
+    }
+
+    #[test]
+    fn missing_manifest_entry_or_unsupported_platform_returns_unsupported_without_glibc_fallback() {
+        let partial_manifest = r#"{
+            "version": "9.9.9",
+            "artifacts": {
+                "linux-x64": {
+                    "fileName": "claude-linux-x64.tar.zst",
+                    "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "size": 1234
+                }
+            }
+        }"#;
+        let missing_musl = resolve_multi_platform_archive(
+            "claude-code",
+            partial_manifest,
+            "claude",
+            1,
+            linux_host("x64", true),
+        )
+        .expect("valid manifest json")
+        .expect_err("musl must not fall back to glibc linux-x64");
+        assert_eq!(missing_musl, "linux-x64-musl");
+
+        // Unsupported OS/arch report `<platform>-<arch>` without `-musl` suffix, matching TS.
+        for (agent, host, expected) in [
+            (
+                "claude-code",
+                HostTarget {
+                    platform: "freebsd",
+                    arch: "x64",
+                    is_musl: true,
+                },
+                "freebsd-x64",
+            ),
+            ("claude-code", linux_host("riscv64", true), "linux-riscv64"),
+            ("pi", linux_host("riscv64", true), "linux-riscv64"),
+        ] {
+            let err_plat = resolve_archive_with_host(agent, host)
+                .unwrap()
+                .expect_err("expected unsupported platform");
+            assert_eq!(err_plat, expected);
+        }
+
+        // `kimi-code` remains platform-independent (`node`) across unsupported hosts, matching TS.
+        let kimi = resolve_archive_with_host(
+            "kimi-code",
+            HostTarget {
+                platform: "freebsd",
+                arch: "riscv64",
+                is_musl: false,
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(kimi.platform_arch, "node");
+    }
+
+    #[test]
+    fn detects_linux_musl_from_proc_maps_and_rootfs_without_false_positives() {
+        let temp = tempfile::tempdir().unwrap();
+
+        // 1. Dynamic musl binary via /proc/self/maps.
+        let musl_maps = "7f000000-7f001000 r-xp 00000000 08:01 123 /lib/ld-musl-x86_64.so.1\n";
+        assert!(detect_linux_musl(
+            Some(musl_maps),
+            temp.path(),
+            "x64",
+            false
+        ));
+
+        // 2. Alpine with gcompat maps both ld-musl and ld-linux -> still musl.
+        let gcompat_maps = concat!(
+            "7f000000-7f001000 r-xp 00000000 08:01 123 /lib/ld-musl-x86_64.so.1\n",
+            "7f002000-7f003000 r-xp 00000000 08:01 124 /lib/ld-linux-x86-64.so.2\n",
+        );
+        assert!(detect_linux_musl(
+            Some(gcompat_maps),
+            temp.path(),
+            "x64",
+            false
+        ));
+
+        // 3. Dynamic glibc binary (including upgraded `(deleted)` suffix) -> not musl.
+        let glibc_maps =
+            "7f000000-7f001000 r-xp 00000000 08:01 123 /lib/x86_64-linux-gnu/libc.so.6 (deleted)\n";
+        assert!(!detect_linux_musl(
+            Some(glibc_maps),
+            temp.path(),
+            "x64",
+            true
+        ));
+
+        // 4. Static musl-compiled binary on Ubuntu glibc with `apt install musl` present -> glibc.
+        let ubuntu_root = temp.path().join("ubuntu-with-musl-pkg");
+        fs::create_dir_all(ubuntu_root.join("lib/x86_64-linux-gnu")).unwrap();
+        fs::create_dir_all(ubuntu_root.join("lib64")).unwrap();
+        fs::write(ubuntu_root.join("lib/x86_64-linux-gnu/libc.so.6"), b"").unwrap();
+        fs::write(ubuntu_root.join("lib64/ld-linux-x86-64.so.2"), b"").unwrap();
+        fs::write(ubuntu_root.join("lib/ld-musl-x86_64.so.1"), b"").unwrap();
+        assert!(!detect_linux_musl(Some(""), &ubuntu_root, "x64", true));
+
+        // 5. Static binary on Alpine rootfs (even with gcompat ld-linux) -> musl.
+        let alpine_root = temp.path().join("alpine");
+        fs::create_dir_all(alpine_root.join("etc")).unwrap();
+        fs::create_dir_all(alpine_root.join("lib64")).unwrap();
+        fs::write(alpine_root.join("etc/alpine-release"), b"3.20.0\n").unwrap();
+        fs::write(alpine_root.join("lib64/ld-linux-x86-64.so.2"), b"").unwrap();
+        assert!(detect_linux_musl(None, &alpine_root, "x64", false));
+
+        // 6. Minimal musl rootfs without /etc/alpine-release -> musl.
+        let minimal_musl = temp.path().join("minimal-musl");
+        fs::create_dir_all(minimal_musl.join("lib")).unwrap();
+        fs::write(minimal_musl.join("lib/ld-musl-aarch64.so.1"), b"").unwrap();
+        assert!(detect_linux_musl(None, &minimal_musl, "arm64", false));
+
+        // 7. Empty rootfs + no proc_maps falls back to compile-time target_env.
+        let empty_root = temp.path().join("empty");
+        fs::create_dir_all(&empty_root).unwrap();
+        assert!(detect_linux_musl(None, &empty_root, "x64", true));
+        assert!(!detect_linux_musl(None, &empty_root, "x64", false));
+    }
+
+    #[test]
+    fn status_and_offline_install_use_musl_cache_slot_without_glibc_cross_contamination() {
+        let temp = tempfile::tempdir().unwrap();
+        let install_root = temp.path().join("agent-binaries");
+        let manifest: MultiPlatformManifest = serde_json::from_str(CLAUDE_MANIFEST_JSON).unwrap();
+        let glibc_entry = &manifest.artifacts["linux-x64"];
+        let musl_entry = &manifest.artifacts["linux-x64-musl"];
+
+        // Seed only a glibc `linux-x64` installation under install_root.
+        let glibc_dir = install_root
+            .join("claude-code")
+            .join(&manifest.version)
+            .join("linux-x64");
+        fs::create_dir_all(&glibc_dir).unwrap();
+        fs::write(glibc_dir.join("claude"), b"glibc-bin").unwrap();
+        fs::write(glibc_dir.join(COMPLETE_MARKER), b"").unwrap();
+        fs::write(
+            glibc_dir.join("metadata.json"),
+            serde_json::to_vec(&InstallMetadataV1 {
+                schema_version: 1,
+                runtime_name: "claude-code".to_string(),
+                runtime_version: manifest.version.clone(),
+                platform_arch: "linux-x64".to_string(),
+                command: "claude".to_string(),
+                min_node_version: None,
+                archive_sha256: glibc_entry.sha256.clone(),
+                archive_size: glibc_entry.size,
+                installed_at: "2026-01-01T00:00:00Z".to_string(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        // A musl host must NOT reuse the glibc installation.
+        let musl_status =
+            query_acp_binary_status_with_host(&install_root, "claude", linux_host("x64", true));
+        assert_eq!(musl_status.status, "not-installed");
+        assert_eq!(musl_status.platform_arch.as_deref(), Some("linux-x64-musl"));
+
+        // Offline bundle lookup on musl must demand `linux-x64-musl/<fileName>`.
+        let bundle_dir = temp.path().join("offline-bundle");
+        let reg = InFlightRegistry::default();
+        let outcome = install_acp_binary_deduped_with_host(
+            &reg,
+            &ManagedArtifactSource::OfflineBundle {
+                bundle_dir: bundle_dir.clone(),
+            },
+            &install_root,
+            None,
+            "claude",
+            linux_host("x64", true),
+            &|_| {},
+        );
+        assert!(!outcome.success);
+        let err = outcome.error.expect("offline bundle error");
+        assert!(err.contains("linux-x64-musl"), "{err}");
+        assert!(err.contains(&musl_entry.file_name), "{err}");
+
+        // Seeding `linux-x64-musl` resolves cleanly to the musl command.
+        let musl_dir = install_root
+            .join("claude-code")
+            .join(&manifest.version)
+            .join("linux-x64-musl");
+        fs::create_dir_all(&musl_dir).unwrap();
+        fs::write(musl_dir.join("claude"), b"musl-bin").unwrap();
+        fs::write(musl_dir.join(COMPLETE_MARKER), b"").unwrap();
+        fs::write(
+            musl_dir.join("metadata.json"),
+            serde_json::to_vec(&InstallMetadataV1 {
+                schema_version: 1,
+                runtime_name: "claude-code".to_string(),
+                runtime_version: manifest.version.clone(),
+                platform_arch: "linux-x64-musl".to_string(),
+                command: "claude".to_string(),
+                min_node_version: None,
+                archive_sha256: musl_entry.sha256.clone(),
+                archive_size: musl_entry.size,
+                installed_at: "2026-01-01T00:00:00Z".to_string(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let musl_installed =
+            query_acp_binary_status_with_host(&install_root, "claude", linux_host("x64", true));
+        assert_eq!(musl_installed.status, "installed");
+        assert_eq!(
+            musl_installed.platform_arch.as_deref(),
+            Some("linux-x64-musl")
+        );
+        assert_eq!(
+            musl_installed.command.as_deref(),
+            Some(musl_dir.join("claude").to_string_lossy().as_ref())
+        );
+
+        // Unsupported platform emits `unsupported-platform` and fails install explicitly.
+        let events = Mutex::new(Vec::new());
+        let unsupported_out = install_acp_binary_deduped_with_host(
+            &reg,
+            &ManagedArtifactSource::Disabled,
+            &install_root,
+            None,
+            "claude",
+            linux_host("riscv64", true),
+            &|ev| events.lock().expect("events lock").push(ev),
+        );
+        assert!(!unsupported_out.success);
+        let events = events.into_inner().expect("events inner");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].status, "unsupported-platform");
+        assert_eq!(events[0].platform_arch.as_deref(), Some("linux-riscv64"));
+    }
 }
