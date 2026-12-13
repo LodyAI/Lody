@@ -325,102 +325,6 @@ mod cases {
     }
 
     #[cfg(feature = "connected")]
-    async fn handle_streams_test_http(
-        srv_state: &AsyncMutex<ConnectedTestHub>,
-        method: &str,
-        req_path: &str,
-        tok: String,
-        raw_body: Vec<u8>,
-    ) -> Vec<u8> {
-        let (path_only, query) = req_path.split_once('?').unwrap_or((req_path, ""));
-        let mut g = srv_state.lock().await;
-        g.http_calls.push((req_path.to_string(), tok.clone()));
-        if method == "PUT" {
-            let len = g
-                .streams_chunks
-                .entry(path_only.to_string())
-                .or_default()
-                .len();
-            return format!(
-                "HTTP/1.1 201 Created\r\nContent-Type: application/octet-stream\r\nStream-Next-Offset: {len:020}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-            )
-            .into_bytes();
-        }
-        if method == "POST" {
-            if let Some(code) = g.streams_fail_post_status {
-                g.streams_failed_posts.push((tok, code));
-                return format!(
-                    "HTTP/1.1 {code} Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                )
-                .into_bytes();
-            }
-            let Some(chunks) = g.streams_chunks.get_mut(path_only) else {
-                return b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                    .to_vec();
-            };
-            chunks.push(raw_body.clone());
-            let next = chunks.len();
-            g.streams_appends.push((path_only.to_string(), raw_body));
-            return format!(
-                "HTTP/1.1 200 OK\r\nStream-Next-Offset: {next:020}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-            )
-            .into_bytes();
-        }
-        if method == "GET"
-            && let Some(base) = path_only.strip_suffix("/bootstrap")
-            && let Some(chunks) = g.streams_chunks.get(base)
-        {
-            let b = "lody-boot-b";
-            let mut body =
-                format!("--{b}\r\nContent-Type: application/octet-stream\r\n\r\n\r\n").into_bytes();
-            for chunk in chunks {
-                body.extend_from_slice(
-                    format!("--{b}\r\nContent-Type: application/octet-stream\r\n\r\n").as_bytes(),
-                );
-                body.extend_from_slice(chunk);
-                body.extend_from_slice(b"\r\n");
-            }
-            body.extend_from_slice(format!("--{b}--\r\n").as_bytes());
-            let next = chunks.len();
-            let mut resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: multipart/mixed; boundary={b}\r\nStream-Snapshot-Offset: -1\r\nStream-Next-Offset: {next:020}\r\nStream-Up-To-Date: true\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
-            )
-            .into_bytes();
-            resp.extend_from_slice(&body);
-            return resp;
-        }
-        if method == "GET"
-            && let Some(chunks) = g.streams_chunks.get(path_only)
-        {
-            let idx = query
-                .split('&')
-                .find_map(|p| p.strip_prefix("offset="))
-                .filter(|v| *v != "-1")
-                .and_then(|v| v.parse::<usize>().ok())
-                .unwrap_or(0);
-            let total = chunks.len();
-            if idx >= total {
-                return format!(
-                    "HTTP/1.1 204 No Content\r\nStream-Next-Offset: {total:020}\r\nStream-Up-To-Date: true\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                )
-                .into_bytes();
-            }
-            let chunk = &chunks[idx];
-            let next = idx + 1;
-            let up_to_date = next >= total;
-            let mut resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nStream-Next-Offset: {next:020}\r\nStream-Up-To-Date: {up_to_date}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                chunk.len()
-            )
-            .into_bytes();
-            resp.extend_from_slice(chunk);
-            return resp;
-        }
-        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
-    }
-
-    #[cfg(feature = "connected")]
     pub(super) fn connected_test_profile(server_id: &str, origin: &str) -> ServerProfile {
         use lody_core::{
             BackendCapabilities, BackendNetworkPolicy, ServerId, WellKnownDiscoveryDoc,
@@ -489,9 +393,10 @@ mod cases {
                     };
                     if req_path.starts_with("/streams/") {
                         let tok = bearer.unwrap_or_default();
-                        let resp =
-                            handle_streams_test_http(&srv_state, &method, &req_path, tok, raw_body)
-                                .await;
+                        let resp = super::offline_inflight_tests::handle_streams_test_http(
+                            &srv_state, &method, &req_path, tok, raw_body,
+                        )
+                        .await;
                         drop(stream.write_all(&resp).await);
                         return;
                     }
@@ -2995,3 +2900,7 @@ mod cases {
 #[cfg(test)]
 #[path = "assembly_connected_outbox_tests.rs"]
 mod outbox_tests;
+
+#[cfg(test)]
+#[path = "assembly_connected_offline_inflight_tests.rs"]
+mod offline_inflight_tests;
