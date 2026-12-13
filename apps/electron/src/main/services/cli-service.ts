@@ -1428,6 +1428,7 @@ export class CliService {
       connectivity: supervisorState.runtime?.connectivity,
       runtime: supervisorState.runtime,
       runtimeOwnership: supervisorState.runtimeOwnership,
+      ...(supervisorState.probeUnavailable ? { probeUnavailable: true as const } : {}),
       message: supervisorState.message,
       ...(supervisorState.phase === 'fatal' && this.hostAccessDenied
         ? { hostAccessDenied: true as const }

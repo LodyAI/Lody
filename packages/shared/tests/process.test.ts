@@ -16,7 +16,12 @@ import {
   readProcessStartIdentity,
   readProcessStartIdentityLegacy,
 } from '../src/node/process';
-import { terminateTree, windowsTree, type NodeProcessApi } from '../src/node/process';
+import {
+  posixGroupTree,
+  terminateTree,
+  windowsTree,
+  type NodeProcessApi,
+} from '../src/node/process';
 import { resolveWindowsCommand } from '../src/node/process';
 import { FakeProcessTable } from '../src/node/process-testing';
 
@@ -386,5 +391,28 @@ describe('readProcessStartIdentity', () => {
 
         expect(yield* readProcessStartIdentity(exitedPid)).toBeNull();
       }).pipe(Effect.scoped, Effect.provide(processLayer({})))
+  );
+
+  it.effect('supports async listProcessGroup results and treats null as still alive', () =>
+    Effect.gen(function* () {
+      const table = new FakeProcessTable('darwin');
+      const zombieOnlyTree = posixGroupTree(
+        {
+          ...table.api,
+          listProcessGroup: async () => [{ pid: 4242, zombie: true }],
+        },
+        4242
+      );
+      expect(yield* zombieOnlyTree.hasRunningMembers!).toBe(false);
+
+      const unknownTree = posixGroupTree(
+        {
+          ...table.api,
+          listProcessGroup: async () => null,
+        },
+        4242
+      );
+      expect(yield* unknownTree.hasRunningMembers!).toBe(true);
+    })
   );
 });

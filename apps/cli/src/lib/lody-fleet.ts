@@ -197,6 +197,26 @@ function keepsEncryptedMode(
   );
 }
 
+const FLEET_WORKSPACE_RETRY_INITIAL_DELAY_MS = 5_000;
+const FLEET_WORKSPACE_RETRY_MAX_DELAY_MS = 5 * 60_000;
+
+function isPermanentLocalStoreError(error: unknown, seen = new Set<unknown>()): boolean {
+  if (!error || typeof error !== 'object' || seen.has(error)) return false;
+  seen.add(error);
+  const candidate = error as {
+    readonly _tag?: unknown;
+    readonly reason?: unknown;
+    readonly cause?: unknown;
+  };
+  if (candidate._tag === 'LocalStoreError') {
+    return candidate.reason === 'corrupt' || candidate.reason === 'incompatible';
+  }
+  if (candidate.cause !== undefined) {
+    return isPermanentLocalStoreError(candidate.cause, seen);
+  }
+  return false;
+}
+
 export class LodyFleet {
   private readonly resolveStandalonePluginOperation?: ResolveStandalonePluginOperation;
   private pluginWorkspaceId?: string;
@@ -295,6 +315,9 @@ export class LodyFleet {
   private readonly unreadableBindings = new Map<string, Set<string>>();
   private readonly unreadableBindingDelayMs = new Map<string, number>();
   private readonly unreadableBindingStacksLogged = new Set<string>();
+  private readonly startRetryDelayMs = new Map<string, number>();
+  private readonly failedStartWorkspaceIds = new Set<string>();
+  private readonly quarantinedWorkspaceIds = new Set<string>();
   private reconcileRetryTimer: NodeJS.Timeout | null = null;
   private reconcileRetryDelayMs = 0;
 
@@ -1220,8 +1243,19 @@ export class LodyFleet {
   ): Promise<void> {
     if (this.stopped) return;
 
+    const previousDesired = new Map(this.desiredWorkspaces);
     this.desiredWorkspaces.clear();
     for (const workspace of next) {
+      const prior = previousDesired.get(workspace.id);
+      if (
+        prior &&
+        this.quarantinedWorkspaceIds.has(workspace.id) &&
+        (prior.contentMode !== workspace.contentMode || prior.role !== workspace.role)
+      ) {
+        this.quarantinedWorkspaceIds.delete(workspace.id);
+        this.failedStartWorkspaceIds.delete(workspace.id);
+        this.startRetryDelayMs.delete(workspace.id);
+      }
       this.desiredWorkspaces.set(workspace.id, workspace);
       const runtime = this.runtimes.get(workspace.id);
       if (runtime && !keepsEncryptedMode(runtime.workspace, workspace)) {
@@ -1235,12 +1269,18 @@ export class LodyFleet {
       ...this.retryTimers.keys(),
       ...this.startInFlight.keys(),
       ...this.waitingForPairing,
+      ...this.quarantinedWorkspaceIds,
+      ...this.failedStartWorkspaceIds,
     ]);
 
     // Remove workspaces no longer present.
     for (const workspaceId of prevIds) {
       if (nextIds.has(workspaceId)) continue;
       this.waitingForPairing.delete(workspaceId);
+      this.quarantinedWorkspaceIds.delete(workspaceId);
+      this.failedStartWorkspaceIds.delete(workspaceId);
+      this.startRetryDelayMs.delete(workspaceId);
+      this.runtimeStateReporter.clearIssue(`workspace_start_failed:${workspaceId}`);
       if (options.retainRunningWorkspaceIds?.has(workspaceId) && this.runtimes.has(workspaceId)) {
         continue;
       }
@@ -1252,7 +1292,10 @@ export class LodyFleet {
     // Workspace repos are independent SQLite databases. Start a small bounded
     // batch concurrently so one slow workspace does not serialize fleet readiness.
     const workspacesToStart = next.filter(
-      (workspace) => !this.runtimes.has(workspace.id) && !this.waitingForPairing.has(workspace.id)
+      (workspace) =>
+        !this.runtimes.has(workspace.id) &&
+        !this.waitingForPairing.has(workspace.id) &&
+        !this.quarantinedWorkspaceIds.has(workspace.id)
     );
     for (
       let index = 0;
@@ -1826,6 +1869,9 @@ export class LodyFleet {
             Date.now() - workspaceStartAt
           }`
         );
+        this.startRetryDelayMs.delete(workspace.id);
+        this.failedStartWorkspaceIds.delete(workspace.id);
+        this.quarantinedWorkspaceIds.delete(workspace.id);
         this.runtimeStateReporter.clearIssue(`workspace_start_failed:${workspace.id}`);
         this.refreshRuntimeState();
         // Observation is not a prerequisite for pollers, schedules or runtime readiness.
@@ -1893,6 +1939,9 @@ export class LodyFleet {
           (error.message === 'e2ee_pairing_required' || error.message === 'e2ee_device_revoked')
         ) {
           this.waitingForPairing.add(workspace.id);
+          this.failedStartWorkspaceIds.delete(workspace.id);
+          this.quarantinedWorkspaceIds.delete(workspace.id);
+          this.startRetryDelayMs.delete(workspace.id);
           this.runtimeStateReporter.clearIssue(`workspace_start_failed:${workspace.id}`);
           return;
         }
@@ -1900,14 +1949,34 @@ export class LodyFleet {
           error,
           { includeStack: true }
         )}`;
-        this.logger.warn(message);
+        this.failedStartWorkspaceIds.add(workspace.id);
         this.runtimeStateReporter.upsertIssue({
           code: `workspace_start_failed:${workspace.id}`,
           severity: 'warning',
           recoverable: true,
           message,
         });
-        this.scheduleRetry(workspace);
+        if (isPermanentLocalStoreError(error)) {
+          if (!this.quarantinedWorkspaceIds.has(workspace.id)) {
+            this.logger.warn(message);
+          }
+          this.quarantinedWorkspaceIds.add(workspace.id);
+          this.startRetryDelayMs.delete(workspace.id);
+          const existingTimer = this.retryTimers.get(workspace.id);
+          if (existingTimer) {
+            clearTimeout(existingTimer);
+            this.retryTimers.delete(workspace.id);
+          }
+          return;
+        }
+        this.logger.warn(message);
+        const delayMs =
+          this.startRetryDelayMs.get(workspace.id) ?? FLEET_WORKSPACE_RETRY_INITIAL_DELAY_MS;
+        this.startRetryDelayMs.set(
+          workspace.id,
+          Math.min(delayMs * 2, FLEET_WORKSPACE_RETRY_MAX_DELAY_MS)
+        );
+        this.scheduleRetry(workspace, delayMs);
       })
       .finally(() => {
         this.startInFlight.delete(workspace.id);
@@ -1941,6 +2010,9 @@ export class LodyFleet {
       clearTimeout(retryTimer);
     }
     this.retryTimers.delete(workspaceId);
+    this.startRetryDelayMs.delete(workspaceId);
+    this.failedStartWorkspaceIds.delete(workspaceId);
+    this.quarantinedWorkspaceIds.delete(workspaceId);
     this.clearUnreadableBinding(workspaceId);
 
     this.encryptedAuthorityConfirmedAt.delete(workspaceId);
@@ -2215,7 +2287,11 @@ export class LodyFleet {
 
   private refreshRuntimeState(): void {
     const desiredCount = [...this.desiredWorkspaces.keys()].filter(
-      (id) => !this.waitingForPairing.has(id)
+      (id) =>
+        !this.waitingForPairing.has(id) &&
+        !this.modeConflictWorkspaceIds.has(id) &&
+        !this.quarantinedWorkspaceIds.has(id) &&
+        !this.failedStartWorkspaceIds.has(id)
     ).length;
     let connectedCount = 0;
     let reconnectingCount = 0;
@@ -2252,7 +2328,9 @@ export class LodyFleet {
     const hasWorkspaceRetry = this.retryTimers.size > 0 || this.startInFlight.size > 0;
     const nextConnectivity: CliRuntimeConnectivity =
       desiredCount === 0
-        ? 'online'
+        ? hasWorkspaceRetry
+          ? 'reconnecting'
+          : 'online'
         : connectedCount === desiredCount
           ? 'online'
           : reconnectingCount > 0 || hasWorkspaceRetry
@@ -3026,6 +3104,9 @@ export class LodyFleet {
           onUnavailable: () => this.logger.debug('e2ee_background_unavailable'),
         });
         this.waitingForPairing.delete(workspace.id);
+        this.quarantinedWorkspaceIds.delete(workspace.id);
+        this.failedStartWorkspaceIds.delete(workspace.id);
+        this.startRetryDelayMs.delete(workspace.id);
         // Activation verified admission and installed the current key; the runtime start
         // (Loro rooms, machine runtime) is not part of the pairing answer. startWorkspace
         // registers its startInFlight synchronously, so session requests, reset and

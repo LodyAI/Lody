@@ -634,7 +634,7 @@ describe('Lody workspace cloud-port composition', () => {
       repo: {
         openFlockDoc: async () => ({ flock: shared }),
         getMeta: () => ({
-          scan: async () => [...records.keys()].map((id) => ({ key: ['m', id] })),
+          scan: async () => [...records.keys()].map((id) => ({ key: ['e', id], value: true })),
         }),
         getDocMeta: async (id: string) => (records.has(id) ? { meta: records.get(id) } : undefined),
         deleteDoc: async (id: string) => void records.delete(id),
