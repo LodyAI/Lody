@@ -6426,7 +6426,6 @@ async fn x01_agent_runner_machine_rpc_blocks_params_session_spoof_and_unlisted_m
     server.shutdown().await;
     state.agent_subsystem.shutdown().await;
 }
-
 #[tokio::test]
 async fn x03_ui_client_cannot_export_notification_keys_via_client_execute() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -7572,4 +7571,525 @@ async fn app_server_session_call_tool_executes_real_tools_and_enforces_scope_and
 
     server.shutdown().await;
     state.agent_subsystem.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn app_server_session_call_tool_enforces_trusted_account_and_prevents_side_effects() {
+    use lody_app::{AppCommand, AppQuery, AppResponse};
+    use lody_app_server::{AppServerAssemblyConfig, build_assembled_server_state};
+    use lody_core::{
+        AuthAndAccessPort, BackendCapabilities, LodyControlBackend, ServerId, ServerProfile,
+        StreamsTokenPort, WellKnownDiscoveryDoc,
+    };
+    use lody_ports::{
+        BackendNetworkPolicy, CustomCommandSpec, MachineAccessCheck, MachineAccessDecision,
+        MachineId, PortResult, SessionId, StreamsSyncToken, TurnId, UserId, VerifiedPrincipal,
+        WorkspaceId,
+    };
+    use parking_lot::RwLock;
+
+    struct ToggleAuthPort {
+        current_user: Arc<RwLock<Option<UserId>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl AuthAndAccessPort for ToggleAuthPort {
+        async fn verify_machine_access(
+            &self,
+            _check: &MachineAccessCheck,
+        ) -> PortResult<MachineAccessDecision> {
+            Ok(MachineAccessDecision::Allowed)
+        }
+
+        async fn register_machine(
+            &self,
+            _workspace_id: &WorkspaceId,
+            _machine_id: &MachineId,
+        ) -> PortResult<()> {
+            Ok(())
+        }
+
+        async fn current_user_id(&self) -> PortResult<Option<UserId>> {
+            Ok(self.current_user.read().clone())
+        }
+    }
+
+    struct StubStreams;
+
+    #[async_trait::async_trait]
+    impl StreamsTokenPort for StubStreams {
+        async fn mint_streams_sync_token(
+            &self,
+            _workspace_id: &WorkspaceId,
+        ) -> PortResult<StreamsSyncToken> {
+            Err(lody_ports::PortError::capability_unavailable("streams"))
+        }
+    }
+
+    struct ToggleControlBackend {
+        profile: ServerProfile,
+        auth: ToggleAuthPort,
+        streams: StubStreams,
+    }
+
+    impl LodyControlBackend for ToggleControlBackend {
+        fn profile(&self) -> &ServerProfile {
+            &self.profile
+        }
+
+        fn auth_and_access(&self) -> &dyn AuthAndAccessPort {
+            &self.auth
+        }
+
+        fn streams_tokens(&self) -> &dyn StreamsTokenPort {
+            &self.streams
+        }
+    }
+
+    let acp_bin = build_scripted_acp_binary();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sock_path = dir.path().join("run").join("acct-guard.sock");
+    let barrier_dir = dir.path().join("barrier");
+    let event_log = dir.path().join("events.jsonl");
+    std::fs::create_dir_all(&barrier_dir).expect("barrier dir");
+
+    let current_user = Arc::new(RwLock::new(None));
+    let profile = ServerProfile {
+        server_id: ServerId("test-connected".to_string()),
+        server_origin: "https://api.example.test".to_string(),
+        discovery: WellKnownDiscoveryDoc {
+            schema_version: 1,
+            instance_id: "test-connected".to_string(),
+            control_api_url: "https://api.example.test/api".to_string(),
+            auth_issuer_url: "https://api.example.test".to_string(),
+            site_origin: None,
+            auth_methods: Vec::new(),
+            streams_sync_url: None,
+            blob_service_url: None,
+            artifact_mirror_url: None,
+            preview_tunnel_url: None,
+            iroh_relays: None,
+            capabilities: BackendCapabilities::local_only(),
+        },
+        network: BackendNetworkPolicy::default(),
+    };
+    let control_backend: Arc<dyn LodyControlBackend> = Arc::new(ToggleControlBackend {
+        profile: profile.clone(),
+        auth: ToggleAuthPort {
+            current_user: Arc::clone(&current_user),
+        },
+        streams: StubStreams,
+    });
+
+    let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let ids = Arc::new(SequentialIdGenerator::new(1));
+    let mut cfg = AppServerAssemblyConfig::new(
+        dir.path().to_path_buf(),
+        "host-acct-guard".to_string(),
+        None,
+        Arc::clone(&clock) as Arc<dyn lody_ports::ClockPort>,
+        Arc::clone(&ids) as Arc<dyn lody_ports::IdGeneratorPort>,
+    );
+    cfg.server_profile = Some(profile);
+    cfg.control_backend = Some(control_backend);
+    cfg.initial_agent_subsystem_enabled = true;
+    cfg.daemon_config.use_storage_lease = false;
+    let state = build_assembled_server_state(cfg)
+        .await
+        .expect("build connected assembled server");
+    let server = start_uds_server(&sock_path, Arc::clone(&state)).expect("start uds");
+
+    let mut host = RawPipeClient::connect(&sock_path).await;
+    pipe_handshake(
+        &mut host,
+        ClientRole::DesktopHost,
+        "host-acct-guard",
+        None,
+        "desktop-acct-guard",
+    )
+    .await;
+
+    let runtime = state
+        .agent_subsystem
+        .active_runtime()
+        .expect("agentSubsystem runtime active");
+    let ws_id = WorkspaceId("ws-conn".to_string());
+    let owner_uid = UserId("desktop-owner".to_string());
+    let owner_sid = SessionId("sess-owner".to_string());
+    let owner_tid = TurnId("turn-owner".to_string());
+    let other_sid = SessionId("sess-other".to_string());
+    let other_tid = TurnId("turn-other".to_string());
+
+    for (sid, tid, uid) in [
+        (&owner_sid, &owner_tid, &owner_uid),
+        (&other_sid, &other_tid, &UserId("other-user".to_string())),
+    ] {
+        let sess_barrier = barrier_dir.join(&sid.0);
+        std::fs::create_dir_all(&sess_barrier).expect("session barrier dir");
+        runtime
+            .execute_async(
+                &VerifiedPrincipal::LocalHost {
+                    caller_pid: None,
+                    account_id: Some(uid.clone()),
+                },
+                AppCommand::CreateSession {
+                    workspace_id: ws_id.clone(),
+                    session_id: sid.clone(),
+                    turn_id: tid.clone(),
+                    local_project_id: None,
+                    base_branch: None,
+                    use_worktree: false,
+                    adapter_id: "custom".to_string(),
+                    custom_acp: Some(CustomCommandSpec {
+                        command: acp_bin.clone(),
+                        args: vec![event_log.to_string_lossy().into_owned()],
+                    }),
+                    mcp_server_ids: Vec::new(),
+                    prompt: format!("[SCRIPTED:HOLD:{}]", sess_barrier.display()),
+                },
+            )
+            .await
+            .expect("start active turn");
+        let entered = sess_barrier.join("entered");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !entered.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("scripted ACP did not enter HOLD for {}", sid.0));
+    }
+
+    async fn mint_runner(
+        host: &mut RawPipeClient,
+        req_id: i64,
+        ws_id: &WorkspaceId,
+        sid: &SessionId,
+        tid: &TurnId,
+    ) -> RunnerMintTokenResult {
+        host.send_json(&JsonRpcRequest::new(
+            RequestId::Number(req_id),
+            METHOD_RUNNER_MINT_TOKEN,
+            Some(
+                serde_json::to_value(RunnerMintTokenParams {
+                    workspace_id: Some(ws_id.0.clone()),
+                    session_id: Some(sid.0.clone()),
+                    turn_id: Some(tid.0.clone()),
+                    ttl_ms: Some(60_000),
+                })
+                .expect("ser"),
+            ),
+        ))
+        .await;
+        let minted: JsonRpcResponse =
+            serde_json::from_value(host.recv_text_json().await).expect("mint resp");
+        serde_json::from_value(minted.result.expect("mint token")).expect("decode")
+    }
+    let owner_mint = mint_runner(&mut host, 1, &ws_id, &owner_sid, &owner_tid).await;
+    let other_mint = mint_runner(&mut host, 2, &ws_id, &other_sid, &other_tid).await;
+
+    let mut owner_runner = RawPipeClient::connect(&sock_path).await;
+    pipe_handshake(
+        &mut owner_runner,
+        ClientRole::AgentRunner,
+        &owner_mint.runner_token,
+        owner_mint.invocation_token.as_deref(),
+        "runner-owner",
+    )
+    .await;
+
+    let mut other_runner = RawPipeClient::connect(&sock_path).await;
+    pipe_handshake(
+        &mut other_runner,
+        ClientRole::AgentRunner,
+        &other_mint.runner_token,
+        other_mint.invocation_token.as_deref(),
+        "runner-other",
+    )
+    .await;
+
+    let preview_candidates_empty = || async {
+        let AppResponse::PreviewCandidatesListed { candidates } = runtime
+            .query_async(
+                &VerifiedPrincipal::LocalHost {
+                    caller_pid: None,
+                    account_id: Some(owner_uid.clone()),
+                },
+                AppQuery::ListPreviewCandidates {
+                    workspace_id: ws_id.clone(),
+                },
+            )
+            .await
+            .expect("list preview candidates")
+        else {
+            panic!("expected PreviewCandidatesListed");
+        };
+        candidates.is_empty()
+    };
+
+    // 1. Unauthenticated account (`current_user == None`) fails closed with zero side effects.
+    owner_runner
+        .send_json(&JsonRpcRequest::new(
+            RequestId::Number(9101),
+            "session/call-tool",
+            Some(
+                serde_json::to_value(SessionCallToolParams {
+                    workspace_id: ws_id.0.clone(),
+                    session_id: owner_sid.0.clone(),
+                    turn_id: Some(owner_tid.0.clone()),
+                    tool_name: "lody_report_preview_candidate".to_string(),
+                    arguments: json!({
+                        "targetUrl": "http://127.0.0.1:4321",
+                        "label": "must-not-succeed-unauth"
+                    }),
+                })
+                .expect("ser"),
+            ),
+        ))
+        .await;
+    let unauth_resp: JsonRpcResponse =
+        serde_json::from_value(owner_runner.recv_text_json().await).expect("unauth resp");
+    assert_eq!(
+        unauth_resp.error.as_ref().map(|e| e.code),
+        Some(error_codes::UNAUTHORIZED),
+        "unauthenticated account must fail closed: {:?}",
+        unauth_resp.error
+    );
+    assert!(preview_candidates_empty().await);
+
+    // 2. Authenticated account (`desktop-owner`): owner read-only tools succeed, mismatched user fails without side effects.
+    *current_user.write() = Some(owner_uid.clone());
+    owner_runner
+        .send_json(&JsonRpcRequest::new(
+            RequestId::Number(9105),
+            "session/call-tool",
+            Some(
+                serde_json::to_value(SessionCallToolParams {
+                    workspace_id: ws_id.0.clone(),
+                    session_id: owner_sid.0.clone(),
+                    turn_id: Some(owner_tid.0.clone()),
+                    tool_name: "lody_session_status_many".to_string(),
+                    arguments: json!({ "sessionIds": [owner_sid.0.clone()] }),
+                })
+                .expect("ser"),
+            ),
+        ))
+        .await;
+    let ok_resp: JsonRpcResponse =
+        serde_json::from_value(owner_runner.recv_text_json().await).expect("ok status resp");
+    let ok_status: lody_app_protocol::SessionCallToolResult = serde_json::from_value(
+        ok_resp
+            .result
+            .expect("authorized owner read-only status must succeed"),
+    )
+    .expect("decode status");
+    assert!(ok_status.ok);
+
+    other_runner
+        .send_json(&JsonRpcRequest::new(
+            RequestId::Number(9102),
+            "session/call-tool",
+            Some(
+                serde_json::to_value(SessionCallToolParams {
+                    workspace_id: ws_id.0.clone(),
+                    session_id: other_sid.0.clone(),
+                    turn_id: Some(other_tid.0.clone()),
+                    tool_name: "lody_session_status_many".to_string(),
+                    arguments: json!({ "sessionIds": [other_sid.0.clone()] }),
+                })
+                .expect("ser"),
+            ),
+        ))
+        .await;
+    let mismatch_read: JsonRpcResponse =
+        serde_json::from_value(other_runner.recv_text_json().await).expect("mismatch read resp");
+    assert_eq!(
+        mismatch_read.error.as_ref().map(|e| e.code),
+        Some(error_codes::FORBIDDEN),
+        "mismatched active turn user must be forbidden: {:?}",
+        mismatch_read.error
+    );
+
+    other_runner
+        .send_json(&JsonRpcRequest::new(
+            RequestId::Number(9103),
+            "session/call-tool",
+            Some(
+                serde_json::to_value(SessionCallToolParams {
+                    workspace_id: ws_id.0.clone(),
+                    session_id: other_sid.0.clone(),
+                    turn_id: Some(other_tid.0.clone()),
+                    tool_name: "lody_report_preview_candidate".to_string(),
+                    arguments: json!({
+                        "targetUrl": "http://127.0.0.1:4321",
+                        "label": "must-not-succeed-mismatch"
+                    }),
+                })
+                .expect("ser"),
+            ),
+        ))
+        .await;
+    let mismatch_preview: JsonRpcResponse =
+        serde_json::from_value(other_runner.recv_text_json().await).expect("mismatch preview resp");
+    assert_eq!(
+        mismatch_preview.error.as_ref().map(|e| e.code),
+        Some(error_codes::FORBIDDEN),
+        "mismatched preview candidate call must be forbidden: {:?}",
+        mismatch_preview.error
+    );
+    assert!(
+        preview_candidates_empty().await,
+        "rejected mismatch must not record preview candidate side effects"
+    );
+
+    for sid in [&owner_sid, &other_sid] {
+        std::fs::write(barrier_dir.join(&sid.0).join("release"), "done").expect("release");
+    }
+    server.shutdown().await;
+    state.agent_subsystem.shutdown().await;
+
+    // 3. Pure local-only app-server enforces local-host identity against mismatched turn user.
+    let local_dir = tempfile::tempdir().expect("local tempdir");
+    let local_sock = local_dir.path().join("run").join("local-acct-guard.sock");
+    let local_barrier = local_dir.path().join("barrier");
+    let local_log = local_dir.path().join("events.jsonl");
+    std::fs::create_dir_all(&local_barrier).expect("local barrier dir");
+    let local_clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let local_ids = Arc::new(SequentialIdGenerator::new(1));
+    let mut local_cfg = AppServerAssemblyConfig::new(
+        local_dir.path().to_path_buf(),
+        "host-local-guard".to_string(),
+        None,
+        Arc::clone(&local_clock) as Arc<dyn lody_ports::ClockPort>,
+        Arc::clone(&local_ids) as Arc<dyn lody_ports::IdGeneratorPort>,
+    );
+    local_cfg.initial_agent_subsystem_enabled = true;
+    local_cfg.daemon_config.use_storage_lease = false;
+    let local_state = build_assembled_server_state(local_cfg)
+        .await
+        .expect("build local assembled server");
+    let local_server =
+        start_uds_server(&local_sock, Arc::clone(&local_state)).expect("start local app server");
+    let local_runtime = local_state
+        .agent_subsystem
+        .active_runtime()
+        .expect("local runtime active");
+    let lws = WorkspaceId("local".to_string());
+    let lsid = SessionId("sess-local-mismatch".to_string());
+    let ltid = TurnId("turn-local-mismatch".to_string());
+    local_runtime
+        .execute_async(
+            &VerifiedPrincipal::LocalHost {
+                caller_pid: None,
+                account_id: Some(UserId("other-local-user".to_string())),
+            },
+            AppCommand::CreateSession {
+                workspace_id: lws.clone(),
+                session_id: lsid.clone(),
+                turn_id: ltid.clone(),
+                local_project_id: None,
+                base_branch: None,
+                use_worktree: false,
+                adapter_id: "custom".to_string(),
+                custom_acp: Some(CustomCommandSpec {
+                    command: acp_bin,
+                    args: vec![local_log.to_string_lossy().into_owned()],
+                }),
+                mcp_server_ids: Vec::new(),
+                prompt: format!("[SCRIPTED:HOLD:{}]", local_barrier.display()),
+            },
+        )
+        .await
+        .expect("create mismatched local session");
+    let local_entered = local_barrier.join("entered");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !local_entered.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("local scripted ACP did not enter HOLD");
+
+    let mut local_host = RawPipeClient::connect(&local_sock).await;
+    pipe_handshake(
+        &mut local_host,
+        ClientRole::DesktopHost,
+        "host-local-guard",
+        None,
+        "desktop-local-guard",
+    )
+    .await;
+    local_host
+        .send_json(&JsonRpcRequest::new(
+            RequestId::Number(1),
+            METHOD_RUNNER_MINT_TOKEN,
+            Some(
+                serde_json::to_value(RunnerMintTokenParams {
+                    workspace_id: Some(lws.0.clone()),
+                    session_id: Some(lsid.0.clone()),
+                    turn_id: Some(ltid.0.clone()),
+                    ttl_ms: Some(60_000),
+                })
+                .expect("ser"),
+            ),
+        ))
+        .await;
+    let local_minted: JsonRpcResponse =
+        serde_json::from_value(local_host.recv_text_json().await).expect("local mint resp");
+    let local_parsed: RunnerMintTokenResult =
+        serde_json::from_value(local_minted.result.expect("local mint")).expect("decode");
+    let mut local_runner = RawPipeClient::connect(&local_sock).await;
+    pipe_handshake(
+        &mut local_runner,
+        ClientRole::AgentRunner,
+        &local_parsed.runner_token,
+        local_parsed.invocation_token.as_deref(),
+        "runner-local-mismatch",
+    )
+    .await;
+    local_runner
+        .send_json(&JsonRpcRequest::new(
+            RequestId::Number(9104),
+            "session/call-tool",
+            Some(
+                serde_json::to_value(SessionCallToolParams {
+                    workspace_id: lws.0.clone(),
+                    session_id: lsid.0.clone(),
+                    turn_id: Some(ltid.0.clone()),
+                    tool_name: "lody_report_preview_candidate".to_string(),
+                    arguments: json!({
+                        "targetUrl": "http://127.0.0.1:4321",
+                        "label": "must-not-run-local-mismatch"
+                    }),
+                })
+                .expect("ser"),
+            ),
+        ))
+        .await;
+    let local_err: JsonRpcResponse =
+        serde_json::from_value(local_runner.recv_text_json().await).expect("local err resp");
+    assert_eq!(
+        local_err.error.as_ref().map(|e| e.code),
+        Some(error_codes::FORBIDDEN),
+        "local app-server mismatch must be forbidden: {:?}",
+        local_err.error
+    );
+    let AppResponse::PreviewCandidatesListed { candidates } = local_runtime
+        .query_async(
+            &VerifiedPrincipal::LocalHost {
+                caller_pid: None,
+                account_id: None,
+            },
+            AppQuery::ListPreviewCandidates { workspace_id: lws },
+        )
+        .await
+        .expect("list local preview candidates")
+    else {
+        panic!("expected PreviewCandidatesListed");
+    };
+    assert!(candidates.is_empty());
+
+    std::fs::write(local_barrier.join("release"), "done").expect("release local");
+    local_server.shutdown().await;
+    local_state.agent_subsystem.shutdown().await;
 }

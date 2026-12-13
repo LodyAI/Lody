@@ -2431,6 +2431,51 @@ fn live_daemon_machine_rpc_session_call_tool_parity_and_guards() {
     )
     .unwrap();
     assert_eq!(other_user_code, 403, "{other_user_body}");
+    let (other_preview_code, other_preview_body) = send_unix_http(
+        control_sock,
+        "POST",
+        "/machine-rpc",
+        tok,
+        Some(&json!({
+            "method": "session/call-tool",
+            "machineId": fixed_machine_id,
+            "workspaceId": "local",
+            "ownerSessionId": other_sid,
+            "params": {
+                "sessionId": other_sid,
+                "name": "lody_report_preview_candidate",
+                "arguments": {
+                    "targetUrl": "http://127.0.0.1:4321",
+                    "label": "forbidden-preview"
+                }
+            }
+        })),
+    )
+    .unwrap();
+    assert_eq!(other_preview_code, 403, "{other_preview_body}");
+    let (spoof_param_code, spoof_param_body) = send_unix_http(
+        control_sock,
+        "POST",
+        "/machine-rpc",
+        tok,
+        Some(&json!({
+            "method": "session/call-tool",
+            "machineId": fixed_machine_id,
+            "workspaceId": "local",
+            "ownerSessionId": other_sid,
+            "params": {
+                "sessionId": other_sid,
+                "name": "lody_report_preview_candidate",
+                "userId": "other-user",
+                "arguments": {
+                    "targetUrl": "http://127.0.0.1:4321",
+                    "label": "spoofed-param-preview"
+                }
+            }
+        })),
+    )
+    .unwrap();
+    assert_eq!(spoof_param_code, 400, "{spoof_param_body}");
     fs::write(other_barrier.join("release"), "done").unwrap();
 
     // 8. Release the active session's HOLD barrier; once idle, session/call-tool must reject.
@@ -2489,4 +2534,201 @@ fn live_daemon_machine_rpc_session_call_tool_parity_and_guards() {
     )
     .unwrap();
     assert_eq!(idle_code, 403, "idle session must be rejected: {idle_body}");
+}
+
+#[tokio::test]
+async fn execute_session_call_tool_rejects_unauth_or_mismatched_account_before_tool_dispatch() {
+    use lody_app::{
+        AppCommand, AppQuery, AppResponse, ApplicationService, MachineId, McpSessionReadOutcome,
+        PortError, PortErrorKind, PortResult, SessionId, SessionToolInvocationContext, TurnId,
+        UserId, VerifiedPrincipal, WorkspaceId,
+    };
+    use lody_entry::{McpDispatcher, SessionCallToolRequest, execute_session_call_tool};
+    use parking_lot::Mutex;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    struct IsolatedAuthService {
+        active_turn_user: Mutex<String>,
+        authenticated: Mutex<bool>,
+        reported_candidates: Mutex<Vec<String>>,
+    }
+
+    impl ApplicationService for IsolatedAuthService {
+        fn query(&self, _caller: &VerifiedPrincipal, query: AppQuery) -> PortResult<AppResponse> {
+            match query {
+                AppQuery::McpGetSessionStatuses { session_ids, .. } => {
+                    let items: Vec<Value> = session_ids
+                        .into_iter()
+                        .map(|sid| json!({ "sessionId": sid, "ok": true, "value": { "execution": { "executionState": "busy" } } }))
+                        .collect();
+                    Ok(AppResponse::McpSessionRead(McpSessionReadOutcome::Json {
+                        payload: json!({ "items": items }),
+                    }))
+                }
+                AppQuery::McpListSessions { .. } => {
+                    Ok(AppResponse::McpSessionRead(McpSessionReadOutcome::Json {
+                        payload: json!({ "items": [] }),
+                    }))
+                }
+                _ => Err(PortError::new(
+                    PortErrorKind::Unavailable,
+                    "unexpected query in isolated session/call-tool test",
+                )),
+            }
+        }
+
+        fn execute(
+            &self,
+            _caller: &VerifiedPrincipal,
+            command: AppCommand,
+        ) -> PortResult<AppResponse> {
+            match command {
+                AppCommand::ReportPreviewCandidate { candidate, .. } => {
+                    self.reported_candidates
+                        .lock()
+                        .push(format!("{}:{}", candidate.session_id.0, candidate.port));
+                    Ok(AppResponse::PreviewCandidateReported(candidate))
+                }
+                _ => Err(PortError::new(
+                    PortErrorKind::Unavailable,
+                    "unexpected command in isolated session/call-tool test",
+                )),
+            }
+        }
+
+        fn resolve_session_tool_invocation_context(
+            &self,
+            caller: &VerifiedPrincipal,
+            workspace_id: &WorkspaceId,
+            session_id: &SessionId,
+        ) -> PortResult<SessionToolInvocationContext> {
+            if !*self.authenticated.lock() {
+                return Err(PortError::new(
+                    PortErrorKind::Unauthorized,
+                    "Session tool requires an authenticated account",
+                ));
+            }
+            let expected_uid = match caller {
+                VerifiedPrincipal::LocalHost { account_id, .. }
+                | VerifiedPrincipal::AgentSession { account_id, .. } => account_id
+                    .as_ref()
+                    .map(|u| u.0.trim())
+                    .filter(|u| !u.is_empty()),
+                _ => {
+                    return Err(PortError::new(
+                        PortErrorKind::Forbidden,
+                        "remote principals cannot invoke local session/call-tool",
+                    ));
+                }
+            }
+            .ok_or_else(|| {
+                PortError::new(
+                    PortErrorKind::Unauthorized,
+                    "Session tool requires an established daemon account",
+                )
+            })?;
+            let turn_uid = self.active_turn_user.lock().clone();
+            if turn_uid != expected_uid {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "Session tool caller does not match active Turn user",
+                ));
+            }
+            Ok(SessionToolInvocationContext {
+                workspace_id: workspace_id.clone(),
+                session_id: session_id.clone(),
+                machine_id: MachineId("m-isolated".to_string()),
+                turn_id: Some(TurnId("t-1".to_string())),
+                requester_user_id: UserId(turn_uid),
+                workdir: None,
+                fallback_workdir: PathBuf::from("."),
+            })
+        }
+    }
+
+    let svc = Arc::new(IsolatedAuthService {
+        active_turn_user: Mutex::new("u-owner".to_string()),
+        authenticated: Mutex::new(true),
+        reported_candidates: Mutex::new(Vec::new()),
+    });
+    let dispatcher = McpDispatcher::new(Arc::clone(&svc) as Arc<dyn ApplicationService>, "0.1.0");
+    let ws = WorkspaceId("ws-isolated".to_string());
+    let sid = SessionId("sess-isolated".to_string());
+
+    // Authorized read-only tool returns real status.
+    let ok = execute_session_call_tool(SessionCallToolRequest {
+        service: Arc::clone(&svc) as Arc<dyn ApplicationService>,
+        dispatcher: &dispatcher,
+        caller: &VerifiedPrincipal::LocalHost {
+            caller_pid: None,
+            account_id: Some(UserId("u-owner".to_string())),
+        },
+        expected_machine_id: "m-isolated",
+        workspace_id: ws.clone(),
+        session_id: sid.clone(),
+        expected_turn_id: Some("t-1"),
+        tool_name: "lody_session_status_many",
+        arguments: &json!({ "sessionIds": ["sess-isolated"] }),
+    })
+    .await
+    .expect("authorized user must succeed");
+    assert!(!ok.is_error);
+
+    // Mismatched turn user rejects before dispatch and produces zero tool side effects.
+    *svc.active_turn_user.lock() = "u-other".to_string();
+    let mismatch = execute_session_call_tool(SessionCallToolRequest {
+        service: Arc::clone(&svc) as Arc<dyn ApplicationService>,
+        dispatcher: &dispatcher,
+        caller: &VerifiedPrincipal::AgentSession {
+            workspace_id: ws.clone(),
+            session_id: sid.clone(),
+            machine_id: MachineId("m-isolated".to_string()),
+            account_id: Some(UserId("u-owner".to_string())),
+        },
+        expected_machine_id: "m-isolated",
+        workspace_id: ws.clone(),
+        session_id: sid.clone(),
+        expected_turn_id: Some("t-1"),
+        tool_name: "lody_report_preview_candidate",
+        arguments: &json!({
+            "targetUrl": "http://127.0.0.1:4321",
+            "label": "must-not-run"
+        }),
+    })
+    .await
+    .expect_err("mismatched turn user must fail");
+    assert_eq!(mismatch.kind, PortErrorKind::Forbidden);
+    assert!(
+        svc.reported_candidates.lock().is_empty(),
+        "rejected mismatch must not trigger tool side effects"
+    );
+
+    // Unauthenticated daemon fails closed with zero side effects even when turn user matches.
+    *svc.active_turn_user.lock() = "u-owner".to_string();
+    *svc.authenticated.lock() = false;
+    let unauth = execute_session_call_tool(SessionCallToolRequest {
+        service: Arc::clone(&svc) as Arc<dyn ApplicationService>,
+        dispatcher: &dispatcher,
+        caller: &VerifiedPrincipal::LocalHost {
+            caller_pid: None,
+            account_id: Some(UserId("u-owner".to_string())),
+        },
+        expected_machine_id: "m-isolated",
+        workspace_id: ws,
+        session_id: sid,
+        expected_turn_id: Some("t-1"),
+        tool_name: "lody_report_preview_candidate",
+        arguments: &json!({
+            "targetUrl": "http://127.0.0.1:4321",
+            "label": "must-not-run-unauth"
+        }),
+    })
+    .await
+    .expect_err("unauthenticated daemon must fail closed");
+    assert_eq!(unauth.kind, PortErrorKind::Unauthorized);
+    assert!(
+        svc.reported_candidates.lock().is_empty(),
+        "rejected unauth call must not trigger tool side effects"
+    );
 }

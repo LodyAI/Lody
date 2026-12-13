@@ -492,6 +492,8 @@ impl AgentSubsystemController {
 pub struct DaemonAgentRunnerPort {
     controller: Arc<AgentSubsystemController>,
     workspace_root: PathBuf,
+    control_backend: Option<Arc<dyn LodyControlBackend>>,
+    has_backend_profile: bool,
     preview_endpoints: Mutex<HashMap<(String, String), Vec<PreviewEndpointInfo>>>,
     next_endpoint_id: AtomicU64,
 }
@@ -502,9 +504,42 @@ impl DaemonAgentRunnerPort {
         Self {
             controller,
             workspace_root,
+            control_backend: None,
+            has_backend_profile: false,
             preview_endpoints: Mutex::new(HashMap::new()),
             next_endpoint_id: AtomicU64::new(1),
         }
+    }
+
+    pub(crate) fn with_control_backend(
+        mut self,
+        control_backend: Arc<dyn LodyControlBackend>,
+        has_backend_profile: bool,
+    ) -> Self {
+        self.control_backend = Some(control_backend);
+        self.has_backend_profile = has_backend_profile;
+        self
+    }
+
+    async fn resolve_session_call_tool_account(
+        &self,
+        runtime: &DaemonRuntime,
+    ) -> PortResult<UserId> {
+        if let Some(control) = &self.control_backend
+            && let Some(uid) = control.auth_and_access().current_user_id().await?
+        {
+            let trimmed = uid.0.trim();
+            if !trimmed.is_empty() {
+                return Ok(UserId(trimmed.to_string()));
+            }
+        }
+        if self.has_backend_profile || runtime.is_connected_composition() {
+            return Err(PortError::new(
+                PortErrorKind::Unauthorized,
+                "Session tool requires an authenticated account",
+            ));
+        }
+        Ok(UserId("local-host".to_string()))
     }
 
     fn require_runtime(&self) -> PortResult<Arc<DaemonRuntime>> {
@@ -606,11 +641,12 @@ impl AgentRunnerPort for DaemonAgentRunnerPort {
             ));
         }
 
+        let account_id = self.resolve_session_call_tool_account(&runtime).await?;
         let caller = VerifiedPrincipal::AgentSession {
             workspace_id: ws_id.clone(),
             session_id: session_id.clone(),
             machine_id: MachineId(machine_id.clone()),
-            account_id: None,
+            account_id: Some(account_id),
         };
 
         let data = lody_entry::dispatch_machine_rpc_value(
@@ -794,11 +830,12 @@ impl AgentRunnerPort for DaemonAgentRunnerPort {
                 }
             }
         };
+        let account_id = self.resolve_session_call_tool_account(&runtime).await?;
         let caller = VerifiedPrincipal::AgentSession {
             workspace_id: ws_id.clone(),
             session_id: session_id.clone(),
             machine_id: MachineId(machine_id.clone()),
-            account_id: None,
+            account_id: Some(account_id),
         };
         let effective_turn_id = params.turn_id.as_deref().or(scope.turn_id.as_deref());
         let normalized_args = if params.arguments.is_null() {
@@ -1180,6 +1217,13 @@ impl ControlPlanePort for AppServerControlBackendPortAdapter {
             local_project_id: None,
         })?;
         Ok(matches!(decision, MachineAccessDecision::Allowed))
+    }
+
+    fn has_authenticated_session(&self) -> Option<bool> {
+        match Self::run_sync(self.control.auth_and_access().current_user_id()) {
+            Ok(Some(uid)) => Some(!uid.0.trim().is_empty()),
+            Ok(None) | Err(_) => Some(false),
+        }
     }
 }
 
@@ -1668,7 +1712,7 @@ pub async fn build_assembled_server_state(
 
     let client_runtime = build_client_runtime_with_e2ee(
         repo_client,
-        control_backend,
+        Arc::clone(&control_backend),
         host_bridge,
         e2ee_store,
         config.e2ee_blind_backend,
@@ -1694,10 +1738,10 @@ pub async fn build_assembled_server_state(
                 .await?,
         );
     }
-    let agent_port: Arc<dyn AgentRunnerPort> = Arc::new(DaemonAgentRunnerPort::new(
-        Arc::clone(&agent_subsystem),
-        config.data_dir.clone(),
-    ));
+    let agent_port: Arc<dyn AgentRunnerPort> = Arc::new(
+        DaemonAgentRunnerPort::new(Arc::clone(&agent_subsystem), config.data_dir.clone())
+            .with_control_backend(control_backend, has_backend_profile),
+    );
 
     let started_at_ms = config.clock.now_epoch_ms().as_i64();
     let diagnostics = Arc::new(DiagnosticTracker::new(started_at_ms));

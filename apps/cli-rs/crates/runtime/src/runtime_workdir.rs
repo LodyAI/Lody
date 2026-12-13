@@ -331,29 +331,37 @@ impl DaemonRuntime {
             ));
         }
 
-        match caller {
-            VerifiedPrincipal::LocalHost { account_id, .. } => {
-                if !self.is_connected_composition()
-                    && let Some(daemon_uid) = account_id
-                    && trimmed_uid != daemon_uid.0
-                {
-                    return Err(PortError::new(
-                        PortErrorKind::Forbidden,
-                        "Session tool requires an active local user Turn",
-                    ));
-                }
-            }
-            VerifiedPrincipal::AgentSession { account_id, .. } => {
-                if let Some(uid) = account_id
-                    && trimmed_uid != uid.0
-                {
-                    return Err(PortError::new(
-                        PortErrorKind::Forbidden,
-                        "Session tool caller does not match active Turn user",
-                    ));
-                }
-            }
-            _ => {}
+        let caller_account = match caller {
+            VerifiedPrincipal::LocalHost { account_id, .. }
+            | VerifiedPrincipal::AgentSession { account_id, .. } => account_id
+                .as_ref()
+                .map(|uid| uid.0.trim())
+                .filter(|uid| !uid.is_empty()),
+            _ => None,
+        };
+        let Some(verified_account_id) = caller_account else {
+            return Err(PortError::new(
+                PortErrorKind::Unauthorized,
+                "Session tool requires an established daemon account",
+            ));
+        };
+        if let Some(backend) = &self.deps.backend
+            && (backend.control_plane().has_authenticated_session() == Some(false)
+                || verified_account_id == "local-host"
+                || verified_account_id.starts_with("local:"))
+        {
+            return Err(PortError::new(
+                PortErrorKind::Unauthorized,
+                "Session tool requires an authenticated account",
+            ));
+        }
+        // Fail closed on account mismatch in both local and connected modes until Rust
+        // `McpDispatcher` implements per-tool delegated cloud machine access verification.
+        if trimmed_uid != verified_account_id {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "Session tool caller does not match active Turn user",
+            ));
         }
 
         Ok(SessionToolInvocationContext {

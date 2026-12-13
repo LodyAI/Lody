@@ -312,9 +312,16 @@ pub(crate) async fn handle_machine_rpc_session_call_tool(
     }
     // Never allow `params.userId` to forge the local daemon identity; `deny_unknown_fields`
     // already rejects extra keys, and we bind directly to `st.local_user_id`.
+    let trimmed_local_uid = st.local_user_id.trim();
+    if trimmed_local_uid.is_empty() {
+        return Err(PortError::new(
+            PortErrorKind::Unauthorized,
+            "Session tool requires an established daemon account",
+        ));
+    }
     let caller = VerifiedPrincipal::LocalHost {
         caller_pid: None,
-        account_id: Some(UserId(st.local_user_id.clone())),
+        account_id: Some(UserId(trimmed_local_uid.to_string())),
     };
     let args_val = Value::Object(parsed.arguments);
     let out = execute_session_call_tool(SessionCallToolRequest {

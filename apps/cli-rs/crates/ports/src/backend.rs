@@ -159,6 +159,11 @@ pub trait ControlPlanePort: Send + Sync {
         session_id: &SessionId,
         request_token: &str,
     ) -> PortResult<bool>;
+    /// Reports whether a locally verifiable login credential is active without forcing
+    /// network discovery I/O (`None` when unspecified by the backend adapter).
+    fn has_authenticated_session(&self) -> Option<bool> {
+        None
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
