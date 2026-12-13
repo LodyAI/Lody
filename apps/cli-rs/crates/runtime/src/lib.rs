@@ -38,6 +38,7 @@ mod mcp_session_read_helpers;
 pub mod pr_poller_runner;
 mod project_ops;
 pub mod pty;
+mod remote_read_sync;
 pub mod remote_sync_runner;
 mod roost_history;
 mod runtime_workdir;

@@ -447,6 +447,7 @@ struct BridgedRemoteSyncHandle {
     dispatched_sessions: Mutex<Vec<(String, String)>>,
     flock_sync_calls: Mutex<Vec<(String, String)>>,
     session_sync_calls: Mutex<Vec<(String, String)>>,
+    retained_observers: Mutex<BTreeMap<String, usize>>,
     fail_flock_sync: Mutex<bool>,
     fail_doc_push_remaining: Mutex<usize>,
     fail_meta_push_remaining: Mutex<usize>,
@@ -461,10 +462,20 @@ impl BridgedRemoteSyncHandle {
             dispatched_sessions: Mutex::new(Vec::new()),
             flock_sync_calls: Mutex::new(Vec::new()),
             session_sync_calls: Mutex::new(Vec::new()),
+            retained_observers: Mutex::new(BTreeMap::new()),
             fail_flock_sync: Mutex::new(false),
             fail_doc_push_remaining: Mutex::new(0),
             fail_meta_push_remaining: Mutex::new(0),
         }
+    }
+
+    fn observer_count(&self, session_id: &str) -> usize {
+        self.retained_observers
+            .lock()
+            .expect("retained_observers")
+            .get(&format!("session-{session_id}"))
+            .copied()
+            .unwrap_or(0)
     }
 
     fn set_fail_doc_push_once(&self) {
@@ -506,6 +517,41 @@ impl DataPlanePushSink for BridgedRemoteSyncHandle {
         _session_id: &str,
         _status: Option<Value>,
     ) {
+    }
+
+    fn retain_room_observer(&self, _workspace_id: &str, room: DataPlaneRoom) {
+        if let DataPlaneRoom::Doc { doc_id } = room {
+            let mut map = self.retained_observers.lock().expect("retained_observers");
+            *map.entry(doc_id).or_insert(0) += 1;
+        }
+    }
+
+    fn release_room_observer(&self, _workspace_id: &str, room: DataPlaneRoom) {
+        if let DataPlaneRoom::Doc { doc_id } = room {
+            let mut map = self.retained_observers.lock().expect("retained_observers");
+            if let Some(count) = map.get_mut(&doc_id) {
+                if *count <= 1 {
+                    map.remove(&doc_id);
+                } else {
+                    *count -= 1;
+                }
+            }
+        }
+    }
+
+    fn sync_room_for_read_blocking(
+        &self,
+        workspace_id: &str,
+        room: DataPlaneRoom,
+        _timeout_ms: u64,
+        _retain_ms: u64,
+    ) -> PortResult<()> {
+        if let DataPlaneRoom::Doc { doc_id } = room
+            && let Some(sid) = doc_id.strip_prefix("session-")
+        {
+            return self.ensure_remote_session_synced(workspace_id, sid);
+        }
+        Ok(())
     }
 }
 
@@ -688,8 +734,8 @@ fn setup_remote_env(
         Arc::clone(&caller_hub),
         Arc::clone(&remote_hub),
     ));
-    runtime.set_remote_sync_handle(Arc::clone(&remote_handle) as Arc<dyn RemoteSyncHandle>);
     runtime.set_data_plane_push_sink(Arc::clone(&remote_handle) as Arc<dyn DataPlanePushSink>);
+    runtime.set_remote_sync_handle(Arc::clone(&remote_handle) as Arc<dyn RemoteSyncHandle>);
 
     // Register caller machine + seed active invoking session on caller.
     caller_hub
@@ -1557,6 +1603,8 @@ async fn remote_dispatch_recovers_failed_push_on_retry_and_startup_with_revalida
             Arc::clone(&remote_hub),
         ));
         handle_chat.set_presence("machine-remote", RemoteMachinePresence::Online);
+        runtime_chat
+            .set_data_plane_push_sink(Arc::clone(&handle_chat) as Arc<dyn DataPlanePushSink>);
         runtime_chat.set_remote_sync_handle(Arc::clone(&handle_chat) as Arc<dyn RemoteSyncHandle>);
 
         // Mark turn 1 completed so chat sees idle target.
@@ -1668,6 +1716,8 @@ async fn remote_dispatch_recovers_failed_push_on_retry_and_startup_with_revalida
         ));
         handle_restarted.set_presence("machine-remote", RemoteMachinePresence::Online);
         runtime_restarted
+            .set_data_plane_push_sink(Arc::clone(&handle_restarted) as Arc<dyn DataPlanePushSink>);
+        runtime_restarted
             .set_remote_sync_handle(Arc::clone(&handle_restarted) as Arc<dyn RemoteSyncHandle>);
 
         let recovered_chat = inbox
@@ -1745,6 +1795,7 @@ async fn remote_dispatch_recovers_failed_push_on_retry_and_startup_with_revalida
             Arc::clone(&remote_hub_r),
         ));
         handle_b.set_presence("machine-remote", RemoteMachinePresence::Online);
+        runtime_b.set_data_plane_push_sink(Arc::clone(&handle_b) as Arc<dyn DataPlanePushSink>);
         runtime_b.set_remote_sync_handle(Arc::clone(&handle_b) as Arc<dyn RemoteSyncHandle>);
 
         let failed = inbox_r
@@ -1753,6 +1804,7 @@ async fn remote_dispatch_recovers_failed_push_on_retry_and_startup_with_revalida
             })
             .await;
         assert_eq!(failed.items[0].status, OperationItemStatus::Failed);
+        assert_eq!(handle_b.observer_count(&revoked_sid), 0);
         assert!(
             remote_hub_r
                 .read_loro_session_history_entries(&ws, &revoked_sid)
@@ -1871,4 +1923,247 @@ async fn remote_dispatch_recovers_failed_push_on_retry_and_startup_with_revalida
         0,
         "remote retry/recovery must never launch local ACP"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_dispatch_recovers_on_operation_poll_reconnect_and_releases_observer() {
+    let ws = WorkspaceId("ws-remote-1".to_string());
+    let principal = caller_principal("user-1");
+
+    // 1. Initial push fails (503). Caller ONLY polls `lody_operation(get)` (never resends create
+    //    and never restarts). Push recovers cleanly, observer stays retained while Active, remote
+    //    completion is read back via sync_room_for_read_blocking, and observer is released.
+    {
+        let cp = RemoteTestControlPlane {
+            auth_user: Some("user-1".to_string()),
+            denied_machines: BTreeSet::new(),
+            denied_projects: BTreeSet::new(),
+            fail_kind: None,
+        };
+        let (runtime, _, remote_hub, remote_handle, inbox, launches) =
+            setup_remote_env(cp, true, false);
+        remote_handle.set_fail_doc_push_once();
+
+        let created = extract_json_payload(
+            runtime
+                .execute(
+                    &principal,
+                    AppCommand::McpSessionCreate {
+                        req: make_create_req(
+                            "op-poll-recovers",
+                            Some("machine-remote"),
+                            Some("remote-proj-1"),
+                        ),
+                    },
+                )
+                .unwrap(),
+        );
+        assert_eq!(created["state"], json!("active"));
+        assert_eq!(created["items"][0]["inputDurable"], json!(false));
+        let sid = created["items"][0]["target"]["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let tid = created["items"][0]["target"]["userTurnId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(remote_handle.observer_count(&sid), 0);
+        assert!(
+            remote_hub
+                .read_loro_session_history_entries(&ws, &sid)
+                .unwrap_or_default()
+                .is_empty(),
+            "failed push must leave remote doc empty before lody_operation poll"
+        );
+
+        let polled = extract_json_payload(
+            runtime
+                .query(
+                    &principal,
+                    AppQuery::McpOperationGet {
+                        req: McpOperationGetRequest {
+                            workspace_id: ws.clone(),
+                            invoking_session_id: SessionId("seed-sess-1".to_string()),
+                            operation_id: "op-poll-recovers".to_string(),
+                        },
+                    },
+                )
+                .unwrap(),
+        );
+        assert_eq!(polled["state"], json!("active"));
+        assert_eq!(polled["items"][0]["inputDurable"], json!(true));
+        assert_eq!(
+            remote_handle.observer_count(&sid),
+            1,
+            "active delegated op must retain observer beyond transient lease"
+        );
+        assert_eq!(
+            remote_hub
+                .read_loro_session_history_entries(&ws, &sid)
+                .unwrap()
+                .iter()
+                .filter(|e| e.get("id").and_then(Value::as_str) == Some(tid.as_str()))
+                .count(),
+            1,
+            "lody_operation recovery must deliver turn exactly once"
+        );
+        assert!(
+            remote_hub
+                .read_session_meta_entry(&ws, &sid)
+                .unwrap()
+                .is_some(),
+            "Meta must reach remote once doc push recovers"
+        );
+
+        // Simulate remote executor finishing turn without pushing SSE; `lody_operation` pulls
+        // via sync_room_for_read_blocking, settles Succeeded, and releases observer.
+        remote_hub
+            .mutate_loro_session_doc(
+                &ws,
+                &sid,
+                false,
+                &lody_ports::LoroSessionDocMutation::UpsertAssistantTurn {
+                    turn_id: "asst-poll-done".to_string(),
+                    user_turn_id: tid.clone(),
+                    text: "Remote completed".to_string(),
+                    finished: true,
+                    status: Some("completed".to_string()),
+                    timestamp: "2026-12-13T10:00:05.000Z".to_string(),
+                    items: None,
+                    model_id: None,
+                    model_name: None,
+                    agent_config_id: None,
+                    completed_at: Some("2026-12-13T10:00:05.000Z".to_string()),
+                },
+            )
+            .expect("write remote assistant reply");
+
+        let syncs_before = remote_handle
+            .session_sync_calls
+            .lock()
+            .expect("syncs")
+            .len();
+        let finished = extract_json_payload(
+            runtime
+                .query(
+                    &principal,
+                    AppQuery::McpOperationGet {
+                        req: McpOperationGetRequest {
+                            workspace_id: ws.clone(),
+                            invoking_session_id: SessionId("seed-sess-1".to_string()),
+                            operation_id: "op-poll-recovers".to_string(),
+                        },
+                    },
+                )
+                .unwrap(),
+        );
+        assert_eq!(finished["state"], json!("finished"));
+        assert_eq!(
+            finished["completion"]["value"]["items"][0]["status"],
+            json!("succeeded")
+        );
+        assert_eq!(
+            finished["completion"]["value"]["items"][0]["outputText"],
+            json!("Remote completed")
+        );
+        assert!(
+            remote_handle
+                .session_sync_calls
+                .lock()
+                .expect("syncs")
+                .len()
+                > syncs_before,
+            "lody_operation wait must pull remote session via sync_room_for_read_blocking"
+        );
+        assert_eq!(
+            remote_handle.observer_count(&sid),
+            0,
+            "observer must be released once delegated operation settles"
+        );
+        assert!(inbox.is_acked("seed-sess-1", "op-poll-recovers"));
+        assert_eq!(launches.load(Ordering::SeqCst), 0);
+    }
+
+    // 2. Meta reconnect signal wakes bounded recovery, retains observer while Active, and releases
+    //    when operation transitions out of Active.
+    {
+        let cp = RemoteTestControlPlane {
+            auth_user: Some("user-1".to_string()),
+            denied_machines: BTreeSet::new(),
+            denied_projects: BTreeSet::new(),
+            fail_kind: None,
+        };
+        let (runtime, _, remote_hub, remote_handle, inbox, launches) =
+            setup_remote_env(cp, true, false);
+        remote_handle.set_fail_doc_push_once();
+
+        let created = extract_json_payload(
+            runtime
+                .execute(
+                    &principal,
+                    AppCommand::McpSessionCreate {
+                        req: make_create_req(
+                            "op-reconnect-wake",
+                            Some("machine-remote"),
+                            Some("remote-proj-1"),
+                        ),
+                    },
+                )
+                .unwrap(),
+        );
+        let sid = created["items"][0]["target"]["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let tid = created["items"][0]["target"]["userTurnId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(created["items"][0]["inputDurable"], json!(false));
+
+        // Simulate cloud reconnect Meta room update.
+        runtime.handle_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
+
+        let recovered = inbox
+            .wait_for_op("seed-sess-1", "op-reconnect-wake", |op| {
+                op.items.first().is_some_and(|it| it.input_durable)
+            })
+            .await;
+        assert_eq!(recovered.state, OperationState::Active);
+        assert_eq!(remote_handle.observer_count(&sid), 1);
+        assert_eq!(
+            remote_hub
+                .read_loro_session_history_entries(&ws, &sid)
+                .unwrap()
+                .iter()
+                .filter(|e| e.get("id").and_then(Value::as_str) == Some(tid.as_str()))
+                .count(),
+            1
+        );
+
+        // Simulate external settlement / cancellation and verify stale observer cleanup releases it.
+        inbox
+            .settle_operation_direct(
+                "seed-sess-1",
+                "op-reconnect-wake",
+                OperationItemStatus::Cancelled,
+                Some(&sid),
+                Some(&tid),
+                None,
+                None,
+                None,
+                false,
+                true,
+                1_770_000_005_000,
+            )
+            .expect("cancel op");
+        runtime.sync_held_delegated_operation_watches();
+        assert_eq!(
+            remote_handle.observer_count(&sid),
+            0,
+            "cancelled operation must release held remote observer"
+        );
+        assert_eq!(launches.load(Ordering::SeqCst), 0);
+    }
 }

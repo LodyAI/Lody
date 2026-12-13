@@ -15,7 +15,7 @@ use lody_ports::{
 };
 use lody_telemetry::ResultObserveExt as _;
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -25,6 +25,7 @@ const MAX_IN_PROCESS_REMOTE_PUSH_RETRIES: u32 = 6;
 #[derive(Default)]
 pub(crate) struct RemoteRetryCoordinator {
     inflight: parking_lot::Mutex<BTreeSet<(String, String)>>,
+    held_session_watches: parking_lot::Mutex<BTreeMap<(String, String), (WorkspaceId, String)>>,
     reconnect_notify: tokio::sync::Notify,
 }
 
@@ -741,8 +742,20 @@ impl DaemonRuntime {
 
         self.sync_remote_machine_flock(&remote_handle, workspace_id, target_machine_id)
             .await?;
-        self.sync_remote_session_doc(&remote_handle, workspace_id, target_sid)
-            .await?;
+        self.sync_remote_session_for_read(
+            workspace_id,
+            target_sid,
+            Some(target_machine_id),
+            target_meta.history_backend.as_deref(),
+        )
+        .await;
+        if data_plane
+            .read_loro_session_history_entries(workspace_id, target_sid)
+            .is_err()
+        {
+            self.sync_remote_session_doc(&remote_handle, workspace_id, target_sid)
+                .await?;
+        }
 
         let Some(agent_config_id) = target_meta.agent_config_id.as_deref() else {
             return Err(err_struct(
@@ -910,6 +923,94 @@ impl DaemonRuntime {
         .await
     }
 
+    pub(crate) fn retain_delegated_operation_watch(
+        &self,
+        requester_session_id: &str,
+        operation_id: &str,
+        workspace_id: &WorkspaceId,
+        target_sid: &str,
+    ) {
+        let Some(sink) = self.push_sink_slot.read().clone() else {
+            return;
+        };
+        let key = (requester_session_id.to_string(), operation_id.to_string());
+        let inserted = {
+            let mut held = self.remote_retry_state.held_session_watches.lock();
+            if held.contains_key(&key) {
+                false
+            } else {
+                held.insert(key, (workspace_id.clone(), target_sid.to_string()));
+                true
+            }
+        };
+        if inserted {
+            sink.retain_room_observer(
+                &workspace_id.0,
+                DataPlaneRoom::Doc {
+                    doc_id: format!("session-{target_sid}"),
+                },
+            );
+        }
+    }
+
+    pub(crate) fn release_delegated_operation_watch(
+        &self,
+        requester_session_id: &str,
+        operation_id: &str,
+    ) {
+        let removed = self
+            .remote_retry_state
+            .held_session_watches
+            .lock()
+            .remove(&(requester_session_id.to_string(), operation_id.to_string()));
+        if let Some((ws, target_sid)) = removed
+            && let Some(sink) = self.push_sink_slot.read().clone()
+        {
+            sink.release_room_observer(
+                &ws.0,
+                DataPlaneRoom::Doc {
+                    doc_id: format!("session-{target_sid}"),
+                },
+            );
+        }
+    }
+
+    /// Releases any retained remote session observers whose operation is no longer Active
+    /// (settled, cancelled, expired, or revoked).
+    pub(crate) fn sync_held_delegated_operation_watches(&self) {
+        let Ok(active) = self.deps.inbox.list_active_operations() else {
+            return;
+        };
+        let active_keys: BTreeSet<(String, String)> = active
+            .into_iter()
+            .map(|op| (op.requester_session_id, op.operation_id))
+            .collect();
+        let stale: Vec<(WorkspaceId, String)> = {
+            let mut held = self.remote_retry_state.held_session_watches.lock();
+            let stale_keys: Vec<(String, String)> = held
+                .keys()
+                .filter(|k| !active_keys.contains(*k))
+                .cloned()
+                .collect();
+            stale_keys
+                .into_iter()
+                .filter_map(|k| held.remove(&k))
+                .collect()
+        };
+        if !stale.is_empty()
+            && let Some(sink) = self.push_sink_slot.read().clone()
+        {
+            for (ws, target_sid) in stale {
+                sink.release_room_observer(
+                    &ws.0,
+                    DataPlaneRoom::Doc {
+                        doc_id: format!("session-{target_sid}"),
+                    },
+                );
+            }
+        }
+    }
+
     /// Reconciles, re-validates, and pushes an `Active` remote operation when its local write
     /// has not yet been confirmed on cloud or its completion has not yet settled.
     pub(crate) async fn recover_remote_active_operation(
@@ -918,6 +1019,7 @@ impl DaemonRuntime {
         fail_non_retryable_in_inbox: bool,
     ) -> Result<StoredOperationRecord, McpStructuredError> {
         if op.state != OperationState::Active {
+            self.release_delegated_operation_watch(&op.requester_session_id, &op.operation_id);
             return Ok(op.clone());
         }
         let Some(dp) = self.data_plane.as_ref().map(Arc::clone) else {
@@ -933,19 +1035,20 @@ impl DaemonRuntime {
             let ws_meta = op.workspace_id.clone();
             let _ =
                 tokio::task::spawn_blocking(move || rh_meta.refresh_workspace_meta(&ws_meta)).await;
-            let rh_sess = Arc::clone(&rh);
-            let ws_sess = op.workspace_id.clone();
-            let sid_sess = ctx.target_sid.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                rh_sess.ensure_remote_session_synced(&ws_sess, &sid_sess)
-            })
-            .await;
         }
+        self.sync_remote_session_for_read(
+            &ws,
+            &ctx.target_sid,
+            Some(&ctx.expected_machine_id),
+            None,
+        )
+        .await;
 
         let mut latest_op = op.clone();
         if let Some(reconciled) = self.reconcile_single_active_operation(&dp, &latest_op, false) {
             latest_op = reconciled;
             if latest_op.state == OperationState::Finished {
+                self.release_delegated_operation_watch(&op.requester_session_id, &op.operation_id);
                 return Ok(latest_op);
             }
         }
@@ -973,6 +1076,14 @@ impl DaemonRuntime {
                 ) {
                     latest_op = marked;
                 }
+            }
+            if latest_op.state == OperationState::Active {
+                self.retain_delegated_operation_watch(
+                    &op.requester_session_id,
+                    &op.operation_id,
+                    &ws,
+                    &ctx.target_sid,
+                );
             }
             return Ok(latest_op);
         }
@@ -1016,6 +1127,9 @@ impl DaemonRuntime {
                         self.deps.clock.now_epoch_ms().as_i64(),
                     )
                     .log_warn_if_err("mcp_remote_dispatch.fail_revalidation");
+                self.release_delegated_operation_watch(&op.requester_session_id, &op.operation_id);
+            } else if !err.retryable {
+                self.release_delegated_operation_watch(&op.requester_session_id, &op.operation_id);
             }
             return Err(err);
         }
@@ -1041,6 +1155,10 @@ impl DaemonRuntime {
                         true,
                         now_ms,
                     ) {
+                        self.release_delegated_operation_watch(
+                            &op.requester_session_id,
+                            &op.operation_id,
+                        );
                         return Ok(settled);
                     }
                 } else if let Ok(Some(marked)) = self.deps.inbox.update_operation_item_target(
@@ -1058,6 +1176,16 @@ impl DaemonRuntime {
             if let Some(reconciled) = self.reconcile_single_active_operation(&dp, &latest_op, false)
             {
                 latest_op = reconciled;
+            }
+            if latest_op.state == OperationState::Active {
+                self.retain_delegated_operation_watch(
+                    &op.requester_session_id,
+                    &op.operation_id,
+                    &ws,
+                    &ctx.target_sid,
+                );
+            } else {
+                self.release_delegated_operation_watch(&op.requester_session_id, &op.operation_id);
             }
         }
         Ok(latest_op)
@@ -1115,14 +1243,8 @@ impl DaemonRuntime {
                 .first()
                 .and_then(|it| it.target_session_id.as_deref())
             {
-                if let Some(rh) = self.remote_sync_handle_cloned() {
-                    let ws_str = workspace_id.0.clone();
-                    let sid_str = sid.to_string();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        rh.ensure_remote_session_synced(&ws_str, &sid_str)
-                    })
+                self.sync_remote_session_for_read(workspace_id, sid, None, None)
                     .await;
-                }
                 if let Some(reconciled) =
                     self.reconcile_single_active_operation(data_plane, &op, false)
                 {
@@ -1167,7 +1289,7 @@ impl DaemonRuntime {
             return Ok(None);
         }
         let now_ms = self.deps.clock.now_epoch_ms().as_i64();
-        if standalone {
+        let out = if standalone {
             self.deps.inbox.settle_operation_direct(
                 invoking_session_id,
                 operation_id,
@@ -1191,7 +1313,16 @@ impl DaemonRuntime {
                 true,
                 now_ms,
             )
+        }?;
+        if is_remote && !standalone {
+            self.retain_delegated_operation_watch(
+                invoking_session_id,
+                operation_id,
+                workspace_id,
+                target_sid,
+            );
         }
+        Ok(out)
     }
 
     /// Ensures SSE observation is attached for an active remote operation's target session.
@@ -1199,34 +1330,18 @@ impl DaemonRuntime {
         if op.state != OperationState::Active {
             return;
         }
-        let Some(target_sid) = op
-            .items
-            .first()
-            .and_then(|it| it.target_session_id.as_deref())
-        else {
-            return;
-        };
-        let Some(dp) = &self.data_plane else {
-            return;
-        };
         let ws = WorkspaceId(op.workspace_id.clone());
-        let is_remote = dp
-            .read_session_meta_entry(&ws, target_sid)
-            .ok()
-            .flatten()
-            .is_some_and(|m| !m.machine_id.is_empty() && m.machine_id != self.deps.machine_id.0);
-        if !is_remote {
-            return;
-        }
-        if let Some(rh) = self.remote_sync_handle_cloned() {
-            let ws_str = op.workspace_id.clone();
-            let sid_str = target_sid.to_string();
-            if let Ok(res) = tokio::task::spawn_blocking(move || {
-                rh.ensure_remote_session_synced(&ws_str, &sid_str)
-            })
-            .await
+        let mut synced = BTreeSet::new();
+        for item in &op.items {
+            if let Some(target_sid) = item
+                .target_session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && synced.insert(target_sid.to_string())
             {
-                res.log_debug_if_err("mcp_remote_dispatch.ensure_op_session_synced");
+                self.sync_remote_session_for_read(&ws, target_sid, None, None)
+                    .await;
             }
         }
     }
@@ -1362,8 +1477,10 @@ impl DaemonRuntime {
         if let Some(dp) = &self.data_plane
             && let Some(reconciled) = self.reconcile_single_active_operation(dp, &op, false)
         {
+            self.sync_held_delegated_operation_watches();
             return reconciled;
         }
+        self.sync_held_delegated_operation_watches();
         op
     }
 
@@ -1396,6 +1513,7 @@ impl DaemonRuntime {
             DataPlaneRoom::Doc { doc_id } => {
                 if let Some(session_id) = doc_id.strip_prefix("session-") {
                     self.reconcile_active_operations_for_session(workspace_id, session_id);
+                    self.sync_held_delegated_operation_watches();
                 }
             }
             DataPlaneRoom::Meta => {

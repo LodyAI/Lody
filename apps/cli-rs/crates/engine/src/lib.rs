@@ -4,6 +4,7 @@ mod agent_store;
 pub mod data_plane;
 pub mod history;
 pub mod hub;
+pub mod lody_routes;
 pub mod projects;
 pub mod repo_client;
 pub mod schedules;

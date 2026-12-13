@@ -1934,6 +1934,8 @@ mod mcp_catalog;
 mod mcp_remote_dispatch;
 #[path = "assumptions/mcp_session_read.rs"]
 mod mcp_session_read;
+#[path = "assumptions/remote_read_sync.rs"]
+mod remote_read_sync;
 #[path = "assumptions/schedulers.rs"]
 mod schedulers;
 #[path = "assumptions/schedulers_ts_reconcile.rs"]

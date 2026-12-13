@@ -863,7 +863,7 @@ impl DaemonRuntime {
         } else {
             None
         };
-        match self.deps.inbox.settle_operation_direct(
+        let settled_out = match self.deps.inbox.settle_operation_direct(
             &op.requester_session_id,
             &op.operation_id,
             status,
@@ -881,7 +881,14 @@ impl DaemonRuntime {
                 Err::<(), _>(err).log_warn_if_err("mcp_orchestration.reconcile_settle");
                 None
             }
+        };
+        if settled_out
+            .as_ref()
+            .is_some_and(|o| o.state == OperationState::Finished)
+        {
+            self.release_delegated_operation_watch(&op.requester_session_id, &op.operation_id);
         }
+        settled_out
     }
 
     async fn resolve_invoking_state(
@@ -2842,6 +2849,7 @@ impl DaemonRuntime {
             .inbox
             .expire_overdue_operations(now_ms)
             .log_warn_if_err("mcp_orchestration.expire_overdue");
+        self.sync_held_delegated_operation_watches();
 
         let Some(mut op) = self
             .deps
@@ -2858,6 +2866,7 @@ impl DaemonRuntime {
         if op.state == OperationState::Active {
             op = self.recover_or_sync_operation_on_get(op).await;
         }
+        self.sync_held_delegated_operation_watches();
 
         if op.state == OperationState::Finished {
             self.deps
@@ -2910,6 +2919,7 @@ impl DaemonRuntime {
             .inbox
             .expire_overdue_operations(now_ms)
             .log_warn_if_err("mcp_orchestration.expire_overdue");
+        self.sync_held_delegated_operation_watches();
 
         let (ops, next_cursor) = self.deps.inbox.list_operations_for_requester(
             &req.invoking_session_id.0,

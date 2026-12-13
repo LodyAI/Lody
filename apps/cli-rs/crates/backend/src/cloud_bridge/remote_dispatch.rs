@@ -229,45 +229,13 @@ impl CloudCoordinator {
             }
         };
         if first_subscribe {
-            self.spawn_crdt_sse_loop(Arc::clone(&link), room.clone(), entry, next_offset);
-        }
-        self.ctx
-            .local_push_sink
-            .notify_room_updated(workspace_id, room);
-        Ok(())
-    }
-
-    pub(super) async fn ensure_remote_session_synced(
-        self: &Arc<Self>,
-        workspace_id: &str,
-        session_id: &str,
-    ) -> PortResult<()> {
-        let link = self.wait_for_workspace_link(workspace_id).await?;
-        let snap = link
-            .auth
-            .current_or_proactive_refresh(self.as_ref())
-            .await?;
-        let room = DataPlaneRoom::Doc {
-            doc_id: format!("session-{session_id}"),
-        };
-        let url = session_doc_stream_url(&snap.gateway_base_url, workspace_id, session_id);
-        let entry = self.register_room_entry(workspace_id, room.clone(), url, false, false);
-        let key = (workspace_id.to_string(), session_id.to_string());
-        let first_subscribe = self.synced_sessions.lock().insert(key.clone());
-        let next_offset = match self
-            .bootstrap_room_from_remote(workspace_id, &room, &entry, &link)
-            .await
-        {
-            Ok(offset) => offset,
-            Err(err) => {
-                if first_subscribe {
-                    self.synced_sessions.lock().remove(&key);
-                }
-                return Err(err);
-            }
-        };
-        if first_subscribe {
-            self.spawn_crdt_sse_loop(Arc::clone(&link), room.clone(), entry, next_offset);
+            self.spawn_crdt_sse_loop(
+                Arc::clone(&link),
+                link.cancel.clone(),
+                room.clone(),
+                entry,
+                next_offset,
+            );
         }
         self.ctx
             .local_push_sink
@@ -318,29 +286,6 @@ impl CloudCoordinator {
         let doc_url = session_doc_stream_url(&snap.gateway_base_url, workspace_id, session_id);
         let doc_entry =
             self.register_room_entry(workspace_id, doc_room.clone(), doc_url, false, false);
-        let key = (workspace_id.to_string(), session_id.to_string());
-        let first_subscribe = self.synced_sessions.lock().insert(key.clone());
-
-        if first_subscribe {
-            match tokio::time::timeout(
-                REMOTE_DISPATCH_FLUSH_WAIT,
-                self.bootstrap_room_from_remote(workspace_id, &doc_room, &doc_entry, &link),
-            )
-            .await
-            {
-                Ok(Ok(next_offset)) => {
-                    self.spawn_crdt_sse_loop(
-                        Arc::clone(&link),
-                        doc_room.clone(),
-                        Arc::clone(&doc_entry),
-                        next_offset,
-                    );
-                }
-                Ok(Err(_)) | Err(_) => {
-                    self.synced_sessions.lock().remove(&key);
-                }
-            }
-        }
 
         // Push the session document before Meta so the remote executor finds the doc ready as
         // soon as Meta updates `latestUserMsgId`. Return errors before pushing Meta so failed
@@ -391,6 +336,16 @@ impl CloudCoordinator {
             }
         }
 
+        // Start bounded session watcher after initial doc + Meta push succeeds (long-lived
+        // retention is held separately via RetainObserver while delegated ops remain active).
+        let _ = self.request_session_watcher(
+            Arc::clone(&link),
+            &snap.gateway_base_url,
+            session_id.to_string(),
+            super::SessionWatcherDemand::TransientLease {
+                retain_ms: super::TRANSIENT_SESSION_RETAIN_MS,
+            },
+        );
         self.ctx
             .local_push_sink
             .notify_room_updated(workspace_id, doc_room);
@@ -442,11 +397,15 @@ impl RemoteSyncHandle for super::CloudSyncHandle {
     }
 
     fn ensure_remote_session_synced(&self, workspace_id: &str, session_id: &str) -> PortResult<()> {
-        let coord = Arc::clone(&self.coordinator);
-        let ws = workspace_id.to_string();
-        let sid = session_id.to_string();
-        self.rt
-            .block_on(async move { coord.ensure_remote_session_synced(&ws, &sid).await })
+        lody_ports::DataPlanePushSink::sync_room_for_read_blocking(
+            self,
+            workspace_id,
+            DataPlaneRoom::Doc {
+                doc_id: format!("session-{session_id}"),
+            },
+            8_000,
+            super::TRANSIENT_SESSION_RETAIN_MS,
+        )
     }
 
     fn dispatch_remote_session_rooms(

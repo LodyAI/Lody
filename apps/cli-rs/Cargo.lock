@@ -2515,6 +2515,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "zeroize",
+ "zstd 0.14.5",
 ]
 
 [[package]]

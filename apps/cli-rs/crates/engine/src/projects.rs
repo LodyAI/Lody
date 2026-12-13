@@ -1,7 +1,7 @@
 use crate::hub::LoroEngineHub;
 use lody_ports::{
-    LocalProjectId, LocalProjectRecord, PortError, PortErrorKind, PortResult, ProjectStorePort,
-    WorkspaceId,
+    DataPlaneRoom, LocalProjectId, LocalProjectRecord, PortError, PortErrorKind, PortResult,
+    ProjectStorePort, WorkspaceId,
 };
 use loro_repo_engine::RoomKey;
 use serde_json::json;
@@ -122,6 +122,12 @@ impl ProjectStorePort for FlockProjectStore {
             &["localProject", &record.project_id.0],
             &value,
         )?;
+        self.hub.notify_push_sink(
+            &self.workspace_id.0,
+            DataPlaneRoom::FlockDoc {
+                flock_doc_id: format!("{}:mf:{}", self.workspace_id.0, self.hub.machine_id().0),
+            },
+        );
         Ok(record)
     }
 
@@ -168,6 +174,12 @@ impl ProjectStorePort for FlockProjectStore {
             &self.machine_flock_room(),
             &["localProject", &project_id.0],
         )?;
+        self.hub.notify_push_sink(
+            &self.workspace_id.0,
+            DataPlaneRoom::FlockDoc {
+                flock_doc_id: format!("{}:mf:{}", self.workspace_id.0, self.hub.machine_id().0),
+            },
+        );
         Ok(Some(record))
     }
 }

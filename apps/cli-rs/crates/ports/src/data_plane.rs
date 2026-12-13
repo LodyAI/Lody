@@ -824,6 +824,10 @@ pub enum DataPlaneDelta {
     FlockJson {
         bundle: Value,
     },
+    FlockBinary {
+        #[serde(rename = "dataBase64")]
+        data_base64: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1098,6 +1102,25 @@ pub enum WorkspaceCatalogBaselineStatus {
 pub trait DataPlanePushSink: Send + Sync {
     fn notify_room_updated(&self, workspace_id: &str, room: DataPlaneRoom);
     fn push_session_presence(&self, workspace_id: &str, session_id: &str, status: Option<Value>);
+
+    /// Retain an observer subscription on an actively joined/watched room.
+    fn retain_room_observer(&self, _workspace_id: &str, _room: DataPlaneRoom) {}
+
+    /// Release a previously retained local observer subscription on a room.
+    fn release_room_observer(&self, _workspace_id: &str, _room: DataPlaneRoom) {}
+
+    /// Request an on-demand catch-up pull for an observed room and wait up to
+    /// `timeout_ms` for remote state to reach the local replica while retaining
+    /// the room transiently for at most `retain_ms`.
+    fn sync_room_for_read_blocking(
+        &self,
+        _workspace_id: &str,
+        _room: DataPlaneRoom,
+        _timeout_ms: u64,
+        _retain_ms: u64,
+    ) -> PortResult<()> {
+        Ok(())
+    }
 }
 
 /// A writer owned by one active turn. Dropping it releases any private replica.
@@ -1105,6 +1128,10 @@ pub type LoroSessionWriter =
     dyn Fn(&LoroSessionDocMutation) -> PortResult<Option<String>> + Send + Sync;
 
 pub trait DataPlaneSyncPort: Send + Sync {
+    /// Register the daemon's push sink so direct engine writes outside `runtime`
+    /// still wake local and remote data-plane listeners.
+    fn set_push_sink(&self, _sink: Arc<dyn DataPlanePushSink>) {}
+
     /// Optionally reuse a replica across appends within a single plaintext Loro turn.
     /// Writes must be durable on return, even if the writer is never called again.
     fn session_doc_writer(

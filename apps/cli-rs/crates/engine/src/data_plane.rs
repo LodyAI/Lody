@@ -7,11 +7,11 @@ use flock::{
     ChangeReport, ExportBundle, Flock, FormatConfig, Hlc, VersionVector as FlockVersionVector,
 };
 use lody_ports::{
-    AcpConfigOptionSummary, DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, DataPlaneSyncResult,
-    LocalMachineRegistration, PortError, PortErrorKind, PortResult, SessionDocReadSnapshot,
-    WorkspaceBundleApplyRoomRequest, WorkspaceBundleEngineExport, WorkspaceBundleImportPlanRequest,
-    WorkspaceBundleImportPlanResult, WorkspaceCatalogBaselineStatus, WorkspaceId,
-    WorkspaceSecurityMode, encode_uri_component,
+    AcpConfigOptionSummary, DataPlaneDelta, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort,
+    DataPlaneSyncResult, LocalMachineRegistration, PortError, PortErrorKind, PortResult,
+    SessionDocReadSnapshot, WorkspaceBundleApplyRoomRequest, WorkspaceBundleEngineExport,
+    WorkspaceBundleImportPlanRequest, WorkspaceBundleImportPlanResult,
+    WorkspaceCatalogBaselineStatus, WorkspaceId, WorkspaceSecurityMode, encode_uri_component,
 };
 use loro::awareness::EphemeralStore;
 use loro::{ExportMode, LoroDoc, LoroValue, VersionVector as LoroVersionVector};
@@ -424,6 +424,32 @@ fn merge_flock_bundle_value_versions(
     Ok(true)
 }
 
+fn merge_flock_binary_versions(acc: &mut FlockVersionVector, bytes: &[u8]) -> bool {
+    if bytes.starts_with(b"FLK2") || bytes.starts_with(b"FLOK") {
+        if let Ok(mut flock) =
+            Flock::strict_from_file(bytes.to_vec().into(), "merge-vv".to_string())
+        {
+            for (peer, hlc) in flock.version() {
+                merge_hlc_into_vv(acc, peer, hlc);
+            }
+            return true;
+        }
+        return false;
+    }
+    if bytes.starts_with(b"FLKD")
+        && let Ok(report) = ChangeReport::from_compact_delta(bytes)
+    {
+        if report.entries.is_empty() {
+            return false;
+        }
+        for entry in report.entries {
+            merge_hlc_into_vv(acc, entry.value.clock.peer_id, entry.value.clock.hlc);
+        }
+        return true;
+    }
+    false
+}
+
 pub(crate) fn build_flock_import_request(
     namespace: &str,
     room: &RoomKey,
@@ -618,6 +644,10 @@ impl LoroEngineHub {
 }
 
 impl DataPlaneSyncPort for LoroEngineHub {
+    fn set_push_sink(&self, sink: std::sync::Arc<dyn DataPlanePushSink>) {
+        LoroEngineHub::set_push_sink(self, sink);
+    }
+
     fn export_room_delta(
         &self,
         workspace_id: &WorkspaceId,
@@ -701,6 +731,42 @@ impl DataPlaneSyncPort for LoroEngineHub {
                 }
                 Ok(Some(encode_flock_vv(&delta_vv)?))
             }
+            (
+                DataPlaneRoom::Meta | DataPlaneRoom::FlockDoc { .. },
+                DataPlaneDelta::FlockBinary { data_base64 },
+            ) => {
+                let bytes = STANDARD.decode(&data_base64).map_err(|e| {
+                    PortError::new(
+                        PortErrorKind::InvalidInput,
+                        format!("invalid flock-binary base64: {e}"),
+                    )
+                })?;
+                let (snapshot_b64, updates_b64) =
+                    if bytes.starts_with(b"FLK2") || bytes.starts_with(b"FLOK") {
+                        (Some(data_base64), Vec::new())
+                    } else if bytes.starts_with(b"FLKD") {
+                        (None, vec![data_base64])
+                    } else {
+                        return Err(PortError::new(
+                            PortErrorKind::InvalidInput,
+                            "invalid flock-binary payload header",
+                        ));
+                    };
+                drop(
+                    self.engine()
+                        .execute(ClientRequest::ImportRoomState {
+                            namespace: workspace_id.0.clone(),
+                            room: key.clone(),
+                            snapshot_b64,
+                            updates_b64,
+                            enqueue_outbox: true,
+                            writer: None,
+                        })
+                        .map_err(map_v2_err)?,
+                );
+                let mut replica = self.load_flock_replica(workspace_id, &key)?;
+                Ok(Some(encode_flock_vv(&replica.version())?))
+            }
             _ => Err(PortError::new(
                 PortErrorKind::InvalidInput,
                 "data-plane payload kind does not match room scope",
@@ -744,10 +810,20 @@ impl DataPlaneSyncPort for LoroEngineHub {
                 let mut acc = decode_flock_vv(have_version).unwrap_or_default();
                 let mut merged = have_version.is_some();
                 for delta in payloads {
-                    if let DataPlaneDelta::FlockJson { bundle } = delta
-                        && merge_flock_bundle_value_versions(&mut acc, bundle)?
-                    {
-                        merged = true;
+                    match delta {
+                        DataPlaneDelta::FlockJson { bundle } => {
+                            if merge_flock_bundle_value_versions(&mut acc, bundle)? {
+                                merged = true;
+                            }
+                        }
+                        DataPlaneDelta::FlockBinary { data_base64 } => {
+                            if let Ok(bytes) = STANDARD.decode(data_base64)
+                                && merge_flock_binary_versions(&mut acc, &bytes)
+                            {
+                                merged = true;
+                            }
+                        }
+                        DataPlaneDelta::DocUpdate { .. } => {}
                     }
                 }
                 if merged {
