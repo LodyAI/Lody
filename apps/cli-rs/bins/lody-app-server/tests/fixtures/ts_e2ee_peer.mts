@@ -1592,7 +1592,11 @@ async function handleVerifyRustWriteback(params: {
     throw new Error(`TS native encrypted workspace failed: ${state.fatalErrors.join('; ')}`);
   }
   return {
+    verified: true,
     roomId,
+    metaBlockedRooms: metaReport.blockedRooms,
+    metaPulledFrames: metaReport.pulledFrames,
+    mqCount: mqValue.length,
     title: titleEntry.value,
     matchedTurn,
   };

@@ -1,7 +1,15 @@
 #![allow(clippy::too_many_lines)]
 
 #[cfg(feature = "connected")]
+#[path = "fixtures/streams_gateway.rs"]
+mod streams_gateway;
+
+#[cfg(feature = "connected")]
 mod connected_interop {
+    use super::streams_gateway::{
+        StreamGatewayState, contains_subslice, read_stream_snapshot, start_streams_gateway_proxy,
+        summarize_stream_appends,
+    };
     use async_trait::async_trait;
     use lody_backend::{ConvexControlBackend, ConvexE2eeBackend, DeviceCredentialResolver};
     use lody_client::{
@@ -138,6 +146,7 @@ mod connected_interop {
         membership_id: String,
         records: Vec<Vec<u8>>,
         record_hashes: Vec<String>,
+        ts_cred_hash: Option<String>,
         valid_cred_hashes: BTreeSet<String>,
         pending_pair_cred_hashes: Vec<String>,
         seen_append_requests: HashMap<(String, String), (Vec<u8>, String)>,
@@ -172,12 +181,14 @@ mod connected_interop {
         account_id: String,
         now_ms: u64,
         streams_base_url: Option<String>,
+        streams_gateway_url: Option<String>,
         bucket_id: String,
         workspaces: BTreeMap<String, LoopbackWorkspace>,
         account_pairings: HashMap<String, LoopbackPairing>,
         mailbox: BTreeMap<String, Vec<LoopbackEnvelope>>,
         staged_groups: HashMap<String, Value>,
         content_token_calls: Vec<(String, String)>,
+        stream_gateway: Arc<Mutex<StreamGatewayState>>,
     }
 
     impl LoopbackCloudState {
@@ -187,12 +198,14 @@ mod connected_interop {
                 account_id,
                 now_ms: 1_760_000_000_000,
                 streams_base_url: None,
+                streams_gateway_url: None,
                 bucket_id,
                 workspaces: BTreeMap::new(),
                 account_pairings: HashMap::new(),
                 mailbox: BTreeMap::new(),
                 staged_groups: HashMap::new(),
                 content_token_calls: Vec::new(),
+                stream_gateway: Arc::new(Mutex::new(StreamGatewayState::default())),
             }
         }
 
@@ -440,9 +453,10 @@ mod connected_interop {
                     .unwrap_or("")
                     .to_string();
                 let mut valid_cred_hashes = BTreeSet::new();
-                if !cred_hash.is_empty() {
-                    valid_cred_hashes.insert(cred_hash);
-                }
+                let ts_cred_hash = (!cred_hash.is_empty()).then(|| {
+                    valid_cred_hashes.insert(cred_hash.clone());
+                    cred_hash
+                });
                 g.workspaces.insert(
                     ws_id.clone(),
                     LoopbackWorkspace {
@@ -453,6 +467,7 @@ mod connected_interop {
                         membership_id,
                         records: vec![genesis_bytes],
                         record_hashes: vec![genesis_hash.clone()],
+                        ts_cred_hash,
                         valid_cred_hashes,
                         pending_pair_cred_hashes: Vec::new(),
                         seen_append_requests: HashMap::new(),
@@ -1189,19 +1204,41 @@ mod connected_interop {
                 if !g.check_cred(&ws_id, Some(&cred)) {
                     return err_envelope("e2ee_invalid_credential", "bad content token credential");
                 }
-                let Some(gateway) = g.streams_base_url.clone() else {
+                let Some(gateway) = g
+                    .streams_gateway_url
+                    .clone()
+                    .or_else(|| g.streams_base_url.clone())
+                else {
                     return err_envelope(
                         "e2ee_content_configuration",
                         "streams gateway not configured yet",
                     );
                 };
+                let cred_role = hex::decode(&cred)
+                    .ok()
+                    .map(|raw| hex::encode(Sha256::digest(&raw)))
+                    .and_then(|digest| {
+                        g.workspaces.get(&ws_id).map(|ws| {
+                            if ws.ts_cred_hash.as_deref() == Some(digest.as_str()) {
+                                "ts"
+                            } else {
+                                "rust"
+                            }
+                        })
+                    })
+                    .unwrap_or("unknown");
                 g.content_token_calls.push((ws_id.clone(), cred));
                 let idx = g.content_token_calls.len();
+                let token = format!("interop-stream-tok-{idx}");
+                g.stream_gateway
+                    .lock()
+                    .token_roles
+                    .insert(token.clone(), cred_role);
                 let bucket_id = g.bucket_id.clone();
                 let expires_in = 300u64;
                 let expires_at = g.now_ms + expires_in * 1_000;
                 ok_envelope(json!({
-                    "token": format!("interop-stream-tok-{idx}"),
+                    "token": token,
                     "bucketId": bucket_id,
                     "gatewayBaseUrl": gateway,
                     "expiresIn": expires_in,
@@ -1644,7 +1681,14 @@ mod connected_interop {
             .ok_or("streamsBaseUrl missing")?
             .to_string();
 
-        cloud.cloud_state.lock().await.streams_base_url = Some(streams_base_url);
+        let stream_gateway = Arc::clone(&cloud.cloud_state.lock().await.stream_gateway);
+        let (streams_gateway_url, streams_gateway_guard) =
+            start_streams_gateway_proxy(&streams_base_url, stream_gateway).await?;
+        {
+            let mut g = cloud.cloud_state.lock().await;
+            g.streams_base_url = Some(streams_base_url);
+            g.streams_gateway_url = Some(streams_gateway_url);
+        }
         let _attached = ts_peer.call("attach_workspace", json!({})).await?;
 
         let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
@@ -1757,6 +1801,7 @@ mod connected_interop {
         .await;
 
         let stop_res = rust_runtime.stop().await;
+        drop(streams_gateway_guard);
         outcome?;
         stop_res.map_err(|e| format!("stop rust runtime: {e}"))?;
         Ok(())
@@ -2254,6 +2299,40 @@ mod connected_interop {
         let rust_turn_id = "u_rs_1";
         let rust_marker = "encrypted-hello-from-rust-peer";
 
+        let streams_base_url = cloud
+            .cloud_state
+            .lock()
+            .await
+            .streams_base_url
+            .clone()
+            .ok_or("streams_base_url missing before writeback")?;
+        let meta_stream_id = format!("{}:meta", cloud.workspace_id);
+        let doc_stream_id = format!("{}:s:{rust_session_id}", cloud.workspace_id);
+        let meta_stream_path = format!("/ds/{}/{meta_stream_id}", cloud.bucket_id);
+        let doc_stream_path = format!("/ds/{}/{doc_stream_id}", cloud.bucket_id);
+
+        let meta_before =
+            read_stream_snapshot(&streams_base_url, cloud.bucket_id, &meta_stream_id, "-1")
+                .await
+                .map_err(|e| format!("read meta stream before rust writeback: {e}"))?;
+        ensure!(
+            meta_before.status == 200 && !meta_before.next_offset.is_empty(),
+            "meta stream must exist before rust writeback (status={}, has_offset={})",
+            meta_before.status,
+            !meta_before.next_offset.is_empty()
+        );
+        let doc_before =
+            read_stream_snapshot(&streams_base_url, cloud.bucket_id, &doc_stream_id, "-1")
+                .await
+                .map_err(|e| format!("read doc stream before rust writeback: {e}"))?;
+        ensure!(
+            doc_before.status == 404,
+            "writeback doc stream must not exist before rust create (status={})",
+            doc_before.status
+        );
+        let stream_gateway = Arc::clone(&cloud.cloud_state.lock().await.stream_gateway);
+        let gateway_write_cursor = stream_gateway.lock().events.len();
+
         rust_runtime
             .execute(ClientCommand::Session {
                 action: "create".to_string(),
@@ -2291,16 +2370,93 @@ mod connected_interop {
         else {
             return Err("expected json reply from writeback workspace sync".to_string());
         };
+        let sync_blocked = writeback_sync_json["blockedRooms"]
+            .as_u64()
+            .unwrap_or(u64::MAX);
+        let sync_pushed = writeback_sync_json["pushedFrames"].as_u64().unwrap_or(0);
         ensure!(
-            writeback_sync_json["blockedRooms"] == 0,
-            "writeback sync left blockedRooms: {writeback_sync_json}"
-        );
-        ensure!(
-            writeback_sync_json["pushedFrames"].as_u64().unwrap_or(0) >= 1,
-            "writeback sync must push encrypted frames: {writeback_sync_json}"
+            sync_blocked == 0,
+            "writeback sync left blockedRooms={sync_blocked} (sync_pushed={sync_pushed})"
         );
 
-        let _ts_verified_writeback = ts_peer
+        // Background live push (`loro-repo-engine` `wake_namespace`) may already drain
+        // encrypted outbox frames during `Session::create` / `send_message`, so explicit
+        // `Workspace::sync` can observe `pushedFrames=0`. Verify actual encrypted stream writes
+        // and non-empty ciphertext increments on the loopback cloud gateway BEFORE TS pulls.
+        let (
+            rust_meta_appends,
+            rust_meta_bytes,
+            rust_doc_appends,
+            rust_doc_bytes,
+            non_rust_writes,
+            ts_read_cursor,
+        ) = {
+            let gw = stream_gateway.lock();
+            let events = &gw.events[gateway_write_cursor..];
+            let (rust_meta_appends, rust_meta_bytes) =
+                summarize_stream_appends(events, &meta_stream_path);
+            let (rust_doc_appends, rust_doc_bytes) =
+                summarize_stream_appends(events, &doc_stream_path);
+            let non_rust_writes = events
+                .iter()
+                .filter(|e| (e.method == "POST" || e.method == "PUT") && e.cred_role != "rust")
+                .count();
+            (
+                rust_meta_appends,
+                rust_meta_bytes,
+                rust_doc_appends,
+                rust_doc_bytes,
+                non_rust_writes,
+                gw.events.len(),
+            )
+        };
+        ensure!(
+            rust_meta_appends >= 1 && rust_doc_appends >= 1 && non_rust_writes == 0,
+            "writeback must upload encrypted frames to both meta and doc streams with rust credential (sync_pushed={sync_pushed}, blocked_rooms={sync_blocked}, rust_meta_appends={rust_meta_appends}, rust_meta_bytes={rust_meta_bytes}, rust_doc_appends={rust_doc_appends}, rust_doc_bytes={rust_doc_bytes}, non_rust_writes={non_rust_writes})"
+        );
+
+        let meta_after = read_stream_snapshot(
+            &streams_base_url,
+            cloud.bucket_id,
+            &meta_stream_id,
+            &meta_before.next_offset,
+        )
+        .await
+        .map_err(|e| format!("read meta stream increment after rust writeback: {e}"))?;
+        ensure!(
+            meta_after.status == 200
+                && meta_after.next_offset != meta_before.next_offset
+                && !meta_after.body.is_empty(),
+            "meta stream must record non-empty increment after rust writeback (status={}, offset_advanced={}, delta_bytes={})",
+            meta_after.status,
+            meta_after.next_offset != meta_before.next_offset,
+            meta_after.body.len()
+        );
+        ensure!(
+            !contains_subslice(&meta_after.body, rust_title.as_bytes()),
+            "meta stream increment must contain ciphertext, not plaintext title"
+        );
+
+        let doc_after =
+            read_stream_snapshot(&streams_base_url, cloud.bucket_id, &doc_stream_id, "-1")
+                .await
+                .map_err(|e| format!("read doc stream after rust writeback: {e}"))?;
+        ensure!(
+            doc_after.status == 200
+                && !doc_after.next_offset.is_empty()
+                && !doc_after.body.is_empty(),
+            "writeback doc stream must exist with encrypted payload after rust writeback (status={}, has_offset={}, bytes={})",
+            doc_after.status,
+            !doc_after.next_offset.is_empty(),
+            doc_after.body.len()
+        );
+        ensure!(
+            !contains_subslice(&doc_after.body, rust_marker.as_bytes())
+                && !contains_subslice(&doc_after.body, rust_turn_id.as_bytes()),
+            "writeback doc stream must contain ciphertext, not plaintext turn/prompt"
+        );
+
+        let ts_verified_writeback = ts_peer
             .call(
                 "verify_rust_writeback",
                 json!({
@@ -2312,6 +2468,37 @@ mod connected_interop {
                 }),
             )
             .await?;
+        ensure!(
+            ts_verified_writeback["verified"] == true
+                && ts_verified_writeback["roomId"] == format!("session-{rust_session_id}")
+                && ts_verified_writeback["metaBlockedRooms"] == 0
+                && ts_verified_writeback["title"] == rust_title
+                && ts_verified_writeback["mqCount"] == 1
+                && ts_verified_writeback["matchedTurn"]["turnId"] == rust_turn_id
+                && ts_verified_writeback["matchedTurn"]["prompt"] == rust_marker,
+            "TS verify_rust_writeback returned unexpected result (verified={:?}, meta_blocked={:?}, meta_pulled={:?}, title_match={}, mq_count={:?})",
+            ts_verified_writeback["verified"].as_bool(),
+            ts_verified_writeback["metaBlockedRooms"].as_u64(),
+            ts_verified_writeback["metaPulledFrames"].as_u64(),
+            ts_verified_writeback["title"] == rust_title,
+            ts_verified_writeback["mqCount"].as_u64()
+        );
+        let ts_doc_reads = {
+            let gw = stream_gateway.lock();
+            gw.events[ts_read_cursor..]
+                .iter()
+                .filter(|e| {
+                    e.cred_role == "ts"
+                        && e.method == "GET"
+                        && e.path == doc_stream_path
+                        && e.status == 200
+                })
+                .count()
+        };
+        ensure!(
+            ts_doc_reads >= 1,
+            "TS must pull encrypted writeback session doc stream via independent TS credential (ts_doc_reads={ts_doc_reads})"
+        );
 
         // Verify loopback content token calls used real distinct per-device credentials.
         let token_calls = cloud.cloud_state.lock().await.content_token_calls.clone();
