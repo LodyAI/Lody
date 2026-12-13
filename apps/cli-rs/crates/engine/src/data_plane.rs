@@ -941,6 +941,20 @@ impl DataPlaneSyncPort for LoroEngineHub {
         Ok(self.owner_read(ws, id, true)?.flatten())
     }
 
+    fn read_private_machine_agent_configs(
+        &self,
+        workspace_id: &WorkspaceId,
+        machine_id: &str,
+    ) -> PortResult<Option<Vec<Value>>> {
+        if machine_id == self.machine_id().0
+            && self.data_dir().is_some()
+            && self.workspace_e2ee_state(workspace_id).is_none()
+        {
+            return self.owner_list_agent_configs(workspace_id);
+        }
+        Ok(None)
+    }
+
     fn read_agent_config(
         &self,
         workspace_id: &WorkspaceId,
@@ -959,27 +973,9 @@ impl DataPlaneSyncPort for LoroEngineHub {
         if let Some(val) =
             self.flock_get_optional(workspace_id, &machine_flock, &["agentConfig", config_id])?
             && val.is_object()
+            && val.get("needsReview").and_then(Value::as_bool) != Some(true)
         {
             return Ok(Some(val));
-        }
-
-        let cancelled = self
-            .flock_get_optional(
-                workspace_id,
-                &machine_flock,
-                &["providerSetupCancellation", config_id],
-            )?
-            .is_some();
-        if !cancelled
-            && let Some(setup) = self.flock_get_optional(
-                workspace_id,
-                &machine_flock,
-                &["providerSetup", config_id],
-            )?
-            && let Some(cfg) = setup.get("config")
-            && cfg.is_object()
-        {
-            return Ok(Some(cfg.clone()));
         }
 
         let agent_room_id = format!("agent-{config_id}");
@@ -1002,7 +998,7 @@ impl DataPlaneSyncPort for LoroEngineHub {
                     map.insert(key[2].clone(), val);
                 }
             }
-            if !map.is_empty() {
+            if !map.is_empty() && map.get("needsReview").and_then(Value::as_bool) != Some(true) {
                 map.entry("id".to_string())
                     .or_insert_with(|| json!(config_id));
                 return Ok(Some(Value::Object(map)));
