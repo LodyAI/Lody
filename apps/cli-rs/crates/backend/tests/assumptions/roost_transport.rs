@@ -784,8 +784,65 @@ async fn cloud_bridge_syncs_plaintext_roost_history_stream_with_catchup_dedup_41
     );
 
     wait_watch_at_least(&mut doc_sse_count_rx, 1, 30).await;
-    wait_watch_at_least(&mut imported_rx, 3, 30).await;
-    live_imported_rx.wait_for(|v| *v).await.unwrap();
+    let inbound_key = roost_inbound_offset_key("ws_interop:sh:sess-roost-1");
+    let phase1_diag = |stage: &str, imported_count: u32, live_imported: bool| {
+        let sse_offsets = state.sh_sse_offsets.lock().clone();
+        let frames: Vec<String> = sync_port
+            .imported_frame_order
+            .lock()
+            .iter()
+            .map(|f| String::from_utf8_lossy(f).into_owned())
+            .collect();
+        let inbound_off = sync_port
+            .roost_read_sync_index(
+                &WorkspaceId("ws_interop".to_string()),
+                "sess-roost-1",
+                ROOST_INBOUND_OFFSET_INDEX_TABLE,
+                &inbound_key,
+            )
+            .ok()
+            .flatten()
+            .map(|b| String::from_utf8_lossy(&b).into_owned());
+        format!(
+            "{stage}: sh_sse_offsets={sse_offsets:?} sh_410_sent={} imported_frame_order={frames:?} inbound_offset={inbound_off:?} imported_count={imported_count} live_imported={live_imported} sh_sse_count={} doc_sse_count={} meta_sse_count={}",
+            state.sh_410_sent.load(Ordering::SeqCst),
+            *sh_sse_count_rx.borrow(),
+            *doc_sse_count_rx.borrow(),
+            *meta_sse_count_rx.borrow(),
+        )
+    };
+    let imported_ready = matches!(
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            imported_rx.wait_for(|count| *count >= 3),
+        )
+        .await,
+        Ok(Ok(_))
+    );
+    if !imported_ready {
+        panic!(
+            "{}",
+            phase1_diag(
+                "phase1 timed out waiting for imported_rx >= 3",
+                *imported_rx.borrow(),
+                *live_imported_rx.borrow(),
+            )
+        );
+    }
+    let live_ready = matches!(
+        tokio::time::timeout(Duration::from_secs(30), live_imported_rx.wait_for(|v| *v)).await,
+        Ok(Ok(_))
+    );
+    if !live_ready {
+        panic!(
+            "{}",
+            phase1_diag(
+                "phase1 timed out waiting for live_imported_rx",
+                *imported_rx.borrow(),
+                *live_imported_rx.borrow(),
+            )
+        );
+    }
 
     assert_eq!(
         state.sh_bootstrap_calls.load(Ordering::SeqCst),
@@ -819,7 +876,6 @@ async fn cloud_bridge_syncs_plaintext_roost_history_stream_with_catchup_dedup_41
     .unwrap();
 
     // Durable offset persisted to 00000000000000000004 after live SSE control frame.
-    let inbound_key = roost_inbound_offset_key("ws_interop:sh:sess-roost-1");
     assert_eq!(
         sync_port
             .roost_read_sync_index(
