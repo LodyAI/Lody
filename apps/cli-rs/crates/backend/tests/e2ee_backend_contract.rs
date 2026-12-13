@@ -119,7 +119,6 @@ async fn mock_e2ee_convex_rpc(
     }
 
     let expected_bearer = guard.expected_bearer.clone();
-    let expected_cred = guard.expected_credential.clone();
 
     match path.as_str() {
         "e2eeWorkspaces:create" => {
@@ -1172,7 +1171,7 @@ async fn convex_e2ee_backend_pairing_ledger_staging_mailbox_and_fail_closed_cont
             "doc-1",
             loro_e2ee::loro_e2ee_core::content::ContentPurpose::DocSnapshot,
             Some("default"),
-            None,
+            Some("0-0"),
             b"aad-ep1",
             b"secret-epoch-1-payload",
         )
@@ -1182,12 +1181,13 @@ async fn convex_e2ee_backend_pairing_ledger_staging_mailbox_and_fail_closed_cont
             &ws_id,
             "doc-1",
             loro_e2ee::loro_e2ee_core::content::ContentPurpose::DocSnapshot,
-            None,
+            Some("0-0"),
             b"aad-ep1",
             &sealed_ep1,
         )
         .expect("Peer B sync_envelopes must apply epoch 1 key to KeyringSync");
     assert_eq!(meta_ep1.epoch, 1);
+    assert_eq!(meta_ep1.continuation_offset.as_deref(), Some("0-0"));
     assert_eq!(opened_ep1, b"secret-epoch-1-payload");
 
     // Re-running sync_envelopes against retained mailbox remains idempotent.

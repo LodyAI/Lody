@@ -1722,9 +1722,7 @@ fn build_connected_client_runtime_with_engine(
 }
 
 #[cfg(feature = "connected")]
-pub(crate) fn build_connected_client_runtime(
-    cfg: ConnectedClientRuntimeConfig,
-) -> Arc<LodyClientRuntime> {
+fn build_connected_client_runtime(cfg: ConnectedClientRuntimeConfig) -> Arc<LodyClientRuntime> {
     build_connected_client_runtime_with_engine(cfg).0
 }
 
