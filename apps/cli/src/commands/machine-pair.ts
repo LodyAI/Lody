@@ -101,9 +101,7 @@ export const machinePairCommand = new Command('pair')
           console.log(`Pairing: ${value.status}${step ? `\n${step}` : ''}`);
         },
       });
-      console.log(
-        `Paired. Current workspace key installed: ${result.workspaceId}\nResume with: lody start --paired-workspace ${result.reference}`
-      );
+      console.log(`Paired. Current workspace key installed: ${result.workspaceId}`);
     } catch (error) {
       // Never print SDK errors, the command, credentials, or public proof blobs.
       const code = error instanceof Error ? error.message : '';
@@ -113,6 +111,6 @@ export const machinePairCommand = new Command('pair')
     } finally {
       process.removeListener('SIGINT', abort);
     }
-    const { startCommand } = await import('./start');
-    await startCommand.parseAsync(['--paired-workspace', result.reference], { from: 'user' });
+    const { startPairedWorkspaceService } = await import('./paired-workspace-service');
+    process.exitCode = await startPairedWorkspaceService(result.reference);
   });

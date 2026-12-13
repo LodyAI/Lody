@@ -18,6 +18,7 @@ import {
 import { EXIT_CODE_REMOTE_UPGRADE } from '@/lib/machine-lifecycle';
 import { readPidFileRecord, type DaemonRunnerLaunchOutcome } from './daemon-shared';
 import { runDaemonRunner } from './daemon-runner';
+import { recordPairedWorkspaceService } from './daemon-service-mode';
 
 const tempDirs: string[] = [];
 
@@ -151,6 +152,76 @@ describe('daemon-runner lifecycle', () => {
 
     await runner!.shutdown('SIGTERM');
     expect(await runner!.waitForExit).toBe(0);
+  });
+
+  it('reopens the recorded encrypted workspace when a service manager launches it without arguments', async () => {
+    const dataDir = process.env.LODY_DATA_DIR!;
+    const endpoint = await createHostEndpoint();
+    const pidFilePath = path.join(dataDir, 'daemon.pid');
+    recordPairedWorkspaceService('acct-1/ws-1');
+    const seenWorkerArgs: string[][] = [];
+    const worker = createFakeWorkerHandle(2002);
+
+    const runner = await runDaemonRunner([], {
+      seaContext: null,
+      hostEndpoint: endpoint,
+      pidFilePath,
+      isWorkerAlive: async () => false,
+      fetchRuntimeState: async () => null,
+      launchWorker: (args) => {
+        seenWorkerArgs.push(args);
+        return worker.handle;
+      },
+      keepAlive: false,
+      registerSignalHandlers: false,
+      exit: () => {},
+    });
+
+    expect(seenWorkerArgs).toEqual([['--paired-workspace', 'acct-1/ws-1']]);
+    expect(readPidFileRecord(pidFilePath)?.startArgs).toEqual([
+      '--paired-workspace',
+      'acct-1/ws-1',
+    ]);
+
+    await runner!.shutdown('SIGTERM');
+    expect(await runner!.waitForExit).toBe(0);
+  });
+
+  it('refuses to guess a mode from an unreadable service mode record', async () => {
+    const dataDir = process.env.LODY_DATA_DIR!;
+    const endpoint = await createHostEndpoint();
+    fs.writeFileSync(path.join(dataDir, 'daemon-service.json'), '{"version":1}');
+    const outcomes: DaemonRunnerLaunchOutcome[] = [];
+    const exits: number[] = [];
+    let workerLaunched = false;
+
+    const runner = await runDaemonRunner([], {
+      seaContext: null,
+      hostEndpoint: endpoint,
+      pidFilePath: path.join(dataDir, 'daemon.pid'),
+      isWorkerAlive: async () => false,
+      fetchRuntimeState: async () => null,
+      launchWorker: () => {
+        workerLaunched = true;
+        return createFakeWorkerHandle(2003).handle;
+      },
+      launchOutcomePending: true,
+      reportLaunchOutcome: (outcome) => outcomes.push(outcome),
+      keepAlive: false,
+      registerSignalHandlers: false,
+      exit: (code) => exits.push(code),
+    });
+
+    expect(runner).toBeUndefined();
+    expect(workerLaunched).toBe(false);
+    expect(exits).toEqual([1]);
+    expect(outcomes).toEqual([
+      {
+        status: 'error',
+        message: expect.stringContaining('daemon service mode record is invalid'),
+      },
+    ]);
+    expect(readPidFileRecord(path.join(dataDir, 'daemon.pid'))).toBeNull();
   });
 
   it('waits for an in-flight decideExit on stop and records a non-blocking failed phase (C2)', async () => {
