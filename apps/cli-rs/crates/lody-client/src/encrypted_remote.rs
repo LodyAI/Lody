@@ -319,8 +319,9 @@ impl EncryptedRemoteCoordinator {
         genesis_hash: &str,
         strict_network: bool,
     ) -> PortResult<Option<String>> {
-        self.session_guard
-            .ensure_encrypted_session_consistent(strict_network, strict_network)
+        let op_ticket = self
+            .session_guard
+            .begin_op(strict_network, strict_network)
             .await?;
 
         let auth = match self
@@ -363,10 +364,18 @@ impl EncryptedRemoteCoordinator {
         let Some(e2ee_port) = self.control_backend.e2ee_control() else {
             return Err(PortError::capability_unavailable("e2ee_control"));
         };
-        let grant = match e2ee_port
+        let mint_res = e2ee_port
             .mint_encrypted_content_grant(workspace_id, auth.credential.as_str(), None)
+            .await;
+        if let Err(fence_err) = self
+            .session_guard
+            .finish_op(&op_ticket, strict_network)
             .await
         {
+            self.clear_workspace(workspace_id);
+            return Err(fence_err);
+        }
+        let grant = match mint_res {
             Ok(grant) => grant,
             Err(err) => {
                 if !strict_network && is_transient_network_error(&err) {
@@ -403,6 +412,14 @@ impl EncryptedRemoteCoordinator {
             include_roost,
         )?;
         ns.configure_remote(remote).await.map_err(map_client_err)?;
+        if let Err(fence_err) = self
+            .session_guard
+            .finish_op(&op_ticket, strict_network)
+            .await
+        {
+            self.clear_workspace(workspace_id);
+            return Err(fence_err);
+        }
 
         self.workspaces.lock().insert(
             workspace_id.clone(),
@@ -438,8 +455,9 @@ impl EncryptedRemoteCoordinator {
         genesis_hash: &str,
         rejected_token: Option<&str>,
     ) -> Result<AuthTokenGrant, ClientError> {
-        self.session_guard
-            .ensure_encrypted_session_consistent(true, true)
+        let op_ticket = self
+            .session_guard
+            .begin_op(true, true)
             .await
             .map_err(|err| {
                 ClientError::Rejected(format!(
@@ -512,21 +530,25 @@ impl EncryptedRemoteCoordinator {
                 "e2ee_control capability unavailable for encrypted streams auth".to_string(),
             ));
         };
-        let grant = e2ee_port
+        let mint_res = e2ee_port
             .mint_encrypted_content_grant(workspace_id, auth.credential.as_str(), rejected_token)
-            .await
-            .map_err(|err| {
-                if matches!(
-                    err.kind,
-                    PortErrorKind::Forbidden | PortErrorKind::Unauthorized
-                ) {
-                    self.clear_workspace(workspace_id);
-                }
-                ClientError::Rejected(format!(
-                    "encrypted content token mint failed for '{}': {err}",
-                    workspace_id.0
-                ))
-            })?;
+            .await;
+        if let Err(fence_err) = self.session_guard.finish_op(&op_ticket, true).await {
+            self.clear_workspace(workspace_id);
+            return Err(ClientError::Rejected(fence_err.to_string()));
+        }
+        let grant = mint_res.map_err(|err| {
+            if matches!(
+                err.kind,
+                PortErrorKind::Forbidden | PortErrorKind::Unauthorized
+            ) {
+                self.clear_workspace(workspace_id);
+            }
+            ClientError::Rejected(format!(
+                "encrypted content token mint failed for '{}': {err}",
+                workspace_id.0
+            ))
+        })?;
 
         let validated = validate_encrypted_grant(
             workspace_id,
@@ -574,6 +596,10 @@ impl EncryptedRemoteCoordinator {
                 },
             );
             ns.configure_remote(remote).await?;
+        }
+        if let Err(fence_err) = self.session_guard.finish_op(&op_ticket, true).await {
+            self.clear_workspace(workspace_id);
+            return Err(ClientError::Rejected(fence_err.to_string()));
         }
 
         {

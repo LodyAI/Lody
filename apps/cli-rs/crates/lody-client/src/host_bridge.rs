@@ -143,6 +143,12 @@ pub trait PasskeyAssertionPort: Send + Sync {
 /// Host capability bridge supplied by the embedding shell (Desktop Electron, iOS, or Android).
 #[async_trait]
 pub trait ClientHostBridge: Send + Sync {
+    /// Reports whether an interactive host session (`DesktopHost`) is attached and able to handle
+    /// live `current_auth_token` queries without standalone fallback (`true` by default).
+    fn is_host_connected(&self) -> bool {
+        true
+    }
+
     /// Returns the active bearer/session token for `server_id`, if authenticated.
     async fn current_auth_token(&self, server_id: &ServerId) -> PortResult<Option<String>>;
 

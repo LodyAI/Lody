@@ -455,6 +455,11 @@ impl DesktopHostCoordinator {
         Ok(())
     }
 
+    /// Returns `true` when an active `DesktopHost` connection is registered for reverse RPCs.
+    pub fn has_active_host(&self) -> bool {
+        self.active_host.lock().is_some()
+    }
+
     /// Delivers a `JsonRpcResponse` received from `DesktopHost` to its waiting reverse-RPC caller.
     pub fn resolve_reverse_response(&self, host_epoch: u64, resp: JsonRpcResponse) -> bool {
         let active = {

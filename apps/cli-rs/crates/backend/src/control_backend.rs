@@ -1,4 +1,5 @@
 use crate::cloud_config::{CloudCredentials, CloudSessionConfig};
+use crate::cloud_link::{SecretString, SharedBearerToken};
 use crate::convex_client::{ConvexAsyncClient, build_async_http_client};
 use crate::{classify_http_status_error, classify_transport_error, parse_retry_after_ms};
 use async_trait::async_trait;
@@ -20,6 +21,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -154,6 +156,7 @@ pub fn discover_server_profile_blocking(
 pub struct ConvexControlBackend {
     profile: ServerProfile,
     convex: Arc<ConvexAsyncClient>,
+    live_bearer: Option<SharedBearerToken>,
     clock: Arc<dyn ClockPort>,
     scm_provider_kind: ScmProviderKind,
     default_machine_name: String,
@@ -168,6 +171,15 @@ impl ConvexControlBackend {
         session: CloudSessionConfig,
         clock: Arc<dyn ClockPort>,
     ) -> PortResult<Self> {
+        Self::new_with_live_bearer(profile, session, None, clock)
+    }
+
+    fn new_with_live_bearer(
+        profile: ServerProfile,
+        session: CloudSessionConfig,
+        live_bearer: Option<SharedBearerToken>,
+        clock: Arc<dyn ClockPort>,
+    ) -> PortResult<Self> {
         profile.validate()?;
         let scm_provider_kind = if profile.server_id.is_official_cloud() {
             ScmProviderKind::GitHubCloud
@@ -178,6 +190,7 @@ impl ConvexControlBackend {
         Ok(Self {
             profile,
             convex,
+            live_bearer,
             clock,
             scm_provider_kind,
             default_machine_name: "lody-host".to_string(),
@@ -191,6 +204,26 @@ impl ConvexControlBackend {
     pub fn from_profile(
         profile: ServerProfile,
         bearer_token: Option<String>,
+        clock: Arc<dyn ClockPort>,
+    ) -> PortResult<Self> {
+        Self::from_profile_inner(profile, bearer_token, None, clock)
+    }
+
+    /// Constructs a [`ConvexControlBackend`] reading dynamic host-verified bearer updates from
+    /// `shared_bearer` while keeping `startup_bearer` as fallback baseline for reset.
+    pub fn from_profile_with_shared_token(
+        profile: ServerProfile,
+        shared_bearer: SharedBearerToken,
+        startup_bearer: Option<String>,
+        clock: Arc<dyn ClockPort>,
+    ) -> PortResult<Self> {
+        Self::from_profile_inner(profile, startup_bearer, Some(shared_bearer), clock)
+    }
+
+    fn from_profile_inner(
+        profile: ServerProfile,
+        bearer_token: Option<String>,
+        live_bearer: Option<SharedBearerToken>,
         clock: Arc<dyn ClockPort>,
     ) -> PortResult<Self> {
         profile.validate()?;
@@ -222,7 +255,7 @@ impl ConvexControlBackend {
             },
             network: profile.network.clone(),
         };
-        Self::new(profile, session, clock)
+        Self::new_with_live_bearer(profile, session, live_bearer, clock)
     }
 
     /// Overrides the advertised [`ScmProviderKind`] (e.g., GitHub Enterprise or GitLab).
@@ -244,14 +277,51 @@ impl ConvexControlBackend {
         self
     }
 
-    fn optional_token(&self) -> Option<&str> {
+    fn optional_token(&self) -> Option<String> {
+        if let Some(ref shared) = self.live_bearer {
+            return shared
+                .read()
+                .as_ref()
+                .map(|s| s.expose_secret().trim().to_string())
+                .filter(|s| !s.is_empty());
+        }
         let trimmed = self.convex.config().credentials.token.trim();
-        (!trimmed.is_empty()).then_some(trimmed)
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
     }
 
-    fn require_token(&self) -> PortResult<&str> {
+    fn require_token(&self) -> PortResult<String> {
         self.optional_token()
             .ok_or_else(|| PortError::auth_revoked("missing backend auth token"))
+    }
+
+    async fn verify_token_user_id(&self, token: &str) -> PortResult<Option<UserId>> {
+        let trimmed = token.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let val = self
+            .convex
+            .call_convex(
+                "query",
+                "deviceAuth:listMyWorkspacesForCliToken",
+                json!({ "token": trimmed }),
+            )
+            .await?;
+        let reply: ConvexWorkspaceListReply = serde_json::from_value(val).map_err(|e| {
+            PortError::from_source(
+                PortErrorKind::Internal,
+                format!("listMyWorkspacesForCliToken decode: {e}"),
+                e,
+            )
+        })?;
+        if !reply.valid {
+            return Ok(None);
+        }
+        Ok(reply
+            .user_id
+            .map(|id| id.trim().to_string())
+            .filter(|id| !id.is_empty())
+            .map(UserId))
     }
 
     async fn post_service_json<Req: Serialize + Sync, Resp: DeserializeOwned>(
@@ -361,33 +431,43 @@ impl AuthAndAccessPort for ConvexControlBackend {
         let Some(token) = self.optional_token() else {
             return Ok(None);
         };
-        let val = self
-            .convex
-            .call_convex(
-                "query",
-                "deviceAuth:listMyWorkspacesForCliToken",
-                json!({ "token": token }),
-            )
-            .await?;
-        let reply: ConvexWorkspaceListReply = serde_json::from_value(val).map_err(|e| {
-            PortError::from_source(
-                PortErrorKind::Internal,
-                format!("listMyWorkspacesForCliToken decode: {e}"),
-                e,
-            )
-        })?;
-        if !reply.valid {
-            return Ok(None);
-        }
-        Ok(reply
-            .user_id
-            .map(|id| id.trim().to_string())
-            .filter(|id| !id.is_empty())
-            .map(UserId))
+        self.verify_token_user_id(&token).await
     }
 
     fn has_local_auth_credential(&self) -> Option<bool> {
         Some(self.optional_token().is_some())
+    }
+
+    async fn verify_bearer_user_id(&self, bearer_token: &str) -> PortResult<Option<UserId>> {
+        self.verify_token_user_id(bearer_token).await
+    }
+
+    fn local_auth_credential_digest(&self) -> Option<Option<[u8; 32]>> {
+        Some(
+            self.optional_token()
+                .map(|tok| Sha256::digest(tok.as_bytes()).into()),
+        )
+    }
+
+    fn sync_bearer_token(&self, bearer_token: Option<&str>) -> bool {
+        let Some(ref shared) = self.live_bearer else {
+            return false;
+        };
+        let next = bearer_token
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(SecretString::new);
+        *shared.write() = next;
+        true
+    }
+
+    fn restore_startup_bearer_token(&self) {
+        let Some(ref shared) = self.live_bearer else {
+            return;
+        };
+        let startup = self.convex.config().credentials.token.trim();
+        let next = (!startup.is_empty()).then(|| SecretString::new(startup));
+        *shared.write() = next;
     }
 }
 
@@ -462,7 +542,7 @@ impl ConvexControlBackend {
         if let Some(tok) = self.optional_token()
             && let Some(obj) = args.as_object_mut()
         {
-            obj.insert("cliToken".to_string(), Value::String(tok.to_string()));
+            obj.insert("cliToken".to_string(), Value::String(tok));
         }
         if let Some(rejected) = rejected_token.map(str::trim).filter(|s| !s.is_empty())
             && let Some(obj) = args.as_object_mut()
@@ -569,7 +649,7 @@ impl E2eeControlPort for ConvexControlBackend {
             return Err(PortError::capability_unavailable("cloud_sync"));
         }
         let token = self.require_token()?;
-        self.convex.list_e2ee_workspaces_with_bearer(token).await
+        self.convex.list_e2ee_workspaces_with_bearer(&token).await
     }
 
     async fn describe_workspace_admission(
@@ -581,7 +661,7 @@ impl E2eeControlPort for ConvexControlBackend {
         }
         let token = self.require_token()?;
         self.convex
-            .describe_workspace_admission_with_bearer(token, &workspace_id.0)
+            .describe_workspace_admission_with_bearer(&token, &workspace_id.0)
             .await
     }
 

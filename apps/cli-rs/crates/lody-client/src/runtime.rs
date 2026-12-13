@@ -459,8 +459,8 @@ impl LodyClientPort for LodyClientRuntime {
         self.remote_coordinator
             .set_read_only_offline(config.read_only_offline);
         self.session_guard
-            .observe_start(&config.server_profile.server_id, config.read_only_offline)
-            .await;
+            .observe_start(&config.server_profile.server_id, config.read_only_offline);
+        let _startup_guard = self.session_guard.enter_startup();
 
         {
             let mut state = self.state.lock();
@@ -534,6 +534,8 @@ impl LodyClientPort for LodyClientRuntime {
     async fn stop(&self) -> PortResult<()> {
         self.remote_coordinator.clear_all();
         self.remote_coordinator.set_read_only_offline(false);
+        self.e2ee_engine.reset_session_state().await;
+        self.session_guard.reset_for_stop();
         let was_started = {
             let mut state = self.state.lock();
             let prev = state.started;

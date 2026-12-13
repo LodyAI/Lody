@@ -60,6 +60,27 @@ pub trait AuthAndAccessPort: Send + Sync {
     fn has_local_auth_credential(&self) -> Option<bool> {
         None
     }
+
+    /// Verifies the authenticated account user ID associated with `bearer_token` against the
+    /// control plane without mutating active backend credentials.
+    async fn verify_bearer_user_id(&self, _bearer_token: &str) -> PortResult<Option<UserId>> {
+        self.current_user_id().await
+    }
+
+    /// Reports whether the backend tracks local bearer credentials (`None` = untracked/mock;
+    /// `Some(None)` = managed without active token; `Some(Some(digest))` = active token SHA-256).
+    fn local_auth_credential_digest(&self) -> Option<Option<[u8; 32]>> {
+        None
+    }
+
+    /// Updates mutable control/E2EE bearer state cleanly after session verification
+    /// (`false` if the backend holds an immutable startup credential).
+    fn sync_bearer_token(&self, _bearer_token: Option<&str>) -> bool {
+        false
+    }
+
+    /// Restores the backend's initial startup bearer credential on runtime lifecycle reset.
+    fn restore_startup_bearer_token(&self) {}
 }
 
 /// Sync-token minting port for Loro Streams rooms.

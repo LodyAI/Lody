@@ -2930,15 +2930,7 @@ async fn pair_initiate_requires_authenticated_account_and_reflects_account_switc
     .expect("explicit pair_initiate under acct-one");
     assert_eq!(init_1["account"], "acct-one");
 
-    // 2. Unauthenticated (Ok(None)) and transient auth errors fail closed even with payload hints.
-    *auth.current.lock() = Ok(None);
-    assert_eq!(
-        exec_e2ee(&rt, &ws_1, "pair_initiate", json!({ "genesisHash": gid, "memberId": mid, "account": "forged@evil", "userId": "forged@evil" }))
-            .await
-            .expect_err("Ok(None) must fail Unauthorized")
-            .kind,
-        PortErrorKind::Unauthorized
-    );
+    // 2. Transient auth errors fail Unavailable on active runtime; Ok(None) fences Unauthorized.
     *auth.current.lock() = Err(PortError::retryable("auth service unavailable", None));
     for (act, pl) in [
         (
@@ -2956,6 +2948,14 @@ async fn pair_initiate_requires_authenticated_account_and_reflects_account_switc
             PortErrorKind::Unavailable
         );
     }
+    *auth.current.lock() = Ok(None);
+    assert_eq!(
+        exec_e2ee(&rt, &ws_1, "pair_initiate", json!({ "genesisHash": gid, "memberId": mid, "account": "forged@evil", "userId": "forged@evil" }))
+            .await
+            .expect_err("Ok(None) must fail Unauthorized")
+            .kind,
+        PortErrorKind::Unauthorized
+    );
 
     // 3. Same-process verified account switch fences the bound runtime; rebuilt rt_2 uses acct-two.
     *auth.current.lock() = Ok(Some(UserId("acct-two".to_string())));

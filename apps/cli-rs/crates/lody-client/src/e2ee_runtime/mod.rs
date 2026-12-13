@@ -309,6 +309,10 @@ impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
         *self.session_gate.write() = gate;
     }
 
+    async fn reset_session_state(&self) {
+        self.workspaces.lock().await.clear();
+    }
+
     async fn state_v2(&self, workspace_id: &WorkspaceId) -> PortResult<Option<E2eeStateV2>> {
         Ok(Some(projection::sample_state_v2(self, workspace_id).await?))
     }

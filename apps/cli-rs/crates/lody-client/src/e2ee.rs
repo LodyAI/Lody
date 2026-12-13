@@ -74,6 +74,15 @@ pub enum E2eeStateV2 {
     },
 }
 
+/// Internal session-identity ticket captured before an async encrypted operation.
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionOpTicket {
+    pub generation: u64,
+    pub user_id: Option<String>,
+    pub token_digest: Option<[u8; 32]>,
+}
+
 /// Internal session-identity consistency gate attached by [`crate::LodyClientRuntime`].
 #[doc(hidden)]
 #[async_trait]
@@ -86,6 +95,18 @@ pub trait ClientSessionGate: Send + Sync {
         &self,
         require_online_token: bool,
         check_verified_user: bool,
+    ) -> PortResult<()>;
+
+    async fn begin_encrypted_op(
+        &self,
+        require_online_token: bool,
+        check_verified_user: bool,
+    ) -> PortResult<SessionOpTicket>;
+
+    async fn finish_encrypted_op(
+        &self,
+        ticket: &SessionOpTicket,
+        require_online_token: bool,
     ) -> PortResult<()>;
 }
 
@@ -146,6 +167,10 @@ pub trait ClientE2eeEngine: Send + Sync {
     /// Attaches the runtime's host-session identity consistency gate.
     #[doc(hidden)]
     fn attach_session_gate(&self, _gate: Arc<dyn ClientSessionGate>) {}
+
+    /// Clears in-memory unlocked session state during runtime lifecycle stop/restart.
+    #[doc(hidden)]
+    async fn reset_session_state(&self) {}
 
     /// Returns the current strongly typed V2 E2EE state snapshot for `workspace_id`, if known.
     async fn state_v2(&self, _workspace_id: &WorkspaceId) -> PortResult<Option<E2eeStateV2>> {

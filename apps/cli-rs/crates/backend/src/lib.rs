@@ -13,7 +13,8 @@ pub mod sync_fsm;
 pub use cloud_bridge::CloudSyncBridge;
 pub use cloud_config::CloudEnvConfig;
 pub use cloud_link::{
-    AuthCell, AuthState, SecretString, StreamBackoff, TokenSnapshot, WorkspaceCloudLink,
+    AuthCell, AuthState, SecretString, SharedBearerToken, StreamBackoff, TokenSnapshot,
+    WorkspaceCloudLink, shared_bearer_token,
 };
 pub use control_backend::{
     ControlBackendPortAdapter, ConvexControlBackend, discover_server_profile,

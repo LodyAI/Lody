@@ -140,8 +140,19 @@ pub(super) async fn seal_outbound_bytes(
     workspace_id: &WorkspaceId,
     plaintext: &[u8],
 ) -> PortResult<Vec<u8>> {
-    let gate = Arc::clone(&*engine.session_gate.read());
-    gate.ensure_encrypted_session(true, false).await?;
+    match engine.workspace_security_mode(workspace_id) {
+        WorkspaceSecurityMode::Plaintext => return Ok(plaintext.to_vec()),
+        WorkspaceSecurityMode::Unknown => {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                format!(
+                    "workspace '{}' security mode is unverified; local write blocked",
+                    workspace_id.0
+                ),
+            ));
+        }
+        WorkspaceSecurityMode::Encrypted { .. } => {}
+    }
 
     drop(open_inbound_bytes(engine, workspace_id, &[]).await?);
     if let WorkspaceSecurityMode::Encrypted { genesis_hash } =
@@ -955,9 +966,7 @@ pub(super) async fn authorize_encrypted_content(
     };
 
     let gate = Arc::clone(&*engine.session_gate.read());
-    gate.ensure_encrypted_session(true, false).await?;
-
-    drop(open_inbound_bytes(engine, workspace_id, &[]).await?);
+    gate.ensure_encrypted_session(false, false).await?;
 
     let rt = resolve_runtime_for_command(engine, workspace_id, Some(expected_gid)).await?;
     let mut snap = rt

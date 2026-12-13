@@ -239,7 +239,10 @@ impl LoroE2eeRuntimeEngine {
         &self,
         payload: &Value,
     ) -> PortResult<Value> {
+        let gate = std::sync::Arc::clone(&*self.session_gate.read());
+        gate.ensure_encrypted_session(true, true).await?;
         let account_id = self.resolve_authenticated_account().await?;
+        let op_ticket = gate.begin_encrypted_op(true, true).await?;
         let e2ee_ctrl = self
             .control_backend
             .e2ee_control()
@@ -250,6 +253,7 @@ impl LoroE2eeRuntimeEngine {
             .and_then(Value::as_bool)
             .unwrap_or(true);
         let listed = e2ee_ctrl.list_e2ee_workspaces().await?;
+        gate.finish_encrypted_op(&op_ticket, true).await?;
 
         let mut workspaces = Vec::new();
         let mut conflicts = Vec::new();
@@ -269,6 +273,7 @@ impl LoroE2eeRuntimeEngine {
                 })),
             }
         }
+        gate.finish_encrypted_op(&op_ticket, true).await?;
 
         Ok(json!({
             "workspaces": workspaces,
@@ -445,7 +450,10 @@ impl LoroE2eeRuntimeEngine {
         workspace_id: &WorkspaceId,
         payload: &Value,
     ) -> PortResult<Value> {
+        let gate = std::sync::Arc::clone(&*self.session_gate.read());
+        gate.ensure_encrypted_session(true, true).await?;
         let account = self.resolve_authenticated_account().await?;
+        let op_ticket = gate.begin_encrypted_op(true, true).await?;
         let pinned_gid = match self.pinned_mode(workspace_id) {
             Some(WorkspaceSecurityMode::Plaintext) => {
                 return Err(PortError::new(
@@ -562,10 +570,11 @@ impl LoroE2eeRuntimeEngine {
             .and_then(Value::as_u64)
             .unwrap_or(DEFAULT_PAIRING_TTL_MS);
 
-        let session = rt
+        let init_res = rt
             .initiate_pairing(&account, device_name, member_id, ttl_ms)
-            .await
-            .map_err(|e| self.handle_runtime_err(workspace_id, e))?;
+            .await;
+        gate.finish_encrypted_op(&op_ticket, true).await?;
+        let session = init_res.map_err(|e| self.handle_runtime_err(workspace_id, e))?;
 
         let response = json!({
             "workspaceId": workspace_id.0,
