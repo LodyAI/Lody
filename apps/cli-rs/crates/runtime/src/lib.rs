@@ -3,6 +3,7 @@
 
 mod acp_helpers;
 pub mod actor;
+mod agent_switch_handover;
 mod attachments;
 pub mod automation_runner;
 pub mod e2ee_gateway;

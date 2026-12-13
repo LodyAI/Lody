@@ -114,6 +114,33 @@ fn append_local_attachment_blocks(
 
 /// Converts a pending Loro user turn into ordered ACP prompt blocks, validating
 /// any `local_attachment` references against local machine/owner/path boundaries.
+/// Prepend cross-agent switch replay context before the current turn prompt blocks.
+pub(crate) fn prepend_agent_switch_replay_block(
+    blocks: &mut Vec<AcpPromptBlock>,
+    replay_prompt_text: Option<&str>,
+) {
+    let Some(replay_text) = replay_prompt_text.map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let has_current_content = blocks.iter().any(|block| match block {
+        AcpPromptBlock::Text { text } => !text.is_empty(),
+        AcpPromptBlock::Image { .. } | AcpPromptBlock::ResourceLink { .. } => true,
+    });
+    if has_current_content {
+        blocks.insert(
+            0,
+            AcpPromptBlock::Text {
+                text: format!("{replay_text}\n\n=== Current Request ==="),
+            },
+        );
+    } else {
+        blocks.clear();
+        blocks.push(AcpPromptBlock::Text {
+            text: replay_text.to_string(),
+        });
+    }
+}
+
 pub(crate) async fn build_loro_prompt_blocks(
     attachments: &Arc<dyn SessionAttachmentPort>,
     workspace_id: &WorkspaceId,

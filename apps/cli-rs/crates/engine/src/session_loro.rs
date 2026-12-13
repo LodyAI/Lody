@@ -127,7 +127,10 @@ fn commit_session_doc_delta(
     Ok(())
 }
 
-fn find_history_entry_map(history: &LoroList, target_id: &str) -> Option<LoroMap> {
+fn find_history_entry_index_and_map(
+    history: &LoroList,
+    target_id: &str,
+) -> Option<(usize, LoroMap)> {
     let len = history.len();
     for idx in (0..len).rev() {
         if let Some(ValueOrContainer::Container(c)) = history.get(idx)
@@ -135,10 +138,40 @@ fn find_history_entry_map(history: &LoroList, target_id: &str) -> Option<LoroMap
             && let Some(ValueOrContainer::Value(LoroValue::String(id))) = map.get("id")
             && id.as_str() == target_id
         {
-            return Some(map);
+            return Some((idx, map));
         }
     }
     None
+}
+
+fn find_history_entry_map(history: &LoroList, target_id: &str) -> Option<LoroMap> {
+    find_history_entry_index_and_map(history, target_id).map(|(_, map)| map)
+}
+
+fn write_history_entry_map_from_json(map: &LoroMap, entry: &Value) -> PortResult<()> {
+    let Some(obj) = entry.as_object() else {
+        return Err(PortError::new(
+            PortErrorKind::Internal,
+            "system notice entry must be a JSON object",
+        ));
+    };
+    for (key, value) in obj {
+        if key == "items" || key == "fileDiff" {
+            let list = map
+                .insert_container(key.as_str(), LoroList::new())
+                .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+            if let Some(arr) = value.as_array() {
+                for item in arr {
+                    list.push(json_to_loro_value(item))
+                        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                }
+            }
+        } else if !value.is_null() {
+            map.insert(key.as_str(), json_to_loro_value(value))
+                .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+        }
+    }
+    Ok(())
 }
 
 fn get_or_create_items_list(entry_map: &LoroMap) -> PortResult<LoroList> {
@@ -1350,6 +1383,20 @@ fn mutate_roost_session_entries(
             }
             Ok(Some(continuation_turn_id.clone()))
         }
+        LoroSessionDocMutation::UpsertSystemNotice {
+            notice_id, entry, ..
+        } => {
+            let entries = roost_read_raw_entries(hub, workspace_id, session_id)?;
+            if !entries.iter().any(|e| {
+                e.get("id")
+                    .or_else(|| e.get("lodyTurnId"))
+                    .and_then(Value::as_str)
+                    == Some(notice_id.as_str())
+            }) {
+                roost_upsert_raw_entry(hub, workspace_id, session_id, entry)?;
+            }
+            Ok(Some(notice_id.clone()))
+        }
     }
 }
 
@@ -1681,6 +1728,26 @@ pub(crate) fn mutate_loro_session_doc(
                 append_streaming_text_item(&map, "text", text)?;
                 returned_id = Some(continuation_turn_id.clone());
             }
+        }
+        LoroSessionDocMutation::UpsertSystemNotice {
+            notice_id,
+            entry,
+            before_turn_id,
+        } => {
+            if find_history_entry_map(&history, notice_id).is_none() {
+                let insert_idx = before_turn_id
+                    .as_deref()
+                    .and_then(|target_id| find_history_entry_index_and_map(&history, target_id))
+                    .map(|(idx, _)| idx);
+                let map = if let Some(idx) = insert_idx {
+                    history.insert_container(idx, LoroMap::new())
+                } else {
+                    history.push_container(LoroMap::new())
+                }
+                .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                write_history_entry_map_from_json(&map, entry)?;
+            }
+            returned_id = Some(notice_id.clone());
         }
     }
 

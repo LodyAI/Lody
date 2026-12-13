@@ -253,6 +253,25 @@ impl LoroHistorySink {
         }
     }
 
+    pub(crate) async fn upsert_system_notice_checked(
+        &self,
+        notice_id: String,
+        entry: Value,
+        before_turn_id: Option<String>,
+    ) -> bool {
+        let ok = self
+            .mutate_doc_checked(LoroSessionDocMutation::UpsertSystemNotice {
+                notice_id,
+                entry,
+                before_turn_id,
+            })
+            .await;
+        if ok {
+            self.notify_doc_room();
+        }
+        ok
+    }
+
     pub(crate) async fn mark_turn_processing_checked(
         &self,
         turn_id: &str,

@@ -1,4 +1,7 @@
 use crate::actor::extract_auto_resolve_at_ms;
+use crate::agent_switch_handover::{
+    AgentSwitchHandoverPlan, commit_agent_switch_notice, prepare_agent_switch_handover,
+};
 use crate::finalize_runner::{
     FinalizationHooks, FinalizationRunnerInput, FinalizationStageBudgets,
     run_finalization_pipeline, trace_kernel_step,
@@ -1610,6 +1613,35 @@ impl LoroSessionRunner {
             return;
         }
         let switching_agent = is_switching_agent_config(meta, &turn, &cfg);
+        let started_iso = self.deps.clock.now_iso_utc();
+        let handover = match prepare_agent_switch_handover(
+            &self.data_plane,
+            &self.deps.machine_id.0,
+            workspace_id,
+            session_id,
+            is_roost,
+            meta,
+            &cfg,
+            &turn_id,
+            &started_iso,
+            switching_agent,
+        )
+        .await
+        {
+            Ok(plan) => plan,
+            Err(err) => {
+                finish_loro_simple_failure(
+                    &sink,
+                    &self.deps.clock,
+                    &turn_id,
+                    &assistant_id,
+                    &err.to_string(),
+                )
+                .await;
+                slot.lock().resolve_cancel_waiters();
+                return;
+            }
+        };
 
         let external_mcp_mounts = if workspace_encrypted && !turn.mcp_server_ids.is_empty() {
             // The synced turn projection does not carry a verified intent binding these IDs.
@@ -1653,7 +1685,6 @@ impl LoroSessionRunner {
         });
 
         let started_ms = self.deps.clock.now_epoch_ms().as_u64();
-        let started_iso = self.deps.clock.now_iso_utc();
         let model_info = turn.model_id.as_ref().map(|m| {
             json!({
                 "modelId": m,
@@ -1696,6 +1727,7 @@ impl LoroSessionRunner {
             &assistant_id,
             &cfg,
             switching_agent,
+            handover.as_ref(),
             &cwd,
             &fingerprint,
             &external_mcp_mounts,
@@ -1729,6 +1761,7 @@ impl LoroSessionRunner {
         assistant_id: &str,
         cfg: &AgentConfigRecord,
         switching_agent: bool,
+        handover: Option<&AgentSwitchHandoverPlan>,
         cwd: &Path,
         fingerprint: &str,
         external_mcp_mounts: &[McpServerMount],
@@ -1913,6 +1946,9 @@ impl LoroSessionRunner {
                             switched,
                         )
                         .await;
+                        if switching_agent {
+                            commit_agent_switch_notice(sink, turn_id, handover).await;
+                        }
                     }
                     LoroActionStep::StartAgentPrompt { generation } => {
                         let port_opt = slot.lock().warm.as_ref().map(|w| Arc::clone(&w.port));
@@ -1937,6 +1973,7 @@ impl LoroSessionRunner {
                             slot,
                             generation,
                             workspace_encrypted,
+                            handover.and_then(|h| h.replay_prompt_text.as_deref()),
                         )
                         .await
                         {
