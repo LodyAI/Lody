@@ -2934,6 +2934,9 @@ async fn mcp_create_and_chat_enforce_source_turn_id_and_cross_account_reuse() {
     masked_meta.insert("agentConfigId".to_string(), json!("cfg-local"));
     masked_meta.insert("title".to_string(), json!("Masked Owner"));
     masked_meta.insert("historyBackend".to_string(), json!("loro"));
+    masked_meta.insert("latestUserMsgId".to_string(), json!("history-turn-masked"));
+    masked_meta.insert("lastMessageAt".to_string(), json!(1_770_000_000_000i64));
+    masked_meta.insert("lastActivityAt".to_string(), json!(1_770_000_000_000i64));
     hub.create_loro_session_meta(&ws, "seed-masked-owner", &masked_meta)
         .expect("seed masked owner session");
     let masked_u1 = agent_for("seed-masked-owner", "user-1");
