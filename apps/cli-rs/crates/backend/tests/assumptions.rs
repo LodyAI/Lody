@@ -1883,7 +1883,7 @@ async fn cloud_bridge_retries_bootstrap_preserves_sse_offset_on_import_error_and
     server.abort();
 }
 
-#[tokio::test(flavor = "current_thread", start_paused = true)]
+#[tokio::test(flavor = "current_thread")]
 async fn cloud_bridge_bootstraps_zstd_snapshots_syncs_idle_sessions_recovers_410_and_flushes_offline_rooms()
  {
     use base64::Engine as _;
@@ -1896,6 +1896,7 @@ async fn cloud_bridge_bootstraps_zstd_snapshots_syncs_idle_sessions_recovers_410
     struct InteropState {
         origin: String,
         meta_boot_calls: AtomicU32,
+        idle_doc_boot_calls: AtomicU32,
         session_sse_connected: watch::Sender<u32>,
         rust_new_sse_connected: watch::Sender<u32>,
         meta_410_sent: AtomicBool,
@@ -1946,14 +1947,15 @@ async fn cloud_bridge_bootstraps_zstd_snapshots_syncs_idle_sessions_recovers_410
                     let doc = loro::LoroDoc::new();
                     doc.import(&raw).unwrap();
                     let txt = doc.get_text("msg").to_string();
-                    if txt == "ts-live-reply" {
-                        let _delivered = self.live_reply_tx.send(true).is_ok();
-                    }
+                    let is_rust_live_reply = doc_id == "session-rust-new" && txt == "ts-live-reply";
                     self.imported_docs
                         .lock()
                         .entry(doc_id.clone())
                         .or_default()
                         .push(txt);
+                    if is_rust_live_reply {
+                        let _delivered = self.live_reply_tx.send(true).is_ok();
+                    }
                     let next = self.imported_tx.borrow().saturating_add(1);
                     let _delivered = self.imported_tx.send(next).is_ok();
                 }
@@ -2174,10 +2176,16 @@ async fn cloud_bridge_bootstraps_zstd_snapshots_syncs_idle_sessions_recovers_410
                 );
                 return Ok((h, b":ok\n\n".to_vec()));
             }
+            let call = st.idle_doc_boot_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            let body_doc = if call == 1 {
+                &st.zstd_idle_doc_snap
+            } else {
+                &st.live_ts_reply_doc
+            };
             return Ok(multipart_snapshot(
                 "00000000000000000003",
                 "00000000000000000003",
-                &st.zstd_idle_doc_snap,
+                body_doc,
             ));
         }
         if stream_id.ends_with(":s:rust-new") {
@@ -2262,6 +2270,7 @@ async fn cloud_bridge_bootstraps_zstd_snapshots_syncs_idle_sessions_recovers_410
     let state = Arc::new(InteropState {
         origin: origin.clone(),
         meta_boot_calls: AtomicU32::new(0),
+        idle_doc_boot_calls: AtomicU32::new(0),
         session_sse_connected: session_sse_tx,
         rust_new_sse_connected: rust_new_sse_tx,
         meta_410_sent: AtomicBool::new(false),
@@ -2329,7 +2338,8 @@ async fn cloud_bridge_bootstraps_zstd_snapshots_syncs_idle_sessions_recovers_410
         list_idle: AtomicBool::new(false),
     });
     let (push_tx, _push_rx) = tokio::sync::mpsc::unbounded_channel();
-    let clock: Arc<dyn ClockPort> = Arc::new(lody_ports::VirtualClock::new(1_760_000_000_000));
+    let virtual_clock = Arc::new(lody_ports::VirtualClock::new(1_760_000_000_000));
+    let clock: Arc<dyn ClockPort> = Arc::clone(&virtual_clock) as Arc<dyn ClockPort>;
     let handle = bridge
         .start(RemoteSyncContext {
             provider_check: None,
@@ -2356,9 +2366,9 @@ async fn cloud_bridge_bootstraps_zstd_snapshots_syncs_idle_sessions_recovers_410
         },
     );
 
-    // 1. Zstd FLK2 bootstrap + 410 re-bootstrap + idle TS session zstd doc bootstrap & SSE:
-    wait_watch_at_least(&mut imported_rx, 2, 30).await;
-    wait_watch_at_least(&mut session_sse_rx, 1, 30).await;
+    // 1. Zstd FLK2 bootstrap + 410 re-bootstrap + offline flush MUST NOT bulk-subscribe
+    //    historical peer sessions (`s-idle-ts`) from `:meta` alone:
+    wait_watch_at_least(&mut imported_rx, 1, 30).await;
     wait_watch_at_least(&mut mf_post_rx, 1, 30).await;
     wait_watch_at_least(&mut offline_post_rx, 1, 30).await;
 
@@ -2371,16 +2381,53 @@ async fn cloud_bridge_bootstraps_zstd_snapshots_syncs_idle_sessions_recovers_410
         "410 Gone must re-bootstrap :meta and advance SSE offset: {offsets:?}"
     );
     assert_eq!(
+        state.idle_doc_boot_calls.load(Ordering::SeqCst),
+        0,
+        "historical peer session s-idle-ts must not be subscribed on :meta scan alone"
+    );
+
+    // 2. Observer join (UDS retain) subscribes on demand, receives zstd snapshot, and releases cleanly;
+    //    subsequent on-demand `sync_room_for_read_blocking` re-pulls remote updates:
+    let idle_room = DataPlaneRoom::Doc {
+        doc_id: "session-s-idle-ts".to_string(),
+    };
+    handle.retain_room_observer("ws_interop", idle_room.clone());
+    wait_watch_at_least(&mut session_sse_rx, 1, 30).await;
+    assert_eq!(
         sync_port
             .imported_docs
             .lock()
             .get("session-s-idle-ts")
             .cloned(),
         Some(vec!["hello from ts".to_string()]),
-        "idle TS session doc must bootstrap & decompress zstd snapshot"
+        "retained observer must bootstrap & decompress zstd snapshot"
     );
+    handle.release_room_observer("ws_interop", idle_room.clone());
+    tokio::task::yield_now().await;
 
-    // 2. Rust pushes new session -> lazy SSE attaches and receives TS live reply:
+    let handle_for_read = Arc::clone(&handle);
+    tokio::task::spawn_blocking(move || {
+        handle_for_read.sync_room_for_read_blocking("ws_interop", idle_room, 2_000, 10_000)
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        sync_port
+            .imported_docs
+            .lock()
+            .get("session-s-idle-ts")
+            .cloned(),
+        Some(vec![
+            "hello from ts".to_string(),
+            "ts-live-reply".to_string()
+        ]),
+        "on-demand read after release must re-pull newer TS remote updates"
+    );
+    virtual_clock.advance_ms(10_050);
+    advance_virtual(Duration::from_millis(10_050)).await;
+
+    // 3. Rust pushes new session -> transient SSE attaches and receives TS live reply, then cleans up:
     handle.notify_room_updated(
         "ws_interop",
         DataPlaneRoom::Doc {
@@ -2398,6 +2445,8 @@ async fn cloud_bridge_bootstraps_zstd_snapshots_syncs_idle_sessions_recovers_410
             .cloned(),
         Some(vec!["ts-live-reply".to_string()])
     );
+    virtual_clock.advance_ms(120_050);
+    advance_virtual(Duration::from_millis(120_050)).await;
 
     handle.shutdown();
     server.abort();
