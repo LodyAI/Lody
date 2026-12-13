@@ -435,6 +435,9 @@ impl StreamsTokenPort for ConvexControlBackend {
     }
 }
 
+const MAX_ENCRYPTED_CONTENT_TTL_SECS: u64 = 900;
+const MAX_ENCRYPTED_CONTENT_TTL_MS: u64 = MAX_ENCRYPTED_CONTENT_TTL_SECS * 1_000;
+
 impl ConvexControlBackend {
     async fn mint_encrypted_content_grant_inner(
         &self,
@@ -480,34 +483,51 @@ impl ConvexControlBackend {
                 e,
             )
         })?;
-        let gateway_base_url = {
-            let trimmed = reply.gateway_base_url.trim().trim_end_matches('/');
-            if !trimmed.is_empty() {
-                trimmed.to_string()
-            } else {
-                self.profile
-                    .streams_sync_url()
-                    .ok_or_else(|| {
-                        PortError::new(
-                            PortErrorKind::Internal,
-                            "e2ee content token missing gatewayBaseUrl",
-                        )
-                    })?
-                    .to_string()
-            }
-        };
+        // Fail closed rather than falling back to plaintext streams_sync_url.
+        let gateway_base_url = reply
+            .gateway_base_url
+            .trim()
+            .trim_end_matches('/')
+            .to_string();
+        if gateway_base_url.is_empty() {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "e2ee_content_configuration: e2ee content token missing gatewayBaseUrl",
+            ));
+        }
         let bucket_id = reply
             .bucket_id
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
-        let expires_at_epoch_ms = reply.expires_at.unwrap_or_else(|| {
-            self.clock
-                .now_epoch_ms()
-                .as_u64()
-                .saturating_add(reply.expires_in.unwrap_or(3600).saturating_mul(1_000))
-        });
+        let now_ms = self.clock.now_epoch_ms().as_u64();
+        if let Some(secs) = reply.expires_in
+            && (secs == 0 || secs > MAX_ENCRYPTED_CONTENT_TTL_SECS)
+        {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "e2ee_content_configuration: e2ee content token TTL out of bounds (1..=900s)",
+            ));
+        }
+        let expires_at_epoch_ms = match (reply.expires_at, reply.expires_in) {
+            (Some(exp), _) => {
+                if exp <= now_ms || exp - now_ms > MAX_ENCRYPTED_CONTENT_TTL_MS {
+                    return Err(PortError::new(
+                        PortErrorKind::Forbidden,
+                        "e2ee_content_configuration: e2ee content token expiration out of bounds (1..=900s)",
+                    ));
+                }
+                exp
+            }
+            (None, Some(secs)) => now_ms.saturating_add(secs.saturating_mul(1_000)),
+            (None, None) => {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "e2ee_content_configuration: e2ee content token missing expiration",
+                ));
+            }
+        };
         Ok(EncryptedContentTokenGrant {
             token: reply.token,
             gateway_base_url,
@@ -1080,13 +1100,37 @@ mod tests {
                 json!({ "success": true, "existing": false, "sharedWithTeam": false })
             }
             "e2eeContent:contentStreamsToken" => {
-                json!({
-                    "token": "e2ee_stream_tok",
-                    "bucketId": "bucket_1",
-                    "gatewayBaseUrl": format!("{}/e2ee-streams", st.origin),
-                    "expiresIn": 1200,
-                    "expiresAt": 1_760_001_200_000u64
-                })
+                let ws = args
+                    .get("workspaceId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                match ws {
+                    "ws_empty_gw" => json!({
+                        "token": "e2ee_stream_tok",
+                        "bucketId": "bucket_1",
+                        "gatewayBaseUrl": "",
+                        "expiresIn": 900,
+                        "expiresAt": 1_760_000_900_000u64
+                    }),
+                    "ws_missing_exp" => json!({
+                        "token": "e2ee_stream_tok",
+                        "bucketId": "bucket_1",
+                        "gatewayBaseUrl": format!("{}/e2ee-streams", st.origin),
+                    }),
+                    "ws_excess_ttl" => json!({
+                        "token": "e2ee_stream_tok",
+                        "bucketId": "bucket_1",
+                        "gatewayBaseUrl": format!("{}/e2ee-streams", st.origin),
+                        "expiresIn": 901,
+                    }),
+                    _ => json!({
+                        "token": "e2ee_stream_tok",
+                        "bucketId": "bucket_1",
+                        "gatewayBaseUrl": format!("{}/e2ee-streams", st.origin),
+                        "expiresIn": 900,
+                        "expiresAt": 1_760_000_900_000u64
+                    }),
+                }
             }
             "github:getOperationAccessTokenByRepoNameForCli" => {
                 let repo = args
@@ -1320,6 +1364,39 @@ mod tests {
             format!("{origin}/e2ee-streams")
         );
         assert_eq!(e2ee_grant.bucket_id.as_deref(), Some("bucket_1"));
+        assert_eq!(
+            e2ee.mint_encrypted_content_grant(
+                &WorkspaceId("ws_empty_gw".to_string()),
+                "dev-cred",
+                None
+            )
+            .await
+            .unwrap_err()
+            .kind,
+            PortErrorKind::Forbidden
+        );
+        assert_eq!(
+            e2ee.mint_encrypted_content_grant(
+                &WorkspaceId("ws_missing_exp".to_string()),
+                "dev-cred",
+                None
+            )
+            .await
+            .unwrap_err()
+            .kind,
+            PortErrorKind::Forbidden
+        );
+        assert_eq!(
+            e2ee.mint_encrypted_content_grant(
+                &WorkspaceId("ws_excess_ttl".to_string()),
+                "dev-cred",
+                None
+            )
+            .await
+            .unwrap_err()
+            .kind,
+            PortErrorKind::Forbidden
+        );
 
         // BlobStorePort
         let plan = backend

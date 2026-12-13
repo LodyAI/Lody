@@ -6,8 +6,8 @@ use lody_ports::{
     ClockPort, PortError, PortErrorKind, PortResult, WorkspaceId, WorkspaceSecurityMode,
 };
 use loro_repo_client::loro_repo_types::{
-    EncryptionPolicy, RemoteConfig, RoomKind, RouteTail, StreamRouteRule, is_valid_bucket_id,
-    is_valid_space_id,
+    EncryptionPolicy, RemoteConfig, RepoError, RoomKind, RouteTail, StreamRouteRule,
+    is_valid_bucket_id, is_valid_space_id,
 };
 use loro_repo_client::{AuthTokenGrant, ClientError, Namespace, NamespaceConfig, RepoClient};
 use parking_lot::Mutex;
@@ -19,7 +19,13 @@ use zeroize::Zeroizing;
 
 pub(crate) const DEFAULT_REMOTE_ID: &str = "origin";
 pub(crate) const PLAINTEXT_BUCKET_ID: &str = "lody";
+/// TS `e2ee-client` caps encrypted content token lifetime to 900s so device revocation bounds hold.
+pub(crate) const MAX_ENCRYPTED_TOKEN_TTL_MS: u64 = 900_000;
 const FILE_INDEX_TTL_SECONDS: u64 = 180 * 86_400;
+const DOC_EXCLUDE_PREFIXES: [&str; 2] = ["session-comment-", "shortcut-working:"];
+const FLOCK_EXCLUDE_PREFIXES: [&str; 2] = ["lody-migrations", "shortcut-local:"];
+const ROOST_CAPABILITY_V04: &str = "roost_v04";
+const ROOST_CAPABILITY_SYNC: &str = "roost_sync";
 
 struct PendingEncryptedGrant {
     genesis_hash: String,
@@ -32,6 +38,7 @@ struct WorkspaceRemoteEntry {
     bucket_id: Option<String>,
     gateway_base_url: Option<String>,
     configured: bool,
+    roost_route: Option<bool>,
     pending_grant: Option<PendingEncryptedGrant>,
 }
 
@@ -43,6 +50,7 @@ pub(crate) struct EncryptedRemoteCoordinator {
     e2ee_engine: Arc<dyn ClientE2eeEngine>,
     clock: Arc<dyn ClockPort>,
     read_only_offline: AtomicBool,
+    cached_roost_support: Mutex<Option<bool>>,
     auth_registered_namespaces: Mutex<BTreeSet<WorkspaceId>>,
     workspaces: Mutex<BTreeMap<WorkspaceId, WorkspaceRemoteEntry>>,
     per_ws_locks: Mutex<BTreeMap<WorkspaceId, Arc<AsyncMutex<()>>>>,
@@ -59,6 +67,7 @@ impl EncryptedRemoteCoordinator {
             e2ee_engine,
             clock,
             read_only_offline: AtomicBool::new(false),
+            cached_roost_support: Mutex::new(None),
             auth_registered_namespaces: Mutex::new(BTreeSet::new()),
             workspaces: Mutex::new(BTreeMap::new()),
             per_ws_locks: Mutex::new(BTreeMap::new()),
@@ -83,6 +92,29 @@ impl EncryptedRemoteCoordinator {
         self.workspaces.lock().clear();
         self.auth_registered_namespaces.lock().clear();
         self.per_ws_locks.lock().clear();
+        *self.cached_roost_support.lock() = None;
+    }
+
+    async fn resolve_roost_support(&self, repo_client: &RepoClient) -> PortResult<bool> {
+        if let Some(cached) = *self.cached_roost_support.lock() {
+            return Ok(cached);
+        }
+        let supported = match repo_client.engine_info().await {
+            Ok(identity) => {
+                identity
+                    .capabilities
+                    .iter()
+                    .any(|cap| cap == ROOST_CAPABILITY_V04)
+                    && identity
+                        .capabilities
+                        .iter()
+                        .any(|cap| cap == ROOST_CAPABILITY_SYNC)
+            }
+            Err(ClientError::Rpc(RepoError::Unsupported(_) | RepoError::Protocol(_))) => false,
+            Err(err) => return Err(map_client_err(err)),
+        };
+        *self.cached_roost_support.lock() = Some(supported);
+        Ok(supported)
     }
 
     pub(crate) fn namespace_config_for(&self, mode: &WorkspaceSecurityMode) -> NamespaceConfig {
@@ -125,7 +157,7 @@ impl EncryptedRemoteCoordinator {
                 .contains(workspace_id);
 
         match self
-            .ensure_configured(&ns, workspace_id, mode, strict_network)
+            .ensure_configured(repo_client, &ns, workspace_id, mode, strict_network)
             .await?
         {
             Some(_) => {
@@ -201,6 +233,7 @@ impl EncryptedRemoteCoordinator {
     /// `remote_id = None` without relaxing security or falling back to plaintext.
     pub(crate) async fn ensure_configured(
         &self,
+        repo_client: &RepoClient,
         ns: &Namespace,
         workspace_id: &WorkspaceId,
         mode: &WorkspaceSecurityMode,
@@ -221,21 +254,26 @@ impl EncryptedRemoteCoordinator {
                 let Some(sync_url) = self.control_backend.profile().streams_sync_url() else {
                     return Ok(None);
                 };
+                let include_roost = self.resolve_roost_support(repo_client).await?;
                 if let Some(entry) = self.workspaces.lock().get(workspace_id)
                     && entry.configured
                 {
-                    if entry.mode == WorkspaceSecurityMode::Plaintext {
+                    if entry.mode == WorkspaceSecurityMode::Plaintext
+                        && entry.roost_route == Some(include_roost)
+                    {
                         return Ok(Some(DEFAULT_REMOTE_ID.to_string()));
                     }
-                    return Err(PortError::new(
-                        PortErrorKind::Forbidden,
-                        format!(
-                            "workspace '{}' cannot transition from encrypted remote to plaintext",
-                            workspace_id.0
-                        ),
-                    ));
+                    if entry.mode != WorkspaceSecurityMode::Plaintext {
+                        return Err(PortError::new(
+                            PortErrorKind::Forbidden,
+                            format!(
+                                "workspace '{}' cannot transition from encrypted remote to plaintext",
+                                workspace_id.0
+                            ),
+                        ));
+                    }
                 }
-                let remote = build_plaintext_remote_config(workspace_id, sync_url)?;
+                let remote = build_plaintext_remote_config(workspace_id, sync_url, include_roost)?;
                 ns.configure_remote(remote).await.map_err(map_client_err)?;
                 self.workspaces.lock().insert(
                     workspace_id.clone(),
@@ -244,20 +282,28 @@ impl EncryptedRemoteCoordinator {
                         bucket_id: Some(PLAINTEXT_BUCKET_ID.to_string()),
                         gateway_base_url: Some(sync_url.to_string()),
                         configured: true,
+                        roost_route: Some(include_roost),
                         pending_grant: None,
                     },
                 );
                 Ok(Some(DEFAULT_REMOTE_ID.to_string()))
             }
             WorkspaceSecurityMode::Encrypted { genesis_hash } => {
-                self.ensure_encrypted_configured(ns, workspace_id, genesis_hash, strict_network)
-                    .await
+                self.ensure_encrypted_configured(
+                    repo_client,
+                    ns,
+                    workspace_id,
+                    genesis_hash,
+                    strict_network,
+                )
+                .await
             }
         }
     }
 
     async fn ensure_encrypted_configured(
         &self,
+        repo_client: &RepoClient,
         ns: &Namespace,
         workspace_id: &WorkspaceId,
         genesis_hash: &str,
@@ -275,6 +321,7 @@ impl EncryptedRemoteCoordinator {
             }
         };
 
+        let include_roost = self.resolve_roost_support(repo_client).await?;
         let existing_pin = {
             let guard = self.workspaces.lock();
             if let Some(entry) = guard.get(workspace_id) {
@@ -290,7 +337,7 @@ impl EncryptedRemoteCoordinator {
                         ),
                     ));
                 }
-                if entry.configured {
+                if entry.configured && entry.roost_route == Some(include_roost) {
                     return Ok(Some(DEFAULT_REMOTE_ID.to_string()));
                 }
                 entry.bucket_id.clone()
@@ -339,6 +386,7 @@ impl EncryptedRemoteCoordinator {
             genesis_hash,
             &validated.gateway_base_url,
             &validated.bucket_id,
+            include_roost,
         )?;
         ns.configure_remote(remote).await.map_err(map_client_err)?;
 
@@ -351,6 +399,7 @@ impl EncryptedRemoteCoordinator {
                 bucket_id: Some(validated.bucket_id),
                 gateway_base_url: Some(validated.gateway_base_url),
                 configured: true,
+                roost_route: Some(include_roost),
                 pending_grant: Some(PendingEncryptedGrant {
                     genesis_hash: genesis_hash.to_string(),
                     token: Zeroizing::new(grant.token),
@@ -466,6 +515,18 @@ impl EncryptedRemoteCoordinator {
         })?;
 
         let gateway_changed = prev_gateway.as_deref() != Some(validated.gateway_base_url.as_str());
+        let include_roost = if let Some(client) = repo_client {
+            Some(
+                self.resolve_roost_support(client)
+                    .await
+                    .map_err(|err| ClientError::Rejected(err.to_string()))?,
+            )
+        } else {
+            self.workspaces
+                .lock()
+                .get(workspace_id)
+                .and_then(|entry| entry.roost_route)
+        };
         if gateway_changed && let Some(client) = repo_client {
             let remote = build_encrypted_remote_config_with_id(
                 workspace_id,
@@ -473,6 +534,7 @@ impl EncryptedRemoteCoordinator {
                 genesis_hash,
                 &validated.gateway_base_url,
                 &validated.bucket_id,
+                include_roost.unwrap_or(false),
             )
             .map_err(|err| ClientError::Rejected(err.to_string()))?;
             let ns = client.namespace(
@@ -498,10 +560,12 @@ impl EncryptedRemoteCoordinator {
                     bucket_id: Some(validated.bucket_id.clone()),
                     gateway_base_url: Some(validated.gateway_base_url.clone()),
                     configured: repo_client.is_some(),
+                    roost_route: include_roost,
                     pending_grant: None,
                 });
             entry.bucket_id = Some(validated.bucket_id);
             entry.gateway_base_url = Some(validated.gateway_base_url);
+            entry.roost_route = include_roost;
         }
 
         let expires_in_ms = grant.expires_at_epoch_ms.checked_sub(now_ms);
@@ -544,11 +608,20 @@ fn validate_encrypted_grant(
             ),
         ));
     }
-    if grant.expires_at_epoch_ms <= now_ms {
+    if grant.expires_at_epoch_ms == 0 || grant.expires_at_epoch_ms <= now_ms {
         return Err(PortError::new(
             PortErrorKind::Forbidden,
             format!(
-                "e2ee_content_configuration: expired encrypted content token for '{}'",
+                "e2ee_content_configuration: missing or expired encrypted content token for '{}'",
+                workspace_id.0
+            ),
+        ));
+    }
+    if grant.expires_at_epoch_ms - now_ms > MAX_ENCRYPTED_TOKEN_TTL_MS {
+        return Err(PortError::new(
+            PortErrorKind::Forbidden,
+            format!(
+                "e2ee_content_configuration: encrypted content token TTL exceeds 900s for '{}'",
                 workspace_id.0
             ),
         ));
@@ -686,21 +759,39 @@ fn is_loopback_authority(authority: &str) -> bool {
 }
 
 /// Builds the canonical Lody workspace Durable Streams route table matching TS
-/// `@lody/shared/loro-streams-routing` and `@loro-repo/client/src/lody-routes.ts`.
-pub(crate) fn lody_workspace_routes(workspace_id: &WorkspaceId) -> Vec<StreamRouteRule> {
+/// `@lody/shared/node/native-encrypted-workspace.ts` (`createLodyWorkspaceRoutes` +
+/// local-only exclusions + `withNativeRoostRoute`).
+pub(crate) fn lody_workspace_routes(
+    workspace_id: &WorkspaceId,
+    include_roost: bool,
+) -> Vec<StreamRouteRule> {
     let ws = &workspace_id.0;
-    vec![
-        StreamRouteRule {
-            kind: RoomKind::Meta,
+    let mut routes = Vec::with_capacity(19);
+    routes.push(StreamRouteRule {
+        kind: RoomKind::Meta,
+        match_exact: None,
+        strip_prefix: None,
+        stream_id: format!("{ws}:meta"),
+        ttl_seconds: None,
+        bucket: None,
+        skip: false,
+        tail: None,
+        reject_rest_contains: None,
+    });
+    for prefix in DOC_EXCLUDE_PREFIXES {
+        routes.push(StreamRouteRule {
+            kind: RoomKind::LoroDoc,
             match_exact: None,
-            strip_prefix: None,
-            stream_id: format!("{ws}:meta"),
+            strip_prefix: Some(prefix.to_string()),
+            stream_id: String::new(),
             ttl_seconds: None,
             bucket: None,
-            skip: false,
+            skip: true,
             tail: None,
             reject_rest_contains: None,
-        },
+        });
+    }
+    routes.extend([
         StreamRouteRule {
             kind: RoomKind::LoroDoc,
             match_exact: None,
@@ -759,6 +850,21 @@ pub(crate) fn lody_workspace_routes(workspace_id: &WorkspaceId) -> Vec<StreamRou
             tail: None,
             reject_rest_contains: None,
         },
+    ]);
+    for prefix in FLOCK_EXCLUDE_PREFIXES {
+        routes.push(StreamRouteRule {
+            kind: RoomKind::Flock,
+            match_exact: None,
+            strip_prefix: Some(prefix.to_string()),
+            stream_id: String::new(),
+            ttl_seconds: None,
+            bucket: None,
+            skip: true,
+            tail: None,
+            reject_rest_contains: None,
+        });
+    }
+    routes.extend([
         StreamRouteRule {
             kind: RoomKind::Flock,
             match_exact: None,
@@ -847,7 +953,9 @@ pub(crate) fn lody_workspace_routes(workspace_id: &WorkspaceId) -> Vec<StreamRou
             tail: None,
             reject_rest_contains: None,
         },
-        StreamRouteRule {
+    ]);
+    if include_roost {
+        routes.push(StreamRouteRule {
             kind: RoomKind::RoostStream,
             match_exact: None,
             strip_prefix: Some(format!("{ws}:sh:")),
@@ -857,13 +965,15 @@ pub(crate) fn lody_workspace_routes(workspace_id: &WorkspaceId) -> Vec<StreamRou
             skip: false,
             tail: None,
             reject_rest_contains: Some(":".to_string()),
-        },
-    ]
+        });
+    }
+    routes
 }
 
 pub(crate) fn build_plaintext_remote_config(
     workspace_id: &WorkspaceId,
     sync_url: &str,
+    include_roost: bool,
 ) -> PortResult<RemoteConfig> {
     if !is_valid_space_id(&workspace_id.0) {
         return Err(PortError::new(
@@ -883,7 +993,7 @@ pub(crate) fn build_plaintext_remote_config(
         snapshot_zstd: true,
         paused: false,
         auth_token: None,
-        routes: lody_workspace_routes(workspace_id),
+        routes: lody_workspace_routes(workspace_id, include_roost),
         shard_urls: None,
         aad_domain: None,
     })
@@ -894,6 +1004,7 @@ pub(crate) fn build_encrypted_remote_config(
     genesis_hash: &str,
     gateway_base_url: &str,
     bucket_id: &str,
+    include_roost: bool,
 ) -> PortResult<RemoteConfig> {
     build_encrypted_remote_config_with_id(
         workspace_id,
@@ -901,6 +1012,7 @@ pub(crate) fn build_encrypted_remote_config(
         genesis_hash,
         gateway_base_url,
         bucket_id,
+        include_roost,
     )
 }
 
@@ -910,6 +1022,7 @@ pub(crate) fn build_encrypted_remote_config_with_id(
     genesis_hash: &str,
     gateway_base_url: &str,
     bucket_id: &str,
+    include_roost: bool,
 ) -> PortResult<RemoteConfig> {
     if !is_valid_space_id(&workspace_id.0) {
         return Err(PortError::new(
@@ -932,7 +1045,7 @@ pub(crate) fn build_encrypted_remote_config_with_id(
         snapshot_zstd: true,
         paused: false,
         auth_token: None,
-        routes: lody_workspace_routes(workspace_id),
+        routes: lody_workspace_routes(workspace_id, include_roost),
         shard_urls: None,
         aad_domain: Some(aad_domain),
     })
