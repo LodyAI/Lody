@@ -2,6 +2,7 @@
 mod cases {
     use super::super::super::*;
     use super::super::cases::*;
+    use lody_ports::VirtualClock;
 
     #[cfg(feature = "connected")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -24,7 +25,10 @@ mod cases {
         .await;
         let hub_state = Arc::new(AsyncMutex::new(ConnectedTestHub {
             groups: HashMap::from([("ws-alpha".into(), (peers[0].2, "acct-alpha"))]),
-            token_accounts: HashMap::from([("tok-alpha-1".into(), "acct-alpha")]),
+            token_accounts: HashMap::from([
+                ("tok-alpha-a".into(), "acct-alpha"),
+                ("tok-alpha-b".into(), "acct-alpha"),
+            ]),
             member_id: mid,
             ..ConnectedTestHub::default()
         }));
@@ -36,8 +40,13 @@ mod cases {
         let ws_a = WorkspaceId("ws-alpha".into());
         let doc_a = "ws::ws-alpha::today-alpha-outbox";
         let sid = SessionId("sess-outbox-1".into());
-        let host_a = Arc::new(Mutex::new(Some("tok-alpha-1".into())));
-        let host_b = Arc::new(Mutex::new(Some("tok-alpha-1".into())));
+        let host_a = Arc::new(Mutex::new(Some("tok-alpha-a".into())));
+        let host_b = Arc::new(Mutex::new(Some("tok-alpha-b".into())));
+        let is_peer_b_tok = |t: &str| {
+            t == "tok-alpha-b"
+                || t.starts_with("stream-tok-alpha-b-")
+                || t.starts_with("plain-stream-tok-alpha-b-")
+        };
         let (rt_a, _) = start_connected_test_runtime(
             dir_a.path(),
             "m-outbox-a",
@@ -45,7 +54,7 @@ mod cases {
             &clock,
             host_a,
             SharedKekPort::default(),
-            Some("tok-alpha-1"),
+            Some("tok-alpha-a"),
         )
         .await;
         let (rt_b, _) = start_connected_test_runtime(
@@ -55,7 +64,7 @@ mod cases {
             &clock,
             host_b,
             SharedKekPort::default(),
-            Some("tok-alpha-1"),
+            Some("tok-alpha-b"),
         )
         .await;
         let host_ctrl_a = DefaultHostControlPort::new(
@@ -101,6 +110,20 @@ mod cases {
                 .await
                 .expect("sync e2"),
         );
+        {
+            let g = hub_state.lock().await;
+            let devs: std::collections::HashSet<[u8; 32]> = g
+                .cred_to_device
+                .iter()
+                .filter(|((gid, _), _)| *gid == peers[0].2)
+                .map(|(_, dev)| *dev)
+                .collect();
+            assert_eq!(
+                devs.len(),
+                2,
+                "expected distinct device registrations for peer A and peer B"
+            );
+        }
         assert!(
             rt_a.doc_bridge()
                 .open_doc(doc_a)
@@ -145,12 +168,21 @@ mod cases {
             .await
             .expect("online session msg queued"),
         );
-        drop(
-            Box::pin(test_ws_sync(&rt_a, &ws_a))
-                .await
-                .expect_err("503 retains outbox"),
-        );
-        assert!(hub_state.lock().await.streams_appends.is_empty());
+        let _sync_err_a = Box::pin(test_ws_sync(&rt_a, &ws_a))
+            .await
+            .expect_err("503 retains outbox");
+        wait_hub_inflight_idle(&hub_state).await;
+        {
+            let g = hub_state.lock().await;
+            assert!(g.streams_appends.is_empty());
+            assert!(
+                g.streams_failed_posts
+                    .iter()
+                    .any(|(t, code)| t == "stream-tok-alpha-a-ws-alpha" && *code == 503),
+                "expected peer A streams POST to hit 503 (failed_posts_count={})",
+                g.streams_failed_posts.len()
+            );
+        }
         Box::pin(test_ws_sync(&rt_b, &ws_a))
             .await
             .expect("peer B sync before replay");
@@ -162,7 +194,8 @@ mod cases {
                 .is_empty()
         );
 
-        // 2. Switch A offline (0 HTTP calls across transition + edits) and queue second edits locally.
+        // 2. Drain all in-flight hub HTTP calls, switch A offline (0 peer-A HTTP calls across transition + edits), and queue second edits locally.
+        wait_hub_inflight_idle(&hub_state).await;
         let pre_off = hub_state.lock().await.http_calls.len();
         drop(
             Box::pin(host_ctrl_a.switch_profile(switch_a(true)))
@@ -195,15 +228,18 @@ mod cases {
             .await
             .expect("offline session msg queued"),
         );
+        wait_hub_inflight_idle(&hub_state).await;
         {
             let g = hub_state.lock().await;
+            let non_b_off_calls: Vec<(String, String)> = g.http_calls[pre_off..]
+                .iter()
+                .filter(|(_, t)| !is_peer_b_tok(t))
+                .cloned()
+                .collect();
             assert!(
-                g.http_calls[pre_off..].is_empty(),
-                "offline transition/edits made HTTP calls ({})",
-                summarize_http_calls(
-                    "outbox_offline_transition_and_edits",
-                    &g.http_calls[pre_off..]
-                )
+                non_b_off_calls.is_empty(),
+                "offline transition/edits made non-B HTTP calls ({})",
+                summarize_http_calls("outbox_offline_transition_and_edits", &non_b_off_calls)
             );
             assert!(g.streams_appends.is_empty());
         }
@@ -238,10 +274,27 @@ mod cases {
                 "expected advanced doc stream cursor (tracked_streams={} non_empty_streams={non_empty_streams})",
                 g.streams_chunks.len()
             );
+            assert!(
+                g.http_calls.iter().any(|(p, t)| {
+                    p.starts_with("/streams/") && t == "stream-tok-alpha-a-ws-alpha"
+                }),
+                "expected peer A replay using peer-A E2EE stream token ({})",
+                summarize_http_calls("outbox_replay_peer_a", &g.http_calls)
+            );
         }
         Box::pin(test_ws_sync(&rt_b, &ws_a))
             .await
             .expect("peer B sync replayed");
+        let b_used_stream_tok = hub_state
+            .lock()
+            .await
+            .http_calls
+            .iter()
+            .any(|(p, t)| p.starts_with("/streams/") && t == "stream-tok-alpha-b-ws-alpha");
+        assert!(
+            b_used_stream_tok,
+            "expected peer B sync using peer-B E2EE stream token"
+        );
         let snap_b = rt_b
             .doc_bridge()
             .open_doc(doc_a)

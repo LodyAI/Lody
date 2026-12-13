@@ -244,25 +244,80 @@ mod cases {
         Some((method, req_path, bearer, body, raw_body))
     }
 
+    #[cfg(feature = "connected")]
+    pub(super) struct HubInflightWatch(tokio::sync::watch::Sender<usize>);
+
+    #[cfg(feature = "connected")]
+    impl Default for HubInflightWatch {
+        fn default() -> Self {
+            Self(tokio::sync::watch::channel(0).0)
+        }
+    }
+
+    #[cfg(feature = "connected")]
+    struct HubInflightGuard(Arc<HubInflightWatch>);
+
+    #[cfg(feature = "connected")]
+    impl HubInflightGuard {
+        fn enter(watch: &Arc<HubInflightWatch>) -> Self {
+            watch.0.send_modify(|n| *n += 1);
+            Self(Arc::clone(watch))
+        }
+    }
+
+    #[cfg(feature = "connected")]
+    impl Drop for HubInflightGuard {
+        fn drop(&mut self) {
+            self.0.0.send_modify(|n| *n = n.saturating_sub(1));
+        }
+    }
+
+    #[cfg(feature = "connected")]
+    pub(super) async fn wait_hub_inflight_idle(hub_state: &AsyncMutex<ConnectedTestHub>) {
+        let mut rx = hub_state.lock().await.inflight_watch.0.subscribe();
+        tokio::time::timeout(std::time::Duration::from_secs(5), rx.wait_for(|&n| n == 0))
+            .await
+            .expect("timed out waiting for hub in-flight HTTP requests")
+            .expect("hub inflight watch closed");
+    }
+
+    #[cfg(feature = "connected")]
+    fn verify_workspace_device_cred(
+        g: &ConnectedTestHub,
+        ws: &str,
+        caller_acct: &str,
+        cred: &str,
+    ) -> Option<([u8; 32], [u8; 32])> {
+        use sha2::{Digest, Sha256};
+        let &(gid, owner) = g.groups.get(ws)?;
+        if caller_acct.is_empty() || owner != caller_acct {
+            return None;
+        }
+        let raw = hex::decode(cred).ok()?;
+        let ch = loro_e2ee::to_lower_hex(&Sha256::digest(&raw));
+        let dev_id = g.cred_to_device.get(&(gid, ch)).copied()?;
+        Some((gid, dev_id))
+    }
+
     #[derive(Default)]
     pub(super) struct ConnectedTestHub {
         pub(super) groups: HashMap<String, ([u8; 32], &'static str)>,
         pub(super) token_accounts: HashMap<String, &'static str>,
         pub(super) member_id: [u8; 16],
-        plaintext_workspaces: Vec<&'static str>,
-        verify_fetch_cred_hash: bool,
-        cred_hashes: HashMap<[u8; 32], String>,
-        device_ids: HashMap<[u8; 32], [u8; 32]>,
-        cred_to_device: HashMap<([u8; 32], String), [u8; 32]>,
-        fetched_creds: Vec<(String, String)>,
-        published_creds: Vec<(String, String)>,
+        pub(super) plaintext_workspaces: Vec<&'static str>,
+        pub(super) verify_fetch_cred_hash: bool,
+        pub(super) cred_to_device: HashMap<([u8; 32], String), [u8; 32]>,
+        pub(super) fetched_creds: Vec<(String, String)>,
+        pub(super) published_creds: Vec<(String, String)>,
         pub(super) http_calls: Vec<(String, String)>,
         pub(super) streams_chunks: HashMap<String, Vec<Vec<u8>>>,
         pub(super) streams_appends: Vec<(String, Vec<u8>)>,
         pub(super) streams_fail_post_status: Option<u16>,
-        force_error_path: Option<&'static str>,
-        pause_skip: usize,
-        pause: Option<(
+        pub(super) streams_failed_posts: Vec<(String, u16)>,
+        pub(super) inflight_watch: Arc<HubInflightWatch>,
+        pub(super) force_error_path: Option<&'static str>,
+        pub(super) pause_skip: usize,
+        pub(super) pause: Option<(
             &'static str,
             Arc<tokio::sync::Notify>,
             Arc<tokio::sync::Notify>,
@@ -279,7 +334,7 @@ mod cases {
     ) -> Vec<u8> {
         let (path_only, query) = req_path.split_once('?').unwrap_or((req_path, ""));
         let mut g = srv_state.lock().await;
-        g.http_calls.push((req_path.to_string(), tok));
+        g.http_calls.push((req_path.to_string(), tok.clone()));
         if method == "PUT" {
             let len = g
                 .streams_chunks
@@ -293,6 +348,7 @@ mod cases {
         }
         if method == "POST" {
             if let Some(code) = g.streams_fail_post_status {
+                g.streams_failed_posts.push((tok, code));
                 return format!(
                     "HTTP/1.1 {code} Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                 )
@@ -408,13 +464,13 @@ mod cases {
             decode_device_evidence_key_bundle, hash_record_bytes,
         };
         use loro_e2ee::loro_e2ee_core::protocol::pairing::decode_pairing_request;
-        use sha2::{Digest, Sha256};
         use tokio::io::AsyncWriteExt;
         use tokio::net::TcpListener;
 
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let origin = format!("http://{}", listener.local_addr().expect("addr"));
         let srv_origin = origin.clone();
+        let hub_inflight = hub_state.lock().await.inflight_watch.clone();
         let task = tokio::spawn(async move {
             loop {
                 let Ok((mut stream, _)) = listener.accept().await else {
@@ -423,7 +479,9 @@ mod cases {
                 let srv_cloud = Arc::clone(&cloud_sim);
                 let srv_state = Arc::clone(&hub_state);
                 let srv_origin = srv_origin.clone();
+                let inflight_guard = HubInflightGuard::enter(&hub_inflight);
                 tokio::spawn(async move {
+                    let _inflight_guard = inflight_guard;
                     let Some((method, req_path, bearer, body, raw_body)) =
                         read_test_http_req(&mut stream).await
                     else {
@@ -517,12 +575,12 @@ mod cases {
                         return;
                     }
 
-                    let reply_val: Value = match path {
-                        "deviceAuth:listMyWorkspacesForCliToken" => json!({
+                    let reply_res: Result<Value, (&'static str, String)> = match path {
+                        "deviceAuth:listMyWorkspacesForCliToken" => Ok(json!({
                             "valid": !caller_acct.is_empty(),
                             "userId": caller_acct,
                             "workspaces": []
-                        }),
+                        })),
                         "e2eeMembers:workspaces" => {
                             let g = srv_state.lock().await;
                             let items: Vec<Value> = g
@@ -540,16 +598,20 @@ mod cases {
                                     })
                                 })
                                 .collect();
-                            Value::Array(items)
+                            Ok(Value::Array(items))
                         }
                         "e2eeWorkspaces:describe" => {
                             let ws = args["workspaceId"].as_str().unwrap_or("");
                             let g = srv_state.lock().await;
                             if g.plaintext_workspaces.contains(&ws) {
-                                json!({ "workspaceId": ws, "contentMode": "plaintext", "contentModeVersion": 1 })
+                                Ok(
+                                    json!({ "workspaceId": ws, "contentMode": "plaintext", "contentModeVersion": 1 }),
+                                )
                             } else {
                                 let h = loro_e2ee::to_lower_hex(&g.groups.get(ws).expect("ws").0);
-                                json!({ "workspaceId": ws, "contentMode": "e2ee", "contentModeVersion": 1, "cryptoOrgId": h, "genesisHash": h, "activation": "control-only" })
+                                Ok(
+                                    json!({ "workspaceId": ws, "contentMode": "e2ee", "contentModeVersion": 1, "cryptoOrgId": h, "genesisHash": h, "activation": "control-only" }),
+                                )
                             }
                         }
                         "e2eeAccountPairing:submit" => {
@@ -565,20 +627,20 @@ mod cases {
                                             .expect("decode possession evidence");
                                     let dev_id = kb.device_id(&ProtocolProfile::LODY_V1);
                                     let ch = loro_e2ee::to_lower_hex(&row.credential_hash);
-                                    g.device_ids.insert(row.genesis, dev_id);
-                                    g.cred_hashes.insert(row.genesis, ch.clone());
                                     g.cred_to_device.insert((row.genesis, ch), dev_id);
                                 }
                             }
-                            serde_json::to_value(
+                            Ok(serde_json::to_value(
                                 srv_cloud.pairing_submit(req).await.expect("submit"),
                             )
-                            .expect("submit json")
+                            .expect("submit json"))
                         }
                         "e2eeAccountPairing:claim" => {
                             let lid = args["lookupId"].as_str().unwrap_or("");
-                            serde_json::to_value(srv_cloud.pairing_claim(lid).await.expect("claim"))
-                                .expect("claim json")
+                            Ok(serde_json::to_value(
+                                srv_cloud.pairing_claim(lid).await.expect("claim"),
+                            )
+                            .expect("claim json"))
                         }
                         "e2eeWorkspaces:history" => {
                             let ws = args["workspaceId"].as_str().unwrap_or("");
@@ -607,7 +669,7 @@ mod cases {
                                     )
                                 })
                                 .unwrap_or_default();
-                            json!({
+                            Ok(json!({
                                 "workspaceId": ws,
                                 "genesisHash": loro_e2ee::to_lower_hex(&gid),
                                 "checkpoint": { "headHash": hh, "length": total },
@@ -615,41 +677,30 @@ mod cases {
                                 "recordsHex": recs,
                                 "position": format!("p1:{ws}:{total}:{hh}"),
                                 "nextCursor": null,
-                            })
+                            }))
                         }
                         "e2eeMailbox:fetch" => {
                             let ws = args["workspaceId"].as_str().unwrap_or("");
                             let epoch = args["epoch"].as_u64().unwrap_or(0) as u32;
                             let cred = args["credential"].as_str().unwrap_or("");
-                            let cred_hash = hex::decode(cred)
-                                .ok()
-                                .map(|b| loro_e2ee::to_lower_hex(&Sha256::digest(&b)));
-                            let (gid, exp_hash, verify, dev_id) = {
+                            let (verified, verify) = {
                                 let mut g = srv_state.lock().await;
                                 g.fetched_creds.push((ws.to_string(), cred.to_string()));
-                                let gid = g.groups.get(ws).expect("ws gid").0;
-                                let by_cred = cred_hash.as_deref().and_then(|h| {
-                                    g.cred_to_device.get(&(gid, h.to_string())).copied()
-                                });
                                 (
-                                    gid,
-                                    g.cred_hashes.get(&gid).cloned(),
+                                    verify_workspace_device_cred(&g, ws, caller_acct, cred),
                                     g.verify_fetch_cred_hash,
-                                    by_cred.or_else(|| g.device_ids.get(&gid).copied()),
                                 )
                             };
-                            if verify {
-                                let got = loro_e2ee::to_lower_hex(&Sha256::digest(
-                                    loro_e2ee::from_hex(cred).expect("cred hex"),
-                                ));
-                                assert_eq!(Some(got), exp_hash, "fetch credential hash mismatch");
+                            if verify && verified.is_none() {
+                                panic!("fetch credential hash mismatch or unregistered device");
                             }
-                            let items = if let Some(dev_id) = dev_id {
+                            if let Some((gid, dev_id)) = verified {
                                 let page = srv_cloud
                                     .fetch_envelopes(&gid, &dev_id, None)
                                     .await
                                     .expect("fetch env");
-                                page.envelopes
+                                let items: Vec<Value> = page
+                                    .envelopes
                                     .into_iter()
                                     .filter(|e| e.epoch == epoch)
                                     .map(|e| {
@@ -660,11 +711,14 @@ mod cases {
                                             "frameHex": loro_e2ee::to_lower_hex(&e.envelope_cbor),
                                         })
                                     })
-                                    .collect::<Vec<_>>()
+                                    .collect();
+                                Ok(json!({ "items": items, "next": null }))
                             } else {
-                                Vec::new()
-                            };
-                            json!({ "items": items, "next": null })
+                                Err((
+                                    "401 Unauthorized",
+                                    "e2ee_invalid_credential: unknown or unauthorized device credential".into(),
+                                ))
+                            }
                         }
                         "e2eeAccountPairing:publish" => {
                             let invs = args
@@ -688,19 +742,48 @@ mod cases {
                                 delivered.push(ws.clone());
                                 g.published_creds.push((ws, cred));
                             }
-                            json!({ "status": "published", "deliveredWorkspaces": delivered })
+                            Ok(json!({ "status": "published", "deliveredWorkspaces": delivered }))
                         }
                         "e2eeContent:contentStreamsToken" => {
                             let ws = args["workspaceId"].as_str().unwrap_or("");
-                            json!({ "token": format!("stream-{tok}-{ws}"), "bucketId": format!("bkt-{ws}"), "gatewayBaseUrl": format!("{srv_origin}/streams"), "expiresIn": 300, "expiresAt": 1_760_000_300_000u64 })
+                            let cred = args["credential"].as_str().unwrap_or("");
+                            let verified = {
+                                let g = srv_state.lock().await;
+                                verify_workspace_device_cred(&g, ws, caller_acct, cred)
+                            };
+                            if verified.is_some() {
+                                Ok(
+                                    json!({ "token": format!("stream-{tok}-{ws}"), "bucketId": format!("bkt-{ws}"), "gatewayBaseUrl": format!("{srv_origin}/streams"), "expiresIn": 300, "expiresAt": 1_760_000_300_000u64 }),
+                                )
+                            } else {
+                                Err((
+                                    "401 Unauthorized",
+                                    "e2ee_invalid_credential: unknown or unauthorized content token device credential".into(),
+                                ))
+                            }
                         }
                         other => panic!("unexpected path in loopback test: {other}"),
                     };
-                    let resp_body =
-                        serde_json::to_string(&json!({ "status": "success", "value": reply_val }))
-                            .expect("resp json");
+                    let (status_line, resp_body) = match reply_res {
+                        Ok(reply_val) => (
+                            "200 OK",
+                            serde_json::to_string(
+                                &json!({ "status": "success", "value": reply_val }),
+                            )
+                            .expect("resp json"),
+                        ),
+                        Err((status, msg)) => (
+                            status,
+                            serde_json::to_string(&json!({
+                                "status": "error",
+                                "errorMessage": msg,
+                                "errorData": { "code": "e2ee_invalid_credential" },
+                            }))
+                            .expect("err json"),
+                        ),
+                    };
                     let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                         resp_body.len(),
                         resp_body
                     );
@@ -920,6 +1003,16 @@ mod cases {
             "phase={phase} total={} streams_get={streams_get} streams_post_put={streams_write} content_auth={content_auth} catalog={catalog} other={other}",
             calls.len(),
         )
+    }
+
+    #[cfg(feature = "connected")]
+    pub(super) fn assert_zero_http_since(phase: &str, calls: &[(String, String)], start: usize) {
+        let slice = &calls[start..];
+        assert!(
+            slice.is_empty(),
+            "{phase} must make 0 HTTP calls ({})",
+            summarize_http_calls(phase, slice)
+        );
     }
 
     #[cfg(feature = "connected")]
@@ -1397,13 +1490,7 @@ mod cases {
                 .kind,
             PortErrorKind::Unauthorized
         );
-        let logout_calls = hub_state.lock().await;
-        assert!(
-            logout_calls.http_calls.is_empty(),
-            "logout sync/read must make 0 HTTP calls ({})",
-            summarize_http_calls("logout_offline", &logout_calls.http_calls)
-        );
-        drop(logout_calls);
+        assert_zero_http_since("logout_offline", &hub_state.lock().await.http_calls, 0);
 
         // Same runtime stop()->start() restores lifecycle cleanliness after fence.
         rt_out.stop().await.expect("stop out");
@@ -2173,17 +2260,11 @@ mod cases {
                 .await
                 .expect("same-account offline switch"),
         );
-        {
-            let switch_calls = hub_state.lock().await;
-            assert!(
-                switch_calls.http_calls[pre_offline_http..].is_empty(),
-                "switch_profile(true) itself must make 0 HTTP calls ({})",
-                summarize_http_calls(
-                    "same_account_switch_offline",
-                    &switch_calls.http_calls[pre_offline_http..],
-                )
-            );
-        }
+        assert_zero_http_since(
+            "same_account_switch_offline",
+            &hub_state.lock().await.http_calls,
+            pre_offline_http,
+        );
         let unlocked = test_e2ee_json(&rt, &ws_a, "unlock", json!({}))
             .await
             .expect("same-account offline unlock");
@@ -2227,17 +2308,11 @@ mod cases {
                 .await
                 .expect("offline plain open"),
         );
-        {
-            let same_acct_calls = hub_state.lock().await;
-            assert!(
-                same_acct_calls.http_calls[pre_offline_http..].is_empty(),
-                "same-account offline ops must make 0 HTTP calls ({})",
-                summarize_http_calls(
-                    "same_account_offline_ops",
-                    &same_acct_calls.http_calls[pre_offline_http..],
-                )
-            );
-        }
+        assert_zero_http_since(
+            "same_account_offline_ops",
+            &hub_state.lock().await.http_calls,
+            pre_offline_http,
+        );
 
         // 3. Switched host account B + profile/switch(readOnlyOffline=true) must reject pair_discover_workspaces & unlock without HTTP calls or rebinding.
         *host_tok.lock() = Some("tok-beta-1".into());
@@ -2272,17 +2347,11 @@ mod cases {
         ] {
             assert_eq!(err.kind, PortErrorKind::Unauthorized);
         }
-        {
-            let switched_calls = hub_state.lock().await;
-            assert!(
-                switched_calls.http_calls[pre_offline_http..].is_empty(),
-                "switched-account offline ops must make 0 HTTP calls ({})",
-                summarize_http_calls(
-                    "switched_account_offline_ops",
-                    &switched_calls.http_calls[pre_offline_http..],
-                )
-            );
-        }
+        assert_zero_http_since(
+            "switched_account_offline_ops",
+            &hub_state.lock().await.http_calls,
+            pre_offline_http,
+        );
 
         // 4. Signed-out host (None) + profile/switch(readOnlyOffline=true) must also reject all cached E2EE access offline with 0 HTTP calls.
         *host_tok.lock() = None;
@@ -2312,17 +2381,11 @@ mod cases {
         ] {
             assert_eq!(err.kind, PortErrorKind::Unauthorized);
         }
-        {
-            let signed_out_calls = hub_state.lock().await;
-            assert!(
-                signed_out_calls.http_calls[pre_offline_http..].is_empty(),
-                "signed-out offline ops must make 0 HTTP calls ({})",
-                summarize_http_calls(
-                    "signed_out_offline_ops",
-                    &signed_out_calls.http_calls[pre_offline_http..],
-                )
-            );
-        }
+        assert_zero_http_since(
+            "signed_out_offline_ops",
+            &hub_state.lock().await.http_calls,
+            pre_offline_http,
+        );
 
         // 5. Re-unlock online as A, verify persisted content excluded rejected writes, switch host to B, and call direct rt.start(read_only_offline=true) without stop() -> cleared unlocked state and rejected.
         *host_tok.lock() = Some("tok-alpha-1".into());
@@ -2389,17 +2452,11 @@ mod cases {
         ] {
             assert_eq!(err.kind, PortErrorKind::Unauthorized);
         }
-        {
-            let direct_calls = hub_state.lock().await;
-            assert!(
-                direct_calls.http_calls[pre_direct_off..].is_empty(),
-                "direct offline start and rejected ops must make 0 HTTP calls ({})",
-                summarize_http_calls(
-                    "direct_start_offline_ops",
-                    &direct_calls.http_calls[pre_direct_off..],
-                )
-            );
-        }
+        assert_zero_http_since(
+            "direct_start_offline_ops",
+            &hub_state.lock().await.http_calls,
+            pre_direct_off,
+        );
         rt.stop().await.expect("stop");
 
         srv_task.abort();
