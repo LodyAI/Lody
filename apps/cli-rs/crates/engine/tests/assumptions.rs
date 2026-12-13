@@ -1581,6 +1581,147 @@ fn build_ts_schedule_doc_update_b64(
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
+struct FakeTsScheduleDoc {
+    doc: loro::LoroDoc,
+}
+
+impl FakeTsScheduleDoc {
+    fn new(peer_id: u64) -> Self {
+        let doc = loro::LoroDoc::new();
+        doc.set_peer_id(peer_id).unwrap();
+        Self { doc }
+    }
+
+    fn apply_state(
+        &self,
+        definition: &Value,
+        prompt_text: &str,
+        append_timeline: &[Value],
+    ) -> String {
+        use base64::Engine as _;
+        use loro::{LoroMap, LoroValue};
+
+        fn json_to_loro_value(val: &Value) -> LoroValue {
+            match val {
+                Value::Null => LoroValue::Null,
+                Value::Bool(b) => LoroValue::Bool(*b),
+                Value::Number(n) => {
+                    if let Some(i) = n.as_i64() {
+                        if i > i32::MAX as i64 || i < i32::MIN as i64 {
+                            LoroValue::Double(i as f64)
+                        } else {
+                            LoroValue::I64(i)
+                        }
+                    } else if let Some(u) = n.as_u64() {
+                        LoroValue::Double(u as f64)
+                    } else {
+                        LoroValue::Double(n.as_f64().unwrap_or(0.0))
+                    }
+                }
+                Value::String(s) => LoroValue::String(s.clone().into()),
+                Value::Array(arr) => {
+                    LoroValue::from(arr.iter().map(json_to_loro_value).collect::<Vec<_>>())
+                }
+                Value::Object(map) => {
+                    let mut out = std::collections::HashMap::new();
+                    for (k, v) in map {
+                        out.insert(k.as_str(), json_to_loro_value(v));
+                    }
+                    LoroValue::from(out)
+                }
+            }
+        }
+
+        fn sync_loro_map(map: &LoroMap, obj: &serde_json::Map<String, Value>) {
+            for (k, v) in obj {
+                match v {
+                    Value::Object(nested) => {
+                        let sub = match map.get(k) {
+                            Some(loro::ValueOrContainer::Container(c)) => c.into_map().unwrap(),
+                            _ => map.insert_container(k, LoroMap::new()).unwrap(),
+                        };
+                        sync_loro_map(&sub, nested);
+                    }
+                    _ => {
+                        map.insert(k, json_to_loro_value(v)).unwrap();
+                    }
+                }
+            }
+        }
+
+        let def_map = self.doc.get_map("definition");
+        sync_loro_map(&def_map, definition.as_object().unwrap());
+
+        let prompt = self.doc.get_text("prompt");
+        let existing_len = prompt.len_unicode();
+        if prompt.to_string() != prompt_text {
+            if existing_len > 0 {
+                prompt.delete(0, existing_len).unwrap();
+            }
+            if !prompt_text.is_empty() {
+                prompt.insert(0, prompt_text).unwrap();
+            }
+        }
+
+        let tl_list = self.doc.get_list("timeline");
+        for entry in append_timeline {
+            let item = tl_list.push_container(LoroMap::new()).unwrap();
+            sync_loro_map(&item, entry.as_object().unwrap());
+        }
+
+        self.doc.commit();
+        let bytes = self.doc.export(loro::ExportMode::Snapshot).unwrap();
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    }
+
+    fn import_base64(&self, b64: &str) {
+        use base64::Engine as _;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .unwrap();
+        self.doc.import(&bytes).unwrap();
+    }
+}
+
+fn compute_test_ts_definition_fingerprint(
+    definition: &Value,
+    prompt_text: &str,
+    message_payload: Option<&Value>,
+) -> String {
+    use sha2::{Digest as _, Sha256};
+    fn normalize(val: &Value) -> Value {
+        match val {
+            Value::Array(items) => Value::Array(items.iter().map(normalize).collect()),
+            Value::Object(map) => {
+                let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+                entries.sort_by(|(a, _), (b, _)| a.encode_utf16().cmp(b.encode_utf16()));
+                let mut out = serde_json::Map::new();
+                for (k, v) in entries {
+                    out.insert(k.clone(), normalize(v));
+                }
+                Value::Object(out)
+            }
+            _ => val.clone(),
+        }
+    }
+
+    let mut exec = definition.as_object().unwrap().clone();
+    for stripped in ["title", "createdAt", "updatedAt", "createdBy"] {
+        exec.remove(stripped);
+    }
+    if !exec.contains_key("destination") {
+        exec.insert("destination".to_string(), json!({ "kind": "new_session" }));
+    }
+    let mut payload = serde_json::Map::new();
+    payload.insert("definition".to_string(), Value::Object(exec));
+    payload.insert("prompt".to_string(), Value::String(prompt_text.to_string()));
+    if let Some(msg) = message_payload {
+        payload.insert("message".to_string(), msg.clone());
+    }
+    let canonical = serde_json::to_string(&normalize(&Value::Object(payload))).unwrap();
+    hex::encode(Sha256::digest(canonical.as_bytes()))
+}
+
 #[test]
 fn ts_published_disabled_schedules_persist_and_read_with_rust_records_without_rewrite_or_execution()
 {
@@ -1597,13 +1738,6 @@ fn ts_published_disabled_schedules_persist_and_read_with_rust_records_without_re
         flock_doc_id: format!("{}:sr", ws.0),
     };
     let sr_room_key = RoomKey::flock(format!("{}:sr", ws.0));
-
-    let fp_cron = "a".repeat(64);
-    let fp_msg = "b".repeat(64);
-    let fp_legacy = "c".repeat(64);
-    let fp_deleted = "d".repeat(64);
-    let fp_missing = "e".repeat(64);
-    let fp_bad_msg = "f".repeat(64);
 
     let cron_def = json!({
         "scheduleId": "sched_ts_cron",
@@ -1627,6 +1761,7 @@ fn ts_published_disabled_schedules_persist_and_read_with_rust_records_without_re
         "updatedAt": 1_700_000_005_000_i64,
         "createdBy": "u_ts_owner"
     });
+    let fp_cron = compute_test_ts_definition_fingerprint(&cron_def, "Run TS cron audit", None);
     let cron_row = json!({
         "scheduleId": "sched_ts_cron",
         "title": "TS Disabled Cron",
@@ -1671,6 +1806,8 @@ fn ts_published_disabled_schedules_persist_and_read_with_rust_records_without_re
             { "type": "text", "text": "Line two" }
         ]
     });
+    let fp_msg =
+        compute_test_ts_definition_fingerprint(&msg_def, "Line one\nLine two", Some(&msg_payload));
     let msg_row = json!({
         "scheduleId": "sched_ts_msg",
         "title": "TS Scheduled Message",
@@ -1689,14 +1826,13 @@ fn ts_published_disabled_schedules_persist_and_read_with_rust_records_without_re
         "definitionFingerprint": fp_msg
     });
 
-    // Legacy TS document omits `destination` (must default to NewSession, not OwnSession{epoch:0}),
-    // and Flock index marks it disabled (`enabled: false`) even though Doc `enabled` is true.
+    // Legacy TS document omits `destination` (must default to NewSession, not OwnSession{epoch:0}).
     let legacy_def = json!({
         "scheduleId": "sched_ts_legacy",
         "title": "TS Legacy No Destination",
         "ownerId": "u_ts_owner",
         "machineId": mid.0,
-        "enabled": true,
+        "enabled": false,
         "activationId": "act_ts_legacy_1",
         "activeFrom": 1_700_000_200_000_i64,
         "trigger": { "kind": "manual" },
@@ -1708,6 +1844,8 @@ fn ts_published_disabled_schedules_persist_and_read_with_rust_records_without_re
         "updatedAt": 1_700_000_000_000_i64,
         "createdBy": "u_ts_owner"
     });
+    let fp_legacy =
+        compute_test_ts_definition_fingerprint(&legacy_def, "Legacy manual prompt", None);
     let legacy_row = json!({
         "scheduleId": "sched_ts_legacy",
         "title": "TS Legacy No Destination",
@@ -1741,6 +1879,9 @@ fn ts_published_disabled_schedules_persist_and_read_with_rust_records_without_re
         "updatedAt": 1_700_000_000_000_i64,
         "createdBy": "u_ts_owner"
     });
+    let fp_deleted = compute_test_ts_definition_fingerprint(&deleted_def, "Deleted", None);
+    let fp_missing = "e".repeat(64);
+    let fp_bad_msg = "f".repeat(64);
     let deleted_row = json!({
         "scheduleId": "sched_ts_deleted",
         "title": "Deleted Schedule",
@@ -1863,7 +2004,7 @@ fn ts_published_disabled_schedules_persist_and_read_with_rust_records_without_re
     );
     let msg_doc_b64 = build_ts_schedule_doc_update_b64(
         &msg_def,
-        "stale concatenated text must be ignored when message.payload exists",
+        "Line one\nLine two",
         Some(&msg_payload),
         &[
             json!({ "id": "actv_msg_1", "kind": "created", "actorId": "u_ts_owner", "createdAt": 1_700_000_000_000_i64 }),
@@ -2002,7 +2143,25 @@ fn ts_published_disabled_schedules_persist_and_read_with_rust_records_without_re
         "disabled/import-fenced schedules must remain disabled"
     );
 
-    // Public list pages count all matching titles, without exposing or searching prompt text.
+    // Public list pages read Flock index summaries only (matching TS list: includes summary-only rows).
+    let all_pages = repo.list_schedule_page(&ws, None, 30, 0).unwrap();
+    let all_page_ids: Vec<&str> = all_pages
+        .schedules
+        .iter()
+        .map(|s| s.schedule_id.as_str())
+        .collect();
+    assert_eq!(
+        all_page_ids,
+        vec![
+            "sched_rust_existing",
+            "sched_ts_bad_msg",
+            "sched_ts_cron",
+            "sched_ts_legacy",
+            "sched_ts_missing_doc",
+            "sched_ts_msg",
+        ],
+        "summary list must match Flock registry without requiring Doc presence"
+    );
     let first = repo.list_schedule_page(&ws, Some("ts "), 2, 0).unwrap();
     assert_eq!(first.matched, 3);
     assert_eq!(first.next_offset, Some(2));
@@ -2131,6 +2290,618 @@ fn ts_published_disabled_schedules_persist_and_read_with_rust_records_without_re
         }),
         Err(RepoError::RoomNotFound(_))
     ));
+    assert!(
+        !data_dir.join("schedules.sqlite").exists(),
+        "test must not create or trigger schedule execution ledger"
+    );
+}
+
+#[test]
+fn ts_pause_rejects_stale_or_syncing_doc_and_publishes_atomic_pause_across_restart() {
+    use flock::{Flock, FormatConfig};
+    use lody_ports::{
+        DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, PortErrorKind, VirtualClock,
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let data_dir = temp.path().join("data");
+    let mid = MachineId("m_pause_1".to_string());
+    let ws = WorkspaceId("ws_pause".to_string());
+    let owner = UserId("u_owner".to_string());
+    let other_user = UserId("u_other".to_string());
+    let sr_room = DataPlaneRoom::FlockDoc {
+        flock_doc_id: format!("{}:sr", ws.0),
+    };
+    let doc_room = DataPlaneRoom::Doc {
+        doc_id: "schedule-sched_pause_1".to_string(),
+    };
+
+    let make_def = |enabled: bool, activation_id: &str, updated_at: i64| {
+        json!({
+            "scheduleId": "sched_pause_1",
+            "title": "Pause Sync Schedule",
+            "ownerId": owner.0,
+            "machineId": mid.0,
+            "enabled": enabled,
+            "activationId": activation_id,
+            "activeFrom": updated_at,
+            "trigger": { "kind": "cron", "expression": "0 8 * * *", "timeZone": "UTC" },
+            "misfirePolicy": { "kind": "skip" },
+            "overlapPolicy": "skip",
+            "agent": { "agentConfigId": "codex" },
+            "destination": { "kind": "new_session" },
+            "retryPolicy": { "dispatchMaxAttempts": 3, "dispatchMaxAgeMs": 3_600_000 },
+            "createdAt": 1_700_000_000_000_i64,
+            "updatedAt": updated_at,
+            "createdBy": owner.0
+        })
+    };
+    let make_row = |enabled: bool, activation_id: &str, updated_at: i64, fp: &str| {
+        json!({
+            "scheduleId": "sched_pause_1",
+            "title": "Pause Sync Schedule",
+            "ownerId": owner.0,
+            "machineId": mid.0,
+            "enabled": enabled,
+            "activationId": activation_id,
+            "activeFrom": updated_at,
+            "trigger": { "kind": "cron", "expression": "0 8 * * *", "timeZone": "UTC" },
+            "destination": { "kind": "new_session" },
+            "agentConfigId": "codex",
+            "createdAt": 1_700_000_000_000_i64,
+            "updatedAt": updated_at,
+            "elevatedPermissions": false,
+            "definitionFingerprint": fp
+        })
+    };
+
+    // State A: paused; State B: resumed on remote peer.
+    let ts_doc = FakeTsScheduleDoc::new(101);
+    let def_a = make_def(false, "act_A", 1_700_000_005_000_i64);
+    let doc_a_b64 = ts_doc.apply_state(
+        &def_a,
+        "Run pause check",
+        &[
+            json!({ "id": "actv_create", "kind": "created", "actorId": owner.0, "createdAt": 1_700_000_000_000_i64 }),
+            json!({ "id": "actv_pause_a", "kind": "paused", "actorId": owner.0, "createdAt": 1_700_000_005_000_i64 }),
+        ],
+    );
+    let def_b = make_def(true, "act_B", 1_700_000_010_000_i64);
+    let fp_b = compute_test_ts_definition_fingerprint(&def_b, "Run pause check", None);
+    let row_b = make_row(true, "act_B", 1_700_000_010_000_i64, &fp_b);
+    let doc_b_b64 = ts_doc.apply_state(
+        &def_b,
+        "Run pause check",
+        &[
+            json!({ "id": "actv_resume_b", "kind": "resumed", "actorId": owner.0, "createdAt": 1_700_000_010_000_i64 }),
+        ],
+    );
+
+    // Syncing-only summary row without Doc room.
+    let def_sync = json!({
+        "scheduleId": "sched_syncing_1",
+        "title": "Summary Only Schedule",
+        "ownerId": owner.0,
+        "machineId": mid.0,
+        "enabled": false,
+        "activationId": "act_sync_1",
+        "activeFrom": 1_700_000_020_000_i64,
+        "trigger": { "kind": "manual" },
+        "misfirePolicy": { "kind": "skip" },
+        "overlapPolicy": "skip",
+        "agent": { "agentConfigId": "codex" },
+        "destination": { "kind": "new_session" },
+        "retryPolicy": { "dispatchMaxAttempts": 1, "dispatchMaxAgeMs": 60_000 },
+        "createdAt": 1_700_000_020_000_i64,
+        "updatedAt": 1_700_000_020_000_i64,
+        "createdBy": owner.0
+    });
+    let fp_sync = compute_test_ts_definition_fingerprint(&def_sync, "Pending sync", None);
+    let row_sync = json!({
+        "scheduleId": "sched_syncing_1",
+        "title": "Summary Only Schedule",
+        "ownerId": owner.0,
+        "machineId": mid.0,
+        "enabled": false,
+        "activationId": "act_sync_1",
+        "activeFrom": 1_700_000_020_000_i64,
+        "trigger": { "kind": "manual" },
+        "destination": { "kind": "new_session" },
+        "agentConfigId": "codex",
+        "definitionFingerprint": fp_sync
+    });
+
+    let mut ts_flock = Flock::create(FormatConfig::v1(), "ts-peer".to_string()).unwrap();
+    let mut export_sr_bundle = |row_for_pause: &Value| {
+        ts_flock
+            .put(
+                vec![json!("schedule"), json!("sched_pause_1")],
+                row_for_pause.clone(),
+                None,
+            )
+            .unwrap();
+        ts_flock
+            .put(
+                vec![json!("schedule"), json!("sched_syncing_1")],
+                row_sync.clone(),
+                None,
+            )
+            .unwrap();
+        serde_json::to_value(ts_flock.export_json(None, None, None)).unwrap()
+    };
+
+    // 1) Sync B summary FIRST while Doc STILL holds old paused A.
+    {
+        let hub = LoroEngineHub::open_dir(&data_dir, mid.clone()).unwrap();
+        hub.import_room_delta(
+            &ws,
+            &sr_room,
+            DataPlaneDelta::FlockJson {
+                bundle: export_sr_bundle(&row_b),
+            },
+        )
+        .unwrap();
+        hub.import_room_delta(
+            &ws,
+            &doc_room,
+            DataPlaneDelta::DocUpdate {
+                data_base64: doc_a_b64,
+            },
+        )
+        .unwrap();
+    }
+
+    // Reopen and verify stale-doc pause MUST reject with Conflict (never Ok(false)).
+    {
+        let hub = LoroEngineHub::open_dir(&data_dir, mid.clone()).unwrap();
+        let clock = Arc::new(VirtualClock::new(1_700_000_050_000));
+        let repo = EngineScheduleRepo::new(Arc::clone(&hub)).with_clock(clock);
+
+        let page = repo
+            .list_schedule_page(&ws, Some("Pause Sync"), 10, 0)
+            .unwrap();
+        assert_eq!(page.matched, 1);
+        assert!(page.schedules[0].enabled);
+        assert_eq!(page.schedules[0].activation_id, "act_B");
+        assert_eq!(page.schedules[0].definition_fingerprint, fp_b);
+        assert!(repo.get_schedule(&ws, "sched_pause_1").unwrap().is_none());
+
+        let stale_err = repo
+            .pause_schedule(&ws, None, &owner, "sched_pause_1", "req_pause_1")
+            .unwrap_err();
+        assert_eq!(stale_err.kind, PortErrorKind::Conflict);
+
+        // Summary-only row without Doc must fail with Unavailable (syncing), never Ok(false).
+        let syncing_err = repo
+            .pause_schedule(&ws, None, &owner, "sched_syncing_1", "req_pause_sync")
+            .unwrap_err();
+        assert_eq!(syncing_err.kind, PortErrorKind::Unavailable);
+
+        // Authoritative summary B stays enabled.
+        let after_page = repo
+            .list_schedule_page(&ws, Some("Pause Sync"), 10, 0)
+            .unwrap();
+        assert!(after_page.schedules[0].enabled);
+        assert_eq!(after_page.schedules[0].definition_fingerprint, fp_b);
+
+        // Now B Doc arrives late -> list/show consistently report B enabled.
+        hub.import_room_delta(
+            &ws,
+            &doc_room,
+            DataPlaneDelta::DocUpdate {
+                data_base64: doc_b_b64,
+            },
+        )
+        .unwrap();
+        let show_b = repo
+            .get_schedule(&ws, "sched_pause_1")
+            .unwrap()
+            .expect("B must be visible once summary and doc agree");
+        assert!(show_b.enabled);
+        assert_eq!(show_b.activation_id, "act_B");
+        assert_eq!(show_b.definition_fingerprint, fp_b);
+        assert!(
+            repo.get_managed_schedule(&ws, "sched_pause_1")
+                .unwrap()
+                .is_none()
+        );
+
+        // Ownership guard.
+        let forbidden = repo
+            .pause_schedule(&ws, None, &other_user, "sched_pause_1", "req_pause_1")
+            .unwrap_err();
+        assert_eq!(forbidden.kind, PortErrorKind::Forbidden);
+
+        // Owner pauses consistently -> returns Ok(true), publishes new paused Doc + Flock.
+        let session_a = SessionId("sess_mcp_a".to_string());
+        assert!(
+            repo.pause_schedule(
+                &ws,
+                Some(&session_a),
+                &owner,
+                "sched_pause_1",
+                "req_pause_1",
+            )
+            .unwrap()
+        );
+
+        let paused_show = repo.get_schedule(&ws, "sched_pause_1").unwrap().unwrap();
+        assert!(!paused_show.enabled);
+        assert_eq!(paused_show.activation_id, "req_pause_1");
+        assert_ne!(paused_show.definition_fingerprint, fp_b);
+        let paused_page = repo
+            .list_schedule_page(&ws, Some("Pause Sync"), 10, 0)
+            .unwrap();
+        assert!(!paused_page.schedules[0].enabled);
+        assert_eq!(paused_page.schedules[0].activation_id, "req_pause_1");
+        assert_eq!(
+            paused_page.schedules[0].definition_fingerprint,
+            paused_show.definition_fingerprint
+        );
+
+        // Compute TS fingerprint on paused definition (note: activeFrom kept from B!).
+        let expected_paused_def = make_def(false, "req_pause_1", 1_700_000_050_000_i64);
+        let mut expected_def_map = expected_paused_def.as_object().unwrap().clone();
+        expected_def_map.insert("activeFrom".to_string(), json!(1_700_000_010_000_i64));
+        let expected_fp = compute_test_ts_definition_fingerprint(
+            &Value::Object(expected_def_map),
+            "Run pause check",
+            None,
+        );
+        assert_eq!(paused_show.definition_fingerprint, expected_fp);
+    }
+
+    // Reopen from disk: pause MUST remain disabled and consistent; idempotent retry -> Ok(false).
+    let reopened = LoroEngineHub::open_dir(&data_dir, mid.clone()).unwrap();
+    let repo = EngineScheduleRepo::new(Arc::clone(&reopened));
+    let persisted_show = repo.get_schedule(&ws, "sched_pause_1").unwrap().unwrap();
+    assert!(!persisted_show.enabled);
+    assert_eq!(persisted_show.activation_id, "req_pause_1");
+    let persisted_page = repo
+        .list_schedule_page(&ws, Some("Pause Sync"), 10, 0)
+        .unwrap();
+    assert!(!persisted_page.schedules[0].enabled);
+    assert_eq!(
+        persisted_page.schedules[0].definition_fingerprint,
+        persisted_show.definition_fingerprint
+    );
+
+    let session_a = SessionId("sess_mcp_a".to_string());
+    let session_b = SessionId("sess_mcp_b".to_string());
+    assert!(
+        !repo
+            .pause_schedule(
+                &ws,
+                Some(&session_a),
+                &owner,
+                "sched_pause_1",
+                "req_pause_1",
+            )
+            .unwrap()
+    );
+    assert_eq!(
+        repo.pause_schedule(
+            &ws,
+            Some(&session_b),
+            &owner,
+            "sched_pause_1",
+            "req_pause_1",
+        )
+        .unwrap_err()
+        .kind,
+        PortErrorKind::Conflict
+    );
+
+    // Remote resume C (after Rust pause synced to TS peer): replaying old `req_pause_1` MUST fail with Conflict, never undo C.
+    if let Some(DataPlaneDelta::DocUpdate { data_base64 }) = reopened
+        .export_room_delta(&ws, &doc_room, None)
+        .unwrap()
+        .payload
+    {
+        ts_doc.import_base64(&data_base64);
+    }
+    let def_c = make_def(true, "act_C", 1_700_000_090_000_i64);
+    let fp_c = compute_test_ts_definition_fingerprint(&def_c, "Run pause check", None);
+    let row_c = make_row(true, "act_C", 1_700_000_090_000_i64, &fp_c);
+    let doc_c_b64 = ts_doc.apply_state(
+        &def_c,
+        "Run pause check",
+        &[
+            json!({ "id": "actv_resume_c", "kind": "resumed", "actorId": owner.0, "createdAt": 1_700_000_090_000_i64 }),
+        ],
+    );
+    reopened
+        .import_room_delta(
+            &ws,
+            &doc_room,
+            DataPlaneDelta::DocUpdate {
+                data_base64: doc_c_b64,
+            },
+        )
+        .unwrap();
+    reopened
+        .import_room_delta(
+            &ws,
+            &sr_room,
+            DataPlaneDelta::FlockJson {
+                bundle: export_sr_bundle(&row_c),
+            },
+        )
+        .unwrap();
+    let replay_after_resume = repo
+        .pause_schedule(
+            &ws,
+            Some(&session_a),
+            &owner,
+            "sched_pause_1",
+            "req_pause_1",
+        )
+        .unwrap_err();
+    assert_eq!(replay_after_resume.kind, PortErrorKind::Conflict);
+    assert!(
+        repo.get_schedule(&ws, "sched_pause_1")
+            .unwrap()
+            .unwrap()
+            .enabled
+    );
+    assert!(
+        !data_dir.join("schedules.sqlite").exists(),
+        "test must not create or trigger schedule execution ledger"
+    );
+}
+
+#[test]
+fn ts_partial_sync_separates_summary_list_show_definition_and_managed_execution() {
+    use flock::{Flock, FormatConfig};
+    use lody_ports::{DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, PortErrorKind};
+    use loro_repo_engine::RoomKey;
+
+    let temp = tempfile::tempdir().unwrap();
+    let data_dir = temp.path().join("data");
+    let mid = MachineId("m_split_1".to_string());
+    let ws = WorkspaceId("ws_split".to_string());
+    let owner = UserId("u_split_owner".to_string());
+    let sr_room = DataPlaneRoom::FlockDoc {
+        flock_doc_id: format!("{}:sr", ws.0),
+    };
+    let doc_room_ab = DataPlaneRoom::Doc {
+        doc_id: "schedule-sched_split_ab".to_string(),
+    };
+    let doc_room_c = DataPlaneRoom::Doc {
+        doc_id: "schedule-sched_summary_c".to_string(),
+    };
+
+    let make_once_parts = |id: &str, title: &str, at: &str, act: &str, updated_at: i64| {
+        let def = json!({
+            "scheduleId": id,
+            "title": title,
+            "ownerId": owner.0,
+            "machineId": mid.0,
+            "enabled": true,
+            "activationId": act,
+            "activeFrom": updated_at,
+            "trigger": { "kind": "once", "at": at },
+            "misfirePolicy": { "kind": "skip" },
+            "overlapPolicy": "skip",
+            "agent": { "agentConfigId": "codex" },
+            "destination": { "kind": "new_session" },
+            "retryPolicy": { "dispatchMaxAttempts": 2, "dispatchMaxAgeMs": 3_600_000 },
+            "createdAt": 1_700_000_000_000_i64,
+            "updatedAt": updated_at,
+            "createdBy": owner.0
+        });
+        let fp = compute_test_ts_definition_fingerprint(&def, title, None);
+        let row = json!({
+            "scheduleId": id,
+            "title": title,
+            "ownerId": owner.0,
+            "machineId": mid.0,
+            "enabled": true,
+            "activationId": act,
+            "activeFrom": updated_at,
+            "trigger": { "kind": "once", "at": at },
+            "destination": { "kind": "new_session" },
+            "agentConfigId": "codex",
+            "createdAt": 1_700_000_000_000_i64,
+            "updatedAt": updated_at,
+            "elevatedPermissions": false,
+            "definitionFingerprint": fp
+        });
+        (def, row, fp)
+    };
+
+    let (def_a, row_a, fp_a) = make_once_parts(
+        "sched_split_ab",
+        "TEST-A",
+        "2099-01-07T09:00:00.000Z",
+        "act_A",
+        1_700_000_001_000_i64,
+    );
+    let (def_b, row_b, fp_b) = make_once_parts(
+        "sched_split_ab",
+        "TEST-B",
+        "2099-01-04T09:00:00.000Z",
+        "act_B",
+        1_700_000_002_000_i64,
+    );
+    let (def_c, row_c, fp_c) = make_once_parts(
+        "sched_summary_c",
+        "TEST-C",
+        "2099-01-10T09:00:00.000Z",
+        "act_C",
+        1_700_000_003_000_i64,
+    );
+    let ts_doc_ab = FakeTsScheduleDoc::new(201);
+    let doc_a = ts_doc_ab.apply_state(&def_a, "TEST-A", &[]);
+    let doc_b = ts_doc_ab.apply_state(&def_b, "TEST-B", &[]);
+    let ts_doc_c = FakeTsScheduleDoc::new(202);
+    let doc_c = ts_doc_c.apply_state(&def_c, "TEST-C", &[]);
+
+    let mut ts_flock = Flock::create(FormatConfig::v1(), "ts-peer".to_string()).unwrap();
+    let mut export_two = |ab_row: &Value, c_row: &Value| {
+        ts_flock
+            .put(
+                vec![json!("schedule"), json!("sched_split_ab")],
+                ab_row.clone(),
+                None,
+            )
+            .unwrap();
+        ts_flock
+            .put(
+                vec![json!("schedule"), json!("sched_summary_c")],
+                c_row.clone(),
+                None,
+            )
+            .unwrap();
+        serde_json::to_value(ts_flock.export_json(None, None, None)).unwrap()
+    };
+
+    let hub = LoroEngineHub::open_dir(&data_dir, mid.clone()).unwrap();
+    let repo = EngineScheduleRepo::new(Arc::clone(&hub));
+
+    // Initial A published (both summary + doc), plus C summary-only (no doc yet).
+    hub.import_room_delta(
+        &ws,
+        &sr_room,
+        DataPlaneDelta::FlockJson {
+            bundle: export_two(&row_a, &row_c),
+        },
+    )
+    .unwrap();
+    hub.import_room_delta(
+        &ws,
+        &doc_room_ab,
+        DataPlaneDelta::DocUpdate { data_base64: doc_a },
+    )
+    .unwrap();
+
+    // Now B Doc arrives WITHOUT B summary; Flock still holds A!
+    hub.import_room_delta(
+        &ws,
+        &doc_room_ab,
+        DataPlaneDelta::DocUpdate { data_base64: doc_b },
+    )
+    .unwrap();
+
+    // Summary list preserves published A and lists summary-only C (matching TS list).
+    let list = repo.list_schedule_page(&ws, None, 20, 0).unwrap();
+    assert_eq!(list.matched, 2);
+    assert_eq!(list.schedules[0].schedule_id, "sched_split_ab");
+    assert_eq!(list.schedules[0].title, "TEST-A");
+    assert_eq!(list.schedules[0].activation_id, "act_A");
+    assert_eq!(
+        list.schedules[0].trigger,
+        json!({ "kind": "once", "at": "2099-01-07T09:00:00.000Z" })
+    );
+    assert_eq!(list.schedules[0].definition_fingerprint, fp_a);
+    assert_eq!(list.schedules[1].schedule_id, "sched_summary_c");
+    assert_eq!(list.schedules[1].title, "TEST-C");
+    assert_eq!(list.schedules[1].definition_fingerprint, fp_c);
+
+    // Full definition & executability must reject mixed B doc + A index AND summary-only C!
+    assert!(
+        repo.get_schedule(&ws, "sched_split_ab").unwrap().is_none(),
+        "show must not return TEST-B paired with A fingerprint"
+    );
+    assert!(
+        repo.get_schedule(&ws, "sched_summary_c").unwrap().is_none(),
+        "show must return None until C Doc arrives"
+    );
+    assert!(repo.list_schedules(&ws, None, 20, 0).unwrap().is_empty());
+    assert!(repo.list_managed_schedules(&ws, 20, 0).unwrap().is_empty());
+    assert_eq!(
+        repo.pause_schedule(&ws, None, &owner, "sched_split_ab", "req_split")
+            .unwrap_err()
+            .kind,
+        PortErrorKind::Conflict
+    );
+
+    // Deliver B summary and C doc -> both become consistently inspectable, still non-executable as TS.
+    hub.import_room_delta(
+        &ws,
+        &sr_room,
+        DataPlaneDelta::FlockJson {
+            bundle: export_two(&row_b, &row_c),
+        },
+    )
+    .unwrap();
+    hub.import_room_delta(
+        &ws,
+        &doc_room_c,
+        DataPlaneDelta::DocUpdate { data_base64: doc_c },
+    )
+    .unwrap();
+    drop(hub);
+
+    let reopened = LoroEngineHub::open_dir(&data_dir, mid.clone()).unwrap();
+    let repo = EngineScheduleRepo::new(Arc::clone(&reopened));
+    let show_b = repo.get_schedule(&ws, "sched_split_ab").unwrap().unwrap();
+    assert_eq!(show_b.title, "TEST-B");
+    assert_eq!(show_b.activation_id, "act_B");
+    assert_eq!(
+        show_b.rule,
+        json!({ "kind": "once", "at": "2099-01-04T09:00:00.000Z" })
+    );
+    assert_eq!(show_b.definition_fingerprint, fp_b);
+    let show_c = repo.get_schedule(&ws, "sched_summary_c").unwrap().unwrap();
+    assert_eq!(show_c.title, "TEST-C");
+    assert_eq!(show_c.definition_fingerprint, fp_c);
+    assert!(
+        repo.list_managed_schedules(&ws, 20, 0).unwrap().is_empty(),
+        "TS schedules remain non-executable by Rust runner"
+    );
+
+    // Rust-managed coexistence + importFence execution guard + pause.
+    let rust_rec = ScheduleRecord {
+        schedule_id: "sched_rust_fenced".to_string(),
+        workspace_id: ws.clone(),
+        session_id: None,
+        author_user_id: owner.clone(),
+        machine_id: mid.clone(),
+        title: "Rust Fenced Schedule".to_string(),
+        rule: json!({ "kind": "manual" }),
+        prompt_text: "Rust fenced prompt".to_string(),
+        enabled: true,
+        activation_id: "act_rust_fenced".to_string(),
+        active_from: 1_000,
+        misfire_policy: ScheduleMisfirePolicy::Skip,
+        overlap_policy: ScheduleOverlapPolicy::Skip,
+        destination: ScheduleDestination::NewSession,
+        retry_policy: ScheduleRetryPolicy::default(),
+        adapter_id: "codex".to_string(),
+        definition_fingerprint: "fp_rust_fenced".to_string(),
+        content_revision: 1,
+    };
+    repo.upsert_schedule(&rust_rec).unwrap();
+    reopened
+        .flock_put(
+            &ws,
+            &RoomKey::meta(),
+            &["m", "schedule-sched_rust_fenced", "importFence"],
+            &json!({ "workspaceId": ws.0, "activationId": "act_rust_fenced" }),
+        )
+        .unwrap();
+    let fenced_managed = repo
+        .get_managed_schedule(&ws, "sched_rust_fenced")
+        .unwrap()
+        .unwrap();
+    assert!(!fenced_managed.enabled, "importFence must gate execution");
+    assert!(
+        repo.pause_schedule(&ws, None, &owner, "sched_rust_fenced", "req_rust_pause")
+            .unwrap()
+    );
+    assert!(
+        !repo
+            .pause_schedule(&ws, None, &owner, "sched_rust_fenced", "req_rust_pause_2")
+            .unwrap()
+    );
+    assert!(
+        !repo
+            .get_schedule(&ws, "sched_rust_fenced")
+            .unwrap()
+            .unwrap()
+            .enabled
+    );
     assert!(
         !data_dir.join("schedules.sqlite").exists(),
         "test must not create or trigger schedule execution ledger"
