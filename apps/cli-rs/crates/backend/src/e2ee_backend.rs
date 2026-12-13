@@ -1328,7 +1328,7 @@ impl E2eeBackend for ConvexE2eeBackend {
     ) -> Result<(), BackendError> {
         let token = self.require_auth_token()?;
         validate_vault_hex_32(vault_id, "vault_id")?;
-        let _ = entry.to_core()?;
+        drop(entry.to_core()?);
         let reply: OkReplyDto = self
             .call_typed(
                 "mutation",
@@ -1386,7 +1386,7 @@ impl E2eeBackend for ConvexE2eeBackend {
     ) -> Result<RecoveryVaultCasOutcome, BackendError> {
         let token = self.require_auth_token()?;
         validate_vault_hex_32(vault_id, "vault_id")?;
-        let _ = next.digest_hex()?;
+        drop(next.digest_hex()?);
         if let Some(ref exp) = expected {
             validate_vault_hex_32(&exp.digest, "expected.digest")?;
         }

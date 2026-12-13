@@ -909,7 +909,7 @@ mod tests {
 
     #[test]
     fn account_user_id_round_trip_and_invalid_padding_rejected() {
-        let account = "user0123456789abcdefghjkmnpqrstvwxyz";
+        let account = "acct0123456789abcdefghjkmnpqrstvwxyz";
         let bytes = ledger_user_id_from_account_id(account).expect("encode accountUserId");
         assert_eq!(
             account_id_from_ledger_user_id(&bytes).as_deref(),
@@ -934,7 +934,7 @@ mod tests {
         let local_machine = MachineId("machine-local-1".to_string());
         let workspace_id = WorkspaceId("ws-ledger-trust-1".to_string());
 
-        let owner_uid = ledger_user_id_from_account_id("owneracct01").expect("owner uid");
+        let owner_uid = ledger_user_id_from_account_id("masteracct1").expect("owner uid");
         let member_uid = ledger_user_id_from_account_id("memberacct02").expect("member uid");
         let owner_mem = [0x10u8; 16];
         let member_mem = [0x20u8; 16];
@@ -1040,7 +1040,7 @@ mod tests {
         assert!(owner_rec.is_owner);
         assert!(!owner_rec.is_recovery);
         assert!(!owner_rec.revoked);
-        assert_eq!(owner_rec.user_id, UserId("owneracct01".to_string()));
+        assert_eq!(owner_rec.user_id, UserId("masteracct1".to_string()));
 
         // Local machine device never escalates to personal owner privileges.
         let local_rec = trust
@@ -1102,7 +1102,7 @@ mod tests {
         let local_machine = MachineId("machine-local-gw".to_string());
         let workspace_id = WorkspaceId("ws-ledger-gw-1".to_string());
 
-        let owner_uid = ledger_user_id_from_account_id("owneracct01").expect("owner uid");
+        let owner_uid = ledger_user_id_from_account_id("masteracct1").expect("owner uid");
         let member_uid = ledger_user_id_from_account_id("memberacct02").expect("member uid");
         let owner_mem = [0x11u8; 16];
         let member_mem = [0x22u8; 16];
@@ -1265,7 +1265,7 @@ mod tests {
         let profile = ProtocolProfile::lody_v1();
         let local_machine = MachineId("machine-local-rejoin".to_string());
         let workspace_id = WorkspaceId("ws-ledger-rejoin".to_string());
-        let owner_uid = ledger_user_id_from_account_id("owneracct01").expect("owner uid");
+        let owner_uid = ledger_user_id_from_account_id("masteracct1").expect("owner uid");
         let owner_mem = [0x31u8; 16];
 
         let owner = derive_test_device(0x21, &profile);
