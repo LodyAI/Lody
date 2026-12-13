@@ -1216,13 +1216,14 @@ impl DaemonRuntime {
                     }
                 } else {
                     let stored_cmd =
-                        serde_json::from_str::<Value>(&existing_op.canonical_command_json).ok();
-                    let stored_machine = stored_cmd.as_ref().and_then(|v| {
-                        non_empty_trimmed(v.get("machineId").and_then(Value::as_str))
-                    });
-                    let stored_agent_cfg = stored_cmd.as_ref().and_then(|v| {
-                        non_empty_trimmed(v.get("agentConfigId").and_then(Value::as_str))
-                    });
+                        match serde_json::from_str::<Value>(&existing_op.canonical_command_json) {
+                            Ok(val) if val.is_object() => val,
+                            Ok(_) | Err(_) => return Ok(reused_operation_error(&operation_id)),
+                        };
+                    let stored_machine =
+                        non_empty_trimmed(stored_cmd.get("machineId").and_then(Value::as_str));
+                    let stored_agent_cfg =
+                        non_empty_trimmed(stored_cmd.get("agentConfigId").and_then(Value::as_str));
                     let machine_changed = stored_machine
                         .as_deref()
                         .is_some_and(|stored| stored != target_machine_id);
