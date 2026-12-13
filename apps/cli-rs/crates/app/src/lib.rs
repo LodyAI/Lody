@@ -197,6 +197,31 @@ pub enum AppCommand {
         schedule_id: String,
         request_id: String,
     },
+    CreateSchedule {
+        workspace_id: WorkspaceId,
+        invoking_session_id: Option<SessionId>,
+        schedule_id: String,
+        request_id: String,
+        draft: Value,
+    },
+    EditSchedule {
+        workspace_id: WorkspaceId,
+        invoking_session_id: Option<SessionId>,
+        schedule_id: String,
+        request_id: String,
+        draft: Value,
+    },
+    ResumeSchedule {
+        workspace_id: WorkspaceId,
+        invoking_session_id: Option<SessionId>,
+        schedule_id: String,
+        request_id: String,
+    },
+    DeleteSchedule {
+        workspace_id: WorkspaceId,
+        invoking_session_id: Option<SessionId>,
+        schedule_id: String,
+    },
     AutomationRegister {
         workspace_id: WorkspaceId,
         invoking_session_id: Option<SessionId>,
@@ -275,6 +300,10 @@ impl AppCommand {
             | Self::ProposeSchedule { workspace_id, .. }
             | Self::ProposeScheduleEdit { workspace_id, .. }
             | Self::PauseSchedule { workspace_id, .. }
+            | Self::CreateSchedule { workspace_id, .. }
+            | Self::EditSchedule { workspace_id, .. }
+            | Self::ResumeSchedule { workspace_id, .. }
+            | Self::DeleteSchedule { workspace_id, .. }
             | Self::AutomationRegister { workspace_id, .. }
             | Self::AutomationRun { workspace_id, .. }
             | Self::AutomationConfigure { workspace_id, .. }
@@ -688,6 +717,9 @@ pub enum AppResponse {
         schedule_id: String,
         changed: bool,
     },
+    ScheduleMutated {
+        schedule_id: String,
+    },
     AutomationResult {
         payload: Value,
     },
@@ -778,6 +810,15 @@ pub fn enforce_command_policy(
                 return Err(PortError::new(
                     PortErrorKind::Forbidden,
                     "Schedule tools require the invoking Session owner",
+                ));
+            }
+            AppCommand::CreateSchedule { .. }
+            | AppCommand::EditSchedule { .. }
+            | AppCommand::ResumeSchedule { .. }
+            | AppCommand::DeleteSchedule { .. } => {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "Schedule enablement requires a human action",
                 ));
             }
             AppCommand::AutomationRegister {

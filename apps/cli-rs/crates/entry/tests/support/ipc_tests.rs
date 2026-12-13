@@ -1055,4 +1055,204 @@ mod moved_tests {
             ]
         );
     }
+
+    #[tokio::test]
+    async fn schedule_control_http_routes_mutations_and_rejects_unsupported_actions() {
+        use axum::http::{HeaderMap, HeaderValue};
+        use lody_app::{ClockPort, IdGeneratorPort, SequentialIdGenerator, VirtualClock};
+
+        struct RecordingScheduleService {
+            ids: Arc<SequentialIdGenerator>,
+            clock: Arc<VirtualClock>,
+            recorded: parking_lot::Mutex<Vec<String>>,
+        }
+
+        impl ApplicationService for RecordingScheduleService {
+            fn execute(
+                &self,
+                _caller: &VerifiedPrincipal,
+                cmd: AppCommand,
+            ) -> PortResult<AppResponse> {
+                match cmd {
+                    AppCommand::CreateSchedule {
+                        schedule_id,
+                        invoking_session_id,
+                        ..
+                    } => {
+                        if invoking_session_id.is_some() {
+                            return Err(PortError::new(
+                                PortErrorKind::Forbidden,
+                                "Schedule enablement requires a human action",
+                            ));
+                        }
+                        self.recorded.lock().push(format!("create:{schedule_id}"));
+                        Ok(AppResponse::ScheduleMutated { schedule_id })
+                    }
+                    AppCommand::EditSchedule {
+                        schedule_id,
+                        invoking_session_id,
+                        ..
+                    } => {
+                        if invoking_session_id.is_some() {
+                            return Err(PortError::new(
+                                PortErrorKind::Forbidden,
+                                "Schedule enablement requires a human action",
+                            ));
+                        }
+                        self.recorded.lock().push(format!("edit:{schedule_id}"));
+                        Ok(AppResponse::ScheduleMutated { schedule_id })
+                    }
+                    AppCommand::ResumeSchedule {
+                        schedule_id,
+                        invoking_session_id,
+                        ..
+                    } => {
+                        if invoking_session_id.is_some() {
+                            return Err(PortError::new(
+                                PortErrorKind::Forbidden,
+                                "Schedule enablement requires a human action",
+                            ));
+                        }
+                        self.recorded.lock().push(format!("resume:{schedule_id}"));
+                        Ok(AppResponse::ScheduleMutated { schedule_id })
+                    }
+                    AppCommand::DeleteSchedule {
+                        schedule_id,
+                        invoking_session_id,
+                        ..
+                    } => {
+                        if invoking_session_id.is_some() {
+                            return Err(PortError::new(
+                                PortErrorKind::Forbidden,
+                                "Schedule enablement requires a human action",
+                            ));
+                        }
+                        self.recorded.lock().push(format!("delete:{schedule_id}"));
+                        Ok(AppResponse::ScheduleMutated { schedule_id })
+                    }
+                    _ => Err(PortError::new(PortErrorKind::InvalidInput, "unexpected")),
+                }
+            }
+
+            fn query(
+                &self,
+                _caller: &VerifiedPrincipal,
+                _query: AppQuery,
+            ) -> PortResult<AppResponse> {
+                Err(PortError::new(PortErrorKind::InvalidInput, "unexpected"))
+            }
+
+            fn clock(&self) -> Arc<dyn ClockPort> {
+                Arc::clone(&self.clock) as Arc<dyn ClockPort>
+            }
+
+            fn ids(&self) -> Arc<dyn IdGeneratorPort> {
+                Arc::clone(&self.ids) as Arc<dyn IdGeneratorPort>
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let svc_concrete = Arc::new(RecordingScheduleService {
+            ids: Arc::new(SequentialIdGenerator::new(1)),
+            clock: Arc::new(VirtualClock::new(1_700_000_000_000)),
+            recorded: parking_lot::Mutex::new(Vec::new()),
+        });
+        let svc: Arc<dyn ApplicationService> = Arc::clone(&svc_concrete) as _;
+        let state = Arc::new(ServerState {
+            service: Arc::clone(&svc),
+            mcp_dispatcher: Arc::new(crate::mcp_http::McpDispatcher::new(
+                Arc::clone(&svc),
+                "0.1.0",
+            )),
+            data_plane: None,
+            machine_id: "m-sched-http".to_string(),
+            local_user_id: "u-local".to_string(),
+            data_dir: dir.path().to_path_buf(),
+            home_dir: dir.path().to_string_lossy().into_owned(),
+            version: "0.1.0".to_string(),
+            token: "tok-sched".to_string(),
+            shutdown: CancellationToken::new(),
+            task_tracker: TaskTracker::new(),
+        });
+
+        let post = |body: Value| {
+            let state = Arc::clone(&state);
+            async move {
+                let mut headers = HeaderMap::new();
+                headers.insert(IPC_TOKEN_HEADER, HeaderValue::from_static("tok-sched"));
+                let resp =
+                    crate::controls_ipc::handle_schedule_control(State(state), headers, Json(body))
+                        .await
+                        .into_response();
+                let status = resp.status();
+                let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+                    .await
+                    .unwrap();
+                (status, serde_json::from_slice::<Value>(&bytes).unwrap())
+            }
+        };
+
+        // Missing draft or unsupported `run` -> 400.
+        let (st_missing, j_missing) = post(json!({
+            "machineId": "m-sched-http",
+            "workspaceId": "ws-1",
+            "command": { "action": "create", "scheduleId": "s1", "requestId": "r1" }
+        }))
+        .await;
+        assert_eq!(st_missing, StatusCode::BAD_REQUEST);
+        assert_eq!(j_missing["ok"], false);
+
+        let (st_run, j_run) = post(json!({
+            "machineId": "m-sched-http",
+            "workspaceId": "ws-1",
+            "command": { "action": "run", "scheduleId": "s1", "requestId": "r1" }
+        }))
+        .await;
+        assert_eq!(st_run, StatusCode::BAD_REQUEST);
+        assert_eq!(j_run["ok"], false);
+
+        // Agent session context (`requesterSessionId`) rejects mutations with `ok: false`.
+        for cmd in [
+            json!({ "action": "create", "scheduleId": "s1", "requestId": "r1", "draft": {} }),
+            json!({ "action": "edit", "scheduleId": "s1", "requestId": "r2", "draft": {} }),
+            json!({ "action": "resume", "scheduleId": "s1", "requestId": "r3" }),
+            json!({ "action": "delete", "scheduleId": "s1" }),
+        ] {
+            let (st, j) = post(json!({
+                "machineId": "m-sched-http",
+                "workspaceId": "ws-1",
+                "requesterSessionId": "sess-agent",
+                "command": cmd
+            }))
+            .await;
+            assert_eq!(st, StatusCode::OK);
+            assert_eq!(j["ok"], false);
+            assert_eq!(j["error"], "Schedule enablement requires a human action");
+        }
+        assert!(svc_concrete.recorded.lock().is_empty());
+
+        // Human mutations return `{ ok: true, result: { ok: true, scheduleId } }`.
+        for cmd in [
+            json!({ "action": "create", "scheduleId": "s1", "requestId": "r1", "draft": {} }),
+            json!({ "action": "edit", "scheduleId": "s1", "requestId": "r2", "draft": {} }),
+            json!({ "action": "resume", "scheduleId": "s1", "requestId": "r3" }),
+            json!({ "action": "delete", "scheduleId": "s1" }),
+        ] {
+            let (st, j) = post(json!({
+                "machineId": "m-sched-http",
+                "workspaceId": "ws-1",
+                "command": cmd
+            }))
+            .await;
+            assert_eq!(st, StatusCode::OK);
+            assert_eq!(
+                j,
+                json!({ "ok": true, "result": { "ok": true, "scheduleId": "s1" } })
+            );
+        }
+        assert_eq!(
+            *svc_concrete.recorded.lock(),
+            vec!["create:s1", "edit:s1", "resume:s1", "delete:s1"]
+        );
+    }
 }

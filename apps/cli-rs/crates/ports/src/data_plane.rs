@@ -578,6 +578,59 @@ pub trait ScheduleRepoPort: Send + Sync {
         schedule_id: &str,
         request_id: &str,
     ) -> PortResult<bool>;
+
+    fn create_schedule(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _author: &UserId,
+        _schedule_id: &str,
+        _request_id: &str,
+        _draft: &Value,
+    ) -> PortResult<()> {
+        Err(PortError::new(
+            PortErrorKind::Unavailable,
+            "schedule repository unavailable",
+        ))
+    }
+
+    fn edit_schedule(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _author: &UserId,
+        _schedule_id: &str,
+        _request_id: &str,
+        _draft: &Value,
+    ) -> PortResult<()> {
+        Err(PortError::new(
+            PortErrorKind::Unavailable,
+            "schedule repository unavailable",
+        ))
+    }
+
+    fn resume_schedule(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _author: &UserId,
+        _schedule_id: &str,
+        _request_id: &str,
+    ) -> PortResult<bool> {
+        Err(PortError::new(
+            PortErrorKind::Unavailable,
+            "schedule repository unavailable",
+        ))
+    }
+
+    fn delete_schedule(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _author: &UserId,
+        _schedule_id: &str,
+    ) -> PortResult<()> {
+        Err(PortError::new(
+            PortErrorKind::Unavailable,
+            "schedule repository unavailable",
+        ))
+    }
 }
 
 #[derive(Default)]

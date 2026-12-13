@@ -29,6 +29,7 @@ pub mod pty;
 pub mod remote_sync_runner;
 mod roost_history;
 mod runtime_workdir;
+mod schedule_commands;
 pub mod schedule_runner;
 mod session_history_sink;
 pub mod sorbet_bridge;
@@ -1504,6 +1505,63 @@ impl DaemonRuntime {
                     schedule_id: valid_sched,
                     changed,
                 })
+            }
+            AppCommand::CreateSchedule {
+                workspace_id,
+                invoking_session_id,
+                schedule_id,
+                request_id,
+                draft,
+            } => {
+                self.handle_create_schedule(
+                    caller,
+                    workspace_id,
+                    invoking_session_id,
+                    schedule_id,
+                    request_id,
+                    draft,
+                )
+                .await
+            }
+            AppCommand::EditSchedule {
+                workspace_id,
+                invoking_session_id,
+                schedule_id,
+                request_id,
+                draft,
+            } => {
+                self.handle_edit_schedule(
+                    caller,
+                    workspace_id,
+                    invoking_session_id,
+                    schedule_id,
+                    request_id,
+                    draft,
+                )
+                .await
+            }
+            AppCommand::ResumeSchedule {
+                workspace_id,
+                invoking_session_id,
+                schedule_id,
+                request_id,
+            } => {
+                self.handle_resume_schedule(
+                    caller,
+                    workspace_id,
+                    invoking_session_id,
+                    schedule_id,
+                    request_id,
+                )
+                .await
+            }
+            AppCommand::DeleteSchedule {
+                workspace_id,
+                invoking_session_id,
+                schedule_id,
+            } => {
+                self.handle_delete_schedule(caller, workspace_id, invoking_session_id, schedule_id)
+                    .await
             }
             AppCommand::AutomationRegister {
                 workspace_id,

@@ -8,7 +8,10 @@ use lody_app::{
     AppCommand, AppQuery, AppResponse, ErrorCode, PortError, PortErrorKind, ScheduleEditPatch,
     SessionId, UserId, VerifiedPrincipal, WorkspaceId,
 };
-use lody_wire::{ControlErrResponse, ControlOkResponse, SchedulePauseResult, ScheduleShowResult};
+use lody_wire::{
+    ControlErrResponse, ControlOkResponse, ScheduleMutationResult, SchedulePauseResult,
+    ScheduleShowResult,
+};
 use serde::Serialize;
 use serde_json::Value;
 use std::path::PathBuf;
@@ -27,6 +30,40 @@ fn control_ok<T: Serialize>(result: T) -> axum::response::Response {
 
 fn control_err(status: StatusCode, error: impl Into<String>) -> axum::response::Response {
     (status, Json(ControlErrResponse::new(error, None))).into_response()
+}
+
+fn required_cmd_str(
+    cmd_obj: &serde_json::Map<String, Value>,
+    field: &str,
+) -> Result<String, String> {
+    cmd_obj
+        .get(field)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| format!("{field} is required"))
+}
+
+async fn run_schedule_mutation(
+    service: Arc<dyn lody_app::ApplicationService>,
+    caller: VerifiedPrincipal,
+    cmd: AppCommand,
+) -> axum::response::Response {
+    let res = tokio::task::spawn_blocking(move || service.execute(&caller, cmd)).await;
+    match res {
+        Ok(Ok(AppResponse::ScheduleMutated { schedule_id })) => {
+            control_ok(ScheduleMutationResult {
+                ok: true,
+                schedule_id,
+            })
+        }
+        Ok(Ok(_)) => control_err(StatusCode::OK, "unexpected schedule response"),
+        Ok(Err(err)) => error_map::ok_false_envelope(&err),
+        Err(err) => {
+            error_map::http_json_error(&PortError::new(PortErrorKind::Internal, err.to_string()))
+        }
+    }
 }
 
 pub(crate) async fn handle_schedule_control(
@@ -166,6 +203,74 @@ pub(crate) async fn handle_schedule_control(
                     err.to_string(),
                 )),
             }
+        }
+        "create" | "edit" => {
+            let schedule_id = match required_cmd_str(cmd_obj, "scheduleId") {
+                Ok(v) => v,
+                Err(msg) => return control_err(StatusCode::BAD_REQUEST, msg),
+            };
+            let request_id = match required_cmd_str(cmd_obj, "requestId") {
+                Ok(v) => v,
+                Err(msg) => return control_err(StatusCode::BAD_REQUEST, msg),
+            };
+            let Some(draft) = cmd_obj.get("draft").cloned() else {
+                return control_err(StatusCode::BAD_REQUEST, "draft is required");
+            };
+            let cmd = if action == "create" {
+                AppCommand::CreateSchedule {
+                    workspace_id,
+                    invoking_session_id,
+                    schedule_id,
+                    request_id,
+                    draft,
+                }
+            } else {
+                AppCommand::EditSchedule {
+                    workspace_id,
+                    invoking_session_id,
+                    schedule_id,
+                    request_id,
+                    draft,
+                }
+            };
+            run_schedule_mutation(service, caller, cmd).await
+        }
+        "resume" => {
+            let schedule_id = match required_cmd_str(cmd_obj, "scheduleId") {
+                Ok(v) => v,
+                Err(msg) => return control_err(StatusCode::BAD_REQUEST, msg),
+            };
+            let request_id = match required_cmd_str(cmd_obj, "requestId") {
+                Ok(v) => v,
+                Err(msg) => return control_err(StatusCode::BAD_REQUEST, msg),
+            };
+            run_schedule_mutation(
+                service,
+                caller,
+                AppCommand::ResumeSchedule {
+                    workspace_id,
+                    invoking_session_id,
+                    schedule_id,
+                    request_id,
+                },
+            )
+            .await
+        }
+        "delete" => {
+            let schedule_id = match required_cmd_str(cmd_obj, "scheduleId") {
+                Ok(v) => v,
+                Err(msg) => return control_err(StatusCode::BAD_REQUEST, msg),
+            };
+            run_schedule_mutation(
+                service,
+                caller,
+                AppCommand::DeleteSchedule {
+                    workspace_id,
+                    invoking_session_id,
+                    schedule_id,
+                },
+            )
+            .await
         }
         "propose" => {
             let Some(sid) = invoking_session_id else {
