@@ -89,8 +89,6 @@ test('08.1 Cloud mode connects to remote Loro Streams without backend-profile.js
 
     tmpRoot = fs.mkdtempSync('/tmp/lp-');
     const mockV2Path = createMockAcpV2Script(tmpRoot);
-    // Seed legacy Machine Flock agentConfig before first daemon boot so initial private-store
-    // migration imports it at takeover; post-migration Flock writes with commands are untrusted.
     const mfStreamUrl = `${fakeCloud.baseUrl}/ds/lody/${encodeURIComponent(`${wsId}:mf:${machineId}`)}`;
     const remoteMfFlock = new Flock('remote-peer-mf');
     remoteMfCrdt = new streamsFlock.StreamsCrdt({
