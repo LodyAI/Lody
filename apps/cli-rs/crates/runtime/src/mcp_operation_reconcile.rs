@@ -26,6 +26,13 @@ pub(super) fn existing_operation_matches_retry_identity(
             == normalized_source
 }
 
+pub(crate) fn parse_canonical_command_object(raw: &str) -> Option<Value> {
+    match serde_json::from_str::<Value>(raw) {
+        Ok(val @ Value::Object(_)) => Some(val),
+        Ok(_) | Err(_) => None,
+    }
+}
+
 pub(super) fn build_frozen_config_json(mut base: Value, source_turn_id: Option<&str>) -> String {
     if let Some(st) = source_turn_id.map(str::trim).filter(|s| !s.is_empty())
         && let Some(obj) = base.as_object_mut()

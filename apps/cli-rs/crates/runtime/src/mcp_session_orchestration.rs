@@ -1161,6 +1161,11 @@ impl DaemonRuntime {
             ) {
                 return Ok(reused_operation_error(&operation_id));
             }
+            let Some(stored_cmd) = mcp_operation_reconcile::parse_canonical_command_object(
+                &existing_op.canonical_command_json,
+            ) else {
+                return Ok(reused_operation_error(&operation_id));
+            };
             let candidate_cmd = canonicalize_json(&json!({
                 "kind": "session_create",
                 "workspaceId": req.workspace_id.0,
@@ -1215,11 +1220,6 @@ impl DaemonRuntime {
                         }
                     }
                 } else {
-                    let stored_cmd =
-                        match serde_json::from_str::<Value>(&existing_op.canonical_command_json) {
-                            Ok(val) if val.is_object() => val,
-                            Ok(_) | Err(_) => return Ok(reused_operation_error(&operation_id)),
-                        };
                     let stored_machine =
                         non_empty_trimmed(stored_cmd.get("machineId").and_then(Value::as_str));
                     let stored_agent_cfg =
@@ -1547,7 +1547,11 @@ impl DaemonRuntime {
                     &accept_req.fingerprint,
                     &requester_uid.0,
                     trusted_source_turn_id.as_deref(),
-                ) {
+                ) || mcp_operation_reconcile::parse_canonical_command_object(
+                    &op.canonical_command_json,
+                )
+                .is_none()
+                {
                     return Ok(reused_operation_error(&operation_id));
                 }
                 let fallback_op = op.clone();
@@ -1985,7 +1989,11 @@ impl DaemonRuntime {
                 OperationKind::SessionChat,
                 &requester_uid.0,
                 trusted_source_turn_id.as_deref(),
-            ) {
+            ) || mcp_operation_reconcile::parse_canonical_command_object(
+                &existing_op.canonical_command_json,
+            )
+            .is_none()
+            {
                 return Ok(reused_operation_error(&operation_id));
             }
             let candidate_cmd = canonicalize_json(&json!({
@@ -2247,7 +2255,11 @@ impl DaemonRuntime {
                     &accept_req.fingerprint,
                     &requester_uid.0,
                     trusted_source_turn_id.as_deref(),
-                ) {
+                ) || mcp_operation_reconcile::parse_canonical_command_object(
+                    &op.canonical_command_json,
+                )
+                .is_none()
+                {
                     return Ok(reused_operation_error(&operation_id));
                 }
                 let fallback_op = op.clone();
