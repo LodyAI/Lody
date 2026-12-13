@@ -31,7 +31,7 @@ pub(super) struct RsIndexMeta {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
-struct RsBizIndex {
+pub(super) struct RsBizIndex {
     primary_turn_ids: Vec<String>,
     superseded_turn_ids: Vec<String>,
     used_segments: Vec<String>,
@@ -915,12 +915,28 @@ pub(super) fn ensure_roost_index_caught_up(
     ))
 }
 
+pub(super) struct IndexedBusinessLookup {
+    pub(super) existing: Option<ProjectedRoostEntry>,
+    pub(super) used_segments: HashSet<String>,
+    pub(super) biz_index: Option<RsBizIndex>,
+}
+
 pub(super) fn lookup_projected_by_business(
     hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,
     room: &RoomKey,
     business_id: &str,
 ) -> PortResult<(Option<ProjectedRoostEntry>, HashSet<String>)> {
+    let found = lookup_indexed_business(hub, workspace_id, room, business_id)?;
+    Ok((found.existing, found.used_segments))
+}
+
+pub(super) fn lookup_indexed_business(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    room: &RoomKey,
+    business_id: &str,
+) -> PortResult<IndexedBusinessLookup> {
     let biz_key = sha256_bytes(business_id.as_bytes());
     let values = index_read_batch(
         hub,
@@ -932,9 +948,14 @@ pub(super) fn lookup_projected_by_business(
         ],
     )?;
     let Some(biz_bytes) = values.first().and_then(|v| v.as_ref()) else {
-        return Ok((None, HashSet::new()));
+        return Ok(IndexedBusinessLookup {
+            existing: None,
+            used_segments: HashSet::new(),
+            biz_index: None,
+        });
     };
     let biz = decode_index_json::<RsBizIndex>(biz_bytes, IDX_BIZ_TABLE)?;
+    let biz_snapshot = biz.clone();
     let used_segments: HashSet<String> = biz.used_segments.into_iter().collect();
     let superseded_set: HashSet<String> = biz.superseded_turn_ids.into_iter().collect();
     let active_primaries: Vec<String> = biz
@@ -943,7 +964,11 @@ pub(super) fn lookup_projected_by_business(
         .filter(|tid| !superseded_set.contains(tid))
         .collect();
     let Some(target_primary_id) = active_primaries.last().cloned() else {
-        return Ok((None, used_segments));
+        return Ok(IndexedBusinessLookup {
+            existing: None,
+            used_segments,
+            biz_index: Some(biz_snapshot),
+        });
     };
 
     let perm_turn_ids: Vec<String> = match values.get(1).and_then(|v| v.as_ref()) {
@@ -1051,7 +1076,11 @@ pub(super) fn lookup_projected_by_business(
     }
 
     let Some(primary) = primary_cand else {
-        return Ok((None, used_segments));
+        return Ok(IndexedBusinessLookup {
+            existing: None,
+            used_segments,
+            biz_index: Some(biz_snapshot),
+        });
     };
 
     let primary_role = primary
@@ -1070,8 +1099,8 @@ pub(super) fn lookup_projected_by_business(
     );
     overlay_permission_responses(&mut projected_entry, &permission_responses);
 
-    Ok((
-        Some(ProjectedRoostEntry {
+    Ok(IndexedBusinessLookup {
+        existing: Some(ProjectedRoostEntry {
             roost_turn_id: primary.turn_id,
             owner_hex: primary.owner_hex,
             next_seq: primary.next_seq,
@@ -1084,7 +1113,8 @@ pub(super) fn lookup_projected_by_business(
             entry: projected_entry,
         }),
         used_segments,
-    ))
+        biz_index: Some(biz_snapshot),
+    })
 }
 
 fn read_sealed_hash_for_turn(
@@ -1155,6 +1185,7 @@ fn try_record_created_turn_fast_path(
     turn_id_hex: &str,
     business_id: Option<&str>,
     segment_id: Option<&str>,
+    preloaded_biz: Option<Option<&RsBizIndex>>,
     kind: RsTurnKind,
     sealed: bool,
 ) -> PortResult<()> {
@@ -1193,17 +1224,21 @@ fn try_record_created_turn_fast_path(
 
     if let Some(biz_id) = business_id {
         let biz_key = sha256_bytes(biz_id.as_bytes());
-        let mut biz = index_read_batch(
-            hub,
-            workspace_id,
-            room,
-            &[index_key(IDX_BIZ_TABLE, &biz_key)],
-        )?
-        .into_iter()
-        .next()
-        .flatten()
-        .and_then(|bytes| decode_json_bytes::<RsBizIndex>(&bytes))
-        .unwrap_or_default();
+        let mut biz = match preloaded_biz {
+            Some(Some(cached)) => cached.clone(),
+            Some(None) => RsBizIndex::default(),
+            None => index_read_batch(
+                hub,
+                workspace_id,
+                room,
+                &[index_key(IDX_BIZ_TABLE, &biz_key)],
+            )?
+            .into_iter()
+            .next()
+            .flatten()
+            .and_then(|bytes| decode_json_bytes::<RsBizIndex>(&bytes))
+            .unwrap_or_default(),
+        };
         push_sorted_unique(&mut biz.primary_turn_ids, turn_id_hex.to_string());
         if let Some(seg) = segment_id {
             push_sorted_unique(&mut biz.used_segments, seg.to_string());
@@ -1239,7 +1274,28 @@ pub(super) fn append_indexed_entry(
     entry: &Value,
     seal: bool,
 ) -> PortResult<RoostStoredEntry> {
-    append_indexed_entry_inner(hub, workspace_id, room, state, entry, seal, None)
+    append_indexed_entry_inner(hub, workspace_id, room, state, None, entry, seal, None)
+}
+
+pub(super) fn append_indexed_entry_with_preloaded_biz(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    room: &RoomKey,
+    state: IndexedAppendState<'_>,
+    preloaded_biz: Option<Option<&RsBizIndex>>,
+    entry: &Value,
+    seal: bool,
+) -> PortResult<RoostStoredEntry> {
+    append_indexed_entry_inner(
+        hub,
+        workspace_id,
+        room,
+        state,
+        preloaded_biz,
+        entry,
+        seal,
+        None,
+    )
 }
 
 #[cfg(test)]
@@ -1257,6 +1313,7 @@ pub(super) fn append_indexed_entry_with_interleave(
         workspace_id,
         room,
         state,
+        None,
         entry,
         seal,
         Some(after_create),
@@ -1268,6 +1325,7 @@ fn append_indexed_entry_inner(
     workspace_id: &WorkspaceId,
     room: &RoomKey,
     state: IndexedAppendState<'_>,
+    preloaded_biz: Option<Option<&RsBizIndex>>,
     entry: &Value,
     seal: bool,
     after_create: Option<&mut dyn FnMut() -> PortResult<()>>,
@@ -1325,7 +1383,7 @@ fn append_indexed_entry_inner(
 
     let parents = resolve_parents_for_new_turn_indexed(hub, workspace_id, room, meta, entry)?;
     let Some(business_id) = target_id else {
-        let content_json = serde_json::to_string(entry)
+        let content_json = serde_json::to_string(&json!({ "rawEntry": entry }))
             .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
         let (turn_id_hex, next_seq, _batch_sealed, before_cursor, mut through_cursor) =
             execute_batch_with_cursor(
@@ -1370,6 +1428,7 @@ fn append_indexed_entry_inner(
                 &turn_id_hex,
                 None,
                 None,
+                None,
                 RsTurnKind::NonEnvelopePrimary,
                 seal,
             )?;
@@ -1405,6 +1464,7 @@ fn append_indexed_entry_inner(
         &turn_id_hex,
         Some(business_id),
         Some(&segment_id),
+        preloaded_biz,
         RsTurnKind::Primary,
         seal,
     )?;

@@ -2452,7 +2452,7 @@ fn append_with_projection(
     }
 
     let Some(business_id) = target_id else {
-        let content_json = serde_json::to_string(entry)
+        let content_json = serde_json::to_string(&json!({ "rawEntry": entry }))
             .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
         let parents = resolve_parents_for_new_turn(projection, entry);
         let (turn_id_hex, next_seq, _) = execute_batch(
@@ -2526,11 +2526,24 @@ fn roost_append_raw_entry_with_seal(
                 return append_with_projection(hub, workspace_id, &room, &projection, entry, seal);
             }
         };
-    let (existing_opt, used_segments) = match entry_business_id(entry) {
-        Some(tid) => roost_index::lookup_projected_by_business(hub, workspace_id, &room, tid)?,
-        None => (None, HashSet::new()),
+    let lookup = match entry_business_id(entry) {
+        Some(tid) => Some(roost_index::lookup_indexed_business(
+            hub,
+            workspace_id,
+            &room,
+            tid,
+        )?),
+        None => None,
     };
-    roost_index::append_indexed_entry(
+    let (existing_opt, used_segments, preloaded_biz) = match &lookup {
+        Some(found) => (
+            found.existing.clone(),
+            found.used_segments.clone(),
+            Some(found.biz_index.as_ref()),
+        ),
+        None => (None, HashSet::new(), None),
+    };
+    roost_index::append_indexed_entry_with_preloaded_biz(
         hub,
         workspace_id,
         &room,
@@ -2540,6 +2553,7 @@ fn roost_append_raw_entry_with_seal(
             existing_opt,
             used_segments: &used_segments,
         },
+        preloaded_biz,
         entry,
         seal,
     )
@@ -2585,10 +2599,13 @@ pub(crate) fn roost_upsert_raw_entry_with_seal(
                         seal,
                     );
                 };
-                let (existing_opt, used_segments) =
-                    roost_index::lookup_projected_by_business(hub, workspace_id, &room, tid)?;
-                let Some(found) = existing_opt else {
-                    return roost_index::append_indexed_entry(
+                let roost_index::IndexedBusinessLookup {
+                    existing,
+                    used_segments,
+                    biz_index,
+                } = roost_index::lookup_indexed_business(hub, workspace_id, &room, tid)?;
+                let Some(found) = existing else {
+                    return roost_index::append_indexed_entry_with_preloaded_biz(
                         hub,
                         workspace_id,
                         &room,
@@ -2598,6 +2615,7 @@ pub(crate) fn roost_upsert_raw_entry_with_seal(
                             existing_opt: None,
                             used_segments: &used_segments,
                         },
+                        Some(biz_index.as_ref()),
                         entry,
                         seal,
                     );

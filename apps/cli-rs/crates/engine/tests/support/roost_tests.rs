@@ -8,44 +8,67 @@ fn export_roost_room_batches_b64(
     ws: &WorkspaceId,
     room: &RoomKey,
 ) -> Vec<String> {
-    let RpcResult::DocSnapshot { value, .. } = src
-        .engine()
-        .execute(ClientRequest::RoostRead {
-            namespace: ws.0.clone(),
-            room: room.clone(),
-            query: RoostQuery::Headers {
-                before: None,
-                after: None,
-                limit: 256,
-            },
-        })
-        .expect("read src headers")
-    else {
-        panic!("expected DocSnapshot");
-    };
-    let v = wire_to_value(&value).expect("wire");
-    let headers = v
-        .pointer("/data/headers")
-        .and_then(Value::as_array)
-        .expect("headers array");
-    let mut updates_b64 = Vec::new();
-    for item in headers.iter().rev() {
-        let tid = item
-            .pointer("/header/turn_id")
-            .and_then(Value::as_str)
-            .expect("turn_id");
-        let next_seq = item
-            .pointer("/header/next_seq")
-            .and_then(Value::as_str)
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(1);
+    let mut before: Option<String> = None;
+    let mut turn_cursors: Vec<(String, usize)> = Vec::new();
+    loop {
+        let RpcResult::DocSnapshot { value, .. } = src
+            .engine()
+            .execute(ClientRequest::RoostRead {
+                namespace: ws.0.clone(),
+                room: room.clone(),
+                query: RoostQuery::Headers {
+                    before: before.clone(),
+                    after: None,
+                    limit: 256,
+                },
+            })
+            .expect("read src headers")
+        else {
+            panic!("expected DocSnapshot");
+        };
+        let v = wire_to_value(&value).expect("wire");
+        let headers = v
+            .pointer("/data/headers")
+            .and_then(Value::as_array)
+            .expect("headers array");
+        if headers.is_empty() {
+            break;
+        }
+        let mut last_id: Option<String> = None;
+        for item in headers {
+            let tid = item
+                .pointer("/header/turn_id")
+                .and_then(Value::as_str)
+                .expect("turn_id")
+                .to_string();
+            let next_seq = item
+                .pointer("/header/next_seq")
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(1);
+            last_id = Some(tid.clone());
+            turn_cursors.push((tid, next_seq));
+        }
+        if headers.len() < 256 {
+            break;
+        }
+        match last_id {
+            Some(next_before) if before.as_deref() != Some(next_before.as_str()) => {
+                before = Some(next_before);
+            }
+            _ => break,
+        }
+    }
+    turn_cursors.reverse();
+    let mut updates_b64 = Vec::with_capacity(turn_cursors.len());
+    for (tid, next_seq) in turn_cursors {
         let RpcResult::DocSnapshot { value: exp, .. } = src
             .engine()
             .execute(ClientRequest::RoostRead {
                 namespace: ws.0.clone(),
                 room: room.clone(),
                 query: RoostQuery::ExportUpdates {
-                    turn_id: tid.to_string(),
+                    turn_id: tid,
                     from: "0".to_string(),
                     limit: next_seq.max(1),
                 },
@@ -894,12 +917,17 @@ fn interleaved_import_between_no_id_create_and_seal_is_not_skipped_by_fast_path(
             .kind,
         PortErrorKind::Conflict
     );
-    assert_eq!(
-        roost_read_raw_entries(&hub_local, &ws, sid)
-            .expect("read entries")
-            .len(),
-        2
-    );
+    let final_visible = roost_read_raw_entries(&hub_local, &ws, sid).expect("read entries");
+    let final_projection = read_room_projection(&hub_local, &ws, &room).expect("final projection");
+    let expected_visible: Vec<Value> = final_projection
+        .visible
+        .iter()
+        .map(|p| p.entry.clone())
+        .collect();
+    assert_eq!(final_visible.len(), 2);
+    assert_eq!(final_visible, expected_visible);
+    assert!(final_visible.contains(&no_id_entry));
+    assert!(final_visible.contains(&u_ext));
 }
 
 fn collect_room_sealed_primaries(
@@ -1037,7 +1065,14 @@ fn oversized_index_catchup_shrinks_pages_atomically_and_falls_back_on_single_eve
     roost_append_raw_entry_with_seal(&hub_dst, &ws, sid, &u_survivor, true)
         .expect("append survivor");
     let visible = roost_read_raw_entries(&hub_dst, &ws, sid).expect("read visible");
+    let part_a_projection = read_room_projection(&hub_dst, &ws, &room).expect("part a projection");
+    let part_a_expected: Vec<Value> = part_a_projection
+        .visible
+        .iter()
+        .map(|p| p.entry.clone())
+        .collect();
     assert_eq!(visible.len(), 31, "550 - 520 superseded + 1 survivor");
+    assert_eq!(visible, part_a_expected);
 
     // Surviving turn must conflict on content mismatch; superseded turn ID may be appended anew.
     assert_eq!(
@@ -1169,7 +1204,15 @@ fn oversized_index_catchup_shrinks_pages_atomically_and_falls_back_on_single_eve
     roost_upsert_raw_entry_with_seal(&hub_big_dst, &big_ws, big_sid, &after_giant_patched, true)
         .expect("upsert succeeds via full projection fallback");
     let big_visible = roost_read_raw_entries(&hub_big_dst, &big_ws, big_sid).expect("read big");
+    let big_projection =
+        read_room_projection(&hub_big_dst, &big_ws, &big_room).expect("big full projection");
+    let big_expected: Vec<Value> = big_projection
+        .visible
+        .iter()
+        .map(|p| p.entry.clone())
+        .collect();
     assert_eq!(big_visible.len(), 1);
     assert_eq!(big_visible[0]["id"], "u-after-giant");
     assert_eq!(big_visible[0]["status"], "handled");
+    assert_eq!(big_visible, big_expected);
 }
