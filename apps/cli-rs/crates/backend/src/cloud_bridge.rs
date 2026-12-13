@@ -22,8 +22,7 @@ use base64::engine::general_purpose::STANDARD;
 use lody_ports::{
     DataPlaneDelta, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort, ErrorDisposition,
     LocalMachineRegistration, LoroMetaSessionInfo, PortError, PortErrorKind, PortResult,
-    RemoteCatalogBootstrap, RemoteSyncContext, RemoteSyncHandle, RoomObserverGeneration,
-    WorkspaceId,
+    RemoteCatalogBootstrap, RemoteSyncContext, RoomObserverGeneration, WorkspaceId,
 };
 use lody_telemetry::{ParityTraceEvent, ResultObserveExt as _, cloud_sync_span, emit_parity_event};
 use parking_lot::{Condvar, Mutex};
