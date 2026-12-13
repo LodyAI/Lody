@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod cases {
     use super::super::*;
+    use lody_app::McpOperationCancelRequest;
     use lody_ports::{
         AcpEventSink, AcpLauncherPort, AcpSessionPort, AcpSpawnSpec, AdmissionVerdict,
         AdmittedTurnInput, ArtifactRegistryPort, AuthMethodDescriptor, BackendNetworkPolicy,
