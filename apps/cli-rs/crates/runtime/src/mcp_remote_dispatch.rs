@@ -1083,6 +1083,30 @@ impl DaemonRuntime {
         workspace_id: &WorkspaceId,
         target_sid: &str,
     ) -> PortResult<()> {
+        self.dispatch_remote_session_write_with_fence(workspace_id, target_sid, None)
+            .await
+    }
+
+    async fn dispatch_remote_session_write_with_fence(
+        &self,
+        workspace_id: &WorkspaceId,
+        target_sid: &str,
+        deadline_ms: Option<i64>,
+    ) -> PortResult<()> {
+        if self.root_cancel.is_cancelled() {
+            return Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "Daemon shutdown in progress before remote dispatch",
+            ));
+        }
+        if let Some(dl_ms) = deadline_ms
+            && self.deps.clock.now_epoch_ms().as_i64() >= dl_ms
+        {
+            return Err(PortError::new(
+                PortErrorKind::Timeout,
+                "Operation deadline elapsed before remote dispatch",
+            ));
+        }
         let Some(remote_handle) = self.remote_sync_handle_cloned() else {
             return Err(PortError::new(
                 PortErrorKind::Unavailable,
@@ -1091,7 +1115,25 @@ impl DaemonRuntime {
         };
         let ws = workspace_id.0.clone();
         let sid = target_sid.to_string();
+        let clock = Arc::clone(&self.deps.clock);
+        let cancel = self.root_cancel.clone();
         let res = tokio::task::spawn_blocking(move || {
+            // Re-verify shutdown and deadline inside the blocking task right before transport I/O
+            // in case blocking-pool queueing crossed the deadline or shutdown fired.
+            if cancel.is_cancelled() {
+                return Err(PortError::new(
+                    PortErrorKind::Unavailable,
+                    "Daemon shutdown in progress before remote dispatch",
+                ));
+            }
+            if let Some(dl_ms) = deadline_ms
+                && clock.now_epoch_ms().as_i64() >= dl_ms
+            {
+                return Err(PortError::new(
+                    PortErrorKind::Timeout,
+                    "Operation deadline elapsed before remote dispatch",
+                ));
+            }
             remote_handle.dispatch_remote_session_rooms(&ws, &sid)
         })
         .await
@@ -1706,60 +1748,74 @@ impl DaemonRuntime {
             );
         }
 
-        if self
-            .dispatch_remote_session_write(&ws, &ctx.target_sid)
+        match self
+            .dispatch_remote_session_write_with_fence(
+                &ws,
+                &ctx.target_sid,
+                parse_iso_ms(&latest_op.deadline_at),
+            )
             .await
-            .is_ok()
         {
-            let now_ms = self.deps.clock.now_epoch_ms().as_i64();
-            if !ctx.input_durable {
-                if ctx.standalone {
-                    if let Ok(Some(settled)) = self.deps.inbox.settle_operation_direct(
+            Ok(()) => {
+                let now_ms = self.deps.clock.now_epoch_ms().as_i64();
+                if !ctx.input_durable {
+                    if ctx.standalone {
+                        if let Ok(Some(settled)) = self.deps.inbox.settle_operation_direct(
+                            &op.requester_session_id,
+                            &op.operation_id,
+                            OperationItemStatus::Succeeded,
+                            Some(&ctx.target_sid),
+                            Some(&ctx.user_turn_id),
+                            None,
+                            None,
+                            None,
+                            true,
+                            true,
+                            now_ms,
+                        ) {
+                            self.release_delegated_operation_watch(
+                                &op.requester_session_id,
+                                &op.operation_id,
+                            );
+                            return Ok(settled);
+                        }
+                    } else if let Ok(Some(marked)) = self.deps.inbox.update_operation_item_target(
                         &op.requester_session_id,
                         &op.operation_id,
-                        OperationItemStatus::Succeeded,
+                        ctx.item_index,
                         Some(&ctx.target_sid),
                         Some(&ctx.user_turn_id),
-                        None,
-                        None,
-                        None,
-                        true,
                         true,
                         now_ms,
                     ) {
-                        self.release_delegated_operation_watch(
+                        latest_op = marked;
+                    }
+                }
+                if let Some(reconciled) =
+                    self.reconcile_single_active_operation(&dp, &latest_op, false)
+                {
+                    latest_op = reconciled;
+                }
+                if latest_op.state == OperationState::Active {
+                    if !ctx.standalone {
+                        self.retain_delegated_operation_watch(
                             &op.requester_session_id,
                             &op.operation_id,
+                            &ws,
+                            &ctx.target_sid,
                         );
-                        return Ok(settled);
                     }
-                } else if let Ok(Some(marked)) = self.deps.inbox.update_operation_item_target(
-                    &op.requester_session_id,
-                    &op.operation_id,
-                    ctx.item_index,
-                    Some(&ctx.target_sid),
-                    Some(&ctx.user_turn_id),
-                    true,
-                    now_ms,
-                ) {
-                    latest_op = marked;
-                }
-            }
-            if let Some(reconciled) = self.reconcile_single_active_operation(&dp, &latest_op, false)
-            {
-                latest_op = reconciled;
-            }
-            if latest_op.state == OperationState::Active {
-                if !ctx.standalone {
-                    self.retain_delegated_operation_watch(
+                } else {
+                    self.release_delegated_operation_watch(
                         &op.requester_session_id,
                         &op.operation_id,
-                        &ws,
-                        &ctx.target_sid,
                     );
                 }
-            } else {
-                self.release_delegated_operation_watch(&op.requester_session_id, &op.operation_id);
+            }
+            Err(_) => {
+                if let Some(expired_res) = self.stop_if_operation_expired(&latest_op) {
+                    return expired_res;
+                }
             }
         }
         Ok(latest_op)

@@ -727,4 +727,57 @@ mod cases {
         );
         runtime2.shutdown().await;
     }
+
+    #[tokio::test]
+    async fn dispatch_with_fence_stops_on_deadline_and_shutdown() {
+        let base_ms = 1_760_000_000_000i64;
+        let deadline_ms = base_ms + 60_000;
+        let op = sample_remote_op(base_ms, deadline_ms);
+        let clock = Arc::new(VirtualClock::new(1_760_000_000_000u64));
+        let inbox = Arc::new(FaultyOpInbox::new(op));
+        let pushes = Arc::new(AtomicUsize::new(0));
+        let (push_signal, _push_rx) = tokio::sync::watch::channel(0u64);
+        let runtime = build_test_runtime(
+            Arc::clone(&clock),
+            inbox,
+            None,
+            Arc::clone(&pushes),
+            push_signal,
+        );
+        let ws = WorkspaceId("ws-test".to_string());
+
+        // 1. Before deadline and not cancelled -> pushes once.
+        let ok_res = runtime
+            .dispatch_remote_session_write_with_fence(&ws, "sess-target-1", Some(deadline_ms))
+            .await;
+        assert!(ok_res.is_ok());
+        assert_eq!(pushes.load(Ordering::SeqCst), 1);
+
+        // 2. Clock crosses deadline -> Timeout before transport, never pushes or settles delivered.
+        clock.advance_ms(60_000);
+        let timeout_res = runtime
+            .dispatch_remote_session_write_with_fence(&ws, "sess-target-1", Some(deadline_ms))
+            .await;
+        assert_eq!(
+            timeout_res.err().map(|e| e.kind()),
+            Some(PortErrorKind::Timeout)
+        );
+        assert_eq!(pushes.load(Ordering::SeqCst), 1);
+
+        // 3. Shutdown cancelled -> Unavailable even with future deadline, never pushes.
+        runtime.root_cancel.cancel();
+        let cancel_res = runtime
+            .dispatch_remote_session_write_with_fence(
+                &ws,
+                "sess-target-1",
+                Some(deadline_ms + 60_000),
+            )
+            .await;
+        assert_eq!(
+            cancel_res.err().map(|e| e.kind()),
+            Some(PortErrorKind::Unavailable)
+        );
+        assert_eq!(pushes.load(Ordering::SeqCst), 1);
+        runtime.shutdown().await;
+    }
 }
