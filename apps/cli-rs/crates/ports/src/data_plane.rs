@@ -500,6 +500,43 @@ pub struct ScheduleSummary {
     pub project_key: Option<String>,
 }
 
+/// A TS-authored schedule verified to belong to the safe Rust-executable subset.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TsExecutableSchedule {
+    pub record: ScheduleRecord,
+    pub raw_definition: Value,
+}
+
+/// Run-ledger expectations used when querying whether the local schedule store
+/// can confirm, preserve, or authoritatively invalidate an active run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScheduleRunExpectation<'a> {
+    pub local_machine_id: &'a MachineId,
+    pub activation_id: &'a str,
+    pub definition_fingerprint: &'a str,
+    pub definition_updated_at: Option<i64>,
+    pub is_manual: bool,
+}
+
+/// Authority verdict for an active `schedules.sqlite` run against the local
+/// Loro/Flock repository, separating missing/unloaded stores from explicit
+/// revocation or deletion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScheduleRunAuthority {
+    /// Local store holds a matching active native `Managed` definition.
+    ManagedActive(Box<ScheduleRecord>),
+    /// Local store holds a matching active read-only/catalog or partial match
+    /// (for example a TS schedule outside Rust execution), so keep intact.
+    Preserved,
+    /// Local store holds authoritative deletion, disablement, supersession,
+    /// import-fence, or machine-reassignment evidence.
+    Invalidated,
+    /// Local store cannot confirm or deny (room/workspace absent, other Loro
+    /// store such as `loro-repo`, partial sync without revocation, or denied).
+    Indeterminate,
+}
+
 /// A page of catalog rows with the total number of matches before pagination.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -557,6 +594,59 @@ pub trait ScheduleRepoPort: Send + Sync {
         self.get_schedule(workspace_id, schedule_id)
     }
 
+    /// Returns TS-authored schedules that satisfy the safe local execution subset.
+    fn list_ts_executable_schedules(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _limit: usize,
+        _offset: usize,
+    ) -> PortResult<Vec<TsExecutableSchedule>> {
+        Ok(Vec::new())
+    }
+
+    /// Returns one TS-authored schedule if it satisfies the safe local execution subset.
+    fn get_ts_executable_schedule(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _schedule_id: &str,
+    ) -> PortResult<Option<TsExecutableSchedule>> {
+        Ok(None)
+    }
+
+    /// Inspects whether the local repository has authoritative evidence to run,
+    /// preserve, or invalidate an active ledger entry without conflating missing
+    /// or unreadable external stores with explicit revocation.
+    fn inspect_schedule_run_authority(
+        &self,
+        workspace_id: &WorkspaceId,
+        schedule_id: &str,
+        expected: &ScheduleRunExpectation<'_>,
+    ) -> PortResult<ScheduleRunAuthority> {
+        if let Some(rec) = self.get_managed_schedule(workspace_id, schedule_id)? {
+            let active_match = (rec.enabled || expected.is_manual)
+                && &rec.machine_id == expected.local_machine_id
+                && rec.activation_id == expected.activation_id
+                && rec.definition_fingerprint == expected.definition_fingerprint;
+            return Ok(if active_match {
+                ScheduleRunAuthority::ManagedActive(Box::new(rec))
+            } else {
+                ScheduleRunAuthority::Invalidated
+            });
+        }
+        if let Some(rec) = self.get_schedule(workspace_id, schedule_id)? {
+            let active_match = (rec.enabled || expected.is_manual)
+                && &rec.machine_id == expected.local_machine_id
+                && rec.activation_id == expected.activation_id
+                && rec.definition_fingerprint == expected.definition_fingerprint;
+            return Ok(if active_match {
+                ScheduleRunAuthority::Preserved
+            } else {
+                ScheduleRunAuthority::Invalidated
+            });
+        }
+        Ok(ScheduleRunAuthority::Indeterminate)
+    }
+
     fn propose_schedule(
         &self,
         input: &ScheduleProposalInput,
@@ -578,6 +668,59 @@ pub trait ScheduleRepoPort: Send + Sync {
         schedule_id: &str,
         request_id: &str,
     ) -> PortResult<bool>;
+
+    fn create_schedule(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _author: &UserId,
+        _schedule_id: &str,
+        _request_id: &str,
+        _draft: &Value,
+    ) -> PortResult<()> {
+        Err(PortError::new(
+            PortErrorKind::Unavailable,
+            "schedule repository unavailable",
+        ))
+    }
+
+    fn edit_schedule(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _author: &UserId,
+        _schedule_id: &str,
+        _request_id: &str,
+        _draft: &Value,
+    ) -> PortResult<()> {
+        Err(PortError::new(
+            PortErrorKind::Unavailable,
+            "schedule repository unavailable",
+        ))
+    }
+
+    fn resume_schedule(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _author: &UserId,
+        _schedule_id: &str,
+        _request_id: &str,
+    ) -> PortResult<bool> {
+        Err(PortError::new(
+            PortErrorKind::Unavailable,
+            "schedule repository unavailable",
+        ))
+    }
+
+    fn delete_schedule(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _author: &UserId,
+        _schedule_id: &str,
+    ) -> PortResult<()> {
+        Err(PortError::new(
+            PortErrorKind::Unavailable,
+            "schedule repository unavailable",
+        ))
+    }
 }
 
 #[derive(Default)]
@@ -606,6 +749,15 @@ impl ScheduleRepoPort for UnavailableScheduleRepo {
             PortErrorKind::Unavailable,
             "schedule repository unavailable",
         ))
+    }
+
+    fn inspect_schedule_run_authority(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _schedule_id: &str,
+        _expected: &ScheduleRunExpectation<'_>,
+    ) -> PortResult<ScheduleRunAuthority> {
+        Ok(ScheduleRunAuthority::Indeterminate)
     }
 
     fn propose_schedule(
@@ -914,6 +1066,9 @@ pub enum LoroSessionDocMutation {
     },
     EnqueueMqMessage {
         item: Value,
+    },
+    EnsurePreparedHistoryEntries {
+        entries: Vec<Value>,
     },
 }
 

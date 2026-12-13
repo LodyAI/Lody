@@ -1,0 +1,1303 @@
+use super::*;
+use loro_repo_engine::{ClientRequest, RoomKey, RpcResult};
+use loro_repo_types::WirePath;
+
+fn compute_ts_fingerprint_for_test(
+    definition: &Value,
+    prompt_text: &str,
+    message_payload: Option<&Value>,
+) -> String {
+    use sha2::{Digest as _, Sha256};
+    fn normalize(val: &Value) -> Value {
+        match val {
+            Value::Array(items) => Value::Array(items.iter().map(normalize).collect()),
+            Value::Object(map) => {
+                let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+                entries.sort_by(|(a, _), (b, _)| a.encode_utf16().cmp(b.encode_utf16()));
+                let mut out = serde_json::Map::new();
+                for (k, v) in entries {
+                    out.insert(k.clone(), normalize(v));
+                }
+                Value::Object(out)
+            }
+            _ => val.clone(),
+        }
+    }
+
+    let mut exec = definition.as_object().unwrap().clone();
+    for stripped in ["title", "createdAt", "updatedAt", "createdBy"] {
+        exec.remove(stripped);
+    }
+    if !exec.contains_key("destination") {
+        exec.insert("destination".to_string(), json!({ "kind": "new_session" }));
+    }
+    let mut payload = serde_json::Map::new();
+    payload.insert("definition".to_string(), Value::Object(exec));
+    payload.insert("prompt".to_string(), Value::String(prompt_text.to_string()));
+    if let Some(msg) = message_payload {
+        payload.insert("message".to_string(), msg.clone());
+    }
+    let canonical = serde_json::to_string(&normalize(&Value::Object(payload))).unwrap();
+    hex::encode(Sha256::digest(canonical.as_bytes()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn seed_synced_ts_schedule(
+    hub: &Arc<LoroEngineHub>,
+    ws: &WorkspaceId,
+    mid: &MachineId,
+    owner: &UserId,
+    schedule_id: &str,
+    activation_id: &str,
+    enabled: bool,
+    now_ms: i64,
+    active_from: i64,
+    draft: &Value,
+) {
+    use flock::{Flock, FormatConfig};
+    use lody_ports::{DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort};
+    use loro::{ExportMode, LoroDoc, LoroText};
+
+    let prompt_text = draft
+        .get("prompt")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let title = draft
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim();
+    let msg_val = draft.get("message");
+    let mut def = serde_json::Map::new();
+    def.insert("scheduleId".into(), json!(schedule_id));
+    def.insert("title".into(), json!(title));
+    def.insert("ownerId".into(), json!(owner.0));
+    def.insert("machineId".into(), json!(mid.0));
+    def.insert("enabled".into(), json!(enabled));
+    def.insert("activationId".into(), json!(activation_id));
+    def.insert("activeFrom".into(), json!(active_from));
+    def.insert("trigger".into(), draft["trigger"].clone());
+    def.insert("misfirePolicy".into(), draft["misfirePolicy"].clone());
+    def.insert("overlapPolicy".into(), draft["overlapPolicy"].clone());
+    def.insert("agent".into(), draft["agent"].clone());
+    if let Some(proj) = draft.get("project") {
+        def.insert("project".into(), proj.clone());
+    }
+    if let Some(mcp_arr) = draft.get("mcpServerIds").and_then(Value::as_array) {
+        let mut mcp_ids: Vec<String> = Vec::new();
+        for item in mcp_arr {
+            if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty())
+                && !mcp_ids.iter().any(|existing| existing == s)
+            {
+                mcp_ids.push(s.to_string());
+            }
+        }
+        def.insert("mcpServerIds".into(), json!(mcp_ids));
+    }
+    def.insert("destination".into(), draft["destination"].clone());
+    def.insert("retryPolicy".into(), draft["retryPolicy"].clone());
+    if msg_val.is_some() {
+        def.insert("messageVersion".into(), json!(1));
+    }
+    def.insert("createdAt".into(), json!(now_ms));
+    def.insert("updatedAt".into(), json!(now_ms));
+    def.insert("createdBy".into(), json!(owner.0));
+    let def_val = Value::Object(def);
+    let fp = compute_ts_fingerprint_for_test(&def_val, prompt_text, msg_val);
+
+    let doc = LoroDoc::new();
+    let def_map = doc.get_map("definition");
+    for (k, v) in def_val.as_object().unwrap() {
+        let lv: loro::LoroValue = serde_json::from_value(v.clone()).unwrap();
+        def_map.insert(k, lv).unwrap();
+    }
+    let prompt_container: LoroText = doc.get_text("prompt");
+    prompt_container.insert(0, prompt_text).unwrap();
+    if let Some(msg) = msg_val {
+        let msg_map = doc.get_map("message");
+        let lv: loro::LoroValue = serde_json::from_value(msg.clone()).unwrap();
+        msg_map.insert("payload", lv).unwrap();
+    }
+    let timeline_list = doc.get_list("timeline");
+    let entry: loro::LoroValue = serde_json::from_value(json!({
+        "id": activation_id,
+        "kind": "created",
+        "actorId": owner.0,
+        "at": now_ms,
+    }))
+    .unwrap();
+    timeline_list.push(entry).unwrap();
+    doc.commit();
+    let snapshot = doc.export(ExportMode::Snapshot).unwrap();
+    let data_base64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, snapshot);
+    hub.import_room_delta(
+        ws,
+        &DataPlaneRoom::Doc {
+            doc_id: format!("schedule-{schedule_id}"),
+        },
+        DataPlaneDelta::DocUpdate { data_base64 },
+    )
+    .unwrap();
+
+    let mut row = serde_json::Map::new();
+    row.insert("scheduleId".into(), json!(schedule_id));
+    row.insert("title".into(), json!(title));
+    row.insert("ownerId".into(), json!(owner.0));
+    row.insert("machineId".into(), json!(mid.0));
+    row.insert("enabled".into(), json!(enabled));
+    row.insert("activationId".into(), json!(activation_id));
+    row.insert("activeFrom".into(), json!(active_from));
+    row.insert("trigger".into(), draft["trigger"].clone());
+    row.insert("destination".into(), draft["destination"].clone());
+    if let Some(aid) = draft
+        .get("agent")
+        .and_then(|a| a.get("agentConfigId"))
+        .and_then(Value::as_str)
+    {
+        row.insert("agentConfigId".into(), json!(aid));
+    }
+    let is_elevated = draft
+        .get("agent")
+        .and_then(|a| a.get("modeId"))
+        .and_then(Value::as_str)
+        == Some("agent-full-access")
+        || draft
+            .get("agent")
+            .and_then(|a| a.get("elevatedPermissions"))
+            .and_then(Value::as_bool)
+            == Some(true);
+    if is_elevated {
+        row.insert("elevatedPermissions".into(), json!(true));
+    }
+    if let Some(pid) = draft
+        .get("project")
+        .and_then(|p| p.get("localProjectId"))
+        .and_then(Value::as_str)
+    {
+        row.insert("projectKind".into(), json!("local"));
+        row.insert("projectKey".into(), json!(pid));
+    }
+    row.insert("createdAt".into(), json!(now_ms));
+    row.insert("updatedAt".into(), json!(now_ms));
+    if msg_val.is_some() {
+        row.insert("scheduledMessage".into(), json!(true));
+    }
+    row.insert("definitionFingerprint".into(), json!(fp));
+
+    let mut flock = Flock::create(FormatConfig::v1(), format!("ts-peer-{schedule_id}")).unwrap();
+    flock
+        .put(
+            vec![json!("schedule"), json!(schedule_id)],
+            Value::Object(row),
+            None,
+        )
+        .unwrap();
+    hub.import_room_delta(
+        ws,
+        &DataPlaneRoom::FlockDoc {
+            flock_doc_id: format!("{}:sr", ws.0),
+        },
+        DataPlaneDelta::FlockJson {
+            bundle: serde_json::to_value(flock.export_json(None, None, None)).unwrap(),
+        },
+    )
+    .unwrap();
+}
+
+fn seed_local_machine_agent_project_session(
+    hub: &Arc<LoroEngineHub>,
+    ws: &WorkspaceId,
+    mid: &MachineId,
+    owner: &UserId,
+    local_proj_id: &str,
+    existing_sid: &SessionId,
+) {
+    let mf_room = RoomKey::flock(format!("{}:mf:{}", ws.0, mid.0));
+    hub.flock_put(
+        ws,
+        &mf_room,
+        &["agentConfig", "agent_codex"],
+        &json!({ "id": "agent_codex", "machineId": mid.0, "cliType": "codex" }),
+    )
+    .unwrap();
+    hub.flock_put(
+        ws,
+        &mf_room,
+        &["localProject", local_proj_id],
+        &json!({ "id": local_proj_id, "name": "Alpha", "rootPath": "/tmp/alpha" }),
+    )
+    .unwrap();
+
+    let meta_room = RoomKey::meta();
+    let m_doc = format!("machine-{}", mid.0);
+    hub.flock_put(ws, &meta_room, &["e", &m_doc], &json!(true))
+        .unwrap();
+    hub.flock_put(
+        ws,
+        &meta_room,
+        &["m", &m_doc, "ownerUserId"],
+        &json!(owner.0),
+    )
+    .unwrap();
+    hub.flock_put(ws, &meta_room, &["m", &m_doc, "hostType"], &json!("user"))
+        .unwrap();
+    hub.flock_put(
+        ws,
+        &meta_room,
+        &["m", &m_doc, "protocolCapabilities"],
+        &json!({ "schedules": 4 }),
+    )
+    .unwrap();
+
+    let engine = RepoEngineClient::new(Arc::clone(hub));
+    engine
+        .upsert_session_meta(&SessionMetaSnapshot {
+            workspace_id: ws.clone(),
+            session_id: existing_sid.clone(),
+            root_session_id: existing_sid.clone(),
+            owner_user_id: owner.clone(),
+            owner_machine_id: mid.clone(),
+            deleted: false,
+            local_project_id: None,
+            base_branch: None,
+            title: Some("Target Chat".to_string()),
+            status: SessionRunStatus::Idle,
+            queue_paused: false,
+            queued_count: 0,
+            agent_config_id: Some("agent_codex".to_string()),
+            agent_config_fingerprint: None,
+            latest_user_msg_id: None,
+            last_handled_user_msg_id: None,
+            linked_pull_requests: vec![],
+        })
+        .unwrap();
+}
+
+#[test]
+fn ts_schedule_create_edit_pause_resume_delete_persist_and_enforce_guards() {
+    use lody_ports::{ErrorCode, VirtualClock};
+
+    let temp = tempfile::tempdir().unwrap();
+    let data_dir = temp.path().join("data");
+    let mid = MachineId("m_mut_1".to_string());
+    let ws = WorkspaceId("ws_mut".to_string());
+    let owner = UserId("u_owner".to_string());
+    let other_user = UserId("u_other".to_string());
+    let existing_sid = SessionId("sess_target_1".to_string());
+    let local_proj_id = "proj_local_1";
+
+    let valid_cron_draft = json!({
+        "title": "  Nightly Build  ",
+        "machineId": mid.0,
+        "trigger": { "kind": "cron", "expression": "0 2 * * *", "timeZone": "UTC" },
+        "misfirePolicy": { "kind": "skip" },
+        "overlapPolicy": "queue_one",
+        "agent": {
+            "agentConfigId": "agent_codex",
+            "modeId": "agent-full-access",
+            "configOptionValues": { "fast": true }
+        },
+        "project": { "kind": "local", "localProjectId": local_proj_id },
+        "mcpServerIds": ["mcp_a", " mcp_b ", "mcp_a"],
+        "destination": { "kind": "new_session" },
+        "retryPolicy": { "dispatchMaxAttempts": 3, "dispatchMaxAgeMs": 3_600_000 },
+        "prompt": "Run nightly checks"
+    });
+
+    {
+        let hub = LoroEngineHub::open_dir(&data_dir, mid.clone()).unwrap();
+        seed_local_machine_agent_project_session(
+            &hub,
+            &ws,
+            &mid,
+            &owner,
+            local_proj_id,
+            &existing_sid,
+        );
+        let clock = Arc::new(VirtualClock::new(1_700_000_000_000));
+        let repo = EngineScheduleRepo::new(Arc::clone(&hub)).with_clock(Arc::clone(&clock) as _);
+
+        // 1) Reject invalid/unauthorized create attempts before any mutation.
+        let mut unknown_key = valid_cron_draft.clone();
+        unknown_key["extraField"] = json!(true);
+        assert_eq!(
+            repo.create_schedule(&ws, &owner, "s_bad", "r_bad1", &unknown_key)
+                .unwrap_err()
+                .kind,
+            PortErrorKind::InvalidInput
+        );
+
+        let mut sensitive_opt = valid_cron_draft.clone();
+        sensitive_opt["agent"]["configOptionValues"]["api_token"] = json!("secret");
+        assert_eq!(
+            repo.create_schedule(&ws, &owner, "s_bad", "r_bad2", &sensitive_opt)
+                .unwrap_err()
+                .kind,
+            PortErrorKind::InvalidInput
+        );
+
+        let mut wrong_machine = valid_cron_draft.clone();
+        wrong_machine["machineId"] = json!("m_remote_other");
+        assert_eq!(
+            repo.create_schedule(&ws, &owner, "s_bad", "r_bad3", &wrong_machine)
+                .unwrap_err()
+                .code(),
+            ErrorCode::MachineIdMismatch
+        );
+
+        let mut missing_agent = valid_cron_draft.clone();
+        missing_agent["agent"]["agentConfigId"] = json!("agent_missing");
+        assert_eq!(
+            repo.create_schedule(&ws, &owner, "s_bad", "r_bad4", &missing_agent)
+                .unwrap_err()
+                .kind,
+            PortErrorKind::NotFound
+        );
+
+        let mut missing_project = valid_cron_draft.clone();
+        missing_project["project"]["localProjectId"] = json!("proj_missing");
+        assert_eq!(
+            repo.create_schedule(&ws, &owner, "s_bad", "r_bad5", &missing_project)
+                .unwrap_err()
+                .kind,
+            PortErrorKind::NotFound
+        );
+
+        let mut proj_with_chat = valid_cron_draft.clone();
+        proj_with_chat["destination"] = json!({ "kind": "own_session", "epoch": 0 });
+        assert_eq!(
+            repo.create_schedule(&ws, &owner, "s_bad", "r_bad6", &proj_with_chat)
+                .unwrap_err()
+                .kind,
+            PortErrorKind::InvalidInput
+        );
+
+        let mut wrong_owner_machine = valid_cron_draft.clone();
+        assert_eq!(
+            repo.create_schedule(&ws, &other_user, "s_bad", "r_bad7", &wrong_owner_machine)
+                .unwrap_err()
+                .kind,
+            PortErrorKind::Forbidden
+        );
+        wrong_owner_machine["destination"] =
+            json!({ "kind": "existing_session", "sessionId": "sess_missing" });
+        wrong_owner_machine
+            .as_object_mut()
+            .unwrap()
+            .remove("project");
+        assert_eq!(
+            repo.create_schedule(&ws, &owner, "s_bad", "r_bad8", &wrong_owner_machine)
+                .unwrap_err()
+                .kind,
+            PortErrorKind::NotFound
+        );
+
+        // 2) Creating a new local TS schedule fails closed as Unavailable with zero partial writes.
+        assert_eq!(
+            repo.create_schedule(
+                &ws,
+                &owner,
+                "sched_new",
+                "req_create_new",
+                &valid_cron_draft
+            )
+            .unwrap_err()
+            .kind,
+            PortErrorKind::Unavailable
+        );
+        assert!(matches!(
+            hub.engine().execute(ClientRequest::DocRead {
+                namespace: ws.0.clone(),
+                room: RoomKey::doc("schedule-sched_new"),
+                path: WirePath(Default::default()),
+            }),
+            Err(loro_repo_engine::RepoError::RoomNotFound(_))
+        ));
+        assert_eq!(
+            repo.list_schedule_page(&ws, None, 10, 0).unwrap().matched,
+            0
+        );
+
+        // Seed synced TS schedule (enabled) to verify idempotent create replay, pause, and edit.
+        seed_synced_ts_schedule(
+            &hub,
+            &ws,
+            &mid,
+            &owner,
+            "sched_1",
+            "req_create_1",
+            true,
+            1_700_000_000_000,
+            1_700_000_000_000,
+            &valid_cron_draft,
+        );
+
+        // Idempotent replay with same requestId succeeds without mutating.
+        repo.create_schedule(&ws, &owner, "sched_1", "req_create_1", &valid_cron_draft)
+            .unwrap();
+
+        // Conflicting replay with same requestId or different requestId rejects.
+        let mut changed_draft = valid_cron_draft.clone();
+        changed_draft["title"] = json!("Different Title");
+        assert_eq!(
+            repo.create_schedule(&ws, &owner, "sched_1", "req_create_1", &changed_draft)
+                .unwrap_err()
+                .kind,
+            PortErrorKind::Conflict
+        );
+        assert_eq!(
+            repo.create_schedule(&ws, &owner, "sched_1", "req_create_2", &valid_cron_draft)
+                .unwrap_err()
+                .kind,
+            PortErrorKind::Conflict
+        );
+
+        // Verify TS doc structure, LoroText prompt, and computed fingerprint.
+        let Ok(RpcResult::DocSnapshot {
+            value: doc_wire, ..
+        }) = hub.engine().execute(ClientRequest::DocRead {
+            namespace: ws.0.clone(),
+            room: RoomKey::doc("schedule-sched_1"),
+            path: WirePath(Default::default()),
+        })
+        else {
+            panic!("synced TS schedule doc must exist");
+        };
+        let doc_val = serde_json::to_value(&doc_wire).unwrap();
+        let created = repo.get_schedule(&ws, "sched_1").unwrap().unwrap();
+        assert!(created.enabled);
+        assert_eq!(created.title, "Nightly Build");
+        assert_eq!(created.prompt_text, "Run nightly checks");
+        assert_eq!(created.activation_id, "req_create_1");
+        assert!(repo.get_managed_schedule(&ws, "sched_1").unwrap().is_none());
+        // Already-enabled TS schedule resume returns Ok(false) idempotently.
+        assert!(
+            !repo
+                .resume_schedule(&ws, &owner, "sched_1", "req_already_on")
+                .unwrap()
+        );
+
+        let page = repo.list_schedule_page(&ws, None, 10, 0).unwrap();
+        assert_eq!(page.matched, 1);
+        assert!(page.schedules[0].elevated_permissions);
+        assert_eq!(page.schedules[0].project_kind.as_deref(), Some("local"));
+        assert_eq!(
+            page.schedules[0].project_key.as_deref(),
+            Some(local_proj_id)
+        );
+        assert_eq!(
+            page.schedules[0].definition_fingerprint,
+            created.definition_fingerprint
+        );
+
+        drop(doc_val);
+
+        // 3) Pause schedule, then edit while paused: `enabled` must stay false!
+        clock.advance_ms(5_000);
+        assert!(
+            repo.pause_schedule(&ws, None, &owner, "sched_1", "req_pause_1")
+                .unwrap()
+        );
+        let edited_draft = json!({
+            "title": "Edited Once Task",
+            "machineId": mid.0,
+            "trigger": { "kind": "once", "at": "2099-05-01T12:00:00+02:00" },
+            "misfirePolicy": { "kind": "run_once" },
+            "overlapPolicy": "skip",
+            "agent": { "agentConfigId": "agent_codex" },
+            "destination": { "kind": "new_session" },
+            "retryPolicy": { "dispatchMaxAttempts": 2, "dispatchMaxAgeMs": 120_000 },
+            "prompt": "Updated prompt body"
+        });
+        assert_eq!(
+            repo.edit_schedule(&ws, &other_user, "sched_1", "req_edit_1", &edited_draft)
+                .unwrap_err()
+                .kind,
+            PortErrorKind::Forbidden
+        );
+        clock.advance_ms(5_000);
+        repo.edit_schedule(&ws, &owner, "sched_1", "req_edit_1", &edited_draft)
+            .unwrap();
+        // Idempotent edit replay matches normalized draft.
+        repo.edit_schedule(&ws, &owner, "sched_1", "req_edit_1", &edited_draft)
+            .unwrap();
+        let mut wrong_edit_replay = edited_draft.clone();
+        wrong_edit_replay["title"] = json!("Mutated Replay");
+        assert_eq!(
+            repo.edit_schedule(&ws, &owner, "sched_1", "req_edit_1", &wrong_edit_replay)
+                .unwrap_err()
+                .kind,
+            PortErrorKind::Conflict
+        );
+
+        let after_edit = repo.get_schedule(&ws, "sched_1").unwrap().unwrap();
+        assert!(
+            !after_edit.enabled,
+            "editing a paused schedule must never auto-enable it"
+        );
+        assert_eq!(after_edit.title, "Edited Once Task");
+        assert_eq!(after_edit.prompt_text, "Updated prompt body");
+        assert_eq!(
+            after_edit.rule,
+            json!({ "kind": "once", "at": "2099-05-01T10:00:00.000Z" })
+        );
+        let edit_page = repo.list_schedule_page(&ws, None, 10, 0).unwrap();
+        assert!(!edit_page.schedules[0].enabled);
+        assert!(!edit_page.schedules[0].elevated_permissions);
+        assert_eq!(edit_page.schedules[0].project_kind, None);
+        assert_eq!(edit_page.schedules[0].project_key, None);
+
+        // 4) Seed an importFence on paused edited activation:
+        //    - other user resume rejects with Forbidden
+        //    - owner resume of paused TS schedule rejects with Unavailable and zero partial writes
+        //    - importFence stays untouched
+        hub.flock_put(
+            &ws,
+            &RoomKey::meta(),
+            &["m", "schedule-sched_1", "importFence"],
+            &json!({ "workspaceId": ws.0, "activationId": "req_edit_1" }),
+        )
+        .unwrap();
+        assert_eq!(
+            repo.resume_schedule(&ws, &other_user, "sched_1", "req_resume_1")
+                .unwrap_err()
+                .kind,
+            PortErrorKind::Forbidden
+        );
+        clock.advance_ms(5_000);
+        assert_eq!(
+            repo.resume_schedule(&ws, &owner, "sched_1", "req_resume_1")
+                .unwrap_err()
+                .kind,
+            PortErrorKind::Unavailable
+        );
+        let after_failed_resume = repo.get_schedule(&ws, "sched_1").unwrap().unwrap();
+        assert!(!after_failed_resume.enabled);
+        assert_eq!(after_failed_resume.activation_id, "req_edit_1");
+        assert!(
+            hub.flock_get_optional(
+                &ws,
+                &RoomKey::meta(),
+                &["m", "schedule-sched_1", "importFence"]
+            )
+            .unwrap()
+            .is_some(),
+            "failed TS resume must preserve existing importFence records"
+        );
+    }
+
+    // Reopen from disk to verify persistence of pause -> edit and preserved state after Unavailable resume,
+    // plus working Rust-native ScheduleRecord resume.
+    {
+        let reopened = LoroEngineHub::open_dir(&data_dir, mid.clone()).unwrap();
+        let clock = Arc::new(VirtualClock::new(1_700_000_050_000));
+        let repo = EngineScheduleRepo::new(Arc::clone(&reopened)).with_clock(clock);
+
+        let persisted = repo.get_schedule(&ws, "sched_1").unwrap().unwrap();
+        assert!(!persisted.enabled);
+        assert_eq!(persisted.activation_id, "req_edit_1");
+        assert_eq!(persisted.title, "Edited Once Task");
+        assert_eq!(persisted.prompt_text, "Updated prompt body");
+
+        let expected_def = json!({
+            "scheduleId": "sched_1",
+            "title": "Edited Once Task",
+            "ownerId": owner.0,
+            "machineId": mid.0,
+            "enabled": false,
+            "activationId": "req_edit_1",
+            "activeFrom": persisted.active_from,
+            "trigger": { "kind": "once", "at": "2099-05-01T10:00:00.000Z" },
+            "misfirePolicy": { "kind": "run_once" },
+            "overlapPolicy": "skip",
+            "agent": { "agentConfigId": "agent_codex" },
+            "destination": { "kind": "new_session" },
+            "retryPolicy": { "dispatchMaxAttempts": 2, "dispatchMaxAgeMs": 120_000 },
+            "createdAt": 1_700_000_000_000_i64,
+            "updatedAt": 1_700_000_005_000_i64,
+            "createdBy": owner.0
+        });
+        assert_eq!(
+            persisted.definition_fingerprint,
+            compute_ts_fingerprint_for_test(&expected_def, "Updated prompt body", None)
+        );
+
+        // Resume of paused TS schedule still rejects cleanly after reopen.
+        assert_eq!(
+            repo.resume_schedule(&ws, &owner, "sched_1", "req_resume_reopen")
+                .unwrap_err()
+                .kind,
+            PortErrorKind::Unavailable
+        );
+
+        // Rust-native executable ScheduleRecord still supports pause -> resume -> persist -> get_managed_schedule.
+        let rust_native = ScheduleRecord {
+            schedule_id: "sched_rust_native".to_string(),
+            workspace_id: ws.clone(),
+            session_id: None,
+            author_user_id: owner.clone(),
+            machine_id: mid.clone(),
+            title: "Rust Native Job".to_string(),
+            rule: json!({ "kind": "cron", "expression": "0 5 * * *", "timeZone": "UTC" }),
+            prompt_text: "Native run".to_string(),
+            enabled: true,
+            activation_id: "rust_act_1".to_string(),
+            active_from: 1_700_000_000_000,
+            misfire_policy: ScheduleMisfirePolicy::Skip,
+            overlap_policy: ScheduleOverlapPolicy::Skip,
+            destination: ScheduleDestination::NewSession,
+            retry_policy: ScheduleRetryPolicy {
+                max_attempts: 2,
+                dispatch_max_age_ms: 120_000,
+            },
+            adapter_id: "agent_codex".to_string(),
+            definition_fingerprint: "fp-native-1".to_string(),
+            content_revision: 1,
+        };
+        repo.upsert_schedule(&rust_native).unwrap();
+        assert!(
+            repo.pause_schedule(&ws, None, &owner, "sched_rust_native", "rust_p1")
+                .unwrap()
+        );
+        assert!(
+            repo.resume_schedule(&ws, &owner, "sched_rust_native", "rust_res1")
+                .unwrap()
+        );
+        assert!(
+            !repo
+                .resume_schedule(&ws, &owner, "sched_rust_native", "rust_res1")
+                .unwrap()
+        );
+        let native_after = repo
+            .get_managed_schedule(&ws, "sched_rust_native")
+            .unwrap()
+            .unwrap();
+        assert!(native_after.enabled);
+        repo.delete_schedule(&ws, &owner, "sched_rust_native")
+            .unwrap();
+
+        // 5) Delete writes tombstone, hides schedule, is idempotent for owner, and prevents resurrection!
+        assert_eq!(
+            repo.delete_schedule(&ws, &other_user, "sched_1")
+                .unwrap_err()
+                .kind,
+            PortErrorKind::Forbidden
+        );
+        repo.delete_schedule(&ws, &owner, "sched_1").unwrap();
+        repo.delete_schedule(&ws, &owner, "sched_1").unwrap();
+        assert_eq!(
+            repo.delete_schedule(&ws, &other_user, "sched_1")
+                .unwrap_err()
+                .kind,
+            PortErrorKind::Forbidden
+        );
+        assert!(repo.get_schedule(&ws, "sched_1").unwrap().is_none());
+        assert_eq!(
+            repo.list_schedule_page(&ws, None, 10, 0).unwrap().matched,
+            0
+        );
+
+        let resurrect_draft = json!({
+            "title": "Resurrection Attempt",
+            "machineId": mid.0,
+            "trigger": { "kind": "manual" },
+            "misfirePolicy": { "kind": "skip" },
+            "overlapPolicy": "skip",
+            "agent": { "agentConfigId": "agent_codex" },
+            "destination": { "kind": "new_session" },
+            "retryPolicy": { "dispatchMaxAttempts": 1, "dispatchMaxAgeMs": 60_000 },
+            "prompt": "Should fail"
+        });
+        assert_eq!(
+            repo.create_schedule(&ws, &owner, "sched_1", "req_resurrect", &resurrect_draft)
+                .unwrap_err()
+                .kind,
+            PortErrorKind::Conflict
+        );
+        assert_eq!(
+            repo.resume_schedule(&ws, &owner, "sched_1", "req_res_del")
+                .unwrap_err()
+                .kind,
+            PortErrorKind::NotFound
+        );
+        assert_eq!(
+            repo.edit_schedule(&ws, &owner, "sched_1", "req_edit_del", &resurrect_draft)
+                .unwrap_err()
+                .kind,
+            PortErrorKind::NotFound
+        );
+    }
+
+    // 6) Synced TS scheduled message (`activeFrom` == `once.at` ms) & cannot drop message on edit.
+    {
+        let hub = LoroEngineHub::open_dir(&data_dir, mid.clone()).unwrap();
+        let clock = Arc::new(VirtualClock::new(1_700_000_100_000));
+        let repo = EngineScheduleRepo::new(Arc::clone(&hub)).with_clock(clock);
+        let msg_draft = json!({
+            "title": "Remind Later",
+            "machineId": mid.0,
+            "trigger": { "kind": "once", "at": "2099-02-01T00:00:00.000Z" },
+            "misfirePolicy": { "kind": "skip" },
+            "overlapPolicy": "skip",
+            "agent": { "agentConfigId": "agent_codex" },
+            "destination": { "kind": "existing_session", "sessionId": existing_sid.0 },
+            "retryPolicy": { "dispatchMaxAttempts": 2, "dispatchMaxAgeMs": 300_000 },
+            "prompt": "Hello\nWorld",
+            "message": {
+                "inputBlocks": [
+                    { "type": "text", "text": "Hello" },
+                    { "type": "text", "text": "World" }
+                ]
+            }
+        });
+        seed_synced_ts_schedule(
+            &hub,
+            &ws,
+            &mid,
+            &owner,
+            "sched_msg_1",
+            "req_msg_c",
+            false,
+            1_700_000_100_000,
+            4_073_587_200_000_i64,
+            &msg_draft,
+        );
+        let rec = repo.get_schedule(&ws, "sched_msg_1").unwrap().unwrap();
+        assert_eq!(rec.active_from, 4_073_587_200_000_i64);
+        assert_eq!(rec.prompt_text, "Hello\nWorld");
+
+        let mut drop_msg = msg_draft.clone();
+        drop_msg.as_object_mut().unwrap().remove("message");
+        assert_eq!(
+            repo.edit_schedule(&ws, &owner, "sched_msg_1", "req_msg_drop", &drop_msg)
+                .unwrap_err()
+                .kind,
+            PortErrorKind::InvalidInput
+        );
+
+        // E2EE workspace refuses unsigned create/edit/resume cleanly.
+        let enc_ws = WorkspaceId("ws_enc".to_string());
+        hub.configure_workspace_e2ee(&enc_ws, [3u8; 32], [4u8; 32], &[])
+            .unwrap();
+        assert_eq!(
+            repo.create_schedule(&enc_ws, &owner, "s_enc", "r_enc", &valid_cron_draft)
+                .unwrap_err()
+                .code(),
+            lody_ports::ErrorCode::CapabilityUnavailable
+        );
+    }
+
+    assert!(
+        !data_dir.join("schedules.sqlite").exists(),
+        "test must not create or trigger schedule execution ledger"
+    );
+}
+
+#[test]
+fn ts_schedule_mutations_reject_split_brain_sync_and_cloud_or_outdated_targets() {
+    use flock::{Flock, FormatConfig};
+    use lody_ports::{DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, VirtualClock};
+
+    let temp = tempfile::tempdir().unwrap();
+    let data_dir = temp.path().join("data");
+    let mid = MachineId("m_mut_2".to_string());
+    let ws = WorkspaceId("ws_mut_sync".to_string());
+    let owner = UserId("u_owner".to_string());
+    let existing_sid = SessionId("sess_2".to_string());
+
+    let hub = LoroEngineHub::open_dir(&data_dir, mid.clone()).unwrap();
+    seed_local_machine_agent_project_session(&hub, &ws, &mid, &owner, "proj_2", &existing_sid);
+    let repo = EngineScheduleRepo::new(Arc::clone(&hub))
+        .with_clock(Arc::new(VirtualClock::new(1_700_000_000_000)));
+
+    let draft = json!({
+        "title": "Sync Edit Target",
+        "machineId": mid.0,
+        "trigger": { "kind": "manual" },
+        "misfirePolicy": { "kind": "skip" },
+        "overlapPolicy": "skip",
+        "agent": { "agentConfigId": "agent_codex" },
+        "destination": { "kind": "new_session" },
+        "retryPolicy": { "dispatchMaxAttempts": 1, "dispatchMaxAgeMs": 60_000 },
+        "prompt": "Run sync check"
+    });
+
+    // Summary-only row (no Doc room yet): edit, resume, delete -> Unavailable; create -> Conflict.
+    let def_a = json!({
+        "scheduleId": "sched_sum_only",
+        "title": "Sync Edit Target",
+        "ownerId": owner.0,
+        "machineId": mid.0,
+        "enabled": false,
+        "activationId": "act_a",
+        "activeFrom": 1_700_000_000_000_i64,
+        "trigger": { "kind": "manual" },
+        "misfirePolicy": { "kind": "skip" },
+        "overlapPolicy": "skip",
+        "agent": { "agentConfigId": "agent_codex" },
+        "destination": { "kind": "new_session" },
+        "retryPolicy": { "dispatchMaxAttempts": 1, "dispatchMaxAgeMs": 60_000 },
+        "createdAt": 1_700_000_000_000_i64,
+        "updatedAt": 1_700_000_000_000_i64,
+        "createdBy": owner.0
+    });
+    let fp_a = compute_ts_fingerprint_for_test(&def_a, "Run sync check", None);
+    let row_a = json!({
+        "scheduleId": "sched_sum_only",
+        "title": "Sync Edit Target",
+        "ownerId": owner.0,
+        "machineId": mid.0,
+        "enabled": false,
+        "activationId": "act_a",
+        "activeFrom": 1_700_000_000_000_i64,
+        "trigger": { "kind": "manual" },
+        "destination": { "kind": "new_session" },
+        "agentConfigId": "agent_codex",
+        "definitionFingerprint": fp_a
+    });
+    let mut flock = Flock::create(FormatConfig::v1(), "ts-peer".to_string()).unwrap();
+    flock
+        .put(
+            vec![json!("schedule"), json!("sched_sum_only")],
+            row_a,
+            None,
+        )
+        .unwrap();
+    hub.import_room_delta(
+        &ws,
+        &DataPlaneRoom::FlockDoc {
+            flock_doc_id: format!("{}:sr", ws.0),
+        },
+        DataPlaneDelta::FlockJson {
+            bundle: serde_json::to_value(flock.export_json(None, None, None)).unwrap(),
+        },
+    )
+    .unwrap();
+
+    assert_eq!(
+        repo.edit_schedule(&ws, &owner, "sched_sum_only", "r1", &draft)
+            .unwrap_err()
+            .kind,
+        PortErrorKind::Unavailable
+    );
+    assert_eq!(
+        repo.resume_schedule(&ws, &owner, "sched_sum_only", "r2")
+            .unwrap_err()
+            .kind,
+        PortErrorKind::Unavailable
+    );
+    assert_eq!(
+        repo.delete_schedule(&ws, &owner, "sched_sum_only")
+            .unwrap_err()
+            .kind,
+        PortErrorKind::Unavailable
+    );
+    assert_eq!(
+        repo.create_schedule(&ws, &owner, "sched_sum_only", "r3", &draft)
+            .unwrap_err()
+            .kind,
+        PortErrorKind::Conflict
+    );
+
+    // Outdated target machine protocolCapabilities.schedules == 1 rejects create.
+    let m_doc = format!("machine-{}", mid.0);
+    hub.flock_put(
+        &ws,
+        &RoomKey::meta(),
+        &["m", &m_doc, "protocolCapabilities"],
+        &json!({ "schedules": 1 }),
+    )
+    .unwrap();
+    assert_eq!(
+        repo.create_schedule(&ws, &owner, "sched_old_proto", "r4", &draft)
+            .unwrap_err()
+            .kind,
+        PortErrorKind::Unavailable
+    );
+
+    // Cloud target machine rejects create.
+    hub.flock_put(
+        &ws,
+        &RoomKey::meta(),
+        &["m", &m_doc, "protocolCapabilities"],
+        &json!({ "schedules": 4 }),
+    )
+    .unwrap();
+    hub.flock_put(
+        &ws,
+        &RoomKey::meta(),
+        &["m", &m_doc, "hostType"],
+        &json!("cloud"),
+    )
+    .unwrap();
+    assert_eq!(
+        repo.create_schedule(&ws, &owner, "sched_cloud", "r5", &draft)
+            .unwrap_err()
+            .kind,
+        PortErrorKind::Unavailable
+    );
+    assert!(!data_dir.join("schedules.sqlite").exists());
+}
+
+#[test]
+fn ts_schedule_edit_blocks_enabled_cross_machine_reassign_but_preserves_paused_and_same_machine() {
+    use lody_ports::VirtualClock;
+
+    let temp = tempfile::tempdir().unwrap();
+    let data_dir = temp.path().join("data");
+    let mid = MachineId("m_local_rust".to_string());
+    let remote_mid = MachineId("m_remote_ts".to_string());
+    let ws = WorkspaceId("ws_mut_reassign".to_string());
+    let owner = UserId("u_owner".to_string());
+    let existing_sid = SessionId("sess_3".to_string());
+
+    let hub = LoroEngineHub::open_dir(&data_dir, mid.clone()).unwrap();
+    seed_local_machine_agent_project_session(&hub, &ws, &mid, &owner, "proj_3", &existing_sid);
+    let clock = Arc::new(VirtualClock::new(1_700_000_000_000));
+    let repo = EngineScheduleRepo::new(Arc::clone(&hub)).with_clock(Arc::clone(&clock) as _);
+
+    let remote_draft = json!({
+        "title": "Running On Machine B",
+        "machineId": remote_mid.0,
+        "trigger": { "kind": "cron", "expression": "0 * * * *", "timeZone": "UTC" },
+        "misfirePolicy": { "kind": "skip" },
+        "overlapPolicy": "skip",
+        "agent": { "agentConfigId": "agent_codex" },
+        "destination": { "kind": "new_session" },
+        "retryPolicy": { "dispatchMaxAttempts": 2, "dispatchMaxAgeMs": 300_000 },
+        "prompt": "Run on remote TS machine"
+    });
+    let mut local_target_draft = remote_draft.clone();
+    local_target_draft["machineId"] = json!(mid.0);
+
+    // 1) Enabled schedule running on another machine rejects cross-machine edit with Unavailable
+    //    and leaves the entire LoroDoc and Flock registry row completely unchanged.
+    seed_synced_ts_schedule(
+        &hub,
+        &ws,
+        &remote_mid,
+        &owner,
+        "sched_remote_enabled",
+        "act_remote_1",
+        true,
+        1_700_000_000_000,
+        1_700_000_000_000,
+        &remote_draft,
+    );
+    let sr_room = RoomKey::flock(format!("{}:sr", ws.0));
+    let Ok(RpcResult::DocSnapshot {
+        value: doc_before_wire,
+        ..
+    }) = hub.engine().execute(ClientRequest::DocRead {
+        namespace: ws.0.clone(),
+        room: RoomKey::doc("schedule-sched_remote_enabled"),
+        path: WirePath(Default::default()),
+    })
+    else {
+        panic!("expected seeded remote enabled doc");
+    };
+    let doc_before = serde_json::to_value(&doc_before_wire).unwrap();
+    let row_before = hub
+        .flock_get_optional(&ws, &sr_room, &["schedule", "sched_remote_enabled"])
+        .unwrap()
+        .expect("expected seeded remote enabled registry row");
+
+    assert_eq!(
+        repo.edit_schedule(
+            &ws,
+            &owner,
+            "sched_remote_enabled",
+            "req_reassign_enabled",
+            &local_target_draft,
+        )
+        .unwrap_err()
+        .kind,
+        PortErrorKind::Unavailable
+    );
+
+    let Ok(RpcResult::DocSnapshot {
+        value: doc_after_wire,
+        ..
+    }) = hub.engine().execute(ClientRequest::DocRead {
+        namespace: ws.0.clone(),
+        room: RoomKey::doc("schedule-sched_remote_enabled"),
+        path: WirePath(Default::default()),
+    })
+    else {
+        panic!("expected remote enabled doc to remain intact");
+    };
+    let doc_after = serde_json::to_value(&doc_after_wire).unwrap();
+    let row_after = hub
+        .flock_get_optional(&ws, &sr_room, &["schedule", "sched_remote_enabled"])
+        .unwrap()
+        .expect("expected remote enabled registry row to remain intact");
+    assert_eq!(doc_after, doc_before);
+    assert_eq!(row_after, row_before);
+
+    // 2) Paused schedule from another machine can still be reassigned to local machine (remains paused),
+    //    supports idempotent edit replay, and subsequent resume still fails as Unavailable.
+    seed_synced_ts_schedule(
+        &hub,
+        &ws,
+        &remote_mid,
+        &owner,
+        "sched_remote_paused",
+        "act_remote_paused",
+        false,
+        1_700_000_000_000,
+        1_700_000_000_000,
+        &remote_draft,
+    );
+    clock.advance_ms(1_000);
+    repo.edit_schedule(
+        &ws,
+        &owner,
+        "sched_remote_paused",
+        "req_reassign_paused",
+        &local_target_draft,
+    )
+    .unwrap();
+    repo.edit_schedule(
+        &ws,
+        &owner,
+        "sched_remote_paused",
+        "req_reassign_paused",
+        &local_target_draft,
+    )
+    .unwrap();
+    let paused_reassigned = repo
+        .get_schedule(&ws, "sched_remote_paused")
+        .unwrap()
+        .unwrap();
+    assert_eq!(paused_reassigned.machine_id, mid);
+    assert!(!paused_reassigned.enabled);
+    assert_eq!(
+        repo.resume_schedule(&ws, &owner, "sched_remote_paused", "req_resume_paused")
+            .unwrap_err()
+            .kind,
+        PortErrorKind::Unavailable
+    );
+
+    // 3) Same-machine edit of an enabled executable TS schedule continues to succeed and replay idempotently.
+    let mut executable_local_draft = local_target_draft.clone();
+    executable_local_draft["trigger"] = json!({
+        "kind": "interval",
+        "everyMs": 300_000,
+        "anchorAt": "2026-01-01T00:00:00.000Z"
+    });
+    executable_local_draft["mcpServerIds"] = json!([]);
+    seed_synced_ts_schedule(
+        &hub,
+        &ws,
+        &mid,
+        &owner,
+        "sched_local_enabled",
+        "act_local_1",
+        true,
+        1_700_000_000_000,
+        1_700_000_000_000,
+        &executable_local_draft,
+    );
+    let mut same_machine_v2 = executable_local_draft.clone();
+    same_machine_v2["title"] = json!("Updated Same Machine Schedule");
+    clock.advance_ms(1_000);
+    repo.edit_schedule(
+        &ws,
+        &owner,
+        "sched_local_enabled",
+        "req_same_machine",
+        &same_machine_v2,
+    )
+    .unwrap();
+    repo.edit_schedule(
+        &ws,
+        &owner,
+        "sched_local_enabled",
+        "req_same_machine",
+        &same_machine_v2,
+    )
+    .unwrap();
+    let local_after = repo
+        .get_schedule(&ws, "sched_local_enabled")
+        .unwrap()
+        .unwrap();
+    assert_eq!(local_after.machine_id, mid);
+    assert!(local_after.enabled);
+    assert_eq!(local_after.title, "Updated Same Machine Schedule");
+
+    assert!(!data_dir.join("schedules.sqlite").exists());
+}
+
+#[test]
+fn ts_schedule_edit_enforces_post_edit_execution_eligibility_on_enabled_same_machine() {
+    use lody_ports::VirtualClock;
+
+    let temp = tempfile::tempdir().unwrap();
+    let data_dir = temp.path().join("data");
+    let mid = MachineId("m_local_exec_edit".to_string());
+    let ws = WorkspaceId("ws_mut_exec_edit".to_string());
+    let owner = UserId("u_owner".to_string());
+    let existing_sid = SessionId("sess_exec_edit".to_string());
+
+    let hub = LoroEngineHub::open_dir(&data_dir, mid.clone()).unwrap();
+    seed_local_machine_agent_project_session(&hub, &ws, &mid, &owner, "proj_exec_1", &existing_sid);
+    let clock = Arc::new(VirtualClock::new(1_700_000_000_000));
+    let repo = EngineScheduleRepo::new(Arc::clone(&hub)).with_clock(Arc::clone(&clock) as _);
+
+    let executable_draft = json!({
+        "title": "Eligible Interval Schedule",
+        "machineId": mid.0,
+        "trigger": {
+            "kind": "interval",
+            "everyMs": 300_000,
+            "anchorAt": "2026-01-01T00:00:00.000Z"
+        },
+        "misfirePolicy": { "kind": "skip" },
+        "overlapPolicy": "skip",
+        "agent": { "agentConfigId": "agent_codex" },
+        "mcpServerIds": [],
+        "destination": { "kind": "new_session" },
+        "retryPolicy": { "dispatchMaxAttempts": 2, "dispatchMaxAgeMs": 300_000 },
+        "prompt": "Run interval check"
+    });
+    seed_synced_ts_schedule(
+        &hub,
+        &ws,
+        &mid,
+        &owner,
+        "sched_exec_1",
+        "act_exec_1",
+        true,
+        1_700_000_000_000,
+        1_700_000_000_000,
+        &executable_draft,
+    );
+
+    let initial_exec = repo.list_ts_executable_schedules(&ws, 10, 0).unwrap();
+    assert_eq!(initial_exec.len(), 1);
+    assert_eq!(initial_exec[0].record.schedule_id, "sched_exec_1");
+
+    let sr_room = RoomKey::flock(format!("{}:sr", ws.0));
+    let Ok(RpcResult::DocSnapshot {
+        value: doc_before_wire,
+        ..
+    }) = hub.engine().execute(ClientRequest::DocRead {
+        namespace: ws.0.clone(),
+        room: RoomKey::doc("schedule-sched_exec_1"),
+        path: WirePath(Default::default()),
+    })
+    else {
+        panic!("expected seeded executable doc");
+    };
+    let doc_before = serde_json::to_value(&doc_before_wire).unwrap();
+    let row_before = hub
+        .flock_get_optional(&ws, &sr_room, &["schedule", "sched_exec_1"])
+        .unwrap()
+        .expect("expected seeded executable registry row");
+
+    // 1) Switching trigger to cron, adding project, adding extra agent field, or omitting mcpServerIds
+    //    must reject with Unavailable and zero writes while keeping the executable interval schedule intact.
+    let mut cron_edit = executable_draft.clone();
+    cron_edit["trigger"] = json!({ "kind": "cron", "expression": "0 * * * *", "timeZone": "UTC" });
+
+    let mut project_edit = executable_draft.clone();
+    project_edit["project"] = json!({ "kind": "local", "localProjectId": "proj_exec_1" });
+
+    let mut agent_extra_edit = executable_draft.clone();
+    agent_extra_edit["agent"] =
+        json!({ "agentConfigId": "agent_codex", "modeId": "agent-default" });
+
+    let mut omit_mcp_edit = executable_draft.clone();
+    omit_mcp_edit
+        .as_object_mut()
+        .unwrap()
+        .remove("mcpServerIds");
+
+    for (req_id, bad_draft) in [
+        ("req_edit_cron", cron_edit.clone()),
+        ("req_edit_proj", project_edit),
+        ("req_edit_agent", agent_extra_edit),
+        ("req_edit_omit_mcp", omit_mcp_edit),
+    ] {
+        assert_eq!(
+            repo.edit_schedule(&ws, &owner, "sched_exec_1", req_id, &bad_draft)
+                .unwrap_err()
+                .kind,
+            PortErrorKind::Unavailable,
+            "ineligible edit {req_id} must fail closed"
+        );
+        let Ok(RpcResult::DocSnapshot {
+            value: doc_after_wire,
+            ..
+        }) = hub.engine().execute(ClientRequest::DocRead {
+            namespace: ws.0.clone(),
+            room: RoomKey::doc("schedule-sched_exec_1"),
+            path: WirePath(Default::default()),
+        })
+        else {
+            panic!("expected doc to remain readable after {req_id}");
+        };
+        assert_eq!(serde_json::to_value(&doc_after_wire).unwrap(), doc_before);
+        let row_after = hub
+            .flock_get_optional(&ws, &sr_room, &["schedule", "sched_exec_1"])
+            .unwrap()
+            .expect("expected registry row to remain readable");
+        assert_eq!(row_after, row_before);
+        let still_exec = repo.list_ts_executable_schedules(&ws, 10, 0).unwrap();
+        assert_eq!(still_exec.len(), 1);
+        assert_eq!(still_exec[0].record.activation_id, "act_exec_1");
+    }
+
+    // 2) Title-only edit preserves execution eligibility: succeeds and stays in list_ts_executable_schedules.
+    let mut title_only_edit = executable_draft.clone();
+    title_only_edit["title"] = json!("Eligible Interval Renamed");
+    clock.advance_ms(1_000);
+    repo.edit_schedule(
+        &ws,
+        &owner,
+        "sched_exec_1",
+        "req_edit_title",
+        &title_only_edit,
+    )
+    .unwrap();
+    repo.edit_schedule(
+        &ws,
+        &owner,
+        "sched_exec_1",
+        "req_edit_title",
+        &title_only_edit,
+    )
+    .unwrap();
+
+    let updated = repo.get_schedule(&ws, "sched_exec_1").unwrap().unwrap();
+    assert!(updated.enabled);
+    assert_eq!(updated.title, "Eligible Interval Renamed");
+    assert_eq!(updated.activation_id, "req_edit_title");
+
+    let exec_after_title = repo.list_ts_executable_schedules(&ws, 10, 0).unwrap();
+    assert_eq!(exec_after_title.len(), 1);
+    assert_eq!(exec_after_title[0].record.schedule_id, "sched_exec_1");
+    assert_eq!(
+        exec_after_title[0].record.title,
+        "Eligible Interval Renamed"
+    );
+    assert_eq!(exec_after_title[0].record.activation_id, "req_edit_title");
+
+    // 3) Paused schedule can still be edited into non-executable forms (cron, etc.) and stays paused.
+    clock.advance_ms(1_000);
+    assert!(
+        repo.pause_schedule(&ws, None, &owner, "sched_exec_1", "req_pause_exec")
+            .unwrap()
+    );
+    clock.advance_ms(1_000);
+    repo.edit_schedule(&ws, &owner, "sched_exec_1", "req_paused_cron", &cron_edit)
+        .unwrap();
+    let paused_cron = repo.get_schedule(&ws, "sched_exec_1").unwrap().unwrap();
+    assert!(!paused_cron.enabled);
+    assert!(
+        repo.list_ts_executable_schedules(&ws, 10, 0)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(!data_dir.join("schedules.sqlite").exists());
+}

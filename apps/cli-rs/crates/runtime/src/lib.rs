@@ -40,12 +40,14 @@ pub mod pty;
 pub mod remote_sync_runner;
 mod roost_history;
 mod runtime_workdir;
+mod schedule_commands;
 pub mod schedule_runner;
 mod session_history_sink;
 pub mod sorbet_bridge;
 mod startup_supervisors;
 pub mod system_effects;
 pub mod task_scope;
+mod ts_schedule_runner;
 pub mod workspace;
 mod workspace_bundle;
 
@@ -289,50 +291,6 @@ impl DaemonRuntime {
             launch_mode: "unknown".to_string(),
             owned_tokio,
         }
-    }
-
-    pub fn with_launch_mode(mut self, launch_mode: impl Into<String>) -> Self {
-        self.launch_mode = launch_mode.into();
-        self
-    }
-
-    pub fn with_permission_timeout(mut self, timeout: Duration) -> Self {
-        self.permission_timeout = timeout;
-        if let Some(runner) = &self.loro_runner {
-            runner.set_permission_timeout(timeout);
-        }
-        self
-    }
-
-    pub fn set_history_sync_timeout(&self, timeout: Duration) {
-        if let Some(runner) = &self.loro_runner {
-            runner.set_history_sync_timeout(timeout);
-        }
-    }
-
-    pub fn with_data_dir(mut self, data_dir: PathBuf) -> Self {
-        self.attachments.set_data_dir(data_dir.clone());
-        self.workspace_bundle.set_data_dir(data_dir.clone());
-        self.project_catalog_data_dir = Some(data_dir.clone());
-        if let Some(runner) = self.loro_runner.take() {
-            self.loro_runner = Some(runner.with_data_dir(Some(data_dir)));
-        }
-        self
-    }
-
-    pub fn with_sorbet_control(self, sorbet: Arc<dyn lody_agent::SorbetControlPort>) -> Self {
-        self.e2ee_gateway.set_sorbet_control(sorbet);
-        self
-    }
-
-    pub fn with_e2ee_trust(self, trust: Arc<dyn E2eeWorkspaceTrustPort>) -> Self {
-        self.e2ee_gateway.set_trust_port(trust);
-        self
-    }
-
-    pub fn with_e2ee_remote_control(self, enabled: bool) -> Self {
-        self.e2ee_gateway.set_remote_control_enabled(enabled);
-        self
     }
 
     pub fn store_mirror_sink(&self) -> &Arc<DaemonStoreMirrorSink> {
@@ -1454,6 +1412,63 @@ impl DaemonRuntime {
                     schedule_id: valid_sched,
                     changed,
                 })
+            }
+            AppCommand::CreateSchedule {
+                workspace_id,
+                invoking_session_id,
+                schedule_id,
+                request_id,
+                draft,
+            } => {
+                self.handle_create_schedule(
+                    caller,
+                    workspace_id,
+                    invoking_session_id,
+                    schedule_id,
+                    request_id,
+                    draft,
+                )
+                .await
+            }
+            AppCommand::EditSchedule {
+                workspace_id,
+                invoking_session_id,
+                schedule_id,
+                request_id,
+                draft,
+            } => {
+                self.handle_edit_schedule(
+                    caller,
+                    workspace_id,
+                    invoking_session_id,
+                    schedule_id,
+                    request_id,
+                    draft,
+                )
+                .await
+            }
+            AppCommand::ResumeSchedule {
+                workspace_id,
+                invoking_session_id,
+                schedule_id,
+                request_id,
+            } => {
+                self.handle_resume_schedule(
+                    caller,
+                    workspace_id,
+                    invoking_session_id,
+                    schedule_id,
+                    request_id,
+                )
+                .await
+            }
+            AppCommand::DeleteSchedule {
+                workspace_id,
+                invoking_session_id,
+                schedule_id,
+            } => {
+                self.handle_delete_schedule(caller, workspace_id, invoking_session_id, schedule_id)
+                    .await
             }
             AppCommand::AutomationRegister {
                 workspace_id,

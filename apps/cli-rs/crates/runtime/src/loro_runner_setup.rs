@@ -1,7 +1,9 @@
-use crate::{DaemonRuntime, loro_session_runner};
+use crate::{DaemonRuntime, E2eeWorkspaceTrustPort, loro_session_runner};
 use lody_app::SessionId;
 use lody_ports::{DataPlaneSyncPort, SessionAttachmentPort};
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 impl DaemonRuntime {
     pub(super) fn build_loro_runner(
@@ -52,6 +54,50 @@ impl DaemonRuntime {
                 );
             }));
         runner
+    }
+
+    pub fn with_launch_mode(mut self, launch_mode: impl Into<String>) -> Self {
+        self.launch_mode = launch_mode.into();
+        self
+    }
+
+    pub fn with_permission_timeout(mut self, timeout: Duration) -> Self {
+        self.permission_timeout = timeout;
+        if let Some(runner) = &self.loro_runner {
+            runner.set_permission_timeout(timeout);
+        }
+        self
+    }
+
+    pub fn set_history_sync_timeout(&self, timeout: Duration) {
+        if let Some(runner) = &self.loro_runner {
+            runner.set_history_sync_timeout(timeout);
+        }
+    }
+
+    pub fn with_data_dir(mut self, data_dir: PathBuf) -> Self {
+        self.attachments.set_data_dir(data_dir.clone());
+        self.workspace_bundle.set_data_dir(data_dir.clone());
+        self.project_catalog_data_dir = Some(data_dir.clone());
+        if let Some(runner) = self.loro_runner.take() {
+            self.loro_runner = Some(runner.with_data_dir(Some(data_dir)));
+        }
+        self
+    }
+
+    pub fn with_sorbet_control(self, sorbet: Arc<dyn lody_agent::SorbetControlPort>) -> Self {
+        self.e2ee_gateway.set_sorbet_control(sorbet);
+        self
+    }
+
+    pub fn with_e2ee_trust(self, trust: Arc<dyn E2eeWorkspaceTrustPort>) -> Self {
+        self.e2ee_gateway.set_trust_port(trust);
+        self
+    }
+
+    pub fn with_e2ee_remote_control(self, enabled: bool) -> Self {
+        self.e2ee_gateway.set_remote_control_enabled(enabled);
+        self
     }
 
     pub fn with_data_plane(mut self, data_plane: Arc<dyn DataPlaneSyncPort>) -> Self {

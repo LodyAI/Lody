@@ -17,6 +17,23 @@ pub(super) struct RpcOffer {
 pub(super) type RpcPendingTurnMap = BTreeMap<(String, String), VecDeque<RpcOffer>>;
 
 impl LoroSessionRunner {
+    pub(crate) fn is_session_busy_or_active(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+    ) -> bool {
+        let key = (workspace_id.0.clone(), session_id.to_string());
+        if self.rpc_pending_turns.lock().contains_key(&key) {
+            return true;
+        }
+        let now_ms = self.deps.clock.now_epoch_ms().as_u64();
+        let Some(slot) = self.slots.lock().get(&key).cloned() else {
+            return false;
+        };
+        let guard = slot.lock();
+        guard.drain_active || guard.state.is_busy() || guard.state.has_live_out_of_turn_work(now_ms)
+    }
+
     pub(super) fn remove_rpc_pending_turn(
         &self,
         workspace_id: &str,

@@ -10,8 +10,8 @@ pub mod session_control;
 
 pub use controls::{
     ControlErrResponse, ControlOkResponse, ControlResponseEnvelope, ScheduleCommandWire,
-    ScheduleControlRequest, ScheduleListResult, SchedulePauseResult, ScheduleShowResult,
-    WorkspaceBundleControlRequest,
+    ScheduleControlRequest, ScheduleListResult, ScheduleMutationResult, SchedulePauseResult,
+    ScheduleShowResult, WorkspaceBundleControlRequest,
 };
 pub use fixtures::{export_contract_fixtures, validate_ts_fixtures};
 pub use health::{
