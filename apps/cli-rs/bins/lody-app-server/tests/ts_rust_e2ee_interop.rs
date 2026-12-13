@@ -1267,6 +1267,7 @@ mod connected_interop {
             let mut cmd = Command::new(node_bin);
             cmd.arg("--disable-warning=MODULE_TYPELESS_PACKAGE_JSON")
                 .arg("--experimental-strip-types")
+                .arg("--experimental-import-meta-resolve")
                 .arg("--import")
                 .arg(&hook_script)
                 .arg(&peer_script)
