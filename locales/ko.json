@@ -4570,6 +4570,7 @@
   "sidebar.status.pullRequest": "열린 PR",
   "sidebar.status.running": "실행 중",
   "sidebar.status.idle": "대기 중",
+  "sidebar.status.idleHint": "7일간 활동 없음",
   "time.unitSeparator": " ",
   "time.unitShort.hour": "시간",
   "time.unitShort.day": "일",

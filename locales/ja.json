@@ -4570,6 +4570,7 @@
   "sidebar.status.pullRequest": "オープン中のプルリクエスト",
   "sidebar.status.running": "実行中",
   "sidebar.status.idle": "待機中",
+  "sidebar.status.idleHint": "7 日間動きなし",
   "time.unitSeparator": " ",
   "time.unitShort.hour": "時間",
   "time.unitShort.day": "日",

@@ -1329,6 +1329,7 @@ function WorkspaceChatLanding({
     restoreSession,
     deleteArchivedSession,
     runStatusViewCommand,
+    setSessionParentConversation,
   } = useSessionActions();
   const openMobileDrawer = useSetAtom(setMobileDrawerOpenAtom);
   const setBugReportDialogOpen = useSetAtom(bugReportDialogOpenAtom);
@@ -6134,6 +6135,7 @@ function WorkspaceChatLanding({
           ),
           isWorking: activity.isWorking,
           isWaitingPermission: activity.isWaitingPermission,
+          hasFailedTurn: activity.hasFailedTurn,
           isOffline: !isOnline,
           hasUnreadMessages: activity.hasUnreadMessages,
           isPinned: Boolean(session.isPinned),
@@ -6794,6 +6796,12 @@ function WorkspaceChatLanding({
       t,
     ]
   );
+  /* Row-menu parent changes (the picker sets through its own host; detach comes here). */
+  const handleMobileSetParentConversation = useCallback(
+    (chatId: string, parentId: string | null) =>
+      setSessionParentConversation(chatId as SessionId, parentId as SessionId | null),
+    [setSessionParentConversation]
+  );
   const handleMobileChatTogglePin = useCallback(
     (chatId: string, nextPinned: boolean) => {
       void setSessionPinned(chatId as SessionId, nextPinned).catch((error: unknown) =>
@@ -7108,6 +7116,7 @@ function WorkspaceChatLanding({
           ),
           isWorking: activity.isWorking,
           isWaitingPermission: activity.isWaitingPermission,
+          hasFailedTurn: activity.hasFailedTurn,
           isOffline: !isOnline,
           hasUnreadMessages: activity.hasUnreadMessages,
           isPinned: Boolean(session.isPinned),
@@ -7968,6 +7977,10 @@ function WorkspaceChatLanding({
           onConversationArchive={handleMobileChatArchive}
           onConversationRestore={handleMobileChatRestore}
           onConversationPermanentDelete={handleMobileChatPermanentDelete}
+          statusCommands={mobileStatusCommands}
+          statusWritable={statusViewWritable}
+          statusPreferable={statusViewPreferable}
+          onConversationSetParent={handleMobileSetParentConversation}
           /* New-chat chip uses the same sheet the home page opens. The
              sheet reads the current project context from chat-landing
              state, so it lands preselected without needing extra
@@ -8294,6 +8307,7 @@ function WorkspaceChatLanding({
           chatStatusPreferable={statusViewPreferable}
           chatScopeHiddenCounts={mobileScopeHiddenCounts}
           onChatArchive={handleMobileChatArchive}
+          onChatSetParentConversation={handleMobileSetParentConversation}
           onChatAddToToday={
             runtime && currentUser?.id
               ? (chatId) => {

@@ -25,19 +25,30 @@ import {
   useSnoozeSessionWithConfirmation,
 } from '@/components/sessions/session-sub-conversation-confirmation';
 
-/** The fields Later, Settle and Move to Focus write; Undo puts them back. */
-export type StatusFields = Pick<SessionMeta, 'snoozedUntil' | 'settledAt' | 'focusRestoredAt'>;
+/**
+ * The fields Later, Settle and Move to Focus write; Undo puts them back. Settling
+ * a pinned conversation also unpins it, so the pin travels with them.
+ */
+export type StatusFields = Pick<
+  SessionMeta,
+  'snoozedUntil' | 'settledAt' | 'focusRestoredAt' | 'isPinned' | 'pinSectionId'
+>;
 
-const fieldsOf = (meta: Partial<SessionMeta> | undefined): StatusFields => ({
+export const statusFieldsOf = (meta: Partial<SessionMeta> | undefined): StatusFields => ({
   snoozedUntil: typeof meta?.snoozedUntil === 'number' ? meta.snoozedUntil : undefined,
   settledAt: typeof meta?.settledAt === 'number' ? meta.settledAt : undefined,
   focusRestoredAt: typeof meta?.focusRestoredAt === 'number' ? meta.focusRestoredAt : undefined,
+  isPinned: meta?.isPinned === true ? true : undefined,
+  pinSectionId: meta?.isPinned === true ? (meta.pinSectionId ?? undefined) : undefined,
 });
+const fieldsOf = statusFieldsOf;
 
 const sameFields = (a: StatusFields, b: StatusFields) =>
   a.snoozedUntil === b.snoozedUntil &&
   a.settledAt === b.settledAt &&
-  a.focusRestoredAt === b.focusRestoredAt;
+  a.focusRestoredAt === b.focusRestoredAt &&
+  a.isPinned === b.isPinned &&
+  a.pinSectionId === b.pinSectionId;
 
 /** Undo writes back only the conversations whose status fields the action changed. */
 export function planStatusUndo(

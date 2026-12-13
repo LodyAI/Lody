@@ -4573,6 +4573,7 @@
   "sidebar.status.pullRequest": "Открытые PR",
   "sidebar.status.running": "Выполняется",
   "sidebar.status.idle": "Ожидание",
+  "sidebar.status.idleHint": "Нет активности 7 дней",
   "time.unitSeparator": " ",
   "time.unitShort.hour": "ч",
   "time.unitShort.day": "д",

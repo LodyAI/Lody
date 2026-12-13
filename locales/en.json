@@ -4805,6 +4805,7 @@
   "sidebar.status.pullRequest": "Open pull requests",
   "sidebar.status.running": "Running",
   "sidebar.status.idle": "Idle",
+  "sidebar.status.idleHint": "Quiet for 7 days",
   "time.unitSeparator": " ",
   "time.unitShort.hour": "h",
   "time.unitShort.day": "d",

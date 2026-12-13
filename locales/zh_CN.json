@@ -4804,6 +4804,7 @@
   "sidebar.status.pullRequest": "PR 进行中",
   "sidebar.status.running": "运行中",
   "sidebar.status.idle": "空闲",
+  "sidebar.status.idleHint": "已 7 天无动态",
   "time.unitSeparator": "",
   "time.unitShort.hour": "时",
   "time.unitShort.day": "天",
