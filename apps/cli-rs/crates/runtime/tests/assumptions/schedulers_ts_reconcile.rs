@@ -2779,12 +2779,13 @@ async fn d23_cold_start_bootstrap_reconciles_ts_submitting_without_session_creat
     };
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            let state = auto_store
+            let rcpt = auto_store
                 .get_receipt(&scope_active, "rcpt_d23_sub")
                 .unwrap()
-                .unwrap()
-                .state;
-            if state == AutomationReceiptState::Unknown {
+                .unwrap();
+            if rcpt.state == AutomationReceiptState::Unknown {
+                assert_eq!(rcpt.attempts, 1);
+                assert_eq!(rcpt.reason.as_deref(), Some("target_unavailable"));
                 break;
             }
             tokio::task::yield_now().await;
@@ -2880,12 +2881,13 @@ async fn d23_cold_start_bootstrap_reconciles_ts_submitting_without_session_creat
 
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            let state = auto_store
+            let rcpt = auto_store
                 .get_receipt(&scope_active, "rcpt_d23_loro_wake")
                 .unwrap()
-                .unwrap()
-                .state;
-            if state == AutomationReceiptState::Unknown {
+                .unwrap();
+            if rcpt.state == AutomationReceiptState::Unknown {
+                assert_eq!(rcpt.attempts, 1);
+                assert_eq!(rcpt.reason.as_deref(), Some("target_unavailable"));
                 break;
             }
             tokio::task::yield_now().await;
