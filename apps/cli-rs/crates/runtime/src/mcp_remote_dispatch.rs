@@ -40,10 +40,16 @@ struct HeldRemoteWatch {
     generation: HeldWatchGeneration,
 }
 
+#[derive(Default)]
+struct DeadlineReaperState {
+    active_token: Option<u64>,
+    next_token: u64,
+}
+
 pub(crate) struct RemoteRetryCoordinator {
     inflight: parking_lot::Mutex<BTreeSet<(String, String)>>,
     held_session_watches: parking_lot::Mutex<BTreeMap<(String, String), HeldRemoteWatch>>,
-    deadline_reaper_running: parking_lot::Mutex<bool>,
+    deadline_reaper_state: parking_lot::Mutex<DeadlineReaperState>,
     reconnect_tx: tokio::sync::watch::Sender<u64>,
     deadline_tx: tokio::sync::watch::Sender<u64>,
     recovery_semaphore: tokio::sync::Semaphore,
@@ -56,7 +62,7 @@ impl Default for RemoteRetryCoordinator {
         Self {
             inflight: parking_lot::Mutex::new(BTreeSet::new()),
             held_session_watches: parking_lot::Mutex::new(BTreeMap::new()),
-            deadline_reaper_running: parking_lot::Mutex::new(false),
+            deadline_reaper_state: parking_lot::Mutex::new(DeadlineReaperState::default()),
             reconnect_tx,
             deadline_tx,
             recovery_semaphore: tokio::sync::Semaphore::new(MAX_CONCURRENT_REMOTE_RECOVERY),
@@ -74,15 +80,72 @@ impl RemoteRetryCoordinator {
         self.deadline_tx
             .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
     }
+
+    fn subscribe_and_register_inflight(
+        &self,
+        key: (String, String),
+    ) -> Option<tokio::sync::watch::Receiver<u64>> {
+        // Subscribe BEFORE inserting into `inflight` so concurrent Meta notifications that
+        // snapshot `inflight` after insertion never skip this task's wakeup edge.
+        let reconnect_rx = self.reconnect_tx.subscribe();
+        let mut inflight = self.inflight.lock();
+        if !inflight.insert(key) {
+            return None;
+        }
+        Some(reconnect_rx)
+    }
+
+    fn snapshot_inflight_and_bump_reconnect(&self) -> BTreeSet<(String, String)> {
+        // Snapshot `inflight` BEFORE bumping so every task already registered is guaranteed
+        // to have subscribed prior to this epoch increment.
+        let inflight = self.inflight.lock().clone();
+        self.bump_reconnect_epoch();
+        inflight
+    }
+
+    fn try_acquire_deadline_reaper(
+        &self,
+        is_cancelled: bool,
+    ) -> Option<(u64, tokio::sync::watch::Receiver<u64>)> {
+        let deadline_rx = self.deadline_tx.subscribe();
+        let mut reaper = self.deadline_reaper_state.lock();
+        if reaper.active_token.is_some()
+            || is_cancelled
+            || self.held_session_watches.lock().is_empty()
+        {
+            return None;
+        }
+        reaper.next_token = reaper.next_token.wrapping_add(1);
+        let token = reaper.next_token;
+        reaper.active_token = Some(token);
+        Some((token, deadline_rx))
+    }
 }
 
 struct DeadlineReaperGuard {
     state: Arc<RemoteRetryCoordinator>,
+    token: u64,
+    armed: bool,
+}
+
+impl DeadlineReaperGuard {
+    fn disarm_locked(&mut self, reaper: &mut DeadlineReaperState) {
+        if reaper.active_token == Some(self.token) {
+            reaper.active_token = None;
+        }
+        self.armed = false;
+    }
 }
 
 impl Drop for DeadlineReaperGuard {
     fn drop(&mut self) {
-        *self.state.deadline_reaper_running.lock() = false;
+        if !self.armed {
+            return;
+        }
+        let mut reaper = self.state.deadline_reaper_state.lock();
+        if reaper.active_token == Some(self.token) {
+            reaper.active_token = None;
+        }
     }
 }
 
@@ -1149,31 +1212,21 @@ impl DaemonRuntime {
 
     /// Ensures overdue held operations expire and release their observers even without caller polling.
     pub(crate) fn ensure_remote_deadline_reaper_running(&self) {
-        {
-            let mut running = self.remote_retry_state.deadline_reaper_running.lock();
-            if *running {
-                return;
-            }
-            if self
-                .remote_retry_state
-                .held_session_watches
-                .lock()
-                .is_empty()
-                || self.root_cancel.is_cancelled()
-            {
-                return;
-            }
-            *running = true;
-        }
         let Ok(rt) = tokio::runtime::Handle::try_current() else {
-            *self.remote_retry_state.deadline_reaper_running.lock() = false;
             return;
         };
-        let mut deadline_rx = self.remote_retry_state.deadline_tx.subscribe();
+        let Some((token, mut deadline_rx)) = self
+            .remote_retry_state
+            .try_acquire_deadline_reaper(self.root_cancel.is_cancelled())
+        else {
+            return;
+        };
         let this = self.clone();
         drop(rt.spawn(async move {
-            let _guard = DeadlineReaperGuard {
+            let mut guard = DeadlineReaperGuard {
                 state: Arc::clone(&this.remote_retry_state),
+                token,
+                armed: true,
             };
             loop {
                 if this.root_cancel.is_cancelled() {
@@ -1199,14 +1252,16 @@ impl DaemonRuntime {
                         .cloned()
                         .collect();
                     if held_keys.is_empty() {
-                        let mut running = this.remote_retry_state.deadline_reaper_running.lock();
+                        let mut reaper = this.remote_retry_state.deadline_reaper_state.lock();
                         if this
                             .remote_retry_state
                             .held_session_watches
                             .lock()
                             .is_empty()
                         {
-                            *running = false;
+                            // Disarm under the reaper lock before returning so an overlapping
+                            // newly-spawned reaper's ownership token can never be cleared on Drop.
+                            guard.disarm_locked(&mut reaper);
                             return;
                         }
                         continue;
@@ -1690,17 +1745,15 @@ impl DaemonRuntime {
         operation_id: &str,
     ) {
         let key = (requester_session_id.to_string(), operation_id.to_string());
-        {
-            let mut inflight = self.remote_retry_state.inflight.lock();
-            if !inflight.insert(key.clone()) {
-                return;
-            }
-        }
         let Ok(rt) = tokio::runtime::Handle::try_current() else {
-            self.remote_retry_state.inflight.lock().remove(&key);
             return;
         };
-        let mut reconnect_rx = self.remote_retry_state.reconnect_tx.subscribe();
+        let Some(mut reconnect_rx) = self
+            .remote_retry_state
+            .subscribe_and_register_inflight(key.clone())
+        else {
+            return;
+        };
         let this = self.clone();
         drop(rt.spawn(async move {
             let _guard = InflightRetryGuard {
@@ -1904,11 +1957,12 @@ impl DaemonRuntime {
                 }
             }
             DataPlaneRoom::Meta => {
-                self.remote_retry_state.bump_reconnect_epoch();
+                let inflight = self
+                    .remote_retry_state
+                    .snapshot_inflight_and_bump_reconnect();
                 if let Ok(active) = self.deps.inbox.list_active_operations()
                     && let Ok(rt) = tokio::runtime::Handle::try_current()
                 {
-                    let inflight = self.remote_retry_state.inflight.lock().clone();
                     let pending: Vec<_> = active
                         .into_iter()
                         .filter(|op| {
@@ -1979,5 +2033,106 @@ mod tests {
         // Unobserved subscriber r2 still wakes immediately on the earlier bump.
         assert!(r2.changed().await.is_ok());
         assert!(d2.changed().await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn subscribe_and_register_inflight_receives_concurrent_meta_bump() {
+        let coord = Arc::new(RemoteRetryCoordinator::default());
+        let key = ("sess-req-1".to_string(), "op-1".to_string());
+
+        let Some(mut rx) = coord.subscribe_and_register_inflight(key.clone()) else {
+            panic!("first registration should subscribe and succeed");
+        };
+        assert!(
+            coord.subscribe_and_register_inflight(key.clone()).is_none(),
+            "duplicate inflight registration must be rejected"
+        );
+
+        let inflight = coord.snapshot_inflight_and_bump_reconnect();
+        assert!(inflight.contains(&key));
+        assert!(
+            rx.changed().await.is_ok(),
+            "subscriber registered before Meta snapshot must observe bump"
+        );
+
+        let guard = InflightRetryGuard {
+            state: Arc::clone(&coord),
+            key: key.clone(),
+        };
+        drop(guard);
+        assert!(coord.subscribe_and_register_inflight(key).is_some());
+    }
+
+    #[test]
+    fn deadline_reaper_guard_disarm_and_drop_preserve_newer_owner() {
+        let coord = Arc::new(RemoteRetryCoordinator::default());
+        let watch_key = ("sess-req-1".to_string(), "op-1".to_string());
+        let watch = HeldRemoteWatch {
+            workspace_id: WorkspaceId("ws-test".to_string()),
+            target_sid: "sess-target-1".to_string(),
+            sink_ptr: 1,
+            generation: HeldWatchGeneration::Unsupported,
+        };
+
+        assert!(coord.try_acquire_deadline_reaper(false).is_none());
+        coord
+            .held_session_watches
+            .lock()
+            .insert(watch_key.clone(), watch);
+        assert!(coord.try_acquire_deadline_reaper(true).is_none());
+
+        let Some((token1, _rx1)) = coord.try_acquire_deadline_reaper(false) else {
+            panic!("first reaper acquisition should succeed");
+        };
+        assert!(coord.try_acquire_deadline_reaper(false).is_none());
+
+        let mut guard1 = DeadlineReaperGuard {
+            state: Arc::clone(&coord),
+            token: token1,
+            armed: true,
+        };
+
+        // Normal empty-exit path disarms under lock before another reaper can acquire ownership.
+        {
+            let mut reaper = coord.deadline_reaper_state.lock();
+            guard1.disarm_locked(&mut reaper);
+            assert!(reaper.active_token.is_none());
+        }
+
+        // Simulate a new reaper acquiring ownership BEFORE the old guard finishes dropping.
+        let Some((token2, _rx2)) = coord.try_acquire_deadline_reaper(false) else {
+            panic!("new reaper acquisition after disarm should succeed");
+        };
+        assert_ne!(token1, token2);
+
+        drop(guard1);
+        assert_eq!(
+            coord.deadline_reaper_state.lock().active_token,
+            Some(token2),
+            "disarmed old guard drop must not clear newer reaper ownership"
+        );
+
+        // Even an armed stale guard with an older token cannot clobber the active owner.
+        let stale_armed = DeadlineReaperGuard {
+            state: Arc::clone(&coord),
+            token: token1,
+            armed: true,
+        };
+        drop(stale_armed);
+        assert_eq!(
+            coord.deadline_reaper_state.lock().active_token,
+            Some(token2),
+            "stale token guard drop must not clear newer reaper ownership"
+        );
+
+        // Cancel / abnormal exit path drops armed owning guard and releases active_token.
+        let guard2 = DeadlineReaperGuard {
+            state: Arc::clone(&coord),
+            token: token2,
+            armed: true,
+        };
+        drop(guard2);
+        assert!(coord.deadline_reaper_state.lock().active_token.is_none());
+        coord.held_session_watches.lock().remove(&watch_key);
     }
 }
