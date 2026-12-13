@@ -3042,3 +3042,200 @@ async fn ts_connected_plaintext_rejects_e2ee_wrong_author_wrong_machine_and_inva
 
     runtime.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ts_connected_plaintext_remote_pause_during_disconnect_never_fires_across_multi_batch_catchup()
+ {
+    let env = FixtureEnv::new("ws_cloud_pause_catchup", "user_cloud_owner");
+    drop(fs::remove_file(env.data_dir.join("local-identity.json")));
+    fs::write(
+        env.data_dir.join("credentials.json"),
+        serde_json::to_string_pretty(&json!({
+            "token": "cli_tok_pause_catchup",
+            "user": { "id": env.owner },
+            "machine": { "machineId": env.mid.0 }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        env.data_dir.join("workspace-catalog.json"),
+        serde_json::to_string_pretty(&json!({
+            "schemaVersion": 1,
+            "identity": { "userId": env.owner },
+            "machine": { "machineId": env.mid.0 },
+            "workspaces": [{
+                "workspaceId": env.ws.0,
+                "name": "Pause Catchup WS",
+                "slug": "pause-catchup",
+                "role": "owner",
+                "contentMode": "plaintext",
+                "state": "active"
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let hub = env.open_hub();
+    env.seed_agent_config(&hub, "cfg-ts-local-1", &env.mid.0, false);
+
+    let active_from: i64 = 1_776_000_000_000;
+    let slot_1: i64 = active_from + 60_000;
+    let due_ms: i64 = slot_1 + 10_000;
+    let prompt = "Should never run after remote pause [MARK:ts-catchup-pause]";
+    let def_enabled = make_ts_interval_definition(
+        "sched-pause-catchup",
+        &env.owner,
+        &env.mid.0,
+        true,
+        "act-1",
+        "cfg-ts-local-1",
+    );
+    seed_ts_schedule(
+        &hub,
+        &env.ws,
+        "sched-pause-catchup",
+        &def_enabled,
+        prompt,
+        false,
+        None,
+        None,
+    );
+
+    let sr_room = DataPlaneRoom::FlockDoc {
+        flock_doc_id: format!("{}:sr", env.ws.0),
+    };
+    let doc_room = DataPlaneRoom::Doc {
+        doc_id: "schedule-sched-pause-catchup".to_string(),
+    };
+    let sr_g1 = hub
+        .begin_remote_room_sync_generation(&env.ws, &sr_room)
+        .unwrap();
+    let doc_g1 = hub
+        .begin_remote_room_sync_generation(&env.ws, &doc_room)
+        .unwrap();
+    assert!(
+        hub.mark_remote_room_connection_synced(&env.ws, &sr_room, sr_g1)
+            .unwrap()
+    );
+    assert!(
+        hub.mark_remote_room_connection_synced(&env.ws, &doc_room, doc_g1)
+            .unwrap()
+    );
+
+    // Before first interval slot is due: synced, ticks cleanly with zero launches.
+    let clock = Arc::new(VirtualClock::new((active_from + 1_000) as u64));
+    let (runtime, _ledger, _repo, acp) =
+        env.open_runtime(&hub, Arc::clone(&clock), Some(DummyBackend::new()));
+    tick_schedules(&runtime, &env.ws, &env.owner, active_from + 1_000).await;
+    assert_eq!(acp.launches().len(), 0);
+
+    // Disconnect starts a fresh sync generation on both rooms; slot_1 becomes due while offline.
+    let sr_g2 = hub
+        .begin_remote_room_sync_generation(&env.ws, &sr_room)
+        .unwrap();
+    let doc_g2 = hub
+        .begin_remote_room_sync_generation(&env.ws, &doc_room)
+        .unwrap();
+    clock.set_epoch_ms(due_ms as u64);
+
+    // Catch-up batch 1 (no `upToDate: true` yet): both rooms stay Syncing with stale enabled=true.
+    tick_schedules(&runtime, &env.ws, &env.owner, due_ms).await;
+    assert_eq!(acp.launches().len(), 0);
+    assert!(
+        query_schedule_runs(&env.schedules_db_path(), &env.ws, "sched-pause-catchup").is_empty()
+    );
+
+    // Catch-up batch 2: :sr receives intermediate non-pause update while still Syncing (no `upToDate: true`).
+    let mut def_enabled_v2 = def_enabled.clone();
+    if let Some(obj) = def_enabled_v2.as_object_mut() {
+        obj.insert("updatedAt".to_string(), json!(active_from + 5_000));
+    }
+    seed_ts_schedule(
+        &hub,
+        &env.ws,
+        "sched-pause-catchup",
+        &def_enabled_v2,
+        prompt,
+        false,
+        None,
+        None,
+    );
+    tick_schedules(&runtime, &env.ws, &env.owner, due_ms + 5_000).await;
+    assert_eq!(acp.launches().len(), 0);
+    assert!(
+        query_schedule_runs(&env.schedules_db_path(), &env.ws, "sched-pause-catchup").is_empty()
+    );
+
+    // Catch-up batch 3: :sr finishes sync (`upToDate: true`) with remote pause (`enabled: false`),
+    // while `schedule-sched-pause-catchup` still holds stale `enabled: true` and remains Syncing.
+    let mut def_paused = make_ts_interval_definition(
+        "sched-pause-catchup",
+        &env.owner,
+        &env.mid.0,
+        false,
+        "act-2",
+        "cfg-ts-local-1",
+    );
+    if let Some(obj) = def_paused.as_object_mut() {
+        obj.insert("updatedAt".to_string(), json!(due_ms - 1_000));
+    }
+    let fp_paused = compute_ts_definition_fingerprint(&def_paused, prompt);
+    import_flock_entries(
+        &hub,
+        &env.ws,
+        &sr_room,
+        vec![(
+            vec![json!("schedule"), json!("sched-pause-catchup")],
+            json!({
+                "scheduleId": "sched-pause-catchup",
+                "title": "TS Interval Check",
+                "ownerId": env.owner,
+                "machineId": env.mid.0,
+                "enabled": false,
+                "activationId": "act-2",
+                "activeFrom": active_from,
+                "trigger": def_paused["trigger"],
+                "destination": def_paused["destination"],
+                "agentConfigId": "cfg-ts-local-1",
+                "createdAt": active_from,
+                "updatedAt": due_ms - 1_000,
+                "elevatedPermissions": false,
+                "definitionFingerprint": fp_paused,
+            }),
+        )],
+    );
+    assert!(
+        hub.mark_remote_room_connection_synced(&env.ws, &sr_room, sr_g2)
+            .unwrap()
+    );
+    tick_schedules(&runtime, &env.ws, &env.owner, due_ms + 10_000).await;
+    assert_eq!(acp.launches().len(), 0);
+    assert!(
+        query_schedule_runs(&env.schedules_db_path(), &env.ws, "sched-pause-catchup").is_empty()
+    );
+
+    // Final batch: schedule doc catches up with `enabled: false` + `upToDate: true`.
+    let paused_snap = build_ts_schedule_doc_snapshot_b64(&def_paused, prompt);
+    hub.import_room_delta(
+        &env.ws,
+        &doc_room,
+        DataPlaneDelta::DocUpdate {
+            data_base64: paused_snap,
+        },
+    )
+    .unwrap();
+    assert!(
+        hub.mark_remote_room_connection_synced(&env.ws, &doc_room, doc_g2)
+            .unwrap()
+    );
+    tick_schedules(&runtime, &env.ws, &env.owner, due_ms + 20_000).await;
+    tick_schedules(&runtime, &env.ws, &env.owner, due_ms + 80_000).await;
+    assert_eq!(acp.launches().len(), 0);
+    assert!(
+        query_schedule_runs(&env.schedules_db_path(), &env.ws, "sched-pause-catchup").is_empty()
+    );
+
+    runtime.shutdown().await;
+}

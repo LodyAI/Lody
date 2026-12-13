@@ -909,7 +909,7 @@ impl CloudCoordinator {
                                             *offset_cb.lock() = next.to_string();
                                         }
                                         if val.get("upToDate").and_then(Value::as_bool)
-                                            != Some(false)
+                                            == Some(true)
                                             && let Some(gen_token) = current_sync_gen
                                             && !caught_up_cb.swap(true, Ordering::SeqCst)
                                             && matches!(
