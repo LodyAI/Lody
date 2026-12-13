@@ -1401,3 +1401,93 @@ test('dual.5 regression: startNode and restartExecutorNode clean up only their o
     await cloud.fake.close();
   }
 });
+
+test('dual.6 regression: startDaemon returns full handle with hostPort and cleans up on post-readiness failure', async () => {
+  const fixtureDir = fs.mkdtempSync('/tmp/dr6-');
+  const readyEntry = path.join(fixtureDir, 'ready-daemon.mjs');
+  const missingMidEntry = path.join(fixtureDir, 'missing-mid-daemon.mjs');
+  const recordFile = path.join(fixtureDir, 'spawned.jsonl');
+
+  const buildFakeScript = (statePayload: Record<string, unknown>) =>
+    [
+      "import fs from 'node:fs';",
+      "import http from 'node:http';",
+      "import net from 'node:net';",
+      "import path from 'node:path';",
+      'const dataDir = process.env.LODY_DATA_DIR;',
+      "const runDir = path.join(dataDir, 'run');",
+      'fs.mkdirSync(runDir, { recursive: true });',
+      "const probeSock = path.join(runDir, 'probe.sock');",
+      "const ctrlSock = path.join(runDir, 'ctrl.sock');",
+      "const dpSock = path.join(runDir, 'dp.sock');",
+      'const probeSrv = http.createServer((req, res) => {',
+      "  res.writeHead(200, { 'content-type': 'application/json' });",
+      `  res.end(${JSON.stringify(JSON.stringify(statePayload))});`,
+      '});',
+      'await new Promise((r) => probeSrv.listen(probeSock, r));',
+      'const ctrlSrv = net.createServer();',
+      'await new Promise((r) => ctrlSrv.listen(ctrlSock, r));',
+      'const dpSrv = net.createServer();',
+      'await new Promise((r) => dpSrv.listen(dpSock, r));',
+      "fs.writeFileSync(path.join(runDir, 'daemon.json'), JSON.stringify({",
+      '  pid: process.pid,',
+      '  socketPath: probeSock,',
+      '  controlSocketPath: ctrlSock,',
+      '  dataPlaneSocketPath: dpSock,',
+      "  version: '0.0.0-ready',",
+      '  startedAt: new Date().toISOString(),',
+      "  token: 'tok-0123456789abcdef',",
+      '}));',
+      `fs.appendFileSync(${JSON.stringify(recordFile)}, JSON.stringify({ pid: process.pid, tmpRoot: path.dirname(dataDir) }) + '\\n');`,
+      "process.on('SIGTERM', () => process.exit(0));",
+      'setInterval(() => {}, 1000);',
+      '',
+    ].join('\n');
+
+  fs.writeFileSync(readyEntry, buildFakeScript({ startupStage: 'ready', machineId: 'ready-mid-6' }), 'utf8');
+  fs.writeFileSync(missingMidEntry, buildFakeScript({ startupStage: 'ready' }), 'utf8');
+
+  let daemon: DaemonHandle | null = null;
+  try {
+    daemon = await startDaemon({
+      target: 'node',
+      nodeEntry: readyEntry,
+      startupTimeoutMs: 5_000,
+    });
+    assert.ok(Number.isInteger(daemon.hostPort) && daemon.hostPort > 0, 'hostPort must be defined and positive');
+    assert.equal(daemon.machineId, 'ready-mid-6');
+    assert.ok(daemon.terminalSocketPath.endsWith('lody-oss-terminal.sock'));
+    const readyTmp = daemon.tmpRoot;
+    const readyPid = daemon.runInfo.pid;
+    await daemon.stop();
+    daemon = null;
+    assert.equal(isPidAlive(readyPid), false);
+    assert.equal(fs.existsSync(readyTmp), false);
+
+    await assert.rejects(
+      () =>
+        startDaemon({
+          target: 'node',
+          nodeEntry: missingMidEntry,
+          waitForReady: false,
+          startupTimeoutMs: 5_000,
+        }),
+      (err: Error) => {
+        assert.match(err.message, /startDaemon failure: target=node pid=\d+/);
+        return true;
+      }
+    );
+
+    const records = fs
+      .readFileSync(recordFile, 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as { pid: number; tmpRoot: string });
+    assert.equal(records.length, 2);
+    assert.equal(isPidAlive(records[1]!.pid), false, 'post-readiness failing child must be killed');
+    assert.equal(fs.existsSync(records[1]!.tmpRoot), false, 'owned tmpRoot must be removed on post-readiness failure');
+  } finally {
+    if (daemon) await daemon.stop().catch(() => {});
+    fs.rmSync(fixtureDir, { recursive: true, force: true });
+  }
+});

@@ -373,6 +373,7 @@ export async function startDaemon(options: StartDaemonOptions = {}): Promise<Dae
   let command: string;
   let args: string[];
   let env: Record<string, string>;
+  let hostPort: number;
   try {
     fs.mkdirSync(homeDir, { recursive: true });
     fs.mkdirSync(dataDir, { recursive: true });
@@ -381,7 +382,7 @@ export async function startDaemon(options: StartDaemonOptions = {}): Promise<Dae
       await options.beforeStart({ tmpRoot, homeDir, dataDir });
     }
 
-    const hostPort = await getFreePort();
+    hostPort = await getFreePort();
     env = {};
     for (const [k, v] of Object.entries(process.env)) {
       if (v === undefined) continue;
@@ -423,11 +424,19 @@ export async function startDaemon(options: StartDaemonOptions = {}): Promise<Dae
     throw preSpawnErr;
   }
 
-  const child = spawn(command, args, {
-    cwd: REPO_ROOT,
-    env,
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
+  let child: ChildProcess;
+  try {
+    child = spawn(command, args, {
+      cwd: REPO_ROOT,
+      env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+  } catch (spawnSyncErr) {
+    if (ownsTmpRoot) {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+    throw spawnSyncErr;
+  }
   let out = '';
   let err = '';
   child.stdout?.setEncoding('utf8').on('data', (chunk) => {
@@ -504,16 +513,8 @@ export async function startDaemon(options: StartDaemonOptions = {}): Promise<Dae
       req.end();
     });
 
-  let runInfo!: DaemonRunInfo;
-  let defaultAuthHeaders!: () => Record<string, string>;
-  let getHealthz!: (authenticated?: boolean) => Promise<{ status: number; json: any }>;
-  let getState!: (authenticated?: boolean) => Promise<{ status: number; json: any }>;
-  let machineId!: string;
-  let userId!: string;
-  let workspaceId!: string;
-
   try {
-    runInfo = await waitUntil<DaemonRunInfo>(
+    const runInfo = await waitUntil<DaemonRunInfo>(
       () => {
         if (hasExited()) {
           throw new WaitAbortError(
@@ -537,13 +538,13 @@ export async function startDaemon(options: StartDaemonOptions = {}): Promise<Dae
       startupTimeoutMs
     );
 
-    defaultAuthHeaders = (): Record<string, string> => ({
+    const defaultAuthHeaders = (): Record<string, string> => ({
       'x-lody-local-token': runInfo.token,
       'x-lody-local-control': '1',
       authorization: `Bearer ${runInfo.token}`,
     });
 
-    getHealthz = async (authenticated = true) => {
+    const getHealthz = async (authenticated = true) => {
       const res = await requestUds(
         runInfo.socketPath,
         'GET',
@@ -554,7 +555,7 @@ export async function startDaemon(options: StartDaemonOptions = {}): Promise<Dae
       return { status: res.status, json: res.json };
     };
 
-    getState = async (authenticated = true) => {
+    const getState = async (authenticated = true) => {
       const res = await requestUds(
         runInfo.socketPath,
         'GET',
@@ -590,12 +591,12 @@ export async function startDaemon(options: StartDaemonOptions = {}): Promise<Dae
       stateJson = st.json;
     }
 
-    machineId =
+    const machineId: string =
       stateJson?.machineId ??
       stateJson?.state?.machineId ??
       fs.readFileSync(path.join(dataDir, 'machine-id'), 'utf8').trim();
 
-    userId =
+    let userId =
       (typeof stateJson?.userId === 'string' && stateJson.userId) ||
       (typeof stateJson?.state?.userId === 'string' && stateJson.state.userId) ||
       '';
@@ -610,7 +611,7 @@ export async function startDaemon(options: StartDaemonOptions = {}): Promise<Dae
     }
     if (!userId) userId = 'local:parity-user';
 
-    workspaceId = 'local';
+    let workspaceId = 'local';
     const catalogPath = path.join(dataDir, 'workspace-catalog.json');
     if (fs.existsSync(catalogPath)) {
       try {
@@ -619,6 +620,170 @@ export async function startDaemon(options: StartDaemonOptions = {}): Promise<Dae
         if (activeWs?.workspaceId) workspaceId = activeWs.workspaceId;
       } catch {}
     }
+
+    const sessionControl = async (
+      payload: Record<string, unknown>,
+      opts: { stream?: boolean; onFrame?: (frame: any) => void } = {}
+    ): Promise<{ status: number; frames: any[]; final: any }> => {
+      const headers: Record<string, string> = {
+        ...defaultAuthHeaders(),
+        ...(opts.stream ? { accept: 'application/x-ndjson' } : {}),
+      };
+      return await new Promise((resolve, reject) => {
+        const bodyStr = JSON.stringify(payload);
+        const req = http.request(
+          {
+            socketPath: runInfo.controlSocketPath,
+            agent: false,
+            method: 'POST',
+            path: '/session-control',
+            headers: {
+              'content-type': 'application/json',
+              'content-length': String(Buffer.byteLength(bodyStr)),
+              ...headers,
+            },
+          },
+          (res) => {
+            const frames: any[] = [];
+            let buf = '';
+            let raw = '';
+            res.setEncoding('utf8').on('data', (chunk) => {
+              raw += chunk;
+              if (opts.stream) {
+                buf += chunk;
+                let idx: number;
+                while ((idx = buf.indexOf('\n')) !== -1) {
+                  const line = buf.slice(0, idx).trim();
+                  buf = buf.slice(idx + 1);
+                  if (!line) continue;
+                  try {
+                    const envelope = JSON.parse(line);
+                    if (envelope?.kind === 'response' && envelope.response !== undefined) {
+                      frames.push(envelope.response);
+                      opts.onFrame?.(envelope.response);
+                    } else if (envelope?.kind === 'error') {
+                      frames.push(envelope);
+                      opts.onFrame?.(envelope);
+                    } else if (envelope?.kind !== 'complete') {
+                      frames.push(envelope);
+                      opts.onFrame?.(envelope);
+                    }
+                  } catch {}
+                }
+              }
+            });
+            res.on('end', () => {
+              if (opts.stream) {
+                if (buf.trim()) {
+                  try {
+                    const envelope = JSON.parse(buf.trim());
+                    if (envelope?.kind === 'response' && envelope.response !== undefined) {
+                      frames.push(envelope.response);
+                      opts.onFrame?.(envelope.response);
+                    } else if (envelope?.kind !== 'complete') {
+                      frames.push(envelope);
+                      opts.onFrame?.(envelope);
+                    }
+                  } catch {}
+                }
+                resolve({ status: res.statusCode ?? 0, frames, final: frames[frames.length - 1] ?? null });
+                return;
+              }
+              let parsed: any = null;
+              try {
+                parsed = raw ? JSON.parse(raw) : null;
+              } catch {}
+              const list = Array.isArray(parsed?.responses)
+                ? parsed.responses
+                : parsed !== null
+                  ? [parsed]
+                  : [];
+              resolve({ status: res.statusCode ?? 0, frames: list, final: list[list.length - 1] ?? parsed });
+            });
+          }
+        );
+        req.on('error', reject);
+        req.write(bodyStr);
+        req.end();
+      });
+    };
+
+    const projectControl = async (payload: Record<string, unknown>) => {
+      const res = await requestUds(
+        runInfo.controlSocketPath,
+        'POST',
+        '/project-control',
+        payload,
+        defaultAuthHeaders()
+      );
+      return { status: res.status, json: res.json };
+    };
+
+    const machineRpc = async (payload: Record<string, unknown>) => {
+      const res = await requestUds(
+        runInfo.controlSocketPath,
+        'POST',
+        '/machine-rpc',
+        payload,
+        defaultAuthHeaders()
+      );
+      return { status: res.status, json: res.json };
+    };
+
+    const controlPost = async (reqPath: string, payload: Record<string, unknown>) => {
+      const res = await requestUds(
+        runInfo.controlSocketPath,
+        'POST',
+        reqPath,
+        payload,
+        defaultAuthHeaders()
+      );
+      return { status: res.status, json: res.json };
+    };
+
+    const terminalSocketPath = path.join(
+      path.dirname(runInfo.controlSocketPath),
+      platform === 'cloud' ? 'lody-terminal.sock' : 'lody-oss-terminal.sock'
+    );
+
+    const connectDataPlane = async () => {
+      const dp = new DataPlaneTestClient(runInfo.dataPlaneSocketPath, runInfo.token);
+      await dp.connect();
+      return dp;
+    };
+
+    const stop = async (stopOpts: { preserveTmp?: boolean } = {}) => {
+      const result = await terminateChild();
+      if (!stopOpts.preserveTmp) {
+        fs.rmSync(tmpRoot, { recursive: true, force: true });
+      }
+      return result;
+    };
+
+    return {
+      target,
+      tmpRoot,
+      homeDir,
+      dataDir,
+      hostPort,
+      runInfo,
+      terminalSocketPath,
+      machineId,
+      workspaceId,
+      userId,
+      child,
+      stdout: () => out,
+      stderr: () => err,
+      requestUds,
+      getHealthz,
+      getState,
+      sessionControl,
+      projectControl,
+      machineRpc,
+      controlPost,
+      connectDataPlane,
+      stop,
+    };
   } catch (startupErr) {
     const wasRunning = !hasExited();
     const finalExit = await terminateChild().catch(() => exitResult);
@@ -639,170 +804,6 @@ export async function startDaemon(options: StartDaemonOptions = {}): Promise<Dae
       cause: startupErr,
     });
   }
-
-  const sessionControl = async (
-    payload: Record<string, unknown>,
-    opts: { stream?: boolean; onFrame?: (frame: any) => void } = {}
-  ): Promise<{ status: number; frames: any[]; final: any }> => {
-    const headers: Record<string, string> = {
-      ...defaultAuthHeaders(),
-      ...(opts.stream ? { accept: 'application/x-ndjson' } : {}),
-    };
-    return await new Promise((resolve, reject) => {
-      const bodyStr = JSON.stringify(payload);
-      const req = http.request(
-        {
-          socketPath: runInfo.controlSocketPath,
-          agent: false,
-          method: 'POST',
-          path: '/session-control',
-          headers: {
-            'content-type': 'application/json',
-            'content-length': String(Buffer.byteLength(bodyStr)),
-            ...headers,
-          },
-        },
-        (res) => {
-          const frames: any[] = [];
-          let buf = '';
-          let raw = '';
-          res.setEncoding('utf8').on('data', (chunk) => {
-            raw += chunk;
-            if (opts.stream) {
-              buf += chunk;
-              let idx: number;
-              while ((idx = buf.indexOf('\n')) !== -1) {
-                const line = buf.slice(0, idx).trim();
-                buf = buf.slice(idx + 1);
-                if (!line) continue;
-                try {
-                  const envelope = JSON.parse(line);
-                  if (envelope?.kind === 'response' && envelope.response !== undefined) {
-                    frames.push(envelope.response);
-                    opts.onFrame?.(envelope.response);
-                  } else if (envelope?.kind === 'error') {
-                    frames.push(envelope);
-                    opts.onFrame?.(envelope);
-                  } else if (envelope?.kind !== 'complete') {
-                    frames.push(envelope);
-                    opts.onFrame?.(envelope);
-                  }
-                } catch {}
-              }
-            }
-          });
-          res.on('end', () => {
-            if (opts.stream) {
-              if (buf.trim()) {
-                try {
-                  const envelope = JSON.parse(buf.trim());
-                  if (envelope?.kind === 'response' && envelope.response !== undefined) {
-                    frames.push(envelope.response);
-                    opts.onFrame?.(envelope.response);
-                  } else if (envelope?.kind !== 'complete') {
-                    frames.push(envelope);
-                    opts.onFrame?.(envelope);
-                  }
-                } catch {}
-              }
-              resolve({ status: res.statusCode ?? 0, frames, final: frames[frames.length - 1] ?? null });
-              return;
-            }
-            let parsed: any = null;
-            try {
-              parsed = raw ? JSON.parse(raw) : null;
-            } catch {}
-            const list = Array.isArray(parsed?.responses)
-              ? parsed.responses
-              : parsed !== null
-                ? [parsed]
-                : [];
-            resolve({ status: res.statusCode ?? 0, frames: list, final: list[list.length - 1] ?? parsed });
-          });
-        }
-      );
-      req.on('error', reject);
-      req.write(bodyStr);
-      req.end();
-    });
-  };
-
-  const projectControl = async (payload: Record<string, unknown>) => {
-    const res = await requestUds(
-      runInfo.controlSocketPath,
-      'POST',
-      '/project-control',
-      payload,
-      defaultAuthHeaders()
-    );
-    return { status: res.status, json: res.json };
-  };
-
-  const machineRpc = async (payload: Record<string, unknown>) => {
-    const res = await requestUds(
-      runInfo.controlSocketPath,
-      'POST',
-      '/machine-rpc',
-      payload,
-      defaultAuthHeaders()
-    );
-    return { status: res.status, json: res.json };
-  };
-
-  const controlPost = async (reqPath: string, payload: Record<string, unknown>) => {
-    const res = await requestUds(
-      runInfo.controlSocketPath,
-      'POST',
-      reqPath,
-      payload,
-      defaultAuthHeaders()
-    );
-    return { status: res.status, json: res.json };
-  };
-
-  const terminalSocketPath = path.join(
-    path.dirname(runInfo.controlSocketPath),
-    platform === 'cloud' ? 'lody-terminal.sock' : 'lody-oss-terminal.sock'
-  );
-
-  const connectDataPlane = async () => {
-    const dp = new DataPlaneTestClient(runInfo.dataPlaneSocketPath, runInfo.token);
-    await dp.connect();
-    return dp;
-  };
-
-  const stop = async (stopOpts: { preserveTmp?: boolean } = {}) => {
-    const result = await terminateChild();
-    if (!stopOpts.preserveTmp) {
-      fs.rmSync(tmpRoot, { recursive: true, force: true });
-    }
-    return result;
-  };
-
-  return {
-    target,
-    tmpRoot,
-    homeDir,
-    dataDir,
-    hostPort,
-    runInfo,
-    terminalSocketPath,
-    machineId,
-    workspaceId,
-    userId,
-    child,
-    stdout: () => out,
-    stderr: () => err,
-    requestUds,
-    getHealthz,
-    getState,
-    sessionControl,
-    projectControl,
-    machineRpc,
-    controlPost,
-    connectDataPlane,
-    stop,
-  };
 }
 
 export function createTinyPngBuffer(): Buffer {
