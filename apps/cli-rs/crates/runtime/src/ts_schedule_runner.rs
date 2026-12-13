@@ -13,7 +13,8 @@ use lody_kernel::{
 use lody_ports::{
     AgentConfigRecord, DataPlaneRoom, DataPlaneSyncPort, LoroSessionDocMutation,
     ScheduleCursorRecord, ScheduleLedgerRunRecord, ScheduleMisfirePolicy, ScheduleOverlapPolicy,
-    ScheduleRunState, StorageLeaseMode, TsExecutableSchedule, WorkspaceSecurityMode,
+    ScheduleRunAuthority, ScheduleRunExpectation, ScheduleRunState, StorageLeaseMode,
+    TsExecutableSchedule, WorkspaceSecurityMode,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -842,6 +843,67 @@ pub(crate) fn is_loro_session_finished(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn handle_ts_live_gate_miss(
+    runtime: &DaemonRuntime,
+    workspace_id: &WorkspaceId,
+    run: &ScheduleLedgerRunRecord,
+    ts_sched: Option<&TsExecutableSchedule>,
+    expected_act: &str,
+    expected_fp: &str,
+    expected_def_updated_at: Option<i64>,
+    allowed_from: &[ScheduleRunState],
+    payload: &mut Value,
+    now_ms: i64,
+) -> PortResult<()> {
+    let is_manual = payload
+        .get("manual")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if let Some(sched) = ts_sched
+        && let (Some(sched_upd), Some(run_upd)) = (
+            sched
+                .raw_definition
+                .get("updatedAt")
+                .and_then(Value::as_i64),
+            expected_def_updated_at,
+        )
+        && sched_upd < run_upd
+    {
+        return Ok(());
+    }
+    let owner_present = verify_pure_local_ts_workspace_owner(runtime, workspace_id);
+    let invalidated = match (ts_sched, owner_present) {
+        (Some(_), Some(_)) => true,
+        _ => matches!(
+            runtime.deps.schedule_repo.inspect_schedule_run_authority(
+                workspace_id,
+                &run.schedule_id,
+                &ScheduleRunExpectation {
+                    local_machine_id: &runtime.deps.machine_id,
+                    activation_id: expected_act,
+                    definition_fingerprint: expected_fp,
+                    definition_updated_at: expected_def_updated_at,
+                    is_manual,
+                },
+            )?,
+            ScheduleRunAuthority::Invalidated
+        ),
+    };
+    if invalidated {
+        mark_run_state(
+            runtime,
+            &run.run_key,
+            allowed_from,
+            ScheduleRunState::Skipped,
+            payload,
+            Some("ACTIVATION_REVOKED"),
+            now_ms,
+        )?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn process_ts_active_run(
     runtime: &DaemonRuntime,
     workspace_id: &WorkspaceId,
@@ -869,9 +931,13 @@ pub(crate) async fn process_ts_active_run(
         .to_string();
     let expected_fp = payload
         .get("definitionFingerprint")
+        .or_else(|| payload.get("activationFingerprint"))
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
+    let expected_def_updated_at = payload
+        .pointer("/definition/updatedAt")
+        .and_then(Value::as_i64);
 
     let Some(local_uid) = ts_run_matches_live_gate(
         runtime,
@@ -880,13 +946,16 @@ pub(crate) async fn process_ts_active_run(
         &expected_act,
         &expected_fp,
     ) else {
-        mark_run_state(
+        handle_ts_live_gate_miss(
             runtime,
-            &run.run_key,
+            workspace_id,
+            run,
+            Some(initial_sched),
+            &expected_act,
+            &expected_fp,
+            expected_def_updated_at,
             pre_dispatch_states,
-            ScheduleRunState::Skipped,
             payload,
-            Some("ACTIVATION_REVOKED"),
             now_ms,
         )?;
         return Ok(());
@@ -1087,21 +1156,24 @@ pub(crate) async fn process_ts_active_run(
     }
 
     // Recheck 2 (after materialize): re-read registry + document + local origin gate.
-    let recheck_2 = runtime
+    let recheck_2_raw = runtime
         .deps
         .schedule_repo
         .get_ts_executable_schedule(workspace_id, &run.schedule_id)?;
-    let Some(recheck_2) = recheck_2.filter(|latest| {
+    let Some(recheck_2) = recheck_2_raw.as_ref().filter(|latest| {
         ts_run_matches_live_gate(runtime, workspace_id, latest, &expected_act, &expected_fp)
             .is_some()
     }) else {
-        mark_run_state(
+        handle_ts_live_gate_miss(
             runtime,
-            &run.run_key,
+            workspace_id,
+            run,
+            recheck_2_raw.as_ref(),
+            &expected_act,
+            &expected_fp,
+            expected_def_updated_at,
             &[ScheduleRunState::SessionPrepared],
-            ScheduleRunState::Skipped,
             payload,
-            Some("ACTIVATION_REVOKED"),
             now_ms,
         )?;
         return Ok(());
@@ -1163,17 +1235,20 @@ pub(crate) async fn process_ts_active_run(
         .deps
         .schedule_repo
         .get_ts_executable_schedule(workspace_id, &run.schedule_id)?;
-    if !recheck_3.is_some_and(|latest| {
-        ts_run_matches_live_gate(runtime, workspace_id, &latest, &expected_act, &expected_fp)
+    if !recheck_3.as_ref().is_some_and(|latest| {
+        ts_run_matches_live_gate(runtime, workspace_id, latest, &expected_act, &expected_fp)
             .is_some()
     }) {
-        mark_run_state(
+        handle_ts_live_gate_miss(
             runtime,
-            &run.run_key,
+            workspace_id,
+            run,
+            recheck_3.as_ref(),
+            &expected_act,
+            &expected_fp,
+            expected_def_updated_at,
             &[ScheduleRunState::SessionPrepared],
-            ScheduleRunState::Skipped,
             payload,
-            Some("ACTIVATION_REVOKED"),
             now_ms,
         )?;
         return Ok(());

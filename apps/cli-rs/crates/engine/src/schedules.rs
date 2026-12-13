@@ -3,9 +3,9 @@ use lody_ports::{
     ClockPort, MachineId, PortError, PortErrorKind, PortResult, ScheduleDestination,
     ScheduleEditPatch, ScheduleListResult, ScheduleMisfirePolicy, ScheduleOverlapPolicy,
     ScheduleProposalInput, ScheduleProposalOutcome, ScheduleRecord, ScheduleRepoPort,
-    ScheduleRetryPolicy, ScheduleSummary, SessionId, TsExecutableSchedule, UserId, WorkspaceId,
-    validate_schedule_identifier, validate_schedule_prompt, validate_schedule_rule,
-    validate_schedule_title,
+    ScheduleRetryPolicy, ScheduleRunAuthority, ScheduleRunExpectation, ScheduleSummary, SessionId,
+    TsExecutableSchedule, UserId, WorkspaceId, validate_schedule_identifier,
+    validate_schedule_prompt, validate_schedule_rule, validate_schedule_title,
 };
 
 #[path = "ts_schedule_exec.rs"]
@@ -1341,6 +1341,122 @@ impl ScheduleRepoPort for EngineScheduleRepo {
         schedule_id: &str,
     ) -> PortResult<Option<TsExecutableSchedule>> {
         self.get_ts_executable_schedule_impl(workspace_id, schedule_id)
+    }
+
+    fn inspect_schedule_run_authority(
+        &self,
+        workspace_id: &WorkspaceId,
+        schedule_id: &str,
+        expected: &ScheduleRunExpectation<'_>,
+    ) -> PortResult<ScheduleRunAuthority> {
+        let is_non_authoritative_err = |err: &PortError| {
+            matches!(
+                err.kind,
+                PortErrorKind::Unavailable
+                    | PortErrorKind::Forbidden
+                    | PortErrorKind::Unauthorized
+                    | PortErrorKind::CapabilityUnavailable
+            )
+        };
+
+        match self.is_tombstoned(workspace_id, schedule_id) {
+            Ok(true) => return Ok(ScheduleRunAuthority::Invalidated),
+            Ok(false) => {}
+            Err(err) if is_non_authoritative_err(&err) => {
+                return Ok(ScheduleRunAuthority::Indeterminate);
+            }
+            Err(err) => return Err(err),
+        }
+
+        let registry = schedule_registry_room(workspace_id);
+        let flock_val =
+            match self
+                .hub
+                .flock_get_optional(workspace_id, &registry, &["schedule", schedule_id])
+            {
+                Ok(Some(val)) => val,
+                Ok(None) => return Ok(ScheduleRunAuthority::Indeterminate),
+                Err(err) if is_non_authoritative_err(&err) => {
+                    return Ok(ScheduleRunAuthority::Indeterminate);
+                }
+                Err(err) => return Err(err),
+            };
+
+        if let Ok(mut rec) = serde_json::from_value::<ScheduleRecord>(flock_val.clone()) {
+            if rec.schedule_id != schedule_id || &rec.workspace_id != workspace_id {
+                return Ok(ScheduleRunAuthority::Indeterminate);
+            }
+            match self.rust_doc_matches_record(workspace_id, schedule_id, &rec) {
+                Ok(true) => {}
+                Ok(false) => return Ok(ScheduleRunAuthority::Indeterminate),
+                Err(err) if is_non_authoritative_err(&err) => {
+                    return Ok(ScheduleRunAuthority::Indeterminate);
+                }
+                Err(err) => return Err(err),
+            }
+            match self.is_activation_import_fenced(workspace_id, schedule_id, &rec.activation_id) {
+                Ok(true) => rec.enabled = false,
+                Ok(false) => {}
+                Err(err) if is_non_authoritative_err(&err) => {
+                    return Ok(ScheduleRunAuthority::Indeterminate);
+                }
+                Err(err) => return Err(err),
+            }
+            let active_match = rec.enabled
+                && &rec.machine_id == expected.local_machine_id
+                && rec.activation_id == expected.activation_id
+                && rec.definition_fingerprint == expected.definition_fingerprint;
+            return Ok(if active_match {
+                ScheduleRunAuthority::ManagedActive(Box::new(rec))
+            } else {
+                ScheduleRunAuthority::Invalidated
+            });
+        }
+
+        let Some(row) = parse_ts_registry_row(schedule_id, &flock_val) else {
+            return Ok(ScheduleRunAuthority::Indeterminate);
+        };
+        if let (Some(row_upd), Some(run_upd)) = (row.updated_at, expected.definition_updated_at)
+            && row_upd < run_upd
+        {
+            return Ok(ScheduleRunAuthority::Indeterminate);
+        }
+        match self.is_activation_import_fenced(workspace_id, schedule_id, &row.activation_id) {
+            Ok(true) if row.activation_id == expected.activation_id => {
+                return Ok(ScheduleRunAuthority::Invalidated);
+            }
+            Ok(_) => {}
+            Err(err) if is_non_authoritative_err(&err) => {
+                return Ok(ScheduleRunAuthority::Indeterminate);
+            }
+            Err(err) => return Err(err),
+        }
+
+        let row_matches_activation = row.machine_id == expected.local_machine_id.0
+            && row.activation_id == expected.activation_id
+            && row.definition_fingerprint == expected.definition_fingerprint;
+        let row_allows_run = row.enabled || expected.is_manual;
+        let doc_opt = match self.doc_read_with_tx(workspace_id, &schedule_doc_room(schedule_id)) {
+            Ok(val) => val,
+            Err(err) if is_non_authoritative_err(&err) => {
+                return Ok(if !row_matches_activation || !row_allows_run {
+                    ScheduleRunAuthority::Invalidated
+                } else {
+                    ScheduleRunAuthority::Indeterminate
+                });
+            }
+            Err(err) => return Err(err),
+        };
+        if !row_matches_activation || !row_allows_run {
+            return Ok(ScheduleRunAuthority::Invalidated);
+        }
+        if let Some((_, doc_val)) = doc_opt
+            && !parse_ts_schedule_doc(schedule_id, &doc_val)
+                .is_some_and(|doc| ts_doc_matches_registry_row(&row, &doc))
+        {
+            return Ok(ScheduleRunAuthority::Indeterminate);
+        }
+        Ok(ScheduleRunAuthority::Preserved)
     }
 
     fn propose_schedule(

@@ -10,8 +10,9 @@ use lody_kernel::{
 };
 use lody_ports::{
     ErrorCode, InboxCategory, ScheduleCursorRecord, ScheduleDestination, ScheduleLedgerRunRecord,
-    ScheduleMisfirePolicy, ScheduleOverlapPolicy, ScheduleRecord, ScheduleRunState,
-    SessionRunStatus, StorageLeaseMode, WorkspaceSecurityMode,
+    ScheduleMisfirePolicy, ScheduleOverlapPolicy, ScheduleRecord, ScheduleRunAuthority,
+    ScheduleRunExpectation, ScheduleRunState, SessionRunStatus, StorageLeaseMode,
+    WorkspaceSecurityMode,
 };
 use serde_json::{Value, json};
 
@@ -368,7 +369,28 @@ fn reconcile_single_run(
                 .unwrap_or(DEFAULT_DISPATCH_MAX_AGE_MS);
             let deadline_ms = run.planned_at.saturating_add(max_age_ms);
             if let Some((sid, tid)) = resolve_run_target_ids(runtime, workspace_id, run, &payload) {
-                if is_loro_prepared_run && let Some(dp_ref) = dp.as_deref() {
+                if is_loro_prepared_run {
+                    let runner_active = runtime.loro_runner.as_ref().is_some_and(|runner| {
+                        runner.is_session_busy_or_active(workspace_id, &sid.0)
+                    });
+                    let Some(dp_ref) = dp.as_deref() else {
+                        if runner_active {
+                            record_wake(Some(
+                                now_ms.saturating_add(DISPATCHED_RECONCILE_INTERVAL_MS),
+                            ));
+                        }
+                        return Ok(());
+                    };
+                    let Ok(Some(_)) = dp_ref.read_session_meta_entry(workspace_id, &sid.0) else {
+                        // Target session is absent/unreadable in `data/loro` (e.g. lives in
+                        // TS's `loro-repo` or is still syncing); preserve `Dispatched` intact.
+                        if runner_active {
+                            record_wake(Some(
+                                now_ms.saturating_add(DISPATCHED_RECONCILE_INTERVAL_MS),
+                            ));
+                        }
+                        return Ok(());
+                    };
                     let finished = crate::ts_schedule_runner::is_loro_session_finished(
                         runtime,
                         dp_ref,
@@ -422,40 +444,81 @@ fn reconcile_single_run(
                         None,
                         now_ms,
                     )?;
-                } else if runtime.session_handle(workspace_id, &sid).is_none()
-                    && now_ms >= deadline_ms
-                {
+                } else {
+                    let has_handle = runtime.session_handle(workspace_id, &sid).is_some();
+                    let has_local_evidence = has_handle
+                        || runtime
+                            .deps
+                            .schedule_repo
+                            .get_managed_schedule(workspace_id, &run.schedule_id)
+                            .ok()
+                            .flatten()
+                            .is_some()
+                        || runtime
+                            .deps
+                            .engine
+                            .read_session_meta(workspace_id, &sid)
+                            .ok()
+                            .flatten()
+                            .is_some()
+                        || dp
+                            .as_deref()
+                            .and_then(|d| {
+                                d.read_session_meta_entry(workspace_id, &sid.0)
+                                    .ok()
+                                    .flatten()
+                            })
+                            .is_some()
+                        || runtime
+                            .deps
+                            .history
+                            .is_user_turn_durable(workspace_id, &sid, &tid)
+                            .unwrap_or(false);
+                    if !has_local_evidence {
+                        return Ok(());
+                    }
+                    if !has_handle && now_ms >= deadline_ms {
+                        mark_run_state(
+                            runtime,
+                            &run.run_key,
+                            &[ScheduleRunState::Dispatched],
+                            ScheduleRunState::Failed,
+                            &mut payload,
+                            Some("DISPATCHED_ACTOR_LOST_TIMEOUT"),
+                            now_ms,
+                        )?;
+                    } else {
+                        let next_wake = if !has_handle {
+                            deadline_ms.min(now_ms.saturating_add(DISPATCHED_RECONCILE_INTERVAL_MS))
+                        } else {
+                            now_ms.saturating_add(DISPATCHED_RECONCILE_INTERVAL_MS)
+                        };
+                        record_wake(Some(next_wake));
+                    }
+                }
+            } else if runtime
+                .deps
+                .schedule_repo
+                .get_managed_schedule(workspace_id, &run.schedule_id)
+                .ok()
+                .flatten()
+                .is_some()
+            {
+                if now_ms >= deadline_ms {
                     mark_run_state(
                         runtime,
                         &run.run_key,
                         &[ScheduleRunState::Dispatched],
                         ScheduleRunState::Failed,
                         &mut payload,
-                        Some("DISPATCHED_ACTOR_LOST_TIMEOUT"),
+                        Some("DISPATCHED_TARGET_UNRESOLVED_TIMEOUT"),
                         now_ms,
                     )?;
                 } else {
-                    let next_wake = if runtime.session_handle(workspace_id, &sid).is_none() {
-                        deadline_ms.min(now_ms.saturating_add(DISPATCHED_RECONCILE_INTERVAL_MS))
-                    } else {
-                        now_ms.saturating_add(DISPATCHED_RECONCILE_INTERVAL_MS)
-                    };
-                    record_wake(Some(next_wake));
+                    record_wake(Some(
+                        deadline_ms.min(now_ms.saturating_add(DISPATCHED_RECONCILE_INTERVAL_MS)),
+                    ));
                 }
-            } else if now_ms >= deadline_ms {
-                mark_run_state(
-                    runtime,
-                    &run.run_key,
-                    &[ScheduleRunState::Dispatched],
-                    ScheduleRunState::Failed,
-                    &mut payload,
-                    Some("DISPATCHED_TARGET_UNRESOLVED_TIMEOUT"),
-                    now_ms,
-                )?;
-            } else {
-                record_wake(Some(
-                    deadline_ms.min(now_ms.saturating_add(DISPATCHED_RECONCILE_INTERVAL_MS)),
-                ));
             }
         }
         _ => {}
@@ -743,19 +806,19 @@ async fn process_single_active_run(
     record_wake: &mut impl FnMut(Option<i64>),
 ) -> PortResult<()> {
     let mut payload: Value = serde_json::from_str(&run.payload_json).unwrap_or_else(|_| json!({}));
-    if matches!(
-        run.state,
-        ScheduleRunState::Pending | ScheduleRunState::RetryWait
-    ) {
-        let next_attempt_at = payload
-            .get("nextAttemptAt")
-            .and_then(Value::as_i64)
-            .unwrap_or(run.planned_at);
-        if next_attempt_at > now_ms {
-            record_wake(Some(next_attempt_at));
-            return Ok(());
-        }
-    }
+    let expected_act = payload
+        .get("activationId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let expected_fp = payload
+        .get("definitionFingerprint")
+        .or_else(|| payload.get("activationFingerprint"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let expected_def_updated_at = payload
+        .pointer("/definition/updatedAt")
+        .and_then(Value::as_i64);
+    let is_manual = is_manual_run(&payload);
 
     let live_schedule = runtime
         .deps
@@ -781,45 +844,73 @@ async fn process_single_active_run(
         )
         .await;
     }
-    let expected_act = payload
-        .get("activationId")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let expected_fp = payload
-        .get("definitionFingerprint")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    if live_schedule.is_none()
-        && let Some(catalog_sched) = runtime
-            .deps
-            .schedule_repo
-            .get_schedule(workspace_id, &run.schedule_id)?
-        && catalog_sched.enabled
-        && catalog_sched.machine_id == runtime.deps.machine_id
-        && catalog_sched.activation_id == expected_act
-        && catalog_sched.definition_fingerprint == expected_fp
-    {
-        // Shared `schedules.sqlite` can hold active TS-published runs planned by the
-        // Node host while Rust leaves TS definitions outside `Managed`; keep them intact.
-        return Ok(());
-    }
-    let Some(schedule) = live_schedule.filter(|s| {
-        s.enabled
+
+    let schedule = if let Some(s) = live_schedule {
+        if s.enabled
             && s.machine_id == runtime.deps.machine_id
             && s.activation_id == expected_act
             && s.definition_fingerprint == expected_fp
-    }) else {
-        mark_run_state(
-            runtime,
-            &run.run_key,
-            pre_dispatch_states,
-            ScheduleRunState::Skipped,
-            &mut payload,
-            Some("DEFINITION_CHANGED_OR_DISABLED"),
-            now_ms,
+        {
+            s
+        } else {
+            mark_run_state(
+                runtime,
+                &run.run_key,
+                pre_dispatch_states,
+                ScheduleRunState::Skipped,
+                &mut payload,
+                Some("DEFINITION_CHANGED_OR_DISABLED"),
+                now_ms,
+            )?;
+            return Ok(());
+        }
+    } else {
+        let authority = runtime.deps.schedule_repo.inspect_schedule_run_authority(
+            workspace_id,
+            &run.schedule_id,
+            &ScheduleRunExpectation {
+                local_machine_id: &runtime.deps.machine_id,
+                activation_id: expected_act,
+                definition_fingerprint: expected_fp,
+                definition_updated_at: expected_def_updated_at,
+                is_manual,
+            },
         )?;
-        return Ok(());
+        match authority {
+            ScheduleRunAuthority::ManagedActive(s) => *s,
+            ScheduleRunAuthority::Preserved | ScheduleRunAuthority::Indeterminate => {
+                // Keep foreign-store (`loro-repo`), partially synced, unauthorized,
+                // or non-managed active runs intact without mutating or polling.
+                return Ok(());
+            }
+            ScheduleRunAuthority::Invalidated => {
+                mark_run_state(
+                    runtime,
+                    &run.run_key,
+                    pre_dispatch_states,
+                    ScheduleRunState::Skipped,
+                    &mut payload,
+                    Some("DEFINITION_CHANGED_OR_DISABLED"),
+                    now_ms,
+                )?;
+                return Ok(());
+            }
+        }
     };
+
+    if matches!(
+        run.state,
+        ScheduleRunState::Pending | ScheduleRunState::RetryWait
+    ) {
+        let next_attempt_at = payload
+            .get("nextAttemptAt")
+            .and_then(Value::as_i64)
+            .unwrap_or(run.planned_at);
+        if next_attempt_at > now_ms {
+            record_wake(Some(next_attempt_at));
+            return Ok(());
+        }
+    }
 
     ensure_node_schedule_run_fields(
         &mut payload,
