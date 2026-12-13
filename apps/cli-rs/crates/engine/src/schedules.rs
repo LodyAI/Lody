@@ -788,13 +788,11 @@ fn parse_ts_schedule_doc(schedule_id: &str, doc_val: &Value) -> Option<ParsedTsS
     } else if message_version == Some(1) {
         return None;
     } else {
+        // Catalog reads follow TS `ScheduleRepository.read()` / LoroText semantics;
+        // native writes and future TS execution eligibility enforce prompt bounds separately.
         match doc_obj.get("prompt") {
-            Some(Value::String(s)) => {
-                if validate_schedule_prompt(s).is_err() {
-                    return None;
-                }
-                s.clone()
-            }
+            Some(Value::String(s)) => s.clone(),
+            None | Some(Value::Null) => String::new(),
             _ => return None,
         }
     };

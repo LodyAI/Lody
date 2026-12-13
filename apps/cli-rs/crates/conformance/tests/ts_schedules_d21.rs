@@ -838,3 +838,166 @@ async fn d21_shared_sqlite_preserves_active_node_ts_runs_and_skips_revoked_ones(
     );
     runtime.shutdown().await;
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn d21_shared_sqlite_keeps_ts_empty_12000_chinese_and_non_bmp_catalog_visible_and_runs_intact()
+ {
+    let temp = tempfile::tempdir().unwrap();
+    let data_dir = temp.path().join("daemon_data");
+    let mid = MachineId("m_d21_prompt_compat".to_string());
+    let ws = WorkspaceId("ws_d21_prompt_compat".to_string());
+    let owner = UserId("u_d21_owner".to_string());
+    let planned_at = parse_rfc3339_millis("2099-01-04T09:00:00.000Z").unwrap();
+    let now_tick = planned_at + 120_000;
+
+    let zh_12k = "中".repeat(12_000);
+    let non_bmp_9k = "😀".repeat(9_000);
+    let cases = [
+        ("sched_ts_empty", "", "act_empty_1", "rk_ts_empty"),
+        (
+            "sched_ts_zh12k",
+            zh_12k.as_str(),
+            "act_zh12k_1",
+            "rk_ts_zh12k",
+        ),
+        (
+            "sched_ts_nonbmp",
+            non_bmp_9k.as_str(),
+            "act_nonbmp_1",
+            "rk_ts_nonbmp",
+        ),
+    ];
+
+    let hub = LoroEngineHub::open_dir(&data_dir, mid.clone()).unwrap();
+    let mut ts_flock = Flock::create(FormatConfig::v1(), "ts-peer".to_string()).unwrap();
+    let mut built = Vec::with_capacity(cases.len());
+
+    for (id, prompt, act_id, run_key) in cases {
+        let (_def, row, fp, doc_b64) = make_ts_once_artifacts(TsOnceSpec {
+            schedule_id: id,
+            title: &format!("TS {id}"),
+            owner_id: &owner.0,
+            machine_id: &mid.0,
+            enabled: true,
+            activation_id: act_id,
+            active_from: planned_at - 60_000,
+            at_iso: "2099-01-04T09:00:00.000Z",
+            prompt,
+        });
+        ts_flock
+            .put(vec![json!("schedule"), json!(id)], row, None)
+            .unwrap();
+        built.push((id, prompt, act_id, run_key, fp, doc_b64));
+    }
+
+    let sr_room = DataPlaneRoom::FlockDoc {
+        flock_doc_id: format!("{}:sr", ws.0),
+    };
+    hub.import_room_delta(
+        &ws,
+        &sr_room,
+        DataPlaneDelta::FlockJson {
+            bundle: serde_json::to_value(ts_flock.export_json(None, None, None)).unwrap(),
+        },
+    )
+    .unwrap();
+    for (id, _, _, _, _, doc_b64) in &built {
+        hub.import_room_delta(
+            &ws,
+            &DataPlaneRoom::Doc {
+                doc_id: format!("schedule-{id}"),
+            },
+            DataPlaneDelta::DocUpdate {
+                data_base64: doc_b64.clone(),
+            },
+        )
+        .unwrap();
+    }
+
+    let repo = Arc::new(EngineScheduleRepo::new(Arc::clone(&hub)));
+    let layout = SqliteDataLayout::with_machine_id(&data_dir, &mid.0);
+    let ledger = Arc::new(SqliteScheduleLedgerStore::open(&layout.schedules_db()).unwrap());
+
+    for (id, prompt, act_id, run_key, fp, _) in &built {
+        let payload = json!({
+            "runKey": run_key,
+            "workspaceId": ws.0,
+            "scheduleId": id,
+            "activationId": act_id,
+            "machineId": mid.0,
+            "agentConfigId": "codex",
+            "scheduledFor": planned_at,
+            "plannedAt": planned_at,
+            "definitionFingerprint": fp,
+            "state": "pending",
+            "manual": false,
+            "sessionId": format!("sess_{id}"),
+            "userTurnId": format!("turn_{id}"),
+            "sourceEntryId": format!("src_{id}"),
+            "attempts": 0,
+            "definition": {
+                "scheduleId": id,
+                "retryPolicy": { "dispatchMaxAttempts": 3, "dispatchMaxAgeMs": 3_600_000 }
+            },
+            "prompt": prompt
+        });
+        ledger
+            .commit_planned_slot(
+                &ScheduleCursorRecord {
+                    workspace_id: ws.clone(),
+                    schedule_id: (*id).to_string(),
+                    activation_id: (*act_id).to_string(),
+                    fingerprint: fp.clone(),
+                    last_slot: Some(planned_at),
+                    next_slot: None,
+                    updated_at: planned_at,
+                },
+                Some(&ScheduleLedgerRunRecord {
+                    run_key: (*run_key).to_string(),
+                    workspace_id: ws.clone(),
+                    schedule_id: (*id).to_string(),
+                    state: ScheduleRunState::Pending,
+                    planned_at,
+                    payload_json: payload.to_string(),
+                }),
+            )
+            .unwrap();
+    }
+
+    let (runtime, _sqlite, acp) = build_test_runtime(
+        &data_dir,
+        &mid,
+        &hub,
+        Arc::clone(&repo) as Arc<dyn ScheduleRepoPort>,
+        Arc::clone(&ledger) as Arc<dyn ScheduleLedgerPort>,
+        now_tick as u64,
+    );
+
+    let _ = tick_schedules_via_runtime(&runtime, &ws, &owner.0, now_tick).await;
+
+    assert_eq!(acp.0.load(Ordering::SeqCst), 0);
+    assert!(repo.list_managed_schedules(&ws, 20, 0).unwrap().is_empty());
+    let catalog = repo.list_schedules(&ws, None, 20, 0).unwrap();
+    assert_eq!(catalog.len(), built.len());
+
+    for (id, prompt, act_id, run_key, fp, _) in &built {
+        let shown = repo.get_schedule(&ws, id).unwrap().unwrap();
+        assert!(shown.enabled);
+        assert_eq!(shown.prompt_text, *prompt);
+        assert_eq!(shown.definition_fingerprint, *fp);
+
+        let run = ledger.get_run(run_key).unwrap().unwrap();
+        assert_eq!(
+            run.state,
+            ScheduleRunState::Pending,
+            "pre-existing active TS run for {id} must not be cleared or marked Skipped"
+        );
+        let cursor = ledger
+            .read_planning_cursor(&ws, id, act_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(cursor.fingerprint, *fp);
+    }
+
+    runtime.shutdown().await;
+}
