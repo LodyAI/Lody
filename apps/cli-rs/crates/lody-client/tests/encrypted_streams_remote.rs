@@ -19,9 +19,9 @@ use lody_ports::{
 use loro_e2ee::loro_e2ee_core::ProtocolProfile;
 use loro_e2ee::{MemE2eeStore, SimControlCloud};
 use loro_repo_client::loro_repo_types::{
-    ClientEnvelope, ClientRequest, EncryptionPolicy, EngineIdentity, KEYRING_SECRET_FRAME_TAG,
-    RemoteConfig, RoomKind, RpcResult, ServerMessage, TxId, UpdateOrigin, WireValue,
-    decode_json_body, decode_keyring_secret_frame, encode_length_prefixed,
+    ClientEnvelope, ClientRequest, EncryptionPolicy, EngineIdentity, FlockEntry, FlockOp,
+    KEYRING_SECRET_FRAME_TAG, RemoteConfig, RoomKind, RpcResult, ServerMessage, TxId, UpdateOrigin,
+    WireValue, decode_json_body, decode_keyring_secret_frame, encode_length_prefixed,
 };
 use loro_repo_client::{AuthTokenProvider, ClientOptions, FramedStreamTransport, RepoClient};
 use parking_lot::Mutex;
@@ -80,7 +80,38 @@ impl ClientHostBridge for TestHostBridge {
     }
 }
 
-struct MockAuthAccess;
+struct MockAuthAccess {
+    startup_bearer: Option<String>,
+    active_bearer: Mutex<Option<String>>,
+}
+
+impl Default for MockAuthAccess {
+    fn default() -> Self {
+        Self::for_token("host-bearer-1")
+    }
+}
+
+impl MockAuthAccess {
+    fn for_token(token: &str) -> Self {
+        Self {
+            startup_bearer: Some(token.to_string()),
+            active_bearer: Mutex::new(Some(token.to_string())),
+        }
+    }
+
+    fn user_for_bearer(token: &str) -> Option<UserId> {
+        let trimmed = token.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let user = if trimmed == "host-bearer-b" || trimmed.starts_with("host-bearer-bob") {
+            "user-bob"
+        } else {
+            "user-alice"
+        };
+        Some(UserId(user.to_string()))
+    }
+}
 
 #[async_trait]
 impl AuthAndAccessPort for MockAuthAccess {
@@ -100,7 +131,31 @@ impl AuthAndAccessPort for MockAuthAccess {
     }
 
     async fn current_user_id(&self) -> PortResult<Option<UserId>> {
-        Ok(Some(UserId("user-alice".to_string())))
+        Ok(self
+            .active_bearer
+            .lock()
+            .as_deref()
+            .and_then(Self::user_for_bearer))
+    }
+
+    fn has_local_auth_credential(&self) -> Option<bool> {
+        Some(self.active_bearer.lock().is_some())
+    }
+
+    async fn verify_bearer_user_id(&self, bearer_token: &str) -> PortResult<Option<UserId>> {
+        Ok(Self::user_for_bearer(bearer_token))
+    }
+
+    fn sync_bearer_token(&self, bearer_token: Option<&str>) -> bool {
+        *self.active_bearer.lock() = bearer_token
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(ToOwned::to_owned);
+        true
+    }
+
+    fn restore_startup_bearer_token(&self) {
+        *self.active_bearer.lock() = self.startup_bearer.clone();
     }
 }
 
@@ -206,12 +261,15 @@ impl LodyControlBackend for ScriptedControlBackend {
     }
 }
 
+type FlockRowList = Vec<(Vec<WireValue>, WireValue)>;
+
 struct TestWireServer {
     tx: u64,
     engine_capabilities: Vec<String>,
     created_rooms: Vec<(String, RoomKind, String, EncryptionPolicy)>,
     import_writers: Vec<(String, String, Option<String>)>,
     flock_writers: Vec<(String, String, Option<String>)>,
+    flocks: BTreeMap<(String, String), FlockRowList>,
     flock_scan_pause: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
     configured_remotes: Vec<(String, RemoteConfig)>,
     registered_auth_providers: Vec<Vec<String>>,
@@ -243,6 +301,7 @@ fn spawn_test_wire_server() -> (Arc<RepoClient>, Arc<Mutex<TestWireServer>>) {
         created_rooms: Vec::new(),
         import_writers: Vec::new(),
         flock_writers: Vec::new(),
+        flocks: BTreeMap::new(),
         flock_scan_pause: None,
         configured_remotes: Vec::new(),
         registered_auth_providers: Vec::new(),
@@ -421,10 +480,19 @@ fn spawn_test_wire_server() -> (Arc<RepoClient>, Arc<Mutex<TestWireServer>>) {
                     ClientRequest::FlockBatch {
                         namespace,
                         room,
+                        ops,
                         writer,
                         ..
                     } => {
-                        g.flock_writers.push((namespace, room.id, writer));
+                        g.flock_writers
+                            .push((namespace.clone(), room.id.clone(), writer));
+                        let table = g.flocks.entry((namespace, room.id)).or_default();
+                        for op in ops {
+                            if let FlockOp::Put { key, value } = op {
+                                table.retain(|(existing_k, _)| existing_k != &key);
+                                table.push((key, value));
+                            }
+                        }
                         Some(RpcResult::Ack {
                             tx_id: tx,
                             room_tx_id: tx,
@@ -444,11 +512,31 @@ fn spawn_test_wire_server() -> (Arc<RepoClient>, Arc<Mutex<TestWireServer>>) {
                             snapshot: WireValue::default(),
                         })
                     }
-                    ClientRequest::FlockScan { .. } => {
+                    ClientRequest::FlockScan {
+                        namespace,
+                        room,
+                        query,
+                    } => {
                         pause_before_send = g.flock_scan_pause.take();
-                        Some(RpcResult::Ack {
+                        let prefix = query.prefix.unwrap_or_default();
+                        let entries: Vec<FlockEntry> = g
+                            .flocks
+                            .get(&(namespace, room.id))
+                            .map(|table| {
+                                table
+                                    .iter()
+                                    .filter(|(k, _)| k.starts_with(&prefix))
+                                    .map(|(k, v)| FlockEntry {
+                                        key: k.clone(),
+                                        value: v.clone(),
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        Some(RpcResult::FlockEntries {
                             tx_id: tx,
                             room_tx_id: tx,
+                            entries,
                         })
                     }
                     ClientRequest::FlockSubscribeChanges { .. } => Some(RpcResult::Subscribed {
@@ -539,7 +627,7 @@ fn make_client(
     let (repo_client, wire) = spawn_test_wire_server();
     let backend = Arc::new(ScriptedControlBackend {
         profile: test_profile(),
-        auth: MockAuthAccess,
+        auth: MockAuthAccess::default(),
         streams: CountingStreamsTokens {
             calls: AtomicUsize::new(0),
         },
@@ -1068,7 +1156,8 @@ async fn encrypted_workspace_key_timing_and_multi_workspace_isolation() {
         }
     }
 
-    // Account/session restart clears pinned buckets; next session does not reuse old bucket.
+    // Account/session restart clears pinned buckets & unlocks; locked state rejects before legitimate unlock.
+    let pre_stop_calls = peer_backend.e2ee_control.calls.lock().len();
     peer.stop().await.expect("stop before account switch");
     peer.start(ClientStartConfig {
         server_profile: test_profile(),
@@ -1077,7 +1166,39 @@ async fn encrypted_workspace_key_timing_and_multi_workspace_isolation() {
         read_only_offline: false,
     })
     .await
-    .expect("restart for second account");
+    .expect("restart for next session");
+
+    let locked_sync_a = peer
+        .execute(ClientCommand::Workspace {
+            action: "sync".to_string(),
+            workspace_id: Some(ws_a.clone()),
+            payload: json!({}),
+        })
+        .await
+        .expect_err("restarted locked ws-a must reject sync before unlock");
+    assert_eq!(locked_sync_a.kind, PortErrorKind::Unavailable);
+    let locked_auth_a = peer_engine
+        .authorize_encrypted_content(&ws_a, &genesis_a)
+        .await
+        .expect_err("restarted locked ws-a must reject credential access before unlock");
+    assert_eq!(locked_auth_a.kind, PortErrorKind::Unavailable);
+    assert_eq!(peer_backend.e2ee_control.calls.lock().len(), pre_stop_calls);
+
+    drop(
+        exec_e2ee(&peer, &ws_a, "unlock", json!({}))
+            .await
+            .expect("unlock ws-a cleanly after restart"),
+    );
+    let locked_sync_b = peer
+        .execute(ClientCommand::Workspace {
+            action: "sync".to_string(),
+            workspace_id: Some(ws_b.clone()),
+            payload: json!({}),
+        })
+        .await
+        .expect_err("unlocking ws-a must keep ws-b locked and isolated");
+    assert_eq!(locked_sync_b.kind, PortErrorKind::Unavailable);
+
     peer_backend
         .e2ee_control
         .scripted
@@ -1094,7 +1215,7 @@ async fn encrypted_workspace_key_timing_and_multi_workspace_isolation() {
         payload: json!({}),
     })
     .await
-    .expect("second session accepts new account bucket after clear_all");
+    .expect("unlocked restarted ws-a accepts new bucket after clear_all");
     let latest_ws_a = peer_wire
         .lock()
         .configured_remotes
@@ -1103,6 +1224,28 @@ async fn encrypted_workspace_key_timing_and_multi_workspace_isolation() {
         .find(|(ns, _)| ns == &ws_a.0)
         .and_then(|(_, c)| c.bucket.clone());
     assert_eq!(latest_ws_a.as_deref(), Some("bkt-account-2"));
+
+    drop(
+        exec_e2ee(&peer, &ws_b, "unlock", json!({}))
+            .await
+            .expect("unlock ws-b independently"),
+    );
+    *peer_backend.e2ee_control.default_gateway.lock() = "https://gw-b-2.example".to_string();
+    peer.execute(ClientCommand::Workspace {
+        action: "sync".to_string(),
+        workspace_id: Some(ws_b.clone()),
+        payload: json!({}),
+    })
+    .await
+    .expect("unlocked ws-b syncs with isolated credential and bucket");
+    let latest_ws_b = peer_wire
+        .lock()
+        .configured_remotes
+        .iter()
+        .rev()
+        .find(|(ns, _)| ns == &ws_b.0)
+        .and_then(|(_, c)| c.bucket.clone());
+    assert_eq!(latest_ws_b.as_deref(), Some("bkt-ws-b"));
 
     // Plaintext workspace uses StreamsTokenPort when challenged by server.
     peer_wire
@@ -1615,7 +1758,7 @@ async fn encrypted_remote_cached_grant_hit_rejects_after_stop_start_without_pois
     let (repo_client, wire) = spawn_test_wire_server();
     let backend = Arc::new(ScriptedControlBackend {
         profile: test_profile(),
-        auth: MockAuthAccess,
+        auth: MockAuthAccess::default(),
         streams: CountingStreamsTokens {
             calls: AtomicUsize::new(0),
         },
@@ -2012,13 +2155,14 @@ async fn write_device_note_rejects_account_switch_or_lock_during_scan_and_preser
         let (repo_client, wire) = spawn_test_wire_server();
         let backend = Arc::new(ScriptedControlBackend {
             profile: test_profile(),
-            auth: MockAuthAccess,
+            auth: MockAuthAccess::for_token(token_val),
             streams: CountingStreamsTokens {
                 calls: AtomicUsize::new(0),
             },
             e2ee_control: ScriptedE2eeControl {
                 relays: IrohRelaySet {
                     urls: vec!["https://relay.lody.ai".to_string()],
+                    bearer_token: None,
                 },
                 clock: Arc::clone(&clock),
                 default_gateway: Mutex::new("https://gw-dn-interleave.example/e2ee".to_string()),
@@ -2052,7 +2196,8 @@ async fn write_device_note_rejects_account_switch_or_lock_during_scan_and_preser
 
     let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
 
-    // 1. Account switch while write_device_note is awaiting load_device_notes must reject without FlockBatch.
+    // 1. Cross-user account switch ("host-bearer-a" user-alice -> "host-bearer-b" user-bob)
+    //    while write_device_note is awaiting load_device_notes must reject without FlockBatch.
     let cloud1 = Arc::new(SimControlCloud::new(ProtocolProfile::LODY_V1));
     let (rt1, wire1, host1) = make_mutable_client("host-bearer-a", cloud1, Arc::clone(&clock));
     let dir1 = tempfile::tempdir().expect("dir1");
@@ -2096,7 +2241,7 @@ async fn write_device_note_rejects_account_switch_or_lock_during_scan_and_preser
     let switch_err = write_task1
         .await
         .expect("join write_task1")
-        .expect_err("account switch during scan must reject FlockBatch");
+        .expect_err("cross-account switch during scan must reject FlockBatch");
     assert_eq!(switch_err.kind, PortErrorKind::Unauthorized);
     assert!(
         wire1.lock().flock_writers.is_empty(),
@@ -2105,9 +2250,10 @@ async fn write_device_note_rejects_account_switch_or_lock_during_scan_and_preser
     rt1.stop().await.expect("stop rt1");
 
     // 2. Workspace lock while awaiting load_device_notes must reject without FlockBatch;
-    //    same-account read_only_offline unlock + write_device_note succeeds with writer Some("default").
+    //    same-user token refresh ("host-bearer-same" -> "host-bearer-a2") via sync_bearer_token,
+    //    offline unlock local write, and real FlockEntries duplicate suppression all succeed.
     let cloud2 = Arc::new(SimControlCloud::new(ProtocolProfile::LODY_V1));
-    let (rt2, wire2, _) = make_mutable_client("host-bearer-same", cloud2, Arc::clone(&clock));
+    let (rt2, wire2, host2) = make_mutable_client("host-bearer-same", cloud2, Arc::clone(&clock));
     let dir2 = tempfile::tempdir().expect("dir2");
     rt2.start(ClientStartConfig {
         server_profile: test_profile(),
@@ -2160,6 +2306,37 @@ async fn write_device_note_rejects_account_switch_or_lock_during_scan_and_preser
         "stale writer must never emit FlockBatch after mid-read workspace lock"
     );
 
+    // Re-unlock online and perform a same-user token refresh during FlockScan -> succeeds.
+    drop(
+        exec_e2ee(&rt2, &ws2, "unlock", json!({}))
+            .await
+            .expect("re-unlock ws2 online"),
+    );
+    let entered2_refresh = Arc::new(Notify::new());
+    let release2_refresh = Arc::new(Notify::new());
+    wire2.lock().flock_scan_pause =
+        Some((Arc::clone(&entered2_refresh), Arc::clone(&release2_refresh)));
+    let rt2_refresh_bg = Arc::clone(&rt2);
+    let ws2_refresh_bg = ws2.clone();
+    let dev2_refresh_bg = dev2.clone();
+    let refresh_write = tokio::spawn(async move {
+        exec_e2ee(
+            &rt2_refresh_bg,
+            &ws2_refresh_bg,
+            "write_device_note",
+            json!({ "deviceId": dev2_refresh_bg, "by": "approver" }),
+        )
+        .await
+    });
+    entered2_refresh.notified().await;
+    *host2.token.lock() = Some("host-bearer-a2".to_string());
+    release2_refresh.notify_one();
+    let online_written = refresh_write
+        .await
+        .expect("join refresh_write")
+        .expect("same-user token refresh during scan continues cleanly");
+    assert_eq!(online_written["written"], true);
+
     // Same-account offline restart + unlock preserves local device note writes with writer "default".
     rt2.stop().await.expect("stop rt2 online");
     rt2.start(ClientStartConfig {
@@ -2187,5 +2364,15 @@ async fn write_device_note_rejects_account_switch_or_lock_during_scan_and_preser
     assert!(wire2.lock().flock_writers.iter().any(|(ns, id, w)| {
         ns == &ws2.0 && id == "ws-dn-lock:dn" && w.as_deref() == Some("default")
     }));
+    // Real FlockEntries returned by FlockScan make a duplicate device note write idempotent.
+    let repeat_written = exec_e2ee(
+        &rt2,
+        &ws2,
+        "write_device_note",
+        json!({ "deviceId": dev2, "by": "device", "label": "Duplicate Ignored" }),
+    )
+    .await
+    .expect("idempotent repeat write reads existing FlockEntries");
+    assert_eq!(repeat_written["written"], false);
     rt2.stop().await.expect("stop rt2 offline");
 }
