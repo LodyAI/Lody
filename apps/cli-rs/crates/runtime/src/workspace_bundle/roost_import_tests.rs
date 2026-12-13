@@ -502,13 +502,22 @@ mod cases {
             .expect("readRange");
         let read_turns = page_res.result.as_array().expect("turns array");
         assert_eq!(read_turns.len(), 265);
-        assert_eq!(read_turns[0]["id"], "turn-0000");
-        assert_eq!(read_turns[0]["inputConfig"]["agentRoleId"], "role-1");
-        assert_eq!(read_turns[2]["role"], "system");
-        assert_eq!(read_turns[2]["id"], "turn-0002");
-        assert_eq!(read_turns[4]["inputConfig"]["agentRoleId"], Value::Null);
-        assert_eq!(read_turns[5]["items"][1]["text"], "edited answer 5");
-        assert_eq!(read_turns[264]["id"], "turn-0264");
+        for idx in [0usize, 2, 4, 5, 264] {
+            assert_eq!(read_turns[idx]["state"], json!("ready"));
+        }
+        assert_eq!(read_turns[0]["turn"]["id"], "turn-0000");
+        assert_eq!(
+            read_turns[0]["turn"]["inputConfig"]["agentRoleId"],
+            "role-1"
+        );
+        assert_eq!(read_turns[2]["turn"]["role"], "system");
+        assert_eq!(read_turns[2]["turn"]["id"], "turn-0002");
+        assert_eq!(
+            read_turns[4]["turn"]["inputConfig"]["agentRoleId"],
+            Value::Null
+        );
+        assert_eq!(read_turns[5]["turn"]["items"][1]["text"], "edited answer 5");
+        assert_eq!(read_turns[264]["turn"]["id"], "turn-0264");
 
         // Verify pending turn admission respects importFence (pending turn-0264 and mq q-pending must NOT dispatch).
         let pending = dp
@@ -1318,6 +1327,7 @@ mod cases {
             .expect("read visible roost history");
         let entries = visible.result.as_array().expect("roost entries");
         assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0]["id"], "mid-user-1");
+        assert_eq!(entries[0]["state"], json!("ready"));
+        assert_eq!(entries[0]["turn"]["id"], "mid-user-1");
     }
 }
