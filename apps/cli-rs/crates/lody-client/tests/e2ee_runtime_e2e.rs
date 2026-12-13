@@ -2753,16 +2753,6 @@ async fn first_time_personal_device_discovers_e2ee_workspaces_and_pairs_without_
     .expect("pair_approve");
     assert_eq!(approved["approvedDeviceId"], peer_device_id);
 
-    let rot = exec_e2ee(
-        &admin,
-        &ws_a,
-        "rotate_epoch",
-        json!({ "kind": "publish_epoch" }),
-    )
-    .await
-    .expect("rotate_epoch");
-    assert_eq!(rot["epoch"], 1);
-
     let completed = exec_e2ee(&peer, &ws_a, "pair_complete", json!({}))
         .await
         .expect("pair_complete using pairing-resolved memberId");
@@ -2776,10 +2766,21 @@ async fn first_time_personal_device_discovers_e2ee_workspaces_and_pairs_without_
         }
     );
 
+    let rot = exec_e2ee(
+        &admin,
+        &ws_a,
+        "rotate_epoch",
+        json!({ "kind": "publish_epoch" }),
+    )
+    .await
+    .expect("rotate_epoch");
+    assert_eq!(rot["epoch"], 1);
+
     let synced = exec_e2ee(&peer, &ws_a, "sync_envelopes", json!({}))
         .await
         .expect("sync_envelopes after completion");
     assert_eq!(synced["installedEpochs"], json!([1]));
+    assert_eq!(synced["state"]["phase"], "unlocked");
 
     // Only after approval + completion + key installation does authorized encrypted stream sync succeed.
     let stream_sync = exec_ws_sync(&peer, &ws_a)
