@@ -2093,3 +2093,364 @@ fn deactivated_ts_mode_recovers_native_unsent_submitting_once_while_preserving_t
         .unwrap();
     assert_eq!(auto_consumed, 1);
 }
+
+#[test]
+fn deactivated_ts_mode_recovers_all_native_categories_including_schedule_and_rejects_ts_automatic_and_dispatched()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let layout = SqliteDataLayout::with_machine_id(dir.path(), "mach_deact_all_cats");
+    let db_path = layout.operations_db();
+    std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+
+    let ws_deact = WorkspaceId("ws_ts_migrated_deact".to_string());
+    let uid = UserId("u_all_cats".to_string());
+
+    let sid_human = SessionId("00000000-0000-4000-8000-000000000901".to_string());
+    let sid_task = SessionId("00000000-0000-4000-8000-000000000902".to_string());
+    let sid_sched = SessionId("00000000-0000-4000-8000-000000000903".to_string());
+    let sid_auto = SessionId("00000000-0000-4000-8000-000000000904".to_string());
+    let sid_ts_auto_uuid = SessionId("00000000-0000-4000-8000-000000000905".to_string());
+    let sid_sched_submitted = SessionId("00000000-0000-4000-8000-000000000906".to_string());
+    let sid_sched_fenced = SessionId("00000000-0000-4000-8000-000000000907".to_string());
+
+    // Simulate TS `InboxSqlite.migrate()` -> `activate()` -> normal `deactivate()` (`owner = ''`).
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS orchestration_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             INSERT OR IGNORE INTO orchestration_meta(key, value) VALUES ('inbox_sequence', '100');
+             CREATE TABLE IF NOT EXISTS inbox_recoveries(
+                 workspace_id TEXT NOT NULL, session_id TEXT NOT NULL, snapshot_token TEXT NOT NULL,
+                 execution_id TEXT, recovered_at TEXT NOT NULL,
+                 PRIMARY KEY(workspace_id,session_id,snapshot_token));
+             CREATE TABLE IF NOT EXISTS inbox_stops(
+                 workspace_id TEXT NOT NULL, session_id TEXT NOT NULL, cancel_id TEXT NOT NULL,
+                 execution_id TEXT NOT NULL, user_id TEXT NOT NULL, revision INTEGER NOT NULL,
+                 PRIMARY KEY(workspace_id,session_id,cancel_id));
+             CREATE TABLE IF NOT EXISTS inbox_resources(
+                 workspace_id TEXT NOT NULL, session_id TEXT NOT NULL, user_id TEXT NOT NULL,
+                 execution_id TEXT NOT NULL, identity_json TEXT, state TEXT NOT NULL DEFAULT 'active',
+                 cause TEXT, generation INTEGER NOT NULL DEFAULT 0,
+                 PRIMARY KEY(workspace_id,session_id,execution_id));
+             CREATE TABLE IF NOT EXISTS inbox_modes(
+                 workspace_id TEXT PRIMARY KEY, owner TEXT NOT NULL,
+                 protocol INTEGER NOT NULL CHECK(protocol=2));
+             CREATE TABLE IF NOT EXISTS inbox_sessions(
+                 workspace_id TEXT NOT NULL, session_id TEXT NOT NULL, user_id TEXT NOT NULL,
+                 revision INTEGER NOT NULL DEFAULT 0, paused INTEGER NOT NULL DEFAULT 0,
+                 blocked INTEGER NOT NULL DEFAULT 0, active_execution TEXT, active_input TEXT,
+                 last_chain_depth INTEGER NOT NULL DEFAULT 0, config_json TEXT,
+                 PRIMARY KEY(workspace_id,session_id,user_id));
+             CREATE TABLE IF NOT EXISTS inbox_results(
+                 sequence INTEGER PRIMARY KEY, workspace_id TEXT NOT NULL, session_id TEXT NOT NULL,
+                 user_id TEXT NOT NULL, operation_id TEXT NOT NULL, operation_kind TEXT NOT NULL,
+                 source_turn_id TEXT, created_at TEXT, completed_at TEXT, chain_depth INTEGER NOT NULL,
+                 completion_json TEXT NOT NULL, automatic_eligible INTEGER NOT NULL DEFAULT 1,
+                 claim TEXT, consumed INTEGER NOT NULL DEFAULT 0, consumed_at TEXT,
+                 UNIQUE(session_id,operation_id));
+             CREATE TABLE IF NOT EXISTS inbox_inputs(
+                 workspace_id TEXT NOT NULL, session_id TEXT NOT NULL, user_id TEXT NOT NULL,
+                 input_id TEXT NOT NULL, kind TEXT NOT NULL, revision INTEGER NOT NULL,
+                 canceled INTEGER NOT NULL DEFAULT 0, finished INTEGER NOT NULL DEFAULT 0,
+                 cancellation_reason TEXT,
+                 PRIMARY KEY(workspace_id,session_id,input_id));
+             CREATE TABLE IF NOT EXISTS inbox_releases(
+                 workspace_id TEXT NOT NULL, session_id TEXT NOT NULL, user_id TEXT NOT NULL,
+                 execution_id TEXT NOT NULL, outcome TEXT NOT NULL, watermark INTEGER NOT NULL,
+                 PRIMARY KEY(workspace_id,session_id,execution_id));
+             CREATE TABLE IF NOT EXISTS inbox_intents(
+                 intent_id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, session_id TEXT NOT NULL,
+                 user_id TEXT NOT NULL, execution_id TEXT NOT NULL, watermark INTEGER NOT NULL,
+                 input_json TEXT NOT NULL, batch_id TEXT, state TEXT NOT NULL DEFAULT 'pending',
+                 UNIQUE(workspace_id,session_id,execution_id));
+             CREATE TABLE IF NOT EXISTS inbox_batches(
+                 batch_id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, session_id TEXT NOT NULL,
+                 user_id TEXT NOT NULL, input_id TEXT NOT NULL, kind TEXT NOT NULL,
+                 config_json TEXT NOT NULL, revision INTEGER NOT NULL, owner TEXT NOT NULL,
+                 watermark INTEGER NOT NULL, member_count INTEGER NOT NULL CHECK(member_count>0),
+                 chain_depth INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'prepared', cause TEXT);
+             CREATE UNIQUE INDEX IF NOT EXISTS inbox_live_input
+                 ON inbox_batches(workspace_id,session_id,input_id)
+                 WHERE state IN ('prepared','submitting','submitted','unknown');
+             CREATE TABLE IF NOT EXISTS inbox_members(
+                 batch_id TEXT NOT NULL REFERENCES inbox_batches(batch_id),
+                 sequence INTEGER NOT NULL REFERENCES inbox_results(sequence),
+                 PRIMARY KEY(batch_id,sequence));
+             CREATE TABLE IF NOT EXISTS inbox_read_turns(
+                 workspace_id TEXT NOT NULL, session_id TEXT NOT NULL, user_id TEXT NOT NULL,
+                 target_session_id TEXT NOT NULL, assistant_turn_id TEXT NOT NULL,
+                 PRIMARY KEY(workspace_id,session_id,user_id,target_session_id,assistant_turn_id));",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO inbox_modes (workspace_id, owner, protocol) VALUES (?1, 'ts-runtime-uuid', 2)",
+            rusqlite::params![&ws_deact.0],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE inbox_modes SET owner = '' WHERE workspace_id = ?1 AND owner = 'ts-runtime-uuid'",
+            rusqlite::params![&ws_deact.0],
+        )
+        .unwrap();
+    }
+
+    let native_cases = [
+        (
+            &sid_human,
+            "t_cat_human",
+            InboxCategory::Human,
+            "NATIVE-HUMAN",
+        ),
+        (
+            &sid_task,
+            "t_cat_task",
+            InboxCategory::DelegatedReceiptBatch,
+            "NATIVE-TASK",
+        ),
+        (
+            &sid_sched,
+            "t_cat_schedule",
+            InboxCategory::Schedule,
+            "NATIVE-SCHEDULE",
+        ),
+        (
+            &sid_auto,
+            "t_cat_automation",
+            InboxCategory::Automation,
+            "NATIVE-AUTOMATION",
+        ),
+    ];
+
+    // 1. Admit and claim all 4 Rust InboxCategory variants + 2 native Schedule turns that cross dispatch fence/Submitted,
+    //    then crash before completing send on the 4 unsent turns.
+    {
+        let store = SqliteStore::open(layout.clone()).unwrap();
+        for (sid, turn_id, category, prompt) in native_cases {
+            assert_eq!(
+                store
+                    .admit_turn(&AdmittedTurnInput {
+                        mcp_server_ids: Vec::new(),
+                        workspace_id: ws_deact.clone(),
+                        session_id: sid.clone(),
+                        turn_id: TurnId(turn_id.to_string()),
+                        category,
+                        verified_requester: uid.clone(),
+                        prompt_text: prompt.to_string(),
+                        adapter_id: "codex".to_string(),
+                        custom_acp: None,
+                        signed_intent_verified: false,
+                        signature_hex: None,
+                    })
+                    .unwrap(),
+                AdmissionVerdict::Admitted
+            );
+            let claimed = store.claim_next_runnable(&ws_deact, sid).unwrap().unwrap();
+            assert_eq!(claimed.turn_id.0, turn_id);
+            assert_eq!(claimed.category, category);
+        }
+
+        // Native Schedule turn that already reached `Submitted` before restart must NEVER replay.
+        assert_eq!(
+            store
+                .admit_turn(&AdmittedTurnInput {
+                    mcp_server_ids: Vec::new(),
+                    workspace_id: ws_deact.clone(),
+                    session_id: sid_sched_submitted.clone(),
+                    turn_id: TurnId("t_sched_submitted".to_string()),
+                    category: InboxCategory::Schedule,
+                    verified_requester: uid.clone(),
+                    prompt_text: "SCHED-ALREADY-SUBMITTED".to_string(),
+                    adapter_id: "codex".to_string(),
+                    custom_acp: None,
+                    signed_intent_verified: false,
+                    signature_hex: None,
+                })
+                .unwrap(),
+            AdmissionVerdict::Admitted
+        );
+        let claimed_sub = store
+            .claim_next_runnable(&ws_deact, &sid_sched_submitted)
+            .unwrap()
+            .unwrap();
+        store
+            .update_submission_stage(
+                &ws_deact,
+                &sid_sched_submitted,
+                &claimed_sub.turn_id,
+                SubmissionStage::Submitted,
+            )
+            .unwrap();
+
+        // Native Schedule turn whose session already recorded an active execution fence before restart must NEVER replay.
+        assert_eq!(
+            store
+                .admit_turn(&AdmittedTurnInput {
+                    mcp_server_ids: Vec::new(),
+                    workspace_id: ws_deact.clone(),
+                    session_id: sid_sched_fenced.clone(),
+                    turn_id: TurnId("t_sched_fenced".to_string()),
+                    category: InboxCategory::Schedule,
+                    verified_requester: uid.clone(),
+                    prompt_text: "SCHED-EXEC-FENCED".to_string(),
+                    adapter_id: "codex".to_string(),
+                    custom_acp: None,
+                    signed_intent_verified: false,
+                    signature_hex: None,
+                })
+                .unwrap(),
+            AdmissionVerdict::Admitted
+        );
+        let _claimed_fenced = store
+            .claim_next_runnable(&ws_deact, &sid_sched_fenced)
+            .unwrap()
+            .unwrap();
+    }
+
+    // Seed dispatch fence on sid_sched_fenced and a TS `automatic` UUID batch (no `inbox_inputs` row).
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute(
+            "UPDATE inbox_sessions SET active_execution = 'exec_sched_live'
+             WHERE workspace_id = ?1 AND session_id = ?2",
+            rusqlite::params![&ws_deact.0, &sid_sched_fenced.0],
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO inbox_sessions
+             (workspace_id, session_id, user_id, revision, paused, blocked, active_execution, active_input, last_chain_depth)
+             VALUES (?1, ?2, ?3, 1, 0, 0, NULL, NULL, 0)",
+            rusqlite::params![&ws_deact.0, &sid_ts_auto_uuid.0, &uid.0],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO inbox_results
+             (sequence, workspace_id, session_id, user_id, operation_id, operation_kind,
+              source_turn_id, chain_depth, completion_json, automatic_eligible, claim, consumed)
+             VALUES (201, ?1, ?2, ?3, 'op_ts_auto_uuid', 'session_chat', 't_src_uuid', 0,
+                     '{\"type\":\"result\",\"value\":{\"items\":[]}}', 1, '9f1c2d3e-4444-4000-8000-000000000201', 0)",
+            rusqlite::params![&ws_deact.0, &sid_ts_auto_uuid.0, &uid.0],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO inbox_batches
+             (batch_id, workspace_id, session_id, user_id, input_id, kind, config_json,
+              revision, owner, watermark, member_count, chain_depth, state, cause)
+             VALUES ('9f1c2d3e-4444-4000-8000-000000000201', ?1, ?2, ?3, 'completion:201', 'automatic',
+                     '{\"prompt\":\"TS-AUTO-UUID\"}', 1, 'ts-runtime-uuid', 201, 1, 0, 'submitting', NULL)",
+            rusqlite::params![&ws_deact.0, &sid_ts_auto_uuid.0, &uid.0],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO inbox_members (batch_id, sequence)
+             VALUES ('9f1c2d3e-4444-4000-8000-000000000201', 201)",
+            [],
+        )
+        .unwrap();
+    }
+
+    // 2. Restart #1: all 4 native categories recover once (including Schedule -> Submitted -> Settled),
+    //    while TS automatic UUID and dispatched Schedule turns stay unknown and are never re-dispatched.
+    {
+        let recovered = SqliteStore::open(layout.clone()).unwrap();
+        for (sid, turn_id, category, prompt) in native_cases {
+            let reclaimed = recovered
+                .claim_next_runnable(&ws_deact, sid)
+                .unwrap()
+                .unwrap_or_else(|| panic!("native {category:?} batch must recover to prepared"));
+            assert_eq!(reclaimed.turn_id.0, turn_id);
+            assert_eq!(reclaimed.category, category);
+            assert_eq!(reclaimed.prompt_text, prompt);
+            assert!(
+                recovered
+                    .claim_next_runnable(&ws_deact, sid)
+                    .unwrap()
+                    .is_none(),
+                "native {category:?} batch must be claimed only once"
+            );
+            recovered
+                .update_submission_stage(
+                    &ws_deact,
+                    sid,
+                    &reclaimed.turn_id,
+                    SubmissionStage::Submitted,
+                )
+                .unwrap();
+            recovered
+                .update_submission_stage(
+                    &ws_deact,
+                    sid,
+                    &reclaimed.turn_id,
+                    SubmissionStage::Settled,
+                )
+                .unwrap();
+        }
+
+        for sid in [&sid_ts_auto_uuid, &sid_sched_submitted, &sid_sched_fenced] {
+            assert!(
+                recovered
+                    .claim_next_runnable(&ws_deact, sid)
+                    .unwrap()
+                    .is_none(),
+                "negative session {} must not be re-claimed",
+                sid.0
+            );
+        }
+        assert!(
+            recovered
+                .is_input_ended(
+                    &ws_deact,
+                    &sid_sched_submitted,
+                    &TurnId("t_sched_submitted".to_string()),
+                )
+                .unwrap()
+        );
+        assert!(
+            recovered
+                .is_input_ended(
+                    &ws_deact,
+                    &sid_sched_fenced,
+                    &TurnId("t_sched_fenced".to_string()),
+                )
+                .unwrap()
+        );
+    }
+
+    // 3. Restart #2: confirm settled Schedule (and all 4 categories) stay non-replayable and unknown states persist.
+    let reopened = SqliteStore::open(layout).unwrap();
+    for (sid, _, _, _) in native_cases {
+        assert!(
+            reopened
+                .claim_next_runnable(&ws_deact, sid)
+                .unwrap()
+                .is_none()
+        );
+    }
+    let conn = Connection::open(&db_path).unwrap();
+    for (sid, expected_batch_id) in [
+        (
+            &sid_ts_auto_uuid,
+            "9f1c2d3e-4444-4000-8000-000000000201".to_string(),
+        ),
+        (
+            &sid_sched_submitted,
+            format!(
+                "batch:{}:{}:t_sched_submitted",
+                ws_deact.0, sid_sched_submitted.0
+            ),
+        ),
+        (
+            &sid_sched_fenced,
+            format!("batch:{}:{}:t_sched_fenced", ws_deact.0, sid_sched_fenced.0),
+        ),
+    ] {
+        let state: String = conn
+            .query_row(
+                "SELECT state FROM inbox_batches WHERE workspace_id = ?1 AND session_id = ?2 AND batch_id = ?3",
+                rusqlite::params![&ws_deact.0, &sid.0, &expected_batch_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(state, "unknown", "{expected_batch_id} must stay unknown");
+    }
+}
