@@ -853,6 +853,203 @@ async fn roost_mcp_steer_applied_unknown_crash_retry_and_idle_followup() {
         "pre-ACP unsubmitted pending_apply must recover and run once when idle"
     );
 
+    // 4c. Busy `pending_apply` crash retry MUST NOT steer a second time; queues follow-up once.
+    let (busy_tx, busy_rx) = watch::channel(false);
+    acp_state.push_script(PromptScript::HoldUntilRelease {
+        release: busy_rx,
+        reply: "busy base done".to_string(),
+    });
+    let prompts_before_busy = acp_state.prompts().len();
+    dispatch_roost("sess_roost_unsub", "turn_u_busy_base", "busy base");
+    acp_state
+        .prompt_signal
+        .wait_for_at_least((prompts_before_busy + 1) as u64)
+        .await;
+
+    let mut busy_pa_req = inbox
+        .captured_accepts
+        .lock()
+        .expect("captured")
+        .get("op_r_unsubmitted")
+        .expect("captured accept")
+        .clone();
+    busy_pa_req.operation_id = "op_r_busy_pre_acp".to_string();
+    busy_pa_req.initial_items[0].target_session_id = Some("sess_roost_unsub".to_string());
+    busy_pa_req.initial_items[0].user_turn_id = Some("turn_busy_pa_1".to_string());
+    drop(
+        sqlite
+            .accept_or_match_operation(&busy_pa_req)
+            .expect("accept busy_pre_acp"),
+    );
+    hub.mutate_loro_session_doc(
+        &ws,
+        "sess_roost_unsub",
+        true,
+        &LoroSessionDocMutation::AppendUserTurn {
+            turn_id: "turn_busy_pa_1".to_string(),
+            user_id: uid.0.clone(),
+            author: None,
+            status: "pending_apply".to_string(),
+            text: "unsubmitted input must recover".to_string(),
+            items: None,
+            input_config: json!({
+                "prompt": "unsubmitted input must recover",
+                "cliType": "custom",
+                "agentType": "parity-mock",
+                "agentConfigId": "cfg-parity-v2",
+            }),
+            timestamp: "2026-01-01T00:00:00.000Z".to_string(),
+        },
+    )
+    .expect("append busy pending_apply");
+
+    let steers_before_busy_retry = acp_state.steer_calls.load(Ordering::SeqCst);
+    acp_state.push_script(PromptScript::ImmediateReply(
+        "recovered busy pending_apply ok".to_string(),
+    ));
+    let (bpa_err, bpa_res) = call(
+        "sess_caller_r",
+        "lody_session_chat",
+        json!({
+            "sessionId": "sess_roost_unsub",
+            "prompt": "unsubmitted input must recover",
+            "operationId": "op_r_busy_pre_acp",
+            "deliveryMode": "steer",
+        }),
+    )
+    .await;
+    assert!(
+        !bpa_err,
+        "busy pending_apply retry must enqueue cleanly: {bpa_res}"
+    );
+    assert_eq!(bpa_res["delivery"], "queued", "{bpa_res}");
+    assert_eq!(
+        acp_state.steer_calls.load(Ordering::SeqCst),
+        steers_before_busy_retry,
+        "existing pending_apply retry while target is busy must NEVER re-steer"
+    );
+
+    busy_tx.send_replace(true);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let (e, p) = call(
+                "sess_caller_r",
+                "lody_operation",
+                json!({ "action": "get", "operationId": "op_r_busy_pre_acp" }),
+            )
+            .await;
+            assert!(!e);
+            if p["state"] == "finished" {
+                assert_eq!(p["completion"]["value"]["items"][0]["status"], "succeeded");
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("busy pending_apply followup finished");
+    wait_idle("sess_roost_unsub").await;
+    assert_eq!(
+        acp_state
+            .prompts()
+            .iter()
+            .filter(|p| p.prompt == "unsubmitted input must recover")
+            .count(),
+        3,
+        "busy pending_apply retry must promote and run exactly once"
+    );
+
+    // 4d. Local pre-ACP retry MUST NOT mutate a pending_apply turn already settled by assistant.
+    let mut settled_race_req = busy_pa_req.clone();
+    settled_race_req.operation_id = "op_r_settled_pa_race".to_string();
+    settled_race_req.initial_items[0].user_turn_id = Some("turn_settled_pa_race".to_string());
+    drop(
+        sqlite
+            .accept_or_match_operation(&settled_race_req)
+            .expect("accept settled_pa_race"),
+    );
+    hub.mutate_loro_session_doc(
+        &ws,
+        "sess_roost_unsub",
+        true,
+        &LoroSessionDocMutation::AppendUserTurn {
+            turn_id: "turn_settled_pa_race".to_string(),
+            user_id: uid.0.clone(),
+            author: None,
+            status: "pending_apply".to_string(),
+            text: "unsubmitted input must recover".to_string(),
+            items: None,
+            input_config: json!({
+                "prompt": "unsubmitted input must recover",
+                "cliType": "custom",
+                "agentType": "parity-mock",
+                "agentConfigId": "cfg-parity-v2",
+            }),
+            timestamp: "2026-01-01T00:00:00.000Z".to_string(),
+        },
+    )
+    .expect("append settled_pa_race user");
+    hub.mutate_loro_session_doc(
+        &ws,
+        "sess_roost_unsub",
+        true,
+        &LoroSessionDocMutation::EnsureAssistantTurn {
+            assistant_id: "asst_settled_pa_race".to_string(),
+            user_turn_id: "turn_settled_pa_race".to_string(),
+            timestamp: "2026-01-01T00:00:01.000Z".to_string(),
+            started_at: 1_760_000_000_010,
+            model_info: None,
+        },
+    )
+    .expect("append settled_pa_race assistant");
+    hub.mutate_loro_session_doc(
+        &ws,
+        "sess_roost_unsub",
+        true,
+        &LoroSessionDocMutation::FinishAssistantTurn {
+            assistant_id: "asst_settled_pa_race".to_string(),
+            ended_at: 1_760_000_000_020,
+            error_text: None,
+        },
+    )
+    .expect("finish settled_pa_race assistant");
+    let (sr_err, sr_res) = call(
+        "sess_caller_r",
+        "lody_session_chat",
+        json!({
+            "sessionId": "sess_roost_unsub",
+            "prompt": "unsubmitted input must recover",
+            "operationId": "op_r_settled_pa_race",
+            "deliveryMode": "steer",
+        }),
+    )
+    .await;
+    assert!(!sr_err, "settled race retry should not fail: {sr_res}");
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    let settled_race_entries = hub
+        .roost_read_raw_entries(&ws, "sess_roost_unsub")
+        .expect("read entries after settled race");
+    let settled_race_row = settled_race_entries
+        .iter()
+        .rev()
+        .find(|e| e["id"] == "turn_settled_pa_race")
+        .expect("settled_pa_race row");
+    assert_eq!(
+        settled_race_row["status"], "pending_apply",
+        "local execution recovery must not flip already-settled pending_apply to pending"
+    );
+    assert_eq!(
+        acp_state
+            .prompts()
+            .iter()
+            .filter(|p| p.prompt == "unsubmitted input must recover")
+            .count(),
+        3,
+        "already-settled pending_apply must never re-execute ACP"
+    );
+
     // 5. Mid-ACP crash simulation (steerTurnStatuses="delivery_unknown", phase="dispatched"):
     let mut mid_req = inbox
         .captured_accepts

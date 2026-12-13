@@ -5,6 +5,8 @@ use crate::mcp_session_read_helpers::{
 };
 use crate::{DaemonDependencies, DaemonRuntime};
 
+#[path = "mcp_chat_recovery.rs"]
+mod mcp_chat_recovery;
 #[path = "mcp_operation_reconcile.rs"]
 mod mcp_operation_reconcile;
 use lody_app::{
@@ -2292,14 +2294,14 @@ impl DaemonRuntime {
         cfg_obj.insert("agentType".to_string(), json!(agent_type));
         cfg_obj.insert("agentConfigId".to_string(), json!(agent_config_id));
         cfg_obj.insert("chainDepth".to_string(), json!(target_chain_depth));
-        if let Some(m) = mode_id {
+        if let Some(ref m) = mode_id {
             cfg_obj.insert("modeId".to_string(), json!(m));
         }
-        if let Some(m) = model_id {
+        if let Some(ref m) = model_id {
             cfg_obj.insert("modelId".to_string(), json!(m));
         }
-        if let Some(cov) = config_option_values {
-            cfg_obj.insert("configOptionValues".to_string(), cov);
+        if let Some(ref cov) = config_option_values {
+            cfg_obj.insert("configOptionValues".to_string(), cov.clone());
         }
         if let Some(ref ids) = mcp_server_ids {
             cfg_obj.insert("mcpServerIds".to_string(), json!(ids));
@@ -2377,7 +2379,14 @@ impl DaemonRuntime {
             Ok(())
         };
 
-        let (already_delivery_unknown, already_progressed, entry_status, already_has_user_entry) = {
+        let (
+            already_delivery_unknown,
+            already_progressed,
+            entry_status,
+            entry_input_config,
+            already_has_user_entry,
+            is_latest_user_turn,
+        ) = {
             let entries = if is_roost {
                 data_plane
                     .roost_read_raw_entries(&req.workspace_id, &target_sid)
@@ -2387,6 +2396,12 @@ impl DaemonRuntime {
                     .read_loro_session_history_entries(&req.workspace_id, &target_sid)
                     .unwrap_or_default()
             };
+            let is_latest_user_turn = entries
+                .iter()
+                .rev()
+                .find(|e| e.get("role").and_then(Value::as_str) == Some("user"))
+                .and_then(|e| e.get("id").and_then(Value::as_str))
+                == Some(user_turn_id.as_str());
             let entry = entries.iter().rev().find(|e| {
                 e.get("role").and_then(Value::as_str) == Some("user")
                     && e.get("id").and_then(Value::as_str) == Some(user_turn_id.as_str())
@@ -2395,6 +2410,7 @@ impl DaemonRuntime {
             let entry_status = entry
                 .and_then(|e| e.get("status").and_then(Value::as_str))
                 .map(ToOwned::to_owned);
+            let entry_input_config = entry.and_then(|e| e.get("inputConfig")).cloned();
             let is_steer_delivery_kind = entry
                 .and_then(|e| e.get("inputConfig"))
                 .and_then(|cfg| cfg.get("_lodyDeliveryKind"))
@@ -2437,8 +2453,19 @@ impl DaemonRuntime {
                     )
                 )
                 || ledger_delivery == Some("applied");
-            (unknown, progressed, entry_status, already_has_user_entry)
+            (
+                unknown,
+                progressed,
+                entry_status,
+                entry_input_config,
+                already_has_user_entry,
+                is_latest_user_turn,
+            )
         };
+        let meta_latest_matches = target_raw_fields
+            .and_then(|f| f.get("latestUserMsgId"))
+            .and_then(Value::as_str)
+            == Some(user_turn_id.as_str());
 
         if already_delivery_unknown {
             if is_roost && let Some(runner) = local_runner_opt {
@@ -2498,6 +2525,7 @@ impl DaemonRuntime {
         } else if delivery_mode == "steer"
             && target_busy
             && !has_ready_mq
+            && !already_has_user_entry
             && let Some(runner) = local_runner_opt
         {
             let _roost_steer_guard = if is_roost {
@@ -2694,7 +2722,35 @@ impl DaemonRuntime {
                 ));
             }
         } else {
-            if !already_has_user_entry && let Err(err) = persist_turn_ordinarily(has_ready_mq) {
+            let write_res = if !already_has_user_entry {
+                persist_turn_ordinarily(has_ready_mq)
+            } else {
+                self.recover_existing_chat_entry(mcp_chat_recovery::ExistingChatRecoveryParams {
+                    data_plane: &data_plane,
+                    workspace_id: &req.workspace_id,
+                    target_sid: &target_sid,
+                    user_turn_id: &user_turn_id,
+                    requester_uid: &requester_uid,
+                    prompt: &prompt,
+                    agent_config_id: &agent_config_id,
+                    cli_type: &cli_type,
+                    agent_type: &agent_type,
+                    mode_id: mode_id.as_deref(),
+                    model_id: model_id.as_deref(),
+                    config_option_values: config_option_values.as_ref(),
+                    mcp_server_ids: mcp_server_ids.as_deref(),
+                    entry_input_config: entry_input_config.as_ref(),
+                    entry_status: entry_status.as_deref(),
+                    is_remote,
+                    is_roost,
+                    is_latest_user_turn,
+                    meta_latest_matches,
+                    now_ms,
+                    local_runner_opt,
+                })
+                .await
+            };
+            if let Err(err) = write_res {
                 let op_err = OperationItemError {
                     code: "CHAT_WRITE_FAILED".to_string(),
                     message: err.message().to_string(),

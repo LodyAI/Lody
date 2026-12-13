@@ -26,6 +26,8 @@ use std::time::Duration;
 struct MetaCaptureDataPlane {
     meta_fields: Mutex<BTreeMap<(String, String), BTreeMap<String, Value>>>,
     roost_entries: Mutex<BTreeMap<(String, String), Vec<Value>>>,
+    fail_meta_update_once: Mutex<bool>,
+    fail_roost_upsert_once: Mutex<bool>,
 }
 
 impl DataPlaneSyncPort for MetaCaptureDataPlane {
@@ -56,6 +58,12 @@ impl DataPlaneSyncPort for MetaCaptureDataPlane {
         sid: &str,
         fields: &BTreeMap<String, Value>,
     ) -> PortResult<()> {
+        if std::mem::take(&mut *self.fail_meta_update_once.lock()) {
+            return Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "injected meta write failure",
+            ));
+        }
         let mut guard = self.meta_fields.lock();
         let entry = guard.entry((ws.0.clone(), sid.to_string())).or_default();
         for (k, v) in fields {
@@ -64,12 +72,124 @@ impl DataPlaneSyncPort for MetaCaptureDataPlane {
         Ok(())
     }
 
+    fn read_session_meta_fields_map(
+        &self,
+        ws: &WorkspaceId,
+        sid: &str,
+    ) -> PortResult<Option<serde_json::Map<String, Value>>> {
+        let guard = self.meta_fields.lock();
+        Ok(guard
+            .get(&(ws.0.clone(), sid.to_string()))
+            .map(|fields| fields.iter().map(|(k, v)| (k.clone(), v.clone())).collect()))
+    }
+
+    fn read_session_meta_entry(
+        &self,
+        ws: &WorkspaceId,
+        sid: &str,
+    ) -> PortResult<Option<lody_ports::LoroMetaSessionInfo>> {
+        let guard = self.meta_fields.lock();
+        let Some(fields) = guard.get(&(ws.0.clone(), sid.to_string())) else {
+            return Ok(None);
+        };
+        Ok(Some(lody_ports::LoroMetaSessionInfo {
+            session_id: sid.to_string(),
+            machine_id: fields
+                .get("machineId")
+                .and_then(Value::as_str)
+                .unwrap_or("m_unit")
+                .to_string(),
+            owner_user_id: fields
+                .get("userId")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+            agent_config_id: fields
+                .get("agentConfigId")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+            cli_type: fields
+                .get("cliType")
+                .and_then(Value::as_str)
+                .unwrap_or("custom")
+                .to_string(),
+            agent_type: fields
+                .get("agentType")
+                .and_then(Value::as_str)
+                .unwrap_or("ok")
+                .to_string(),
+            project_kind: None,
+            local_project_id: None,
+            local_project_path: None,
+            use_worktree: false,
+            is_worktree: false,
+            project_branch: None,
+            base_branch: None,
+            branch_name: None,
+            parent_session_id: None,
+            repo_full_name: None,
+            acp_session_id: None,
+            history_backend: fields
+                .get("historyBackend")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+            message_queue_updated_at: None,
+            latest_user_msg_id: fields
+                .get("latestUserMsgId")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+            last_handled_user_msg_id: fields
+                .get("lastHandledUserMsgId")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+            processing_user_msg_id: fields
+                .get("processingUserMsgId")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+            last_canceled_turn: fields
+                .get("lastCanceledTurn")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+            is_archived: false,
+            is_deleted: false,
+        }))
+    }
+
+    fn roost_read_raw_entries(&self, ws: &WorkspaceId, sid: &str) -> PortResult<Vec<Value>> {
+        Ok(self
+            .roost_entries
+            .lock()
+            .get(&(ws.0.clone(), sid.to_string()))
+            .cloned()
+            .unwrap_or_default())
+    }
+
     fn roost_append_raw_entry(&self, ws: &WorkspaceId, sid: &str, entry: &Value) -> PortResult<()> {
         self.roost_entries
             .lock()
             .entry((ws.0.clone(), sid.to_string()))
             .or_default()
             .push(entry.clone());
+        Ok(())
+    }
+
+    fn roost_upsert_raw_entry(&self, ws: &WorkspaceId, sid: &str, entry: &Value) -> PortResult<()> {
+        if std::mem::take(&mut *self.fail_roost_upsert_once.lock()) {
+            return Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "injected roost upsert failure",
+            ));
+        }
+        let mut guard = self.roost_entries.lock();
+        let list = guard.entry((ws.0.clone(), sid.to_string())).or_default();
+        if let Some(id) = entry.get("id").and_then(Value::as_str)
+            && let Some(pos) = list
+                .iter()
+                .rposition(|item| item.get("id").and_then(Value::as_str) == Some(id))
+        {
+            list[pos] = entry.clone();
+        } else {
+            list.push(entry.clone());
+        }
         Ok(())
     }
 }
@@ -714,6 +834,142 @@ async fn prepare_workdir_archive_race_preserves_worktree_and_ignored_files() {
         "session branch must remain on prepare/archive race"
     );
     assert!(slot.lock().worktree_lease.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recover_local_pre_acp_steer_propagates_promotion_failures_and_is_idempotent_on_retry() {
+    let mid = MachineId("m_pa_err".to_string());
+    let dp = Arc::new(MetaCaptureDataPlane::default());
+    let attachments = Arc::new(crate::attachments::LocalSessionAttachmentStore::new(
+        mid.0.clone(),
+        std::env::temp_dir().join("lody-test-attachments"),
+        Arc::new(SystemClock::new()),
+        Arc::new(SystemIdGenerator::new()),
+    ));
+    let deps = Arc::new(DaemonDependencies {
+        machine_id: mid.clone(),
+        identity: Arc::new(StaticMachineIdentity(mid.clone())),
+        default_cwd: PathBuf::from("."),
+        shell_command: ("/bin/sh".to_string(), Vec::new()),
+        agent_env_builder: Arc::new(|_| BTreeMap::new()),
+        terminal_env_builder: Arc::new(|_| BTreeMap::new()),
+        storage_lease_mode: StorageLeaseMode::OnlineHost,
+        storage_lease: None,
+        engine: Arc::new(StubEngine),
+        history: Arc::new(NoopHistory),
+        inbox: Arc::new(NoopInbox),
+        projects: Arc::new(NoopProjects),
+        schedule_repo: Arc::new(UnavailableScheduleRepo),
+        schedule_ledger: Arc::new(UnavailableScheduleLedger),
+        automation_store: Arc::new(UnavailableAutomationStore),
+        automation_sandbox: Arc::new(UnavailableAutomationSandbox),
+        pr_poller_store: Arc::new(UnavailablePrPollerStore),
+        github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
+        diff_store: Arc::new(NoopDiff),
+        artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
+        acp: Arc::new(NoopAcp),
+        pty: Arc::new(lody_ports::UnavailablePtyPort),
+        worktree: Arc::new(NoopWorktree),
+        backend: None,
+        clock: Arc::new(SystemClock::new()),
+        ids: Arc::new(SystemIdGenerator::new()),
+    });
+    let runner = LoroSessionRunner::new(
+        deps,
+        Arc::clone(&dp) as Arc<dyn DataPlaneSyncPort>,
+        attachments,
+        Arc::new(RwLock::new(None)),
+        None,
+        Duration::from_millis(100),
+        Duration::from_secs(60),
+        Duration::from_millis(100),
+    );
+    let ws = WorkspaceId("ws_pa_err".to_string());
+    let sid = "s_pa_err";
+    dp.meta_fields.lock().insert(
+        (ws.0.clone(), sid.to_string()),
+        BTreeMap::from([
+            ("machineId".to_string(), json!(mid.0)),
+            ("historyBackend".to_string(), json!("roost")),
+            ("cliType".to_string(), json!("custom")),
+            ("agentType".to_string(), json!("ok")),
+        ]),
+    );
+    dp.roost_append_raw_entry(
+        &ws,
+        sid,
+        &json!({
+            "id": "t-pa-err",
+            "role": "user",
+            "status": "pending_apply",
+            "read": false,
+            "inputConfig": {
+                "prompt": "retry me",
+                "configOptionValues": { "reasoning": "high" }
+            }
+        }),
+    )
+    .expect("seed pending_apply");
+    let turn = lody_ports::LoroPendingUserTurn {
+        turn_id: "t-pa-err".to_string(),
+        user_id: Some("u1".to_string()),
+        prompt: "retry me".to_string(),
+        input_blocks: Vec::new(),
+        mcp_server_ids: Vec::new(),
+        agent_config_id: None,
+        cli_type: Some("custom".to_string()),
+        agent_type: Some("ok".to_string()),
+        mode_id: None,
+        model_id: None,
+        config_option_values: BTreeMap::from([("reasoning".to_string(), json!("high"))]),
+        status: "pending_apply".to_string(),
+    };
+
+    // 1. Failing roost upsert must propagate error and must not advance latestUserMsgId.
+    *dp.fail_roost_upsert_once.lock() = true;
+    let err1 = runner
+        .recover_local_pre_acp_steer(&ws, sid, &turn)
+        .await
+        .expect_err("roost upsert failure must propagate");
+    assert_eq!(err1.kind, PortErrorKind::Unavailable);
+    assert!(
+        !dp.meta_fields.lock()[&(ws.0.clone(), sid.to_string())].contains_key("latestUserMsgId")
+    );
+    assert_eq!(
+        dp.roost_read_raw_entries(&ws, sid).unwrap()[0]["status"],
+        "pending_apply"
+    );
+
+    // 2. Partial failure (roost promoted to pending, steer meta write fails) must propagate
+    // without setting latestUserMsgId, then idempotently finish on retry.
+    *dp.fail_meta_update_once.lock() = true;
+    let err2 = runner
+        .recover_local_pre_acp_steer(&ws, sid, &turn)
+        .await
+        .expect_err("steer meta failure must propagate");
+    assert_eq!(err2.kind, PortErrorKind::Unavailable);
+    assert!(
+        !dp.meta_fields.lock()[&(ws.0.clone(), sid.to_string())].contains_key("latestUserMsgId")
+    );
+    assert_eq!(
+        dp.roost_read_raw_entries(&ws, sid).unwrap()[0]["status"],
+        "pending"
+    );
+
+    // 3. Retry succeeds cleanly and preserves stored configOptionValues.
+    runner
+        .recover_local_pre_acp_steer(&ws, sid, &turn)
+        .await
+        .expect("retry after partial promotion succeeds");
+    let meta = &dp.meta_fields.lock()[&(ws.0.clone(), sid.to_string())];
+    assert_eq!(meta.get("latestUserMsgId"), Some(&json!("t-pa-err")));
+    assert_eq!(meta["steerTurnStatuses"]["t-pa-err"], json!("pending"));
+    let stored = &dp.roost_read_raw_entries(&ws, sid).unwrap()[0];
+    assert_eq!(stored["status"], "pending");
+    assert_eq!(
+        stored["inputConfig"]["configOptionValues"],
+        json!({ "reasoning": "high" })
+    );
 }
 
 #[derive(Default)]

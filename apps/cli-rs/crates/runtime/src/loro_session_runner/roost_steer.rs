@@ -428,6 +428,109 @@ impl LoroSessionRunner {
             .is_some_and(|statuses| statuses.values().any(|s| s.as_str() == Some("pending")))
     }
 
+    /// Recovers an orphaned local pre-ACP `pending_apply` turn under the execution
+    /// steer lock without re-steering or modifying settled, active, or unknown turns.
+    pub(crate) async fn recover_local_pre_acp_steer(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        turn: &LoroPendingUserTurn,
+    ) -> PortResult<()> {
+        let (resolved_ws, meta) = self
+            .resolve_steer_workspace_and_meta(workspace_id, session_id)
+            .await?;
+        let Some(meta_info) = meta else {
+            return Ok(());
+        };
+        if meta_info.history_backend.as_deref() != Some("roost")
+            || meta_info.is_archived
+            || meta_info.is_deleted
+            || meta_info.machine_id != self.deps.machine_id.0
+        {
+            return Ok(());
+        }
+        let lock = self.steer_lock_for(&resolved_ws, session_id);
+        let _steer_guard = lock.lock().await;
+        match self.snapshot_slot_for_steer(&resolved_ws, session_id) {
+            SlotSteerSnapshot::Preparing { turn_id, .. }
+            | SlotSteerSnapshot::Running { turn_id, .. }
+                if turn_id == turn.turn_id =>
+            {
+                return Ok(());
+            }
+            SlotSteerSnapshot::IdleOrAbsent
+            | SlotSteerSnapshot::Preparing { .. }
+            | SlotSteerSnapshot::Running { .. } => {}
+        }
+        let (fields, entries) = self
+            .read_roost_steer_meta_and_entries(&resolved_ws, session_id)
+            .await?;
+        let op_id = format!("steer:{}", turn.turn_id);
+        let ledger_decided = fields
+            .get("steerOperationLedger")
+            .and_then(|l| l.get(&op_id))
+            .filter(|op| op["phase"].as_str() != Some("prepared"));
+        if ledger_decided.is_some_and(|op| {
+            matches!(op["delivery"].as_str(), Some("applied" | "unknown"))
+                || op["cancellationPolicy"].as_str() == Some("preserve")
+        }) {
+            return Ok(());
+        }
+        match classify_roost_history_steer(&fields, &entries, &resolved_ws, &turn.turn_id) {
+            RoostHistorySteerState::PendingApply { .. }
+            | RoostHistorySteerState::AlreadyPending => {
+                let outcome = self
+                    .requeue_roost_undelivered_steer(
+                        &resolved_ws,
+                        session_id,
+                        None,
+                        turn,
+                        "no-active-turn",
+                    )
+                    .await?;
+                if outcome.disposition == "promotion-failed" {
+                    return Err(PortError::new(
+                        PortErrorKind::Unavailable,
+                        outcome
+                            .error
+                            .unwrap_or_else(|| "pending_apply promotion failed".to_string()),
+                    ));
+                }
+                if outcome.applied || outcome.disposition != "no-active-turn" {
+                    return Ok(());
+                }
+                let is_latest_user = entries
+                    .iter()
+                    .rev()
+                    .find(|e| e["role"] == "user")
+                    .and_then(|e| e["id"].as_str())
+                    == Some(turn.turn_id.as_str());
+                let latest_matches = fields.get("latestUserMsgId").and_then(Value::as_str)
+                    == Some(turn.turn_id.as_str());
+                if is_latest_user && !latest_matches {
+                    let now_ms = self.deps.clock.now_epoch_ms().as_i64();
+                    let mut meta_patch = BTreeMap::new();
+                    meta_patch.insert("latestUserMsgId".to_string(), json!(turn.turn_id));
+                    meta_patch.insert("lastMessageAt".to_string(), json!(now_ms));
+                    meta_patch.insert("lastActivityAt".to_string(), json!(now_ms));
+                    let dp = Arc::clone(&self.data_plane);
+                    let ws = resolved_ws.clone();
+                    let sid = session_id.to_string();
+                    tokio::task::spawn_blocking(move || {
+                        dp.update_loro_session_meta_fields(&ws, &sid, &meta_patch)
+                    })
+                    .await
+                    .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
+                    self.notify_room(&resolved_ws.0, DataPlaneRoom::Meta);
+                }
+            }
+            RoostHistorySteerState::AwaitingHistory
+            | RoostHistorySteerState::DeliveryUnknown
+            | RoostHistorySteerState::AlreadySettled => {}
+        }
+        Ok(())
+    }
+
     pub(crate) fn steer_lock_for(
         &self,
         workspace_id: &WorkspaceId,
