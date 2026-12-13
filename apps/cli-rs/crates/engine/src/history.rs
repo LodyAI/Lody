@@ -60,11 +60,23 @@ fn decode_roost_turn(stored: &RoostStoredEntry) -> Option<(HistoryTurnRecord, Tr
         .cloned()
         .and_then(|v| serde_json::from_value(v).ok())
         .unwrap_or_default();
-    let outcome = content
+    let explicit_outcome = content
         .get("outcome")
         .cloned()
         .and_then(|v| serde_json::from_value(v).ok())
         .unwrap_or(None);
+    let outcome = explicit_outcome.or_else(|| {
+        let is_user_row = content
+            .get("role")
+            .and_then(Value::as_str)
+            .is_none_or(|r| r == "user");
+        if !is_user_row {
+            return None;
+        }
+        crate::session_read::parse_ts_turn_status_outcome(
+            content.get("status").and_then(Value::as_str).map(str::trim),
+        )
+    });
     Some((
         HistoryTurnRecord {
             turn_id,

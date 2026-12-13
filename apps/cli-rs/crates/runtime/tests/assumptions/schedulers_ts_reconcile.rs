@@ -1864,6 +1864,7 @@ async fn interrupted_inbox_finished_turn_never_settles_without_outcome_or_meta_p
     let sid_clear = SessionId("00000000-0000-4000-8000-000000000962".to_string());
     let sid_superseded = SessionId("00000000-0000-4000-8000-000000000963".to_string());
     let sid_normal = SessionId("00000000-0000-4000-8000-000000000964".to_string());
+    let sid_cancel_shadow = SessionId("00000000-0000-4000-8000-000000000965".to_string());
     let now_ms = 1_760_400_000_000i64;
 
     let hub = Arc::new(LoroEngineHub::in_memory(mid.clone()));
@@ -1918,6 +1919,16 @@ async fn interrupted_inbox_finished_turn_never_settles_without_outcome_or_meta_p
             AutomationReceiptState::Running,
             None,
             Some(TurnTerminalOutcome::Finished),
+            false,
+        ),
+        (
+            &sid_cancel_shadow,
+            "turn_fin_cancel_shadow",
+            "w_fin_cancel_shadow",
+            "rcpt_fin_cancel_shadow",
+            AutomationReceiptState::Running,
+            None,
+            None,
             false,
         ),
     ] {
@@ -2003,6 +2014,46 @@ async fn interrupted_inbox_finished_turn_never_settles_without_outcome_or_meta_p
         );
     }
 
+    // Seed exact TS closeDeadAssistantTurn shape on sid_cancel_shadow:
+    // inbox is Finished, history has no terminal outcome yet, meta.lastHandledUserMsgId points
+    // to the turn, AND session doc history entry has status = "canceled" -> cancel must win!
+    hub.flock_put_batch(
+        &ws,
+        &DataPlaneRoom::Meta,
+        &[(
+            &[
+                "m",
+                &format!("session-{}", sid_cancel_shadow.0),
+                "lastHandledUserMsgId",
+            ],
+            &json!("turn_fin_cancel_shadow"),
+        )],
+    )
+    .unwrap();
+    {
+        let doc = loro::LoroDoc::new();
+        let hist = doc.get_list("history");
+        let entry = hist.insert_container(0, loro::LoroMap::new()).unwrap();
+        entry.insert("id", "turn_fin_cancel_shadow").unwrap();
+        entry.insert("role", "user").unwrap();
+        entry.insert("status", "canceled").unwrap();
+        doc.commit();
+        let bytes = doc.export(loro::ExportMode::Snapshot).unwrap();
+        hub.import_room_delta(
+            &ws,
+            &DataPlaneRoom::Doc {
+                doc_id: format!("session-{}", sid_cancel_shadow.0),
+            },
+            lody_ports::DataPlaneDelta::DocUpdate {
+                data_base64: base64::Engine::encode(
+                    &base64::engine::general_purpose::STANDARD,
+                    bytes,
+                ),
+            },
+        )
+        .unwrap();
+    }
+
     let workdir_root = temp.path().join("workdir");
     std::fs::create_dir_all(&workdir_root).unwrap();
     let runtime = DaemonRuntime::with_settling_timeout(
@@ -2085,6 +2136,16 @@ async fn interrupted_inbox_finished_turn_never_settles_without_outcome_or_meta_p
             .state,
         AutomationReceiptState::Settled
     );
+    let cancel_shadow = auto_store
+        .get_receipt(&scope, "rcpt_fin_cancel_shadow")
+        .unwrap()
+        .unwrap();
+    assert_eq!(cancel_shadow.state, AutomationReceiptState::Cancelled);
+    assert_eq!(
+        cancel_shadow.reason.as_deref(),
+        Some("session_input_cancelled")
+    );
+    assert_eq!(cancel_shadow.retry_at, None);
     assert_ne!(
         auto_store.rules_enabled.lock().unwrap().get("w_fin_active"),
         Some(&false)
@@ -2209,6 +2270,281 @@ async fn interrupted_inbox_finished_turn_never_settles_without_outcome_or_meta_p
     assert!(
         acp_state.prompts.lock().unwrap().is_empty(),
         "reconciliation of finished/unknown inbox entries must never re-dispatch to ACP"
+    );
+
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn ts_loro_user_row_outcomes_and_meta_before_doc_containment() {
+    struct NoopSandbox;
+    impl AutomationSandboxPort for NoopSandbox {
+        fn validate_program(&self, _: &str, _: &AutomationProgramContext) -> PortResult<()> {
+            Ok(())
+        }
+        fn evaluate_program(
+            &self,
+            _: &str,
+            _: &AutomationProgramContext,
+            _: Arc<dyn AutomationHostOps>,
+        ) -> PortResult<AutomationProgramEvaluation> {
+            Ok(AutomationProgramEvaluation {
+                matched: None,
+                reads: Vec::new(),
+                evidence: Vec::new(),
+            })
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let mid = MachineId("m_doc_row_1".to_string());
+    let ws = WorkspaceId("ws_doc_row_1".to_string());
+    let uid = UserId("u_doc_row_1".to_string());
+    let sid_cancel = SessionId("00000000-0000-4000-8000-000000000971".to_string());
+    let sid_fail = SessionId("00000000-0000-4000-8000-000000000972".to_string());
+    let sid_handled = SessionId("00000000-0000-4000-8000-000000000973".to_string());
+    let sid_inflight = SessionId("00000000-0000-4000-8000-000000000974".to_string());
+    let sid_unsubmitted_meta = SessionId("00000000-0000-4000-8000-000000000975".to_string());
+    let now_ms = 1_760_450_000_000i64;
+
+    let hub = Arc::new(LoroEngineHub::in_memory(mid.clone()));
+    let engine: Arc<dyn EnginePort> = Arc::new(RepoEngineClient::new(Arc::clone(&hub)));
+    let inbox = Arc::new(MemoryInbox::default());
+    let history = Arc::new(MemoryHistory::default());
+    let auto_store = Arc::new(MemoryAutomationStore::with_logs_dir(
+        temp.path().to_path_buf(),
+    ));
+    let acp_state = Arc::new(ControllableAcpState::default());
+    let scope = AutomationWorkspaceScope {
+        machine_id: mid.clone(),
+        workspace_id: ws.clone(),
+    };
+
+    // Mode 0 = Finished inbox; 1 = InFlight unbatched; 2 = Absent in inbox (Unknown receipt).
+    let specs = [
+        (&sid_cancel, "t_doc_cancel", "w_dc", "r_dc", 0),
+        (&sid_fail, "t_doc_fail", "w_df", "r_df", 0),
+        (&sid_handled, "t_doc_handled", "w_dh", "r_dh", 0),
+        (&sid_inflight, "t_doc_inflight", "w_di", "r_di", 1),
+        (&sid_unsubmitted_meta, "t_doc_unsub", "w_du", "r_du", 2),
+    ];
+
+    for (sid, tid_str, wait_id, rcpt_id, mode) in specs {
+        engine
+            .upsert_session_meta(&SessionMetaSnapshot {
+                workspace_id: ws.clone(),
+                session_id: (*sid).clone(),
+                root_session_id: (*sid).clone(),
+                owner_user_id: uid.clone(),
+                owner_machine_id: mid.clone(),
+                deleted: false,
+                local_project_id: None,
+                base_branch: None,
+                title: None,
+                status: SessionRunStatus::Idle,
+                queue_paused: false,
+                queued_count: 0,
+                agent_config_id: Some("codex".to_string()),
+                agent_config_fingerprint: None,
+                latest_user_msg_id: None,
+                last_handled_user_msg_id: Some(TurnId(tid_str.to_string())),
+                linked_pull_requests: Vec::new(),
+            })
+            .unwrap();
+        let tid = TurnId(tid_str.to_string());
+        if mode != 2 {
+            inbox
+                .admit_turn(&AdmittedTurnInput {
+                    workspace_id: ws.clone(),
+                    session_id: (*sid).clone(),
+                    turn_id: tid.clone(),
+                    category: lody_ports::InboxCategory::Human,
+                    verified_requester: uid.clone(),
+                    prompt_text: format!("prompt {tid_str}"),
+                    adapter_id: "codex".to_string(),
+                    custom_acp: None,
+                    mcp_server_ids: Vec::new(),
+                    signed_intent_verified: true,
+                    signature_hex: None,
+                })
+                .unwrap();
+            let _ = inbox.claim_next_runnable(&ws, sid).unwrap();
+            if mode == 0 {
+                inbox
+                    .update_submission_stage(&ws, sid, &tid, SubmissionStage::Settled)
+                    .unwrap();
+            }
+        }
+        auto_store.seed_matched_wait(&scope, wait_id, rcpt_id, sid, &uid, now_ms - 5_000);
+        auto_store.seed_synthetic_receipt(
+            &scope,
+            wait_id,
+            rcpt_id,
+            &uid,
+            Some((*sid).clone()),
+            sid,
+            "agent.invoke",
+            AutomationReceiptState::Unknown,
+            Some("input_delivery_unconfirmed"),
+            &format!("resume {tid_str}"),
+            tid_str,
+            now_ms - 5_000,
+        );
+    }
+
+    let workdir_root = temp.path().join("workdir");
+    std::fs::create_dir_all(&workdir_root).unwrap();
+    let runtime = DaemonRuntime::with_settling_timeout(
+        DaemonDependencies {
+            machine_id: mid.clone(),
+            identity: Arc::new(StaticMachineIdentity(mid.clone())),
+            default_cwd: workdir_root,
+            shell_command: ("/bin/sh".to_string(), Vec::new()),
+            agent_env_builder: Arc::new(|_| BTreeMap::new()),
+            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
+            storage_lease_mode: StorageLeaseMode::OnlineHost,
+            storage_lease: None,
+            engine: Arc::clone(&engine) as Arc<dyn EnginePort>,
+            history: Arc::clone(&history) as Arc<dyn HistoryPort>,
+            inbox: Arc::clone(&inbox) as Arc<dyn InboxStorePort>,
+            projects: Arc::new(FixedProjects),
+            schedule_repo: Arc::new(StaticScheduleRepo(Vec::new())),
+            schedule_ledger: Arc::new(MemoryScheduleLedger::default()),
+            automation_store: Arc::clone(&auto_store) as Arc<dyn AutomationStorePort>,
+            automation_sandbox: Arc::new(NoopSandbox),
+            pr_poller_store: Arc::new(UnavailablePrPollerStore),
+            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
+            diff_store: Arc::new(RecordingDiff::default()),
+            artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
+            acp: Arc::new(ControllableAcpLauncher {
+                state: Arc::clone(&acp_state),
+            }),
+            pty: Arc::new(lody_ports::UnavailablePtyPort),
+            worktree: Arc::new(RecordingWorktree::default()),
+            backend: None,
+            clock: Arc::new(lody_ports::VirtualClock::new(now_ms as u64)),
+            ids: Arc::new(SystemIdGenerator::new()),
+        },
+        Duration::from_millis(50),
+    );
+    let host_caller = VerifiedPrincipal::LocalHost {
+        caller_pid: None,
+        account_id: Some(uid.clone()),
+    };
+
+    // Tick 1 (Meta arrived BEFORE Doc): NO receipt settles prematurely and NO receipt re-dispatches.
+    runtime
+        .execute_async(
+            &host_caller,
+            AppCommand::TickWorkspaceSchedulers {
+                workspace_id: ws.clone(),
+                now_ms: Some(now_ms),
+            },
+        )
+        .await
+        .unwrap();
+
+    for (rcpt_id, expected) in [
+        ("r_dc", AutomationReceiptState::Unknown),
+        ("r_df", AutomationReceiptState::Unknown),
+        ("r_dh", AutomationReceiptState::Unknown),
+        ("r_di", AutomationReceiptState::Running),
+        ("r_du", AutomationReceiptState::Unknown),
+    ] {
+        let rcpt = auto_store.get_receipt(&scope, rcpt_id).unwrap().unwrap();
+        assert_eq!(rcpt.state, expected, "{rcpt_id} before Doc sync");
+        assert!(
+            rcpt.retry_at.is_some(),
+            "{rcpt_id} must remain retryable until Doc arrives"
+        );
+    }
+    assert!(acp_state.prompts.lock().unwrap().is_empty());
+
+    // Now import real TS Loro session documents containing canonical user rows (`copies.at(-1)`).
+    let import_doc = |sid: &SessionId, entries: &[(&str, &str, &str)]| {
+        let doc = loro::LoroDoc::new();
+        let hist = doc.get_list("history");
+        for (idx, (id, role, status)) in entries.iter().enumerate() {
+            let entry = hist.insert_container(idx, loro::LoroMap::new()).unwrap();
+            entry.insert("id", *id).unwrap();
+            entry.insert("role", *role).unwrap();
+            entry.insert("status", *status).unwrap();
+        }
+        doc.commit();
+        let bytes = doc.export(loro::ExportMode::Snapshot).unwrap();
+        hub.import_room_delta(
+            &ws,
+            &DataPlaneRoom::Doc {
+                doc_id: format!("session-{}", sid.0),
+            },
+            lody_ports::DataPlaneDelta::DocUpdate {
+                data_base64: base64::Engine::encode(
+                    &base64::engine::general_purpose::STANDARD,
+                    bytes,
+                ),
+            },
+        )
+        .unwrap();
+    };
+    import_doc(
+        &sid_cancel,
+        &[
+            ("t_doc_cancel", "user", "pending"),
+            ("t_doc_cancel", "user", "canceled"),
+        ],
+    );
+    import_doc(&sid_fail, &[("t_doc_fail", "user", "failed")]);
+    import_doc(&sid_handled, &[("t_doc_handled", "user", "handled")]);
+    import_doc(&sid_inflight, &[("t_doc_inflight", "user", "canceled")]);
+    import_doc(&sid_unsubmitted_meta, &[("t_doc_unsub", "user", "failed")]);
+
+    // Tick 2: real Doc user rows update every receipt accurately.
+    runtime
+        .execute_async(
+            &host_caller,
+            AppCommand::TickWorkspaceSchedulers {
+                workspace_id: ws.clone(),
+                now_ms: Some(now_ms + 6_000),
+            },
+        )
+        .await
+        .unwrap();
+
+    for (rcpt_id, expected_state, expected_reason) in [
+        (
+            "r_dc",
+            AutomationReceiptState::Cancelled,
+            Some("session_input_cancelled"),
+        ),
+        (
+            "r_df",
+            AutomationReceiptState::Failed,
+            Some("agent_turn_failed"),
+        ),
+        ("r_dh", AutomationReceiptState::Settled, None),
+        (
+            "r_di",
+            AutomationReceiptState::Cancelled,
+            Some("session_input_cancelled"),
+        ),
+        (
+            "r_du",
+            AutomationReceiptState::Failed,
+            Some("agent_turn_failed"),
+        ),
+    ] {
+        let rcpt = auto_store.get_receipt(&scope, rcpt_id).unwrap().unwrap();
+        assert_eq!(rcpt.state, expected_state, "{rcpt_id} after Doc sync");
+        assert_eq!(
+            rcpt.reason.as_deref(),
+            expected_reason,
+            "{rcpt_id} reason after Doc sync"
+        );
+        assert_eq!(rcpt.retry_at, None);
+    }
+    assert!(
+        acp_state.prompts.lock().unwrap().is_empty(),
+        "Meta-before-Doc containment must never re-dispatch to ACP"
     );
 
     runtime.shutdown().await;
