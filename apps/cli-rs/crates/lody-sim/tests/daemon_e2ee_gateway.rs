@@ -1,3 +1,5 @@
+mod common;
+
 use async_trait::async_trait;
 use lody_agent::{
     SorbetAvailableModel, SorbetControlCommand, SorbetControlPort, SorbetControlResult,
@@ -1143,4 +1145,338 @@ async fn loop_7_daemon_e2ee_gateway_sorbet_rpc_secret_v2_and_zero_secret_mirror(
     );
 
     h.runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn lody_client_session_mq_declares_movable_list_interoperably_and_reads_legacy_list() {
+    use lody_client::{
+        ClientCommand, ClientHostBridge, ClientReply, ClientStartConfig, LodyClientPort,
+        LodyClientRuntime, PlaintextStubE2eeEngine,
+    };
+    use lody_core::LodyControlBackend;
+    use loro::{Container, ContainerTrait, ContainerType, LoroDoc, LoroValue, ValueOrContainer};
+    use loro_repo_client::loro_repo_types::{
+        DocNodeKind, DocRootContainerKind, DocSchema, EncryptionPolicy, WirePatch, WirePath,
+        WirePatternSeg, WireValue,
+    };
+    use loro_repo_client::{ClientOptions, NamespaceConfig, ReadMode};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let machine_id = MachineId("m-mq-schema".to_string());
+    let ws = WorkspaceId("ws-mq-schema".to_string());
+    let sid = SessionId("sess-mq-1".to_string());
+    let clock = Arc::new(SimClock::default());
+    let kek = Arc::new(common::InMemoryKekCustody::default());
+
+    let start_rt = |hub: &LoroEngineHub, data_dir: &Path| {
+        let repo_client = hub.engine().connect_in_process(ClientOptions::default());
+        let backend: Arc<dyn LodyControlBackend> = common::make_backend("user-mq-1");
+        let host_bridge: Arc<dyn ClientHostBridge> = Arc::new(common::SimHostBridge {
+            token: Some("tok-mq-1".to_string()),
+            kek: Arc::clone(&kek),
+            passkey: common::MockPasskeyPort,
+        });
+        let runtime = Arc::new(LodyClientRuntime::new(
+            repo_client,
+            backend,
+            host_bridge,
+            Arc::new(PlaintextStubE2eeEngine::default()),
+            Arc::clone(&clock) as Arc<dyn ClockPort>,
+        ));
+        let cfg = ClientStartConfig {
+            server_profile: common::test_profile(),
+            base_data_dir: data_dir.to_path_buf(),
+            initial_workspace_id: None,
+            read_only_offline: true,
+        };
+        (runtime, cfg)
+    };
+
+    let hub1 = LoroEngineHub::open_dir(tmp.path(), machine_id.clone()).expect("open hub1");
+    let (rt1, cfg1) = start_rt(&hub1, tmp.path());
+    rt1.start(cfg1).await.expect("start rt1");
+    drop(
+        rt1.execute(ClientCommand::Workspace {
+            action: "attach".into(),
+            workspace_id: Some(ws.clone()),
+            payload: json!({ "securityMode": { "mode": "plaintext" } }),
+        })
+        .await
+        .expect("attach"),
+    );
+    drop(
+        rt1.execute(ClientCommand::Session {
+            action: "create".into(),
+            workspace_id: ws.clone(),
+            session_id: Some(sid.clone()),
+            turn_id: None,
+            payload: json!({ "title": "MQ Schema Session" }),
+        })
+        .await
+        .expect("create"),
+    );
+    drop(
+        rt1.execute(ClientCommand::Session {
+            action: "subscribe".into(),
+            workspace_id: ws.clone(),
+            session_id: Some(sid.clone()),
+            turn_id: None,
+            payload: json!({}),
+        })
+        .await
+        .expect("subscribe"),
+    );
+    for (tid, body) in [("t-1", "first mq prompt"), ("t-2", "second mq prompt")] {
+        drop(
+            rt1.execute(ClientCommand::Session {
+                action: "send_message".into(),
+                workspace_id: ws.clone(),
+                session_id: Some(sid.clone()),
+                turn_id: Some(TurnId(tid.into())),
+                payload: json!({ "prompt": body }),
+            })
+            .await
+            .expect("send_message"),
+        );
+    }
+    rt1.stop().await.expect("stop rt1");
+    drop(rt1);
+    drop(hub1);
+
+    // Cold reopen across engine + runtime restart.
+    let hub2 = LoroEngineHub::open_dir(tmp.path(), machine_id.clone()).expect("reopen hub2");
+    let (rt2, cfg2) = start_rt(&hub2, tmp.path());
+    rt2.start(cfg2).await.expect("start rt2");
+    let ClientReply::Json { data: got2, .. } = rt2
+        .execute(ClientCommand::Session {
+            action: "get".into(),
+            workspace_id: ws.clone(),
+            session_id: Some(sid.clone()),
+            turn_id: None,
+            payload: json!({}),
+        })
+        .await
+        .expect("get after reopen")
+    else {
+        panic!("json reply");
+    };
+    let got_mq = got2["doc"]["mq"].as_array().expect("reopened mq array");
+    assert_eq!(got_mq.len(), 2);
+    assert_eq!(got_mq[0]["turnId"], "t-1");
+    assert_eq!(got_mq[1]["turnId"], "t-2");
+
+    // Independent TS-convention reader: raw LoroDoc movable_list + RepoClient TS schema.
+    let reader_client = hub2.engine().connect_in_process(ClientOptions::default());
+    let plain_ns = reader_client.namespace(
+        &ws.0,
+        NamespaceConfig {
+            encryption: EncryptionPolicy::Plaintext,
+            ..NamespaceConfig::default()
+        },
+    );
+    let read_movable_items = |raw_bytes: &[u8]| -> Vec<(String, String)> {
+        let doc = LoroDoc::new();
+        doc.import(raw_bytes).expect("import raw session bytes");
+        let shallow = doc.get_value();
+        let LoroValue::Map(roots) = shallow else {
+            panic!("expected root map");
+        };
+        let Some(LoroValue::Container(mq_cid)) = roots.get("mq") else {
+            panic!("expected mq root container");
+        };
+        assert_eq!(mq_cid.container_type(), ContainerType::MovableList);
+        let ml = doc.get_movable_list("mq");
+        (0..ml.len())
+            .map(|i| {
+                let Some(ValueOrContainer::Container(Container::Map(m))) = ml.get(i) else {
+                    panic!("expected LoroMap item at mq[{i}]");
+                };
+                let Some(ValueOrContainer::Value(LoroValue::String(tid))) = m.get("turnId") else {
+                    panic!("turnId must be atomic Value string");
+                };
+                let Some(ValueOrContainer::Value(LoroValue::String(prompt))) = m.get("prompt")
+                else {
+                    panic!("prompt must be atomic Value string");
+                };
+                (tid.to_string(), prompt.to_string())
+            })
+            .collect()
+    };
+
+    let raw_before = plain_ns
+        .doc("session-sess-mq-1", None)
+        .export_raw()
+        .await
+        .expect("export raw before promote");
+    assert_eq!(
+        read_movable_items(&raw_before.bytes),
+        vec![
+            ("t-1".to_string(), "first mq prompt".to_string()),
+            ("t-2".to_string(), "second mq prompt".to_string()),
+        ]
+    );
+
+    let ts_schema = DocSchema {
+        roots: BTreeMap::from([
+            ("session".to_string(), DocRootContainerKind::Map),
+            ("history".to_string(), DocRootContainerKind::List),
+            ("mq".to_string(), DocRootContainerKind::MovableList),
+        ]),
+        rules: Vec::new(),
+        default_object: Some(DocNodeKind::Map),
+        default_array: Some(DocNodeKind::List),
+        default_string: Some(DocNodeKind::Value),
+        cid_patterns: vec![vec![WirePatternSeg::Key("mq".into()), WirePatternSeg::Any]],
+    };
+    let ts_roots = ts_schema.roots.clone();
+    let ts_mq_path: WirePath = serde_json::from_value(json!(["mq"])).expect("mq path");
+    let ts_snap = plain_ns
+        .doc("session-sess-mq-1", Some(ts_schema.clone()))
+        .with_root_containers(ts_roots.clone())
+        .read(ts_mq_path.0.clone(), ReadMode::PullOnce)
+        .await
+        .expect("independent TS schema DocRead on mq");
+    let ts_items: Value =
+        serde_json::to_value(WireValue(ts_snap.value)).expect("encode ts mq snapshot value");
+    let ts_arr = ts_items.as_array().expect("ts mq array");
+    assert_eq!(ts_arr.len(), 2);
+    assert!(
+        ts_arr[0]["$cid"].as_str().is_some_and(|s| !s.is_empty()),
+        "expected $cid on mq[0], got {ts_arr:?}"
+    );
+    assert_eq!(ts_arr[0]["turnId"], "t-1");
+    assert_eq!(ts_arr[0]["prompt"], "first mq prompt");
+    assert_eq!(ts_arr[1]["turnId"], "t-2");
+    assert_eq!(ts_arr[1]["prompt"], "second mq prompt");
+
+    // Dequeue head item (`t-1`), then enqueue `t-3`, and verify independent reader sees `[t-2, t-3]` once each.
+    let ClientReply::Json { data: prom, .. } = rt2
+        .execute(ClientCommand::Session {
+            action: "promote_queued_message".into(),
+            workspace_id: ws.clone(),
+            session_id: Some(sid.clone()),
+            turn_id: None,
+            payload: json!({}),
+        })
+        .await
+        .expect("promote_queued_message")
+    else {
+        panic!("json reply");
+    };
+    assert_eq!(prom["promoted"]["turnId"], "t-1");
+    drop(
+        rt2.execute(ClientCommand::Session {
+            action: "send_message".into(),
+            workspace_id: ws.clone(),
+            session_id: Some(sid.clone()),
+            turn_id: Some(TurnId("t-3".into())),
+            payload: json!({ "prompt": "third mq prompt" }),
+        })
+        .await
+        .expect("send_message t-3"),
+    );
+    let raw_after = plain_ns
+        .doc("session-sess-mq-1", None)
+        .export_raw()
+        .await
+        .expect("export raw after promote");
+    assert_eq!(
+        read_movable_items(&raw_after.bytes),
+        vec![
+            ("t-2".to_string(), "second mq prompt".to_string()),
+            ("t-3".to_string(), "third mq prompt".to_string()),
+        ]
+    );
+
+    // Legacy non-empty plain-`List` session remains readable and refuses schema-mismatch mutation without data loss.
+    let legacy_sid = SessionId("sess-legacy-list".to_string());
+    let legacy_patch: WirePatch = serde_json::from_value(json!([
+        {
+            "op": "set",
+            "path": ["mq"],
+            "value": [{ "turnId": "legacy-1", "prompt": "legacy offline item", "status": "queued" }]
+        }
+    ]))
+    .expect("legacy patch");
+    drop(
+        plain_ns
+            .doc("session-sess-legacy-list", None)
+            .apply_patch(legacy_patch.0, None)
+            .await
+            .expect("seed legacy plain List mq"),
+    );
+    let ClientReply::Json { data: leg_got, .. } = rt2
+        .execute(ClientCommand::Session {
+            action: "get".into(),
+            workspace_id: ws.clone(),
+            session_id: Some(legacy_sid.clone()),
+            turn_id: None,
+            payload: json!({}),
+        })
+        .await
+        .expect("legacy session get must remain readable")
+    else {
+        panic!("json reply");
+    };
+    let leg_mq = leg_got["doc"]["mq"].as_array().expect("legacy mq array");
+    assert_eq!(leg_mq.len(), 1);
+    assert_eq!(leg_mq[0]["turnId"], "legacy-1");
+    assert_eq!(leg_mq[0]["prompt"], "legacy offline item");
+
+    let leg_send_err = rt2
+        .execute(ClientCommand::Session {
+            action: "send_message".into(),
+            workspace_id: ws.clone(),
+            session_id: Some(legacy_sid.clone()),
+            turn_id: Some(TurnId("legacy-new".into())),
+            payload: json!({ "prompt": "must not double write" }),
+        })
+        .await
+        .expect_err("non-empty plain List room must reject incompatible write");
+    assert_eq!(leg_send_err.kind, PortErrorKind::InvalidInput);
+    let leg_raw = plain_ns
+        .doc("session-sess-legacy-list", None)
+        .export_raw()
+        .await
+        .expect("export legacy raw");
+    let leg_doc = LoroDoc::new();
+    leg_doc.import(&leg_raw.bytes).expect("import legacy raw");
+    assert_eq!(leg_doc.get_list("mq").len(), 1);
+
+    // TS-created session without `mq` initialized yet allows Rust `send_message` to initialize `MovableList`.
+    let ts_sid = SessionId("sess-ts-no-mq".to_string());
+    let ts_init: WirePatch = serde_json::from_value(json!([
+        { "op": "set", "path": ["session", "id"], "value": "sess-ts-no-mq" }
+    ]))
+    .expect("ts init");
+    drop(
+        plain_ns
+            .doc("session-sess-ts-no-mq", Some(ts_schema))
+            .with_root_containers(ts_roots)
+            .apply_patch(ts_init.0, None)
+            .await
+            .expect("seed ts session without mq"),
+    );
+    drop(
+        rt2.execute(ClientCommand::Session {
+            action: "send_message".into(),
+            workspace_id: ws,
+            session_id: Some(ts_sid),
+            turn_id: Some(TurnId("ts-1".into())),
+            payload: json!({ "prompt": "queued after ts create" }),
+        })
+        .await
+        .expect("send_message into uninitialized mq"),
+    );
+    let ts_raw = plain_ns
+        .doc("session-sess-ts-no-mq", None)
+        .export_raw()
+        .await
+        .expect("export ts-created raw");
+    assert_eq!(
+        read_movable_items(&ts_raw.bytes),
+        vec![("ts-1".to_string(), "queued after ts create".to_string())]
+    );
+
+    rt2.stop().await.expect("stop rt2");
 }
