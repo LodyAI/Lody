@@ -722,6 +722,60 @@ pub enum AppResponse {
     },
 }
 
+/// Result of a daemon `session/steer` RPC including optional execution recovery ownership.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionSteerRpcOutcome {
+    pub applied: bool,
+    pub recovery_owned: bool,
+    pub disposition: &'static str,
+    pub error: Option<String>,
+}
+
+impl SessionSteerRpcOutcome {
+    /// Maps a local host/non-Roost `SteerVerdict` result to an unowned wire outcome.
+    pub fn from_unowned_verdict_result(res: PortResult<SteerVerdict>) -> PortResult<Self> {
+        match res {
+            Ok(SteerVerdict::Applied) => Ok(Self {
+                applied: true,
+                recovery_owned: false,
+                disposition: "applied",
+                error: None,
+            }),
+            Ok(SteerVerdict::NotApplied) => Ok(Self {
+                applied: false,
+                recovery_owned: false,
+                disposition: "no-active-turn",
+                error: None,
+            }),
+            Ok(SteerVerdict::Unknown) => Ok(Self {
+                applied: false,
+                recovery_owned: false,
+                disposition: "delivery-unknown",
+                error: None,
+            }),
+            Err(err) if err.kind == PortErrorKind::NotFound => Ok(Self {
+                applied: false,
+                recovery_owned: false,
+                disposition: "no-active-turn",
+                error: None,
+            }),
+            Err(err) if err.kind == PortErrorKind::Conflict => {
+                let (disposition, error) = match err.message.as_str() {
+                    "session_not_running" | "session_cancelling" => ("no-active-turn", None),
+                    _ => ("busy", Some(err.message)),
+                };
+                Ok(Self {
+                    applied: false,
+                    recovery_owned: false,
+                    disposition,
+                    error,
+                })
+            }
+            Err(err) => Err(err),
+        }
+    }
+}
+
 pub fn enforce_command_policy(
     caller: &VerifiedPrincipal,
     cmd: &AppCommand,
@@ -1027,6 +1081,35 @@ pub trait ApplicationService: Send + Sync {
         _turn: LoroPendingUserTurn,
     ) -> PortResult<String> {
         Ok("not-owned".to_string())
+    }
+    /// Handles a daemon `session/steer` RPC with optional Roost recovery ownership.
+    fn steer_session_rpc(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+        _expected_turn_id: Option<&str>,
+        turn: LoroPendingUserTurn,
+    ) -> PortResult<SessionSteerRpcOutcome> {
+        let res = self.execute(
+            caller,
+            AppCommand::SteerTurn {
+                workspace_id: workspace_id.clone(),
+                session_id: session_id.clone(),
+                turn_id: TurnId(turn.turn_id),
+                prompt: turn.prompt,
+            },
+        );
+        match res {
+            Ok(AppResponse::TurnSteered { verdict, .. }) => {
+                SessionSteerRpcOutcome::from_unowned_verdict_result(Ok(verdict))
+            }
+            Ok(_) => Err(PortError::new(
+                PortErrorKind::Internal,
+                "unexpected steer response",
+            )),
+            Err(err) => SessionSteerRpcOutcome::from_unowned_verdict_result(Err(err)),
+        }
     }
     fn session_history_rpc(&self) -> Option<Arc<dyn SessionHistoryRpcPort>> {
         None

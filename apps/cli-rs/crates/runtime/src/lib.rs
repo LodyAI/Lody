@@ -2882,6 +2882,37 @@ impl ApplicationService for DaemonRuntime {
         Ok("not-owned".to_string())
     }
 
+    fn steer_session_rpc(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+        expected_turn_id: Option<&str>,
+        turn: lody_ports::LoroPendingUserTurn,
+    ) -> PortResult<lody_app::SessionSteerRpcOutcome> {
+        let fut =
+            self.handle_steer_session_rpc(caller, workspace_id, session_id, expected_turn_id, turn);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+                tokio::task::block_in_place(|| handle.block_on(fut))
+            } else if let Some(rt) = &self.owned_tokio {
+                rt.block_on(fut)
+            } else {
+                Err(PortError::new(
+                    PortErrorKind::Internal,
+                    "single-threaded tokio runtime cannot block_in_place",
+                ))
+            }
+        } else if let Some(rt) = &self.owned_tokio {
+            rt.block_on(fut)
+        } else {
+            Err(PortError::new(
+                PortErrorKind::Internal,
+                "tokio runtime unavailable",
+            ))
+        }
+    }
+
     fn session_history_rpc(&self) -> Option<Arc<dyn SessionHistoryRpcPort>> {
         if self.data_plane.is_some() {
             Some(Arc::clone(&self.roost_history) as Arc<dyn SessionHistoryRpcPort>)

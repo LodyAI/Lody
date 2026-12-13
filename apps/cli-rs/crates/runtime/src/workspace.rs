@@ -686,6 +686,59 @@ impl DaemonRuntime {
         })
     }
 
+    pub(crate) async fn handle_steer_session_rpc(
+        &self,
+        caller: &lody_app::VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+        expected_turn_id: Option<&str>,
+        turn: lody_ports::LoroPendingUserTurn,
+    ) -> PortResult<lody_app::SessionSteerRpcOutcome> {
+        let requester = self.resolve_session_dispatch_requester(caller).await?;
+        let signed_intent_verified = matches!(
+            caller,
+            lody_app::VerifiedPrincipal::LocalHost { .. }
+                | lody_app::VerifiedPrincipal::AgentSession { .. }
+                | lody_app::VerifiedPrincipal::EncryptedMember { .. }
+        );
+        if let Some(handle) = self.session_handle(workspace_id, session_id) {
+            let invocation = lody_kernel::FrozenTurnInvocation {
+                turn_id: turn.turn_id,
+                requester_user_id: turn.user_id.unwrap_or(requester.0),
+                prompt_text: turn.prompt,
+                source: lody_kernel::TurnSourceKind::Human,
+                adapter_id: "default".to_string(),
+                mcp_selection_digest: "default".to_string(),
+                signed_intent_verified,
+                from_inbox: false,
+            };
+            return lody_app::SessionSteerRpcOutcome::from_unowned_verdict_result(
+                handle.steer(invocation).await,
+            );
+        }
+        if let Some(runner) = &self.loro_runner {
+            let mut normalized_turn = turn;
+            if normalized_turn.user_id.is_none() {
+                normalized_turn.user_id = Some(requester.0);
+            }
+            return runner
+                .steer_session_rpc(
+                    workspace_id,
+                    &session_id.0,
+                    expected_turn_id,
+                    normalized_turn,
+                    signed_intent_verified,
+                )
+                .await;
+        }
+        Ok(lody_app::SessionSteerRpcOutcome {
+            applied: false,
+            recovery_owned: false,
+            disposition: "no-active-turn",
+            error: None,
+        })
+    }
+
     pub(crate) fn is_session_archived(
         &self,
         workspace_id: &WorkspaceId,

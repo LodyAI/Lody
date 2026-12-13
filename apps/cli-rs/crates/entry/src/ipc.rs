@@ -2740,29 +2740,26 @@ struct SteerResponsePayload {
     #[serde(rename = "userTurnId")]
     user_turn_id: String,
     applied: bool,
+    #[serde(rename = "recoveryOwned", skip_serializing_if = "Option::is_none")]
+    recovery_owned: Option<bool>,
     disposition: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
 }
 
-pub(crate) fn steer_response_value(
+pub(crate) fn steer_rpc_response_value(
     session_id: String,
     user_turn_id: String,
-    outcome: Result<lody_ports::SteerVerdict, (&'static str, Option<String>)>,
+    outcome: lody_app::SessionSteerRpcOutcome,
 ) -> Value {
-    let (applied, disposition, error) = match outcome {
-        Ok(lody_ports::SteerVerdict::Applied) => (true, "applied", None),
-        Ok(lody_ports::SteerVerdict::NotApplied) => (false, "no-active-turn", None),
-        Ok(lody_ports::SteerVerdict::Unknown) => (false, "delivery-unknown", None),
-        Err((disp, msg)) => (false, disp, msg),
-    };
     serde_json::to_value(SteerResponsePayload {
         kind: "session/steer_response",
         session_id,
         user_turn_id,
-        applied,
-        disposition,
-        error,
+        applied: outcome.applied,
+        recovery_owned: outcome.recovery_owned.then_some(true),
+        disposition: outcome.disposition,
+        error: outcome.error,
     })
     .unwrap_or(Value::Null)
 }
