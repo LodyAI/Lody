@@ -105,22 +105,45 @@ export function sleep(ms: number): Promise<void> {
 export class WaitAbortError extends Error {}
 
 export async function waitUntil<T>(
-  check: () => T | null | undefined | false | Promise<T | null | undefined | false>,
+  check: (
+    signal: AbortSignal
+  ) => T | null | undefined | false | Promise<T | null | undefined | false>,
   label: string,
   timeoutMs = 15_000,
   intervalMs = 30
 ): Promise<T> {
   const deadline = Date.now() + timeoutMs;
   let lastError: unknown = null;
-  while (Date.now() < deadline) {
+  while (true) {
+    const remainingBefore = deadline - Date.now();
+    if (remainingBefore <= 0) break;
+    const ac = new AbortController();
+    let onAbort: (() => void) | undefined;
+    const abortPromise = new Promise<never>((_, reject) => {
+      onAbort = () =>
+        reject(
+          ac.signal.reason instanceof Error
+            ? ac.signal.reason
+            : new Error(`Timed out after ${timeoutMs}ms waiting for: ${label}`)
+        );
+      ac.signal.addEventListener('abort', onAbort, { once: true });
+    });
+    const timer = setTimeout(() => {
+      ac.abort(new Error(`Timed out after ${timeoutMs}ms waiting for: ${label}`));
+    }, remainingBefore);
     try {
-      const value = await check();
+      const value = await Promise.race([Promise.resolve(check(ac.signal)), abortPromise]);
       if (value) return value;
     } catch (err) {
       if (err instanceof WaitAbortError) throw err;
       lastError = err;
+    } finally {
+      clearTimeout(timer);
+      if (onAbort) ac.signal.removeEventListener('abort', onAbort);
     }
-    await sleep(intervalMs);
+    const remainingAfter = deadline - Date.now();
+    if (remainingAfter <= 0) break;
+    await sleep(Math.min(intervalMs, remainingAfter));
   }
   const suffix = lastError ? ` (last error: ${String(lastError)})` : '';
   throw new Error(`Timed out after ${timeoutMs}ms waiting for: ${label}${suffix}`);
@@ -303,6 +326,11 @@ export class DataPlaneTestClient {
   }
 }
 
+export interface RequestUdsOptions {
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}
+
 export interface DaemonHandle {
   readonly target: ParityTarget;
   readonly tmpRoot: string;
@@ -322,10 +350,14 @@ export interface DaemonHandle {
     method: string,
     reqPath: string,
     body?: unknown,
-    headers?: Record<string, string>
+    headers?: Record<string, string>,
+    reqOpts?: RequestUdsOptions
   ) => Promise<{ status: number; bodyText: string; json: any }>;
   getHealthz: (authenticated?: boolean) => Promise<{ status: number; json: any }>;
-  getState: (authenticated?: boolean) => Promise<{ status: number; json: any }>;
+  getState: (
+    authenticated?: boolean,
+    reqOpts?: RequestUdsOptions
+  ) => Promise<{ status: number; json: any }>;
   sessionControl: (
     payload: Record<string, unknown>,
     options?: { stream?: boolean; onFrame?: (frame: any) => void }
@@ -478,6 +510,8 @@ export async function startDaemon(options: StartDaemonOptions = {}): Promise<Dae
   };
 
   const startupTimeoutMs = options.startupTimeoutMs ?? 20_000;
+  const startupDeadline = Date.now() + startupTimeoutMs;
+  const remainingStartupMs = () => Math.max(0, startupDeadline - Date.now());
   const runJsonPath = path.join(dataDir, 'run', 'daemon.json');
 
   const requestUds = (
@@ -485,9 +519,19 @@ export async function startDaemon(options: StartDaemonOptions = {}): Promise<Dae
     method: string,
     reqPath: string,
     body?: unknown,
-    headers: Record<string, string> = {}
+    headers: Record<string, string> = {},
+    reqOpts: RequestUdsOptions = {}
   ): Promise<{ status: number; bodyText: string; json: any }> =>
     new Promise((resolve, reject) => {
+      if (reqOpts.signal?.aborted) {
+        const reason = reqOpts.signal.reason;
+        reject(
+          reason instanceof Error
+            ? reason
+            : new Error(String(reason ?? `UDS request aborted (${method} ${reqPath})`))
+        );
+        return;
+      }
       const payload = body === undefined ? undefined : JSON.stringify(body);
       const reqHeaders: Record<string, string> = {
         ...(payload !== undefined
@@ -495,12 +539,61 @@ export async function startDaemon(options: StartDaemonOptions = {}): Promise<Dae
           : {}),
         ...headers,
       };
-      const req = http.request({ socketPath, agent: false, method, path: reqPath, headers: reqHeaders }, (res) => {
+      let settled = false;
+      let timer: NodeJS.Timeout | null = null;
+      let resStream: http.IncomingMessage | null = null;
+      let req: http.ClientRequest | null = null;
+      const cleanup = () => {
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        reqOpts.signal?.removeEventListener('abort', onAbort);
+      };
+      const fail = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        try {
+          req?.destroy(err);
+        } catch {}
+        try {
+          resStream?.destroy(err);
+        } catch {}
+        reject(err);
+      };
+      const onAbort = () => {
+        const reason = reqOpts.signal?.reason;
+        fail(
+          reason instanceof Error
+            ? reason
+            : new Error(String(reason ?? `UDS request aborted (${method} ${reqPath})`))
+        );
+      };
+      reqOpts.signal?.addEventListener('abort', onAbort, { once: true });
+      if (reqOpts.timeoutMs !== undefined) {
+        const boundedMs = Math.max(1, reqOpts.timeoutMs);
+        timer = setTimeout(() => {
+          fail(new Error(`UDS request timed out after ${boundedMs}ms (${method} ${reqPath})`));
+        }, boundedMs);
+      }
+      req = http.request({ socketPath, agent: false, method, path: reqPath, headers: reqHeaders }, (res) => {
+        resStream = res;
         let bodyText = '';
         res.setEncoding('utf8').on('data', (chunk) => {
           bodyText += chunk;
         });
+        res.on('error', (err) => fail(err));
+        res.on('aborted', () => fail(new Error(`UDS response aborted (${method} ${reqPath})`)));
+        res.on('close', () => {
+          if (!settled && !res.complete) {
+            fail(new Error(`UDS response closed before completion (${method} ${reqPath})`));
+          }
+        });
         res.on('end', () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
           let json: any = null;
           try {
             json = bodyText ? JSON.parse(bodyText) : null;
@@ -508,7 +601,7 @@ export async function startDaemon(options: StartDaemonOptions = {}): Promise<Dae
           resolve({ status: res.statusCode ?? 0, bodyText, json });
         });
       });
-      req.on('error', reject);
+      req.on('error', (err) => fail(err));
       if (payload !== undefined) req.write(payload);
       req.end();
     });
@@ -535,7 +628,7 @@ export async function startDaemon(options: StartDaemonOptions = {}): Promise<Dae
         return parsed;
       },
       `daemon.json (${target})`,
-      startupTimeoutMs
+      remainingStartupMs()
     );
 
     const defaultAuthHeaders = (): Record<string, string> => ({
@@ -555,27 +648,36 @@ export async function startDaemon(options: StartDaemonOptions = {}): Promise<Dae
       return { status: res.status, json: res.json };
     };
 
-    const getState = async (authenticated = true) => {
+    const getState = async (authenticated = true, reqOpts: RequestUdsOptions = {}) => {
       const res = await requestUds(
         runInfo.socketPath,
         'GET',
         '/state',
         undefined,
-        authenticated ? defaultAuthHeaders() : {}
+        authenticated ? defaultAuthHeaders() : {},
+        reqOpts
       );
       return { status: res.status, json: res.json };
     };
 
     let stateJson: any = null;
     if (options.waitForReady !== false) {
+      const readyBudgetMs = remainingStartupMs();
+      if (readyBudgetMs <= 0) {
+        throw new Error(
+          `Timed out after ${startupTimeoutMs}ms waiting for: daemon /state ready (${target}) (no startup budget remaining after daemon.json)`
+        );
+      }
       stateJson = await waitUntil(
-        async () => {
+        async (signal) => {
           if (hasExited()) {
             throw new WaitAbortError(
               `Daemon (${target}) exited before /state ready (${JSON.stringify(exitResult)}).\nSTDOUT:\n${out.slice(-2000)}\nSTDERR:\n${err.slice(-2000)}`
             );
           }
-          const st = await getState(true);
+          const remaining = remainingStartupMs();
+          if (remaining <= 0) return null;
+          const st = await getState(true, { timeoutMs: remaining, signal });
           if (st.status !== 200 || !st.json) return null;
           const stage = st.json.startupStage ?? st.json.state?.startupStage;
           const mid = st.json.machineId ?? st.json.state?.machineId;
@@ -584,10 +686,16 @@ export async function startDaemon(options: StartDaemonOptions = {}): Promise<Dae
           return st.json;
         },
         `daemon /state ready (${target})`,
-        startupTimeoutMs
+        readyBudgetMs
       );
     } else {
-      const st = await getState(true);
+      const remaining = remainingStartupMs();
+      if (remaining <= 0) {
+        throw new Error(
+          `Timed out after ${startupTimeoutMs}ms waiting for: daemon /state (${target}) (no startup budget remaining)`
+        );
+      }
+      const st = await getState(true, { timeoutMs: remaining });
       stateJson = st.json;
     }
 

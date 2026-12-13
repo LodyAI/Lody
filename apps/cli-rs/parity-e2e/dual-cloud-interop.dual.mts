@@ -1314,6 +1314,107 @@ test('dual.4 regression: startDaemon readiness failure kills only its child, cle
   }
 });
 
+test('dual.4b regression: startDaemon cancels hanging /state headers or body under single startup budget, kills child, and cleans tmpRoot', async () => {
+  const fixtureDir = fs.mkdtempSync('/tmp/dr4b-');
+  const recordFile = path.join(fixtureDir, 'spawned.jsonl');
+  const seenHeadersFile = path.join(fixtureDir, 'seen-headers.flag');
+  const seenBodyFile = path.join(fixtureDir, 'seen-body.flag');
+  const hangHeadersEntry = path.join(fixtureDir, 'hang-headers-daemon.mjs');
+  const hangBodyEntry = path.join(fixtureDir, 'hang-body-daemon.mjs');
+
+  const writeHangScript = (entryPath: string, mode: 'headers' | 'body', seenPath: string, evidenceTag: string) => {
+    const handler =
+      mode === 'headers'
+        ? `fs.writeFileSync(${JSON.stringify(seenPath)}, 'headers-seen'); /* leave open until aborted */`
+        : `res.writeHead(200, { 'content-type': 'application/json' }); res.write('{"startupStage":"rea', () => { fs.writeFileSync(${JSON.stringify(seenPath)}, 'body-flushed'); });`;
+    fs.writeFileSync(
+      entryPath,
+      [
+        "import fs from 'node:fs';",
+        "import http from 'node:http';",
+        "import net from 'node:net';",
+        "import path from 'node:path';",
+        'const dataDir = process.env.LODY_DATA_DIR;',
+        "const runDir = path.join(dataDir, 'run');",
+        'fs.mkdirSync(runDir, { recursive: true });',
+        "const probeSock = path.join(runDir, 'probe.sock');",
+        "const ctrlSock = path.join(runDir, 'ctrl.sock');",
+        "const dpSock = path.join(runDir, 'dp.sock');",
+        `const probeSrv = http.createServer((_req, res) => { ${handler} });`,
+        'await new Promise((r) => probeSrv.listen(probeSock, r));',
+        'const ctrlSrv = net.createServer();',
+        'await new Promise((r) => ctrlSrv.listen(ctrlSock, r));',
+        'const dpSrv = net.createServer();',
+        'await new Promise((r) => dpSrv.listen(dpSock, r));',
+        "fs.writeFileSync(path.join(runDir, 'daemon.json'), JSON.stringify({",
+        '  pid: process.pid,',
+        '  socketPath: probeSock,',
+        '  controlSocketPath: ctrlSock,',
+        '  dataPlaneSocketPath: dpSock,',
+        "  version: '0.0.0-hang',",
+        '  startedAt: new Date().toISOString(),',
+        "  token: 'tok-hang-0123456789abcdef',",
+        '}));',
+        `console.error(${JSON.stringify(evidenceTag)});`,
+        `fs.appendFileSync(${JSON.stringify(recordFile)}, JSON.stringify({ pid: process.pid, tmpRoot: path.dirname(dataDir) }) + '\\n');`,
+        "process.on('SIGTERM', () => process.exit(0));",
+        '',
+      ].join('\n'),
+      'utf8'
+    );
+  };
+
+  writeHangScript(hangHeadersEntry, 'headers', seenHeadersFile, 'HANG_HEADERS_EVIDENCE');
+  writeHangScript(hangBodyEntry, 'body', seenBodyFile, 'HANG_BODY_EVIDENCE');
+
+  try {
+    await assert.rejects(
+      () =>
+        startDaemon({
+          target: 'node',
+          nodeEntry: hangHeadersEntry,
+          startupTimeoutMs: 400,
+        }),
+      (err: Error) => {
+        assert.match(err.message, /daemon \/state ready/);
+        assert.match(err.message, /HANG_HEADERS_EVIDENCE/);
+        assert.match(err.message, /pid=\d+/);
+        return true;
+      }
+    );
+    assert.equal(fs.existsSync(seenHeadersFile), true, 'child must have received /state request before timeout');
+
+    await assert.rejects(
+      () =>
+        startDaemon({
+          target: 'node',
+          nodeEntry: hangBodyEntry,
+          startupTimeoutMs: 400,
+        }),
+      (err: Error) => {
+        assert.match(err.message, /daemon \/state ready/);
+        assert.match(err.message, /HANG_BODY_EVIDENCE/);
+        assert.match(err.message, /pid=\d+/);
+        return true;
+      }
+    );
+    assert.equal(fs.existsSync(seenBodyFile), true, 'child must have flushed partial /state body before abort');
+
+    const records = fs
+      .readFileSync(recordFile, 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as { pid: number; tmpRoot: string });
+    assert.equal(records.length, 2);
+    assert.equal(isPidAlive(records[0]!.pid), false, 'header-hanging child must be killed');
+    assert.equal(fs.existsSync(records[0]!.tmpRoot), false, 'header-hanging owned tmpRoot must be removed');
+    assert.equal(isPidAlive(records[1]!.pid), false, 'body-hanging child must be killed');
+    assert.equal(fs.existsSync(records[1]!.tmpRoot), false, 'body-hanging owned tmpRoot must be removed');
+  } finally {
+    fs.rmSync(fixtureDir, { recursive: true, force: true });
+  }
+});
+
 test('dual.5 regression: startNode and restartExecutorNode clean up only their own failure and only hand over on success', async () => {
   const cloud = await startCloud();
   const stopEvents: string[] = [];
