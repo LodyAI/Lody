@@ -2270,25 +2270,27 @@ mod tests {
         .await;
         assert_eq!(s3, 200);
 
-        let cmds = svc.commands.lock();
-        assert_eq!(cmds.len(), 3);
-        match &cmds[0] {
-            AppCommand::McpSessionCreate { req } => {
-                assert_eq!(req.source_turn_id.as_deref(), Some("turn-scoped-1"));
+        {
+            let cmds = svc.commands.lock();
+            assert_eq!(cmds.len(), 3);
+            match &cmds[0] {
+                AppCommand::McpSessionCreate { req } => {
+                    assert_eq!(req.source_turn_id.as_deref(), Some("turn-scoped-1"));
+                }
+                other => panic!("expected McpSessionCreate, got {other:?}"),
             }
-            other => panic!("expected McpSessionCreate, got {other:?}"),
-        }
-        match &cmds[1] {
-            AppCommand::McpSessionChat { req } => {
-                assert_eq!(req.source_turn_id.as_deref(), Some("turn-scoped-1"));
+            match &cmds[1] {
+                AppCommand::McpSessionChat { req } => {
+                    assert_eq!(req.source_turn_id.as_deref(), Some("turn-scoped-1"));
+                }
+                other => panic!("expected McpSessionChat, got {other:?}"),
             }
-            other => panic!("expected McpSessionChat, got {other:?}"),
-        }
-        match &cmds[2] {
-            AppCommand::McpSessionCreate { req } => {
-                assert_eq!(req.source_turn_id, None);
+            match &cmds[2] {
+                AppCommand::McpSessionCreate { req } => {
+                    assert_eq!(req.source_turn_id, None);
+                }
+                other => panic!("expected legacy McpSessionCreate, got {other:?}"),
             }
-            other => panic!("expected legacy McpSessionCreate, got {other:?}"),
         }
 
         // Deserializing wire JSON cannot inject `sourceTurnId` into request structs.
