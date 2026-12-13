@@ -288,7 +288,7 @@ impl LedgerE2eeWorkspaceTrust {
                         genesis: ledger.genesis(),
                         owner_membership_id: hex::encode(snapshot.owner),
                         generation: generation.clone(),
-                        protocol_profile: ledger.profile().clone(),
+                        protocol_profile: *ledger.profile(),
                     };
 
                     let entry = VerifiedWorkspaceLedger {
@@ -517,7 +517,7 @@ impl E2eeWorkspaceTrustPort for LedgerE2eeWorkspaceTrust {
             genesis: entry.ledger.genesis(),
             owner_membership_id: hex::encode(entry.snapshot.owner),
             generation: entry.generation.clone(),
-            protocol_profile: entry.ledger.profile().clone(),
+            protocol_profile: *entry.ledger.profile(),
         }))
     }
 
