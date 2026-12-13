@@ -1,0 +1,1582 @@
+//! Connected cloud API client adapter for E2EE remote machine pairing (`v2`).
+//!
+//! Aligns `ConvexE2eeBackend` with `packages/cloud-api/src/e2ee-machine-pairing.ts`,
+//! `packages/cloud-api/src/index.ts#makeInlineMachineComplete`,
+//! `apps/cli/src/lib/cloud-cli-port.ts`, and `apps/cli/src/lib/e2ee/remote-pairing.ts`:
+//! - Authenticated Convex RPCs (`e2eeMachinePairing:{begin,inspect,authorizeExisting,cancel,complete,bootstrap}`)
+//!   always dial the verified `ServerProfile` control URL and enforce `offer` origin/workspace/expiry
+//!   pinning before sending credentials.
+//! - Joining-machine ingress claim (`POST /api/e2ee/machine-pairing/claim`) uses a no-redirect
+//!   HTTP client against the verified `ServerProfile` ingress origin, authenticates solely via the
+//!   single-use offer token and optional `claimMac`, classifies transient vs fatal failures, and
+//!   never exposes pairing material or credentials in `Debug` or error strings.
+
+use crate::cloud_link::SecretString;
+use crate::e2ee_backend::ConvexE2eeBackend;
+use async_trait::async_trait;
+use lody_core::{
+    E2eeMachineBootstrapReply, E2eeMachinePairingClaimRequest, E2eeMachinePairingCompleteReply,
+    LocalE2eePrepareResponseV2, RemoteMachineCommandV2, RemoteMachineOfferV2,
+    RemoteMachinePairingPort, RemoteMachinePairingState, RemoteMachineStatusV2, ServerProfile,
+    normalize_https_origin, normalize_server_origin,
+};
+use lody_ports::{ErrorCode, MachineId, PortError, PortErrorKind, PortResult, WorkspaceId};
+use reqwest::StatusCode;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use std::future::Future;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+use url::Url;
+
+const CLAIM_RETRY_BASE_MS: u64 = 1_500;
+const CLAIM_RETRY_MAX_MS: u64 = 15_000;
+const CLAIM_RETRY_BUDGET_MS: u64 = 60_000;
+const CLAIM_RETRY_MAX_ATTEMPTS: usize = 8;
+const GATEWAY_RETRY_DELAYS_MS: [u64; 2] = [60, 150];
+const MAX_ERROR_BODY_CHARS: usize = 200;
+
+/// Pairing failure returned when HTTP ingress or Convex control calls fail or reject a session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MachinePairingError {
+    /// Transient transport or gateway failure eligible for bounded retry (`e2ee_pairing_unavailable_retry_same_command`).
+    Retryable { code: &'static str, detail: String },
+    /// Fatal protocol, binding, authorization, expiry, cancellation, or conflict failure.
+    Fatal {
+        code: &'static str,
+        kind: MachinePairingFatalKind,
+        detail: String,
+    },
+}
+
+/// Classification of non-retryable machine pairing errors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MachinePairingFatalKind {
+    InvalidInput,
+    Unauthorized,
+    Forbidden,
+    Conflict,
+    Expired,
+    NotFound,
+    Unsupported,
+    Protocol,
+}
+
+impl std::fmt::Display for MachinePairingError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Retryable { code, detail } | Self::Fatal { code, detail, .. } => {
+                if detail.is_empty() {
+                    f.write_str(code)
+                } else {
+                    write!(f, "{code}: {detail}")
+                }
+            }
+        }
+    }
+}
+
+impl std::error::Error for MachinePairingError {}
+
+impl From<loro_e2ee::BackendError> for MachinePairingError {
+    fn from(err: loro_e2ee::BackendError) -> Self {
+        match err {
+            loro_e2ee::BackendError::RateLimited => Self::Retryable {
+                code: "e2ee_pairing_unavailable_retry_same_command",
+                detail: "rate limited".to_string(),
+            },
+            loro_e2ee::BackendError::Network(msg) => {
+                if let Some(mapped) = classify_explicit_e2ee_code(&msg) {
+                    return mapped;
+                }
+                if has_e2ee_refusal_body(&msg) {
+                    return Self::Fatal {
+                        code: "e2ee_pairing_invalid_command",
+                        kind: MachinePairingFatalKind::Protocol,
+                        detail: msg,
+                    };
+                }
+                Self::Retryable {
+                    code: "e2ee_pairing_unavailable_retry_same_command",
+                    detail: msg,
+                }
+            }
+            loro_e2ee::BackendError::Unauthorized(msg) => Self::Fatal {
+                code: extract_paired_code(&msg).unwrap_or("e2ee_unauthorized"),
+                kind: MachinePairingFatalKind::Unauthorized,
+                detail: msg,
+            },
+            loro_e2ee::BackendError::Conflict => Self::Fatal {
+                code: "e2ee_pairing_conflict",
+                kind: MachinePairingFatalKind::Conflict,
+                detail: "pairing session conflict".to_string(),
+            },
+            loro_e2ee::BackendError::NotFound => Self::Fatal {
+                code: "e2ee_not_found",
+                kind: MachinePairingFatalKind::NotFound,
+                detail: "pairing session not found".to_string(),
+            },
+            loro_e2ee::BackendError::Unsupported(msg) => Self::Fatal {
+                code: "e2ee_unavailable",
+                kind: MachinePairingFatalKind::Unsupported,
+                detail: msg.to_string(),
+            },
+            loro_e2ee::BackendError::Protocol(msg) => {
+                if let Some(fatal) = classify_explicit_e2ee_code(&msg) {
+                    return fatal;
+                }
+                Self::Fatal {
+                    code: "e2ee_pairing_invalid_command",
+                    kind: MachinePairingFatalKind::Protocol,
+                    detail: msg,
+                }
+            }
+        }
+    }
+}
+
+impl From<MachinePairingError> for loro_e2ee::BackendError {
+    fn from(err: MachinePairingError) -> Self {
+        match err {
+            MachinePairingError::Retryable { code, detail } => {
+                Self::Network(format!("{code}: {detail}"))
+            }
+            MachinePairingError::Fatal { code, kind, detail } => match kind {
+                MachinePairingFatalKind::Unauthorized | MachinePairingFatalKind::Forbidden => {
+                    Self::Unauthorized(format!("{code}: {detail}"))
+                }
+                MachinePairingFatalKind::Conflict => Self::Conflict,
+                MachinePairingFatalKind::NotFound => Self::NotFound,
+                MachinePairingFatalKind::Unsupported => Self::Unsupported(code),
+                MachinePairingFatalKind::InvalidInput
+                | MachinePairingFatalKind::Expired
+                | MachinePairingFatalKind::Protocol => Self::Protocol(format!("{code}: {detail}")),
+            },
+        }
+    }
+}
+
+impl From<MachinePairingError> for PortError {
+    fn from(err: MachinePairingError) -> Self {
+        match err {
+            MachinePairingError::Retryable { code, detail } => {
+                Self::with_code(ErrorCode::UpstreamUnavailable, format!("{code}: {detail}"))
+            }
+            MachinePairingError::Fatal { code, kind, detail } => {
+                let err_code = match kind {
+                    MachinePairingFatalKind::InvalidInput | MachinePairingFatalKind::Protocol => {
+                        ErrorCode::InvalidInput
+                    }
+                    MachinePairingFatalKind::Unauthorized => ErrorCode::Unauthorized,
+                    MachinePairingFatalKind::Forbidden => ErrorCode::Forbidden,
+                    MachinePairingFatalKind::Conflict => ErrorCode::Conflict,
+                    MachinePairingFatalKind::Expired => ErrorCode::Timeout,
+                    MachinePairingFatalKind::NotFound => ErrorCode::NotFound,
+                    MachinePairingFatalKind::Unsupported => ErrorCode::CapabilityUnavailable,
+                };
+                Self::with_code(err_code, format!("{code}: {detail}"))
+            }
+        }
+    }
+}
+
+fn port_err_to_pairing_err(err: PortError) -> MachinePairingError {
+    let kind = match err.kind {
+        PortErrorKind::Unauthorized => MachinePairingFatalKind::Unauthorized,
+        PortErrorKind::Forbidden => MachinePairingFatalKind::Forbidden,
+        PortErrorKind::Conflict => MachinePairingFatalKind::Conflict,
+        PortErrorKind::Timeout => MachinePairingFatalKind::Expired,
+        PortErrorKind::NotFound => MachinePairingFatalKind::NotFound,
+        PortErrorKind::CapabilityUnavailable => MachinePairingFatalKind::Unsupported,
+        PortErrorKind::InvalidInput => MachinePairingFatalKind::InvalidInput,
+        PortErrorKind::Unavailable
+        | PortErrorKind::EntitlementReadOnly
+        | PortErrorKind::Internal => MachinePairingFatalKind::Protocol,
+    };
+    let msg = err.to_string();
+    MachinePairingError::Fatal {
+        code: extract_paired_code(&msg).unwrap_or("e2ee_pairing_invalid_command"),
+        kind,
+        detail: msg,
+    }
+}
+
+/// Derives the Convex HTTP actions site origin from `convex_url`
+/// (`.convex.cloud` -> `.convex.site`), mirroring `packages/shared/src/convex-site-url.ts`.
+pub(crate) fn derive_convex_site_origin(convex_url: &str) -> Result<String, MachinePairingError> {
+    let parsed = Url::parse(convex_url.trim()).map_err(|e| MachinePairingError::Fatal {
+        code: "e2ee_untrusted_service_origin",
+        kind: MachinePairingFatalKind::Forbidden,
+        detail: format!("invalid control_api_url: {e}"),
+    })?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| MachinePairingError::Fatal {
+            code: "e2ee_untrusted_service_origin",
+            kind: MachinePairingFatalKind::Forbidden,
+            detail: "control_api_url missing host".to_string(),
+        })?;
+    if host.ends_with(".convex.cloud") {
+        let mut rewritten = parsed.clone();
+        let site_host = format!("{}.convex.site", host.trim_end_matches(".convex.cloud"));
+        rewritten
+            .set_host(Some(&site_host))
+            .map_err(|e| MachinePairingError::Fatal {
+                code: "e2ee_untrusted_service_origin",
+                kind: MachinePairingFatalKind::Forbidden,
+                detail: format!("failed to derive convex site origin: {e}"),
+            })?;
+        return Ok(rewritten.origin().ascii_serialization());
+    }
+    normalize_server_origin(convex_url).map_err(port_err_to_pairing_err)
+}
+
+/// Resolves the verified ingress origin pinned to `profile` (`site_origin`, else `.convex.site`, else `server_origin`).
+pub(crate) fn resolve_profile_ingress_origin(
+    profile: &ServerProfile,
+) -> Result<String, MachinePairingError> {
+    if let Some(ref site) = profile.discovery.site_origin {
+        return normalize_server_origin(site).map_err(port_err_to_pairing_err);
+    }
+    let derived = derive_convex_site_origin(&profile.discovery.control_api_url)?;
+    let control_origin = normalize_server_origin(&profile.discovery.control_api_url)
+        .map_err(port_err_to_pairing_err)?;
+    if derived != control_origin {
+        return Ok(derived);
+    }
+    normalize_server_origin(&profile.server_origin).map_err(port_err_to_pairing_err)
+}
+
+/// Verifies that an untrusted `offer` pins the exact HTTPS origins configured in `profile`.
+///
+/// Rejects before any network request if `profile` lacks canonical HTTPS origins or if either
+/// `offer.deployment_url` or `offer.ingress_url` diverges from `profile`.
+pub(crate) fn verify_offer_matches_profile(
+    profile: &ServerProfile,
+    offer: &RemoteMachineOfferV2,
+) -> Result<(), MachinePairingError> {
+    let expected_deployment = normalize_https_origin(Some(&profile.discovery.control_api_url))
+        .ok_or_else(|| MachinePairingError::Fatal {
+            code: "e2ee_untrusted_service_origin",
+            kind: MachinePairingFatalKind::Forbidden,
+            detail: "configured server profile control_api_url is not a canonical https origin"
+                .to_string(),
+        })?;
+    let ingress_raw = resolve_profile_ingress_origin(profile)?;
+    let expected_ingress =
+        normalize_https_origin(Some(&ingress_raw)).ok_or_else(|| MachinePairingError::Fatal {
+            code: "e2ee_untrusted_service_origin",
+            kind: MachinePairingFatalKind::Forbidden,
+            detail: "configured server profile ingress origin is not a canonical https origin"
+                .to_string(),
+        })?;
+    if offer.deployment_url != expected_deployment || offer.ingress_url != expected_ingress {
+        return Err(MachinePairingError::Fatal {
+            code: "e2ee_untrusted_service_origin",
+            kind: MachinePairingFatalKind::Forbidden,
+            detail: "pairing offer endpoints do not match the configured server profile"
+                .to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// Validates signature, workspace binding, freshness, and profile origin pinning on `offer`.
+fn validate_offer_for_backend(
+    backend: &ConvexE2eeBackend,
+    offer: &RemoteMachineOfferV2,
+) -> Result<(), MachinePairingError> {
+    offer.verify_signature().map_err(port_err_to_pairing_err)?;
+    if offer.workspace_id != backend.workspace_id() {
+        return Err(MachinePairingError::Fatal {
+            code: "e2ee_binding_conflict",
+            kind: MachinePairingFatalKind::Conflict,
+            detail: "pairing offer workspaceId does not match bound workspace".to_string(),
+        });
+    }
+    let now_ms = backend.clock().now_epoch_ms().as_u64();
+    if offer.is_expired_at(now_ms) {
+        return Err(MachinePairingError::Fatal {
+            code: "e2ee_pairing_expired_create_new_command",
+            kind: MachinePairingFatalKind::Expired,
+            detail: "remote machine pairing offer has expired".to_string(),
+        });
+    }
+    verify_offer_matches_profile(backend.profile(), offer)?;
+    Ok(())
+}
+
+/// Rejects terminal failure states returned inside a 2xx `RemoteMachineStatusV2` reply
+/// matching `apps/cli/src/lib/e2ee/remote-pairing.ts`.
+pub fn check_terminal_pairing_status(
+    status: &RemoteMachineStatusV2,
+) -> Result<(), MachinePairingError> {
+    match status.status {
+        RemoteMachinePairingState::Cancelled => Err(MachinePairingError::Fatal {
+            code: "e2ee_pairing_cancelled_create_new_command",
+            kind: MachinePairingFatalKind::Protocol,
+            detail: "remote machine pairing session was cancelled".to_string(),
+        }),
+        RemoteMachinePairingState::Expired => Err(MachinePairingError::Fatal {
+            code: "e2ee_pairing_expired_create_new_command",
+            kind: MachinePairingFatalKind::Expired,
+            detail: "remote machine pairing session has expired".to_string(),
+        }),
+        RemoteMachinePairingState::Conflict => {
+            if status.no_admission_reserved == Some(true) {
+                Err(MachinePairingError::Fatal {
+                    code: "e2ee_pairing_claimed_by_another_machine",
+                    kind: MachinePairingFatalKind::Conflict,
+                    detail: "pairing command was claimed by another machine".to_string(),
+                })
+            } else {
+                Err(MachinePairingError::Fatal {
+                    code: "e2ee_pairing_conflict_create_new_command",
+                    kind: MachinePairingFatalKind::Conflict,
+                    detail: "remote machine pairing session conflicted".to_string(),
+                })
+            }
+        }
+        RemoteMachinePairingState::Pending
+        | RemoteMachinePairingState::Claimed
+        | RemoteMachinePairingState::Admitting
+        | RemoteMachinePairingState::Admitted
+        | RemoteMachinePairingState::Ready => Ok(()),
+    }
+}
+
+fn validate_claim_status_reply(
+    status: &RemoteMachineStatusV2,
+    expected_pairing_session_id: &[u8; 16],
+    sent_material: &LocalE2eePrepareResponseV2,
+) -> Result<(), MachinePairingError> {
+    if &status.pairing_session_id != expected_pairing_session_id {
+        return Err(MachinePairingError::Fatal {
+            code: "e2ee_pairing_conflict",
+            kind: MachinePairingFatalKind::Conflict,
+            detail: "relay returned status for a different pairingSessionId".to_string(),
+        });
+    }
+    if status.material.as_ref().is_some_and(|m| m != sent_material)
+        || (status.status == RemoteMachinePairingState::Conflict
+            && status.no_admission_reserved == Some(true))
+    {
+        return Err(MachinePairingError::Fatal {
+            code: "e2ee_pairing_claimed_by_another_machine",
+            kind: MachinePairingFatalKind::Conflict,
+            detail: "pairing command was already claimed by another machine".to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn has_e2ee_refusal_body(body: &str) -> bool {
+    let bytes = body.as_bytes();
+    let mut i = 0;
+    while i + 5 < bytes.len() {
+        let at_word_start =
+            i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        if at_word_start
+            && bytes[i..i + 5].eq_ignore_ascii_case(b"e2ee_")
+            && (bytes[i + 5].is_ascii_alphanumeric() || bytes[i + 5] == b'_')
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn extract_paired_code(msg: &str) -> Option<&'static str> {
+    const KNOWN: [&str; 15] = [
+        "e2ee_pairing_claimed_by_another_machine",
+        "e2ee_pairing_expired_create_new_command",
+        "e2ee_pairing_cancelled_create_new_command",
+        "e2ee_pairing_conflict_create_new_command",
+        "e2ee_pairing_superseded_create_new_command",
+        "e2ee_pairing_unavailable_retry_same_command",
+        "e2ee_pairing_invalid_command",
+        "e2ee_pairing_conflict",
+        "e2ee_pairing_key_revoked",
+        "e2ee_pairing_mac_invalid",
+        "e2ee_pairing_forbidden",
+        "e2ee_binding_conflict",
+        "e2ee_device_revoked",
+        "e2ee_member_removed",
+        "e2ee_untrusted_service_origin",
+    ];
+    KNOWN.into_iter().find(|&code| msg.contains(code))
+}
+
+fn classify_explicit_e2ee_code(msg: &str) -> Option<MachinePairingError> {
+    let code = extract_paired_code(msg)?;
+    match code {
+        "e2ee_pairing_unavailable_retry_same_command" => Some(MachinePairingError::Retryable {
+            code,
+            detail: msg.to_string(),
+        }),
+        "e2ee_pairing_key_revoked"
+        | "e2ee_pairing_mac_invalid"
+        | "e2ee_pairing_forbidden"
+        | "e2ee_device_revoked"
+        | "e2ee_member_removed" => Some(MachinePairingError::Fatal {
+            code,
+            kind: MachinePairingFatalKind::Unauthorized,
+            detail: code.to_string(),
+        }),
+        "e2ee_untrusted_service_origin" => Some(MachinePairingError::Fatal {
+            code,
+            kind: MachinePairingFatalKind::Forbidden,
+            detail: msg.to_string(),
+        }),
+        "e2ee_pairing_claimed_by_another_machine"
+        | "e2ee_pairing_conflict_create_new_command"
+        | "e2ee_pairing_conflict"
+        | "e2ee_binding_conflict" => Some(MachinePairingError::Fatal {
+            code,
+            kind: MachinePairingFatalKind::Conflict,
+            detail: code.to_string(),
+        }),
+        "e2ee_pairing_expired_create_new_command" => Some(MachinePairingError::Fatal {
+            code,
+            kind: MachinePairingFatalKind::Expired,
+            detail: code.to_string(),
+        }),
+        "e2ee_pairing_cancelled_create_new_command"
+        | "e2ee_pairing_superseded_create_new_command"
+        | "e2ee_pairing_invalid_command" => Some(MachinePairingError::Fatal {
+            code,
+            kind: MachinePairingFatalKind::Protocol,
+            detail: code.to_string(),
+        }),
+        _ => None,
+    }
+}
+
+fn classify_claim_http_error(status: StatusCode, redacted_body: &str) -> MachinePairingError {
+    if status.is_redirection() {
+        return MachinePairingError::Fatal {
+            code: "e2ee_untrusted_service_origin",
+            kind: MachinePairingFatalKind::Forbidden,
+            detail: format!("claim endpoint attempted unexpected HTTP redirect {status}"),
+        };
+    }
+
+    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(redacted_body)
+        && let Some(raw_code) = map.get("code").and_then(Value::as_str)
+    {
+        if let Some(mapped) = classify_explicit_e2ee_code(raw_code) {
+            return mapped;
+        }
+        if matches!(
+            raw_code,
+            "e2ee_pairing_unavailable_retry_same_command" | "RATE_LIMITED"
+        ) {
+            return MachinePairingError::Retryable {
+                code: "e2ee_pairing_unavailable_retry_same_command",
+                detail: format!("claim HTTP {status}: {raw_code}"),
+            };
+        }
+        if raw_code.starts_with("e2ee_") {
+            return MachinePairingError::Fatal {
+                code: "e2ee_pairing_invalid_command",
+                kind: MachinePairingFatalKind::Protocol,
+                detail: format!("claim HTTP {status}: {raw_code}"),
+            };
+        }
+    }
+
+    let bounded: String = redacted_body
+        .trim()
+        .chars()
+        .take(MAX_ERROR_BODY_CHARS)
+        .collect();
+    if has_e2ee_refusal_body(&bounded) {
+        if let Some(mapped) = classify_explicit_e2ee_code(&bounded) {
+            return mapped;
+        }
+        return MachinePairingError::Fatal {
+            code: "e2ee_pairing_invalid_command",
+            kind: MachinePairingFatalKind::Protocol,
+            detail: format!("claim HTTP {status}: {bounded}"),
+        };
+    }
+
+    match status.as_u16() {
+        409 => MachinePairingError::Fatal {
+            code: "e2ee_pairing_conflict_create_new_command",
+            kind: MachinePairingFatalKind::Conflict,
+            detail: format!("claim HTTP 409: {bounded}"),
+        },
+        410 => MachinePairingError::Fatal {
+            code: "e2ee_pairing_expired_create_new_command",
+            kind: MachinePairingFatalKind::Expired,
+            detail: format!("claim HTTP 410: {bounded}"),
+        },
+        401 | 403 => MachinePairingError::Fatal {
+            code: "e2ee_unauthorized",
+            kind: MachinePairingFatalKind::Unauthorized,
+            detail: format!("claim HTTP {status}: {bounded}"),
+        },
+        404 => MachinePairingError::Fatal {
+            code: "e2ee_not_found",
+            kind: MachinePairingFatalKind::NotFound,
+            detail: format!("claim HTTP 404: {bounded}"),
+        },
+        429 | 500 | 502 | 503 | 504 => MachinePairingError::Retryable {
+            code: "e2ee_pairing_unavailable_retry_same_command",
+            detail: format!("claim HTTP {status}: {bounded}"),
+        },
+        _ => MachinePairingError::Fatal {
+            code: "e2ee_pairing_invalid_command",
+            kind: MachinePairingFatalKind::Protocol,
+            detail: format!("claim HTTP {status}: {bounded}"),
+        },
+    }
+}
+
+fn rejects_include_bootstrap_field(detail: &str) -> bool {
+    detail.contains("Could not find public function")
+        || (detail.contains("ArgumentValidationError") && detail.contains("includeBootstrap"))
+}
+
+impl ConvexE2eeBackend {
+    fn ingress_transport_base(&self) -> Result<String, MachinePairingError> {
+        #[cfg(test)]
+        if let Some((_, ref ingress)) = *self.loopback_transport_urls.read() {
+            return Ok(ingress.clone());
+        }
+        resolve_profile_ingress_origin(self.profile())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_loopback_transport_urls(
+        &self,
+        control_url: impl Into<String>,
+        ingress_url: impl Into<String>,
+    ) {
+        *self.loopback_transport_urls.write() = Some((control_url.into(), ingress_url.into()));
+    }
+
+    async fn build_device_access_args(
+        &self,
+        genesis_hash: Option<&str>,
+    ) -> Result<(Value, SecretString, Option<SecretString>), MachinePairingError> {
+        let auth = self.auth_token();
+        let cred = self
+            .resolve_required_credential(self.workspace_id(), genesis_hash)
+            .await?;
+        let cli_tok = self.cli_token();
+        let mut args = json!({
+            "workspaceId": self.workspace_id(),
+            "credential": cred.expose_secret(),
+        });
+        if let Some(ref ct) = cli_tok
+            && let Some(obj) = args.as_object_mut()
+        {
+            obj.insert(
+                "cliToken".to_string(),
+                Value::String(ct.expose_secret().to_string()),
+            );
+        }
+        Ok((args, cred, auth))
+    }
+
+    async fn call_machine_pairing_convex<Resp, F, Fut>(
+        &self,
+        kind: &str,
+        path: &str,
+        args: Value,
+        bearer: Option<SecretString>,
+        redacted_secrets: &[SecretString],
+        mut sleep_fn: F,
+    ) -> Result<Resp, MachinePairingError>
+    where
+        Resp: DeserializeOwned,
+        F: FnMut(Duration) -> Fut,
+        Fut: Future<Output = ()>,
+    {
+        for attempt in 0..=GATEWAY_RETRY_DELAYS_MS.len() {
+            match self
+                .call_convex_with_redactions(
+                    kind,
+                    path,
+                    args.clone(),
+                    bearer.clone(),
+                    redacted_secrets,
+                )
+                .await
+            {
+                Ok(val) => {
+                    return serde_json::from_value(val).map_err(|e| MachinePairingError::Fatal {
+                        code: "e2ee_pairing_invalid_command",
+                        kind: MachinePairingFatalKind::Protocol,
+                        detail: format!("{path} response decode error: {e}"),
+                    });
+                }
+                Err(loro_e2ee::BackendError::Network(ref detail))
+                    if attempt < GATEWAY_RETRY_DELAYS_MS.len()
+                        && (detail.contains("HTTP 502")
+                            || detail.contains("HTTP 503")
+                            || detail.contains("HTTP 504"))
+                        && !has_e2ee_refusal_body(detail) =>
+                {
+                    sleep_fn(Duration::from_millis(GATEWAY_RETRY_DELAYS_MS[attempt])).await;
+                }
+                Err(other) => return Err(MachinePairingError::from(other)),
+            }
+        }
+        Err(MachinePairingError::Retryable {
+            code: "e2ee_pairing_unavailable_retry_same_command",
+            detail: format!("{path} exhausted transient gateway retries"),
+        })
+    }
+
+    /// Initiates a remote machine pairing session (`e2eeMachinePairing:begin`) as an approved personal device.
+    pub async fn machine_pairing_begin(
+        &self,
+        offer: &RemoteMachineOfferV2,
+    ) -> Result<RemoteMachineStatusV2, MachinePairingError> {
+        drop(self.require_auth_token()?);
+        validate_offer_for_backend(self, offer)?;
+        let genesis_hex = hex::encode(offer.genesis_hash);
+        let (mut args, cred, auth) = self.build_device_access_args(Some(&genesis_hex)).await?;
+        let offer_val = serde_json::to_value(offer).map_err(|e| MachinePairingError::Fatal {
+            code: "e2ee_pairing_invalid_command",
+            kind: MachinePairingFatalKind::Protocol,
+            detail: format!("serialize RemoteMachineOfferV2: {e}"),
+        })?;
+        if let Some(obj) = args.as_object_mut() {
+            obj.insert("offer".to_string(), offer_val);
+        }
+        let secrets = [
+            cred,
+            SecretString::new(hex::encode(offer.token)),
+            SecretString::new(hex::encode(offer.signature)),
+        ];
+        let status: RemoteMachineStatusV2 = self
+            .call_machine_pairing_convex(
+                "mutation",
+                "e2eeMachinePairing:begin",
+                args,
+                auth,
+                &secrets,
+                tokio::time::sleep,
+            )
+            .await?;
+        if status.pairing_session_id != offer.pairing_session_id {
+            return Err(MachinePairingError::Fatal {
+                code: "e2ee_pairing_conflict",
+                kind: MachinePairingFatalKind::Conflict,
+                detail: "e2eeMachinePairing:begin returned mismatched pairingSessionId".to_string(),
+            });
+        }
+        Ok(status)
+    }
+
+    /// Inspects current pairing state on the approver side (`e2eeMachinePairing:inspect`).
+    pub async fn machine_pairing_inspect(
+        &self,
+        pairing_session_id: [u8; 16],
+    ) -> Result<RemoteMachineStatusV2, MachinePairingError> {
+        drop(self.require_auth_token()?);
+        let psid_hex = hex::encode(pairing_session_id);
+        let (mut args, cred, auth) = self.build_device_access_args(None).await?;
+        if let Some(obj) = args.as_object_mut() {
+            obj.insert("pairingSessionId".to_string(), Value::String(psid_hex));
+        }
+        let status: RemoteMachineStatusV2 = self
+            .call_machine_pairing_convex(
+                "query",
+                "e2eeMachinePairing:inspect",
+                args,
+                auth,
+                std::slice::from_ref(&cred),
+                tokio::time::sleep,
+            )
+            .await?;
+        if status.pairing_session_id != pairing_session_id {
+            return Err(MachinePairingError::Fatal {
+                code: "e2ee_pairing_conflict",
+                kind: MachinePairingFatalKind::Conflict,
+                detail: "e2eeMachinePairing:inspect returned mismatched pairingSessionId"
+                    .to_string(),
+            });
+        }
+        Ok(status)
+    }
+
+    /// Marks an already-admitted machine authorized in the session (`e2eeMachinePairing:authorizeExisting`).
+    pub async fn machine_pairing_authorize_existing(
+        &self,
+        pairing_session_id: [u8; 16],
+    ) -> Result<RemoteMachineStatusV2, MachinePairingError> {
+        drop(self.require_auth_token()?);
+        let psid_hex = hex::encode(pairing_session_id);
+        let (mut args, cred, auth) = self.build_device_access_args(None).await?;
+        if let Some(obj) = args.as_object_mut() {
+            obj.insert("pairingSessionId".to_string(), Value::String(psid_hex));
+        }
+        let status: RemoteMachineStatusV2 = self
+            .call_machine_pairing_convex(
+                "mutation",
+                "e2eeMachinePairing:authorizeExisting",
+                args,
+                auth,
+                std::slice::from_ref(&cred),
+                tokio::time::sleep,
+            )
+            .await?;
+        if status.pairing_session_id != pairing_session_id {
+            return Err(MachinePairingError::Fatal {
+                code: "e2ee_pairing_conflict",
+                kind: MachinePairingFatalKind::Conflict,
+                detail: "e2eeMachinePairing:authorizeExisting returned mismatched pairingSessionId"
+                    .to_string(),
+            });
+        }
+        Ok(status)
+    }
+
+    /// Cancels an active remote machine pairing session (`e2eeMachinePairing:cancel`).
+    pub async fn machine_pairing_cancel(
+        &self,
+        pairing_session_id: [u8; 16],
+    ) -> Result<RemoteMachineStatusV2, MachinePairingError> {
+        drop(self.require_auth_token()?);
+        let psid_hex = hex::encode(pairing_session_id);
+        let (mut args, cred, auth) = self.build_device_access_args(None).await?;
+        if let Some(obj) = args.as_object_mut() {
+            obj.insert("pairingSessionId".to_string(), Value::String(psid_hex));
+        }
+        let status: RemoteMachineStatusV2 = self
+            .call_machine_pairing_convex(
+                "mutation",
+                "e2eeMachinePairing:cancel",
+                args,
+                auth,
+                std::slice::from_ref(&cred),
+                tokio::time::sleep,
+            )
+            .await?;
+        if status.pairing_session_id != pairing_session_id {
+            return Err(MachinePairingError::Fatal {
+                code: "e2ee_pairing_conflict",
+                kind: MachinePairingFatalKind::Conflict,
+                detail: "e2eeMachinePairing:cancel returned mismatched pairingSessionId"
+                    .to_string(),
+            });
+        }
+        Ok(status)
+    }
+
+    /// Sends a single non-redirecting claim request (`POST /api/e2ee/machine-pairing/claim`)
+    /// from the joining machine using `command` and `material`.
+    pub async fn machine_pairing_claim_once(
+        &self,
+        command: &RemoteMachineCommandV2,
+        material: &LocalE2eePrepareResponseV2,
+    ) -> Result<RemoteMachineStatusV2, MachinePairingError> {
+        validate_offer_for_backend(self, &command.offer)?;
+        let claim_req = E2eeMachinePairingClaimRequest::from_command(command, material.clone())
+            .map_err(port_err_to_pairing_err)?;
+        let ingress_base = self.ingress_transport_base()?;
+        let endpoint = format!(
+            "{}/api/e2ee/machine-pairing/claim",
+            ingress_base.trim_end_matches('/')
+        );
+
+        let mut redactions = vec![
+            SecretString::new(hex::encode(claim_req.token)),
+            SecretString::new(hex::encode(&claim_req.material.possession_evidence)),
+            SecretString::new(hex::encode(claim_req.material.binding_signature)),
+        ];
+        if let Some(mac) = claim_req.claim_mac {
+            redactions.push(SecretString::new(hex::encode(mac)));
+        }
+        if let Some(secret) = command.claim_secret {
+            redactions.push(SecretString::new(hex::encode(secret)));
+        }
+
+        let resp = self
+            .no_redirect_http()
+            .post(&endpoint)
+            .json(&claim_req)
+            .send()
+            .await
+            .map_err(|e| MachinePairingError::Retryable {
+                code: "e2ee_pairing_unavailable_retry_same_command",
+                detail: format!("machine-pairing claim transport failed: {e}"),
+            })?;
+        let status = resp.status();
+        let raw_body = resp
+            .text()
+            .await
+            .map_err(|e| MachinePairingError::Retryable {
+                code: "e2ee_pairing_unavailable_retry_same_command",
+                detail: format!("machine-pairing claim body interrupted: {e}"),
+            })?;
+        let redacted_body = self.redact_known_secrets(raw_body, &redactions);
+
+        if !status.is_success() {
+            return Err(classify_claim_http_error(status, &redacted_body));
+        }
+
+        let parsed: RemoteMachineStatusV2 =
+            serde_json::from_str(&redacted_body).map_err(|e| MachinePairingError::Fatal {
+                code: "e2ee_pairing_invalid_command",
+                kind: MachinePairingFatalKind::Protocol,
+                detail: format!("decode claim status reply: {e}"),
+            })?;
+        validate_claim_status_reply(&parsed, &command.offer.pairing_session_id, material)?;
+        Ok(parsed)
+    }
+
+    /// Executes `machine_pairing_claim_once` with TS-parity bounded exponential backoff
+    /// (`base=1500ms`, `max=15_000ms`, `budget=60_000ms`, `max_attempts=8`).
+    pub async fn machine_pairing_claim(
+        &self,
+        command: &RemoteMachineCommandV2,
+        material: &LocalE2eePrepareResponseV2,
+    ) -> Result<RemoteMachineStatusV2, MachinePairingError> {
+        self.machine_pairing_claim_with_sleeper(command, material, tokio::time::sleep)
+            .await
+    }
+
+    /// Bounded-retry claim helper accepting an injectable async sleeper for deterministic tests.
+    pub async fn machine_pairing_claim_with_sleeper<F, Fut>(
+        &self,
+        command: &RemoteMachineCommandV2,
+        material: &LocalE2eePrepareResponseV2,
+        mut sleep_fn: F,
+    ) -> Result<RemoteMachineStatusV2, MachinePairingError>
+    where
+        F: FnMut(Duration) -> Fut,
+        Fut: Future<Output = ()>,
+    {
+        let start_ms = self.clock().now_monotonic_ms().as_u64();
+        let deadline_ms = start_ms.saturating_add(CLAIM_RETRY_BUDGET_MS);
+        let mut delay_ms = CLAIM_RETRY_BASE_MS;
+        let mut attempts: usize = 0;
+        let mut last_retryable: Option<MachinePairingError> = None;
+
+        loop {
+            let now_ms = self.clock().now_monotonic_ms().as_u64();
+            if now_ms >= deadline_ms {
+                return Err(
+                    last_retryable.unwrap_or_else(|| MachinePairingError::Retryable {
+                        code: "e2ee_pairing_unavailable_retry_same_command",
+                        detail: "claim retry budget exhausted".to_string(),
+                    }),
+                );
+            }
+
+            match self.machine_pairing_claim_once(command, material).await {
+                Ok(status) => return Ok(status),
+                Err(err @ MachinePairingError::Retryable { .. }) => {
+                    last_retryable = Some(err.clone());
+                    attempts = attempts.saturating_add(1);
+                    let remaining_after =
+                        deadline_ms.saturating_sub(self.clock().now_monotonic_ms().as_u64());
+                    if remaining_after == 0 || attempts >= CLAIM_RETRY_MAX_ATTEMPTS {
+                        return Err(err);
+                    }
+                    let wait_ms = delay_ms.min(remaining_after);
+                    sleep_fn(Duration::from_millis(wait_ms)).await;
+                    delay_ms = delay_ms.saturating_mul(2).min(CLAIM_RETRY_MAX_MS);
+                }
+                Err(fatal) => return Err(fatal),
+            }
+        }
+    }
+
+    /// Completes remote machine pairing (`e2eeMachinePairing:complete`) from the admitted machine,
+    /// requesting `includeBootstrap: true` and falling back if an older backend rejects that field.
+    pub async fn machine_pairing_complete(
+        &self,
+        pairing_session_id: [u8; 16],
+    ) -> Result<E2eeMachinePairingCompleteReply, MachinePairingError> {
+        self.machine_pairing_complete_with_sleeper(pairing_session_id, tokio::time::sleep)
+            .await
+    }
+
+    async fn machine_pairing_complete_with_sleeper<F, Fut>(
+        &self,
+        pairing_session_id: [u8; 16],
+        mut sleep_fn: F,
+    ) -> Result<E2eeMachinePairingCompleteReply, MachinePairingError>
+    where
+        F: FnMut(Duration) -> Fut,
+        Fut: Future<Output = ()>,
+    {
+        let psid_hex = hex::encode(pairing_session_id);
+        let (base_args, cred, auth) = self.build_device_access_args(None).await?;
+        let cred_slice = std::slice::from_ref(&cred);
+
+        let try_inline = self.inline_machine_complete_flag().load(Ordering::Acquire);
+        let reply: E2eeMachinePairingCompleteReply = if try_inline {
+            let mut inline_args = base_args.clone();
+            if let Some(obj) = inline_args.as_object_mut() {
+                obj.insert(
+                    "pairingSessionId".to_string(),
+                    Value::String(psid_hex.clone()),
+                );
+                obj.insert("includeBootstrap".to_string(), Value::Bool(true));
+            }
+            match self
+                .call_machine_pairing_convex::<E2eeMachinePairingCompleteReply, _, _>(
+                    "mutation",
+                    "e2eeMachinePairing:complete",
+                    inline_args,
+                    auth.clone(),
+                    cred_slice,
+                    &mut sleep_fn,
+                )
+                .await
+            {
+                Ok(reply) => reply,
+                Err(MachinePairingError::Fatal { ref detail, .. })
+                    if rejects_include_bootstrap_field(detail) =>
+                {
+                    self.inline_machine_complete_flag()
+                        .store(false, Ordering::Release);
+                    let mut plain_args = base_args;
+                    if let Some(obj) = plain_args.as_object_mut() {
+                        obj.insert("pairingSessionId".to_string(), Value::String(psid_hex));
+                    }
+                    self.call_machine_pairing_convex(
+                        "mutation",
+                        "e2eeMachinePairing:complete",
+                        plain_args,
+                        auth,
+                        cred_slice,
+                        &mut sleep_fn,
+                    )
+                    .await?
+                }
+                Err(other) => return Err(other),
+            }
+        } else {
+            let mut plain_args = base_args;
+            if let Some(obj) = plain_args.as_object_mut() {
+                obj.insert("pairingSessionId".to_string(), Value::String(psid_hex));
+            }
+            self.call_machine_pairing_convex(
+                "mutation",
+                "e2eeMachinePairing:complete",
+                plain_args,
+                auth,
+                cred_slice,
+                &mut sleep_fn,
+            )
+            .await?
+        };
+
+        if reply.status.pairing_session_id != pairing_session_id {
+            return Err(MachinePairingError::Fatal {
+                code: "e2ee_pairing_conflict",
+                kind: MachinePairingFatalKind::Conflict,
+                detail: "e2eeMachinePairing:complete returned mismatched pairingSessionId"
+                    .to_string(),
+            });
+        }
+        if let Some(E2eeMachineBootstrapReply::Authorized { ref workspaces, .. }) = reply.bootstrap
+            && !workspaces.iter().any(|ws| ws.id == self.workspace_id())
+        {
+            return Err(MachinePairingError::Fatal {
+                code: "e2ee_binding_conflict",
+                kind: MachinePairingFatalKind::Conflict,
+                detail: "inline bootstrap reply does not authorize the bound workspace".to_string(),
+            });
+        }
+        Ok(reply)
+    }
+
+    /// Queries the machine's credential-scoped authorization snapshot (`e2eeMachinePairing:bootstrap`).
+    pub async fn machine_pairing_bootstrap(
+        &self,
+        machine_id: &str,
+    ) -> Result<E2eeMachineBootstrapReply, MachinePairingError> {
+        let trimmed_machine = machine_id.trim();
+        if trimmed_machine.is_empty() || trimmed_machine.len() > 256 {
+            return Err(MachinePairingError::Fatal {
+                code: "e2ee_pairing_invalid_command",
+                kind: MachinePairingFatalKind::InvalidInput,
+                detail: "machineId must be 1..=256 bytes".to_string(),
+            });
+        }
+        let cred = self
+            .resolve_required_credential(self.workspace_id(), None)
+            .await?;
+        let auth = self.auth_token();
+        let args = json!({
+            "workspaceId": self.workspace_id(),
+            "credential": cred.expose_secret(),
+            "machineId": trimmed_machine,
+        });
+        let reply: E2eeMachineBootstrapReply = self
+            .call_machine_pairing_convex(
+                "query",
+                "e2eeMachinePairing:bootstrap",
+                args,
+                auth,
+                std::slice::from_ref(&cred),
+                tokio::time::sleep,
+            )
+            .await?;
+        if let E2eeMachineBootstrapReply::Authorized { ref workspaces, .. } = reply
+            && !workspaces.iter().any(|ws| ws.id == self.workspace_id())
+        {
+            return Err(MachinePairingError::Fatal {
+                code: "e2ee_binding_conflict",
+                kind: MachinePairingFatalKind::Conflict,
+                detail: "bootstrap reply does not include the bound workspace".to_string(),
+            });
+        }
+        Ok(reply)
+    }
+}
+
+fn verify_bound_workspace(
+    backend: &ConvexE2eeBackend,
+    workspace_id: &WorkspaceId,
+) -> PortResult<()> {
+    if workspace_id.0 != backend.workspace_id() {
+        return Err(PortError::with_code(
+            ErrorCode::Conflict,
+            "e2ee_binding_conflict: workspace mismatch",
+        ));
+    }
+    Ok(())
+}
+
+#[async_trait]
+impl RemoteMachinePairingPort for ConvexE2eeBackend {
+    async fn begin(
+        &self,
+        workspace_id: &WorkspaceId,
+        offer: &RemoteMachineOfferV2,
+    ) -> PortResult<RemoteMachineStatusV2> {
+        verify_bound_workspace(self, workspace_id)?;
+        self.machine_pairing_begin(offer)
+            .await
+            .map_err(PortError::from)
+    }
+
+    async fn claim(
+        &self,
+        workspace_id: &WorkspaceId,
+        command: &RemoteMachineCommandV2,
+        material: &LocalE2eePrepareResponseV2,
+    ) -> PortResult<RemoteMachineStatusV2> {
+        verify_bound_workspace(self, workspace_id)?;
+        self.machine_pairing_claim(command, material)
+            .await
+            .map_err(PortError::from)
+    }
+
+    async fn inspect(
+        &self,
+        workspace_id: &WorkspaceId,
+        pairing_session_id: [u8; 16],
+    ) -> PortResult<RemoteMachineStatusV2> {
+        verify_bound_workspace(self, workspace_id)?;
+        self.machine_pairing_inspect(pairing_session_id)
+            .await
+            .map_err(PortError::from)
+    }
+
+    async fn authorize_existing(
+        &self,
+        workspace_id: &WorkspaceId,
+        pairing_session_id: [u8; 16],
+    ) -> PortResult<RemoteMachineStatusV2> {
+        verify_bound_workspace(self, workspace_id)?;
+        self.machine_pairing_authorize_existing(pairing_session_id)
+            .await
+            .map_err(PortError::from)
+    }
+
+    async fn cancel(
+        &self,
+        workspace_id: &WorkspaceId,
+        pairing_session_id: [u8; 16],
+    ) -> PortResult<RemoteMachineStatusV2> {
+        verify_bound_workspace(self, workspace_id)?;
+        self.machine_pairing_cancel(pairing_session_id)
+            .await
+            .map_err(PortError::from)
+    }
+
+    async fn complete(
+        &self,
+        workspace_id: &WorkspaceId,
+        pairing_session_id: [u8; 16],
+    ) -> PortResult<E2eeMachinePairingCompleteReply> {
+        verify_bound_workspace(self, workspace_id)?;
+        self.machine_pairing_complete(pairing_session_id)
+            .await
+            .map_err(PortError::from)
+    }
+
+    async fn bootstrap(
+        &self,
+        workspace_id: &WorkspaceId,
+        machine_id: &MachineId,
+    ) -> PortResult<E2eeMachineBootstrapReply> {
+        verify_bound_workspace(self, workspace_id)?;
+        self.machine_pairing_bootstrap(&machine_id.0)
+            .await
+            .map_err(PortError::from)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::Json;
+    use axum::Router;
+    use axum::extract::State;
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::routing::post;
+    use lody_core::{
+        BackendCapabilities, BackendNetworkPolicy, ServerId, WellKnownDiscoveryDoc,
+        remote_machine_claim_mac_v1,
+    };
+    use lody_ports::{CapabilitySet, ClockPort, PlatformCapability, VirtualClock};
+    use std::sync::Arc;
+    use tokio::net::TcpListener;
+
+    #[derive(Default)]
+    struct MockRelayState {
+        calls: Vec<(String, HeaderMap, Value)>,
+        claim_calls: Vec<(HeaderMap, Value)>,
+        claim_transient_failures: usize,
+        claim_redirect_once: bool,
+        gateway_503_before_ok: usize,
+        reject_include_bootstrap: bool,
+        return_other_machine_material: bool,
+    }
+
+    fn https_profile() -> ServerProfile {
+        ServerProfile {
+            server_id: ServerId("test-e2ee".to_string()),
+            server_origin: "https://streams.lody.test".to_string(),
+            discovery: WellKnownDiscoveryDoc {
+                schema_version: 1,
+                instance_id: "test-e2ee".to_string(),
+                control_api_url: "https://api.lody.test".to_string(),
+                auth_issuer_url: "https://api.lody.test".to_string(),
+                site_origin: Some("https://streams.lody.test".to_string()),
+                auth_methods: Vec::new(),
+                streams_sync_url: None,
+                blob_service_url: None,
+                artifact_mirror_url: None,
+                preview_tunnel_url: None,
+                iroh_relays: None,
+                capabilities: BackendCapabilities {
+                    features: CapabilitySet::new([PlatformCapability::CloudSync]),
+                    rpc_secret_v2: true,
+                },
+            },
+            network: BackendNetworkPolicy::default(),
+        }
+    }
+
+    fn load_ts_fixture() -> (Value, RemoteMachineCommandV2, LocalE2eePrepareResponseV2) {
+        let raw = include_str!("../../lody-core/tests/fixtures/remote-pairing-v2-ts-vector.json");
+        let vec_json: Value = serde_json::from_str(raw).expect("parse fixture");
+        let cmd = RemoteMachineCommandV2::decode_payload(
+            vec_json["encodedCommandWithSecret"]
+                .as_str()
+                .expect("encodedCommandWithSecret"),
+        )
+        .expect("decode ts cmd");
+        let material: LocalE2eePrepareResponseV2 =
+            serde_json::from_value(vec_json["material"].clone()).expect("material");
+        (vec_json, cmd, material)
+    }
+
+    async fn mock_convex_handler(
+        State(st): State<Arc<parking_lot::Mutex<MockRelayState>>>,
+        headers: HeaderMap,
+        Json(body): Json<Value>,
+    ) -> (StatusCode, Json<Value>) {
+        let path = body["path"].as_str().unwrap_or("").to_string();
+        let args = body["args"].clone();
+        let mut guard = st.lock();
+        guard.calls.push((path.clone(), headers, args.clone()));
+
+        if guard.gateway_503_before_ok > 0 {
+            guard.gateway_503_before_ok -= 1;
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": "temporary gateway overload" })),
+            );
+        }
+
+        let psid = args
+            .get("pairingSessionId")
+            .and_then(Value::as_str)
+            .unwrap_or("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee")
+            .to_string();
+
+        match path.as_str() {
+            "e2eeMachinePairing:begin" => (
+                StatusCode::OK,
+                Json(json!({
+                    "status": "success",
+                    "value": {
+                        "pairingSessionId": args["offer"]["pairingSessionId"],
+                        "status": "pending",
+                        "expiresAt": args["offer"]["expiresAt"],
+                        "material": null,
+                        "location": null
+                    }
+                })),
+            ),
+            "e2eeMachinePairing:inspect" | "e2eeMachinePairing:authorizeExisting" => (
+                StatusCode::OK,
+                Json(json!({
+                    "status": "success",
+                    "value": {
+                        "pairingSessionId": psid,
+                        "status": "admitted",
+                        "expiresAt": 1900000000000u64,
+                        "material": null,
+                        "location": { "country": "SG", "city": null }
+                    }
+                })),
+            ),
+            "e2eeMachinePairing:cancel" => (
+                StatusCode::OK,
+                Json(json!({
+                    "status": "success",
+                    "value": {
+                        "pairingSessionId": psid,
+                        "status": "cancelled",
+                        "expiresAt": 1900000000000u64,
+                        "material": null,
+                        "noAdmissionReserved": true,
+                        "location": null
+                    }
+                })),
+            ),
+            "e2eeMachinePairing:complete" => {
+                if guard.reject_include_bootstrap && args.get("includeBootstrap").is_some() {
+                    return (
+                        StatusCode::OK,
+                        Json(json!({
+                            "status": "error",
+                            "errorMessage": "ArgumentValidationError: Object contains extra field `includeBootstrap` that is not in the validator."
+                        })),
+                    );
+                }
+                let has_boot = args.get("includeBootstrap").and_then(Value::as_bool) == Some(true);
+                let mut value = json!({
+                    "pairingSessionId": psid,
+                    "status": "ready",
+                    "expiresAt": 1900000000000u64,
+                    "material": null,
+                    "location": null
+                });
+                if has_boot {
+                    value["bootstrap"] = json!({
+                        "status": "authorized",
+                        "userId": "acct_01TSVECT",
+                        "workspaces": [{
+                            "id": "ws_01TSVECT",
+                            "name": "TS Vector WS",
+                            "slug": null,
+                            "role": "member",
+                            "contentMode": "e2ee",
+                            "genesisHash": "aa".repeat(32)
+                        }]
+                    });
+                }
+                (
+                    StatusCode::OK,
+                    Json(json!({ "status": "success", "value": value })),
+                )
+            }
+            "e2eeMachinePairing:bootstrap" => (
+                StatusCode::OK,
+                Json(json!({
+                    "status": "success",
+                    "value": {
+                        "status": "authorized",
+                        "userId": "acct_01TSVECT",
+                        "workspaces": [{
+                            "id": "ws_01TSVECT",
+                            "name": "TS Vector WS",
+                            "slug": null,
+                            "role": "member",
+                            "contentMode": "e2ee",
+                            "genesisHash": "aa".repeat(32)
+                        }]
+                    }
+                })),
+            ),
+            _ => (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "status": "error", "errorMessage": "unknown" })),
+            ),
+        }
+    }
+
+    async fn mock_claim_handler(
+        State(st): State<Arc<parking_lot::Mutex<MockRelayState>>>,
+        headers: HeaderMap,
+        Json(body): Json<Value>,
+    ) -> (StatusCode, HeaderMap, Json<Value>) {
+        let mut guard = st.lock();
+        guard.claim_calls.push((headers, body.clone()));
+        let resp_headers = HeaderMap::new();
+        if guard.claim_redirect_once {
+            guard.claim_redirect_once = false;
+            let mut h = HeaderMap::new();
+            h.insert(
+                axum::http::header::LOCATION,
+                axum::http::HeaderValue::from_static("https://evil.example/steal"),
+            );
+            return (StatusCode::FOUND, h, Json(json!({ "redirect": true })));
+        }
+        if guard.claim_transient_failures > 0 {
+            guard.claim_transient_failures -= 1;
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                resp_headers,
+                Json(json!({ "error": "slow down" })),
+            );
+        }
+        let mut mat = body["material"].clone();
+        if guard.return_other_machine_material {
+            mat["machineId"] = json!("other-machine-hijack");
+        }
+        (
+            StatusCode::OK,
+            resp_headers,
+            Json(json!({
+                "pairingSessionId": body["pairingSessionId"],
+                "status": "claimed",
+                "expiresAt": 1900000000000u64,
+                "material": mat,
+                "location": { "country": "SG", "city": null },
+                "claimMac": body.get("claimMac").cloned().unwrap_or(Value::Null)
+            })),
+        )
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn begin_claim_with_retry_complete_bootstrap_and_origin_pinning() {
+        let (ts_vec, cmd, material) = load_ts_fixture();
+        let state = Arc::new(parking_lot::Mutex::new(MockRelayState::default()));
+        let app = Router::new()
+            .route("/api/query", post(mock_convex_handler))
+            .route("/api/mutation", post(mock_convex_handler))
+            .route("/api/e2ee/machine-pairing/claim", post(mock_claim_handler))
+            .with_state(Arc::clone(&state));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let origin = format!("http://{}", listener.local_addr().expect("addr"));
+        let server = tokio::spawn(async move {
+            drop(axum::serve(listener, app).await);
+        });
+
+        let clock = Arc::new(VirtualClock::new(1_899_999_000_000));
+        let backend = ConvexE2eeBackend::from_profile(
+            https_profile(),
+            "ws_01TSVECT",
+            Some("secret-bearer-tok".to_string()),
+            Some("de".repeat(32)),
+            Arc::clone(&clock) as Arc<dyn ClockPort>,
+        )
+        .expect("backend");
+        backend.set_loopback_transport_urls(&origin, &origin);
+
+        // 1. begin strips claimSecret and passes strict status validation.
+        let begin_status = backend
+            .machine_pairing_begin(&cmd.offer)
+            .await
+            .expect("begin");
+        assert_eq!(begin_status.status, RemoteMachinePairingState::Pending);
+
+        // 2. Transient 429 on claim retries deterministically using VirtualClock without wall sleep.
+        state.lock().claim_transient_failures = 2;
+        let clock_ref = Arc::clone(&clock);
+        let claim_status = backend
+            .machine_pairing_claim_with_sleeper(&cmd, &material, move |d| {
+                let ms = u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+                clock_ref.advance_millis(ms);
+                std::future::ready(())
+            })
+            .await
+            .expect("claim after 2 retries");
+        assert_eq!(claim_status.status, RemoteMachinePairingState::Claimed);
+        let claim_calls = state.lock().claim_calls.clone();
+        assert_eq!(claim_calls.len(), 3);
+        for (hdrs, body) in &claim_calls {
+            assert!(
+                hdrs.get(axum::http::header::AUTHORIZATION).is_none(),
+                "claim must never attach account bearer token"
+            );
+            assert_eq!(
+                body["claimMac"].as_str(),
+                ts_vec["claimMac"].as_str(),
+                "claimMac must match TS vector"
+            );
+        }
+
+        // Verify approver did not leak claimSecret and claimMac matches TS.
+        let calls = state.lock().calls.clone();
+        assert!(calls[0].2["offer"].get("claimSecret").is_none());
+        let secret = cmd.claim_secret.expect("secret");
+        assert_eq!(
+            hex::encode(
+                remote_machine_claim_mac_v1(
+                    &secret,
+                    &cmd.offer.pairing_session_id,
+                    &cmd.offer.genesis_hash,
+                    &material,
+                )
+                .expect("mac")
+            ),
+            ts_vec["claimMac"].as_str().expect("mac")
+        );
+
+        // 3. Reject 3xx redirect rather than following.
+        state.lock().claim_redirect_once = true;
+        let redir_err = backend
+            .machine_pairing_claim_once(&cmd, &material)
+            .await
+            .expect_err("302 redirect must be rejected");
+        assert!(matches!(
+            redir_err,
+            MachinePairingError::Fatal {
+                code: "e2ee_untrusted_service_origin",
+                ..
+            }
+        ));
+
+        // 4. Another machine's material must be rejected as claimed_by_another_machine.
+        state.lock().return_other_machine_material = true;
+        let hijack_err = backend
+            .machine_pairing_claim_once(&cmd, &material)
+            .await
+            .expect_err("other machine material must fail");
+        assert!(matches!(
+            hijack_err,
+            MachinePairingError::Fatal {
+                code: "e2ee_pairing_claimed_by_another_machine",
+                ..
+            }
+        ));
+        state.lock().return_other_machine_material = false;
+
+        // 5. Gateway 503 transient retry on complete + inline bootstrap fallback on legacy server.
+        state.lock().gateway_503_before_ok = 1;
+        let complete_inline = backend
+            .machine_pairing_complete_with_sleeper(cmd.offer.pairing_session_id, |_| {
+                std::future::ready(())
+            })
+            .await
+            .expect("complete inline");
+        assert!(complete_inline.bootstrap.is_some());
+
+        state.lock().reject_include_bootstrap = true;
+        let complete_legacy = backend
+            .machine_pairing_complete_with_sleeper(cmd.offer.pairing_session_id, |_| {
+                std::future::ready(())
+            })
+            .await
+            .expect("complete legacy fallback");
+        assert!(complete_legacy.bootstrap.is_none());
+
+        // Second call remembers legacy fallback and sends only 1 RPC without includeBootstrap.
+        let before = state.lock().calls.len();
+        let cached_legacy = backend
+            .machine_pairing_complete_with_sleeper(cmd.offer.pairing_session_id, |_| {
+                std::future::ready(())
+            })
+            .await
+            .expect("cached legacy complete");
+        assert!(cached_legacy.bootstrap.is_none());
+        let new_calls = &state.lock().calls[before..];
+        assert_eq!(new_calls.len(), 1);
+        assert!(new_calls[0].2.get("includeBootstrap").is_none());
+
+        // 5b. Approver inspect/authorizeExisting/cancel + machine bootstrap via RemoteMachinePairingPort.
+        let port: &dyn RemoteMachinePairingPort = &backend;
+        let ws = WorkspaceId("ws_01TSVECT".to_string());
+        let inspected = port
+            .inspect(&ws, cmd.offer.pairing_session_id)
+            .await
+            .expect("inspect");
+        assert_eq!(inspected.status, RemoteMachinePairingState::Admitted);
+        let existing = port
+            .authorize_existing(&ws, cmd.offer.pairing_session_id)
+            .await
+            .expect("authorize_existing");
+        assert_eq!(existing.status, RemoteMachinePairingState::Admitted);
+        let cancelled = port
+            .cancel(&ws, cmd.offer.pairing_session_id)
+            .await
+            .expect("cancel");
+        assert_eq!(cancelled.status, RemoteMachinePairingState::Cancelled);
+        assert_eq!(cancelled.no_admission_reserved, Some(true));
+        check_terminal_pairing_status(&cancelled)
+            .expect_err("cancelled terminal status must classify as fatal");
+
+        let boot = port
+            .bootstrap(&ws, &MachineId("machine/ts-é".to_string()))
+            .await
+            .expect("bootstrap");
+        boot.verify_workspace_scope(
+            Some("acct_01TSVECT"),
+            "ws_01TSVECT",
+            Some(cmd.offer.genesis_hash),
+        )
+        .expect("bootstrap workspace scope");
+
+        // 6. Untagged/untrusted offer URLs are refused with 0 additional HTTP calls.
+        let mut wrong_profile = https_profile();
+        wrong_profile.discovery.control_api_url = "https://other.lody.test".to_string();
+        assert!(verify_offer_matches_profile(&wrong_profile, &cmd.offer).is_err());
+
+        // 7. Claim budget exhaustion stops bounded loop at 8 attempts or 60s.
+        state.lock().claim_transient_failures = 100;
+        let clock_exhaust = Arc::clone(&clock);
+        let budget_err = backend
+            .machine_pairing_claim_with_sleeper(&cmd, &material, move |d| {
+                let ms = u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+                clock_exhaust.advance_millis(ms);
+                std::future::ready(())
+            })
+            .await
+            .expect_err("budget exhaustion must stop retry loop");
+        let err_str = format!("{budget_err}");
+        assert!(!err_str.contains(&hex::encode(cmd.offer.token)));
+        assert!(!err_str.contains(&hex::encode(secret)));
+        assert!(matches!(
+            budget_err,
+            MachinePairingError::Retryable {
+                code: "e2ee_pairing_unavailable_retry_same_command",
+                ..
+            }
+        ));
+
+        server.abort();
+    }
+
+    #[test]
+    fn derive_convex_site_origin_matches_ts_shared() {
+        assert_eq!(
+            derive_convex_site_origin("https://happy-otter-123.convex.cloud")
+                .expect("convex.cloud"),
+            "https://happy-otter-123.convex.site"
+        );
+        assert_eq!(
+            derive_convex_site_origin("https://selfhost.example/api").expect("selfhost"),
+            "https://selfhost.example"
+        );
+    }
+}

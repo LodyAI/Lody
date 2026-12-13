@@ -1,3 +1,7 @@
+use crate::e2ee::{
+    E2eeMachineBootstrapReply, E2eeMachinePairingCompleteReply, LocalE2eePrepareResponseV2,
+    RemoteMachineCommandV2, RemoteMachineOfferV2, RemoteMachineStatusV2,
+};
 use crate::profile::{BackendCapabilities, ServerProfile};
 use async_trait::async_trait;
 use lody_ports::{
@@ -166,6 +170,64 @@ pub trait EntitlementControlPort: Send + Sync {
     ) -> PortResult<EntitlementStatus>;
 }
 
+/// Remote machine pairing cloud control port aligned with `packages/cloud-api/src/e2ee-machine-pairing.ts`.
+///
+/// Implementations enforce profile origin pinning, workspace/expiry binding, secret redaction,
+/// and strict wire schema validation before returning statuses or bootstrap snapshots.
+#[async_trait]
+pub trait RemoteMachinePairingPort: Send + Sync {
+    /// Initiates a signed remote machine pairing session (`e2eeMachinePairing:begin`).
+    async fn begin(
+        &self,
+        workspace_id: &WorkspaceId,
+        offer: &RemoteMachineOfferV2,
+    ) -> PortResult<RemoteMachineStatusV2>;
+
+    /// Claims an offer from a joining machine via the fixed HTTPS ingress endpoint
+    /// (`POST /api/e2ee/machine-pairing/claim`) with bounded retries for transient transport/gateway errors.
+    async fn claim(
+        &self,
+        workspace_id: &WorkspaceId,
+        command: &RemoteMachineCommandV2,
+        material: &LocalE2eePrepareResponseV2,
+    ) -> PortResult<RemoteMachineStatusV2>;
+
+    /// Inspects current pairing state on the approver side (`e2eeMachinePairing:inspect`).
+    async fn inspect(
+        &self,
+        workspace_id: &WorkspaceId,
+        pairing_session_id: [u8; 16],
+    ) -> PortResult<RemoteMachineStatusV2>;
+
+    /// Authorizes a claimed machine onto an existing epoch (`e2eeMachinePairing:authorizeExisting`).
+    async fn authorize_existing(
+        &self,
+        workspace_id: &WorkspaceId,
+        pairing_session_id: [u8; 16],
+    ) -> PortResult<RemoteMachineStatusV2>;
+
+    /// Cancels an active pairing session (`e2eeMachinePairing:cancel`).
+    async fn cancel(
+        &self,
+        workspace_id: &WorkspaceId,
+        pairing_session_id: [u8; 16],
+    ) -> PortResult<RemoteMachineStatusV2>;
+
+    /// Marks pairing complete and optionally returns inline bootstrap authorization (`e2eeMachinePairing:complete`).
+    async fn complete(
+        &self,
+        workspace_id: &WorkspaceId,
+        pairing_session_id: [u8; 16],
+    ) -> PortResult<E2eeMachinePairingCompleteReply>;
+
+    /// Queries the machine's credential-scoped authorization snapshot (`e2eeMachinePairing:bootstrap`).
+    async fn bootstrap(
+        &self,
+        workspace_id: &WorkspaceId,
+        machine_id: &MachineId,
+    ) -> PortResult<E2eeMachineBootstrapReply>;
+}
+
 /// Vendor-neutral control-plane root port consumed by `lody-client` and `lody-daemon`.
 ///
 /// Implementations live exclusively in L3 backend adapter crates (such as `lody-backend`)
@@ -187,6 +249,11 @@ pub trait LodyControlBackend: Send + Sync {
 
     /// Optional E2EE control-plane port.
     fn e2ee_control(&self) -> Option<&dyn E2eeControlPort> {
+        None
+    }
+
+    /// Optional remote machine pairing cloud port.
+    fn remote_machine_pairing(&self) -> Option<&dyn RemoteMachinePairingPort> {
         None
     }
 

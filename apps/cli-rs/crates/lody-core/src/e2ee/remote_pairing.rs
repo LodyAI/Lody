@@ -1139,6 +1139,397 @@ impl MachineBootstrapV2Envelope {
     }
 }
 
+/// Authorized E2EE workspace entry returned inside `E2eeMachineBootstrapReply`
+/// (`packages/cloud-api/src/e2ee-machine-pairing.ts#E2eeMachineBootstrapAuthorizedReply`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct E2eeMachineBootstrapWorkspace {
+    pub id: String,
+    pub name: String,
+    pub slug: Option<String>,
+    pub role: String,
+    pub genesis_hash: [u8; 32],
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct E2eeMachineBootstrapWorkspaceWire<'a> {
+    id: &'a str,
+    name: &'a str,
+    slug: Option<&'a str>,
+    role: &'a str,
+    content_mode: &'static str,
+    genesis_hash: String,
+}
+
+impl Serialize for E2eeMachineBootstrapWorkspace {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        E2eeMachineBootstrapWorkspaceWire {
+            id: &self.id,
+            name: &self.name,
+            slug: self.slug.as_deref(),
+            role: &self.role,
+            content_mode: "e2ee",
+            genesis_hash: hex::encode(self.genesis_hash),
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for E2eeMachineBootstrapWorkspace {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut obj = match Value::deserialize(deserializer)? {
+            Value::Object(map) => map,
+            _ => {
+                return Err(serde::de::Error::custom(
+                    "bootstrap workspace must be a JSON object",
+                ));
+            }
+        };
+        let id = take_required_str(&mut obj, "id").map_err(serde_err)?;
+        if id.is_empty() {
+            return Err(serde::de::Error::custom(
+                "bootstrap workspace id must not be empty",
+            ));
+        }
+        let name = take_required_str(&mut obj, "name").map_err(serde_err)?;
+        let slug = take_required_nullable_str(&mut obj, "slug").map_err(serde_err)?;
+        let role = take_required_str(&mut obj, "role").map_err(serde_err)?;
+        let content_mode = take_required_str(&mut obj, "contentMode").map_err(serde_err)?;
+        if content_mode != "e2ee" {
+            return Err(serde::de::Error::custom(
+                "bootstrap workspace contentMode must equal 'e2ee'",
+            ));
+        }
+        let genesis_hash =
+            decode_hex_array(&take_required_str(&mut obj, "genesisHash").map_err(serde_err)?)
+                .map_err(serde_err)?;
+        reject_unknown_keys(&obj, "E2eeMachineBootstrapWorkspace").map_err(serde_err)?;
+        Ok(Self {
+            id,
+            name,
+            slug,
+            role,
+            genesis_hash,
+        })
+    }
+}
+
+/// Machine authorization bootstrap snapshot returned by `e2eeMachinePairing:bootstrap`
+/// and optionally inlined in `e2eeMachinePairing:complete`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum E2eeMachineBootstrapReply {
+    Authorized {
+        user_id: String,
+        workspaces: Vec<E2eeMachineBootstrapWorkspace>,
+    },
+    Unauthorized {
+        reason: String,
+    },
+}
+
+impl Serialize for E2eeMachineBootstrapReply {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Authorized {
+                user_id,
+                workspaces,
+            } => {
+                #[derive(Serialize)]
+                #[serde(rename_all = "camelCase")]
+                struct AuthWire<'a> {
+                    status: &'static str,
+                    user_id: &'a str,
+                    workspaces: &'a [E2eeMachineBootstrapWorkspace],
+                }
+                AuthWire {
+                    status: "authorized",
+                    user_id,
+                    workspaces,
+                }
+                .serialize(serializer)
+            }
+            Self::Unauthorized { reason } => {
+                #[derive(Serialize)]
+                struct UnauthWire<'a> {
+                    status: &'static str,
+                    reason: &'a str,
+                }
+                UnauthWire {
+                    status: "unauthorized",
+                    reason,
+                }
+                .serialize(serializer)
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for E2eeMachineBootstrapReply {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut obj = match Value::deserialize(deserializer)? {
+            Value::Object(map) => map,
+            _ => {
+                return Err(serde::de::Error::custom(
+                    "machine bootstrap reply must be a JSON object",
+                ));
+            }
+        };
+        let status = take_required_str(&mut obj, "status").map_err(serde_err)?;
+        match status.as_str() {
+            "authorized" => {
+                let user_id = take_required_str(&mut obj, "userId").map_err(serde_err)?;
+                if user_id.is_empty() {
+                    return Err(serde::de::Error::custom(
+                        "authorized bootstrap reply userId must not be empty",
+                    ));
+                }
+                let workspaces_val =
+                    take_required_key(&mut obj, "workspaces").map_err(serde_err)?;
+                let workspaces: Vec<E2eeMachineBootstrapWorkspace> =
+                    serde_json::from_value(workspaces_val).map_err(serde::de::Error::custom)?;
+                reject_unknown_keys(&obj, "E2eeMachineBootstrapAuthorizedReply")
+                    .map_err(serde_err)?;
+                Ok(Self::Authorized {
+                    user_id,
+                    workspaces,
+                })
+            }
+            "unauthorized" => {
+                let reason = take_required_str(&mut obj, "reason").map_err(serde_err)?;
+                reject_unknown_keys(&obj, "E2eeMachineBootstrapUnauthorizedReply")
+                    .map_err(serde_err)?;
+                Ok(Self::Unauthorized { reason })
+            }
+            other => Err(serde::de::Error::custom(format!(
+                "invalid bootstrap reply status '{other}'"
+            ))),
+        }
+    }
+}
+
+impl E2eeMachineBootstrapReply {
+    /// Verifies that an authorized bootstrap reply binds the expected single `(workspace_id, genesis_hash)`
+    /// (and optional `account_id`), rejecting unauthorized, missing, multi-workspace, or mismatched replies.
+    pub fn verify_workspace_scope(
+        &self,
+        expected_account_id: Option<&str>,
+        expected_workspace_id: &str,
+        expected_genesis_hash: Option<[u8; 32]>,
+    ) -> PortResult<&E2eeMachineBootstrapWorkspace> {
+        match self {
+            Self::Unauthorized { .. } => Err(PortError::new(
+                PortErrorKind::Unauthorized,
+                "e2ee_machine_service_revoked_pair_again",
+            )),
+            Self::Authorized {
+                user_id,
+                workspaces,
+            } => {
+                if let Some(expected_acct) = expected_account_id
+                    && user_id != expected_acct
+                {
+                    return Err(PortError::new(
+                        PortErrorKind::Unauthorized,
+                        "e2ee_account_mismatch",
+                    ));
+                }
+                if workspaces.len() != 1 || workspaces[0].id != expected_workspace_id {
+                    return Err(PortError::new(
+                        PortErrorKind::Conflict,
+                        "e2ee_binding_conflict",
+                    ));
+                }
+                if let Some(expected_genesis) = expected_genesis_hash
+                    && workspaces[0].genesis_hash != expected_genesis
+                {
+                    return Err(PortError::new(
+                        PortErrorKind::Conflict,
+                        "e2ee_binding_conflict",
+                    ));
+                }
+                Ok(&workspaces[0])
+            }
+        }
+    }
+}
+
+/// Reply returned by `e2eeMachinePairing:complete`
+/// (`packages/cloud-api/src/e2ee-machine-pairing.ts#E2eeMachinePairingCompleteReply`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct E2eeMachinePairingCompleteReply {
+    pub status: RemoteMachineStatusV2,
+    pub bootstrap: Option<E2eeMachineBootstrapReply>,
+}
+
+impl Serialize for E2eeMachinePairingCompleteReply {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut obj = match serde_json::to_value(&self.status) {
+            Ok(Value::Object(map)) => map,
+            _ => {
+                return Err(serde::ser::Error::custom(
+                    "failed to encode RemoteMachineStatusV2 as JSON object",
+                ));
+            }
+        };
+        if let Some(ref bootstrap) = self.bootstrap {
+            let boot_val = serde_json::to_value(bootstrap).map_err(serde::ser::Error::custom)?;
+            obj.insert("bootstrap".to_string(), boot_val);
+        }
+        Value::Object(obj).serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for E2eeMachinePairingCompleteReply {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut obj = match Value::deserialize(deserializer)? {
+            Value::Object(map) => map,
+            _ => {
+                return Err(serde::de::Error::custom(
+                    "machine pairing complete reply must be a JSON object",
+                ));
+            }
+        };
+        let bootstrap = match obj.remove("bootstrap") {
+            None => None,
+            Some(Value::Null) => {
+                return Err(serde::de::Error::custom(
+                    "bootstrap must be a bootstrap reply object when present, not null",
+                ));
+            }
+            Some(val) => Some(serde_json::from_value(val).map_err(serde::de::Error::custom)?),
+        };
+        let status: RemoteMachineStatusV2 =
+            serde_json::from_value(Value::Object(obj)).map_err(serde::de::Error::custom)?;
+        Ok(Self { status, bootstrap })
+    }
+}
+
+/// Wire body for `POST /api/e2ee/machine-pairing/claim`
+/// (`packages/cloud-api/src/e2ee-machine-pairing.ts#E2eeMachinePairingRequests['claim']`).
+#[derive(Clone, PartialEq, Eq)]
+pub struct E2eeMachinePairingClaimRequest {
+    pub workspace_id: String,
+    pub pairing_session_id: [u8; 16],
+    pub token: [u8; 32],
+    pub material: LocalE2eePrepareResponseV2,
+    pub claim_mac: Option<[u8; 32]>,
+}
+
+impl fmt::Debug for E2eeMachinePairingClaimRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("E2eeMachinePairingClaimRequest")
+            .field("workspace_id", &self.workspace_id)
+            .field("pairing_session_id", &hex::encode(self.pairing_session_id))
+            .field("token", &"[REDACTED]")
+            .field("material", &self.material)
+            .field("claim_mac", &self.claim_mac.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ClaimRequestWire<'a> {
+    workspace_id: &'a str,
+    pairing_session_id: String,
+    token: String,
+    material: &'a LocalE2eePrepareResponseV2,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    claim_mac: Option<String>,
+}
+
+impl Serialize for E2eeMachinePairingClaimRequest {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        ClaimRequestWire {
+            workspace_id: &self.workspace_id,
+            pairing_session_id: hex::encode(self.pairing_session_id),
+            token: hex::encode(self.token),
+            material: &self.material,
+            claim_mac: self.claim_mac.map(hex::encode),
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for E2eeMachinePairingClaimRequest {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut obj = match Value::deserialize(deserializer)? {
+            Value::Object(map) => map,
+            _ => {
+                return Err(serde::de::Error::custom(
+                    "machine pairing claim request must be a JSON object",
+                ));
+            }
+        };
+        let workspace_id = take_required_str(&mut obj, "workspaceId").map_err(serde_err)?;
+        if workspace_id.is_empty() {
+            return Err(serde::de::Error::custom("workspaceId must not be empty"));
+        }
+        let pairing_session_id =
+            decode_hex_array(&take_required_str(&mut obj, "pairingSessionId").map_err(serde_err)?)
+                .map_err(serde_err)?;
+        let token = decode_hex_array(&take_required_str(&mut obj, "token").map_err(serde_err)?)
+            .map_err(serde_err)?;
+        let material: LocalE2eePrepareResponseV2 =
+            serde_json::from_value(take_required_key(&mut obj, "material").map_err(serde_err)?)
+                .map_err(serde::de::Error::custom)?;
+        if material.pairing_session_id != pairing_session_id {
+            return Err(serde::de::Error::custom(
+                "claim material pairingSessionId must match request pairingSessionId",
+            ));
+        }
+        let claim_mac = match obj.remove("claimMac") {
+            None => None,
+            Some(Value::String(hex_str)) => Some(decode_hex_array(&hex_str).map_err(serde_err)?),
+            Some(_) => {
+                return Err(serde::de::Error::custom(
+                    "claimMac must be 64 lowercase hex characters when present",
+                ));
+            }
+        };
+        reject_unknown_keys(&obj, "E2eeMachinePairingClaimRequest").map_err(serde_err)?;
+        Ok(Self {
+            workspace_id,
+            pairing_session_id,
+            token,
+            material,
+            claim_mac,
+        })
+    }
+}
+
+impl E2eeMachinePairingClaimRequest {
+    /// Builds a claim request directly from a verified [`RemoteMachineCommandV2`] and prepared
+    /// joining machine material, computing `claimMac` whenever `claimSecret` is present.
+    pub fn from_command(
+        command: &RemoteMachineCommandV2,
+        material: LocalE2eePrepareResponseV2,
+    ) -> PortResult<Self> {
+        if material.pairing_session_id != command.offer.pairing_session_id {
+            return Err(PortError::new(
+                PortErrorKind::Conflict,
+                "e2ee_pairing_conflict",
+            ));
+        }
+        let claim_mac = match &command.claim_secret {
+            Some(secret) => Some(remote_machine_claim_mac_v1(
+                secret,
+                &command.offer.pairing_session_id,
+                &command.offer.genesis_hash,
+                &material,
+            )?),
+            None => None,
+        };
+        Ok(Self {
+            workspace_id: command.offer.workspace_id.clone(),
+            pairing_session_id: command.offer.pairing_session_id,
+            token: command.offer.token,
+            material,
+            claim_mac,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1545,5 +1936,129 @@ mod tests {
         let mut bad_trailing_slash: Value = serde_json::to_value(&cmd.offer).expect("offer json");
         bad_trailing_slash["deploymentUrl"] = json!("https://api.lody.test/");
         assert!(RemoteMachineOfferV2::verify_from_json_value(bad_trailing_slash).is_err());
+    }
+
+    #[test]
+    fn cloud_api_bootstrap_complete_and_claim_dto_strict_contracts() {
+        let raw_ts_json = include_str!("../../../tests/fixtures/remote-pairing-v2-ts-vector.json");
+        let ts_vector: Value = serde_json::from_str(raw_ts_json).expect("ts vector");
+        let cmd = RemoteMachineCommandV2::decode_payload(
+            ts_vector["encodedCommandWithSecret"]
+                .as_str()
+                .expect("encodedCommandWithSecret"),
+        )
+        .expect("decode ts command");
+        let material: LocalE2eePrepareResponseV2 =
+            serde_json::from_value(ts_vector["material"].clone()).expect("material");
+        let claim_req = E2eeMachinePairingClaimRequest::from_command(&cmd, material.clone())
+            .expect("claim req");
+        let claim_debug = format!("{claim_req:?}");
+        assert!(!claim_debug.contains(&hex::encode(cmd.offer.token)));
+        assert!(claim_req.claim_mac.is_some());
+        if let Some(mac) = claim_req.claim_mac {
+            assert!(!claim_debug.contains(&hex::encode(mac)));
+        }
+        let claim_wire = serde_json::to_value(&claim_req).expect("serialize claim req");
+        assert_eq!(
+            claim_wire["claimMac"].as_str().expect("claimMac"),
+            ts_vector["claimMac"].as_str().expect("expected claimMac")
+        );
+        let claim_rt: E2eeMachinePairingClaimRequest =
+            serde_json::from_value(claim_wire.clone()).expect("roundtrip claim req");
+        assert_eq!(claim_rt, claim_req);
+
+        let mut null_mac = claim_wire;
+        null_mac["claimMac"] = json!(null);
+        assert!(
+            serde_json::from_value::<E2eeMachinePairingClaimRequest>(null_mac).is_err(),
+            "claimMac: null must be rejected"
+        );
+
+        let authorized_json = json!({
+            "status": "authorized",
+            "userId": "acct_01JTEST",
+            "workspaces": [{
+                "id": "ws_01JTEST",
+                "name": "Encrypted Workspace",
+                "slug": null,
+                "role": "member",
+                "contentMode": "e2ee",
+                "genesisHash": "21".repeat(32),
+            }]
+        });
+        let auth_reply: E2eeMachineBootstrapReply =
+            serde_json::from_value(authorized_json).expect("authorized bootstrap");
+        auth_reply
+            .verify_workspace_scope(Some("acct_01JTEST"), "ws_01JTEST", Some([0x21u8; 32]))
+            .expect("matching workspace scope");
+        assert!(
+            auth_reply
+                .verify_workspace_scope(Some("acct_other"), "ws_01JTEST", Some([0x21u8; 32]))
+                .is_err()
+        );
+        assert!(
+            auth_reply
+                .verify_workspace_scope(Some("acct_01JTEST"), "ws_other", Some([0x21u8; 32]))
+                .is_err()
+        );
+        assert!(
+            auth_reply
+                .verify_workspace_scope(Some("acct_01JTEST"), "ws_01JTEST", Some([0x22u8; 32]))
+                .is_err()
+        );
+
+        for bad_boot in [
+            json!({
+                "status": "authorized",
+                "userId": "acct_01JTEST",
+                "workspaces": [{
+                    "id": "ws_01JTEST",
+                    "name": "Missing slug key",
+                    "role": "member",
+                    "contentMode": "e2ee",
+                    "genesisHash": "21".repeat(32),
+                }]
+            }),
+            json!({
+                "status": "authorized",
+                "userId": "acct_01JTEST",
+                "workspaces": [{
+                    "id": "ws_01JTEST",
+                    "name": "Wrong mode",
+                    "slug": "enc",
+                    "role": "member",
+                    "contentMode": "plaintext",
+                    "genesisHash": "21".repeat(32),
+                }]
+            }),
+            json!({
+                "status": "unauthorized",
+                "reason": "revoked",
+                "extra": true
+            }),
+        ] {
+            assert!(
+                serde_json::from_value::<E2eeMachineBootstrapReply>(bad_boot.clone()).is_err(),
+                "bad bootstrap must fail: {bad_boot}"
+            );
+        }
+
+        let mut complete_json = ts_vector["validStatusCases"][0]["status"].clone();
+        complete_json["bootstrap"] = serde_json::to_value(&auth_reply).expect("boot json");
+        let complete_reply: E2eeMachinePairingCompleteReply =
+            serde_json::from_value(complete_json).expect("complete reply");
+        assert_eq!(complete_reply.bootstrap.as_ref(), Some(&auth_reply));
+        let complete_rt: E2eeMachinePairingCompleteReply = serde_json::from_value(
+            serde_json::to_value(&complete_reply).expect("serialize complete"),
+        )
+        .expect("complete roundtrip");
+        assert_eq!(complete_rt, complete_reply);
+
+        let mut null_boot = ts_vector["validStatusCases"][0]["status"].clone();
+        null_boot["bootstrap"] = json!(null);
+        assert!(
+            serde_json::from_value::<E2eeMachinePairingCompleteReply>(null_boot).is_err(),
+            "bootstrap: null must be rejected"
+        );
     }
 }
