@@ -1408,3 +1408,94 @@ fn ts_partial_sync_separates_summary_list_show_definition_and_managed_execution(
         "test must not create or trigger schedule execution ledger"
     );
 }
+
+#[test]
+fn ts_blank_prompt_without_message_payload_is_rejected_from_catalog_and_managed() {
+    use flock::{Flock, FormatConfig};
+    use lody_ports::{DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort};
+
+    let temp = tempfile::tempdir().unwrap();
+    let mid = MachineId("m_blank_prompt".to_string());
+    let ws = WorkspaceId("ws_blank_prompt".to_string());
+    let sr_room = DataPlaneRoom::FlockDoc {
+        flock_doc_id: format!("{}:sr", ws.0),
+    };
+    let doc_room = DataPlaneRoom::Doc {
+        doc_id: "schedule-sched_blank_prompt".to_string(),
+    };
+
+    let def = json!({
+        "scheduleId": "sched_blank_prompt",
+        "title": "Blank Prompt Schedule",
+        "ownerId": "u_owner",
+        "machineId": mid.0,
+        "enabled": true,
+        "activationId": "act_blank_1",
+        "activeFrom": 1_700_000_000_000_i64,
+        "trigger": { "kind": "once", "at": "2099-01-04T09:00:00.000Z" },
+        "misfirePolicy": { "kind": "skip" },
+        "overlapPolicy": "skip",
+        "agent": { "agentConfigId": "codex" },
+        "destination": { "kind": "new_session" },
+        "retryPolicy": { "dispatchMaxAttempts": 3, "dispatchMaxAgeMs": 3_600_000 },
+        "createdAt": 1_700_000_000_000_i64,
+        "updatedAt": 1_700_000_000_000_i64,
+        "createdBy": "u_owner"
+    });
+    let fp = compute_test_ts_definition_fingerprint(&def, "   ", None);
+    let row = json!({
+        "scheduleId": "sched_blank_prompt",
+        "title": "Blank Prompt Schedule",
+        "ownerId": "u_owner",
+        "machineId": mid.0,
+        "enabled": true,
+        "activationId": "act_blank_1",
+        "activeFrom": 1_700_000_000_000_i64,
+        "trigger": { "kind": "once", "at": "2099-01-04T09:00:00.000Z" },
+        "destination": { "kind": "new_session" },
+        "agentConfigId": "codex",
+        "createdAt": 1_700_000_000_000_i64,
+        "updatedAt": 1_700_000_000_000_i64,
+        "definitionFingerprint": fp
+    });
+
+    let mut ts_flock = Flock::create(FormatConfig::v1(), "ts-peer".to_string()).unwrap();
+    ts_flock
+        .put(
+            vec![json!("schedule"), json!("sched_blank_prompt")],
+            row,
+            None,
+        )
+        .unwrap();
+    let sr_bundle = serde_json::to_value(ts_flock.export_json(None, None, None)).unwrap();
+    let doc_b64 = build_ts_schedule_doc_update_b64(&def, "   ", None, &[]);
+
+    let hub = LoroEngineHub::open_dir(temp.path(), mid).unwrap();
+    hub.import_room_delta(
+        &ws,
+        &sr_room,
+        DataPlaneDelta::FlockJson { bundle: sr_bundle },
+    )
+    .unwrap();
+    hub.import_room_delta(
+        &ws,
+        &doc_room,
+        DataPlaneDelta::DocUpdate {
+            data_base64: doc_b64,
+        },
+    )
+    .unwrap();
+
+    let repo = EngineScheduleRepo::new(hub);
+    assert!(
+        repo.get_schedule(&ws, "sched_blank_prompt")
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        repo.get_managed_schedule(&ws, "sched_blank_prompt")
+            .unwrap()
+            .is_none()
+    );
+    assert!(repo.list_schedules(&ws, None, 10, 0).unwrap().is_empty());
+}

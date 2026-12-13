@@ -189,6 +189,9 @@ impl EngineScheduleRepo {
             return Ok(Some(rec));
         }
 
+        // Keep TS-published definitions out of `Managed` execution until host
+        // ownership, workspace/E2EE authorization, cloud sync gating, and full
+        // execution fields (project, agent options, MCP, scheduledMessage) are wired.
         if matches!(scope, ScheduleScope::Managed) {
             return Ok(None);
         }
@@ -786,8 +789,12 @@ fn parse_ts_schedule_doc(schedule_id: &str, doc_val: &Value) -> Option<ParsedTsS
         return None;
     } else {
         match doc_obj.get("prompt") {
-            Some(Value::String(s)) => s.clone(),
-            None | Some(Value::Null) => String::new(),
+            Some(Value::String(s)) => {
+                if validate_schedule_prompt(s).is_err() {
+                    return None;
+                }
+                s.clone()
+            }
             _ => return None,
         }
     };
