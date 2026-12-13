@@ -118,7 +118,7 @@ fn finalize_leader_exit(rpc: &RpcChannel, exit_code: Option<i32>, stderr_tail: S
             exit_code = ?exit_code,
             phase = %op_phase,
             prompt_was_in_flight = was_in_flight,
-            stderr_tail = %stderr_tail,
+            stderr_bytes = stderr_tail.len(),
             "acp process exited unexpectedly"
         );
     }
@@ -345,7 +345,7 @@ fn handle_rpc_response(rpc: &RpcChannel, msg: &Value) {
                 pid = rpc.supervisor.pid(),
                 code = code,
                 error = %message,
-                stderr_tail = %stderr_tail,
+                stderr_bytes = stderr_tail.len(),
                 "acp prompt returned rpc error"
             );
             let failure = classify_prompt_rpc_error(st.acp_session_id(), code, message, data);

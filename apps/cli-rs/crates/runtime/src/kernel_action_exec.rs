@@ -31,10 +31,31 @@ use std::time::Duration;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
+/// Keep each channel slot small during bursts. Text and thoughts move their
+/// strings directly, without reserving space for a whole tool call per chunk.
 #[derive(Debug)]
-pub(crate) struct TaggedAcpEvent {
-    pub generation: Generation,
-    pub event: AcpInboundEvent,
+pub(crate) enum TaggedAcpEvent {
+    Message(Generation, String),
+    Thought(Generation, String),
+    Other(Generation, Box<AcpInboundEvent>),
+}
+
+impl TaggedAcpEvent {
+    fn new(generation: Generation, event: AcpInboundEvent) -> Self {
+        match event {
+            AcpInboundEvent::MessageChunk { text } => Self::Message(generation, text),
+            AcpInboundEvent::ThoughtChunk { text } => Self::Thought(generation, text),
+            other => Self::Other(generation, Box::new(other)),
+        }
+    }
+
+    pub(crate) fn into_parts(self) -> (Generation, AcpInboundEvent) {
+        match self {
+            Self::Message(generation, text) => (generation, AcpInboundEvent::MessageChunk { text }),
+            Self::Thought(generation, text) => (generation, AcpInboundEvent::ThoughtChunk { text }),
+            Self::Other(generation, event) => (generation, *event),
+        }
+    }
 }
 
 pub(crate) struct WarmLoroAgent {
@@ -778,7 +799,7 @@ impl AcpEventSink for PersistentAcpSink {
     fn on_acp_event(&self, event: AcpInboundEvent) {
         let generation = Generation(self.active_generation.load(Ordering::SeqCst));
         self.tx
-            .send(TaggedAcpEvent { generation, event })
+            .send(TaggedAcpEvent::new(generation, event))
             .log_trace_if_err("loro_runner.acp_event_send");
     }
 }
@@ -1249,11 +1270,8 @@ pub(crate) async fn drain_loro_acp_turn(
 ) {
     let wait_res = tokio::time::timeout(cancel_drain_timeout, async {
         let mut rx = rx_arc.lock().await;
-        while let Some(TaggedAcpEvent {
-            generation: ev_gen,
-            event,
-        }) = rx.recv().await
-        {
+        while let Some(tagged) = rx.recv().await {
+            let (ev_gen, event) = tagged.into_parts();
             if matches!(event, AcpInboundEvent::ProcessExited { .. }) {
                 break;
             }
@@ -1456,4 +1474,53 @@ pub(crate) async fn spawn_and_install_warm_agent(
         owner_user_id: requester_uid,
         advertises_session_activity: true,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn cancel_drain_stops_at_its_own_terminal_and_keeps_the_next_turn_in_order() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let rx = Arc::new(tokio::sync::Mutex::new(rx));
+        let active = Arc::new(AtomicU64::new(1));
+        let sink = PersistentAcpSink::new(tx, Arc::clone(&active));
+        let terminal = || AcpInboundEvent::PromptFinished {
+            stop_reason: "cancelled".into(),
+        };
+        sink.on_acp_event(terminal());
+        active.store(2, Ordering::SeqCst);
+        sink.on_acp_event(AcpInboundEvent::MessageChunk {
+            text: "stale".into(),
+        });
+        sink.on_acp_event(terminal());
+        active.store(3, Ordering::SeqCst);
+        let next = [
+            AcpInboundEvent::ThoughtChunk {
+                text: "thinking".into(),
+            },
+            AcpInboundEvent::ToolStatus {
+                tool_call_id: "next".into(),
+                title: "read".into(),
+                status: "completed".into(),
+            },
+            AcpInboundEvent::MessageChunk {
+                text: "reply".into(),
+            },
+        ];
+        for event in &next {
+            sink.on_acp_event(event.clone());
+        }
+        active.store(0, Ordering::SeqCst);
+        drain_loro_acp_turn(Arc::clone(&rx), Generation(2), Duration::from_secs(1)).await;
+        let mut rx = rx.lock().await;
+        for expected in next {
+            assert_eq!(
+                rx.try_recv().unwrap().into_parts(),
+                (Generation(3), expected)
+            );
+        }
+        assert!(rx.is_empty());
+    }
 }

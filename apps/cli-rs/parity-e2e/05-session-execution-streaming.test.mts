@@ -7,7 +7,7 @@ import {
   LoroMap,
   appendSessionUserTurn,
   createGitFixtureRepo,
-  createMockAcpV2Script,
+  registerMockAcpV2,
   localSessionControl,
   startDaemon,
   waitUntil,
@@ -18,7 +18,6 @@ import {
 async function registerMockAgentAndProject(daemon: DaemonHandle, dp: DataPlaneTestClient) {
   const mid = daemon.machineId;
   const wsId = daemon.workspaceId;
-  const mockV2Path = createMockAcpV2Script(daemon.tmpRoot);
   const repoDir = createGitFixtureRepo(daemon.tmpRoot);
 
   const addRes = await daemon.projectControl({
@@ -30,34 +29,8 @@ async function registerMockAgentAndProject(daemon: DaemonHandle, dp: DataPlaneTe
   assert.equal(addRes.status, 200);
   const localProjectId = addRes.json.result.localProjectId as string;
 
-  const mfRoom = { scope: 'flock-doc' as const, flockDocId: `${wsId}:mf:${mid}` };
-  await dp.join(wsId, 'peer-setup', mfRoom);
-  const mfFlock = new Flock('peer-setup');
-  mfFlock.set(['agentConfig', 'cfg-parity-v2'], {
-    id: 'cfg-parity-v2',
-    machineId: mid,
-    cliType: 'custom',
-    agentType: 'mock-parity-v2',
-    name: 'Mock Parity V2',
-    description: 'Mock Parity V2 Agent',
-    env: {},
-    customAcp: { command: process.execPath, args: [mockV2Path] },
-  });
-  dp.sendUpdate(wsId, 'peer-setup', mfRoom, { kind: 'flock-json', bundle: mfFlock.exportJson() });
-
-  const dpCheck = await daemon.connectDataPlane();
-  try {
-    await waitUntil(async () => {
-      const j = await dpCheck.join(wsId, 'peer-setup-chk', mfRoom);
-      const f = new Flock('peer-setup-chk');
-      if (j.payload?.bundle) f.importJson(j.payload.bundle);
-      return Boolean(f.get(['agentConfig', 'cfg-parity-v2']));
-    }, 'agentConfig persisted to machine flock');
-  } finally {
-    dpCheck.close();
-  }
-
-  return { localProjectId, repoDir, mockV2Path, mfRoom };
+  await registerMockAcpV2(daemon, dp);
+  return { localProjectId, repoDir };
 }
 
 function writeUserTurnPlain(
@@ -317,7 +290,7 @@ test('05.3 Mid-turn cancel, message queue (mq) promotion, and cmd/archiveSession
   try {
     const mid = daemon.machineId;
     const wsId = daemon.workspaceId;
-    const { localProjectId, repoDir, mfRoom } = await registerMockAgentAndProject(daemon, dp);
+    const { localProjectId, repoDir } = await registerMockAgentAndProject(daemon, dp);
 
     const sid = crypto.randomUUID();
     const roomId = `session-${sid}`;
@@ -459,6 +432,42 @@ test('05.3 Mid-turn cancel, message queue (mq) promotion, and cmd/archiveSession
   }
 });
 
+async function openRoostSession(daemon: DaemonHandle, dp: DataPlaneTestClient) {
+  const { machineId, userId, workspaceId } = daemon;
+  const sessionId = crypto.randomUUID();
+  const roomId = `session-${sessionId}`;
+  const target = { machineId, workspaceId, sessionId };
+  const peer = 'peer-roost';
+  const room = { scope: 'meta' } as const;
+  await dp.join(workspaceId, peer, room);
+  const meta = new Flock(peer);
+  meta.set(['e', roomId], true);
+  const fields = {
+    id: sessionId,
+    machineId,
+    userId,
+    cliType: 'custom',
+    agentType: 'mock-parity-v2',
+    agentConfigId: 'cfg-parity-v2',
+    isArchived: false,
+    createdAt: new Date().toISOString(),
+    status: { type: 'idle' },
+    historyBackend: 'roost',
+  };
+  for (const [key, value] of Object.entries(fields)) meta.set(['m', roomId, key], value);
+  dp.sendUpdate(workspaceId, peer, room, { kind: 'flock-json', bundle: meta.exportJson() });
+
+  await waitUntil(async () => {
+    const { status, final } = await daemon.sessionControl({
+      type: 'session/history-read',
+      ...target,
+      query: { kind: 'readAll' },
+    });
+    return status === 200 && final?.success === true;
+  }, 'roost session visible to session/history-read');
+  return target;
+}
+
 test('05.4 Roost history RPC (read/write/subscription) & session/resume across daemon restart', async () => {
   let daemon = await startDaemon();
   let dp = await daemon.connectDataPlane();
@@ -477,39 +486,10 @@ test('05.4 Roost history RPC (read/write/subscription) & session/resume across d
     localProjectId = setup.localProjectId;
     repoDir = setup.repoDir;
 
-    const roostSid = crypto.randomUUID();
-    const roostRoomId = `session-${roostSid}`;
-    await dp.join(wsId, 'peer-roost', { scope: 'meta' });
-    const roostMeta = new Flock('peer-roost');
-    roostMeta.set(['e', roostRoomId], true);
-    roostMeta.set(['m', roostRoomId, 'id'], roostSid);
-    roostMeta.set(['m', roostRoomId, 'machineId'], mid);
-    roostMeta.set(['m', roostRoomId, 'userId'], daemon.userId);
-    roostMeta.set(['m', roostRoomId, 'cliType'], 'custom');
-    roostMeta.set(['m', roostRoomId, 'agentType'], 'mock-parity-v2');
-    roostMeta.set(['m', roostRoomId, 'agentConfigId'], 'cfg-parity-v2');
-    roostMeta.set(['m', roostRoomId, 'isArchived'], false);
-    roostMeta.set(['m', roostRoomId, 'createdAt'], new Date().toISOString());
-    roostMeta.set(['m', roostRoomId, 'status'], { type: 'idle' });
-    roostMeta.set(['m', roostRoomId, 'historyBackend'], 'roost');
-    dp.sendUpdate(wsId, 'peer-roost', { scope: 'meta' }, { kind: 'flock-json', bundle: roostMeta.exportJson() });
-
-    await waitUntil(async () => {
-      const readRes = await daemon.sessionControl({
-        type: 'session/history-read',
-        machineId: mid,
-        workspaceId: wsId,
-        sessionId: roostSid,
-        query: { kind: 'readAll' },
-      });
-      return readRes.status === 200 && readRes.final?.success === true;
-    }, 'roost session visible to session/history-read');
-
+    const roost = await openRoostSession(daemon, dp);
     const writeRes = await daemon.sessionControl({
       type: 'session/history-write',
-      machineId: mid,
-      workspaceId: wsId,
-      sessionId: roostSid,
+      ...roost,
       operation: 'append',
       payload: {
         entry: {
@@ -528,9 +508,7 @@ test('05.4 Roost history RPC (read/write/subscription) & session/resume across d
 
     const readAfter = await daemon.sessionControl({
       type: 'session/history-read',
-      machineId: mid,
-      workspaceId: wsId,
-      sessionId: roostSid,
+      ...roost,
       query: { kind: 'readAll' },
     });
     assert.equal(readAfter.final.success, true);
@@ -542,9 +520,7 @@ test('05.4 Roost history RPC (read/write/subscription) & session/resume across d
     const subOpenPromise = daemon.sessionControl(
       {
         type: 'session/history-subscription',
-        machineId: mid,
-        workspaceId: wsId,
-        sessionId: roostSid,
+        ...roost,
         subscription: { action: 'open', id: subId },
       },
       {
@@ -555,9 +531,7 @@ test('05.4 Roost history RPC (read/write/subscription) & session/resume across d
     await waitUntil(() => subFrames.length > 0, 'roost history subscription emits initial publication');
     const subClose = await daemon.sessionControl({
       type: 'session/history-subscription',
-      machineId: mid,
-      workspaceId: wsId,
-      sessionId: roostSid,
+      ...roost,
       subscription: { action: 'close', id: subId },
     });
     assert.equal(subClose.status, 200);
@@ -652,6 +626,74 @@ test('05.4 Roost history RPC (read/write/subscription) & session/resume across d
     );
   } finally {
     dp.close();
+    await daemon.stop();
+  }
+});
+
+test('05.6 Roost pages preserve edited messages and Unicode text across a daemon restart', async () => {
+  let daemon = await startDaemon();
+  try {
+    const dp = await daemon.connectDataPlane();
+    const target = await openRoostSession(daemon, dp).finally(() => dp.close());
+    const history = async (request: Record<string, unknown>) => {
+      const { status, final } = await daemon.sessionControl({ ...target, ...request });
+      assert.equal(status, 200);
+      assert.equal(final?.success, true, final?.error);
+      return final;
+    };
+    const turns = Array.from({ length: 257 }, (_, index) => {
+      const time = Date.UTC(2026, 0, 1, 0, 0, index);
+      return {
+        id: `turn-${index}`,
+        timestamp: new Date(time).toISOString(),
+        finished: true,
+        fileDiff: [],
+        ...(index % 2 === 0
+          ? { role: 'user', status: 'handled' }
+          : { role: 'assistant', userTurnId: `turn-${index - 1}`, endedAt: time + 100 }),
+        items: [{ type: 'text', text: `Message ${index} ${'你好🙂'.repeat(16)}` }],
+      };
+    });
+    const write = (operation: string, payload: Record<string, unknown>) =>
+      history({ type: 'session/history-write', operation, payload });
+    await write('copy_history', { history: turns });
+    for (const index of [1, 255]) {
+      const entry = { ...turns[index], items: [{ type: 'text', text: `Edited ${index} 修改🙂` }] };
+      await write('replace', { turnId: entry.id, entry });
+      turns[index] = entry;
+    }
+
+    const { tmpRoot } = daemon;
+    await daemon.stop({ preserveTmp: true });
+    daemon = await startDaemon({ tmpRoot });
+    const read = (query: Record<string, unknown>) =>
+      history({ type: 'session/history-read', query });
+    const all = await read({ kind: 'readAll' });
+    assert.deepEqual(all.result, turns);
+
+    let cursor: string | undefined;
+    let end = turns.length;
+    while (end > 0) {
+      const page = await read({
+        ...(cursor ? { kind: 'readOlderPage', cursor } : { kind: 'readLatestPage' }),
+        limit: 64,
+        withCheckpoint: true,
+        cursorAddressed: true,
+      });
+      const { rows, hasMoreOlder } = page.result;
+      assert.ok(rows.length > 0 && rows.length <= Math.min(end, 64));
+      const expected = turns.slice(end - rows.length, end);
+      assert.deepEqual(
+        rows.map((row: { turnId: string }) => row.turnId),
+        expected.map((t) => t.id)
+      );
+      assert.deepEqual(page.pageTurns, expected);
+      end -= rows.length;
+      assert.equal(hasMoreOlder, end > 0);
+      cursor = page.result.cursor;
+      if (end > 0) assert.ok(cursor);
+    }
+  } finally {
     await daemon.stop();
   }
 });

@@ -143,6 +143,7 @@ struct MemoryAutomationStore {
     logs_dir: PathBuf,
     waits: Mutex<HashMap<String, AutomationWaitRecord>>,
     receipts: Mutex<HashMap<String, AutomationReceiptRecord>>,
+    rules_enabled: Mutex<HashMap<String, bool>>,
     sources: Mutex<HashMap<String, Value>>,
     capacity: Mutex<HashMap<String, Value>>,
 }
@@ -157,9 +158,112 @@ impl MemoryAutomationStore {
             logs_dir,
             waits: Mutex::new(HashMap::new()),
             receipts: Mutex::new(HashMap::new()),
+            rules_enabled: Mutex::new(HashMap::new()),
             sources: Mutex::new(HashMap::new()),
             capacity: Mutex::new(HashMap::new()),
         }
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn seed_synthetic_receipt(
+        &self,
+        scope: &AutomationWorkspaceScope,
+        rule_id: &str,
+        rcpt_id: &str,
+        owner_uid: &UserId,
+        target_session: Option<SessionId>,
+        intent_session: &SessionId,
+        action_kind: &str,
+        state: AutomationReceiptState,
+        reason: Option<&str>,
+        resume_text: &str,
+        turn_id: &str,
+        now_ms: i64,
+    ) {
+        self.receipts.lock().unwrap().insert(
+            rcpt_id.to_string(),
+            AutomationReceiptRecord {
+                id: rcpt_id.to_string(),
+                delivery_id: format!("del_{rcpt_id}"),
+                evidence: None,
+                causal: None,
+                state,
+                reason: reason.map(ToOwned::to_owned),
+                rule: json!({
+                    "id": rule_id,
+                    "revision": 1,
+                    "ownerUserId": owner_uid.0,
+                    "scope": { "workspaceId": scope.workspace_id.0, "sessionId": intent_session.0 }
+                }),
+                event: json!({
+                    "id": format!("ev_{rcpt_id}"),
+                    "source": format!("automation/{rule_id}"),
+                    "type": "automation.condition.completed",
+                    "data": { "resumeText": resume_text }
+                }),
+                intent: json!({
+                    "key": "resume",
+                    "action": {
+                        "kind": action_kind,
+                        "parameters": {
+                            "target": { "kind": "existing", "sessionId": intent_session.0, "onUnavailable": "blocked" },
+                            "input": { "kind": "external_event", "ref": rule_id }
+                        }
+                    }
+                }),
+                session_id: target_session,
+                turn_id: Some(TurnId(turn_id.to_string())),
+                attempts: 1,
+                retry_at: Some(0),
+                capacity_wake_revision: None,
+                prepared: None,
+                created_at: now_ms,
+                updated_at: now_ms,
+                extra: Default::default(),
+            },
+        );
+    }
+    fn seed_matched_wait(
+        &self,
+        scope: &AutomationWorkspaceScope,
+        wait_id: &str,
+        rcpt_id: &str,
+        sid: &SessionId,
+        uid: &UserId,
+        now_ms: i64,
+    ) {
+        self.waits.lock().unwrap().insert(
+            wait_id.to_string(),
+            AutomationWaitRecord {
+                id: wait_id.to_string(),
+                session_id: sid.clone(),
+                workspace_id: scope.workspace_id.clone(),
+                owner_user_id: uid.clone(),
+                owner_machine_id: scope.machine_id.clone(),
+                key: Some(wait_id.to_string()),
+                program: Some("async () => false".to_string()),
+                run: None,
+                causal: None,
+                reason: Some("ts check".to_string()),
+                interval_ms: 5_000,
+                expires_at: None,
+                created_at: now_ms - 1_000,
+                updated_at: now_ms,
+                next_check_at: now_ms + 60_000,
+                checks: 1,
+                consecutive_errors: 0,
+                state: AutomationWaitState::Matched,
+                last_error: None,
+                result: None,
+                invocation_id: Some(rcpt_id.to_string()),
+                reads: None,
+                evidence: None,
+                extra: Default::default(),
+            },
+        );
+        self.rules_enabled
+            .lock()
+            .unwrap()
+            .insert(wait_id.to_string(), true);
     }
 }
 impl AutomationStorePort for MemoryAutomationStore {
@@ -486,6 +590,15 @@ impl AutomationStorePort for MemoryAutomationStore {
             r.attempts = patch.attempts;
             r.retry_at = patch.retry_at;
             r.updated_at = patch.now_ms;
+            if r.state.is_terminal()
+                && let Some(rule_id) = r.rule.get("id").and_then(Value::as_str)
+                && self.waits.lock().unwrap().contains_key(rule_id)
+            {
+                self.rules_enabled
+                    .lock()
+                    .unwrap()
+                    .insert(rule_id.to_string(), false);
+            }
         }
         Ok(())
     }
@@ -2304,107 +2417,77 @@ async fn automation_runner_reads_ts_checkpoints_and_prevents_duplicate_dispatch(
         )
         .unwrap();
 
-    {
-        let mut guard = auto_store.receipts.lock().unwrap();
-        for (id, state, reason, action_kind, resume_text, turn_id, target_session_opt) in [
-            (
-                "rcpt_ts_external_event",
-                AutomationReceiptState::Accepted,
-                None,
-                "agent.invoke",
-                "resumed from ts event.data",
-                "turn_ts_external_1",
-                Some(sid.clone()),
-            ),
-            (
-                "rcpt_already_in_history",
-                AutomationReceiptState::Queued,
-                None,
-                "agent.invoke",
-                "should not duplicate",
-                dup_turn_id.0.as_str(),
-                Some(sid.clone()),
-            ),
-            (
-                "rcpt_cancelling",
-                AutomationReceiptState::Cancelling,
-                Some("guard:slot_superseded"),
-                "agent.invoke",
-                "should not dispatch superseded",
-                "turn_superseded_1",
-                Some(sid.clone()),
-            ),
-            (
-                "rcpt_non_invoke",
-                AutomationReceiptState::Accepted,
-                None,
-                "session.archive",
-                "unused",
-                "turn_archive_1",
-                Some(sid.clone()),
-            ),
-            (
-                "rcpt_missing_session",
-                AutomationReceiptState::Accepted,
-                None,
-                "agent.invoke",
-                "unused",
-                "turn_missing_1",
-                None,
-            ),
-            (
-                "rcpt_archived_target",
-                AutomationReceiptState::Accepted,
-                None,
-                "agent.invoke",
-                "unused",
-                "turn_archived_1",
-                Some(archived_sid.clone()),
-            ),
-        ] {
-            guard.insert(
-                id.to_string(),
-                AutomationReceiptRecord {
-                    id: id.to_string(),
-                    delivery_id: format!("del_{id}"),
-                    evidence: None,
-                    causal: None,
-                    state,
-                    reason: reason.map(ToOwned::to_owned),
-                    rule: json!({
-                        "id": format!("rule_{id}"),
-                        "revision": 1,
-                        "ownerUserId": uid.0,
-                        "scope": { "workspaceId": ws.0, "sessionId": sid.0 }
-                    }),
-                    event: json!({
-                        "id": format!("ev_{id}"),
-                        "source": "automation/test",
-                        "type": "automation.condition.completed",
-                        "data": { "resumeText": resume_text }
-                    }),
-                    intent: json!({
-                        "key": "resume",
-                        "action": {
-                            "kind": action_kind,
-                            "parameters": {
-                                "target": { "kind": "existing", "sessionId": target_session_opt.as_ref().unwrap_or(&sid).0, "onUnavailable": "blocked" },
-                                "input": { "kind": "external_event", "ref": "w_1" }
-                            }
-                        }
-                    }),
-                    session_id: target_session_opt,
-                    turn_id: Some(TurnId(turn_id.to_string())),
-                    attempts: 1,
-                    retry_at: Some(0),
-                    capacity_wake_revision: None,
-                    prepared: None,
-                    created_at: now_ms - 1_000,
-                    updated_at: now_ms - 1_000,
-                    extra: std::collections::BTreeMap::new(),
-                },
-            );
-        }
+    for (id, state, reason, action_kind, resume_text, turn_id, target_session_opt) in [
+        (
+            "rcpt_ts_external_event",
+            AutomationReceiptState::Accepted,
+            None,
+            "agent.invoke",
+            "resumed from ts event.data",
+            "turn_ts_external_1",
+            Some(sid.clone()),
+        ),
+        (
+            "rcpt_already_in_history",
+            AutomationReceiptState::Queued,
+            None,
+            "agent.invoke",
+            "should not duplicate",
+            dup_turn_id.0.as_str(),
+            Some(sid.clone()),
+        ),
+        (
+            "rcpt_cancelling",
+            AutomationReceiptState::Cancelling,
+            Some("guard:slot_superseded"),
+            "agent.invoke",
+            "should not dispatch superseded",
+            "turn_superseded_1",
+            Some(sid.clone()),
+        ),
+        (
+            "rcpt_non_invoke",
+            AutomationReceiptState::Accepted,
+            None,
+            "session.archive",
+            "unused",
+            "turn_archive_1",
+            Some(sid.clone()),
+        ),
+        (
+            "rcpt_missing_session",
+            AutomationReceiptState::Accepted,
+            None,
+            "agent.invoke",
+            "unused",
+            "turn_missing_1",
+            None,
+        ),
+        (
+            "rcpt_archived_target",
+            AutomationReceiptState::Accepted,
+            None,
+            "agent.invoke",
+            "unused",
+            "turn_archived_1",
+            Some(archived_sid.clone()),
+        ),
+    ] {
+        let intent_sid = target_session_opt.as_ref().unwrap_or(&sid).clone();
+        auto_store.seed_synthetic_receipt(
+            &scope,
+            &format!("rule_{id}"),
+            id,
+            &uid,
+            target_session_opt,
+            &intent_sid,
+            action_kind,
+            state,
+            reason,
+            resume_text,
+            turn_id,
+            now_ms - 1_000,
+        );
     }
 
     let workdir_root = temp.path().join("workdir");
@@ -2588,5 +2671,393 @@ async fn automation_runner_reads_ts_checkpoints_and_prevents_duplicate_dispatch(
         AutomationReceiptState::Blocked
     );
 
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn submitting_and_unknown_ts_receipts_reconcile_safely_and_dispatch_only_when_unsubmitted() {
+    struct NoopSandbox;
+    impl AutomationSandboxPort for NoopSandbox {
+        fn validate_program(&self, _: &str, _: &AutomationProgramContext) -> PortResult<()> {
+            Ok(())
+        }
+        fn evaluate_program(
+            &self,
+            _: &str,
+            _: &AutomationProgramContext,
+            _: Arc<dyn AutomationHostOps>,
+        ) -> PortResult<AutomationProgramEvaluation> {
+            Ok(AutomationProgramEvaluation {
+                matched: None,
+                reads: Vec::new(),
+                evidence: Vec::new(),
+            })
+        }
+    }
+    struct FailingHistory;
+    impl HistoryPort for FailingHistory {
+        fn backend_name(&self) -> &'static str {
+            "roost"
+        }
+        fn is_user_turn_durable(
+            &self,
+            _: &WorkspaceId,
+            _: &SessionId,
+            _: &TurnId,
+        ) -> PortResult<bool> {
+            Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "history unreadable",
+            ))
+        }
+        fn read_session_turns(
+            &self,
+            _: &WorkspaceId,
+            _: &SessionId,
+        ) -> PortResult<Vec<HistoryTurnRecord>> {
+            Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "history unreadable",
+            ))
+        }
+        fn upsert_turn_record(
+            &self,
+            _: &WorkspaceId,
+            _: &SessionId,
+            _: &HistoryTurnRecord,
+        ) -> PortResult<()> {
+            Ok(())
+        }
+        fn erase_workspace_turns(&self, _: &WorkspaceId) -> PortResult<()> {
+            Ok(())
+        }
+    }
+    let build_runtime = |mid: &MachineId,
+                         now: i64,
+                         engine: &Arc<TestEngine>,
+                         history: Arc<dyn HistoryPort>,
+                         inbox: &Arc<MemoryInbox>,
+                         auto_store: &Arc<MemoryAutomationStore>| {
+        DaemonRuntime::with_settling_timeout(
+            DaemonDependencies {
+                machine_id: mid.clone(),
+                identity: Arc::new(StaticMachineIdentity(mid.clone())),
+                default_cwd: PathBuf::from("."),
+                shell_command: ("/bin/sh".to_string(), Vec::new()),
+                agent_env_builder: Arc::new(|_| std::collections::BTreeMap::new()),
+                terminal_env_builder: Arc::new(|_| std::collections::BTreeMap::new()),
+                storage_lease_mode: StorageLeaseMode::OnlineHost,
+                storage_lease: None,
+                engine: Arc::clone(engine) as Arc<dyn EnginePort>,
+                history,
+                inbox: Arc::clone(inbox) as Arc<dyn InboxStorePort>,
+                projects: Arc::new(FixedProjects),
+                schedule_repo: Arc::new(StaticScheduleRepo(Vec::new())),
+                schedule_ledger: Arc::new(MemoryScheduleLedger::default()),
+                automation_store: Arc::clone(auto_store) as Arc<dyn AutomationStorePort>,
+                automation_sandbox: Arc::new(NoopSandbox),
+                pr_poller_store: Arc::new(UnavailablePrPollerStore),
+                github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
+                diff_store: Arc::new(RecordingDiff::default()),
+                artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
+                acp: Arc::new(FakeAcpLauncher {
+                    cancel_calls: Arc::new(AtomicUsize::new(0)),
+                }),
+                pty: Arc::new(lody_ports::UnavailablePtyPort),
+                worktree: Arc::new(RecordingWorktree::default()),
+                backend: None,
+                clock: Arc::new(lody_ports::VirtualClock::new(now as u64)),
+                ids: Arc::new(SystemIdGenerator::new()),
+            },
+            Duration::from_millis(50),
+        )
+    };
+
+    let mid = MachineId("m_ts_reconcile_1".to_string());
+    let ws = WorkspaceId("ws_ts_reconcile".to_string());
+    let sid = SessionId("00000000-0000-4000-8000-000000000811".to_string());
+    let uid = UserId("u_ts_reconcile".to_string());
+    let now_ms = 1_760_100_000_000i64;
+
+    let engine = Arc::new(TestEngine::default());
+    engine
+        .upsert_session_meta(&SessionMetaSnapshot {
+            workspace_id: ws.clone(),
+            session_id: sid.clone(),
+            root_session_id: sid.clone(),
+            owner_user_id: uid.clone(),
+            owner_machine_id: mid.clone(),
+            deleted: false,
+            local_project_id: None,
+            base_branch: None,
+            title: None,
+            status: SessionRunStatus::Idle,
+            queue_paused: false,
+            queued_count: 0,
+            agent_config_id: Some("codex".to_string()),
+            agent_config_fingerprint: None,
+            latest_user_msg_id: None,
+            last_handled_user_msg_id: None,
+            linked_pull_requests: Vec::new(),
+        })
+        .unwrap();
+
+    let inbox = Arc::new(MemoryInbox::default());
+    let history = Arc::new(MemoryHistory::default());
+    let auto_store = Arc::new(MemoryAutomationStore::default());
+    let scope = AutomationWorkspaceScope {
+        machine_id: mid.clone(),
+        workspace_id: ws.clone(),
+    };
+
+    for (wait_id, rcpt_id, state, reason, turn_id) in [
+        (
+            "w_ts_unknown",
+            "rcpt_ts_unknown",
+            AutomationReceiptState::Unknown,
+            Some("adapter_unavailable"),
+            "turn_ts_unknown_1",
+        ),
+        (
+            "w_ts_submitting",
+            "rcpt_ts_submitting",
+            AutomationReceiptState::Submitting,
+            None,
+            "turn_ts_submitting_1",
+        ),
+        (
+            "w_ts_queued_empty",
+            "rcpt_ts_queued_empty",
+            AutomationReceiptState::Queued,
+            None,
+            "turn_ts_queued_empty_1",
+        ),
+        (
+            "w_ts_running_empty",
+            "rcpt_ts_running_empty",
+            AutomationReceiptState::Running,
+            None,
+            "turn_ts_running_empty_1",
+        ),
+    ] {
+        auto_store.seed_matched_wait(&scope, wait_id, rcpt_id, &sid, &uid, now_ms - 4_000);
+        auto_store.seed_synthetic_receipt(
+            &scope,
+            wait_id,
+            rcpt_id,
+            &uid,
+            Some(sid.clone()),
+            &sid,
+            "agent.invoke",
+            state,
+            reason,
+            &format!("resume {rcpt_id}"),
+            turn_id,
+            now_ms - 4_000,
+        );
+    }
+
+    let runtime = build_runtime(
+        &mid,
+        now_ms,
+        &engine,
+        Arc::clone(&history) as Arc<dyn HistoryPort>,
+        &inbox,
+        &auto_store,
+    );
+    let host_caller = VerifiedPrincipal::LocalHost {
+        caller_pid: None,
+        account_id: Some(uid.clone()),
+    };
+    runtime
+        .execute_async(
+            &host_caller,
+            AppCommand::TickWorkspaceSchedulers {
+                workspace_id: ws.clone(),
+                now_ms: Some(now_ms),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Only `unknown` and `submitting` should dispatch reusing their existing turnIds; `queued`/`running` stay in reconcile.
+    let admitted_turns: std::collections::BTreeSet<String> = inbox
+        .admitted_log
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|a| a.turn_id.0.clone())
+        .collect();
+    assert_eq!(
+        admitted_turns,
+        std::collections::BTreeSet::from([
+            "turn_ts_unknown_1".to_string(),
+            "turn_ts_submitting_1".to_string()
+        ]),
+        "unknown and submitting unsubmitted TS receipts must admit with original turn_ids"
+    );
+    assert_eq!(
+        auto_store
+            .get_receipt(&scope, "rcpt_ts_unknown")
+            .unwrap()
+            .unwrap()
+            .state,
+        AutomationReceiptState::Queued
+    );
+    assert_eq!(
+        auto_store
+            .get_receipt(&scope, "rcpt_ts_submitting")
+            .unwrap()
+            .unwrap()
+            .state,
+        AutomationReceiptState::Queued
+    );
+    assert_eq!(
+        auto_store
+            .get_receipt(&scope, "rcpt_ts_queued_empty")
+            .unwrap()
+            .unwrap()
+            .state,
+        AutomationReceiptState::Queued
+    );
+    assert_eq!(
+        auto_store
+            .get_receipt(&scope, "rcpt_ts_running_empty")
+            .unwrap()
+            .unwrap()
+            .state,
+        AutomationReceiptState::Running
+    );
+
+    for (tid, text) in [
+        ("turn_ts_unknown_1", "resume rcpt_ts_unknown"),
+        ("turn_ts_submitting_1", "resume rcpt_ts_submitting"),
+    ] {
+        let turn = TurnId(tid.to_string());
+        inbox
+            .update_submission_stage(&ws, &sid, &turn, SubmissionStage::Settled)
+            .unwrap();
+        history
+            .upsert_turn_record(
+                &ws,
+                &sid,
+                &HistoryTurnRecord {
+                    turn_id: turn,
+                    author_user_id: Some(uid.clone()),
+                    user_prompt: text.to_string(),
+                    assistant_blocks: Vec::new(),
+                    outcome: Some(TurnTerminalOutcome::Finished),
+                },
+            )
+            .unwrap();
+    }
+    runtime
+        .execute_async(
+            &host_caller,
+            AppCommand::TickWorkspaceSchedulers {
+                workspace_id: ws.clone(),
+                now_ms: Some(now_ms + 5_000),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        auto_store
+            .get_receipt(&scope, "rcpt_ts_unknown")
+            .unwrap()
+            .unwrap()
+            .state,
+        AutomationReceiptState::Settled
+    );
+    assert_eq!(
+        auto_store
+            .get_receipt(&scope, "rcpt_ts_submitting")
+            .unwrap()
+            .unwrap()
+            .state,
+        AutomationReceiptState::Settled
+    );
+    assert_eq!(
+        auto_store.rules_enabled.lock().unwrap().get("w_ts_unknown"),
+        Some(&false)
+    );
+    assert_eq!(
+        auto_store
+            .rules_enabled
+            .lock()
+            .unwrap()
+            .get("w_ts_submitting"),
+        Some(&false)
+    );
+
+    // Canceled inbox input (empty history) becomes `Cancelled` (never `Settled`), and
+    // unreadable HistoryPort (`Err`) prevents re-dispatch of `Unknown`/`Submitting`.
+    let canceled_tid = TurnId("turn_canceled_inbox_1".to_string());
+    inbox
+        .update_submission_stage(&ws, &sid, &canceled_tid, SubmissionStage::Retired)
+        .unwrap();
+    for (id, state, tid_str) in [
+        (
+            "rcpt_canceled_inbox",
+            AutomationReceiptState::Queued,
+            "turn_canceled_inbox_1",
+        ),
+        (
+            "rcpt_unknown_unreadable",
+            AutomationReceiptState::Unknown,
+            "turn_unknown_unreadable_1",
+        ),
+    ] {
+        let mut r = auto_store
+            .get_receipt(&scope, "rcpt_ts_unknown")
+            .unwrap()
+            .unwrap();
+        r.id = id.to_string();
+        r.state = state;
+        r.turn_id = Some(TurnId(tid_str.to_string()));
+        r.retry_at = Some(0);
+        auto_store
+            .receipts
+            .lock()
+            .unwrap()
+            .insert(id.to_string(), r);
+    }
+    let runtime_guarded = build_runtime(
+        &mid,
+        now_ms + 10_000,
+        &engine,
+        Arc::new(FailingHistory),
+        &inbox,
+        &auto_store,
+    );
+    let admits_before = inbox.admitted_log.lock().unwrap().len();
+    runtime_guarded
+        .execute_async(
+            &host_caller,
+            AppCommand::TickWorkspaceSchedulers {
+                workspace_id: ws,
+                now_ms: Some(now_ms + 10_000),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(inbox.admitted_log.lock().unwrap().len(), admits_before);
+    assert_eq!(
+        auto_store
+            .get_receipt(&scope, "rcpt_canceled_inbox")
+            .unwrap()
+            .unwrap()
+            .state,
+        AutomationReceiptState::Cancelled
+    );
+    assert_eq!(
+        auto_store
+            .get_receipt(&scope, "rcpt_unknown_unreadable")
+            .unwrap()
+            .unwrap()
+            .state,
+        AutomationReceiptState::Unknown
+    );
+    runtime_guarded.shutdown().await;
     runtime.shutdown().await;
 }

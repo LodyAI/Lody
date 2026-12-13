@@ -432,6 +432,10 @@ pub(super) fn promote_first_queued_message(
 ) -> PortResult<Option<String>> {
     let doc_lock = hub.session_doc_lock(workspace_id, session_id);
     let _doc_guard = doc_lock.lock();
+    let key = RoomKey::doc(format!("session-{session_id}"));
+    if !super::needs_full_read(hub, workspace_id, &key, super::DrainList::Queue)? {
+        return Ok(None);
+    }
     let (room, doc) = load_session_doc(hub, workspace_id, session_id)?;
     let before_vv = doc.oplog_vv();
     let mq = doc.get_movable_list("mq");
@@ -523,6 +527,12 @@ pub(super) fn promote_first_queued_message(
                     } else {
                         GateOutcome::ConsumeStale
                     }
+                } else if meta["lastCanceledTurn"]
+                    .as_str()
+                    .filter(|m| !m.starts_with("cancel-request:"))
+                    == Some(queued_turn_id.as_str())
+                {
+                    GateOutcome::PauseCancel
                 } else {
                     GateOutcome::InspectHistory {
                         steer_pending: steer_status == Some("pending"),
@@ -821,6 +831,7 @@ mod tests {
                 timestamp: ts.to_string(),
                 now_ms,
             },
+            None,
         )
         .expect("promote queued message")
     }
@@ -1195,7 +1206,8 @@ mod tests {
             )
             .expect("write meta");
 
-            // All stale/handled/canceled/consumed/applied items are retired without replay,
+            // All stale/handled/consumed/applied items are retired without replay,
+            // legacy lastCanceledTurn pauses and retains its queued draft,
             // and fresh-1 behind them promotes cleanly.
             assert_eq!(
                 promote(&hub, &ws, sid, is_roost, "fb", "T1", Some(10_000)),
@@ -1207,8 +1219,10 @@ mod tests {
                 None
             );
             let remaining = read_mq(&hub, &ws, sid);
-            assert_eq!(remaining.len(), 1);
-            assert_eq!(remaining[0].1["userTurnId"], "steer-pending");
+            assert_eq!(remaining.len(), 2);
+            assert_eq!(remaining[0].1["userTurnId"], "meta-canceled");
+            assert_eq!(remaining[0].1["paused"], true);
+            assert_eq!(remaining[1].1["userTurnId"], "steer-pending");
 
             let history = read_history(&hub, &ws, sid, is_roost);
             assert_eq!(history.len(), 3);
@@ -1405,6 +1419,50 @@ mod tests {
             assert_eq!(mq[0].1["paused"], true);
             assert_eq!(mq[1].1["userTurnId"], "edit-no-ts");
             assert_eq!(mq[2].1["userTurnId"], "after");
+        }
+    }
+
+    #[test]
+    fn legacy_last_canceled_turn_pauses_and_retains_queue_draft() {
+        for is_roost in [false, true] {
+            let hub = LoroEngineHub::in_memory(MachineId("m_legacy_cancel".to_string()));
+            let ws = WorkspaceId("ws_legacy_cancel".to_string());
+            let sid = "s_legacy_cancel";
+
+            let cid_canceled = push_mq_item(&hub, &ws, sid, &[("task", json!("legacy canceled"))]);
+            let canceled_turn_id = format!("queued-{cid_canceled}");
+            write_session_meta_entry(
+                &hub,
+                &ws,
+                sid,
+                true,
+                &BTreeMap::from([(
+                    "lastCanceledTurn".to_string(),
+                    json!(canceled_turn_id.clone()),
+                )]),
+            )
+            .expect("write meta");
+
+            // Legacy lastCanceledTurn (plain turn id without "cancel-request:" prefix)
+            // must pause and retain the matching queued draft rather than dropping it.
+            assert_eq!(
+                promote(&hub, &ws, sid, is_roost, "fb", "T1", Some(2_000)),
+                None
+            );
+            let mq = read_mq(&hub, &ws, sid);
+            assert_eq!(mq.len(), 1);
+            assert_eq!(mq[0].0, cid_canceled);
+            assert_eq!(mq[0].1["paused"], true);
+
+            // Re-running promote continues retaining the paused draft without replay.
+            assert_eq!(
+                promote(&hub, &ws, sid, is_roost, "fb", "T2", Some(2_001)),
+                None
+            );
+            let mq_again = read_mq(&hub, &ws, sid);
+            assert_eq!(mq_again.len(), 1);
+            assert_eq!(mq_again[0].0, cid_canceled);
+            assert_eq!(mq_again[0].1["paused"], true);
         }
     }
 

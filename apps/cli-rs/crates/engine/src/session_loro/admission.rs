@@ -111,11 +111,12 @@ impl<'a> Admission<'a> {
                 .is_some_and(|prefix| id.starts_with(prefix))
             || self.meta["settledActivationUserMsgId"].as_str() == Some(id)
             || self.meta["lastHandledUserMsgId"].as_str() == Some(id)
-            || self.meta["lastCanceledTurn"].as_str() == Some(id)
     }
 
     pub(super) fn retired(&self, id: &str) -> bool {
-        self.imported.contains(id) || self.is_queued_turn_settled_by_meta(id)
+        self.imported.contains(id)
+            || self.is_queued_turn_settled_by_meta(id)
+            || self.meta["lastCanceledTurn"].as_str() == Some(id)
     }
 
     fn ready_status<'b>(&self, entry: &'b Value, id: &str) -> Option<&'b str> {
@@ -284,6 +285,21 @@ pub(crate) fn read_pending_loro_session_turns(
 ) -> PortResult<Vec<LoroPendingUserTurn>> {
     let meta =
         Value::Object(read_session_meta_fields(hub, workspace_id, session_id)?.unwrap_or_default());
+    // An active legacy input may already have read=true without a status.
+    // Only skip an idle Loro session when neither metadata nor rows can wake it.
+    if meta["historyBackend"].as_str() != Some("roost")
+        && !meta["processingUserMsgId"].is_string()
+        && (!meta["latestUserMsgId"].is_string()
+            || meta["latestUserMsgId"] == meta["lastHandledUserMsgId"])
+        && !super::needs_full_read(
+            hub,
+            workspace_id,
+            &super::RoomKey::doc(format!("session-{session_id}")),
+            super::DrainList::History,
+        )?
+    {
+        return Ok(Vec::new());
+    }
     let history = read_history(hub, workspace_id, session_id, &meta)?;
     Ok(dispatchable_history_inputs(
         &history,

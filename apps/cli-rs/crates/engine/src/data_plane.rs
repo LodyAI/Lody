@@ -459,7 +459,104 @@ fn room_key_for(room: &DataPlaneRoom) -> RoomKey {
 }
 
 impl LoroEngineHub {
-    fn load_doc_replica(&self, workspace_id: &WorkspaceId, room: &RoomKey) -> PortResult<LoroDoc> {
+    /// Read the engine's authoritative version without exporting a snapshot.
+    pub(crate) fn doc_version(
+        &self,
+        ws: &WorkspaceId,
+        room: &RoomKey,
+    ) -> PortResult<(loro_repo_types::TxId, LoroVersionVector)> {
+        let RpcResult::DocCausalInfo {
+            room_tx_id,
+            version,
+            ..
+        } = self.execute(ClientRequest::DocInspectCausal {
+            namespace: ws.0.clone(),
+            room: room.clone(),
+            since_version: None,
+            item_id_paths: vec![],
+        })?
+        else {
+            return Err(PortError::new(
+                PortErrorKind::Internal,
+                "expected Loro causal info",
+            ));
+        };
+        let vv = version
+            .into_iter()
+            .map(|(key, count)| {
+                let peer = key
+                    .parse::<u64>()
+                    .map_err(|_| PortError::new(PortErrorKind::Internal, "invalid Loro peer ID"))?;
+                Ok((peer, count))
+            })
+            .collect::<PortResult<LoroVersionVector>>()?;
+        Ok((room_tx_id, vv))
+    }
+
+    fn export_doc_delta(
+        &self,
+        ws: &WorkspaceId,
+        room: &RoomKey,
+        have: Option<&str>,
+    ) -> PortResult<DataPlaneSyncResult> {
+        self.ensure_room(ws, room, BTreeMap::new())?;
+        let since = have
+            .and_then(|s| STANDARD.decode(s).ok())
+            .and_then(|b| LoroVersionVector::decode(&b).ok())
+            .filter(|vv| vv.values().all(|count| *count >= 0))
+            .unwrap_or_default();
+        let (tx, current) = self.doc_version(ws, room)?;
+        let (version, bytes) = if current == since {
+            (current, String::new())
+        } else {
+            let RpcResult::RawBytes {
+                room_tx_id,
+                bytes_b64,
+                ..
+            } = self.execute(ClientRequest::LoroExportSince {
+                namespace: ws.0.clone(),
+                room: room.clone(),
+                version: since
+                    .iter()
+                    .map(|(peer, count)| (peer.to_string(), *count))
+                    .collect(),
+            })?
+            else {
+                return Err(PortError::new(
+                    PortErrorKind::Internal,
+                    "expected Loro update",
+                ));
+            };
+            if tx == room_tx_id {
+                (current, bytes_b64)
+            } else {
+                // A concurrent writer advanced the room between the two reads.
+                // Take both the version and payload from one detached snapshot.
+                let doc = self.load_doc_replica(ws, room)?;
+                let version = doc.oplog_vv();
+                let bytes = if version == since {
+                    String::new()
+                } else {
+                    STANDARD.encode(
+                        doc.export(ExportMode::updates(&since))
+                            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?,
+                    )
+                };
+                (version, bytes)
+            }
+        };
+        Ok(DataPlaneSyncResult {
+            server_version: Some(STANDARD.encode(version.encode())),
+            payload: (!bytes.is_empty())
+                .then_some(DataPlaneDelta::DocUpdate { data_base64: bytes }),
+        })
+    }
+
+    pub(crate) fn load_doc_replica(
+        &self,
+        workspace_id: &WorkspaceId,
+        room: &RoomKey,
+    ) -> PortResult<LoroDoc> {
         self.ensure_room(workspace_id, room, BTreeMap::new())?;
         let res = self
             .engine()
@@ -527,35 +624,7 @@ impl DataPlaneSyncPort for LoroEngineHub {
     ) -> PortResult<DataPlaneSyncResult> {
         let key = room_key_for(room);
         match room {
-            DataPlaneRoom::Doc { .. } => {
-                let doc = self.load_doc_replica(workspace_id, &key)?;
-                let server_vv = doc.oplog_vv();
-                let server_version = Some(STANDARD.encode(server_vv.encode()));
-                let have_vv = have_version
-                    .and_then(|s| STANDARD.decode(s).ok())
-                    .and_then(|b| LoroVersionVector::decode(&b).ok());
-                let delta_bytes = match have_vv {
-                    Some(ref vv) if vv == &server_vv => Vec::new(),
-                    Some(ref vv) => doc
-                        .export(ExportMode::updates(vv))
-                        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?,
-                    None if server_vv.is_empty() => Vec::new(),
-                    None => doc
-                        .export(ExportMode::all_updates())
-                        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?,
-                };
-                let payload = if delta_bytes.is_empty() {
-                    None
-                } else {
-                    Some(DataPlaneDelta::DocUpdate {
-                        data_base64: STANDARD.encode(delta_bytes),
-                    })
-                };
-                Ok(DataPlaneSyncResult {
-                    server_version,
-                    payload,
-                })
-            }
+            DataPlaneRoom::Doc { .. } => self.export_doc_delta(workspace_id, &key, have_version),
             DataPlaneRoom::Meta | DataPlaneRoom::FlockDoc { .. } => {
                 let mut replica = self.load_flock_replica(workspace_id, &key)?;
                 let server_vv = replica.version();
@@ -597,8 +666,8 @@ impl DataPlaneSyncPort for LoroEngineHub {
                         })
                         .map_err(map_v2_err)?,
                 );
-                let doc = self.load_doc_replica(workspace_id, &key)?;
-                Ok(Some(STANDARD.encode(doc.oplog_vv().encode())))
+                let (_, version) = self.doc_version(workspace_id, &key)?;
+                Ok(Some(STANDARD.encode(version.encode())))
             }
             (
                 DataPlaneRoom::Meta | DataPlaneRoom::FlockDoc { .. },
@@ -817,6 +886,16 @@ impl DataPlaneSyncPort for LoroEngineHub {
         instance_id: &str,
         now_ms: u64,
     ) -> PortResult<Option<String>> {
+        self.encode_cloud_machine_presence(machine_id, instance_id, now_ms, None)
+    }
+
+    fn encode_cloud_machine_presence(
+        &self,
+        machine_id: &str,
+        instance_id: &str,
+        now_ms: u64,
+        resources: Option<&Value>,
+    ) -> PortResult<Option<String>> {
         let store = EphemeralStore::new(LODY_PRESENCE_TTL_MS);
         let key = format!(
             "machine:{}:{}",
@@ -824,6 +903,9 @@ impl DataPlaneSyncPort for LoroEngineHub {
             encode_uri_component(instance_id)
         );
         let mut entry = HashMap::new();
+        if let Some(r) = resources {
+            entry.insert("r", crate::session_loro::json_to_loro_value(r));
+        }
         entry.insert("kind", LoroValue::String("machine".into()));
         entry.insert("machineId", LoroValue::String(machine_id.into()));
         entry.insert("instanceId", LoroValue::String(instance_id.into()));
@@ -839,12 +921,39 @@ impl DataPlaneSyncPort for LoroEngineHub {
         Ok(Some(STANDARD.encode(bytes)))
     }
 
+    fn control_machine_agents(
+        &self,
+        workspace_id: &WorkspaceId,
+        operation: Value,
+    ) -> PortResult<Value> {
+        self.control_agents(workspace_id, operation)
+    }
+
+    fn read_provider_config(
+        &self,
+        ws: &WorkspaceId,
+        mid: &str,
+        id: &str,
+    ) -> PortResult<Option<Value>> {
+        if mid != self.machine_id().0 || self.workspace_e2ee_state(ws).is_some() {
+            return Ok(None);
+        }
+        Ok(self.owner_read(ws, id, true)?.flatten())
+    }
+
     fn read_agent_config(
         &self,
         workspace_id: &WorkspaceId,
         machine_id: &str,
         config_id: &str,
     ) -> PortResult<Option<Value>> {
+        if machine_id == self.machine_id().0
+            && self.data_dir().is_some()
+            && self.workspace_e2ee_state(workspace_id).is_none()
+            && let Some(config) = self.owner_read(workspace_id, config_id, false)?
+        {
+            return Ok(config);
+        }
         let machine_flock_id = format!("{}:mf:{machine_id}", workspace_id.0);
         let machine_flock = RoomKey::flock(machine_flock_id);
         if let Some(val) =
@@ -1084,6 +1193,29 @@ impl DataPlaneSyncPort for LoroEngineHub {
         crate::session_loro::update_loro_session_meta_fields(self, workspace_id, session_id, fields)
     }
 
+    fn session_doc_writer(
+        self: std::sync::Arc<Self>,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+    ) -> Option<std::sync::Arc<lody_ports::LoroSessionWriter>> {
+        if self.encryption_policy(workspace_id) != loro_repo_engine::EncryptionPolicy::Plaintext {
+            return None;
+        }
+        let ws = workspace_id.clone();
+        let sid = session_id.to_owned();
+        let replica = parking_lot::Mutex::new(None);
+        Some(std::sync::Arc::new(move |mutation| {
+            crate::session_loro::mutate_loro_session_doc(
+                &self,
+                &ws,
+                &sid,
+                false,
+                mutation,
+                Some(&replica),
+            )
+        }))
+    }
+
     fn mutate_loro_session_doc(
         &self,
         workspace_id: &WorkspaceId,
@@ -1097,6 +1229,7 @@ impl DataPlaneSyncPort for LoroEngineHub {
             session_id,
             is_roost,
             mutation,
+            None,
         )
     }
 

@@ -1,3 +1,5 @@
+mod agent_rpc;
+mod provider;
 use crate::cloud_config::{CloudEnvConfig, CloudSessionConfig};
 use crate::cloud_link::{
     SecretString, StreamBackoff, TokenSnapshot, WorkspaceCloudLink, WorkspaceTokenRefresher,
@@ -36,6 +38,7 @@ struct RoomSyncEntry {
     read_only: AtomicBool,
     last_pushed_version: Mutex<Option<String>>,
     dirty: AtomicBool,
+    push_queued: AtomicBool,
     retry_scheduled: AtomicBool,
     lock: Arc<tokio::sync::Mutex<()>>,
 }
@@ -217,6 +220,7 @@ impl CloudCoordinator {
                         read_only: AtomicBool::new(read_only),
                         last_pushed_version: Mutex::new(None),
                         dirty: AtomicBool::new(false),
+                        push_queued: AtomicBool::new(false),
                         retry_scheduled: AtomicBool::new(false),
                         lock: Arc::new(tokio::sync::Mutex::new(())),
                     })
@@ -592,37 +596,65 @@ impl CloudCoordinator {
         });
     }
 
-    async fn push_room_delta(self: &Arc<Self>, workspace_id: &str, room: DataPlaneRoom) {
-        let Some(link) = self.workspace_link_for(workspace_id) else {
-            return;
-        };
+    fn mark_room_dirty(
+        &self,
+        workspace_id: &str,
+        room: &DataPlaneRoom,
+    ) -> Option<(Arc<WorkspaceCloudLink>, Arc<RoomSyncEntry>)> {
+        let link = self.workspace_link_for(workspace_id)?;
         if link.cancel.is_cancelled() || link.auth.is_revoked() {
-            return;
+            return None;
         }
-        let Ok(snap) = link.auth.current() else {
-            return;
-        };
-        let entry = match self.get_room_entry(workspace_id, &room) {
-            Some(e) => e,
-            None => match &room {
-                DataPlaneRoom::Doc { doc_id } => {
-                    let Some(sid) = doc_id.strip_prefix("session-") else {
-                        return;
-                    };
-                    let url = session_doc_stream_url(&snap.gateway_base_url, workspace_id, sid);
-                    self.register_room_entry(workspace_id, room.clone(), url, false, false)
-                }
-                _ => return,
-            },
+        let entry = match self.get_room_entry(workspace_id, room) {
+            Some(entry) => entry,
+            None => {
+                let DataPlaneRoom::Doc { doc_id } = room else {
+                    return None;
+                };
+                let sid = doc_id.strip_prefix("session-")?;
+                let snap = link.auth.current().ok()?;
+                let url = session_doc_stream_url(&snap.gateway_base_url, workspace_id, sid);
+                self.register_room_entry(workspace_id, room.clone(), url, false, false)
+            }
         };
         entry.dirty.store(true, Ordering::SeqCst);
+        Some((link, entry))
+    }
+
+    async fn push_room_delta(self: &Arc<Self>, workspace_id: &str, room: DataPlaneRoom) {
+        if let Some((link, entry)) = self.mark_room_dirty(workspace_id, &room) {
+            // RPC callers still await their own flush before replying.
+            self.flush_room_push(workspace_id, &room, &entry, &link, false)
+                .await;
+        }
+    }
+
+    async fn flush_room_push(
+        self: &Arc<Self>,
+        workspace_id: &str,
+        room: &DataPlaneRoom,
+        entry: &Arc<RoomSyncEntry>,
+        link: &Arc<WorkspaceCloudLink>,
+        queued: bool,
+    ) {
         let res = {
             let _guard = entry.lock.lock().await;
-            self.push_room_delta_locked(workspace_id, &room, &entry, &link)
+            if queued {
+                // Release the reservation before checking dirty. An update arriving
+                // during this send can queue exactly one successor without a lost wakeup.
+                entry.push_queued.store(false, Ordering::SeqCst);
+                if !entry.dirty.load(Ordering::SeqCst) {
+                    return;
+                }
+            }
+            if link.cancel.is_cancelled() || link.auth.is_revoked() {
+                return;
+            }
+            self.push_room_delta_locked(workspace_id, room, entry, link)
                 .await
         };
         if let Err(err) = res {
-            self.maybe_schedule_room_push_retry(workspace_id, &room, &entry, &link, &err);
+            self.maybe_schedule_room_push_retry(workspace_id, room, entry, link, &err);
         }
     }
 
@@ -1131,6 +1163,15 @@ impl CloudCoordinator {
         ))
     }
 
+    async fn machine_resources(&self) -> Option<Value> {
+        let sampler = self.ctx.machine_monitor_sampler.clone()?;
+        let dir = self.ctx.data_dir.clone();
+        tokio::task::spawn_blocking(move || sampler.resources(&dir))
+            .await
+            .ok()
+            .flatten()
+    }
+
     async fn post_machine_presence(&self, link: &WorkspaceCloudLink) {
         let Ok(snap) = link.auth.current_or_proactive_refresh(self).await else {
             return;
@@ -1138,10 +1179,12 @@ impl CloudCoordinator {
         let workspace_id = link.workspace_id.as_str();
         let presence_url = presence_stream_url(&snap.gateway_base_url, workspace_id);
         let now_ms = self.ctx.clock.now_epoch_ms().as_u64();
-        if let Ok(Some(b64)) = self.ctx.sync_port.encode_local_machine_presence(
+        let resources = self.machine_resources().await;
+        if let Ok(Some(b64)) = self.ctx.sync_port.encode_cloud_machine_presence(
             &self.ctx.machine_id,
             &self.presence_instance_id,
             now_ms,
+            resources.as_ref().and_then(|v| v.get("r")),
         ) && let Ok(raw) = STANDARD.decode(&b64)
             && self
                 .post_with_auth_retry(link, &presence_url, raw)
@@ -1534,6 +1577,7 @@ impl CloudCoordinator {
             .spawn_workspace_sse(Arc::clone(&link), refresher);
         self.post_machine_presence(&link).await;
         self.spawn_presence_tasks(Arc::clone(&link));
+        self.spawn_agent_rpc(Arc::clone(&link));
         self.ensure_machine_sessions_synced(workspace_id).await;
         Ok(true)
     }
@@ -1708,10 +1752,18 @@ struct CloudSyncHandle {
 
 impl DataPlanePushSink for CloudSyncHandle {
     fn notify_room_updated(&self, workspace_id: &str, room: DataPlaneRoom) {
+        let Some((link, entry)) = self.coordinator.mark_room_dirty(workspace_id, &room) else {
+            return;
+        };
+        // Notifications contain no payload: the next export reads all local
+        // changes since the last acknowledged version. Coalesce before spawning.
+        if entry.push_queued.swap(true, Ordering::SeqCst) {
+            return;
+        }
         let coord = Arc::clone(&self.coordinator);
         let ws = workspace_id.to_string();
         self.rt.spawn(async move {
-            coord.push_room_delta(&ws, room).await;
+            coord.flush_room_push(&ws, &room, &entry, &link, true).await;
         });
     }
 

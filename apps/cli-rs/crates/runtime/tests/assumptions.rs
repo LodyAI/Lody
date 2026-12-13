@@ -143,6 +143,7 @@ impl ScheduleRepoPort for RecordingScheduleRepo {
 #[derive(Default)]
 struct MemoryHistory {
     upsert_calls: AtomicUsize,
+    terminal_written: tokio::sync::Notify,
     turns: Mutex<HashMap<(WorkspaceId, SessionId), Vec<HistoryTurnRecord>>>,
 }
 impl HistoryPort for MemoryHistory {
@@ -193,6 +194,9 @@ impl HistoryPort for MemoryHistory {
             self.upsert_calls.fetch_add(1, Ordering::SeqCst);
             list.push(record.clone());
         }
+        if record.outcome.is_some() {
+            self.terminal_written.notify_one();
+        }
         Ok(())
     }
     fn erase_workspace_turns(&self, ws: &WorkspaceId) -> PortResult<()> {
@@ -208,6 +212,7 @@ impl HistoryPort for MemoryHistory {
 struct MemoryInbox {
     seen: Mutex<BTreeSet<(WorkspaceId, SessionId, TurnId)>>,
     ended: Mutex<BTreeSet<(WorkspaceId, SessionId, TurnId)>>,
+    canceled: Mutex<BTreeSet<(WorkspaceId, SessionId, TurnId)>>,
     paused: Mutex<BTreeSet<(WorkspaceId, SessionId)>>,
     queue: Mutex<HashMap<(WorkspaceId, SessionId), VecDeque<AdmittedTurnInput>>>,
     admitted_log: Mutex<Vec<AdmittedTurnInput>>,
@@ -262,20 +267,91 @@ impl InboxStorePort for MemoryInbox {
         tid: &TurnId,
         stage: SubmissionStage,
     ) -> PortResult<()> {
-        if matches!(stage, SubmissionStage::Settled | SubmissionStage::Retired) {
-            self.ended
-                .lock()
-                .expect("ended")
-                .insert((ws.clone(), sid.clone(), tid.clone()));
+        let key = (ws.clone(), sid.clone(), tid.clone());
+        match stage {
+            SubmissionStage::Settled => {
+                self.ended.lock().expect("ended").insert(key);
+            }
+            SubmissionStage::Retired => {
+                self.canceled.lock().expect("canceled").insert(key);
+            }
+            _ => {}
         }
         Ok(())
     }
     fn is_input_ended(&self, ws: &WorkspaceId, sid: &SessionId, tid: &TurnId) -> PortResult<bool> {
-        Ok(self
-            .ended
+        let key = (ws.clone(), sid.clone(), tid.clone());
+        Ok(self.ended.lock().expect("ended").contains(&key)
+            || self.canceled.lock().expect("canceled").contains(&key))
+    }
+    fn input_presence(
+        &self,
+        ws: &WorkspaceId,
+        sid: &SessionId,
+        tid: &TurnId,
+    ) -> PortResult<Option<lody_ports::InboxInputPresence>> {
+        let key = (ws.clone(), sid.clone(), tid.clone());
+        if self.canceled.lock().expect("canceled").contains(&key) {
+            return Ok(Some(lody_ports::InboxInputPresence::Canceled));
+        }
+        if self.ended.lock().expect("ended").contains(&key) {
+            return Ok(Some(lody_ports::InboxInputPresence::Finished));
+        }
+        if self
+            .queue
             .lock()
-            .expect("ended")
-            .contains(&(ws.clone(), sid.clone(), tid.clone())))
+            .expect("queue")
+            .get(&(ws.clone(), sid.clone()))
+            .is_some_and(|q| q.iter().any(|item| &item.turn_id == tid))
+        {
+            return Ok(Some(lody_ports::InboxInputPresence::Pending));
+        }
+        if self.seen.lock().expect("seen").contains(&key) {
+            return Ok(Some(lody_ports::InboxInputPresence::InFlight));
+        }
+        Ok(None)
+    }
+    fn list_pending_inbox_inputs(
+        &self,
+        ws: &WorkspaceId,
+        sid: &SessionId,
+    ) -> PortResult<Vec<lody_ports::PendingInboxInputSummary>> {
+        Ok(self
+            .queue
+            .lock()
+            .expect("queue")
+            .get(&(ws.clone(), sid.clone()))
+            .map(|q| {
+                q.iter()
+                    .map(|item| lody_ports::PendingInboxInputSummary {
+                        turn_id: item.turn_id.clone(),
+                        category: item.category,
+                        requester: item.verified_requester.clone(),
+                        prompt_preview: item.prompt_text.chars().take(160).collect(),
+                        adapter_id: item.adapter_id.clone(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+    fn withdraw_pending_inbox_input(
+        &self,
+        ws: &WorkspaceId,
+        sid: &SessionId,
+        tid: &TurnId,
+    ) -> PortResult<bool> {
+        let mut guard = self.queue.lock().expect("queue");
+        if let Some(q) = guard.get_mut(&(ws.clone(), sid.clone()))
+            && let Some(pos) = q.iter().position(|item| &item.turn_id == tid)
+        {
+            q.remove(pos);
+            self.canceled
+                .lock()
+                .expect("canceled")
+                .insert((ws.clone(), sid.clone(), tid.clone()));
+            return Ok(true);
+        }
+        Ok(false)
     }
     fn set_inbox_paused(&self, ws: &WorkspaceId, sid: &SessionId, paused: bool) -> PortResult<()> {
         let s_key = (ws.clone(), sid.clone());
@@ -298,6 +374,14 @@ impl InboxStorePort for MemoryInbox {
         self.ended
             .lock()
             .expect("ended")
+            .retain(|(k_ws, _, _)| k_ws != ws);
+        self.canceled
+            .lock()
+            .expect("canceled")
+            .retain(|(k_ws, _, _)| k_ws != ws);
+        self.seen
+            .lock()
+            .expect("seen")
             .retain(|(k_ws, _, _)| k_ws != ws);
         Ok(())
     }
@@ -531,18 +615,25 @@ fn build_test_runtime(
 }
 
 async fn wait_for_running_or_idle(handle: &lody_runtime::SessionHandle, want_running: bool) {
-    for _ in 0..200 {
-        let phase = handle.inspect_phase().await.expect("inspect phase");
-        let ok = if want_running {
-            matches!(phase, SessionPhase::Running(_))
-        } else {
-            matches!(phase, SessionPhase::Idle { .. })
-        };
-        if ok {
-            return;
+    // A launch can still be in flight after any fixed number of yields.
+    // Only a reply from the actor in the requested phase satisfies this wait.
+    let wanted = if want_running { "running" } else { "idle" };
+    let mut last = "unobserved";
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let phase = handle.inspect_phase().await.expect("inspect phase");
+            last = phase.name();
+            if matches!(
+                (want_running, phase),
+                (true, SessionPhase::Running(_)) | (false, SessionPhase::Idle { .. })
+            ) {
+                return;
+            }
+            tokio::task::yield_now().await;
         }
-        tokio::task::yield_now().await;
-    }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("expected {wanted} session, last observed {last}"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -578,6 +669,10 @@ async fn control_cancel_preempts_backlog_coalesces_writes_and_isolates_sibling_f
     let broken_handle = runtime
         .session_handle(&ws, &broken_sid)
         .expect("broken handle");
+    // The initial idle phase is not proof that the failed attempt has settled.
+    tokio::time::timeout(Duration::from_secs(2), history.terminal_written.notified())
+        .await
+        .expect("broken turn must finish before starting the sibling");
     wait_for_running_or_idle(&broken_handle, false).await;
 
     let healthy_sid = SessionId("s_healthy".to_string());
@@ -1377,6 +1472,14 @@ async fn concurrent_second_detach_completes_without_hanging() {
         ) -> PortResult<bool> {
             self.inner.is_input_ended(ws, sid, tid)
         }
+        fn input_presence(
+            &self,
+            ws: &WorkspaceId,
+            sid: &SessionId,
+            tid: &TurnId,
+        ) -> PortResult<Option<lody_ports::InboxInputPresence>> {
+            self.inner.input_presence(ws, sid, tid)
+        }
         fn set_inbox_paused(
             &self,
             ws: &WorkspaceId,
@@ -1619,8 +1722,16 @@ async fn panicked_session_actor_is_evicted_and_respawned_on_next_dispatch() {
         .await
         .expect("panicked actor must unwind and drop session")
         .expect("watch ok");
-    // Yield once so control_rx drop finishes settling.
-    tokio::task::yield_now().await;
+    // The ACP session can drop before the actor's receiver. A control
+    // request queued during unwinding must observe the channel closing.
+    if let Some(actor) = runtime.session_handle(&ws, &sid) {
+        let err = tokio::time::timeout(Duration::from_secs(2), actor.inspect_phase())
+            .await
+            .expect("panicked actor must close its control channel")
+            .expect_err("panicked actor must not answer control requests");
+        assert_eq!(err.kind, PortErrorKind::Unavailable);
+        assert!(actor.is_closed());
+    }
     assert!(
         runtime.session_handle(&ws, &sid).is_none(),
         "zombie closed actor must be evicted by session_handle"

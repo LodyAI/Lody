@@ -89,6 +89,14 @@ impl InboxStorePort for RecordingInbox {
     fn is_input_ended(&self, ws: &WorkspaceId, sid: &SessionId, tid: &TurnId) -> PortResult<bool> {
         self.inner.is_input_ended(ws, sid, tid)
     }
+    fn input_presence(
+        &self,
+        ws: &WorkspaceId,
+        sid: &SessionId,
+        tid: &TurnId,
+    ) -> PortResult<Option<lody_ports::InboxInputPresence>> {
+        self.inner.input_presence(ws, sid, tid)
+    }
     fn set_inbox_paused(&self, ws: &WorkspaceId, sid: &SessionId, paused: bool) -> PortResult<()> {
         self.paused_states
             .lock()
@@ -2167,6 +2175,7 @@ async fn blocking_steer_runs_off_worker_and_does_not_block_cancel_session() {
     let ws = WorkspaceId("ws_steer_nonblock".to_string());
     let sid = SessionId("s_steer_nonblock".to_string());
 
+    let prompt_sent = acp_state.prompt_notify.subscribe_next();
     runtime
         .execute_async(
             &caller,
@@ -2187,6 +2196,9 @@ async fn blocking_steer_runs_off_worker_and_does_not_block_cancel_session() {
         .expect("create session");
 
     let handle = runtime.session_handle(&ws, &sid).expect("actor handle");
+    tokio::time::timeout(Duration::from_secs(2), prompt_sent)
+        .await
+        .expect("initial prompt must reach the ACP port before steering");
     wait_for_running_or_idle(&handle, true).await;
     let _acp_sink = wait_for_acp_sink(&acp_state).await;
 

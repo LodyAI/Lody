@@ -382,7 +382,7 @@ macro_rules! open_standard_daemon_host {
                 identity: identity_store as ::std::sync::Arc<dyn lody_ports::MachineIdentityPort>,
                 default_cwd: ctx.default_cwd,
                 shell_command: ctx.shell_command,
-                agent_env_builder: ctx.agent_env_builder,
+                agent_env_builder: ::std::sync::Arc::clone(&ctx.agent_env_builder),
                 terminal_env_builder: ctx.terminal_env_builder,
                 storage_lease_mode: ctx.lease_mode,
                 storage_lease,
@@ -416,6 +416,7 @@ macro_rules! open_standard_daemon_host {
                         ctx.artifact_source,
                         ctx.runtimes_root,
                     )
+                    .with_launch_paths((ctx.agent_env_builder)(::std::path::Path::new("")))
                     .with_proxy_url(ctx.https_proxy)
                     .with_effects(
                         ::std::sync::Arc::clone(&ctx.clock),
