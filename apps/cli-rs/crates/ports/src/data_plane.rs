@@ -794,6 +794,8 @@ pub struct SessionDocAutomationTurnProbe {
     pub canceled_in_doc: bool,
     pub ledger_present: bool,
     pub processing_active: bool,
+    #[serde(default)]
+    pub processing_matches: bool,
     pub handled_by_meta: bool,
     pub pending_in_meta: bool,
     pub queue_paused: bool,

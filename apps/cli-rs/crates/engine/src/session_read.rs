@@ -190,8 +190,11 @@ fn probe_meta_maps(
         {
             probe.ledger_present = true;
         }
-        if non_empty_trimmed_value_str(meta.get("processingUserMsgId")).is_some() {
+        if let Some(processing_id) = non_empty_trimmed_value_str(meta.get("processingUserMsgId")) {
             probe.processing_active = true;
+            if processing_id == turn_id {
+                probe.processing_matches = true;
+            }
         }
         if non_empty_trimmed_value_str(meta.get("lastHandledUserMsgId")) == Some(turn_id)
             || non_empty_trimmed_value_str(meta.get("settledActivationUserMsgId")) == Some(turn_id)
@@ -252,6 +255,15 @@ pub(crate) fn probe_session_doc_automation_turn(
         return Ok(None);
     };
 
+    let mut probe = SessionDocAutomationTurnProbe::default();
+    probe_meta_maps(
+        &[Some(&flock_meta)],
+        workspace_id,
+        receipt_id,
+        turn_id,
+        &mut probe,
+    );
+
     let doc_lock = hub.session_doc_lock(workspace_id, session_id);
     let _doc_guard = doc_lock.lock();
     let room = RoomKey::doc(format!("session-{session_id}"));
@@ -260,7 +272,7 @@ pub(crate) fn probe_session_doc_automation_turn(
         room,
     }) {
         Ok(res) => res,
-        Err(RepoError::RoomNotFound(_)) => return Ok(None),
+        Err(RepoError::RoomNotFound(_)) => return Ok(Some(probe)),
         Err(err) => return Err(map_v2_err(err)),
     };
     let RpcResult::RawBytes { bytes_b64, .. } = res else {
@@ -269,7 +281,6 @@ pub(crate) fn probe_session_doc_automation_turn(
             "unexpected rpc result for loro_export_raw",
         ));
     };
-    let mut probe = SessionDocAutomationTurnProbe::default();
     if bytes_b64.is_empty() {
         return Ok(Some(probe));
     }
@@ -286,13 +297,7 @@ pub(crate) fn probe_session_doc_automation_turn(
     probe.doc_present = true;
 
     let doc_meta = root.get("meta").and_then(Value::as_object);
-    probe_meta_maps(
-        &[Some(&flock_meta), doc_meta],
-        workspace_id,
-        receipt_id,
-        turn_id,
-        &mut probe,
-    );
+    probe_meta_maps(&[doc_meta], workspace_id, receipt_id, turn_id, &mut probe);
 
     let fallback_op_id = format!("queue:{turn_id}");
     match root.get("mq") {
