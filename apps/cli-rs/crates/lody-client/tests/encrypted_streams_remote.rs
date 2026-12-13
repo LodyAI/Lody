@@ -1181,7 +1181,7 @@ async fn encrypted_workspace_key_timing_and_multi_workspace_isolation() {
         .authorize_encrypted_content(&ws_a, &genesis_a)
         .await
         .expect_err("restarted locked ws-a must reject credential access before unlock");
-    assert_eq!(locked_auth_a.kind, PortErrorKind::Unavailable);
+    assert_eq!(locked_auth_a.kind, PortErrorKind::Forbidden);
     assert_eq!(peer_backend.e2ee_control.calls.lock().len(), pre_stop_calls);
 
     drop(
@@ -2352,6 +2352,7 @@ async fn write_device_note_rejects_account_switch_or_lock_during_scan_and_preser
             .await
             .expect("offline unlock same account"),
     );
+    let before_offline_writes = wire2.lock().flock_writers.len();
     let offline_written = exec_e2ee(
         &rt2,
         &ws2,
@@ -2361,9 +2362,14 @@ async fn write_device_note_rejects_account_switch_or_lock_during_scan_and_preser
     .await
     .expect("authorized offline write_device_note succeeds");
     assert_eq!(offline_written["written"], true);
-    assert!(wire2.lock().flock_writers.iter().any(|(ns, id, w)| {
-        ns == &ws2.0 && id == "ws-dn-lock:dn" && w.as_deref() == Some("default")
-    }));
+    assert_eq!(
+        &wire2.lock().flock_writers[before_offline_writes..],
+        &[(
+            ws2.0.clone(),
+            "ws-dn-lock:dn".to_string(),
+            Some("default".to_string())
+        )]
+    );
     // Real FlockEntries returned by FlockScan make a duplicate device note write idempotent.
     let repeat_written = exec_e2ee(
         &rt2,
@@ -2374,5 +2380,10 @@ async fn write_device_note_rejects_account_switch_or_lock_during_scan_and_preser
     .await
     .expect("idempotent repeat write reads existing FlockEntries");
     assert_eq!(repeat_written["written"], false);
+    assert_eq!(
+        wire2.lock().flock_writers.len(),
+        before_offline_writes + 1,
+        "idempotent duplicate device note write must emit zero additional FlockBatch requests"
+    );
     rt2.stop().await.expect("stop rt2 offline");
 }
