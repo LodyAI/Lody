@@ -52,6 +52,8 @@ struct RecordingAcpState {
     terminate_notify: WatchSignal,
     sink_notify: WatchSignal,
     prompt_notify: WatchSignal,
+    launch_entered: WatchSignal,
+    launch_gate: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
     sinks: Mutex<VecDeque<Arc<dyn AcpEventSink>>>,
 }
 
@@ -174,6 +176,11 @@ impl AcpLauncherPort for RecordingAcpLauncher {
             .lock()
             .expect("launch_cwds")
             .push(spec.cwd.clone());
+        let gate_rx = self.state.launch_gate.lock().expect("launch_gate").take();
+        if let Some(rx) = gate_rx {
+            self.state.launch_entered.signal();
+            assert!(rx.recv().is_ok());
+        }
         self.state
             .sinks
             .lock()
@@ -1423,6 +1430,581 @@ async fn compound_child_archive_parent_worktree_lease_restore_permission_and_sta
     assert_eq!(
         std::fs::read_to_string(expected_wt.join(".env")).expect(".env survives restore"),
         "TOKEN=fixture_only\n"
+    );
+
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn loro_restore_recycled_worktree_attaches_recorded_ts_branch_at_original_commit_and_fails_if_deleted()
+ {
+    use lody_engine::FlockProjectStore;
+    use lody_ports::ProjectStorePort as _;
+    use lody_worktree::GitWorktreeManager;
+    use std::process::Command;
+
+    fn run_git_cmd(repo: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(repo)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let fake_home = temp.path().join("home");
+    let data_dir = temp.path().join("data");
+    let repos_root = temp.path().join("repos");
+    let repo_root = temp.path().join("repo-recycled-branch");
+    std::fs::create_dir_all(&fake_home).unwrap();
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&repos_root).unwrap();
+    std::fs::create_dir_all(&repo_root).unwrap();
+
+    run_git_cmd(&repo_root, &["init", "-b", "main"]);
+    run_git_cmd(&repo_root, &["config", "user.email", "test@lody.local"]);
+    run_git_cmd(&repo_root, &["config", "user.name", "Lody Test"]);
+    std::fs::write(repo_root.join("base.txt"), "at A\n").unwrap();
+    run_git_cmd(&repo_root, &["add", "base.txt"]);
+    run_git_cmd(&repo_root, &["commit", "-m", "commit A"]);
+    let commit_a = run_git_cmd(&repo_root, &["rev-parse", "HEAD"]);
+
+    // Recorded TS-style branch at A with 0 unique commits while main advances to B.
+    run_git_cmd(&repo_root, &["branch", "lody/recovered-work", &commit_a]);
+    std::fs::write(repo_root.join("base.txt"), "at B\n").unwrap();
+    run_git_cmd(&repo_root, &["add", "base.txt"]);
+    run_git_cmd(&repo_root, &["commit", "-m", "commit B"]);
+    let commit_b = run_git_cmd(&repo_root, &["rev-parse", "HEAD"]);
+    assert_ne!(commit_a, commit_b);
+
+    let mid = MachineId("m_restore_custom_br".to_string());
+    let ws = WorkspaceId("local".to_string());
+    let caller = VerifiedPrincipal::LocalHost {
+        caller_pid: Some(1),
+        account_id: None,
+    };
+    let hub = lody_engine::LoroEngineHub::open_dir(data_dir.join("engine"), mid.clone())
+        .expect("open hub");
+    let projects = FlockProjectStore::local(Arc::clone(&hub));
+    let project = projects
+        .register_project("recycled-branch-repo", &repo_root)
+        .expect("register project");
+    let worktree_mgr = Arc::new(GitWorktreeManager::new(&repos_root));
+    let wt_for_assert = GitWorktreeManager::new(&repos_root);
+    let repo = Arc::new(lody_engine::RepoEngineClient::new(Arc::clone(&hub)));
+    let push_sink = Arc::new(WatchPushSink::default());
+    let acp_state = Arc::new(RecordingAcpState::default());
+    let home_str = fake_home.to_string_lossy().to_string();
+
+    let runtime = DaemonRuntime::with_settling_timeout(
+        DaemonDependencies {
+            machine_id: mid.clone(),
+            identity: Arc::new(StaticMachineIdentity(mid.clone())),
+            default_cwd: data_dir.clone(),
+            shell_command: ("/bin/sh".to_string(), Vec::new()),
+            agent_env_builder: Arc::new(move |_| {
+                BTreeMap::from([("HOME".to_string(), home_str.clone())])
+            }),
+            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
+            storage_lease_mode: StorageLeaseMode::OnlineHost,
+            storage_lease: None,
+            engine: Arc::clone(&repo) as Arc<dyn EnginePort>,
+            history: Arc::new(MemoryHistory::default()),
+            inbox: Arc::new(MemoryInbox::default()),
+            projects: Arc::new(projects),
+            schedule_repo: Arc::new(UnavailableScheduleRepo),
+            schedule_ledger: Arc::new(UnavailableScheduleLedger),
+            automation_store: Arc::new(UnavailableAutomationStore),
+            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
+            pr_poller_store: Arc::new(UnavailablePrPollerStore),
+            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
+            diff_store: Arc::new(RecordingDiff::default()),
+            artifacts: Arc::new(StubArtifacts),
+            acp: Arc::new(RecordingAcpLauncher {
+                state: Arc::clone(&acp_state),
+            }),
+            pty: Arc::new(lody_ports::UnavailablePtyPort),
+            worktree: worktree_mgr as Arc<dyn WorktreePort>,
+            backend: None,
+            clock: Arc::new(SystemClock::new()),
+            ids: Arc::new(SystemIdGenerator::new()),
+        },
+        Duration::from_millis(80),
+    )
+    .with_permission_timeout(Duration::from_secs(60))
+    .with_data_plane(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>);
+    runtime
+        .set_data_plane_push_sink(Arc::clone(&push_sink) as Arc<dyn lody_ports::DataPlanePushSink>);
+
+    // 1. Existing recorded branch `lody/recovered-work`, missing worktree dir on disk.
+    let sid_custom = SessionId("s_restore_custom".to_string());
+    seed_loro_session_with_agent(&hub, &ws, &mid, &sid_custom.0, false);
+    let project_cfg = json!({
+        "kind": "local",
+        "localProjectId": project.project_id.0,
+        "useWorktree": true,
+        "branch": "main",
+    });
+    hub.flock_put_batch(
+        &ws,
+        &DataPlaneRoom::Meta,
+        &[
+            (
+                &["m", &format!("session-{}", sid_custom.0), "localProjectId"],
+                &json!(project.project_id.0),
+            ),
+            (
+                &["m", &format!("session-{}", sid_custom.0), "useWorktree"],
+                &json!(true),
+            ),
+            (
+                &["m", &format!("session-{}", sid_custom.0), "isWorktree"],
+                &json!(true),
+            ),
+            (
+                &["m", &format!("session-{}", sid_custom.0), "baseBranch"],
+                &json!("main"),
+            ),
+            (
+                &["m", &format!("session-{}", sid_custom.0), "branchName"],
+                &json!("lody/recovered-work"),
+            ),
+            (
+                &["m", &format!("session-{}", sid_custom.0), "project"],
+                &project_cfg,
+            ),
+        ],
+    )
+    .expect("seed custom restore branch meta");
+
+    let prompt_custom = acp_state.prompt_notify.subscribe_next();
+    assert_eq!(
+        runtime
+            .dispatch_session_turn(
+                &caller,
+                &ws,
+                &sid_custom,
+                LoroPendingUserTurn {
+                    turn_id: "t_custom_1".to_string(),
+                    user_id: Some("u_host".to_string()),
+                    prompt: "continue on recovered branch".to_string(),
+                    input_blocks: Vec::new(),
+                    mcp_server_ids: Vec::new(),
+                    cli_type: None,
+                    agent_type: None,
+                    agent_config_id: None,
+                    mode_id: None,
+                    model_id: None,
+                    config_option_values: BTreeMap::new(),
+                    status: "pending".to_string(),
+                },
+            )
+            .expect("dispatch custom restore"),
+        "accepted"
+    );
+    let sink_custom = wait_for_acp_sink(&acp_state).await;
+    tokio::time::timeout(Duration::from_secs(2), prompt_custom)
+        .await
+        .expect("custom prompt ran");
+    sink_custom.on_acp_event(AcpInboundEvent::PromptFinished {
+        stop_reason: "end_turn".to_string(),
+    });
+    wait_until_loro_handled(&hub, &ws, &sid_custom.0, "t_custom_1", &push_sink).await;
+
+    let custom_wt = wt_for_assert
+        .resolve_session_worktree_path(&project.project_id.0, &sid_custom)
+        .expect("custom worktree path");
+    assert_eq!(
+        run_git_cmd(&custom_wt, &["rev-parse", "HEAD"]),
+        commit_a,
+        "restored worktree must checkout commit A rather than B"
+    );
+    assert_eq!(
+        run_git_cmd(&custom_wt, &["symbolic-ref", "--short", "HEAD"]),
+        "lody/recovered-work"
+    );
+    assert!(
+        run_git_cmd(
+            &repo_root,
+            &["branch", "--list", "session/s_restore_custom"]
+        )
+        .is_empty(),
+        "must not silently create session/s_restore_custom"
+    );
+    assert_eq!(
+        hub.read_session_meta_entry(&ws, &sid_custom.0)
+            .unwrap()
+            .unwrap()
+            .branch_name
+            .as_deref(),
+        Some("lody/recovered-work")
+    );
+
+    // 2. Recorded branch deleted from git: restore fails explicitly without creating branch on B.
+    let sid_gone = SessionId("s_restore_gone".to_string());
+    seed_loro_session_with_agent(&hub, &ws, &mid, &sid_gone.0, false);
+    hub.flock_put_batch(
+        &ws,
+        &DataPlaneRoom::Meta,
+        &[
+            (
+                &["m", &format!("session-{}", sid_gone.0), "localProjectId"],
+                &json!(project.project_id.0),
+            ),
+            (
+                &["m", &format!("session-{}", sid_gone.0), "useWorktree"],
+                &json!(true),
+            ),
+            (
+                &["m", &format!("session-{}", sid_gone.0), "isWorktree"],
+                &json!(true),
+            ),
+            (
+                &["m", &format!("session-{}", sid_gone.0), "baseBranch"],
+                &json!("main"),
+            ),
+            (
+                &["m", &format!("session-{}", sid_gone.0), "branchName"],
+                &json!("lody/missing-branch"),
+            ),
+            (
+                &["m", &format!("session-{}", sid_gone.0), "project"],
+                &project_cfg,
+            ),
+        ],
+    )
+    .expect("seed missing restore branch meta");
+    assert_eq!(
+        runtime
+            .dispatch_session_turn(
+                &caller,
+                &ws,
+                &sid_gone,
+                LoroPendingUserTurn {
+                    turn_id: "t_gone_1".to_string(),
+                    user_id: Some("u_host".to_string()),
+                    prompt: "must fail explicitly".to_string(),
+                    input_blocks: Vec::new(),
+                    mcp_server_ids: Vec::new(),
+                    cli_type: None,
+                    agent_type: None,
+                    agent_config_id: None,
+                    mode_id: None,
+                    model_id: None,
+                    config_option_values: BTreeMap::new(),
+                    status: "pending".to_string(),
+                },
+            )
+            .expect("dispatch gone restore"),
+        "accepted"
+    );
+    wait_until_loro_handled(&hub, &ws, &sid_gone.0, "t_gone_1", &push_sink).await;
+    assert!(
+        !wt_for_assert
+            .resolve_session_worktree_path(&project.project_id.0, &sid_gone)
+            .unwrap()
+            .exists(),
+        "missing restore branch must not create worktree on B"
+    );
+    assert!(
+        run_git_cmd(&repo_root, &["branch", "--list", "session/s_restore_gone"]).is_empty(),
+        "missing restore branch must not silently cut session/s_restore_gone at B"
+    );
+    assert_eq!(
+        acp_state
+            .actions
+            .lock()
+            .expect("actions")
+            .iter()
+            .filter(|a| a.starts_with("send_prompt:"))
+            .count(),
+        1,
+        "ACP must not be invoked when recorded restore branch is missing"
+    );
+
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_actor_archive_preserves_worktree_ignored_env_branch_and_prepare_race() {
+    use lody_engine::FlockProjectStore;
+    use lody_ports::ProjectStorePort as _;
+    use lody_worktree::GitWorktreeManager;
+    use std::process::Command;
+
+    fn run_git_cmd(repo: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(repo)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let fake_home = temp.path().join("home");
+    let data_dir = temp.path().join("data");
+    let repos_root = temp.path().join("repos");
+    let repo_root = temp.path().join("repo-actor-arch");
+    std::fs::create_dir_all(&fake_home).unwrap();
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&repos_root).unwrap();
+    std::fs::create_dir_all(&repo_root).unwrap();
+
+    run_git_cmd(&repo_root, &["init", "-b", "main"]);
+    run_git_cmd(&repo_root, &["config", "user.email", "test@lody.local"]);
+    run_git_cmd(&repo_root, &["config", "user.name", "Lody Test"]);
+    std::fs::write(repo_root.join(".gitignore"), ".env\n").unwrap();
+    run_git_cmd(&repo_root, &["add", ".gitignore"]);
+    run_git_cmd(&repo_root, &["commit", "-m", "commit A"]);
+    let commit_a = run_git_cmd(&repo_root, &["rev-parse", "HEAD"]);
+
+    let mid = MachineId("m_actor_wt_arch".to_string());
+    let ws = WorkspaceId("local".to_string());
+    let caller = VerifiedPrincipal::LocalHost {
+        caller_pid: Some(1),
+        account_id: None,
+    };
+    let hub = lody_engine::LoroEngineHub::open_dir(data_dir.join("engine"), mid.clone())
+        .expect("open hub");
+    let projects = FlockProjectStore::local(Arc::clone(&hub));
+    let project = projects
+        .register_project("actor-arch-repo", &repo_root)
+        .expect("register project");
+    let worktree_mgr = Arc::new(GitWorktreeManager::new(&repos_root));
+    let wt_for_assert = GitWorktreeManager::new(&repos_root);
+    let repo = Arc::new(lody_engine::RepoEngineClient::new(Arc::clone(&hub)));
+    let acp_state = Arc::new(RecordingAcpState::default());
+    let home_str = fake_home.to_string_lossy().to_string();
+
+    let runtime = DaemonRuntime::with_settling_timeout(
+        DaemonDependencies {
+            machine_id: mid.clone(),
+            identity: Arc::new(StaticMachineIdentity(mid.clone())),
+            default_cwd: data_dir.clone(),
+            shell_command: ("/bin/sh".to_string(), Vec::new()),
+            agent_env_builder: Arc::new(move |_| {
+                BTreeMap::from([("HOME".to_string(), home_str.clone())])
+            }),
+            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
+            storage_lease_mode: StorageLeaseMode::OnlineHost,
+            storage_lease: None,
+            engine: Arc::clone(&repo) as Arc<dyn EnginePort>,
+            history: Arc::new(MemoryHistory::default()),
+            inbox: Arc::new(MemoryInbox::default()),
+            projects: Arc::new(projects),
+            schedule_repo: Arc::new(UnavailableScheduleRepo),
+            schedule_ledger: Arc::new(UnavailableScheduleLedger),
+            automation_store: Arc::new(UnavailableAutomationStore),
+            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
+            pr_poller_store: Arc::new(UnavailablePrPollerStore),
+            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
+            diff_store: Arc::new(RecordingDiff::default()),
+            artifacts: Arc::new(StubArtifacts),
+            acp: Arc::new(RecordingAcpLauncher {
+                state: Arc::clone(&acp_state),
+            }),
+            pty: Arc::new(lody_ports::UnavailablePtyPort),
+            worktree: worktree_mgr as Arc<dyn WorktreePort>,
+            backend: None,
+            clock: Arc::new(SystemClock::new()),
+            ids: Arc::new(SystemIdGenerator::new()),
+        },
+        Duration::from_millis(80),
+    )
+    .with_permission_timeout(Duration::from_secs(60))
+    .with_data_plane(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>);
+
+    // 1. Real SessionActor creates worktree on A with 0 unique commits, writes gitignored `.env`, then archives.
+    let sid = SessionId("s_actor_wt_1".to_string());
+    let prompt_1 = acp_state.prompt_notify.subscribe_next();
+    runtime
+        .execute_async(
+            &caller,
+            AppCommand::CreateSession {
+                mcp_server_ids: Vec::new(),
+                workspace_id: ws.clone(),
+                session_id: sid.clone(),
+                turn_id: TurnId("t_aw_1".to_string()),
+                local_project_id: Some(project.project_id.clone()),
+                base_branch: Some("main".to_string()),
+                use_worktree: true,
+                adapter_id: "ok".to_string(),
+                custom_acp: None,
+                prompt: "actor turn 1".to_string(),
+            },
+        )
+        .await
+        .expect("create actor session with worktree");
+    let handle1 = runtime.session_handle(&ws, &sid).expect("handle 1");
+    let sink1 = wait_for_acp_sink(&acp_state).await;
+    tokio::time::timeout(Duration::from_secs(2), prompt_1)
+        .await
+        .expect("actor prompt 1");
+    sink1.on_acp_event(AcpInboundEvent::PromptFinished {
+        stop_reason: "end_turn".to_string(),
+    });
+    wait_for_running_or_idle(&handle1, false).await;
+
+    let expected_wt = wt_for_assert
+        .resolve_session_worktree_path(&project.project_id.0, &sid)
+        .expect("actor worktree path");
+    assert!(expected_wt.is_dir(), "actor worktree created");
+    std::fs::write(expected_wt.join(".env"), "ACTOR_ENV=fixture_only\n").unwrap();
+
+    // Archive via AppCommand::ArchiveSession -> calls `handle.archive().await`.
+    runtime
+        .execute_async(
+            &caller,
+            AppCommand::ArchiveSession {
+                workspace_id: ws.clone(),
+                session_id: sid.clone(),
+            },
+        )
+        .await
+        .expect("archive actor session");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !handle1.is_closed() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("archived actor closes");
+    assert!(
+        expected_wt.is_dir(),
+        "SessionActor archive must preserve worktree directory"
+    );
+    assert_eq!(
+        std::fs::read_to_string(expected_wt.join(".env")).expect(".env preserved on actor archive"),
+        "ACTOR_ENV=fixture_only\n"
+    );
+    assert!(
+        !run_git_cmd(
+            &repo_root,
+            &["branch", "--list", &format!("session/{}", sid.0)]
+        )
+        .is_empty(),
+        "SessionActor archive must preserve session branch"
+    );
+
+    // Parent advances main from A -> B; restore session and verify cwd + HEAD remain on A with .env intact.
+    std::fs::write(repo_root.join("README.md"), "main at B\n").unwrap();
+    run_git_cmd(&repo_root, &["add", "README.md"]);
+    run_git_cmd(&repo_root, &["commit", "-m", "commit B"]);
+    let commit_b = run_git_cmd(&repo_root, &["rev-parse", "HEAD"]);
+    assert_ne!(commit_a, commit_b);
+
+    set_loro_session_archived(&hub, &ws, &sid.0, false);
+    runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
+
+    let prompt_2 = acp_state.prompt_notify.subscribe_next();
+    runtime
+        .execute_async(
+            &caller,
+            AppCommand::CreateSession {
+                mcp_server_ids: Vec::new(),
+                workspace_id: ws.clone(),
+                session_id: sid.clone(),
+                turn_id: TurnId("t_aw_2".to_string()),
+                local_project_id: Some(project.project_id.clone()),
+                base_branch: Some("main".to_string()),
+                use_worktree: true,
+                adapter_id: "ok".to_string(),
+                custom_acp: None,
+                prompt: "actor restored turn 2".to_string(),
+            },
+        )
+        .await
+        .expect("resume restored actor session");
+    let handle2 = runtime.session_handle(&ws, &sid).expect("handle 2");
+    let sink2 = wait_for_acp_sink(&acp_state).await;
+    tokio::time::timeout(Duration::from_secs(2), prompt_2)
+        .await
+        .expect("actor prompt 2");
+    sink2.on_acp_event(AcpInboundEvent::PromptFinished {
+        stop_reason: "end_turn".to_string(),
+    });
+    wait_for_running_or_idle(&handle2, false).await;
+
+    assert_eq!(
+        run_git_cmd(&expected_wt, &["rev-parse", "HEAD"]),
+        commit_a,
+        "restored actor worktree must remain on commit A, not rebuild onto B"
+    );
+    assert_eq!(
+        std::fs::read_to_string(expected_wt.join(".env")).expect(".env preserved on actor restore"),
+        "ACTOR_ENV=fixture_only\n"
+    );
+
+    // 2. Prepare-vs-Archive race on SessionActor: hold `launch_session` after `ensure_working_directory`, then archive.
+    let sid_race = SessionId("s_actor_race".to_string());
+    let (gate_tx, gate_rx) = std::sync::mpsc::channel();
+    *acp_state.launch_gate.lock().expect("gate lock") = Some(gate_rx);
+    let entered = acp_state.launch_entered.subscribe_next();
+    runtime
+        .execute_async(
+            &caller,
+            AppCommand::CreateSession {
+                mcp_server_ids: Vec::new(),
+                workspace_id: ws.clone(),
+                session_id: sid_race.clone(),
+                turn_id: TurnId("t_race_1".to_string()),
+                local_project_id: Some(project.project_id.clone()),
+                base_branch: Some("main".to_string()),
+                use_worktree: true,
+                adapter_id: "ok".to_string(),
+                custom_acp: None,
+                prompt: "actor prepare race".to_string(),
+            },
+        )
+        .await
+        .expect("create race actor session");
+    tokio::time::timeout(Duration::from_secs(2), entered)
+        .await
+        .expect("actor entered launch_session after ensure_working_directory");
+    let race_wt = wt_for_assert
+        .resolve_session_worktree_path(&project.project_id.0, &sid_race)
+        .expect("race worktree path");
+    assert!(race_wt.is_dir());
+    std::fs::write(race_wt.join(".env"), "RACE_ENV=fixture_only\n").unwrap();
+
+    runtime
+        .execute_async(
+            &caller,
+            AppCommand::ArchiveSession {
+                workspace_id: ws.clone(),
+                session_id: sid_race.clone(),
+            },
+        )
+        .await
+        .expect("archive actor during prepare");
+    gate_tx.send(()).expect("release launch gate");
+
+    assert!(race_wt.is_dir(), "prepare/archive race must keep worktree");
+    assert_eq!(
+        std::fs::read_to_string(race_wt.join(".env")).expect(".env preserved across prepare race"),
+        "RACE_ENV=fixture_only\n"
+    );
+    assert!(
+        !run_git_cmd(
+            &repo_root,
+            &["branch", "--list", &format!("session/{}", sid_race.0)]
+        )
+        .is_empty(),
+        "prepare/archive race must keep session branch"
     );
 
     runtime.shutdown().await;
