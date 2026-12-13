@@ -32,6 +32,7 @@ use lody_telemetry::{
 };
 use parking_lot::{Mutex, RwLock};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -100,6 +101,9 @@ pub enum ControlCommand {
     InspectInboxPaused {
         reply: oneshot::Sender<bool>,
     },
+    InspectActiveInvocation {
+        reply: oneshot::Sender<Option<lody_ports::ActiveInvocationContext>>,
+    },
     Shutdown {
         reply: oneshot::Sender<()>,
     },
@@ -119,6 +123,7 @@ enum ActorEvent {
         mcp_selection_digest: String,
         spawn_spec: AcpSpawnSpec,
         active_generation: Arc<AtomicU64>,
+        exited: Arc<AtomicBool>,
         result: PortResult<Box<dyn AcpSessionPort>>,
     },
     SteerCompleted {
@@ -294,6 +299,18 @@ impl SessionHandle {
             .map_err(|_| PortError::new(PortErrorKind::Unavailable, "session actor dropped reply"))
     }
 
+    pub async fn inspect_active_invocation(
+        &self,
+    ) -> PortResult<Option<lody_ports::ActiveInvocationContext>> {
+        let (tx, rx) = oneshot::channel();
+        self.control_tx
+            .send(ControlCommand::InspectActiveInvocation { reply: tx })
+            .await
+            .map_err(|_| PortError::new(PortErrorKind::Unavailable, "session actor closed"))?;
+        rx.await
+            .map_err(|_| PortError::new(PortErrorKind::Unavailable, "session actor dropped reply"))
+    }
+
     pub async fn shutdown(&self) {
         let (tx, rx) = oneshot::channel();
         if self
@@ -325,6 +342,7 @@ struct ActorAcpSink {
     active_generation: Arc<AtomicU64>,
     clock: Arc<dyn ClockPort>,
     prompt_in_flight: Arc<AtomicBool>,
+    exited: Arc<AtomicBool>,
     spawner: TaskSpawner,
 }
 
@@ -455,6 +473,7 @@ impl AcpEventSink for ActorAcpSink {
                 exit_code,
                 prompt_was_in_flight,
             } => {
+                self.exited.store(true, Ordering::SeqCst);
                 let was_in_flight =
                     self.prompt_in_flight.swap(false, Ordering::SeqCst) || prompt_was_in_flight;
                 if was_in_flight {
@@ -517,6 +536,7 @@ struct LiveAgentSlot {
     instance_id: String,
     active_generation: Arc<AtomicU64>,
     prompt_in_flight: Arc<AtomicBool>,
+    exited: Arc<AtomicBool>,
     port: Arc<dyn AcpSessionPort>,
 }
 
@@ -536,6 +556,7 @@ struct SessionActor {
     acp_start_semaphore: Arc<Semaphore>,
     state: SessionState,
     live_agent: Option<LiveAgentSlot>,
+    turn_input_configs: BTreeMap<String, Value>,
     last_acp_archive_target: Option<(AcpSpawnSpec, String)>,
     prepare_abort: Option<AbortHandle>,
     worktree_lease: Option<WorktreeLease>,
@@ -591,6 +612,7 @@ pub fn spawn_session_actor(
         acp_start_semaphore,
         state,
         live_agent: None,
+        turn_input_configs: BTreeMap::new(),
         last_acp_archive_target: None,
         prepare_abort: None,
         worktree_lease: None,
@@ -838,6 +860,7 @@ impl SessionActor {
                 mcp_selection_digest,
                 spawn_spec,
                 active_generation,
+                exited,
                 result,
             } => {
                 self.prepare_abort = None;
@@ -871,6 +894,7 @@ impl SessionActor {
                             instance_id,
                             active_generation,
                             prompt_in_flight: Arc::new(AtomicBool::new(false)),
+                            exited,
                             port: Arc::from(port),
                         });
                         self.process_event_loop(KernelEvent::AgentPrepared {
@@ -1084,6 +1108,14 @@ impl SessionActor {
         let from_inbox = !matches!(
             source,
             TurnSourceKind::Human | TurnSourceKind::AgentDelegationChat
+        );
+        let input_cfg = crate::invocation_context::sanitize_admitted_turn_input_config(
+            &admitted.mcp_server_ids,
+        );
+        crate::invocation_context::record_turn_input_config(
+            &mut self.turn_input_configs,
+            &admitted.turn_id.0,
+            input_cfg,
         );
         let external_mcp_mounts = resolve_external_mcp(
             self.data_plane.clone(),
@@ -1355,6 +1387,21 @@ impl SessionActor {
                 reply
                     .send(self.state.inbox.paused)
                     .log_trace_opaque("actor.inspect_inbox_paused_send");
+                false
+            }
+            ControlCommand::InspectActiveInvocation { reply } => {
+                let has_live_agent = self
+                    .live_agent
+                    .as_ref()
+                    .is_some_and(|s| !s.exited.load(Ordering::SeqCst));
+                let ctx = crate::invocation_context::extract_active_invocation_from_state(
+                    &self.state,
+                    has_live_agent,
+                    &self.turn_input_configs,
+                );
+                reply
+                    .send(ctx)
+                    .log_trace_opaque("actor.inspect_active_invocation_send");
                 false
             }
             ControlCommand::Shutdown { reply } => {
@@ -1704,11 +1751,13 @@ impl SessionActor {
                 let spec_for_launch = spec.clone();
                 let active_generation = Arc::new(AtomicU64::new(generation.0));
                 let prompt_in_flight = Arc::new(AtomicBool::new(false));
+                let exited = Arc::new(AtomicBool::new(false));
                 let sink = Arc::new(ActorAcpSink {
                     event_tx: self.event_tx.clone(),
                     active_generation: Arc::clone(&active_generation),
                     clock: Arc::clone(&self.deps.clock),
                     prompt_in_flight,
+                    exited: Arc::clone(&exited),
                     spawner: self.spawner.clone(),
                 });
                 let sem = Arc::clone(&self.acp_start_semaphore);
@@ -1730,6 +1779,7 @@ impl SessionActor {
                         mcp_selection_digest,
                         spawn_spec: spec,
                         active_generation,
+                        exited,
                         result,
                     })
                     .await

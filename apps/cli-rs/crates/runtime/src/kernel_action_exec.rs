@@ -108,6 +108,7 @@ pub(crate) struct SessionSlot {
     pub worktree_lease: Option<WorktreeLease>,
     pub resolved_workdir: Option<PathBuf>,
     pub cancel_drain_deadline_ms: Option<u64>,
+    pub turn_input_configs: BTreeMap<String, Value>,
 }
 
 impl SessionSlot {
@@ -140,6 +141,7 @@ impl SessionSlot {
             worktree_lease: None,
             resolved_workdir: None,
             cancel_drain_deadline_ms: None,
+            turn_input_configs: BTreeMap::new(),
         }
     }
 

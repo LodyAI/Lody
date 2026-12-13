@@ -1369,6 +1369,25 @@ fn live_daemon_machine_rpc_status_steer_and_local_project_control_parity_and_gua
     fs::create_dir_all(&data_dir).unwrap();
     fs::create_dir_all(&project_dir).unwrap();
     fs::write(project_dir.join("README.md"), "hello machine-rpc\n").unwrap();
+    let git_init = Command::new("git")
+        .args(["init", "-b", "main"])
+        .current_dir(&project_dir)
+        .output()
+        .expect("git init");
+    assert!(git_init.status.success(), "{git_init:?}");
+    for args in [
+        vec!["config", "user.email", "test@lody.ai"],
+        vec!["config", "user.name", "Lody Test"],
+        vec!["add", "README.md"],
+        vec!["commit", "-m", "initial commit"],
+    ] {
+        let out = Command::new("git")
+            .args(&args)
+            .current_dir(&project_dir)
+            .output()
+            .expect("git setup");
+        assert!(out.status.success(), "{args:?}: {out:?}");
+    }
 
     let fixed_machine_id = "machine-rpc-parity-fixed";
     let restore_out = Command::new(&lody_bin)
@@ -1516,7 +1535,10 @@ fn live_daemon_machine_rpc_status_steer_and_local_project_control_parity_and_gua
     let full_res = &full_json["result"];
     assert!(full_res["disk"]["totalGB"].as_f64().unwrap() > 0.0);
     assert!(full_res["disk"]["usedPercent"].as_f64().unwrap() <= 100.0);
-    assert_eq!(full_res.get("daemonUpdate"), Some(&Value::Null));
+    assert!(
+        full_res.get("daemonUpdate").is_none(),
+        "/machine-rpc machine/status must omit daemonUpdate like TS dispatchLocalMachineRpc: {full_body}"
+    );
 
     // Persist a runner state with an unconfirmed version mismatch and verify both /machine-rpc and /session-control report it.
     save_runner_state(
@@ -1575,6 +1597,30 @@ fn live_daemon_machine_rpc_status_steer_and_local_project_control_parity_and_gua
     assert_eq!(sc_res["daemonUpdate"]["targetVersion"], "9.9.9-next");
     assert_eq!(sc_res["daemonUpdate"]["previousVersion"], "0.0.1-prev");
     assert!(sc_res["disk"]["totalGB"].as_f64().unwrap() > 0.0);
+
+    // Even when runner state is persisted, /machine-rpc omits daemonUpdate (matching TS) without affecting /session-control.
+    let (mr_after_code, mr_after_body) = send_unix_http(
+        control_sock,
+        "POST",
+        "/machine-rpc",
+        tok,
+        Some(&json!({
+            "method": "machine/status",
+            "machineId": fixed_machine_id,
+            "workspaceId": "local",
+            "params": {
+                "includeDisk": true,
+                "includeDaemonUpdate": true
+            }
+        })),
+    )
+    .unwrap();
+    assert_eq!(mr_after_code, 200, "{mr_after_body}");
+    let mr_after_json: Value = serde_json::from_str(&mr_after_body).unwrap();
+    assert!(
+        mr_after_json["result"].get("daemonUpdate").is_none(),
+        "/machine-rpc must continue omitting daemonUpdate after runner state save: {mr_after_body}"
+    );
 
     let (bad_flag_code, _) = send_unix_http(
         control_sock,
@@ -1744,6 +1790,197 @@ fn live_daemon_machine_rpc_status_steer_and_local_project_control_parity_and_gua
     assert_eq!(read_json["ok"], true);
     assert_eq!(read_json["result"]["content"], "hello machine-rpc\n");
 
+    // 3b. Read real daemon local_user_id from /state and exercise local-project/{git-state,list-branches}, sorbet/*, machine/agent-config.
+    let (state_code, state_body) =
+        send_unix_http(Path::new(&meta.socket_path), "GET", "/state", tok, None).unwrap();
+    assert_eq!(state_code, 200, "{state_body}");
+    let daemon_user_id = serde_json::from_str::<Value>(&state_body).unwrap()["userId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    for (method, params) in [
+        ("sorbet/credentials-list", json!({})),
+        ("sorbet/providers-list", json!({ "configId": "cfg-1" })),
+    ] {
+        let (owner_forbid_code, _) = send_unix_http(
+            control_sock,
+            "POST",
+            "/machine-rpc",
+            tok,
+            Some(&json!({
+                "method": method,
+                "machineId": fixed_machine_id,
+                "workspaceId": "local",
+                "ownerSessionId": "sess-agent-1",
+                "params": params
+            })),
+        )
+        .unwrap();
+        assert_eq!(owner_forbid_code, 403, "{method}");
+
+        let (code, body) = send_unix_http(
+            control_sock,
+            "POST",
+            "/machine-rpc",
+            tok,
+            Some(&json!({
+                "method": method,
+                "machineId": fixed_machine_id,
+                "workspaceId": "local",
+                "params": params
+            })),
+        )
+        .unwrap();
+        assert_eq!(code, 200, "{method}: {body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["error"], "Sorbet credentials unsupported");
+    }
+
+    let (ac_prep_code, ac_prep_body) = send_unix_http(
+        control_sock,
+        "POST",
+        "/machine-rpc",
+        tok,
+        Some(&json!({
+            "method": "machine/agent-config",
+            "machineId": fixed_machine_id,
+            "workspaceId": "local",
+            "params": { "action": "prepare" }
+        })),
+    )
+    .unwrap();
+    assert_eq!(ac_prep_code, 200, "{ac_prep_body}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&ac_prep_body).unwrap()["error"],
+        "e2ee_feature_unavailable"
+    );
+    let (ac_bad_code, _) = send_unix_http(
+        control_sock,
+        "POST",
+        "/machine-rpc",
+        tok,
+        Some(&json!({
+            "method": "machine/agent-config",
+            "machineId": fixed_machine_id,
+            "workspaceId": "local",
+            "params": { "action": "export" }
+        })),
+    )
+    .unwrap();
+    assert_eq!(ac_bad_code, 400);
+
+    let (git_owner_code, _) = send_unix_http(
+        control_sock,
+        "POST",
+        "/machine-rpc",
+        tok,
+        Some(&json!({
+            "method": "local-project/git-state",
+            "machineId": fixed_machine_id,
+            "workspaceId": "local",
+            "ownerSessionId": "sess-agent-1",
+            "params": {
+                "localProjectId": local_project_id,
+                "requestedByUserId": daemon_user_id
+            }
+        })),
+    )
+    .unwrap();
+    assert_eq!(git_owner_code, 403);
+
+    let (git_denied_code, git_denied_body) = send_unix_http(
+        control_sock,
+        "POST",
+        "/machine-rpc",
+        tok,
+        Some(&json!({
+            "method": "local-project/git-state",
+            "machineId": fixed_machine_id,
+            "workspaceId": "local",
+            "params": {
+                "localProjectId": local_project_id,
+                "requestedByUserId": "someone-else"
+            }
+        })),
+    )
+    .unwrap();
+    assert_eq!(git_denied_code, 200, "{git_denied_body}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&git_denied_body).unwrap()["result"]["error"],
+        "access_denied"
+    );
+
+    let (git_missing_code, git_missing_body) = send_unix_http(
+        control_sock,
+        "POST",
+        "/machine-rpc",
+        tok,
+        Some(&json!({
+            "method": "local-project/list-branches",
+            "machineId": fixed_machine_id,
+            "workspaceId": "local",
+            "params": {
+                "localProjectId": "nonexistent-project",
+                "requestedByUserId": daemon_user_id
+            }
+        })),
+    )
+    .unwrap();
+    assert_eq!(git_missing_code, 200, "{git_missing_body}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&git_missing_body).unwrap()["result"]["error"],
+        "local_project_not_found"
+    );
+
+    let (git_ok_code, git_ok_body) = send_unix_http(
+        control_sock,
+        "POST",
+        "/machine-rpc",
+        tok,
+        Some(&json!({
+            "method": "local-project/git-state",
+            "machineId": fixed_machine_id,
+            "workspaceId": "local",
+            "params": {
+                "localProjectId": local_project_id,
+                "requestedByUserId": daemon_user_id,
+                "rootPath": "/etc/passwd"
+            }
+        })),
+    )
+    .unwrap();
+    assert_eq!(git_ok_code, 200, "{git_ok_body}");
+    let git_ok_json: Value = serde_json::from_str(&git_ok_body).unwrap();
+    assert_eq!(git_ok_json["result"]["success"], true);
+    assert_eq!(git_ok_json["result"]["state"]["git"], true);
+    assert_eq!(git_ok_json["result"]["state"]["currentBranch"], "main");
+    assert!(git_ok_json["result"].get("rootPath").is_none());
+
+    let (br_ok_code, br_ok_body) = send_unix_http(
+        control_sock,
+        "POST",
+        "/machine-rpc",
+        tok,
+        Some(&json!({
+            "method": "local-project/list-branches",
+            "machineId": fixed_machine_id,
+            "workspaceId": "local",
+            "params": {
+                "localProjectId": local_project_id,
+                "requestedByUserId": daemon_user_id,
+                "limit": 10
+            }
+        })),
+    )
+    .unwrap();
+    assert_eq!(br_ok_code, 200, "{br_ok_body}");
+    let br_ok_json: Value = serde_json::from_str(&br_ok_body).unwrap();
+    assert_eq!(br_ok_json["result"]["success"], true);
+    assert_eq!(br_ok_json["result"]["result"]["git"], true);
+    assert_eq!(br_ok_json["result"]["result"]["currentBranch"], "main");
+
     // 4. session/steer over /machine-rpc uses shared /session-control logic (apply, refuse, no-active-turn on idle & missing session, 403).
     for (route, req) in [
         (
@@ -1848,6 +2085,306 @@ fn live_daemon_machine_rpc_status_steer_and_local_project_control_parity_and_gua
         );
         std::thread::yield_now();
     }
+
+    // 4b. Inspect active invocation context & session/call-tool & preview-status/revoke during real live held turn.
+    let (idle_inv_code, idle_inv_body) = send_unix_http(
+        control_sock,
+        "POST",
+        "/machine-rpc",
+        tok,
+        Some(&json!({
+            "method": "session/get-active-invocation-context",
+            "machineId": fixed_machine_id,
+            "workspaceId": "local",
+            "params": { "sessionId": "nonexistent-invocation-sess" }
+        })),
+    )
+    .unwrap();
+    assert_eq!(idle_inv_code, 200, "{idle_inv_body}");
+    let idle_inv_json: Value = serde_json::from_str(&idle_inv_body).unwrap();
+    assert_eq!(
+        idle_inv_json["result"]["type"],
+        "session/active-invocation-context"
+    );
+    assert_eq!(idle_inv_json["result"]["active"], false);
+
+    let (wild_inv_code, _) = send_unix_http(
+        control_sock,
+        "POST",
+        "/machine-rpc",
+        tok,
+        Some(&json!({
+            "method": "session/get-active-invocation-context",
+            "machineId": fixed_machine_id,
+            "workspaceId": "*",
+            "params": { "sessionId": steer_sid }
+        })),
+    )
+    .unwrap();
+    assert_eq!(wild_inv_code, 400);
+
+    let (other_ws_inv_code, other_ws_inv_body) = send_unix_http(
+        control_sock,
+        "POST",
+        "/machine-rpc",
+        tok,
+        Some(&json!({
+            "method": "session/get-active-invocation-context",
+            "machineId": fixed_machine_id,
+            "workspaceId": "other-ws",
+            "params": { "sessionId": steer_sid }
+        })),
+    )
+    .unwrap();
+    assert_eq!(other_ws_inv_code, 200, "{other_ws_inv_body}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&other_ws_inv_body).unwrap()["result"]["active"],
+        false
+    );
+
+    let (owner_inv_forbid, _) = send_unix_http(
+        control_sock,
+        "POST",
+        "/machine-rpc",
+        tok,
+        Some(&json!({
+            "method": "session/get-active-invocation-context",
+            "machineId": fixed_machine_id,
+            "workspaceId": "local",
+            "ownerSessionId": "other-sess",
+            "params": { "sessionId": steer_sid }
+        })),
+    )
+    .unwrap();
+    assert_eq!(owner_inv_forbid, 403);
+
+    let (live_inv_code, live_inv_body) = send_unix_http(
+        control_sock,
+        "POST",
+        "/machine-rpc",
+        tok,
+        Some(&json!({
+            "method": "session/get-active-invocation-context",
+            "machineId": fixed_machine_id,
+            "workspaceId": "local",
+            "ownerSessionId": steer_sid,
+            "params": { "sessionId": steer_sid }
+        })),
+    )
+    .unwrap();
+    assert_eq!(live_inv_code, 200, "{live_inv_body}");
+    let live_inv_json: Value = serde_json::from_str(&live_inv_body).unwrap();
+    let live_inv = &live_inv_json["result"];
+    assert_eq!(live_inv["type"], "session/active-invocation-context");
+    assert_eq!(live_inv["sessionId"], steer_sid);
+    assert_eq!(live_inv["active"], true);
+    assert_eq!(live_inv["sourceTurnId"], "turn-hold-1");
+    assert!(
+        !live_inv["requesterUserId"]
+            .as_str()
+            .unwrap_or("")
+            .is_empty()
+    );
+    assert!(live_inv.get("sender").is_none());
+    assert!(live_inv["inputConfig"].is_object());
+    assert!(live_inv["inputConfig"].get("customAcp").is_none());
+    assert!(live_inv["inputConfig"].get("env").is_none());
+    assert!(live_inv["inputConfig"].get("command").is_none());
+    assert!(live_inv["inputConfig"].get("prompt").is_none());
+
+    // session/call-tool: requires matching ownerSessionId, rejects unknown tools, executes during live turn.
+    let (tool_missing_owner, _) = send_unix_http(
+        control_sock,
+        "POST",
+        "/machine-rpc",
+        tok,
+        Some(&json!({
+            "method": "session/call-tool",
+            "machineId": fixed_machine_id,
+            "workspaceId": "local",
+            "params": { "sessionId": steer_sid, "name": "lody_session_list", "arguments": {} }
+        })),
+    )
+    .unwrap();
+    assert_eq!(tool_missing_owner, 403);
+
+    let (tool_unknown, _) = send_unix_http(
+        control_sock,
+        "POST",
+        "/machine-rpc",
+        tok,
+        Some(&json!({
+            "method": "session/call-tool",
+            "machineId": fixed_machine_id,
+            "workspaceId": "local",
+            "ownerSessionId": steer_sid,
+            "params": { "sessionId": steer_sid, "name": "lody_does_not_exist", "arguments": {} }
+        })),
+    )
+    .unwrap();
+    assert_eq!(tool_unknown, 400);
+
+    let (tool_ok_code, tool_ok_body) = send_unix_http(
+        control_sock,
+        "POST",
+        "/machine-rpc",
+        tok,
+        Some(&json!({
+            "method": "session/call-tool",
+            "machineId": fixed_machine_id,
+            "workspaceId": "local",
+            "ownerSessionId": steer_sid,
+            "params": {
+                "sessionId": steer_sid,
+                "name": "lody_session_list",
+                "arguments": {}
+            }
+        })),
+    )
+    .unwrap();
+    assert_eq!(tool_ok_code, 200, "{tool_ok_body}");
+    let tool_ok_json: Value = serde_json::from_str(&tool_ok_body).unwrap();
+    assert_eq!(tool_ok_json["result"]["type"], "session/tool-result");
+    assert_eq!(tool_ok_json["result"]["content"][0]["type"], "text");
+
+    // session/preview-status & session/preview-revoke checks (including session_not_found and stopProcess honesty).
+    let (prev_missing_code, prev_missing_body) = send_unix_http(
+        control_sock,
+        "POST",
+        "/machine-rpc",
+        tok,
+        Some(&json!({
+            "method": "session/preview-status",
+            "machineId": fixed_machine_id,
+            "workspaceId": "local",
+            "params": { "sessionId": "missing-preview-sess" }
+        })),
+    )
+    .unwrap();
+    assert_eq!(prev_missing_code, 200, "{prev_missing_body}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&prev_missing_body).unwrap()["result"]["error"],
+        "session_not_found"
+    );
+
+    let (rep_code, rep_body) = send_unix_http(
+        control_sock,
+        "POST",
+        "/session-control",
+        tok,
+        Some(&json!({
+            "type": "session/preview-candidate-report",
+            "workspaceId": "local",
+            "sessionId": steer_sid,
+            "target": { "protocol": "http", "host": "127.0.0.1", "port": 4321 }
+        })),
+    )
+    .unwrap();
+    assert_eq!(rep_code, 200, "{rep_body}");
+
+    let (prev_status_code, prev_status_body) = send_unix_http(
+        control_sock,
+        "POST",
+        "/machine-rpc",
+        tok,
+        Some(&json!({
+            "method": "session/preview-status",
+            "machineId": fixed_machine_id,
+            "workspaceId": "local",
+            "params": { "sessionId": steer_sid }
+        })),
+    )
+    .unwrap();
+    assert_eq!(prev_status_code, 200, "{prev_status_body}");
+    let prev_status_json: Value = serde_json::from_str(&prev_status_body).unwrap();
+    assert_eq!(prev_status_json["result"]["success"], true);
+    assert_eq!(
+        prev_status_json["result"]["connection"]["target"]["port"],
+        4321
+    );
+
+    let (rev_stop_code, rev_stop_body) = send_unix_http(
+        control_sock,
+        "POST",
+        "/machine-rpc",
+        tok,
+        Some(&json!({
+            "method": "session/preview-revoke",
+            "machineId": fixed_machine_id,
+            "workspaceId": "local",
+            "params": {
+                "sessionId": steer_sid,
+                "requestedByUserId": daemon_user_id,
+                "stopProcess": true
+            }
+        })),
+    )
+    .unwrap();
+    assert_eq!(rev_stop_code, 200, "{rev_stop_body}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&rev_stop_body).unwrap()["result"]["error"],
+        "stop_process_unsupported"
+    );
+
+    let (rev_forbid_code, _) = send_unix_http(
+        control_sock,
+        "POST",
+        "/machine-rpc",
+        tok,
+        Some(&json!({
+            "method": "session/preview-revoke",
+            "machineId": fixed_machine_id,
+            "workspaceId": "local",
+            "params": {
+                "sessionId": steer_sid,
+                "requestedByUserId": "wrong-user"
+            }
+        })),
+    )
+    .unwrap();
+    assert_eq!(rev_forbid_code, 403);
+
+    let (rev_ok_code, rev_ok_body) = send_unix_http(
+        control_sock,
+        "POST",
+        "/machine-rpc",
+        tok,
+        Some(&json!({
+            "method": "session/preview-revoke",
+            "machineId": fixed_machine_id,
+            "workspaceId": "local",
+            "params": {
+                "sessionId": steer_sid,
+                "requestedByUserId": daemon_user_id
+            }
+        })),
+    )
+    .unwrap();
+    assert_eq!(rev_ok_code, 200, "{rev_ok_body}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&rev_ok_body).unwrap()["result"]["success"],
+        true
+    );
+
+    let (prev_cleared_code, prev_cleared_body) = send_unix_http(
+        control_sock,
+        "POST",
+        "/machine-rpc",
+        tok,
+        Some(&json!({
+            "method": "session/preview-status",
+            "machineId": fixed_machine_id,
+            "workspaceId": "local",
+            "params": { "sessionId": steer_sid }
+        })),
+    )
+    .unwrap();
+    assert_eq!(prev_cleared_code, 200, "{prev_cleared_body}");
+    assert!(
+        serde_json::from_str::<Value>(&prev_cleared_body).unwrap()["result"]
+            .get("connection")
+            .is_none()
+    );
 
     let (steer_ok_code, steer_ok_body) = send_unix_http(
         control_sock,
@@ -1995,4 +2532,151 @@ fn live_daemon_machine_rpc_status_steer_and_local_project_control_parity_and_gua
         sc_idle_json["responses"][0]["disposition"],
         "no-active-turn"
     );
+
+    // Verify dispatch-turn propagates sanitized inputConfig and session/cancel clears active invocation.
+    let cancel_barrier = sandbox.path().join("cancel-inv-barrier");
+    fs::create_dir_all(&cancel_barrier).unwrap();
+    let inv_sid = "dispatch-inv-sess-1";
+    let (dc_code, dc_body) = send_unix_http(
+        control_sock,
+        "POST",
+        "/session-control",
+        tok,
+        Some(&json!({
+            "type": "session/create",
+            "workspaceId": "local",
+            "sessionId": inv_sid,
+            "userTurnId": "turn-disp-hold-1",
+            "userId": daemon_user_id,
+            "acpSessionConfig": {
+                "cliType": "custom",
+                "customAcp": {
+                    "command": acp_bin,
+                    "args": [&event_log],
+                },
+                "modelId": "sonnet",
+                "modeId": "code",
+                "mcpServerIds": ["docs"],
+                "prompt": format!("[SCRIPTED:HOLD:{}]", cancel_barrier.display()),
+            }
+        })),
+    )
+    .unwrap();
+    assert_eq!(dc_code, 200, "{dc_body}");
+    let inv_entered = cancel_barrier.join("entered");
+    let inv_deadline = Instant::now() + Duration::from_secs(10);
+    while !inv_entered.exists() {
+        assert!(
+            Instant::now() < inv_deadline,
+            "dispatch inv session did not hold"
+        );
+        std::thread::yield_now();
+    }
+    let (di_code, di_body) = send_unix_http(
+        control_sock,
+        "POST",
+        "/machine-rpc",
+        tok,
+        Some(&json!({
+            "method": "session/get-active-invocation-context",
+            "machineId": fixed_machine_id,
+            "workspaceId": "local",
+            "params": { "sessionId": inv_sid }
+        })),
+    )
+    .unwrap();
+    assert_eq!(di_code, 200, "{di_body}");
+    let di_json: Value = serde_json::from_str(&di_body).unwrap();
+    assert_eq!(di_json["result"]["active"], true);
+    assert_eq!(di_json["result"]["requesterUserId"], daemon_user_id);
+    assert_eq!(di_json["result"]["sourceTurnId"], "turn-disp-hold-1");
+    assert_eq!(
+        di_json["result"]["inputConfig"]["mcpServerIds"],
+        json!(["docs"])
+    );
+    assert!(di_json["result"]["inputConfig"].get("customAcp").is_none());
+
+    let (cancel_code, cancel_body) = send_unix_http(
+        control_sock,
+        "POST",
+        "/machine-rpc",
+        tok,
+        Some(&json!({
+            "method": "session/cancel",
+            "machineId": fixed_machine_id,
+            "workspaceId": "local",
+            "params": { "sessionId": inv_sid }
+        })),
+    )
+    .unwrap();
+    assert_eq!(cancel_code, 200, "{cancel_body}");
+
+    let (post_cancel_code, post_cancel_body) = send_unix_http(
+        control_sock,
+        "POST",
+        "/machine-rpc",
+        tok,
+        Some(&json!({
+            "method": "session/get-active-invocation-context",
+            "machineId": fixed_machine_id,
+            "workspaceId": "local",
+            "params": { "sessionId": inv_sid }
+        })),
+    )
+    .unwrap();
+    assert_eq!(post_cancel_code, 200, "{post_cancel_body}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&post_cancel_body).unwrap()["result"]["active"],
+        false
+    );
+
+    // Archive the session and verify active invocation is cleared and session/call-tool rejects cleanly.
+    let (arch_code, arch_body) = send_unix_http(
+        control_sock,
+        "POST",
+        "/session-control",
+        tok,
+        Some(&json!({
+            "type": "session/archive",
+            "workspaceId": "local",
+            "sessionId": steer_sid
+        })),
+    )
+    .unwrap();
+    assert_eq!(arch_code, 200, "{arch_body}");
+
+    let (arch_inv_code, arch_inv_body) = send_unix_http(
+        control_sock,
+        "POST",
+        "/machine-rpc",
+        tok,
+        Some(&json!({
+            "method": "session/get-active-invocation-context",
+            "machineId": fixed_machine_id,
+            "workspaceId": "local",
+            "params": { "sessionId": steer_sid }
+        })),
+    )
+    .unwrap();
+    assert_eq!(arch_inv_code, 200, "{arch_inv_body}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&arch_inv_body).unwrap()["result"]["active"],
+        false
+    );
+
+    let (tool_idle_code, _) = send_unix_http(
+        control_sock,
+        "POST",
+        "/machine-rpc",
+        tok,
+        Some(&json!({
+            "method": "session/call-tool",
+            "machineId": fixed_machine_id,
+            "workspaceId": "local",
+            "ownerSessionId": steer_sid,
+            "params": { "sessionId": steer_sid, "name": "lody_session_list", "arguments": {} }
+        })),
+    )
+    .unwrap();
+    assert_eq!(tool_idle_code, 409);
 }

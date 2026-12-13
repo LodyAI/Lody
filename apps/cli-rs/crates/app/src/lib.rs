@@ -11,25 +11,26 @@ pub use lody_ports::{
     AcpAuthenticationProgress, AcpBinaryInstallOutcome, AcpBinaryProgress, AcpBinaryStatus,
     AcpCapabilityRefreshOutcome, AcpCapabilityRefreshRequest, AcpCommandSummary,
     AcpConfigOptionChoice, AcpConfigOptionSummary, AcpModeSummary, AcpModelSummary, AcpPromptBlock,
-    AcpProtocolVersion, AcpSessionMonitorSnapshot, AgentConfigRecord, AnchorSyncStatus,
-    AutomationActivityCursor, AutomationActivityPage, AutomationRegistrationInput,
-    AutomationRunInput, AutomationWaitRecord, BackendProfile, BranchListPage, BranchListQuery,
-    BrowseDirectoryEntry, BrowseDirectoryPage, BrowseDirectoryQuery, BrowseEntryHints,
-    BrowseRootsInfo, CapabilitySet, CheckoutBranchOutcome, ClockPort, CustomCommandSpec,
-    DataPlaneDelta, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort, DataPlaneSyncResult,
-    DelegatedResultRecord, DiffCaptureScope, DiffFileEntry, DirectoryChildEntry, DirectoryListPage,
-    EntitlementStatus, EpochMs, ErrorCode, ErrorDisposition, FileSearchResult, HistoryBlock,
-    HistoryTurnRecord, IdGeneratorPort, InboxCategory, LODY_MACHINE_MONITOR_STATE_TTL_MS,
-    LocalImageSource, LocalMachineRegistration, LocalProjectGitSummary, LocalProjectId,
-    LocalProjectRecord, LocalProjectRemovalPreflight, LocalProjectWorktreeCleanupItem,
-    LoroMetaSessionInfo, LoroPendingUserTurn, LoroSessionControlSnapshot, LoroSessionDocMutation,
-    MAX_SCHEDULE_PROMPT_BYTES, MachineDiskInfo, MachineFlockSessionCommand, MachineId,
-    MachineIdentityRestoreOutcome, MachineLifecycleCapability, MachineMonitorObserverState,
-    MachineMonitorResourceUsage, MachineMonitorSampler, MachineMonitorSnapshot,
-    MachineResourceInfo, MachineStatusSnapshot, McpEnvVar, McpHttpHeader, McpServerMount,
-    McpServerTransport, MonitorLeaseEffect, MonitorLeaseMachine, MonitorLeasePhase, MonotonicMs,
-    PendingInboxInputSummary, PermissionDecision, PlatformCapability, PortError, PortErrorKind,
-    PortResult, PrepareAttachmentRequest, PrepareLocalImageRequest, PreparedAttachmentResult,
+    AcpProtocolVersion, AcpSessionMonitorSnapshot, ActiveInvocationContext, AgentConfigRecord,
+    AnchorSyncStatus, AutomationActivityCursor, AutomationActivityPage,
+    AutomationRegistrationInput, AutomationRunInput, AutomationWaitRecord, BackendProfile,
+    BranchListPage, BranchListQuery, BrowseDirectoryEntry, BrowseDirectoryPage,
+    BrowseDirectoryQuery, BrowseEntryHints, BrowseRootsInfo, CapabilitySet, CheckoutBranchOutcome,
+    ClockPort, CustomCommandSpec, DataPlaneDelta, DataPlanePushSink, DataPlaneRoom,
+    DataPlaneSyncPort, DataPlaneSyncResult, DelegatedResultRecord, DiffCaptureScope, DiffFileEntry,
+    DirectoryChildEntry, DirectoryListPage, EntitlementStatus, EpochMs, ErrorCode,
+    ErrorDisposition, FileSearchResult, HistoryBlock, HistoryTurnRecord, IdGeneratorPort,
+    InboxCategory, LODY_MACHINE_MONITOR_STATE_TTL_MS, LocalImageSource, LocalMachineRegistration,
+    LocalProjectGitSummary, LocalProjectId, LocalProjectRecord, LocalProjectRemovalPreflight,
+    LocalProjectWorktreeCleanupItem, LoroMetaSessionInfo, LoroPendingUserTurn,
+    LoroSessionControlSnapshot, LoroSessionDocMutation, MAX_SCHEDULE_PROMPT_BYTES, MachineDiskInfo,
+    MachineFlockSessionCommand, MachineId, MachineIdentityRestoreOutcome,
+    MachineLifecycleCapability, MachineMonitorObserverState, MachineMonitorResourceUsage,
+    MachineMonitorSampler, MachineMonitorSnapshot, MachineResourceInfo, MachineStatusSnapshot,
+    McpEnvVar, McpHttpHeader, McpServerMount, McpServerTransport, MonitorLeaseEffect,
+    MonitorLeaseMachine, MonitorLeasePhase, MonotonicMs, PendingInboxInputSummary,
+    PermissionDecision, PlatformCapability, PortError, PortErrorKind, PortResult,
+    PrepareAttachmentRequest, PrepareLocalImageRequest, PreparedAttachmentResult,
     PreparedProjectAdd, PreparedSessionImage, PreviewCandidateRecord, ProfileId,
     ProjectFileReadResult, ProjectLocalMemberProbe, ProjectSkillEntry, ProjectSkillGroupEntry,
     ProjectSkillsListing, ProjectSubmoduleProbe, RemoteCatalogBootstrap, RemoteCatalogWorkspace,
@@ -1045,5 +1046,38 @@ pub trait ApplicationService: Send + Sync {
     }
     fn execute_remote_e2ee_rpc(&self, _request: RemoteE2eeRpcEnvelope) -> PortResult<Value> {
         Err(PortError::capability_unavailable("e2eeRemoteRpc"))
+    }
+    fn active_invocation_context(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        _session_id: &SessionId,
+    ) -> PortResult<Option<ActiveInvocationContext>> {
+        Ok(None)
+    }
+    fn session_exists_in_workspace(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        _session_id: &SessionId,
+    ) -> PortResult<bool> {
+        Ok(false)
+    }
+    fn session_workdir(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        _session_id: &SessionId,
+    ) -> PortResult<Option<String>> {
+        Ok(None)
+    }
+    fn revoke_preview_candidate(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        _session_id: &SessionId,
+        _stop_process: bool,
+    ) -> PortResult<bool> {
+        Err(PortError::capability_unavailable("session/preview-revoke"))
     }
 }

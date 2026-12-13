@@ -274,3 +274,142 @@ pub enum LocalMachineRpcEnvelope {
     Ok(LocalMachineRpcOkResponse<Value>),
     Err(LocalMachineRpcErrResponse),
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionActiveInvocationContextResponse {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub session_id: String,
+    pub active: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requester_user_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_turn_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_config: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notification_origin_turn_ids: Option<Vec<String>>,
+}
+
+impl SessionActiveInvocationContextResponse {
+    pub fn inactive(session_id: impl Into<String>) -> Self {
+        Self {
+            kind: "session/active-invocation-context".to_string(),
+            session_id: session_id.into(),
+            active: false,
+            requester_user_id: None,
+            source_turn_id: None,
+            input_config: None,
+            notification_origin_turn_ids: None,
+        }
+    }
+
+    pub fn active(
+        session_id: impl Into<String>,
+        requester_user_id: impl Into<String>,
+        source_turn_id: impl Into<String>,
+        input_config: Value,
+        notification_origin_turn_ids: Option<Vec<String>>,
+    ) -> Self {
+        Self {
+            kind: "session/active-invocation-context".to_string(),
+            session_id: session_id.into(),
+            active: true,
+            requester_user_id: Some(requester_user_id.into()),
+            source_turn_id: Some(source_turn_id.into()),
+            input_config: Some(input_config),
+            notification_origin_turn_ids,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionToolContentItemWire {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionToolResultResponse {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub content: Vec<SessionToolContentItemWire>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_error: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalProjectGitStatePayloadWire {
+    pub git: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branches: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_branch: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_branch: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub github_repo_full_name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalProjectGitStateRpcResponse {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub machine_id: String,
+    pub workspace_id: String,
+    pub local_project_id: String,
+    pub success: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<LocalProjectGitStatePayloadWire>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observed_at_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalProjectBranchListPayloadWire {
+    pub git: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_branch: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_branch: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pinned_branches: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branches: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_count: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalProjectListBranchesRpcResponse {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub machine_id: String,
+    pub workspace_id: String,
+    pub local_project_id: String,
+    pub success: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<LocalProjectBranchListPayloadWire>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observed_at_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
