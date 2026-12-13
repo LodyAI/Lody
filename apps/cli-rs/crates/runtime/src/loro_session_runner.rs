@@ -19,6 +19,9 @@ use crate::loro_cancel::{
     persist_pause_inbox_and_mq, precheck_slot_cancel, resolve_doc_cancel_async,
     resolve_meta_cancel_async, wait_cancel_waiters,
 };
+use crate::loro_local_project_delete::{
+    LocalProjectDeleteCoordinator, process_delete_local_project_commands,
+};
 use crate::loro_session_lifecycle::{
     ArchiveTombstoneMap, SessionSlotMap, WorkspaceMetaLifecycleState, clear_archive_tombstone,
     dp_discard_legacy_flock_commands, dp_list_machine_sessions_checked, dp_read_session_meta_entry,
@@ -85,6 +88,7 @@ pub(crate) struct LoroSessionRunner {
     seen_cancel_markers: SeenCancelMarkerMap,
     startup_recovered_sessions: Arc<Mutex<BTreeSet<(String, String)>>>,
     meta_lifecycle: Arc<WorkspaceMetaLifecycleState>,
+    local_project_delete: Arc<LocalProjectDeleteCoordinator>,
     archived_sessions: Arc<RwLock<Option<ArchiveTombstoneMap>>>,
     warm_agent_seq: Arc<AtomicU64>,
     shutdown_token: CancellationToken,
@@ -120,6 +124,7 @@ impl LoroSessionRunner {
             seen_cancel_markers: Arc::new(Mutex::new(BTreeMap::new())),
             startup_recovered_sessions: Arc::new(Mutex::new(BTreeSet::new())),
             meta_lifecycle: Arc::new(WorkspaceMetaLifecycleState::default()),
+            local_project_delete: Arc::new(LocalProjectDeleteCoordinator::default()),
             archived_sessions: Arc::new(RwLock::new(None)),
             warm_agent_seq: Arc::new(AtomicU64::new(1)),
             shutdown_token: CancellationToken::new(),
@@ -129,6 +134,36 @@ impl LoroSessionRunner {
     pub(crate) fn with_data_dir(mut self, data_dir: Option<PathBuf>) -> Self {
         self.data_dir = data_dir;
         self
+    }
+
+    pub(crate) fn deps(&self) -> &Arc<DaemonDependencies> {
+        &self.deps
+    }
+
+    pub(crate) fn data_plane(&self) -> Arc<dyn DataPlaneSyncPort> {
+        Arc::clone(&self.data_plane)
+    }
+
+    pub(crate) fn data_dir(&self) -> Option<&Path> {
+        self.data_dir.as_deref()
+    }
+
+    pub(crate) fn archived_sessions_handle(&self) -> Option<ArchiveTombstoneMap> {
+        self.archived_sessions.read().clone()
+    }
+
+    pub(crate) fn has_session_slot(&self, workspace_id: &WorkspaceId, session_id: &str) -> bool {
+        self.slots
+            .lock()
+            .contains_key(&(workspace_id.0.clone(), session_id.to_string()))
+    }
+
+    pub(crate) fn notify_room_public(&self, workspace_id: &str, room: DataPlaneRoom) {
+        self.notify_room(workspace_id, room);
+    }
+
+    pub(crate) fn local_project_delete_coordinator(&self) -> &Arc<LocalProjectDeleteCoordinator> {
+        &self.local_project_delete
     }
 
     pub(crate) fn set_archived_sessions(&self, tombstones: ArchiveTombstoneMap) {
@@ -1073,23 +1108,26 @@ impl LoroSessionRunner {
         let mid = self.deps.machine_id.0.clone();
         match room {
             DataPlaneRoom::FlockDoc { flock_doc_id } => {
-                let expected = format!("{}:mf:{mid}", workspace_id.0);
-                if flock_doc_id != expected {
-                    return;
-                }
-                let discarded = dp_discard_legacy_flock_commands(
-                    Arc::clone(&self.data_plane),
-                    workspace_id.clone(),
-                    mid,
-                )
-                .await;
-                if discarded > 0 {
-                    self.notify_room(
-                        &workspace_id.0,
-                        DataPlaneRoom::FlockDoc {
-                            flock_doc_id: expected,
-                        },
-                    );
+                let expected_mf = format!("{}:mf:{mid}", workspace_id.0);
+                let expected_wf = format!("{}:wf:workspace", workspace_id.0);
+                if flock_doc_id == expected_mf {
+                    let discarded = dp_discard_legacy_flock_commands(
+                        Arc::clone(&self.data_plane),
+                        workspace_id.clone(),
+                        mid,
+                    )
+                    .await;
+                    if discarded > 0 {
+                        self.notify_room(
+                            &workspace_id.0,
+                            DataPlaneRoom::FlockDoc {
+                                flock_doc_id: expected_mf,
+                            },
+                        );
+                    }
+                    process_delete_local_project_commands(self, &workspace_id).await;
+                } else if flock_doc_id == expected_wf {
+                    process_delete_local_project_commands(self, &workspace_id).await;
                 }
             }
             DataPlaneRoom::Meta => {
@@ -1183,6 +1221,8 @@ impl LoroSessionRunner {
                         self.schedule_session_drain(workspace_id.clone(), info.session_id.clone());
                     }
                 }
+                drop(_meta_guard);
+                process_delete_local_project_commands(self, &workspace_id).await;
             }
             DataPlaneRoom::Doc { doc_id } => {
                 let Some(session_id) = doc_id.strip_prefix("session-").map(ToOwned::to_owned)

@@ -924,6 +924,24 @@ pub trait DataPlaneSyncPort: Send + Sync {
         Ok(())
     }
 
+    fn flock_scan_prefix(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _room: &DataPlaneRoom,
+        _prefix: &[&str],
+    ) -> PortResult<Vec<(Vec<String>, Value)>> {
+        Ok(Vec::new())
+    }
+
+    fn flock_delete_key(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _room: &DataPlaneRoom,
+        _key: &[&str],
+    ) -> PortResult<()> {
+        Ok(())
+    }
+
     fn register_local_machine(
         &self,
         _workspace_id: &WorkspaceId,

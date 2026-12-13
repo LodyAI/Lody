@@ -12,6 +12,7 @@ pub mod github_poller;
 mod kernel_action_exec;
 pub mod lock;
 mod loro_cancel;
+mod loro_local_project_delete;
 mod loro_prompt_blocks;
 #[cfg(test)]
 mod loro_runner_tests;
