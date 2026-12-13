@@ -184,6 +184,8 @@ async fn cloud_bridge_syncs_plaintext_roost_history_stream_with_catchup_dedup_41
         imported_tx: watch::Sender<u32>,
         live_imported_tx: watch::Sender<bool>,
         reconnect_imported_tx: watch::Sender<bool>,
+        inbound_offset_tx: watch::Sender<Option<Vec<u8>>>,
+        outbound_cursor_tx: watch::Sender<Option<Vec<u8>>>,
     }
 
     impl DataPlaneSyncPort for RoostStubSyncPort {
@@ -290,6 +292,21 @@ async fn cloud_bridge_syncs_plaintext_roost_history_stream_with_catchup_dedup_41
                 return Ok(false);
             }
             guard.insert(k, new_value.to_vec());
+            if workspace_id.0 == "ws_interop" && session_id == "sess-roost-1" {
+                if index_name == ROOST_INBOUND_OFFSET_INDEX_TABLE {
+                    let _ok = self
+                        .inbound_offset_tx
+                        .send(Some(new_value.to_vec()))
+                        .is_ok();
+                } else if index_name == ROOST_OUTBOUND_CURSOR_INDEX_TABLE
+                    && key == roost_outbound_cursor_key("ws_interop:sh:sess-roost-1")
+                {
+                    let _ok = self
+                        .outbound_cursor_tx
+                        .send(Some(new_value.to_vec()))
+                        .is_ok();
+                }
+            }
             Ok(true)
         }
 
@@ -579,6 +596,8 @@ async fn cloud_bridge_syncs_plaintext_roost_history_stream_with_catchup_dedup_41
     let (imported_tx, mut imported_rx) = watch::channel(0u32);
     let (live_imported_tx, mut live_imported_rx) = watch::channel(false);
     let (reconnect_imported_tx, mut reconnect_imported_rx) = watch::channel(false);
+    let (inbound_offset_tx, mut inbound_offset_rx) = watch::channel(None::<Vec<u8>>);
+    let (outbound_cursor_tx, mut outbound_cursor_rx) = watch::channel(None::<Vec<u8>>);
 
     let initial_ts_items = vec![b"ts-turn-0".to_vec(), b"ts-turn-1".to_vec()];
     let after_410_ts_items = vec![
@@ -656,6 +675,8 @@ async fn cloud_bridge_syncs_plaintext_roost_history_stream_with_catchup_dedup_41
         imported_tx,
         live_imported_tx,
         reconnect_imported_tx,
+        inbound_offset_tx,
+        outbound_cursor_tx,
     });
     let room_notifications = Arc::new(Mutex::new(Vec::<(String, DataPlaneRoom)>::new()));
     let clock: Arc<dyn ClockPort> = Arc::new(VirtualClock::new(1_760_000_000_000));
@@ -755,6 +776,16 @@ async fn cloud_bridge_syncs_plaintext_roost_history_stream_with_catchup_dedup_41
         "re-catchup after 410 must deduplicate already imported frames"
     );
 
+    // Wait explicitly for durable inbound offset `...004` persisted by the `event: control`
+    // handler following `ts-turn-live` (`event: data` signals `live_imported_rx` earlier).
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        inbound_offset_rx.wait_for(|v| v.as_deref() == Some(b"00000000000000000004".as_slice())),
+    )
+    .await
+    .expect("timeout waiting for durable inbound offset 00000000000000000004")
+    .unwrap();
+
     // Durable offset persisted to 00000000000000000004 after live SSE control frame.
     let inbound_key = roost_inbound_offset_key("ws_interop:sh:sess-roost-1");
     assert_eq!(
@@ -793,6 +824,13 @@ async fn cloud_bridge_syncs_plaintext_roost_history_stream_with_catchup_dedup_41
         vec![vec![b"rust-turn-1".to_vec()]]
     );
     let outbound_key = roost_outbound_cursor_key("ws_interop:sh:sess-roost-1");
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        outbound_cursor_rx.wait_for(|v| v.as_deref() == Some(b"1".as_slice())),
+    )
+    .await
+    .expect("timeout waiting for durable outbound cursor 1")
+    .unwrap();
     assert_eq!(
         sync_port
             .roost_read_sync_index(
@@ -1761,11 +1799,24 @@ async fn roost_cloud_bridge_ignores_stale_message_queue_watermark_and_bounds_70_
                 );
                 let next_sse = st.meta_sse_tx.borrow().saturating_add(1);
                 let _ok = st.meta_sse_tx.send(next_sse).is_ok();
-                if st
-                    .meta_pending_updates
-                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
-                    .is_ok()
-                {
+                let decremented = {
+                    let mut cur = st.meta_pending_updates.load(Ordering::SeqCst);
+                    loop {
+                        let Some(next) = cur.checked_sub(1) else {
+                            break false;
+                        };
+                        match st.meta_pending_updates.compare_exchange_weak(
+                            cur,
+                            next,
+                            Ordering::SeqCst,
+                            Ordering::SeqCst,
+                        ) {
+                            Ok(_) => break true,
+                            Err(actual) => cur = actual,
+                        }
+                    }
+                };
+                if decremented {
                     let seq = st.meta_update_seq.fetch_add(1, Ordering::SeqCst) + 2;
                     let item = serde_json::to_vec(&json!({ "entries": {} })).unwrap();
                     let mut framed = Vec::new();
