@@ -334,20 +334,20 @@ export async function pairRemoteMachineLegacy(options: {
             )
           );
           options.signal.throwIfAborted();
-          if (
-            Result.isFailure(activation) &&
-            !(
-              activation.failure instanceof Error &&
-              activation.failure.message === 'e2ee_waiting_for_key'
-            )
-          )
+          const failureCode = Result.isFailure(activation)
+            ? activation.failure instanceof Error
+              ? activation.failure.message
+              : 'unknown'
+            : null;
+          if (Result.isFailure(activation) && FINAL_ACTIVATION_CODES.has(failureCode ?? ''))
             return yield* Effect.fail(activation.failure);
           return {
             reference: `${offer.accountId}/${offer.workspaceId}`,
             workspaceId: offer.workspaceId,
             machineId: options.machineId,
             summary,
-            keyInstalled: Result.isSuccess(activation),
+            keyInstalled: failureCode === null,
+            retryingAfterError: failureCode !== null && failureCode !== 'e2ee_waiting_for_key',
           };
         }
         yield* Effect.tryPromise({

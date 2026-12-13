@@ -14,6 +14,7 @@ const state = vi.hoisted(() => ({
   autostart: [] as string[],
   progress: [] as { status: string; location?: { country: string | null; city: string | null } }[],
   keyInstalled: true,
+  retryingAfterError: false,
 }));
 
 vi.mock('@/lib/cli-platform', () => ({ getCliPlatformKind: () => 'cloud' }));
@@ -40,6 +41,7 @@ vi.mock('@/lib/e2ee/remote-pairing', () => ({
       machineId: 'synthetic-machine',
       summary: 'ABCD-1234',
       keyInstalled: state.keyInstalled,
+      retryingAfterError: state.retryingAfterError,
     };
   },
 }));
@@ -93,6 +95,7 @@ describe('machine pair command', () => {
     state.autostart = [];
     state.progress = [];
     state.keyInstalled = true;
+    state.retryingAfterError = false;
     process.exitCode = undefined;
     errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
     logSpy = vi.spyOn(console, 'log').mockImplementation(() => undefined);
@@ -133,6 +136,19 @@ describe('machine pair command', () => {
     expect(output()).toMatch(
       /Running in the background, waiting for the workspace key \(PID 4242\)/
     );
+    expect(process.exitCode).toBe(0);
+  });
+
+  it('starts the service when finishing setup after approval hit a temporary error', async () => {
+    state.keyInstalled = false;
+    state.retryingAfterError = true;
+    const { machinePairCommand } = await import('./machine-pair');
+
+    await machinePairCommand.parseAsync(['--offer', 'synthetic-offer'], { from: 'user' });
+
+    expect(recordedMode()).toEqual({ version: 1, pairedWorkspaces: ['acct-1/ws-1'] });
+    expect(state.runnerArgs).toEqual([['--paired-workspace', 'acct-1/ws-1']]);
+    expect(output()).toContain('Lody is continuing in the background');
     expect(process.exitCode).toBe(0);
   });
 

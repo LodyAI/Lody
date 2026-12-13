@@ -3595,6 +3595,62 @@ describe('remote machine command', () => {
     }
   });
 
+  it.each([
+    ['e2ee_ledger_outage', 'retry'],
+    ['e2ee_pairing_unconfirmed', 'retry'],
+    ['fetch failed', 'retry'],
+    ['e2ee_member_removed', 'terminal'],
+  ] as const)(
+    'after admission, a %s activation error is %s for the background service',
+    async (code, outcome) => {
+      const directory = await mkdtemp(join(tmpdir(), 'remote-machine-admitted-error-'));
+      vi.stubEnv('LODY_DATA_DIR', join(directory, 'profile'));
+      const legacy = await import('../src/lib/e2ee/workspace-legacy');
+      const { pairRemoteMachineLegacy } = await import('../src/lib/e2ee/remote-pairing');
+      const activation = vi
+        .spyOn(legacy, 'activateCliE2eeWorkspaceLegacy')
+        .mockRejectedValue(new Error(code));
+      try {
+        const { offer, encoded } = await admittedBeforeKey(directory);
+        const pairing = pairRemoteMachineLegacy({
+          encodedOffer: encoded,
+          machineId: 'machine',
+          cloud: {} as CloudE2eePort,
+          signal: new AbortController().signal,
+          keyring: noKeyring,
+          claim: async (body) => ({
+            pairingSessionId: offer.pairingSessionId,
+            status: 'admitted',
+            expiresAt: offer.expiresAt,
+            material: JSON.parse(body).material,
+            location: null,
+          }),
+          show: () => {},
+          wait: async () => {},
+          now: () => 0,
+        });
+        if (outcome === 'terminal') {
+          await expect(pairing).rejects.toThrow(code);
+          return;
+        }
+        const handedOver = await pairing;
+        expect(handedOver).toMatchObject({ keyInstalled: false, retryingAfterError: true });
+        const retained = await loadCliE2eeMachineBootstrapLegacy(
+          handedOver.reference,
+          'machine',
+          noKeyring
+        );
+        expect(retained.pendingActivation).toMatchObject({
+          pairingSessionId: offer.pairingSessionId,
+        });
+      } finally {
+        activation.mockRestore();
+        vi.unstubAllEnvs();
+        await rm(directory, { recursive: true, force: true });
+      }
+    }
+  );
+
   it.each(['earlier claim by another machine', 'command cancelled after a second claim'] as const)(
     'stops without activating when the pairing command shows an %s',
     async (scenario) => {
@@ -4617,7 +4673,11 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
                   )
                 );
                 const waiting = yield* Effect.promise(() =>
-                  loadCliE2eeMachineBootstrapLegacy('account/workspace', 'machine-remote', noKeyring)
+                  loadCliE2eeMachineBootstrapLegacy(
+                    'account/workspace',
+                    'machine-remote',
+                    noKeyring
+                  )
                 );
                 const pendingActivation = waiting.pendingActivation;
                 expect(pendingActivation).toMatchObject({
@@ -4637,7 +4697,11 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
                   )
                 ).toEqual({ status: 'installed' });
                 const activated = yield* Effect.promise(() =>
-                  loadCliE2eeMachineBootstrapLegacy('account/workspace', 'machine-remote', noKeyring)
+                  loadCliE2eeMachineBootstrapLegacy(
+                    'account/workspace',
+                    'machine-remote',
+                    noKeyring
+                  )
                 );
                 expect(activated.pendingActivation).toBeUndefined();
                 expect(activated.credential).toBe(waiting.credential);

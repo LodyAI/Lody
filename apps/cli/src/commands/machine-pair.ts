@@ -107,7 +107,9 @@ export async function pairMachineWithOffer(encodedOffer: string): Promise<number
     console.log(
       result.keyInstalled
         ? `Paired. Current workspace key installed: ${result.workspaceId}`
-        : `Approved. The workspace key has not arrived yet; Lody keeps waiting for it in the background. Keep the encrypted workspace open in the Lody app.`
+        : result.retryingAfterError
+          ? `Approved. Finishing setup hit a temporary error; Lody is continuing in the background. Keep the encrypted workspace open in the Lody app.`
+          : `Approved. The workspace key has not arrived yet; Lody keeps waiting for it in the background. Keep the encrypted workspace open in the Lody app.`
     );
   } catch (error) {
     // Never print SDK errors, the command, credentials, or public proof blobs.
