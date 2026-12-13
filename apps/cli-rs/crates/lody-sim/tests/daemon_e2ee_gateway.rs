@@ -1247,6 +1247,15 @@ async fn lody_client_session_mq_declares_movable_list_interoperably_and_reads_le
     let hub2 = LoroEngineHub::open_dir(tmp.path(), machine_id.clone()).expect("reopen hub2");
     let (rt2, cfg2) = start_rt(&hub2, tmp.path());
     rt2.start(cfg2).await.expect("start rt2");
+    drop(
+        rt2.execute(ClientCommand::Workspace {
+            action: "attach".into(),
+            workspace_id: Some(ws.clone()),
+            payload: json!({ "securityMode": { "mode": "plaintext" } }),
+        })
+        .await
+        .expect("reattach workspace after reopen"),
+    );
     let ClientReply::Json { data: got2, .. } = rt2
         .execute(ClientCommand::Session {
             action: "get".into(),
@@ -1477,6 +1486,523 @@ async fn lody_client_session_mq_declares_movable_list_interoperably_and_reads_le
         read_movable_items(&ts_raw.bytes),
         vec![("ts-1".to_string(), "queued after ts create".to_string())]
     );
+
+    rt2.stop().await.expect("stop rt2");
+}
+
+fn ts_session_doc_schema() -> (
+    loro_repo_client::loro_repo_types::DocSchema,
+    BTreeMap<String, loro_repo_client::loro_repo_types::DocRootContainerKind>,
+) {
+    use loro_repo_client::loro_repo_types::{
+        DocNodeKind, DocRootContainerKind, DocSchema, DocSchemaRule, WirePatternSeg,
+    };
+
+    let schema = DocSchema {
+        roots: BTreeMap::from([
+            ("session".to_string(), DocRootContainerKind::Map),
+            ("history".to_string(), DocRootContainerKind::List),
+            ("mq".to_string(), DocRootContainerKind::MovableList),
+            ("humanInputReceipts".to_string(), DocRootContainerKind::Map),
+            ("cancelRequest".to_string(), DocRootContainerKind::Map),
+            ("forkOperation".to_string(), DocRootContainerKind::Map),
+            ("notification".to_string(), DocRootContainerKind::Map),
+            ("preview".to_string(), DocRootContainerKind::Map),
+            (
+                "externalHistoryCursor".to_string(),
+                DocRootContainerKind::Map,
+            ),
+            ("acpRuntimeConfig".to_string(), DocRootContainerKind::Map),
+        ]),
+        rules: vec![DocSchemaRule {
+            pattern: vec![
+                WirePatternSeg::Key("history".into()),
+                WirePatternSeg::Any,
+                WirePatternSeg::Key("items".into()),
+                WirePatternSeg::Any,
+                WirePatternSeg::Key("text".into()),
+            ],
+            kind: DocNodeKind::Text,
+        }],
+        default_object: Some(DocNodeKind::Map),
+        default_array: Some(DocNodeKind::List),
+        default_string: Some(DocNodeKind::Value),
+        cid_patterns: vec![vec![WirePatternSeg::Key("mq".into()), WirePatternSeg::Any]],
+    };
+    let roots = schema.roots.clone();
+    (schema, roots)
+}
+
+fn ts_mq_item(user_turn_id: &str, task: &str, timestamp: &str) -> Value {
+    json!({
+        "userTurnId": user_turn_id,
+        "task": task,
+        "userId": "user-mq-dual",
+        "timestamp": timestamp,
+        "operationId": format!("queue:{user_turn_id}"),
+        "acpSessionConfig": { "agentName": "codex" },
+    })
+}
+
+fn mq_item_id_and_body(item: &Value) -> (String, String) {
+    let id = item
+        .get("userTurnId")
+        .or_else(|| item.get("turnId"))
+        .and_then(Value::as_str)
+        .expect("mq item must expose userTurnId or turnId");
+    let body = item
+        .get("task")
+        .or_else(|| item.get("prompt"))
+        .and_then(Value::as_str)
+        .expect("mq item must expose task or prompt");
+    (id.to_string(), body.to_string())
+}
+
+fn read_raw_movable_mq_entries(raw_bytes: &[u8]) -> Vec<(String, String)> {
+    use loro::{Container, ContainerType, LoroDoc, LoroValue, ValueOrContainer};
+
+    let doc = LoroDoc::new();
+    doc.import(raw_bytes).expect("import raw session bytes");
+    let LoroValue::Map(roots) = doc.get_value() else {
+        panic!("expected root map");
+    };
+    let Some(LoroValue::Container(mq_cid)) = roots.get("mq") else {
+        panic!("expected mq root container");
+    };
+    assert_eq!(mq_cid.container_type(), ContainerType::MovableList);
+    let ml = doc.get_movable_list("mq");
+    (0..ml.len())
+        .map(|i| {
+            let Some(ValueOrContainer::Container(Container::Map(m))) = ml.get(i) else {
+                panic!("expected LoroMap item at mq[{i}]");
+            };
+            let id = match m.get("userTurnId").or_else(|| m.get("turnId")) {
+                Some(ValueOrContainer::Value(LoroValue::String(s))) => s.to_string(),
+                other => panic!("expected atomic string turn id at mq[{i}], got {other:?}"),
+            };
+            let body = match m.get("task").or_else(|| m.get("prompt")) {
+                Some(ValueOrContainer::Value(LoroValue::String(s))) => s.to_string(),
+                other => panic!("expected atomic string body at mq[{i}], got {other:?}"),
+            };
+            (id, body)
+        })
+        .collect()
+}
+
+async fn assert_ts_reads_mq_exact(
+    ns: &loro_repo_client::Namespace,
+    doc_id: &str,
+    expected: &[(&str, &str)],
+) {
+    use loro_repo_client::ReadMode;
+    use loro_repo_client::loro_repo_types::{WirePath, WireValue};
+    use std::collections::BTreeSet;
+
+    let (schema, roots) = ts_session_doc_schema();
+    let mq_path: WirePath = serde_json::from_value(json!(["mq"])).expect("mq path");
+    let snap = ns
+        .doc(doc_id, Some(schema))
+        .with_root_containers(roots)
+        .read(mq_path.0, ReadMode::PullOnce)
+        .await
+        .expect("TS schema DocRead on mq");
+    let encoded: Value = serde_json::to_value(WireValue(snap.value)).expect("encode mq snapshot");
+    let arr = encoded.as_array().expect("ts mq array");
+
+    let mut seen_cids = BTreeSet::new();
+    let mut seen_ids = BTreeSet::new();
+    let mut actual = Vec::with_capacity(arr.len());
+    for item in arr {
+        let cid = item
+            .get("$cid")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| panic!("expected non-empty $cid on ts mq item: {item:?}"));
+        assert!(
+            seen_cids.insert(cid.to_string()),
+            "duplicate $cid '{cid}' in ts mq: {arr:?}"
+        );
+        let (id, body) = mq_item_id_and_body(item);
+        assert!(
+            seen_ids.insert(id.clone()),
+            "duplicate mq id '{id}' in ts mq: {arr:?}"
+        );
+        actual.push((id, body));
+    }
+    let expected_vec: Vec<(String, String)> = expected
+        .iter()
+        .map(|(id, body)| ((*id).to_string(), (*body).to_string()))
+        .collect();
+    assert_eq!(actual, expected_vec, "TS DocRead mq order/IDs mismatch");
+
+    let raw = ns
+        .doc(doc_id, None)
+        .export_raw()
+        .await
+        .expect("export raw session doc");
+    assert_eq!(
+        read_raw_movable_mq_entries(&raw.bytes),
+        expected_vec,
+        "raw LoroMovableList mq order/IDs mismatch"
+    );
+}
+
+async fn assert_rust_reads_mq_exact(
+    rt: &lody_client::LodyClientRuntime,
+    ws: &WorkspaceId,
+    sid: &SessionId,
+    expected: &[(&str, &str)],
+) {
+    use lody_client::{ClientCommand, ClientReply, LodyClientPort};
+    use std::collections::BTreeSet;
+
+    let ClientReply::Json { data: got, .. } = rt
+        .execute(ClientCommand::Session {
+            action: "get".into(),
+            workspace_id: ws.clone(),
+            session_id: Some(sid.clone()),
+            turn_id: None,
+            payload: json!({}),
+        })
+        .await
+        .expect("Rust Session::get")
+    else {
+        panic!("expected json reply for Session::get");
+    };
+    assert_eq!(got["deleted"], json!(false));
+    assert_eq!(got["doc"]["session"]["id"], sid.0);
+    let arr = got["doc"]["mq"].as_array().expect("Rust mq array");
+    let mut seen_ids = BTreeSet::new();
+    let mut actual = Vec::with_capacity(arr.len());
+    for item in arr {
+        let (id, body) = mq_item_id_and_body(item);
+        assert!(
+            seen_ids.insert(id.clone()),
+            "duplicate mq id '{id}' in Rust Session::get: {arr:?}"
+        );
+        actual.push((id, body));
+    }
+    let expected_vec: Vec<(String, String)> = expected
+        .iter()
+        .map(|(id, body)| ((*id).to_string(), (*body).to_string()))
+        .collect();
+    assert_eq!(
+        actual, expected_vec,
+        "Rust Session::get mq order/IDs mismatch"
+    );
+}
+
+#[tokio::test]
+async fn lody_client_ts_write_then_rust_repeat_create_and_first_send_preserve_mq_order_and_ids() {
+    use lody_client::{
+        ClientCommand, ClientHostBridge, ClientReply, ClientStartConfig, LodyClientPort,
+        LodyClientRuntime, PlaintextStubE2eeEngine,
+    };
+    use lody_core::LodyControlBackend;
+    use loro_repo_client::loro_repo_types::repo_meta::upsert_doc;
+    use loro_repo_client::loro_repo_types::{EncryptionPolicy, WirePatch, WireValue};
+    use loro_repo_client::{ClientOptions, NamespaceConfig};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let machine_id = MachineId("m-mq-dual".to_string());
+    let ws = WorkspaceId("ws-mq-dual".to_string());
+    let clock = Arc::new(SimClock::default());
+    let kek = Arc::new(common::InMemoryKekCustody::default());
+
+    let start_rt = |hub: &LoroEngineHub, data_dir: &Path| {
+        let repo_client = hub.engine().connect_in_process(ClientOptions::default());
+        let backend: Arc<dyn LodyControlBackend> = common::make_backend("user-mq-dual");
+        let host_bridge: Arc<dyn ClientHostBridge> = Arc::new(common::SimHostBridge {
+            token: Some("tok-mq-dual".to_string()),
+            kek: Arc::clone(&kek),
+            passkey: common::MockPasskeyPort,
+        });
+        let runtime = Arc::new(LodyClientRuntime::new(
+            repo_client,
+            backend,
+            host_bridge,
+            Arc::new(PlaintextStubE2eeEngine::default()),
+            Arc::clone(&clock) as Arc<dyn ClockPort>,
+        ));
+        let cfg = ClientStartConfig {
+            server_profile: common::test_profile(),
+            base_data_dir: data_dir.to_path_buf(),
+            initial_workspace_id: None,
+            read_only_offline: true,
+        };
+        (runtime, cfg)
+    };
+
+    let repeat_sid = SessionId("sess-dual-repeat-create".to_string());
+    let repeat_doc_id = format!("session-{}", repeat_sid.0);
+    let first_send_sid = SessionId("sess-dual-first-send".to_string());
+    let first_send_doc_id = format!("session-{}", first_send_sid.0);
+
+    let expected_repeat_final = [
+        ("ts-r1", "ts pre-create 1"),
+        ("ts-r2", "ts pre-create 2"),
+        ("rs-r3", "rust first send after repeat create"),
+        ("ts-r4", "ts append after rust"),
+    ];
+    let expected_first_send_final = [
+        ("rs-f1", "rust first send on ts doc"),
+        ("ts-f2", "ts append after rust first send"),
+        ("rs-f3", "rust second send after repeat create"),
+    ];
+
+    {
+        let hub1 = LoroEngineHub::open_dir(tmp.path(), machine_id.clone()).expect("open hub1");
+        let (rt1, cfg1) = start_rt(&hub1, tmp.path());
+        rt1.start(cfg1).await.expect("start rt1");
+        let attach_reply = rt1
+            .execute(ClientCommand::Workspace {
+                action: "attach".into(),
+                workspace_id: Some(ws.clone()),
+                payload: json!({ "securityMode": { "mode": "plaintext" } }),
+            })
+            .await
+            .expect("attach rt1");
+        assert!(matches!(attach_reply, ClientReply::Json { .. }));
+
+        let ts_client1 = hub1.engine().connect_in_process(ClientOptions::default());
+        let ts_ns1 = ts_client1.namespace(
+            &ws.0,
+            NamespaceConfig {
+                encryption: EncryptionPolicy::Plaintext,
+                ..NamespaceConfig::default()
+            },
+        );
+        let (ts_schema, ts_roots) = ts_session_doc_schema();
+
+        // Case 1: TS creates session + queues two items first -> Rust executes repeat create -> Rust first send -> TS append.
+        let ts_seed_patch: WirePatch = serde_json::from_value(json!([
+            { "op": "set", "path": ["session"], "value": { "id": repeat_sid.0.as_str() } },
+            {
+                "op": "set",
+                "path": ["mq"],
+                "value": [
+                    ts_mq_item("ts-r1", "ts pre-create 1", "1000"),
+                    ts_mq_item("ts-r2", "ts pre-create 2", "1001"),
+                ]
+            }
+        ]))
+        .expect("ts seed patch");
+        let ts_seed_ack = ts_ns1
+            .doc(repeat_doc_id.as_str(), Some(ts_schema.clone()))
+            .with_root_containers(ts_roots.clone())
+            .apply_patch(ts_seed_patch.0, None)
+            .await
+            .expect("ts apply seed mq");
+        assert!(ts_seed_ack.tx_id.0 > 0);
+        let title_val: WireValue =
+            serde_json::from_value(json!("TS Seeded Repeat Create")).expect("title wire");
+        let latest_val: WireValue = serde_json::from_value(json!("ts-r2")).expect("latest wire");
+        let ts_meta_ack = ts_ns1
+            .meta()
+            .batch(
+                upsert_doc(
+                    repeat_doc_id.as_str(),
+                    [("title", title_val), ("latestUserMsgId", latest_val)],
+                    std::iter::empty::<String>(),
+                ),
+                None,
+            )
+            .await
+            .expect("ts upsert meta");
+        assert!(ts_meta_ack.tx_id.0 > 0);
+
+        let after_ts_seed = [("ts-r1", "ts pre-create 1"), ("ts-r2", "ts pre-create 2")];
+        assert_ts_reads_mq_exact(&ts_ns1, repeat_doc_id.as_str(), &after_ts_seed).await;
+
+        // Rust executes repeat `Session::create` on the already TS-populated session: must NOT wipe or duplicate `mq`.
+        let repeat_create_reply = rt1
+            .execute(ClientCommand::Session {
+                action: "create".into(),
+                workspace_id: ws.clone(),
+                session_id: Some(repeat_sid.clone()),
+                turn_id: None,
+                payload: json!({ "title": "TS Seeded Repeat Create" }),
+            })
+            .await
+            .expect("rust repeat create on ts-populated session");
+        assert!(matches!(repeat_create_reply, ClientReply::Json { .. }));
+        assert_rust_reads_mq_exact(&rt1, &ws, &repeat_sid, &after_ts_seed).await;
+        assert_ts_reads_mq_exact(&ts_ns1, repeat_doc_id.as_str(), &after_ts_seed).await;
+
+        // Rust performs its first `send_message` after repeat create.
+        let rs_r3_reply = rt1
+            .execute(ClientCommand::Session {
+                action: "send_message".into(),
+                workspace_id: ws.clone(),
+                session_id: Some(repeat_sid.clone()),
+                turn_id: Some(TurnId("rs-r3".into())),
+                payload: json!({ "prompt": "rust first send after repeat create" }),
+            })
+            .await
+            .expect("rust first send_message on repeat_sid");
+        assert!(matches!(rs_r3_reply, ClientReply::Json { .. }));
+        let after_rs_r3 = [
+            ("ts-r1", "ts pre-create 1"),
+            ("ts-r2", "ts pre-create 2"),
+            ("rs-r3", "rust first send after repeat create"),
+        ];
+        assert_rust_reads_mq_exact(&rt1, &ws, &repeat_sid, &after_rs_r3).await;
+        assert_ts_reads_mq_exact(&ts_ns1, repeat_doc_id.as_str(), &after_rs_r3).await;
+
+        // TS appends one more queued entry via `arr_splice` after Rust write.
+        let ts_append_patch: WirePatch = serde_json::from_value(json!([
+            {
+                "op": "arr_splice",
+                "path": ["mq"],
+                "at": 3,
+                "del": 0,
+                "items": [ts_mq_item("ts-r4", "ts append after rust", "1002")]
+            }
+        ]))
+        .expect("ts append patch");
+        let ts_append_ack = ts_ns1
+            .doc(repeat_doc_id.as_str(), Some(ts_schema.clone()))
+            .with_root_containers(ts_roots.clone())
+            .apply_patch(ts_append_patch.0, None)
+            .await
+            .expect("ts append after rust");
+        assert!(ts_append_ack.tx_id.0 > 0);
+        assert_rust_reads_mq_exact(&rt1, &ws, &repeat_sid, &expected_repeat_final).await;
+        assert_ts_reads_mq_exact(&ts_ns1, repeat_doc_id.as_str(), &expected_repeat_final).await;
+
+        // Case 2: TS creates session without `mq` -> Rust performs first `send_message` -> TS appends -> Rust repeat `create` -> Rust second send.
+        let ts_no_mq_patch: WirePatch = serde_json::from_value(json!([
+            { "op": "set", "path": ["session"], "value": { "id": first_send_sid.0.as_str() } }
+        ]))
+        .expect("ts no-mq init patch");
+        let no_mq_ack = ts_ns1
+            .doc(first_send_doc_id.as_str(), Some(ts_schema.clone()))
+            .with_root_containers(ts_roots.clone())
+            .apply_patch(ts_no_mq_patch.0, None)
+            .await
+            .expect("ts init session without mq");
+        assert!(no_mq_ack.tx_id.0 > 0);
+        let fs_title: WireValue =
+            serde_json::from_value(json!("TS Created First Send")).expect("fs title");
+        let fs_meta_ack = ts_ns1
+            .meta()
+            .batch(
+                upsert_doc(
+                    first_send_doc_id.as_str(),
+                    [("title", fs_title)],
+                    std::iter::empty::<String>(),
+                ),
+                None,
+            )
+            .await
+            .expect("ts upsert first-send meta");
+        assert!(fs_meta_ack.tx_id.0 > 0);
+
+        let rs_f1_reply = rt1
+            .execute(ClientCommand::Session {
+                action: "send_message".into(),
+                workspace_id: ws.clone(),
+                session_id: Some(first_send_sid.clone()),
+                turn_id: Some(TurnId("rs-f1".into())),
+                payload: json!({ "prompt": "rust first send on ts doc" }),
+            })
+            .await
+            .expect("rust first send_message on ts-created session");
+        assert!(matches!(rs_f1_reply, ClientReply::Json { .. }));
+        let after_rs_f1 = [("rs-f1", "rust first send on ts doc")];
+        assert_rust_reads_mq_exact(&rt1, &ws, &first_send_sid, &after_rs_f1).await;
+        assert_ts_reads_mq_exact(&ts_ns1, first_send_doc_id.as_str(), &after_rs_f1).await;
+
+        let ts_f2_patch: WirePatch = serde_json::from_value(json!([
+            {
+                "op": "arr_splice",
+                "path": ["mq"],
+                "at": 1,
+                "del": 0,
+                "items": [ts_mq_item("ts-f2", "ts append after rust first send", "2000")]
+            }
+        ]))
+        .expect("ts f2 append patch");
+        let ts_f2_ack = ts_ns1
+            .doc(first_send_doc_id.as_str(), Some(ts_schema))
+            .with_root_containers(ts_roots)
+            .apply_patch(ts_f2_patch.0, None)
+            .await
+            .expect("ts append f2");
+        assert!(ts_f2_ack.tx_id.0 > 0);
+
+        let repeat_create_fs = rt1
+            .execute(ClientCommand::Session {
+                action: "create".into(),
+                workspace_id: ws.clone(),
+                session_id: Some(first_send_sid.clone()),
+                turn_id: None,
+                payload: json!({ "title": "TS Created First Send" }),
+            })
+            .await
+            .expect("rust repeat create on first_send_sid");
+        assert!(matches!(repeat_create_fs, ClientReply::Json { .. }));
+        let after_ts_f2 = [
+            ("rs-f1", "rust first send on ts doc"),
+            ("ts-f2", "ts append after rust first send"),
+        ];
+        assert_rust_reads_mq_exact(&rt1, &ws, &first_send_sid, &after_ts_f2).await;
+        assert_ts_reads_mq_exact(&ts_ns1, first_send_doc_id.as_str(), &after_ts_f2).await;
+
+        let rs_f3_reply = rt1
+            .execute(ClientCommand::Session {
+                action: "send_message".into(),
+                workspace_id: ws.clone(),
+                session_id: Some(first_send_sid.clone()),
+                turn_id: Some(TurnId("rs-f3".into())),
+                payload: json!({ "prompt": "rust second send after repeat create" }),
+            })
+            .await
+            .expect("rust second send_message on first_send_sid");
+        assert!(matches!(rs_f3_reply, ClientReply::Json { .. }));
+        assert_rust_reads_mq_exact(&rt1, &ws, &first_send_sid, &expected_first_send_final).await;
+        assert_ts_reads_mq_exact(
+            &ts_ns1,
+            first_send_doc_id.as_str(),
+            &expected_first_send_final,
+        )
+        .await;
+
+        rt1.stop().await.expect("stop rt1");
+    }
+
+    // Cold reopen verifies persistence and both readers' consistent order/ID view.
+    let hub2 = LoroEngineHub::open_dir(tmp.path(), machine_id).expect("reopen hub2");
+    let (rt2, cfg2) = start_rt(&hub2, tmp.path());
+    rt2.start(cfg2).await.expect("start rt2");
+    let reattach_reply = rt2
+        .execute(ClientCommand::Workspace {
+            action: "attach".into(),
+            workspace_id: Some(ws.clone()),
+            payload: json!({ "securityMode": { "mode": "plaintext" } }),
+        })
+        .await
+        .expect("reattach rt2");
+    assert!(matches!(reattach_reply, ClientReply::Json { .. }));
+
+    let ts_client2 = hub2.engine().connect_in_process(ClientOptions::default());
+    let ts_ns2 = ts_client2.namespace(
+        &ws.0,
+        NamespaceConfig {
+            encryption: EncryptionPolicy::Plaintext,
+            ..NamespaceConfig::default()
+        },
+    );
+
+    assert_rust_reads_mq_exact(&rt2, &ws, &repeat_sid, &expected_repeat_final).await;
+    assert_ts_reads_mq_exact(&ts_ns2, repeat_doc_id.as_str(), &expected_repeat_final).await;
+    assert_rust_reads_mq_exact(&rt2, &ws, &first_send_sid, &expected_first_send_final).await;
+    assert_ts_reads_mq_exact(
+        &ts_ns2,
+        first_send_doc_id.as_str(),
+        &expected_first_send_final,
+    )
+    .await;
 
     rt2.stop().await.expect("stop rt2");
 }
