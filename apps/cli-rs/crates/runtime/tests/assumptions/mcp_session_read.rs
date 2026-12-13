@@ -1,15 +1,18 @@
 use super::*;
 use lody_app::{
-    AppQuery, AppResponse, ApplicationService as _, McpExecutionContextFilter,
-    McpPullRequestFilter, McpSessionArchiveScope, McpSessionHistoryQuery, McpSessionListQuery,
-    McpSessionReadOutcome,
+    AppCommand, AppQuery, AppResponse, ApplicationService as _, McpExecutionContextFilter,
+    McpPullRequestFilter, McpSessionArchiveScope, McpSessionCancelOutcome, McpSessionHistoryQuery,
+    McpSessionListQuery, McpSessionReadOutcome,
 };
 use lody_engine::{LoroEngineHub, RepoEngineClient};
 use lody_ports::{
-    AcpEventSink, AcpInboundEvent, AcpLauncherPort, AcpSessionPort, AcpSpawnSpec, DataPlaneDelta,
-    DataPlaneRoom, DataPlaneSyncPort, LocalProjectId, LocalProjectRecord, LoroSessionDocMutation,
-    MachineId, PermissionDecision, PortResult, ProjectStorePort, SequentialIdGenerator,
-    SteerVerdict, StorageLeaseMode, UserId, VirtualClock,
+    AcpEventSink, AcpInboundEvent, AcpLauncherPort, AcpSessionPort, AcpSpawnSpec,
+    AuthMethodDescriptor, BackendNetworkPolicy, BackendPort, BackendProfile, CapabilitySet,
+    ControlPlanePort, DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, LocalProjectId,
+    LocalProjectRecord, LoroSessionDocMutation, MachineAccessCheck, MachineAccessDecision,
+    MachineId, PermissionDecision, PortResult, ProfileId, ProjectStorePort, SequentialIdGenerator,
+    SteerVerdict, StorageLeaseMode, StreamsSyncToken, TurnId, UserId, VirtualClock,
+    WellKnownDiscoveryDocument,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -97,6 +100,7 @@ impl WatchSignal {
 struct LiveAcpState {
     launch_count: AtomicUsize,
     prompts_sent: Mutex<Vec<String>>,
+    subagent_cancels: Mutex<Vec<String>>,
     sinks: Mutex<Vec<Arc<dyn AcpEventSink>>>,
     prompt_notify: WatchSignal,
 }
@@ -133,6 +137,15 @@ impl AcpSessionPort for LiveTestAcpSession {
         self.sink.on_acp_event(AcpInboundEvent::PromptFinished {
             stop_reason: "cancelled".to_string(),
         });
+        Ok(())
+    }
+
+    fn cancel_subagent(&self, task_id: &str) -> PortResult<()> {
+        self.state
+            .subagent_cancels
+            .lock()
+            .expect("subagent_cancels lock")
+            .push(task_id.to_string());
         Ok(())
     }
 
@@ -173,6 +186,15 @@ fn build_hub_runtime(
     now_ms: u64,
     acp_state: Arc<LiveAcpState>,
 ) -> (DaemonRuntime, Arc<LoroEngineHub>, Arc<VirtualClock>) {
+    build_hub_runtime_with_backend(machine_id, now_ms, acp_state, None)
+}
+
+fn build_hub_runtime_with_backend(
+    machine_id: &str,
+    now_ms: u64,
+    acp_state: Arc<LiveAcpState>,
+    backend: Option<Arc<dyn BackendPort>>,
+) -> (DaemonRuntime, Arc<LoroEngineHub>, Arc<VirtualClock>) {
     let mid = MachineId(machine_id.to_string());
     let clock = Arc::new(VirtualClock::new(now_ms));
     let hub = LoroEngineHub::in_memory(mid.clone());
@@ -202,7 +224,7 @@ fn build_hub_runtime(
             acp: Arc::new(LiveTestAcpLauncher { state: acp_state }),
             pty: Arc::new(lody_ports::UnavailablePtyPort),
             worktree: Arc::new(RecordingWorktree::default()),
-            backend: None,
+            backend,
             clock: Arc::clone(&clock) as Arc<dyn lody_ports::ClockPort>,
             ids: Arc::new(SequentialIdGenerator::default()),
         },
@@ -1664,4 +1686,1026 @@ async fn mcp_read_tracks_roost_upsert_permission_wait_options_and_crash_recovery
     assert_eq!(recovered_hist["items"].as_array().unwrap().len(), 2);
     assert_eq!(recovered_hist["items"][0]["text"], "interrupted task");
     assert_eq!(recovered_hist["items"][1]["text"], "partial before crash");
+}
+
+fn unwrap_mcp_cancel_json(resp: AppResponse) -> Value {
+    match resp {
+        AppResponse::McpSessionCancel(McpSessionCancelOutcome::Json { payload }) => payload,
+        other => panic!("expected McpSessionCancel Json outcome, got {other:?}"),
+    }
+}
+
+fn unwrap_mcp_cancel_err(resp: AppResponse) -> (String, String) {
+    match resp {
+        AppResponse::McpSessionCancel(McpSessionCancelOutcome::Error { error }) => {
+            (error.code, error.message)
+        }
+        other => panic!("expected McpSessionCancel Error outcome, got {other:?}"),
+    }
+}
+
+async fn wait_until_mcp_execution_state(
+    runtime: &DaemonRuntime,
+    caller: &VerifiedPrincipal,
+    ws: &WorkspaceId,
+    sid: &str,
+    expected_state: &str,
+) {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let st = unwrap_mcp_json(
+                runtime
+                    .query_async(
+                        caller,
+                        AppQuery::McpGetSessionStatuses {
+                            workspace_id: ws.clone(),
+                            session_ids: vec![sid.to_string()],
+                        },
+                    )
+                    .await
+                    .expect("query status"),
+            );
+            let exec = &st["items"][0]["value"]["execution"];
+            let ready = if expected_state == "busy" {
+                exec["executionState"] == "busy"
+                    && exec["liveSource"] == "rpc"
+                    && exec["phase"] == "running"
+            } else {
+                exec["executionState"] == expected_state
+            };
+            if ready {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("session {sid} did not reach executionState={expected_state}"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_cancel_resolves_current_slug_prefix_uri_and_rejects_missing_ambiguous_or_inactive() {
+    let mid = "m_mcp_cancel_sel";
+    let uid_alice = "u_alice";
+    let uid_bob = "u_bob";
+    let acp_state = Arc::new(LiveAcpState::default());
+    let (runtime, hub, _clock) = build_hub_runtime(mid, 1_760_000_300_000, Arc::clone(&acp_state));
+    let ws = WorkspaceId("ws_mcp_cancel_sel".to_string());
+    seed_machine_agent_config(&hub, &ws, mid, "cfg-builtin");
+
+    let sid_cur = "sess-cur-loro";
+    let sid_design = "aaaa1111-1111-4111-8111-111111111111";
+    let sid_dup1 = "aaaa2222-2222-4222-8222-222222222222";
+    let sid_dup2 = "bbbb3333-3333-4333-8333-333333333333";
+    let sid_archived = "sess-archived-loro";
+    let sid_bob_local = "sess-bob-local";
+
+    // Seed running current session + running @Design-Sync session.
+    seed_loro_user_turn(
+        &hub,
+        &ws,
+        sid_cur,
+        "u_cur_1",
+        uid_alice,
+        "work on current",
+        "2026-12-12T11:00:00.000Z",
+        false,
+    );
+    seed_meta_map(
+        &hub,
+        &ws,
+        sid_cur,
+        vec![
+            ("title", json!("Current Session")),
+            ("machineId", json!(mid)),
+            ("userId", json!(uid_alice)),
+            ("agentConfigId", json!("cfg-builtin")),
+            ("cliType", json!("builtin")),
+            ("agentType", json!("ok")),
+            ("latestUserMsgId", json!("u_cur_1")),
+        ],
+    );
+    seed_loro_user_turn(
+        &hub,
+        &ws,
+        sid_design,
+        "u_des_1",
+        uid_alice,
+        "work on design",
+        "2026-12-12T11:00:01.000Z",
+        false,
+    );
+    seed_meta_map(
+        &hub,
+        &ws,
+        sid_design,
+        vec![
+            ("title", json!("Design Sync")),
+            ("machineId", json!(mid)),
+            ("userId", json!(uid_alice)),
+            ("agentConfigId", json!("cfg-builtin")),
+            ("cliType", json!("builtin")),
+            ("agentType", json!("ok")),
+            ("latestUserMsgId", json!("u_des_1")),
+        ],
+    );
+    seed_meta_map(
+        &hub,
+        &ws,
+        sid_dup1,
+        vec![
+            ("title", json!("Duplicate Title")),
+            ("machineId", json!(mid)),
+            ("userId", json!(uid_alice)),
+        ],
+    );
+    seed_meta_map(
+        &hub,
+        &ws,
+        sid_dup2,
+        vec![
+            ("title", json!("Duplicate Title")),
+            ("machineId", json!(mid)),
+            ("userId", json!(uid_alice)),
+        ],
+    );
+    seed_meta_map(
+        &hub,
+        &ws,
+        sid_archived,
+        vec![
+            ("title", json!("Archived Secret")),
+            ("machineId", json!(mid)),
+            ("userId", json!(uid_alice)),
+            ("isArchived", json!(true)),
+        ],
+    );
+    seed_meta_map(
+        &hub,
+        &ws,
+        sid_bob_local,
+        vec![
+            ("title", json!("Bob Secret")),
+            ("machineId", json!(mid)),
+            ("userId", json!(uid_bob)),
+            (
+                "project",
+                json!({ "kind": "local", "localProjectId": "p_bob" }),
+            ),
+        ],
+    );
+
+    let caller = agent_caller(&ws, sid_cur, mid, uid_alice);
+    runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
+    wait_until_mcp_execution_state(&runtime, &caller, &ws, sid_cur, "busy").await;
+    wait_until_mcp_execution_state(&runtime, &caller, &ws, sid_design, "busy").await;
+
+    // 1. Input validation failures.
+    let (empty_code, _) = unwrap_mcp_cancel_err(
+        runtime
+            .execute_async(
+                &caller,
+                AppCommand::McpCancelSession {
+                    workspace_id: ws.clone(),
+                    invoking_session_id: None,
+                    session_id: "   ".to_string(),
+                    turn_id: None,
+                    subagent_task_id: None,
+                },
+            )
+            .await
+            .expect("empty sessionId"),
+    );
+    assert_eq!(empty_code, "INVALID_INPUT");
+
+    let host_alice = VerifiedPrincipal::LocalHost {
+        caller_pid: Some(1),
+        account_id: Some(UserId(uid_alice.to_string())),
+    };
+    let (no_ctx_cur_code, _) = unwrap_mcp_cancel_err(
+        runtime
+            .execute_async(
+                &host_alice,
+                AppCommand::McpCancelSession {
+                    workspace_id: ws.clone(),
+                    invoking_session_id: None,
+                    session_id: "current".to_string(),
+                    turn_id: None,
+                    subagent_task_id: None,
+                },
+            )
+            .await
+            .expect("current without context"),
+    );
+    assert_eq!(no_ctx_cur_code, "INVALID_INPUT");
+
+    let (cross_ws_uri_code, _) = unwrap_mcp_cancel_err(
+        runtime
+            .execute_async(
+                &caller,
+                AppCommand::McpCancelSession {
+                    workspace_id: ws.clone(),
+                    invoking_session_id: None,
+                    session_id: format!("lody://session/{sid_design}?workspace=ws_other"),
+                    turn_id: None,
+                    subagent_task_id: None,
+                },
+            )
+            .await
+            .expect("cross-workspace URI"),
+    );
+    assert_eq!(cross_ws_uri_code, "INVALID_INPUT");
+
+    let (tab_uri_code, _) = unwrap_mcp_cancel_err(
+        runtime
+            .execute_async(
+                &caller,
+                AppCommand::McpCancelSession {
+                    workspace_id: ws.clone(),
+                    invoking_session_id: None,
+                    session_id: format!("lody://session/{sid_cur}?tab={sid_design}"),
+                    turn_id: None,
+                    subagent_task_id: None,
+                },
+            )
+            .await
+            .expect("tab query URI"),
+    );
+    assert_eq!(tab_uri_code, "INVALID_INPUT");
+
+    // 2. Nonexistent ID returns SESSION_NOT_FOUND (never ok:true) without leaking archived/Bob private.
+    let (nf_code, nf_msg) = unwrap_mcp_cancel_err(
+        runtime
+            .execute_async(
+                &caller,
+                AppCommand::McpCancelSession {
+                    workspace_id: ws.clone(),
+                    invoking_session_id: None,
+                    session_id: "random-nonexistent-id".to_string(),
+                    turn_id: None,
+                    subagent_task_id: None,
+                },
+            )
+            .await
+            .expect("missing session"),
+    );
+    assert_eq!(nf_code, "SESSION_NOT_FOUND");
+    assert!(!nf_msg.contains("Archived Secret"));
+    assert!(!nf_msg.contains("Bob Secret"));
+
+    // 3. Ambiguous prefix and ambiguous @slug return SESSION_ID_AMBIGUOUS.
+    let (ambig_pre_code, _) = unwrap_mcp_cancel_err(
+        runtime
+            .execute_async(
+                &caller,
+                AppCommand::McpCancelSession {
+                    workspace_id: ws.clone(),
+                    invoking_session_id: None,
+                    session_id: "aaaa".to_string(),
+                    turn_id: None,
+                    subagent_task_id: None,
+                },
+            )
+            .await
+            .expect("ambiguous prefix"),
+    );
+    assert_eq!(ambig_pre_code, "SESSION_ID_AMBIGUOUS");
+
+    let (ambig_slug_code, _) = unwrap_mcp_cancel_err(
+        runtime
+            .execute_async(
+                &caller,
+                AppCommand::McpCancelSession {
+                    workspace_id: ws.clone(),
+                    invoking_session_id: None,
+                    session_id: "@Duplicate-Title".to_string(),
+                    turn_id: None,
+                    subagent_task_id: None,
+                },
+            )
+            .await
+            .expect("ambiguous slug"),
+    );
+    assert_eq!(ambig_slug_code, "SESSION_ID_AMBIGUOUS");
+
+    // 4. Cancelling "current" stops sid_cur (applied: true) while sid_design stays busy.
+    let cur_res = unwrap_mcp_cancel_json(
+        runtime
+            .execute_async(
+                &caller,
+                AppCommand::McpCancelSession {
+                    workspace_id: ws.clone(),
+                    invoking_session_id: None,
+                    session_id: "current".to_string(),
+                    turn_id: None,
+                    subagent_task_id: None,
+                },
+            )
+            .await
+            .expect("cancel current"),
+    );
+    assert_eq!(cur_res["ok"], true);
+    assert_eq!(cur_res["sessionId"], sid_cur);
+    assert_eq!(cur_res["applied"], true);
+    wait_until_mcp_execution_state(&runtime, &caller, &ws, sid_cur, "idle").await;
+
+    // 5. Re-cancelling "current" when idle returns alreadyStopped: true, applied: false.
+    let cur_idle_res = unwrap_mcp_cancel_json(
+        runtime
+            .execute_async(
+                &caller,
+                AppCommand::McpCancelSession {
+                    workspace_id: ws.clone(),
+                    invoking_session_id: None,
+                    session_id: "current".to_string(),
+                    turn_id: None,
+                    subagent_task_id: None,
+                },
+            )
+            .await
+            .expect("cancel idle current"),
+    );
+    assert_eq!(cur_idle_res["ok"], true);
+    assert_eq!(cur_idle_res["sessionId"], sid_cur);
+    assert_eq!(cur_idle_res["applied"], false);
+    assert_eq!(cur_idle_res["alreadyStopped"], true);
+
+    // 6. Cancelling sid_design via @Design-Sync cancels it and transitions it to idle.
+    let slug_res = unwrap_mcp_cancel_json(
+        runtime
+            .execute_async(
+                &caller,
+                AppCommand::McpCancelSession {
+                    workspace_id: ws.clone(),
+                    invoking_session_id: None,
+                    session_id: "@Design-Sync".to_string(),
+                    turn_id: None,
+                    subagent_task_id: None,
+                },
+            )
+            .await
+            .expect("cancel via @slug"),
+    );
+    assert_eq!(slug_res["ok"], true);
+    assert_eq!(slug_res["sessionId"], sid_design);
+    assert_eq!(slug_res["applied"], true);
+    wait_until_mcp_execution_state(&runtime, &caller, &ws, sid_design, "idle").await;
+
+    // 7. Short prefix, lody:// URI, and Markdown mention all resolve to sid_design (alreadyStopped).
+    for sel in [
+        "aaaa1111".to_string(),
+        format!("lody://session/{sid_design}?workspace={}", ws.0),
+        format!("[@Design Sync](lody://session/{sid_design})"),
+    ] {
+        let r = unwrap_mcp_cancel_json(
+            runtime
+                .execute_async(
+                    &caller,
+                    AppCommand::McpCancelSession {
+                        workspace_id: ws.clone(),
+                        invoking_session_id: None,
+                        session_id: sel,
+                        turn_id: None,
+                        subagent_task_id: None,
+                    },
+                )
+                .await
+                .expect("selector resolution"),
+        );
+        assert_eq!(r["sessionId"], sid_design);
+        assert_eq!(r["alreadyStopped"], true);
+    }
+
+    // 8. Archived session: @slug is SESSION_NOT_FOUND, exact ID is alreadyStopped without error.
+    let (arch_slug_code, _) = unwrap_mcp_cancel_err(
+        runtime
+            .execute_async(
+                &caller,
+                AppCommand::McpCancelSession {
+                    workspace_id: ws.clone(),
+                    invoking_session_id: None,
+                    session_id: "@Archived-Secret".to_string(),
+                    turn_id: None,
+                    subagent_task_id: None,
+                },
+            )
+            .await
+            .expect("archived slug"),
+    );
+    assert_eq!(arch_slug_code, "SESSION_NOT_FOUND");
+
+    let arch_exact = unwrap_mcp_cancel_json(
+        runtime
+            .execute_async(
+                &caller,
+                AppCommand::McpCancelSession {
+                    workspace_id: ws,
+                    invoking_session_id: None,
+                    session_id: sid_archived.to_string(),
+                    turn_id: None,
+                    subagent_task_id: None,
+                },
+            )
+            .await
+            .expect("archived exact"),
+    );
+    assert_eq!(arch_exact["ok"], true);
+    assert_eq!(arch_exact["applied"], false);
+    assert_eq!(arch_exact["alreadyStopped"], true);
+
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_cancel_enforces_ownership_machine_stale_turn_subagent_and_stop_protection() {
+    struct PolicyTestControlPlane;
+    impl ControlPlanePort for PolicyTestControlPlane {
+        fn verify_machine_access(
+            &self,
+            check: &MachineAccessCheck,
+        ) -> PortResult<MachineAccessDecision> {
+            if check.requester_user_id.0 == "u_charlie" {
+                Ok(MachineAccessDecision::Allowed)
+            } else {
+                Ok(MachineAccessDecision::Denied {
+                    reason: "read-only or unshared".to_string(),
+                })
+            }
+        }
+        fn register_machine(&self, _: &WorkspaceId, _: &MachineId) -> PortResult<()> {
+            Ok(())
+        }
+        fn mint_streams_sync_token(&self, _: &WorkspaceId) -> PortResult<StreamsSyncToken> {
+            Err(PortError::new(PortErrorKind::Unavailable, "unused in test"))
+        }
+        fn verify_session_history_read(
+            &self,
+            _: &WorkspaceId,
+            _: &MachineId,
+            _: &SessionId,
+            _: &str,
+        ) -> PortResult<bool> {
+            // Read-only grant exists for Alice on Bob's session, but MUST NOT permit cancel.
+            Ok(true)
+        }
+    }
+    struct PolicyTestBackend {
+        profile: BackendProfile,
+        cp: PolicyTestControlPlane,
+    }
+    impl BackendPort for PolicyTestBackend {
+        fn profile(&self) -> &BackendProfile {
+            &self.profile
+        }
+        fn control_plane(&self) -> &dyn ControlPlanePort {
+            &self.cp
+        }
+    }
+
+    let backend = Arc::new(PolicyTestBackend {
+        profile: BackendProfile {
+            profile_id: ProfileId("p_policy".to_string()),
+            server_origin: "https://api.example.test".to_string(),
+            discovery: WellKnownDiscoveryDocument {
+                schema_version: 1,
+                instance_id: "inst_policy".to_string(),
+                control_api_url: "https://api.example.test".to_string(),
+                auth_issuer_url: "https://api.example.test/auth".to_string(),
+                site_origin: None,
+                auth_methods: vec![AuthMethodDescriptor::PersonalAccessToken],
+                streams_sync_url: None,
+                blob_service_url: None,
+                artifact_mirror_url: None,
+                preview_tunnel_url: None,
+                iroh_relays: None,
+                capabilities: CapabilitySet::default(),
+            },
+            network: BackendNetworkPolicy::default(),
+        },
+        cp: PolicyTestControlPlane,
+    });
+
+    let mid = "m_mcp_cancel_sec";
+    let uid_alice = "u_alice";
+    let uid_bob = "u_bob";
+    let uid_charlie = "u_charlie";
+    let acp_state = Arc::new(LiveAcpState::default());
+    let (runtime, hub, _clock) = build_hub_runtime_with_backend(
+        mid,
+        1_760_000_400_000,
+        Arc::clone(&acp_state),
+        Some(backend),
+    );
+    let ws = WorkspaceId("ws_mcp_cancel_sec".to_string());
+    seed_machine_agent_config(&hub, &ws, mid, "cfg-builtin");
+
+    let sid_alice = "sess-alice-1";
+    let sid_bob = "sess-bob-1";
+    let sid_charlie = "sess-charlie-1";
+    let sid_remote = "sess-alice-remote";
+    let sid_tab_child = "sess-alice-tab";
+    let sid_local_unowned = "sess-local-unowned";
+
+    seed_loro_user_turn(
+        &hub,
+        &ws,
+        sid_alice,
+        "u_alice_turn1",
+        uid_alice,
+        "alice active turn",
+        "2026-12-12T12:00:00.000Z",
+        false,
+    );
+    seed_loro_mq_draft(
+        &hub,
+        &ws,
+        sid_alice,
+        "q_alice_follow",
+        uid_alice,
+        "queued after stop",
+    );
+    seed_meta_map(
+        &hub,
+        &ws,
+        sid_alice,
+        vec![
+            ("title", json!("Alice Main")),
+            ("machineId", json!(mid)),
+            ("userId", json!(uid_alice)),
+            ("agentConfigId", json!("cfg-builtin")),
+            ("cliType", json!("builtin")),
+            ("agentType", json!("ok")),
+            ("latestUserMsgId", json!("u_alice_turn1")),
+        ],
+    );
+
+    seed_loro_user_turn(
+        &hub,
+        &ws,
+        sid_bob,
+        "u_bob_turn1",
+        uid_bob,
+        "bob active turn",
+        "2026-12-12T12:00:01.000Z",
+        false,
+    );
+    seed_meta_map(
+        &hub,
+        &ws,
+        sid_bob,
+        vec![
+            ("title", json!("Bob Active")),
+            ("machineId", json!(mid)),
+            ("userId", json!(uid_bob)),
+            ("agentConfigId", json!("cfg-builtin")),
+            ("cliType", json!("builtin")),
+            ("agentType", json!("ok")),
+            ("latestUserMsgId", json!("u_bob_turn1")),
+        ],
+    );
+    seed_meta_map(
+        &hub,
+        &ws,
+        sid_charlie,
+        vec![
+            ("title", json!("Charlie Session")),
+            ("machineId", json!(mid)),
+            ("userId", json!(uid_charlie)),
+        ],
+    );
+    seed_meta_map(
+        &hub,
+        &ws,
+        sid_remote,
+        vec![
+            ("title", json!("Alice Remote")),
+            ("machineId", json!("m_other_box")),
+            ("userId", json!(uid_alice)),
+        ],
+    );
+    // Contained child Tab inheriting owner from sid_alice (no explicit userId on child).
+    seed_meta_map(
+        &hub,
+        &ws,
+        sid_tab_child,
+        vec![
+            ("title", json!("Alice Tab")),
+            ("machineId", json!(mid)),
+            ("parentSessionId", json!(sid_alice)),
+        ],
+    );
+    seed_meta_map(
+        &hub,
+        &ws,
+        sid_local_unowned,
+        vec![
+            ("title", json!("Local Host Unowned")),
+            ("machineId", json!(mid)),
+        ],
+    );
+
+    let caller_alice = agent_caller(&ws, sid_alice, mid, uid_alice);
+    let caller_charlie = agent_caller(&ws, sid_charlie, mid, uid_charlie);
+    runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
+    wait_until_mcp_execution_state(&runtime, &caller_alice, &ws, sid_alice, "busy").await;
+    wait_until_mcp_execution_state(&runtime, &caller_alice, &ws, sid_bob, "busy").await;
+
+    // 1. Cross-workspace, cross-machine, spoofed account, and phantom caller session are Forbidden.
+    for bad_caller in [
+        agent_caller(
+            &WorkspaceId("ws_other".to_string()),
+            sid_alice,
+            mid,
+            uid_alice,
+        ),
+        agent_caller(&ws, sid_alice, "m_other_caller", uid_alice),
+        agent_caller(&ws, sid_alice, mid, uid_bob),
+        agent_caller(&ws, "sess-phantom-caller", mid, "local-host"),
+    ] {
+        let target = if matches!(
+            &bad_caller,
+            VerifiedPrincipal::AgentSession { session_id, .. } if session_id.0 == "sess-phantom-caller"
+        ) {
+            sid_local_unowned
+        } else {
+            sid_alice
+        };
+        let err = runtime
+            .execute_async(
+                &bad_caller,
+                AppCommand::McpCancelSession {
+                    workspace_id: ws.clone(),
+                    invoking_session_id: None,
+                    session_id: target.to_string(),
+                    turn_id: None,
+                    subagent_task_id: None,
+                },
+            )
+            .await
+            .expect_err("unauthorized caller must fail");
+        assert_eq!(err.kind, PortErrorKind::Forbidden);
+    }
+
+    // 2. Cross-owner denied even though verify_session_history_read=true (read grant != cancel).
+    let (cross_owner_code, _) = unwrap_mcp_cancel_err(
+        runtime
+            .execute_async(
+                &caller_alice,
+                AppCommand::McpCancelSession {
+                    workspace_id: ws.clone(),
+                    invoking_session_id: None,
+                    session_id: sid_bob.to_string(),
+                    turn_id: None,
+                    subagent_task_id: None,
+                },
+            )
+            .await
+            .expect("cross-owner denial"),
+    );
+    assert_eq!(cross_owner_code, "SESSION_MANAGEMENT_DENIED");
+    // Bob's session must still be running.
+    let bob_st = unwrap_mcp_json(
+        runtime
+            .query_async(
+                &agent_caller(&ws, sid_bob, mid, uid_bob),
+                AppQuery::McpGetSessionStatuses {
+                    workspace_id: ws.clone(),
+                    session_ids: vec![sid_bob.to_string()],
+                },
+            )
+            .await
+            .expect("bob status"),
+    );
+    assert_eq!(
+        bob_st["items"][0]["value"]["execution"]["executionState"],
+        "busy"
+    );
+
+    // Contained Tab inherits Alice's ownership: Bob cannot cancel Alice's Tab, Alice can.
+    let (tab_bob_code, _) = unwrap_mcp_cancel_err(
+        runtime
+            .execute_async(
+                &agent_caller(&ws, sid_bob, mid, uid_bob),
+                AppCommand::McpCancelSession {
+                    workspace_id: ws.clone(),
+                    invoking_session_id: None,
+                    session_id: sid_tab_child.to_string(),
+                    turn_id: None,
+                    subagent_task_id: None,
+                },
+            )
+            .await
+            .expect("bob denied alice tab"),
+    );
+    assert_eq!(tab_bob_code, "SESSION_MANAGEMENT_DENIED");
+    let tab_alice_ok = unwrap_mcp_cancel_json(
+        runtime
+            .execute_async(
+                &caller_alice,
+                AppCommand::McpCancelSession {
+                    workspace_id: ws.clone(),
+                    invoking_session_id: None,
+                    session_id: sid_tab_child.to_string(),
+                    turn_id: None,
+                    subagent_task_id: None,
+                },
+            )
+            .await
+            .expect("alice allowed on contained tab"),
+    );
+    assert_eq!(tab_alice_ok["ok"], true);
+    assert_eq!(tab_alice_ok["alreadyStopped"], true);
+
+    // 3. Cross-machine target rejected with FORBIDDEN.
+    let (cross_mach_code, _) = unwrap_mcp_cancel_err(
+        runtime
+            .execute_async(
+                &caller_alice,
+                AppCommand::McpCancelSession {
+                    workspace_id: ws.clone(),
+                    invoking_session_id: None,
+                    session_id: sid_remote.to_string(),
+                    turn_id: None,
+                    subagent_task_id: None,
+                },
+            )
+            .await
+            .expect("cross-machine denial"),
+    );
+    assert_eq!(cross_mach_code, "FORBIDDEN");
+
+    // 4. Shared machine edit access (Charlie) can cancel Bob's running session.
+    let shared_cancel = unwrap_mcp_cancel_json(
+        runtime
+            .execute_async(
+                &caller_charlie,
+                AppCommand::McpCancelSession {
+                    workspace_id: ws.clone(),
+                    invoking_session_id: None,
+                    session_id: sid_bob.to_string(),
+                    turn_id: None,
+                    subagent_task_id: None,
+                },
+            )
+            .await
+            .expect("shared machine edit cancel"),
+    );
+    assert_eq!(shared_cancel["ok"], true);
+    assert_eq!(shared_cancel["applied"], true);
+    wait_until_mcp_execution_state(&runtime, &caller_charlie, &ws, sid_bob, "idle").await;
+
+    // 5. Subagent task cancel on active parent turn vs inactive session.
+    let sub_ok = unwrap_mcp_cancel_json(
+        runtime
+            .execute_async(
+                &caller_alice,
+                AppCommand::McpCancelSession {
+                    workspace_id: ws.clone(),
+                    invoking_session_id: None,
+                    session_id: "current".to_string(),
+                    turn_id: None,
+                    subagent_task_id: Some("sub-task-1".to_string()),
+                },
+            )
+            .await
+            .expect("active parent subagent cancel"),
+    );
+    assert_eq!(sub_ok["ok"], true);
+    assert_eq!(sub_ok["applied"], true);
+    assert_eq!(
+        acp_state
+            .subagent_cancels
+            .lock()
+            .expect("subagent_cancels")
+            .as_slice(),
+        ["sub-task-1"]
+    );
+
+    let sub_inactive_err = runtime
+        .execute_async(
+            &caller_charlie,
+            AppCommand::McpCancelSession {
+                workspace_id: ws.clone(),
+                invoking_session_id: None,
+                session_id: sid_bob.to_string(),
+                turn_id: None,
+                subagent_task_id: Some("sub-task-2".to_string()),
+            },
+        )
+        .await
+        .expect_err("inactive parent turn must reject subagent cancel");
+    assert_eq!(sub_inactive_err.kind, PortErrorKind::Conflict);
+
+    // 6. Stale turnId on active Loro session must NOT interrupt u_alice_turn1 and reports alreadyStopped.
+    let stale_res = unwrap_mcp_cancel_json(
+        runtime
+            .execute_async(
+                &caller_alice,
+                AppCommand::McpCancelSession {
+                    workspace_id: ws.clone(),
+                    invoking_session_id: None,
+                    session_id: "current".to_string(),
+                    turn_id: Some(TurnId("u_stale_0".to_string())),
+                    subagent_task_id: None,
+                },
+            )
+            .await
+            .expect("stale turnId cancel"),
+    );
+    assert_eq!(stale_res["ok"], true);
+    assert_eq!(stale_res["applied"], false);
+    assert_eq!(stale_res["alreadyStopped"], true);
+    assert_eq!(stale_res["expectedTurnId"], "u_stale_0");
+    assert!(stale_res.get("activeTurnId").is_some());
+
+    // #4290 stop protection: CancelSession with pause_inbox=true stops u_alice_turn1, reports applied=true,
+    // and keeps the queued mq draft paused instead of promoting it.
+    let prompts_before_stop = acp_state.prompts_sent.lock().expect("prompts").len();
+    let stop_resp = runtime
+        .execute_async(
+            &VerifiedPrincipal::LocalHost {
+                caller_pid: Some(1),
+                account_id: Some(UserId(uid_alice.to_string())),
+            },
+            AppCommand::CancelSession {
+                workspace_id: ws.clone(),
+                session_id: SessionId(sid_alice.to_string()),
+                turn_id: None,
+                subagent_task_id: None,
+                cancel_id: Some("stop-protect-1".to_string()),
+                pause_inbox: true,
+            },
+        )
+        .await
+        .expect("host stop with pause_inbox");
+    assert_eq!(
+        stop_resp,
+        AppResponse::SessionCancelled {
+            session_id: SessionId(sid_alice.to_string()),
+            applied: true,
+        }
+    );
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let st = unwrap_mcp_json(
+                runtime
+                    .query_async(
+                        &caller_alice,
+                        AppQuery::McpGetSessionStatuses {
+                            workspace_id: ws.clone(),
+                            session_ids: vec![sid_alice.to_string()],
+                        },
+                    )
+                    .await
+                    .expect("query alice stopped status"),
+            );
+            let item = &st["items"][0]["value"];
+            if item["summary"]["live"]["working"] == false
+                && item["execution"]["phase"] == "queued"
+                && item["execution"]["queuedTurnCount"] == 1
+                && item["execution"].get("activeTurnId").is_none()
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("session must stop running while retaining queued draft under pause_inbox");
+    assert_eq!(
+        acp_state.prompts_sent.lock().expect("prompts").len(),
+        prompts_before_stop,
+        "#4290 stop protection must not promote queued mq draft after pause_inbox=true"
+    );
+
+    // 7. Delegated child actor session: cancelling child leaves parent busy, cancelling parent leaves child busy.
+    let host_alice = VerifiedPrincipal::LocalHost {
+        caller_pid: Some(2),
+        account_id: Some(UserId(uid_alice.to_string())),
+    };
+    let actor_parent = SessionId("actor-parent-1".to_string());
+    let actor_child = SessionId("actor-child-1".to_string());
+    runtime
+        .execute_async(
+            &host_alice,
+            AppCommand::CreateSession {
+                workspace_id: ws.clone(),
+                session_id: actor_parent.clone(),
+                turn_id: TurnId("t_ap_1".to_string()),
+                local_project_id: None,
+                base_branch: None,
+                use_worktree: false,
+                adapter_id: "ok".to_string(),
+                custom_acp: None,
+                mcp_server_ids: Vec::new(),
+                prompt: "parent task".to_string(),
+            },
+        )
+        .await
+        .expect("create actor parent");
+    let parent_handle = runtime
+        .session_handle(&ws, &actor_parent)
+        .expect("parent handle");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !matches!(
+            parent_handle.inspect_phase().await,
+            Ok(SessionPhase::Running(_))
+        ) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("parent running");
+
+    let parent_agent = agent_caller(&ws, &actor_parent.0, mid, uid_alice);
+    runtime
+        .execute_async(
+            &parent_agent,
+            AppCommand::DelegateChildSession {
+                workspace_id: ws.clone(),
+                parent_session_id: actor_parent.clone(),
+                child_session_id: actor_child.clone(),
+                turn_id: TurnId("t_ac_1".to_string()),
+                operation_id: Some("op_child_cancel_1".to_string()),
+                adapter_id: "ok".to_string(),
+                custom_acp: None,
+                prompt: "child task".to_string(),
+            },
+        )
+        .await
+        .expect("delegate child");
+    let child_handle = runtime
+        .session_handle(&ws, &actor_child)
+        .expect("child handle");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !matches!(
+            child_handle.inspect_phase().await,
+            Ok(SessionPhase::Running(_))
+        ) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("child running");
+
+    let child_agent = agent_caller(&ws, &actor_child.0, mid, uid_alice);
+    let child_cancel = unwrap_mcp_cancel_json(
+        runtime
+            .execute_async(
+                &child_agent,
+                AppCommand::McpCancelSession {
+                    workspace_id: ws.clone(),
+                    invoking_session_id: None,
+                    session_id: "current".to_string(),
+                    turn_id: None,
+                    subagent_task_id: None,
+                },
+            )
+            .await
+            .expect("child cancels current"),
+    );
+    assert_eq!(child_cancel["ok"], true);
+    assert_eq!(child_cancel["sessionId"], actor_child.0);
+    assert_eq!(child_cancel["applied"], true);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !matches!(
+            child_handle.inspect_phase().await,
+            Ok(SessionPhase::Idle { .. })
+        ) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("child returns to idle");
+    assert!(
+        matches!(
+            parent_handle.inspect_phase().await,
+            Ok(SessionPhase::Running(_))
+        ),
+        "cancelling child must keep parent running"
+    );
+
+    let parent_cancel_idle_check = runtime
+        .execute_async(
+            &host_alice,
+            AppCommand::CancelSession {
+                workspace_id: ws,
+                session_id: actor_child,
+                turn_id: None,
+                subagent_task_id: None,
+                cancel_id: None,
+                pause_inbox: false,
+            },
+        )
+        .await
+        .expect("cancel idle actor");
+    assert_eq!(
+        parent_cancel_idle_check,
+        AppResponse::SessionCancelled {
+            session_id: SessionId("actor-child-1".to_string()),
+            applied: false,
+        }
+    );
+
+    runtime.shutdown().await;
 }

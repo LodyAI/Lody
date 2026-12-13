@@ -466,6 +466,41 @@ pub(super) fn matches_pull_request(
     true
 }
 
+fn unwrap_markdown_link(raw: &str) -> &str {
+    let Some(after_open) = raw.strip_prefix('[') else {
+        return raw;
+    };
+    let bytes = after_open.as_bytes();
+    let mut i = 0;
+    let mut close_bracket = None;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'[' => return raw,
+            b']' => {
+                close_bracket = Some(i);
+                break;
+            }
+            _ => i += 1,
+        }
+    }
+    let Some(idx) = close_bracket else {
+        return raw;
+    };
+    let rest = &after_open[idx + 1..];
+    let Some(inner) = rest.strip_prefix('(').and_then(|s| s.strip_suffix(')')) else {
+        return raw;
+    };
+    if inner.is_empty()
+        || inner
+            .chars()
+            .any(|c| c == '(' || c == ')' || c.is_whitespace())
+    {
+        return raw;
+    }
+    inner
+}
+
 pub(super) fn normalize_mcp_session_reference(
     raw: Option<&str>,
     current_workspace_id: &str,
@@ -475,11 +510,19 @@ pub(super) fn normalize_mcp_session_reference(
         return Ok(current_session_id.to_string());
     };
     if trimmed == "current" {
+        if current_session_id.trim().is_empty() {
+            return Err(McpStructuredError::new(
+                "INVALID_INPUT",
+                "current session reference requires an invoking session context",
+                false,
+            ));
+        }
         return Ok(current_session_id.to_string());
     }
-    if let Some(rest) = trimmed
+    let cand = unwrap_markdown_link(trimmed);
+    if let Some(rest) = cand
         .strip_prefix("lody://session/")
-        .or_else(|| trimmed.strip_prefix("session://"))
+        .or_else(|| cand.strip_prefix("session://"))
     {
         let (path_part, query_part) = match rest.split_once('?') {
             Some((p, q)) => (p, Some(q)),
@@ -495,24 +538,29 @@ pub(super) fn normalize_mcp_session_reference(
         }
         if let Some(q) = query_part {
             for pair in q.split('&') {
-                if let Some((k, v)) = pair.split_once('=')
-                    && k == "workspace"
-                    && !v.is_empty()
-                    && v != current_workspace_id
-                {
-                    return Err(McpStructuredError::new(
-                        "INVALID_INPUT",
-                        format!(
-                            "Session URI workspace '{v}' does not match active workspace '{current_workspace_id}'"
-                        ),
-                        false,
-                    ));
+                if let Some((k, v)) = pair.split_once('=') {
+                    if k == "tab" && !v.is_empty() {
+                        return Err(McpStructuredError::new(
+                            "INVALID_INPUT",
+                            "Use the child session ID directly for MCP requests",
+                            false,
+                        ));
+                    }
+                    if k == "workspace" && !v.is_empty() && v != current_workspace_id {
+                        return Err(McpStructuredError::new(
+                            "INVALID_INPUT",
+                            format!(
+                                "Session URI workspace '{v}' does not match active workspace '{current_workspace_id}'"
+                            ),
+                            false,
+                        ));
+                    }
                 }
             }
         }
         return Ok(target_id.to_string());
     }
-    Ok(trimmed.to_string())
+    Ok(cand.to_string())
 }
 
 fn is_terminal_turn_status(status: &str) -> bool {

@@ -1,9 +1,10 @@
 use std::sync::Arc;
 
 use lody_app::{
-    AppQuery, AppResponse, ApplicationService, MAX_MCP_STATUS_BATCH_SIZE, McpErrorEnvelope,
-    McpSessionHistoryQuery, McpSessionListQuery, McpSessionReadOutcome, McpStructuredError,
-    PortError, PortErrorKind, SessionId, VerifiedPrincipal, WorkspaceId,
+    AppCommand, AppQuery, AppResponse, ApplicationService, MAX_MCP_STATUS_BATCH_SIZE,
+    McpErrorEnvelope, McpSessionCancelOutcome, McpSessionHistoryQuery, McpSessionListQuery,
+    McpSessionReadOutcome, McpStructuredError, PortError, PortErrorKind, SessionId,
+    VerifiedPrincipal, WorkspaceId,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -12,6 +13,12 @@ use serde_json::Value;
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct SessionStatusManyArgs {
     session_ids: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SessionCancelArgs {
+    session_id: String,
 }
 
 fn mcp_raw_text_result(text: String, is_error: bool) -> Value {
@@ -213,4 +220,87 @@ pub(crate) async fn handle_session_history(
         },
     )
     .await
+}
+
+pub(crate) async fn handle_session_cancel(
+    service: Arc<dyn ApplicationService>,
+    caller: VerifiedPrincipal,
+    workspace_id: WorkspaceId,
+    default_session_id: &SessionId,
+    args: &Value,
+) -> Value {
+    let obj = match normalize_object_args(args) {
+        Ok(obj) => obj,
+        Err(err_val) => return err_val,
+    };
+    let parsed: SessionCancelArgs = match serde_json::from_value(obj) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            return mcp_structured_error_result(
+                "INVALID_INPUT",
+                format!("invalid lody_session_cancel arguments: {err}"),
+                false,
+            );
+        }
+    };
+    if parsed.session_id.trim().is_empty() {
+        return mcp_structured_error_result(
+            "INVALID_INPUT",
+            "sessionId must be a non-empty string",
+            false,
+        );
+    }
+    let invoking_session_id =
+        (!default_session_id.0.trim().is_empty()).then(|| default_session_id.clone());
+    let cmd = AppCommand::McpCancelSession {
+        workspace_id,
+        invoking_session_id,
+        session_id: parsed.session_id,
+        turn_id: None,
+        subagent_task_id: None,
+    };
+    match tokio::task::spawn_blocking(move || service.execute(&caller, cmd)).await {
+        Ok(Ok(AppResponse::McpSessionCancel(outcome))) => match outcome {
+            McpSessionCancelOutcome::Json { payload } => mcp_envelope_result(&payload, false),
+            McpSessionCancelOutcome::Error { error } => {
+                mcp_envelope_result(&McpErrorEnvelope::from_error(error), true)
+            }
+        },
+        Ok(Ok(AppResponse::SessionCancelled {
+            session_id,
+            applied,
+        })) => {
+            if applied {
+                mcp_envelope_result(
+                    &serde_json::json!({
+                        "ok": true,
+                        "sessionId": session_id.0,
+                        "applied": true,
+                    }),
+                    false,
+                )
+            } else {
+                mcp_envelope_result(
+                    &serde_json::json!({
+                        "ok": true,
+                        "sessionId": session_id.0,
+                        "applied": false,
+                        "alreadyStopped": true,
+                    }),
+                    false,
+                )
+            }
+        }
+        Ok(Ok(_)) => mcp_structured_error_result(
+            "INTERNAL_ERROR",
+            "unexpected application response for MCP session cancel",
+            false,
+        ),
+        Ok(Err(err)) => port_error_to_mcp_result(&err),
+        Err(err) => mcp_structured_error_result(
+            "INTERNAL_ERROR",
+            format!("MCP session cancel task failed: {err}"),
+            true,
+        ),
+    }
 }

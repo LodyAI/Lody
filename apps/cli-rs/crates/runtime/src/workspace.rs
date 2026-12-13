@@ -686,6 +686,63 @@ impl DaemonRuntime {
         })
     }
 
+    pub(crate) async fn execute_cancel_session_core(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+        turn_id: Option<&str>,
+        subagent_task_id: Option<&str>,
+        cancel_id: Option<&str>,
+        pause_inbox: bool,
+    ) -> PortResult<crate::loro_cancel::CancelOutcome> {
+        if let Some(handle) = self.session_handle(workspace_id, session_id) {
+            let out = handle
+                .cancel_targeted(turn_id, subagent_task_id, cancel_id, pause_inbox)
+                .await?;
+            if out.paused_inbox && self.deps.engine.is_connected() {
+                self.deps
+                    .engine
+                    .set_message_queue_paused(workspace_id, session_id, true)
+                    .log_warn_if_err("runtime.pause_mq_on_cancel");
+            }
+            return Ok(out);
+        }
+        if let Some(runner) = &self.loro_runner {
+            return runner
+                .cancel_session_targeted(
+                    workspace_id,
+                    &session_id.0,
+                    turn_id,
+                    subagent_task_id,
+                    cancel_id,
+                    pause_inbox,
+                )
+                .await;
+        }
+        if subagent_task_id.is_some() {
+            return Err(PortError::new(
+                PortErrorKind::Conflict,
+                "The parent turn is no longer active.",
+            ));
+        }
+        let paused_inbox = pause_inbox && turn_id.is_none();
+        if paused_inbox {
+            self.deps
+                .inbox
+                .set_inbox_paused(workspace_id, session_id, true)?;
+            if self.deps.engine.is_connected() {
+                self.deps
+                    .engine
+                    .set_message_queue_paused(workspace_id, session_id, true)
+                    .log_warn_if_err("runtime.pause_mq_on_cancel");
+            }
+        }
+        Ok(crate::loro_cancel::CancelOutcome {
+            applied: false,
+            paused_inbox,
+        })
+    }
+
     pub(crate) fn is_session_archived(
         &self,
         workspace_id: &WorkspaceId,

@@ -54,8 +54,8 @@ pub use mcp_session_read::{
     DEFAULT_MCP_SESSION_LIST_LIMIT, MAX_MCP_SESSION_HISTORY_BYTES, MAX_MCP_SESSION_HISTORY_CHARS,
     MAX_MCP_SESSION_HISTORY_LIMIT, MAX_MCP_SESSION_HISTORY_TOKENS, MAX_MCP_SESSION_LIST_LIMIT,
     MAX_MCP_STATUS_BATCH_SIZE, McpErrorEnvelope, McpExecutionContextFilter, McpPullRequestFilter,
-    McpSessionArchiveScope, McpSessionHistoryQuery, McpSessionListQuery, McpSessionReadOutcome,
-    McpSessionStatusItem, McpSessionStatusesPayload, McpStructuredError,
+    McpSessionArchiveScope, McpSessionCancelOutcome, McpSessionHistoryQuery, McpSessionListQuery,
+    McpSessionReadOutcome, McpSessionStatusItem, McpSessionStatusesPayload, McpStructuredError,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -156,6 +156,16 @@ pub enum AppCommand {
         #[serde(default)]
         cancel_id: Option<String>,
         pause_inbox: bool,
+    },
+    McpCancelSession {
+        workspace_id: WorkspaceId,
+        #[serde(default)]
+        invoking_session_id: Option<SessionId>,
+        session_id: String,
+        #[serde(default)]
+        turn_id: Option<TurnId>,
+        #[serde(default)]
+        subagent_task_id: Option<String>,
     },
     ReplyPermission {
         workspace_id: WorkspaceId,
@@ -269,6 +279,7 @@ impl AppCommand {
             | Self::SendChat { workspace_id, .. }
             | Self::SteerTurn { workspace_id, .. }
             | Self::CancelSession { workspace_id, .. }
+            | Self::McpCancelSession { workspace_id, .. }
             | Self::ReplyPermission { workspace_id, .. }
             | Self::DelegateChildSession { workspace_id, .. }
             | Self::ArchiveSession { workspace_id, .. }
@@ -310,6 +321,7 @@ impl AppCommand {
                 | Self::SendChat { .. }
                 | Self::SteerTurn { .. }
                 | Self::CancelSession { .. }
+                | Self::McpCancelSession { .. }
                 | Self::ReplyPermission { .. }
                 | Self::DelegateChildSession { .. }
                 | Self::ArchiveSession { .. }
@@ -653,7 +665,10 @@ pub enum AppResponse {
     },
     SessionCancelled {
         session_id: SessionId,
+        #[serde(default)]
+        applied: bool,
     },
+    McpSessionCancel(McpSessionCancelOutcome),
     PermissionReplied {
         session_id: SessionId,
         request_id: String,
@@ -756,6 +771,15 @@ pub fn enforce_command_policy(
                 return Err(PortError::new(
                     PortErrorKind::Forbidden,
                     "agent session principal can only delegate from its own invoking session",
+                ));
+            }
+            AppCommand::McpCancelSession {
+                invoking_session_id: Some(invoking_session_id),
+                ..
+            } if invoking_session_id != caller_sid => {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "agent session principal cannot spoof invoking_session_id",
                 ));
             }
             AppCommand::ProposeSchedule {
