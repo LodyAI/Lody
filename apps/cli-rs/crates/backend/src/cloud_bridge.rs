@@ -101,7 +101,8 @@ struct CloudCoordinator {
     known_cloud_workspaces: Mutex<BTreeSet<String>>,
     active_session_presence: Mutex<BTreeMap<(String, String), Value>>,
     presence_states: Mutex<BTreeMap<String, remote_dispatch::WorkspacePresenceState>>,
-    link_ready_notify: Arc<tokio::sync::Notify>,
+    link_ready_tx: tokio::sync::watch::Sender<u64>,
+    _link_ready_rx: tokio::sync::watch::Receiver<u64>,
 }
 
 #[async_trait::async_trait]
@@ -114,6 +115,11 @@ impl WorkspaceTokenRefresher for CloudCoordinator {
 }
 
 impl CloudCoordinator {
+    pub(super) fn notify_link_state_changed(&self) {
+        self.link_ready_tx
+            .send_modify(|version| *version = version.wrapping_add(1));
+    }
+
     fn is_transient_session_bootstrap_error(err: &PortError) -> bool {
         err.disposition.is_retryable()
             || matches!(
@@ -187,7 +193,7 @@ impl CloudCoordinator {
             .lock()
             .retain(|(ws, _), _| ws != workspace_id);
         self.presence_states.lock().remove(workspace_id);
-        self.link_ready_notify.notify_waiters();
+        self.notify_link_state_changed();
     }
 
     async fn reconcile_cloud_catalog(self: &Arc<Self>, bootstrap: RemoteCatalogBootstrap) {
@@ -248,7 +254,8 @@ impl CloudCoordinator {
             &self.root_cancel,
         );
         map.insert(workspace_id.to_string(), Arc::clone(&link));
-        self.link_ready_notify.notify_waiters();
+        drop(map);
+        self.notify_link_state_changed();
         link
     }
 
@@ -2676,6 +2683,7 @@ impl RemoteSyncBridge for CloudSyncBridge {
             .iter()
             .map(|workspace| workspace.workspace_id.clone())
             .collect();
+        let (link_ready_tx, _link_ready_rx) = tokio::sync::watch::channel(0_u64);
         let coordinator = Arc::new(CloudCoordinator {
             ctx,
             convex,
@@ -2695,7 +2703,8 @@ impl RemoteSyncBridge for CloudSyncBridge {
             known_cloud_workspaces: Mutex::new(initial_workspaces),
             active_session_presence: Mutex::new(BTreeMap::new()),
             presence_states: Mutex::new(BTreeMap::new()),
-            link_ready_notify: Arc::new(tokio::sync::Notify::new()),
+            link_ready_tx,
+            _link_ready_rx,
         });
         let boot_coord = Arc::clone(&coordinator);
         rt.spawn(async move {
