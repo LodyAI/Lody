@@ -2374,7 +2374,8 @@ async fn runtime_schedule_mutations_enforce_human_authority_trigger_validation_a
         PortErrorKind::InvalidInput
     );
 
-    // 4) Full human create -> pause -> edit -> resume -> delete lifecycle through LocalService.
+    // 4) Local TS create fails closed as Unavailable with zero partial writes;
+    //    executable Rust-native schedules still support pause -> resume -> delete.
     assert_eq!(
         svc.execute(
             &human,
@@ -2386,40 +2387,12 @@ async fn runtime_schedule_mutations_enforce_human_authority_trigger_validation_a
                 draft: draft.clone(),
             },
         )
-        .unwrap(),
-        AppResponse::ScheduleMutated {
-            schedule_id: "rt_s1".to_string()
-        }
+        .unwrap_err()
+        .kind,
+        PortErrorKind::Unavailable
     );
-    assert!(matches!(
-        svc.execute(
-            &human,
-            AppCommand::PauseSchedule {
-                workspace_id: ws.clone(),
-                invoking_session_id: None,
-                schedule_id: "rt_s1".to_string(),
-                request_id: "rt_p1".to_string(),
-            },
-        )
-        .unwrap(),
-        AppResponse::SchedulePaused { changed: true, .. }
-    ));
-
-    let mut edited = draft.clone();
-    edited["title"] = json!("Runtime Schedule V2");
-    svc.execute(
-        &human,
-        AppCommand::EditSchedule {
-            workspace_id: ws.clone(),
-            invoking_session_id: None,
-            schedule_id: "rt_s1".to_string(),
-            request_id: "rt_e1".to_string(),
-            draft: edited,
-        },
-    )
-    .unwrap();
     let AppResponse::ScheduleRead {
-        schedule: Some(rec_after_edit),
+        schedule: after_unavail,
     } = svc
         .query(
             &human,
@@ -2431,21 +2404,62 @@ async fn runtime_schedule_mutations_enforce_human_authority_trigger_validation_a
         )
         .unwrap()
     else {
-        panic!("expected edited schedule");
+        panic!("expected empty schedule read after Unavailable create");
     };
-    assert!(!rec_after_edit.enabled);
-    assert_eq!(rec_after_edit.title, "Runtime Schedule V2");
+    assert!(after_unavail.is_none());
 
-    svc.execute(
-        &human,
-        AppCommand::ResumeSchedule {
-            workspace_id: ws.clone(),
-            invoking_session_id: None,
-            schedule_id: "rt_s1".to_string(),
-            request_id: "rt_res1".to_string(),
+    let native = ScheduleRecord {
+        schedule_id: "rt_rust_1".to_string(),
+        workspace_id: ws.clone(),
+        session_id: None,
+        author_user_id: owner.clone(),
+        machine_id: mid.clone(),
+        title: "Runtime Native Schedule".to_string(),
+        rule: json!({ "kind": "cron", "expression": "15 4 * * *", "timeZone": "UTC" }),
+        prompt_text: "Run native schedule".to_string(),
+        enabled: true,
+        activation_id: "rt_act_1".to_string(),
+        active_from: 1_700_000_000_000,
+        misfire_policy: ScheduleMisfirePolicy::Skip,
+        overlap_policy: ScheduleOverlapPolicy::Skip,
+        destination: ScheduleDestination::NewSession,
+        retry_policy: ScheduleRetryPolicy {
+            max_attempts: 2,
+            dispatch_max_age_ms: 300_000,
         },
-    )
-    .unwrap();
+        adapter_id: "cfg_codex".to_string(),
+        definition_fingerprint: "fp-rt-rust-1".to_string(),
+        content_revision: 1,
+    };
+    schedule_repo.upsert_schedule(&native).unwrap();
+    assert!(matches!(
+        svc.execute(
+            &human,
+            AppCommand::PauseSchedule {
+                workspace_id: ws.clone(),
+                invoking_session_id: None,
+                schedule_id: "rt_rust_1".to_string(),
+                request_id: "rt_p1".to_string(),
+            },
+        )
+        .unwrap(),
+        AppResponse::SchedulePaused { changed: true, .. }
+    ));
+    assert_eq!(
+        svc.execute(
+            &human,
+            AppCommand::ResumeSchedule {
+                workspace_id: ws.clone(),
+                invoking_session_id: None,
+                schedule_id: "rt_rust_1".to_string(),
+                request_id: "rt_res1".to_string(),
+            },
+        )
+        .unwrap(),
+        AppResponse::ScheduleMutated {
+            schedule_id: "rt_rust_1".to_string()
+        }
+    );
     let AppResponse::ScheduleRead {
         schedule: Some(rec_after_resume),
     } = svc
@@ -2454,21 +2468,27 @@ async fn runtime_schedule_mutations_enforce_human_authority_trigger_validation_a
             AppQuery::GetSchedule {
                 workspace_id: ws.clone(),
                 invoking_session_id: None,
-                schedule_id: "rt_s1".to_string(),
+                schedule_id: "rt_rust_1".to_string(),
             },
         )
         .unwrap()
     else {
-        panic!("expected resumed schedule");
+        panic!("expected resumed Rust-native schedule");
     };
     assert!(rec_after_resume.enabled);
+    assert!(
+        schedule_repo
+            .get_managed_schedule(&ws, "rt_rust_1")
+            .unwrap()
+            .is_some_and(|r| r.enabled)
+    );
 
     svc.execute(
         &human,
         AppCommand::DeleteSchedule {
             workspace_id: ws.clone(),
             invoking_session_id: None,
-            schedule_id: "rt_s1".to_string(),
+            schedule_id: "rt_rust_1".to_string(),
         },
     )
     .unwrap();
@@ -2480,7 +2500,7 @@ async fn runtime_schedule_mutations_enforce_human_authority_trigger_validation_a
             AppQuery::GetSchedule {
                 workspace_id: ws,
                 invoking_session_id: None,
-                schedule_id: "rt_s1".to_string(),
+                schedule_id: "rt_rust_1".to_string(),
             },
         )
         .unwrap()

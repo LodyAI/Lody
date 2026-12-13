@@ -1065,6 +1065,7 @@ mod moved_tests {
             ids: Arc<SequentialIdGenerator>,
             clock: Arc<VirtualClock>,
             recorded: parking_lot::Mutex<Vec<String>>,
+            unavailable_create: parking_lot::Mutex<bool>,
         }
 
         impl ApplicationService for RecordingScheduleService {
@@ -1083,6 +1084,12 @@ mod moved_tests {
                             return Err(PortError::new(
                                 PortErrorKind::Forbidden,
                                 "Schedule enablement requires a human action",
+                            ));
+                        }
+                        if *self.unavailable_create.lock() {
+                            return Err(PortError::new(
+                                PortErrorKind::Unavailable,
+                                "creating TS schedules is unavailable until local TS schedule execution is supported",
                             ));
                         }
                         self.recorded.lock().push(format!("create:{schedule_id}"));
@@ -1156,6 +1163,7 @@ mod moved_tests {
             ids: Arc::new(SequentialIdGenerator::new(1)),
             clock: Arc::new(VirtualClock::new(1_700_000_000_000)),
             recorded: parking_lot::Mutex::new(Vec::new()),
+            unavailable_create: parking_lot::Mutex::new(false),
         });
         let svc: Arc<dyn ApplicationService> = Arc::clone(&svc_concrete) as _;
         let state = Arc::new(ServerState {
@@ -1253,6 +1261,23 @@ mod moved_tests {
         assert_eq!(
             *svc_concrete.recorded.lock(),
             vec!["create:s1", "edit:s1", "resume:s1", "delete:s1"]
+        );
+
+        // Unavailable local TS schedule creation returns HTTP 200 `{ ok: false, error }`.
+        *svc_concrete.unavailable_create.lock() = true;
+        let (st_unavail, j_unavail) = post(json!({
+            "machineId": "m-sched-http",
+            "workspaceId": "ws-1",
+            "command": { "action": "create", "scheduleId": "s2", "requestId": "r4", "draft": {} }
+        }))
+        .await;
+        assert_eq!(st_unavail, StatusCode::OK);
+        assert_eq!(j_unavail["ok"], false);
+        assert!(
+            j_unavail["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("unavailable until local TS schedule execution is supported")
         );
     }
 }
