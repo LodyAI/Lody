@@ -16,6 +16,7 @@ use lody_ports::{
     MachineAccessDecision, MachineId, PlatformCapability, PortError, PortErrorKind, PortResult,
     StreamsSyncToken, UserId, VirtualClock, WorkspaceId, WorkspaceSecurityMode,
 };
+use loro_e2ee::loro_e2ee_core::ProtocolProfile;
 use loro_e2ee::{MemE2eeStore, SimControlCloud};
 use loro_repo_client::loro_repo_types::{
     ClientEnvelope, ClientRequest, EngineIdentity, KEYRING_SECRET_FRAME_TAG, RemoteConfig,
@@ -610,7 +611,7 @@ fn assert_has_ts_exclusion_routes(cfg: &RemoteConfig) {
 
 #[tokio::test]
 async fn encrypted_workspace_configures_isolated_remote_aad_routes_and_auth_refresh() {
-    let cloud = Arc::new(SimControlCloud::new());
+    let cloud = Arc::new(SimControlCloud::new(ProtocolProfile::LODY_V1));
     let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
     let (runtime, wire, backend, _) = make_client(
         cloud,
@@ -793,7 +794,7 @@ async fn encrypted_workspace_configures_isolated_remote_aad_routes_and_auth_refr
 
 #[tokio::test]
 async fn encrypted_workspace_key_timing_and_multi_workspace_isolation() {
-    let cloud = Arc::new(SimControlCloud::new());
+    let cloud = Arc::new(SimControlCloud::new(ProtocolProfile::LODY_V1));
     let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
     let (admin, _, _, _) = make_client(
         Arc::clone(&cloud),
@@ -1039,7 +1040,7 @@ async fn encrypted_workspace_key_timing_and_multi_workspace_isolation() {
 
 #[tokio::test]
 async fn encrypted_remote_rejects_bad_config_revocation_and_never_falls_back_to_plaintext() {
-    let cloud = Arc::new(SimControlCloud::new());
+    let cloud = Arc::new(SimControlCloud::new(ProtocolProfile::LODY_V1));
     let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
     let (admin, _, _, _) =
         make_client(Arc::clone(&cloud), Arc::clone(&clock), "https://gw.example");
@@ -1314,7 +1315,7 @@ async fn encrypted_remote_rejects_bad_config_revocation_and_never_falls_back_to_
 
 #[tokio::test]
 async fn encrypted_workspace_preserves_offline_and_transient_network_local_access() {
-    let cloud = Arc::new(SimControlCloud::new());
+    let cloud = Arc::new(SimControlCloud::new(ProtocolProfile::LODY_V1));
     let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
     let (rt_offline, offline_wire, offline_backend, _) =
         make_client(Arc::clone(&cloud), Arc::clone(&clock), "https://gw.example");
@@ -1515,7 +1516,7 @@ async fn encrypted_remote_cached_grant_hit_rejects_after_stop_start_without_pois
         }
     }
 
-    let cloud = Arc::new(SimControlCloud::new());
+    let cloud = Arc::new(SimControlCloud::new(ProtocolProfile::LODY_V1));
     let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
     let (repo_client, wire) = spawn_test_wire_server();
     let backend = Arc::new(ScriptedControlBackend {
