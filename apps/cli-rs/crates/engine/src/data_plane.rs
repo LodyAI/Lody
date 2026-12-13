@@ -1412,6 +1412,99 @@ impl DataPlaneSyncPort for LoroEngineHub {
             imported_at,
         )
     }
+
+    fn create_loro_session_meta(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        fields: &BTreeMap<String, Value>,
+    ) -> PortResult<()> {
+        let session_room = RoomKey::doc(format!("session-{session_id}"));
+        self.ensure_room(workspace_id, &session_room, BTreeMap::new())?;
+        crate::session_loro::write_session_meta_entry(self, workspace_id, session_id, true, fields)
+    }
+
+    fn list_machine_agent_configs(
+        &self,
+        workspace_id: &WorkspaceId,
+        machine_id: &str,
+    ) -> PortResult<Vec<Value>> {
+        let mut by_id: BTreeMap<String, Value> = BTreeMap::new();
+        if machine_id == self.machine_id().0
+            && self.data_dir().is_some()
+            && self.workspace_e2ee_state(workspace_id).is_none()
+            && let Ok(private_rows) = self.owner_list(workspace_id)
+        {
+            for cfg in private_rows {
+                if let Some(id) = cfg.get("id").and_then(Value::as_str).map(str::trim)
+                    && !id.is_empty()
+                {
+                    by_id.insert(id.to_string(), cfg);
+                }
+            }
+        }
+        let machine_flock_id = format!("{}:mf:{machine_id}", workspace_id.0);
+        let machine_flock = RoomKey::flock(machine_flock_id);
+        for (key, val) in self.flock_scan_prefix(workspace_id, &machine_flock, &["agentConfig"])? {
+            if let Some(id) = key.get(1).map(String::as_str)
+                && val.is_object()
+            {
+                by_id.entry(id.to_string()).or_insert(val);
+            }
+        }
+        let meta_room = RoomKey::meta();
+        for (key, val) in self.flock_scan_prefix(workspace_id, &meta_room, &["e"])? {
+            if let Some(room_id) = key.get(1)
+                && let Some(config_id) = room_id.strip_prefix("agent-")
+                && val.as_bool() == Some(true)
+                && !by_id.contains_key(config_id)
+                && let Some(cfg) = self.read_agent_config(workspace_id, machine_id, config_id)?
+            {
+                by_id.insert(config_id.to_string(), cfg);
+            }
+        }
+        Ok(by_id.into_values().collect())
+    }
+
+    fn read_local_project_entry(
+        &self,
+        workspace_id: &WorkspaceId,
+        machine_id: &str,
+        project_id: &str,
+    ) -> PortResult<Option<Value>> {
+        let machine_flock_id = format!("{}:mf:{machine_id}", workspace_id.0);
+        let machine_flock = RoomKey::flock(machine_flock_id);
+        self.flock_get_optional(workspace_id, &machine_flock, &["localProject", project_id])
+    }
+
+    fn list_machine_mcp_servers(
+        &self,
+        workspace_id: &WorkspaceId,
+        machine_id: &str,
+    ) -> PortResult<Vec<Value>> {
+        let machine_flock_id = format!("{}:mf:{machine_id}", workspace_id.0);
+        let machine_flock = RoomKey::flock(machine_flock_id);
+        let mut out = Vec::new();
+        for (key, mut val) in
+            self.flock_scan_prefix(workspace_id, &machine_flock, &["mcpServer"])?
+        {
+            if let Some(id) = key.get(1)
+                && let Some(obj) = val.as_object_mut()
+            {
+                obj.entry("id".to_string()).or_insert_with(|| json!(id));
+                out.push(val);
+            }
+        }
+        Ok(out)
+    }
+
+    fn has_ready_loro_mq_entry(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+    ) -> PortResult<bool> {
+        crate::session_loro::has_ready_mq_entry(self, workspace_id, session_id)
+    }
 }
 
 #[cfg(test)]

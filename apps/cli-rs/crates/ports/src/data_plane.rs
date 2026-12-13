@@ -855,6 +855,21 @@ pub enum LoroSessionDocMutation {
         text: String,
         timestamp: String,
     },
+    AppendUserTurn {
+        turn_id: String,
+        user_id: String,
+        #[serde(default)]
+        author: Option<Value>,
+        status: String,
+        text: String,
+        #[serde(default)]
+        items: Option<Vec<Value>>,
+        input_config: Value,
+        timestamp: String,
+    },
+    EnqueueMqMessage {
+        item: Value,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1268,6 +1283,48 @@ pub trait DataPlaneSyncPort: Send + Sync {
             PortErrorKind::Unavailable,
             "workspace bundle receipt write is not supported by this data plane",
         ))
+    }
+
+    fn create_loro_session_meta(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        fields: &std::collections::BTreeMap<String, Value>,
+    ) -> PortResult<()> {
+        self.update_loro_session_meta_fields(workspace_id, session_id, fields)
+    }
+
+    fn list_machine_agent_configs(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _machine_id: &str,
+    ) -> PortResult<Vec<Value>> {
+        Ok(Vec::new())
+    }
+
+    fn read_local_project_entry(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _machine_id: &str,
+        _project_id: &str,
+    ) -> PortResult<Option<Value>> {
+        Ok(None)
+    }
+
+    fn list_machine_mcp_servers(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _machine_id: &str,
+    ) -> PortResult<Vec<Value>> {
+        Ok(Vec::new())
+    }
+
+    fn has_ready_loro_mq_entry(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _session_id: &str,
+    ) -> PortResult<bool> {
+        Ok(false)
     }
 }
 

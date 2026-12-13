@@ -11,6 +11,7 @@ pub mod execution;
 pub mod identity;
 pub mod machine_monitor;
 pub mod monitor_lease;
+pub mod operations;
 pub mod session_history;
 pub mod storage;
 pub mod workspace_bundle;
@@ -92,6 +93,13 @@ pub use machine_monitor::{
     platform_machine_monitor_sample_ms,
 };
 pub use monitor_lease::{MonitorLeaseEffect, MonitorLeaseMachine, MonitorLeasePhase};
+pub use operations::{
+    AcceptOperationOutcome, AcceptOperationRequest, CHAIN_DEPTH_MAX, CHAIN_DEPTH_WARN_THRESHOLD,
+    OPERATION_DEFAULT_DEADLINE_MS, OPERATION_MAX_DEADLINE_MS, OPERATION_MIN_DEADLINE_MS,
+    OperationItemError, OperationItemRecord, OperationItemStatus, OperationKind, OperationState,
+    SettledOperationNotice, StoredOperationRecord, build_operation_completion_value,
+    format_iso_millis,
+};
 pub use session_history::{
     SessionHistoryReadResult, SessionHistoryRpcPort, SessionHistorySubscriptionSink,
     SessionHistoryWriteResult, SessionLiveActivity, SessionLiveStatus,

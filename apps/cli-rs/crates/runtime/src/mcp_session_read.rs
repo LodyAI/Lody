@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 impl DaemonRuntime {
-    async fn authorize_mcp_caller(
+    pub(super) async fn authorize_mcp_caller(
         &self,
         caller: &VerifiedPrincipal,
         workspace_id: &WorkspaceId,
@@ -120,7 +120,7 @@ impl DaemonRuntime {
         }
     }
 
-    async fn load_workspace_session_metas(
+    pub(super) async fn load_workspace_session_metas(
         &self,
         workspace_id: &WorkspaceId,
     ) -> PortResult<BTreeMap<String, NormalizedSessionMeta>> {
@@ -237,7 +237,7 @@ impl DaemonRuntime {
         Ok(by_id)
     }
 
-    async fn read_session_raw_history_entries(
+    pub(super) async fn read_session_raw_history_entries(
         &self,
         workspace_id: &WorkspaceId,
         session_id: &str,
@@ -299,7 +299,7 @@ impl DaemonRuntime {
         Ok((entries, doc_queued_count))
     }
 
-    async fn resolve_session_live_and_snapshot(
+    pub(super) async fn resolve_session_live_and_snapshot(
         &self,
         workspace_id: &WorkspaceId,
         meta: &NormalizedSessionMeta,
@@ -621,7 +621,7 @@ impl DaemonRuntime {
             .collect()
     }
 
-    fn resolve_session_selector(
+    pub(super) fn resolve_session_selector(
         &self,
         raw: Option<&str>,
         workspace_id: &WorkspaceId,

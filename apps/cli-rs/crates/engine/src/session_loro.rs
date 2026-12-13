@@ -873,7 +873,9 @@ pub(crate) fn roost_replace_raw_entries(
 
 mod admission;
 mod queue;
+mod write;
 pub(crate) use admission::{read_pending_loro_session_turns, rpc_turn_state};
+pub(crate) use write::has_ready_mq_entry;
 
 enum DrainList {
     History,
@@ -1364,6 +1366,34 @@ fn mutate_roost_session_entries(
             timestamp,
             *now_ms,
         ),
+        LoroSessionDocMutation::EnqueueMqMessage { .. } => {
+            unreachable!("EnqueueMqMessage handled above")
+        }
+        LoroSessionDocMutation::AppendUserTurn {
+            turn_id,
+            user_id,
+            author,
+            status,
+            text,
+            items,
+            input_config,
+            timestamp,
+        } => {
+            let existing_status = write::append_user_turn_to_roost(
+                hub,
+                workspace_id,
+                session_id,
+                turn_id,
+                user_id,
+                author.as_ref(),
+                status,
+                text,
+                items.as_deref(),
+                input_config,
+                timestamp,
+            )?;
+            Ok(Some(existing_status))
+        }
         LoroSessionDocMutation::AppendInterruptedContinuation {
             interrupted_turn_id,
             continuation_turn_id,
@@ -1416,9 +1446,6 @@ pub(crate) fn mutate_loro_session_doc(
     mutation: &LoroSessionDocMutation,
     replica: Option<&parking_lot::Mutex<Option<LoroDoc>>>,
 ) -> PortResult<Option<String>> {
-    if is_roost {
-        return mutate_roost_session_entries(hub, workspace_id, session_id, mutation);
-    }
     if let LoroSessionDocMutation::PromoteFirstQueuedMessage {
         new_turn_id,
         timestamp,
@@ -1429,11 +1456,17 @@ pub(crate) fn mutate_loro_session_doc(
             hub,
             workspace_id,
             session_id,
-            false,
+            is_roost,
             new_turn_id,
             timestamp,
             *now_ms,
         );
+    }
+    if let LoroSessionDocMutation::EnqueueMqMessage { item } = mutation {
+        return write::commit_mq_enqueue_only(hub, workspace_id, session_id, item);
+    }
+    if is_roost {
+        return mutate_roost_session_entries(hub, workspace_id, session_id, mutation);
     }
     let doc_lock = hub.session_doc_lock(workspace_id, session_id);
     let _doc_guard = doc_lock.lock();
@@ -1707,8 +1740,38 @@ pub(crate) fn mutate_loro_session_doc(
                     .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
             }
         }
-        LoroSessionDocMutation::PromoteFirstQueuedMessage { .. } => {
-            unreachable!("PromoteFirstQueuedMessage handled above")
+        LoroSessionDocMutation::PromoteFirstQueuedMessage { .. }
+        | LoroSessionDocMutation::EnqueueMqMessage { .. } => {
+            unreachable!("PromoteFirstQueuedMessage/EnqueueMqMessage handled above")
+        }
+        LoroSessionDocMutation::AppendUserTurn {
+            turn_id,
+            user_id,
+            author,
+            status,
+            text,
+            items,
+            input_config,
+            timestamp,
+        } => {
+            let (inserted, existing_status) = write::append_user_turn_to_loro_history(
+                &history,
+                turn_id,
+                user_id,
+                author.as_ref(),
+                status,
+                text,
+                items.as_deref(),
+                input_config,
+                timestamp,
+            )?;
+            if !inserted {
+                if let Some(slot) = reusable {
+                    *slot.lock() = Some(doc);
+                }
+                return Ok(Some(existing_status));
+            }
+            returned_id = Some(existing_status);
         }
         LoroSessionDocMutation::AppendInterruptedContinuation {
             interrupted_turn_id,

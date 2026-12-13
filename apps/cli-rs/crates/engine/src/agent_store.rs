@@ -463,6 +463,25 @@ impl LoroEngineHub {
         });
         Ok(Some(config.cloned()))
     }
+    pub(crate) fn owner_list(&self, ws: &WorkspaceId) -> PortResult<Vec<Value>> {
+        let path = self.owner_path(ws)?;
+        let mut stores = self.agents.lock();
+        if !stores.contains_key(ws) {
+            let root = self.data_dir().ok_or_else(unavailable)?;
+            let store = AgentStore::load(root, ws, &self.machine_id().0, &path)?;
+            if !path.try_exists().map_err(|_| unavailable())? && store.rows.is_empty() {
+                return Ok(Vec::new());
+            }
+            stores.insert(ws.clone(), store);
+        }
+        let store = stores.get(ws).ok_or_else(unavailable)?;
+        Ok(store
+            .rows
+            .iter()
+            .filter(|r| r["key"][0] == "agentConfig" && r["value"].is_object())
+            .map(|r| r["value"].clone())
+            .collect())
+    }
     pub(crate) fn control_agents(&self, ws: &WorkspaceId, op: Value) -> PortResult<Value> {
         if self.workspace_e2ee_state(ws).is_some() {
             return Err(unavailable());

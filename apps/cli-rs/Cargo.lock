@@ -2403,6 +2403,7 @@ dependencies = [
  "lody-telemetry",
  "lody-worktree",
  "serde_json",
+ "tempfile",
  "tokio",
 ]
 

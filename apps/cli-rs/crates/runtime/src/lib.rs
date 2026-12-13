@@ -20,6 +20,7 @@ mod loro_session_runner;
 mod loro_workdir;
 pub mod machine_monitor;
 mod mcp_mounts;
+mod mcp_session_orchestration;
 mod mcp_session_read;
 mod mcp_session_read_helpers;
 pub mod pr_poller_runner;
@@ -300,6 +301,7 @@ impl DaemonRuntime {
         &self,
         data_plane: Arc<dyn DataPlaneSyncPort>,
     ) -> loro_session_runner::LoroSessionRunner {
+        let dp_for_hook = Arc::clone(&data_plane);
         let runner = loro_session_runner::LoroSessionRunner::new(
             Arc::clone(&self.deps),
             data_plane,
@@ -312,6 +314,12 @@ impl DaemonRuntime {
         )
         .with_data_dir(self.project_catalog_data_dir.clone());
         runner.set_archived_sessions(Arc::clone(&self.archived_sessions));
+        runner.set_turn_settlement_hook(
+            crate::mcp_session_orchestration::build_turn_settlement_hook(
+                Arc::clone(&self.deps),
+                dp_for_hook,
+            ),
+        );
         let roost_cb = Arc::clone(&self.roost_history);
         runner.set_roost_mutated_callback(Arc::new(move |ws, sid| {
             roost_cb.notify_external_change(ws, &SessionId(sid.to_string()));
@@ -1225,6 +1233,8 @@ impl DaemonRuntime {
                 self.handle_steer_turn_command(caller, workspace_id, session_id, turn_id, prompt)
                     .await
             }
+            AppCommand::McpSessionCreate { req } => self.mcp_session_create(caller, req).await,
+            AppCommand::McpSessionChat { req } => self.mcp_session_chat(caller, req).await,
             AppCommand::CancelSession {
                 workspace_id,
                 session_id,
@@ -1913,6 +1923,8 @@ impl DaemonRuntime {
                 self.mcp_get_session_history(caller, workspace_id, params)
                     .await
             }
+            AppQuery::McpOperationGet { req } => self.mcp_operation_get(caller, req).await,
+            AppQuery::McpOperationList { req } => self.mcp_operation_list(caller, req).await,
             AppQuery::ListSchedules {
                 workspace_id,
                 invoking_session_id,
@@ -2552,7 +2564,9 @@ impl DaemonRuntime {
             | AppQuery::AutomationActivities { .. }
             | AppQuery::McpListSessions { .. }
             | AppQuery::McpGetSessionStatuses { .. }
-            | AppQuery::McpGetSessionHistory { .. } => Err(PortError::new(
+            | AppQuery::McpGetSessionHistory { .. }
+            | AppQuery::McpOperationGet { .. }
+            | AppQuery::McpOperationList { .. } => Err(PortError::new(
                 PortErrorKind::Internal,
                 "async query requires async runtime execution",
             )),
