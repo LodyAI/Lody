@@ -8190,7 +8190,7 @@ function WorkspaceChatLanding({
                   ),
                   commandHint: t(
                     'e2ee.remoteMachine.commandHelp',
-                    'Expires in 10 minutes. You can resume by running the same command. Never send it to an untrusted machine.'
+                    'Expires in 30 minutes. You can resume by running the same command. Never send it to an untrusted machine.'
                   ),
                   encryptedActionLabel: hasE2eeRemoteMachinePairingRuntime
                     ? t('e2ee.remoteMachine.create', 'Create connection command')

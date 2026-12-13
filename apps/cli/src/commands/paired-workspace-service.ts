@@ -72,6 +72,7 @@ function describeStartFailure(result: Exclude<SpawnDaemonRunnerResult, { status:
  */
 export async function startPairedWorkspaceService(
   reference: string,
+  options: { waitingForKey?: boolean } = {},
   overrides: Partial<PairedWorkspaceServicePorts> = {}
 ): Promise<number> {
   const ports = { ...defaultPorts, ...overrides };
@@ -132,7 +133,7 @@ export async function startPairedWorkspaceService(
     return 1;
   }
   ports.log(
-    `Running in the background (PID ${result.pid}); it keeps running after this terminal closes.\nUse 'lody daemon status', 'lody daemon logs' or 'lody daemon stop'.`
+    `${options.waitingForKey ? 'Running in the background, waiting for the workspace key' : 'Running in the background'} (PID ${result.pid}); it keeps running after this terminal closes.\nUse 'lody daemon status', 'lody daemon logs' or 'lody daemon stop'.`
   );
   return 0;
 }
