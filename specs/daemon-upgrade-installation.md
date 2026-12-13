@@ -207,6 +207,8 @@ the installer wrote, and this machine's account and local broker credentials. Th
 ID is kept so a reinstall reconnects as the same machine. PATH lines stay when other
 commands share the directory; the Windows PATH entry is removed only when the installer
 recorded adding it. Logs, sync stores, worktrees and encrypted-workspace device keys stay.
+So does `daemon-service.json`: `lody machine pair` wrote it, not the installer, and it only
+names the paired encrypted workspace whose device keys stay, so a reinstall resumes serving it.
 It prints what it removed and kept, with paths, and how to purge. Another running Host
 (desktop app or `lody start`) stops it before anything changes.
 

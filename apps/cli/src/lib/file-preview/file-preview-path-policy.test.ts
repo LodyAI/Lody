@@ -222,6 +222,7 @@ describe('resolveFilePreviewPath against a real filesystem', () => {
       path.join(homeDir, '.grok', 'config.toml'),
       path.join(homeDir, '.pi', 'agent', 'auth.json'),
       path.join(homeDir, '.pi', 'agent', 'models.json'),
+      path.join(homeDir, '.sorbet', 'credentials.json'),
       path.join(customPiDir, 'auth.json'),
       path.join(customPiDir, 'models.json'),
       path.join(homeDir, '.minimax', 'auth', 'auth-state.json'),

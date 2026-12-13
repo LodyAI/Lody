@@ -1,4 +1,4 @@
-import { contextBridge } from 'electron'
+import { contextBridge, webUtils } from 'electron'
 import { ipcBridge } from './ipc-bridge'
 import { setupRenderer } from '@better-auth/electron/preload'
 import os from 'node:os'
@@ -24,10 +24,15 @@ const bootProfiler = process.env['LODY_E2E_BOOT_PROFILE'] === '1' ? createBootPr
 const clientLossProbe =
   process.argv.includes(E2EE_CLIENT_LOSS_PROBE.argument) && process.env['LODY_E2E'] === '1'
 
+const webUtilsBridge = {
+  getPathForFile: (file: File) => webUtils.getPathForFile(file)
+}
+
 if (process.contextIsolated) {
   try {
     contextBridge.exposeInMainWorld('__LODY_ELECTRON__', true)
     contextBridge.exposeInMainWorld('__LODY_PLATFORM__', platformInfo)
+    contextBridge.exposeInMainWorld('__LODY_WEB_UTILS__', webUtilsBridge)
     if (bootProfiler) contextBridge.exposeInMainWorld('__LODY_E2E_BOOT__', bootProfiler)
     if (clientLossProbe) {
       contextBridge.exposeInMainWorld('__LODY_E2E__', true)
@@ -43,6 +48,8 @@ if (process.contextIsolated) {
   window.__LODY_ELECTRON__ = true
   // @ts-ignore (define in dts)
   window.__LODY_PLATFORM__ = platformInfo
+  // @ts-ignore (define in dts)
+  window.__LODY_WEB_UTILS__ = webUtilsBridge
   if (bootProfiler) legacyWindow.__LODY_E2E_BOOT__ = bootProfiler
   if (clientLossProbe) {
     ;(window as { __LODY_E2E__?: true }).__LODY_E2E__ = true

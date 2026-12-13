@@ -219,7 +219,10 @@ description: Checks diffs
     try {
       const skillPath = join(rootPath, '.agents', 'skills', 'review', 'SKILL.md');
       await mkdir(join(rootPath, '.agents', 'skills', 'review'), { recursive: true });
-      await writeFile(skillPath, '---\nname: Review Bot\n---\nCheck the diff.\n');
+      await writeFile(
+        skillPath,
+        '---\nname: Review Bot\ndisplay_name: 审查助手\n---\nCheck the diff.\n'
+      );
       const service = new LocalProjectControlService(createLogger());
 
       const first = await service.listProjectSkills(rootPath, ['.agents/skills']);
@@ -228,6 +231,16 @@ description: Checks diffs
         content: 'Check the diff.',
       });
       expect(first.unchanged).toBeUndefined();
+      expect(first.groups[0]?.skills[0]).not.toHaveProperty('displayName');
+      const translated = await service.listProjectSkills(rootPath, ['.agents/skills'], {
+        knownFingerprint: first.contentFingerprint,
+        includeDisplayNames: true,
+      });
+      expect(translated.groups[0]?.skills[0]).toMatchObject({
+        name: 'Review Bot',
+        displayName: '审查助手',
+      });
+      expect(translated.contentFingerprint).not.toBe(first.contentFingerprint);
 
       const repeat = await service.listProjectSkills(rootPath, ['.agents/skills'], {
         knownFingerprint: first.contentFingerprint,

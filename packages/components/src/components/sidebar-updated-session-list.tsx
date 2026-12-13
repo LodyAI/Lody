@@ -166,6 +166,7 @@ import {
   useOpenParentConversationPicker,
 } from '@/components/sessions/parent-conversation-picker-dialog';
 import { copyTextToClipboard } from '@/lib/clipboard';
+import { sidebarRowPropsEqual, sidebarRowValueEqual } from '@/lib/sidebar-row-identity';
 
 export type SidebarUpdatedItemKind = SidebarRowKind;
 
@@ -1255,6 +1256,38 @@ type UpdatedItemRowProps = {
   archiveConfirmLabel: string;
 };
 
+/** Per-render objects an unchanged row receives; compared by content, not identity. */
+const UPDATED_ITEM_ROW_VALUE_KEYS: ReadonlySet<string> = new Set(['foldedChildrenActivity']);
+
+/**
+ * The list rebuilds each tree slot, with a fresh `onToggle` closure, on every
+ * render. That closure only toggles this row's own id, so an otherwise equal
+ * slot keeps the row's previous one.
+ */
+function sameOpenedByTreeSlot(
+  prev: SessionRowOpenedByTreeSlot | undefined,
+  next: SessionRowOpenedByTreeSlot | undefined
+): boolean {
+  if (prev === next) return true;
+  if (!prev || !next) return false;
+  const { onToggle: _prevToggle, ...prevRest } = prev as SessionRowOpenedByTreeSlot & {
+    onToggle?: unknown;
+  };
+  const { onToggle: _nextToggle, ...nextRest } = next as SessionRowOpenedByTreeSlot & {
+    onToggle?: unknown;
+  };
+  return sidebarRowValueEqual(prevRest, nextRest);
+}
+
+function updatedItemRowPropsEqual(prev: UpdatedItemRowProps, next: UpdatedItemRowProps): boolean {
+  const { openedByTree: prevTree, ...prevRest } = prev;
+  const { openedByTree: nextTree, ...nextRest } = next;
+  return (
+    sameOpenedByTreeSlot(prevTree, nextTree) &&
+    sidebarRowPropsEqual(prevRest, nextRest, UPDATED_ITEM_ROW_VALUE_KEYS)
+  );
+}
+
 const UpdatedItemRow = memo(function UpdatedItemRow({
   item,
   now,
@@ -2001,7 +2034,7 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
       {menuRow}
     </SessionInfoHoverCard>
   );
-});
+}, updatedItemRowPropsEqual);
 
 UpdatedItemRow.displayName = 'UpdatedItemRow';
 

@@ -33,7 +33,11 @@ import { Spinner } from '@lody/ui/spinner';
 import { Input } from '@lody/ui/input';
 import { toast } from '@/lib/toast';
 import { activeWorkspaceRuntimeAtom, authTokenAtom, type WorkspaceRuntime } from '@/atoms/runtime';
-import { settingsActionIntentAtom, settingsDialogOpenAtom } from '@/atoms/settings';
+import {
+  lodyAgentFeatureEnabledAtom,
+  settingsActionIntentAtom,
+  settingsDialogOpenAtom,
+} from '@/atoms/settings';
 import { sessionMetaCacheAtom } from '@/atoms/doc-meta';
 import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom } from '@/atoms/workspace-context';
 import { localMachineIdAtom } from '@/atoms/local-probe';
@@ -92,6 +96,11 @@ import { useMachineMonitor } from '@/hooks/use-machine-monitor';
 import { useMachineLifecycleCapability } from '@/hooks/use-machine-lifecycle-capability';
 import { useOpenSettings } from '@/hooks/use-open-settings';
 import { CloudMachineCreateButton } from './cloud-machine-create-dialog';
+import {
+  useMachinePairingEntry,
+  type MachinePairingEntry,
+} from '@/components/chat/use-machine-pairing-flow';
+import { AddMachineButton, formatMachinePairingUnavailableReason } from './add-machine-button';
 import { Button } from '@lody/ui/button';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { corner, duration, ease, radius, space } from '@lody/ui/tokens/scales.stylex';
@@ -113,6 +122,7 @@ import {
   buildWorkspaceMachineSelectionPool,
   getMachineIdentityRestoreCandidates,
   resolveDesktopMachineSelection,
+  resolveMachineListFilter,
 } from './machine-selection';
 import { MachinePills } from './machine-pills';
 import {
@@ -142,7 +152,7 @@ import {
   WorkspaceMachineFleetRow,
   type WorkspaceMachineAccordionMeta,
 } from './workspace-machine-accordion';
-import { CompactSection, SettingsEmptyList } from './compact-layout';
+import { CompactSection, SettingsEmptyList, SettingsEmptyState } from './compact-layout';
 import { filterMachineFleetItems, type MachineFleetFilterPreset } from './machine-fleet-filter';
 import { SettingsPageActions, useInSettingsPane } from './settings-page-header';
 import { SettingsLineTabs } from './settings-line-tabs';
@@ -192,6 +202,7 @@ const styles = stylex.create({
   clip: { flexGrow: 1, minHeight: 0, overflow: 'hidden' },
   mobileBody: { display: 'flex', flexDirection: 'column', paddingBottom: space[4] },
   mobileList: { gap: space[3], padding: space[3] },
+  mobileAddMachine: { display: 'flex', justifyContent: 'flex-end' },
   mobileListBody: {
     display: 'flex',
     flexGrow: 1,
@@ -485,13 +496,28 @@ async function pingMachineWithRuntime(args: {
   return Math.max(0, Math.round(performance.now() - startedAt));
 }
 
-export function MachineAgentSettings({
+export function MachineAgentSettings(props: MachineAgentSettingsProps) {
+  return props.mode === 'machines' ? (
+    <MachinesSettingsWithPairing {...props} />
+  ) : (
+    <MachineAgentSettingsView {...props} machinePairing={null} />
+  );
+}
+
+/** Machines offers "Add machine"; the request and dialog belong to `MachinePairingHost`. */
+function MachinesSettingsWithPairing(props: MachineAgentSettingsProps) {
+  const machinePairing = useMachinePairingEntry();
+  return <MachineAgentSettingsView {...props} machinePairing={machinePairing} />;
+}
+
+function MachineAgentSettingsView({
   selectedMachineId,
   onSelectedMachineChange,
   mode = 'agents',
   ownerFilterUserId = null,
   onOwnerFilterClear,
-}: MachineAgentSettingsProps) {
+  machinePairing,
+}: MachineAgentSettingsProps & { machinePairing: MachinePairingEntry | null }) {
   const { t } = useTranslation();
   const inSettingsPane = useInSettingsPane();
   const { openSettings } = useOpenSettings();
@@ -499,6 +525,7 @@ export function MachineAgentSettings({
   const isMobile = useIsMobile();
   const settingsFold = useMobileSettingsFold();
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
+  const lodyAgentEnabled = useAtomValue(lodyAgentFeatureEnabledAtom);
   const authToken = useAtomValue(authTokenAtom);
   const setSettingsDialogOpen = useSetAtom(settingsDialogOpenAtom);
   const sessionMetaCache = useAtomValue(sessionMetaCacheAtom);
@@ -613,12 +640,14 @@ export function MachineAgentSettings({
   const [fleetPreset, setFleetPreset] = useState<MachineFleetFilterPreset>('all');
   const [pingLatencyByMachineId, setPingLatencyByMachineId] = useState<Record<string, number>>({});
   const [pingingMachineIds, setPingingMachineIds] = useState<ReadonlySet<string>>(() => new Set());
-  const effectiveFilter = filter;
+  const usesDesktopMachineAccordion = !isMobile && mode === 'machines' && remoteMachinesAvailable;
+  const effectiveFilter = resolveMachineListFilter(filter, {
+    usesDesktopFleet: usesDesktopMachineAccordion,
+  });
   const [desktopExpandedMachineId, setDesktopExpandedMachineId] = useState<MachineId | null>(
     selectedMachineId
   );
   const selectionFramesRef = useRef<{ first: number; second: number | null } | null>(null);
-  const usesDesktopMachineAccordion = !isMobile && mode === 'machines' && remoteMachinesAvailable;
   const visibleSelectedMachineId = usesDesktopMachineAccordion
     ? desktopExpandedMachineId
     : selectedMachineId;
@@ -1531,14 +1560,13 @@ export function MachineAgentSettings({
   );
 
   const handleRefreshConfig = useCallback<ProviderRefreshHandler>(
-    async (config, options) => {
-      await refreshCapabilities({
+    (config, options) =>
+      refreshCapabilities({
         machineId: config.machineId,
         configId: config.id,
         readModelOptions: true,
         onModelOptionsProgress: options?.onModelOptionsProgress,
-      });
-    },
+      }),
     [refreshCapabilities]
   );
 
@@ -1558,11 +1586,20 @@ export function MachineAgentSettings({
   }, []);
   const { openEditor, reviewDialog } = useAgentEditor(showEditDialog);
   const openEditDialog = useCallback(
-    (machine: MachineViewMeta, config: AgentConfigMeta) => {
+    async (machine: MachineViewMeta, config: AgentConfigMeta) => {
       void ensureCloudMachineAwake(machine.id, { reason: 'send', skipIfRealOnline: true });
-      return openEditor(machine, config);
+      if (
+        lodyAgentEnabled &&
+        config.cliType === 'builtin' &&
+        config.agentType === 'sorbet' &&
+        !config.needsReview
+      ) {
+        openSettings('lody-agent', { machineId: machine.id });
+        return;
+      }
+      await openEditor(machine, config);
     },
-    [ensureCloudMachineAwake, openEditor]
+    [ensureCloudMachineAwake, lodyAgentEnabled, openEditor, openSettings]
   );
 
   const [actionIntent, setActionIntent] = useAtom(settingsActionIntentAtom);
@@ -1918,6 +1955,29 @@ export function MachineAgentSettings({
   }
 
   if (!hasMachines) {
+    if (machinePairing) {
+      return (
+        <div {...stylex.props(inSettingsPane && surface.container, styles.page)}>
+          <SettingsEmptyState
+            title={t('workspace.machines.empty', 'No machines connected')}
+            description={
+              machinePairing.unavailableReason
+                ? formatMachinePairingUnavailableReason(machinePairing.unavailableReason, t)
+                : t(
+                    'settings.machines.addMachine.emptyDescription',
+                    'Connect a server or another computer with one command.'
+                  )
+            }
+            action={
+              <AddMachineButton
+                unavailableReason={machinePairing.unavailableReason}
+                onClick={() => machinePairing.open()}
+              />
+            }
+          />
+        </div>
+      );
+    }
     return (
       <div {...stylex.props(inSettingsPane && surface.container, styles.centered)}>
         {t('workspace.machines.empty', 'No machines connected')}
@@ -2155,6 +2215,15 @@ export function MachineAgentSettings({
     }
     return (
       <div {...stylex.props(styles.column, styles.fill, styles.mobileList)}>
+        {machinePairing && machinePairing.unavailableReason === null ? (
+          <div {...stylex.props(styles.mobileAddMachine)}>
+            <AddMachineButton
+              variant="secondary"
+              unavailableReason={null}
+              onClick={() => machinePairing.open()}
+            />
+          </div>
+        ) : null}
         <div {...stylex.props(styles.mobileListBody)}>
           <div {...stylex.props(styles.grow)}>
             <MachineTabList
@@ -2225,11 +2294,19 @@ export function MachineAgentSettings({
       requestUpgrade={requestBatchUpgrade}
     />
   ) : null;
+  const addMachineButton =
+    machinePairing && !resolvedSelectedMachine ? (
+      <AddMachineButton
+        unavailableReason={machinePairing.unavailableReason}
+        onClick={() => machinePairing.open()}
+      />
+    ) : null;
   // In the pane the header names the page; batch update sits beside the title.
   const header = inSettingsPane ? (
     <SettingsPageActions>
       {!resolvedSelectedMachine ? batchUpdateButton : null}
       {!resolvedSelectedMachine && mode === 'machines' ? <CloudMachineCreateButton /> : null}
+      {addMachineButton}
       {batchUpdateDialog}
     </SettingsPageActions>
   ) : (
@@ -2238,6 +2315,7 @@ export function MachineAgentSettings({
         <h2 {...stylex.props(surface.pageTitle)}>{title}</h2>
         {!resolvedSelectedMachine ? batchUpdateButton : null}
         {!resolvedSelectedMachine && mode === 'machines' ? <CloudMachineCreateButton /> : null}
+        {addMachineButton}
         {batchUpdateDialog}
       </div>
       <p {...stylex.props(styles.headingSubtitle)}>{subtitle}</p>

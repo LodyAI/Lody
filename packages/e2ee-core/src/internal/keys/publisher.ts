@@ -143,6 +143,22 @@ const purpose = new TextEncoder().encode('lody-e2ee/local-epoch-candidate/v1\0')
 const HEADER = purpose.length + 32 * 6 + 4 * 3;
 const publication = isEpochPublication;
 /**
+ * The `RotationCandidateBody` binding prefix `purpose ‖ genesis ‖ deviceId`; the device
+ * slot is `deviceId(32)` (formats-v1 §10.1). Pinned by `test/device-local-binding-vector.json`.
+ *
+ * @internal
+ */
+export const rotationCandidateBindingPrefix = (
+  genesis: Bytes.GenesisHash,
+  deviceId: Bytes.DeviceId
+) => {
+  const out = new Uint8Array(purpose.length + 64);
+  out.set(purpose);
+  out.set(genesis.toBytes(), purpose.length);
+  out.set(deviceId.toBytes(), purpose.length + 32);
+  return out;
+};
+/**
  * Upper bound of one wait for candidate protection (for example a browser's IndexedDB
  * custody). It is separate from any remote deadline. On expiry the publication fails as
  * `native-failed`; the native call keeps the plaintext and wipes it only once it settles.
@@ -395,11 +411,10 @@ export class EpochPublisher extends Context.Service<
         const body = new Uint8Array(HEADER + row.record.length + 32),
           cursor = new DataView(body.buffer);
         let at = 0;
-        body.set(purpose, at);
-        at += purpose.length;
+        const binding = rotationCandidateBindingPrefix(anchor, deviceId);
+        body.set(binding, at);
+        at += binding.length;
         for (const bytes of [
-          anchor.toBytes(),
-          deviceId.toBytes(),
           row.parent,
           row.commitment,
           hashRecordBytes(row.record).toBytes(),

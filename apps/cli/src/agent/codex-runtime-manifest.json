@@ -1,36 +1,36 @@
 {
   "name": "codex",
-  "version": "0.174.0",
+  "version": "0.177.3",
   "artifacts": {
     "darwin-arm64": {
       "fileName": "codex-package-aarch64-apple-darwin.tar.zst",
-      "sha256": "66c9ab9fdccde2b075cb1ce4002a9c1eb2c03260f9fb6aeac22283a6a521f9dc",
-      "size": 120675603
+      "sha256": "4487666cd310eb27a5897751bd7e93083efd2e6262883eb9b30da43d881bca7f",
+      "size": 123495093
     },
     "darwin-x64": {
       "fileName": "codex-package-x86_64-apple-darwin.tar.zst",
-      "sha256": "7b1f60ff003e602760c1161ec961f4b155aa8aa1155f9fdd8851db81ff6cb60f",
-      "size": 131796881
+      "sha256": "1c8e0cb18e9ffef59d14910f0d1fa6b28a187521fa7a2366d4a06370bd9c40b9",
+      "size": 134839473
     },
     "linux-arm64": {
       "fileName": "codex-package-aarch64-unknown-linux-musl.tar.zst",
-      "sha256": "e1b6b529b638593c08b4387d7a100767e7a52e31fc8154e5090ae6904ba62759",
-      "size": 138630023
+      "sha256": "5fda5aafa3b0f43462508a58bd711dc4c0847d7918d898ef2f976fce2022715a",
+      "size": 141707953
     },
     "linux-x64": {
       "fileName": "codex-package-x86_64-unknown-linux-musl.tar.zst",
-      "sha256": "2162d31161b21ca37ea85523531b40c857b6ec8a85196aa6175e5177ef677710",
-      "size": 139304569
+      "sha256": "574e1162676303e8df246a8a7a781788a2bbfe878d832333478a52af7c775fda",
+      "size": 141939241
     },
     "win32-arm64": {
       "fileName": "codex-package-aarch64-pc-windows-msvc.tar.zst",
-      "sha256": "4b0043bafa6de48b67f79e5cdb1d13c2bb0b899f78061de49ae4a68633cca51f",
-      "size": 137039940
+      "sha256": "c067e82918c541afb22c184cf80f2041b63f1cece3b2c2df71c00a77e6feadde",
+      "size": 139942779
     },
     "win32-x64": {
       "fileName": "codex-package-x86_64-pc-windows-msvc.tar.zst",
-      "sha256": "83c29b2051de46e33493f981cbb2c1fac17f8d39fd6d9a691f8bd702a606ed73",
-      "size": 148176426
+      "sha256": "fe0125efaba224019fbee72b0cc35b831f98b73492e7bff728676ed93c9548e5",
+      "size": 151301221
     }
   }
 }

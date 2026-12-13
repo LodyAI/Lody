@@ -1287,11 +1287,13 @@ type ScannedSkillGroupResult =
  */
 function buildProjectSkillsFingerprint(
   groups: readonly ScannedSkillGroupResult[],
-  fingerprintParts: readonly SkillFingerprintPart[]
+  fingerprintParts: readonly SkillFingerprintPart[],
+  includeDisplayNames?: boolean
 ): string {
   return createHash('sha256')
     .update(
       JSON.stringify({
+        includeDisplayNames: includeDisplayNames || undefined,
         groups: groups
           .map((entry) =>
             entry.kind === 'error'
@@ -1318,13 +1320,27 @@ function buildProjectSkillsFingerprint(
     .digest('hex');
 }
 
+type SkillListOptions = { knownFingerprint?: string; includeDisplayNames?: boolean };
+
+export function skillGroupForClient(
+  group: ProjectSkillGroup,
+  includeDisplayNames?: boolean
+): ProjectSkillGroup {
+  if (includeDisplayNames) return group;
+  return { ...group, skills: group.skills.map(({ displayName: _displayName, ...skill }) => skill) };
+}
+
 async function finishSkillsResult(
   scanned: readonly ScannedSkillGroupResult[],
   fingerprintParts: readonly SkillFingerprintPart[],
-  knownFingerprint: string | undefined,
+  { knownFingerprint, includeDisplayNames }: SkillListOptions,
   toWireGroup: (group: ProjectSkillGroup) => ProjectSkillGroup = (group) => group
 ): Promise<ProjectSkillsResult> {
-  const contentFingerprint = buildProjectSkillsFingerprint(scanned, fingerprintParts);
+  const contentFingerprint = buildProjectSkillsFingerprint(
+    scanned,
+    fingerprintParts,
+    includeDisplayNames
+  );
   if (knownFingerprint !== undefined && knownFingerprint === contentFingerprint) {
     return { groups: [], contentFingerprint, unchanged: true };
   }
@@ -1332,7 +1348,10 @@ async function finishSkillsResult(
     scanned.map(async (entry) =>
       entry.kind === 'error'
         ? entry.group
-        : toWireGroup(await materializeSkillGroup(entry.rootRealPath, entry.group))
+        : skillGroupForClient(
+            toWireGroup(await materializeSkillGroup(entry.rootRealPath, entry.group)),
+            includeDisplayNames
+          )
     )
   );
   groups.sort((left, right) => left.dir.localeCompare(right.dir));
@@ -1342,7 +1361,7 @@ async function finishSkillsResult(
 async function listProjectSkillsAtRootPath(
   rootPath: string,
   skillDirs: readonly string[],
-  knownFingerprint?: string
+  options: SkillListOptions
 ): Promise<ProjectSkillsResult> {
   const normalizedRootPath = normalizeRootPath(rootPath);
   const rootRealPath = await fs.promises.realpath(normalizedRootPath);
@@ -1384,7 +1403,7 @@ async function listProjectSkillsAtRootPath(
   return await finishSkillsResult(
     scannedGroups.filter((entry): entry is ScannedSkillGroupResult => entry !== null),
     fingerprintParts,
-    knownFingerprint
+    options
   );
 }
 
@@ -1454,9 +1473,9 @@ async function scanHomeSkillDirs(
  */
 async function listGlobalSkillsAtHomePath(
   homePath: string,
-  knownFingerprint?: string,
-  magpieGatewayUrl?: string
+  options: SkillListOptions & { magpieGatewayUrl?: string }
 ): Promise<ProjectSkillsResult> {
+  const { magpieGatewayUrl } = options;
   const homeRealPath = await fs.promises.realpath(homePath);
   const fingerprintParts: SkillFingerprintPart[] = [];
 
@@ -1493,7 +1512,7 @@ async function listGlobalSkillsAtHomePath(
   return await finishSkillsResult(
     [...globalGroups, ...systemGroups],
     fingerprintParts,
-    knownFingerprint,
+    options,
     toHomeSkillGroup
   );
 }
@@ -1816,21 +1835,18 @@ export class LocalProjectControlService {
   async listProjectSkills(
     rootPath: string,
     skillDirs: readonly string[],
-    options?: { knownFingerprint?: string }
+    options: SkillListOptions = {}
   ): Promise<ProjectSkillsResult> {
-    return await listProjectSkillsAtRootPath(rootPath, skillDirs, options?.knownFingerprint);
+    return await listProjectSkillsAtRootPath(rootPath, skillDirs, options);
   }
 
-  async listGlobalSkills(options?: {
-    magpieGatewayUrl?: string;
-    homePath?: string;
-    knownFingerprint?: string;
-  }): Promise<ProjectSkillsResult> {
-    return await listGlobalSkillsAtHomePath(
-      options?.homePath ?? os.homedir(),
-      options?.knownFingerprint,
-      options?.magpieGatewayUrl
-    );
+  async listGlobalSkills(
+    options: SkillListOptions & {
+      magpieGatewayUrl?: string;
+      homePath?: string;
+    } = {}
+  ): Promise<ProjectSkillsResult> {
+    return await listGlobalSkillsAtHomePath(options.homePath ?? os.homedir(), options);
   }
 
   async readProjectFileAsync(

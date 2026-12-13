@@ -6,6 +6,7 @@ import type { MachineId } from '@lody/shared';
 import type { AppActionLink } from '@lody/shared/session-link';
 import {
   currentWorkspaceSlugAtom,
+  lodyAgentFeatureEnabledAtom,
   settingsActiveTabAtom,
   settingsActionIntentAtom,
   settingsDialogOpenAtom,
@@ -40,6 +41,7 @@ export function useOpenSettings() {
   const isMobile = useIsMobile();
   const router = useRouter();
   const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
+  const lodyAgentEnabled = useAtomValue(lodyAgentFeatureEnabledAtom);
   const setOpen = useSetAtom(settingsDialogOpenAtom);
   const setActiveTab = useSetAtom(settingsActiveTabAtom);
   const setContext = useSetAtom(settingsContextAtom);
@@ -49,7 +51,9 @@ export function useOpenSettings() {
     <T extends SettingsTabId>(tab?: T, options?: OpenSettingsOptions<T>) => {
       if (!workspaceSlug) return;
 
-      const resolvedTab = tab ?? SETTINGS_DEFAULT_TAB;
+      const requestedTab = tab ?? SETTINGS_DEFAULT_TAB;
+      const resolvedTab: SettingsTabId =
+        requestedTab === 'lody-agent' && !lodyAgentEnabled ? 'agents' : requestedTab;
       // Every call rewrites all settings context; absent values reset to null.
       // The machine defaults to the action's machine so deep links name one target.
       const action = options?.action;
@@ -162,7 +166,16 @@ export function useOpenSettings() {
           void router.navigate({ to: '/$workspaceName/settings', params });
       }
     },
-    [isMobile, router, setActionIntent, setActiveTab, setOpen, setContext, workspaceSlug]
+    [
+      isMobile,
+      lodyAgentEnabled,
+      router,
+      setActionIntent,
+      setActiveTab,
+      setOpen,
+      setContext,
+      workspaceSlug,
+    ]
   );
 
   const closeSettings = useCallback(() => {

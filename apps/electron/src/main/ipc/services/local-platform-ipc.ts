@@ -33,6 +33,7 @@ export class LocalPlatformIpc extends ProductWindowIpcService {
     const directory = getLoroRepoStorageBaseDir(snapshot.workspace.workspaceId, 'local')
     await assertLegacyWorkspaceWriteBackSafe({
       directory,
+      workspaceId: snapshot.workspace.workspaceId,
       nativeMetaEnabled: nativeWorkspaceMetaEnabled(),
       cutoverWorkspaceMetaEnabled: cutover.enabled && cutover.modules.workspaceMeta,
       appServerReady: Boolean(appServerRuntime?.isBridgeReady)

@@ -23,12 +23,18 @@ Parent rules apply; see [Session rules](../session/AGENTS.md).
   the Host lease until it reports ready (`lib/managed-daemon-migration.ts`); older and
   Windows npm installations need explicit migration. Never install global npm packages remotely. Only the local `lody upgrade` runs a global package install ([README](../../README.md)).
   The official installer reuses foreground authentication and initial readiness.
-  The installer stops an occupying Host only after owner consent; see the upgrade contract.
+  The installer stops an occupying Host only after owner consent.
   Autostart registration targets the next login/boot, never another concurrent Host;
   preserve foreign definitions and report unavailable registration independently.
   Never persist pairing credentials in download URLs or service definitions.
   See [upgrade contract](../../../../specs/daemon-upgrade-installation.md).
-  [Uninstall](../../../../specs/daemon-upgrade-installation.md#uninstallation) removes only what the installer wrote; purge and account removal need explicit consent.
+  [Uninstall](../../../../specs/daemon-upgrade-installation.md#uninstallation) removes only installer-written files; purge and account removal need explicit consent.
+- A successful encrypted `lody machine pair` runs its workspace as this profile's managed
+  daemon, never in the foreground. While any Host runs, it neither stops it nor records a
+  mode; it prints the explicit `--paired-workspace` switch. `daemon-service.json` lists
+  `account/workspace` references that flag-less starts, restarts, reinstalls and service-manager
+  launches reopen; `--paired-workspace` replaces and a successful `--auth` clears them. An
+  unreadable or over-long record fails the start; never guess a mode or drop a workspace.
 - `lody daemon start` resolves cloud authentication in the FOREGROUND process before spawning the
   detached runner (`daemon-auth-preflight.ts`): validate the cached credential, and on a
   missing/rejected one run the interactive device-authorization flow there. An unreachable backend

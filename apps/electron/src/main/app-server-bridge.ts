@@ -4,8 +4,11 @@ import { nodeProcessLive } from '@lody/shared/node/process'
 import {
   APP_PROTOCOL_VERSION,
   APP_SERVER_PORT_MAX_CHUNK_BYTES,
+  APP_SERVER_PORT_MAX_QUEUE_BYTES,
+  APP_SERVER_PORT_MAX_QUEUE_MESSAGES,
   APP_SERVER_PORT_REPLENISH_THRESHOLD,
   APP_SERVER_PORT_WINDOW_BYTES,
+  CreditChannel,
   JSONRPC_VERSION,
   METHOD_CLIENT_EXECUTE,
   METHOD_CLIENT_SUBSCRIBE_EVENTS,
@@ -24,7 +27,9 @@ import {
   decodeWireText,
   encodeWireFrame,
   encodeWireText,
+  extractPipeIpcPath,
   isValidRequestId,
+  measurePortMessageBytes,
   parsePortClientMessage,
   splitIntoWireChunks,
   type AppServerPortServerMessage,
@@ -87,11 +92,13 @@ export type MainToBridgeMessage =
   | {
       type: 'attach-window'
       windowId: number
+      portLeaseId?: string
       scope: AppServerWindowScope
     }
   | {
       type: 'detach-window'
       windowId: number
+      portLeaseId?: string
       reason?: string
     }
   | {
@@ -129,28 +136,28 @@ export type BridgeToMainMessage =
     }
 
 export class PortBackpressureController {
-  private portOutboundCredit: number
-  private ungrantedOutboundBytes = 0
+  private readonly outboundChannel: CreditChannel<never>
+  private readonly inboundChannel: CreditChannel<never>
   private waitingForDrain = false
   private closed = false
-  private readonly windowBytes: number
-  private readonly replenishThreshold: number
 
   constructor(
     windowBytes = APP_SERVER_PORT_WINDOW_BYTES,
     replenishThreshold = APP_SERVER_PORT_REPLENISH_THRESHOLD
   ) {
-    this.windowBytes = windowBytes
-    this.replenishThreshold = replenishThreshold
-    this.portOutboundCredit = windowBytes
+    this.outboundChannel = new CreditChannel<never>({ windowBytes, replenishThreshold })
+    this.inboundChannel = new CreditChannel<never>({ windowBytes, replenishThreshold })
   }
 
   get outboundCredit(): number {
-    return this.portOutboundCredit
+    return this.closed ? 0 : this.outboundChannel.available
   }
 
   get pendingOutboundCredit(): number {
-    return this.ungrantedOutboundBytes
+    return this.closed
+      ? 0
+      : this.inboundChannel.totalConsumed -
+          (this.inboundChannel.hasPendingAck ? 0 : this.inboundChannel.totalConsumed)
   }
 
   get isDrainPending(): boolean {
@@ -162,35 +169,31 @@ export class PortBackpressureController {
   }
 
   isPortOutboundBlocked(): boolean {
-    return !this.closed && this.portOutboundCredit <= 0
+    return !this.closed && this.outboundChannel.available <= 0
   }
 
   consumePortOutbound(bytes: number): boolean {
     if (this.closed) return false
-    const delta = Math.max(0, bytes)
-    this.portOutboundCredit -= delta
-    return this.portOutboundCredit <= 0
+    const outcome = this.outboundChannel.trySendOrEnqueue(undefined as never, bytes)
+    return outcome.status !== 'sent' || this.outboundChannel.available <= 0
   }
 
   addPortOutboundCredit(bytes: number): boolean {
     if (this.closed || bytes <= 0) return false
-    this.portOutboundCredit = Math.min(this.windowBytes, this.portOutboundCredit + bytes)
-    return this.portOutboundCredit > 0
+    this.outboundChannel.applyAck({ bytes })
+    return this.outboundChannel.available > 0
   }
 
   recordSocketWrite(bytes: number, writeOk: boolean): number | null {
     if (this.closed) return null
-    if (bytes > 0) {
-      this.ungrantedOutboundBytes += bytes
-    }
     if (!writeOk) {
       this.waitingForDrain = true
+      if (bytes > 0) this.inboundChannel.recordConsumed(bytes, false)
       return null
     }
-    if (!this.waitingForDrain && this.ungrantedOutboundBytes >= this.replenishThreshold) {
-      const granted = this.ungrantedOutboundBytes
-      this.ungrantedOutboundBytes = 0
-      return granted
+    if (bytes > 0) {
+      const ack = this.inboundChannel.recordConsumed(bytes, !this.waitingForDrain)
+      return ack ? ack.bytes : null
     }
     return null
   }
@@ -198,19 +201,15 @@ export class PortBackpressureController {
   onSocketDrain(): number | null {
     if (this.closed) return null
     this.waitingForDrain = false
-    if (this.ungrantedOutboundBytes <= 0) {
-      return null
-    }
-    const granted = this.ungrantedOutboundBytes
-    this.ungrantedOutboundBytes = 0
-    return granted
+    const ack = this.inboundChannel.flushPendingAck()
+    return ack ? ack.bytes : null
   }
 
   close(): void {
     this.closed = true
-    this.portOutboundCredit = 0
-    this.ungrantedOutboundBytes = 0
     this.waitingForDrain = false
+    this.outboundChannel.close()
+    this.inboundChannel.close()
   }
 }
 
@@ -249,6 +248,16 @@ const FORBIDDEN_EXTENDED_NAMESPACES = new Set([
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+export function isWorkspaceAuthorizedForScope(
+  scope: AppServerWindowScope,
+  workspaceId: string | undefined
+): boolean {
+  if (scope.workspaceIds.includes('*')) return true
+  if (scope.workspaceIds.length === 0) return false
+  if (workspaceId === undefined) return true
+  return scope.workspaceIds.includes(workspaceId)
 }
 
 export function authorizeUiClientRpc(
@@ -324,13 +333,8 @@ export function authorizeUiClientRpc(
     }
   }
 
-  if (
-    workspaceId !== undefined &&
-    scope.workspaceIds.length > 0 &&
-    !scope.workspaceIds.includes('*') &&
-    !scope.workspaceIds.includes(workspaceId)
-  ) {
-    return { ok: false, message: `Window scope forbids workspace '${workspaceId}'` }
+  if (!isWorkspaceAuthorizedForScope(scope, workspaceId)) {
+    return { ok: false, message: `Window scope forbids workspace '${workspaceId ?? '*'}'` }
   }
 
   return { ok: true, workspaceId, docId }
@@ -338,9 +342,14 @@ export function authorizeUiClientRpc(
 
 interface AttachedWindowEntry {
   windowId: number
+  portLeaseId: string
   port: BridgeMessagePort
   scope: AppServerWindowScope
-  backpressure: PortBackpressureController
+  outboundCredit: CreditChannel<Exclude<AppServerPortServerMessage, { type: 'credit' }>>
+  inboundCredit: CreditChannel<never>
+  waitingForSocketDrain: boolean
+  inboundAckScheduled: boolean
+  resubscribeRequired: boolean
   subscribedEvents: boolean
   subscribedDocs: Set<string>
   closed: boolean
@@ -350,6 +359,7 @@ interface PendingBridgeRpc {
   bridgeId: string
   originalId: RequestId
   windowId: number
+  portLeaseId: string
   method: string
   docId?: string
   accountEpoch: number
@@ -358,10 +368,12 @@ interface PendingBridgeRpc {
 
 export interface AppServerBridgeRuntimeOptions {
   parentPort: BridgeParentPort
-  createSocket?: (endpoint: string) => BridgeSocket
+  createSocket?: (ipcPath: string) => BridgeSocket
   probePid?: (pid: number) => void
   parentPid?: number
   watchdogIntervalMs?: number
+  maxWindowQueueBytes?: number
+  maxWindowQueueMessages?: number
   exit?: (code: number) => void
 }
 
@@ -373,17 +385,23 @@ export function startAppServerBridgeRuntime(
   options: AppServerBridgeRuntimeOptions
 ): AppServerBridgeRuntime {
   const { parentPort } = options
-  const createSocket = options.createSocket ?? ((endpoint) => net.createConnection(endpoint))
+  const createSocket =
+    options.createSocket ?? ((ipcPath: string) => net.createConnection({ path: ipcPath }))
   const probePid = options.probePid ?? ((pid: number) => nodeProcessLive.kill(pid, 0))
   const exit = options.exit ?? ((code: number) => process.exit(code))
   const watchdogIntervalMs = options.watchdogIntervalMs ?? BRIDGE_PARENT_WATCHDOG_INTERVAL_MS
+  const maxWindowQueueBytes = options.maxWindowQueueBytes ?? APP_SERVER_PORT_MAX_QUEUE_BYTES
+  const maxWindowQueueMessages =
+    options.maxWindowQueueMessages ?? APP_SERVER_PORT_MAX_QUEUE_MESSAGES
 
   const windows = new Map<number, AttachedWindowEntry>()
   const pendingRpcs = new Map<string, PendingBridgeRpc>()
   const correlationWindowMap = new Map<
     string,
-    { windowId: number; accountEpoch: number; workspaceEpoch: number }
+    { windowId: number; portLeaseId: string; accountEpoch: number; workspaceEpoch: number }
   >()
+  const docSubscribers = new Map<string, Set<string>>()
+  const eventSubscribers = new Set<string>()
 
   let socket: BridgeSocket | null = null
   let decoder = new WireFrameStreamDecoder()
@@ -395,7 +413,6 @@ export function startAppServerBridgeRuntime(
   let connectionEpoch = 0
   let currentAccountEpoch = 0
   let currentWorkspaceEpoch = 0
-  let socketPausedByCredit = false
   let socketDrainArmed = false
   let shuttingDown = false
   let watchdogTimer: ReturnType<typeof setInterval> | null = null
@@ -403,25 +420,19 @@ export function startAppServerBridgeRuntime(
   const allocateSeq = (): number => seqAck.allocateSeqId()
   const allocateStreamId = (): number => seqAck.allocateStreamId()
 
-  const isAnyPortInboundBlocked = (): boolean => {
-    for (const entry of windows.values()) {
-      if (!entry.closed && entry.backpressure.isPortOutboundBlocked()) {
-        return true
+  const scheduleInboundAckFlush = (entry: AttachedWindowEntry): void => {
+    if (entry.closed || entry.inboundAckScheduled || entry.waitingForSocketDrain) return
+    entry.inboundAckScheduled = true
+    queueMicrotask(() => {
+      entry.inboundAckScheduled = false
+      if (entry.closed || entry.waitingForSocketDrain || shuttingDown) return
+      const ack = entry.inboundCredit.flushPendingAck()
+      if (ack) {
+        try {
+          entry.port.postMessage({ type: 'credit', ...ack })
+        } catch {}
       }
-    }
-    return false
-  }
-
-  const syncSocketPauseState = (): void => {
-    if (!socket) return
-    const shouldPause = isAnyPortInboundBlocked()
-    if (shouldPause && !socketPausedByCredit) {
-      socketPausedByCredit = true
-      socket.pause()
-    } else if (!shouldPause && socketPausedByCredit) {
-      socketPausedByCredit = false
-      socket.resume()
-    }
+    })
   }
 
   const armSocketDrain = (): void => {
@@ -431,9 +442,12 @@ export function startAppServerBridgeRuntime(
       socketDrainArmed = false
       for (const entry of windows.values()) {
         if (entry.closed) continue
-        const granted = entry.backpressure.onSocketDrain()
+        entry.waitingForSocketDrain = false
+        const granted = entry.inboundCredit.flushPendingAck()
         if (granted !== null) {
-          entry.port.postMessage({ type: 'credit', bytes: granted })
+          try {
+            entry.port.postMessage({ type: 'credit', ...granted })
+          } catch {}
         }
       }
     })
@@ -442,9 +456,9 @@ export function startAppServerBridgeRuntime(
   const writeWireFramesToSocket = (
     frames: WireFrame[],
     entry?: AttachedWindowEntry,
-    chargedBytes = 0
-  ): void => {
-    if (!socket || shuttingDown) return
+    inboundCost?: number
+  ): { wrote: boolean; allOk: boolean } => {
+    if (!socket || shuttingDown) return { wrote: false, allOk: false }
     let allOk = true
     for (const frame of frames) {
       const encoded = encodeWireFrame(frame)
@@ -453,21 +467,15 @@ export function startAppServerBridgeRuntime(
         allOk = false
       }
     }
-    if (entry && !entry.closed) {
-      const granted = entry.backpressure.recordSocketWrite(chargedBytes, allOk)
-      if (!allOk) {
-        armSocketDrain()
-      } else if (granted !== null) {
-        entry.port.postMessage({ type: 'credit', bytes: granted })
-      }
+    if (entry && !entry.closed && !allOk) {
+      entry.waitingForSocketDrain = true
+      armSocketDrain()
     }
+    void inboundCost
+    return { wrote: true, allOk }
   }
 
-  const sendJsonRpcWire = (
-    payloadObj: JsonRpcRequest | JsonRpcNotification,
-    entry?: AttachedWindowEntry,
-    chargedBytes = 0
-  ): void => {
+  const sendJsonRpcWire = (payloadObj: JsonRpcRequest | JsonRpcNotification): void => {
     const bytes = encodeWireText(JSON.stringify(payloadObj))
     const frames = splitIntoWireChunks({
       kind: 'rpc_json',
@@ -476,19 +484,122 @@ export function startAppServerBridgeRuntime(
       payload: bytes,
       nextSeq: allocateSeq
     })
-    writeWireFramesToSocket(frames, entry, chargedBytes)
+    writeWireFramesToSocket(frames)
+  }
+
+  const addDocSubscriber = (docId: string, entry: AttachedWindowEntry): number => {
+    entry.subscribedDocs.add(docId)
+    let set = docSubscribers.get(docId)
+    if (!set) {
+      set = new Set<string>()
+      docSubscribers.set(docId, set)
+    }
+    set.add(entry.portLeaseId)
+    return set.size
+  }
+
+  const removeDocSubscriber = (
+    docId: string,
+    entry: AttachedWindowEntry,
+    notifyServer: boolean
+  ): number => {
+    entry.subscribedDocs.delete(docId)
+    const set = docSubscribers.get(docId)
+    if (!set) return 0
+    set.delete(entry.portLeaseId)
+    const remaining = set.size
+    if (remaining === 0) {
+      docSubscribers.delete(docId)
+      if (notifyServer && handshakePhase === 'ready' && socket && !shuttingDown) {
+        sendJsonRpcWire({
+          jsonrpc: JSONRPC_VERSION,
+          id: `cleanup:${entry.windowId}:${nextRpcSeq++}`,
+          method: METHOD_DOC_BRIDGE_CLOSE,
+          params: { docId }
+        })
+      }
+    }
+    return remaining
+  }
+
+  const addEventSubscriber = (entry: AttachedWindowEntry): number => {
+    entry.subscribedEvents = true
+    eventSubscribers.add(entry.portLeaseId)
+    return eventSubscribers.size
+  }
+
+  const removeEventSubscriber = (entry: AttachedWindowEntry, notifyServer: boolean): number => {
+    entry.subscribedEvents = false
+    const had = eventSubscribers.delete(entry.portLeaseId)
+    const remaining = eventSubscribers.size
+    if (
+      had &&
+      remaining === 0 &&
+      notifyServer &&
+      handshakePhase === 'ready' &&
+      socket &&
+      !shuttingDown
+    ) {
+      sendJsonRpcWire({
+        jsonrpc: JSONRPC_VERSION,
+        id: `cleanup:${entry.windowId}:${nextRpcSeq++}`,
+        method: METHOD_CLIENT_UNSUBSCRIBE_EVENTS,
+        params: {}
+      })
+    }
+    return remaining
+  }
+
+  const unsubscribeSlowWindow = (entry: AttachedWindowEntry): void => {
+    if (entry.closed) return
+    entry.resubscribeRequired = true
+    for (const docId of [...entry.subscribedDocs]) {
+      removeDocSubscriber(docId, entry, true)
+    }
+    if (entry.subscribedEvents) {
+      removeEventSubscriber(entry, true)
+    }
+    for (const [bridgeId, pending] of pendingRpcs.entries()) {
+      if (pending.portLeaseId === entry.portLeaseId) {
+        pendingRpcs.delete(bridgeId)
+      }
+    }
+    for (const [corrId, info] of correlationWindowMap.entries()) {
+      if (info.portLeaseId === entry.portLeaseId) {
+        correlationWindowMap.delete(corrId)
+      }
+    }
+    try {
+      entry.port.postMessage({
+        type: 'error',
+        code: 'resubscribe_required',
+        message: 'Window outbound queue exceeded; resubscribe required'
+      })
+    } catch {}
   }
 
   const postToWindowWithBackpressure = (
     entry: AttachedWindowEntry,
-    message: AppServerPortServerMessage,
-    byteCost: number
+    message: Exclude<AppServerPortServerMessage, { type: 'credit' }>,
+    byteCost?: number
   ): void => {
     if (entry.closed) return
-    const blocked = entry.backpressure.consumePortOutbound(byteCost)
-    entry.port.postMessage(message)
-    if (blocked) {
-      syncSocketPauseState()
+    if (entry.resubscribeRequired && message.type !== 'ready' && message.type !== 'fence-updated') {
+      return
+    }
+    const rawCost =
+      byteCost !== undefined && byteCost > 0 ? byteCost : measurePortMessageBytes(message)
+    const outcome = entry.outboundCredit.trySendOrEnqueue(message, rawCost)
+    if (outcome.status === 'sent') {
+      entry.port.postMessage({
+        ...message,
+        creditBytes: outcome.chargeBytes,
+        creditEpoch: outcome.connectionEpoch
+      })
+      return
+    }
+    if (outcome.status === 'overflow') {
+      unsubscribeSlowWindow(entry)
     }
   }
 
@@ -500,7 +611,7 @@ export function startAppServerBridgeRuntime(
     streamId: number,
     seqId: number
   ): void => {
-    if (entry.closed) return
+    if (entry.closed || entry.resubscribeRequired) return
     if (payload.byteLength <= APP_SERVER_PORT_MAX_CHUNK_BYTES) {
       const view = new Uint8Array(payload.byteLength)
       view.set(payload)
@@ -520,7 +631,7 @@ export function startAppServerBridgeRuntime(
     }
     const totalParts = Math.ceil(payload.byteLength / APP_SERVER_PORT_MAX_CHUNK_BYTES)
     for (let idx = 0; idx < totalParts; idx += 1) {
-      if (entry.closed) break
+      if (entry.closed || entry.resubscribeRequired) break
       const start = idx * APP_SERVER_PORT_MAX_CHUNK_BYTES
       const end = Math.min(start + APP_SERVER_PORT_MAX_CHUNK_BYTES, payload.byteLength)
       const slice = payload.subarray(start, end)
@@ -545,54 +656,44 @@ export function startAppServerBridgeRuntime(
     }
   }
 
-  const cleanupWindowEntry = (windowId: number, notifyServer: boolean): void => {
+  const cleanupWindowEntry = (
+    windowId: number,
+    notifyServer: boolean,
+    expectedPortLeaseId?: string
+  ): void => {
     const entry = windows.get(windowId)
     if (!entry) return
+    if (expectedPortLeaseId !== undefined && entry.portLeaseId !== expectedPortLeaseId) {
+      return
+    }
     windows.delete(windowId)
     entry.closed = true
-    entry.backpressure.close()
+    entry.waitingForSocketDrain = false
+    entry.outboundCredit.close()
+    entry.inboundCredit.close()
 
     for (const [bridgeId, pending] of pendingRpcs.entries()) {
-      if (pending.windowId === windowId) {
+      if (pending.portLeaseId === entry.portLeaseId) {
         pendingRpcs.delete(bridgeId)
       }
     }
     for (const [corrId, info] of correlationWindowMap.entries()) {
-      if (info.windowId === windowId) {
+      if (info.portLeaseId === entry.portLeaseId) {
         correlationWindowMap.delete(corrId)
       }
     }
 
-    if (notifyServer && handshakePhase === 'ready' && socket && !shuttingDown) {
-      for (const docId of entry.subscribedDocs) {
-        const stillSubscribed = [...windows.values()].some((w) => w.subscribedDocs.has(docId))
-        if (!stillSubscribed) {
-          sendJsonRpcWire({
-            jsonrpc: JSONRPC_VERSION,
-            id: `cleanup:${windowId}:${nextRpcSeq++}`,
-            method: METHOD_DOC_BRIDGE_CLOSE,
-            params: { docId }
-          })
-        }
-      }
-      if (entry.subscribedEvents) {
-        const anySubscribed = [...windows.values()].some((w) => w.subscribedEvents)
-        if (!anySubscribed) {
-          sendJsonRpcWire({
-            jsonrpc: JSONRPC_VERSION,
-            id: `cleanup:${windowId}:${nextRpcSeq++}`,
-            method: METHOD_CLIENT_UNSUBSCRIBE_EVENTS,
-            params: {}
-          })
-        }
-      }
+    for (const docId of [...entry.subscribedDocs]) {
+      removeDocSubscriber(docId, entry, notifyServer)
+    }
+    if (entry.subscribedEvents) {
+      removeEventSubscriber(entry, notifyServer)
     }
 
     entry.subscribedDocs.clear()
     try {
       entry.port.close()
     } catch {}
-    syncSocketPauseState()
   }
 
   const dropAllWindows = (errorCode?: string, errorMessage?: string): void => {
@@ -607,8 +708,9 @@ export function startAppServerBridgeRuntime(
     }
     pendingRpcs.clear()
     correlationWindowMap.clear()
+    docSubscribers.clear()
+    eventSubscribers.clear()
     socketDrainArmed = false
-    socketPausedByCredit = false
   }
 
   const handleServerMessage = (raw: WireFrame): void => {
@@ -674,6 +776,12 @@ export function startAppServerBridgeRuntime(
             return
           }
           connectionEpoch = result.connectionEpoch
+          for (const entry of windows.values()) {
+            if (!entry.closed) {
+              entry.outboundCredit.resetEpoch(connectionEpoch)
+              entry.inboundCredit.resetEpoch(connectionEpoch)
+            }
+          }
           const initializedNote: JsonRpcNotification<InitializedNotification> = {
             jsonrpc: JSONRPC_VERSION,
             method: METHOD_INITIALIZED,
@@ -687,7 +795,8 @@ export function startAppServerBridgeRuntime(
           parentPort.postMessage({
             type: 'bridge:ready',
             connectionEpoch: result.connectionEpoch,
-            assignedConnectionId: result.assignedConnectionId
+            assignedConnectionId: result.assignedConnectionId,
+            ...(result.serverInstanceId ? { serverInstanceId: result.serverInstanceId } : {})
           })
           return
         }
@@ -703,7 +812,7 @@ export function startAppServerBridgeRuntime(
           return
         }
         const entry = windows.get(pending.windowId)
-        if (!entry || entry.closed) return
+        if (!entry || entry.closed || entry.portLeaseId !== pending.portLeaseId) return
         if (
           entry.scope.accountEpoch !== currentAccountEpoch ||
           entry.scope.workspaceEpoch !== currentWorkspaceEpoch
@@ -713,9 +822,9 @@ export function startAppServerBridgeRuntime(
 
         if (pending.method === METHOD_DOC_BRIDGE_OPEN && pending.docId) {
           if (parsed.error) {
-            entry.subscribedDocs.delete(pending.docId)
+            removeDocSubscriber(pending.docId, entry, false)
           } else {
-            entry.subscribedDocs.add(pending.docId)
+            addDocSubscriber(pending.docId, entry)
           }
         }
 
@@ -745,12 +854,7 @@ export function startAppServerBridgeRuntime(
           ) {
             continue
           }
-          if (
-            wsId !== undefined &&
-            entry.scope.workspaceIds.length > 0 &&
-            !entry.scope.workspaceIds.includes('*') &&
-            !entry.scope.workspaceIds.includes(wsId)
-          ) {
+          if (!isWorkspaceAuthorizedForScope(entry.scope, wsId)) {
             continue
           }
           postToWindowWithBackpressure(
@@ -787,6 +891,7 @@ export function startAppServerBridgeRuntime(
         if (
           !entry ||
           entry.closed ||
+          entry.portLeaseId !== target.portLeaseId ||
           entry.scope.accountEpoch !== currentAccountEpoch ||
           entry.scope.workspaceEpoch !== currentWorkspaceEpoch
         ) {
@@ -813,12 +918,7 @@ export function startAppServerBridgeRuntime(
         ) {
           continue
         }
-        if (
-          wsId !== undefined &&
-          entry.scope.workspaceIds.length > 0 &&
-          !entry.scope.workspaceIds.includes('*') &&
-          !entry.scope.workspaceIds.includes(wsId)
-        ) {
+        if (!isWorkspaceAuthorizedForScope(entry.scope, wsId)) {
           continue
         }
         if (streamKey && !entry.subscribedDocs.has(streamKey)) {
@@ -839,7 +939,7 @@ export function startAppServerBridgeRuntime(
   const connectAndHandshake = (
     cfg: Extract<MainToBridgeMessage, { type: 'bridge:configure' }>
   ): void => {
-    assertLocalPipeEndpoint(cfg.endpoint)
+    const ipcPath = extractPipeIpcPath(cfg.endpoint)
     currentAccountEpoch = cfg.accountEpoch
     currentWorkspaceEpoch = cfg.workspaceEpoch
     decoder = new WireFrameStreamDecoder()
@@ -851,7 +951,7 @@ export function startAppServerBridgeRuntime(
       socket = null
     }
 
-    const conn = createSocket(cfg.endpoint)
+    const conn = createSocket(ipcPath)
     socket = conn
 
     conn.on('data', (chunk) => {
@@ -919,167 +1019,244 @@ export function startAppServerBridgeRuntime(
 
     const msg = parsePortClientMessage(rawData)
     if (!msg) {
-      entry.port.postMessage({
-        type: 'error',
-        code: 'invalid_message',
-        message: 'Rejected malformed Renderer bridge message'
-      })
+      const rawCredit =
+        isPlainObject(rawData) &&
+        typeof rawData.creditBytes === 'number' &&
+        Number.isInteger(rawData.creditBytes) &&
+        rawData.creditBytes > 0
+          ? rawData.creditBytes
+          : 64
+      try {
+        postToWindowWithBackpressure(entry, {
+          type: 'error',
+          code: 'invalid_message',
+          message: 'Rejected malformed Renderer bridge message'
+        })
+      } finally {
+        if (!entry.waitingForSocketDrain) {
+          const ack = entry.inboundCredit.recordConsumed(rawCredit, true)
+          if (ack) {
+            entry.port.postMessage({ type: 'credit', ...ack })
+          } else if (entry.inboundCredit.hasPendingAck) {
+            scheduleInboundAckFlush(entry)
+          }
+        } else {
+          entry.inboundCredit.recordConsumed(rawCredit, false)
+        }
+      }
       return
     }
 
     if (msg.type === 'credit') {
-      entry.backpressure.addPortOutboundCredit(msg.bytes)
-      syncSocketPauseState()
-      return
-    }
-
-    if (
-      entry.scope.accountEpoch !== currentAccountEpoch ||
-      entry.scope.workspaceEpoch !== currentWorkspaceEpoch
-    ) {
-      if (msg.type === 'rpc-request') {
+      const drained = entry.outboundCredit.applyAck(msg)
+      for (const item of drained) {
+        if (entry.closed) break
         entry.port.postMessage({
-          type: 'rpc-response',
-          id: msg.id,
-          error: { code: -32004, message: 'Access fence invalidated' }
+          ...item.item,
+          creditBytes: item.chargeBytes,
+          creditEpoch: item.connectionEpoch
         })
       }
       return
     }
 
-    if (handshakePhase !== 'ready' || !socket) {
-      if (msg.type === 'rpc-request') {
-        entry.port.postMessage({
-          type: 'rpc-response',
-          id: msg.id,
-          error: { code: -32005, message: 'App server bridge is not connected' }
-        })
-      }
-      return
-    }
+    const inboundCost = msg.creditBytes ?? measurePortMessageBytes(msg)
+    let wroteToSocket = false
+    let writeOk = true
 
-    if (msg.type === 'rpc-request') {
-      const authz = authorizeUiClientRpc(msg.method, msg.params, entry.scope)
-      if (!authz.ok) {
-        entry.port.postMessage({
-          type: 'rpc-response',
-          id: msg.id,
-          error: { code: -32002, message: authz.message }
-        })
+    try {
+      if (
+        entry.scope.accountEpoch !== currentAccountEpoch ||
+        entry.scope.workspaceEpoch !== currentWorkspaceEpoch
+      ) {
+        if (msg.type === 'rpc-request') {
+          postToWindowWithBackpressure(entry, {
+            type: 'rpc-response',
+            id: msg.id,
+            error: { code: -32004, message: 'Access fence invalidated' }
+          })
+        }
         return
       }
-      const bridgeId = `w${entry.windowId}:${nextRpcSeq++}`
-      if (msg.method === METHOD_CLIENT_SUBSCRIBE_EVENTS) {
-        entry.subscribedEvents = true
-      } else if (msg.method === METHOD_CLIENT_UNSUBSCRIBE_EVENTS) {
-        entry.subscribedEvents = false
-      } else if (msg.method === METHOD_DOC_BRIDGE_SUBSCRIBE_UPDATES && authz.docId) {
-        entry.subscribedDocs.add(authz.docId)
-      } else if (msg.method === METHOD_DOC_BRIDGE_CLOSE && authz.docId) {
-        entry.subscribedDocs.delete(authz.docId)
+
+      if (handshakePhase !== 'ready' || !socket) {
+        if (msg.type === 'rpc-request') {
+          postToWindowWithBackpressure(entry, {
+            type: 'rpc-response',
+            id: msg.id,
+            error: { code: -32005, message: 'App server bridge is not connected' }
+          })
+        }
+        return
       }
 
-      if (msg.method === METHOD_DOC_BRIDGE_OPEN) {
-        if (authz.docId) {
-          entry.subscribedDocs.add(authz.docId)
+      if (msg.type === 'rpc-request') {
+        const authz = authorizeUiClientRpc(msg.method, msg.params, entry.scope)
+        if (!authz.ok) {
+          postToWindowWithBackpressure(entry, {
+            type: 'rpc-response',
+            id: msg.id,
+            error: { code: -32002, message: authz.message }
+          })
+          return
         }
-        correlationWindowMap.set(bridgeId, {
+
+        if (msg.method === METHOD_CLIENT_SUBSCRIBE_EVENTS) {
+          entry.resubscribeRequired = false
+          addEventSubscriber(entry)
+        } else if (msg.method === METHOD_CLIENT_UNSUBSCRIBE_EVENTS) {
+          const remaining = removeEventSubscriber(entry, false)
+          if (remaining > 0) {
+            postToWindowWithBackpressure(entry, {
+              type: 'rpc-response',
+              id: msg.id,
+              result: { ok: true, remainingSubscribers: remaining }
+            })
+            return
+          }
+        } else if (msg.method === METHOD_DOC_BRIDGE_SUBSCRIBE_UPDATES && authz.docId) {
+          entry.resubscribeRequired = false
+          addDocSubscriber(authz.docId, entry)
+        } else if (msg.method === METHOD_DOC_BRIDGE_CLOSE && authz.docId) {
+          const remaining = removeDocSubscriber(authz.docId, entry, false)
+          if (remaining > 0) {
+            postToWindowWithBackpressure(entry, {
+              type: 'rpc-response',
+              id: msg.id,
+              result: { ok: true, docId: authz.docId, remainingSubscribers: remaining }
+            })
+            return
+          }
+        }
+
+        const bridgeId = `w${entry.windowId}:${nextRpcSeq++}`
+        if (msg.method === METHOD_DOC_BRIDGE_OPEN) {
+          entry.resubscribeRequired = false
+          if (authz.docId) {
+            addDocSubscriber(authz.docId, entry)
+          }
+          correlationWindowMap.set(bridgeId, {
+            windowId: entry.windowId,
+            portLeaseId: entry.portLeaseId,
+            accountEpoch: currentAccountEpoch,
+            workspaceEpoch: currentWorkspaceEpoch
+          })
+        }
+
+        pendingRpcs.set(bridgeId, {
+          bridgeId,
+          originalId: msg.id,
           windowId: entry.windowId,
+          portLeaseId: entry.portLeaseId,
+          method: msg.method,
+          docId: authz.docId,
           accountEpoch: currentAccountEpoch,
           workspaceEpoch: currentWorkspaceEpoch
         })
-      }
 
-      pendingRpcs.set(bridgeId, {
-        bridgeId,
-        originalId: msg.id,
-        windowId: entry.windowId,
-        method: msg.method,
-        docId: authz.docId,
-        accountEpoch: currentAccountEpoch,
-        workspaceEpoch: currentWorkspaceEpoch
-      })
-
-      const req: JsonRpcRequest = {
-        jsonrpc: JSONRPC_VERSION,
-        id: bridgeId,
-        method: msg.method,
-        ...(msg.params !== undefined ? { params: msg.params } : {})
-      }
-      const reqBytes = encodeWireText(JSON.stringify(req))
-      const frames = splitIntoWireChunks({
-        kind: 'rpc_json',
-        streamId: reqBytes.byteLength > 64 * 1024 ? allocateStreamId() : 0,
-        ackId: seqAck.lastReceivedSeqId,
-        payload: reqBytes,
-        nextSeq: allocateSeq
-      })
-      writeWireFramesToSocket(frames, entry, reqBytes.byteLength)
-      return
-    }
-
-    if (msg.type === 'rpc-notification') {
-      const authz = authorizeUiClientRpc(msg.method, msg.params, entry.scope)
-      if (!authz.ok) {
-        entry.port.postMessage({
-          type: 'error',
-          code: 'forbidden',
-          message: authz.message
+        const req: JsonRpcRequest = {
+          jsonrpc: JSONRPC_VERSION,
+          id: bridgeId,
+          method: msg.method,
+          ...(msg.params !== undefined ? { params: msg.params } : {})
+        }
+        const reqBytes = encodeWireText(JSON.stringify(req))
+        const frames = splitIntoWireChunks({
+          kind: 'rpc_json',
+          streamId: reqBytes.byteLength > 64 * 1024 ? allocateStreamId() : 0,
+          ackId: seqAck.lastReceivedSeqId,
+          payload: reqBytes,
+          nextSeq: allocateSeq
         })
+        const res = writeWireFramesToSocket(frames, entry, inboundCost)
+        wroteToSocket = res.wrote
+        writeOk = res.allOk
         return
       }
-      const note: JsonRpcNotification = {
-        jsonrpc: JSONRPC_VERSION,
-        method: msg.method,
-        ...(msg.params !== undefined ? { params: msg.params } : {})
-      }
-      const noteBytes = encodeWireText(JSON.stringify(note))
-      const frames = splitIntoWireChunks({
-        kind: 'rpc_json',
-        streamId: noteBytes.byteLength > 64 * 1024 ? allocateStreamId() : 0,
-        ackId: seqAck.lastReceivedSeqId,
-        payload: noteBytes,
-        nextSeq: allocateSeq
-      })
-      writeWireFramesToSocket(frames, entry, noteBytes.byteLength)
-      return
-    }
 
-    if (msg.type === 'binary') {
-      const wsId = msg.header?.workspaceId
-      if (
-        wsId !== undefined &&
-        entry.scope.workspaceIds.length > 0 &&
-        !entry.scope.workspaceIds.includes('*') &&
-        !entry.scope.workspaceIds.includes(wsId)
-      ) {
-        entry.port.postMessage({
-          type: 'error',
-          code: 'forbidden',
-          message: `Window scope forbids workspace '${wsId}'`
+      if (msg.type === 'rpc-notification') {
+        const authz = authorizeUiClientRpc(msg.method, msg.params, entry.scope)
+        if (!authz.ok) {
+          postToWindowWithBackpressure(entry, {
+            type: 'error',
+            code: 'forbidden',
+            message: authz.message
+          })
+          return
+        }
+        if (msg.method === METHOD_CLIENT_UNSUBSCRIBE_EVENTS) {
+          if (removeEventSubscriber(entry, false) > 0) return
+        } else if (msg.method === METHOD_DOC_BRIDGE_CLOSE && authz.docId) {
+          if (removeDocSubscriber(authz.docId, entry, false) > 0) return
+        }
+        const note: JsonRpcNotification = {
+          jsonrpc: JSONRPC_VERSION,
+          method: msg.method,
+          ...(msg.params !== undefined ? { params: msg.params } : {})
+        }
+        const noteBytes = encodeWireText(JSON.stringify(note))
+        const frames = splitIntoWireChunks({
+          kind: 'rpc_json',
+          streamId: noteBytes.byteLength > 64 * 1024 ? allocateStreamId() : 0,
+          ackId: seqAck.lastReceivedSeqId,
+          payload: noteBytes,
+          nextSeq: allocateSeq
         })
+        const res = writeWireFramesToSocket(frames, entry, inboundCost)
+        wroteToSocket = res.wrote
+        writeOk = res.allOk
         return
       }
-      const payload = new Uint8Array(msg.payload.byteLength)
-      payload.set(msg.payload)
-      const streamId =
-        payload.byteLength > 64 * 1024 ? msg.streamId || allocateStreamId() : (msg.streamId ?? 0)
-      const frames = splitIntoWireChunks({
-        kind: msg.kind,
-        streamId,
-        ackId: seqAck.lastReceivedSeqId,
-        header: msg.header,
-        payload,
-        nextSeq: allocateSeq
-      })
-      writeWireFramesToSocket(frames, entry, payload.byteLength)
+
+      if (msg.type === 'binary') {
+        const wsId = msg.header?.workspaceId
+        if (!isWorkspaceAuthorizedForScope(entry.scope, wsId)) {
+          postToWindowWithBackpressure(entry, {
+            type: 'error',
+            code: 'forbidden',
+            message: `Window scope forbids workspace '${wsId ?? '*'}'`
+          })
+          return
+        }
+        const payload = new Uint8Array(msg.payload.byteLength)
+        payload.set(msg.payload)
+        const streamId =
+          payload.byteLength > 64 * 1024 ? msg.streamId || allocateStreamId() : (msg.streamId ?? 0)
+        const frames = splitIntoWireChunks({
+          kind: msg.kind,
+          streamId,
+          ackId: seqAck.lastReceivedSeqId,
+          header: msg.header,
+          payload,
+          nextSeq: allocateSeq
+        })
+        const res = writeWireFramesToSocket(frames, entry, inboundCost)
+        wroteToSocket = res.wrote
+        writeOk = res.allOk
+      }
+    } finally {
+      if (wroteToSocket && !writeOk) {
+        entry.inboundCredit.recordConsumed(inboundCost, false)
+      } else if (entry.waitingForSocketDrain) {
+        entry.inboundCredit.recordConsumed(inboundCost, false)
+      } else {
+        const ack = entry.inboundCredit.recordConsumed(inboundCost, true)
+        if (ack) {
+          try {
+            entry.port.postMessage({ type: 'credit', ...ack })
+          } catch {}
+        } else if (entry.inboundCredit.hasPendingAck) {
+          scheduleInboundAckFlush(entry)
+        }
+      }
     }
   }
 
   const handleAttachWindow = (
     windowId: number,
     scope: AppServerWindowScope,
-    port: BridgeMessagePort | undefined
+    port: BridgeMessagePort | undefined,
+    portLeaseId?: string
   ): void => {
     if (!port) return
     if (shuttingDown) {
@@ -1091,14 +1268,28 @@ export function startAppServerBridgeRuntime(
     if (windows.has(windowId)) {
       cleanupWindowEntry(windowId, true)
     }
+    const leaseId = portLeaseId ?? randomUUID()
     const entry: AttachedWindowEntry = {
       windowId,
+      portLeaseId: leaseId,
       port,
       scope: {
         ...scope,
         workspaceIds: [...scope.workspaceIds]
       },
-      backpressure: new PortBackpressureController(),
+      outboundCredit: new CreditChannel<Exclude<AppServerPortServerMessage, { type: 'credit' }>>({
+        connectionEpoch,
+        maxQueueBytes: maxWindowQueueBytes,
+        maxQueueMessages: maxWindowQueueMessages
+      }),
+      inboundCredit: new CreditChannel<never>({
+        connectionEpoch,
+        maxQueueBytes: maxWindowQueueBytes,
+        maxQueueMessages: maxWindowQueueMessages
+      }),
+      waitingForSocketDrain: false,
+      inboundAckScheduled: false,
+      resubscribeRequired: false,
       subscribedEvents: false,
       subscribedDocs: new Set(),
       closed: false
@@ -1109,12 +1300,12 @@ export function startAppServerBridgeRuntime(
       handleWindowMessage(entry, event.data)
     })
     port.on('close', () => {
-      cleanupWindowEntry(windowId, true)
+      cleanupWindowEntry(windowId, true, leaseId)
     })
     port.start()
 
     if (handshakePhase === 'ready') {
-      port.postMessage({
+      postToWindowWithBackpressure(entry, {
         type: 'ready',
         connectionEpoch,
         accountEpoch: currentAccountEpoch,
@@ -1156,9 +1347,13 @@ export function startAppServerBridgeRuntime(
 
     for (const entry of windows.values()) {
       if (entry.closed) continue
-      entry.subscribedEvents = false
-      entry.subscribedDocs.clear()
-      entry.port.postMessage({
+      for (const docId of [...entry.subscribedDocs]) {
+        removeDocSubscriber(docId, entry, false)
+      }
+      if (entry.subscribedEvents) {
+        removeEventSubscriber(entry, false)
+      }
+      postToWindowWithBackpressure(entry, {
         type: 'fence-updated',
         accountEpoch: currentAccountEpoch,
         workspaceEpoch: currentWorkspaceEpoch,
@@ -1197,10 +1392,10 @@ export function startAppServerBridgeRuntime(
         connectAndHandshake(msg)
         break
       case 'attach-window':
-        handleAttachWindow(msg.windowId, msg.scope, event.ports?.[0])
+        handleAttachWindow(msg.windowId, msg.scope, event.ports?.[0], msg.portLeaseId)
         break
       case 'detach-window':
-        cleanupWindowEntry(msg.windowId, true)
+        cleanupWindowEntry(msg.windowId, true, msg.portLeaseId)
         break
       case 'update-window-scope': {
         const entry = windows.get(msg.windowId)

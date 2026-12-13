@@ -21,6 +21,7 @@ import { AuthClient, performLoginWithAuthCredential } from '@/lib/auth';
 import { getCliPlatformKind } from '@/lib/cli-platform';
 import { getLogger } from '@/utils/logger';
 import { ensureDaemonBackendAuth } from './daemon-auth-preflight';
+import { clearDaemonServiceMode, readDaemonServiceMode } from './daemon-service-mode';
 import { getLodyDataDir } from '@lody/shared/node/installation-profile';
 import {
   getSeaContext,
@@ -123,7 +124,7 @@ const defaultHostPorts: InstallHostPorts = {
   },
 };
 
-function describeHost(host: LocalCliHostRecord): { name: string; howToStop: string } {
+export function describeHost(host: LocalCliHostRecord): { name: string; howToStop: string } {
   switch (host.mode) {
     case 'electron':
       return { name: 'Lody desktop app', howToStop: 'quit it' };
@@ -193,6 +194,12 @@ export async function installManagedDaemon(
     throw new Error('--auth is unavailable in the local product');
   if (options.auth !== undefined && !options.auth.trim())
     throw new Error('Missing --auth credential');
+  let pairedService: ReturnType<typeof readDaemonServiceMode> = null;
+  try {
+    if (options.auth === undefined) pairedService = readDaemonServiceMode();
+  } catch (error) {
+    throw new InstallActionRequiredError(error instanceof Error ? error.message : String(error));
+  }
   const host = await inspectLocalCliHost();
   if (host) await releaseExistingHost(host, options, ports);
   {
@@ -208,7 +215,6 @@ export async function installManagedDaemon(
     try {
       const shim = await installCommandShim(service, { noModifyPath: options.noModifyPath });
       if (shim.status === 'installed') {
-        // Uninstall removes the Windows user PATH entry only when this records adding it.
         await writeManagedRecord(path.join(managedDaemonRoot(), COMMAND_SHIM_RECEIPT), {
           format: 1,
           pathModified: shim.pathModified,
@@ -229,7 +235,7 @@ export async function installManagedDaemon(
     } catch (error) {
       console.warn(`Could not install the lody command shim or update PATH: ${String(error)}`);
     }
-    if (options.auth || (options.start && getCliPlatformKind() === 'cloud')) {
+    if (options.auth || (options.start && !pairedService && getCliPlatformKind() === 'cloud')) {
       const logger = getLogger('daemon-install');
       const authClient = new AuthClient(logger);
       if (options.auth) {
@@ -240,6 +246,7 @@ export async function installManagedDaemon(
           throw new InstallActionRequiredError(
             `Installed, but pairing failed: ${login.error}\nCreate a new pairing command in Lody and run it.`
           );
+        clearDaemonServiceMode();
       } else {
         const preflight = await ensureDaemonBackendAuth({ authClient, logger });
         if (preflight.status === 'failed')

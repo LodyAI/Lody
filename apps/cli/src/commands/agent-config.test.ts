@@ -141,6 +141,7 @@ describe('agent-config command helpers', () => {
 
   it('classifies unambiguous builtin agent types as builtin', () => {
     expect(inferAgentConfigCliType('sorbet')).toBe('builtin');
+    expect(inferAgentConfigCliType('lody-agent')).toBe('builtin');
     expect(inferAgentConfigCliType('antigravity')).toBe('builtin');
     expect(inferAgentConfigCliType('pi')).toBe('builtin');
     expect(inferAgentConfigCliType('deepseek')).toBe('builtin');
@@ -441,5 +442,19 @@ describe('agent-config output boundary', () => {
     ).rejects.toEqual(new Error('Invalid env file entry at line 3. Expected KEY=VALUE.'));
     expect(lines).toEqual([]);
     expect(state.saved).toBeUndefined();
+  });
+
+  it('normalizes the user-facing lody-agent alias to builtin sorbet on create', async () => {
+    const output = await run(['create', '--agent-type', 'lody-agent', '--json']);
+    expect(JSON.parse(output)).toMatchObject({
+      ok: true,
+      workspaceId: 'workspace-id',
+      changedFields: ['name', 'agentType', 'machineId', 'env'],
+    });
+    expect(state.saved).toMatchObject({
+      name: 'Lody Agent',
+      cliType: 'builtin',
+      agentType: 'sorbet',
+    });
   });
 });

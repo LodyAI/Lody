@@ -212,7 +212,9 @@ export function describeDaemonAutostart(options: AutostartTarget): string {
 /**
  * Remove only the autostart definition this profile registered. A changed, foreign or
  * non-regular definition is preserved and reported. Service-manager failures after an
- * owned definition was identified are warnings: the definition file still goes.
+ * owned definition was identified are warnings: the definition file still goes. A launchd
+ * job is usually not loaded until the next login, so a failed bootout is expected; removing
+ * the plist prevents that start.
  */
 export async function unregisterDaemonAutostart(
   options: AutostartTarget
@@ -277,7 +279,6 @@ Unregister-ScheduledTask -TaskName $name -Confirm:$false
     await attempt('systemctl', [...definition.flags, 'daemon-reload']);
   } else {
     const domain = definition.system ? 'system' : `gui/${process.getuid?.() ?? 0}`;
-    // Usually not loaded until the next login, so a failed bootout is expected; the plist removal prevents that start.
     await run('launchctl', ['bootout', `${domain}/${definition.label}`]).catch(() => undefined);
     await fs.rm(definition.file);
   }

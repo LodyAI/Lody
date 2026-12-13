@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   CAS_BYPASS_THRESHOLD_BYTES,
+  CreditChannel,
   MAX_ACTIVE_REASSEMBLY_STREAMS,
   MAX_REASSEMBLED_MESSAGE_BYTES,
   MAX_WIRE_FRAME_HEADER_BYTES,
@@ -308,4 +309,32 @@ void test('parsePortClientMessage validates untrusted Renderer frames fail-close
   })
   assert.ok(valid && valid.type === 'binary')
   assert.deepEqual(valid.payload, new Uint8Array([9, 8, 7]))
+})
+
+void test('CreditChannel maintains 1 MiB conservation across arbitrary charges, ACKs, and overflow', () => {
+  const ch = new CreditChannel({
+    windowBytes: 1024 * 1024,
+    replenishThreshold: 256 * 1024,
+    maxQueueBytes: 2 * 1024 * 1024,
+    maxQueueMessages: 4
+  })
+  assert.equal(ch.available + ch.inFlight, 1024 * 1024)
+
+  const big = ch.trySendOrEnqueue({ id: 'b1' }, 900_000, 'b1')
+  assert.equal(big.status, 'sent')
+  assert.equal(ch.available + ch.inFlight, 1024 * 1024)
+
+  const queued = ch.trySendOrEnqueue({ id: 'b2' }, 200_000, 'b2')
+  assert.equal(queued.status, 'queued')
+  assert.equal(ch.available + ch.inFlight, 1024 * 1024)
+
+  assert.equal(
+    ch.applyAck({ connectionEpoch: 0, totalConsumedBytes: 900_000, bytes: 900_000 }).length,
+    1
+  )
+  assert.equal(
+    ch.applyAck({ connectionEpoch: 0, totalConsumedBytes: 900_000, bytes: 900_000 }).length,
+    0
+  )
+  assert.equal(ch.available + ch.inFlight, 1024 * 1024)
 })

@@ -614,10 +614,10 @@ export const windowsTree = (
  */
 export const childProcessTree = (
   child: ChildProcess,
-  options: { readonly processGroup: boolean }
+  options: { readonly processGroup: boolean; readonly singleProcessOnly?: boolean }
 ): Effect.Effect<ProcessTree, never, NodeProcess> =>
   Effect.map(NodeProcess, (np) => {
-    if (!hasPid(child)) return childTree(child);
+    if (!hasPid(child) || options.singleProcessOnly === true) return childTree(child);
     if (np.platform === 'win32') return windowsTree(np, child);
     return options.processGroup ? posixGroupTree(np, child.pid) : childTree(child);
   });
@@ -722,6 +722,12 @@ export interface SpawnSpec {
    * from the root pid instead.
    */
   readonly processGroup: boolean;
+  /**
+   * Terminate only the spawned root PID (never `taskkill /T` or a POSIX process
+   * group) and deliver stdin EOF before signalling. Used for thin connector
+   * proxies that may cold-start a shared detached service on Windows.
+   */
+  readonly singleProcessOnly?: boolean;
   /**
    * Windows only: start the child `detached`, with its own hidden console, so
    * it outlives the console that launched it (a daemon started from a
@@ -901,7 +907,10 @@ const acquireProcess = Effect.fnUntraced(function* (
     },
     catch: spawnFailed,
   });
-  const tree = yield* childProcessTree(child, { processGroup });
+  const tree = yield* childProcessTree(child, {
+    processGroup,
+    singleProcessOnly: spec.singleProcessOnly,
+  });
   try {
     np.observeTree?.(tree);
   } catch (cause) {
@@ -914,7 +923,23 @@ const acquireProcess = Effect.fnUntraced(function* (
     started: Deferred.await(started),
     exited: Deferred.await(exited),
     closed: Deferred.await(closed),
-    terminate: (policy) => terminateTree(tree, policy),
+    terminate: (policy) =>
+      spec.singleProcessOnly
+        ? Effect.gen(function* () {
+            try {
+              const stdin = child.stdin;
+              if (stdin && !stdin.destroyed && !stdin.writableEnded && stdin.writable) {
+                stdin.end();
+              }
+            } catch {
+              // Best-effort EOF before signalling the owned connector PID.
+            }
+            if (policy.graceMs > 0 && (yield* waitUntilGone(tree, Math.min(policy.graceMs, 3000)))) {
+              return;
+            }
+            yield* terminateTree(tree, policy);
+          })
+        : terminateTree(tree, policy),
   } satisfies ManagedProcess;
 });
 

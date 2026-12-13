@@ -25,6 +25,7 @@ import { probeBuiltinAuthentication } from '@/agent/acp-authentication';
 import {
   normalizeAcpSessionCapabilities,
   normalizeConfigOptions,
+  readLodyModelConfigOptions,
   type AcpCapabilitiesResult,
 } from '@/agent/acp-capability-normalization';
 import type { AgentClient } from '@/agent/agent-client';
@@ -416,16 +417,19 @@ export async function fetchAcpCapabilities(
         goalActions: client.getGoalCapability()?.actions.slice(),
         agent: { cliType, agentType },
       });
-      const modelConfigOptions = options.readModelOptions
-        ? await readEveryModelConfigOptions({
-            client,
-            acpSessionId,
-            snapshot: capabilities.configOptions,
-            onProgress: options.readModelOptions.onProgress,
-            logger,
-            signal: options.signal,
-          })
-        : undefined;
+      const advertisedModelConfigOptions = readLodyModelConfigOptions(sessionResponse);
+      const modelConfigOptions =
+        advertisedModelConfigOptions ??
+        (options.readModelOptions
+          ? await readEveryModelConfigOptions({
+              client,
+              acpSessionId,
+              snapshot: capabilities.configOptions,
+              onProgress: options.readModelOptions.onProgress,
+              logger,
+              signal: options.signal,
+            })
+          : undefined);
       // AgentClient already holds response commands, so this resolves at once for them.
       const availableCommands = (await advertisedCommands) ?? capabilities.availableCommands;
       options.signal?.throwIfAborted();

@@ -12,6 +12,10 @@ import {
 import { DEFAULT_RUNTIME_ARTIFACTS_BASE_URL } from '@lody/platform';
 import { commandShimLocation, installCommandShim, removeCommandShim } from './command-shim';
 import {
+  readDaemonServiceMode,
+  recordPairedWorkspaceService,
+} from '@/commands/daemon-service-mode';
+import {
   COMMAND_SHIM_RECEIPT,
   UninstallStoppedError,
   uninstallLody,
@@ -84,6 +88,10 @@ async function fixture(
   await fs.writeFile(path.join(dataDir, 'broker-ws%201.json.contexts', 'session-token.json'), '{}');
   await fs.mkdir(path.join(dataDir, 'logs'), { recursive: true });
   await fs.writeFile(path.join(dataDir, 'logs', 'daemon.log'), 'log');
+  recordPairedWorkspaceService(
+    'acct/ws-encrypted',
+    inside(path.join(dataDir, 'daemon-service.json'))
+  );
   await fs.mkdir(path.join(dataDir, 'e2ee', 'f'.repeat(64), 'ws-encrypted', 'custody'), {
     recursive: true,
   });
@@ -156,7 +164,6 @@ async function fixture(
       inside(systemdDirectory);
       return unregisterDaemonAutostart(autostartTarget);
     },
-    // Windows shim paths cannot be formed inside a POSIX temp dir; its PATH logic is unit-tested.
     removeShim: async (windowsPathAdded) => {
       if (platform === 'win32') {
         if (windowsPathAdded) windowsPathRemovals.push(path.join(home, '.local', 'bin'));
@@ -257,11 +264,18 @@ it('default uninstall stops the daemon, removes the program, systemd unit, comma
   ])
     expect(await exists(path.join(f.dataDir, kept))).toBe(true);
   expect(await fs.readFile(path.join(f.dataDir, 'machine-id'), 'utf8')).toBe('machine-1');
+  expect(readDaemonServiceMode(path.join(f.dataDir, 'daemon-service.json'))).toEqual({
+    version: 1,
+    pairedWorkspaces: ['acct/ws-encrypted'],
+  });
   expect(report).toMatchObject({ account: 'not-requested', purged: false });
   const output = f.output();
   expect(output).toContain(`Program: ${f.program}`);
   expect(output).toContain(`Credentials: ${path.join(f.dataDir, 'credentials.json')}`);
   expect(output).toContain(`logs: ${path.join(f.dataDir, 'logs')}`);
+  expect(output).toContain(
+    `the paired encrypted workspace a reinstall resumes serving (delete it to run the account daemon instead): ${path.join(f.dataDir, 'daemon-service.json')}`
+  );
   expect(output).toContain(`Git repositories and Lody worktrees: ${path.join(f.dataDir, 'repos')}`);
   expect(output).toContain(
     `curl -fsSL '${DEFAULT_RUNTIME_ARTIFACTS_BASE_URL}/install.sh' | sh -s -- --uninstall --purge`

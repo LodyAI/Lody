@@ -5,6 +5,8 @@ import {
   effectiveConfig,
   overriddenKeys,
   getHarness,
+  isDeviceSetupDone,
+  deviceSetupStep,
 } from '../src/components/harness/store';
 
 /**
@@ -125,4 +127,23 @@ it('drops the previous machine host settings before the new machine can be edite
   expect(getHarness().hostSettings).toBeNull();
   expect(getHarness().hostSettingsSupported).toBe(false);
   expect(getHarness().status).toBe('loading');
+});
+
+it('tracks setup wizard progress per device so adding a second machine still runs setup', () => {
+  harness.select('machine-a');
+  expect(isDeviceSetupDone(getHarness(), 'machine-a')).toBe(false);
+  expect(deviceSetupStep(getHarness(), 'machine-a')).toBe(0);
+
+  harness.step(2, 'machine-a');
+  expect(deviceSetupStep(getHarness(), 'machine-a')).toBe(2);
+  harness.finish('machine-a');
+  expect(isDeviceSetupDone(getHarness(), 'machine-a')).toBe(true);
+
+  harness.select('machine-b');
+  expect(isDeviceSetupDone(getHarness(), 'machine-b')).toBe(false);
+  expect(deviceSetupStep(getHarness(), 'machine-b')).toBe(0);
+
+  harness.step(1, 'machine-b');
+  expect(deviceSetupStep(getHarness(), 'machine-b')).toBe(1);
+  expect(isDeviceSetupDone(getHarness(), 'machine-a')).toBe(true);
 });

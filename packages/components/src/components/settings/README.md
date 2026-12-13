@@ -24,7 +24,7 @@ Preferences. Members (`people`) and General (`workspace`) render the same
 the research behind the grouping:
 [settings navigation](../../../../../.agents/notes/implemented/feature/2026-12-03-settings-navigation.md).
 
-Cross-links use `useOpenSettings().openSettings`, whose options are typed per tab (the `action` must match the tab; `projectKey` belongs to Projects/GitHub; `machineOwnerUserId` to Machines) and which rewrites all context through the single `settingsContextAtom` writer on every call, clearing it when no target is supplied. When no `machineId` is passed, it defaults from the action's machine. Its optional `action` mints a `settingsActionIntentAtom` intent consumed by Agents (`configId`; editors open only on owned machines), Agent Roles (`roleId`), MCP (`serverId`), Projects, and Prompt shortcuts. MCP and Memory seed their machine selectors from `settingsSelectedMachineIdAtom`; the GitHub sub-page seeds repository search from a `github:<owner/repo>` project key. Machines also accepts an owner filter through mobile `?owner=` or `machineOwnerUserId`.
+Cross-links use `useOpenSettings().openSettings`, whose options are typed per tab (the `action` must match the tab; `projectKey` belongs to Projects/GitHub; `machineOwnerUserId` to Machines) and which rewrites all context through the single `settingsContextAtom` writer on every call, clearing it when no target is supplied. When no `machineId` is passed, it defaults from the action's machine. Its optional `action` mints a `settingsActionIntentAtom` intent consumed by Agents (`configId`; editors open only on owned machines), Agent Roles (`roleId`), MCP (`serverId`), Projects, and Prompt shortcuts. MCP and Memory seed their machine selectors from `settingsSelectedMachineIdAtom`; Git integrations accepts `github:<owner/repo>` to search GitHub or `gitlab:<instanceId>` to open project switches on the targeted machine. An empty GitLab instance ID selects the first connected instance. Machines also accepts an owner filter through mobile `?owner=` or `machineOwnerUserId`.
 
 ## Loading settings
 
@@ -88,6 +88,32 @@ agent capabilities, using the same selector catalog as the editor. Unknown IDs
 remain visible when a capability is missing; display labels never replace stored
 execution values. Multi-machine rows compare raw summaries before displaying a
 shared label, so equal model names do not hide different model IDs.
+
+## Refreshing provider models
+
+Each Provider row's refresh button, and the composer's Agent list for the
+selected Provider, request the model list and each model's options. A sign-in
+request or an explicitly empty model selector is a failed refresh, even when
+the machine answered. A provider without a model selector can still succeed.
+On failure, show when the previous list was cached for this machine, provider
+and runtime. Check the saved model choices directly, including registry and
+custom providers. An empty model selector overrides any legacy model array.
+The timestamp can predate a successful check that returned unchanged data.
+It describes the previous list even if the refresh replaced it with an empty one.
+
+## Built-in runtime status
+
+The Provider list shows the launchable version by the name and the download
+target alongside the update action. The machine marks each managed row with
+`usesManagedRuntime` because its published copy omits all executable paths.
+Older rows without that marker leave version checks to the editor, which reads
+the owner's configuration. The list never wakes a sleeping cloud machine.
+
+Rows and the editor share one status read per workspace runtime, machine and
+harness. Only a machine advertising `managedRuntimeUpdates` receives
+`includeRuntimeUpdate`. Observation pauses while hidden and stops with the last
+subscriber. Explicit installs recheck status even after a timeout.
+See [runtime selection](../../../../../apps/cli/src/agent/README.md#managed-runtimes).
 
 ## Provider sign-in
 
@@ -257,6 +283,19 @@ ring grid changes inside that frame. Whole-view opacity fades handle the handoff
 calendar cells render together without individual reveal animations. The
 [transition decision](../../../../../.agents/notes/implemented/bug-fix/2026-10-21-usage-range-transition.md)
 records the misplaced-chart reproduction and browser coverage.
+
+## Adding machines
+
+Settings → Machines (header and empty state) and the new-chat machine menu both
+open Add machine through `useMachinePairingEntry`. `MachinePairingHost`, mounted
+once in `AuthenticatedWorkspaceContent`, owns the request for each account and
+workspace: it subscribes to its status, renders the Connect machine dialog, and
+shows the connected toast once when the dialog is closed. A registered, expired
+or cancelled request is never reopened, so Add machine then mints a fresh
+one-time command. A landing selects a paired machine only if it was open when
+that request registered (`usePairedMachineAutoSelect`). Entries stay visible but
+disabled with the reason in local-only builds and in encrypted workspaces whose
+device cannot pair a remote machine.
 
 ## Machine connection marks
 

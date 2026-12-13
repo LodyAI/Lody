@@ -14,6 +14,7 @@ import { colors } from '@lody/ui/tokens/colors.stylex';
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
+import { useGitLabProjects } from '@/hooks/use-gitlab-machine-repos';
 import { useOpenSettings } from '@/hooks/use-open-settings';
 import type { TFunction } from 'i18next';
 import { formatDistanceToNow, type Locale } from 'date-fns';
@@ -30,6 +31,7 @@ import {
   FolderPlus,
   Folders,
   Github,
+  Gitlab,
   Info,
   LockKeyhole,
   Plus,
@@ -272,6 +274,7 @@ export type ProjectSettingsViewProps = {
   /** Opens the folder picker; a machine id pre-selects that machine. */
   onAddLocalProject?: (machineId?: MachineId | null) => void;
   onAddGitHubProject?: () => void;
+  onAddGitLabProject?: (machineId?: MachineId, instanceId?: string) => void;
   onOpenGitHubSettings?: (target?: { repoFullName?: string }) => void;
   /** Opens Settings > MCP, where the workspace catalog a project draws on is managed. */
   onOpenMcpSettings?: (target?: { serverId?: McpServerId; machineId?: MachineId }) => void;
@@ -1187,6 +1190,12 @@ export function ProjectSettingsComponent({
         onGithubWorktreeCleanupChange={onGithubWorktreeCleanupChange}
         addableMachines={addableMachines}
         onAddLocalProject={handleAddLocalProject}
+        onAddGitLabProject={
+          workspaceSlug
+            ? (machineId, instanceId) =>
+                openSettings('github', { machineId, projectKey: 'gitlab:' + (instanceId ?? '') })
+            : undefined
+        }
         onAddGitHubProject={workspaceSlug ? () => handleOpenGitHubSettings() : undefined}
         onOpenGitHubSettings={workspaceSlug ? handleOpenGitHubSettings : undefined}
         onOpenMcpSettings={handleOpenMcpSettings}
@@ -1234,6 +1243,7 @@ function ProjectSettingsDesktop({
   addableMachines,
   onAddLocalProject,
   onAddGitHubProject,
+  onAddGitLabProject,
   onOpenGitHubSettings,
   onOpenMcpSettings,
   onOpenAgentSettings,
@@ -1253,6 +1263,7 @@ function ProjectSettingsDesktop({
   const onlineMachineIds = useOnlineMachineIds();
   const localMachineId = useAtomValue(localMachineIdAtom);
 
+  const { forMachine } = useGitLabProjects();
   const totalProjects = sections.reduce((sum, section) => sum + section.rows.length, 0);
   const totalGithubProjects = githubSections.reduce((sum, section) => sum + section.rows.length, 0);
   const totalCount = totalProjects + totalGithubProjects + multiRepoProjects.length;
@@ -1305,10 +1316,13 @@ function ProjectSettingsDesktop({
   const inSettingsPane = useInSettingsPane();
   const githubSubpage = useAvailableSettingsSubpages(['github']);
   const addProjectActions =
-    onAddLocalProject || onAddGitHubProject ? (
+    onAddLocalProject || onAddGitHubProject || onAddGitLabProject ? (
       <ProjectAddMenu
         onAddLocalProject={onAddLocalProject ? () => onAddLocalProject() : undefined}
         onAddGitHubProject={onAddGitHubProject}
+        onAddGitLabProject={
+          onAddGitLabProject ? () => onAddGitLabProject(initialMachineId ?? undefined) : undefined
+        }
         onCreateMultiRepoProject={onCreateMultiRepoProject}
         variant="secondary"
       />
@@ -1399,7 +1413,7 @@ function ProjectSettingsDesktop({
               <p {...stylex.props(styles.pageSubtitle)}>
                 {t(
                   'workspace.projects.settingsSubtitle',
-                  'Local folders and GitHub repositories available in this workspace.'
+                  'Local folders, GitHub repositories and GitLab projects in this workspace.'
                 )}
               </p>
             </div>
@@ -1424,6 +1438,7 @@ function ProjectSettingsDesktop({
             {machineEntries.map((machine) => {
               const rows =
                 sections.find((section) => section.machineId === machine.machineId)?.rows ?? [];
+              const gitlabProjects = onAddGitLabProject ? forMachine(machine.machineId) : [];
               const boundProjects = multiRepoProjects.filter(
                 (project) => project.boundMachineId === machine.machineId
               );
@@ -1462,7 +1477,9 @@ function ProjectSettingsDesktop({
                       </Button>
                     }
                   >
-                    {rows.length === 0 && boundProjects.length === 0 ? (
+                    {rows.length === 0 &&
+                    boundProjects.length === 0 &&
+                    gitlabProjects.length === 0 ? (
                       <p {...stylex.props(surface.cardNote)}>
                         {t(
                           'workspace.projects.machineEmpty',
@@ -1485,6 +1502,15 @@ function ProjectSettingsDesktop({
                         />
                       ))
                     )}
+                    {gitlabProjects.map(({ instanceId, remoteRepo }) => (
+                      <ProjectLine
+                        key={JSON.stringify([instanceId, remoteRepo.repoPath])}
+                        title={remoteRepo.repoPath}
+                        icon={Gitlab}
+                        caption={remoteRepo.baseUrl}
+                        onOpen={() => onAddGitLabProject?.(machine.machineId, instanceId)}
+                      />
+                    ))}
                     {boundProjects.map(multiRepoLine)}
                   </CompactSection>
                 </div>
@@ -1560,7 +1586,7 @@ function ProjectSettingsDesktop({
           <Dialog.Description className={stylex.props(styles.srOnly).className}>
             {t(
               'workspace.projects.settingsSubtitle',
-              'Local folders and GitHub repositories available in this workspace.'
+              'Local folders, GitHub repositories and GitLab projects in this workspace.'
             )}
           </Dialog.Description>
           {editingProject ? (
@@ -1668,12 +1694,14 @@ function ProjectLine({
 function ProjectAddMenu({
   onAddLocalProject,
   onAddGitHubProject,
+  onAddGitLabProject,
   onCreateMultiRepoProject,
   size,
   variant,
 }: {
   readonly onAddLocalProject?: () => void;
   readonly onAddGitHubProject?: () => void;
+  readonly onAddGitLabProject?: () => void;
   readonly onCreateMultiRepoProject?: () => void;
   readonly size?: ButtonProps['size'];
   readonly variant?: ButtonProps['variant'];
@@ -1683,7 +1711,12 @@ function ProjectAddMenu({
   // Like every catalog's add action, it names what it adds. With one way in it
   // is that way; a menu of one item would be a second click for nothing. The
   // folder dialog asks which machine, so a source needs no add of its own.
-  if (onAddLocalProject && !onAddGitHubProject && !onCreateMultiRepoProject) {
+  if (
+    onAddLocalProject &&
+    !onAddGitHubProject &&
+    !onAddGitLabProject &&
+    !onCreateMultiRepoProject
+  ) {
     return (
       <Button
         type="button"
@@ -1726,6 +1759,11 @@ function ProjectAddMenu({
                 {t('chat.contextSwitch.addGitHubRepoHint', 'Connect a GitHub repository')}
               </span>
             </span>
+          </Menu.Item>
+        ) : null}
+        {onAddGitLabProject ? (
+          <Menu.Item icon={Gitlab} onClick={onAddGitLabProject}>
+            {t('settings.gitHosts.addProject', 'Add a GitLab project')}
           </Menu.Item>
         ) : null}
         {onCreateMultiRepoProject ? (

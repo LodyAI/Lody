@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   CAS_BYPASS_THRESHOLD_BYTES,
+  CreditChannel,
   MAX_ACTIVE_REASSEMBLY_STREAMS,
   MAX_REASSEMBLED_MESSAGE_BYTES,
   MAX_WIRE_FRAME_HEADER_BYTES,
@@ -23,6 +24,7 @@ import {
   decodeWireFrame,
   encodeWireFrame,
   encodeWireText,
+  extractPipeIpcPath,
   parsePortClientMessage,
   parsePortServerMessage,
   splitIntoWireChunks,
@@ -309,5 +311,58 @@ describe('app-server-wire', () => {
       accountEpoch: 2,
       workspaceEpoch: 3,
     });
+  });
+
+  it('enforces CreditChannel 1 MiB conservation, idempotent ACKs, queue removal, and bounded overflow', () => {
+    const channel = new CreditChannel<{ tag: string }>({
+      windowBytes: 1024,
+      replenishThreshold: 256,
+      maxQueueBytes: 600,
+      maxQueueMessages: 3,
+      connectionEpoch: 1,
+    });
+    expect(channel.available + channel.inFlight).toBe(1024);
+
+    const r1 = channel.trySendOrEnqueue({ tag: 'rpc-1' }, 600, 'req-1');
+    expect(r1).toEqual({ status: 'sent', chargeBytes: 600, connectionEpoch: 1 });
+    expect(channel.available).toBe(424);
+    expect(channel.inFlight).toBe(600);
+    expect(channel.available + channel.inFlight).toBe(1024);
+
+    const r2 = channel.trySendOrEnqueue({ tag: 'rpc-2' }, 500, 'req-2');
+    expect(r2.status).toBe('queued');
+    expect(channel.queuedCount).toBe(1);
+    expect(channel.queuedBytes).toBe(500);
+
+    expect(channel.applyAck({ connectionEpoch: 99, totalConsumedBytes: 600, bytes: 600 })).toEqual([]);
+    const drained = channel.applyAck({ connectionEpoch: 1, totalConsumedBytes: 600, bytes: 600 });
+    expect(drained.map((d) => d.item.tag)).toEqual(['rpc-2']);
+    expect(channel.available + channel.inFlight).toBe(1024);
+    expect(channel.applyAck({ connectionEpoch: 1, totalConsumedBytes: 600, bytes: 600 })).toEqual([]);
+
+    const r3 = channel.trySendOrEnqueue({ tag: 'rpc-3' }, 600, 'req-3');
+    expect(r3.status).toBe('queued');
+    expect(channel.removeQueuedById('req-3')).toBe(true);
+    expect(channel.queuedCount).toBe(0);
+    expect(channel.queuedBytes).toBe(0);
+
+    channel.trySendOrEnqueue({ tag: 'fill' }, 524);
+    channel.trySendOrEnqueue({ tag: 'q1' }, 300);
+    channel.trySendOrEnqueue({ tag: 'q2' }, 250);
+    const overflow = channel.trySendOrEnqueue({ tag: 'q3' }, 100);
+    expect(overflow.status).toBe('overflow');
+    expect(channel.queuedCount).toBe(0);
+    expect(channel.available + channel.inFlight).toBe(1024);
+
+    expect(channel.recordConsumed(100)).toBeNull();
+    const ack = channel.recordConsumed(160);
+    expect(ack).toEqual({ connectionEpoch: 1, totalConsumedBytes: 260, bytes: 260 });
+    expect(channel.recordConsumed(50, false)).toBeNull();
+    expect(channel.flushPendingAck()).toEqual({
+      connectionEpoch: 1,
+      totalConsumedBytes: 310,
+      bytes: 50,
+    });
+    expect(extractPipeIpcPath('12345')).toBe('12345');
   });
 });

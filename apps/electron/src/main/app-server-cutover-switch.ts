@@ -361,22 +361,29 @@ export function setAppServerCutoverSetting(
 
 export interface LegacyWriteBackSafetyOptions {
   readonly directory: string
+  readonly workspaceId?: string
   readonly nativeMetaEnabled: boolean
   readonly cutoverWorkspaceMetaEnabled: boolean
   readonly appServerReady: boolean
+  readonly workspaceWriteBackConfirmed?: boolean
 }
 
 /**
  * Protects against silent state loss when rolling back from native/`app-server`
- * Workspace Meta or before `app-server` is ready: refuses legacy snapshot reads
- * while `native-meta-published` awaits `writeBackNativeWorkspaceMeta`.
+ * Workspace Meta or before per-workspace write-back completes: refuses legacy
+ * snapshot reads while `native-meta-published` awaits `writeBackNativeWorkspaceMeta`.
  */
 export async function assertLegacyWorkspaceWriteBackSafe(
   options: LegacyWriteBackSafetyOptions
 ): Promise<void> {
   if (options.nativeMetaEnabled) return
-  if (options.cutoverWorkspaceMetaEnabled && options.appServerReady) return
-  if ((await readNativeMetaWriteBackMarker(options.directory)) !== null) {
-    throw new Error('native_meta_write_back_pending')
+  if ((await readNativeMetaWriteBackMarker(options.directory)) === null) return
+  if (
+    options.cutoverWorkspaceMetaEnabled &&
+    options.appServerReady &&
+    options.workspaceWriteBackConfirmed === true
+  ) {
+    return
   }
+  throw new Error('native_meta_write_back_pending')
 }

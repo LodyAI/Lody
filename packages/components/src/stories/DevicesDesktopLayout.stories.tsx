@@ -438,7 +438,7 @@ function DevicesDesktopLayout({
           onAddConfig={fn()}
           onEditConfig={fn()}
           onDeleteConfig={fn(async () => {})}
-          onRefreshConfig={fn(async () => {})}
+          onRefreshConfig={fn(async () => ({ success: true }))}
           onPing={fixture.isOwn ? fn(async () => 18) : undefined}
           onRestartDaemon={fixture.isOwn && fixture.isOnline ? fn(async () => {}) : undefined}
           canRevokeCredentials={fixture.isOwn}

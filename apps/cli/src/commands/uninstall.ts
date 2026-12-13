@@ -120,6 +120,7 @@ function defaultPorts(): UninstallPorts {
       };
     },
     inspectWorktree,
+    /** Windows keeps a running executable's file locked, so it is deleted once this process exits. */
     removeProgram: async (directory) => {
       const runningFromInside = path
         .relative(directory, process.execPath)
@@ -129,7 +130,6 @@ function defaultPorts(): UninstallPorts {
         await fs.rm(directory, { recursive: true, force: true });
         return 'removed';
       }
-      // Windows keeps a running executable's file locked; delete once this process exits.
       const script = `Wait-Process -Id ${process.pid} -ErrorAction SilentlyContinue; Remove-Item -LiteralPath ${ps(directory)} -Recurse -Force -ErrorAction SilentlyContinue`;
       const { child } = startProcessLegacy({
         command: getWindowsPowerShellExecutable(),

@@ -26,8 +26,12 @@ Lody는 macOS, Windows, Linux용 네이티브 앱, iOS 및 Android용 모바일 
 
 서버에서 다음 명령어를 실행하세요:
 
-```bash
-npx lody daemon start
+```bash tab="macOS / Linux"
+curl -fsSL 'https://api.lody.ai/install.sh' | sh -s -- --channel 'stable'
+```
+
+```powershell tab="Windows (PowerShell)"
+& ([scriptblock]::Create((irm 'https://api.lody.ai/install.ps1'))) -Channel 'stable'
 ```
 
 ## 데스크톱 앱에서 시작하기
@@ -42,14 +46,48 @@ npx lody daemon start
 
 ## CLI에서 시작하기
 
-### 사전 요구 사항
+### 공식 설치 프로그램으로 설치 (권장)
 
-- Node.js 22.23.4+(22.x), 24.22.1+(24.x) 또는 26.12.1+(26.x), Node-API 10+ 지원
+```bash tab="macOS / Linux"
+curl -fsSL 'https://api.lody.ai/install.sh' | sh -s -- --channel 'stable'
+```
 
-### 시작
+```powershell tab="Windows (PowerShell)"
+& ([scriptblock]::Create((irm 'https://api.lody.ai/install.ps1'))) -Channel 'stable'
+```
 
-```bash tab="데몬 (권장)"
-npx lody daemon start
+머신에 Node.js가 없어도 됩니다. 설치 프로그램은 다음을 수행합니다.
+
+- 이 OS와 CPU에 맞는 Lody 런타임(Node.js 포함)을 다운로드하고, 실행 전에 SHA-256을 검증합니다.
+- `lody` 명령어를 `~/.local/bin`에 설치하고 해당 디렉터리를 PATH에 추가합니다(새 터미널을 열면 사용할 수 있습니다).
+- 머신에 로그인하고 데몬을 백그라운드에서 시작합니다.
+- 데몬이 로그인 시 자동으로 시작되도록 등록합니다(macOS는 launchd, Linux는 systemd 사용자 서비스, Windows는 예약된 작업). 헤드리스 Linux 서버에서 로그아웃 후에도 계속 실행하려면 `loginctl enable-linger`를 실행하세요.
+
+머신이 로그인되어 있지 않으면 설치 프로그램이 디바이스 코드(device code) 흐름을 시작합니다. 브라우저에서 로그인 페이지를 열고, 헤드리스 머신에서는 링크를 출력하므로 어느 기기에서든 열 수 있습니다. 원격 머신을 연결할 때도 동일한 방식을 사용합니다. 서버, 클라우드 VM 또는 다른 워크스테이션에서 SSH를 통해 실행하면 해당 머신이 워크스페이스에 표시됩니다.
+
+<Callout type="idea" title="서버에서 로그인하지 않고 연결하기">
+앱에서 머신 메뉴를 열고 **머신 추가** -> **명령줄**을 선택하세요. Lody가 일회용 페어링 토큰(`--auth`)이 포함된 같은 설치 명령어를 제공하므로, 서버는 대화형 로그인 없이 워크스페이스에 연결됩니다. 사용하지 않은 토큰은 만료됩니다.
+</Callout>
+
+설치 프로그램 옵션(PowerShell에서는 `-Channel`, `-Auth`, `-Replace`, `-NoStart`, `-NoModifyPath`):
+
+| 옵션 | 효과 |
+| --- | --- |
+| `--channel <stable\|next\|nightly>` | 설치할 릴리스 채널입니다. 기본값은 `stable`입니다. |
+| `--auth <token>` | **머신 추가**의 페어링 토큰 또는 CLI 토큰으로 연결합니다. |
+| `--replace` | 이 머신에서 이미 실행 중인 Lody를 묻지 않고 중지합니다. |
+| `--no-start` | 설치만 하고 로그인, 시작, 자동 시작 등록은 하지 않습니다. |
+| `--no-modify-path` | PATH와 셸 프로필을 바꾸지 않고 `lody` 명령어를 설치합니다. |
+
+macOS와 Linux에서는 머신 소유자가 Lody 앱에서 설치된 데몬을 업데이트하거나, 머신에서 [`lody upgrade`](/ko/docs/cli)를 실행할 수 있습니다. Windows에서는 설치 프로그램을 다시 실행해 업데이트하세요.
+
+### 다른 방법: npm 또는 npx
+
+CLI는 npm에도 게시되어 있습니다. 이 방법에는 Node.js 22.23.4+(22.x), 24.22.1+(24.x) 또는 26.12.1+(26.x), Node-API 10+ 지원이 필요합니다.
+
+```bash tab="데몬"
+npm install -g lody
+lody daemon start
 ```
 
 ```bash tab="포그라운드"
@@ -57,9 +95,9 @@ npx lody login
 npx lody start
 ```
 
-`npx lody daemon start`는 먼저 Lody에 연결할 수 있는지와 현재 머신이 로그인되어 있는지 확인합니다. 로그인되어 있지 않으면 그 자리에서 바로 디바이스 코드(device code) 흐름을 시작합니다. 브라우저에서 로그인 페이지를 열고(헤드리스 머신에서는 대신 링크를 출력합니다) 로그인을 완료할 때까지 기다린 다음 백그라운드로 전환됩니다. 원격 머신을 연결할 때도 동일한 방식을 사용합니다. 서버, 클라우드 VM 또는 다른 워크스테이션에서 SSH를 통해 이 명령어를 실행하면 해당 머신이 워크스페이스에 표시됩니다.
+npm 전역 설치는 해당 머신에서 `lody upgrade`를 실행할 때만 업데이트되며, `npx`로 시작한 CLI는 Lody가 전혀 업데이트할 수 없습니다. `npx`는 일회성 실행에 사용하고, 계속 연결되어 있어야 하는 머신에는 설치 프로그램을 사용하세요.
 
-데몬은 CLI가 예기치 않게 종료되더라도 다시 실행되도록 복구합니다. 브라우저에 전혀 접근할 수 없는 환경이라면 `npx lody daemon start --auth <cli_token>`으로 직접 시작하세요. `cli_token`은 데스크톱 앱의 **Settings** -> **Account** -> **CLI Token**에서 확인하고 생성할 수 있습니다. 로그인을 별도 단계로 진행하고 싶다면 `npx lody login`도 계속 사용할 수 있습니다.
+데몬은 CLI가 예기치 않게 종료되더라도 다시 실행되도록 복구합니다. 브라우저에 전혀 접근할 수 없는 환경이라면 `lody daemon start --auth <cli_token>`으로 직접 시작하세요. `cli_token`은 데스크톱 앱의 **Settings** -> **Account** -> **CLI Token**에서 확인하고 생성할 수 있습니다. 로그인을 별도 단계로 진행하고 싶다면 `lody login`도 계속 사용할 수 있습니다.
 
 <Callout title="데스크톱 앱을 순수 원격 제어용으로 사용하기">
 데스크톱 앱은 이 컴퓨터에서 에이전트를 실행할 수 있도록 번들된 로컬 CLI를 기본적으로 시작합니다. 다른 머신에 있는 에이전트만 제어하려면 **Settings** -> **Preferences** -> **This computer**를 열고 **Run local agent**를 끄세요.
@@ -80,7 +118,7 @@ npx lody start
 **Projects** 오른쪽 상단의 버튼을 사용하세요. 원하는 머신을 선택하면 Lody가 해당 머신의 디렉터리 목록을 표시하므로, 그중 하나를 프로젝트 루트로 선택할 수 있습니다.
 </Tab>
 <Tab value="CLI">
-`npx lody project add <path>`를 실행하세요. 여기서 `<path>`는 프로젝트 루트 디렉터리입니다.
+`lody project add <path>`를 실행하세요. 여기서 `<path>`는 프로젝트 루트 디렉터리입니다.
 </Tab>
 </Tabs>
 

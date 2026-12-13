@@ -28,7 +28,12 @@ import '@lody/components/style/index.css'
 import { jotaiStore } from '@lody/components/lib'
 import { collectBootDiagnostics, renderBootFailure } from '@lody/components/lib/boot-failure'
 import { installResizeObserverLoopErrorHandler } from '@lody/components/lib/resize-observer'
-import { getIpcServices, onIpcEvent, sendIpc } from '@lody/components/lib/electron-ipc-client'
+import {
+  getIpcServices,
+  onIpcEvent,
+  sendIpc,
+  setElectronIpcBridgeOverride
+} from '@lody/components/lib/electron-ipc-client'
 import { Provider } from 'jotai'
 
 import { ErrorBoundary } from '@/components/error-boundary'
@@ -274,8 +279,13 @@ try {
     initRendererAppServerBridge().catch(() => null)
   ])
   if (appServerSession) {
-    window.addEventListener('beforeunload', () => appServerSession.dispose(), { once: true })
-    import.meta.hot?.dispose(() => appServerSession.dispose())
+    setElectronIpcBridgeOverride(appServerSession.router)
+    const disposeSession = (): void => {
+      setElectronIpcBridgeOverride(null)
+      appServerSession.dispose()
+    }
+    window.addEventListener('beforeunload', disposeSession, { once: true })
+    import.meta.hot?.dispose(disposeSession)
   }
   markTodayWindowBoot('i18n-ready')
   if (!storedLanguage && detectedLanguage) {

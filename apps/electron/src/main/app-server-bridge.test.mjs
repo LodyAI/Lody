@@ -9,8 +9,10 @@ import {
   APP_PROTOCOL_VERSION,
   APP_SERVER_BRIDGE_ACQUIRE_CHANNEL,
   APP_SERVER_BRIDGE_PORT_CHANNEL,
+  APP_SERVER_PORT_MAX_QUEUE_BYTES,
   APP_SERVER_PORT_REPLENISH_THRESHOLD,
   APP_SERVER_PORT_WINDOW_BYTES,
+  CreditChannel,
   JSONRPC_VERSION,
   METHOD_CLIENT_EXECUTE,
   METHOD_CLIENT_SUBSCRIBE_EVENTS,
@@ -19,6 +21,7 @@ import {
   METHOD_DAEMON_STOP,
   METHOD_DOC_BRIDGE_CLOSE,
   METHOD_DOC_BRIDGE_OPEN,
+  METHOD_DOC_BRIDGE_SUBSCRIBE_UPDATES,
   METHOD_INITIALIZE,
   METHOD_INITIALIZED,
   METHOD_UI_MINT_TOKEN,
@@ -458,12 +461,17 @@ void test('app-server-bridge drives real socket.pause/resume and single drain li
       })
     )
   }
-  assert.equal(mockSock.paused, true)
-  assert.equal(mockSock.pauseCount, 1)
-
-  pair.port1.postMessage({ type: 'credit', bytes: 256 * 1024 })
   assert.equal(mockSock.paused, false)
-  assert.equal(mockSock.resumeCount, 1)
+  assert.equal(mockSock.pauseCount, 0)
+
+  pair.port1.postMessage({
+    type: 'credit',
+    bytes: 256 * 1024,
+    connectionEpoch: 0,
+    totalConsumedBytes: 256 * 1024
+  })
+  assert.equal(mockSock.paused, false)
+  assert.equal(mockSock.resumeCount, 0)
 
   mockSock.nextWriteOk = false
   pair.port1.postMessage({
@@ -487,7 +495,10 @@ void test('app-server-bridge drives real socket.pause/resume and single drain li
   mockSock.nextWriteOk = true
   mockSock.emit('drain')
   const creditMsg = received.find((m) => m.type === 'credit')
-  assert.deepEqual(creditMsg, { type: 'credit', bytes: 270 * 1024 })
+  assert.ok(creditMsg && creditMsg.type === 'credit')
+  assert.equal(creditMsg.connectionEpoch, 1)
+  assert.equal(creditMsg.bytes, creditMsg.totalConsumedBytes)
+  assert.ok(creditMsg.bytes >= 270 * 1024)
 
   runtime.shutdown('test_end')
 })
@@ -783,7 +794,10 @@ void test('AppServerBridgeClient validates e.source === window && nonce, drops e
     payload: new Uint8Array(256 * 1024)
   })
   assert.equal(receivedByBridge.length, 1)
-  assert.deepEqual(receivedByBridge[0], { type: 'credit', bytes: 256 * 1024 })
+  assert.equal(receivedByBridge[0].type, 'credit')
+  assert.equal(receivedByBridge[0].connectionEpoch, 0)
+  assert.equal(receivedByBridge[0].bytes, receivedByBridge[0].totalConsumedBytes)
+  assert.equal(receivedByBridge[0].bytes, 256 * 1024)
   client.close()
 })
 
@@ -813,4 +827,457 @@ void test('app-server-bridge parent-PID watchdog exits with 0 when ESRCH is obse
   alive = false
   t.mock.timers.tick(5000)
   assert.deepEqual(exitCodes, [0])
+})
+
+void test('slow window overflow emits resubscribe_required without pausing shared UDS socket for healthy windows', async () => {
+  const server = makeFakeUdsServer({ snapshotBytes: new Uint8Array(256 * 1024) })
+  await server.start()
+  const parentPort = new MockParentPort()
+  const runtime = startAppServerBridgeRuntime({
+    parentPort,
+    parentPid: process.pid
+  })
+  const slowPair = new MockPortPair()
+  const healthyPair = new MockPortPair()
+  try {
+    await parentPort.waitForMessage((m) => m.type === 'bridge:ipc-ready')
+    parentPort.deliver({
+      type: 'bridge:configure',
+      endpoint: server.sockPath,
+      uiToken: 'ui-token-valid',
+      accountEpoch: 1,
+      workspaceEpoch: 1
+    })
+    await parentPort.waitForMessage((m) => m.type === 'bridge:ready')
+
+    const slowMsgs = []
+    slowPair.port1.onmessage = (ev) => slowMsgs.push(ev.data)
+    slowPair.port1.start()
+
+    const healthyMsgs = []
+    healthyPair.port1.onmessage = (ev) => {
+      healthyMsgs.push(ev.data)
+      if (ev.data.type !== 'credit' && typeof ev.data.creditBytes === 'number') {
+        healthyPair.port1.postMessage({
+          type: 'credit',
+          bytes: ev.data.creditBytes,
+          connectionEpoch: ev.data.creditEpoch ?? 42,
+          totalConsumedBytes: ev.data.creditBytes
+        })
+      }
+    }
+    healthyPair.port1.start()
+
+    parentPort.deliver(
+      {
+        type: 'attach-window',
+        windowId: 101,
+        portLeaseId: 'lease-slow',
+        scope: { accountId: 'acc-1', workspaceIds: ['ws-1'], accountEpoch: 1, workspaceEpoch: 1 }
+      },
+      [slowPair.port2]
+    )
+    parentPort.deliver(
+      {
+        type: 'attach-window',
+        windowId: 102,
+        portLeaseId: 'lease-healthy',
+        scope: { accountId: 'acc-1', workspaceIds: ['ws-1'], accountEpoch: 1, workspaceEpoch: 1 }
+      },
+      [healthyPair.port2]
+    )
+
+    for (let i = 0; i < 26; i += 1) {
+      slowPair.port1.postMessage({
+        type: 'rpc-request',
+        id: `big-slow-${i}`,
+        method: METHOD_DOC_BRIDGE_OPEN,
+        params: { workspaceId: 'ws-1', docId: `doc-flood-${i}` }
+      })
+    }
+    const deadline = Date.now() + 2000
+    while (
+      !slowMsgs.some((m) => m.type === 'error' && m.code === 'resubscribe_required') &&
+      Date.now() < deadline
+    ) {
+      await new Promise((resolve) => setImmediate(resolve))
+    }
+
+    const slowResub = slowMsgs.find((m) => m.type === 'error' && m.code === 'resubscribe_required')
+    assert.ok(slowResub, 'slow window should receive resubscribe_required on queue overflow')
+
+    healthyMsgs.length = 0
+    healthyPair.port1.postMessage({
+      type: 'rpc-request',
+      id: 'healthy-after-overflow',
+      method: METHOD_CLIENT_EXECUTE,
+      params: { command: { domain: 'workspaceMeta', action: 'ping', workspaceId: 'ws-1' } }
+    })
+    const healthyDeadline = Date.now() + 2000
+    while (
+      !healthyMsgs.some((m) => m.type === 'rpc-response' && m.id === 'healthy-after-overflow') &&
+      Date.now() < healthyDeadline
+    ) {
+      await new Promise((resolve) => setImmediate(resolve))
+    }
+    const healthyReply = healthyMsgs.find(
+      (m) => m.type === 'rpc-response' && m.id === 'healthy-after-overflow'
+    )
+    assert.ok(healthyReply, 'healthy window must remain unblocked after slow window overflows')
+  } finally {
+    slowPair.port1.close()
+    healthyPair.port1.close()
+    runtime.shutdown('test_end')
+    await server.close()
+  }
+})
+
+void test('empty workspaceIds: [] denies all workspace access, portLeaseId blocks late close, and ref-counted unsub waits for last window', async () => {
+  const server = makeFakeUdsServer()
+  await server.start()
+  const parentPort = new MockParentPort()
+  const runtime = startAppServerBridgeRuntime({
+    parentPort,
+    parentPid: process.pid
+  })
+  const emptyPair = new MockPortPair()
+  const w1Old = new MockPortPair()
+  const w1New = new MockPortPair()
+  const w2 = new MockPortPair()
+  try {
+    await parentPort.waitForMessage((m) => m.type === 'bridge:ipc-ready')
+    parentPort.deliver({
+      type: 'bridge:configure',
+      endpoint: server.sockPath,
+      uiToken: 'ui-token-valid',
+      accountEpoch: 1,
+      workspaceEpoch: 1
+    })
+    await parentPort.waitForMessage((m) => m.type === 'bridge:ready')
+
+    const emptyMsgs = []
+    emptyPair.port1.onmessage = (ev) => emptyMsgs.push(ev.data)
+    emptyPair.port1.start()
+    parentPort.deliver(
+      {
+        type: 'attach-window',
+        windowId: 201,
+        portLeaseId: 'lease-empty',
+        scope: { accountId: 'acc-1', workspaceIds: [], accountEpoch: 1, workspaceEpoch: 1 }
+      },
+      [emptyPair.port2]
+    )
+    emptyPair.port1.postMessage({
+      type: 'rpc-request',
+      id: 'denied-rpc',
+      method: METHOD_CLIENT_EXECUTE,
+      params: { command: { domain: 'workspaceMeta', action: 'open', workspaceId: 'ws-1' } }
+    })
+    emptyPair.port1.postMessage({
+      type: 'rpc-request',
+      id: 'denied-doc',
+      method: METHOD_DOC_BRIDGE_OPEN,
+      params: { workspaceId: 'ws-1', docId: 'doc-1' }
+    })
+    const emptyDeadline = Date.now() + 2000
+    while (
+      (!emptyMsgs.some((m) => m.type === 'rpc-response' && m.id === 'denied-rpc') ||
+        !emptyMsgs.some((m) => m.type === 'rpc-response' && m.id === 'denied-doc')) &&
+      Date.now() < emptyDeadline
+    ) {
+      await new Promise((resolve) => setImmediate(resolve))
+    }
+    const rpcErr = emptyMsgs.find((m) => m.type === 'rpc-response' && m.id === 'denied-rpc')
+    const docErr = emptyMsgs.find((m) => m.type === 'rpc-response' && m.id === 'denied-doc')
+    assert.equal(rpcErr.error.code, -32002)
+    assert.match(rpcErr.error.message, /forbids workspace|workspace scope denied/i)
+    assert.match(docErr.error.message, /forbids workspace|workspace scope denied/i)
+
+    w1Old.port1.start()
+    w1New.port1.start()
+    w2.port1.start()
+    const w1NewMsgs = []
+    w1New.port1.onmessage = (ev) => w1NewMsgs.push(ev.data)
+
+    parentPort.deliver(
+      {
+        type: 'attach-window',
+        windowId: 300,
+        portLeaseId: 'lease-300-v1',
+        scope: { accountId: 'acc-1', workspaceIds: ['ws-1'], accountEpoch: 1, workspaceEpoch: 1 }
+      },
+      [w1Old.port2]
+    )
+    parentPort.deliver(
+      {
+        type: 'attach-window',
+        windowId: 301,
+        portLeaseId: 'lease-301-v1',
+        scope: { accountId: 'acc-1', workspaceIds: ['ws-1'], accountEpoch: 1, workspaceEpoch: 1 }
+      },
+      [w2.port2]
+    )
+
+    w1Old.port1.postMessage({
+      type: 'rpc-request',
+      id: 's1',
+      method: METHOD_CLIENT_SUBSCRIBE_EVENTS,
+      params: { workspaceId: 'ws-1' }
+    })
+    w2.port1.postMessage({
+      type: 'rpc-request',
+      id: 's2',
+      method: METHOD_CLIENT_SUBSCRIBE_EVENTS,
+      params: { workspaceId: 'ws-1' }
+    })
+    w1Old.port1.postMessage({
+      type: 'rpc-request',
+      id: 'd1',
+      method: METHOD_DOC_BRIDGE_SUBSCRIBE_UPDATES,
+      params: { workspaceId: 'ws-1', docId: 'shared-doc' }
+    })
+    w2.port1.postMessage({
+      type: 'rpc-request',
+      id: 'd2',
+      method: METHOD_DOC_BRIDGE_SUBSCRIBE_UPDATES,
+      params: { workspaceId: 'ws-1', docId: 'shared-doc' }
+    })
+    const subDeadline = Date.now() + 2000
+    while (
+      server.receivedRpcs.filter(
+        (r) =>
+          r.method === METHOD_CLIENT_SUBSCRIBE_EVENTS ||
+          r.method === METHOD_DOC_BRIDGE_SUBSCRIBE_UPDATES
+      ).length < 4 &&
+      Date.now() < subDeadline
+    ) {
+      await new Promise((resolve) => setImmediate(resolve))
+    }
+
+    parentPort.deliver(
+      {
+        type: 'attach-window',
+        windowId: 300,
+        portLeaseId: 'lease-300-v2',
+        scope: { accountId: 'acc-1', workspaceIds: ['ws-1'], accountEpoch: 1, workspaceEpoch: 1 }
+      },
+      [w1New.port2]
+    )
+    w1Old.port1.close()
+    await new Promise((resolve) => setImmediate(resolve))
+
+    w1New.port1.postMessage({
+      type: 'rpc-request',
+      id: 'probe-v2',
+      method: METHOD_CLIENT_EXECUTE,
+      params: { command: { domain: 'workspaceMeta', action: 'ping', workspaceId: 'ws-1' } }
+    })
+    const probeDeadline = Date.now() + 2000
+    while (
+      !w1NewMsgs.some((m) => m.type === 'rpc-response' && m.id === 'probe-v2') &&
+      Date.now() < probeDeadline
+    ) {
+      await new Promise((resolve) => setImmediate(resolve))
+    }
+    assert.ok(w1NewMsgs.some((m) => m.type === 'rpc-response' && m.id === 'probe-v2'))
+
+    const unsubsBefore = server.receivedRpcs.filter(
+      (r) => r.method === METHOD_CLIENT_UNSUBSCRIBE_EVENTS || r.method === METHOD_DOC_BRIDGE_CLOSE
+    ).length
+    assert.equal(unsubsBefore, 0)
+
+    parentPort.deliver({ type: 'detach-window', windowId: 300, portLeaseId: 'lease-300-v2' })
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(
+      server.receivedRpcs.filter((r) => r.method === METHOD_CLIENT_UNSUBSCRIBE_EVENTS).length,
+      0
+    )
+
+    parentPort.deliver({ type: 'detach-window', windowId: 301, portLeaseId: 'lease-301-v1' })
+    const unsubDeadline = Date.now() + 2000
+    while (
+      (server.receivedRpcs.filter((r) => r.method === METHOD_CLIENT_UNSUBSCRIBE_EVENTS).length <
+        1 ||
+        server.receivedRpcs.filter((r) => r.method === METHOD_DOC_BRIDGE_CLOSE).length < 1) &&
+      Date.now() < unsubDeadline
+    ) {
+      await new Promise((resolve) => setImmediate(resolve))
+    }
+    assert.equal(
+      server.receivedRpcs.filter((r) => r.method === METHOD_CLIENT_UNSUBSCRIBE_EVENTS).length,
+      1
+    )
+    assert.equal(server.receivedRpcs.filter((r) => r.method === METHOD_DOC_BRIDGE_CLOSE).length, 1)
+  } finally {
+    emptyPair.port1.close()
+    w1Old.port1.close()
+    w1New.port1.close()
+    w2.port1.close()
+    runtime.shutdown('test_end')
+    await server.close()
+  }
+})
+
+void test('AppServerHostControl handles server reverse RPCs (kek/wrap, kek/unwrap, passkey, auth/token) and refuses reconnect when preempted', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lody-host-rev-'))
+  const sockPath = join(dir, 'host.sock')
+  const serverResponses = []
+  let activeSocket = null
+
+  const server = net.createServer((sock) => {
+    activeSocket = sock
+    const decoder = new WireFrameStreamDecoder()
+    const reassembler = new WireFrameReassembler()
+    let seq = 1
+    const sendRpc = (payload) => {
+      sock.write(
+        encodeWireFrame({
+          kind: 'rpc_json',
+          flags: WIRE_FLAG_FIN,
+          seqId: seq++,
+          ackId: 0,
+          streamId: 1,
+          payload: encodeWireText(JSON.stringify(payload))
+        })
+      )
+    }
+
+    sock.on('data', (chunk) => {
+      for (const frame of decoder.pushChunk(chunk)) {
+        if (frame.kind === 'close') {
+          sock.end()
+          continue
+        }
+        const msg = reassembler.push(frame)
+        if (!msg || msg.kind !== 'rpc_json') continue
+        const parsed = JSON.parse(decodeWireText(msg.payload))
+        if (parsed.method && parsed.id !== undefined) {
+          if (parsed.method === METHOD_INITIALIZE) {
+            sendRpc({
+              jsonrpc: JSONRPC_VERSION,
+              id: parsed.id,
+              result: {
+                protocolVersion: APP_PROTOCOL_VERSION,
+                serverName: 'mock-lody-app-server',
+                serverVersion: '0.2.0',
+                serverInstanceId: 'srv-rev-1',
+                role: 'desktop_host',
+                connectionEpoch: 7,
+                assignedConnectionId: 'conn-host-7',
+                capabilities: ['wire_v1']
+              }
+            })
+            continue
+          }
+          sendRpc({
+            jsonrpc: JSONRPC_VERSION,
+            id: parsed.id,
+            result: { ok: true, method: parsed.method }
+          })
+        } else if (!parsed.method && parsed.id !== undefined) {
+          serverResponses.push(parsed)
+        }
+      }
+    })
+  })
+  await new Promise((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(sockPath, () => {
+      server.off('error', reject)
+      resolve()
+    })
+  })
+
+  let preemptNotice = null
+  const host = new AppServerHostControl({
+    endpoint: sockPath,
+    hostSecret: 'secret-host',
+    onPreempted: (n) => {
+      preemptNotice = n
+    },
+    requestHandlers: {
+      'kek/unwrap': async (params) => ({ unwrappedKey: `plain-${params.keyId}` }),
+      'auth/token': async () => ({ token: 'fresh-bearer' })
+    }
+  })
+
+  try {
+    const init = await host.connect()
+    assert.equal(init.serverInstanceId, 'srv-rev-1')
+
+    const sendFromServer = (payload) =>
+      activeSocket.write(
+        encodeWireFrame({
+          kind: 'rpc_json',
+          flags: WIRE_FLAG_FIN,
+          seqId: 900,
+          ackId: 0,
+          streamId: 1,
+          payload: encodeWireText(JSON.stringify(payload))
+        })
+      )
+    sendFromServer({
+      jsonrpc: JSONRPC_VERSION,
+      id: 'k1',
+      method: 'kek/unwrap',
+      params: { keyId: 'k42' }
+    })
+    sendFromServer({ jsonrpc: JSONRPC_VERSION, id: 'a1', method: 'auth/token', params: {} })
+    const hostRevDeadline = Date.now() + 2000
+    while (serverResponses.length < 2 && Date.now() < hostRevDeadline) {
+      await new Promise((resolve) => setImmediate(resolve))
+    }
+    assert.deepEqual(serverResponses, [
+      { jsonrpc: JSONRPC_VERSION, id: 'k1', result: { unwrappedKey: 'plain-k42' } },
+      { jsonrpc: JSONRPC_VERSION, id: 'a1', result: { token: 'fresh-bearer' } }
+    ])
+
+    sendFromServer({
+      jsonrpc: JSONRPC_VERSION,
+      method: 'host/preempted',
+      params: { reason: 'newer_host_took_over' }
+    })
+    const preemptDeadline = Date.now() + 2000
+    while (!host.isPreempted && Date.now() < preemptDeadline) {
+      await new Promise((resolve) => setImmediate(resolve))
+    }
+    assert.equal(host.isPreempted, true)
+    assert.equal(preemptNotice.reason, 'newer_host_took_over')
+    await assert.rejects(() => host.agentSubsystem.status(), /preempted/i)
+    await assert.rejects(() => host.connect(), /preempted/i)
+  } finally {
+    host.close('test_done')
+    await new Promise((resolve) => server.close(() => resolve()))
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+void test('AppServerBridgeClient withdraws unsent queued RPC when RPC timeout fires', async () => {
+  const pair = new MockPortPair()
+  const client = new AppServerBridgeClient({ requestTimeoutMs: 25 })
+  const postedToServer = []
+  pair.port2.onmessage = (ev) => {
+    postedToServer.push(ev.data)
+  }
+  pair.port2.start()
+  client.attachPort(pair.port1)
+
+  client.sendBinary('doc_local_update', new Uint8Array(1024 * 1024), { streamKey: 's1' })
+  assert.equal(postedToServer.length, 1)
+
+  const queuedPromise = client.request('never_sent_due_to_credit', { x: 1 }, 20)
+  await assert.rejects(queuedPromise, /timed out/)
+
+  pair.port2.postMessage({
+    type: 'credit',
+    connectionEpoch: 0,
+    totalConsumedBytes: 1024 * 1024,
+    bytes: 1024 * 1024
+  })
+  await new Promise((resolve) => setTimeout(resolve, 15))
+  assert.equal(
+    postedToServer.some((m) => m.type === 'rpc-request' && m.method === 'never_sent_due_to_credit'),
+    false
+  )
+  client.close('test_done')
 })

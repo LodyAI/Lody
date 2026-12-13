@@ -166,6 +166,10 @@ const KEPT_DESCRIPTIONS: Array<[string, string]> = [
   ['loro-repo', 'local sync stores for your workspaces'],
   ['chats', 'local conversation data'],
   ['e2ee', 'end-to-end-encrypted workspace device keys'],
+  [
+    'daemon-service.json',
+    'the paired encrypted workspace a reinstall resumes serving (delete it to run the account daemon instead)',
+  ],
   ['logs', 'logs'],
   ['machine-id', 'this machine’s identity, so a reinstall reconnects as the same machine'],
 ];

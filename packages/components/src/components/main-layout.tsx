@@ -131,7 +131,7 @@ export function MainLayout({
           <JoinCommunityDialogContainer />
           <StuckConnectionBannerContainer />
           {workspaceReady ? <DeferredDesktopSettingsModal /> : null}
-          {workspaceReady ? <LodyAgentSpotlightHost /> : null}
+          {owner && workspaceReady ? <LodyAgentSpotlightHost /> : null}
           {workspaceReady ? <MagpieImportDialogContainer /> : null}
           {workspaceReady ? <ProjectEditorHost /> : null}
         </WorkspaceRuntimeShell>

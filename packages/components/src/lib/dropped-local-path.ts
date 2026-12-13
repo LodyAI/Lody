@@ -1,29 +1,23 @@
 import { isElectronRenderer } from '@/lib/electron';
 
 /**
- * Turning a folder dropped from the OS into a `@path` mention.
+ * Turning a dropped `File` into its on-disk path: a folder becomes a `@path`
+ * mention, and an original file is sent by path so the host reads it from disk.
  *
- * Only the desktop shell can name the path: Electron's preload exposes
- * `webUtils.getPathForFile`, the one sanctioned way to read a dropped `File`'s
- * location now that `File.path` is gone. Web and mobile have no equivalent, so
- * there a directory drop resolves to nothing — never to an upload, which is
- * what produced the failed attachment chip this replaces.
+ * Only the desktop shell can name the path: the preload's `__LODY_WEB_UTILS__`
+ * wraps Electron's `webUtils.getPathForFile`, the one sanctioned way to read a
+ * dropped `File`'s location now that `File.path` is gone. Web and mobile have
+ * no equivalent, so there a directory drop resolves to nothing — never to an
+ * upload, which is what produced the failed attachment chip this replaces.
  */
-
-type PathForFileBridge = {
-  webUtils?: {
-    getPathForFile?: (file: File) => string;
-  };
-};
 
 /** Absolute on-disk path of a dropped `File`; null on web/mobile or an older preload. */
 export function getDroppedFileLocalPath(file: File): string | null {
   if (!isElectronRenderer()) return null;
-  const bridge = (window as unknown as { electron?: PathForFileBridge }).electron;
-  const webUtils = bridge?.webUtils;
-  if (typeof webUtils?.getPathForFile !== 'function') return null;
+  const getPathForFile = window.__LODY_WEB_UTILS__?.getPathForFile;
+  if (typeof getPathForFile !== 'function') return null;
   try {
-    const path = webUtils.getPathForFile(file);
+    const path = getPathForFile(file);
     return typeof path === 'string' && path.trim() ? path : null;
   } catch {
     return null;

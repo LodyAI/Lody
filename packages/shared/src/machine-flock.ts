@@ -2150,6 +2150,7 @@ const normalizeAgentConfigMeta = (value: unknown): AgentConfigMeta | undefined =
     config.brandId = value.brandId as AgentConfigMeta['brandId'];
   }
   if (value.needsReview === true) config.needsReview = true;
+  if (value.usesManagedRuntime === true) config.usesManagedRuntime = true;
   if (isAgentAccountKind(value.accountKind)) config.accountKind = value.accountKind;
   if (!isMissing(value.sessionDefaults)) {
     const sessionDefaults = normalizeAgentSessionDefaults(value.sessionDefaults);

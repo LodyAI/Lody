@@ -3135,7 +3135,7 @@ async function dispatchTurnFastPath(args: {
   timestamp: string;
   inputOrigin: 'human' | 'agent';
   inputConfig: SessionTurnInputConfig | undefined;
-}): Promise<void> {
+}): Promise<boolean> {
   const { localHost } = await resolveDaemonTarget({
     auth: args.auth,
     manager: args.manager,
@@ -3154,13 +3154,13 @@ async function dispatchTurnFastPath(args: {
           }
         : undefined
     );
-    return;
+    return true;
   }
   if (!args.inputConfig) {
-    return;
+    return false;
   }
   try {
-    await withMachineRpcClient(
+    const receipt = await withMachineRpcClient(
       args,
       async (client) =>
         await client.requestSessionDispatchTurn({
@@ -3173,8 +3173,15 @@ async function dispatchTurnFastPath(args: {
           timeoutMs: 15_000,
         })
     );
+    return (
+      receipt?.accepted === true &&
+      receipt.sessionId === args.sessionId &&
+      receipt.userTurnId === args.userTurnId &&
+      (receipt.disposition === 'accepted' || receipt.disposition === 'duplicate')
+    );
   } catch {
     // The synchronized Session document is the durable delivery path.
+    return false;
   }
 }
 
@@ -4916,7 +4923,7 @@ const REMOTE_STEER_CONNECT_TIMEOUT_MS = 15_000;
  * What actually happened to an Agent chat at send time. Advisory: absent when
  * the outcome is uncertain or was decided by an earlier attempt or replay.
  */
-export type SessionChatDelivery = 'steered' | 'queued' | 'dispatched';
+export type SessionChatDelivery = 'steered' | 'queued' | 'dispatched' | 'interrupt_requested';
 
 const withDelivery = <T extends object>(
   result: T,
@@ -4940,6 +4947,23 @@ export const deliveryFromSteerResponse = (
   }
 };
 
+async function requestRemoteChatInterrupt(
+  auth: AuthContext,
+  workspaceId: WorkspaceId,
+  manager: LoroDocumentManager,
+  machineId: MachineId,
+  sessionId: SessionId,
+  turnId: string
+): Promise<boolean> {
+  const machine = await manager.repo.getDocMeta(getMachineRoomId(machineId));
+  const fields = getSessionCancelProtocolFields(machine?.meta, uuidV4(), false);
+  if (fields.pauseInbox !== false) return false;
+  const response = await withMachineRpcClient({ auth, workspaceId, machineId }, async (client) =>
+    client.requestSessionCancel({ sessionId, turnId, timeoutMs: 10_000, ...fields })
+  );
+  return response?.success === true && response.sessionId === sessionId;
+}
+
 export async function sendSessionChatResult(
   auth: AuthContext,
   workspace: WorkspaceSummary,
@@ -4957,8 +4981,8 @@ export async function sendSessionChatResult(
     userTurnId: string;
     chainDepth: number;
     bypassSessionQuota?: boolean;
-    /** Agent chat delivery: `queue` queues behind active work, `steer` steers it, omitted on replay. */
-    deliveryMode?: 'queue' | 'steer';
+    /** Only the original chat request may steer or interrupt. Replays omit the mode. */
+    deliveryMode?: 'queue' | 'steer' | 'interrupt';
     workspaceMetaPrewriteSatisfied?: boolean;
     prevalidatedTarget?: SessionMeta;
   },
@@ -5262,10 +5286,8 @@ export async function sendSessionChatResult(
     });
     return withDelivery(result, deliveryFromSteerResponse(response));
   }
-  // A busy target without an applied steer (including explicit queue mode or an
-  // unconfirmed remote steer) runs this input after the current turn. Retries
-  // and daemon replays leave delivery unset.
-  const ordinaryDelivery: SessionChatDelivery | undefined =
+  // Retries and replays must never steer or interrupt a successor.
+  let ordinaryDelivery: SessionChatDelivery | undefined =
     orchestration?.deliveryMode === undefined || !maySteer || userTurn.existingStatus !== undefined
       ? undefined
       : activeTurnId === undefined
@@ -5303,7 +5325,7 @@ export async function sendSessionChatResult(
       sessionDoc,
       reason: `session.chat:${sessionId}:${userTurnId}`,
     });
-    await dispatchTurnFastPath({
+    const machineAccepted = await dispatchTurnFastPath({
       auth,
       manager,
       workspaceId: workspace.id as WorkspaceId,
@@ -5315,6 +5337,32 @@ export async function sendSessionChatResult(
       inputOrigin: delegatedRequester ? 'agent' : 'human',
       inputConfig: userTurn.inputConfig,
     });
+    if (
+      orchestration?.deliveryMode === 'interrupt' &&
+      ordinaryDelivery === 'queued' &&
+      machineAccepted &&
+      activeTurnId &&
+      requesterUserId === auth.userId &&
+      session.userId === requesterUserId &&
+      delegatedRequester?.author?.sessionId !== sessionId
+    ) {
+      try {
+        const stopped = remoteMachine
+          ? await requestRemoteChatInterrupt(
+              auth,
+              workspace.id as WorkspaceId,
+              manager,
+              session.machineId,
+              sessionId,
+              activeTurnId
+            )
+          : localHost?.readActiveTurnId(sessionId) === activeTurnId &&
+            (await localHost.cancelSession?.(sessionId, activeTurnId))?.success;
+        if (stopped) ordinaryDelivery = 'interrupt_requested';
+      } catch {
+        // A missing stop reply does not undo the accepted chat.
+      }
+    }
     return {
       sessionId,
       machineId: session.machineId,

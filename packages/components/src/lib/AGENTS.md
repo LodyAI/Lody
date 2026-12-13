@@ -124,9 +124,10 @@ shells supply `window.__LODY_CLIPBOARD__` (Android WebView denies the web API).
 
 - `file-drop.ts` splits one OS drop into `files` and `directories` by
   `webkitGetAsEntry().isDirectory`; a folder is never an upload candidate.
-  `dropped-local-path.ts` is the ONE path bridge (Electron
-  `webUtils.getPathForFile`, absolute, forward-slash); web/mobile have no path,
-  so a directory drop inserts nothing. A drop commits all paths together via
+  `dropped-local-path.ts` is the ONE path bridge (preload
+  `__LODY_WEB_UTILS__.getPathForFile`, absolute, forward-slash); web/mobile have
+  no path, so a directory drop inserts nothing. Same-machine sends use that path,
+  not the renderer's `File` snapshot. A drop commits all paths together via
   `mentionActionsRef.insertPathMentions`, with one `dir` range per path. Preserve
   POSIX and Windows drive roots (`/`, `C:/`) during normalization and insertion.
 

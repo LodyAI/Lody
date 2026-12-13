@@ -119,6 +119,7 @@ export interface HarnessState {
    */
   profileKeys?: ConfigKey[];
   overrides: Record<string, Partial<HarnessConfig>>;
+  deviceSetup?: Record<string, { done?: boolean; step?: number }>;
   setupDone: boolean;
   setupStep: number;
 }
@@ -134,7 +135,7 @@ const DEFAULT_PROFILE: HarnessConfig = {
   effort: 'medium',
   autonomy: 'smart',
   fsScope: 'workspace',
-  network: 'allowlist',
+  network: 'on',
   guarded: ['push', 'delete', 'send', 'spend', 'deploy'],
 };
 
@@ -182,10 +183,16 @@ function hydrate() {
     const parsed = JSON.parse(raw) as HarnessState;
     // Credentials and endpoints live on the machine; what was stored is the
     // drawn profile, so remote-owned fields always start empty.
-    if (parsed.version === 1)
+    if (parsed.version === 1) {
+      const migratedDeviceSetup =
+        parsed.deviceSetup ??
+        (parsed.setupDone && parsed.activeDevice
+          ? { [parsed.activeDevice]: { done: true, step: parsed.setupStep ?? 0 } }
+          : undefined);
       state = {
         ...initial(),
         ...parsed,
+        ...(migratedDeviceSetup ? { deviceSetup: migratedDeviceSetup } : {}),
         authenticationMethods: [],
         authenticationStatus: 'loading',
         credentials: {},
@@ -199,6 +206,7 @@ function hydrate() {
         mirroredAt: null,
         status: 'loading',
       };
+    }
   } catch {}
 }
 
@@ -268,6 +276,20 @@ export function effectiveConfig(s: HarnessState, device: string | null): Harness
 
 export function overriddenKeys(s: HarnessState, device: string | null): ConfigKey[] {
   return device ? (Object.keys(s.overrides[device] ?? {}) as ConfigKey[]) : [];
+}
+
+export function isDeviceSetupDone(s: HarnessState, device: string | null): boolean {
+  if (!device) return s.setupDone;
+  const entry = s.deviceSetup?.[device];
+  if (entry?.done !== undefined) return entry.done;
+  return s.deviceSetup === undefined ? s.setupDone : false;
+}
+
+export function deviceSetupStep(s: HarnessState, device: string | null): number {
+  if (!device) return s.setupStep;
+  const entry = s.deviceSetup?.[device];
+  if (entry?.step !== undefined) return entry.step;
+  return s.deviceSetup === undefined ? s.setupStep : 0;
 }
 
 /** The selected machine's reported model pool; absent models are never invented. */
@@ -381,9 +403,12 @@ export const harness = {
    */
   forgetDevice(device: string) {
     const { [device]: _gone, ...overrides } = state.overrides;
+    const nextDeviceSetup = state.deviceSetup ? { ...state.deviceSetup } : undefined;
+    if (nextDeviceSetup) delete nextDeviceSetup[device];
     commit({
       ...state,
       overrides,
+      ...(nextDeviceSetup ? { deviceSetup: nextDeviceSetup } : {}),
       activeDevice: state.activeDevice === device ? null : state.activeDevice,
     });
   },
@@ -414,17 +439,48 @@ export const harness = {
     commit({ ...state, overrides: { ...state.overrides, [device]: current } });
   },
 
-  step(index: number) {
-    commit({ ...state, setupStep: index });
+  step(index: number, device: string | null = state.activeDevice) {
+    const deviceSetup = device
+      ? {
+          ...(state.deviceSetup ?? {}),
+          [device]: { ...(state.deviceSetup?.[device] ?? {}), step: index },
+        }
+      : state.deviceSetup;
+    commit({
+      ...state,
+      setupStep: index,
+      ...(deviceSetup ? { deviceSetup } : {}),
+    });
   },
 
-  finish() {
-    commit({ ...state, setupDone: true });
+  finish(device: string | null = state.activeDevice) {
+    const deviceSetup = device
+      ? {
+          ...(state.deviceSetup ?? {}),
+          [device]: { done: true, step: 0 },
+        }
+      : state.deviceSetup;
+    commit({
+      ...state,
+      setupDone: true,
+      ...(deviceSetup ? { deviceSetup } : {}),
+    });
   },
 
   /** Replay setup without losing devices. */
-  rerunSetup() {
-    commit({ ...state, setupDone: false, setupStep: 0 });
+  rerunSetup(device: string | null = state.activeDevice) {
+    const deviceSetup = device
+      ? {
+          ...(state.deviceSetup ?? {}),
+          [device]: { done: false, step: 0 },
+        }
+      : state.deviceSetup;
+    commit({
+      ...state,
+      setupDone: false,
+      setupStep: 0,
+      ...(deviceSetup ? { deviceSetup } : {}),
+    });
   },
 
   reset() {

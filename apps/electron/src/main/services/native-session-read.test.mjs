@@ -1005,9 +1005,20 @@ void test('native-cloud-access fences visibility marker writes, rethrows auth de
   const attachedOptions = []
   const closedHandles = []
   const lostEvents = []
+  const fs = await import('node:fs/promises')
+  const visibilitySaved = Promise.withResolvers()
+  let watchVisibility = false
   const cloudMod = loadServiceModule(
     './native-cloud-access.ts',
     {
+      'node:fs/promises': {
+        ...fs,
+        rename: async (from, to) => {
+          await fs.rename(from, to)
+          if (watchVisibility && to === markerPath('user-1', 'ws-cloud-2'))
+            visibilitySaved.resolve()
+        }
+      },
       electron: {
         app: { whenReady: () => Promise.resolve() },
         net: {
@@ -1128,9 +1139,12 @@ void test('native-cloud-access fences visibility marker writes, rethrows auth de
     })
   }
   const access2 = await cloudMod.admitNativeCloudReader('ws-cloud-2', { client: {}, dataDir })
+  watchVisibility = true
   const initialVis = await access2.readWorkspaceVisibility()
   assert.deepEqual([...initialVis.ownedMachineIds], ['m2'])
-  await new Promise((resolve) => setImmediate(resolve))
+  await visibilitySaved.promise
+  const published = JSON.parse(await readFile(markerPath('user-1', 'ws-cloud-2'), 'utf8'))
+  assert.deepEqual(published.visibility.ownedMachineIds, ['m2'])
   const markerDir = join(
     dataDir,
     'cloud-admitted',

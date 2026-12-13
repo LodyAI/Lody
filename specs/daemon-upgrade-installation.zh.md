@@ -137,7 +137,9 @@ flowchart TD
 （systemd unit、launchd 任务或 Windows 计划任务）、托管程序目录及其内置 Node、启动本配置的（绝不是其他数据目录的）
 `lody` 命令垫片和安装器写入的那几行 PATH，以及本机的账户凭据和本地 broker 凭据。保留 machine
 ID，重装后仍以同一台机器接入。若该目录中还有其他命令，PATH 行保留；Windows PATH 条目只在安装器
-记录过由它添加时才移除。日志、同步存储、worktree 和加密工作区设备密钥都保留。卸载会列出已移除
+记录过由它添加时才移除。日志、同步存储、worktree 和加密工作区设备密钥都保留。
+`daemon-service.json` 同样保留：它由 `lody machine pair` 写入而非安装器，只记录设备密钥仍保留的那个
+已配对加密工作区，因此重装后会继续服务该工作区。卸载会列出已移除
 和保留的内容及路径，并说明如何彻底删除。若有其他 Host（桌面应用或 `lody start`）在运行，卸载
 在做任何修改前停止。
 

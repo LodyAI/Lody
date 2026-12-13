@@ -267,4 +267,166 @@ describe('app-server-discovery & app-server-pipe', () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
+
+  it('handles bidirectional server->client reverse RPCs without ID collisions and honours timeout during pending writes and close', async () => {
+    if (process.platform === 'win32') return;
+    const dir = makePrivateDataDir();
+    const sockPath = path.join(dir, 'reverse-rpc.sock');
+    const serverReceivedResponses: Array<{ id: unknown; result?: unknown; error?: unknown }> = [];
+    const serverReceivedClientIds: Array<string | number> = [];
+    let holdClientReads = false;
+
+    const sockets = new Set<net.Socket>();
+
+    const server = net.createServer((socket) => {
+      sockets.add(socket);
+      socket.on('close', () => sockets.delete(socket));
+      const decoder = new WireMessageStreamDecoder();
+      let serverSeq = 1;
+      let lastSeq = 0;
+
+      const sendJsonRpc = (payload: unknown) => {
+        socket.write(
+          encodeWireFrame({
+            kind: 'rpc_json',
+            flags: WIRE_FLAG_FIN,
+            seqId: serverSeq++,
+            ackId: lastSeq,
+            streamId: 1,
+            payload: encodeWireText(JSON.stringify(payload)),
+          })
+        );
+      };
+
+      socket.on('data', (chunk) => {
+        if (holdClientReads) return;
+        for (const msg of decoder.pushChunk(chunk)) {
+          lastSeq = msg.seqId;
+          if (msg.kind === 'ping') {
+            socket.write(encodeWireFrame(createControlWireFrame('pong', msg.seqId)));
+            continue;
+          }
+          if (msg.kind === 'close') {
+            socket.write(encodeWireFrame(createControlWireFrame('close', lastSeq)));
+            socket.end();
+            continue;
+          }
+          if (msg.kind !== 'rpc_json') continue;
+          const payload = JSON.parse(decodeWireText(msg.payload)) as {
+            id?: string | number;
+            method?: string;
+            params?: Record<string, unknown>;
+            result?: unknown;
+            error?: unknown;
+          };
+          if (payload.method && payload.id !== undefined) {
+            serverReceivedClientIds.push(payload.id);
+            if (payload.method === 'initialize') {
+              sendJsonRpc({
+                jsonrpc: JSONRPC_VERSION,
+                id: payload.id,
+                result: {
+                  protocolVersion: APP_PROTOCOL_VERSION,
+                  serverName: 'lody-app-server',
+                  serverVersion: '0.1.0',
+                  serverInstanceId: 'srv-bidir-1',
+                  role: 'desktop_host',
+                  connectionEpoch: 5,
+                  assignedConnectionId: 'conn-bidir',
+                  capabilities: ['wire_v1'],
+                },
+              });
+              continue;
+            }
+            if (payload.method === 'trigger/reverse') {
+              sendJsonRpc({
+                jsonrpc: JSONRPC_VERSION,
+                id: 1,
+                method: 'kek/unwrap',
+                params: { keyId: 'k-1' },
+              });
+              setTimeout(() => {
+                sendJsonRpc({
+                  jsonrpc: JSONRPC_VERSION,
+                  id: payload.id,
+                  result: { triggered: true },
+                });
+              }, 10);
+              continue;
+            }
+            if (payload.method === 'never/responds') {
+              continue;
+            }
+            sendJsonRpc({
+              jsonrpc: JSONRPC_VERSION,
+              id: payload.id,
+              result: { ok: true },
+            });
+          } else if (!payload.method && payload.id !== undefined) {
+            serverReceivedResponses.push({
+              id: payload.id,
+              result: payload.result,
+              error: payload.error,
+            });
+          }
+        }
+      });
+    });
+
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(sockPath, () => {
+        server.off('error', reject);
+        resolve();
+      });
+    });
+
+    try {
+      const conn = await AppServerPipeConnection.connect({
+        ipcPath: sockPath,
+        role: 'desktop_host',
+        token: 'host-secret',
+        clientInstanceId: 'desktop-bidir-test',
+        requestTimeoutMs: 500,
+      });
+
+      const handled: Array<{ id: string | number; method: string }> = [];
+      conn.onRequest(async (req) => {
+        handled.push({ id: req.id, method: req.method });
+        if (req.method === 'kek/unwrap') {
+          return { unwrapped: 'plain-key-1' };
+        }
+        return null;
+      });
+
+      const triggerResult = await conn.request<{ triggered: boolean }>('trigger/reverse');
+      expect(triggerResult).toEqual({ triggered: true });
+      expect(handled).toEqual([{ id: 1, method: 'kek/unwrap' }]);
+      expect(serverReceivedResponses).toEqual([
+        { id: 1, result: { unwrapped: 'plain-key-1' }, error: undefined },
+      ]);
+      expect(serverReceivedClientIds.length).toBeGreaterThanOrEqual(2);
+      expect(serverReceivedClientIds.slice(1).every((id) => String(id).startsWith('c:'))).toBe(
+        true
+      );
+
+      const abortCtrl = new AbortController();
+      const abortedPromise = conn.request('never/responds', {}, { signal: abortCtrl.signal });
+      abortCtrl.abort(new Error('caller_aborted'));
+      await expect(abortedPromise).rejects.toThrow();
+
+      holdClientReads = true;
+      await expect(
+        conn.request('never/responds', {}, { timeoutMs: 25 })
+      ).rejects.toThrow(/timed out/);
+
+      const closeStart = Date.now();
+      await conn.close();
+      expect(conn.closed).toBe(true);
+      expect(Date.now() - closeStart).toBeLessThan(1500);
+    } finally {
+      for (const sock of sockets) sock.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  }, 2000);
 });

@@ -45,11 +45,15 @@ export interface AppServerCutoverRoutingState {
   readonly modules: AppServerCutoverModuleMap
 }
 
+export const NATIVE_DOC_IPC_CHANNEL = 'nativeWorkspaceMeta.doc' as const
+
 export interface RendererIpcFallback {
+  readonly nativeWorkspaceMeta?: boolean
   invoke(channel: string, ...args: unknown[]): Promise<unknown>
   on(channel: string, listener: (payload: unknown) => void): () => void
   send(channel: string, payload?: unknown): void
   acquireBridgePort?: (nonce: string) => void
+  subscribeBridgePortReissue?: () => () => void
 }
 
 export interface AppServerDocBridgeAdapterOptions {
@@ -183,12 +187,34 @@ export class AppServerDocBridgeAdapter {
       })
     }
 
-    await this.client.request(METHOD_DOC_BRIDGE_APPLY_LOCAL_UPDATE, {
+    const receipt = await this.client.request<unknown>(METHOD_DOC_BRIDGE_APPLY_LOCAL_UPDATE, {
       docId: params.docId,
       ...(params.workspaceId ? { workspaceId: params.workspaceId } : {}),
       updateCount: list.length,
       byteLength: totalBytes
     })
+    if (receipt && typeof receipt === 'object' && !Array.isArray(receipt)) {
+      const record = receipt as Record<string, unknown>
+      if (record.ok === false || record.committed === false) {
+        const reason =
+          typeof record.reason === 'string'
+            ? record.reason
+            : typeof record.error === 'string'
+              ? record.error
+              : 'doc_bridge_commit_rejected'
+        throw new Error(reason)
+      }
+      if (typeof record.updateCount === 'number' && record.updateCount !== list.length) {
+        throw new Error(
+          `doc_bridge_commit_count_mismatch: expected ${list.length}, got ${record.updateCount}`
+        )
+      }
+      if (typeof record.byteLength === 'number' && record.byteLength !== totalBytes) {
+        throw new Error(
+          `doc_bridge_commit_bytes_mismatch: expected ${totalBytes}, got ${record.byteLength}`
+        )
+      }
+    }
   }
 
   async subscribeUpdates(params: { workspaceId?: string; docId: string }): Promise<unknown> {
@@ -319,8 +345,23 @@ export function createAppServerIpcRouter(options: {
   readonly getCutoverState: () => AppServerCutoverRoutingState
 }): RendererIpcFallback {
   const activeDocSessions = new Map<string, () => Promise<void>>()
+  const docChannelListeners = new Set<(payload: unknown) => void>()
+
+  const emitDocChannelEvent = (payload: unknown): void => {
+    for (const listener of [...docChannelListeners]) {
+      listener(payload)
+    }
+  }
 
   return {
+    get nativeWorkspaceMeta(): boolean {
+      const cutover = options.getCutoverState()
+      const bridgeHandlesMetaOrToday =
+        cutover.enabled &&
+        options.docBridge.isBridgeActive &&
+        (cutover.modules.workspaceMeta || cutover.modules.todayBridge)
+      return Boolean(bridgeHandlesMetaOrToday || options.fallbackIpc.nativeWorkspaceMeta)
+    },
     async invoke(channel: string, ...args: unknown[]): Promise<unknown> {
       const cutover = options.getCutoverState()
       const mod = resolveCutoverModuleForIpcChannel(channel)
@@ -335,16 +376,40 @@ export function createAppServerIpcRouter(options: {
           observationId?: string
           since?: Record<string, number>
         }
+        const queuedUpdates: Uint8Array[] = []
+        let snapshotEmitted = false
         const handle = await options.docBridge.openDoc(
           {
             workspaceId: input.workspaceId,
             docId: input.docId,
             since: input.since
           },
-          () => {}
+          (update) => {
+            if (!input.observationId) return
+            if (!snapshotEmitted) {
+              queuedUpdates.push(update)
+              return
+            }
+            emitDocChannelEvent({
+              observationId: input.observationId,
+              event: { kind: 'changes', updates: [update] }
+            })
+          }
         )
         if (input.observationId) {
           activeDocSessions.set(input.observationId, handle.close)
+          const initialFile = handle.snapshot ?? handle.update ?? new Uint8Array(0)
+          emitDocChannelEvent({
+            observationId: input.observationId,
+            event: { kind: 'snapshot', file: initialFile }
+          })
+          snapshotEmitted = true
+          if (queuedUpdates.length > 0) {
+            emitDocChannelEvent({
+              observationId: input.observationId,
+              event: { kind: 'changes', updates: queuedUpdates.splice(0, queuedUpdates.length) }
+            })
+          }
         }
         return handle
       }
@@ -384,10 +449,25 @@ export function createAppServerIpcRouter(options: {
         ...payload
       })
     },
-    on: (channel, listener) => options.fallbackIpc.on(channel, listener),
+    on: (channel, listener) => {
+      if (channel === NATIVE_DOC_IPC_CHANNEL) {
+        docChannelListeners.add(listener)
+        const stopFallback = options.fallbackIpc.on(channel, listener)
+        return () => {
+          docChannelListeners.delete(listener)
+          stopFallback()
+        }
+      }
+      return options.fallbackIpc.on(channel, listener)
+    },
     send: (channel, payload) => options.fallbackIpc.send(channel, payload),
     ...(options.fallbackIpc.acquireBridgePort
       ? { acquireBridgePort: (nonce: string) => options.fallbackIpc.acquireBridgePort!(nonce) }
+      : {}),
+    ...(options.fallbackIpc.subscribeBridgePortReissue
+      ? {
+          subscribeBridgePortReissue: () => options.fallbackIpc.subscribeBridgePortReissue!()
+        }
       : {})
   }
 }
@@ -443,6 +523,7 @@ export async function initRendererAppServerBridge(
     client.close('connect_failed')
     return null
   }
+  const stopReissue = client.enablePortReissue(ipc.subscribeBridgePortReissue)
 
   let currentState: AppServerCutoverRoutingState = cutover
   client.onFenceUpdated(() => {
@@ -471,6 +552,7 @@ export async function initRendererAppServerBridge(
     docBridge,
     router,
     dispose: () => {
+      stopReissue()
       if (activeRendererBridge === session) {
         activeRendererBridge = null
       }

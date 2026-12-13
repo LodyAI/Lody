@@ -1997,7 +1997,12 @@ export interface SessionChatStreamViewProps {
   assistantActions?: AssistantMessageAction[];
   assistantActionsMessageId?: string | null;
   onCopyContext?: (messageId: string) => void;
-  onForkLastAssistant?: (turnId: string, destination?: SessionForkDestination) => void;
+  forkDraftUserId?: string;
+  onForkLastAssistant?: (
+    turnId: string,
+    destination?: SessionForkDestination,
+    draft?: string
+  ) => void;
   forkWorktreeAvailability?: SessionForkWorktreeAvailability;
   onForkWorktreeMenuOpen?: () => void;
   forkingAssistantMessageId?: string | null;
@@ -2035,7 +2040,9 @@ export const SessionChatActionContext = createContext<{
   openFileAttachment?: (file: SessionFilePayload, sessionId: SessionId) => boolean;
   openLocalFile?: (path: string, options?: { pathKind: 'canonical' }) => void;
   copyContext?: (messageId: string) => void;
+  forkForEdit?: SessionChatStreamViewProps['onForkLastAssistant'];
 }>({});
+const ForkDraftSourceContext = createContext<string | undefined>(undefined);
 const SessionImagePreviewContext = createContext<{
   openImagePreview: (imageKey: string) => void;
 } | null>(null);
@@ -2233,22 +2240,44 @@ const humanizeConfigKey = (key: string): string => {
     'fast-mode': 'Fast mode',
     fast: 'Fast mode',
     collaboration_mode: 'Plan mode',
+    plan_mode: 'Plan mode',
+    'behavior:plan': 'Plan mode',
+    'behavior:prompt_suggestion': 'Prompt suggestions',
+    permission_mode: 'Permission',
     mode: 'Mode',
   };
   if (known[key]) return known[key];
   return key
+    .replace(/^[a-z0-9_-]+:/i, '')
     .replace(/[-_]/g, ' ')
     .replace(/([a-z])([A-Z])/g, '$1 $2')
     .replace(/\b\w/g, (c) => c.toUpperCase());
 };
 
-const formatConfigValue = (value: AcpConfigOptionValue): string => {
+const formatReasoningValue = (raw: string): string => {
+  const s = raw.trim();
+  const lower = s.toLowerCase();
+  if (lower === 'xhigh') return 'X-High';
+  if (/^(minimal|low|medium|high|max|ultra)$/.test(lower) && s === lower) {
+    return lower.charAt(0).toUpperCase() + lower.slice(1);
+  }
+  return s;
+};
+
+const formatConfigValue = (value: AcpConfigOptionValue, configId?: string): string => {
   if (typeof value === 'boolean') return value ? 'On' : 'Off';
   const s = String(value).trim();
   if (!s) return '—';
   const lower = s.toLowerCase();
   if (lower === 'on' || lower === 'true') return 'On';
   if (lower === 'off' || lower === 'false') return 'Off';
+  if (configId === 'permission_mode') {
+    if (s === 'agent-full-access' || s === 'full-access') return 'Full access';
+    if (s === 'agent-auto-review' || s === 'auto') return 'Automatic review';
+    if (s === 'ask') return 'Ask first';
+  }
+  if (s === 'agent-full-access') return 'Full access';
+  if (s === 'agent-auto-review') return 'Auto review';
   return s;
 };
 
@@ -2294,7 +2323,7 @@ export const buildAssistantTurnConfigRows = (
 
   const thoughtMeta = modelInfo?._meta?.[MODEL_THOUGHT_LEVEL_META_KEY];
   if (typeof thoughtMeta === 'string') {
-    push('Reasoning', thoughtMeta);
+    push('Reasoning', formatReasoningValue(thoughtMeta));
   }
 
   const cov = inputConfig?.configOptionValues;
@@ -2306,20 +2335,20 @@ export const buildAssistantTurnConfigRows = (
         configId === 'effort' ||
         configId === 'thought_level'
       ) {
-        push('Reasoning', formatConfigValue(raw as AcpConfigOptionValue));
+        push('Reasoning', formatReasoningValue(formatConfigValue(raw as AcpConfigOptionValue)));
         continue;
       }
       if (isAcpFastModeConfigId(configId)) {
-        push('Fast mode', formatConfigValue(raw as AcpConfigOptionValue));
+        push('Fast mode', formatConfigValue(raw as AcpConfigOptionValue, configId));
         continue;
       }
       if (isAcpPlanModeConfigOption({ id: configId, category: configId })) {
-        push('Plan mode', formatConfigValue(raw as AcpConfigOptionValue));
+        push('Plan mode', formatConfigValue(raw as AcpConfigOptionValue, configId));
         continue;
       }
       // Surface every other config so the popover is complete.
       if (configId === 'model' || configId.endsWith('/model')) continue;
-      push(humanizeConfigKey(configId), formatConfigValue(raw as AcpConfigOptionValue));
+      push(humanizeConfigKey(configId), formatConfigValue(raw as AcpConfigOptionValue, configId));
     }
   }
 
@@ -3159,6 +3188,7 @@ export const SessionChatStreamView = forwardRef<
       assistantActions,
       assistantActionsMessageId = null,
       onForkLastAssistant,
+      forkDraftUserId,
       onCopyContext,
       forkWorktreeAvailability = 'hidden',
       onForkWorktreeMenuOpen,
@@ -4416,12 +4446,20 @@ export const SessionChatStreamView = forwardRef<
     const chatActionContextValue = useMemo(
       () => ({
         copyContext: onCopyContext,
+        forkForEdit: onForkLastAssistant,
         openLocalFile: onFilePathClick,
         ...(sendMessage ? { sendMessage } : {}),
         ...(onOpenHtmlFile ? { openHtmlFile: onOpenHtmlFile } : {}),
         ...(onOpenFileAttachment ? { openFileAttachment: onOpenFileAttachment } : {}),
       }),
-      [onCopyContext, onOpenFileAttachment, onOpenHtmlFile, onFilePathClick, sendMessage]
+      [
+        onCopyContext,
+        onForkLastAssistant,
+        onOpenFileAttachment,
+        onOpenHtmlFile,
+        onFilePathClick,
+        sendMessage,
+      ]
     );
     const hasOnlyEmptyItem = items.length === 1 && items[0]?.type === 'empty';
 
@@ -4490,22 +4528,36 @@ export const SessionChatStreamView = forwardRef<
           return <TurnPlaceholderRow key={row.key} row={row.item.row} />;
         }
         if (row.type === 'standard') {
-          // Standard rows are only ever system or user messages
-          // (assistant turns are flattened into `assistant` rows below),
-          // so they carry no per-turn file diffs or last-assistant
-          // quick actions.
+          const previous = virtualRows[rowIndex - 1];
+          // Never skip hidden turns, unhydrated history or an agent switch to infer a boundary.
+          const draftSource =
+            forkDraftUserId &&
+            !forkingAssistantMessageId &&
+            row.item.type === 'message' &&
+            row.item.message.role === 'user' &&
+            row.item.message.userId === forkDraftUserId &&
+            previous?.type === 'assistant' &&
+            previous.item.sessionId === row.item.sessionId &&
+            previous.messageIndex + 1 === row.messageIndex &&
+            previous.messageIndex > lastAgentSwitchedTurnIndex &&
+            previous.item.message.finished === true &&
+            previous.item.message.acpTurnId
+              ? previous.item.message.id
+              : undefined;
           return (
             <MessageSelectionRow
               key={row.key}
               id={row.item.type === 'message' ? row.item.message.id : undefined}
               first
             >
-              <ChatItem
-                item={row.item}
-                renderMessageRow={renderMessageRow}
-                noMessagesLabel={noMessagesLabel}
-                emptyState={emptyState}
-              />
+              <ForkDraftSourceContext.Provider value={draftSource}>
+                <ChatItem
+                  item={row.item}
+                  renderMessageRow={renderMessageRow}
+                  noMessagesLabel={noMessagesLabel}
+                  emptyState={emptyState}
+                />
+              </ForkDraftSourceContext.Provider>
             </MessageSelectionRow>
           );
         }
@@ -5886,7 +5938,7 @@ function agentWarningCopy(
         label: t('sessions.systemNotices.agentWarning.stopTimedOut', 'Stopping took too long'),
         guidance: t(
           'sessions.systemNotices.agentWarning.stopTimedOutGuidance',
-          'The task has not stopped yet. Lody is trying to force it to end.'
+          'When Stop times out, Lody tries to force the task to end. If the session keeps getting stuck after you resume it, check what already ran and continue in a new session.'
         ),
       };
     case 'sessionTerminationFailed':
@@ -6278,7 +6330,8 @@ const UserMessageRowView = ({
   editMentionContext?: UserMessageEditMentionContext;
 }) => {
   const { t } = useTranslation();
-  const { copyContext } = useContext(SessionChatActionContext);
+  const { copyContext, forkForEdit } = useContext(SessionChatActionContext);
+  const draftSource = useContext(ForkDraftSourceContext);
   const copyWorkspaceId = useSessionCopyWorkspaceId();
   const inlineAttachmentsPolicy = useComposerInlineAttachmentsPolicy(copyWorkspaceId);
   const isMobile = useIsMobile();
@@ -6337,6 +6390,29 @@ const UserMessageRowView = ({
     !isUndelivered &&
     !isDeliveryUnknown;
 
+  const draft = message.items.length === 1 ? message.items[0] : undefined;
+  const blocks = message.inputConfig?.inputBlocks;
+  const editInFork =
+    draftSource &&
+    forkForEdit &&
+    !onEdit &&
+    isDelivered &&
+    !isUndelivered &&
+    !isSteered &&
+    !isUpdateInterrupted &&
+    !isDeliveryUnknown &&
+    isHumanOrLegacyMessageAuthor(message.author) &&
+    !message.inputConfig?._lodyAutomation &&
+    draft?.type === 'text' &&
+    !draft.spans?.length &&
+    draft.text.trim() &&
+    (!blocks?.length ||
+      (blocks.length === 1 &&
+        blocks[0]?.type === 'text' &&
+        !blocks[0].spans?.length &&
+        blocks[0].text === draft.text))
+      ? () => forkForEdit(draftSource, 'shared', draft.text)
+      : undefined;
   const hasTextContent = hasTextContentFromMessageItems(message.items);
   const [didCopy, setDidCopy] = useState(false);
   const [isEditing, setIsEditing] = useState(false);
@@ -6609,6 +6685,7 @@ const UserMessageRowView = ({
             {copyContext && (
               <AssistantForkButton
                 turnId={message.id}
+                onEditInFork={editInFork}
                 worktreeAvailability="hidden"
                 xstyle={[
                   viewStyles.userActionTransition,
@@ -7893,6 +7970,7 @@ const LiveActivityLabel = ({ label, message }: { label: string; message: LiveAct
 
 const AssistantForkButton = ({
   turnId,
+  onEditInFork,
   xstyle,
   isForking,
   worktreeAvailability,
@@ -7900,6 +7978,7 @@ const AssistantForkButton = ({
   onWorktreeMenuOpen,
 }: {
   turnId: string;
+  onEditInFork?: () => void;
   xstyle?: stylex.StyleXStyles;
   isForking?: boolean;
   worktreeAvailability: SessionForkWorktreeAvailability;
@@ -7937,6 +8016,7 @@ const AssistantForkButton = ({
       }}
       worktreeAvailability={worktreeAvailability}
       nativeForkAvailable={!!onFork && !isForking}
+      onEditInFork={onEditInFork}
       onCopyContext={copyContext ? () => copyContext(turnId) : undefined}
       onSelect={(destination) => onFork?.(turnId, destination)}
     >

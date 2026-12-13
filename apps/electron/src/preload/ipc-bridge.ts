@@ -6,7 +6,7 @@ import {
   isIpcSendChannel
 } from '@lody/shared/electron-ipc'
 import { isClientLossProbeChannel, isIpcInvokeChannel } from './ipc-invoke-policy'
-import { acquireBridgePortWithIpc } from './app-server-bridge'
+import { acquireBridgePortWithIpc, subscribeBridgePortReissue } from './app-server-bridge'
 
 const nativeWorkspaceMeta = process.argv.includes(NATIVE_WORKSPACE_META_IPC_ARGUMENT)
 
@@ -60,5 +60,8 @@ export const ipcBridge = {
   },
   acquireBridgePort: (nonce: string) => {
     acquireBridgePortWithIpc(ipcRenderer, window, nonce)
+  },
+  subscribeBridgePortReissue: () => {
+    return subscribeBridgePortReissue(ipcRenderer, window)
   }
 }

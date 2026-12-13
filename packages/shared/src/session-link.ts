@@ -146,6 +146,7 @@ export const APP_SETTINGS_LINK_TABS = [
   'shares',
   'people',
   'machines',
+  'lody-agent',
   'agents',
   'memory',
   'agent-roles',
@@ -239,7 +240,7 @@ export type AppActionLink =
     }
   | {
       kind: 'settings';
-      tab: 'machines' | 'memory';
+      tab: 'machines' | 'memory' | 'lody-agent';
       workspaceId?: string;
       machineId?: string;
     }
@@ -247,7 +248,14 @@ export type AppActionLink =
       kind: 'settings';
       tab: Exclude<
         AppSettingsLinkTab,
-        'agents' | 'agent-roles' | 'mcp' | 'projects' | 'prompt-shortcuts' | 'machines' | 'memory'
+        | 'agents'
+        | 'agent-roles'
+        | 'mcp'
+        | 'projects'
+        | 'prompt-shortcuts'
+        | 'machines'
+        | 'memory'
+        | 'lody-agent'
       >;
       workspaceId?: string;
     }
@@ -449,7 +457,8 @@ export function buildAppActionLink(target: AppActionLink): string {
         break;
       }
       case 'machines':
-      case 'memory': {
+      case 'memory':
+      case 'lody-agent': {
         if (target.machineId !== undefined) {
           if (!ID.test(target.machineId)) throw new Error('Invalid machine identifier');
           query.set('machine', target.machineId);
@@ -641,7 +650,8 @@ export function parseAppActionLink(raw: string): AppActionLink | null {
       };
     }
     case 'machines':
-    case 'memory': {
+    case 'memory':
+    case 'lody-agent': {
       const params = readBoundedParams(url, ['workspace', 'machine']);
       if (!params) return null;
       const workspaceId = params.get('workspace');

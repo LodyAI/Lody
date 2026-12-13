@@ -365,8 +365,7 @@ function ProviderQuotaCard({ provider }: { provider: QuotaProviderCopy }) {
 
 /**
  * Display-only replica of the Machines quota section: the machine list shape
- * copied from `account-machines-overview.tsx`, the per-provider quota block
- * copied from `machine-quota-compact.tsx`, and the compact 5h/7d meter layout
+ * copied from `account-machines-overview.tsx` and the compact 5h/7d meter layout
  * from `provider-row.tsx`. The surrounding pane/detail structure follows
  * `machine-detail-pane.tsx` and the `MachineDetailPane` story.
  */

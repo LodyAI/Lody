@@ -1029,6 +1029,63 @@ describe('CliSupervisor lifecycle actor', () => {
     expect(supervisor.getState().phase).toBe('fatal');
   });
 
+  it('tolerates a busy local worker for a few seconds but reports prolonged timeouts and explicit disconnection', async () => {
+    const run = createRun(914);
+    const runtime = {
+      schemaVersion: 1 as const,
+      phase: 'running' as const,
+      pid: 914,
+      updatedAtMs: 1,
+      issues: [],
+    };
+    let mode: 'starting' | 'healthy' | 'timeout' | 'disconnected' = 'starting';
+    const phases: string[] = [];
+    const supervisor = createSupervisor(async () => ({ spawn: () => run.handle }), {
+      probeIntervalMs: 1_000,
+      probeTimeoutMs: 800,
+      fetchRuntimeState: async ({ timeoutMs, onTimeout }) => {
+        if (mode === 'starting') return null;
+        if (mode === 'disconnected') return { ...runtime, connectivity: 'reconnecting' };
+        if (mode === 'healthy') return runtime;
+        await new Promise<void>((resolve) => setTimeout(resolve, timeoutMs));
+        onTimeout?.();
+        return null;
+      },
+      onStateChange: ({ phase }) => phases.push(phase),
+    });
+
+    await supervisor.start();
+    mode = 'healthy';
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(supervisor.getState().phase).toBe('running');
+
+    mode = 'timeout';
+    await vi.advanceTimersByTimeAsync(7_000);
+    mode = 'healthy';
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(phases).not.toContain('reconnecting');
+    expect(supervisor.getState().runtime?.pid).toBe(runtime.pid);
+
+    mode = 'timeout';
+    await vi.advanceTimersByTimeAsync(7_900);
+    expect(supervisor.getState().phase).toBe('running');
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(supervisor.getState().phase).toBe('reconnecting');
+    expect(supervisor.getState().runtime).toBeUndefined();
+
+    mode = 'healthy';
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(supervisor.getState().phase).toBe('running');
+    mode = 'disconnected';
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(supervisor.getState().phase).toBe('reconnecting');
+    expect(supervisor.getState().runtime?.pid).toBe(runtime.pid);
+
+    const stop = supervisor.stop();
+    run.exit({ code: 0, stdout: '', stderr: '' });
+    await stop;
+  });
+
   it('keeps startup grace across fast startup probes and falls back to probeIntervalMs after grace or runtime loss', async () => {
     const run = createRun(910);
     const runtime = {

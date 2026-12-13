@@ -15,6 +15,13 @@ import { E2eeSettingsIcon } from './settings/e2ee/security-state';
 import { openSessionOnModifiedClick } from '@/lib/desktop-window';
 import { buildSessionLink } from '@lody/shared/session-link';
 import { jsonValueEqual } from '@/lib/json-value-equal';
+import { useLatestRef } from '@/hooks/use-latest-ref';
+import {
+  sidebarRowValueEqual,
+  toSidebarRowSharing,
+  useStableSidebarEntries,
+  useStableSidebarRows,
+} from '@/lib/sidebar-row-identity';
 import { usePostHog } from '@/lib/posthog-context';
 import { capturePostHogEvent } from '@/lib/posthog-analytics';
 import { SessionWindowMenuItem } from './session-window-menu-item';
@@ -415,7 +422,12 @@ import { compareSidebarMachineOrder } from './sidebar-machine-order';
 import { useWorkspaceSecurityContext } from '@/hooks/use-machine-access';
 import { resolveMachineAccess } from '@/lib/machine-access';
 import { getLocalProjectVisibilityKey } from '@/lib/visible-local-project-index';
-import { selectAndWriteLocalProject } from '@/lib/local-project-import';
+import {
+  LocalAgentDisabledError,
+  selectAndWriteLocalProject,
+  writeSelectedLocalProject,
+} from '@/lib/local-project-import';
+import { useEnableLocalAgent } from '@/hooks/use-enable-local-agent';
 import { importSidebarLocalProject } from '@/components/sidebar-local-project-import';
 import { sessionLiveStatusesAtom } from '@/atoms/presence';
 import {
@@ -645,6 +657,7 @@ type PendingSessionShare = {
 
 const DOCS_LINK_FALLBACK_ORIGIN = 'https://lody.ai';
 const SIDEBAR_RELATIVE_TIME_REFRESH_MS = 30_000;
+const getSessionListRowId = (row: SessionListRow) => row.sessionId;
 const EMPTY_SESSION_SHARING_BY_ID: ReadonlyMap<string, SessionSharingState> = new Map();
 
 function getDocsLinkOrigin(): string {
@@ -2408,6 +2421,19 @@ export function LoroAppSidebar({
     }
     return map;
   }, [resolveSessionSharing, sessionById, showSessionSharing, historyOnlySessionIds]);
+  // Rows display sharing but never act on it, so they get the action-free view,
+  // and an unchanged session keeps its previous object (see sidebar-row-identity).
+  const sidebarRowSharingById = useStableSidebarEntries(
+    useMemo(() => {
+      const map = new Map<string, SessionSharingState>();
+      for (const [sessionId, sharing] of sessionSharingById) {
+        map.set(sessionId, toSidebarRowSharing(sharing)!);
+      }
+      return map;
+    }, [sessionSharingById])
+  );
+  const sessionByIdRef = useLatestRef(sessionById);
+  const sessionSharingByIdRef = useLatestRef(sessionSharingById);
 
   const copySessionUrl = useCallback(
     async (sessionId: string, successMessage: string) => {
@@ -2439,8 +2465,8 @@ export function LoroAppSidebar({
 
   const handleRequestShareSession = useCallback(
     (sessionId: string) => {
-      const sharing = sessionSharingById.get(sessionId);
-      const session = sessionById.get(sessionId);
+      const sharing = sessionSharingByIdRef.current.get(sessionId);
+      const session = sessionByIdRef.current.get(sessionId);
       if (!sharing || sharing.visibility !== 'private') return;
 
       if (sharing.privateReason === 'machine-not-registered') {
@@ -2459,7 +2485,7 @@ export function LoroAppSidebar({
         sharing,
       });
     },
-    [defaultSessionTitle, sessionById, sessionSharingById, t]
+    [defaultSessionTitle, sessionByIdRef, sessionSharingByIdRef, t]
   );
 
   const handleConfirmSessionShare = useCallback(async () => {
@@ -2534,7 +2560,7 @@ export function LoroAppSidebar({
         machineName: task.machineId
           ? machineMetaMap.get(task.machineId)?.name?.trim() || null
           : null,
-        sharing: sessionSharingById.get(task.sessionId),
+        sharing: sidebarRowSharingById.get(task.sessionId),
       })),
     [
       sidebarMembers,
@@ -2547,12 +2573,12 @@ export function LoroAppSidebar({
       scope,
       taskOwnerFilter,
       sessionSidebarCodeChangesOnly,
-      sessionSharingById,
+      sidebarRowSharingById,
       defaultSessionTitle,
       userId,
     ]
   );
-  const tasks = useMemo(() => {
+  const builtTasks = useMemo(() => {
     const sourceSessions = sessionsListLoading ? [] : sessions;
     return buildSidebarTaskRows(
       selectSidebarTaskSessions(sourceSessions, visibleLocalProjectMap, workspaceHistoryReadable)
@@ -2564,6 +2590,9 @@ export function LoroAppSidebar({
     visibleLocalProjectMap,
     workspaceHistoryReadable,
   ]);
+  // Rows are rebuilt from every session or presence change; an unchanged row
+  // keeps its object so its memoized sidebar row does not re-render.
+  const tasks = useStableSidebarRows(builtTasks, getSessionListRowId);
 
   const chatSessions = useMemo(
     () => tasks.filter((task) => !task.repoFullName && !task.projectGroup),
@@ -2699,6 +2728,7 @@ export function LoroAppSidebar({
     [t]
   );
 
+  const { offer: offerLocalAgent } = useEnableLocalAgent();
   const handleImportLocalProject = useCallback(async () => {
     if (!isElectron || !runtime) return;
     const selectDirectory = getIpcServices()?.localProjects.selectDirectory.bind(
@@ -2706,20 +2736,30 @@ export function LoroAppSidebar({
     );
     if (!selectDirectory) return;
 
+    const timeoutMessage = t('localProjects.add.timeout', 'The machine did not respond in time.');
     try {
       await importSidebarLocalProject({
         importProject: () =>
-          selectAndWriteLocalProject({
-            runtime,
-            selectDirectory,
-            timeoutMessage: t('localProjects.add.timeout', 'The machine did not respond in time.'),
-          }),
+          selectAndWriteLocalProject({ runtime, selectDirectory, timeoutMessage }),
         navigateToProject: handleNavigateToProject,
       });
     } catch (error) {
+      if (error instanceof LocalAgentDisabledError) {
+        const { rootPath } = error;
+        offerLocalAgent({
+          title: t('localAgent.disabled.addFolderTitle', "Couldn't add the folder"),
+          retry: (machineId) =>
+            importSidebarLocalProject({
+              importProject: () =>
+                writeSelectedLocalProject({ runtime, machineId, rootPath, timeoutMessage }),
+              navigateToProject: handleNavigateToProject,
+            }),
+        });
+        return;
+      }
       toast.error(error instanceof Error ? error.message : String(error));
     }
-  }, [handleNavigateToProject, runtime, t]);
+  }, [handleNavigateToProject, offerLocalAgent, runtime, t]);
 
   const handleRequestRemoval = useCallback(
     async (pending: LocalProjectRemovalRequest) => {
@@ -3206,7 +3246,7 @@ export function LoroAppSidebar({
             openedBySessionId: session.openedBySessionId ?? null,
             openerRootSessionId: resolveSidebarOpenerProvenanceRootId(session, resolveOpenerRowId),
             openedByRowSessionId: resolveSidebarLogicalParentRowId(session, resolveOpenerRowId),
-            sharing: sessionSharingById.get(session.id),
+            sharing: sidebarRowSharingById.get(session.id),
           });
         }
       }
@@ -3220,7 +3260,7 @@ export function LoroAppSidebar({
       const meta = sessionById.get(item.id);
       if (!meta) {
         const previous = previousById.get(item.id);
-        return previous && jsonValueEqual(previous, item) ? previous : item;
+        return previous && sidebarRowValueEqual(previous, item) ? previous : item;
       }
       const baseLatestMs =
         typeof item.latestMessageAt === 'number'
@@ -3245,7 +3285,7 @@ export function LoroAppSidebar({
         focusRestoredAt: typeof meta.focusRestoredAt === 'number' ? meta.focusRestoredAt : null,
       };
       const previous = previousById.get(enriched.id);
-      return previous && jsonValueEqual(previous, enriched) ? previous : enriched;
+      return previous && sidebarRowValueEqual(previous, enriched) ? previous : enriched;
     });
   }, [
     chatSessions,
@@ -3261,7 +3301,7 @@ export function LoroAppSidebar({
     resolveSessionAuthor,
     sessionsListLoading,
     sessionById,
-    sessionSharingById,
+    sidebarRowSharingById,
     statusTick,
     statusWake,
     t,
@@ -3398,26 +3438,33 @@ export function LoroAppSidebar({
     resolveOpenerRowId,
     pinnedSessionIds,
   ]);
-  const statusViewInput = useMemo<StatusViewLayoutInput>(() => {
+  // The layout clock advances on the refresh tick and at each scheduled tier
+  // change, not on every session update: every row reads it as `now`, so a
+  // fresh clock per message would re-render the whole Status view. Commands
+  // still plan against the live server time.
+  const statusClockMs = useMemo(() => {
     void statusTick;
     void statusWake;
-    return {
+    return getServerNow();
+  }, [statusTick, statusWake]);
+  const statusViewInput = useMemo<StatusViewLayoutInput>(
+    () => ({
       sessions: statusViewSessions,
       sections: pinSections,
       sectionsLoaded: pinSectionsLoaded,
       canManageSections: statusViewWritable,
       ...(scopeHiddenCounts ? { scopeHiddenCounts } : {}),
-      nowMs: getServerNow(),
-    };
-  }, [
-    statusViewSessions,
-    pinSections,
-    pinSectionsLoaded,
-    statusViewWritable,
-    scopeHiddenCounts,
-    statusTick,
-    statusWake,
-  ]);
+      nowMs: statusClockMs,
+    }),
+    [
+      statusViewSessions,
+      pinSections,
+      pinSectionsLoaded,
+      statusViewWritable,
+      scopeHiddenCounts,
+      statusClockMs,
+    ]
+  );
   const statusLayout = useMemo(() => buildStatusViewLayout(statusViewInput), [statusViewInput]);
   const statusNextChangeAt = statusLayout.nextChangeAt;
   useEffect(() => {
@@ -4205,7 +4252,7 @@ export function LoroAppSidebar({
                               onToggleSessionPinned={handleTogglePinSession}
                               onCopySessionUrl={handleCopySessionUrl}
                               onShareSessionWithTeam={handleRequestShareSession}
-                              sessionSharingById={sessionSharingById}
+                              sessionSharingById={sidebarRowSharingById}
                               collapsedOpenedBySessionIds={collapsedOpenedBySessionIds}
                               onToggleOpenedBySessions={handleToggleOpenedBySessions}
                               resolveOpenerRowId={resolveOpenerRowId}

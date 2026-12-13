@@ -1153,7 +1153,7 @@ void test('privileged IPC rejects browser views, iframes and unknown windows bef
   assert.throws(() => windowsGuard.assertProductWindowSender(windowsProduct), /untrusted renderer/)
 })
 
-void test('preload exposes only the filtered IPC bridge and no raw Electron process environment', async () => {
+void test('preload exposes only the filtered IPC bridge, the dropped-file path bridge, and no raw Electron process environment', async () => {
   const { readFile } = await import('node:fs/promises')
   const { runInNewContext } = await import('node:vm')
   const { createRequire } = await import('node:module')
@@ -1184,6 +1184,9 @@ void test('preload exposes only the filtered IPC bridge and no raw Electron proc
         send: (channel) => {
           transmitted.push(channel)
         }
+      },
+      webUtils: {
+        getPathForFile: (file) => `/synthetic/${file.name}`
       }
     }
     const load = async (file, deps) => {
@@ -1245,6 +1248,11 @@ void test('preload exposes only the filtered IPC bridge and no raw Electron proc
     assert.equal(exposed.electron, undefined)
     assert.equal(exposed.process, undefined)
     assert.equal(exposed.__LODY_ELECTRON__, true)
+    assert.deepEqual(Object.keys(exposed.__LODY_WEB_UTILS__), ['getPathForFile'])
+    assert.equal(
+      exposed.__LODY_WEB_UTILS__.getPathForFile({ name: 'dropped.txt' }),
+      '/synthetic/dropped.txt'
+    )
     assert.equal(await exposed.ipc.invoke('cli.getState'), 'state')
     await assert.rejects(exposed.ipc.invoke('arbitrary.channel'), /Blocked IPC invoke/)
     assert.throws(() => exposed.ipc.send('arbitrary.channel'), /Blocked IPC send/)

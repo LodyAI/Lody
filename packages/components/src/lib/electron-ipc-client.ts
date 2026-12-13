@@ -21,8 +21,26 @@ import type { ElectronIpcServices } from '../../../../apps/electron/src/main/ipc
 export type IpcServices = ElectronIpcServices;
 
 export type LodyIpcInvokeBridge = {
+  nativeWorkspaceMeta?: boolean;
   invoke: (channel: string, ...args: unknown[]) => Promise<unknown>;
+  on?: (channel: string, listener: (payload: unknown) => void) => () => void;
+  send?: (channel: string, payload?: unknown) => void;
 };
+
+let ipcBridgeOverride: LodyIpcInvokeBridge | null = null;
+
+/**
+ * Installs (or clears) a renderer IPC router override (e.g., `app-server-bridge`
+ * session router) so product providers transparently route enabled channels over
+ * the direct `MessagePort` without touching `window.ipc` on Stable.
+ */
+export function setElectronIpcBridgeOverride(bridge: LodyIpcInvokeBridge | null): void {
+  ipcBridgeOverride = bridge;
+}
+
+export function getElectronIpcBridgeOverride(): LodyIpcInvokeBridge | null {
+  return ipcBridgeOverride;
+}
 
 export function createLodyIpcProxy<T extends Record<string, object> = IpcServices>(
   ipc: LodyIpcInvokeBridge | null | undefined
@@ -49,8 +67,19 @@ export function createLodyIpcProxy<T extends Record<string, object> = IpcService
 }
 
 function readIpcBridge(): LodyIpcInvokeBridge | null {
+  if (ipcBridgeOverride) return ipcBridgeOverride;
   if (typeof window === 'undefined') return null;
   return window.ipc ?? null;
+}
+
+export function hasNativeWorkspaceMetaBridge(): boolean {
+  if (ipcBridgeOverride) {
+    return Boolean(
+      ipcBridgeOverride.nativeWorkspaceMeta ||
+        (typeof window !== 'undefined' && window.ipc?.nativeWorkspaceMeta)
+    );
+  }
+  return typeof window !== 'undefined' && Boolean(window.ipc?.nativeWorkspaceMeta);
 }
 
 export function getIpcServices(): IpcServices | null {
@@ -118,8 +147,11 @@ export function onIpcEvent<K extends keyof IpcPushMap>(
   channel: K,
   handler: (payload: IpcPushMap[K]) => void
 ): () => void {
-  if (typeof window === 'undefined' || !window.ipc) return () => {};
-  return window.ipc.on(channel, (payload) => {
+  const bridge = readIpcBridge();
+  const subscribe =
+    bridge?.on ?? (typeof window !== 'undefined' ? window.ipc?.on : undefined);
+  if (!subscribe) return () => {};
+  return subscribe(channel, (payload) => {
     const decoded = decodeIpcPushPayload(channel, payload);
     if (decoded.ok) {
       handler(decoded.data);
@@ -128,7 +160,10 @@ export function onIpcEvent<K extends keyof IpcPushMap>(
 }
 
 export function sendIpc<K extends keyof IpcSendMap>(channel: K, payload: IpcSendMap[K]): void {
-  window.ipc?.send(channel, payload);
+  const bridge = readIpcBridge();
+  const send =
+    bridge?.send ?? (typeof window !== 'undefined' ? window.ipc?.send : undefined);
+  send?.(channel, payload);
 }
 
 export async function sendLocalSessionControl(

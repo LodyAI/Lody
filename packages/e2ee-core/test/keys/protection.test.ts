@@ -1345,7 +1345,7 @@ describe('protected store repair and read-only authority pins', () => {
       )
     );
     expect(Exit.isFailure(reopened)).toBe(true);
-    if (Exit.isFailure(reopened)) expect(JSON.stringify(reopened.cause)).toContain('corrupt');
+    if (Exit.isFailure(reopened)) expect(JSON.stringify(reopened.cause)).toContain('incompatible');
     wiped(native.plains);
   });
 });

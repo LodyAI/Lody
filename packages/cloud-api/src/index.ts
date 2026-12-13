@@ -283,7 +283,12 @@ export type UsageTimeline = {
   startMs: number;
   endMs: number;
   bucketSizeMs: number;
-  totals: { tokens: number; costUSD: number; breakdown?: UsageTokenBreakdown };
+  totals: {
+    tokens: number;
+    costUSD: number;
+    unpricedModels?: string[];
+    breakdown?: UsageTokenBreakdown;
+  };
   users: Record<string, { name?: string; email?: string; image?: string | null }>;
   buckets: UsageTimelineBucket[];
 };
@@ -309,6 +314,7 @@ export type UsageDay = {
   totals: {
     tokens: number;
     costUSD: number;
+    unpricedModels?: string[];
     inputTokens: number;
     outputTokens: number;
     cacheReadInputTokens: number;
@@ -1104,8 +1110,11 @@ export type CloudApi = {
         status: 'awake' | 'waking';
         powerState: CloudMachinePowerState;
         machine: CloudMachineSummary;
+        wakeOperationId?: string;
+        wakeTelemetryReceipt?: string;
       }
     >;
+    reportWakeClientMilestone: Mutation<CloudWakeMilestoneInput, null>;
     updateSpec: Action<
       {
         workspaceId: string;
@@ -1777,3 +1786,13 @@ export type ShortcutTokenGrant = {
 export type ShortcutTokenReply =
   | { ok: true; grant: ShortcutTokenGrant }
   | { ok: false; failure: ShortcutTokenFailure };
+
+export type CloudWakeMilestoneInput = {
+  receipt: string;
+  milestone:
+    | 'ensure_awake_returned'
+    | 'daemon_online'
+    | 'turn_processing'
+    | 'first_assistant_content';
+  elapsedMs: number;
+};

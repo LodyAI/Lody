@@ -23,8 +23,14 @@ import { useResolvedTheme } from '@/theme-provider';
 import { Dialog } from '@/ui/dialog';
 import { Drawer, DrawerClose, DrawerContent, DrawerDescription, DrawerTitle } from '@/ui/drawer';
 import { Button } from '@lody/ui/button';
+import { Input } from '@lody/ui/input';
 import { Slider } from '@/ui/slider';
-import { copyShareImage, exportShareImage } from '@/lib/share-image-export';
+import {
+  copyShareImage,
+  exportShareImage,
+  MAX_SHARE_PNG_SIDE,
+  maxSharePngWidth,
+} from '@/lib/share-image-export';
 import { usePlaintextCopy } from '@/hooks/use-plaintext-copy';
 import { useShareCardImages } from '@/hooks/use-share-card-images';
 import {
@@ -261,6 +267,14 @@ const styles = stylex.create({
     rowGap: space[3],
   },
   footer: { flexShrink: 0 },
+  pngSize: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: space[2],
+    marginInlineEnd: 'auto',
+    flexShrink: 0,
+  },
+  pngInput: { width: '6.25rem' },
 
   // Drawer: the same preview, controls and actions, stacked for a thumb.
   drawerBody: {
@@ -339,7 +353,13 @@ function formatShareImageDate(timestamp: string | undefined): string | undefined
  * than not, and a percentage height that fails to resolve leaves the scroller
  * unbounded, so the card paints straight over the action row.
  */
-function FitPreview({ children }: { children: ReactNode }) {
+function FitPreview({
+  children,
+  onWidthLimit,
+}: {
+  children: ReactNode;
+  onWidthLimit: (width: number) => void;
+}) {
   const containerRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const [scale, setScale] = useState(1);
@@ -355,6 +375,7 @@ function FitPreview({ children }: { children: ReactNode }) {
       const width = content.offsetWidth;
       const height = content.offsetHeight;
       if (!width || !height || !container.clientWidth) return;
+      onWidthLimit(maxSharePngWidth(width, height));
       const next = Math.min(1, container.clientWidth / width);
       setScale(next);
       // The transform does not affect layout, so size the spacer explicitly;
@@ -366,7 +387,7 @@ function FitPreview({ children }: { children: ReactNode }) {
     observer.observe(container);
     observer.observe(content);
     return () => observer.disconnect();
-  }, []);
+  }, [onWidthLimit]);
 
   return (
     <div ref={containerRef} {...stylex.props(styles.fitScroller)}>
@@ -638,17 +659,8 @@ export interface ChatShareImageDialogProps {
 }
 
 /**
- * Preview and export for "Share as image". The card is a fixed template, so this
- * surface is a preview with four controls and two actions rather than an editor.
- * Two of them are the card's shape — where the image is going, which sets its
- * width and seeds its mat, and the mat itself on a slider — and two are its
- * surface: the ground it is printed on and the palette it is printed in. Its
- * bands, their order, their gutters and their type are not on offer. The device
- * chooses nothing about the image, only the opening guess at its destination and
- * whether this surface is a dialog or a drawer.
- *
- * The same preview, controls and actions render in a bottom drawer on a handset
- * and in a dialog on a desktop.
+ * Both surfaces use the same card. Destination sets the line length and seeds
+ * the mat, while PNG width scales the final bitmap including that mat.
  */
 export function ChatShareImageDialog({
   open,
@@ -693,6 +705,11 @@ export function ChatShareImageDialog({
     setDestination(next);
     setMat(DEFAULT_MAT[next]);
   };
+  const [widthText, setWidthText] = useState('');
+  const [widthLimit, setWidthLimit] = useState(MAX_SHARE_PNG_SIDE);
+  const pngWidth = widthText === '' ? undefined : Number(widthText);
+  const invalidWidth =
+    pngWidth !== undefined && (!/^\d+$/.test(widthText) || pngWidth < 1 || pngWidth > widthLimit);
   const exportRef = useRef<HTMLDivElement>(null);
   const exportingRef = useRef(false);
   const [exporting, setExporting] = useState(false);
@@ -712,13 +729,15 @@ export function ChatShareImageDialog({
       const opening = initialDestination ?? defaultDestination(isMobile);
       setDestination(opening);
       setMat(DEFAULT_MAT[opening]);
+      setWidthText('');
+      setWidthLimit(MAX_SHARE_PNG_SIDE);
       setExportError(false);
       setCopied(false);
     }
   }
 
   const handleExport = async () => {
-    if (!exportRef.current || exportingRef.current) return;
+    if (!exportRef.current || exportingRef.current || invalidWidth) return;
     exportingRef.current = true;
     setExporting(true);
     setOperation('export');
@@ -726,7 +745,14 @@ export function ChatShareImageDialog({
     try {
       const element = exportRef.current;
       const result = await plaintextCopy.run((assertCurrent, admitOutput) =>
-        exportShareImage(element, session?.title, 'lody-conversation', assertCurrent, admitOutput)
+        exportShareImage(
+          element,
+          session?.title,
+          'lody-conversation',
+          assertCurrent,
+          admitOutput,
+          pngWidth
+        )
       );
       if (result?.saved) {
         capturePostHogEvent(postHog, 'export/chat_png_created', {
@@ -744,7 +770,7 @@ export function ChatShareImageDialog({
   };
 
   const handleCopy = async () => {
-    if (!exportRef.current || exportingRef.current) return;
+    if (!exportRef.current || exportingRef.current || invalidWidth) return;
     exportingRef.current = true;
     setExporting(true);
     setOperation('copy');
@@ -753,7 +779,7 @@ export function ChatShareImageDialog({
     try {
       const element = exportRef.current;
       const copyCompleted = await plaintextCopy.run(async (assertCurrent, admitOutput) => {
-        await copyShareImage(element, assertCurrent, admitOutput);
+        await copyShareImage(element, assertCurrent, admitOutput, pngWidth);
         return true;
       });
       if (!copyCompleted) return;
@@ -847,7 +873,7 @@ export function ChatShareImageDialog({
         <Spinner size="small" />
       </div>
     ) : (
-      <FitPreview>
+      <FitPreview onWidthLimit={setWidthLimit}>
         <div ref={exportRef} {...stylex.props(styles.exportFrame)}>
           <ChatShareCard
             messages={cardMessages}
@@ -862,7 +888,37 @@ export function ChatShareImageDialog({
       </FitPreview>
     );
 
-  const status = exportError ? (
+  const widthLabel = t('sessions.shareImage.pngWidth', 'PNG width');
+  const widthControl = (
+    <label {...stylex.props(styles.pngSize)}>
+      <span {...stylex.props(styles.controlLabel)}>{widthLabel}</span>
+      <Input
+        size={isMobile ? 'medium' : 'small'}
+        xstyle={styles.pngInput}
+        inputMode="numeric"
+        disabled={exporting}
+        aria-label={widthLabel}
+        aria-invalid={invalidWidth}
+        aria-describedby={invalidWidth ? 'chat-png-width-error' : undefined}
+        value={widthText}
+        placeholder={t('sessions.shareImage.widthAuto', 'Auto')}
+        trailing={<span {...stylex.props(styles.controlLabel)}>px</span>}
+        onChange={(event) => {
+          setWidthText(event.target.value);
+          setCopied(false);
+          setExportError(false);
+        }}
+      />
+    </label>
+  );
+
+  const status = invalidWidth ? (
+    <p id="chat-png-width-error" role="alert" {...stylex.props(styles.status, styles.statusError)}>
+      {t('sessions.shareImage.widthRange', 'Enter a whole number from 1 to {{max}} px.', {
+        max: widthLimit,
+      })}
+    </p>
+  ) : exportError ? (
     <p role="alert" {...stylex.props(styles.status, styles.statusError)}>
       {t(
         'sessions.shareImage.exportFailed',
@@ -885,7 +941,7 @@ export function ChatShareImageDialog({
       variant="secondary"
       size={actionSize}
       onClick={() => void handleCopy()}
-      disabled={exporting || shareCardImages.pending || !hasRenderableContent}
+      disabled={exporting || invalidWidth || shareCardImages.pending || !hasRenderableContent}
     >
       {operation === 'copy' ? (
         <Spinner size="small" label={null} />
@@ -905,7 +961,7 @@ export function ChatShareImageDialog({
       variant="primary"
       size={actionSize}
       onClick={() => void handleExport()}
-      disabled={exporting || shareCardImages.pending || !hasRenderableContent}
+      disabled={exporting || invalidWidth || shareCardImages.pending || !hasRenderableContent}
     >
       {operation === 'export' ? (
         <Spinner size="small" label={null} />
@@ -983,6 +1039,7 @@ export function ChatShareImageDialog({
                 disabled={exporting || backdrop === 'none'}
               />
               <div {...stylex.props(styles.drawerRow)}>{surfaceControls}</div>
+              <div {...stylex.props(styles.drawerRow)}>{widthControl}</div>
               <div {...stylex.props(styles.drawerActions)}>
                 {copyButton}
                 {exportButton}
@@ -1018,6 +1075,7 @@ export function ChatShareImageDialog({
         </div>
 
         <Dialog.Footer className={stylex.props(styles.footer).className}>
+          {widthControl}
           {status}
           {copyButton}
           {exportButton}

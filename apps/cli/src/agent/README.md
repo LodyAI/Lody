@@ -367,6 +367,13 @@ telemetry cannot fail the prompt. The existing delivery contract remains in
 
 ### Managed runtimes
 
+For callers that opt in with `includeRuntimeUpdate`, `machine/acp-binary-status`
+returns `runtimeUpdate` only for a host-installable missing or replacement target.
+The installed `version` still identifies what a launch can use. Download progress
+comes from the shared installer, including background updates, and observing it
+does not start a download. Explicit updates reuse `machine/acp-binary-install`,
+so only the daemon's verified pin can be installed. [Download ownership](../../../../.agents/notes/implemented/bug-fix/2026-09-21-acp-auth-runtime-download.md).
+
 Codex version/archive pins come from `codex-runtime-manifest.json`, which the outer
 `mirror:agent-runtimes` operator command atomically refreshes from the exact official GitHub
 Release when the adapter's `@openai/codex` dependency changes. Claude SDK/runtime archive

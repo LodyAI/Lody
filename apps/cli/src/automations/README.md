@@ -285,7 +285,10 @@ to `false` to prevent new submissions. Use `cancel` for an already accepted inpu
   the agent merges with `gh`. Encrypted workspaces refuse it because no PR poller runs
   there.
 - **Idle compact:** context occupancy must reach the configured threshold. The same
-  idle turn must still be current and the native adapter must advertise `/compact`.
+  idle turn must still be current. The provider preview gates preparation. Before
+  sending, the CLI checks the live native Session's commands, waiting up to two
+  seconds within the deadline for the first advertisement. An empty list or a
+  skill named `compact` prevents automatic submission.
   New input or the deadline invalidates maintenance. `cacheTtlMs` is an operator
   estimate, not provider cache evidence or a guaranteed discount.
 

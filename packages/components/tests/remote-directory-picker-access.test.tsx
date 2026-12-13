@@ -9,6 +9,9 @@ import {
   type RemoteDirectoryPickerMachine,
 } from '../src/components/local-projects/add-local-project-dialog';
 import { initI18n } from '../src/i18n';
+import { createStore, Provider } from 'jotai';
+import { localAgentEnabledAtom } from '../src/atoms/local-probe';
+import { useLocalAgentOffMachineId } from '../src/hooks/use-enable-local-agent';
 import { MobileAddLocalProjectFlow } from '../src/components/local-projects/mobile-add-local-project-flow';
 
 const ownMachineId = 'machine-own' as MachineId;
@@ -149,6 +152,63 @@ describe('RemoteDirectoryPicker machine ownership', () => {
     }
   );
 
+  it('turns the local agent on from the error panel and repeats the listing', async () => {
+    const { ops, listRoots } = createOps();
+    listRoots.mockResolvedValueOnce({
+      ok: false,
+      errorCode: 'local_agent_disabled',
+      message: 'The local agent is turned off.',
+    });
+    const invoked: string[] = [];
+    (window as unknown as { ipc?: unknown }).ipc = {
+      invoke: async (channel: string) => {
+        invoked.push(channel);
+        if (channel === 'cli.setAutoStartEnabled') return { ok: true, enabled: true };
+        if (channel === 'cli.getState') {
+          return {
+            phase: 'running',
+            desiredState: 'running',
+            localAgentEnabled: true,
+            updatedAtMs: 0,
+            preventSleepEnabled: false,
+            startupStage: 'ready',
+            runtime: {
+              phase: 'running',
+              machineId: ownMachineId,
+              pid: 1,
+              updatedAtMs: 0,
+              issues: [],
+            },
+          };
+        }
+        throw new Error(`Unexpected ${channel}`);
+      },
+      on: () => () => undefined,
+      send: () => undefined,
+    };
+    try {
+      await act(async () =>
+        root?.render(
+          <RemoteDirectoryPicker
+            machines={machines}
+            initialMachineId={ownMachineId}
+            ops={ops}
+            onAdded={vi.fn()}
+            onClose={vi.fn()}
+          />
+        )
+      );
+      expect(container!.textContent).toContain('Local agent is off');
+      expect(container!.textContent).toContain('Open settings');
+      await act(async () => findMachineButton('Turn on local agent').click());
+      expect(invoked).toEqual(['cli.setAutoStartEnabled', 'cli.getState']);
+      expect(listRoots).toHaveBeenCalledTimes(2);
+      expect(container!.textContent).not.toContain('Local agent is off');
+    } finally {
+      delete (window as unknown as { ipc?: unknown }).ipc;
+    }
+  });
+
   it('hides creation for an older daemon while retaining Add', async () => {
     const { ops } = createOps();
     await act(async () =>
@@ -269,5 +329,112 @@ describe('RemoteDirectoryPicker machine ownership', () => {
     expect(listRoots).not.toHaveBeenCalled();
     expect(browseDir).not.toHaveBeenCalled();
     expect(document.body.textContent).toContain('Choose a machine');
+  });
+  it('turns the local agent on from this computer’s row and continues into it once it is online', async () => {
+    const { ops, listRoots } = createOps();
+    const offRow: RemoteDirectoryPickerMachine = {
+      ...machines[0],
+      online: false,
+      localAgentOff: true,
+    };
+    const otherOffline: RemoteDirectoryPickerMachine = {
+      id: 'machine-old' as MachineId,
+      name: 'Old laptop',
+      online: false,
+      ownership: { kind: 'own' },
+    };
+    const invoked: string[] = [];
+    (window as unknown as { ipc?: unknown }).ipc = {
+      invoke: async (channel: string) => {
+        invoked.push(channel);
+        if (channel === 'cli.setAutoStartEnabled') return { ok: true, enabled: true };
+        if (channel === 'cli.getState') {
+          return {
+            phase: 'running',
+            desiredState: 'running',
+            localAgentEnabled: true,
+            updatedAtMs: 0,
+            preventSleepEnabled: false,
+            startupStage: 'ready',
+            runtime: {
+              phase: 'running',
+              machineId: ownMachineId,
+              pid: 1,
+              updatedAtMs: 0,
+              issues: [],
+            },
+          };
+        }
+        throw new Error(`Unexpected ${channel}`);
+      },
+      on: () => () => undefined,
+      send: () => undefined,
+    };
+    const render = (list: RemoteDirectoryPickerMachine[]) =>
+      act(async () =>
+        root?.render(
+          <RemoteDirectoryPicker machines={list} ops={ops} onAdded={vi.fn()} onClose={vi.fn()} />
+        )
+      );
+    try {
+      await render([offRow, otherOffline]);
+      const rows = Array.from(container!.querySelectorAll('li'));
+      expect(rows[0]!.textContent).toContain('Local agent is off');
+      expect(rows[0]!.textContent).toContain('Turn on local agent');
+      expect(rows[0]!.textContent).toContain('Open settings');
+      expect(rows[1]!.textContent).toContain('Offline');
+      expect(rows[1]!.textContent).not.toContain('Turn on local agent');
+
+      await act(async () => findMachineButton('Turn on local agent').click());
+      expect(invoked).toEqual(['cli.setAutoStartEnabled', 'cli.getState']);
+      // Ready, but the list has not caught up yet: nothing is opened early.
+      expect(listRoots).not.toHaveBeenCalled();
+
+      await render([{ ...offRow, online: true, localAgentOff: undefined }, otherOffline]);
+      expect(listRoots).toHaveBeenCalledWith(ownMachineId);
+      expect(container!.textContent).toContain('My Mac');
+      expect(container!.textContent).not.toContain('Choose a machine');
+    } finally {
+      delete (window as unknown as { ipc?: unknown }).ipc;
+    }
+  });
+
+  it('names this computer only while Run local agent is off', async () => {
+    const seen: (string | null)[] = [];
+    const reads: string[] = [];
+    (window as unknown as { ipc?: unknown }).ipc = {
+      invoke: async (channel: string) => {
+        reads.push(channel);
+        return 'machine-this';
+      },
+      on: () => () => undefined,
+      send: () => undefined,
+    };
+    const store = createStore();
+    function Probe() {
+      seen.push(useLocalAgentOffMachineId());
+      return null;
+    }
+    try {
+      store.set(localAgentEnabledAtom, true);
+      await act(async () =>
+        root?.render(
+          <Provider store={store}>
+            <Probe />
+          </Provider>
+        )
+      );
+      expect(seen.at(-1)).toBeNull();
+      expect(reads).toEqual([]);
+
+      await act(async () => store.set(localAgentEnabledAtom, false));
+      expect(reads).toEqual(['cli.getDisabledLocalMachineId']);
+      expect(seen.at(-1)).toBe('machine-this');
+
+      await act(async () => store.set(localAgentEnabledAtom, true));
+      expect(seen.at(-1)).toBeNull();
+    } finally {
+      delete (window as unknown as { ipc?: unknown }).ipc;
+    }
   });
 });

@@ -46,7 +46,7 @@ import {
   type LegacyBacklogScope,
 } from '@lody/shared/native-legacy-backlog';
 import { replayLegacyRoostBacklog } from './native-roost-legacy-backlog';
-import { getIpcServices, onIpcEvent } from '@/lib/electron-ipc-client';
+import { getIpcServices, hasNativeWorkspaceMetaBridge, onIpcEvent } from '@/lib/electron-ipc-client';
 import {
   RemoteWriteConflictError,
   RemoteWriteIndeterminateError,
@@ -104,7 +104,7 @@ export async function openRendererNativeWorkspaceMeta(
   /** Encrypted: main refuses a renderer replica; the daemon imports its own. */
   encrypted = false
 ): Promise<IncrementalExternalMetadataAdapter<JsonObject> | null> {
-  if (typeof window === 'undefined' || !window.ipc?.nativeWorkspaceMeta) return null;
+  if (!hasNativeWorkspaceMetaBridge()) return null;
   const api = getIpcServices()?.nativeWorkspaceMeta;
   if (!api || !(await api.available({ workspaceId }))) return null;
 
@@ -439,7 +439,7 @@ export interface RendererNativeRoostPort {
 
 /** Whether main's native engine host supports Roost streams for this workspace. */
 export async function isRendererNativeRoostSupported(workspaceId: string): Promise<boolean> {
-  if (typeof window === 'undefined' || !window.ipc?.nativeWorkspaceMeta) return false;
+  if (!hasNativeWorkspaceMetaBridge()) return false;
   const api = getIpcServices()?.nativeWorkspaceMeta;
   if (!api) return false;
   return await api.roostSupported({ workspaceId });
