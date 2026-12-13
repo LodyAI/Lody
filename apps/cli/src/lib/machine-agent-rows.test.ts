@@ -74,7 +74,9 @@ beforeEach(async () => {
       const meta = legacy.get(roomId);
       return meta ? { meta } : undefined;
     },
-    getMeta: () => ({ scan: async () => [...legacy.keys()].map((id) => ({ key: ['m', id] })) }),
+    getMeta: () => ({
+      scan: async () => [...legacy.keys()].map((id) => ({ key: ['e', id], value: true })),
+    }),
   } as unknown as LoroRepo;
   store = new MachineAgentStore({
     file: path.join(directory, 'agent-configs.json'),
