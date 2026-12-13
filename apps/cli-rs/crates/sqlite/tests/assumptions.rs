@@ -2454,3 +2454,169 @@ fn deactivated_ts_mode_recovers_all_native_categories_including_schedule_and_rej
         assert_eq!(state, "unknown", "{expected_batch_id} must stay unknown");
     }
 }
+
+#[test]
+fn has_pending_supervisor_work_detects_active_work_without_creating_missing_db_and_respects_owner()
+{
+    use lody_ports::{AutomationStorePort, AutomationWorkspaceScope};
+    use lody_sqlite::SqliteAutomationStore;
+    use serde_json::json;
+
+    let temp = tempfile::tempdir().unwrap();
+    let layout = SqliteDataLayout::new(temp.path().to_path_buf());
+    let store = SqliteAutomationStore::new(layout.clone());
+    let mid = MachineId("m_pending_1".to_string());
+    let uid_owner = UserId("local:owner1".to_string());
+    let uid_other = UserId("local:other1".to_string());
+
+    let ws_empty = WorkspaceId("lw_empty".to_string());
+    let empty_scope = AutomationWorkspaceScope {
+        machine_id: mid.clone(),
+        workspace_id: ws_empty.clone(),
+    };
+    let empty_key = lody_sqlite::automation_workspace_storage_key(&mid.0, &ws_empty.0);
+    let empty_db_path = layout.automation_workspace_db(&empty_key);
+    assert!(!empty_db_path.exists());
+    assert!(
+        !store
+            .has_pending_supervisor_work(&empty_scope, Some(&uid_owner))
+            .unwrap()
+    );
+    assert!(
+        !empty_db_path.exists(),
+        "checking pending work must not materialize empty sqlite files"
+    );
+
+    let ws_ts = WorkspaceId("lw_ts_pending".to_string());
+    let scope = AutomationWorkspaceScope {
+        machine_id: mid.clone(),
+        workspace_id: ws_ts.clone(),
+    };
+    let ts_key = lody_sqlite::automation_workspace_storage_key(&mid.0, &ws_ts.0);
+    let ts_db_path = layout.automation_workspace_db(&ts_key);
+    std::fs::create_dir_all(ts_db_path.parent().unwrap()).unwrap();
+    let conn = rusqlite::Connection::open(&ts_db_path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS rules (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS events (sequence INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, payload TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS sources (id TEXT PRIMARY KEY, checkpoint TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS deliveries (id TEXT PRIMARY KEY, state TEXT NOT NULL, payload TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS receipts (id TEXT PRIMARY KEY, delivery_id TEXT NOT NULL, state TEXT NOT NULL, updated_at INTEGER NOT NULL, payload TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS capacity (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS work (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS waits (id TEXT PRIMARY KEY, state TEXT NOT NULL, next_check_at INTEGER NOT NULL, payload TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS turn_observations (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
+         PRAGMA user_version = 4;",
+    )
+    .unwrap();
+    let settled_json = json!({
+        "id": "rcpt_settled",
+        "deliveryId": "del_settled",
+        "state": "settled",
+        "rule": {
+            "id": "r_settled",
+            "ownerUserId": uid_owner.0,
+            "scope": { "workspaceId": ws_ts.0, "sessionId": "s_settled" }
+        },
+        "event": { "id": "ev_settled", "source": "automation/r_settled", "type": "t" },
+        "intent": { "key": "k", "action": { "kind": "reply" } },
+        "sessionId": "s_settled",
+        "turnId": "t_settled",
+        "attempts": 1,
+        "createdAt": 1_000,
+        "updatedAt": 1_000
+    });
+    conn.execute(
+        "INSERT INTO receipts (id, delivery_id, state, updated_at, payload) VALUES (?1, ?2, ?3, ?4, ?5)",
+        rusqlite::params!["rcpt_settled", "del_settled", "settled", 1_000i64, settled_json.to_string()],
+    )
+    .unwrap();
+    drop(conn);
+    assert!(
+        !store
+            .has_pending_supervisor_work(&scope, Some(&uid_owner))
+            .unwrap()
+    );
+
+    let conn = rusqlite::Connection::open(&ts_db_path).unwrap();
+    let submitting_json = json!({
+        "id": "rcpt_ts_submitting",
+        "deliveryId": "del_ts_submitting",
+        "state": "submitting",
+        "rule": {
+            "id": "r_ts_sub",
+            "ownerUserId": uid_owner.0,
+            "scope": { "workspaceId": ws_ts.0, "sessionId": "s_ts_sub" }
+        },
+        "event": { "id": "ev_ts_sub", "source": "automation/r_ts_sub", "type": "t" },
+        "intent": { "key": "k", "action": { "kind": "reply" } },
+        "sessionId": "s_ts_sub",
+        "turnId": "t_ts_sub",
+        "attempts": 1,
+        "retryAt": 1_000,
+        "createdAt": 1_000,
+        "updatedAt": 1_000
+    });
+    conn.execute(
+        "INSERT INTO receipts (id, delivery_id, state, updated_at, owner_user_id, payload) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        rusqlite::params!["rcpt_ts_submitting", "del_ts_submitting", "submitting", 1_000i64, &uid_owner.0, submitting_json.to_string()],
+    )
+    .unwrap();
+    drop(conn);
+    // Test a fresh TS v4 DB too (without owner_user_id column populated yet).
+    let ws_ts_v4 = WorkspaceId("lw_ts_v4".to_string());
+    let scope_v4 = AutomationWorkspaceScope {
+        machine_id: mid.clone(),
+        workspace_id: ws_ts_v4.clone(),
+    };
+    let v4_key = lody_sqlite::automation_workspace_storage_key(&mid.0, &ws_ts_v4.0);
+    let v4_db_path = layout.automation_workspace_db(&v4_key);
+    let conn_v4 = rusqlite::Connection::open(&v4_db_path).unwrap();
+    conn_v4
+        .execute_batch(
+            "CREATE TABLE receipts (id TEXT PRIMARY KEY, delivery_id TEXT NOT NULL, state TEXT NOT NULL, updated_at INTEGER NOT NULL, payload TEXT NOT NULL);
+             CREATE TABLE events (sequence INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, payload TEXT NOT NULL);
+             CREATE TABLE waits (id TEXT PRIMARY KEY, state TEXT NOT NULL, next_check_at INTEGER NOT NULL, payload TEXT NOT NULL);
+             PRAGMA user_version = 4;",
+        )
+        .unwrap();
+    conn_v4
+        .execute(
+            "INSERT INTO receipts (id, delivery_id, state, updated_at, payload) VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params!["rcpt_v4_sub", "del_v4", "submitting", 1_000i64, submitting_json.to_string()],
+        )
+        .unwrap();
+    drop(conn_v4);
+    let fresh_store = SqliteAutomationStore::new(layout);
+    assert!(
+        fresh_store
+            .has_pending_supervisor_work(&scope, Some(&uid_owner))
+            .unwrap()
+    );
+    assert!(
+        fresh_store
+            .has_pending_supervisor_work(&scope_v4, Some(&uid_owner))
+            .unwrap()
+    );
+    assert!(
+        !fresh_store
+            .has_pending_supervisor_work(&scope, Some(&uid_other))
+            .unwrap()
+    );
+    assert!(
+        !fresh_store
+            .has_pending_supervisor_work(&scope_v4, Some(&uid_other))
+            .unwrap()
+    );
+    assert!(
+        !fresh_store
+            .has_pending_supervisor_work(
+                &AutomationWorkspaceScope {
+                    machine_id: MachineId("m_other".to_string()),
+                    workspace_id: ws_ts,
+                },
+                Some(&uid_owner),
+            )
+            .unwrap()
+    );
+}

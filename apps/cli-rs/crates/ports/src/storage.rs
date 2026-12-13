@@ -242,6 +242,93 @@ pub trait InboxStorePort: Send + Sync {
     ) -> PortResult<AdmissionVerdict> {
         Ok(AdmissionVerdict::DuplicateIgnored)
     }
+
+    fn accept_or_match_operation(
+        &self,
+        _req: &crate::operations::AcceptOperationRequest,
+    ) -> PortResult<crate::operations::AcceptOperationOutcome> {
+        Err(PortError::new(
+            PortErrorKind::Unavailable,
+            "Operation store is not available on this inbox implementation",
+        ))
+    }
+    fn get_operation_for_requester(
+        &self,
+        _requester_session_id: &str,
+        _operation_id: &str,
+    ) -> PortResult<Option<crate::operations::StoredOperationRecord>> {
+        Ok(None)
+    }
+    fn list_operations_for_requester(
+        &self,
+        _requester_session_id: &str,
+        _state: Option<crate::operations::OperationState>,
+        _limit: usize,
+        _cursor: Option<&str>,
+    ) -> PortResult<(
+        Vec<crate::operations::StoredOperationRecord>,
+        Option<String>,
+    )> {
+        Ok((Vec::new(), None))
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn update_operation_item_target(
+        &self,
+        _requester_session_id: &str,
+        _operation_id: &str,
+        _item_index: u32,
+        _target_session_id: Option<&str>,
+        _user_turn_id: Option<&str>,
+        _input_durable: bool,
+        _now_ms: i64,
+    ) -> PortResult<Option<crate::operations::StoredOperationRecord>> {
+        Ok(None)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn settle_operation_by_target(
+        &self,
+        _target_session_id: &str,
+        _user_turn_id: &str,
+        _status: crate::operations::OperationItemStatus,
+        _assistant_turn_id: Option<&str>,
+        _output_text: Option<&str>,
+        _error: Option<&crate::operations::OperationItemError>,
+        _skip_receipt: bool,
+        _now_ms: i64,
+    ) -> PortResult<Vec<crate::operations::SettledOperationNotice>> {
+        Ok(Vec::new())
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn settle_operation_direct(
+        &self,
+        _requester_session_id: &str,
+        _operation_id: &str,
+        _status: crate::operations::OperationItemStatus,
+        _target_session_id: Option<&str>,
+        _user_turn_id: Option<&str>,
+        _assistant_turn_id: Option<&str>,
+        _output_text: Option<&str>,
+        _error: Option<&crate::operations::OperationItemError>,
+        _standalone: bool,
+        _skip_receipt: bool,
+        _now_ms: i64,
+    ) -> PortResult<Option<crate::operations::StoredOperationRecord>> {
+        Ok(None)
+    }
+    fn acknowledge_operation_receipt(
+        &self,
+        _requester_session_id: &str,
+        _operation_id: &str,
+        _now_ms: i64,
+    ) -> PortResult<()> {
+        Ok(())
+    }
+    fn expire_overdue_operations(&self, _now_ms: i64) -> PortResult<usize> {
+        Ok(0)
+    }
+    fn list_active_operations(&self) -> PortResult<Vec<crate::operations::StoredOperationRecord>> {
+        Ok(Vec::new())
+    }
     fn erase_workspace_inbox(&self, _workspace_id: &WorkspaceId) -> PortResult<()> {
         Ok(())
     }
@@ -989,6 +1076,13 @@ pub trait AutomationStorePort: Send + Sync {
         Ok(Vec::new())
     }
     fn erase_workspace_store(&self, scope: &AutomationWorkspaceScope) -> PortResult<()>;
+    fn has_pending_supervisor_work(
+        &self,
+        _scope: &AutomationWorkspaceScope,
+        _owner_user_id: Option<&UserId>,
+    ) -> PortResult<bool> {
+        Ok(false)
+    }
 }
 
 #[derive(Default)]

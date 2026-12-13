@@ -1749,4 +1749,393 @@ mod tests {
             .join("file_1");
         assert_eq!(fs::read(&restored).expect("read restored"), blob_bytes);
     }
+
+    #[test]
+    fn exports_valid_plaintext_rust_roost_history_bundle_for_ts_import() {
+        use crate::roost_history::RoostHistoryService;
+        use lody_ports::SessionHistoryRpcPort;
+
+        let src_dir = TempDir::new().expect("src");
+        let dst_dir = TempDir::new().expect("dst");
+        let out_dir = TempDir::new().expect("out");
+        let (src_hub, src_svc) = setup_service(src_dir.path(), "m-roost-src");
+        let (dst_hub, dst_svc) = setup_service(dst_dir.path(), "m-roost-dst");
+        let ws_a = WorkspaceId("ws_roost_a".to_string());
+        let ws_b = WorkspaceId("ws_roost_b".to_string());
+
+        let repo = RepoEngineClient::new(Arc::clone(&src_hub));
+        let sid = "roost-export-1";
+        let session_id = SessionId(sid.to_string());
+        repo.upsert_session_meta(&SessionMetaSnapshot {
+            workspace_id: ws_a.clone(),
+            session_id: session_id.clone(),
+            root_session_id: session_id.clone(),
+            owner_user_id: UserId("owner-roost".to_string()),
+            owner_machine_id: MachineId("m-roost-src".to_string()),
+            deleted: false,
+            local_project_id: None,
+            base_branch: None,
+            title: Some("Rust Roost Session".to_string()),
+            status: SessionRunStatus::Idle,
+            queue_paused: false,
+            queued_count: 0,
+            agent_config_id: None,
+            agent_config_fingerprint: None,
+            latest_user_msg_id: None,
+            last_handled_user_msg_id: None,
+            linked_pull_requests: Vec::new(),
+        })
+        .expect("upsert roost session meta");
+
+        let dp: &dyn DataPlaneSyncPort = src_hub.as_ref();
+        dp.update_loro_session_meta_fields(
+            &ws_a,
+            sid,
+            &std::collections::BTreeMap::from([("historyBackend".into(), json!("roost"))]),
+        )
+        .expect("set historyBackend=roost");
+
+        let roost_rpc = RoostHistoryService::new();
+        roost_rpc.attach_data_plane(Arc::clone(&src_hub) as Arc<dyn DataPlaneSyncPort>);
+        roost_rpc
+            .write_history(
+                &ws_a,
+                &session_id,
+                "append",
+                &json!({
+                    "entry": {
+                        "id": "u-roost-1",
+                        "role": "user",
+                        "timestamp": "2026-11-19T00:00:00.000Z",
+                        "userId": "owner-roost",
+                        "status": "handled",
+                        "items": [{ "type": "text", "text": "hello roost" }]
+                    }
+                }),
+            )
+            .expect("append user roost turn");
+        dp.mutate_loro_session_doc(
+            &ws_a,
+            sid,
+            true,
+            &LoroSessionDocMutation::EnsureAssistantTurn {
+                assistant_id: "a-roost-1".to_string(),
+                user_turn_id: "u-roost-1".to_string(),
+                timestamp: "2026-11-19T00:00:01.000Z".to_string(),
+                started_at: 1_732_000_001_000,
+                model_info: None,
+            },
+        )
+        .expect("ensure assistant roost turn");
+        dp.mutate_loro_session_doc(
+            &ws_a,
+            sid,
+            true,
+            &LoroSessionDocMutation::AppendAssistantText {
+                assistant_id: "a-roost-1".to_string(),
+                text: "reply from rust roost".to_string(),
+            },
+        )
+        .expect("append assistant text");
+        dp.mutate_loro_session_doc(
+            &ws_a,
+            sid,
+            true,
+            &LoroSessionDocMutation::FinishAssistantTurn {
+                assistant_id: "a-roost-1".to_string(),
+                ended_at: 1_732_000_002_000,
+                error_text: None,
+            },
+        )
+        .expect("finish assistant turn");
+
+        let bundle_path = out_dir.path().join("rust-roost.lodybundle");
+        let summary = src_svc
+            .export_bundle_with_actor(&ws_a, &bundle_path, "owner-roost")
+            .expect("export bundle");
+        assert!(
+            !summary.gaps.iter().any(|g| g.kind == "roost"),
+            "unexpected roost gaps: {:?}",
+            summary.gaps
+        );
+
+        let mut opened = OpenBundle::open(&bundle_path).expect("open bundle");
+        let verified_rooms = opened.verify_all().expect("verify bundle hashes");
+        assert_eq!(opened.manifest.source.workspace_id, "ws_roost_a");
+        assert_eq!(opened.manifest.source.exporter_user_id, "owner-roost");
+        assert_eq!(opened.manifest.source.exporter_machine_id, "m-roost-src");
+
+        let roost_idx = opened
+            .manifest
+            .rooms
+            .iter()
+            .position(|r| r.id == "roost:session-roost-export-1")
+            .expect("roost room in manifest");
+        let roost_entry = &opened.manifest.rooms[roost_idx];
+        assert_eq!(roost_entry.model, WorkspaceBundleRoomModel::Roost);
+        assert_eq!(roost_entry.codec, "roost-turns/v1");
+        assert_eq!(roost_entry.encoding, "json/v1");
+        assert!(bundle_room_matches_id(
+            &roost_entry.id,
+            roost_entry.model,
+            &roost_entry.codec,
+            &roost_entry.encoding,
+            "ws_roost_a",
+        ));
+
+        let turns: Vec<Value> =
+            serde_json::from_slice(&verified_rooms[roost_idx]).expect("parse roost turns JSON");
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0]["id"], "u-roost-1");
+        assert_eq!(turns[0]["role"], "user");
+        assert_eq!(turns[0]["userId"], "owner-roost");
+        assert_eq!(turns[0]["items"][0]["text"], "hello roost");
+        assert_eq!(turns[1]["id"], "a-roost-1");
+        assert_eq!(turns[1]["role"], "assistant");
+        assert_eq!(turns[1]["userTurnId"], "u-roost-1");
+        assert_eq!(turns[1]["finished"], true);
+        assert_eq!(turns[1]["items"][0]["text"], "reply from rust roost");
+        assert!(turns[0].get("rawEntry").is_none());
+        assert!(turns[0].get("sealed_hash").is_none());
+
+        // Reverse write into Rust must stay conservatively refused without mutating target.
+        let import_err = dst_svc
+            .import_bundle_with_actor(&ws_b, &bundle_path, false, "admin-1")
+            .expect_err("rust reverse import of roost-turns/v1 must remain unsupported");
+        assert_eq!(import_err.kind, lody_ports::PortErrorKind::Unavailable);
+        let dst_dp: &dyn DataPlaneSyncPort = dst_hub.as_ref();
+        assert!(
+            dst_dp
+                .read_session_meta_entry(&ws_b, sid)
+                .expect("read dst meta")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn exports_roost_kernel_overwrite_gap_and_roost_attachment_boundaries() {
+        use lody_engine::RoostHistoryStore;
+        use lody_ports::{HistoryPort, HistoryTurnRecord, TurnId};
+
+        let src_dir = TempDir::new().expect("src");
+        let out_dir = TempDir::new().expect("out");
+        let (src_hub, src_svc) = setup_service(src_dir.path(), "m-roost-att");
+        let ws = WorkspaceId("ws_roost_att".to_string());
+        let dp: &dyn DataPlaneSyncPort = src_hub.as_ref();
+        let repo = RepoEngineClient::new(Arc::clone(&src_hub));
+
+        let create_roost_session = |sid: &str, title: &str| {
+            let session_id = SessionId(sid.to_string());
+            repo.upsert_session_meta(&SessionMetaSnapshot {
+                workspace_id: ws.clone(),
+                session_id: session_id.clone(),
+                root_session_id: session_id,
+                owner_user_id: UserId("owner-1".to_string()),
+                owner_machine_id: MachineId("m-roost-att".to_string()),
+                deleted: false,
+                local_project_id: None,
+                base_branch: None,
+                title: Some(title.to_string()),
+                status: SessionRunStatus::Idle,
+                queue_paused: false,
+                queued_count: 0,
+                agent_config_id: None,
+                agent_config_fingerprint: None,
+                latest_user_msg_id: None,
+                last_handled_user_msg_id: None,
+                linked_pull_requests: Vec::new(),
+            })
+            .expect("upsert meta");
+            dp.update_loro_session_meta_fields(
+                &ws,
+                sid,
+                &std::collections::BTreeMap::from([("historyBackend".into(), json!("roost"))]),
+            )
+            .expect("set historyBackend");
+        };
+
+        // 1. Valid user turn overwritten by RoostHistoryStore::upsert_turn_record on same id -> roost gap, no room.
+        create_roost_session("kernel-overwrite", "Kernel Overwrite");
+        let roost_rpc = crate::roost_history::RoostHistoryService::new();
+        roost_rpc.attach_data_plane(Arc::clone(&src_hub) as Arc<dyn DataPlaneSyncPort>);
+        use lody_ports::SessionHistoryRpcPort;
+        roost_rpc
+            .write_history(
+                &ws,
+                &SessionId("kernel-overwrite".to_string()),
+                "append",
+                &json!({
+                    "entry": {
+                        "id": "u1",
+                        "role": "user",
+                        "timestamp": "2026-11-19T00:00:00.000Z",
+                        "items": [{ "type": "text", "text": "hi" }]
+                    }
+                }),
+            )
+            .expect("append u1");
+        let history_store = RoostHistoryStore::new(Arc::clone(&src_hub));
+        history_store
+            .upsert_turn_record(
+                &ws,
+                &SessionId("kernel-overwrite".to_string()),
+                &HistoryTurnRecord {
+                    turn_id: TurnId("u1".to_string()),
+                    author_user_id: None,
+                    user_prompt: "hi".to_string(),
+                    assistant_blocks: Vec::new(),
+                    outcome: None,
+                },
+            )
+            .expect("kernel upsert_turn_record");
+
+        // 2. Roost session WITH session/v1 LoroDoc + local blob + missing local + r2 + image.
+        create_roost_session("att-doc", "With Doc And Blobs");
+        let ok_bytes = b"roost attachment bytes\n";
+        let ok_sha = sha256_hex(ok_bytes);
+        let ok_path = src_dir
+            .path()
+            .join("session-files")
+            .join(&ws.0)
+            .join("att-doc")
+            .join("f-ok");
+        fs::create_dir_all(ok_path.parent().expect("parent")).expect("mkdir");
+        fs::write(&ok_path, ok_bytes).expect("write ok blob");
+
+        let doc = loro::LoroDoc::new();
+        doc.get_map("session")
+            .insert("id", "att-doc")
+            .expect("insert id");
+        doc.commit();
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        dp.import_room_delta(
+            &ws,
+            &DataPlaneRoom::Doc {
+                doc_id: "session-att-doc".to_string(),
+            },
+            DataPlaneDelta::DocUpdate {
+                data_base64: STANDARD.encode(
+                    doc.export(loro::ExportMode::Snapshot)
+                        .expect("export snapshot"),
+                ),
+            },
+        )
+        .expect("seed session-att-doc");
+        roost_rpc
+            .write_history(
+                &ws,
+                &SessionId("att-doc".to_string()),
+                "append",
+                &json!({
+                    "entry": {
+                        "id": "u-doc-att",
+                        "role": "user",
+                        "timestamp": "2026-11-19T00:00:00.000Z",
+                        "items": [
+                            { "type": "file", "transport": "local", "fileId": "f-ok", "sha256": ok_sha, "fileName": "ok.txt", "mimeType": "text/plain" },
+                            { "type": "file", "transport": "local", "fileId": "f-missing" },
+                            { "type": "file", "transport": "r2", "fileId": "f-r2" },
+                            { "type": "image" }
+                        ]
+                    }
+                }),
+            )
+            .expect("append att-doc");
+
+        // 3. Roost-only session (no session/v1 LoroDoc) with local blob on disk -> records gap, does not pack un-restorable blob.
+        create_roost_session("att-nodoc", "No Doc");
+        let nodoc_path = src_dir
+            .path()
+            .join("session-files")
+            .join(&ws.0)
+            .join("att-nodoc")
+            .join("f-nodoc");
+        fs::create_dir_all(nodoc_path.parent().expect("parent")).expect("mkdir");
+        fs::write(&nodoc_path, b"cannot restore without session/v1").expect("write nodoc blob");
+        roost_rpc
+            .write_history(
+                &ws,
+                &SessionId("att-nodoc".to_string()),
+                "append",
+                &json!({
+                    "entry": {
+                        "id": "u-nodoc-att",
+                        "role": "user",
+                        "timestamp": "2026-11-19T00:00:00.000Z",
+                        "items": [
+                            { "type": "file", "transport": "local", "fileId": "f-nodoc" },
+                            { "type": "file", "transport": "r2", "fileId": "f-nodoc-r2" },
+                            { "type": "image" }
+                        ]
+                    }
+                }),
+            )
+            .expect("append att-nodoc");
+
+        let bundle_path = out_dir.path().join("roost-att.lodybundle");
+        src_svc
+            .export_bundle_with_actor(&ws, &bundle_path, "owner-1")
+            .expect("export bundle");
+
+        let mut opened = OpenBundle::open(&bundle_path).expect("open");
+        drop(opened.verify_all().expect("verify"));
+
+        assert!(
+            opened
+                .manifest
+                .gaps
+                .iter()
+                .any(|g| g.id == "session-kernel-overwrite" && g.kind == "roost")
+        );
+        assert!(
+            !opened
+                .manifest
+                .rooms
+                .iter()
+                .any(|r| r.id == "roost:session-kernel-overwrite")
+        );
+
+        assert!(
+            opened
+                .manifest
+                .rooms
+                .iter()
+                .any(|r| r.id == "roost:session-att-doc")
+        );
+        assert_eq!(opened.manifest.blobs.len(), 1);
+        assert_eq!(
+            opened.manifest.blobs[0].refs.as_deref(),
+            Some(&["session-file:att-doc/f-ok".to_string()][..])
+        );
+        for missing_ref in [
+            "session-file:att-doc/f-missing",
+            "session-file:att-doc/f-r2",
+            "session-file:att-nodoc/f-nodoc",
+            "session-file:att-nodoc/f-nodoc-r2",
+        ] {
+            assert!(
+                opened
+                    .manifest
+                    .gaps
+                    .iter()
+                    .any(|g| g.id == missing_ref && g.kind == "attachment"),
+                "expected attachment gap for {missing_ref}: {:?}",
+                opened.manifest.gaps
+            );
+        }
+        assert!(
+            opened
+                .manifest
+                .gaps
+                .iter()
+                .any(|g| g.id == "session-att-doc" && g.kind == "images")
+        );
+        assert!(
+            opened
+                .manifest
+                .gaps
+                .iter()
+                .any(|g| g.id == "session-att-nodoc" && g.kind == "images")
+        );
+    }
 }

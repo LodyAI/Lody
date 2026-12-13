@@ -132,6 +132,10 @@ impl CloudCoordinator {
         if let Some(link) = self.workspace_links.lock().remove(workspace_id) {
             link.shutdown();
         }
+        self.ctx
+            .sync_port
+            .clear_remote_workspace_bootstrap(&WorkspaceId(workspace_id.to_string()))
+            .log_debug_if_err("cloud_bridge.clear_remote_workspace_bootstrap");
         self.sync_machines.lock().remove(workspace_id);
         self.rooms.lock().retain(|(ws, _), _| ws != workspace_id);
         self.synced_sessions
@@ -952,6 +956,10 @@ impl CloudCoordinator {
         };
         let stream_url = durable_stream_url(&gateway_base_url, &flock_doc_id);
         let entry = self.register_room_entry(&workspace_id, room.clone(), stream_url, true, true);
+        self.ctx
+            .sync_port
+            .mark_remote_room_sync_pending(&WorkspaceId(workspace_id.clone()), &room)
+            .log_debug_if_err("cloud_bridge.mark_wf_sync_pending");
         let coord = Arc::clone(self);
         let link_spawn = Arc::clone(&link);
         let link_task = Arc::clone(&link);
@@ -969,6 +977,12 @@ impl CloudCoordinator {
                     .await
                 {
                     Ok(offset) => {
+                        if let Err(err) = coord.ctx.sync_port.mark_remote_room_bootstrapped(
+                            &WorkspaceId(workspace_id.clone()),
+                            &room,
+                        ) {
+                            Err::<(), _>(err).log_warn_if_err("cloud_bridge.mark_wf_bootstrapped");
+                        }
                         coord
                             .ctx
                             .local_push_sink

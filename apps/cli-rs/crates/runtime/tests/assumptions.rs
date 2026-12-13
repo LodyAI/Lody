@@ -1922,8 +1922,12 @@ mod inv_fix_2;
 mod loro_archive_restore;
 #[path = "assumptions/loro_chat_failed_notice.rs"]
 mod loro_chat_failed_notice;
+#[path = "assumptions/loro_local_project_delete.rs"]
+mod loro_local_project_delete;
 #[path = "assumptions/loro_worktree_terminal.rs"]
 mod loro_worktree_terminal;
+#[path = "assumptions/mcp_catalog.rs"]
+mod mcp_catalog;
 #[path = "assumptions/mcp_session_read.rs"]
 mod mcp_session_read;
 #[path = "assumptions/schedulers.rs"]

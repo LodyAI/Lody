@@ -2,6 +2,8 @@
 
 pub mod error;
 pub mod history_query;
+pub mod mcp_catalog;
+pub mod mcp_session_orchestration;
 pub mod mcp_session_read;
 
 pub use error::{IntoPortError, kernel_error_to_port_error};
@@ -11,25 +13,29 @@ pub use lody_ports::{
     AcpAuthenticationProgress, AcpBinaryInstallOutcome, AcpBinaryProgress, AcpBinaryStatus,
     AcpCapabilityRefreshOutcome, AcpCapabilityRefreshRequest, AcpCommandSummary,
     AcpConfigOptionChoice, AcpConfigOptionSummary, AcpModeSummary, AcpModelSummary, AcpPromptBlock,
-    AcpProtocolVersion, AcpSessionMonitorSnapshot, AgentConfigRecord, AnchorSyncStatus,
-    AutomationActivityCursor, AutomationActivityPage, AutomationRegistrationInput,
-    AutomationRunInput, AutomationWaitRecord, BackendProfile, BranchListPage, BranchListQuery,
-    BrowseDirectoryEntry, BrowseDirectoryPage, BrowseDirectoryQuery, BrowseEntryHints,
-    BrowseRootsInfo, CapabilitySet, CheckoutBranchOutcome, ClockPort, CustomCommandSpec,
-    DataPlaneDelta, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort, DataPlaneSyncResult,
-    DelegatedResultRecord, DiffCaptureScope, DiffFileEntry, DirectoryChildEntry, DirectoryListPage,
-    EntitlementStatus, EpochMs, ErrorCode, ErrorDisposition, FileSearchResult, HistoryBlock,
-    HistoryTurnRecord, IdGeneratorPort, InboxCategory, LODY_MACHINE_MONITOR_STATE_TTL_MS,
-    LocalImageSource, LocalMachineRegistration, LocalProjectGitSummary, LocalProjectId,
-    LocalProjectRecord, LocalProjectRemovalPreflight, LocalProjectWorktreeCleanupItem,
-    LoroMetaSessionInfo, LoroPendingUserTurn, LoroSessionControlSnapshot, LoroSessionDocMutation,
-    MAX_SCHEDULE_PROMPT_BYTES, MachineDiskInfo, MachineFlockSessionCommand, MachineId,
-    MachineIdentityRestoreOutcome, MachineLifecycleCapability, MachineMonitorObserverState,
-    MachineMonitorResourceUsage, MachineMonitorSampler, MachineMonitorSnapshot,
-    MachineResourceInfo, MachineStatusSnapshot, McpEnvVar, McpHttpHeader, McpServerMount,
-    McpServerTransport, MonitorLeaseEffect, MonitorLeaseMachine, MonitorLeasePhase, MonotonicMs,
-    PendingInboxInputSummary, PermissionDecision, PlatformCapability, PortError, PortErrorKind,
-    PortResult, PrepareAttachmentRequest, PrepareLocalImageRequest, PreparedAttachmentResult,
+    AcpProtocolVersion, AcpSessionMonitorSnapshot, ActiveInvocationContext, AgentConfigRecord,
+    AnchorSyncStatus, AutomationActivityCursor, AutomationActivityPage,
+    AutomationRegistrationInput, AutomationRunInput, AutomationWaitRecord, BackendProfile,
+    BranchListPage, BranchListQuery, BrowseDirectoryEntry, BrowseDirectoryPage,
+    BrowseDirectoryQuery, BrowseEntryHints, BrowseRootsInfo, CapabilitySet, CheckoutBranchOutcome,
+    ClockPort, CodeCollabDirEntryKind, CodeCollabEncodedTextPayload, CodeCollabErrorCode,
+    CodeCollabFileIndexSnapshot, CodeCollabListDirEntry, CodeCollabListDirOk, CodeCollabOpenTextOk,
+    CodeCollabRpcError, CodeCollabRpcPort, CodeCollabRpcResult, CodeCollabSearchFilesOk,
+    CodeCollabTextFormat, CustomCommandSpec, DataPlaneDelta, DataPlanePushSink, DataPlaneRoom,
+    DataPlaneSyncPort, DataPlaneSyncResult, DelegatedResultRecord, DiffCaptureScope, DiffFileEntry,
+    DirectoryChildEntry, DirectoryListPage, EntitlementStatus, EpochMs, ErrorCode,
+    ErrorDisposition, FileSearchResult, HistoryBlock, HistoryTurnRecord, IdGeneratorPort,
+    InboxCategory, LODY_MACHINE_MONITOR_STATE_TTL_MS, LocalImageSource, LocalMachineRegistration,
+    LocalProjectGitSummary, LocalProjectId, LocalProjectRecord, LocalProjectRemovalPreflight,
+    LocalProjectWorktreeCleanupItem, LoroMetaSessionInfo, LoroPendingUserTurn,
+    LoroSessionControlSnapshot, LoroSessionDocMutation, MAX_SCHEDULE_PROMPT_BYTES, MachineDiskInfo,
+    MachineFlockSessionCommand, MachineId, MachineIdentityRestoreOutcome,
+    MachineLifecycleCapability, MachineMonitorObserverState, MachineMonitorResourceUsage,
+    MachineMonitorSampler, MachineMonitorSnapshot, MachineResourceInfo, MachineStatusSnapshot,
+    McpEnvVar, McpHttpHeader, McpServerMount, McpServerTransport, MonitorLeaseEffect,
+    MonitorLeaseMachine, MonitorLeasePhase, MonotonicMs, PendingInboxInputSummary,
+    PermissionDecision, PlatformCapability, PortError, PortErrorKind, PortResult,
+    PrepareAttachmentRequest, PrepareLocalImageRequest, PreparedAttachmentResult,
     PreparedProjectAdd, PreparedSessionImage, PreviewCandidateRecord, ProfileId,
     ProjectFileReadResult, ProjectLocalMemberProbe, ProjectSkillEntry, ProjectSkillGroupEntry,
     ProjectSkillsListing, ProjectSubmoduleProbe, RemoteCatalogBootstrap, RemoteCatalogWorkspace,
@@ -45,17 +51,29 @@ pub use lody_ports::{
     TerminalOutboundEvent, TerminalSnapshot, TurnDiffSummary, TurnId, TurnTerminalOutcome, UserId,
     VerifiedPrincipal, VirtualClock, WorkspaceBundleExportSummary, WorkspaceBundleGap,
     WorkspaceBundleImportCounts, WorkspaceBundleImportOutcome, WorkspaceBundlePlan,
-    WorkspaceBundlePlanRoom, WorkspaceBundlePort, WorkspaceId, WorkspaceSecurityMode,
-    encode_uri_component, get_machine_monitor_observer_key, get_machine_monitor_snapshot_key,
-    platform_machine_monitor_sample_ms,
+    WorkspaceBundlePlanRoom, WorkspaceBundlePort, WorkspaceCatalogBaselineStatus, WorkspaceId,
+    WorkspaceSecurityMode, encode_uri_component, get_machine_monitor_observer_key,
+    get_machine_monitor_snapshot_key, platform_machine_monitor_sample_ms,
+};
+pub use mcp_catalog::{
+    DEFAULT_MCP_CATALOG_LIMIT, DEFAULT_MCP_SCHEDULE_LIMIT, MAX_MCP_CATALOG_CURSOR_CHARS,
+    MAX_MCP_CATALOG_LIMIT, MAX_MCP_CATALOG_QUERY_CHARS, MAX_MCP_SCHEDULE_OFFSET,
+    McpCatalogMachineQuery, McpCatalogMachineScopedListQuery, McpCatalogMcpQuery,
+    McpCatalogOutcome, McpCatalogProjectQuery, McpCatalogQuery, McpCatalogResourceQuery,
+    McpCatalogScheduleAction, McpCatalogSource, McpMachineOnlineStatus, McpProjectKind,
+    ParsedMcpCatalogCall, parse_lody_catalog_call,
+};
+pub use mcp_session_orchestration::{
+    McpChatRequest, McpCreateRequest, McpOperationGetRequest, McpOperationListRequest,
+    McpOrchestrationOutcome,
 };
 pub use mcp_session_read::{
     DEFAULT_MCP_SESSION_HISTORY_LIMIT, DEFAULT_MCP_SESSION_HISTORY_TOKENS,
     DEFAULT_MCP_SESSION_LIST_LIMIT, MAX_MCP_SESSION_HISTORY_BYTES, MAX_MCP_SESSION_HISTORY_CHARS,
     MAX_MCP_SESSION_HISTORY_LIMIT, MAX_MCP_SESSION_HISTORY_TOKENS, MAX_MCP_SESSION_LIST_LIMIT,
     MAX_MCP_STATUS_BATCH_SIZE, McpErrorEnvelope, McpExecutionContextFilter, McpPullRequestFilter,
-    McpSessionArchiveScope, McpSessionHistoryQuery, McpSessionListQuery, McpSessionReadOutcome,
-    McpSessionStatusItem, McpSessionStatusesPayload, McpStructuredError,
+    McpSessionArchiveScope, McpSessionCancelOutcome, McpSessionHistoryQuery, McpSessionListQuery,
+    McpSessionReadOutcome, McpSessionStatusItem, McpSessionStatusesPayload, McpStructuredError,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -74,6 +92,29 @@ pub struct SessionRuntimeStatus {
     pub execution_state: String,
     pub phase: String,
     pub active_turn_id: Option<TurnId>,
+}
+
+/// Verified active invocation context resolved by the daemon runtime for `session/call-tool`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionToolInvocationContext {
+    pub workspace_id: WorkspaceId,
+    pub session_id: SessionId,
+    pub machine_id: MachineId,
+    pub turn_id: Option<TurnId>,
+    pub requester_user_id: UserId,
+    pub workdir: Option<PathBuf>,
+    pub fallback_workdir: PathBuf,
+}
+
+/// Trusted daemon account source for `session/call-tool`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionToolAccountBinding {
+    /// Pure local-only daemon without a connected backend; binds to local daemon identity.
+    LocalOnly,
+    /// Connected backend with a verified current login account (ignores stale machine owner).
+    Authenticated(UserId),
+    /// Connected backend with no active login session (must fail closed).
+    Unauthenticated,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -157,6 +198,16 @@ pub enum AppCommand {
         cancel_id: Option<String>,
         pause_inbox: bool,
     },
+    McpCancelSession {
+        workspace_id: WorkspaceId,
+        #[serde(default)]
+        invoking_session_id: Option<SessionId>,
+        session_id: String,
+        #[serde(default)]
+        turn_id: Option<TurnId>,
+        #[serde(default)]
+        subagent_task_id: Option<String>,
+    },
     ReplyPermission {
         workspace_id: WorkspaceId,
         session_id: SessionId,
@@ -171,6 +222,12 @@ pub enum AppCommand {
         adapter_id: String,
         custom_acp: Option<CustomCommandSpec>,
         prompt: String,
+    },
+    McpSessionCreate {
+        req: McpCreateRequest,
+    },
+    McpSessionChat {
+        req: McpChatRequest,
     },
     ArchiveSession {
         workspace_id: WorkspaceId,
@@ -269,8 +326,15 @@ impl AppCommand {
             | Self::SendChat { workspace_id, .. }
             | Self::SteerTurn { workspace_id, .. }
             | Self::CancelSession { workspace_id, .. }
+            | Self::McpCancelSession { workspace_id, .. }
             | Self::ReplyPermission { workspace_id, .. }
             | Self::DelegateChildSession { workspace_id, .. }
+            | Self::McpSessionCreate {
+                req: McpCreateRequest { workspace_id, .. },
+            }
+            | Self::McpSessionChat {
+                req: McpChatRequest { workspace_id, .. },
+            }
             | Self::ArchiveSession { workspace_id, .. }
             | Self::ProposeSchedule { workspace_id, .. }
             | Self::ProposeScheduleEdit { workspace_id, .. }
@@ -310,8 +374,11 @@ impl AppCommand {
                 | Self::SendChat { .. }
                 | Self::SteerTurn { .. }
                 | Self::CancelSession { .. }
+                | Self::McpCancelSession { .. }
                 | Self::ReplyPermission { .. }
                 | Self::DelegateChildSession { .. }
+                | Self::McpSessionCreate { .. }
+                | Self::McpSessionChat { .. }
                 | Self::ArchiveSession { .. }
                 | Self::ProposeSchedule { .. }
                 | Self::ProposeScheduleEdit { .. }
@@ -333,6 +400,8 @@ impl AppCommand {
                     | Self::SendChat { .. }
                     | Self::SteerTurn { .. }
                     | Self::DelegateChildSession { .. }
+                    | Self::McpSessionCreate { .. }
+                    | Self::McpSessionChat { .. }
                     | Self::ProposeSchedule { .. }
                     | Self::ProposeScheduleEdit { .. }
                     | Self::AutomationRegister { .. }
@@ -459,6 +528,16 @@ pub enum AppQuery {
         workspace_id: WorkspaceId,
         params: McpSessionHistoryQuery,
     },
+    McpCatalog {
+        workspace_id: WorkspaceId,
+        params: McpCatalogQuery,
+    },
+    McpOperationGet {
+        req: McpOperationGetRequest,
+    },
+    McpOperationList {
+        req: McpOperationListRequest,
+    },
     GetTurnDiff {
         workspace_id: WorkspaceId,
         session_id: SessionId,
@@ -542,6 +621,13 @@ impl AppQuery {
             | Self::McpListSessions { workspace_id, .. }
             | Self::McpGetSessionStatuses { workspace_id, .. }
             | Self::McpGetSessionHistory { workspace_id, .. }
+            | Self::McpCatalog { workspace_id, .. }
+            | Self::McpOperationGet {
+                req: McpOperationGetRequest { workspace_id, .. },
+            }
+            | Self::McpOperationList {
+                req: McpOperationListRequest { workspace_id, .. },
+            }
             | Self::GetTurnDiff { workspace_id, .. }
             | Self::ListSchedules { workspace_id, .. }
             | Self::GetSchedule { workspace_id, .. }
@@ -653,7 +739,10 @@ pub enum AppResponse {
     },
     SessionCancelled {
         session_id: SessionId,
+        #[serde(default)]
+        applied: bool,
     },
+    McpSessionCancel(McpSessionCancelOutcome),
     PermissionReplied {
         session_id: SessionId,
         request_id: String,
@@ -671,6 +760,8 @@ pub enum AppResponse {
         turns: Vec<HistoryTurnRecord>,
     },
     McpSessionRead(McpSessionReadOutcome),
+    McpCatalog(McpCatalogOutcome),
+    McpOrchestration(McpOrchestrationOutcome),
     TurnDiff {
         diff: Option<TurnDiffSummary>,
     },
@@ -722,6 +813,60 @@ pub enum AppResponse {
     },
 }
 
+/// Result of a daemon `session/steer` RPC including optional execution recovery ownership.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionSteerRpcOutcome {
+    pub applied: bool,
+    pub recovery_owned: bool,
+    pub disposition: &'static str,
+    pub error: Option<String>,
+}
+
+impl SessionSteerRpcOutcome {
+    /// Maps a local host/non-Roost `SteerVerdict` result to an unowned wire outcome.
+    pub fn from_unowned_verdict_result(res: PortResult<SteerVerdict>) -> PortResult<Self> {
+        match res {
+            Ok(SteerVerdict::Applied) => Ok(Self {
+                applied: true,
+                recovery_owned: false,
+                disposition: "applied",
+                error: None,
+            }),
+            Ok(SteerVerdict::NotApplied) => Ok(Self {
+                applied: false,
+                recovery_owned: false,
+                disposition: "no-active-turn",
+                error: None,
+            }),
+            Ok(SteerVerdict::Unknown) => Ok(Self {
+                applied: false,
+                recovery_owned: false,
+                disposition: "delivery-unknown",
+                error: None,
+            }),
+            Err(err) if err.kind == PortErrorKind::NotFound => Ok(Self {
+                applied: false,
+                recovery_owned: false,
+                disposition: "no-active-turn",
+                error: None,
+            }),
+            Err(err) if err.kind == PortErrorKind::Conflict => {
+                let (disposition, error) = match err.message.as_str() {
+                    "session_not_running" | "session_cancelling" => ("no-active-turn", None),
+                    _ => ("busy", Some(err.message)),
+                };
+                Ok(Self {
+                    applied: false,
+                    recovery_owned: false,
+                    disposition,
+                    error,
+                })
+            }
+            Err(err) => Err(err),
+        }
+    }
+}
+
 pub fn enforce_command_policy(
     caller: &VerifiedPrincipal,
     cmd: &AppCommand,
@@ -756,6 +901,27 @@ pub fn enforce_command_policy(
                 return Err(PortError::new(
                     PortErrorKind::Forbidden,
                     "agent session principal can only delegate from its own invoking session",
+                ));
+            }
+            AppCommand::McpCancelSession {
+                invoking_session_id: Some(invoking_session_id),
+                ..
+            } if invoking_session_id != caller_sid => {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "agent session principal cannot spoof invoking_session_id",
+                ));
+            }
+            AppCommand::McpSessionCreate { req } if &req.invoking_session_id != caller_sid => {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "agent session principal can only invoke lody_session_create from its own session",
+                ));
+            }
+            AppCommand::McpSessionChat { req } if &req.invoking_session_id != caller_sid => {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "agent session principal can only invoke lody_session_chat from its own session",
                 ));
             }
             AppCommand::ProposeSchedule {
@@ -875,6 +1041,18 @@ pub fn enforce_query_policy(caller: &VerifiedPrincipal, query: &AppQuery) -> Por
                     "Schedule tools require the invoking Session owner",
                 ));
             }
+            AppQuery::McpOperationGet { req } if &req.invoking_session_id != caller_sid => {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "agent session principal can only query its own operations",
+                ));
+            }
+            AppQuery::McpOperationList { req } if &req.invoking_session_id != caller_sid => {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "agent session principal can only list its own operations",
+                ));
+            }
             AppQuery::AutomationSettings {
                 invoking_session_id,
                 ..
@@ -985,6 +1163,13 @@ pub trait ApplicationService: Send + Sync {
     }
     fn set_data_plane_push_sink(&self, _sink: Arc<dyn DataPlanePushSink>) {}
     fn notify_data_plane_room_changed(&self, _workspace_id: &WorkspaceId, _room: &DataPlaneRoom) {}
+    fn bootstrap_trusted_local_workspace_supervisor(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _owner_user_id: &UserId,
+    ) -> PortResult<bool> {
+        Ok(false)
+    }
     fn machine_monitor_sampler(&self) -> Option<Arc<dyn MachineMonitorSampler>> {
         None
     }
@@ -1028,7 +1213,39 @@ pub trait ApplicationService: Send + Sync {
     ) -> PortResult<String> {
         Ok("not-owned".to_string())
     }
+    /// Handles a daemon `session/steer` RPC with optional Roost recovery ownership.
+    fn steer_session_rpc(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+        _expected_turn_id: Option<&str>,
+        turn: LoroPendingUserTurn,
+    ) -> PortResult<SessionSteerRpcOutcome> {
+        let res = self.execute(
+            caller,
+            AppCommand::SteerTurn {
+                workspace_id: workspace_id.clone(),
+                session_id: session_id.clone(),
+                turn_id: TurnId(turn.turn_id),
+                prompt: turn.prompt,
+            },
+        );
+        match res {
+            Ok(AppResponse::TurnSteered { verdict, .. }) => {
+                SessionSteerRpcOutcome::from_unowned_verdict_result(Ok(verdict))
+            }
+            Ok(_) => Err(PortError::new(
+                PortErrorKind::Internal,
+                "unexpected steer response",
+            )),
+            Err(err) => SessionSteerRpcOutcome::from_unowned_verdict_result(Err(err)),
+        }
+    }
     fn session_history_rpc(&self) -> Option<Arc<dyn SessionHistoryRpcPort>> {
+        None
+    }
+    fn code_collab_rpc(&self) -> Option<Arc<dyn CodeCollabRpcPort>> {
         None
     }
     fn session_attachments(&self) -> Option<Arc<dyn SessionAttachmentPort>> {
@@ -1045,5 +1262,52 @@ pub trait ApplicationService: Send + Sync {
     }
     fn execute_remote_e2ee_rpc(&self, _request: RemoteE2eeRpcEnvelope) -> PortResult<Value> {
         Err(PortError::capability_unavailable("e2eeRemoteRpc"))
+    }
+    fn active_invocation_context(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        _session_id: &SessionId,
+    ) -> PortResult<Option<ActiveInvocationContext>> {
+        Ok(None)
+    }
+    fn session_exists_in_workspace(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        _session_id: &SessionId,
+    ) -> PortResult<bool> {
+        Ok(false)
+    }
+    fn session_workdir(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        _session_id: &SessionId,
+    ) -> PortResult<Option<String>> {
+        Ok(None)
+    }
+    fn revoke_preview_candidate(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        _session_id: &SessionId,
+        _stop_process: bool,
+    ) -> PortResult<bool> {
+        Err(PortError::capability_unavailable("session/preview-revoke"))
+    }
+    fn resolve_session_tool_account_binding(&self) -> PortResult<SessionToolAccountBinding> {
+        Ok(SessionToolAccountBinding::LocalOnly)
+    }
+    fn resolve_session_tool_invocation_context(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        _session_id: &SessionId,
+    ) -> PortResult<SessionToolInvocationContext> {
+        Err(PortError::new(
+            PortErrorKind::Forbidden,
+            "session tool invocation context is unavailable",
+        ))
     }
 }

@@ -2,6 +2,7 @@
 
 mod acp_ipc;
 mod attachments_ipc;
+mod code_collab_ipc;
 mod controls_ipc;
 pub mod data_plane;
 pub mod error_map;
@@ -10,11 +11,16 @@ pub mod host;
 pub mod ipc;
 mod machine_monitor_plane;
 mod machine_rpc_ipc;
+mod machine_rpc_ops;
+mod mcp_catalog;
 pub mod mcp_http;
+mod mcp_session_orchestration;
 mod mcp_session_read;
 mod preview_ipc;
 mod project_ipc;
 pub mod runner;
+mod session_call_tool;
+mod startup_workspaces;
 pub mod terminal;
 
 use clap::{Parser, Subcommand};
@@ -53,6 +59,9 @@ pub use runner::{
     save_runner_state, verify_release_binary,
 };
 use serde_json::{Value, json};
+pub use session_call_tool::{
+    SessionCallToolRequest, SessionToolBridgeOutput, execute_session_call_tool,
+};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;

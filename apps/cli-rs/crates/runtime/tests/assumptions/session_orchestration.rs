@@ -10,6 +10,11 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use tokio::sync::watch;
 
+#[path = "active_invocation_context.rs"]
+mod active_invocation_context;
+#[path = "roost_steer.rs"]
+mod roost_steer;
+
 struct WatchSignal {
     tx: watch::Sender<u64>,
 }
@@ -262,6 +267,7 @@ impl AcpLauncherPort for RecordingAcpLauncher {
 
 struct ConfigurableEngine {
     encrypted_workspaces: BTreeSet<WorkspaceId>,
+    genesis_hashes: BTreeMap<WorkspaceId, String>,
     sessions: Mutex<HashMap<(WorkspaceId, SessionId), SessionMetaSnapshot>>,
 }
 
@@ -269,6 +275,7 @@ impl ConfigurableEngine {
     fn new(encrypted: Vec<WorkspaceId>) -> Self {
         Self {
             encrypted_workspaces: encrypted.into_iter().collect(),
+            genesis_hashes: BTreeMap::new(),
             sessions: Mutex::new(HashMap::new()),
         }
     }
@@ -282,7 +289,11 @@ impl EnginePort for ConfigurableEngine {
     fn read_workspace_security_mode(&self, ws: &WorkspaceId) -> PortResult<WorkspaceSecurityMode> {
         if self.encrypted_workspaces.contains(ws) {
             Ok(WorkspaceSecurityMode::Encrypted {
-                genesis_hash: "gen_test".to_string(),
+                genesis_hash: self
+                    .genesis_hashes
+                    .get(ws)
+                    .cloned()
+                    .unwrap_or_else(|| "gen_test".to_string()),
             })
         } else {
             Ok(WorkspaceSecurityMode::Plaintext)

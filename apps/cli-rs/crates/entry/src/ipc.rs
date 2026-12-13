@@ -50,24 +50,28 @@ fn is_transient_catalog_error(err: &PortError) -> bool {
 }
 
 #[cfg(unix)]
+fn credential_user_id(data_dir: &Path) -> Option<String> {
+    fs::read_to_string(data_dir.join("credentials.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|value| {
+            value
+                .pointer("/user/id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|user_id| !user_id.is_empty() && !user_id.starts_with("local:"))
+                .map(ToOwned::to_owned)
+        })
+}
+
+#[cfg(unix)]
 fn cached_or_credential_user_id(data_dir: &Path) -> Option<String> {
-    crate::data_plane::read_cached_remote_workspace_catalog(
-        &data_dir.join("workspace-catalog.json"),
-    )
-    .map(|catalog| catalog.user_id)
-    .filter(|user_id| !user_id.starts_with("local:"))
-    .or_else(|| {
-        fs::read_to_string(data_dir.join("credentials.json"))
-            .ok()
-            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-            .and_then(|value| {
-                value
-                    .pointer("/user/id")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|user_id| !user_id.is_empty())
-                    .map(ToOwned::to_owned)
-            })
+    credential_user_id(data_dir).or_else(|| {
+        crate::data_plane::read_cached_remote_workspace_catalog(
+            &data_dir.join("workspace-catalog.json"),
+        )
+        .map(|catalog| catalog.user_id)
+        .filter(|user_id| !user_id.starts_with("local:"))
     })
 }
 
@@ -261,7 +265,7 @@ fn resolve_socket_paths(data_dir: &Path) -> io::Result<(PathBuf, PathBuf)> {
 
 pub(crate) struct ServerState {
     pub(crate) service: Arc<dyn ApplicationService>,
-    mcp_dispatcher: Arc<crate::mcp_http::McpDispatcher>,
+    pub(crate) mcp_dispatcher: Arc<crate::mcp_http::McpDispatcher>,
     data_plane: Option<crate::data_plane::DataPlaneBroadcaster>,
     pub(crate) machine_id: String,
     pub(crate) local_user_id: String,
@@ -2184,7 +2188,21 @@ async fn serve_local_daemon_inner(
                 error = %err,
                 "cloud catalog unavailable at startup; continuing with the local catalog cache"
             );
-            crate::data_plane::read_cached_remote_workspace_catalog(&catalog_path)
+            let cached = crate::data_plane::read_cached_remote_workspace_catalog(&catalog_path);
+            match (cached, credential_user_id(data_dir)) {
+                (Some(mut boot), Some(cred_uid)) if boot.user_id != cred_uid => {
+                    boot.user_id = cred_uid;
+                    boot.workspaces.clear();
+                    Some(boot)
+                }
+                (Some(boot), _) => Some(boot),
+                (None, Some(cred_uid)) => Some(lody_app::RemoteCatalogBootstrap {
+                    user_id: cred_uid,
+                    machine_name: None,
+                    workspaces: Vec::new(),
+                }),
+                (None, None) => None,
+            }
         }
         Some(Err(err)) => return Err(err),
         None => None,
@@ -2231,7 +2249,13 @@ async fn serve_local_daemon_inner(
         service.clock(),
         service.ids(),
     );
-    let local_user_id = local_machine_cfg.registration.owner_user_id.clone();
+    let local_user_id = if let Some(ref boot) = remote_bootstrap {
+        boot.user_id.clone()
+    } else if let Some(cred_uid) = credential_user_id(data_dir) {
+        cred_uid
+    } else {
+        local_machine_cfg.registration.owner_user_id.clone()
+    };
     local_machine_cfg.machine_monitor_sampler = service.machine_monitor_sampler();
     local_machine_cfg.defer_initial_registration = remote_bootstrap
         .as_ref()
@@ -2350,11 +2374,29 @@ async fn serve_local_daemon_inner(
                 rh.notify_room_updated(&ws.0, room.clone());
             }
         }));
+        let supervisor_started = crate::startup_workspaces::bootstrap_cold_start_supervisors(
+            &service,
+            &catalog_path,
+            &machine_id,
+            &default_user_id,
+        )
+        .await;
         for ws in initial_workspaces {
-            service.notify_data_plane_room_changed(&WorkspaceId(ws), &DataPlaneRoom::Meta);
+            if !supervisor_started.contains(&ws) {
+                service.notify_data_plane_room_changed(&WorkspaceId(ws), &DataPlaneRoom::Meta);
+            }
         }
         (Some(path), Some(broadcaster))
     } else {
+        drop(
+            crate::startup_workspaces::bootstrap_cold_start_supervisors(
+                &service,
+                &catalog_path,
+                &machine_id,
+                &default_user_id,
+            )
+            .await,
+        );
         (None, None)
     };
 
@@ -2740,29 +2782,26 @@ struct SteerResponsePayload {
     #[serde(rename = "userTurnId")]
     user_turn_id: String,
     applied: bool,
+    #[serde(rename = "recoveryOwned", skip_serializing_if = "Option::is_none")]
+    recovery_owned: Option<bool>,
     disposition: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
 }
 
-pub(crate) fn steer_response_value(
+pub(crate) fn steer_rpc_response_value(
     session_id: String,
     user_turn_id: String,
-    outcome: Result<lody_ports::SteerVerdict, (&'static str, Option<String>)>,
+    outcome: lody_app::SessionSteerRpcOutcome,
 ) -> Value {
-    let (applied, disposition, error) = match outcome {
-        Ok(lody_ports::SteerVerdict::Applied) => (true, "applied", None),
-        Ok(lody_ports::SteerVerdict::NotApplied) => (false, "no-active-turn", None),
-        Ok(lody_ports::SteerVerdict::Unknown) => (false, "delivery-unknown", None),
-        Err((disp, msg)) => (false, disp, msg),
-    };
     serde_json::to_value(SteerResponsePayload {
         kind: "session/steer_response",
         session_id,
         user_turn_id,
-        applied,
-        disposition,
-        error,
+        applied: outcome.applied,
+        recovery_owned: outcome.recovery_owned.then_some(true),
+        disposition: outcome.disposition,
+        error: outcome.error,
     })
     .unwrap_or(Value::Null)
 }

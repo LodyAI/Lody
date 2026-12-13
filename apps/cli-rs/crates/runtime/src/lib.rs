@@ -7,20 +7,28 @@ mod agent_switch_handover;
 mod attachments;
 pub mod automation_runner;
 mod cloud_provider;
+mod code_collab_rpc;
 pub mod e2ee_gateway;
 mod finalize_runner;
 pub mod github_poller;
+mod invocation_context;
 mod kernel_action_exec;
 pub mod lock;
 mod loro_cancel;
+mod loro_local_project_delete;
 mod loro_prompt_blocks;
+mod loro_runner_setup;
 #[cfg(test)]
 mod loro_runner_tests;
 mod loro_session_lifecycle;
 mod loro_session_runner;
 mod loro_workdir;
 pub mod machine_monitor;
+mod mcp_catalog;
+mod mcp_catalog_helpers;
+mod mcp_catalog_official_mcp;
 mod mcp_mounts;
+mod mcp_session_orchestration;
 mod mcp_session_read;
 mod mcp_session_read_helpers;
 pub mod pr_poller_runner;
@@ -32,6 +40,7 @@ mod runtime_workdir;
 pub mod schedule_runner;
 mod session_history_sink;
 pub mod sorbet_bridge;
+mod startup_supervisors;
 pub mod system_effects;
 pub mod task_scope;
 pub mod workspace;
@@ -61,13 +70,16 @@ pub use actor::{
 use automation_runner::{
     ManagedRunRegistry, resolve_contained_workdir, tick_workspace_automations,
 };
+use invocation_context::{
+    resolve_active_invocation_context, resolve_session_exists_in_workspace,
+    resolve_session_workdir, revoke_preview_candidate_in_workspace,
+};
 use lody_app::{
     AppCommand, AppQuery, AppResponse, ApplicationService, AttachedWorkspaceView, CapabilitySet,
     CustomCommandSpec, DaemonStatusView, HistoryTurnRecord, LocalProjectId, MachineId,
     McpHttpEndpointConfig, PortError, PortErrorKind, PortResult, ProfileId, ScheduleEditPatch,
     SessionId, SessionRuntimeStatus, StorageLeaseMode, TerminalEventSink, TurnId, UserId,
-    VerifiedPrincipal, WorkspaceId, WorkspaceSecurityMode, enforce_command_policy,
-    enforce_query_policy,
+    VerifiedPrincipal, WorkspaceId, WorkspaceSecurityMode, enforce_query_policy,
 };
 use lody_kernel::{ChildRejectReason, SessionPhase};
 use lody_ports::{
@@ -167,6 +179,7 @@ pub struct DaemonRuntime {
     loro_runner: Option<loro_session_runner::LoroSessionRunner>,
     mcp_endpoint: Arc<RwLock<Option<McpHttpEndpointConfig>>>,
     mcp_stdio_mount_builder: Option<Arc<McpStdioMountBuilder>>,
+    pub(crate) mcp_op_locks: mcp_session_orchestration::McpOpLockMap,
     acp_start_semaphore: Arc<Semaphore>,
     root_scope: Arc<parking_lot::Mutex<Option<TaskScope>>>,
     root_cancel: CancellationToken,
@@ -257,6 +270,7 @@ impl DaemonRuntime {
             loro_runner: None,
             mcp_endpoint: Arc::new(RwLock::new(None)),
             mcp_stdio_mount_builder: None,
+            mcp_op_locks: Arc::new(parking_lot::Mutex::new(BTreeMap::new())),
             acp_start_semaphore: Arc::new(Semaphore::new(max_starts)),
             root_scope: Arc::new(parking_lot::Mutex::new(Some(root_scope))),
             root_cancel,
@@ -294,51 +308,6 @@ impl DaemonRuntime {
         if let Some(runner) = self.loro_runner.take() {
             self.loro_runner = Some(runner.with_data_dir(Some(data_dir)));
         }
-        self
-    }
-
-    fn build_loro_runner(
-        &self,
-        data_plane: Arc<dyn DataPlaneSyncPort>,
-    ) -> loro_session_runner::LoroSessionRunner {
-        let runner = loro_session_runner::LoroSessionRunner::new(
-            Arc::clone(&self.deps),
-            data_plane,
-            Arc::clone(&self.attachments) as Arc<dyn SessionAttachmentPort>,
-            Arc::clone(&self.mcp_endpoint),
-            self.mcp_stdio_mount_builder.clone(),
-            self.settling_timeout,
-            self.permission_timeout,
-            self.cancel_drain_timeout,
-        )
-        .with_data_dir(self.project_catalog_data_dir.clone());
-        runner.set_archived_sessions(Arc::clone(&self.archived_sessions));
-        let roost_cb = Arc::clone(&self.roost_history);
-        runner.set_roost_mutated_callback(Arc::new(move |ws, sid| {
-            roost_cb.notify_external_change(ws, &SessionId(sid.to_string()));
-        }));
-        let runner_for_roost = runner.clone();
-        self.roost_history
-            .attach_dispatch_notifier(Arc::new(move |ws, sid| {
-                runner_for_roost.notify_room_changed(
-                    ws,
-                    &lody_ports::DataPlaneRoom::Doc {
-                        doc_id: format!("session-{sid}"),
-                    },
-                );
-            }));
-        runner
-    }
-
-    pub fn with_data_plane(mut self, data_plane: Arc<dyn DataPlaneSyncPort>) -> Self {
-        self.roost_history
-            .attach_data_plane(Arc::clone(&data_plane));
-        self.workspace_bundle
-            .attach_data_plane(Arc::clone(&data_plane));
-        *self.data_plane_slot.write() = Some(Arc::clone(&data_plane));
-        let runner = self.build_loro_runner(Arc::clone(&data_plane));
-        self.data_plane = Some(data_plane);
-        self.loro_runner = Some(runner);
         self
     }
 
@@ -1069,14 +1038,7 @@ impl DaemonRuntime {
         caller: &VerifiedPrincipal,
         cmd: AppCommand,
     ) -> PortResult<AppResponse> {
-        let entitlement = match (&self.deps.backend, cmd.target_workspace()) {
-            (Some(backend), Some(ws_id)) => match backend.entitlement() {
-                Some(entitlement_port) => Some(entitlement_port.workspace_entitlement(ws_id)?),
-                None => None,
-            },
-            _ => None,
-        };
-        enforce_command_policy(caller, &cmd, entitlement.as_ref())?;
+        self.enforce_command_policy_for_workspace(caller, &cmd)?;
 
         match cmd {
             AppCommand::ConfigureBackendProfile { profile } => Ok(AppResponse::ProfileConfigured {
@@ -1226,6 +1188,8 @@ impl DaemonRuntime {
                 self.handle_steer_turn_command(caller, workspace_id, session_id, turn_id, prompt)
                     .await
             }
+            AppCommand::McpSessionCreate { req } => self.mcp_session_create(caller, req).await,
+            AppCommand::McpSessionChat { req } => self.mcp_session_chat(caller, req).await,
             AppCommand::CancelSession {
                 workspace_id,
                 session_id,
@@ -1235,60 +1199,37 @@ impl DaemonRuntime {
                 pause_inbox,
             } => {
                 drop(self.resolve_session_dispatch_requester(caller).await?);
-                let outcome = if let Some(handle) = self.session_handle(&workspace_id, &session_id)
-                {
-                    let out = handle
-                        .cancel_targeted(
-                            turn_id.as_ref().map(|t| t.0.as_str()),
-                            subagent_task_id.as_deref(),
-                            cancel_id.as_deref(),
-                            pause_inbox,
-                        )
-                        .await?;
-                    if out.paused_inbox && self.deps.engine.is_connected() {
-                        self.deps
-                            .engine
-                            .set_message_queue_paused(&workspace_id, &session_id, true)
-                            .log_warn_if_err("runtime.pause_mq_on_cancel");
-                    }
-                    out
-                } else if let Some(runner) = &self.loro_runner {
-                    runner
-                        .cancel_session_targeted(
-                            &workspace_id,
-                            &session_id.0,
-                            turn_id.as_ref().map(|t| t.0.as_str()),
-                            subagent_task_id.as_deref(),
-                            cancel_id.as_deref(),
-                            pause_inbox,
-                        )
-                        .await?
-                } else {
-                    if subagent_task_id.is_some() {
-                        return Err(PortError::new(
-                            PortErrorKind::Conflict,
-                            "The parent turn is no longer active.",
-                        ));
-                    }
-                    let paused_inbox = pause_inbox && turn_id.is_none();
-                    if paused_inbox {
-                        self.deps
-                            .inbox
-                            .set_inbox_paused(&workspace_id, &session_id, true)?;
-                        if self.deps.engine.is_connected() {
-                            self.deps
-                                .engine
-                                .set_message_queue_paused(&workspace_id, &session_id, true)
-                                .log_warn_if_err("runtime.pause_mq_on_cancel");
-                        }
-                    }
-                    loro_cancel::CancelOutcome {
-                        applied: false,
-                        paused_inbox,
-                    }
-                };
-                let _outcome = outcome;
-                Ok(AppResponse::SessionCancelled { session_id })
+                let outcome = self
+                    .execute_cancel_session_core(
+                        &workspace_id,
+                        &session_id,
+                        turn_id.as_ref().map(|t| t.0.as_str()),
+                        subagent_task_id.as_deref(),
+                        cancel_id.as_deref(),
+                        pause_inbox,
+                    )
+                    .await?;
+                Ok(AppResponse::SessionCancelled {
+                    session_id,
+                    applied: outcome.applied,
+                })
+            }
+            AppCommand::McpCancelSession {
+                workspace_id,
+                invoking_session_id,
+                session_id,
+                turn_id,
+                subagent_task_id,
+            } => {
+                self.mcp_cancel_session(
+                    caller,
+                    workspace_id,
+                    invoking_session_id,
+                    session_id,
+                    turn_id,
+                    subagent_task_id,
+                )
+                .await
             }
             AppCommand::ReplyPermission {
                 workspace_id,
@@ -1914,6 +1855,12 @@ impl DaemonRuntime {
                 self.mcp_get_session_history(caller, workspace_id, params)
                     .await
             }
+            AppQuery::McpCatalog {
+                workspace_id,
+                params,
+            } => self.mcp_catalog(caller, workspace_id, params).await,
+            AppQuery::McpOperationGet { req } => self.mcp_operation_get(caller, req).await,
+            AppQuery::McpOperationList { req } => self.mcp_operation_list(caller, req).await,
             AppQuery::ListSchedules {
                 workspace_id,
                 invoking_session_id,
@@ -2553,7 +2500,10 @@ impl DaemonRuntime {
             | AppQuery::AutomationActivities { .. }
             | AppQuery::McpListSessions { .. }
             | AppQuery::McpGetSessionStatuses { .. }
-            | AppQuery::McpGetSessionHistory { .. } => Err(PortError::new(
+            | AppQuery::McpGetSessionHistory { .. }
+            | AppQuery::McpCatalog { .. }
+            | AppQuery::McpOperationGet { .. }
+            | AppQuery::McpOperationList { .. } => Err(PortError::new(
                 PortErrorKind::Internal,
                 "async query requires async runtime execution",
             )),
@@ -2829,6 +2779,18 @@ impl ApplicationService for DaemonRuntime {
         }
     }
 
+    fn bootstrap_trusted_local_workspace_supervisor(
+        &self,
+        workspace_id: &WorkspaceId,
+        owner_user_id: &UserId,
+    ) -> PortResult<bool> {
+        startup_supervisors::bootstrap_trusted_local_workspace_supervisor(
+            self,
+            workspace_id,
+            owner_user_id,
+        )
+    }
+
     fn machine_monitor_sampler(&self) -> Option<Arc<dyn MachineMonitorSampler>> {
         Some(Arc::clone(&self.machine_monitor))
     }
@@ -2882,12 +2844,29 @@ impl ApplicationService for DaemonRuntime {
         Ok("not-owned".to_string())
     }
 
+    fn steer_session_rpc(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+        expected_turn_id: Option<&str>,
+        turn: lody_ports::LoroPendingUserTurn,
+    ) -> PortResult<lody_app::SessionSteerRpcOutcome> {
+        self.steer_session_rpc_sync(caller, workspace_id, session_id, expected_turn_id, turn)
+    }
+
     fn session_history_rpc(&self) -> Option<Arc<dyn SessionHistoryRpcPort>> {
         if self.data_plane.is_some() {
             Some(Arc::clone(&self.roost_history) as Arc<dyn SessionHistoryRpcPort>)
         } else {
             None
         }
+    }
+
+    fn code_collab_rpc(&self) -> Option<Arc<dyn lody_app::CodeCollabRpcPort>> {
+        Some(Arc::new(code_collab_rpc::RuntimeCodeCollabRpc::new(
+            self.clone(),
+        )))
     }
 
     fn session_attachments(&self) -> Option<Arc<dyn SessionAttachmentPort>> {
@@ -2928,5 +2907,57 @@ impl ApplicationService for DaemonRuntime {
             PortErrorKind::Internal,
             "tokio runtime unavailable for remote E2EE RPC",
         ))
+    }
+
+    fn active_invocation_context(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+    ) -> PortResult<Option<lody_ports::ActiveInvocationContext>> {
+        resolve_active_invocation_context(self, caller, workspace_id, session_id)
+    }
+
+    fn session_exists_in_workspace(
+        &self,
+        _caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+    ) -> PortResult<bool> {
+        resolve_session_exists_in_workspace(self, workspace_id, session_id)
+    }
+
+    fn session_workdir(
+        &self,
+        _caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+    ) -> PortResult<Option<String>> {
+        resolve_session_workdir(self, workspace_id, session_id)
+    }
+
+    fn revoke_preview_candidate(
+        &self,
+        _caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+        stop_process: bool,
+    ) -> PortResult<bool> {
+        revoke_preview_candidate_in_workspace(self, workspace_id, session_id, stop_process)
+    }
+
+    fn resolve_session_tool_account_binding(
+        &self,
+    ) -> PortResult<lody_app::SessionToolAccountBinding> {
+        self.resolve_session_tool_account_binding_sync()
+    }
+
+    fn resolve_session_tool_invocation_context(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+    ) -> PortResult<lody_app::SessionToolInvocationContext> {
+        self.resolve_session_tool_invocation_context_sync(caller, workspace_id, session_id)
     }
 }

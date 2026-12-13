@@ -168,3 +168,10 @@ pub enum McpSessionReadOutcome {
     Text { text: String },
     Error { error: McpStructuredError },
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum McpSessionCancelOutcome {
+    Json { payload: Value },
+    Error { error: McpStructuredError },
+}

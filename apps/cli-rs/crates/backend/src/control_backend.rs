@@ -382,6 +382,10 @@ impl AuthAndAccessPort for ConvexControlBackend {
             .filter(|id| !id.is_empty())
             .map(UserId))
     }
+
+    fn has_local_auth_credential(&self) -> Option<bool> {
+        Some(self.optional_token().is_some())
+    }
 }
 
 #[async_trait]
@@ -895,6 +899,17 @@ impl ControlPlanePort for ControlBackendPortAdapter {
             local_project_id: None,
         })?;
         Ok(matches!(decision, MachineAccessDecision::Allowed))
+    }
+
+    fn has_authenticated_session(&self) -> Option<bool> {
+        self.control.auth_and_access().has_local_auth_credential()
+    }
+
+    fn authenticated_user_id(&self) -> PortResult<Option<UserId>> {
+        if self.control.auth_and_access().has_local_auth_credential() == Some(false) {
+            return Ok(None);
+        }
+        Self::run_sync(self.control.auth_and_access().current_user_id())
     }
 }
 

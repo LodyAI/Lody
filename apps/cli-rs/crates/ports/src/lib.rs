@@ -3,6 +3,7 @@
 pub mod acp_failure;
 pub mod attachments;
 pub mod backend;
+pub mod code_collab;
 pub mod data_plane;
 pub mod effects;
 pub mod error;
@@ -11,6 +12,7 @@ pub mod execution;
 pub mod identity;
 pub mod machine_monitor;
 pub mod monitor_lease;
+pub mod operations;
 pub mod session_history;
 pub mod storage;
 pub mod workspace_bundle;
@@ -31,6 +33,12 @@ pub use backend::{
     ScmProviderPort, ScmRepoCredential, StreamsSyncToken, TunnelProviderPort,
     WellKnownDiscoveryDocument, derive_recovery_service_locator,
 };
+pub use code_collab::{
+    CodeCollabDirEntryKind, CodeCollabEncodedTextPayload, CodeCollabErrorCode,
+    CodeCollabFileIndexSnapshot, CodeCollabListDirEntry, CodeCollabListDirOk, CodeCollabOpenTextOk,
+    CodeCollabRpcError, CodeCollabRpcPort, CodeCollabRpcResult, CodeCollabSearchFilesOk,
+    CodeCollabTextFormat,
+};
 pub use data_plane::{
     DataPlaneDelta, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort, DataPlaneSyncResult,
     EnginePort, EpochKeyMaterial, HistoryBlock, HistoryPort, HistoryTurnRecord,
@@ -43,10 +51,10 @@ pub use data_plane::{
     ScheduleProposalInput, ScheduleProposalOutcome, ScheduleRecord, ScheduleRepoPort,
     ScheduleRetryPolicy, ScheduleSummary, SessionDocAutomationTurnProbe, SessionDocReadSnapshot,
     SessionMetaSnapshot, SessionPullRequestLink, SessionRunStatus, TurnTerminalOutcome,
-    UnavailableScheduleRepo, WorkspaceRemoteSyncConfig, WorkspaceRemoteSyncHealth,
-    WorkspaceRemoteSyncOutcome, read_turn_agent_config_id, read_turn_mcp_server_ids,
-    validate_schedule_identifier, validate_schedule_prompt, validate_schedule_rule,
-    validate_schedule_title,
+    UnavailableScheduleRepo, WorkspaceCatalogBaselineStatus, WorkspaceRemoteSyncConfig,
+    WorkspaceRemoteSyncHealth, WorkspaceRemoteSyncOutcome, read_turn_agent_config_id,
+    read_turn_mcp_server_ids, validate_schedule_identifier, validate_schedule_prompt,
+    validate_schedule_rule, validate_schedule_title,
 };
 pub use effects::{
     ClockPort, EpochMs, IdGeneratorPort, MonotonicMs, SequentialIdGenerator, VirtualClock,
@@ -61,21 +69,21 @@ pub use execution::{
     AcpConfigOptionChoice, AcpConfigOptionSummary, AcpEventSink, AcpInboundEvent, AcpLauncherPort,
     AcpModeSummary, AcpModelSummary, AcpNativeActivity, AcpPromptBlock, AcpProtocolVersion,
     AcpSessionArchiveMode, AcpSessionArchiveOutcome, AcpSessionPort, AcpSpawnSpec,
-    AgentConfigRecord, ArtifactRegistryPort, AutomationHostOps, AutomationProgramContext,
-    AutomationProgramEvaluation, AutomationSandboxPort, BranchListPage, BranchListQuery,
-    BrowseDirectoryEntry, BrowseDirectoryPage, BrowseDirectoryQuery, BrowseEntryHints,
-    BrowseRootsInfo, CheckoutBranchOutcome, CustomCommandSpec, DirectoryChildEntry,
-    DirectoryListPage, FileSearchResult, GithubPollError, GithubPollerClientPort,
-    GithubPullRequestSnapshot, GithubWorkflowRunItem, GithubWorkflowRunsSnapshot,
-    InstalledArtifact, LocalProjectGitSummary, LocalProjectRemovalPreflight,
-    LocalProjectWorktreeCleanupItem, ManagedArtifactSource, McpEnvVar, McpHttpHeader,
-    McpServerMount, McpServerTransport, PermissionDecision, PreparedProjectAdd,
-    PreviewCandidateRecord, ProjectFileReadResult, ProjectLocalMemberProbe, ProjectSkillEntry,
-    ProjectSkillGroupEntry, ProjectSkillsListing, ProjectSubmoduleProbe, PtyPort, ScannedFileEntry,
-    ScannedFileIndex, SteerVerdict, TERMINAL_MAX_PER_SESSION, TerminalAttachReplay,
-    TerminalEventSink, TerminalOpenOutcome, TerminalOpenSpec, TerminalOutboundEvent,
-    TerminalSnapshot, UnavailableAutomationSandbox, UnavailableGithubPollerClient,
-    UnavailablePtyPort, WorktreeLease, WorktreePort,
+    ActiveInvocationContext, AgentConfigRecord, ArtifactRegistryPort, AutomationHostOps,
+    AutomationProgramContext, AutomationProgramEvaluation, AutomationSandboxPort, BranchListPage,
+    BranchListQuery, BrowseDirectoryEntry, BrowseDirectoryPage, BrowseDirectoryQuery,
+    BrowseEntryHints, BrowseRootsInfo, CheckoutBranchOutcome, CustomCommandSpec,
+    DirectoryChildEntry, DirectoryListPage, FileSearchResult, GithubPollError,
+    GithubPollerClientPort, GithubPullRequestSnapshot, GithubWorkflowRunItem,
+    GithubWorkflowRunsSnapshot, InstalledArtifact, LocalProjectGitSummary,
+    LocalProjectRemovalPreflight, LocalProjectWorktreeCleanupItem, ManagedArtifactSource,
+    McpEnvVar, McpHttpHeader, McpServerMount, McpServerTransport, PermissionDecision,
+    PreparedProjectAdd, PreviewCandidateRecord, ProjectFileReadResult, ProjectLocalMemberProbe,
+    ProjectSkillEntry, ProjectSkillGroupEntry, ProjectSkillsListing, ProjectSubmoduleProbe,
+    PtyPort, ScannedFileEntry, ScannedFileIndex, SteerVerdict, TERMINAL_MAX_PER_SESSION,
+    TerminalAttachReplay, TerminalEventSink, TerminalOpenOutcome, TerminalOpenSpec,
+    TerminalOutboundEvent, TerminalSnapshot, UnavailableAutomationSandbox,
+    UnavailableGithubPollerClient, UnavailablePtyPort, WorktreeLease, WorktreePort,
 };
 pub use identity::{
     AnchorSyncStatus, CapabilitySet, LocalProjectId, MAX_MACHINE_ID_LENGTH, MachineId,
@@ -93,6 +101,13 @@ pub use machine_monitor::{
     platform_machine_monitor_sample_ms,
 };
 pub use monitor_lease::{MonitorLeaseEffect, MonitorLeaseMachine, MonitorLeasePhase};
+pub use operations::{
+    AcceptOperationOutcome, AcceptOperationRequest, CHAIN_DEPTH_MAX, CHAIN_DEPTH_WARN_THRESHOLD,
+    OPERATION_DEFAULT_DEADLINE_MS, OPERATION_MAX_DEADLINE_MS, OPERATION_MIN_DEADLINE_MS,
+    OperationItemError, OperationItemRecord, OperationItemStatus, OperationKind, OperationState,
+    SettledOperationNotice, StoredOperationRecord, build_operation_completion_value,
+    format_iso_millis,
+};
 pub use session_history::{
     SessionHistoryReadResult, SessionHistoryRpcPort, SessionHistorySubscriptionSink,
     SessionHistoryWriteResult, SessionLiveActivity, SessionLiveStatus,

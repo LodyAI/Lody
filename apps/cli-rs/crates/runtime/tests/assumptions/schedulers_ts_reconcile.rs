@@ -2549,3 +2549,352 @@ async fn ts_loro_user_row_outcomes_and_meta_before_doc_containment() {
 
     runtime.shutdown().await;
 }
+
+#[tokio::test]
+async fn d23_cold_start_bootstrap_reconciles_ts_submitting_without_session_create_and_loro_turn_wakes_supervisor()
+ {
+    use lody_app::{AppQuery, ApplicationService};
+    use lody_ports::{
+        ScheduleDestination, ScheduleMisfirePolicy, ScheduleOverlapPolicy, ScheduleRetryPolicy,
+    };
+
+    struct NoopSandbox;
+    impl AutomationSandboxPort for NoopSandbox {
+        fn validate_program(&self, _: &str, _: &AutomationProgramContext) -> PortResult<()> {
+            Ok(())
+        }
+        fn evaluate_program(
+            &self,
+            _: &str,
+            _: &AutomationProgramContext,
+            _: Arc<dyn AutomationHostOps>,
+        ) -> PortResult<AutomationProgramEvaluation> {
+            Ok(AutomationProgramEvaluation {
+                matched: None,
+                reads: Vec::new(),
+                evidence: Vec::new(),
+            })
+        }
+    }
+
+    struct D23StubArtifacts;
+    impl lody_ports::ArtifactRegistryPort for D23StubArtifacts {
+        fn source(&self) -> &ManagedArtifactSource {
+            &ManagedArtifactSource::Disabled
+        }
+        fn resolve_acp_launch_spec(
+            &self,
+            cfg: &lody_ports::AgentConfigRecord,
+            cwd: &Path,
+            mcp_mounts: Vec<lody_ports::McpServerMount>,
+        ) -> PortResult<AcpSpawnSpec> {
+            Ok(AcpSpawnSpec {
+                adapter_id: cfg.agent_type.clone(),
+                command: PathBuf::from("true"),
+                args: Vec::new(),
+                cwd: cwd.to_path_buf(),
+                env: BTreeMap::new(),
+                mcp_mounts,
+                resume_session_id: None,
+            })
+        }
+        fn ensure_installed(&self, _: &str, _: &str) -> PortResult<InstalledArtifact> {
+            Err(PortError::new(PortErrorKind::Unavailable, "stub"))
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let mid = MachineId("m_d23_cold_1".to_string());
+    let uid = UserId("local:d23user".to_string());
+    let uid_other = UserId("local:other".to_string());
+    let now_ms = 1_760_300_000_000i64;
+
+    let ws_active = WorkspaceId("lw_d23_active".to_string());
+    let ws_clean = WorkspaceId("lw_d23_clean".to_string());
+    let ws_enc = WorkspaceId("lw_d23_enc".to_string());
+
+    let hub = LoroEngineHub::in_memory(mid.clone());
+    hub.configure_workspace_e2ee(&ws_enc, [7u8; 32], [9u8; 32], &[])
+        .unwrap();
+    let engine = Arc::new(RepoEngineClient::new(Arc::clone(&hub)));
+    let inbox = Arc::new(MemoryInbox::default());
+    let history = Arc::new(MemoryHistory::default());
+    let auto_store = Arc::new(MemoryAutomationStore::with_logs_dir(
+        temp.path().join("logs"),
+    ));
+    let acp_state = Arc::new(ControllableAcpState::default());
+
+    let workdir_root = temp.path().join("workdir");
+    std::fs::create_dir_all(&workdir_root).unwrap();
+
+    let make_deps =
+        |lease_mode: StorageLeaseMode, repo: Arc<dyn ScheduleRepoPort>| DaemonDependencies {
+            machine_id: mid.clone(),
+            identity: Arc::new(StaticMachineIdentity(mid.clone())),
+            default_cwd: workdir_root.clone(),
+            shell_command: ("/bin/sh".to_string(), Vec::new()),
+            agent_env_builder: Arc::new(|_| BTreeMap::new()),
+            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
+            storage_lease_mode: lease_mode,
+            storage_lease: None,
+            engine: Arc::clone(&engine) as Arc<dyn EnginePort>,
+            history: Arc::clone(&history) as Arc<dyn HistoryPort>,
+            inbox: Arc::clone(&inbox) as Arc<dyn InboxStorePort>,
+            projects: Arc::new(FixedProjects),
+            schedule_repo: repo,
+            schedule_ledger: Arc::new(MemoryScheduleLedger::default()),
+            automation_store: Arc::clone(&auto_store) as Arc<dyn AutomationStorePort>,
+            automation_sandbox: Arc::new(NoopSandbox),
+            pr_poller_store: Arc::new(UnavailablePrPollerStore),
+            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
+            diff_store: Arc::new(RecordingDiff::default()),
+            artifacts: Arc::new(D23StubArtifacts),
+            acp: Arc::new(ControllableAcpLauncher {
+                state: Arc::clone(&acp_state),
+            }),
+            pty: Arc::new(lody_ports::UnavailablePtyPort),
+            worktree: Arc::new(RecordingWorktree::default()),
+            backend: None,
+            clock: Arc::new(lody_ports::VirtualClock::new(now_ms as u64)),
+            ids: Arc::new(SystemIdGenerator::new()),
+        };
+
+    // 1. Seed overdue TS submitting receipt on active workspace AND on encrypted workspace.
+    let sid_ts = SessionId("00000000-0000-4000-8000-00000000d231".to_string());
+    auto_store.seed_synthetic_receipt(
+        &AutomationWorkspaceScope {
+            machine_id: mid.clone(),
+            workspace_id: ws_active.clone(),
+        },
+        "r_d23_sub",
+        "rcpt_d23_sub",
+        &uid,
+        Some(sid_ts.clone()),
+        &sid_ts,
+        "agent.invoke",
+        AutomationReceiptState::Submitting,
+        Some("automation begin"),
+        "resume",
+        "turn_d23_missing_hist",
+        now_ms - 75_000,
+    );
+    auto_store.seed_synthetic_receipt(
+        &AutomationWorkspaceScope {
+            machine_id: mid.clone(),
+            workspace_id: ws_enc.clone(),
+        },
+        "r_d23_enc",
+        "rcpt_d23_enc",
+        &uid,
+        Some(sid_ts.clone()),
+        &sid_ts,
+        "agent.invoke",
+        AutomationReceiptState::Submitting,
+        Some("automation begin"),
+        "resume",
+        "turn_d23_enc_missing",
+        now_ms - 75_000,
+    );
+
+    // 2. StorageOnly runtime refuses cold-start supervisor bootstrap.
+    let storage_only_rt = DaemonRuntime::with_settling_timeout(
+        make_deps(
+            StorageLeaseMode::StorageOnly,
+            Arc::new(StaticScheduleRepo(Vec::new())),
+        ),
+        Duration::from_millis(50),
+    );
+    assert!(
+        !storage_only_rt
+            .bootstrap_trusted_local_workspace_supervisor(&ws_active, &uid)
+            .unwrap()
+    );
+    storage_only_rt.shutdown().await;
+
+    // 3. Foreign-owner schedule alone does not mount clean workspace, and encrypted workspace does not mount.
+    let foreign_sched = vec![ScheduleRecord {
+        schedule_id: "sched_foreign".to_string(),
+        workspace_id: ws_clean.clone(),
+        session_id: None,
+        author_user_id: uid_other.clone(),
+        machine_id: mid.clone(),
+        title: "Foreign".to_string(),
+        rule: json!({ "kind": "cron", "expr": "0 * * * *" }),
+        prompt_text: "hi".to_string(),
+        enabled: true,
+        activation_id: "act_1".to_string(),
+        active_from: now_ms,
+        misfire_policy: ScheduleMisfirePolicy::Skip,
+        overlap_policy: ScheduleOverlapPolicy::Skip,
+        destination: ScheduleDestination::NewSession,
+        retry_policy: ScheduleRetryPolicy::default(),
+        adapter_id: "codex".to_string(),
+        definition_fingerprint: "fp_1".to_string(),
+        content_revision: 1,
+    }];
+    let runtime = DaemonRuntime::with_settling_timeout(
+        make_deps(
+            StorageLeaseMode::OnlineHost,
+            Arc::new(StaticScheduleRepo(foreign_sched)),
+        ),
+        Duration::from_millis(50),
+    )
+    .with_data_plane(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>);
+
+    assert!(
+        !runtime
+            .bootstrap_trusted_local_workspace_supervisor(&ws_clean, &uid)
+            .unwrap()
+    );
+    assert!(
+        !runtime
+            .bootstrap_trusted_local_workspace_supervisor(&ws_enc, &uid)
+            .unwrap()
+    );
+
+    // 4. Cold-start bootstrap on ws_active without any session/create attaches & reconciles submitting -> unknown.
+    assert!(
+        runtime
+            .bootstrap_trusted_local_workspace_supervisor(&ws_active, &uid)
+            .unwrap()
+    );
+    let host_caller = VerifiedPrincipal::LocalHost {
+        caller_pid: None,
+        account_id: Some(uid.clone()),
+    };
+    let probe = runtime
+        .query(&host_caller, AppQuery::ListAttachedWorkspaces)
+        .unwrap();
+    let mounted: Vec<String> = match probe {
+        lody_app::AppResponse::AttachedWorkspacesListed { workspaces: list } => {
+            list.into_iter().map(|v| v.workspace_id.0).collect()
+        }
+        other => panic!("unexpected response: {other:?}"),
+    };
+    assert_eq!(mounted, vec![ws_active.0.clone()]);
+
+    let scope_active = AutomationWorkspaceScope {
+        machine_id: mid.clone(),
+        workspace_id: ws_active.clone(),
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let rcpt = auto_store
+                .get_receipt(&scope_active, "rcpt_d23_sub")
+                .unwrap()
+                .unwrap();
+            if rcpt.state == AutomationReceiptState::Unknown {
+                assert_eq!(rcpt.attempts, 1);
+                assert_eq!(rcpt.reason.as_deref(), Some("target_unavailable"));
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("cold-start supervisor did not reconcile TS submitting receipt");
+
+    // 5. While supervisor sleeps, seed another overdue submitting receipt without calling
+    //    wake_workspace_supervisor directly, then settle a genuine Loro turn and verify
+    //    LoroSessionRunner wakes the mounted supervisor to reconcile it promptly.
+    auto_store.seed_synthetic_receipt(
+        &scope_active,
+        "r_d23_loro_wake",
+        "rcpt_d23_loro_wake",
+        &uid,
+        Some(sid_ts.clone()),
+        &sid_ts,
+        "agent.invoke",
+        AutomationReceiptState::Submitting,
+        Some("automation begin"),
+        "resume",
+        "turn_d23_missing_loro_wake",
+        now_ms - 75_000,
+    );
+
+    let lorosid = SessionId("00000000-0000-4000-8000-00000000d232".to_string());
+    let mf_room = DataPlaneRoom::FlockDoc {
+        flock_doc_id: format!("{}:mf:{}", ws_active.0, mid.0),
+    };
+    hub.flock_put_batch(
+        &ws_active,
+        &mf_room,
+        &[(
+            &["agentConfig", "cfg-d23"],
+            &json!({
+                "id": "cfg-d23",
+                "machineId": mid.0,
+                "cliType": "custom",
+                "agentType": "ok",
+                "name": "Ok"
+            }),
+        )],
+    )
+    .unwrap();
+    let room_id = format!("session-{}", lorosid.0);
+    hub.flock_put_batch(
+        &ws_active,
+        &DataPlaneRoom::Meta,
+        &[
+            (&["e", &room_id], &json!(true)),
+            (&["m", &room_id, "id"], &json!(lorosid.0)),
+            (&["m", &room_id, "machineId"], &json!(mid.0)),
+            (&["m", &room_id, "userId"], &json!(uid.0)),
+            (&["m", &room_id, "cliType"], &json!("custom")),
+            (&["m", &room_id, "agentType"], &json!("ok")),
+            (&["m", &room_id, "agentConfigId"], &json!("cfg-d23")),
+            (&["m", &room_id, "isArchived"], &json!(false)),
+            (&["m", &room_id, "status"], &json!({ "type": "idle" })),
+        ],
+    )
+    .unwrap();
+    let disp = runtime
+        .dispatch_session_turn(
+            &host_caller,
+            &ws_active,
+            &lorosid,
+            lody_ports::LoroPendingUserTurn {
+                turn_id: "msg_d23_loro_1".to_string(),
+                user_id: Some(uid.0.clone()),
+                prompt: "hello via loro".to_string(),
+                input_blocks: Vec::new(),
+                mcp_server_ids: Vec::new(),
+                agent_config_id: None,
+                cli_type: None,
+                agent_type: None,
+                mode_id: None,
+                model_id: None,
+                config_option_values: BTreeMap::new(),
+                status: "pending".to_string(),
+            },
+        )
+        .unwrap();
+    assert_eq!(disp, "accepted");
+
+    let recorded = acp_state.wait_for_prompt_count(1).await;
+    recorded[0].1.on_acp_event(AcpInboundEvent::MessageChunk {
+        text: "ok".to_string(),
+    });
+    recorded[0].1.on_acp_event(AcpInboundEvent::PromptFinished {
+        stop_reason: "end_turn".to_string(),
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let rcpt = auto_store
+                .get_receipt(&scope_active, "rcpt_d23_loro_wake")
+                .unwrap()
+                .unwrap();
+            if rcpt.state == AutomationReceiptState::Unknown {
+                assert_eq!(rcpt.attempts, 1);
+                assert_eq!(rcpt.reason.as_deref(), Some("target_unavailable"));
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("Loro turn settlement must wake mounted supervisor to reconcile receipt");
+
+    runtime.shutdown().await;
+}

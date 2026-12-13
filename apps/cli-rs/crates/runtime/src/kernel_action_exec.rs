@@ -97,6 +97,7 @@ pub(crate) struct SessionSlot {
     pub interrupt_cancel: bool,
     pub queued_inputs: usize,
     pub is_roost: bool,
+    pub absorbed_turn_ids: Vec<String>,
     pub turn_cancel: CancellationToken,
     pub settling_mutex: Arc<tokio::sync::Mutex<()>>,
     pub drain_wake: Arc<Notify>,
@@ -105,9 +106,11 @@ pub(crate) struct SessionSlot {
     pub pending_perm_meta: BTreeMap<String, PendingPermMeta>,
     pub native_watch_tx: watch::Sender<(NativeSessionActivity, bool)>,
     pub turn_generation_active: Option<Generation>,
+    pub active_assistant_id: Option<String>,
     pub worktree_lease: Option<WorktreeLease>,
     pub resolved_workdir: Option<PathBuf>,
     pub cancel_drain_deadline_ms: Option<u64>,
+    pub turn_input_configs: BTreeMap<String, Value>,
 }
 
 impl SessionSlot {
@@ -129,6 +132,7 @@ impl SessionSlot {
             interrupt_cancel: false,
             queued_inputs: 0,
             is_roost: false,
+            absorbed_turn_ids: Vec::new(),
             turn_cancel: CancellationToken::new(),
             settling_mutex: Arc::new(tokio::sync::Mutex::new(())),
             drain_wake: Arc::new(Notify::new()),
@@ -137,9 +141,11 @@ impl SessionSlot {
             pending_perm_meta: BTreeMap::new(),
             native_watch_tx,
             turn_generation_active: None,
+            active_assistant_id: None,
             worktree_lease: None,
             resolved_workdir: None,
             cancel_drain_deadline_ms: None,
+            turn_input_configs: BTreeMap::new(),
         }
     }
 

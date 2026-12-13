@@ -18,7 +18,6 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
@@ -31,7 +30,6 @@ pub const MCP_HTTP_WORKDIR_B64_HEADER: &str = "x-lody-mcp-workdir-b64";
 pub struct McpDispatcher {
     service: Arc<dyn ApplicationService>,
     version: String,
-    next_seq: AtomicU64,
 }
 
 impl McpDispatcher {
@@ -39,7 +37,6 @@ impl McpDispatcher {
         Self {
             service,
             version: version.to_string(),
-            next_seq: AtomicU64::new(1),
         }
     }
 
@@ -383,29 +380,59 @@ fn builtin_mcp_tool_definitions() -> Value {
         },
         {
             "name": "lody_session_create",
-            "description": "Delegate work to a child session in the current workspace.",
+            "description": "Create or resume a delegated session in the current workspace and return an Operation snapshot.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "operationId": { "type": "string", "minLength": 1 },
                     "prompt": { "type": "string", "minLength": 1 },
+                    "workContext": { "type": "object" },
+                    "agentConfigId": { "type": "string" },
+                    "agentRoleId": { "type": "string" },
+                    "agentRoleMachineId": { "type": "string" },
+                    "title": { "type": "string" },
+                    "machineId": { "type": "string" },
+                    "standalone": { "type": "boolean" },
+                    "parentConversationId": { "type": ["string", "null"] },
+                    "useCurrentSessionAsParent": { "type": "boolean" },
+                    "deliveryMode": { "type": "string" },
+                    "modeId": { "type": "string" },
+                    "modelId": { "type": "string" },
+                    "configOptionValues": { "type": "object" },
+                    "mcpServerIds": { "type": "array", "items": { "type": "string" } },
+                    "deadlineSeconds": { "type": "number" },
+                    "resume": { "type": "boolean" },
+                    "attachments": { "type": "array" },
+                    "items": { "type": "array" },
+                    "defaults": { "type": "object" },
+                    "wait": { "type": "boolean" },
                     "adapterId": { "type": "string" },
                     "sessionId": { "type": "string" }
                 },
-                "required": ["prompt"],
                 "additionalProperties": false
             }
         },
         {
             "name": "lody_session_chat",
-            "description": "Send a turn or steer an active turn in a known session.",
+            "description": "Send a follow-up turn to a local session (queue, steer, or interrupt) and return an Operation snapshot.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "sessionId": { "type": "string", "minLength": 1 },
-                    "operationId": { "type": "string" },
+                    "operationId": { "type": "string", "minLength": 1 },
                     "prompt": { "type": "string", "minLength": 1 },
-                    "steerActiveTurn": { "type": "boolean" }
+                    "deliveryMode": { "type": "string", "enum": ["queue", "steer", "interrupt"] },
+                    "steerActiveTurn": { "type": "boolean" },
+                    "quotes": { "type": "array" },
+                    "modeId": { "type": "string" },
+                    "modelId": { "type": "string" },
+                    "configOptionValues": { "type": "object" },
+                    "mcpServerIds": { "type": "array", "items": { "type": "string" } },
+                    "deadlineSeconds": { "type": "number" },
+                    "attachments": { "type": "array" },
+                    "items": { "type": "array" },
+                    "defaults": { "type": "object" },
+                    "wait": { "type": "boolean" }
                 },
                 "required": ["sessionId", "prompt"],
                 "additionalProperties": false
@@ -509,13 +536,20 @@ fn builtin_mcp_tool_definitions() -> Value {
         },
         {
             "name": "lody_catalog",
-            "description": "Read-only workspace catalog listing.",
+            "description": "Read-only workspace listings: machines, projects, MCP servers, agent configs, agent Roles, Schedules and members.",
             "annotations": { "readOnlyHint": true },
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["projects", "machines", "schedules"] },
-                    "arguments": { "type": "object" }
+                    "action": {
+                        "type": "string",
+                        "enum": ["machines", "projects", "mcp_servers", "agent_configs", "agent_roles", "schedules", "members"],
+                        "description": "machines{query, limit, cursor, onlineStatus, includeResources, verbose} | projects | mcp_servers | agent_configs | agent_roles | schedules | members"
+                    },
+                    "arguments": {
+                        "type": "object",
+                        "description": "Fields of the chosen action."
+                    }
                 },
                 "required": ["action"],
                 "additionalProperties": false
@@ -548,15 +582,18 @@ fn builtin_mcp_tool_definitions() -> Value {
         },
         {
             "name": "lody_operation",
-            "description": "Inspect delegated asynchronous operations: get one by operationId or list recent results.",
+            "description": "Inspect delegated asynchronous operations owned by this session: get one by operationId or list recent operations.",
             "annotations": { "readOnlyHint": true },
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "action": { "type": "string", "enum": ["get", "list"] },
+                    "operationId": { "type": "string" },
+                    "state": { "type": "string", "enum": ["active", "finished"] },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 100 },
+                    "cursor": { "type": "string" },
                     "arguments": { "type": "object" }
                 },
-                "required": ["action"],
                 "additionalProperties": false
             }
         },
@@ -692,142 +729,22 @@ async fn execute_tool_call(
             .await
         }
         "lody_session_create" => {
-            let Some(prompt) = args
-                .get("prompt")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-            else {
-                return mcp_tool_result(&json!({ "error": "prompt is required" }), true);
-            };
-            let seq = st.next_seq.fetch_add(1, Ordering::SeqCst);
-            let child_sid = args
-                .get("sessionId")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .map(|s| SessionId(s.to_string()))
-                .unwrap_or_else(|| SessionId(format!("child-{}-{seq}", ctx.session_id.0)));
-            let op_id = args
-                .get("operationId")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .map(ToOwned::to_owned)
-                .unwrap_or_else(|| format!("op-{}-{seq}", ctx.session_id.0));
-            let turn_id = TurnId(format!("turn-{op_id}"));
-            let adapter_id = args
-                .get("adapterId")
-                .and_then(Value::as_str)
-                .unwrap_or("custom")
-                .to_string();
-
-            let cmd = AppCommand::DelegateChildSession {
-                workspace_id: ctx.workspace_id.clone(),
-                parent_session_id: ctx.session_id.clone(),
-                child_session_id: child_sid.clone(),
-                turn_id: turn_id.clone(),
-                operation_id: Some(op_id.clone()),
-                adapter_id,
-                custom_acp: None,
-                prompt: prompt.to_string(),
-            };
-
-            match tokio::task::spawn_blocking(move || service.execute(&caller, cmd)).await {
-                Ok(Ok(_)) => mcp_tool_result(
-                    &json!({
-                        "accepted": true,
-                        "operationId": op_id,
-                        "sessionId": child_sid.0,
-                        "turnId": turn_id.0,
-                    }),
-                    false,
-                ),
-                Ok(Err(err)) => mcp_tool_result(
-                    &json!({
-                        "accepted": false,
-                        "code": format!("{:?}", err.kind),
-                        "error": err.message,
-                    }),
-                    true,
-                ),
-                Err(err) => mcp_tool_result(&json!({ "error": err.to_string() }), true),
-            }
+            crate::mcp_session_orchestration::handle_lody_session_create(service, ctx, caller, args)
+                .await
         }
         "lody_session_chat" => {
-            let Some(target_sid) = args
-                .get("sessionId")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-            else {
-                return mcp_tool_result(&json!({ "error": "sessionId is required" }), true);
-            };
-            let Some(prompt) = args
-                .get("prompt")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-            else {
-                return mcp_tool_result(&json!({ "error": "prompt is required" }), true);
-            };
-            let seq = st.next_seq.fetch_add(1, Ordering::SeqCst);
-            let turn_id = TurnId(
-                args.get("operationId")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned)
-                    .unwrap_or_else(|| format!("mcp-chat-{seq}")),
-            );
-            let steer = args
-                .get("steerActiveTurn")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let session_id = SessionId(target_sid.to_string());
-            let cmd = if steer {
-                AppCommand::SteerTurn {
-                    workspace_id: ctx.workspace_id.clone(),
-                    session_id: session_id.clone(),
-                    turn_id: turn_id.clone(),
-                    prompt: prompt.to_string(),
-                }
-            } else {
-                AppCommand::SendChat {
-                    workspace_id: ctx.workspace_id.clone(),
-                    session_id: session_id.clone(),
-                    turn_id: turn_id.clone(),
-                    custom_acp: None,
-                    mcp_server_ids: Vec::new(),
-                    prompt: prompt.to_string(),
-                }
-            };
-            match tokio::task::spawn_blocking(move || service.execute(&caller, cmd)).await {
-                Ok(Ok(resp)) => mcp_tool_result(
-                    &json!({
-                        "accepted": true,
-                        "sessionId": session_id.0,
-                        "turnId": turn_id.0,
-                        "response": resp,
-                    }),
-                    false,
-                ),
-                Ok(Err(err)) => mcp_tool_result(&json!({ "error": err.message }), true),
-                Err(err) => mcp_tool_result(&json!({ "error": err.to_string() }), true),
-            }
+            crate::mcp_session_orchestration::handle_lody_session_chat(service, ctx, caller, args)
+                .await
         }
         "lody_session_cancel" => {
-            let Some(target_sid) = args.get("sessionId").and_then(Value::as_str) else {
-                return mcp_tool_result(&json!({ "error": "sessionId is required" }), true);
-            };
-            let cmd = AppCommand::CancelSession {
-                workspace_id: ctx.workspace_id.clone(),
-                session_id: SessionId(target_sid.to_string()),
-                turn_id: None,
-                subagent_task_id: None,
-                cancel_id: None,
-                pause_inbox: false,
-            };
-            match tokio::task::spawn_blocking(move || service.execute(&caller, cmd)).await {
-                Ok(Ok(_)) => {
-                    mcp_tool_result(&json!({ "ok": true, "sessionId": target_sid }), false)
-                }
-                Ok(Err(err)) => mcp_tool_result(&json!({ "error": err.message }), true),
-                Err(err) => mcp_tool_result(&json!({ "error": err.to_string() }), true),
-            }
+            crate::mcp_session_read::handle_session_cancel(
+                service,
+                caller,
+                ctx.workspace_id.clone(),
+                &ctx.session_id,
+                args,
+            )
+            .await
         }
         "lody_session_history" => {
             crate::mcp_session_read::handle_session_history(
@@ -849,124 +766,14 @@ async fn execute_tool_call(
             .await
         }
         "lody_catalog" => {
-            let action = args
-                .get("action")
-                .and_then(Value::as_str)
-                .unwrap_or("machines");
-            if action == "machines" {
-                return mcp_tool_result(
-                    &json!({
-                        "machines": [{
-                            "machineId": ctx.machine_id,
-                            "state": "online",
-                        }]
-                    }),
-                    false,
-                );
-            }
-            if action == "schedules" {
-                let sub = args.get("arguments").cloned().unwrap_or_else(|| json!({}));
-                if let Some(schedule_id) = sub.get("scheduleId").and_then(Value::as_str) {
-                    if sub.get("query").is_some()
-                        || sub.get("limit").is_some()
-                        || sub.get("offset").is_some()
-                    {
-                        return mcp_tool_result(
-                            &json!({ "ok": false, "error": "scheduleId cannot be combined with query, limit, or offset" }),
-                            true,
-                        );
-                    }
-                    let q = AppQuery::GetSchedule {
-                        workspace_id: ctx.workspace_id.clone(),
-                        invoking_session_id: Some(ctx.session_id.clone()),
-                        schedule_id: schedule_id.to_string(),
-                    };
-                    return match tokio::task::spawn_blocking(move || service.query(&caller, q))
-                        .await
-                    {
-                        Ok(Ok(AppResponse::ScheduleRead {
-                            schedule: Some(rec),
-                        })) => mcp_tool_result(
-                            &json!({
-                                "schedule": rec,
-                                "truncated": { "promptCharsOmitted": 0 }
-                            }),
-                            false,
-                        ),
-                        Ok(Ok(AppResponse::ScheduleRead { schedule: None })) => mcp_tool_result(
-                            &json!({ "ok": false, "code": "NOT_FOUND", "error": "Schedule not found" }),
-                            true,
-                        ),
-                        Ok(Ok(_)) => {
-                            mcp_tool_result(&json!({ "error": "unexpected response" }), true)
-                        }
-                        Ok(Err(err)) => mcp_tool_result(
-                            &json!({
-                                "ok": false,
-                                "code": mcp_error_code(&err),
-                                "error": err.message,
-                            }),
-                            true,
-                        ),
-                        Err(err) => mcp_tool_result(&json!({ "error": err.to_string() }), true),
-                    };
-                }
-                let filter_query = sub
-                    .get("query")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned);
-                let limit = sub
-                    .get("limit")
-                    .and_then(Value::as_u64)
-                    .and_then(|v| usize::try_from(v).ok())
-                    .unwrap_or(30);
-                let offset = sub
-                    .get("offset")
-                    .and_then(Value::as_u64)
-                    .and_then(|v| usize::try_from(v).ok())
-                    .unwrap_or(0);
-                let q = AppQuery::ListSchedules {
-                    workspace_id: ctx.workspace_id.clone(),
-                    invoking_session_id: Some(ctx.session_id.clone()),
-                    filter_query,
-                    limit,
-                    offset,
-                };
-                return match tokio::task::spawn_blocking(move || service.query(&caller, q)).await {
-                    Ok(Ok(AppResponse::SchedulesListed { result })) => {
-                        mcp_tool_result(&json!(result), false)
-                    }
-                    Ok(Ok(_)) => mcp_tool_result(&json!({ "error": "unexpected response" }), true),
-                    Ok(Err(err)) => mcp_tool_result(
-                        &json!({
-                            "ok": false,
-                            "code": mcp_error_code(&err),
-                            "error": err.message,
-                        }),
-                        true,
-                    ),
-                    Err(err) => mcp_tool_result(&json!({ "error": err.to_string() }), true),
-                };
-            }
-            match tokio::task::spawn_blocking(move || {
-                service.query(&caller, AppQuery::ListProjects)
-            })
+            crate::mcp_catalog::handle_catalog(
+                service,
+                caller,
+                ctx.workspace_id.clone(),
+                ctx.session_id.clone(),
+                args,
+            )
             .await
-            {
-                Ok(Ok(AppResponse::ProjectsListed { projects })) => {
-                    mcp_tool_result(&json!({ "projects": projects }), false)
-                }
-                Ok(Ok(_)) => mcp_tool_result(&json!({ "error": "unexpected response" }), true),
-                Ok(Err(err)) => mcp_tool_result(
-                    &json!({
-                        "ok": false,
-                        "code": mcp_error_code(&err),
-                        "error": err.message,
-                    }),
-                    true,
-                ),
-                Err(err) => mcp_tool_result(&json!({ "error": err.to_string() }), true),
-            }
         }
         "lody_schedule" => {
             let action = args.get("action").and_then(Value::as_str).unwrap_or("");
@@ -1114,76 +921,8 @@ async fn execute_tool_call(
             }
         }
         "lody_operation" => {
-            let Some(action) = args.get("action").and_then(Value::as_str) else {
-                return mcp_tool_result(
-                    &json!({ "ok": false, "code": "INVALID_INPUT", "error": "action is required" }),
-                    true,
-                );
-            };
-            let sub = args.get("arguments").unwrap_or(&Value::Null);
-            match action {
-                "get" => {
-                    let Some(operation_id) = sub
-                        .get("operationId")
-                        .or_else(|| args.get("operationId"))
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.trim().is_empty())
-                    else {
-                        return mcp_tool_result(
-                            &json!({ "ok": false, "code": "INVALID_INPUT", "error": "operationId is required" }),
-                            true,
-                        );
-                    };
-                    let q = AppQuery::GetOperation {
-                        workspace_id: ctx.workspace_id.clone(),
-                        operation_id: operation_id.to_string(),
-                    };
-                    match tokio::task::spawn_blocking(move || service.query(&caller, q)).await {
-                        Ok(Ok(AppResponse::OperationRead { operation })) => {
-                            mcp_tool_result(&json!({ "ok": true, "operation": operation }), false)
-                        }
-                        Ok(Ok(_)) => {
-                            mcp_tool_result(&json!({ "error": "unexpected response" }), true)
-                        }
-                        Ok(Err(err)) => mcp_tool_result(
-                            &json!({ "ok": false, "code": mcp_error_code(&err), "error": err.message }),
-                            true,
-                        ),
-                        Err(err) => mcp_tool_result(&json!({ "error": err.to_string() }), true),
-                    }
-                }
-                "list" => {
-                    let limit = sub
-                        .get("limit")
-                        .or_else(|| args.get("limit"))
-                        .and_then(Value::as_u64)
-                        .and_then(|n| usize::try_from(n).ok())
-                        .unwrap_or(50)
-                        .clamp(1, 200);
-                    let q = AppQuery::ListOperations {
-                        workspace_id: ctx.workspace_id.clone(),
-                        parent_session_id: Some(ctx.session_id.clone()),
-                        limit,
-                    };
-                    match tokio::task::spawn_blocking(move || service.query(&caller, q)).await {
-                        Ok(Ok(AppResponse::OperationsListed { operations })) => {
-                            mcp_tool_result(&json!({ "ok": true, "operations": operations }), false)
-                        }
-                        Ok(Ok(_)) => {
-                            mcp_tool_result(&json!({ "error": "unexpected response" }), true)
-                        }
-                        Ok(Err(err)) => mcp_tool_result(
-                            &json!({ "ok": false, "code": mcp_error_code(&err), "error": err.message }),
-                            true,
-                        ),
-                        Err(err) => mcp_tool_result(&json!({ "error": err.to_string() }), true),
-                    }
-                }
-                other => mcp_tool_result(
-                    &json!({ "ok": false, "code": "INVALID_INPUT", "error": format!("unknown operation action '{other}'") }),
-                    true,
-                ),
-            }
+            crate::mcp_session_orchestration::handle_lody_operation(service, ctx, caller, args)
+                .await
         }
         "lody_session_queue" => {
             let Some(action) = args.get("action").and_then(Value::as_str) else {

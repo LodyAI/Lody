@@ -1,5 +1,9 @@
 #![forbid(unsafe_code)]
 
+use crate::code_collab::{
+    CodeCollabErrorCode, CodeCollabFileIndexSnapshot, CodeCollabListDirOk, CodeCollabOpenTextOk,
+    CodeCollabRpcError, CodeCollabRpcResult, CodeCollabSearchFilesOk,
+};
 use crate::error::{PortError, PortErrorKind, PortResult};
 use crate::identity::{LocalProjectId, SessionId, WorkspaceId};
 use crate::storage::{AutomationEvidenceEntry, AutomationMatchResult, AutomationReadObservation};
@@ -964,6 +968,50 @@ pub trait WorktreePort: Send + Sync {
             "Session worktree path not found.",
         ))
     }
+    fn code_collab_get_file_index(
+        &self,
+        _root: &Path,
+        _owner_session_id: &str,
+        _updated_at_ms: u64,
+    ) -> CodeCollabRpcResult<CodeCollabFileIndexSnapshot> {
+        Err(CodeCollabRpcError::new(
+            CodeCollabErrorCode::WorkspaceRootUnavailable,
+            "Code Collab file index scanning is unavailable.",
+        ))
+    }
+    fn code_collab_list_dir(
+        &self,
+        _root: &Path,
+        _relative_path: &str,
+        _limit: Option<usize>,
+        _cursor: Option<&str>,
+    ) -> CodeCollabRpcResult<CodeCollabListDirOk> {
+        Err(CodeCollabRpcError::new(
+            CodeCollabErrorCode::WorkspaceRootUnavailable,
+            "Code Collab directory listing is unavailable.",
+        ))
+    }
+    fn code_collab_search_files(
+        &self,
+        _root: &Path,
+        _query: &str,
+        _limit: Option<usize>,
+    ) -> CodeCollabRpcResult<CodeCollabSearchFilesOk> {
+        Err(CodeCollabRpcError::new(
+            CodeCollabErrorCode::WorkspaceRootUnavailable,
+            "Code Collab file search is unavailable.",
+        ))
+    }
+    fn code_collab_open_text(
+        &self,
+        _root: &Path,
+        _requested_path: &str,
+    ) -> CodeCollabRpcResult<CodeCollabOpenTextOk> {
+        Err(CodeCollabRpcError::new(
+            CodeCollabErrorCode::WorkspaceRootUnavailable,
+            "Code Collab text open is unavailable.",
+        ))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1271,4 +1319,14 @@ pub struct PreviewCandidateRecord {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
     pub reported_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveInvocationContext {
+    pub requester_user_id: String,
+    pub source_turn_id: String,
+    pub input_config: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notification_origin_turn_ids: Option<Vec<String>>,
 }

@@ -1,0 +1,69 @@
+use crate::{DaemonRuntime, loro_session_runner};
+use lody_app::SessionId;
+use lody_ports::{DataPlaneSyncPort, SessionAttachmentPort};
+use std::sync::Arc;
+
+impl DaemonRuntime {
+    pub(super) fn build_loro_runner(
+        &self,
+        data_plane: Arc<dyn DataPlaneSyncPort>,
+    ) -> loro_session_runner::LoroSessionRunner {
+        let dp_for_hook = Arc::clone(&data_plane);
+        let runner = loro_session_runner::LoroSessionRunner::new(
+            Arc::clone(&self.deps),
+            data_plane,
+            Arc::clone(&self.attachments) as Arc<dyn SessionAttachmentPort>,
+            Arc::clone(&self.mcp_endpoint),
+            self.mcp_stdio_mount_builder.clone(),
+            self.settling_timeout,
+            self.permission_timeout,
+            self.cancel_drain_timeout,
+        )
+        .with_data_dir(self.project_catalog_data_dir.clone());
+        runner.set_archived_sessions(Arc::clone(&self.archived_sessions));
+        runner.set_turn_settlement_hook(
+            crate::mcp_session_orchestration::build_turn_settlement_hook(
+                Arc::clone(&self.deps),
+                dp_for_hook,
+            ),
+        );
+        let workspaces_for_wake = Arc::clone(&self.workspaces);
+        runner.set_supervisor_wake_callback(Arc::new(move |ws| {
+            if let Some(wake) = workspaces_for_wake
+                .read()
+                .get(ws)
+                .and_then(|m| m.supervisor_wake().cloned())
+            {
+                wake.notify_one();
+            }
+        }));
+        let roost_cb = Arc::clone(&self.roost_history);
+        runner.set_roost_mutated_callback(Arc::new(move |ws, sid| {
+            roost_cb.notify_external_change(ws, &SessionId(sid.to_string()));
+        }));
+        let runner_for_roost = runner.clone();
+        self.roost_history
+            .attach_dispatch_notifier(Arc::new(move |ws, sid| {
+                runner_for_roost.notify_room_changed(
+                    ws,
+                    &lody_ports::DataPlaneRoom::Doc {
+                        doc_id: format!("session-{sid}"),
+                    },
+                );
+            }));
+        runner
+    }
+
+    pub fn with_data_plane(mut self, data_plane: Arc<dyn DataPlaneSyncPort>) -> Self {
+        self.roost_history
+            .attach_data_plane(Arc::clone(&data_plane));
+        self.workspace_bundle
+            .attach_data_plane(Arc::clone(&data_plane));
+        *self.data_plane_slot.write() = Some(Arc::clone(&data_plane));
+        let runner = self.build_loro_runner(Arc::clone(&data_plane));
+        self.data_plane = Some(data_plane);
+        self.loro_runner = Some(runner);
+        self.reconcile_active_operations_from_history();
+        self
+    }
+}
