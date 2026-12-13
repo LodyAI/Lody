@@ -441,8 +441,6 @@ pub(super) fn ensure_roost_index_caught_up(
             ),
         };
 
-        let mut progressed = false;
-        let mut cas_conflict = false;
         let mut page_limit = EVENTS_PAGE_LIMIT;
         loop {
             let Some(ev_val) = roost_read_query(
@@ -525,43 +523,45 @@ pub(super) fn ensure_roost_index_caught_up(
 
             for turn in raw_turns {
                 let parsed = parse_lody_envelope(&turn);
-                match &parsed {
-                    Ok(Some(ParsedEnvelope::Supersession { supersedes })) => {
-                        if turn.sealed && turn.body_verified {
-                            sup_targets_to_load.extend(supersedes.iter().cloned());
+                if let Ok(env_opt) = &parsed {
+                    match env_opt {
+                        Some(ParsedEnvelope::Supersession { supersedes }) => {
+                            if turn.sealed && turn.body_verified {
+                                sup_targets_to_load.extend(supersedes.iter().cloned());
+                            }
+                        }
+                        Some(ParsedEnvelope::PermissionResponse { content, .. }) => {
+                            if turn.sealed
+                                && turn.body_verified
+                                && let Some(obj) = content.as_object()
+                                && let Some(asst_id) = obj
+                                    .get("assistantBusinessId")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                            {
+                                needed_perm_assts.insert(asst_id.to_string());
+                            }
+                        }
+                        Some(ParsedEnvelope::Message {
+                            business_id,
+                            segment_id,
+                            ..
+                        }) => {
+                            needed_biz.insert(business_id.clone());
+                            if let Some((primary_hex, _, _)) = parse_state_segment_id(segment_id) {
+                                needed_state_primaries.insert(primary_hex.to_string());
+                            }
+                        }
+                        None => {
+                            if let Ok(Some(cand)) =
+                                classify_non_envelope_primary(turn.clone(), false)
+                                && let Some(biz) = &cand.business_id
+                            {
+                                needed_biz.insert(biz.clone());
+                            }
                         }
                     }
-                    Ok(Some(ParsedEnvelope::PermissionResponse { content, .. })) => {
-                        if turn.sealed
-                            && turn.body_verified
-                            && let Some(obj) = content.as_object()
-                            && let Some(asst_id) = obj
-                                .get("assistantBusinessId")
-                                .and_then(Value::as_str)
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                        {
-                            needed_perm_assts.insert(asst_id.to_string());
-                        }
-                    }
-                    Ok(Some(ParsedEnvelope::Message {
-                        business_id,
-                        segment_id,
-                        ..
-                    })) => {
-                        needed_biz.insert(business_id.clone());
-                        if let Some((primary_hex, _, _)) = parse_state_segment_id(segment_id) {
-                            needed_state_primaries.insert(primary_hex.to_string());
-                        }
-                    }
-                    Ok(None) => {
-                        if let Ok(Some(cand)) = classify_non_envelope_primary(turn.clone(), false)
-                            && let Some(biz) = &cand.business_id
-                        {
-                            needed_biz.insert(biz.clone());
-                        }
-                    }
-                    Err(_err) => {}
                 }
                 parsed_turns.push((turn, parsed));
             }
@@ -895,13 +895,11 @@ pub(super) fn ensure_roost_index_caught_up(
                 &new_meta_bytes,
             )?;
             if !committed {
-                cas_conflict = true;
                 break;
             }
             meta = candidate_meta;
             expected_meta_bytes = Some(new_meta_bytes);
             page_limit = EVENTS_PAGE_LIMIT;
-            progressed = true;
             if !has_more {
                 return Ok(IndexCatchupOutcome::Ready {
                     meta,
@@ -909,14 +907,6 @@ pub(super) fn ensure_roost_index_caught_up(
                 });
             }
         }
-
-        if cas_conflict || progressed {
-            continue;
-        }
-        return Ok(IndexCatchupOutcome::Ready {
-            meta,
-            expected_meta_bytes,
-        });
     }
 
     Err(PortError::new(
@@ -988,11 +978,17 @@ pub(super) fn lookup_projected_by_business(
     let mut permission_responses: HashMap<(String, String), Value> = HashMap::new();
 
     for turn in raw_turns {
-        match parse_lody_envelope(&turn) {
-            Ok(Some(ParsedEnvelope::PermissionResponse {
+        let Ok(envelope_opt) = parse_lody_envelope(&turn) else {
+            if turn.turn_id == target_primary_id {
+                primary_cand = None;
+            }
+            continue;
+        };
+        match envelope_opt {
+            Some(ParsedEnvelope::PermissionResponse {
                 request_id,
                 content,
-            })) => {
+            }) => {
                 if !turn.sealed || !turn.body_verified {
                     continue;
                 }
@@ -1011,11 +1007,11 @@ pub(super) fn lookup_projected_by_business(
                         .or_insert_with(|| outcome.clone());
                 }
             }
-            Ok(Some(ParsedEnvelope::Message {
+            Some(ParsedEnvelope::Message {
                 business_id: env_biz,
                 segment_id,
                 content,
-            })) => {
+            }) => {
                 if turn.turn_id == target_primary_id
                     && is_primary_segment_id(&segment_id)
                     && content.is_object()
@@ -1043,12 +1039,14 @@ pub(super) fn lookup_projected_by_business(
                     });
                 }
             }
-            Ok(None) if turn.turn_id == target_primary_id => {
-                if let Ok(Some(cand)) = classify_non_envelope_primary(turn, false) {
+            Some(ParsedEnvelope::Supersession { .. }) => {}
+            None => {
+                if turn.turn_id == target_primary_id
+                    && let Ok(Some(cand)) = classify_non_envelope_primary(turn, false)
+                {
                     primary_cand = Some(cand);
                 }
             }
-            Ok(Some(_)) | Ok(None) | Err(_err) => {}
         }
     }
 

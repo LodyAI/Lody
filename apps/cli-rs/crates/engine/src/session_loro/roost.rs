@@ -1460,17 +1460,20 @@ pub(super) fn roost_find_queued_turn_status(
             read_raw_turn_batch(hub, workspace_id, &room, &turn_ids, &mut raw_turns)?;
             let mut page_primaries = Vec::new();
             for turn in raw_turns {
-                match parse_lody_envelope(&turn) {
-                    Ok(Some(ParsedEnvelope::Supersession { supersedes })) => {
+                let Ok(envelope_opt) = parse_lody_envelope(&turn) else {
+                    continue;
+                };
+                match envelope_opt {
+                    Some(ParsedEnvelope::Supersession { supersedes }) => {
                         if turn.sealed && turn.body_verified {
                             superseded.extend(supersedes);
                         }
                     }
-                    Ok(Some(ParsedEnvelope::Message {
+                    Some(ParsedEnvelope::Message {
                         business_id,
                         segment_id,
                         content,
-                    })) => {
+                    }) => {
                         if is_primary_segment_id(&segment_id) {
                             if content.is_object() {
                                 page_primaries.push(PrimaryTurnCandidate {
@@ -1494,9 +1497,8 @@ pub(super) fn roost_find_queued_turn_status(
                                 .push(content);
                         }
                     }
-                    Ok(Some(ParsedEnvelope::PermissionResponse { .. })) => {}
-                    Err(_err) => {}
-                    Ok(None) => {
+                    Some(ParsedEnvelope::PermissionResponse { .. }) => {}
+                    None => {
                         if let Ok(Some(candidate)) = classify_non_envelope_primary(turn, false) {
                             page_primaries.push(candidate);
                         }
