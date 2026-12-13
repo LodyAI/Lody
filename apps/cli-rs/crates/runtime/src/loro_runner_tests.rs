@@ -1393,28 +1393,44 @@ struct GatedForeignMetaDp {
     foreign_entered_count: std::sync::atomic::AtomicUsize,
     foreign_entered_tx: tokio::sync::watch::Sender<usize>,
     foreign_gates: Mutex<std::collections::VecDeque<std::sync::mpsc::Receiver<()>>>,
+    meta_overrides:
+        Mutex<std::collections::VecDeque<PortResult<Option<lody_ports::LoroMetaSessionInfo>>>>,
+    override_consumed_count: std::sync::atomic::AtomicUsize,
+    override_consumed_tx: tokio::sync::watch::Sender<usize>,
 }
 
 impl GatedForeignMetaDp {
     fn new(
         inner: Arc<lody_engine::LoroEngineHub>,
         foreign_machine_id: String,
-    ) -> (Arc<Self>, tokio::sync::watch::Receiver<usize>) {
+    ) -> (
+        Arc<Self>,
+        tokio::sync::watch::Receiver<usize>,
+        tokio::sync::watch::Receiver<usize>,
+    ) {
         let (tx, rx) = tokio::sync::watch::channel(0usize);
+        let (override_tx, override_rx) = tokio::sync::watch::channel(0usize);
         let dp = Arc::new(Self {
             inner,
             foreign_machine_id,
             foreign_entered_count: std::sync::atomic::AtomicUsize::new(0),
             foreign_entered_tx: tx,
             foreign_gates: Mutex::new(std::collections::VecDeque::new()),
+            meta_overrides: Mutex::new(std::collections::VecDeque::new()),
+            override_consumed_count: std::sync::atomic::AtomicUsize::new(0),
+            override_consumed_tx: override_tx,
         });
-        (dp, rx)
+        (dp, rx, override_rx)
     }
 
     fn arm_foreign_read_gate(&self) -> std::sync::mpsc::Sender<()> {
         let (tx, rx) = std::sync::mpsc::channel();
         self.foreign_gates.lock().push_back(rx);
         tx
+    }
+
+    fn push_meta_override(&self, result: PortResult<Option<lody_ports::LoroMetaSessionInfo>>) {
+        self.meta_overrides.lock().push_back(result);
     }
 }
 
@@ -1474,6 +1490,14 @@ impl DataPlaneSyncPort for GatedForeignMetaDp {
 
     fn list_machine_agent_configs(&self, ws: &WorkspaceId, mid: &str) -> PortResult<Vec<Value>> {
         self.inner.list_machine_agent_configs(ws, mid)
+    }
+
+    fn list_machine_sessions_needing_dispatch(
+        &self,
+        ws: &WorkspaceId,
+        mid: &str,
+    ) -> PortResult<Vec<lody_ports::LoroMetaSessionInfo>> {
+        self.inner.list_machine_sessions_needing_dispatch(ws, mid)
     }
 
     fn list_machine_mcp_servers(&self, ws: &WorkspaceId, mid: &str) -> PortResult<Vec<Value>> {
@@ -1542,6 +1566,14 @@ impl DataPlaneSyncPort for GatedForeignMetaDp {
         ws: &WorkspaceId,
         sid: &str,
     ) -> PortResult<Option<lody_ports::LoroMetaSessionInfo>> {
+        if let Some(override_res) = self.meta_overrides.lock().pop_front() {
+            let count = self
+                .override_consumed_count
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            self.override_consumed_tx.send_replace(count);
+            return override_res;
+        }
         let res = self.inner.read_session_meta_entry(ws, sid);
         if let Ok(Some(ref info)) = res
             && info.machine_id == self.foreign_machine_id
@@ -1612,8 +1644,7 @@ impl DataPlaneSyncPort for GatedForeignMetaDp {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn handoff_stale_foreign_meta_read_preserves_new_rpc_and_drops_pre_loss_rpc() {
+async fn run_stale_foreign_meta_read_case(sid: &str, inject_unavailable_rechecks: bool) {
     use std::sync::atomic::Ordering;
 
     let temp = tempfile::tempdir().expect("tempdir");
@@ -1621,19 +1652,21 @@ async fn handoff_stale_foreign_meta_read_preserves_new_rpc_and_drops_pre_loss_rp
     std::fs::create_dir_all(&data_dir).expect("create data_dir");
     let mid_a = MachineId("m_a".to_string());
     let mid_b = MachineId("m_b".to_string());
-    let sid = "s_stale_meta_rpc";
     let room_id = format!("session-{sid}");
     let mut gated_holder: Option<Arc<GatedForeignMetaDp>> = None;
     let mut b_entered_holder = None;
+    let mut override_rx_holder = None;
     let (hub, runner, acp_state, mut prompt_rx, _term_rx, _push_sink, mut meta_rx, ws) =
         setup_handoff_runner_with_dp(&data_dir, &mid_a, sid, |hub| {
-            let (dp, rx) = GatedForeignMetaDp::new(Arc::clone(hub), mid_b.0.clone());
+            let (dp, rx, override_rx) = GatedForeignMetaDp::new(Arc::clone(hub), mid_b.0.clone());
             gated_holder = Some(Arc::clone(&dp));
             b_entered_holder = Some(rx);
+            override_rx_holder = Some(override_rx);
             dp as Arc<dyn DataPlaneSyncPort>
         });
     let gated_dp = gated_holder.expect("gated dp initialized");
     let mut b_entered_rx = b_entered_holder.expect("b_entered rx initialized");
+    let mut override_consumed_rx = override_rx_holder.expect("override rx initialized");
 
     // 1. Start t1 so drain loop holds a live running turn.
     assert_eq!(
@@ -1696,11 +1729,44 @@ async fn handoff_stale_foreign_meta_read_preserves_new_rpc_and_drops_pre_loss_rp
         "accepted"
     );
 
-    // 4. Release delayed Meta=B read: mark_slot_ownership_lost must drop `t_old`, retain
-    // `t_new`, retire old warm agent, and execute only `t_new` on the fresh slot.
+    if inject_unavailable_rechecks {
+        // #1 consumed by `clear_rpc_pending_turns_before_ownership_loss` -> Ok(None) retains t_new.
+        // #2 consumed by `reschedule_if_owned_in_meta` -> Err stays unscheduled without spinning.
+        gated_dp.push_meta_override(Ok(None));
+        gated_dp.push_meta_override(Err(PortError::new(
+            PortErrorKind::Unavailable,
+            "transient meta read unavailable",
+        )));
+    }
+
+    // 4. Release delayed Meta=B read: mark_slot_ownership_lost drops `t_old` and keeps `t_new`.
     gate_drain_loop
         .send(())
         .expect("release stale B meta read into mark_slot_ownership_lost");
+
+    if inject_unavailable_rechecks {
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            override_consumed_rx.wait_for(|&c| c >= 2),
+        )
+        .await
+        .expect("consumed Ok(None) recheck and Err rescan check")
+        .expect("override watch");
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(acp_state.launch_count.load(Ordering::SeqCst), 1);
+        assert!(
+            !runner.has_session_slot(&ws, sid),
+            "unavailable rescan must keep old slot evicted without spinning"
+        );
+        assert!(
+            runner.has_rpc_pending_turn(&ws.0, sid),
+            "post-return t_new must remain pending while Meta is temporarily unavailable"
+        );
+        runner.notify_room_changed(&ws, &lody_ports::DataPlaneRoom::Meta);
+    }
+
     tokio::time::timeout(Duration::from_secs(3), prompt_rx.wait_for(|&c| c >= 2))
         .await
         .expect("t_new executed after stale B read resolved")
@@ -1730,4 +1796,14 @@ async fn handoff_stale_foreign_meta_read_preserves_new_rpc_and_drops_pre_loss_rp
         ]
     );
     runner.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn handoff_stale_foreign_meta_read_preserves_new_rpc_and_drops_pre_loss_rpc() {
+    run_stale_foreign_meta_read_case("s_stale_meta_rpc", false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn handoff_stale_foreign_meta_read_retains_new_rpc_when_recheck_unavailable() {
+    run_stale_foreign_meta_read_case("s_stale_meta_recheck_err", true).await;
 }
