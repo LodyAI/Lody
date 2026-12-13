@@ -13,7 +13,7 @@ mod recovery;
 
 pub use binding::encode_key_bundle_cbor;
 
-use crate::e2ee::{ClientE2eeEngine, E2eeStateV2};
+use crate::e2ee::{ClientE2eeEngine, E2eeStateV2, EncryptedContentAuthorization};
 use crate::e2ee_adapter::{ControlBackendE2eeAdapter, HostBridgeKekAdapter};
 use crate::host_bridge::{ClientHostBridge, RemoteMachineRpcPort};
 use crate::port::{ClientReply, E2eeState};
@@ -298,6 +298,14 @@ impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
 
     async fn state_v2(&self, workspace_id: &WorkspaceId) -> PortResult<Option<E2eeStateV2>> {
         Ok(Some(projection::sample_state_v2(self, workspace_id).await?))
+    }
+
+    async fn authorize_encrypted_content(
+        &self,
+        workspace_id: &WorkspaceId,
+        expected_genesis_hash: &str,
+    ) -> PortResult<EncryptedContentAuthorization> {
+        binding::authorize_encrypted_content(self, workspace_id, expected_genesis_hash).await
     }
 
     async fn execute_e2ee_command(

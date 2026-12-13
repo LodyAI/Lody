@@ -9,9 +9,10 @@ pub mod profile;
 
 pub use control_plane::{
     AuthAndAccessPort, BlobStorePort, E2eeControlPort, E2eeDiscoveredWorkspace,
-    E2eeWorkspaceAdmissionDescriptor, EntitlementControlPort, LodyControlBackend, NotificationPort,
-    PreviewTunnelPort, PushDeviceRegistration, ScmControlPort, SessionSharePublishRequest,
-    SessionShareRecord, SessionSharingPort, StreamsTokenPort,
+    E2eeWorkspaceAdmissionDescriptor, EncryptedContentTokenGrant, EntitlementControlPort,
+    LodyControlBackend, NotificationPort, PreviewTunnelPort, PushDeviceRegistration,
+    ScmControlPort, SessionSharePublishRequest, SessionShareRecord, SessionSharingPort,
+    StreamsTokenPort,
 };
 pub use e2ee::{
     AttachmentContext, E2EE_LOCAL_ONLY_METHODS, E2EE_RPC_POLICIES, E2eeFeatureTarget,

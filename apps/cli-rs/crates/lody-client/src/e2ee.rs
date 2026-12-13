@@ -6,6 +6,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, RwLock};
+use zeroize::Zeroizing;
 
 /// Canonical `E2eeState::PinRejected.reason` prefix for Red Line 3 (`upgrade_required`).
 pub const E2EE_REASON_UPGRADE_REQUIRED: &str = "upgrade_required:";
@@ -140,6 +141,43 @@ pub trait ClientE2eeEngine: Send + Sync {
         _payload: Value,
     ) -> PortResult<ClientReply> {
         Err(PortError::capability_unavailable("e2ee_engine"))
+    }
+
+    /// Verifies live workspace admission, ledger integrity, and installed epoch keys,
+    /// returning the zeroized active device credential scoped to `(workspace_id, expected_genesis_hash)`.
+    async fn authorize_encrypted_content(
+        &self,
+        workspace_id: &WorkspaceId,
+        _expected_genesis_hash: &str,
+    ) -> PortResult<EncryptedContentAuthorization> {
+        Err(PortError::capability_unavailable(format!(
+            "encrypted content authorization unavailable for '{}'",
+            workspace_id.0
+        )))
+    }
+}
+
+/// Verified, unlocked encrypted-workspace credential lease bound to `(workspace_id, genesis_hash)`.
+#[derive(Clone)]
+pub struct EncryptedContentAuthorization {
+    pub workspace_id: WorkspaceId,
+    pub genesis_hash: String,
+    pub credential: Zeroizing<String>,
+    pub active_epoch: Option<u32>,
+    pub installed_epochs: Vec<u32>,
+    pub can_seal_writes: bool,
+}
+
+impl std::fmt::Debug for EncryptedContentAuthorization {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EncryptedContentAuthorization")
+            .field("workspace_id", &self.workspace_id)
+            .field("genesis_hash", &self.genesis_hash)
+            .field("credential", &"[REDACTED]")
+            .field("active_epoch", &self.active_epoch)
+            .field("installed_epochs", &self.installed_epochs)
+            .field("can_seal_writes", &self.can_seal_writes)
+            .finish()
     }
 }
 

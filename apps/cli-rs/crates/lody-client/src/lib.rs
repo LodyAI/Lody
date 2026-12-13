@@ -11,6 +11,7 @@ pub mod doc_bridge;
 pub mod e2ee;
 pub mod e2ee_adapter;
 pub mod e2ee_runtime;
+mod encrypted_remote;
 mod error;
 mod event_bus;
 pub mod host_bridge;
@@ -25,7 +26,8 @@ pub use doc_bridge::{ExternalDocBridgePort, LodyExternalDocBridge};
 pub use e2ee::{
     ClientE2eeEngine, E2EE_REASON_AWAITING_APPROVAL, E2EE_REASON_AWAITING_KEYS,
     E2EE_REASON_PAIRING, E2EE_REASON_PENDING_WIPE, E2EE_REASON_REVOKED, E2EE_REASON_SEALING_HELD,
-    E2EE_REASON_UPGRADE_REQUIRED, E2eeStateV2, PlaintextStubE2eeEngine,
+    E2EE_REASON_UPGRADE_REQUIRED, E2eeStateV2, EncryptedContentAuthorization,
+    PlaintextStubE2eeEngine,
 };
 pub use e2ee_adapter::{ClockPortE2eeClock, ControlBackendE2eeAdapter, HostBridgeKekAdapter};
 pub use e2ee_runtime::{BlindE2eeBackendFactory, LoroE2eeRuntimeEngine, encode_key_bundle_cbor};

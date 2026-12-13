@@ -12,9 +12,10 @@ use lody_client::{
 };
 use lody_core::{
     AuthAndAccessPort, BackendCapabilities, BackendNetworkPolicy, E2eeControlPort,
-    LodyControlBackend, RPC_SECRET_AGENT_CONFIG_MAX_SEALED_CHARS, RpcSecretEnvelopeV2,
-    RpcSecretPublicKeyV2, RpcSecretRecipientV2, ServerId, ServerProfile, StreamsTokenPort,
-    WellKnownDiscoveryDoc, agent_config_exchange_context, encrypt_rpc_secret_v2_with_max_chars,
+    EncryptedContentTokenGrant, LodyControlBackend, RPC_SECRET_AGENT_CONFIG_MAX_SEALED_CHARS,
+    RpcSecretEnvelopeV2, RpcSecretPublicKeyV2, RpcSecretRecipientV2, ServerId, ServerProfile,
+    StreamsTokenPort, WellKnownDiscoveryDoc, agent_config_exchange_context,
+    encrypt_rpc_secret_v2_with_max_chars,
 };
 use lody_ports::{
     AuthMethodDescriptor, CapabilitySet, ClockPort, IrohRelaySet, MachineAccessCheck,
@@ -38,7 +39,7 @@ use loro_e2ee::{
 };
 use loro_repo_client::loro_repo_types::{
     ClientEnvelope, ClientRequest, FlockEntry, FlockOp, FlockReadPage, FlockStateEntry,
-    KEYRING_SECRET_FRAME_TAG, KeyringSecretRequest, RpcResult, ServerMessage, TxId,
+    KEYRING_SECRET_FRAME_TAG, KeyringSecretRequest, RemoteConfig, RpcResult, ServerMessage, TxId,
     decode_json_body, decode_keyring_secret_frame, encode_length_prefixed,
 };
 use loro_repo_client::{ClientOptions, FramedStreamTransport, RepoClient};
@@ -250,6 +251,7 @@ impl StreamsTokenPort for MockStreamsTokens {
 
 struct MockE2eeControl {
     relays: IrohRelaySet,
+    clock: Option<Arc<dyn ClockPort>>,
 }
 
 #[async_trait]
@@ -259,10 +261,31 @@ impl E2eeControlPort for MockE2eeControl {
         workspace_id: &WorkspaceId,
         credential: &str,
     ) -> PortResult<StreamsSyncToken> {
+        let now_ms = self
+            .clock
+            .as_ref()
+            .map_or(1_760_000_000_000, |c| c.now_epoch_ms().as_u64());
         Ok(StreamsSyncToken {
             token: format!("enc-tok:{}:{credential}", workspace_id.0),
             sync_url: "https://streams.invalid".to_string(),
-            expires_at_epoch_ms: 1_760_000_120_000,
+            expires_at_epoch_ms: now_ms.saturating_add(120_000),
+        })
+    }
+
+    async fn mint_encrypted_content_grant(
+        &self,
+        workspace_id: &WorkspaceId,
+        credential: &str,
+        _rejected_token: Option<&str>,
+    ) -> PortResult<EncryptedContentTokenGrant> {
+        let tok = self
+            .mint_encrypted_content_token(workspace_id, credential)
+            .await?;
+        Ok(EncryptedContentTokenGrant {
+            token: tok.token,
+            gateway_base_url: tok.sync_url,
+            bucket_id: Some(format!("e2ee-bucket-{}", workspace_id.0)),
+            expires_at_epoch_ms: tok.expires_at_epoch_ms,
         })
     }
 
@@ -334,6 +357,8 @@ struct WireServerLog {
     tx: u64,
     keyring_ops: Vec<String>,
     dropped_namespaces: Vec<String>,
+    configured_remotes: Vec<(String, RemoteConfig)>,
+    sync_requests: Vec<(String, Option<String>)>,
     docs_raw: BTreeMap<(String, String), Vec<u8>>,
     flocks: BTreeMap<(String, String), FlockRowList>,
 }
@@ -575,6 +600,25 @@ fn spawn_keyring_repo_server() -> (Arc<RepoClient>, Arc<Mutex<WireServerLog>>) {
                         room_tx_id: TxId(0),
                         snapshot: loro_repo_client::loro_repo_types::WireValue::default(),
                     },
+                    ClientRequest::ConfigureRemote { namespace, remote } => {
+                        g.configured_remotes.push((namespace, remote));
+                        RpcResult::Ack {
+                            tx_id: tx,
+                            room_tx_id: tx,
+                        }
+                    }
+                    ClientRequest::SyncNamespace {
+                        namespace,
+                        remote_id,
+                    } => {
+                        g.sync_requests.push((namespace, remote_id));
+                        RpcResult::SyncReport {
+                            tx_id: tx,
+                            pushed_frames: 1,
+                            pulled_frames: 1,
+                            blocked_rooms: 0,
+                        }
+                    }
                     _ => RpcResult::Ack {
                         tx_id: tx,
                         room_tx_id: tx,
@@ -598,6 +642,10 @@ fn spawn_keyring_repo_server() -> (Arc<RepoClient>, Arc<Mutex<WireServerLog>>) {
 }
 
 fn make_backend() -> Arc<MockControlBackend> {
+    make_backend_with_clock(None)
+}
+
+fn make_backend_with_clock(clock: Option<Arc<dyn ClockPort>>) -> Arc<MockControlBackend> {
     Arc::new(MockControlBackend {
         profile: test_profile(),
         auth: MockAuthAccess,
@@ -607,6 +655,7 @@ fn make_backend() -> Arc<MockControlBackend> {
                 urls: vec!["https://relay.lody.ai".to_string()],
                 bearer_token: None,
             },
+            clock,
         },
     })
 }
@@ -622,7 +671,7 @@ fn make_client_with_store_and_kek(
     Arc<LoroE2eeRuntimeEngine>,
 ) {
     let (repo_client, wire_log) = spawn_keyring_repo_server();
-    let backend = make_backend();
+    let backend = make_backend_with_clock(Some(Arc::clone(&clock) as Arc<dyn ClockPort>));
     let host_bridge = Arc::new(TestHostBridge {
         token: Some("auth-token-1".to_string()),
         kek,
@@ -1876,6 +1925,7 @@ async fn new_e2ee_capabilities_notification_keys_rpc_secret_v2_agent_config_note
                 urls: vec!["https://relay.lody.ai".to_string()],
                 bearer_token: None,
             },
+            clock: None,
         },
     });
     let (repo_admin, _wire_admin) = spawn_keyring_repo_server();
@@ -2007,6 +2057,7 @@ async fn new_e2ee_capabilities_notification_keys_rpc_secret_v2_agent_config_note
                         urls: vec![],
                         bearer_token: None,
                     },
+                    clock: None,
                 },
             }) as Arc<dyn LodyControlBackend>,
             Arc::new(TestHostBridge {
@@ -2261,6 +2312,23 @@ async fn first_time_personal_device_discovers_e2ee_workspaces_and_pairs_without_
             })
         }
 
+        async fn mint_encrypted_content_grant(
+            &self,
+            workspace_id: &WorkspaceId,
+            credential: &str,
+            _rejected_token: Option<&str>,
+        ) -> PortResult<EncryptedContentTokenGrant> {
+            let tok = self
+                .mint_encrypted_content_token(workspace_id, credential)
+                .await?;
+            Ok(EncryptedContentTokenGrant {
+                token: tok.token,
+                gateway_base_url: tok.sync_url,
+                bucket_id: Some(format!("e2ee-bucket-{}", workspace_id.0)),
+                expires_at_epoch_ms: tok.expires_at_epoch_ms,
+            })
+        }
+
         async fn list_e2ee_workspaces(&self) -> PortResult<Vec<E2eeDiscoveredWorkspace>> {
             Ok(self.listed.lock().clone())
         }
@@ -2459,7 +2527,7 @@ async fn first_time_personal_device_discovers_e2ee_workspaces_and_pairs_without_
     )
     .expect("write conflicting binding.json");
 
-    let (peer_repo, _peer_wire) = spawn_keyring_repo_server();
+    let (peer_repo, peer_wire) = spawn_keyring_repo_server();
     let peer_backend: Arc<dyn LodyControlBackend> = Arc::new(DiscoveryControlBackend {
         profile: test_profile(),
         auth: MockAuthAccess,
@@ -2545,6 +2613,23 @@ async fn first_time_personal_device_discovers_e2ee_workspaces_and_pairs_without_
         .await
         .expect_err("unpaired discovered workspace cannot execute/write docs");
     assert_eq!(blocked_write.kind, PortErrorKind::Forbidden);
+    let pre_pair_auth = peer
+        .e2ee_engine()
+        .authorize_encrypted_content(&ws_a, &genesis_hash)
+        .await
+        .expect_err("discovered unpaired workspace cannot authorize encrypted content");
+    assert_eq!(pre_pair_auth.kind, PortErrorKind::NotFound);
+    let pre_pair_sync = peer
+        .execute(ClientCommand::Workspace {
+            action: "sync".to_string(),
+            workspace_id: Some(ws_a.clone()),
+            payload: json!({}),
+        })
+        .await
+        .expect_err("discovered unpaired workspace cannot sync encrypted streams");
+    assert_eq!(pre_pair_sync.kind, PortErrorKind::Forbidden);
+    assert!(peer_wire.lock().configured_remotes.is_empty());
+    assert!(peer_wire.lock().sync_requests.is_empty());
 
     // 2. Conflict & mismatch refusals on pair_initiate.
     for conflicted in [&ws_plain_desc, &ws_mismatch_desc, &ws_conflict_local] {
@@ -2593,11 +2678,20 @@ async fn first_time_personal_device_discovers_e2ee_workspaces_and_pairs_without_
         .expect("deviceId")
         .to_string();
 
-    // Before approval, workspace stays unpinned and pair_complete fails closed.
+    // Before approval, workspace stays unpinned and pair_complete + encrypted stream sync fail closed.
     assert_eq!(
         peer.e2ee_engine().workspace_security_mode(&ws_a),
         WorkspaceSecurityMode::Unknown
     );
+    peer.execute(ClientCommand::Workspace {
+        action: "sync".to_string(),
+        workspace_id: Some(ws_a.clone()),
+        payload: json!({}),
+    })
+    .await
+    .expect_err("pending pairing workspace cannot sync encrypted streams before approval");
+    assert!(peer_wire.lock().configured_remotes.is_empty());
+    assert!(peer_wire.lock().sync_requests.is_empty());
     exec_e2ee(&peer, &ws_a, "pair_complete", json!({}))
         .await
         .expect_err("pair_complete without approval must fail");
@@ -2639,6 +2733,65 @@ async fn first_time_personal_device_discovers_e2ee_workspaces_and_pairs_without_
         .await
         .expect("sync_envelopes after completion");
     assert_eq!(synced["installedEpochs"], json!([1]));
+
+    // Only after approval + completion + key installation does authorized encrypted stream sync succeed.
+    let ClientReply::Json {
+        data: stream_sync, ..
+    } = peer
+        .execute(ClientCommand::Workspace {
+            action: "sync".to_string(),
+            workspace_id: Some(ws_a.clone()),
+            payload: json!({}),
+        })
+        .await
+        .expect("encrypted stream sync succeeds via authorized runtime entry")
+    else {
+        panic!("expected json sync reply");
+    };
+    assert_eq!(stream_sync["workspaceId"], ws_a.0);
+    assert_eq!(stream_sync["pushedFrames"], 1);
+    {
+        let wire = peer_wire.lock();
+        let (_, cfg) = wire
+            .configured_remotes
+            .iter()
+            .find(|(ns, _)| ns == &ws_a.0)
+            .expect("configured encrypted remote");
+        assert!(cfg.encrypted);
+        assert_eq!(
+            cfg.bucket.as_deref(),
+            Some(format!("e2ee-bucket-{}", ws_a.0).as_str())
+        );
+        assert_eq!(
+            cfg.aad_domain.as_deref(),
+            Some(format!("lody-e2ee:{genesis_hash}").as_str())
+        );
+        assert!(wire.sync_requests.iter().any(|(ns, _)| ns == &ws_a.0));
+    }
+
+    // Revoking peer invalidates ledger/keys and blocks subsequent encrypted stream sync.
+    exec_e2ee(
+        &admin,
+        &ws_a,
+        "revoke_device",
+        json!({ "targetDeviceId": peer_device_id }),
+    )
+    .await
+    .expect("revoke discovered peer");
+    drop(
+        exec_e2ee(&peer, &ws_a, "sync_ledger", json!({}))
+            .await
+            .expect_err("revoked peer observes pending wipe on sync_ledger"),
+    );
+    let post_revoke_sync = peer
+        .execute(ClientCommand::Workspace {
+            action: "sync".to_string(),
+            workspace_id: Some(ws_a.clone()),
+            payload: json!({}),
+        })
+        .await
+        .expect_err("revoked peer must not sync encrypted streams");
+    assert_eq!(post_revoke_sync.kind, PortErrorKind::Forbidden);
 
     // 4. Legacy explicit caller remains compatible even when discovery port is unsupported.
     let (legacy_peer, _, _, _) =

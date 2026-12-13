@@ -3,6 +3,7 @@ use crate::commands;
 use crate::doc_bridge::{ExternalDocBridgePort, LodyExternalDocBridge};
 use crate::e2ee::{ClientE2eeEngine, PlaintextStubE2eeEngine};
 use crate::e2ee_runtime::LoroE2eeRuntimeEngine;
+use crate::encrypted_remote::EncryptedRemoteCoordinator;
 use crate::error::map_client_err;
 use crate::event_bus::ClientEventBus;
 use crate::host_bridge::ClientHostBridge;
@@ -20,10 +21,10 @@ use lody_core::LodyControlBackend;
 use lody_ports::{
     ClockPort, PortError, PortErrorKind, PortResult, SessionId, WorkspaceId, WorkspaceSecurityMode,
 };
-use loro_repo_client::loro_repo_types::{EncryptionPolicy, FlockScanQuery};
-use loro_repo_client::{Namespace, NamespaceConfig, ReadMode, RepoClient};
+use loro_repo_client::loro_repo_types::FlockScanQuery;
+use loro_repo_client::{Namespace, ReadMode, RepoClient};
 use parking_lot::{Mutex, RwLock};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use tokio::sync::broadcast;
 
@@ -35,7 +36,6 @@ struct RuntimeState {
     foreground_active: bool,
     start_config: Option<ClientStartConfig>,
     active_workspace: Option<WorkspaceId>,
-    auth_registered_namespaces: BTreeSet<WorkspaceId>,
     observers: BTreeMap<WorkspaceId, WorkspaceObserverHandles>,
 }
 
@@ -52,6 +52,7 @@ pub struct LodyClientRuntime {
     e2ee_engine: Arc<dyn ClientE2eeEngine>,
     clock: Arc<dyn ClockPort>,
     auth_provider: Arc<LodyAuthTokenProvider>,
+    remote_coordinator: Arc<EncryptedRemoteCoordinator>,
     event_bus: Arc<ClientEventBus>,
     doc_bridge: LodyExternalDocBridge,
     projections: Arc<RwLock<BTreeMap<WorkspaceId, WorkspaceProjection>>>,
@@ -67,10 +68,18 @@ impl LodyClientRuntime {
         e2ee_engine: Arc<dyn ClientE2eeEngine>,
         clock: Arc<dyn ClockPort>,
     ) -> Self {
-        let auth_provider = Arc::new(LodyAuthTokenProvider::new(
+        let remote_coordinator = Arc::new(EncryptedRemoteCoordinator::new(
+            Arc::clone(&control_backend),
+            Arc::clone(&e2ee_engine),
+            Arc::clone(&clock),
+        ));
+        let auth_provider = Arc::new(LodyAuthTokenProvider::with_encrypted_remote(
             Arc::clone(&control_backend),
             Arc::clone(&host_bridge),
             Arc::clone(&clock),
+            Arc::clone(&e2ee_engine),
+            Arc::clone(&remote_coordinator),
+            Arc::downgrade(&repo_client),
         ));
         let event_bus = Arc::new(ClientEventBus::new(
             Arc::clone(&clock),
@@ -80,10 +89,12 @@ impl LodyClientRuntime {
         e2ee_engine.attach_event_sink(Arc::new(move |state| {
             drop(bus_for_e2ee.emit(ClientEventKind::E2ee(state)));
         }));
-        let doc_bridge = LodyExternalDocBridge::new(
+        let doc_bridge = LodyExternalDocBridge::with_remote_coordinator(
             Arc::clone(&repo_client),
             Arc::clone(&e2ee_engine),
             Arc::clone(&event_bus),
+            Arc::clone(&auth_provider),
+            Arc::clone(&remote_coordinator),
         );
         Self {
             repo_client,
@@ -92,6 +103,7 @@ impl LodyClientRuntime {
             e2ee_engine,
             clock,
             auth_provider,
+            remote_coordinator,
             event_bus,
             doc_bridge,
             projections: Arc::new(RwLock::new(BTreeMap::new())),
@@ -267,61 +279,36 @@ impl LodyClientRuntime {
         drop(self.event_bus.emit(ClientEventKind::E2ee(state)));
     }
 
-    fn namespace_config_for(&self, mode: &WorkspaceSecurityMode) -> NamespaceConfig {
-        let (read_only_offline, remote_id) = {
-            let guard = self.state.lock();
-            let ro = guard
-                .start_config
-                .as_ref()
-                .is_some_and(|c| c.read_only_offline);
-            let rid = guard
-                .start_config
-                .as_ref()
-                .and_then(|c| c.server_profile.streams_sync_url())
-                .map(|_| "origin".to_string());
-            (ro, rid)
-        };
-        NamespaceConfig {
-            encryption: match mode {
-                WorkspaceSecurityMode::Encrypted { .. } => EncryptionPolicy::Encrypted,
-                WorkspaceSecurityMode::Plaintext | WorkspaceSecurityMode::Unknown => {
-                    EncryptionPolicy::Plaintext
-                }
-            },
-            writer: None,
-            remote_id: if read_only_offline { None } else { remote_id },
-            ..NamespaceConfig::default()
-        }
+    /// Opens a [`Namespace`] after passing the mandatory E2EE anti-downgrade gate,
+    /// lazily registering [`LodyAuthTokenProvider`] and configuring the workspace remote.
+    pub(crate) async fn open_namespace(&self, workspace_id: &WorkspaceId) -> PortResult<Namespace> {
+        self.open_namespace_inner(workspace_id, false).await
     }
 
-    /// Opens a [`Namespace`] after passing the mandatory E2EE anti-downgrade gate,
-    /// lazily registering the [`LodyAuthTokenProvider`] when online.
-    pub(crate) async fn open_namespace(&self, workspace_id: &WorkspaceId) -> PortResult<Namespace> {
-        let mode = self.enforce_workspace_gate(workspace_id).await?;
-        let ns = self
-            .repo_client
-            .namespace(&workspace_id.0, self.namespace_config_for(&mode));
+    /// Strict variant for explicit remote synchronization (`Workspace::sync`), failing loudly on
+    /// transient control-plane/gateway outages rather than falling back to local-only mode.
+    pub(crate) async fn open_namespace_for_sync(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> PortResult<Namespace> {
+        self.open_namespace_inner(workspace_id, true).await
+    }
 
-        let should_register_auth = {
-            let guard = self.state.lock();
-            let offline = guard
-                .start_config
-                .as_ref()
-                .is_some_and(|c| c.read_only_offline);
-            !offline && !guard.auth_registered_namespaces.contains(workspace_id)
-        };
-        if should_register_auth {
-            let provider: Arc<dyn loro_repo_client::AuthTokenProvider> =
-                Arc::clone(&self.auth_provider) as Arc<dyn loro_repo_client::AuthTokenProvider>;
-            ns.register_auth_provider(vec!["*".to_string()], 10, provider)
-                .await
-                .map_err(map_client_err)?;
-            self.state
-                .lock()
-                .auth_registered_namespaces
-                .insert(workspace_id.clone());
-        }
-        Ok(ns)
+    async fn open_namespace_inner(
+        &self,
+        workspace_id: &WorkspaceId,
+        strict_network: bool,
+    ) -> PortResult<Namespace> {
+        let mode = self.enforce_workspace_gate(workspace_id).await?;
+        self.remote_coordinator
+            .open_configured_namespace(
+                &self.repo_client,
+                &self.auth_provider,
+                workspace_id,
+                &mode,
+                strict_network,
+            )
+            .await
     }
 
     pub(crate) async fn attach_workspace(
@@ -359,11 +346,11 @@ impl LodyClientRuntime {
     }
 
     pub(crate) fn detach_workspace(&self, workspace_id: &WorkspaceId) -> PortResult<()> {
+        self.remote_coordinator.clear_workspace(workspace_id);
         let mut state = self.state.lock();
         if let Some(mut handles) = state.observers.remove(workspace_id) {
             handles.abort_all();
         }
-        state.auth_registered_namespaces.remove(workspace_id);
         if state.active_workspace.as_ref() == Some(workspace_id) {
             state.active_workspace = None;
             self.doc_bridge.set_active_workspace(None);
@@ -458,12 +445,15 @@ impl LodyClientPort for LodyClientRuntime {
         self.auth_provider
             .set_server_id(config.server_profile.server_id.clone());
 
+        self.remote_coordinator.clear_all();
+        self.remote_coordinator
+            .set_read_only_offline(config.read_only_offline);
+
         {
             let mut state = self.state.lock();
             for (_ws, mut handles) in std::mem::take(&mut state.observers) {
                 handles.abort_all();
             }
-            state.auth_registered_namespaces.clear();
             state.started = true;
             state.foreground_active = true;
             state.active_workspace = config.initial_workspace_id.clone();
@@ -529,13 +519,14 @@ impl LodyClientPort for LodyClientRuntime {
     }
 
     async fn stop(&self) -> PortResult<()> {
+        self.remote_coordinator.clear_all();
+        self.remote_coordinator.set_read_only_offline(false);
         let was_started = {
             let mut state = self.state.lock();
             let prev = state.started;
             state.started = false;
             state.foreground_active = false;
             state.active_workspace = None;
-            state.auth_registered_namespaces.clear();
             for (_ws, mut handles) in std::mem::take(&mut state.observers) {
                 handles.abort_all();
             }
