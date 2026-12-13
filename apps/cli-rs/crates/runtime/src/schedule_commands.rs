@@ -191,15 +191,13 @@ impl DaemonRuntime {
                 ));
             }
         }
-        let changed = self.deps.schedule_repo.resume_schedule(
+        let _changed = self.deps.schedule_repo.resume_schedule(
             &workspace_id,
             &author,
             &valid_sched,
             &valid_req,
         )?;
-        if changed {
-            self.notify_schedule_change(&workspace_id);
-        }
+        self.notify_schedule_change(&workspace_id);
         Ok(AppResponse::ScheduleMutated {
             schedule_id: valid_sched,
         })

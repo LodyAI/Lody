@@ -1046,13 +1046,28 @@ impl EngineScheduleRepo {
             }
             return Ok(false);
         }
-        if !ts_doc_matches_registry_row(&row, &doc) {
-            return Err(PortError::new(
-                PortErrorKind::Conflict,
-                "schedule summary and definition are out of sync; wait for sync and retry",
-            ));
-        }
-        if !row.enabled {
+        let half_written_resume = if !ts_doc_matches_registry_row(&row, &doc) {
+            if self
+                .prepare_incomplete_resume_row_value(
+                    workspace_id,
+                    author,
+                    &row,
+                    &doc,
+                    flock_val,
+                    &doc_val,
+                )?
+                .is_none()
+            {
+                return Err(PortError::new(
+                    PortErrorKind::Conflict,
+                    "schedule summary and definition are out of sync; wait for sync and retry",
+                ));
+            }
+            true
+        } else {
+            false
+        };
+        if !row.enabled && !half_written_resume {
             return Ok(false);
         }
 
@@ -1088,6 +1103,7 @@ impl EngineScheduleRepo {
             "activationId".to_string(),
             Value::String(request_id.to_string()),
         );
+        next_row_obj.insert("activeFrom".to_string(), json!(doc.active_from));
         next_row_obj.insert("updatedAt".to_string(), json!(now_ms));
         next_row_obj.insert("definitionFingerprint".to_string(), Value::String(new_fp));
         let next_row_val = Value::Object(next_row_obj);
