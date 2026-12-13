@@ -23,7 +23,6 @@ use lody_ports::{
     DataPlaneRoom, DataPlaneSyncPort, LoroSessionDocMutation, PortResult, SessionId, UserId,
     VerifiedPrincipal, WorkspaceId,
 };
-use lody_telemetry::ResultObserveExt as _;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -1362,14 +1361,6 @@ impl DaemonRuntime {
         fields.insert("title".to_string(), json!(title));
         fields.insert("titleSource".to_string(), json!("user"));
         dp.update_loro_session_meta_fields(workspace_id, session_id, &fields)?;
-        let sid = SessionId(session_id.to_string());
-        if let Ok(Some(mut snap)) = self.deps.engine.read_session_meta(workspace_id, &sid) {
-            snap.title = Some(title.to_string());
-            self.deps
-                .engine
-                .upsert_session_meta(&snap)
-                .log_debug_if_err("mcp_manage.upsert_renamed_meta");
-        }
         Ok(())
     }
 
