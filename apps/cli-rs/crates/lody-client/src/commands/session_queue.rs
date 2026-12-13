@@ -38,44 +38,130 @@ struct EnqueueMqOutcome {
     pre_enqueue_meta: Option<PreEnqueueMetaReceipt>,
 }
 
-fn mq_item_turn_id(item: &Value) -> Option<&str> {
-    item.get("turnId")
-        .or_else(|| item.get("userTurnId"))
-        .and_then(Value::as_str)
-}
-
-fn mq_item_matches_turn_id(item: &Value, turn_id: &TurnId) -> bool {
-    item.get("turnId").and_then(Value::as_str) == Some(turn_id.0.as_str())
-        || item.get("userTurnId").and_then(Value::as_str) == Some(turn_id.0.as_str())
-}
-
-fn normalized_mq_author(item: &Value) -> Option<&str> {
-    item.get("authorUserId")
-        .or_else(|| item.get("author"))
-        .or_else(|| item.get("userId"))
-        .and_then(Value::as_str)
+fn non_empty_trimmed_str(val: Option<&Value>) -> Option<&str> {
+    val.and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
 }
 
-fn same_mq_user_input(existing: &Value, incoming: &Value) -> bool {
-    let prompt_matches = match (
-        existing
-            .get("prompt")
-            .and_then(Value::as_str)
-            .map(str::trim),
-        incoming
-            .get("prompt")
-            .and_then(Value::as_str)
-            .map(str::trim),
+fn mq_item_turn_id(item: &Value) -> Option<&str> {
+    non_empty_trimmed_str(item.get("turnId"))
+        .or_else(|| non_empty_trimmed_str(item.get("userTurnId")))
+        .or_else(|| {
+            non_empty_trimmed_str(item.get("operationId"))
+                .and_then(|op| op.strip_prefix("queue:"))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+}
+
+fn mq_item_matches_turn_id(item: &Value, turn_id: &TurnId) -> bool {
+    let tid = turn_id.0.trim();
+    non_empty_trimmed_str(item.get("turnId")) == Some(tid)
+        || non_empty_trimmed_str(item.get("userTurnId")) == Some(tid)
+        || non_empty_trimmed_str(item.get("operationId"))
+            .and_then(|op| op.strip_prefix("queue:"))
+            .map(str::trim)
+            == Some(tid)
+}
+
+fn mq_item_ids_consistent_with_turn(item: &Value, expected_turn_id: &str) -> bool {
+    let tid = expected_turn_id.trim();
+    if non_empty_trimmed_str(item.get("turnId")).is_some_and(|v| v != tid) {
+        return false;
+    }
+    if non_empty_trimmed_str(item.get("userTurnId")).is_some_and(|v| v != tid) {
+        return false;
+    }
+    if non_empty_trimmed_str(item.get("operationId"))
+        .and_then(|op| op.strip_prefix("queue:"))
+        .map(str::trim)
+        .is_some_and(|v| v != tid)
+    {
+        return false;
+    }
+    true
+}
+
+fn mq_item_prompt(item: &Value) -> Option<&str> {
+    match (
+        non_empty_trimmed_str(item.get("prompt")),
+        non_empty_trimmed_str(item.get("task")),
     ) {
-        (Some(a), Some(b)) => a == b,
+        (Some(p), Some(t)) if p != t => None,
+        (Some(p), _) => Some(p),
+        (None, Some(t)) => Some(t),
+        (None, None) => None,
+    }
+}
+
+fn normalized_mq_author(item: &Value) -> Option<&str> {
+    non_empty_trimmed_str(item.get("authorUserId"))
+        .or_else(|| non_empty_trimmed_str(item.get("userId")))
+        .or_else(|| non_empty_trimmed_str(item.get("author")))
+        .or_else(|| {
+            non_empty_trimmed_str(item.get("author").and_then(|author| author.get("userId")))
+        })
+}
+
+fn mq_item_input_blocks(item: &Value) -> (Option<&Value>, bool) {
+    if let Some(blocks) = item.get("inputBlocks").filter(|v| !v.is_null()) {
+        return (Some(blocks), false);
+    }
+    if let Some(blocks) = item
+        .get("acpSessionConfig")
+        .and_then(|cfg| cfg.get("inputBlocks"))
+        .filter(|v| !v.is_null())
+    {
+        return (Some(blocks), true);
+    }
+    (None, false)
+}
+
+fn is_canonical_prompt_text_block(blocks: &Value, prompt: &str) -> bool {
+    let Some(arr) = blocks.as_array() else {
+        return false;
+    };
+    if arr.len() != 1 {
+        return false;
+    }
+    let Some(obj) = arr[0].as_object() else {
+        return false;
+    };
+    obj.get("type").and_then(Value::as_str) == Some("text")
+        && non_empty_trimmed_str(obj.get("text")) == Some(prompt)
+        && obj.keys().all(|k| k == "type" || k == "text")
+}
+
+fn same_mq_user_input(existing: &Value, incoming: &Value) -> bool {
+    let Some(incoming_turn_id) = mq_item_turn_id(incoming) else {
+        return false;
+    };
+    if !mq_item_ids_consistent_with_turn(existing, incoming_turn_id) {
+        return false;
+    }
+    let Some(existing_prompt) = mq_item_prompt(existing) else {
+        return false;
+    };
+    let Some(incoming_prompt) = mq_item_prompt(incoming) else {
+        return false;
+    };
+    if existing_prompt != incoming_prompt {
+        return false;
+    }
+    let blocks_matches = match (
+        mq_item_input_blocks(existing),
+        mq_item_input_blocks(incoming),
+    ) {
+        ((Some(ex_blocks), _), (Some(in_blocks), _)) => ex_blocks == in_blocks,
+        ((None, _), (None, _)) => true,
+        ((Some(ex_blocks), true), (None, _)) => {
+            is_canonical_prompt_text_block(ex_blocks, existing_prompt)
+        }
         _ => false,
     };
-    let blocks_matches = existing.get("inputBlocks").filter(|v| !v.is_null())
-        == incoming.get("inputBlocks").filter(|v| !v.is_null());
     let author_matches = normalized_mq_author(existing) == normalized_mq_author(incoming);
-    prompt_matches && blocks_matches && author_matches
+    blocks_matches && author_matches
 }
 
 fn meta_doc_field_json(meta_snap: &RepoMetaSnapshot, doc_id: &str, field: &str) -> Option<Value> {
@@ -723,11 +809,10 @@ pub(super) async fn send_session_message(
                 "turn_id or payload.turnId is required",
             )
         })?;
-    let prompt = require_str(payload, "prompt")?;
-    let author_user_id = optional_str(payload, "userId")
-        .or_else(|| optional_str(payload, "authorUserId"))
-        .or_else(|| optional_str(payload, "author"));
-    let input_blocks = payload.get("inputBlocks").filter(|v| !v.is_null()).cloned();
+    let prompt =
+        require_str(payload, "prompt").or_else(|err| optional_str(payload, "task").ok_or(err))?;
+    let author_user_id = normalized_mq_author(payload);
+    let input_blocks = mq_item_input_blocks(payload).0.cloned();
     let doc_id = session_doc_id(sid);
     let doc = session_doc(ns, sid);
     let mut item = json!({

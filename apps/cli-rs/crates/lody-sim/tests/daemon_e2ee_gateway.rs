@@ -2350,3 +2350,270 @@ async fn lody_client_send_message_idempotency_preserves_order_latest_and_rejects
 
     rt2.stop().await.expect("stop rt2");
 }
+
+#[tokio::test]
+async fn lody_client_ts_enqueued_mq_item_cross_end_idempotency_and_conflicts() {
+    use lody_client::{
+        ClientCommand, ClientHostBridge, ClientReply, ClientStartConfig, LodyClientPort,
+        LodyClientRuntime, PlaintextStubE2eeEngine,
+    };
+    use lody_core::LodyControlBackend;
+    use loro_repo_client::loro_repo_types::repo_meta::upsert_doc;
+    use loro_repo_client::loro_repo_types::{EncryptionPolicy, WirePatch, WireValue};
+    use loro_repo_client::{ClientOptions, NamespaceConfig};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let machine_id = MachineId("m-ts-mq-retry".to_string());
+    let ws = WorkspaceId("ws-ts-mq-retry".to_string());
+    let sid = SessionId("sess-ts-mq-retry".to_string());
+    let doc_id = format!("session-{}", sid.0);
+    let clock = Arc::new(SimClock::default());
+    let kek = Arc::new(common::InMemoryKekCustody::default());
+    let expected = [
+        ("ts-plain", "TS queued task A"),
+        ("ts-with-author", "TS queued task B"),
+        ("ts-with-image", "TS queued task C"),
+    ];
+
+    let hub = LoroEngineHub::open_dir(tmp.path(), machine_id).expect("open hub");
+    let repo_client = hub.engine().connect_in_process(ClientOptions::default());
+    let backend: Arc<dyn LodyControlBackend> = common::make_backend("user-mq-dual");
+    let host_bridge: Arc<dyn ClientHostBridge> = Arc::new(common::SimHostBridge {
+        token: Some("tok-ts-mq-retry".to_string()),
+        kek,
+        passkey: common::MockPasskeyPort,
+    });
+    let rt = Arc::new(LodyClientRuntime::new(
+        repo_client,
+        backend,
+        host_bridge,
+        Arc::new(PlaintextStubE2eeEngine::default()),
+        Arc::clone(&clock) as Arc<dyn ClockPort>,
+    ));
+    let cfg = ClientStartConfig {
+        server_profile: common::test_profile(),
+        base_data_dir: tmp.path().to_path_buf(),
+        initial_workspace_id: None,
+        read_only_offline: true,
+    };
+    rt.start(cfg).await.expect("start runtime");
+    let mut event_rx = rt.subscribe_events().await.expect("subscribe events");
+    let attach_reply = rt
+        .execute(ClientCommand::Workspace {
+            action: "attach".into(),
+            workspace_id: Some(ws.clone()),
+            payload: json!({ "securityMode": { "mode": "plaintext" } }),
+        })
+        .await
+        .expect("attach workspace");
+    assert!(matches!(attach_reply, ClientReply::Json { .. }));
+
+    let ts_client = hub.engine().connect_in_process(ClientOptions::default());
+    let ts_ns = ts_client.namespace(
+        &ws.0,
+        NamespaceConfig {
+            encryption: EncryptionPolicy::Plaintext,
+            ..NamespaceConfig::default()
+        },
+    );
+    let (ts_schema, ts_roots) = ts_session_doc_schema();
+    let ts_blocks_b = json!([{ "type": "text", "text": "TS queued task B" }]);
+    let ts_blocks_c = json!([
+        { "type": "text", "text": "TS queued task C" },
+        { "type": "image", "imageId": "img-ts-c" },
+    ]);
+    let ts_item_with_author = json!({
+        "userTurnId": "ts-with-author",
+        "task": "TS queued task B",
+        "userId": "user-mq-dual",
+        "author": {
+            "v": 1,
+            "kind": "external",
+            "source": "github",
+            "label": "PR",
+        },
+        "timestamp": "2026-01-01T00:00:01.000Z",
+        "operationId": "queue:ts-with-author",
+        "acpSessionConfig": {
+            "prompt": "TS queued task B",
+            "inputBlocks": ts_blocks_b.clone(),
+            "cliType": "builtin",
+            "agentType": "codex",
+        },
+    });
+    let ts_item_with_image = json!({
+        "userTurnId": "ts-with-image",
+        "task": "TS queued task C",
+        "userId": "user-mq-dual",
+        "timestamp": "2026-01-01T00:00:02.000Z",
+        "operationId": "queue:ts-with-image",
+        "acpSessionConfig": {
+            "prompt": "TS queued task C",
+            "inputBlocks": ts_blocks_c.clone(),
+            "cliType": "builtin",
+            "agentType": "codex",
+        },
+    });
+    let ts_seed_patch: WirePatch = serde_json::from_value(json!([
+        { "op": "set", "path": ["session"], "value": { "id": sid.0.as_str() } },
+        {
+            "op": "set",
+            "path": ["mq"],
+            "value": [
+                ts_mq_item("ts-plain", "TS queued task A", "2026-01-01T00:00:00.000Z"),
+                ts_item_with_author,
+                ts_item_with_image,
+            ]
+        }
+    ]))
+    .expect("ts seed patch");
+    ts_ns
+        .doc(doc_id.as_str(), Some(ts_schema))
+        .with_root_containers(ts_roots)
+        .apply_patch(ts_seed_patch.0, None)
+        .await
+        .expect("ts seed mq");
+    let title_val: WireValue =
+        serde_json::from_value(json!("TS Cross-End MQ Session")).expect("title wire");
+    let latest_val: WireValue =
+        serde_json::from_value(json!("ts-with-image")).expect("latest wire");
+    let mq_updated_val: WireValue = serde_json::from_value(json!(1_000)).expect("updatedAt wire");
+    ts_ns
+        .meta()
+        .batch(
+            upsert_doc(
+                doc_id.as_str(),
+                [
+                    ("title", title_val),
+                    ("latestUserMsgId", latest_val),
+                    ("messageQueueUpdatedAt", mq_updated_val),
+                ],
+                std::iter::empty::<String>(),
+            ),
+            None,
+        )
+        .await
+        .expect("ts seed meta");
+    let cids_initial = read_ts_mq_cids(&ts_ns, doc_id.as_str()).await;
+
+    // Identical cross-end retries of TS items (task -> prompt, userId with/without author object,
+    // canonical acpSessionConfig.inputBlocks text mirror or explicit matching inputBlocks) succeed.
+    let ok_retries = [
+        (
+            "ts-plain",
+            json!({ "prompt": "TS queued task A", "userId": "user-mq-dual" }),
+        ),
+        (
+            "ts-with-author",
+            json!({ "prompt": "TS queued task B", "userId": "user-mq-dual" }),
+        ),
+        (
+            "ts-with-author",
+            json!({
+                "prompt": "TS queued task B",
+                "userId": "user-mq-dual",
+                "inputBlocks": ts_blocks_b.clone(),
+            }),
+        ),
+        (
+            "ts-with-image",
+            json!({
+                "prompt": "TS queued task C",
+                "userId": "user-mq-dual",
+                "inputBlocks": ts_blocks_c.clone(),
+            }),
+        ),
+    ];
+    for (tid, payload) in ok_retries {
+        clock.advance_sync_ms(100);
+        let ClientReply::Json { data: reply, .. } = rt
+            .execute(ClientCommand::Session {
+                action: "send_message".into(),
+                workspace_id: ws.clone(),
+                session_id: Some(sid.clone()),
+                turn_id: Some(TurnId(tid.into())),
+                payload,
+            })
+            .await
+            .unwrap_or_else(|err| panic!("expected idempotent retry for '{tid}', got {err:?}"))
+        else {
+            panic!("expected json reply for idempotent retry of {tid}");
+        };
+        assert_eq!(reply["turnId"], tid);
+        assert_eq!(
+            drain_queued_activity_events(&mut event_rx, &ws, &sid),
+            0,
+            "idempotent retry of TS item '{tid}' must not emit queued event"
+        );
+    }
+
+    // Mismatched task/prompt, author/userId, or inputBlocks must reject as Conflict.
+    let conflict_cases = [
+        (
+            "ts-plain changed task/prompt",
+            "ts-plain",
+            json!({ "prompt": "TS queued task A edited", "userId": "user-mq-dual" }),
+        ),
+        (
+            "ts-plain changed userId",
+            "ts-plain",
+            json!({ "prompt": "TS queued task A", "userId": "user-other" }),
+        ),
+        (
+            "ts-plain missing userId",
+            "ts-plain",
+            json!({ "prompt": "TS queued task A" }),
+        ),
+        (
+            "ts-with-author changed userId",
+            "ts-with-author",
+            json!({ "prompt": "TS queued task B", "userId": "user-other" }),
+        ),
+        (
+            "ts-with-author mutated inputBlocks",
+            "ts-with-author",
+            json!({
+                "prompt": "TS queued task B",
+                "userId": "user-mq-dual",
+                "inputBlocks": [{ "type": "text", "text": "TS queued task B mutated" }],
+            }),
+        ),
+        (
+            "ts-with-image dropped non-text inputBlocks",
+            "ts-with-image",
+            json!({ "prompt": "TS queued task C", "userId": "user-mq-dual" }),
+        ),
+    ];
+    for (label, tid, payload) in conflict_cases {
+        let Err(err) = rt
+            .execute(ClientCommand::Session {
+                action: "send_message".into(),
+                workspace_id: ws.clone(),
+                session_id: Some(sid.clone()),
+                turn_id: Some(TurnId(tid.into())),
+                payload,
+            })
+            .await
+        else {
+            panic!("expected Conflict for {label}");
+        };
+        assert_eq!(
+            err.kind,
+            PortErrorKind::Conflict,
+            "expected Conflict error kind for {label}, got {err:?}"
+        );
+        assert_eq!(
+            drain_queued_activity_events(&mut event_rx, &ws, &sid),
+            0,
+            "rejected TS conflict ({label}) must not emit queued notification"
+        );
+    }
+
+    assert_rust_reads_mq_exact(&rt, &ws, &sid, &expected).await;
+    assert_ts_reads_mq_exact(&ts_ns, doc_id.as_str(), &expected).await;
+    assert_both_sides_latest_user_msg_id(&rt, &ts_ns, &ws, &sid, doc_id.as_str(), "ts-with-image")
+        .await;
+    assert_eq!(read_ts_mq_cids(&ts_ns, doc_id.as_str()).await, cids_initial);
+
+    rt.stop().await.expect("stop runtime");
+}
