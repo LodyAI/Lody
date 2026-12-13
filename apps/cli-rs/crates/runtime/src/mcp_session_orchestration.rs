@@ -2574,7 +2574,52 @@ impl DaemonRuntime {
                 ));
             }
         } else {
-            if !already_has_user_entry && let Err(err) = persist_turn_ordinarily(has_ready_mq) {
+            let write_res: PortResult<()> = if !already_has_user_entry {
+                persist_turn_ordinarily(has_ready_mq)
+            } else if entry_status.as_deref() == Some("pending_apply") {
+                // Recover a pre-ACP steer draft (`pending_apply` without unknown/applied
+                // decision) when falling back to ordinary execution (e.g. target is idle).
+                let res = data_plane
+                    .mutate_loro_session_doc(
+                        &req.workspace_id,
+                        &target_sid,
+                        is_roost,
+                        &LoroSessionDocMutation::SetUserTurnStatus {
+                            turn_id: user_turn_id.clone(),
+                            status: "pending".to_string(),
+                            mark_read: false,
+                        },
+                    )
+                    .and_then(|_| {
+                        let mut meta_patch = BTreeMap::new();
+                        meta_patch.insert("latestUserMsgId".to_string(), json!(user_turn_id));
+                        meta_patch.insert("lastMessageAt".to_string(), json!(now_ms));
+                        meta_patch.insert("lastActivityAt".to_string(), json!(now_ms));
+                        data_plane.update_loro_session_meta_fields(
+                            &req.workspace_id,
+                            &target_sid,
+                            &meta_patch,
+                        )
+                    });
+                if res.is_ok()
+                    && is_roost
+                    && delivery_mode == "steer"
+                    && let Some(runner) = local_runner_opt
+                {
+                    runner
+                        .record_roost_steer_not_applied(
+                            &req.workspace_id,
+                            &target_sid,
+                            None,
+                            &user_turn_id,
+                        )
+                        .await;
+                }
+                res
+            } else {
+                Ok(())
+            };
+            if let Err(err) = write_res {
                 let op_err = OperationItemError {
                     code: "CHAT_WRITE_FAILED".to_string(),
                     message: err.message().to_string(),
