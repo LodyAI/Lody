@@ -268,39 +268,85 @@ fn reconcile_single_run(
     record_wake: &mut impl FnMut(Option<i64>),
 ) -> PortResult<()> {
     let mut payload: Value = serde_json::from_str(&run.payload_json).unwrap_or_else(|_| json!({}));
+    let is_loro_prepared_run = payload.get("prepared").is_some();
+    let dp = runtime.data_plane_slot.read().clone();
     match run.state {
         ScheduleRunState::Claimed | ScheduleRunState::SessionPrepared => {
             if let Some((sid, tid)) = resolve_run_target_ids(runtime, workspace_id, run, &payload) {
-                let settled = is_scheduled_turn_settled(runtime, workspace_id, &sid, &tid)?;
-                let durable = runtime
-                    .deps
-                    .history
-                    .is_user_turn_durable(workspace_id, &sid, &tid)
+                if is_loro_prepared_run && let Some(dp_ref) = dp.as_deref() {
+                    let dispatched = crate::ts_schedule_runner::has_loro_session_dispatch_evidence(
+                        dp_ref,
+                        workspace_id,
+                        &sid,
+                        &tid,
+                    )
                     .unwrap_or(false);
-                if settled || durable {
-                    mark_run_state(
-                        runtime,
-                        &run.run_key,
-                        &[ScheduleRunState::Claimed, ScheduleRunState::SessionPrepared],
-                        ScheduleRunState::Dispatched,
-                        &mut payload,
-                        None,
-                        now_ms,
-                    )?;
-                    if settled {
+                    if dispatched {
                         mark_run_state(
                             runtime,
                             &run.run_key,
-                            &[ScheduleRunState::Dispatched],
-                            ScheduleRunState::Finished,
+                            &[ScheduleRunState::Claimed, ScheduleRunState::SessionPrepared],
+                            ScheduleRunState::Dispatched,
                             &mut payload,
                             None,
                             now_ms,
                         )?;
-                    } else {
-                        record_wake(Some(
-                            now_ms.saturating_add(DISPATCHED_RECONCILE_INTERVAL_MS),
-                        ));
+                        let finished = crate::ts_schedule_runner::is_loro_session_finished(
+                            runtime,
+                            dp_ref,
+                            workspace_id,
+                            &sid,
+                            &tid,
+                        )
+                        .unwrap_or(false);
+                        if finished {
+                            mark_run_state(
+                                runtime,
+                                &run.run_key,
+                                &[ScheduleRunState::Dispatched],
+                                ScheduleRunState::Finished,
+                                &mut payload,
+                                None,
+                                now_ms,
+                            )?;
+                        } else {
+                            record_wake(Some(
+                                now_ms.saturating_add(DISPATCHED_RECONCILE_INTERVAL_MS),
+                            ));
+                        }
+                    }
+                } else {
+                    let settled = is_scheduled_turn_settled(runtime, workspace_id, &sid, &tid)?;
+                    let durable = runtime
+                        .deps
+                        .history
+                        .is_user_turn_durable(workspace_id, &sid, &tid)
+                        .unwrap_or(false);
+                    if settled || durable {
+                        mark_run_state(
+                            runtime,
+                            &run.run_key,
+                            &[ScheduleRunState::Claimed, ScheduleRunState::SessionPrepared],
+                            ScheduleRunState::Dispatched,
+                            &mut payload,
+                            None,
+                            now_ms,
+                        )?;
+                        if settled {
+                            mark_run_state(
+                                runtime,
+                                &run.run_key,
+                                &[ScheduleRunState::Dispatched],
+                                ScheduleRunState::Finished,
+                                &mut payload,
+                                None,
+                                now_ms,
+                            )?;
+                        } else {
+                            record_wake(Some(
+                                now_ms.saturating_add(DISPATCHED_RECONCILE_INTERVAL_MS),
+                            ));
+                        }
                     }
                 }
             }
@@ -322,7 +368,51 @@ fn reconcile_single_run(
                 .unwrap_or(DEFAULT_DISPATCH_MAX_AGE_MS);
             let deadline_ms = run.planned_at.saturating_add(max_age_ms);
             if let Some((sid, tid)) = resolve_run_target_ids(runtime, workspace_id, run, &payload) {
-                if is_scheduled_turn_settled(runtime, workspace_id, &sid, &tid)? {
+                if is_loro_prepared_run && let Some(dp_ref) = dp.as_deref() {
+                    let finished = crate::ts_schedule_runner::is_loro_session_finished(
+                        runtime,
+                        dp_ref,
+                        workspace_id,
+                        &sid,
+                        &tid,
+                    )
+                    .unwrap_or(false);
+                    let active = crate::ts_schedule_runner::is_loro_session_active(
+                        runtime,
+                        dp_ref,
+                        workspace_id,
+                        &sid,
+                        &tid,
+                    );
+                    if finished {
+                        mark_run_state(
+                            runtime,
+                            &run.run_key,
+                            &[ScheduleRunState::Dispatched],
+                            ScheduleRunState::Finished,
+                            &mut payload,
+                            None,
+                            now_ms,
+                        )?;
+                    } else if !active && now_ms >= deadline_ms {
+                        mark_run_state(
+                            runtime,
+                            &run.run_key,
+                            &[ScheduleRunState::Dispatched],
+                            ScheduleRunState::Failed,
+                            &mut payload,
+                            Some("DISPATCHED_ACTOR_LOST_TIMEOUT"),
+                            now_ms,
+                        )?;
+                    } else {
+                        let next_wake = if !active {
+                            deadline_ms.min(now_ms.saturating_add(DISPATCHED_RECONCILE_INTERVAL_MS))
+                        } else {
+                            now_ms.saturating_add(DISPATCHED_RECONCILE_INTERVAL_MS)
+                        };
+                        record_wake(Some(next_wake));
+                    }
+                } else if is_scheduled_turn_settled(runtime, workspace_id, &sid, &tid)? {
                     mark_run_state(
                         runtime,
                         &run.run_key,
@@ -433,6 +523,14 @@ pub async fn tick_workspace_schedules(
         }
     }
 
+    crate::ts_schedule_runner::plan_ts_executable_schedules(
+        runtime,
+        workspace_id,
+        &unfinished,
+        now_ms,
+        &mut record_wake,
+    )?;
+
     let pre_dispatch_states = [
         ScheduleRunState::Pending,
         ScheduleRunState::RetryWait,
@@ -514,7 +612,8 @@ fn plan_single_schedule(
                 if is_capacity_deferred(existing, &payload) {
                     has_capacity_deferred = true;
                 }
-                if existing.state == ScheduleRunState::Pending {
+                if existing.state == ScheduleRunState::Pending && payload.get("prepared").is_none()
+                {
                     pending_auto_runs.push((existing.run_key.clone(), payload));
                 }
             }
@@ -662,6 +761,26 @@ async fn process_single_active_run(
         .deps
         .schedule_repo
         .get_managed_schedule(workspace_id, &run.schedule_id)?;
+    if live_schedule.is_none()
+        && let Some(ts_sched) = runtime
+            .deps
+            .schedule_repo
+            .get_ts_executable_schedule(workspace_id, &run.schedule_id)?
+        && crate::ts_schedule_runner::verify_pure_local_ts_workspace_owner(runtime, workspace_id)
+            .is_some()
+    {
+        return crate::ts_schedule_runner::process_ts_active_run(
+            runtime,
+            workspace_id,
+            run,
+            &ts_sched,
+            &mut payload,
+            pre_dispatch_states,
+            now_ms,
+            record_wake,
+        )
+        .await;
+    }
     let expected_act = payload
         .get("activationId")
         .and_then(Value::as_str)
@@ -1071,7 +1190,7 @@ async fn process_single_active_run(
     Ok(())
 }
 
-fn is_session_archived_or_deleted(
+pub(crate) fn is_session_archived_or_deleted(
     runtime: &DaemonRuntime,
     workspace_id: &WorkspaceId,
     session_id: &SessionId,
@@ -1096,7 +1215,7 @@ fn is_session_archived_or_deleted(
         .is_some_and(|info| info.is_archived)
 }
 
-fn mark_run_state(
+pub(crate) fn mark_run_state(
     runtime: &DaemonRuntime,
     run_key: &str,
     allowed_from: &[ScheduleRunState],

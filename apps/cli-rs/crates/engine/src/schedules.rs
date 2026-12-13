@@ -3,10 +3,13 @@ use lody_ports::{
     ClockPort, MachineId, PortError, PortErrorKind, PortResult, ScheduleDestination,
     ScheduleEditPatch, ScheduleListResult, ScheduleMisfirePolicy, ScheduleOverlapPolicy,
     ScheduleProposalInput, ScheduleProposalOutcome, ScheduleRecord, ScheduleRepoPort,
-    ScheduleRetryPolicy, ScheduleSummary, SessionId, UserId, WorkspaceId,
+    ScheduleRetryPolicy, ScheduleSummary, SessionId, TsExecutableSchedule, UserId, WorkspaceId,
     validate_schedule_identifier, validate_schedule_prompt, validate_schedule_rule,
     validate_schedule_title,
 };
+
+#[path = "ts_schedule_exec.rs"]
+mod ts_schedule_exec;
 use loro_json_patch::{JsonOp, JsonPatch, JsonPath, PathSeg};
 use loro_repo_engine::{ClientRequest, DocRootContainerKind, RepoError, RoomKey, RpcResult};
 use loro_repo_types::{FlockOp, TxId, WirePatch, WirePath, WritePrecondition};
@@ -1308,6 +1311,23 @@ impl ScheduleRepoPort for EngineScheduleRepo {
         schedule_id: &str,
     ) -> PortResult<Option<ScheduleRecord>> {
         self.get_record(ScheduleScope::Managed, workspace_id, schedule_id)
+    }
+
+    fn list_ts_executable_schedules(
+        &self,
+        workspace_id: &WorkspaceId,
+        limit: usize,
+        offset: usize,
+    ) -> PortResult<Vec<TsExecutableSchedule>> {
+        self.list_ts_executable_schedules_impl(workspace_id, limit, offset)
+    }
+
+    fn get_ts_executable_schedule(
+        &self,
+        workspace_id: &WorkspaceId,
+        schedule_id: &str,
+    ) -> PortResult<Option<TsExecutableSchedule>> {
+        self.get_ts_executable_schedule_impl(workspace_id, schedule_id)
     }
 
     fn propose_schedule(
