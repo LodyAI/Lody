@@ -75,13 +75,6 @@ fn encode_json_bytes<T: Serialize>(value: &T) -> PortResult<Vec<u8>> {
     serde_json::to_vec(value).map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))
 }
 
-fn decode_json_bytes<T: DeserializeOwned>(bytes: &[u8]) -> Option<T> {
-    match serde_json::from_slice(bytes) {
-        Ok(val) => Some(val),
-        Err(_err) => None,
-    }
-}
-
 fn decode_index_json<T: DeserializeOwned>(bytes: &[u8], table: &str) -> PortResult<T> {
     serde_json::from_slice(bytes).map_err(|e| {
         PortError::new(
@@ -268,9 +261,8 @@ fn recompute_latest_sealed_primary(
         if !missing_keys.is_empty() {
             let vals = index_read_batch(hub, workspace_id, room, &missing_keys)?;
             for (tid, val_opt) in missing_ids.into_iter().zip(vals) {
-                if let Some(bytes) = val_opt
-                    && let Some(info) = decode_json_bytes::<RsTurnIndex>(&bytes)
-                {
+                if let Some(bytes) = val_opt {
+                    let info = decode_index_json::<RsTurnIndex>(&bytes, IDX_TURN_TABLE)?;
                     fetched_turns.insert(tid, info);
                 }
             }
@@ -418,9 +410,9 @@ pub(super) fn ensure_roost_index_caught_up(
         .next()
         .flatten();
         let (mut meta, mut expected_meta_bytes) = match raw_meta_opt {
-            Some(bytes) => match decode_json_bytes::<RsIndexMeta>(&bytes) {
-                Some(parsed) if parsed.version == IDX_VERSION => (parsed, Some(bytes)),
-                _ => (
+            Some(bytes) => match serde_json::from_slice::<RsIndexMeta>(&bytes) {
+                Ok(parsed) if parsed.version == IDX_VERSION => (parsed, Some(bytes)),
+                Ok(_) | Err(_) => (
                     RsIndexMeta {
                         version: IDX_VERSION,
                         event_cursor: 0,
@@ -1174,21 +1166,37 @@ fn resolve_parents_for_new_turn_indexed(
     Ok(Vec::new())
 }
 
+struct CreatedTurnFastPath<'a> {
+    meta_before: &'a RsIndexMeta,
+    expected_meta_bytes: &'a Option<Vec<u8>>,
+    before_cursor: u64,
+    through_cursor: u64,
+    turn_id_hex: &'a str,
+    business_id: Option<&'a str>,
+    segment_id: Option<&'a str>,
+    preloaded_biz: Option<Option<&'a RsBizIndex>>,
+    kind: RsTurnKind,
+    sealed: bool,
+}
+
 fn try_record_created_turn_fast_path(
     hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,
     room: &RoomKey,
-    meta_before: &RsIndexMeta,
-    expected_meta_bytes: &Option<Vec<u8>>,
-    before_cursor: u64,
-    through_cursor: u64,
-    turn_id_hex: &str,
-    business_id: Option<&str>,
-    segment_id: Option<&str>,
-    preloaded_biz: Option<Option<&RsBizIndex>>,
-    kind: RsTurnKind,
-    sealed: bool,
+    fast_path: CreatedTurnFastPath<'_>,
 ) -> PortResult<()> {
+    let CreatedTurnFastPath {
+        meta_before,
+        expected_meta_bytes,
+        before_cursor,
+        through_cursor,
+        turn_id_hex,
+        business_id,
+        segment_id,
+        preloaded_biz,
+        kind,
+        sealed,
+    } = fast_path;
     if before_cursor != meta_before.event_cursor || through_cursor <= before_cursor {
         return Ok(());
     }
@@ -1227,7 +1235,7 @@ fn try_record_created_turn_fast_path(
         let mut biz = match preloaded_biz {
             Some(Some(cached)) => cached.clone(),
             Some(None) => RsBizIndex::default(),
-            None => index_read_batch(
+            None => match index_read_batch(
                 hub,
                 workspace_id,
                 room,
@@ -1236,8 +1244,10 @@ fn try_record_created_turn_fast_path(
             .into_iter()
             .next()
             .flatten()
-            .and_then(|bytes| decode_json_bytes::<RsBizIndex>(&bytes))
-            .unwrap_or_default(),
+            {
+                Some(bytes) => decode_index_json::<RsBizIndex>(&bytes, IDX_BIZ_TABLE)?,
+                None => RsBizIndex::default(),
+            },
         };
         push_sorted_unique(&mut biz.primary_turn_ids, turn_id_hex.to_string());
         if let Some(seg) = segment_id {
@@ -1274,7 +1284,13 @@ pub(super) fn append_indexed_entry(
     entry: &Value,
     seal: bool,
 ) -> PortResult<RoostStoredEntry> {
-    append_indexed_entry_inner(hub, workspace_id, room, state, None, entry, seal, None)
+    let writer = RoostRoomWriter {
+        hub,
+        workspace_id,
+        room,
+        seed: hub.roost_writer_seed_b64(),
+    };
+    append_indexed_entry_inner(writer, state, None, entry, seal, None)
 }
 
 pub(super) fn append_indexed_entry_with_preloaded_biz(
@@ -1286,16 +1302,13 @@ pub(super) fn append_indexed_entry_with_preloaded_biz(
     entry: &Value,
     seal: bool,
 ) -> PortResult<RoostStoredEntry> {
-    append_indexed_entry_inner(
+    let writer = RoostRoomWriter {
         hub,
         workspace_id,
         room,
-        state,
-        preloaded_biz,
-        entry,
-        seal,
-        None,
-    )
+        seed: hub.roost_writer_seed_b64(),
+    };
+    append_indexed_entry_inner(writer, state, preloaded_biz, entry, seal, None)
 }
 
 #[cfg(test)]
@@ -1308,22 +1321,17 @@ pub(super) fn append_indexed_entry_with_interleave(
     seal: bool,
     after_create: &mut dyn FnMut() -> PortResult<()>,
 ) -> PortResult<RoostStoredEntry> {
-    append_indexed_entry_inner(
+    let writer = RoostRoomWriter {
         hub,
         workspace_id,
         room,
-        state,
-        None,
-        entry,
-        seal,
-        Some(after_create),
-    )
+        seed: hub.roost_writer_seed_b64(),
+    };
+    append_indexed_entry_inner(writer, state, None, entry, seal, Some(after_create))
 }
 
 fn append_indexed_entry_inner(
-    hub: &LoroEngineHub,
-    workspace_id: &WorkspaceId,
-    room: &RoomKey,
+    writer: RoostRoomWriter<'_>,
     state: IndexedAppendState<'_>,
     preloaded_biz: Option<Option<&RsBizIndex>>,
     entry: &Value,
@@ -1342,8 +1350,7 @@ fn append_indexed_entry_inner(
             "Roost turn entry must be a JSON object",
         ));
     }
-    let seed = hub.roost_writer_seed_b64().to_string();
-    let local_owner_hex = derive_roost_owner_hex(&seed)?;
+    let local_owner_hex = derive_roost_owner_hex(writer.seed)?;
     let target_id = entry_business_id(entry);
 
     if let Some(tid) = target_id
@@ -1356,10 +1363,7 @@ fn append_indexed_entry_inner(
                 && existing.owner_hex == local_owner_hex
             {
                 let (_next_seq, _sealed) = edit_existing_turn(
-                    hub,
-                    workspace_id,
-                    room,
-                    &seed,
+                    writer,
                     &existing.roost_turn_id,
                     existing.next_seq,
                     Vec::new(),
@@ -1381,16 +1385,22 @@ fn append_indexed_entry_inner(
         ));
     }
 
-    let parents = resolve_parents_for_new_turn_indexed(hub, workspace_id, room, meta, entry)?;
+    let parents = resolve_parents_for_new_turn_indexed(
+        writer.hub,
+        writer.workspace_id,
+        writer.room,
+        meta,
+        entry,
+    )?;
     let Some(business_id) = target_id else {
         let content_json = serde_json::to_string(&json!({ "rawEntry": entry }))
             .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
         let (turn_id_hex, next_seq, _batch_sealed, before_cursor, mut through_cursor) =
             execute_batch_with_cursor(
-                hub,
-                workspace_id,
-                room,
-                &seed,
+                writer.hub,
+                writer.workspace_id,
+                writer.room,
+                writer.seed,
                 vec![RoostBatchWrite::Create {
                     parents,
                     content_json,
@@ -1400,16 +1410,8 @@ fn append_indexed_entry_inner(
             hook()?;
         }
         let fast_path_contiguous = if seal {
-            let (_next_seq, _sealed, seal_before, seal_through) = edit_existing_turn_with_cursor(
-                hub,
-                workspace_id,
-                room,
-                &seed,
-                &turn_id_hex,
-                next_seq,
-                Vec::new(),
-                true,
-            )?;
+            let (_next_seq, _sealed, seal_before, seal_through) =
+                edit_existing_turn_with_cursor(writer, &turn_id_hex, next_seq, Vec::new(), true)?;
             let contiguous = seal_before == through_cursor;
             through_cursor = seal_through;
             contiguous
@@ -1418,19 +1420,21 @@ fn append_indexed_entry_inner(
         };
         if fast_path_contiguous {
             try_record_created_turn_fast_path(
-                hub,
-                workspace_id,
-                room,
-                meta,
-                expected_meta_bytes,
-                before_cursor,
-                through_cursor,
-                &turn_id_hex,
-                None,
-                None,
-                None,
-                RsTurnKind::NonEnvelopePrimary,
-                seal,
+                writer.hub,
+                writer.workspace_id,
+                writer.room,
+                CreatedTurnFastPath {
+                    meta_before: meta,
+                    expected_meta_bytes,
+                    before_cursor,
+                    through_cursor,
+                    turn_id_hex: &turn_id_hex,
+                    business_id: None,
+                    segment_id: None,
+                    preloaded_biz: None,
+                    kind: RsTurnKind::NonEnvelopePrimary,
+                    sealed: seal,
+                },
             )?;
         }
         return Ok(RoostStoredEntry {
@@ -1442,31 +1446,23 @@ fn append_indexed_entry_inner(
     let seg_opt = (!used_segments.is_empty()).then_some(used_segments);
     let segment_id = choose_primary_segment_id(seg_opt, business_id, entry);
     let (turn_id_hex, _next_seq, _sealed, before_cursor, through_cursor) =
-        create_lody_turn_with_cursor(
-            hub,
-            workspace_id,
-            room,
-            &seed,
-            business_id,
-            &segment_id,
-            parents,
-            entry,
-            seal,
-        )?;
+        create_lody_turn_with_cursor(writer, business_id, &segment_id, parents, entry, seal)?;
     try_record_created_turn_fast_path(
-        hub,
-        workspace_id,
-        room,
-        meta,
-        expected_meta_bytes,
-        before_cursor,
-        through_cursor,
-        &turn_id_hex,
-        Some(business_id),
-        Some(&segment_id),
-        preloaded_biz,
-        RsTurnKind::Primary,
-        seal,
+        writer.hub,
+        writer.workspace_id,
+        writer.room,
+        CreatedTurnFastPath {
+            meta_before: meta,
+            expected_meta_bytes,
+            before_cursor,
+            through_cursor,
+            turn_id_hex: &turn_id_hex,
+            business_id: Some(business_id),
+            segment_id: Some(&segment_id),
+            preloaded_biz,
+            kind: RsTurnKind::Primary,
+            sealed: seal,
+        },
     )?;
     Ok(RoostStoredEntry {
         roost_turn_id: turn_id_hex,

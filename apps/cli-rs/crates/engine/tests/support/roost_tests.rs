@@ -469,18 +469,15 @@ fn rust_multi_writer_state_permission_and_supersession_roundtrip() {
         "timestamp": "2026-12-13T00:00:00Z",
         "items": [{ "type": "text", "text": "hello from peer A" }],
     });
-    let (u_turn_id, _, u_sealed) = create_lody_turn(
-        &hub_a,
-        &ws,
-        &room,
-        &seed_a,
-        "u-a-1",
-        "primary",
-        Vec::new(),
-        &user_entry,
-        true,
-    )
-    .expect("peer a create sealed user turn");
+    let writer_a = RoostRoomWriter {
+        hub: &hub_a,
+        workspace_id: &ws,
+        room: &room,
+        seed: &seed_a,
+    };
+    let (u_turn_id, _, u_sealed) =
+        create_lody_turn(writer_a, "u-a-1", "primary", Vec::new(), &user_entry, true)
+            .expect("peer a create sealed user turn");
     assert!(u_sealed);
 
     let asst_entry = json!({
@@ -499,18 +496,9 @@ fn rust_multi_writer_state_permission_and_supersession_roundtrip() {
             }
         ],
     });
-    let (a_turn_id, _, _) = create_lody_turn(
-        &hub_a,
-        &ws,
-        &room,
-        &seed_a,
-        "a-a-1",
-        "primary",
-        Vec::new(),
-        &asst_entry,
-        false,
-    )
-    .expect("peer a create unsealed assistant turn");
+    let (a_turn_id, _, _) =
+        create_lody_turn(writer_a, "a-a-1", "primary", Vec::new(), &asst_entry, false)
+            .expect("peer a create unsealed assistant turn");
 
     let perm_env = json!({
         "lodyHistory": {
@@ -597,17 +585,9 @@ fn rust_multi_writer_state_permission_and_supersession_roundtrip() {
 
     let (u_sealed_hash, a_sealed_hash) = {
         let p_a = &proj.visible[1];
-        let (_, sealed) = edit_existing_turn(
-            &hub_a,
-            &ws,
-            &room,
-            &seed_a,
-            &p_a.roost_turn_id,
-            p_a.next_seq,
-            Vec::new(),
-            true,
-        )
-        .expect("seal a-a-1");
+        let (_, sealed) =
+            edit_existing_turn(writer_a, &p_a.roost_turn_id, p_a.next_seq, Vec::new(), true)
+                .expect("seal a-a-1");
         assert!(sealed);
         let proj2 = read_room_projection(&hub_a, &ws, &room).expect("proj2");
         (
