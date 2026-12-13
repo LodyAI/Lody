@@ -3,9 +3,31 @@ param(
   [string]$Auth='',
   [switch]$NoStart,
   [switch]$Replace,
-  [switch]$NoModifyPath
+  [switch]$NoModifyPath,
+  [switch]$Uninstall,
+  [switch]$Purge,
+  [switch]$RemoveFromAccount,
+  [switch]$KeepAccount,
+  [switch]$Yes
 )
 $ErrorActionPreference='Stop'
+$uninstallArgs=@('uninstall')
+if($Purge){$uninstallArgs+='--purge'}
+if($RemoveFromAccount){$uninstallArgs+='--remove-from-account'}
+if($KeepAccount){$uninstallArgs+='--keep-account'}
+if($Yes){$uninstallArgs+='--yes'}
+if(-not $Uninstall -and $uninstallArgs.Count -gt 1){throw '-Purge, -RemoveFromAccount, -KeepAccount and -Yes only apply with -Uninstall'}
+if($Uninstall -and $Auth){throw '-Auth cannot be combined with -Uninstall.'}
+if($Uninstall){
+  # Prefer the installed program: uninstalling needs no download when it is intact.
+  $dataDir=if($env:LODY_DATA_DIR){$env:LODY_DATA_DIR}else{Join-Path $HOME '.lody'}
+  $service=Join-Path $dataDir 'daemon-managed\service.exe'
+  if(Test-Path -LiteralPath $service -PathType Leaf){
+    & $service @uninstallArgs
+    exit $LASTEXITCODE
+  }
+  Write-Host 'The installed Lody program was not found; downloading the current release to run its uninstall.'
+}
 $base=if($env:LODY_INSTALL_BASE_URL){$env:LODY_INSTALL_BASE_URL.TrimEnd('/')}else{'__LODY_INSTALL_ORIGIN__'}
 $origin=[Uri]$base
 if($origin.Scheme -ne 'https' -and -not($origin.Scheme -eq 'http' -and $origin.IsLoopback)){throw 'Installer origin must use HTTPS'}
@@ -34,6 +56,11 @@ try {
   Invoke-WebRequest -UseBasicParsing -Uri "$releaseBase/node.gz" -OutFile $node -TimeoutSec 600
   & $exe __sea-install-node $node
   if($LASTEXITCODE -ne 0){throw 'Managed Node verification/installation failed'}
+  if($Uninstall){
+    & $exe @uninstallArgs
+    if($LASTEXITCODE -ne 0){throw 'Uninstall did not complete'}
+    return
+  }
   if($NoStart -and $Auth){throw '-Auth connects and starts this machine; it cannot be combined with -NoStart.'}
   $installArgs=if($NoStart){@('daemon','install')}elseif($Auth){@('daemon','install','--start','--autostart','--auth',$Auth)}else{@('daemon','install','--start','--autostart')}
   if($Replace){$installArgs+='--replace'}
