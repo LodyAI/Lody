@@ -404,9 +404,7 @@ function unlinkSymlinks(paths) {
       if (lstatSync(linkPath, { throwIfNoEntry: false })?.isSymbolicLink()) {
         unlinkSync(linkPath);
       }
-    } catch {
-      // Best-effort unlink before removing temporary worktree.
-    }
+    } catch {}
   }
 }
 
