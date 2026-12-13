@@ -516,12 +516,12 @@ fn encrypted_workspace_blocks_private_store_and_locked_shared_launch() {
 }
 
 #[test]
-fn read_only_control_when_empty_defers_migration_and_unknown_mode_stays_guarded() {
+fn unmigrated_private_enumeration_and_migrated_empty_store_authority() {
     use lody_ports::DataPlaneSyncPort;
     use sha2::{Digest, Sha256};
 
     let temp = tempfile::tempdir().unwrap();
-    let ws = WorkspaceId("ordinary-cloud".into());
+    let ws = WorkspaceId("ordinary-authority".into());
     let mid = MachineId("agent-host".into());
     let meta_room = RoomKey::meta();
     let mf_room = RoomKey::flock(format!("{}:mf:{}", ws.0, mid.0));
@@ -530,85 +530,42 @@ fn read_only_control_when_empty_defers_migration_and_unknown_mode_stays_guarded(
         hex::encode(Sha256::digest(json!([ws.0, mid.0]).to_string().as_bytes()))
     ));
     let hub = LoroEngineHub::open_dir(temp.path(), mid.clone()).unwrap();
+
+    // 1. After `list` establishes `migrated: true` empty private store, late Flock-only writes are rejected.
+    assert_eq!(
+        hub.control_machine_agents(&ws, json!({ "action": "list" }))
+            .unwrap()["ok"],
+        true
+    );
+    assert!(store_path.exists());
     hub.flock_put(
         &ws,
-        &meta_room,
-        &["m", &format!("machine-{}", mid.0), "protocolCapabilities"],
-        &json!({ "schedules": 4 }),
+        &mf_room,
+        &["agentConfig", "cfg-late-shared"],
+        &json!({
+            "id": "cfg-late-shared",
+            "machineId": mid.0,
+            "name": "Late Shared Agent",
+            "cliType": "custom",
+            "agentType": "mock-parity-v2",
+            "customAcp": { "command": "/bin/late-shared" },
+            "env": {},
+        }),
     )
     .unwrap();
-
-    // 1. Empty startup probes (`list`, `approvals`, `_jobs`, `_attempt`) must NOT write an empty
-    // `migrated: true` lock file, while still advertising protocolCapabilities.
-    for op in [
-        json!({ "action": "list" }),
-        json!({ "action": "approvals" }),
-        json!({ "action": "_jobs" }),
-        json!({ "action": "_attempt", "id": "missing" }),
-    ] {
-        hub.control_machine_agents(&ws, op).unwrap();
-    }
     assert!(
-        !store_path.exists(),
-        "read-only probes on an empty workspace must not persist migrated:true"
-    );
-    assert!(
-        hub.read_private_machine_agent_configs(&ws, &mid.0)
+        hub.read_agent_config(&ws, &mid.0, "cfg-late-shared")
             .unwrap()
-            .is_none()
+            .is_none(),
+        "migrated:true empty private store must remain strictly authoritative over late Flock rows"
     );
     assert!(
         hub.read_unmigrated_private_machine_agent_configs(&ws, &mid.0)
             .unwrap()
             .is_empty()
     );
-    let caps = hub
-        .flock_get_optional(
-            &ws,
-            &meta_room,
-            &["m", &format!("machine-{}", mid.0), "protocolCapabilities"],
-        )
-        .unwrap()
-        .unwrap();
-    assert_eq!(caps["machineAgentConfig"], json!(1));
 
-    // 2. Shared Flock config synced after startup `list` still resolves (08/09 parity pattern).
-    hub.flock_put(
-        &ws,
-        &mf_room,
-        &["agentConfig", "cfg-cloud-v2"],
-        &json!({
-            "id": "cfg-cloud-v2",
-            "machineId": mid.0,
-            "name": "Late Cloud Agent",
-            "cliType": "custom",
-            "agentType": "mock-parity-v2",
-            "customAcp": { "command": "/bin/cloud-v2" },
-            "env": { "CLOUD_SECRET": "val" },
-        }),
-    )
-    .unwrap();
-    assert_eq!(
-        hub.read_agent_config(&ws, &mid.0, "cfg-cloud-v2")
-            .unwrap()
-            .unwrap()["customAcp"]["command"],
-        "/bin/cloud-v2"
-    );
-
-    // 3. Once shared configs exist, `list` imports them, marks migrated=true, and strips secrets.
-    let listed = hub
-        .control_machine_agents(&ws, json!({ "action": "list" }))
-        .unwrap();
-    assert_eq!(listed["configs"].as_array().unwrap().len(), 1);
-    assert!(store_path.exists());
-    let display = hub
-        .flock_get_optional(&ws, &mf_room, &["agentConfig", "cfg-cloud-v2"])
-        .unwrap()
-        .unwrap();
-    assert!(display.get("customAcp").is_none());
-    assert_eq!(display["env"], json!({}));
-
-    // 4. Unknown securityMode in Meta keeps private store & Meta fallback blocked.
+    // 2. Unknown securityMode in Meta keeps private store & Meta fallback blocked.
     let ws_unknown = WorkspaceId("ws_unknown".into());
     hub.flock_put(
         &ws_unknown,
@@ -650,5 +607,10 @@ fn read_only_control_when_empty_defers_migration_and_unknown_mode_stays_guarded(
             .unwrap()
             .is_none(),
         "unknown workspace securityMode must not fall back to shared/meta configs"
+    );
+    assert!(
+        hub.read_unmigrated_private_machine_agent_configs(&ws_unknown, &mid.0)
+            .unwrap()
+            .is_empty()
     );
 }

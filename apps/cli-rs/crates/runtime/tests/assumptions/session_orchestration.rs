@@ -2685,16 +2685,16 @@ async fn saved_custom_acp_launch_config_survives_reopen_through_first_turn_start
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cloud_startup_list_then_shared_flock_and_unmigrated_private_turn_launch() {
+async fn unmigrated_private_only_turn_launches_and_migrated_empty_store_rejects_late_flock() {
     use lody_ports::DataPlaneSyncPort;
     use sha2::{Digest, Sha256};
 
-    // 1. Startup `list` + `_jobs` on an empty ordinary workspace must not prevent a
-    // remotely-synced Flock agentConfig arriving afterwards from launching its first turn.
+    // 1. Once `control_machine_agents` establishes a `migrated: true` private store,
+    // a later Flock-only write must be rejected rather than falling back to shared Flock.
     let temp = tempfile::tempdir().unwrap();
-    let ws = WorkspaceId("ws-cloud-startup".to_string());
+    let ws = WorkspaceId("ws-migrated-empty".to_string());
     let mid = MachineId("m_rec".to_string());
-    let sid = SessionId("sess-cloud-late".to_string());
+    let sid = SessionId("sess-migrated-empty".to_string());
     let mf_room = DataPlaneRoom::FlockDoc {
         flock_doc_id: format!("{}:mf:{}", ws.0, mid.0),
     };
@@ -2703,11 +2703,6 @@ async fn cloud_startup_list_then_shared_flock_and_unmigrated_private_turn_launch
         hub.control_machine_agents(&ws, json!({ "action": "list" }))
             .unwrap()["ok"],
         true
-    );
-    assert_eq!(
-        hub.control_machine_agents(&ws, json!({ "action": "_jobs" }))
-            .unwrap(),
-        json!([])
     );
 
     hub.flock_put_batch(
@@ -2718,7 +2713,7 @@ async fn cloud_startup_list_then_shared_flock_and_unmigrated_private_turn_launch
             &json!({
                 "id": "cfg-cloud-late",
                 "machineId": mid.0,
-                "name": "Cloud Late",
+                "name": "Late Shared Rejected",
                 "cliType": "custom",
                 "agentType": "mock-parity-v2",
                 "customAcp": { "command": "/opt/lody-test/cloud-late", "args": ["--cloud"] },
@@ -2731,9 +2726,9 @@ async fn cloud_startup_list_then_shared_flock_and_unmigrated_private_turn_launch
         &ws,
         &DataPlaneRoom::Meta,
         &[
-            (&["e", "session-sess-cloud-late"], &json!(true)),
+            (&["e", "session-sess-migrated-empty"], &json!(true)),
             (
-                &["m", "session-sess-cloud-late"],
+                &["m", "session-sess-migrated-empty"],
                 &json!({
                     "machineId": mid.0,
                     "cliType": "custom",
@@ -2754,7 +2749,6 @@ async fn cloud_startup_list_then_shared_flock_and_unmigrated_private_turn_launch
         Duration::from_secs(60),
     );
     let runtime = runtime.with_data_plane(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>);
-    let prompt_sent = acp.prompt_notify.subscribe_next();
     let caller = VerifiedPrincipal::LocalHost {
         caller_pid: None,
         account_id: None,
@@ -2766,28 +2760,38 @@ async fn cloud_startup_list_then_shared_flock_and_unmigrated_private_turn_launch
             &sid,
             serde_json::from_value(json!({
                 "turnId": "turn-cloud-late-1",
-                "prompt": "run late flock config",
+                "prompt": "must not launch late flock after migrated:true",
                 "configOptionValues": {},
                 "status": "pending",
             }))
             .unwrap(),
         )
         .unwrap();
-    let sink = wait_for_acp_sink(&acp).await;
-    tokio::time::timeout(Duration::from_secs(5), prompt_sent)
-        .await
-        .expect("late shared Flock config after empty startup list must launch");
-    {
-        let specs = acp.launch_specs.lock().unwrap();
-        assert_eq!(specs[0].command, PathBuf::from("/opt/lody-test/cloud-late"));
-        assert_eq!(
-            specs[0].env.get("CLOUD_TOKEN").map(String::as_str),
-            Some("late-secret")
-        );
+
+    let mut failed_noticed = false;
+    for _ in 0..80 {
+        if let Some(last_failed) = hub
+            .flock_get_value(
+                &ws,
+                &DataPlaneRoom::Meta,
+                &["m", "session-sess-migrated-empty", "lastFailedUserMsgId"],
+            )
+            .unwrap()
+            && last_failed == json!("turn-cloud-late-1")
+        {
+            failed_noticed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    sink.on_acp_event(AcpInboundEvent::PromptFinished {
-        stop_reason: "end_turn".to_string(),
-    });
+    assert!(
+        failed_noticed,
+        "turn must fail when private store is migrated:true and empty"
+    );
+    assert!(
+        acp.launch_specs.lock().unwrap().is_empty(),
+        "late shared Flock row must never launch once migrated:true private store exists"
+    );
 
     // 2. Unmigrated TS v1 store with only private A launches default turn (no agentConfigId),
     // then survives `list` migration + reopen.
@@ -2867,9 +2871,10 @@ async fn cloud_startup_list_then_shared_flock_and_unmigrated_private_turn_launch
         .expect("default turn with only private A in unmigrated store must launch");
     {
         let specs = acp.launch_specs.lock().unwrap();
-        assert_eq!(specs[1].command, PathBuf::from("/opt/lody-test/private-a"));
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].command, PathBuf::from("/opt/lody-test/private-a"));
         assert_eq!(
-            specs[1].env.get("PRIV_KEY").map(String::as_str),
+            specs[0].env.get("PRIV_KEY").map(String::as_str),
             Some("priv-val")
         );
     }
