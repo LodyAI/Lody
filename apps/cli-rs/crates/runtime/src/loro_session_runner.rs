@@ -22,6 +22,9 @@ use crate::loro_cancel::{
     persist_pause_inbox_and_mq, precheck_slot_cancel, resolve_doc_cancel_async,
     resolve_meta_cancel_async, wait_cancel_waiters,
 };
+use crate::loro_local_project_delete::{
+    LocalProjectDeleteCoordinator, process_delete_local_project_commands,
+};
 use crate::loro_session_lifecycle::{
     ArchiveTombstoneMap, SessionSlotMap, WorkspaceMetaLifecycleState, clear_archive_tombstone,
     dp_discard_legacy_flock_commands, dp_list_machine_sessions_checked, dp_read_session_meta_entry,
@@ -67,6 +70,7 @@ use tokio_util::sync::CancellationToken;
 
 const STREAM_FLUSH_INTERVAL: Duration = Duration::from_millis(45);
 
+mod accessors;
 mod rpc_turns;
 use rpc_turns::RpcPendingTurnMap;
 #[derive(Clone)]
@@ -88,6 +92,7 @@ pub(crate) struct LoroSessionRunner {
     seen_cancel_markers: SeenCancelMarkerMap,
     startup_recovered_sessions: Arc<Mutex<BTreeSet<(String, String)>>>,
     meta_lifecycle: Arc<WorkspaceMetaLifecycleState>,
+    local_project_delete: Arc<LocalProjectDeleteCoordinator>,
     archived_sessions: Arc<RwLock<Option<ArchiveTombstoneMap>>>,
     warm_agent_seq: Arc<AtomicU64>,
     shutdown_token: CancellationToken,
@@ -123,78 +128,17 @@ impl LoroSessionRunner {
             seen_cancel_markers: Arc::new(Mutex::new(BTreeMap::new())),
             startup_recovered_sessions: Arc::new(Mutex::new(BTreeSet::new())),
             meta_lifecycle: Arc::new(WorkspaceMetaLifecycleState::default()),
+            local_project_delete: Arc::new(LocalProjectDeleteCoordinator::default()),
             archived_sessions: Arc::new(RwLock::new(None)),
             warm_agent_seq: Arc::new(AtomicU64::new(1)),
             shutdown_token: CancellationToken::new(),
         }
     }
 
-    pub(crate) fn with_data_dir(mut self, data_dir: Option<PathBuf>) -> Self {
-        self.data_dir = data_dir;
-        self
-    }
-
-    pub(crate) fn set_archived_sessions(&self, tombstones: ArchiveTombstoneMap) {
-        *self.archived_sessions.write() = Some(tombstones);
-    }
-
-    pub(crate) fn known_workspace_ids(&self) -> Vec<String> {
-        self.known_workspaces.lock().iter().cloned().collect()
-    }
-
     fn note_known_workspace(&self, workspace_id: &WorkspaceId) {
         if !workspace_id.0.is_empty() && workspace_id.0 != "*" {
             self.known_workspaces.lock().insert(workspace_id.0.clone());
         }
-    }
-
-    pub(crate) fn is_session_archived(&self, workspace_id: &WorkspaceId, session_id: &str) -> bool {
-        self.slots
-            .lock()
-            .get(&(workspace_id.0.clone(), session_id.to_string()))
-            .is_some_and(|slot| slot.lock().state.is_archived())
-    }
-
-    pub(crate) fn set_permission_timeout(&self, timeout: Duration) {
-        *self.permission_timeout.write() = timeout;
-        let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
-        let map = self.slots.lock();
-        for slot in map.values() {
-            slot.lock().state.permission_timeout_ms = timeout_ms;
-        }
-    }
-
-    pub(crate) fn set_push_sink(&self, sink: Arc<dyn DataPlanePushSink>) {
-        *self.push_sink.write() = Some(sink);
-    }
-
-    pub(crate) fn set_roost_mutated_callback(&self, cb: RoostMutatedCallback) {
-        *self.roost_mutated.write() = Some(cb);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn has_session(&self, workspace_id: &WorkspaceId, session_id: &str) -> bool {
-        let key = (workspace_id.0.clone(), session_id.to_string());
-        if self.slots.lock().contains_key(&key) {
-            return true;
-        }
-        if self.rpc_pending_turns.lock().contains_key(&key) {
-            return true;
-        }
-        false
-    }
-
-    pub(crate) fn active_session_ids(&self) -> Vec<String> {
-        let now_ms = self.deps.clock.now_epoch_ms().as_u64();
-        let map = self.slots.lock();
-        let mut active = Vec::new();
-        for ((_, sid), slot) in &*map {
-            let guard = slot.lock();
-            if guard.state.is_busy() || guard.state.has_live_out_of_turn_work(now_ms) {
-                active.push(sid.clone());
-            }
-        }
-        active
     }
 
     fn current_permission_timeout_ms(&self) -> u64 {
@@ -1076,23 +1020,26 @@ impl LoroSessionRunner {
         let mid = self.deps.machine_id.0.clone();
         match room {
             DataPlaneRoom::FlockDoc { flock_doc_id } => {
-                let expected = format!("{}:mf:{mid}", workspace_id.0);
-                if flock_doc_id != expected {
-                    return;
-                }
-                let discarded = dp_discard_legacy_flock_commands(
-                    Arc::clone(&self.data_plane),
-                    workspace_id.clone(),
-                    mid,
-                )
-                .await;
-                if discarded > 0 {
-                    self.notify_room(
-                        &workspace_id.0,
-                        DataPlaneRoom::FlockDoc {
-                            flock_doc_id: expected,
-                        },
-                    );
+                let expected_mf = format!("{}:mf:{mid}", workspace_id.0);
+                let expected_wf = format!("{}:wf:workspace", workspace_id.0);
+                if flock_doc_id == expected_mf {
+                    let discarded = dp_discard_legacy_flock_commands(
+                        Arc::clone(&self.data_plane),
+                        workspace_id.clone(),
+                        mid,
+                    )
+                    .await;
+                    if discarded > 0 {
+                        self.notify_room(
+                            &workspace_id.0,
+                            DataPlaneRoom::FlockDoc {
+                                flock_doc_id: expected_mf,
+                            },
+                        );
+                    }
+                    process_delete_local_project_commands(self, &workspace_id).await;
+                } else if flock_doc_id == expected_wf {
+                    process_delete_local_project_commands(self, &workspace_id).await;
                 }
             }
             DataPlaneRoom::Meta => {
@@ -1186,6 +1133,8 @@ impl LoroSessionRunner {
                         self.schedule_session_drain(workspace_id.clone(), info.session_id.clone());
                     }
                 }
+                drop(_meta_guard);
+                process_delete_local_project_commands(self, &workspace_id).await;
             }
             DataPlaneRoom::Doc { doc_id } => {
                 let Some(session_id) = doc_id.strip_prefix("session-").map(ToOwned::to_owned)

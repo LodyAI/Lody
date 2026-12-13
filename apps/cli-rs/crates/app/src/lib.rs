@@ -45,9 +45,9 @@ pub use lody_ports::{
     TerminalOutboundEvent, TerminalSnapshot, TurnDiffSummary, TurnId, TurnTerminalOutcome, UserId,
     VerifiedPrincipal, VirtualClock, WorkspaceBundleExportSummary, WorkspaceBundleGap,
     WorkspaceBundleImportCounts, WorkspaceBundleImportOutcome, WorkspaceBundlePlan,
-    WorkspaceBundlePlanRoom, WorkspaceBundlePort, WorkspaceId, WorkspaceSecurityMode,
-    encode_uri_component, get_machine_monitor_observer_key, get_machine_monitor_snapshot_key,
-    platform_machine_monitor_sample_ms,
+    WorkspaceBundlePlanRoom, WorkspaceBundlePort, WorkspaceCatalogBaselineStatus, WorkspaceId,
+    WorkspaceSecurityMode, encode_uri_component, get_machine_monitor_observer_key,
+    get_machine_monitor_snapshot_key, platform_machine_monitor_sample_ms,
 };
 pub use mcp_session_read::{
     DEFAULT_MCP_SESSION_HISTORY_LIMIT, DEFAULT_MCP_SESSION_HISTORY_TOKENS,
