@@ -1493,3 +1493,251 @@ fn unbatched_ts_automation_orphan_adopts_only_when_idle_and_unbatched() {
             .unwrap()
     );
 }
+
+#[test]
+fn ts_fenced_submitting_batch_recovers_to_unknown_preserving_rust_undelivered_recovery_and_restart()
+{
+    use lody_ports::InboxInputPresence;
+
+    let dir = tempfile::tempdir().unwrap();
+    let layout = SqliteDataLayout::with_machine_id(dir.path(), "mach_ts_fence");
+    let db_path = layout.operations_db();
+    let ws = WorkspaceId("ws_ts_fence".to_string());
+    let sid = SessionId("00000000-0000-4000-8000-000000000771".to_string());
+    let sid_cross = SessionId("00000000-0000-4000-8000-000000000772".to_string());
+    let sid_rust = SessionId("00000000-0000-4000-8000-000000000773".to_string());
+    let uid = UserId("u_ts_fence".to_string());
+
+    {
+        let _init = SqliteStore::open(layout.clone()).unwrap();
+    }
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute(
+            "INSERT INTO inbox_modes (workspace_id, owner, protocol) VALUES (?1, 'ts-owner-1', 2)",
+            rusqlite::params![&ws.0],
+        )
+        .unwrap();
+
+        // 1. Real TS accept -> begin -> prepare -> fence: active execution + `submitting` batch + unconsumed member.
+        conn.execute(
+            "INSERT INTO inbox_sessions
+             (workspace_id, session_id, user_id, revision, paused, blocked, active_execution, active_input, last_chain_depth)
+             VALUES (?1, ?2, ?3, 1, 0, 0, 'exec_ts_1', 't_ts_fenced', 0)",
+            rusqlite::params![&ws.0, &sid.0, &uid.0],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO inbox_inputs
+             (workspace_id, session_id, user_id, input_id, kind, revision, canceled, finished)
+             VALUES (?1, ?2, ?3, 't_ts_fenced', 'human', 1, 0, 0)",
+            rusqlite::params![&ws.0, &sid.0, &uid.0],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO inbox_results
+             (sequence, workspace_id, session_id, user_id, operation_id, operation_kind,
+              source_turn_id, chain_depth, completion_json, automatic_eligible, claim, consumed)
+             VALUES (1, ?1, ?2, ?3, 'op_ts_member_1', 'delegated_task', 't_src', 0,
+                     '{\"type\":\"result\",\"value\":{\"items\":[]}}', 1, 'ts-batch-uuid-1', 0)",
+            rusqlite::params![&ws.0, &sid.0, &uid.0],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO inbox_batches
+             (batch_id, workspace_id, session_id, user_id, input_id, kind, config_json,
+              revision, owner, watermark, member_count, chain_depth, state, cause)
+             VALUES ('ts-batch-uuid-1', ?1, ?2, ?3, 't_ts_fenced', 'human',
+                     '{\"prompt\":\"OLD-FENCED-BODY\"}', 1, 'ts-owner-1', 1, 1, 0, 'submitting', NULL)",
+            rusqlite::params![&ws.0, &sid.0, &uid.0],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO inbox_members (batch_id, sequence) VALUES ('ts-batch-uuid-1', 1)",
+            [],
+        )
+        .unwrap();
+
+        // 2. Previous TS owner (`ts-owner-0` != `ts-owner-1`) left a `submitting` batch even with NULL active_execution.
+        conn.execute(
+            "INSERT INTO inbox_sessions
+             (workspace_id, session_id, user_id, revision, paused, blocked, active_execution, active_input, last_chain_depth)
+             VALUES (?1, ?2, ?3, 1, 0, 0, NULL, NULL, 0)",
+            rusqlite::params![&ws.0, &sid_cross.0, &uid.0],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO inbox_inputs
+             (workspace_id, session_id, user_id, input_id, kind, revision, canceled, finished)
+             VALUES (?1, ?2, ?3, 't_cross_owner', 'human', 1, 0, 0)",
+            rusqlite::params![&ws.0, &sid_cross.0, &uid.0],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO inbox_batches
+             (batch_id, workspace_id, session_id, user_id, input_id, kind, config_json,
+              revision, owner, watermark, member_count, chain_depth, state, cause)
+             VALUES ('ts-batch-cross', ?1, ?2, ?3, 't_cross_owner', 'human',
+                     '{\"prompt\":\"CROSS-OWNER-BODY\"}', 1, 'ts-owner-0', 1, 1, 0, 'submitting', NULL)",
+            rusqlite::params![&ws.0, &sid_cross.0, &uid.0],
+        )
+        .unwrap();
+
+        // 3. Rust native undelivered `submitting` batch (matching owner, NO active_execution, NO active_input).
+        conn.execute(
+            "INSERT INTO inbox_sessions
+             (workspace_id, session_id, user_id, revision, paused, blocked, active_execution, active_input, last_chain_depth)
+             VALUES (?1, ?2, ?3, 1, 0, 0, NULL, NULL, 0)",
+            rusqlite::params![&ws.0, &sid_rust.0, &uid.0],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO inbox_inputs
+             (workspace_id, session_id, user_id, input_id, kind, revision, canceled, finished)
+             VALUES (?1, ?2, ?3, 't_rust_submitting', 'human', 1, 0, 0)",
+            rusqlite::params![&ws.0, &sid_rust.0, &uid.0],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO inbox_batches
+             (batch_id, workspace_id, session_id, user_id, input_id, kind, config_json,
+              revision, owner, watermark, member_count, chain_depth, state, cause)
+             VALUES ('batch:rust:native', ?1, ?2, ?3, 't_rust_submitting', 'human',
+                     '{\"prompt\":\"RUST-NATIVE-UNDELIVERED\"}', 1, 'ts-owner-1', 1, 1, 0, 'submitting', NULL)",
+            rusqlite::params![&ws.0, &sid_rust.0, &uid.0],
+        )
+        .unwrap();
+    }
+
+    // Restart #1: TS fenced & cross-owner batches must become `unknown` (ended, consumed),
+    // while Rust native undelivered `submitting` recovers to `prepared`.
+    {
+        let store = SqliteStore::open(layout.clone()).unwrap();
+        assert_eq!(
+            store
+                .input_presence(&ws, &sid, &TurnId("t_ts_fenced".to_string()))
+                .unwrap(),
+            Some(InboxInputPresence::Finished)
+        );
+        assert!(
+            store
+                .is_input_ended(&ws, &sid, &TurnId("t_ts_fenced".to_string()))
+                .unwrap()
+        );
+        assert!(
+            store
+                .list_pending_inbox_inputs(&ws, &sid)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(store.claim_next_runnable(&ws, &sid).unwrap().is_none());
+        assert!(
+            store
+                .is_input_ended(&ws, &sid_cross, &TurnId("t_cross_owner".to_string()))
+                .unwrap()
+        );
+        assert!(
+            store
+                .claim_next_runnable(&ws, &sid_cross)
+                .unwrap()
+                .is_none()
+        );
+
+        let rust_recovered = store.claim_next_runnable(&ws, &sid_rust).unwrap().unwrap();
+        assert_eq!(rust_recovered.turn_id.0, "t_rust_submitting");
+        assert_eq!(rust_recovered.prompt_text, "RUST-NATIVE-UNDELIVERED");
+
+        // New SendChat on `sid` must NOT inherit the old fenced TS batch or its consumed member.
+        assert_eq!(
+            store
+                .admit_turn(&AdmittedTurnInput {
+                    mcp_server_ids: Vec::new(),
+                    workspace_id: ws.clone(),
+                    session_id: sid.clone(),
+                    turn_id: TurnId("t_new_chat".to_string()),
+                    category: InboxCategory::Human,
+                    verified_requester: uid.clone(),
+                    prompt_text: "NEW-SYNTHETIC-CHAT".to_string(),
+                    adapter_id: "codex".to_string(),
+                    custom_acp: None,
+                    signed_intent_verified: true,
+                    signature_hex: None,
+                })
+                .unwrap(),
+            AdmissionVerdict::Admitted
+        );
+        let claimed = store.claim_next_runnable(&ws, &sid).unwrap().unwrap();
+        assert_eq!(claimed.turn_id.0, "t_new_chat");
+        assert_eq!(claimed.prompt_text, "NEW-SYNTHETIC-CHAT");
+        store
+            .update_submission_stage(&ws, &sid, &claimed.turn_id, SubmissionStage::Submitted)
+            .unwrap();
+        store
+            .update_submission_stage(&ws, &sid, &claimed.turn_id, SubmissionStage::Settled)
+            .unwrap();
+
+        // Admit a follow-up task left in Rust `submitting` across Restart #2.
+        store
+            .admit_turn(&AdmittedTurnInput {
+                mcp_server_ids: Vec::new(),
+                workspace_id: ws.clone(),
+                session_id: sid.clone(),
+                turn_id: TurnId("t_followup_after_restart".to_string()),
+                category: InboxCategory::Human,
+                verified_requester: uid.clone(),
+                prompt_text: "FOLLOWUP-AFTER-RESTART".to_string(),
+                adapter_id: "codex".to_string(),
+                custom_acp: None,
+                signed_intent_verified: true,
+                signature_hex: None,
+            })
+            .unwrap();
+        let next = store.claim_next_runnable(&ws, &sid).unwrap().unwrap();
+        assert_eq!(next.turn_id.0, "t_followup_after_restart");
+    }
+
+    // Restart #2: old TS fenced batch stays `unknown` + `finished` + `consumed`; new task resumes cleanly.
+    let reopened = SqliteStore::open(layout.clone()).unwrap();
+    let conn = Connection::open(&db_path).unwrap();
+    let (batch_state, cause): (String, Option<String>) = conn
+        .query_row(
+            "SELECT state, cause FROM inbox_batches WHERE batch_id = 'ts-batch-uuid-1'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(batch_state, "unknown");
+    assert_eq!(
+        cause.as_deref(),
+        Some("Previous owner exited without a final receipt")
+    );
+    let consumed: i64 = conn
+        .query_row(
+            "SELECT consumed FROM inbox_results WHERE operation_id = 'op_ts_member_1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(consumed, 1);
+    let (active_exec, active_inp): (Option<String>, Option<String>) = conn
+        .query_row(
+            "SELECT active_execution, active_input FROM inbox_sessions WHERE workspace_id = ?1 AND session_id = ?2",
+            rusqlite::params![&ws.0, &sid.0],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(active_exec, None);
+    assert_eq!(active_inp, None);
+    let release_outcome: String = conn
+        .query_row(
+            "SELECT outcome FROM inbox_releases WHERE execution_id = 'exec_ts_1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(release_outcome, "failed");
+
+    let followup = reopened.claim_next_runnable(&ws, &sid).unwrap().unwrap();
+    assert_eq!(followup.turn_id.0, "t_followup_after_restart");
+    assert_eq!(followup.prompt_text, "FOLLOWUP-AFTER-RESTART");
+}
