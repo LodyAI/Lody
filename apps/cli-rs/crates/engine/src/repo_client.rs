@@ -4,9 +4,10 @@ use crate::session_loro::{
 };
 use lody_ports::{
     EnginePort, EpochKeyMaterial, LocalProjectId, MachineId, MachineSignTurnRequest,
-    MachineSignedTurnIntent, PortError, PortErrorKind, PortResult, QueuedDraftItem, SessionId,
-    SessionMetaSnapshot, SessionPullRequestLink, SessionRunStatus, TurnId, UserId, WorkspaceId,
-    WorkspaceRemoteSyncConfig, WorkspaceRemoteSyncOutcome, WorkspaceSecurityMode,
+    MachineSignedTurnIntent, PortError, PortErrorKind, PortResult, QueuedDraftItem,
+    SessionDocAutomationTurnProbe, SessionId, SessionMetaSnapshot, SessionPullRequestLink,
+    SessionRunStatus, TurnId, UserId, WorkspaceId, WorkspaceRemoteSyncConfig,
+    WorkspaceRemoteSyncOutcome, WorkspaceSecurityMode,
 };
 use loro_json_patch::{JsonOp, JsonPatch, JsonPath, JsonValue, PathSeg};
 use loro_repo_engine::{
@@ -727,5 +728,21 @@ impl EnginePort for RepoEngineClient {
         remote_id: &str,
     ) -> PortResult<()> {
         self.hub.remove_remote(workspace_id, remote_id)
+    }
+
+    fn probe_session_doc_automation_turn(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+        receipt_id: &str,
+        turn_id: &TurnId,
+    ) -> PortResult<Option<SessionDocAutomationTurnProbe>> {
+        crate::session_read::probe_session_doc_automation_turn(
+            &self.hub,
+            workspace_id,
+            &session_id.0,
+            receipt_id,
+            &turn_id.0,
+        )
     }
 }

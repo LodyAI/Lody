@@ -303,6 +303,18 @@ pub trait EnginePort: Send + Sync {
     ) -> PortResult<()> {
         Ok(())
     }
+    /// Inspects session Loro/Meta state for positive confirmation before orphan recovery.
+    fn probe_session_doc_automation_turn(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _session_id: &SessionId,
+        _receipt_id: &str,
+        _turn_id: &TurnId,
+    ) -> PortResult<Option<SessionDocAutomationTurnProbe>> {
+        Err(PortError::capability_unavailable(
+            "probeSessionDocAutomationTurn",
+        ))
+    }
 }
 
 pub trait HistoryPort: Send + Sync {
@@ -770,6 +782,22 @@ pub fn read_turn_mcp_server_ids(config: Option<&Value>) -> Vec<String> {
         .filter(|id| !id.is_empty())
         .map(str::to_owned)
         .collect()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionDocAutomationTurnProbe {
+    pub doc_present: bool,
+    pub in_message_queue: bool,
+    pub mq_unreadable: bool,
+    pub in_doc_history: bool,
+    pub canceled_in_doc: bool,
+    pub ledger_present: bool,
+    pub processing_active: bool,
+    pub handled_by_meta: bool,
+    pub pending_in_meta: bool,
+    pub queue_paused: bool,
+    pub deleted_or_archived: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]

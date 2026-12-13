@@ -1,7 +1,10 @@
 use crate::hub::{LoroEngineHub, map_v2_err};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use lody_ports::{PortError, PortErrorKind, PortResult, SessionDocReadSnapshot, WorkspaceId};
+use lody_ports::{
+    PortError, PortErrorKind, PortResult, SessionDocAutomationTurnProbe, SessionDocReadSnapshot,
+    WorkspaceId,
+};
 use loro::{LoroDoc, LoroValue};
 use loro_repo_engine::{ClientRequest, RepoError, RoomKey, RpcResult};
 use serde_json::{Value, json};
@@ -164,6 +167,181 @@ pub(crate) fn read_session_doc_snapshot_fields(
         history,
         queued_count,
     }))
+}
+
+fn non_empty_trimmed_value_str(val: Option<&Value>) -> Option<&str> {
+    val.and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn probe_meta_maps(
+    maps: &[Option<&serde_json::Map<String, Value>>],
+    workspace_id: &WorkspaceId,
+    receipt_id: &str,
+    turn_id: &str,
+    probe: &mut SessionDocAutomationTurnProbe,
+) {
+    for meta in maps.iter().flatten() {
+        if meta
+            .get("queuePromotionLedger")
+            .and_then(|v| v.get(receipt_id))
+            .is_some_and(|v| !v.is_null())
+        {
+            probe.ledger_present = true;
+        }
+        if non_empty_trimmed_value_str(meta.get("processingUserMsgId")).is_some() {
+            probe.processing_active = true;
+        }
+        if non_empty_trimmed_value_str(meta.get("lastHandledUserMsgId")) == Some(turn_id)
+            || non_empty_trimmed_value_str(meta.get("settledActivationUserMsgId")) == Some(turn_id)
+        {
+            probe.handled_by_meta = true;
+        }
+        if non_empty_trimmed_value_str(meta.get("lastCanceledTurn")) == Some(turn_id) {
+            probe.canceled_in_doc = true;
+        }
+        let fenced = meta.get("importFence").is_some_and(|fence| {
+            fence.get("workspaceId").and_then(Value::as_str) == Some(workspace_id.0.as_str())
+                && fence
+                    .get("turnIds")
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| {
+                        arr.iter()
+                            .any(|v| non_empty_trimmed_value_str(Some(v)) == Some(turn_id))
+                    })
+        });
+        if non_empty_trimmed_value_str(meta.get("latestUserMsgId")) == Some(turn_id)
+            || meta
+                .get("steerTurnStatuses")
+                .and_then(|v| v.get(turn_id))
+                .is_some_and(|v| !v.is_null())
+            || non_empty_trimmed_value_str(meta.get("lastMissingHistoryUserMsgId")) == Some(turn_id)
+            || meta
+                .get("missingHistoryUserMsgIds")
+                .and_then(|v| v.get(turn_id))
+                .and_then(Value::as_bool)
+                == Some(true)
+            || fenced
+        {
+            probe.pending_in_meta = true;
+        }
+        if meta.get("queuePaused").and_then(Value::as_bool) == Some(true) {
+            probe.queue_paused = true;
+        }
+        if meta.get("deleted").and_then(Value::as_bool) == Some(true)
+            || meta.get("isArchived").and_then(Value::as_bool) == Some(true)
+        {
+            probe.deleted_or_archived = true;
+        }
+    }
+}
+
+/// Inspects both Flock session metadata and the session Loro document (`mq`, `history`,
+/// `cancelRequest`, and `meta`) without creating a missing room.
+pub(crate) fn probe_session_doc_automation_turn(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    session_id: &str,
+    receipt_id: &str,
+    turn_id: &str,
+) -> PortResult<Option<SessionDocAutomationTurnProbe>> {
+    let Some(flock_meta) =
+        crate::session_loro::read_session_meta_fields(hub, workspace_id, session_id)?
+    else {
+        return Ok(None);
+    };
+
+    let doc_lock = hub.session_doc_lock(workspace_id, session_id);
+    let _doc_guard = doc_lock.lock();
+    let room = RoomKey::doc(format!("session-{session_id}"));
+    let res = match hub.engine().execute(ClientRequest::LoroExportRaw {
+        namespace: workspace_id.0.clone(),
+        room,
+    }) {
+        Ok(res) => res,
+        Err(RepoError::RoomNotFound(_)) => return Ok(None),
+        Err(err) => return Err(map_v2_err(err)),
+    };
+    let RpcResult::RawBytes { bytes_b64, .. } = res else {
+        return Err(PortError::new(
+            PortErrorKind::Internal,
+            "unexpected rpc result for loro_export_raw",
+        ));
+    };
+    let mut probe = SessionDocAutomationTurnProbe::default();
+    if bytes_b64.is_empty() {
+        return Ok(Some(probe));
+    }
+    let bytes = STANDARD
+        .decode(&bytes_b64)
+        .map_err(|err| PortError::from_source(PortErrorKind::Internal, err.to_string(), err))?;
+    if bytes.is_empty() {
+        return Ok(Some(probe));
+    }
+    let doc = LoroDoc::new();
+    doc.import(&bytes)
+        .map_err(|err| PortError::from_source(PortErrorKind::Internal, err.to_string(), err))?;
+    let root = loro_value_to_json(&doc.get_deep_value());
+    probe.doc_present = true;
+
+    let doc_meta = root.get("meta").and_then(Value::as_object);
+    probe_meta_maps(
+        &[Some(&flock_meta), doc_meta],
+        workspace_id,
+        receipt_id,
+        turn_id,
+        &mut probe,
+    );
+
+    let fallback_op_id = format!("queue:{turn_id}");
+    match root.get("mq") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(items)) => {
+            for item in items {
+                let Some(obj) = item.as_object() else {
+                    probe.mq_unreadable = true;
+                    continue;
+                };
+                if non_empty_trimmed_value_str(obj.get("operationId"))
+                    .is_some_and(|op| op == receipt_id || op == fallback_op_id)
+                    || non_empty_trimmed_value_str(obj.get("userTurnId")) == Some(turn_id)
+                    || non_empty_trimmed_value_str(obj.get("turnId")) == Some(turn_id)
+                    || non_empty_trimmed_value_str(obj.get("turn_id")) == Some(turn_id)
+                {
+                    probe.in_message_queue = true;
+                }
+            }
+        }
+        Some(_) => {
+            probe.mq_unreadable = true;
+        }
+    }
+
+    match root.get("history") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(entries)) => {
+            if entries.iter().any(|entry| {
+                non_empty_trimmed_value_str(entry.get("id")) == Some(turn_id)
+                    || non_empty_trimmed_value_str(entry.get("userTurnId")) == Some(turn_id)
+            }) {
+                probe.in_doc_history = true;
+            }
+        }
+        Some(_) => {
+            probe.in_doc_history = true;
+        }
+    }
+
+    if root
+        .get("cancelRequest")
+        .and_then(|v| non_empty_trimmed_value_str(v.get("turnId")))
+        == Some(turn_id)
+    {
+        probe.canceled_in_doc = true;
+    }
+
+    Ok(Some(probe))
 }
 
 #[cfg(test)]

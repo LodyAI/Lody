@@ -226,6 +226,22 @@ pub trait InboxStorePort: Send + Sync {
     ) -> PortResult<Option<DelegatedResultRecord>> {
         Ok(None)
     }
+    /// Positively checks whether `turn_id` is an idle TS-accepted automation row with no batch.
+    fn is_unbatched_automation_orphan_candidate(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _session_id: &SessionId,
+        _turn_id: &TurnId,
+    ) -> PortResult<bool> {
+        Ok(false)
+    }
+    /// Creates a runnable batch for an existing unbatched TS automation row only if still clean.
+    fn adopt_unbatched_automation_turn(
+        &self,
+        _input: &AdmittedTurnInput,
+    ) -> PortResult<AdmissionVerdict> {
+        Ok(AdmissionVerdict::DuplicateIgnored)
+    }
     fn erase_workspace_inbox(&self, _workspace_id: &WorkspaceId) -> PortResult<()> {
         Ok(())
     }

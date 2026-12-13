@@ -1333,3 +1333,163 @@ fn inbox_input_presence_distinguishes_canceled_finished_inflight_and_absent() {
         Some(InboxInputPresence::Finished)
     );
 }
+
+#[test]
+fn unbatched_ts_automation_orphan_adopts_only_when_idle_and_unbatched() {
+    let dir = tempfile::tempdir().unwrap();
+    let layout = SqliteDataLayout::with_machine_id(dir.path(), "mach_orphan_sql");
+    let store = SqliteStore::open(layout.clone()).unwrap();
+    let conn = rusqlite::Connection::open(layout.operations_db()).unwrap();
+    let ws = WorkspaceId("ws_orphan_sql".to_string());
+    let sid = SessionId("sess_orphan_sql".to_string());
+    let uid = UserId("u_orphan_sql".to_string());
+
+    conn.execute(
+        "INSERT INTO inbox_sessions (workspace_id, session_id, user_id, revision, paused, blocked)
+         VALUES (?1, ?2, ?3, 1, 0, 0)",
+        rusqlite::params![&ws.0, &sid.0, &uid.0],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO inbox_inputs
+         (workspace_id, session_id, user_id, input_id, kind, revision, canceled, finished)
+         VALUES (?1, ?2, ?3, 't_orphan', 'automation', 1, 0, 0)",
+        rusqlite::params![&ws.0, &sid.0, &uid.0],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO inbox_inputs
+         (workspace_id, session_id, user_id, input_id, kind, revision, canceled, finished)
+         VALUES (?1, ?2, ?3, 't_human', 'human', 2, 0, 0)",
+        rusqlite::params![&ws.0, &sid.0, &uid.0],
+    )
+    .unwrap();
+
+    let mk_input = |tid: &str, cat: InboxCategory, requester: &str| AdmittedTurnInput {
+        mcp_server_ids: Vec::new(),
+        workspace_id: ws.clone(),
+        session_id: sid.clone(),
+        turn_id: TurnId(tid.to_string()),
+        category: cat,
+        verified_requester: UserId(requester.to_string()),
+        prompt_text: format!("prompt {tid}"),
+        adapter_id: "codex".to_string(),
+        custom_acp: None,
+        signed_intent_verified: true,
+        signature_hex: None,
+    };
+
+    assert!(
+        !store
+            .is_unbatched_automation_orphan_candidate(&ws, &sid, &TurnId("t_human".to_string()))
+            .unwrap()
+    );
+    assert_eq!(
+        store
+            .adopt_unbatched_automation_turn(&mk_input(
+                "t_human",
+                InboxCategory::Automation,
+                &uid.0
+            ))
+            .unwrap(),
+        AdmissionVerdict::DuplicateIgnored
+    );
+    assert_eq!(
+        store
+            .adopt_unbatched_automation_turn(&mk_input("t_orphan", InboxCategory::Human, &uid.0))
+            .unwrap(),
+        AdmissionVerdict::DuplicateIgnored
+    );
+    assert_eq!(
+        store
+            .adopt_unbatched_automation_turn(&mk_input(
+                "t_orphan",
+                InboxCategory::Automation,
+                "u_other"
+            ))
+            .unwrap(),
+        AdmissionVerdict::DuplicateIgnored
+    );
+
+    // Paused or active_execution/active_input blocks orphan candidate and adoption.
+    conn.execute(
+        "UPDATE inbox_sessions SET paused = 1 WHERE workspace_id = ?1 AND session_id = ?2",
+        rusqlite::params![&ws.0, &sid.0],
+    )
+    .unwrap();
+    assert!(
+        !store
+            .is_unbatched_automation_orphan_candidate(&ws, &sid, &TurnId("t_orphan".to_string()))
+            .unwrap()
+    );
+    assert_eq!(
+        store
+            .adopt_unbatched_automation_turn(&mk_input(
+                "t_orphan",
+                InboxCategory::Automation,
+                &uid.0
+            ))
+            .unwrap(),
+        AdmissionVerdict::DuplicateIgnored
+    );
+
+    conn.execute(
+        "UPDATE inbox_sessions SET paused = 0, active_execution = 'exec_1', active_input = 't_orphan'
+         WHERE workspace_id = ?1 AND session_id = ?2",
+        rusqlite::params![&ws.0, &sid.0],
+    )
+    .unwrap();
+    assert!(
+        !store
+            .is_unbatched_automation_orphan_candidate(&ws, &sid, &TurnId("t_orphan".to_string()))
+            .unwrap()
+    );
+
+    conn.execute(
+        "UPDATE inbox_sessions SET active_execution = NULL, active_input = NULL
+         WHERE workspace_id = ?1 AND session_id = ?2",
+        rusqlite::params![&ws.0, &sid.0],
+    )
+    .unwrap();
+    assert!(
+        store
+            .is_unbatched_automation_orphan_candidate(&ws, &sid, &TurnId("t_orphan".to_string()))
+            .unwrap()
+    );
+
+    assert_eq!(
+        store
+            .adopt_unbatched_automation_turn(&mk_input(
+                "t_orphan",
+                InboxCategory::Automation,
+                &uid.0
+            ))
+            .unwrap(),
+        AdmissionVerdict::Admitted
+    );
+    assert!(
+        !store
+            .is_unbatched_automation_orphan_candidate(&ws, &sid, &TurnId("t_orphan".to_string()))
+            .unwrap()
+    );
+    assert_eq!(
+        store
+            .adopt_unbatched_automation_turn(&mk_input(
+                "t_orphan",
+                InboxCategory::Automation,
+                &uid.0
+            ))
+            .unwrap(),
+        AdmissionVerdict::DuplicateIgnored
+    );
+    let claimed = store.claim_next_runnable(&ws, &sid).unwrap().unwrap();
+    assert_eq!(claimed.turn_id.0, "t_orphan");
+    store
+        .update_submission_stage(&ws, &sid, &claimed.turn_id, SubmissionStage::Settled)
+        .unwrap();
+    assert!(
+        !store
+            .is_unbatched_automation_orphan_candidate(&ws, &sid, &TurnId("t_orphan".to_string()))
+            .unwrap()
+    );
+}
