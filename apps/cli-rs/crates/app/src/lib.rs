@@ -15,21 +15,25 @@ pub use lody_ports::{
     AutomationActivityCursor, AutomationActivityPage, AutomationRegistrationInput,
     AutomationRunInput, AutomationWaitRecord, BackendProfile, BranchListPage, BranchListQuery,
     BrowseDirectoryEntry, BrowseDirectoryPage, BrowseDirectoryQuery, BrowseEntryHints,
-    BrowseRootsInfo, CapabilitySet, CheckoutBranchOutcome, ClockPort, CustomCommandSpec,
-    DataPlaneDelta, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort, DataPlaneSyncResult,
-    DelegatedResultRecord, DiffCaptureScope, DiffFileEntry, DirectoryChildEntry, DirectoryListPage,
-    EntitlementStatus, EpochMs, ErrorCode, ErrorDisposition, FileSearchResult, HistoryBlock,
-    HistoryTurnRecord, IdGeneratorPort, InboxCategory, LODY_MACHINE_MONITOR_STATE_TTL_MS,
-    LocalImageSource, LocalMachineRegistration, LocalProjectGitSummary, LocalProjectId,
-    LocalProjectRecord, LocalProjectRemovalPreflight, LocalProjectWorktreeCleanupItem,
-    LoroMetaSessionInfo, LoroPendingUserTurn, LoroSessionControlSnapshot, LoroSessionDocMutation,
-    MAX_SCHEDULE_PROMPT_BYTES, MachineDiskInfo, MachineFlockSessionCommand, MachineId,
-    MachineIdentityRestoreOutcome, MachineLifecycleCapability, MachineMonitorObserverState,
-    MachineMonitorResourceUsage, MachineMonitorSampler, MachineMonitorSnapshot,
-    MachineResourceInfo, MachineStatusSnapshot, McpEnvVar, McpHttpHeader, McpServerMount,
-    McpServerTransport, MonitorLeaseEffect, MonitorLeaseMachine, MonitorLeasePhase, MonotonicMs,
-    PendingInboxInputSummary, PermissionDecision, PlatformCapability, PortError, PortErrorKind,
-    PortResult, PrepareAttachmentRequest, PrepareLocalImageRequest, PreparedAttachmentResult,
+    BrowseRootsInfo, CapabilitySet, CheckoutBranchOutcome, ClockPort, CodeCollabDirEntryKind,
+    CodeCollabEncodedTextPayload, CodeCollabErrorCode, CodeCollabFileIndexSnapshot,
+    CodeCollabListDirEntry, CodeCollabListDirOk, CodeCollabOpenTextOk, CodeCollabRpcError,
+    CodeCollabRpcPort, CodeCollabRpcResult, CodeCollabSearchFilesOk, CodeCollabTextFormat,
+    CustomCommandSpec, DataPlaneDelta, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort,
+    DataPlaneSyncResult, DelegatedResultRecord, DiffCaptureScope, DiffFileEntry,
+    DirectoryChildEntry, DirectoryListPage, EntitlementStatus, EpochMs, ErrorCode,
+    ErrorDisposition, FileSearchResult, HistoryBlock, HistoryTurnRecord, IdGeneratorPort,
+    InboxCategory, LODY_MACHINE_MONITOR_STATE_TTL_MS, LocalImageSource, LocalMachineRegistration,
+    LocalProjectGitSummary, LocalProjectId, LocalProjectRecord, LocalProjectRemovalPreflight,
+    LocalProjectWorktreeCleanupItem, LoroMetaSessionInfo, LoroPendingUserTurn,
+    LoroSessionControlSnapshot, LoroSessionDocMutation, MAX_SCHEDULE_PROMPT_BYTES, MachineDiskInfo,
+    MachineFlockSessionCommand, MachineId, MachineIdentityRestoreOutcome,
+    MachineLifecycleCapability, MachineMonitorObserverState, MachineMonitorResourceUsage,
+    MachineMonitorSampler, MachineMonitorSnapshot, MachineResourceInfo, MachineStatusSnapshot,
+    McpEnvVar, McpHttpHeader, McpServerMount, McpServerTransport, MonitorLeaseEffect,
+    MonitorLeaseMachine, MonitorLeasePhase, MonotonicMs, PendingInboxInputSummary,
+    PermissionDecision, PlatformCapability, PortError, PortErrorKind, PortResult,
+    PrepareAttachmentRequest, PrepareLocalImageRequest, PreparedAttachmentResult,
     PreparedProjectAdd, PreparedSessionImage, PreviewCandidateRecord, ProfileId,
     ProjectFileReadResult, ProjectLocalMemberProbe, ProjectSkillEntry, ProjectSkillGroupEntry,
     ProjectSkillsListing, ProjectSubmoduleProbe, RemoteCatalogBootstrap, RemoteCatalogWorkspace,
@@ -1029,6 +1033,9 @@ pub trait ApplicationService: Send + Sync {
         Ok("not-owned".to_string())
     }
     fn session_history_rpc(&self) -> Option<Arc<dyn SessionHistoryRpcPort>> {
+        None
+    }
+    fn code_collab_rpc(&self) -> Option<Arc<dyn CodeCollabRpcPort>> {
         None
     }
     fn session_attachments(&self) -> Option<Arc<dyn SessionAttachmentPort>> {

@@ -3,6 +3,7 @@
 pub mod acp_failure;
 pub mod attachments;
 pub mod backend;
+pub mod code_collab;
 pub mod data_plane;
 pub mod effects;
 pub mod error;
@@ -30,6 +31,12 @@ pub use backend::{
     MachineAccessDecision, NegotiatedUploadPlan, PullRequestAssociation, ScmProviderKind,
     ScmProviderPort, ScmRepoCredential, StreamsSyncToken, TunnelProviderPort,
     WellKnownDiscoveryDocument, derive_recovery_service_locator,
+};
+pub use code_collab::{
+    CodeCollabDirEntryKind, CodeCollabEncodedTextPayload, CodeCollabErrorCode,
+    CodeCollabFileIndexSnapshot, CodeCollabListDirEntry, CodeCollabListDirOk, CodeCollabOpenTextOk,
+    CodeCollabRpcError, CodeCollabRpcPort, CodeCollabRpcResult, CodeCollabSearchFilesOk,
+    CodeCollabTextFormat,
 };
 pub use data_plane::{
     DataPlaneDelta, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort, DataPlaneSyncResult,

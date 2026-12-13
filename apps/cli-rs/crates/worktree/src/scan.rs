@@ -38,39 +38,36 @@ fn estimate_entry_json_bytes(entry: &ScannedFileEntry) -> usize {
     entry.relative_path.len() + if entry.is_directory { 38 } else { 34 }
 }
 
-fn collect_git_tracked_files(root: &Path) -> Vec<String> {
-    if let Some(raw_paths) = crate::git_meta::read_git_index_paths(root) {
-        return raw_paths
-            .into_iter()
-            .filter_map(|p| normalize_relative_path(&p))
-            .collect();
-    }
-    if crate::git_meta::resolve_git_dirs(root).is_none() {
-        return Vec::new();
-    }
-    let Ok(out) = Command::new("git")
-        .args(["ls-files", "-z"])
-        .current_dir(root)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-    else {
+pub(crate) fn collect_git_tracked_files(root: &Path) -> Vec<String> {
+    let raw = if let Some(raw_paths) = crate::git_meta::read_git_index_paths(root) {
+        raw_paths
+    } else if crate::git_meta::resolve_git_dirs(root).is_some() {
+        let Ok(out) = Command::new("git")
+            .args(["ls-files", "-z"])
+            .current_dir(root)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        else {
+            return Vec::new();
+        };
+        if !out.status.success() {
+            return Vec::new();
+        }
+        out.stdout
+            .split(|b| *b == 0)
+            .filter(|slice| !slice.is_empty())
+            .filter_map(|slice| {
+                let text = String::from_utf8_lossy(slice);
+                (!text.contains('\u{FFFD}')).then(|| text.into_owned())
+            })
+            .collect()
+    } else {
         return Vec::new();
     };
-    if !out.status.success() {
-        return Vec::new();
-    }
-    out.stdout
-        .split(|b| *b == 0)
-        .filter(|slice| !slice.is_empty())
-        .filter_map(|slice| {
-            let text = String::from_utf8_lossy(slice);
-            if text.contains('\u{FFFD}') {
-                None
-            } else {
-                normalize_relative_path(&text)
-            }
-        })
+    raw.into_iter()
+        .filter_map(|p| normalize_relative_path(&p))
+        .filter(|p| root.join(p).symlink_metadata().is_ok())
         .collect()
 }
 
@@ -119,6 +116,20 @@ pub fn collect_project_file_paths(
         let path = entry.path();
         if path == canonical_root || entry.file_type().is_some_and(|ft| ft.is_dir()) {
             continue;
+        }
+        if entry.file_type().is_some_and(|ft| ft.is_symlink()) {
+            let Ok(linked) = std::fs::canonicalize(path) else {
+                continue;
+            };
+            let Ok(linked_rel) = linked.strip_prefix(&canonical_root) else {
+                continue;
+            };
+            if linked_rel
+                .components()
+                .any(|c| c.as_os_str().to_string_lossy().eq_ignore_ascii_case(".git"))
+            {
+                continue;
+            }
         }
         let Ok(rel) = path.strip_prefix(&canonical_root) else {
             continue;
@@ -227,11 +238,20 @@ pub fn scan_directory_parallel(
         map.insert(tracked, false);
     }
 
-    let mut entries = Vec::with_capacity(map.len().min(max_entries));
+    let mut ordered: Vec<(String, bool)> = map.into_iter().collect();
+    ordered.sort_by(|(left_path, _), (right_path, _)| {
+        let left_depth = left_path.bytes().filter(|&b| b == b'/').count();
+        let right_depth = right_path.bytes().filter(|&b| b == b'/').count();
+        left_depth
+            .cmp(&right_depth)
+            .then_with(|| left_path.cmp(right_path))
+    });
+
+    let mut entries = Vec::with_capacity(ordered.len().min(max_entries));
     let mut estimated_bytes: usize = 2;
     let mut truncated = false;
 
-    for (relative_path, is_directory) in map {
+    for (relative_path, is_directory) in ordered {
         let candidate = ScannedFileEntry {
             relative_path,
             is_directory,

@@ -2,6 +2,7 @@
 
 mod acp_ipc;
 mod attachments_ipc;
+mod code_collab_ipc;
 mod controls_ipc;
 pub mod data_plane;
 pub mod error_map;

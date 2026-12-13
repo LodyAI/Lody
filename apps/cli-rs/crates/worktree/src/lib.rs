@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod code_collab;
 pub mod git_meta;
 pub mod project_fs;
 pub mod scan;
@@ -11,10 +12,11 @@ pub use git_meta::{
 };
 use lody_ports::{
     BranchListPage, BranchListQuery, BrowseDirectoryPage, BrowseDirectoryQuery, BrowseRootsInfo,
-    CheckoutBranchOutcome, DirectoryListPage, FileSearchResult, LocalProjectGitSummary,
-    LocalProjectId, PortError, PortErrorKind, PortResult, ProjectFileReadResult,
-    ProjectLocalMemberProbe, ProjectSkillsListing, ScannedFileIndex, SessionId, WorktreeLease,
-    WorktreePort,
+    CheckoutBranchOutcome, CodeCollabFileIndexSnapshot, CodeCollabListDirOk, CodeCollabOpenTextOk,
+    CodeCollabRpcResult, CodeCollabSearchFilesOk, DirectoryListPage, FileSearchResult,
+    LocalProjectGitSummary, LocalProjectId, PortError, PortErrorKind, PortResult,
+    ProjectFileReadResult, ProjectLocalMemberProbe, ProjectSkillsListing, ScannedFileIndex,
+    SessionId, WorktreeLease, WorktreePort,
 };
 pub use project_fs::{
     DEFAULT_BROWSE_DIR_LIMIT, DEFAULT_LIST_DIR_LIMIT, DEFAULT_PROJECT_MAX_FILES,
@@ -500,5 +502,41 @@ impl WorktreePort for GitWorktreeManager {
         session_id: &SessionId,
     ) -> PortResult<PathBuf> {
         resolve_session_worktree_path(&self.repos_root, repo_key, session_id)
+    }
+
+    fn code_collab_get_file_index(
+        &self,
+        root: &Path,
+        owner_session_id: &str,
+        updated_at_ms: u64,
+    ) -> CodeCollabRpcResult<CodeCollabFileIndexSnapshot> {
+        code_collab::code_collab_get_file_index(root, owner_session_id, updated_at_ms)
+    }
+
+    fn code_collab_list_dir(
+        &self,
+        root: &Path,
+        relative_path: &str,
+        limit: Option<usize>,
+        cursor: Option<&str>,
+    ) -> CodeCollabRpcResult<CodeCollabListDirOk> {
+        code_collab::code_collab_list_dir(root, relative_path, limit, cursor)
+    }
+
+    fn code_collab_search_files(
+        &self,
+        root: &Path,
+        query: &str,
+        limit: Option<usize>,
+    ) -> CodeCollabRpcResult<CodeCollabSearchFilesOk> {
+        code_collab::code_collab_search_files(root, query, limit)
+    }
+
+    fn code_collab_open_text(
+        &self,
+        root: &Path,
+        requested_path: &str,
+    ) -> CodeCollabRpcResult<CodeCollabOpenTextOk> {
+        code_collab::code_collab_open_text(root, requested_path)
     }
 }
