@@ -302,10 +302,9 @@ mod cases {
             .await
             .expect("queue session turn while online"),
         );
-        let rt_sync = Arc::clone(&rt_a);
-        let ws_sync = ws_a.clone();
-        let sync_task =
-            tokio::spawn(async move { Box::pin(test_ws_sync(&rt_sync, &ws_sync)).await });
+        // apply_local_update / send_message already call wake_namespace and drive the first sealed
+        // /streams/ POST via live::push_loop; do not spawn a parallel test_ws_sync here or its
+        // verify_active_backend_user (catalog) RPC can race into the switch_profile window.
         tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
             .await
             .expect("timed out waiting for in-flight /streams/ POST");
@@ -367,17 +366,9 @@ mod cases {
         };
 
         release.notify_one();
-        let sync_res = tokio::time::timeout(std::time::Duration::from_secs(5), sync_task)
-            .await
-            .expect("timed out waiting for sync_task after 401")
-            .expect("join sync_task");
-        assert!(
-            sync_res.is_err(),
-            "in-flight sync hitting loopback 401 after offline switch must fail"
-        );
-        // Drain ns.sync_lock directly via a nonexistent remote filter so sync_namespace
-        // acquires ns.sync_lock (waiting for push_loop/sync_task + any op(None) retry to exit)
-        // and returns RepoError::InvalidQuery at list_effective_remotes without pushing anything.
+        // Drain ns.sync_lock directly via a nonexistent remote filter so sync_namespace acquires
+        // ns.sync_lock (waiting for live::push_loop + any op(None) retry to exit) and returns
+        // RepoError::InvalidQuery at list_effective_remotes without pushing anything.
         let ns_repo = engine_a
             .repo_client()
             .namespace(&ws_a.0, loro_repo_client::NamespaceConfig::default());
