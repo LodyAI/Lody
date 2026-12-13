@@ -2,7 +2,6 @@
 mod cases {
     use super::super::admission::dispatchable_history_inputs;
     use super::super::*;
-    use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD;
     use lody_ports::MachineId;
 
