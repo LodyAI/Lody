@@ -20,9 +20,7 @@ use crate::today::undo::{
 };
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use lody_ports::{
-    ClockPort, PortError, PortErrorKind, PortResult, WorkspaceId, WorkspaceSecurityMode,
-};
+use lody_ports::{ClockPort, PortError, PortErrorKind, PortResult, WorkspaceId};
 use lody_telemetry::tracing;
 use loro::{ExportMode, LoroDoc, Subscription};
 use loro_repo_client::loro_repo_types::EncryptionPolicy;
@@ -1270,8 +1268,8 @@ impl TodayManager {
             .as_ref()
             .map(|e| e.workspace_security_mode(&ws))
         {
-            Some(WorkspaceSecurityMode::Encrypted { .. }) => EncryptionPolicy::Encrypted,
-            _ => EncryptionPolicy::Plaintext,
+            Some(ref mode) => crate::encrypted_remote::encryption_policy_for(mode)?,
+            None => EncryptionPolicy::Plaintext,
         };
         let config = NamespaceConfig {
             encryption,
