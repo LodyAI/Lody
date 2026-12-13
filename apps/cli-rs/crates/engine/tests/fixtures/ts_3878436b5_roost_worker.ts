@@ -601,7 +601,7 @@ async function verifyRustFixture(inputPath: string): Promise<void> {
   const sessionDoc = await manager.getOrCreateSessionDoc(fixture.sessionId, { skipAutoRead: true });
   const backend = await factory(sessionDoc, { historyBackend: 'roost' });
   cleanups.push(async () => backend.dispose?.());
-  await backend.initialize({ skipAutoRead: false });
+  await backend.initialize({ skipAutoRead: true });
   const nodeActual = JSON.parse(JSON.stringify(await backend.readHistory())) as Array<
     Record<string, unknown>
   >;
@@ -629,6 +629,20 @@ async function verifyRustFixture(inputPath: string): Promise<void> {
   expect(
     Buffer.from(nodeLatestSealed!.id).equals(Buffer.from(nodeRsAsstVisible!.primary.turnId))
   ).toBe(true);
+
+  // With `skipAutoRead: false`, Node's `RoostSessionBackend.initialize` marks a sealed pending
+  // user turn (`u-rs-written-1`) as `seen`/`read: true` on open (unlike read-only `skipAutoRead: true`,
+  // `native-roost-session.ts`, or unsealed foreign turns checked in `verifyUnsealedForeignRejectedControl`).
+  const nodeAutoReadEntries = await assertForeignStateVisibleInFreshNodeBackend(
+    fixture.streamId,
+    fixture.workspaceId,
+    fixture.sessionId,
+    rawBatches,
+    0x54
+  );
+  const autoReadRsUser = nodeAutoReadEntries.find((entry) => entry.id === 'u-rs-written-1');
+  expect(autoReadRsUser?.status).toBe('seen');
+  expect(autoReadRsUser?.read).toBe(true);
 
   // Foreign writer (0x51 != Rust) applies state updates onto Rust's user and assistant turns;
   // `roost-node-session.ts` accepts foreign state only if Rust genuinely sealed both primaries.
