@@ -17,8 +17,8 @@ use lody_ports::{
     AutomationProgramContext, AutomationReadObservation, AutomationReceiptPatch,
     AutomationReceiptRecord, AutomationReceiptState, AutomationRunExit, AutomationRunOutcome,
     AutomationWaitCompletion, AutomationWaitRecord, AutomationWorkspaceScope, InboxCategory,
-    InboxInputPresence, SessionMetaSnapshot, SessionRunStatus, TurnTerminalOutcome,
-    WorkspaceSecurityMode,
+    InboxInputPresence, SessionDocAutomationTurnProbe, SessionMetaSnapshot, SessionRunStatus,
+    TurnTerminalOutcome, WorkspaceSecurityMode,
 };
 use lody_telemetry::ResultObserveExt as _;
 use parking_lot::Mutex;
@@ -1560,14 +1560,6 @@ fn try_reconcile_unbatched_inflight_orphan(
         Ok(None) | Err(_) => return keep_existing_on_unreadable,
     };
 
-    if meta.last_handled_user_msg_id.as_ref() == Some(existing_tid) {
-        return ReconcileReceiptOutcome::Resolve {
-            state: AutomationReceiptState::Settled,
-            reason: None,
-            retry_at: None,
-        };
-    }
-
     let Ok(Some(probe)) = runtime.deps.engine.probe_session_doc_automation_turn(
         workspace_id,
         target_sid,
@@ -1577,18 +1569,11 @@ fn try_reconcile_unbatched_inflight_orphan(
         return keep_existing_on_unreadable;
     };
 
-    if probe.canceled_in_doc {
+    if let Some((state, reason, next_retry)) = resolve_doc_probe_terminal_outcome(&probe) {
         return ReconcileReceiptOutcome::Resolve {
-            state: AutomationReceiptState::Cancelled,
-            reason: Some("session_input_cancelled".to_string()),
-            retry_at: None,
-        };
-    }
-    if probe.handled_by_meta {
-        return ReconcileReceiptOutcome::Resolve {
-            state: AutomationReceiptState::Settled,
-            reason: None,
-            retry_at: None,
+            state,
+            reason,
+            retry_at: next_retry,
         };
     }
     if probe.in_message_queue {
@@ -1597,6 +1582,9 @@ fn try_reconcile_unbatched_inflight_orphan(
             reason: receipt.reason.clone(),
             retry_at,
         };
+    }
+    if meta.last_handled_user_msg_id.as_ref() == Some(existing_tid) || probe.handled_by_meta {
+        return keep_running;
     }
 
     // Never adopt orphans from `Queued`; only transition out of `Queued` once work left `mq`.
@@ -1712,6 +1700,31 @@ fn resolve_automation_invocation_prompt(receipt: &AutomationReceiptRecord) -> St
 
 /// Reconciles `InboxInputPresence::Finished` without conflating startup crash recovery
 /// (`inbox_inputs.finished = 1` written alongside `batch = 'unknown'`) with completion.
+/// Resolves terminal user-turn evidence recorded directly in the Loro session document.
+/// Explicit cancel/fail/handle row outcomes override coarse `lastHandledUserMsgId` metadata.
+fn resolve_doc_probe_terminal_outcome(
+    probe: &SessionDocAutomationTurnProbe,
+) -> Option<(AutomationReceiptState, Option<String>, Option<i64>)> {
+    if probe.canceled_in_doc
+        || matches!(probe.doc_turn_outcome, Some(TurnTerminalOutcome::Canceled))
+    {
+        return Some((
+            AutomationReceiptState::Cancelled,
+            Some("session_input_cancelled".to_string()),
+            None,
+        ));
+    }
+    match probe.doc_turn_outcome {
+        Some(TurnTerminalOutcome::Failed) => Some((
+            AutomationReceiptState::Failed,
+            Some("agent_turn_failed".to_string()),
+            None,
+        )),
+        Some(TurnTerminalOutcome::Finished) => Some((AutomationReceiptState::Settled, None, None)),
+        Some(TurnTerminalOutcome::Canceled) | None => None,
+    }
+}
+
 fn reconcile_inbox_finished_turn(
     runtime: &DaemonRuntime,
     workspace_id: &WorkspaceId,
@@ -1738,27 +1751,16 @@ fn reconcile_inbox_finished_turn(
         .ok()
         .flatten();
 
-    if probe.as_ref().is_some_and(|p| p.canceled_in_doc) {
-        return (
-            AutomationReceiptState::Cancelled,
-            Some("session_input_cancelled".to_string()),
-            None,
-        );
+    if let Some(resolved) = probe.as_ref().and_then(resolve_doc_probe_terminal_outcome) {
+        return resolved;
     }
 
-    if meta
-        .as_ref()
-        .is_some_and(|m| m.last_handled_user_msg_id.as_ref() == Some(existing_tid))
-        || probe.as_ref().is_some_and(|p| p.handled_by_meta)
-    {
-        return (AutomationReceiptState::Settled, None, None);
-    }
-
+    let doc_has_turn = probe.as_ref().is_some_and(|p| p.in_doc_history);
     let actively_processing = meta
         .as_ref()
         .is_some_and(|m| m.latest_user_msg_id.as_ref() == Some(existing_tid))
         || probe.as_ref().is_some_and(|p| p.processing_matches);
-    if history_turn_present && actively_processing {
+    if (history_turn_present || doc_has_turn) && actively_processing {
         return (
             AutomationReceiptState::Running,
             receipt.reason.clone(),
@@ -1837,6 +1839,31 @@ fn reconcile_receipt_before_dispatch(
             };
         }
         None => {}
+    }
+
+    if matches!(inbox_res, Ok(Some(InboxInputPresence::Canceled))) {
+        return ReconcileReceiptOutcome::Resolve {
+            state: AutomationReceiptState::Cancelled,
+            reason: Some("session_input_cancelled".to_string()),
+            retry_at: None,
+        };
+    }
+
+    let doc_probe = runtime
+        .deps
+        .engine
+        .probe_session_doc_automation_turn(workspace_id, target_sid, &receipt.id, existing_tid)
+        .ok()
+        .flatten();
+    if let Some((state, reason, next_retry)) = doc_probe
+        .as_ref()
+        .and_then(resolve_doc_probe_terminal_outcome)
+    {
+        return ReconcileReceiptOutcome::Resolve {
+            state,
+            reason,
+            retry_at: next_retry,
+        };
     }
 
     match inbox_res {
@@ -1943,19 +1970,53 @@ fn reconcile_receipt_before_dispatch(
         };
     }
 
-    // Require positive confirmation from SessionMeta that this session is readable and
-    // `existing_tid` was not already handled, queued, or canceled in Loro before re-submitting.
+    // Require positive confirmation from SessionMeta + DocProbe that this session is readable
+    // and `existing_tid` was not already handled, queued, or canceled in Loro before re-submitting.
+    // Never settle from coarse `lastHandledUserMsgId` alone or re-adopt when Doc is not synced yet.
     match runtime
         .deps
         .engine
         .read_session_meta(workspace_id, target_sid)
     {
         Ok(Some(meta)) => {
-            if meta.last_handled_user_msg_id.as_ref() == Some(existing_tid) {
+            if let Some(ref p) = doc_probe {
+                if p.in_message_queue {
+                    return ReconcileReceiptOutcome::Resolve {
+                        state: AutomationReceiptState::Queued,
+                        reason: receipt.reason.clone(),
+                        retry_at,
+                    };
+                }
+                if !p.doc_present
+                    && (meta.last_handled_user_msg_id.as_ref() == Some(existing_tid)
+                        || p.handled_by_meta
+                        || p.pending_in_meta
+                        || p.processing_matches)
+                {
+                    let state = if meta.latest_user_msg_id.as_ref() == Some(existing_tid)
+                        || p.processing_matches
+                    {
+                        AutomationReceiptState::Running
+                    } else {
+                        AutomationReceiptState::Unknown
+                    };
+                    let reason = (state == AutomationReceiptState::Unknown)
+                        .then(|| "input_delivery_unconfirmed".to_string())
+                        .or_else(|| receipt.reason.clone());
+                    return ReconcileReceiptOutcome::Resolve {
+                        state,
+                        reason,
+                        retry_at,
+                    };
+                }
+            }
+            if meta.last_handled_user_msg_id.as_ref() == Some(existing_tid)
+                || doc_probe.as_ref().is_some_and(|p| p.handled_by_meta)
+            {
                 ReconcileReceiptOutcome::Resolve {
-                    state: AutomationReceiptState::Settled,
-                    reason: None,
-                    retry_at: None,
+                    state: AutomationReceiptState::Unknown,
+                    reason: Some("input_delivery_unconfirmed".to_string()),
+                    retry_at,
                 }
             } else if meta.latest_user_msg_id.as_ref() == Some(existing_tid) {
                 ReconcileReceiptOutcome::Resolve {
@@ -2065,6 +2126,11 @@ async fn dispatch_actionable_receipts(
                                     match state {
                                         AutomationReceiptState::Settled => (
                                             AutomationReceiptState::Settled,
+                                            receipt.reason.clone(),
+                                            None,
+                                        ),
+                                        AutomationReceiptState::Failed => (
+                                            AutomationReceiptState::Failed,
                                             receipt.reason.clone(),
                                             None,
                                         ),

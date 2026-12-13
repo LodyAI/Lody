@@ -797,6 +797,8 @@ pub struct SessionDocAutomationTurnProbe {
     #[serde(default)]
     pub processing_matches: bool,
     pub handled_by_meta: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc_turn_outcome: Option<TurnTerminalOutcome>,
     pub pending_in_meta: bool,
     pub queue_paused: bool,
     pub deleted_or_archived: bool,

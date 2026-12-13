@@ -3,7 +3,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use lody_ports::{
     PortError, PortErrorKind, PortResult, SessionDocAutomationTurnProbe, SessionDocReadSnapshot,
-    WorkspaceId,
+    TurnTerminalOutcome, WorkspaceId,
 };
 use loro::{LoroDoc, LoroValue};
 use loro_repo_engine::{ClientRequest, RepoError, RoomKey, RpcResult};
@@ -169,6 +169,15 @@ pub(crate) fn read_session_doc_snapshot_fields(
     }))
 }
 
+pub(crate) fn parse_ts_turn_status_outcome(status: Option<&str>) -> Option<TurnTerminalOutcome> {
+    match status? {
+        "handled" => Some(TurnTerminalOutcome::Finished),
+        "failed" => Some(TurnTerminalOutcome::Failed),
+        "canceled" | "cancelled" => Some(TurnTerminalOutcome::Canceled),
+        _ => None,
+    }
+}
+
 fn non_empty_trimmed_value_str(val: Option<&Value>) -> Option<&str> {
     val.and_then(Value::as_str)
         .map(str::trim)
@@ -326,6 +335,8 @@ pub(crate) fn probe_session_doc_automation_turn(
     match root.get("history") {
         None | Some(Value::Null) => {}
         Some(Value::Array(entries)) => {
+            // Canonical user turn status in TS is the last entry matching `turn_id` (`copies.at(-1)`).
+            let mut last_user_outcome = None;
             for entry in entries {
                 let id_matches = non_empty_trimmed_value_str(entry.get("id")) == Some(turn_id);
                 if id_matches
@@ -333,14 +344,18 @@ pub(crate) fn probe_session_doc_automation_turn(
                 {
                     probe.in_doc_history = true;
                 }
-                if id_matches
-                    && matches!(
-                        non_empty_trimmed_value_str(entry.get("status")),
-                        Some("canceled" | "cancelled")
-                    )
-                {
-                    probe.canceled_in_doc = true;
+                let is_user_row = id_matches
+                    && non_empty_trimmed_value_str(entry.get("role"))
+                        .is_none_or(|role| role == "user");
+                if is_user_row {
+                    last_user_outcome = parse_ts_turn_status_outcome(non_empty_trimmed_value_str(
+                        entry.get("status"),
+                    ));
                 }
+            }
+            probe.doc_turn_outcome = last_user_outcome;
+            if matches!(probe.doc_turn_outcome, Some(TurnTerminalOutcome::Canceled)) {
+                probe.canceled_in_doc = true;
             }
         }
         Some(_) => {
@@ -503,5 +518,93 @@ mod tests {
             Some("hello loro")
         );
         assert_eq!(snap.queued_count, 1);
+    }
+
+    #[test]
+    fn probe_session_doc_automation_turn_extracts_ts_user_row_outcomes_and_meta_before_doc() {
+        let hub = LoroEngineHub::in_memory(MachineId("m-probe-ts".to_string()));
+        let ws = WorkspaceId("ws-probe-ts".to_string());
+        let sid = "sess-probe-ts";
+
+        // 1. Meta arrives before Doc: handled_by_meta is true while doc_present is false.
+        hub.flock_put_batch(
+            &ws,
+            &DataPlaneRoom::Meta,
+            &[
+                (&["e", &format!("session-{sid}")], &json!(true)),
+                (
+                    &["m", &format!("session-{sid}"), "lastHandledUserMsgId"],
+                    &json!("u_canceled"),
+                ),
+            ],
+        )
+        .expect("write meta");
+        let meta_only = probe_session_doc_automation_turn(&hub, &ws, sid, "r1", "u_canceled")
+            .expect("probe meta only")
+            .expect("meta exists");
+        assert!(!meta_only.doc_present);
+        assert!(meta_only.handled_by_meta);
+        assert_eq!(meta_only.doc_turn_outcome, None);
+        assert!(!meta_only.canceled_in_doc);
+
+        // 2. Doc arrives with TS user rows (canceled / failed / handled, plus assistant row).
+        let doc = LoroDoc::new();
+        let hist = doc.get_list("history");
+        for (idx, id, role, status) in [
+            (0, "u_canceled", "user", "pending"),
+            (1, "u_canceled", "user", "canceled"),
+            (2, "assistant-1", "assistant", "handled"),
+            (3, "u_failed", "user", "failed"),
+            (4, "u_handled", "user", "handled"),
+        ] {
+            let map = LoroValue::Map(
+                [
+                    ("id".to_string(), LoroValue::String(id.into())),
+                    ("role".to_string(), LoroValue::String(role.into())),
+                    ("status".to_string(), LoroValue::String(status.into())),
+                ]
+                .into_iter()
+                .collect::<std::collections::HashMap<_, _>>()
+                .into(),
+            );
+            hist.insert(idx, map).expect("insert history row");
+        }
+        doc.commit();
+        let snapshot_bytes = doc.export(ExportMode::Snapshot).expect("export doc");
+        hub.import_room_delta(
+            &ws,
+            &DataPlaneRoom::Doc {
+                doc_id: format!("session-{sid}"),
+            },
+            DataPlaneDelta::DocUpdate {
+                data_base64: STANDARD.encode(snapshot_bytes),
+            },
+        )
+        .expect("import doc");
+
+        let canceled = probe_session_doc_automation_turn(&hub, &ws, sid, "r1", "u_canceled")
+            .expect("probe canceled")
+            .expect("some");
+        assert!(canceled.doc_present);
+        assert!(canceled.handled_by_meta);
+        assert!(canceled.canceled_in_doc);
+        assert_eq!(
+            canceled.doc_turn_outcome,
+            Some(TurnTerminalOutcome::Canceled)
+        );
+
+        let failed = probe_session_doc_automation_turn(&hub, &ws, sid, "r2", "u_failed")
+            .expect("probe failed")
+            .expect("some");
+        assert_eq!(failed.doc_turn_outcome, Some(TurnTerminalOutcome::Failed));
+        assert!(!failed.canceled_in_doc);
+
+        let handled = probe_session_doc_automation_turn(&hub, &ws, sid, "r3", "u_handled")
+            .expect("probe handled")
+            .expect("some");
+        assert_eq!(
+            handled.doc_turn_outcome,
+            Some(TurnTerminalOutcome::Finished)
+        );
     }
 }
