@@ -550,7 +550,7 @@ mod cases {
         };
         let e2ee_clock = Arc::new(MockE2eeClock::new(1_760_000_000_000));
         let mut peers = Vec::new();
-        for (ws, uid) in workspaces {
+        for &(ws, uid) in workspaces {
             let mut cfg = E2eeRuntimeConfig::new(
                 server_id,
                 ws,
@@ -561,10 +561,10 @@ mod cases {
             );
             cfg.clock = Arc::clone(&e2ee_clock) as Arc<dyn loro_e2ee::E2eeClock>;
             let rt = E2eeRuntime::new(cfg);
-            let gid = Box::pin(rt.create_group(*uid, member_id))
+            let gid = Box::pin(rt.create_group(uid, member_id))
                 .await
                 .expect("create peer group");
-            peers.push(((*ws).to_string(), rt, gid));
+            peers.push((ws.to_string(), rt, gid));
         }
         peers
     }
@@ -871,24 +871,40 @@ mod cases {
         let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
         let profile = connected_test_profile("test-connected-iso", &origin);
         let host_token = Arc::new(Mutex::new(Some("tok-alpha-1".to_string())));
-        let e2ee = |rt: &LodyClientRuntime, ws: &WorkspaceId, act: &str| {
-            test_e2ee_json(rt, ws, act, json!({}))
-        };
-        let start_iso = |dir: &std::path::Path, kek: SharedKekPort, tok: Option<&str>| {
-            start_connected_test_runtime(
+        async fn e2ee(rt: &LodyClientRuntime, ws: &WorkspaceId, act: &str) -> PortResult<Value> {
+            Box::pin(test_e2ee_json(rt, ws, act, json!({}))).await
+        }
+        async fn start_iso(
+            dir: &std::path::Path,
+            profile: &ServerProfile,
+            clock: &Arc<VirtualClock>,
+            host_token: &Arc<Mutex<Option<String>>>,
+            kek: SharedKekPort,
+            tok: Option<&str>,
+        ) -> (Arc<LodyClientRuntime>, Arc<LoroE2eeRuntimeEngine>) {
+            Box::pin(start_connected_test_runtime(
                 dir,
                 "m-iso",
-                &profile,
-                &clock,
-                Arc::clone(&host_token),
+                profile,
+                clock,
+                Arc::clone(host_token),
                 kek,
                 tok,
-            )
-        };
+            ))
+            .await
+        }
 
         // 1. Account A starts via real connected assembly, pins ws-plain, pairs ws-alpha, opens & writes doc, and works offline.
         let kek_a = SharedKekPort::default();
-        let (rt_a1, _) = start_iso(dir_a.path(), kek_a.clone(), Some("tok-alpha-1")).await;
+        let (rt_a1, _) = start_iso(
+            dir_a.path(),
+            &profile,
+            &clock,
+            &host_token,
+            kek_a.clone(),
+            Some("tok-alpha-1"),
+        )
+        .await;
         let ws_a = WorkspaceId("ws-alpha".into());
         let ws_b = WorkspaceId("ws-beta".into());
         let ws_plain = WorkspaceId("ws-plain".into());
@@ -1019,7 +1035,15 @@ mod cases {
 
         // 3. Logout (None) also fences with zero HTTP calls; same-runtime stop()->start() resets and unlocks B.
         *host_token.lock() = Some("tok-alpha-1".into());
-        let (rt_out, _) = start_iso(dir_a.path(), kek_a.clone(), Some("tok-alpha-1")).await;
+        let (rt_out, _) = start_iso(
+            dir_a.path(),
+            &profile,
+            &clock,
+            &host_token,
+            kek_a.clone(),
+            Some("tok-alpha-1"),
+        )
+        .await;
         drop(e2ee(&rt_out, &ws_a, "unlock").await.expect("unlock rt_out"));
         *host_token.lock() = None;
         hub_state.lock().await.http_calls.clear();
@@ -1070,7 +1094,15 @@ mod cases {
 
         // 4. Account B sequentially uses isolated store and tok-beta-1.
         *host_token.lock() = Some("tok-beta-1".into());
-        let (rt_b, _) = start_iso(dir_b.path(), SharedKekPort::default(), Some("tok-beta-1")).await;
+        let (rt_b, _) = start_iso(
+            dir_b.path(),
+            &profile,
+            &clock,
+            &host_token,
+            SharedKekPort::default(),
+            Some("tok-beta-1"),
+        )
+        .await;
         assert_eq!(
             e2ee(&rt_b, &ws_b, "pair_discover_workspaces")
                 .await
@@ -2388,7 +2420,10 @@ mod cases {
         )
         .await
         .expect("plaintext fetch_token uses live host token");
-        assert_eq!(plain_grant.token, "plain-stream-tok-beta-1-ws-plain");
+        assert_eq!(
+            plain_grant.token.as_str(),
+            "plain-stream-tok-beta-1-ws-plain"
+        );
         assert!(
             hub_state
                 .lock()
