@@ -228,6 +228,13 @@ still run. Existing/modified service definitions are preserved. Linux user servi
 may require lingering to stay available after logout; Windows uses a current-user
 login task without the scheduler's default execution-time or battery stop limits.
 
+`lody uninstall` stops the daemon, removes the autostart definition it registered, the
+managed program, the `lody` shim, the installer's PATH lines and this machine's sign-in,
+and keeps data; it asks separately whether to remove the machine from the account, and
+`--purge` deletes data only after terminal confirmations. When the command is broken, the
+installer's `--uninstall` (`-Uninstall`) runs the same logic. See the
+[uninstall contract](../../specs/daemon-upgrade-installation.md#uninstallation).
+
 Existing npm daemons require one explicit local migration:
 
 1. Stop the identified old service and disable its autostart registration.

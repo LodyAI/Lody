@@ -23,11 +23,12 @@ Parent rules apply; see [Session rules](../session/AGENTS.md).
   the Host lease until it reports ready (`lib/managed-daemon-migration.ts`); older and
   Windows npm installations need explicit migration. Never install global npm packages remotely. Only the local `lody upgrade` runs a global package install ([README](../../README.md)).
   The official installer reuses foreground authentication and initial readiness.
-  The installer stops an occupying Host only after owner consent; see the upgrade contract.
+  The installer stops an occupying Host only after owner consent.
   Autostart registration targets the next login/boot, never another concurrent Host;
   preserve foreign definitions and report unavailable registration independently.
   Never persist pairing credentials in download URLs or service definitions.
   See [upgrade contract](../../../../specs/daemon-upgrade-installation.md).
+  [Uninstall](../../../../specs/daemon-upgrade-installation.md#uninstallation) removes only installer-written files; purge and account removal need explicit consent.
 - A successful encrypted `lody machine pair` runs its workspace as this profile's managed
   daemon, never in the foreground. While any Host runs, it neither stops it nor records a
   mode; it prints the explicit `--paired-workspace` switch. `daemon-service.json` lists
