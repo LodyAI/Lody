@@ -579,7 +579,7 @@ fn live_daemon_machine_rpc_session_call_tool_parity_and_guards() {
     assert_eq!(idle_code, 403, "idle session must be rejected: {idle_body}");
     let idle_json: Value = serde_json::from_str(&idle_body).unwrap();
     assert_eq!(idle_json["ok"], false, "{idle_body}");
-    assert_eq!(idle_json["code"], "FORBIDDEN", "{idle_body}");
+    assert_eq!(idle_json["code"], "forbidden", "{idle_body}");
 }
 
 #[tokio::test]
