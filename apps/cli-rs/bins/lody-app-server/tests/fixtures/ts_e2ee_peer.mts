@@ -514,6 +514,7 @@ interface State {
   signatureSeed: Uint8Array | null;
   epoch0Key: Uint8Array | null;
   fatalErrors: string[];
+  approveDiagnostics: string[];
   closeAll: (() => Promise<void>) | null;
 }
 
@@ -539,6 +540,7 @@ const state: State = {
   signatureSeed: null,
   epoch0Key: null,
   fatalErrors: [],
+  approveDiagnostics: [],
   closeAll: null,
 };
 
@@ -1171,6 +1173,7 @@ async function handleInit(params: {
     historyBatch: (items: unknown) => Effect.tryPromise(() => pairingPorts.historyBatch(items)),
     appendRecordsBatch: (items: unknown) =>
       Effect.tryPromise(() => pairingPorts.appendRecordsBatch(items)),
+    diagnostics: recordSanitizedDiag,
   });
   state.accountPairing = makeAccountPairing({
     store: makeMemoryAccountPairingStore(),
@@ -1180,6 +1183,7 @@ async function handleInit(params: {
     relay: pairingPorts.relay,
     approverWorkspaces,
     requesterWorkspaces: () => Effect.succeed([]),
+    diagnostics: recordSanitizedDiag,
   });
 
   state.genesis = genesis;
@@ -1344,8 +1348,39 @@ const KNOWN_ERROR_CODES: ReadonlySet<string> = new Set([
   'preview_missing_workspace',
 ]);
 
+const KNOWN_PAIRING_DIAG_TAGS: ReadonlySet<string> = new Set([
+  'account-pairing-identity',
+  'account-pairing-approver',
+  'account-pairing-store',
+  'account-pairing-refresh',
+  'account-pairing-original',
+  'account-pairing-sign',
+  'account-pairing-prepare-delivery',
+  'account-pairing-key-delivery',
+  'account-pairing-activate',
+  'account-pairing-release',
+]);
+const KNOWN_OUTCOMES: ReadonlySet<string> = new Set([
+  'admitted',
+  'not-admitted',
+  'awaiting-delivery',
+]);
+
 function pickKnown(value: unknown, allowlist: ReadonlySet<string>): string {
   return typeof value === 'string' && allowlist.has(value) ? value : 'Unknown';
+}
+
+function recordSanitizedDiag(tag: string, cause: unknown): void {
+  const errObj = cause as { name?: unknown; reason?: unknown; code?: unknown } | null;
+  const safeTag = pickKnown(tag, KNOWN_PAIRING_DIAG_TAGS);
+  const safeName = pickKnown(errObj?.name, KNOWN_ERROR_NAMES);
+  const safeReason =
+    errObj?.reason === undefined ? 'none' : pickKnown(errObj.reason, KNOWN_ERROR_REASONS);
+  const safeCode =
+    errObj?.code === undefined ? 'none' : pickKnown(errObj.code, KNOWN_ERROR_CODES);
+  if (state.approveDiagnostics.length < 16) {
+    state.approveDiagnostics.push(`${safeTag}:${safeName}:${safeReason}:${safeCode}`);
+  }
 }
 
 function formatSanitizedStageError(stage: ApproveStage, err: unknown): Error {
@@ -1355,13 +1390,15 @@ function formatSanitizedStageError(stage: ApproveStage, err: unknown): Error {
   const reason =
     errObj?.reason === undefined ? 'none' : pickKnown(errObj.reason, KNOWN_ERROR_REASONS);
   const code = errObj?.code === undefined ? 'none' : pickKnown(errObj.code, KNOWN_ERROR_CODES);
+  const diags = state.approveDiagnostics.join(',');
   return new Error(
-    `approve_pairing stage=${safeStage} failed (name=${errName}, reason=${reason}, code=${code})`
+    `approve_pairing stage=${safeStage} failed (name=${errName}, reason=${reason}, code=${code}, diags=[${diags}])`
   );
 }
 
 async function handleApprovePairing(params: { pairingCode: string; workspaceId: string }) {
   if (!state.accountPairing || !state.runtime) throw new Error('peer not initialized');
+  state.approveDiagnostics.length = 0;
   let stage: ApproveStage = 'inspect';
   try {
     const preview = (await Effect.runPromise(
@@ -1379,17 +1416,24 @@ async function handleApprovePairing(params: { pairingCode: string; workspaceId: 
       });
     }
     stage = 'approve';
-    const approval = await Effect.runPromise(
+    const approval = (await Effect.runPromise(
       state.accountPairing.approveAccountPairing({
         pairingString: params.pairingCode,
         requestId: preview.requestId,
         workspaceIds: [params.workspaceId],
       }) as never
-    );
+    )) as { workspaces?: { workspaceId: string; outcome: string }[] };
+    const wsOutcome = approval?.workspaces?.find((w) => w.workspaceId === params.workspaceId)?.outcome;
+    if (wsOutcome !== 'admitted') {
+      throw Object.assign(new Error('approval_outcome_rejected'), {
+        code: pickKnown(wsOutcome, KNOWN_OUTCOMES),
+      });
+    }
     stage = 'refresh';
     await state.runtime.refresh(params.workspaceId, { keyMode: 'distribute' });
     stage = 'native_refresh';
     await state.nativeHandle?.refresh();
+    state.approveDiagnostics.length = 0;
     return {
       requestId: preview.requestId,
       approval,

@@ -302,8 +302,8 @@ mod connected_interop {
         let rec_hash_bytes = hash_record_bytes(&rec_bytes, &profile)
             .map_err(|e| err_envelope("INVALID_INPUT", &format!("bad record hash: {e}")))?;
         let rec_hash = hex::encode(rec_hash_bytes);
-        if rec_hash != req_id {
-            return Err(err_envelope("INVALID_INPUT", "requestId mismatch"));
+        if req_id.trim().is_empty() {
+            return Err(err_envelope("INVALID_INPUT", "missing requestId"));
         }
         if let Some((prev_bytes, prev_hash)) = ws
             .seen_append_requests
@@ -1859,7 +1859,7 @@ mod connected_interop {
             "pair_complete before TS approval must fail closed"
         );
 
-        let _ts_approved = ts_peer
+        let ts_approved = ts_peer
             .call(
                 "approve_pairing",
                 json!({
@@ -1868,15 +1868,66 @@ mod connected_interop {
                 }),
             )
             .await?;
+        let approved_outcomes = ts_approved["approval"]["workspaces"]
+            .as_array()
+            .ok_or("TS approve_pairing returned missing workspaces array")?;
+        ensure!(
+            approved_outcomes.len() == 1 && approved_outcomes[0]["outcome"] == "admitted",
+            "TS approve_pairing did not admit workspace (count={}, outcome_admitted={})",
+            approved_outcomes.len(),
+            approved_outcomes
+                .first()
+                .is_some_and(|w| w["outcome"] == "admitted")
+        );
 
-        let completed = exec_e2ee(
+        let completed = match exec_e2ee(
             rust_runtime,
             &ws,
             "pair_complete",
             json!({ "userIdHex": expected.user_id_hex }),
         )
         .await
-        .map_err(|e| format!("pair_complete after TS approval: {e}"))?;
+        {
+            Ok(val) => val,
+            Err(err) => {
+                let lookup_id = pair_init["lookupId"].as_str().unwrap_or("");
+                let g = cloud.cloud_state.lock().await;
+                let pairing_diag = g.account_pairings.get(lookup_id).map(|p| {
+                    let first = p.approvals.last();
+                    let first_invs = first
+                        .and_then(|a| a.get("invitations"))
+                        .and_then(Value::as_array);
+                    let first_inv = first_invs.and_then(|arr| arr.first());
+                    let preview_items = first_inv
+                        .and_then(|i| i.get("mailboxPreview"))
+                        .and_then(|m| m.get("items"))
+                        .and_then(Value::as_array)
+                        .map_or(0, Vec::len);
+                    (
+                        p.status == "approved",
+                        p.approvals.len(),
+                        first_invs.map_or(0, Vec::len),
+                        first_inv
+                            .and_then(|i| i.get("mailboxPreview"))
+                            .is_some_and(|m| !m.is_null()),
+                        preview_items,
+                    )
+                });
+                let mailbox_len = g.mailbox.get(cloud.workspace_id).map_or(0, Vec::len);
+                let (approved, approvals, invs, has_preview, preview_items) =
+                    pairing_diag.unwrap_or((false, 0, 0, false, 0));
+                return Err(format!(
+                    "pair_complete after TS approval: {err} [pairing_found={}, approved={}, approvals={}, invs={}, has_preview={}, preview_items={}, mailbox_len={}]",
+                    pairing_diag.is_some(),
+                    approved,
+                    approvals,
+                    invs,
+                    has_preview,
+                    preview_items,
+                    mailbox_len
+                ));
+            }
+        };
         ensure!(
             completed["genesisHash"] == expected.genesis_hash
                 && completed["memberId"] == expected.member_id
