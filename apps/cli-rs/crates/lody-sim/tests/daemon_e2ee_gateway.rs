@@ -1403,14 +1403,12 @@ async fn lody_client_session_mq_declares_movable_list_interoperably() {
         { "op": "set", "path": ["session", "id"], "value": "sess-ts-no-mq" }
     ]))
     .expect("ts init");
-    drop(
-        plain_ns
-            .doc("session-sess-ts-no-mq", Some(ts_schema))
-            .with_root_containers(ts_roots)
-            .apply_patch(ts_init.0, None)
-            .await
-            .expect("seed ts session without mq"),
-    );
+    plain_ns
+        .doc("session-sess-ts-no-mq", Some(ts_schema))
+        .with_root_containers(ts_roots)
+        .apply_patch(ts_init.0, None)
+        .await
+        .expect("seed ts session without mq");
     drop(
         rt2.execute(ClientCommand::Session {
             action: "send_message".into(),
