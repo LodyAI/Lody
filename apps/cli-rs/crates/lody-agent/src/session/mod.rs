@@ -5,6 +5,7 @@ pub mod process;
 pub mod reader;
 pub mod router;
 pub mod rpc;
+pub mod terminal;
 
 use crate::extensions::{AcknowledgedSteerCapability, SteerTransport};
 use crate::protocol::ProtocolVersionCache;
@@ -29,6 +30,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
+use terminal::AcpTerminalManager;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Illegal {
@@ -940,6 +942,19 @@ impl StdioAcpSession {
         handshake_timeout: Duration,
         version_cache: Option<&ProtocolVersionCache>,
     ) -> Result<Self, AcpFailure> {
+        Self::spawn_with_options(spec, sink, handshake_timeout, version_cache, None)
+    }
+
+    pub fn spawn_with_options(
+        spec: &AcpSpawnSpec,
+        sink: Arc<dyn AcpEventSink>,
+        handshake_timeout: Duration,
+        version_cache: Option<&ProtocolVersionCache>,
+        terminal_enabled_override: Option<bool>,
+    ) -> Result<Self, AcpFailure> {
+        let quirks = ProviderQuirks::from_adapter_id(&spec.adapter_id);
+        let terminal_enabled =
+            terminal_enabled_override.unwrap_or_else(|| quirks.default_terminal_enabled());
         let (supervisor, stdout) = ProcessSupervisor::spawn(
             &spec.command,
             &spec.args,
@@ -948,7 +963,9 @@ impl StdioAcpSession {
             &spec.adapter_id,
         )?;
         let state = Arc::new(Mutex::new(ConnState::new(&spec.adapter_id)));
-        let rpc = RpcChannel::new(supervisor, state, sink);
+        let terminal_manager = terminal_enabled
+            .then(|| Arc::new(AcpTerminalManager::new(spec.cwd.clone(), spec.env.clone())));
+        let rpc = RpcChannel::new_with_terminal(supervisor, state, sink, terminal_manager);
         drop(spawn_stdout_reader(
             stdout,
             Arc::clone(&rpc),
@@ -965,6 +982,7 @@ impl StdioAcpSession {
                     &rpc,
                     &NegotiateOptions {
                         include_auth_elicitation: false,
+                        terminal_enabled,
                         session_hint: spec.resume_session_id.as_deref(),
                         timeout: handshake_timeout,
                     },

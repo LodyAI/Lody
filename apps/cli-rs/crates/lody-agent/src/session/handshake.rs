@@ -46,6 +46,7 @@ pub struct NegotiatedAcpCapabilities {
 #[derive(Debug, Clone)]
 pub struct NegotiateOptions<'a> {
     pub include_auth_elicitation: bool,
+    pub terminal_enabled: bool,
     pub session_hint: Option<&'a str>,
     pub timeout: Duration,
 }
@@ -276,10 +277,16 @@ pub(crate) fn negotiate(
     let (v1_params, v2_params) = {
         let st = rpc.state.lock();
         (
-            st.quirks
-                .v1_initialize_params(options.include_auth_elicitation, options.session_hint),
-            st.quirks
-                .v2_initialize_params(options.include_auth_elicitation, options.session_hint),
+            st.quirks.v1_initialize_params_with_terminal(
+                options.include_auth_elicitation,
+                options.terminal_enabled,
+                options.session_hint,
+            ),
+            st.quirks.v2_initialize_params_with_terminal(
+                options.include_auth_elicitation,
+                options.terminal_enabled,
+                options.session_hint,
+            ),
         )
     };
 
@@ -661,6 +668,7 @@ pub(crate) fn set_session_archived_over_channel(
         rpc,
         &NegotiateOptions {
             include_auth_elicitation: false,
+            terminal_enabled: false,
             session_hint: Some(native_session_id),
             timeout,
         },
