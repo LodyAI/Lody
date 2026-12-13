@@ -185,6 +185,7 @@ async fn cloud_bridge_syncs_plaintext_roost_history_stream_with_catchup_dedup_41
         live_imported_tx: watch::Sender<bool>,
         reconnect_imported_tx: watch::Sender<bool>,
         inbound_offset_tx: watch::Sender<Option<Vec<u8>>>,
+        outbound_cursor_tx: watch::Sender<Option<Vec<u8>>>,
     }
 
     impl DataPlaneSyncPort for RoostStubSyncPort {
@@ -291,14 +292,20 @@ async fn cloud_bridge_syncs_plaintext_roost_history_stream_with_catchup_dedup_41
                 return Ok(false);
             }
             guard.insert(k, new_value.to_vec());
-            if workspace_id.0 == "ws_interop"
-                && session_id == "sess-roost-1"
-                && index_name == ROOST_INBOUND_OFFSET_INDEX_TABLE
-            {
-                let _ok = self
-                    .inbound_offset_tx
-                    .send(Some(new_value.to_vec()))
-                    .is_ok();
+            if workspace_id.0 == "ws_interop" && session_id == "sess-roost-1" {
+                if index_name == ROOST_INBOUND_OFFSET_INDEX_TABLE {
+                    let _ok = self
+                        .inbound_offset_tx
+                        .send(Some(new_value.to_vec()))
+                        .is_ok();
+                } else if index_name == ROOST_OUTBOUND_CURSOR_INDEX_TABLE
+                    && key == roost_outbound_cursor_key("ws_interop:sh:sess-roost-1")
+                {
+                    let _ok = self
+                        .outbound_cursor_tx
+                        .send(Some(new_value.to_vec()))
+                        .is_ok();
+                }
             }
             Ok(true)
         }
@@ -590,6 +597,7 @@ async fn cloud_bridge_syncs_plaintext_roost_history_stream_with_catchup_dedup_41
     let (live_imported_tx, mut live_imported_rx) = watch::channel(false);
     let (reconnect_imported_tx, mut reconnect_imported_rx) = watch::channel(false);
     let (inbound_offset_tx, mut inbound_offset_rx) = watch::channel(None::<Vec<u8>>);
+    let (outbound_cursor_tx, mut outbound_cursor_rx) = watch::channel(None::<Vec<u8>>);
 
     let initial_ts_items = vec![b"ts-turn-0".to_vec(), b"ts-turn-1".to_vec()];
     let after_410_ts_items = vec![
@@ -668,6 +676,7 @@ async fn cloud_bridge_syncs_plaintext_roost_history_stream_with_catchup_dedup_41
         live_imported_tx,
         reconnect_imported_tx,
         inbound_offset_tx,
+        outbound_cursor_tx,
     });
     let room_notifications = Arc::new(Mutex::new(Vec::<(String, DataPlaneRoom)>::new()));
     let clock: Arc<dyn ClockPort> = Arc::new(VirtualClock::new(1_760_000_000_000));
@@ -815,6 +824,13 @@ async fn cloud_bridge_syncs_plaintext_roost_history_stream_with_catchup_dedup_41
         vec![vec![b"rust-turn-1".to_vec()]]
     );
     let outbound_key = roost_outbound_cursor_key("ws_interop:sh:sess-roost-1");
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        outbound_cursor_rx.wait_for(|v| v.as_deref() == Some(b"1".as_slice())),
+    )
+    .await
+    .expect("timeout waiting for durable outbound cursor 1")
+    .unwrap();
     assert_eq!(
         sync_port
             .roost_read_sync_index(
