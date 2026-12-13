@@ -3539,7 +3539,7 @@ impl DataPlaneSyncPort for BlockingReadHistoryDataPlane {
         room: &DataPlaneRoom,
         prefix: &[&str],
     ) -> lody_ports::PortResult<Vec<(Vec<String>, Value)>> {
-        self.inner.flock_scan_prefix(workspace_id, room, prefix)
+        DataPlaneSyncPort::flock_scan_prefix(self.inner.as_ref(), workspace_id, room, prefix)
     }
 
     fn flock_delete_key(
@@ -4138,13 +4138,13 @@ fn seed_finished_assistant_without_ended_at(
     .expect("import finished-without-endedAt delta");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn loro_late_repair_blocked_history_read_rechecks_ownership_and_status_zero_writes() {
     let dir_rust = tempfile::tempdir().expect("dir_rust");
     let dir_ts = tempfile::tempdir().expect("dir_ts");
-    let ws = WorkspaceId::from("ws-late-repair-race");
-    let rust_mid = MachineId::from("m-rust-late-race");
-    let ts_mid = MachineId::from("m-ts-late-race");
+    let ws = WorkspaceId("ws-late-repair-race".to_string());
+    let rust_mid = MachineId("m-rust-late-race".to_string());
+    let ts_mid = MachineId("m-ts-late-race".to_string());
 
     let hub_ts =
         lody_engine::LoroEngineHub::open_dir(dir_ts.path(), ts_mid.clone()).expect("open ts hub");
@@ -4164,8 +4164,10 @@ async fn loro_late_repair_blocked_history_read_rechecks_ownership_and_status_zer
         history,
         inbox,
     );
-    let caller = VerifiedPrincipal::user("u_host");
-    runtime_rust.start();
+    let caller = VerifiedPrincipal::LocalHost {
+        caller_pid: Some(1),
+        account_id: Some(UserId("u_host".to_string())),
+    };
 
     // Case 1: TS cancels the turn and takes Meta ownership while Rust is blocked reading history,
     // firing `room_sync`'s `ownership_lost` path before the history read unblocks.
@@ -4227,7 +4229,7 @@ async fn loro_late_repair_blocked_history_read_rechecks_ownership_and_status_zer
     let (entered_cancel, release_cancel) = dp_wrap.arm_history_gate(sid_cancel);
     runtime_rust.notify_data_plane_room_changed(
         &ws,
-        DataPlaneRoom::Doc {
+        &DataPlaneRoom::Doc {
             doc_id: format!("session-{sid_cancel}"),
         },
     );
@@ -4259,7 +4261,7 @@ async fn loro_late_repair_blocked_history_read_rechecks_ownership_and_status_zer
         },
     );
     let meta_seen_cancel = dp_wrap.arm_meta_takeover_watch(sid_cancel, &ts_mid.0);
-    runtime_rust.notify_data_plane_room_changed(&ws, DataPlaneRoom::Meta);
+    runtime_rust.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
     tokio::time::timeout(Duration::from_secs(3), meta_seen_cancel)
         .await
         .expect("room_sync did not inspect new TS meta owner")
@@ -4271,7 +4273,7 @@ async fn loro_late_repair_blocked_history_read_rechecks_ownership_and_status_zer
         &runtime_rust,
         &caller,
         &ws,
-        &SessionId::from(sid_cancel),
+        &SessionId(sid_cancel.to_string()),
         "unknown",
         &push_sink_rust,
     )
@@ -4350,7 +4352,7 @@ async fn loro_late_repair_blocked_history_read_rechecks_ownership_and_status_zer
     let (entered_proc, release_proc) = dp_wrap.arm_history_gate(sid_proc);
     runtime_rust.notify_data_plane_room_changed(
         &ws,
-        DataPlaneRoom::Doc {
+        &DataPlaneRoom::Doc {
             doc_id: format!("session-{sid_proc}"),
         },
     );
@@ -4401,12 +4403,12 @@ async fn loro_late_repair_blocked_history_read_rechecks_ownership_and_status_zer
         dp_wrap.mutations_for_session(sid_proc)
     );
 
-    runtime_rust.notify_data_plane_room_changed(&ws, DataPlaneRoom::Meta);
+    runtime_rust.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
     wait_until_live_state(
         &runtime_rust,
         &caller,
         &ws,
-        &SessionId::from(sid_proc),
+        &SessionId(sid_proc.to_string()),
         "unknown",
         &push_sink_rust,
     )
@@ -4450,7 +4452,7 @@ async fn loro_late_repair_blocked_history_read_rechecks_ownership_and_status_zer
     // ownership and marks the turn `processing` + `processingUserMsgId` WITHOUT Meta room
     // notification so `ownership_lost` stays false when `repair_late_settled_turn` reaches the
     // storage-level conditional update.
-    let sid_second = SessionId::from("s-late-race-second-read");
+    let sid_second = SessionId("s-late-race-second-read".to_string());
     seed_loro_session_with_agent(&hub_rust, &ws, &rust_mid, &sid_second.0, false);
     seed_loro_session_with_agent(&hub_ts, &ws, &ts_mid, &sid_second.0, false);
     set_loro_session_machine_and_status(
@@ -4466,7 +4468,7 @@ async fn loro_late_repair_blocked_history_read_rechecks_ownership_and_status_zer
     let (entered_first, release_first) = dp_wrap.arm_history_gate(&sid_second.0);
     runtime_rust.notify_data_plane_room_changed(
         &ws,
-        DataPlaneRoom::Doc {
+        &DataPlaneRoom::Doc {
             doc_id: format!("session-{}", sid_second.0),
         },
     );
@@ -4570,7 +4572,7 @@ async fn loro_late_repair_blocked_history_read_rechecks_ownership_and_status_zer
         dp_wrap.mutations_for_session(&sid_second.0)
     );
 
-    runtime_rust.notify_data_plane_room_changed(&ws, DataPlaneRoom::Meta);
+    runtime_rust.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
     wait_until_live_state(
         &runtime_rust,
         &caller,
@@ -4612,13 +4614,13 @@ async fn loro_late_repair_blocked_history_read_rechecks_ownership_and_status_zer
     runtime_rust.shutdown().await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn loro_restart_finished_without_ended_at_repairs_late_pending_to_failed_without_rerun() {
     let dir_rust = tempfile::tempdir().expect("dir_rust");
     let dir_ts = tempfile::tempdir().expect("dir_ts");
-    let ws = WorkspaceId::from("ws-finished-no-ended-at");
-    let rust_mid = MachineId::from("m-rust-finished-no-ended-at");
-    let ts_mid = MachineId::from("m-ts-finished-no-ended-at");
+    let ws = WorkspaceId("ws-finished-no-ended-at".to_string());
+    let rust_mid = MachineId("m-rust-finished-no-ended-at".to_string());
+    let ts_mid = MachineId("m-ts-finished-no-ended-at".to_string());
     let sid = "s-finished-no-ended-at";
 
     // Seed pre-restart persisted state before creating DaemonRuntime so `terminal_turns` is empty:
@@ -4670,8 +4672,10 @@ async fn loro_restart_finished_without_ended_at_repairs_late_pending_to_failed_w
         history,
         inbox,
     );
-    let caller = VerifiedPrincipal::user("u_host");
-    runtime_rust.start();
+    let caller = VerifiedPrincipal::LocalHost {
+        caller_pid: Some(1),
+        account_id: Some(UserId("u_host".to_string())),
+    };
 
     append_doc_pending_user_turn(
         hub_ts.as_ref(),
@@ -4690,7 +4694,7 @@ async fn loro_restart_finished_without_ended_at_repairs_late_pending_to_failed_w
     );
     runtime_rust.notify_data_plane_room_changed(
         &ws,
-        DataPlaneRoom::Doc {
+        &DataPlaneRoom::Doc {
             doc_id: format!("session-{sid}"),
         },
     );
@@ -4711,8 +4715,7 @@ async fn loro_restart_finished_without_ended_at_repairs_late_pending_to_failed_w
     .await
     .expect("timed out waiting for late t_fin repair");
 
-    let sink_after = Arc::new(RecordingAcpEventSink::default());
-    let probe_ctx = ProbeTurnCtx {
+    let probe_ctx = ProbeCtx {
         runtime: &runtime_rust,
         hub: &hub_rust,
         caller: &caller,
@@ -4720,12 +4723,12 @@ async fn loro_restart_finished_without_ended_at_repairs_late_pending_to_failed_w
         acp_state: &acp_state,
         push_sink: &push_sink_rust,
     };
-    run_probe_turn_inner(
+    let _probe_sink = run_probe_turn_inner(
         &probe_ctx,
-        sid,
+        &SessionId(sid.to_string()),
         "t_after_failed_repair",
         "confirm after failed repair",
-        Some(&sink_after),
+        None,
     )
     .await;
 
@@ -4755,11 +4758,11 @@ async fn loro_restart_finished_without_ended_at_repairs_late_pending_to_failed_w
     runtime_rust.shutdown().await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn loro_late_repair_skips_import_fence_and_missing_history_turns_even_with_ended_assistant() {
     let dir_rust = tempfile::tempdir().expect("dir_rust");
-    let ws = WorkspaceId::from("ws-late-fence-missing");
-    let rust_mid = MachineId::from("m-rust-late-fence-missing");
+    let ws = WorkspaceId("ws-late-fence-missing".to_string());
+    let rust_mid = MachineId("m-rust-late-fence-missing".to_string());
     let sid = "s-late-fence-missing";
 
     let hub_rust = lody_engine::LoroEngineHub::open_dir(dir_rust.path(), rust_mid.clone())
@@ -4840,12 +4843,14 @@ async fn loro_late_repair_skips_import_fence_and_missing_history_turns_even_with
         history,
         inbox,
     );
-    let caller = VerifiedPrincipal::user("u_host");
-    runtime_rust.start();
+    let caller = VerifiedPrincipal::LocalHost {
+        caller_pid: Some(1),
+        account_id: Some(UserId("u_host".to_string())),
+    };
 
     runtime_rust.notify_data_plane_room_changed(
         &ws,
-        DataPlaneRoom::Doc {
+        &DataPlaneRoom::Doc {
             doc_id: format!("session-{sid}"),
         },
     );
@@ -4867,8 +4872,7 @@ async fn loro_late_repair_skips_import_fence_and_missing_history_turns_even_with
     .await
     .expect("timed out waiting for ordinary turn repair");
 
-    let sink_after = Arc::new(RecordingAcpEventSink::default());
-    let probe_ctx = ProbeTurnCtx {
+    let probe_ctx = ProbeCtx {
         runtime: &runtime_rust,
         hub: &hub_rust,
         caller: &caller,
@@ -4876,12 +4880,12 @@ async fn loro_late_repair_skips_import_fence_and_missing_history_turns_even_with
         acp_state: &acp_state,
         push_sink: &push_sink_rust,
     };
-    run_probe_turn_inner(
+    let _probe_sink = run_probe_turn_inner(
         &probe_ctx,
-        sid,
+        &SessionId(sid.to_string()),
         "t_after_fence_skip",
         "confirm normal turn after fenced skip",
-        Some(&sink_after),
+        None,
     )
     .await;
 
@@ -4921,11 +4925,11 @@ async fn loro_late_repair_skips_import_fence_and_missing_history_turns_even_with
     runtime_rust.shutdown().await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn loro_late_repair_same_owner_canceled_row_never_overwritten() {
     let dir_rust = tempfile::tempdir().expect("dir_rust");
-    let ws = WorkspaceId::from("ws-same-owner-canceled");
-    let rust_mid = MachineId::from("m-rust-same-owner-canceled");
+    let ws = WorkspaceId("ws-same-owner-canceled".to_string());
+    let rust_mid = MachineId("m-rust-same-owner-canceled".to_string());
     let sid = "s-same-owner-canceled";
 
     let hub_rust = lody_engine::LoroEngineHub::open_dir(dir_rust.path(), rust_mid.clone())
@@ -4978,13 +4982,15 @@ async fn loro_late_repair_same_owner_canceled_row_never_overwritten() {
         history,
         inbox,
     );
-    let caller = VerifiedPrincipal::user("u_host");
-    runtime_rust.start();
+    let caller = VerifiedPrincipal::LocalHost {
+        caller_pid: Some(1),
+        account_id: Some(UserId("u_host".to_string())),
+    };
 
     let (entered_rx, release_tx) = dp_wrap.arm_history_gate(sid);
     runtime_rust.notify_data_plane_room_changed(
         &ws,
-        DataPlaneRoom::Doc {
+        &DataPlaneRoom::Doc {
             doc_id: format!("session-{sid}"),
         },
     );
@@ -5045,8 +5051,7 @@ async fn loro_late_repair_same_owner_canceled_row_never_overwritten() {
         "same-owner canceled row must not be overwritten to handled: {caller_entry:?}"
     );
 
-    let sink_after = Arc::new(RecordingAcpEventSink::default());
-    let probe_ctx = ProbeTurnCtx {
+    let probe_ctx = ProbeCtx {
         runtime: &runtime_rust,
         hub: &hub_rust,
         caller: &caller,
@@ -5054,12 +5059,12 @@ async fn loro_late_repair_same_owner_canceled_row_never_overwritten() {
         acp_state: &acp_state,
         push_sink: &push_sink_rust,
     };
-    run_probe_turn_inner(
+    let _probe_sink = run_probe_turn_inner(
         &probe_ctx,
-        sid,
+        &SessionId(sid.to_string()),
         "t_after_same_owner_cancel",
         "confirm same-owner valid turn executes",
-        Some(&sink_after),
+        None,
     )
     .await;
     let prompts: Vec<String> = acp_state
@@ -5079,11 +5084,11 @@ async fn loro_late_repair_same_owner_canceled_row_never_overwritten() {
     runtime_rust.shutdown().await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn roost_late_repair_updates_visible_status_and_rejects_concurrent_cancel_without_notify() {
     let dir_rust = tempfile::tempdir().expect("dir_rust");
-    let ws = WorkspaceId::from("ws-roost-late-repair");
-    let rust_mid = MachineId::from("m-rust-roost-late-repair");
+    let ws = WorkspaceId("ws-roost-late-repair".to_string());
+    let rust_mid = MachineId("m-rust-roost-late-repair".to_string());
     let sid = "s-roost-late-repair";
 
     let hub_rust = lody_engine::LoroEngineHub::open_dir(dir_rust.path(), rust_mid.clone())
@@ -5160,14 +5165,13 @@ async fn roost_late_repair_updates_visible_status_and_rejects_concurrent_cancel_
         history,
         inbox,
     );
-    runtime_rust.start();
 
     let repair_ok_watch = dp_wrap.arm_repair_attempt_watch(sid);
     let pending_ok_watch = dp_wrap.arm_pending_turns_watch(sid);
     let doc_signals_before_ok = *push_sink_rust.doc_notify.subscribe().borrow();
     runtime_rust.notify_data_plane_room_changed(
         &ws,
-        DataPlaneRoom::Doc {
+        &DataPlaneRoom::Doc {
             doc_id: format!("session-{sid}"),
         },
     );
@@ -5253,7 +5257,7 @@ async fn roost_late_repair_updates_visible_status_and_rejects_concurrent_cancel_
     let (entered_roost, release_roost) = dp_wrap.arm_history_gate(sid);
     runtime_rust.notify_data_plane_room_changed(
         &ws,
-        DataPlaneRoom::Doc {
+        &DataPlaneRoom::Doc {
             doc_id: format!("session-{sid}"),
         },
     );
