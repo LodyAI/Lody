@@ -5,7 +5,8 @@ use async_trait::async_trait;
 use lody_core::{LodyControlBackend, ServerId};
 use lody_ports::{ClockPort, WorkspaceId, WorkspaceSecurityMode};
 use loro_repo_client::{AuthTokenGrant, AuthTokenProvider, ClientError, RepoClient};
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
+use sha2::{Digest, Sha256};
 use std::sync::{Arc, Weak};
 use zeroize::Zeroizing;
 
@@ -20,6 +21,7 @@ pub struct LodyAuthTokenProvider {
     e2ee_engine: Arc<dyn ClientE2eeEngine>,
     remote_coordinator: Arc<EncryptedRemoteCoordinator>,
     repo_client: Option<Weak<RepoClient>>,
+    host_token_digest: Mutex<Option<[u8; 32]>>,
 }
 
 impl LodyAuthTokenProvider {
@@ -47,6 +49,7 @@ impl LodyAuthTokenProvider {
             e2ee_engine,
             remote_coordinator,
             repo_client: None,
+            host_token_digest: Mutex::new(None),
         }
     }
 
@@ -67,6 +70,7 @@ impl LodyAuthTokenProvider {
             e2ee_engine,
             remote_coordinator,
             repo_client: Some(repo_client),
+            host_token_digest: Mutex::new(None),
         }
     }
 
@@ -85,6 +89,29 @@ impl AuthTokenProvider for LodyAuthTokenProvider {
         rejected_token: Option<&str>,
     ) -> Result<AuthTokenGrant, ClientError> {
         let ws_id = WorkspaceId(namespace.to_string());
+        let server_id = self.server_id.read().clone();
+        let host_token = self
+            .host_bridge
+            .current_auth_token(&server_id)
+            .await
+            .map_err(|err| ClientError::Rejected(format!("host auth token failed: {err}")))?;
+        let Some(active_host_token) = host_token else {
+            *self.host_token_digest.lock() = None;
+            self.remote_coordinator.clear_all();
+            return Err(ClientError::Rejected(format!(
+                "no active host auth token for server '{}'",
+                server_id.as_str()
+            )));
+        };
+        let current_digest: [u8; 32] = Sha256::digest(active_host_token.as_bytes()).into();
+        {
+            let mut prev = self.host_token_digest.lock();
+            if prev.is_some_and(|old| old != current_digest) {
+                self.remote_coordinator.clear_all();
+            }
+            *prev = Some(current_digest);
+        }
+
         match self.e2ee_engine.workspace_security_mode(&ws_id) {
             WorkspaceSecurityMode::Encrypted { genesis_hash } => {
                 let repo_client = self.repo_client.as_ref().and_then(Weak::upgrade);
@@ -107,19 +134,6 @@ impl AuthTokenProvider for LodyAuthTokenProvider {
             }
             WorkspaceSecurityMode::Plaintext => {}
         }
-
-        let server_id = self.server_id.read().clone();
-        let host_token = self
-            .host_bridge
-            .current_auth_token(&server_id)
-            .await
-            .map_err(|err| ClientError::Rejected(format!("host auth token failed: {err}")))?;
-        let Some(_active_host_token) = host_token else {
-            return Err(ClientError::Rejected(format!(
-                "no active host auth token for server '{}'",
-                server_id.as_str()
-            )));
-        };
 
         let sync_token = self
             .control_backend

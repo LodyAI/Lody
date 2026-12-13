@@ -38,9 +38,9 @@ use loro_e2ee::{
     MemE2eeStore, PendingWipe, SimControlCloud, WipeReason,
 };
 use loro_repo_client::loro_repo_types::{
-    ClientEnvelope, ClientRequest, FlockEntry, FlockOp, FlockReadPage, FlockStateEntry,
-    KEYRING_SECRET_FRAME_TAG, KeyringSecretRequest, RemoteConfig, RpcResult, ServerMessage, TxId,
-    decode_json_body, decode_keyring_secret_frame, encode_length_prefixed,
+    ClientEnvelope, ClientRequest, EngineIdentity, FlockEntry, FlockOp, FlockReadPage,
+    FlockStateEntry, KEYRING_SECRET_FRAME_TAG, KeyringSecretRequest, RemoteConfig, RpcResult,
+    ServerMessage, TxId, decode_json_body, decode_keyring_secret_frame, encode_length_prefixed,
 };
 use loro_repo_client::{ClientOptions, FramedStreamTransport, RepoClient};
 use parking_lot::Mutex;
@@ -316,6 +316,27 @@ impl LodyControlBackend for MockControlBackend {
 
     fn e2ee_control(&self) -> Option<&dyn E2eeControlPort> {
         Some(&self.e2ee_control)
+    }
+}
+
+struct DynamicControlBackend {
+    profile: ServerProfile,
+    auth: Arc<dyn AuthAndAccessPort>,
+    e2ee_control: Arc<dyn E2eeControlPort>,
+}
+
+impl LodyControlBackend for DynamicControlBackend {
+    fn profile(&self) -> &ServerProfile {
+        &self.profile
+    }
+    fn auth_and_access(&self) -> &dyn AuthAndAccessPort {
+        self.auth.as_ref()
+    }
+    fn streams_tokens(&self) -> &dyn StreamsTokenPort {
+        &MockStreamsTokens
+    }
+    fn e2ee_control(&self) -> Option<&dyn E2eeControlPort> {
+        Some(self.e2ee_control.as_ref())
     }
 }
 
@@ -600,6 +621,14 @@ fn spawn_keyring_repo_server() -> (Arc<RepoClient>, Arc<Mutex<WireServerLog>>) {
                         room_tx_id: TxId(0),
                         snapshot: loro_repo_client::loro_repo_types::WireValue::default(),
                     },
+                    ClientRequest::EngineInfo => RpcResult::EngineInfo {
+                        identity: EngineIdentity {
+                            protocol_version: 1,
+                            version: "test".to_string(),
+                            build: "test".to_string(),
+                            capabilities: Vec::new(),
+                        },
+                    },
                     ClientRequest::ConfigureRemote { namespace, remote } => {
                         g.configured_remotes.push((namespace, remote));
                         RpcResult::Ack {
@@ -715,6 +744,61 @@ fn make_client_with_cloud(
     let (runtime, wire_log, engine) =
         make_client_with_store_and_kek(cloud, clock, Arc::clone(&kek), store);
     (runtime, wire_log, kek, engine)
+}
+
+async fn start_client_with_backend(
+    backend: Arc<dyn LodyControlBackend>,
+    cloud: Arc<SimControlCloud>,
+    clock: Arc<VirtualClock>,
+    base_data_dir: PathBuf,
+    token: &str,
+) -> (Arc<LodyClientRuntime>, Arc<Mutex<WireServerLog>>) {
+    let (repo_client, wire_log) = spawn_keyring_repo_server();
+    let host_bridge: Arc<dyn ClientHostBridge> = Arc::new(TestHostBridge {
+        token: Some(token.to_string()),
+        kek: Arc::new(InMemoryKekCustody::default()),
+        passkey: MockPasskeyPort,
+    });
+    let engine = Arc::new(
+        LoroE2eeRuntimeEngine::new(
+            Arc::clone(&repo_client),
+            Arc::clone(&backend),
+            Arc::clone(&host_bridge),
+            Arc::new(MemE2eeStore::new()),
+            Arc::clone(&clock) as Arc<dyn ClockPort>,
+        )
+        .with_blind_backend(cloud),
+    );
+    let rt = Arc::new(LodyClientRuntime::new(
+        repo_client,
+        backend,
+        host_bridge,
+        Arc::clone(&engine) as Arc<dyn ClientE2eeEngine>,
+        clock,
+    ));
+    rt.start(ClientStartConfig {
+        server_profile: test_profile(),
+        base_data_dir,
+        initial_workspace_id: None,
+        read_only_offline: false,
+    })
+    .await
+    .expect("start client runtime");
+    (rt, wire_log)
+}
+
+async fn exec_ws_sync(runtime: &LodyClientRuntime, ws: &WorkspaceId) -> PortResult<Value> {
+    let reply = runtime
+        .execute(ClientCommand::Workspace {
+            action: "sync".to_string(),
+            workspace_id: Some(ws.clone()),
+            payload: json!({}),
+        })
+        .await?;
+    match reply {
+        ClientReply::Json { data, .. } => Ok(data),
+        ClientReply::Accepted => Ok(Value::Null),
+    }
 }
 
 async fn exec_e2ee(
@@ -2354,31 +2438,6 @@ async fn first_time_personal_device_discovers_e2ee_workspaces_and_pairs_without_
         }
     }
 
-    struct DiscoveryControlBackend {
-        profile: ServerProfile,
-        auth: MockAuthAccess,
-        streams: MockStreamsTokens,
-        e2ee: Arc<DiscoveryE2eeControl>,
-    }
-
-    impl LodyControlBackend for DiscoveryControlBackend {
-        fn profile(&self) -> &ServerProfile {
-            &self.profile
-        }
-
-        fn auth_and_access(&self) -> &dyn AuthAndAccessPort {
-            &self.auth
-        }
-
-        fn streams_tokens(&self) -> &dyn StreamsTokenPort {
-            &self.streams
-        }
-
-        fn e2ee_control(&self) -> Option<&dyn E2eeControlPort> {
-            Some(self.e2ee.as_ref())
-        }
-    }
-
     let cloud = Arc::new(SimControlCloud::new());
     let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
     let (admin, _admin_wire, _admin_kek, _admin_engine) =
@@ -2526,44 +2585,19 @@ async fn first_time_personal_device_discovers_e2ee_workspaces_and_pairs_without_
     )
     .expect("write other account binding.json");
 
-    let (peer_repo, peer_wire) = spawn_keyring_repo_server();
-    let peer_backend: Arc<dyn LodyControlBackend> = Arc::new(DiscoveryControlBackend {
+    let peer_backend: Arc<dyn LodyControlBackend> = Arc::new(DynamicControlBackend {
         profile: test_profile(),
-        auth: MockAuthAccess,
-        streams: MockStreamsTokens,
-        e2ee: Arc::clone(&disc_ctrl),
+        auth: Arc::new(MockAuthAccess),
+        e2ee_control: disc_ctrl,
     });
-    let peer_host: Arc<dyn ClientHostBridge> = Arc::new(TestHostBridge {
-        token: Some("auth-token-peer".to_string()),
-        kek: Arc::new(InMemoryKekCustody::default()),
-        passkey: MockPasskeyPort,
-    });
-    let peer_store = Arc::new(MemE2eeStore::new());
-    let peer_engine = Arc::new(
-        LoroE2eeRuntimeEngine::new(
-            Arc::clone(&peer_repo),
-            Arc::clone(&peer_backend),
-            Arc::clone(&peer_host),
-            peer_store,
-            Arc::clone(&clock) as Arc<dyn ClockPort>,
-        )
-        .with_blind_backend(Arc::clone(&cloud) as Arc<dyn E2eeBackend>),
-    );
-    let peer = Arc::new(LodyClientRuntime::new(
-        peer_repo,
+    let (peer, peer_wire) = start_client_with_backend(
         peer_backend,
-        peer_host,
-        Arc::clone(&peer_engine) as Arc<dyn ClientE2eeEngine>,
-        Arc::clone(&clock) as Arc<dyn ClockPort>,
-    ));
-    peer.start(ClientStartConfig {
-        server_profile: test_profile(),
-        base_data_dir: peer_base_dir,
-        initial_workspace_id: None,
-        read_only_offline: false,
-    })
-    .await
-    .expect("start peer");
+        Arc::clone(&cloud),
+        Arc::clone(&clock),
+        peer_base_dir,
+        "auth-token-peer",
+    )
+    .await;
 
     // 1. Discover encrypted workspaces without local binding; verify candidates stay untrusted.
     let discovered = exec_e2ee(&peer, &ws_a, "pair_discover_workspaces", json!({}))
@@ -2626,12 +2660,7 @@ async fn first_time_personal_device_discovers_e2ee_workspaces_and_pairs_without_
         .await
         .expect_err("discovered unpaired workspace cannot authorize encrypted content");
     assert_eq!(pre_pair_auth.kind, PortErrorKind::NotFound);
-    let pre_pair_sync = peer
-        .execute(ClientCommand::Workspace {
-            action: "sync".to_string(),
-            workspace_id: Some(ws_a.clone()),
-            payload: json!({}),
-        })
+    let pre_pair_sync = exec_ws_sync(&peer, &ws_a)
         .await
         .expect_err("discovered unpaired workspace cannot sync encrypted streams");
     assert_eq!(pre_pair_sync.kind, PortErrorKind::Forbidden);
@@ -2705,13 +2734,9 @@ async fn first_time_personal_device_discovers_e2ee_workspaces_and_pairs_without_
         peer.e2ee_engine().workspace_security_mode(&ws_a),
         WorkspaceSecurityMode::Unknown
     );
-    peer.execute(ClientCommand::Workspace {
-        action: "sync".to_string(),
-        workspace_id: Some(ws_a.clone()),
-        payload: json!({}),
-    })
-    .await
-    .expect_err("pending pairing workspace cannot sync encrypted streams before approval");
+    exec_ws_sync(&peer, &ws_a)
+        .await
+        .expect_err("pending pairing workspace cannot sync encrypted streams before approval");
     assert!(peer_wire.lock().configured_remotes.is_empty());
     assert!(peer_wire.lock().sync_requests.is_empty());
     exec_e2ee(&peer, &ws_a, "pair_complete", json!({}))
@@ -2757,19 +2782,9 @@ async fn first_time_personal_device_discovers_e2ee_workspaces_and_pairs_without_
     assert_eq!(synced["installedEpochs"], json!([1]));
 
     // Only after approval + completion + key installation does authorized encrypted stream sync succeed.
-    let ClientReply::Json {
-        data: stream_sync, ..
-    } = peer
-        .execute(ClientCommand::Workspace {
-            action: "sync".to_string(),
-            workspace_id: Some(ws_a.clone()),
-            payload: json!({}),
-        })
+    let stream_sync = exec_ws_sync(&peer, &ws_a)
         .await
-        .expect("encrypted stream sync succeeds via authorized runtime entry")
-    else {
-        panic!("expected json sync reply");
-    };
+        .expect("encrypted stream sync succeeds via authorized runtime entry");
     assert_eq!(stream_sync["workspaceId"], ws_a.0);
     assert_eq!(stream_sync["pushedFrames"], 1);
     {
@@ -2805,12 +2820,7 @@ async fn first_time_personal_device_discovers_e2ee_workspaces_and_pairs_without_
             .await
             .expect_err("revoked peer observes pending wipe on sync_ledger"),
     );
-    let post_revoke_sync = peer
-        .execute(ClientCommand::Workspace {
-            action: "sync".to_string(),
-            workspace_id: Some(ws_a.clone()),
-            payload: json!({}),
-        })
+    let post_revoke_sync = exec_ws_sync(&peer, &ws_a)
         .await
         .expect_err("revoked peer must not sync encrypted streams");
     assert_eq!(post_revoke_sync.kind, PortErrorKind::Forbidden);
@@ -2875,81 +2885,25 @@ async fn pair_initiate_requires_authenticated_account_and_reflects_account_switc
         }
     }
 
-    struct SwitchControlBackend {
-        profile: ServerProfile,
-        auth: Arc<SwitchableAuthAccess>,
-        streams: MockStreamsTokens,
-        e2ee_control: MockE2eeControl,
-    }
-
-    impl LodyControlBackend for SwitchControlBackend {
-        fn profile(&self) -> &ServerProfile {
-            &self.profile
-        }
-
-        fn auth_and_access(&self) -> &dyn AuthAndAccessPort {
-            self.auth.as_ref()
-        }
-
-        fn streams_tokens(&self) -> &dyn StreamsTokenPort {
-            &self.streams
-        }
-
-        fn e2ee_control(&self) -> Option<&dyn E2eeControlPort> {
-            Some(&self.e2ee_control)
-        }
-    }
-
     let cloud = Arc::new(SimControlCloud::new());
     let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
     let auth = Arc::new(SwitchableAuthAccess {
         current: Mutex::new(Ok(Some(UserId("acct-one".to_string())))),
     });
-    let backend: Arc<dyn LodyControlBackend> = Arc::new(SwitchControlBackend {
+    let backend: Arc<dyn LodyControlBackend> = Arc::new(DynamicControlBackend {
         profile: test_profile(),
-        auth: Arc::clone(&auth),
-        streams: MockStreamsTokens,
-        e2ee_control: MockE2eeControl {
+        auth: Arc::clone(&auth) as Arc<dyn AuthAndAccessPort>,
+        e2ee_control: Arc::new(MockE2eeControl {
             relays: IrohRelaySet {
                 urls: vec![],
                 bearer_token: None,
             },
             clock: None,
-        },
+        }),
     });
-    let (repo_client, _wire) = spawn_keyring_repo_server();
-    let host_bridge: Arc<dyn ClientHostBridge> = Arc::new(TestHostBridge {
-        token: Some("tok-switch".to_string()),
-        kek: Arc::new(InMemoryKekCustody::default()),
-        passkey: MockPasskeyPort,
-    });
-    let engine = Arc::new(
-        LoroE2eeRuntimeEngine::new(
-            Arc::clone(&repo_client),
-            Arc::clone(&backend),
-            Arc::clone(&host_bridge),
-            Arc::new(MemE2eeStore::new()),
-            Arc::clone(&clock) as Arc<dyn ClockPort>,
-        )
-        .with_blind_backend(cloud),
-    );
-    let rt = Arc::new(LodyClientRuntime::new(
-        repo_client,
-        backend,
-        host_bridge,
-        Arc::clone(&engine) as Arc<dyn ClientE2eeEngine>,
-        clock,
-    ));
     let tmp = std::env::temp_dir().join(format!("lody-e2ee-acct-{}", std::process::id()));
     drop(std::fs::remove_dir_all(&tmp));
-    rt.start(ClientStartConfig {
-        server_profile: test_profile(),
-        base_data_dir: tmp.clone(),
-        initial_workspace_id: None,
-        read_only_offline: false,
-    })
-    .await
-    .expect("start");
+    let (rt, _) = start_client_with_backend(backend, cloud, clock, tmp.clone(), "tok-switch").await;
 
     let ws_1 = WorkspaceId("ws-acct-1".to_string());
     let ws_2 = WorkspaceId("ws-acct-2".to_string());

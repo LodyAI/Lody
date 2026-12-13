@@ -18,8 +18,9 @@ use lody_ports::{
 };
 use loro_e2ee::{MemE2eeStore, SimControlCloud};
 use loro_repo_client::loro_repo_types::{
-    ClientEnvelope, ClientRequest, KEYRING_SECRET_FRAME_TAG, RemoteConfig, RoomKind, RpcResult,
-    ServerMessage, TxId, decode_json_body, decode_keyring_secret_frame, encode_length_prefixed,
+    ClientEnvelope, ClientRequest, EngineIdentity, KEYRING_SECRET_FRAME_TAG, RemoteConfig,
+    RoomKind, RpcResult, ServerMessage, TxId, UpdateOrigin, WireValue, decode_json_body,
+    decode_keyring_secret_frame, encode_length_prefixed,
 };
 use loro_repo_client::{AuthTokenProvider, ClientOptions, FramedStreamTransport, RepoClient};
 use parking_lot::Mutex;
@@ -28,7 +29,6 @@ use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 use tokio::sync::{mpsc, watch};
 
@@ -207,13 +207,18 @@ impl LodyControlBackend for ScriptedControlBackend {
 
 struct TestWireServer {
     tx: u64,
+    engine_capabilities: Vec<String>,
     configured_remotes: Vec<(String, RemoteConfig)>,
     registered_auth_providers: Vec<Vec<String>>,
     sync_requests: Vec<(String, Option<String>)>,
     auth_replies: VecDeque<ClientRequest>,
     docs_raw: BTreeMap<(String, String), Vec<u8>>,
+    room_tx: BTreeMap<(String, String), u64>,
+    doc_subs: BTreeMap<(String, String), u64>,
+    pending_remote_doc_pushes: VecDeque<(String, String, Vec<u8>)>,
     outbound_tx: mpsc::UnboundedSender<ServerMessage>,
     auth_reply_notify: watch::Sender<u64>,
+    doc_sub_notify: watch::Sender<u64>,
 }
 
 impl TestWireServer {
@@ -226,15 +231,21 @@ fn spawn_test_wire_server() -> (Arc<RepoClient>, Arc<Mutex<TestWireServer>>) {
     let (client_io, server_io) = duplex(512 * 1024);
     let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<ServerMessage>();
     let (auth_reply_notify, _) = watch::channel(0u64);
+    let (doc_sub_notify, _) = watch::channel(0u64);
     let state = Arc::new(Mutex::new(TestWireServer {
         tx: 0,
+        engine_capabilities: Vec::new(),
         configured_remotes: Vec::new(),
         registered_auth_providers: Vec::new(),
         sync_requests: Vec::new(),
         auth_replies: VecDeque::new(),
         docs_raw: BTreeMap::new(),
+        room_tx: BTreeMap::new(),
+        doc_subs: BTreeMap::new(),
+        pending_remote_doc_pushes: VecDeque::new(),
         outbound_tx: outbound_tx.clone(),
         auth_reply_notify,
+        doc_sub_notify,
     }));
     let state_bg = Arc::clone(&state);
 
@@ -281,17 +292,26 @@ fn spawn_test_wire_server() -> (Arc<RepoClient>, Arc<Mutex<TestWireServer>>) {
                 continue;
             };
             let req_id = env.req_id;
-            let maybe_data = {
+            let (maybe_data, post_msgs) = {
                 let mut g = state_bg.lock();
                 g.tx += 1;
                 let tx = TxId(g.tx);
-                match env.request {
+                let mut trailing = Vec::new();
+                let resp = match env.request {
                     ClientRequest::AuthTokenReply { .. } => {
                         g.auth_replies.push_back(env.request);
                         let next = g.auth_reply_notify.borrow().saturating_add(1);
                         let _sent = g.auth_reply_notify.send(next);
                         None
                     }
+                    ClientRequest::EngineInfo => Some(RpcResult::EngineInfo {
+                        identity: EngineIdentity {
+                            protocol_version: 1,
+                            version: "test".to_string(),
+                            build: "test".to_string(),
+                            capabilities: g.engine_capabilities.clone(),
+                        },
+                    }),
                     ClientRequest::ConfigureRemote { namespace, remote } => {
                         g.configured_remotes.push((namespace, remote));
                         Some(RpcResult::Ack {
@@ -310,7 +330,36 @@ fn spawn_test_wire_server() -> (Arc<RepoClient>, Arc<Mutex<TestWireServer>>) {
                         namespace,
                         remote_id,
                     } => {
-                        g.sync_requests.push((namespace, remote_id));
+                        g.sync_requests.push((namespace.clone(), remote_id));
+                        let mut deferred = VecDeque::new();
+                        while let Some((ns, doc_id, payload)) =
+                            g.pending_remote_doc_pushes.pop_front()
+                        {
+                            if ns == namespace
+                                && let Some(&sub_id) = g.doc_subs.get(&(ns.clone(), doc_id.clone()))
+                            {
+                                let prev_rtx =
+                                    *g.room_tx.get(&(ns.clone(), doc_id.clone())).unwrap_or(&0);
+                                let next_rtx = prev_rtx + 1;
+                                g.room_tx.insert((ns, doc_id), next_rtx);
+                                let changes: WireValue = serde_json::from_value(json!([
+                                    { "update": BASE64_STANDARD.encode(&payload) }
+                                ]))
+                                .expect("wire changes");
+                                trailing.push(ServerMessage::FlockChanges {
+                                    sub_id,
+                                    from_room_tx_id: TxId(prev_rtx),
+                                    tx_id: tx,
+                                    room_tx_id: TxId(next_rtx),
+                                    changes,
+                                    gap: false,
+                                    origin: UpdateOrigin::Remote,
+                                });
+                            } else {
+                                deferred.push_back((ns, doc_id, payload));
+                            }
+                        }
+                        g.pending_remote_doc_pushes = deferred;
                         Some(RpcResult::SyncReport {
                             tx_id: tx,
                             pushed_frames: 1,
@@ -319,14 +368,12 @@ fn spawn_test_wire_server() -> (Arc<RepoClient>, Arc<Mutex<TestWireServer>>) {
                         })
                     }
                     ClientRequest::LoroExportRaw { namespace, room } => {
-                        let bytes = g
-                            .docs_raw
-                            .get(&(namespace, room.id))
-                            .cloned()
-                            .unwrap_or_default();
+                        let key = (namespace, room.id);
+                        let bytes = g.docs_raw.get(&key).cloned().unwrap_or_default();
+                        let rtx = *g.room_tx.get(&key).unwrap_or(&0);
                         Some(RpcResult::RawBytes {
                             tx_id: tx,
-                            room_tx_id: tx,
+                            room_tx_id: TxId(rtx),
                             bytes_b64: BASE64_STANDARD.encode(bytes),
                         })
                     }
@@ -337,24 +384,41 @@ fn spawn_test_wire_server() -> (Arc<RepoClient>, Arc<Mutex<TestWireServer>>) {
                         ..
                     } => {
                         let bytes = BASE64_STANDARD.decode(&bytes_b64).unwrap_or_default();
-                        g.docs_raw.insert((namespace, room.id), bytes);
+                        let key = (namespace, room.id);
+                        g.docs_raw.insert(key.clone(), bytes);
+                        let next_rtx = *g.room_tx.get(&key).unwrap_or(&0) + 1;
+                        g.room_tx.insert(key, next_rtx);
                         Some(RpcResult::Ack {
                             tx_id: tx,
-                            room_tx_id: tx,
+                            room_tx_id: TxId(next_rtx),
                         })
                     }
-                    ClientRequest::FlockSubscribeChanges { .. }
-                    | ClientRequest::DocSubscribeUpdates { .. } => Some(RpcResult::Subscribed {
+                    ClientRequest::DocSubscribeUpdates { namespace, room } => {
+                        let sub_id = g.tx;
+                        let key = (namespace, room.id);
+                        let rtx = *g.room_tx.get(&key).unwrap_or(&0);
+                        g.doc_subs.insert(key, sub_id);
+                        let next = g.doc_sub_notify.borrow().saturating_add(1);
+                        let _sent = g.doc_sub_notify.send(next);
+                        Some(RpcResult::Subscribed {
+                            sub_id,
+                            tx_id: tx,
+                            room_tx_id: TxId(rtx),
+                            snapshot: WireValue::default(),
+                        })
+                    }
+                    ClientRequest::FlockSubscribeChanges { .. } => Some(RpcResult::Subscribed {
                         sub_id: g.tx,
                         tx_id: tx,
                         room_tx_id: TxId(0),
-                        snapshot: loro_repo_client::loro_repo_types::WireValue::default(),
+                        snapshot: WireValue::default(),
                     }),
                     _ => Some(RpcResult::Ack {
                         tx_id: tx,
                         room_tx_id: tx,
                     }),
-                }
+                };
+                (resp, trailing)
             };
             if let Some(data) = maybe_data
                 && outbound_tx
@@ -362,6 +426,11 @@ fn spawn_test_wire_server() -> (Arc<RepoClient>, Arc<Mutex<TestWireServer>>) {
                     .is_err()
             {
                 break;
+            }
+            for msg in post_msgs {
+                if outbound_tx.send(msg).is_err() {
+                    break;
+                }
             }
         }
         writer_task.abort();
@@ -479,22 +548,64 @@ async fn wait_for_auth_reply(
     wire: &Arc<Mutex<TestWireServer>>,
 ) -> (u64, Option<String>, Option<String>, Option<u64>) {
     let mut rx = wire.lock().auth_reply_notify.subscribe();
-    tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            if let Some(ClientRequest::AuthTokenReply {
-                auth_id,
-                token,
-                error,
-                expires_in_ms,
-            }) = wire.lock().auth_replies.pop_front()
-            {
-                return (auth_id, token, error, expires_in_ms);
-            }
-            rx.changed().await.expect("auth reply channel open");
+    loop {
+        if let Some(ClientRequest::AuthTokenReply {
+            auth_id,
+            token,
+            error,
+            expires_in_ms,
+        }) = wire.lock().auth_replies.pop_front()
+        {
+            return (auth_id, token, error, expires_in_ms);
         }
-    })
-    .await
-    .expect("timed out awaiting AuthTokenReply")
+        rx.changed().await.expect("auth reply channel open");
+    }
+}
+
+async fn wait_for_doc_sub(wire: &Arc<Mutex<TestWireServer>>, ns: &str, room_id: &str) {
+    let mut rx = wire.lock().doc_sub_notify.subscribe();
+    loop {
+        if wire
+            .lock()
+            .doc_subs
+            .contains_key(&(ns.to_string(), room_id.to_string()))
+        {
+            return;
+        }
+        rx.changed().await.expect("doc_sub channel open");
+    }
+}
+
+fn assert_has_ts_exclusion_routes(cfg: &RemoteConfig) {
+    let find_rule = |kind: RoomKind, pfx: &str, skip: bool| {
+        cfg.routes.iter().position(|r| {
+            r.kind == kind && r.skip == skip && r.strip_prefix.as_deref() == Some(pfx)
+        })
+    };
+    let doc_session_idx =
+        find_rule(RoomKind::LoroDoc, "session-", false).expect("session- doc route");
+    let comment_idx =
+        find_rule(RoomKind::LoroDoc, "session-comment-", true).expect("session-comment- skip");
+    let shortcut_work_idx =
+        find_rule(RoomKind::LoroDoc, "shortcut-working:", true).expect("shortcut-working: skip");
+    assert!(
+        comment_idx < doc_session_idx && shortcut_work_idx < doc_session_idx,
+        "LoroDoc exclusions must precede session- and {{id}} rules"
+    );
+
+    let flock_fallback_idx = cfg
+        .routes
+        .iter()
+        .position(|r| r.kind == RoomKind::Flock && !r.skip && r.stream_id == "{id}")
+        .expect("flock fallback");
+    let mig_idx =
+        find_rule(RoomKind::Flock, "lody-migrations", true).expect("lody-migrations skip");
+    let shortcut_local_idx =
+        find_rule(RoomKind::Flock, "shortcut-local:", true).expect("shortcut-local: skip");
+    assert!(
+        mig_idx < flock_fallback_idx && shortcut_local_idx < flock_fallback_idx,
+        "Flock exclusions must precede fallback rules"
+    );
 }
 
 #[tokio::test]
@@ -506,6 +617,7 @@ async fn encrypted_workspace_configures_isolated_remote_aad_routes_and_auth_refr
         Arc::clone(&clock),
         "https://gw-1.example/e2ee-streams",
     );
+    wire.lock().engine_capabilities = vec!["roost_v04".to_string(), "roost_sync".to_string()];
 
     runtime
         .start(ClientStartConfig {
@@ -593,6 +705,7 @@ async fn encrypted_workspace_configures_isolated_remote_aad_routes_and_auth_refr
             Some(format!("lody-e2ee:{genesis_hash}").as_str())
         );
         assert_eq!(cfg.auth_token, None);
+        assert_has_ts_exclusion_routes(cfg);
         assert!(
             cfg.routes
                 .iter()
@@ -862,7 +975,51 @@ async fn encrypted_workspace_key_timing_and_multi_workspace_isolation() {
         assert_eq!(cfg_p.base_url, "https://plaintext-streams.invalid");
         assert!(!cfg_p.encrypted);
         assert!(cfg_p.aad_domain.is_none());
+        // Engine advertises no Roost capabilities -> neither encrypted nor plaintext includes Roost.
+        for cfg in [&cfg_a, &cfg_b, &cfg_p] {
+            assert_has_ts_exclusion_routes(cfg);
+            assert!(
+                !cfg.routes.iter().any(|r| r.kind == RoomKind::RoostStream),
+                "roost_stream route must be absent when engine lacks roost capabilities"
+            );
+        }
     }
+
+    // Account/session restart clears pinned buckets; next session does not reuse old bucket.
+    peer.stop().await.expect("stop before account switch");
+    peer.start(ClientStartConfig {
+        server_profile: test_profile(),
+        base_data_dir: PathBuf::from("/tmp/lody-e2ee-account-2"),
+        initial_workspace_id: None,
+        read_only_offline: false,
+    })
+    .await
+    .expect("restart for second account");
+    peer_backend
+        .e2ee_control
+        .scripted
+        .lock()
+        .push_back(Ok(EncryptedContentTokenGrant {
+            token: "tok-acct2".to_string(),
+            gateway_base_url: "https://gw-a.example".to_string(),
+            bucket_id: Some("bkt-account-2".to_string()),
+            expires_at_epoch_ms: clock.now_epoch_ms().as_u64() + 120_000,
+        }));
+    peer.execute(ClientCommand::Workspace {
+        action: "sync".to_string(),
+        workspace_id: Some(ws_a.clone()),
+        payload: json!({}),
+    })
+    .await
+    .expect("second session accepts new account bucket after clear_all");
+    let latest_ws_a = peer_wire
+        .lock()
+        .configured_remotes
+        .iter()
+        .rev()
+        .find(|(ns, _)| ns == &ws_a.0)
+        .and_then(|(_, c)| c.bucket.clone());
+    assert_eq!(latest_ws_a.as_deref(), Some("bkt-account-2"));
 
     // Plaintext workspace uses StreamsTokenPort when challenged by server.
     peer_wire
@@ -946,7 +1103,8 @@ async fn encrypted_remote_rejects_bad_config_revocation_and_never_falls_back_to_
     .await
     .expect("pair_complete");
 
-    // 1. Bad bucket ("lody" or None) and unsafe non-loopback http:// gateway fail closed.
+    // 1. Bad bucket ("lody" or None), unsafe gateway, empty gateway, missing expiration, and
+    // TTL > 900s (TTL=901 via injected clock) all fail closed without configure_remote.
     let bad_grants = vec![
         EncryptedContentTokenGrant {
             token: "tok-bad-lody".to_string(),
@@ -965,6 +1123,24 @@ async fn encrypted_remote_rejects_bad_config_revocation_and_never_falls_back_to_
             gateway_base_url: "http://insecure.example/e2ee-streams".to_string(),
             bucket_id: Some("bkt-ok".to_string()),
             expires_at_epoch_ms: clock.now_epoch_ms().as_u64() + 60_000,
+        },
+        EncryptedContentTokenGrant {
+            token: "tok-empty-gw".to_string(),
+            gateway_base_url: String::new(),
+            bucket_id: Some("bkt-ok".to_string()),
+            expires_at_epoch_ms: clock.now_epoch_ms().as_u64() + 60_000,
+        },
+        EncryptedContentTokenGrant {
+            token: "tok-missing-exp".to_string(),
+            gateway_base_url: "https://gw.example".to_string(),
+            bucket_id: Some("bkt-ok".to_string()),
+            expires_at_epoch_ms: 0,
+        },
+        EncryptedContentTokenGrant {
+            token: "tok-ttl-901".to_string(),
+            gateway_base_url: "https://gw.example".to_string(),
+            bucket_id: Some("bkt-ok".to_string()),
+            expires_at_epoch_ms: clock.now_epoch_ms().as_u64() + 901_000,
         },
     ];
     for grant in bad_grants {
@@ -1245,6 +1421,22 @@ async fn encrypted_workspace_preserves_offline_and_transient_network_local_acces
         .e2ee_control
         .scripted
         .lock()
+        .push_back(Err(PortError::retryable(
+            "still unreachable on subscribe",
+            None,
+        )));
+    let mut sub_rx = rt_online
+        .doc_bridge()
+        .subscribe_updates("ws::ws-local::today-alice-2026-12-12")
+        .await
+        .expect("subscribe succeeds locally during outage");
+    wait_for_doc_sub(&online_wire, &ws.0, "today-alice-2026-12-12").await;
+    assert!(online_wire.lock().configured_remotes.is_empty());
+
+    online_backend
+        .e2ee_control
+        .scripted
+        .lock()
         .push_back(Err(PortError::retryable("explicit sync must fail", None)));
     let sync_err = rt_online
         .execute(ClientCommand::Workspace {
@@ -1256,7 +1448,13 @@ async fn encrypted_workspace_preserves_offline_and_transient_network_local_acces
         .expect_err("explicit sync fails loudly during outage");
     assert_eq!(sync_err.kind, PortErrorKind::Unavailable);
 
-    // Network recovers -> sync configures encrypted remote and succeeds.
+    // Network recovers -> sync configures encrypted remote and the existing doc subscription
+    // immediately receives the remote delta without timing-based polling.
+    online_wire.lock().pending_remote_doc_pushes.push_back((
+        ws.0.clone(),
+        "today-alice-2026-12-12".to_string(),
+        vec![99, 88, 77],
+    ));
     rt_online
         .execute(ClientCommand::Workspace {
             action: "sync".to_string(),
@@ -1266,5 +1464,12 @@ async fn encrypted_workspace_preserves_offline_and_transient_network_local_acces
         .await
         .expect("sync recovers after outage");
     assert_eq!(online_wire.lock().configured_remotes.len(), 1);
+    assert_eq!(
+        sub_rx
+            .recv()
+            .await
+            .expect("existing doc subscription receives remote update after recovery"),
+        vec![99, 88, 77]
+    );
     assert_eq!(online_backend.streams.calls.load(Ordering::SeqCst), 0);
 }
