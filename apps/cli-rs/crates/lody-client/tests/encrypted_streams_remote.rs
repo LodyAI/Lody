@@ -827,7 +827,7 @@ async fn encrypted_workspace_key_timing_and_multi_workspace_isolation() {
         &admin,
         &ws_a,
         "create_group",
-        json!({ "userId": "alice", "memberId": member_id_hex }),
+        json!({ "userId": "alice", "membershipId": member_id_hex }),
     )
     .await
     .expect("create ws-a");
@@ -1064,7 +1064,7 @@ async fn encrypted_remote_rejects_bad_config_revocation_and_never_falls_back_to_
         &admin,
         &ws,
         "create_group",
-        json!({ "userId": "alice", "memberId": member_id_hex }),
+        json!({ "userId": "alice", "membershipId": member_id_hex }),
     )
     .await
     .expect("create");
@@ -1480,10 +1480,12 @@ async fn encrypted_remote_cached_grant_hit_rejects_after_stop_start_without_pois
 {
     use tokio::sync::Notify;
 
+    type PauseArm = (usize, Arc<Notify>, Arc<Notify>);
+
     struct PausingHostBridge {
         token: Mutex<Option<String>>,
         kek: Arc<MemoryKekCustody>,
-        arm: Mutex<Option<(usize, Arc<Notify>, Arc<Notify>)>>,
+        arm: Mutex<Option<PauseArm>>,
     }
 
     #[async_trait]
