@@ -3,12 +3,17 @@ use super::{
     json_as_i64, json_as_u64, non_empty_str, parse_ts_registry_row, parse_ts_schedule_doc,
     schedule_doc_room, schedule_registry_room, ts_doc_matches_registry_row,
 };
+use crate::hub::LoroEngineHub;
+use chrono::DateTime;
 use lody_ports::{
-    PortResult, ScheduleDestination, ScheduleRecord, TsExecutableSchedule, WorkspaceId,
-    validate_schedule_identifier, validate_schedule_prompt,
+    PortError, PortErrorKind, PortResult, ScheduleDestination, ScheduleRecord,
+    TsExecutableSchedule, UserId, WorkspaceId, WorkspaceSecurityMode, validate_schedule_identifier,
+    validate_schedule_prompt,
 };
+use loro_repo_engine::RoomKey;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 const ALLOWED_DEF_KEYS: &[&str] = &[
     "scheduleId",
@@ -48,7 +53,189 @@ fn is_safe_interval_trigger(val: Option<&Value>) -> bool {
         && obj
             .get("anchorAt")
             .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .is_some_and(|dt| dt.timestamp_millis().abs() <= MAX_SCHEDULE_DATE_MS)
+}
+
+fn has_e2ee_catalog_evidence(ws: &Value) -> bool {
+    ws.get("contentMode").and_then(Value::as_str) == Some("e2ee")
+        || ws
+            .get("genesisHash")
+            .and_then(Value::as_str)
             .is_some_and(|s| !s.trim().is_empty())
+        || ["e2eeBinding", "e2ee", "encryption"]
+            .iter()
+            .any(|k| ws.get(*k).is_some_and(|v| !v.is_null()))
+}
+
+fn read_json_file(path: &Path) -> Option<Value> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+pub(super) fn verify_pure_local_ts_origin(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    author: &UserId,
+) -> PortResult<()> {
+    if !hub.is_ordinary_workspace(workspace_id) {
+        return Err(PortError::capability_unavailable(
+            "e2eeScheduleAuthorization",
+        ));
+    }
+    let unavailable = || {
+        PortError::new(
+            PortErrorKind::Unavailable,
+            "local TS schedule mutations require a pure-local plaintext workspace",
+        )
+    };
+    if !workspace_id.0.starts_with("lw_") {
+        return Err(unavailable());
+    }
+    let data_dir = hub
+        .data_dir()
+        .and_then(Path::parent)
+        .ok_or_else(unavailable)?;
+    for forbidden in [
+        "credentials.json",
+        "workspace-catalog.json.e2ee",
+        "workspace-catalog.json.e2ee-invalid",
+    ] {
+        if data_dir.join(forbidden).try_exists().unwrap_or(true) {
+            return Err(unavailable());
+        }
+    }
+
+    let identity_doc =
+        read_json_file(&data_dir.join("local-identity.json")).ok_or_else(unavailable)?;
+    let local_uid = identity_doc
+        .get("userId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| s.starts_with("local:") && s.len() > "local:".len())
+        .ok_or_else(unavailable)?;
+
+    let catalog_doc =
+        read_json_file(&data_dir.join("workspace-catalog.json")).ok_or_else(unavailable)?;
+    let catalog_uid = catalog_doc
+        .pointer("/identity/userId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .ok_or_else(unavailable)?;
+    if catalog_uid != local_uid {
+        return Err(unavailable());
+    }
+    if let Some(catalog_mid) = catalog_doc
+        .pointer("/machine/machineId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        && catalog_mid != hub.machine_id().0
+    {
+        return Err(unavailable());
+    }
+
+    let workspaces = catalog_doc
+        .get("workspaces")
+        .and_then(Value::as_array)
+        .ok_or_else(unavailable)?;
+    let mut matched_local = false;
+    for ws in workspaces {
+        let Some(id) = ws.get("workspaceId").and_then(Value::as_str) else {
+            continue;
+        };
+        let state = ws.get("state").and_then(Value::as_str).unwrap_or("");
+        let slug = ws.get("slug").and_then(Value::as_str);
+        if state == "active" && (!id.starts_with("lw_") || slug != Some("local")) {
+            return Err(unavailable());
+        }
+        if id != workspace_id.0 {
+            continue;
+        }
+        if slug != Some("local")
+            || state != "active"
+            || ws.get("role").and_then(Value::as_str) != Some("owner")
+            || has_e2ee_catalog_evidence(ws)
+            || ws.get("accessSnapshot").is_some_and(|v| !v.is_null())
+            || ws
+                .get("memberAccessSnapshots")
+                .is_some_and(|v| !v.is_null())
+        {
+            return Err(unavailable());
+        }
+        match ws.get("contentMode") {
+            None | Some(Value::Null) => {}
+            Some(Value::String(mode)) if mode == "plaintext" => {}
+            _ => return Err(unavailable()),
+        }
+        matched_local = true;
+    }
+    if !matched_local {
+        return Err(unavailable());
+    }
+
+    let meta_room = RoomKey::meta();
+    if let Some(mode_val) =
+        hub.flock_get_optional(workspace_id, &meta_room, &["workspace", "securityMode"])?
+    {
+        let mode =
+            serde_json::from_value::<WorkspaceSecurityMode>(mode_val).map_err(|_| unavailable())?;
+        if mode != WorkspaceSecurityMode::Plaintext {
+            return Err(PortError::capability_unavailable(
+                "e2eeScheduleAuthorization",
+            ));
+        }
+    }
+
+    let machine_room_id = format!("machine-{}", hub.machine_id().0);
+    if hub
+        .flock_get_optional(workspace_id, &meta_room, &["e", &machine_room_id])?
+        .and_then(|v| v.as_bool())
+        == Some(false)
+    {
+        return Err(PortError::new(
+            PortErrorKind::Unavailable,
+            "Target machine is deleted",
+        ));
+    }
+
+    let rows = hub.flock_scan_prefix(workspace_id, &meta_room, &["m", &machine_room_id])?;
+    let mut fields = Map::new();
+    for (key, val) in rows {
+        if key.len() == 2
+            && let Some(obj) = val.as_object()
+        {
+            fields.extend(obj.clone());
+        } else if key.len() >= 3 {
+            fields.insert(key[2].clone(), val);
+        }
+    }
+    if fields.get("deletedAt").is_some_and(|v| !v.is_null()) {
+        return Err(PortError::new(
+            PortErrorKind::Unavailable,
+            "Target machine is deleted",
+        ));
+    }
+    if let Some(host_type) = fields.get("hostType")
+        && host_type.as_str() != Some("user")
+    {
+        return Err(unavailable());
+    }
+    let meta_owner = non_empty_str(fields.get("ownerUserId")).ok_or_else(|| {
+        PortError::new(
+            PortErrorKind::Unavailable,
+            "local machine owner is not registered",
+        )
+    })?;
+    if meta_owner != local_uid || author.0 != local_uid {
+        return Err(PortError::new(
+            PortErrorKind::Forbidden,
+            "Schedules can run only on a machine owned by the creator",
+        ));
+    }
+
+    Ok(())
 }
 
 fn is_safe_new_session_destination(def_obj: &Map<String, Value>) -> bool {
@@ -108,7 +295,11 @@ pub(super) fn ts_execution_eligible(
     if row.scheduled_message.is_some()
         || doc.message_payload.is_some()
         || doc.definition_obj.contains_key("messageVersion")
-        || doc_val.get("message").is_some_and(|v| !v.is_null())
+        || doc_val.get("message").is_some_and(|v| match v {
+            Value::Null => false,
+            Value::Object(map) => !map.values().all(Value::is_null),
+            _ => true,
+        })
     {
         return false;
     }
