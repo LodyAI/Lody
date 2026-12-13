@@ -59,7 +59,7 @@ describe('SessionContinuationNote', () => {
       );
     });
 
-    expect(container.textContent).toContain('条件已满足，会话已停止');
+    expect(container.textContent).toContain('可以继续了，但会话已停止');
     expect(container.textContent).toContain('等 CI 通过后继续');
     const resume = Array.from(container.querySelectorAll('button')).find(
       (button) => button.textContent === '恢复会话'
