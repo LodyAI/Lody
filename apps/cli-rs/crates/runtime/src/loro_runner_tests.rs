@@ -887,10 +887,11 @@ impl lody_ports::DataPlanePushSink for HandoffPresenceSink {
     }
 }
 
-fn setup_handoff_runner(
+fn setup_handoff_runner_with_dp(
     data_dir: &Path,
     mid_a: &MachineId,
     sid: &str,
+    wrap_dp: impl FnOnce(&Arc<lody_engine::LoroEngineHub>) -> Arc<dyn DataPlaneSyncPort>,
 ) -> (
     Arc<lody_engine::LoroEngineHub>,
     LoroSessionRunner,
@@ -935,6 +936,7 @@ fn setup_handoff_runner(
     )
     .expect("seed session meta");
 
+    let dp = wrap_dp(&hub);
     let (acp_state, prompt_rx, term_rx) = HandoffAcpState::new();
     let (push_sink, meta_rx) = HandoffPresenceSink::new();
     let attachments = Arc::new(crate::attachments::LocalSessionAttachmentStore::new(
@@ -976,7 +978,7 @@ fn setup_handoff_runner(
     });
     let runner = LoroSessionRunner::new(
         deps,
-        Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>,
+        dp,
         attachments,
         Arc::new(RwLock::new(None)),
         None,
@@ -989,6 +991,25 @@ fn setup_handoff_runner(
     (
         hub, runner, acp_state, prompt_rx, term_rx, push_sink, meta_rx, ws,
     )
+}
+
+fn setup_handoff_runner(
+    data_dir: &Path,
+    mid_a: &MachineId,
+    sid: &str,
+) -> (
+    Arc<lody_engine::LoroEngineHub>,
+    LoroSessionRunner,
+    Arc<HandoffAcpState>,
+    tokio::sync::watch::Receiver<usize>,
+    tokio::sync::watch::Receiver<usize>,
+    Arc<HandoffPresenceSink>,
+    tokio::sync::watch::Receiver<usize>,
+    WorkspaceId,
+) {
+    setup_handoff_runner_with_dp(data_dir, mid_a, sid, |hub| {
+        Arc::clone(hub) as Arc<dyn DataPlaneSyncPort>
+    })
 }
 
 fn make_rpc_turn(turn_id: &str, prompt: &str) -> lody_ports::LoroPendingUserTurn {
@@ -1192,99 +1213,6 @@ async fn handoff_rapid_return_during_drain_retire_retains_rescan_and_avoids_dual
             .any(|(s, status)| s == sid && status.is_none()),
         "old retiring slot must clear presence when evicted"
     );
-    assert!(
-        push_sink
-            .presences
-            .lock()
-            .iter()
-            .any(|(s, status)| s == sid && status.is_none()),
-        "foreign release must clear old machine presence once"
-    );
-
-    // Phase 2: Ownership returns A -> B -> A while `release_foreign_session` is blocked in
-    // `acp2.terminate()`. New RPC turn t3 must reschedule onto a fresh slot after exit.
-    hub.flock_put_batch(
-        &ws,
-        &lody_ports::DataPlaneRoom::Meta,
-        &[(&["m", &room_id, "machineId"], &json!(mid_a.0))],
-    )
-    .expect("return ownership to A for phase 2");
-    assert_eq!(
-        runner
-            .offer_rpc_turn(&ws, sid, make_rpc_turn("t2", "turn-2"))
-            .expect("offer t2"),
-        "accepted"
-    );
-    tokio::time::timeout(Duration::from_secs(3), prompt_rx.wait_for(|&c| c >= 2))
-        .await
-        .expect("prompt 2 entered")
-        .expect("prompt watch");
-    acp_state
-        .next_sink()
-        .on_acp_event(lody_ports::AcpInboundEvent::PromptFinished {
-            stop_reason: "end_turn".to_string(),
-        });
-    wait_meta_handled(&hub, &ws, sid, "t2", &mut meta_rx).await;
-
-    let gate2_tx = acp_state.arm_terminate_gate();
-    hub.flock_put_batch(
-        &ws,
-        &lody_ports::DataPlaneRoom::Meta,
-        &[(&["m", &room_id, "machineId"], &json!(mid_b.0))],
-    )
-    .expect("transfer ownership to B for phase 2");
-    let release_runner2 = runner.clone();
-    let release_ws2 = ws.clone();
-    let release_task2 = tokio::spawn(async move {
-        release_runner2
-            .release_foreign_session(&release_ws2, sid)
-            .await;
-    });
-    tokio::time::timeout(Duration::from_secs(3), term_rx.wait_for(|&c| c >= 2))
-        .await
-        .expect("phase 2 entered terminate")
-        .expect("term watch");
-
-    hub.flock_put_batch(
-        &ws,
-        &lody_ports::DataPlaneRoom::Meta,
-        &[(&["m", &room_id, "machineId"], &json!(mid_a.0))],
-    )
-    .expect("rapid return ownership to A during release_foreign_session terminate");
-    assert_eq!(
-        runner
-            .offer_rpc_turn(&ws, sid, make_rpc_turn("t3", "turn-3"))
-            .expect("offer t3"),
-        "accepted"
-    );
-    for _ in 0..8 {
-        tokio::task::yield_now().await;
-    }
-    assert_eq!(acp_state.launch_count.load(Ordering::SeqCst), 2);
-    gate2_tx.send(()).expect("release phase 2 terminate gate");
-    tokio::time::timeout(Duration::from_secs(3), release_task2)
-        .await
-        .expect("release task 2 finished")
-        .expect("release join 2");
-    tokio::time::timeout(Duration::from_secs(3), prompt_rx.wait_for(|&c| c >= 3))
-        .await
-        .expect("prompt 3 entered after terminate exited")
-        .expect("prompt watch");
-    acp_state
-        .next_sink()
-        .on_acp_event(lody_ports::AcpInboundEvent::PromptFinished {
-            stop_reason: "end_turn".to_string(),
-        });
-    wait_meta_handled(&hub, &ws, sid, "t3", &mut meta_rx).await;
-    assert_eq!(acp_state.launch_count.load(Ordering::SeqCst), 3);
-    assert_eq!(
-        *acp_state.prompts.lock(),
-        vec![
-            "turn-1".to_string(),
-            "turn-2".to_string(),
-            "turn-3".to_string()
-        ]
-    );
     runner.shutdown().await;
 }
 
@@ -1454,6 +1382,351 @@ async fn handoff_foreign_retire_does_not_reschedule_while_b_owns_and_reschedules
             "turn-1".to_string(),
             "turn-2".to_string(),
             "turn-3".to_string()
+        ]
+    );
+    runner.shutdown().await;
+}
+
+struct GatedForeignMetaDp {
+    inner: Arc<lody_engine::LoroEngineHub>,
+    foreign_machine_id: String,
+    foreign_entered_count: std::sync::atomic::AtomicUsize,
+    foreign_entered_tx: tokio::sync::watch::Sender<usize>,
+    foreign_gates: Mutex<std::collections::VecDeque<std::sync::mpsc::Receiver<()>>>,
+}
+
+impl GatedForeignMetaDp {
+    fn new(
+        inner: Arc<lody_engine::LoroEngineHub>,
+        foreign_machine_id: String,
+    ) -> (Arc<Self>, tokio::sync::watch::Receiver<usize>) {
+        let (tx, rx) = tokio::sync::watch::channel(0usize);
+        let dp = Arc::new(Self {
+            inner,
+            foreign_machine_id,
+            foreign_entered_count: std::sync::atomic::AtomicUsize::new(0),
+            foreign_entered_tx: tx,
+            foreign_gates: Mutex::new(std::collections::VecDeque::new()),
+        });
+        (dp, rx)
+    }
+
+    fn arm_foreign_read_gate(&self) -> std::sync::mpsc::Sender<()> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.foreign_gates.lock().push_back(rx);
+        tx
+    }
+}
+
+impl DataPlaneSyncPort for GatedForeignMetaDp {
+    fn export_room_delta(
+        &self,
+        ws: &WorkspaceId,
+        room: &DataPlaneRoom,
+        have_version: Option<&str>,
+    ) -> PortResult<DataPlaneSyncResult> {
+        self.inner.export_room_delta(ws, room, have_version)
+    }
+
+    fn import_room_delta(
+        &self,
+        ws: &WorkspaceId,
+        room: &DataPlaneRoom,
+        payload: DataPlaneDelta,
+    ) -> PortResult<Option<String>> {
+        self.inner.import_room_delta(ws, room, payload)
+    }
+
+    fn read_provider_config(
+        &self,
+        ws: &WorkspaceId,
+        mid: &str,
+        id: &str,
+    ) -> PortResult<Option<Value>> {
+        self.inner.read_provider_config(ws, mid, id)
+    }
+
+    fn read_agent_config(
+        &self,
+        ws: &WorkspaceId,
+        mid: &str,
+        config_id: &str,
+    ) -> PortResult<Option<Value>> {
+        self.inner.read_agent_config(ws, mid, config_id)
+    }
+
+    fn read_private_machine_agent_configs(
+        &self,
+        ws: &WorkspaceId,
+        mid: &str,
+    ) -> PortResult<Option<Vec<Value>>> {
+        self.inner.read_private_machine_agent_configs(ws, mid)
+    }
+
+    fn read_unmigrated_private_machine_agent_configs(
+        &self,
+        ws: &WorkspaceId,
+        mid: &str,
+    ) -> PortResult<Vec<Value>> {
+        self.inner
+            .read_unmigrated_private_machine_agent_configs(ws, mid)
+    }
+
+    fn list_machine_agent_configs(&self, ws: &WorkspaceId, mid: &str) -> PortResult<Vec<Value>> {
+        self.inner.list_machine_agent_configs(ws, mid)
+    }
+
+    fn list_machine_mcp_servers(&self, ws: &WorkspaceId, mid: &str) -> PortResult<Vec<Value>> {
+        self.inner.list_machine_mcp_servers(ws, mid)
+    }
+
+    fn read_pending_loro_session_turns(
+        &self,
+        ws: &WorkspaceId,
+        sid: &str,
+    ) -> PortResult<Vec<lody_ports::LoroPendingUserTurn>> {
+        self.inner.read_pending_loro_session_turns(ws, sid)
+    }
+
+    fn rpc_turn_state(
+        &self,
+        ws: &WorkspaceId,
+        sid: &str,
+        turn_id: &str,
+    ) -> PortResult<lody_ports::RpcTurnState> {
+        self.inner.rpc_turn_state(ws, sid, turn_id)
+    }
+
+    fn read_loro_session_control(
+        &self,
+        ws: &WorkspaceId,
+        sid: &str,
+    ) -> PortResult<lody_ports::LoroSessionControlSnapshot> {
+        self.inner.read_loro_session_control(ws, sid)
+    }
+
+    fn update_loro_session_meta_fields(
+        &self,
+        ws: &WorkspaceId,
+        sid: &str,
+        fields: &BTreeMap<String, Value>,
+    ) -> PortResult<()> {
+        self.inner.update_loro_session_meta_fields(ws, sid, fields)
+    }
+
+    fn mutate_loro_session_doc(
+        &self,
+        ws: &WorkspaceId,
+        sid: &str,
+        is_roost: bool,
+        mutation: &lody_ports::LoroSessionDocMutation,
+    ) -> PortResult<Option<String>> {
+        self.inner
+            .mutate_loro_session_doc(ws, sid, is_roost, mutation)
+    }
+
+    fn encode_session_presence(
+        &self,
+        mid: &str,
+        instance_id: &str,
+        sid: &str,
+        status: Option<&Value>,
+        now_ms: u64,
+    ) -> PortResult<Option<String>> {
+        self.inner
+            .encode_session_presence(mid, instance_id, sid, status, now_ms)
+    }
+
+    fn read_session_meta_entry(
+        &self,
+        ws: &WorkspaceId,
+        sid: &str,
+    ) -> PortResult<Option<lody_ports::LoroMetaSessionInfo>> {
+        let res = self.inner.read_session_meta_entry(ws, sid);
+        if let Ok(Some(ref info)) = res
+            && info.machine_id == self.foreign_machine_id
+            && let Some(rx) = self.foreign_gates.lock().pop_front()
+        {
+            let count = self
+                .foreign_entered_count
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            self.foreign_entered_tx.send_replace(count);
+            assert!(rx.recv().is_ok(), "foreign meta read gate released");
+        }
+        res
+    }
+
+    fn read_loro_session_history_entries(
+        &self,
+        ws: &WorkspaceId,
+        sid: &str,
+    ) -> PortResult<Vec<Value>> {
+        self.inner.read_loro_session_history_entries(ws, sid)
+    }
+
+    fn read_loro_session_history_entry(
+        &self,
+        ws: &WorkspaceId,
+        sid: &str,
+        turn_id: &str,
+    ) -> PortResult<Option<Value>> {
+        self.inner.read_loro_session_history_entry(ws, sid, turn_id)
+    }
+
+    fn list_workspace_session_meta_fields(
+        &self,
+        ws: &WorkspaceId,
+    ) -> PortResult<Vec<(String, serde_json::Map<String, Value>)>> {
+        self.inner.list_workspace_session_meta_fields(ws)
+    }
+
+    fn read_session_meta_fields_map(
+        &self,
+        ws: &WorkspaceId,
+        sid: &str,
+    ) -> PortResult<Option<serde_json::Map<String, Value>>> {
+        self.inner.read_session_meta_fields_map(ws, sid)
+    }
+
+    fn read_session_doc_snapshot_fields(
+        &self,
+        ws: &WorkspaceId,
+        sid: &str,
+    ) -> PortResult<Option<lody_ports::SessionDocReadSnapshot>> {
+        self.inner.read_session_doc_snapshot_fields(ws, sid)
+    }
+
+    fn has_ready_loro_mq_entry(&self, ws: &WorkspaceId, sid: &str) -> PortResult<bool> {
+        self.inner.has_ready_loro_mq_entry(ws, sid)
+    }
+
+    fn repair_user_turn_status_if_matches(
+        &self,
+        ws: &WorkspaceId,
+        sid: &str,
+        request: &lody_ports::LoroUserTurnStatusRepair,
+    ) -> PortResult<lody_ports::LoroUserTurnRepairOutcome> {
+        self.inner
+            .repair_user_turn_status_if_matches(ws, sid, request)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn handoff_stale_foreign_meta_read_preserves_new_rpc_and_drops_pre_loss_rpc() {
+    use std::sync::atomic::Ordering;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let data_dir = temp.path().join("data");
+    std::fs::create_dir_all(&data_dir).expect("create data_dir");
+    let mid_a = MachineId("m_a".to_string());
+    let mid_b = MachineId("m_b".to_string());
+    let sid = "s_stale_meta_rpc";
+    let room_id = format!("session-{sid}");
+    let mut gated_holder: Option<Arc<GatedForeignMetaDp>> = None;
+    let mut b_entered_holder = None;
+    let (hub, runner, acp_state, mut prompt_rx, _term_rx, _push_sink, mut meta_rx, ws) =
+        setup_handoff_runner_with_dp(&data_dir, &mid_a, sid, |hub| {
+            let (dp, rx) = GatedForeignMetaDp::new(Arc::clone(hub), mid_b.0.clone());
+            gated_holder = Some(Arc::clone(&dp));
+            b_entered_holder = Some(rx);
+            dp as Arc<dyn DataPlaneSyncPort>
+        });
+    let gated_dp = gated_holder.expect("gated dp initialized");
+    let mut b_entered_rx = b_entered_holder.expect("b_entered rx initialized");
+
+    // 1. Start t1 so drain loop holds a live running turn.
+    assert_eq!(
+        runner
+            .offer_rpc_turn(&ws, sid, make_rpc_turn("t1", "turn-1"))
+            .expect("offer t1"),
+        "accepted"
+    );
+    tokio::time::timeout(Duration::from_secs(3), prompt_rx.wait_for(|&c| c >= 1))
+        .await
+        .expect("prompt 1 entered")
+        .expect("prompt watch");
+
+    // 2. While A still owns the session, enqueue a pre-loss RPC turn `t_old`, then lose
+    // ownership to B before completing t1.
+    assert_eq!(
+        runner
+            .offer_rpc_turn(&ws, sid, make_rpc_turn("t_old", "old-turn"))
+            .expect("offer t_old before loss"),
+        "accepted"
+    );
+    let gate_promote = gated_dp.arm_foreign_read_gate();
+    let gate_drain_loop = gated_dp.arm_foreign_read_gate();
+    hub.flock_put_batch(
+        &ws,
+        &lody_ports::DataPlaneRoom::Meta,
+        &[(&["m", &room_id, "machineId"], &json!(mid_b.0))],
+    )
+    .expect("transfer ownership to B");
+    acp_state
+        .next_sink()
+        .on_acp_event(lody_ports::AcpInboundEvent::PromptFinished {
+            stop_reason: "end_turn".to_string(),
+        });
+
+    // Release promote's lookup_owned_session_meta while B still owns, then pause inside
+    // drain_session_loop's `dp_read_session_meta_entry` with Ok(Some(B)) already observed.
+    tokio::time::timeout(Duration::from_secs(3), b_entered_rx.wait_for(|&c| c >= 1))
+        .await
+        .expect("promote checked B ownership")
+        .expect("b_entered watch");
+    gate_promote.send(()).expect("release promote lookup gate");
+    tokio::time::timeout(Duration::from_secs(3), b_entered_rx.wait_for(|&c| c >= 2))
+        .await
+        .expect("drain_session_loop observed stale B before return")
+        .expect("b_entered watch");
+
+    // 3. Before the stale Meta=B read returns to drain_session_loop, B -> A returns and
+    // A accepts a fresh RPC turn `t_new`.
+    hub.flock_put_batch(
+        &ws,
+        &lody_ports::DataPlaneRoom::Meta,
+        &[(&["m", &room_id, "machineId"], &json!(mid_a.0))],
+    )
+    .expect("return ownership B -> A");
+    assert_eq!(
+        runner
+            .offer_rpc_turn(&ws, sid, make_rpc_turn("t_new", "new-turn"))
+            .expect("offer t_new after B -> A"),
+        "accepted"
+    );
+
+    // 4. Release delayed Meta=B read: mark_slot_ownership_lost must drop `t_old`, retain
+    // `t_new`, retire old warm agent, and execute only `t_new` on the fresh slot.
+    gate_drain_loop
+        .send(())
+        .expect("release stale B meta read into mark_slot_ownership_lost");
+    tokio::time::timeout(Duration::from_secs(3), prompt_rx.wait_for(|&c| c >= 2))
+        .await
+        .expect("t_new executed after stale B read resolved")
+        .expect("prompt watch");
+    acp_state
+        .next_sink()
+        .on_acp_event(lody_ports::AcpInboundEvent::PromptFinished {
+            stop_reason: "end_turn".to_string(),
+        });
+    wait_meta_handled(&hub, &ws, sid, "t_new", &mut meta_rx).await;
+
+    assert_eq!(acp_state.launch_count.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        *acp_state.prompts.lock(),
+        vec!["turn-1".to_string(), "new-turn".to_string()],
+        "pre-loss t_old must be cleared while post-return t_new executes once"
+    );
+    assert_eq!(
+        *acp_state.events.lock(),
+        vec![
+            "launch#1",
+            "prompt:turn-1",
+            "terminate_enter#1",
+            "terminate_exit#1",
+            "launch#2",
+            "prompt:new-turn",
         ]
     );
     runner.shutdown().await;

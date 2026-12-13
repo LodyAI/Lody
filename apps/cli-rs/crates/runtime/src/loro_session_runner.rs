@@ -106,6 +106,7 @@ pub(crate) struct LoroSessionRunner {
     local_project_delete: Arc<LocalProjectDeleteCoordinator>,
     archived_sessions: Arc<RwLock<Option<ArchiveTombstoneMap>>>,
     warm_agent_seq: Arc<AtomicU64>,
+    rpc_offer_seq: Arc<AtomicU64>,
     shutdown_token: CancellationToken,
 }
 
@@ -148,6 +149,7 @@ impl LoroSessionRunner {
             local_project_delete: Arc::new(LocalProjectDeleteCoordinator::default()),
             archived_sessions: Arc::new(RwLock::new(None)),
             warm_agent_seq: Arc::new(AtomicU64::new(1)),
+            rpc_offer_seq: Arc::new(AtomicU64::new(0)),
             shutdown_token: CancellationToken::new(),
         }
     }
@@ -1015,10 +1017,19 @@ impl LoroSessionRunner {
         workspace_id: &WorkspaceId,
         session_id: &str,
         slot: &Arc<Mutex<SessionSlot>>,
+        pre_meta_read_seq: u64,
     ) {
-        self.clear_all_rpc_pending_turns(&workspace_id.0, session_id);
+        let retained_newer = self.clear_rpc_pending_turns_before_ownership_loss(
+            workspace_id,
+            session_id,
+            pre_meta_read_seq,
+        );
         self.clear_startup_recovery_for_session(&workspace_id.0, session_id);
-        slot.lock().ownership_lost = true;
+        let mut guard = slot.lock();
+        guard.ownership_lost = true;
+        if retained_newer {
+            guard.drain_rescan_requested = true;
+        }
     }
 
     pub(super) async fn reschedule_if_owned_in_meta(
@@ -1109,6 +1120,7 @@ impl LoroSessionRunner {
                 }
                 guard.drain_rescan_requested = false;
             }
+            let pre_meta_read_seq = self.rpc_offer_seq.load(Ordering::SeqCst);
             let meta = match dp_read_session_meta_entry(
                 Arc::clone(&self.data_plane),
                 workspace_id.clone(),
@@ -1119,13 +1131,18 @@ impl LoroSessionRunner {
                 Ok(Some(info)) if info.machine_id == self.deps.machine_id.0 => info,
                 Ok(Some(_)) => {
                     // Current machine definitively lost execution ownership to another machine.
-                    self.mark_slot_ownership_lost(&workspace_id, &session_id, &slot);
+                    self.mark_slot_ownership_lost(
+                        &workspace_id,
+                        &session_id,
+                        &slot,
+                        pre_meta_read_seq,
+                    );
                     break;
                 }
                 Ok(None) | Err(_) => break,
             };
             if meta.is_deleted {
-                self.mark_slot_ownership_lost(&workspace_id, &session_id, &slot);
+                self.mark_slot_ownership_lost(&workspace_id, &session_id, &slot, pre_meta_read_seq);
                 break;
             }
             if meta.is_archived || self.shutdown_token.is_cancelled() {
