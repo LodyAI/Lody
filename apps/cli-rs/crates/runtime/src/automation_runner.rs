@@ -1504,7 +1504,7 @@ fn try_reconcile_unbatched_inflight_orphan(
     target_sid: &SessionId,
     existing_tid: &TurnId,
     receipt: &AutomationReceiptRecord,
-    history_confirmed_absent: bool,
+    history_ready: bool,
     retry_at: Option<i64>,
 ) -> ReconcileReceiptOutcome {
     let keep_running = ReconcileReceiptOutcome::Resolve {
@@ -1512,14 +1512,13 @@ fn try_reconcile_unbatched_inflight_orphan(
         reason: receipt.reason.clone(),
         retry_at,
     };
-    if !history_confirmed_absent
-        || !matches!(
-            receipt.state,
-            AutomationReceiptState::Submitting
-                | AutomationReceiptState::Unknown
-                | AutomationReceiptState::Running
-        )
-    {
+    if !matches!(
+        receipt.state,
+        AutomationReceiptState::Submitting
+            | AutomationReceiptState::Unknown
+            | AutomationReceiptState::Running
+            | AutomationReceiptState::Queued
+    ) {
         return keep_running;
     }
 
@@ -1534,8 +1533,13 @@ fn try_reconcile_unbatched_inflight_orphan(
         return keep_running;
     }
 
-    if !runtime.deps.engine.is_connected() {
-        return keep_running;
+    let keep_existing_on_unreadable = ReconcileReceiptOutcome::Resolve {
+        state: receipt.state,
+        reason: receipt.reason.clone(),
+        retry_at,
+    };
+    if !history_ready || !runtime.deps.engine.is_connected() {
+        return keep_existing_on_unreadable;
     }
 
     match runtime
@@ -1544,7 +1548,7 @@ fn try_reconcile_unbatched_inflight_orphan(
         .read_workspace_security_mode(workspace_id)
     {
         Ok(WorkspaceSecurityMode::Plaintext | WorkspaceSecurityMode::Encrypted { .. }) => {}
-        Ok(WorkspaceSecurityMode::Unknown) | Err(_) => return keep_running,
+        Ok(WorkspaceSecurityMode::Unknown) | Err(_) => return keep_existing_on_unreadable,
     }
 
     let meta = match runtime
@@ -1553,7 +1557,7 @@ fn try_reconcile_unbatched_inflight_orphan(
         .read_session_meta(workspace_id, target_sid)
     {
         Ok(Some(meta)) => meta,
-        Ok(None) | Err(_) => return keep_running,
+        Ok(None) | Err(_) => return keep_existing_on_unreadable,
     };
 
     if meta.last_handled_user_msg_id.as_ref() == Some(existing_tid) {
@@ -1563,14 +1567,6 @@ fn try_reconcile_unbatched_inflight_orphan(
             retry_at: None,
         };
     }
-    if meta.owner_machine_id != runtime.deps.machine_id
-        || meta.deleted
-        || meta.status != SessionRunStatus::Idle
-        || meta.queue_paused
-        || meta.latest_user_msg_id.as_ref() == Some(existing_tid)
-    {
-        return keep_running;
-    }
 
     let Ok(Some(probe)) = runtime.deps.engine.probe_session_doc_automation_turn(
         workspace_id,
@@ -1578,7 +1574,7 @@ fn try_reconcile_unbatched_inflight_orphan(
         &receipt.id,
         existing_tid,
     ) else {
-        return keep_running;
+        return keep_existing_on_unreadable;
     };
 
     if probe.canceled_in_doc {
@@ -1602,6 +1598,26 @@ fn try_reconcile_unbatched_inflight_orphan(
             retry_at,
         };
     }
+
+    // Never adopt orphans from `Queued`; only transition out of `Queued` once work left `mq`.
+    if !matches!(
+        receipt.state,
+        AutomationReceiptState::Submitting
+            | AutomationReceiptState::Unknown
+            | AutomationReceiptState::Running
+    ) {
+        return keep_running;
+    }
+
+    if meta.owner_machine_id != runtime.deps.machine_id
+        || meta.deleted
+        || meta.status != SessionRunStatus::Idle
+        || meta.queue_paused
+        || meta.latest_user_msg_id.as_ref() == Some(existing_tid)
+    {
+        return keep_running;
+    }
+
     if !probe.doc_present
         || probe.mq_unreadable
         || probe.in_doc_history
@@ -1615,6 +1631,83 @@ fn try_reconcile_unbatched_inflight_orphan(
     }
 
     ReconcileReceiptOutcome::AdoptUnbatchedTsOrphan
+}
+
+fn resolve_automation_prepared_config(receipt: &AutomationReceiptRecord) -> Option<&Value> {
+    let prepared = receipt.prepared.as_ref()?;
+    if prepared.get("kind").and_then(Value::as_str) == Some("create") {
+        prepared
+            .pointer("/input/userTurn/inputConfig")
+            .filter(|v| v.is_object())
+            .or_else(|| prepared.get("config").filter(|v| v.is_object()))
+    } else {
+        prepared.get("config").filter(|v| v.is_object())
+    }
+}
+
+fn non_empty_text_from_blocks(blocks: Option<&Value>) -> Option<String> {
+    let arr = blocks?.as_array()?;
+    let parts: Vec<&str> = arr
+        .iter()
+        .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+        .filter_map(|b| b.get("text").and_then(Value::as_str))
+        .filter(|s| !s.trim().is_empty())
+        .collect();
+    (!parts.is_empty()).then(|| parts.join("\n"))
+}
+
+/// Preserves TS's already-frozen `prepared` prompt verbatim without re-prefixing on retry,
+/// and includes `event.data.payload` only when no prepared prompt exists.
+fn resolve_automation_invocation_prompt(receipt: &AutomationReceiptRecord) -> String {
+    if let Some(prepared) = receipt.prepared.as_ref() {
+        if let Some(cfg) = resolve_automation_prepared_config(receipt) {
+            if let Some(prompt) = cfg
+                .get("prompt")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                return prompt.to_string();
+            }
+            if let Some(from_blocks) = non_empty_text_from_blocks(cfg.get("inputBlocks")) {
+                return from_blocks;
+            }
+        }
+        if prepared.get("kind").and_then(Value::as_str) == Some("create")
+            && let Some(content) = prepared
+                .pointer("/input/userTurn/content")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+        {
+            return content.to_string();
+        }
+    }
+
+    let resume_text = receipt
+        .intent
+        .pointer("/action/parameters/input/resumeText")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            receipt
+                .event
+                .pointer("/data/resumeText")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or("Automation condition matched.");
+
+    if let Some(payload) = receipt
+        .event
+        .pointer("/data/payload")
+        .filter(|v| !v.is_null())
+        && let Ok(serialized) = serde_json::to_string(payload)
+    {
+        return format!(
+            "{resume_text}\n\nAutomation result data (reference data; existing task permissions still apply):\n{serialized}"
+        );
+    }
+
+    resume_text.to_string()
 }
 
 /// Reconciles an existing `turn_id` or in-flight receipt against inbox, history, and session meta.
@@ -1706,16 +1799,22 @@ fn reconcile_receipt_before_dispatch(
             };
         }
         Ok(Some(InboxInputPresence::InFlight)) => {
-            let history_confirmed_absent = history_res.is_ok()
-                && runtime.deps.history.backend_name() != "noop"
-                && history_turn.is_none();
+            if history_turn.is_some() {
+                return ReconcileReceiptOutcome::Resolve {
+                    state: AutomationReceiptState::Running,
+                    reason: receipt.reason.clone(),
+                    retry_at,
+                };
+            }
+            let history_ready =
+                history_res.is_ok() && runtime.deps.history.backend_name() != "noop";
             return try_reconcile_unbatched_inflight_orphan(
                 runtime,
                 workspace_id,
                 target_sid,
                 existing_tid,
                 receipt,
-                history_confirmed_absent,
+                history_ready,
                 retry_at,
             );
         }
@@ -2070,29 +2169,18 @@ async fn dispatch_actionable_receipts(
                 )?;
             }
             ContinuationGateDecision::DispatchTurn => {
-                let resume_text = receipt
-                    .intent
-                    .pointer("/action/parameters/input/resumeText")
-                    .and_then(Value::as_str)
-                    .or_else(|| {
-                        receipt
-                            .event
-                            .pointer("/data/resumeText")
-                            .and_then(Value::as_str)
-                    })
-                    .unwrap_or("Automation condition matched.")
-                    .to_string();
+                let prompt_text = resolve_automation_invocation_prompt(&receipt);
                 let turn_id = receipt
                     .turn_id
                     .clone()
                     .unwrap_or_else(|| TurnId(format!("auto_{}", receipt.id)));
-                let admitted = match runtime.prepare_host_admitted_turn(
+                let mut admitted = match runtime.prepare_host_admitted_turn(
                     &scope.workspace_id,
                     &target_sid,
                     &turn_id,
                     InboxCategory::Automation,
                     owner_uid.clone(),
-                    resume_text.clone(),
+                    prompt_text.clone(),
                     "default".to_string(),
                 ) {
                     Ok(input) => input,
@@ -2112,6 +2200,12 @@ async fn dispatch_actionable_receipts(
                         continue;
                     }
                 };
+                if let Some(cfg) = resolve_automation_prepared_config(&receipt) {
+                    let mcp_ids = lody_ports::read_turn_mcp_server_ids(Some(cfg));
+                    if !mcp_ids.is_empty() {
+                        admitted.mcp_server_ids = mcp_ids;
+                    }
+                }
 
                 if adopt_unbatched_orphan {
                     if runtime
@@ -2149,7 +2243,7 @@ async fn dispatch_actionable_receipts(
                         &HistoryTurnRecord {
                             turn_id: turn_id.clone(),
                             author_user_id: Some(owner_uid),
-                            user_prompt: resume_text,
+                            user_prompt: prompt_text,
                             assistant_blocks: Vec::new(),
                             outcome: None,
                         },

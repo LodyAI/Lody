@@ -1394,6 +1394,12 @@ async fn unbatched_ts_accept_input_recovers_only_when_session_doc_and_sqlite_con
             "recover ts p2 orphan",
         ),
     ];
+    let frozen_orphan_prompt = concat!(
+        "{\"notice\":\"This input is an automation wake, not a human message. Its content was frozen when the condition was registered.\",\"waitId\":\"w_rcpt_p2_orphan\"}\n\n",
+        "recover ts p2 orphan\n\n",
+        "Automation result data (reference data; existing task permissions still apply):\n",
+        "{\"buildId\":9001,\"branch\":\"main\"}"
+    );
     for (rcpt_id, sid, tid_str, state, inbox_active, prompt) in cases {
         let tid = TurnId(tid_str.to_string());
         inbox.seed_unbatched(&ws, sid, &tid, &uid, inbox_active);
@@ -1419,6 +1425,19 @@ async fn unbatched_ts_accept_input_recovers_only_when_session_doc_and_sqlite_con
             tid_str,
             now_ms - 5_000,
         );
+    }
+    {
+        let mut receipts = auto_store.receipts.lock().unwrap();
+        let orphan_rcpt = receipts.get_mut("rcpt_p2_orphan").unwrap();
+        orphan_rcpt.prepared = Some(json!({
+            "kind": "queue",
+            "config": {
+                "prompt": frozen_orphan_prompt,
+                "cliType": "codex",
+                "agentType": "codex",
+                "mcpServerIds": ["mcp-github"]
+            }
+        }));
     }
 
     let workdir_root = temp.path().join("workdir");
@@ -1475,13 +1494,15 @@ async fn unbatched_ts_accept_input_recovers_only_when_session_doc_and_sqlite_con
     let delivered = acp_state.wait_for_prompt_count(1).await;
     let prompt_texts: Vec<&str> = delivered.iter().map(|(p, _)| p.as_str()).collect();
     assert_eq!(delivered.len(), 1, "unexpected prompts: {prompt_texts:?}");
-    assert_eq!(delivered[0].0, "recover ts p2 orphan");
+    assert_eq!(delivered[0].0, frozen_orphan_prompt);
     assert_eq!(inbox.adopt_calls.load(Ordering::SeqCst), 1);
 
     let admitted = inbox.inner.admitted_log.lock().unwrap().clone();
     assert_eq!(admitted.len(), 1);
     assert_eq!(admitted[0].turn_id.0, "turn_p2_orphan");
     assert_eq!(admitted[0].session_id, sid_orphan);
+    assert_eq!(admitted[0].prompt_text, frozen_orphan_prompt);
+    assert_eq!(admitted[0].mcp_server_ids, vec!["mcp-github".to_string()]);
 
     assert_eq!(
         auto_store
@@ -1540,7 +1561,30 @@ async fn unbatched_ts_accept_input_recovers_only_when_session_doc_and_sqlite_con
         AutomationReceiptState::Queued
     );
 
-    // Tick while recovered turn is executing in ACP: must become Running, zero extra adoptions.
+    // Tick while recovered turn is executing in ACP: must become Running, zero extra adoptions,
+    // and MQ-present receipts (`rcpt_p2_in_mq`, `rcpt_p2_ts_mq`) must stay `Queued` across ticks
+    // (even if the target session's meta later shows active work or paused queue) without bouncing.
+    engine
+        .upsert_session_meta(&SessionMetaSnapshot {
+            workspace_id: ws.clone(),
+            session_id: sid_ts_mq.clone(),
+            root_session_id: sid_ts_mq.clone(),
+            owner_user_id: uid.clone(),
+            owner_machine_id: mid.clone(),
+            deleted: false,
+            local_project_id: None,
+            base_branch: None,
+            title: None,
+            status: SessionRunStatus::Running,
+            queue_paused: true,
+            queued_count: 1,
+            agent_config_id: Some("codex".to_string()),
+            agent_config_fingerprint: None,
+            latest_user_msg_id: None,
+            last_handled_user_msg_id: None,
+            linked_pull_requests: Vec::new(),
+        })
+        .unwrap();
     runtime
         .execute_async(
             &host_caller,
@@ -1553,6 +1597,22 @@ async fn unbatched_ts_accept_input_recovers_only_when_session_doc_and_sqlite_con
         .unwrap();
     assert_eq!(inbox.adopt_calls.load(Ordering::SeqCst), 1);
     assert_eq!(inbox.inner.admitted_log.lock().unwrap().len(), 1);
+    assert_eq!(
+        auto_store
+            .get_receipt(&scope, "rcpt_p2_in_mq")
+            .unwrap()
+            .unwrap()
+            .state,
+        AutomationReceiptState::Queued
+    );
+    assert_eq!(
+        auto_store
+            .get_receipt(&scope, "rcpt_p2_ts_mq")
+            .unwrap()
+            .unwrap()
+            .state,
+        AutomationReceiptState::Queued
+    );
     assert_eq!(
         auto_store
             .get_receipt(&scope, "rcpt_p2_orphan")
@@ -1579,16 +1639,34 @@ async fn unbatched_ts_accept_input_recovers_only_when_session_doc_and_sqlite_con
         &TurnId("turn_p2_orphan".to_string()),
     )
     .await;
-    runtime
-        .execute_async(
-            &host_caller,
-            AppCommand::TickWorkspaceSchedulers {
-                workspace_id: ws.clone(),
-                now_ms: Some(now_ms + 10_000),
-            },
-        )
-        .await
-        .unwrap();
+    for extra_offset in [10_000i64, 15_000i64] {
+        runtime
+            .execute_async(
+                &host_caller,
+                AppCommand::TickWorkspaceSchedulers {
+                    workspace_id: ws.clone(),
+                    now_ms: Some(now_ms + extra_offset),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            auto_store
+                .get_receipt(&scope, "rcpt_p2_in_mq")
+                .unwrap()
+                .unwrap()
+                .state,
+            AutomationReceiptState::Queued
+        );
+        assert_eq!(
+            auto_store
+                .get_receipt(&scope, "rcpt_p2_ts_mq")
+                .unwrap()
+                .unwrap()
+                .state,
+            AutomationReceiptState::Queued
+        );
+    }
     let settled = auto_store
         .get_receipt(&scope, "rcpt_p2_orphan")
         .unwrap()
@@ -1603,6 +1681,156 @@ async fn unbatched_ts_accept_input_recovers_only_when_session_doc_and_sqlite_con
             .get("w_rcpt_p2_orphan"),
         Some(&false)
     );
+
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn automation_runner_preserves_event_payload_when_prepared_is_absent() {
+    struct NoopSandbox;
+    impl AutomationSandboxPort for NoopSandbox {
+        fn validate_program(&self, _: &str, _: &AutomationProgramContext) -> PortResult<()> {
+            Ok(())
+        }
+        fn evaluate_program(
+            &self,
+            _: &str,
+            _: &AutomationProgramContext,
+            _: Arc<dyn AutomationHostOps>,
+        ) -> PortResult<AutomationProgramEvaluation> {
+            Ok(AutomationProgramEvaluation {
+                matched: None,
+                reads: Vec::new(),
+                evidence: Vec::new(),
+            })
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let mid = MachineId("m_payload_1".to_string());
+    let ws = WorkspaceId("ws_payload_1".to_string());
+    let sid = SessionId("00000000-0000-4000-8000-000000000951".to_string());
+    let uid = UserId("u_payload_1".to_string());
+    let now_ms = 1_760_300_000_000i64;
+
+    let engine = Arc::new(TestEngine::default());
+    engine
+        .upsert_session_meta(&SessionMetaSnapshot {
+            workspace_id: ws.clone(),
+            session_id: sid.clone(),
+            root_session_id: sid.clone(),
+            owner_user_id: uid.clone(),
+            owner_machine_id: mid.clone(),
+            deleted: false,
+            local_project_id: None,
+            base_branch: None,
+            title: None,
+            status: SessionRunStatus::Idle,
+            queue_paused: false,
+            queued_count: 0,
+            agent_config_id: Some("codex".to_string()),
+            agent_config_fingerprint: None,
+            latest_user_msg_id: None,
+            last_handled_user_msg_id: None,
+            linked_pull_requests: Vec::new(),
+        })
+        .unwrap();
+
+    let inbox = Arc::new(MemoryInbox::default());
+    let history = Arc::new(MemoryHistory::default());
+    let auto_store = Arc::new(MemoryAutomationStore::with_logs_dir(
+        temp.path().to_path_buf(),
+    ));
+    let acp_state = Arc::new(ControllableAcpState::default());
+    let scope = AutomationWorkspaceScope {
+        machine_id: mid.clone(),
+        workspace_id: ws.clone(),
+    };
+
+    auto_store.seed_synthetic_receipt(
+        &scope,
+        "w_payload",
+        "rcpt_payload",
+        &uid,
+        Some(sid.clone()),
+        &sid,
+        "agent.invoke",
+        AutomationReceiptState::Accepted,
+        None,
+        "resume without prepared",
+        "turn_payload_1",
+        now_ms - 1_000,
+    );
+    auto_store
+        .receipts
+        .lock()
+        .unwrap()
+        .get_mut("rcpt_payload")
+        .unwrap()
+        .event = json!({
+        "id": "ev_payload",
+        "source": "automation/w_payload",
+        "type": "automation.condition.completed",
+        "data": {
+            "resumeText": "resume without prepared",
+            "payload": { "ticket": "LODY-42", "ok": true }
+        }
+    });
+
+    let workdir_root = temp.path().join("workdir");
+    std::fs::create_dir_all(&workdir_root).unwrap();
+    let runtime = DaemonRuntime::with_settling_timeout(
+        DaemonDependencies {
+            machine_id: mid.clone(),
+            identity: Arc::new(StaticMachineIdentity(mid.clone())),
+            default_cwd: workdir_root,
+            shell_command: ("/bin/sh".to_string(), Vec::new()),
+            agent_env_builder: Arc::new(|_| BTreeMap::new()),
+            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
+            storage_lease_mode: StorageLeaseMode::OnlineHost,
+            storage_lease: None,
+            engine: Arc::clone(&engine) as Arc<dyn EnginePort>,
+            history: Arc::clone(&history) as Arc<dyn HistoryPort>,
+            inbox: Arc::clone(&inbox) as Arc<dyn InboxStorePort>,
+            projects: Arc::new(FixedProjects),
+            schedule_repo: Arc::new(StaticScheduleRepo(Vec::new())),
+            schedule_ledger: Arc::new(MemoryScheduleLedger::default()),
+            automation_store: Arc::clone(&auto_store) as Arc<dyn AutomationStorePort>,
+            automation_sandbox: Arc::new(NoopSandbox),
+            pr_poller_store: Arc::new(UnavailablePrPollerStore),
+            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
+            diff_store: Arc::new(RecordingDiff::default()),
+            artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
+            acp: Arc::new(ControllableAcpLauncher {
+                state: Arc::clone(&acp_state),
+            }),
+            pty: Arc::new(lody_ports::UnavailablePtyPort),
+            worktree: Arc::new(RecordingWorktree::default()),
+            backend: None,
+            clock: Arc::new(lody_ports::VirtualClock::new(now_ms as u64)),
+            ids: Arc::new(SystemIdGenerator::new()),
+        },
+        Duration::from_millis(50),
+    );
+    let host_caller = VerifiedPrincipal::LocalHost {
+        caller_pid: None,
+        account_id: Some(uid.clone()),
+    };
+    runtime
+        .execute_async(
+            &host_caller,
+            AppCommand::TickWorkspaceSchedulers {
+                workspace_id: ws,
+                now_ms: Some(now_ms),
+            },
+        )
+        .await
+        .unwrap();
+
+    let delivered = acp_state.wait_for_prompt_count(1).await;
+    assert_eq!(delivered.len(), 1);
+    assert!(delivered[0].0.contains("resume without prepared"));
+    assert!(delivered[0].0.contains("\"ticket\":\"LODY-42\""));
 
     runtime.shutdown().await;
 }
