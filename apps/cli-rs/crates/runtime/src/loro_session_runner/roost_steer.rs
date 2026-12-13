@@ -181,6 +181,13 @@ impl LoroSessionRunner {
             .await?;
         let is_roost = meta.as_ref().and_then(|m| m.history_backend.as_deref()) == Some("roost");
         if !is_roost {
+            if let Some(ref meta_info) = meta
+                && (meta_info.is_archived
+                    || meta_info.is_deleted
+                    || meta_info.machine_id != self.deps.machine_id.0)
+            {
+                return Ok(steer_rpc_outcome(false, false, "no-active-turn", None));
+            }
             let invocation = FrozenTurnInvocation {
                 turn_id: turn.turn_id,
                 requester_user_id: turn.user_id.unwrap_or_else(|| "local-host".to_string()),

@@ -212,6 +212,7 @@ async fn wait_for_acp_sink(state: &RecordingAcpState) -> Arc<dyn AcpEventSink> {
 
 struct WatchPushSink {
     meta_notify: WatchSignal,
+    doc_notify: WatchSignal,
     presence_notify: WatchSignal,
     last_presences: Mutex<Vec<(String, Option<Value>)>>,
 }
@@ -220,6 +221,7 @@ impl Default for WatchPushSink {
     fn default() -> Self {
         Self {
             meta_notify: WatchSignal::default(),
+            doc_notify: WatchSignal::default(),
             presence_notify: WatchSignal::default(),
             last_presences: Mutex::new(Vec::new()),
         }
@@ -228,8 +230,10 @@ impl Default for WatchPushSink {
 
 impl lody_ports::DataPlanePushSink for WatchPushSink {
     fn notify_room_updated(&self, _workspace_id: &str, room: DataPlaneRoom) {
-        if matches!(room, DataPlaneRoom::Meta) {
-            self.meta_notify.signal();
+        match room {
+            DataPlaneRoom::Meta => self.meta_notify.signal(),
+            DataPlaneRoom::Doc { .. } => self.doc_notify.signal(),
+            DataPlaneRoom::FlockDoc { .. } => {}
         }
     }
 
@@ -2006,6 +2010,789 @@ async fn session_actor_archive_preserves_worktree_ignored_env_branch_and_prepare
         .is_empty(),
         "prepare/archive race must keep session branch"
     );
+
+    runtime.shutdown().await;
+}
+
+fn sync_room_delta_between_hubs(
+    src: &lody_engine::LoroEngineHub,
+    dst: &lody_engine::LoroEngineHub,
+    ws: &WorkspaceId,
+    room: &DataPlaneRoom,
+) {
+    let exported = src
+        .export_room_delta(ws, room, None)
+        .expect("export room delta");
+    if let Some(payload) = exported.payload {
+        dst.import_room_delta(ws, room, payload)
+            .expect("import room delta");
+    }
+}
+
+fn set_loro_session_machine_and_status(
+    hub: &lody_engine::LoroEngineHub,
+    ws: &WorkspaceId,
+    sid: &str,
+    machine_id: &str,
+    status: Value,
+    processing_turn_id: Option<&str>,
+) {
+    let room_id = format!("session-{sid}");
+    let proc_val = processing_turn_id.map_or(Value::Null, |id| json!(id));
+    hub.flock_put_batch(
+        ws,
+        &DataPlaneRoom::Meta,
+        &[
+            (&["m", &room_id, "machineId"], &json!(machine_id)),
+            (&["m", &room_id, "status"], &status),
+            (&["m", &room_id, "processingUserMsgId"], &proc_val),
+        ],
+    )
+    .expect("update session meta machine/status");
+}
+
+fn write_doc_cancel_request(
+    hub: &lody_engine::LoroEngineHub,
+    ws: &WorkspaceId,
+    sid: &str,
+    cancel_id: &str,
+    turn_id: Option<&str>,
+    pause_inbox: bool,
+) {
+    let room = DataPlaneRoom::Doc {
+        doc_id: format!("session-{sid}"),
+    };
+    let doc = loro::LoroDoc::new();
+    if let Ok(existing) = hub.export_room_delta(ws, &room, None)
+        && let Some(lody_ports::DataPlaneDelta::DocUpdate { data_base64 }) = existing.payload
+    {
+        let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, data_base64)
+            .expect("decode doc delta");
+        doc.import(&bytes).expect("import existing doc");
+    }
+    let before_vv = doc.oplog_vv();
+    let cancel_map = doc.get_map("cancelRequest");
+    cancel_map.insert("id", cancel_id).expect("cancel id");
+    if let Some(tid) = turn_id {
+        cancel_map.insert("turnId", tid).expect("cancel turnId");
+    } else {
+        cancel_map.delete("turnId").expect("clear cancel turnId");
+    }
+    cancel_map
+        .insert("pauseInbox", pause_inbox)
+        .expect("cancel pauseInbox");
+    doc.commit();
+    let delta = doc
+        .export(loro::ExportMode::updates(&before_vv))
+        .expect("export doc cancelRequest");
+    hub.import_room_delta(
+        ws,
+        &room,
+        lody_ports::DataPlaneDelta::DocUpdate {
+            data_base64: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, delta),
+        },
+    )
+    .expect("import doc cancelRequest");
+}
+
+fn make_loro_pending_turn(turn_id: &str, prompt: &str) -> LoroPendingUserTurn {
+    LoroPendingUserTurn {
+        turn_id: turn_id.to_string(),
+        user_id: Some("u_host".to_string()),
+        prompt: prompt.to_string(),
+        input_blocks: Vec::new(),
+        mcp_server_ids: Vec::new(),
+        agent_config_id: Some("cfg-1".to_string()),
+        cli_type: Some("custom".to_string()),
+        agent_type: Some("ok".to_string()),
+        mode_id: None,
+        model_id: None,
+        config_option_values: BTreeMap::new(),
+        status: "pending".to_string(),
+    }
+}
+
+fn append_doc_pending_user_turn(
+    hub: &lody_engine::LoroEngineHub,
+    ws: &WorkspaceId,
+    sid: &str,
+    turn_id: &str,
+    prompt: &str,
+) {
+    hub.mutate_loro_session_doc(
+        ws,
+        sid,
+        false,
+        &lody_ports::LoroSessionDocMutation::AppendUserTurn {
+            turn_id: turn_id.to_string(),
+            user_id: "u_host".to_string(),
+            author: None,
+            status: "pending".to_string(),
+            text: prompt.to_string(),
+            items: None,
+            input_config: json!({
+                "prompt": prompt,
+                "cliType": "custom",
+                "agentType": "ok",
+                "agentConfigId": "cfg-1",
+            }),
+            timestamp: "2026-12-12T10:00:00.000Z".to_string(),
+        },
+    )
+    .expect("append pending user turn");
+    hub.update_loro_session_meta_fields(
+        ws,
+        sid,
+        &BTreeMap::from([("latestUserMsgId".to_string(), json!(turn_id))]),
+    )
+    .expect("update latestUserMsgId");
+}
+
+async fn run_probe_turn(
+    runtime: &DaemonRuntime,
+    hub: &lody_engine::LoroEngineHub,
+    caller: &VerifiedPrincipal,
+    ws: &WorkspaceId,
+    sid_probe: &SessionId,
+    turn_id: &str,
+    prompt: &str,
+    acp_state: &RecordingAcpState,
+    push_sink: &WatchPushSink,
+) {
+    let prompt_wait = acp_state.prompt_notify.subscribe_next();
+    assert_eq!(
+        runtime
+            .dispatch_session_turn(caller, ws, sid_probe, make_loro_pending_turn(turn_id, prompt))
+            .expect("dispatch probe turn"),
+        "accepted"
+    );
+    let sink = wait_for_acp_sink(acp_state).await;
+    tokio::time::timeout(Duration::from_secs(2), prompt_wait)
+        .await
+        .expect("probe prompt sent");
+    sink.on_acp_event(AcpInboundEvent::PromptFinished {
+        stop_reason: "end_turn".to_string(),
+    });
+    wait_until_loro_handled(hub, ws, &sid_probe.0, turn_id, push_sink).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn loro_multi_machine_foreign_observe_only_and_handoff_preserves_state() {
+    let dir_rust = tempfile::tempdir().expect("rust tempdir");
+    let dir_ts = tempfile::tempdir().expect("ts tempdir");
+    let mid_rust = MachineId("m_rust_a4".to_string());
+    let mid_ts = MachineId("m_ts_a4".to_string());
+    let ws = WorkspaceId("lw_a4_owner".to_string());
+    let caller = VerifiedPrincipal::LocalHost {
+        caller_pid: Some(1),
+        account_id: None,
+    };
+
+    let acp_state = Arc::new(RecordingAcpState::default());
+    let history = Arc::new(MemoryHistory::default());
+    let inbox = Arc::new(MemoryInbox::default());
+    let (runtime_rust, hub_rust, _repo_rust, push_sink_rust) = build_real_loro_runtime(
+        dir_rust.path(),
+        &mid_rust,
+        Arc::clone(&acp_state),
+        Arc::clone(&history),
+        inbox,
+    );
+    let hub_ts = lody_engine::LoroEngineHub::open_dir(dir_ts.path(), mid_ts.clone())
+        .expect("open independent TS LoroEngineHub");
+
+    let sid_foreign = SessionId("s_a4_foreign".to_string());
+    let sid_probe = SessionId("s_a4_probe".to_string());
+    seed_loro_session_with_agent(&hub_rust, &ws, &mid_rust, &sid_probe.0, false);
+    seed_loro_session_with_agent(&hub_ts, &ws, &mid_ts, &sid_foreign.0, false);
+    append_doc_pending_user_turn(&hub_ts, &ws, &sid_foreign.0, "t_ts_1", "ts initial prompt");
+
+    let doc_room_foreign = DataPlaneRoom::Doc {
+        doc_id: format!("session-{}", sid_foreign.0),
+    };
+    sync_room_delta_between_hubs(&hub_ts, &hub_rust, &ws, &DataPlaneRoom::Meta);
+    sync_room_delta_between_hubs(&hub_ts, &hub_rust, &ws, &doc_room_foreign);
+    runtime_rust.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
+    runtime_rust.notify_data_plane_room_changed(&ws, &doc_room_foreign);
+
+    assert_eq!(
+        runtime_rust
+            .dispatch_session_turn(
+                &caller,
+                &ws,
+                &sid_foreign,
+                make_loro_pending_turn("t_rust_steal", "rust must not accept foreign"),
+            )
+            .expect("foreign offer_rpc_turn"),
+        "not-owned"
+    );
+    let steer_foreign = runtime_rust
+        .steer_session_rpc(
+            &caller,
+            &ws,
+            &sid_foreign,
+            Some("t_ts_1"),
+            make_loro_pending_turn("t_rust_steer_steal", "rust must not steer foreign"),
+        )
+        .expect("foreign steer_session_rpc");
+    assert!(!steer_foreign.applied);
+    assert_eq!(steer_foreign.disposition, "not-owned");
+
+    // Probe turn flushes runner work queues without sleep so we observe steady state.
+    run_probe_turn(
+        &runtime_rust,
+        &hub_rust,
+        &caller,
+        &ws,
+        &sid_probe,
+        "t_probe_1",
+        "probe flush 1",
+        &acp_state,
+        &push_sink_rust,
+    )
+    .await;
+
+    let foreign_meta = hub_rust
+        .read_session_meta_entry(&ws, &sid_foreign.0)
+        .expect("read foreign meta")
+        .expect("foreign meta present");
+    assert_eq!(foreign_meta.machine_id, mid_ts.0);
+    assert_eq!(foreign_meta.last_handled_user_msg_id, None);
+    let foreign_history = hub_rust
+        .read_loro_session_history_entries(&ws, &sid_foreign.0)
+        .expect("read foreign history");
+    assert_eq!(
+        foreign_history[0].get("status").and_then(Value::as_str),
+        Some("pending")
+    );
+
+    // 2. Explicit handoff to Rust executes pending `t_ts_1`.
+    let prompt_ts1 = acp_state.prompt_notify.subscribe_next();
+    set_loro_session_machine_and_status(
+        &hub_ts,
+        &ws,
+        &sid_foreign.0,
+        &mid_rust.0,
+        json!({ "type": "idle" }),
+        None,
+    );
+    sync_room_delta_between_hubs(&hub_ts, &hub_rust, &ws, &DataPlaneRoom::Meta);
+    runtime_rust.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
+
+    let sink_ts1 = wait_for_acp_sink(&acp_state).await;
+    tokio::time::timeout(Duration::from_secs(2), prompt_ts1)
+        .await
+        .expect("handed-off t_ts_1 launched on Rust");
+    sink_ts1.on_acp_event(AcpInboundEvent::PromptFinished {
+        stop_reason: "end_turn".to_string(),
+    });
+    wait_until_loro_handled(&hub_rust, &ws, &sid_foreign.0, "t_ts_1", &push_sink_rust).await;
+
+    // 3. Switch ownership back to TS mid-launch + with an RPC queued turn: Rust must release locally without clobbering TS state or retaining queued turns.
+    let (gate_tx, gate_rx) = std::sync::mpsc::channel();
+    *acp_state.launch_gate.lock().expect("gate lock") = Some(gate_rx);
+    let entered_handoff = acp_state.launch_entered.subscribe_next();
+    assert_eq!(
+        runtime_rust
+            .dispatch_session_turn(
+                &caller,
+                &ws,
+                &sid_foreign,
+                make_loro_pending_turn("t_rust_active", "rust active before switch away"),
+            )
+            .expect("dispatch active before handoff back"),
+        "accepted"
+    );
+    tokio::time::timeout(Duration::from_secs(2), entered_handoff)
+        .await
+        .expect("t_rust_active reached launch gate");
+    assert_eq!(
+        runtime_rust
+            .dispatch_session_turn(
+                &caller,
+                &ws,
+                &sid_foreign,
+                make_loro_pending_turn("t_rust_queued_stale", "queued before switch away"),
+            )
+            .expect("queue turn before switch away"),
+        "accepted"
+    );
+
+    sync_room_delta_between_hubs(&hub_rust, &hub_ts, &ws, &DataPlaneRoom::Meta);
+    set_loro_session_machine_and_status(
+        &hub_ts,
+        &ws,
+        &sid_foreign.0,
+        &mid_ts.0,
+        json!({ "type": "running" }),
+        Some("t_ts_owner_next"),
+    );
+    sync_room_delta_between_hubs(&hub_ts, &hub_rust, &ws, &DataPlaneRoom::Meta);
+    runtime_rust.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
+    gate_tx.send(()).expect("release launch gate");
+
+    wait_until_live_state(
+        &runtime_rust,
+        &caller,
+        &ws,
+        &sid_foreign,
+        "unknown",
+        &push_sink_rust,
+    )
+    .await;
+    run_probe_turn(
+        &runtime_rust,
+        &hub_rust,
+        &caller,
+        &ws,
+        &sid_probe,
+        "t_probe_2",
+        "probe flush 2",
+        &acp_state,
+        &push_sink_rust,
+    )
+    .await;
+
+    let meta_after_switch_away = hub_rust
+        .read_session_meta_entry(&ws, &sid_foreign.0)
+        .expect("read meta after switch away")
+        .expect("meta present");
+    assert_eq!(meta_after_switch_away.machine_id, mid_ts.0);
+    assert_eq!(
+        meta_after_switch_away.processing_user_msg_id.as_deref(),
+        Some("t_ts_owner_next"),
+        "releasing foreign session must never overwrite new machine processingUserMsgId"
+    );
+    assert_eq!(
+        meta_after_switch_away.last_handled_user_msg_id.as_deref(),
+        Some("t_ts_1"),
+        "releasing foreign session must not advance or clobber lastHandledUserMsgId"
+    );
+
+    // 4. Switching back to Rust must NOT execute stale pre-switch `t_rust_queued_stale`.
+    set_loro_session_machine_and_status(
+        &hub_rust,
+        &ws,
+        &sid_foreign.0,
+        &mid_rust.0,
+        json!({ "type": "idle" }),
+        None,
+    );
+    runtime_rust.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
+    run_probe_turn(
+        &runtime_rust,
+        &hub_rust,
+        &caller,
+        &ws,
+        &sid_probe,
+        "t_probe_3",
+        "probe flush 3",
+        &acp_state,
+        &push_sink_rust,
+    )
+    .await;
+
+    let prompts: Vec<String> = acp_state
+        .actions
+        .lock()
+        .expect("actions")
+        .iter()
+        .filter(|a| a.starts_with("send_prompt:"))
+        .cloned()
+        .collect();
+    assert!(
+        !prompts.iter().any(|p| p.contains("queued before switch away")),
+        "stale rpc_pending_turns must be evicted on foreign release: {prompts:?}"
+    );
+    assert!(
+        prompts.iter().any(|p| p == "send_prompt:ts initial prompt"),
+        "handed-off turn must execute once on Rust: {prompts:?}"
+    );
+
+    runtime_rust.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn loro_duplicate_notifications_rpc_during_prep_and_late_crdt_no_rerun() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mid = MachineId("m_rust_dedup".to_string());
+    let ws = WorkspaceId("lw_dedup".to_string());
+    let caller = VerifiedPrincipal::LocalHost {
+        caller_pid: Some(1),
+        account_id: None,
+    };
+    let acp_state = Arc::new(RecordingAcpState::default());
+    let history = Arc::new(MemoryHistory::default());
+    let inbox = Arc::new(MemoryInbox::default());
+    let (runtime, hub, _repo, push_sink) = build_real_loro_runtime(
+        dir.path(),
+        &mid,
+        Arc::clone(&acp_state),
+        Arc::clone(&history),
+        inbox,
+    );
+
+    let sid = SessionId("s_dedup".to_string());
+    seed_loro_session_with_agent(&hub, &ws, &mid, &sid.0, false);
+
+    // 1. Duplicate RPC offer while launching + duplicate Meta/Doc notifications.
+    let (gate_tx, gate_rx) = std::sync::mpsc::channel();
+    *acp_state.launch_gate.lock().expect("gate lock") = Some(gate_rx);
+    let entered = acp_state.launch_entered.subscribe_next();
+    let prompt_1 = acp_state.prompt_notify.subscribe_next();
+    assert_eq!(
+        runtime
+            .dispatch_session_turn(&caller, &ws, &sid, make_loro_pending_turn("t_d1", "dedup 1"))
+            .expect("first offer t_d1"),
+        "accepted"
+    );
+    tokio::time::timeout(Duration::from_secs(2), entered)
+        .await
+        .expect("t_d1 entered launch gate");
+    assert_eq!(
+        runtime
+            .dispatch_session_turn(&caller, &ws, &sid, make_loro_pending_turn("t_d1", "dedup 1"))
+            .expect("duplicate offer t_d1 while active"),
+        "duplicate"
+    );
+    let doc_room = DataPlaneRoom::Doc {
+        doc_id: format!("session-{}", sid.0),
+    };
+    runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
+    runtime.notify_data_plane_room_changed(&ws, &doc_room);
+    gate_tx.send(()).expect("release launch gate");
+
+    let sink_1 = wait_for_acp_sink(&acp_state).await;
+    tokio::time::timeout(Duration::from_secs(2), prompt_1)
+        .await
+        .expect("t_d1 prompt sent");
+    sink_1.on_acp_event(AcpInboundEvent::PromptFinished {
+        stop_reason: "end_turn".to_string(),
+    });
+    wait_until_loro_handled(&hub, &ws, &sid.0, "t_d1", &push_sink).await;
+    assert_eq!(
+        runtime
+            .dispatch_session_turn(&caller, &ws, &sid, make_loro_pending_turn("t_d1", "dedup 1"))
+            .expect("duplicate offer t_d1 after settlement"),
+        "duplicate"
+    );
+
+    // 2. Run t_d2 then t_d3 so lastHandledUserMsgId advances to t_d3.
+    for (tid, prompt) in [("t_d2", "rpc 2"), ("t_d3", "rpc 3")] {
+        let prompt_wait = acp_state.prompt_notify.subscribe_next();
+        assert_eq!(
+            runtime
+                .dispatch_session_turn(&caller, &ws, &sid, make_loro_pending_turn(tid, prompt))
+                .expect("dispatch turn"),
+            "accepted"
+        );
+        let sink = wait_for_acp_sink(&acp_state).await;
+        tokio::time::timeout(Duration::from_secs(2), prompt_wait)
+            .await
+            .expect("turn prompt sent");
+        sink.on_acp_event(AcpInboundEvent::PromptFinished {
+            stop_reason: "end_turn".to_string(),
+        });
+        wait_until_loro_handled(&hub, &ws, &sid.0, tid, &push_sink).await;
+    }
+
+    // 3. Simulate late CRDT reconnect flipping earlier settled `t_d2` back to `pending`: must repair, never re-run.
+    hub.mutate_loro_session_doc(
+        &ws,
+        &sid.0,
+        false,
+        &lody_ports::LoroSessionDocMutation::SetUserTurnStatus {
+            turn_id: "t_d2".to_string(),
+            status: "pending".to_string(),
+            mark_read: false,
+        },
+    )
+    .expect("simulate stale pending status on t_d2");
+    runtime.notify_data_plane_room_changed(&ws, &doc_room);
+    runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
+
+    let prompt_4 = acp_state.prompt_notify.subscribe_next();
+    assert_eq!(
+        runtime
+            .dispatch_session_turn(&caller, &ws, &sid, make_loro_pending_turn("t_d4", "rpc 4"))
+            .expect("dispatch t_d4"),
+        "accepted"
+    );
+    let sink_4 = wait_for_acp_sink(&acp_state).await;
+    tokio::time::timeout(Duration::from_secs(2), prompt_4)
+        .await
+        .expect("t_d4 prompt sent");
+    sink_4.on_acp_event(AcpInboundEvent::PromptFinished {
+        stop_reason: "end_turn".to_string(),
+    });
+    wait_until_loro_handled(&hub, &ws, &sid.0, "t_d4", &push_sink).await;
+
+    let prompts: Vec<String> = acp_state
+        .actions
+        .lock()
+        .expect("actions")
+        .iter()
+        .filter(|a| a.starts_with("send_prompt:"))
+        .cloned()
+        .collect();
+    assert_eq!(
+        prompts,
+        vec![
+            "send_prompt:dedup 1",
+            "send_prompt:rpc 2",
+            "send_prompt:rpc 3",
+            "send_prompt:rpc 4",
+        ]
+    );
+    let entries = hub
+        .read_loro_session_history_entries(&ws, &sid.0)
+        .expect("read history");
+    let t_d2_status = entries
+        .iter()
+        .find(|e| e.get("id").and_then(Value::as_str) == Some("t_d2"))
+        .and_then(|e| e.get("status"))
+        .and_then(Value::as_str);
+    assert_eq!(t_d2_status, Some("handled"));
+
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn loro_targeted_cancel_isolates_active_turn_pre_start_and_queue() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mid = MachineId("m_rust_cancel".to_string());
+    let ws = WorkspaceId("lw_cancel".to_string());
+    let caller = VerifiedPrincipal::LocalHost {
+        caller_pid: Some(1),
+        account_id: None,
+    };
+    let acp_state = Arc::new(RecordingAcpState::default());
+    let history = Arc::new(MemoryHistory::default());
+    let inbox = Arc::new(MemoryInbox::default());
+    let (runtime, hub, _repo, push_sink) = build_real_loro_runtime(
+        dir.path(),
+        &mid,
+        Arc::clone(&acp_state),
+        Arc::clone(&history),
+        Arc::clone(&inbox) as Arc<dyn InboxStorePort>,
+    );
+
+    let sid = SessionId("s_cancel_iso".to_string());
+    let sid_probe = SessionId("s_cancel_probe".to_string());
+    seed_loro_session_with_agent(&hub, &ws, &mid, &sid.0, false);
+    seed_loro_session_with_agent(&hub, &ws, &mid, &sid_probe.0, false);
+
+    // 1. Run t1 to completion.
+    let prompt_1 = acp_state.prompt_notify.subscribe_next();
+    assert_eq!(
+        runtime
+            .dispatch_session_turn(&caller, &ws, &sid, make_loro_pending_turn("t_c1", "cancel base 1"))
+            .expect("dispatch t_c1"),
+        "accepted"
+    );
+    let sink_1 = wait_for_acp_sink(&acp_state).await;
+    tokio::time::timeout(Duration::from_secs(2), prompt_1)
+        .await
+        .expect("t_c1 sent");
+    sink_1.on_acp_event(AcpInboundEvent::PromptFinished {
+        stop_reason: "end_turn".to_string(),
+    });
+    wait_until_loro_handled(&hub, &ws, &sid.0, "t_c1", &push_sink).await;
+
+    // 2. Start t_c2 (held active) and queue t_c3 in rpc_pending_turns.
+    let prompt_2 = acp_state.prompt_notify.subscribe_next();
+    assert_eq!(
+        runtime
+            .dispatch_session_turn(&caller, &ws, &sid, make_loro_pending_turn("t_c2", "active target 2"))
+            .expect("dispatch t_c2"),
+        "accepted"
+    );
+    let sink_2 = wait_for_acp_sink(&acp_state).await;
+    tokio::time::timeout(Duration::from_secs(2), prompt_2)
+        .await
+        .expect("t_c2 sent");
+    assert_eq!(
+        runtime
+            .dispatch_session_turn(&caller, &ws, &sid, make_loro_pending_turn("t_c3", "queued cancel 3"))
+            .expect("queue t_c3"),
+        "accepted"
+    );
+
+    // Stale targeted cancel for completed t_c1 (Doc cancelRequest + Meta marker + RPC) must NOT cancel t_c2 or pause inbox.
+    let doc_room = DataPlaneRoom::Doc {
+        doc_id: format!("session-{}", sid.0),
+    };
+    write_doc_cancel_request(&hub, &ws, &sid.0, "doc-stale-c1", Some("t_c1"), true);
+    hub.update_loro_session_meta_fields(
+        &ws,
+        &sid.0,
+        &BTreeMap::from([(
+            "lastCanceledTurn".to_string(),
+            json!("cancel-request:doc-stale-c1"),
+        )]),
+    )
+    .expect("update stale lastCanceledTurn");
+    runtime.notify_data_plane_room_changed(&ws, &doc_room);
+    runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
+    runtime
+        .execute_async(
+            &caller,
+            AppCommand::CancelSession {
+                workspace_id: ws.clone(),
+                session_id: sid.clone(),
+                turn_id: Some(TurnId("t_c1".to_string())),
+                subagent_task_id: None,
+                cancel_id: Some("rpc-stale-c1".to_string()),
+                pause_inbox: true,
+            },
+        )
+        .await
+        .expect("stale targeted cancel rpc");
+
+    // Targeted cancel of queued t_c3 cancels ONLY t_c3 while keeping t_c2 running unpaused.
+    runtime
+        .execute_async(
+            &caller,
+            AppCommand::CancelSession {
+                workspace_id: ws.clone(),
+                session_id: sid.clone(),
+                turn_id: Some(TurnId("t_c3".to_string())),
+                subagent_task_id: None,
+                cancel_id: Some("rpc-cancel-c3".to_string()),
+                pause_inbox: true,
+            },
+        )
+        .await
+        .expect("cancel queued t_c3");
+    run_probe_turn(
+        &runtime,
+        &hub,
+        &caller,
+        &ws,
+        &sid_probe,
+        "t_cancel_probe_1",
+        "probe flush cancel",
+        &acp_state,
+        &push_sink,
+    )
+    .await;
+
+    assert!(!inbox.is_paused(&ws, &sid));
+    assert!(
+        !acp_state
+            .actions
+            .lock()
+            .expect("actions")
+            .iter()
+            .any(|a| a == "cancel_turn"),
+        "neither stale t_c1 nor queued t_c3 cancel should interrupt active t_c2"
+    );
+
+    sink_2.on_acp_event(AcpInboundEvent::PromptFinished {
+        stop_reason: "end_turn".to_string(),
+    });
+    wait_until_loro_handled(&hub, &ws, &sid.0, "t_c2", &push_sink).await;
+
+    // 3. Same-batch Doc arrival containing pending `t_c_batch` + matching `cancelRequest(turnId: t_c_batch)` never launches ACP.
+    let mut doc_rx = push_sink.doc_notify.subscribe();
+    append_doc_pending_user_turn(&hub, &ws, &sid.0, "t_c_batch", "same batch canceled");
+    write_doc_cancel_request(&hub, &ws, &sid.0, "doc-same-batch", Some("t_c_batch"), true);
+    hub.update_loro_session_meta_fields(
+        &ws,
+        &sid.0,
+        &BTreeMap::from([(
+            "lastCanceledTurn".to_string(),
+            json!("cancel-request:doc-same-batch"),
+        )]),
+    )
+    .expect("mark same-batch cancel");
+    runtime.notify_data_plane_room_changed(&ws, &doc_room);
+    runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Ok(entries) = hub.read_loro_session_history_entries(&ws, &sid.0)
+                && entries.iter().any(|e| {
+                    e.get("id").and_then(Value::as_str) == Some("t_c_batch")
+                        && e.get("status").and_then(Value::as_str) == Some("canceled")
+                })
+            {
+                return;
+            }
+            if doc_rx.changed().await.is_err() {
+                panic!("doc notify closed");
+            }
+        }
+    })
+    .await
+    .expect("t_c_batch marked canceled before ACP launch");
+
+    // 4. Stale targeted cancel on already-completed `t_c1` while Idle must NOT pause `mq` or block queued promotion.
+    write_doc_cancel_request(&hub, &ws, &sid.0, "doc-idle-stale-c1", Some("t_c1"), true);
+    hub.update_loro_session_meta_fields(
+        &ws,
+        &sid.0,
+        &BTreeMap::from([(
+            "lastCanceledTurn".to_string(),
+            json!("cancel-request:doc-idle-stale-c1"),
+        )]),
+    )
+    .expect("mark idle stale cancel");
+    runtime.notify_data_plane_room_changed(&ws, &doc_room);
+    runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
+
+    let prompt_mq = acp_state.prompt_notify.subscribe_next();
+    hub.mutate_loro_session_doc(
+        &ws,
+        &sid.0,
+        false,
+        &lody_ports::LoroSessionDocMutation::EnqueueMqMessage {
+            item: json!({
+                "id": "mq_after_stale",
+                "userTurnId": "t_mq_after_stale",
+                "text": "queued promotes after stale idle cancel",
+                "paused": false,
+                "isEditing": false,
+                "userId": "u_host",
+                "inputConfig": {
+                    "prompt": "queued promotes after stale idle cancel",
+                    "cliType": "custom",
+                    "agentType": "ok",
+                    "agentConfigId": "cfg-1"
+                },
+                "timestamp": "2026-12-12T10:05:00.000Z"
+            }),
+        },
+    )
+    .expect("enqueue mq message");
+    runtime.notify_data_plane_room_changed(&ws, &doc_room);
+
+    let sink_mq = wait_for_acp_sink(&acp_state).await;
+    tokio::time::timeout(Duration::from_secs(2), prompt_mq)
+        .await
+        .expect("mq message promoted and launched after stale targeted cancel");
+    sink_mq.on_acp_event(AcpInboundEvent::PromptFinished {
+        stop_reason: "end_turn".to_string(),
+    });
+    wait_until_loro_handled(&hub, &ws, &sid.0, "t_mq_after_stale", &push_sink).await;
+
+    let prompts: Vec<String> = acp_state
+        .actions
+        .lock()
+        .expect("actions")
+        .iter()
+        .filter(|a| a.starts_with("send_prompt:") && !a.starts_with("send_prompt:probe flush"))
+        .cloned()
+        .collect();
+    assert_eq!(
+        prompts,
+        vec![
+            "send_prompt:cancel base 1",
+            "send_prompt:active target 2",
+            "send_prompt:queued promotes after stale idle cancel",
+        ],
+        "queued t_c3 and same-batch canceled t_c_batch must never reach ACP: {prompts:?}"
+    );
+    assert!(!inbox.is_paused(&ws, &sid));
 
     runtime.shutdown().await;
 }
