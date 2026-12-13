@@ -1,0 +1,704 @@
+#[cfg(test)]
+mod cases {
+    use super::super::admission::dispatchable_history_inputs;
+    use super::super::late_repair::roost_edit_stored_raw_entry;
+    use super::super::*;
+    use lody_ports::MachineId;
+
+    #[test]
+    fn drain_finds_legacy_and_prepared_turns_and_does_not_advance_empty_queues() {
+        let hub = LoroEngineHub::in_memory(MachineId("m_drain".into()));
+        let ws = WorkspaceId("ws".into());
+        let sid = "drain";
+        let (room, doc) = load_session_doc(&hub, &ws, sid).unwrap();
+        let before = doc.oplog_vv();
+        let history = doc.get_list("history");
+        let user = |id: &str| {
+            let map = history.push_container(LoroMap::new()).unwrap();
+            map.insert("id", id).unwrap();
+            map.insert("role", "user").unwrap();
+            map
+        };
+        user("handled").insert("read", true).unwrap();
+        let assistant = history.push_container(LoroMap::new()).unwrap();
+        assistant.insert("role", "assistant").unwrap();
+        append_streaming_text_item(&assistant, "text", &"x".repeat(128 * 1024)).unwrap();
+        commit_session_doc_delta(&hub, &ws, &room, &doc, &before).unwrap();
+        let pending = || {
+            read_pending_loro_session_turns(&hub, &ws, sid)
+                .unwrap()
+                .into_iter()
+                .map(|turn| turn.turn_id)
+                .collect::<Vec<_>>()
+        };
+        let promote = || {
+            mutate_loro_session_doc(
+                &hub,
+                &ws,
+                sid,
+                false,
+                &LoroSessionDocMutation::PromoteFirstQueuedMessage {
+                    new_turn_id: "next".into(),
+                    timestamp: "2026-01-01T00:00:00Z".into(),
+                    now_ms: None,
+                },
+                None,
+            )
+            .unwrap()
+        };
+        let head = hub.doc_version(&ws, &room).unwrap();
+        assert!(pending().is_empty());
+        assert_eq!(promote(), None);
+        assert_eq!(hub.doc_version(&ws, &room).unwrap(), head);
+
+        let before = doc.oplog_vv();
+        user("legacy").insert("read", false).unwrap();
+        user("seen").insert("status", "seen").unwrap();
+        let prepared = user("prepared");
+        prepared.insert("read", true).unwrap();
+        prepared.insert("status", "prepared").unwrap();
+        write_session_meta_entry(
+            &hub,
+            &ws,
+            sid,
+            true,
+            &BTreeMap::from([("processingUserMsgId".into(), json!("prepared"))]),
+        )
+        .unwrap();
+        let mq = doc.get_movable_list("mq");
+        mq.push(json_to_loro_value(&json!({"task": "hold", "paused": true})))
+            .unwrap();
+        mq.push(json_to_loro_value(
+            &json!({"task": "go", "userTurnId": "queued"}),
+        ))
+        .unwrap();
+        commit_session_doc_delta(&hub, &ws, &room, &doc, &before).unwrap();
+        assert_eq!(pending(), ["legacy", "seen", "prepared"]);
+        assert_eq!(promote().as_deref(), Some("queued"));
+        assert_eq!(pending(), ["legacy", "seen", "prepared", "queued"]);
+        assert_eq!(promote(), None);
+    }
+
+    #[test]
+    fn drain_recovers_activated_legacy_inputs_and_pending_steers_even_if_already_read() {
+        let hub = LoroEngineHub::in_memory(MachineId("m_drain".into()));
+        let ws = WorkspaceId("ws".into());
+        for (sid, activation) in [
+            ("latestUserMsgId", json!("task")),
+            ("processingUserMsgId", json!("task")),
+            ("steerTurnStatuses", json!({"task":"pending"})),
+        ] {
+            let (room, doc) = load_session_doc(&hub, &ws, sid).unwrap();
+            let before = doc.oplog_vv();
+            let user = doc
+                .get_list("history")
+                .push_container(LoroMap::new())
+                .unwrap();
+            user.insert("id", "task").unwrap();
+            user.insert("role", "user").unwrap();
+            user.insert("read", true).unwrap();
+            if sid == "steerTurnStatuses" {
+                user.insert("status", "pending_apply").unwrap();
+            }
+            commit_session_doc_delta(&hub, &ws, &room, &doc, &before).unwrap();
+            let pending = || read_pending_loro_session_turns(&hub, &ws, sid).unwrap();
+            assert!(pending().is_empty());
+            write_session_meta_entry(
+                &hub,
+                &ws,
+                sid,
+                true,
+                &BTreeMap::from([(sid.into(), activation)]),
+            )
+            .unwrap();
+            assert!(
+                matches!(pending().as_slice(), [turn] if turn.turn_id == "task"),
+                "{sid}"
+            );
+        }
+    }
+
+    #[test]
+    fn retrying_crash_recovery_sends_one_continuation_without_the_interrupted_text_or_files() {
+        for is_roost in [false, true] {
+            let hub = LoroEngineHub::in_memory(MachineId("m_continue".to_string()));
+            let ws = WorkspaceId("ws_continue".to_string());
+            let sid = "s_continue";
+            let original = json!({
+                "id":"old", "role":"user", "status":"stopped",
+                "inputConfig":{
+                    "agentConfigId":"agent-1","agentType":"custom-a", "cliType":"custom",
+                    "mcpServerIds":["docs"],"modelId":"m","prompt":"original instruction",
+                    "inputBlocks":[{"type":"text","text":"old command"},{"type":"local_attachment","fileName":"before.txt"}],
+                    "_lodyDeliveryKind":"steer","issuePRMentions":[{"id":"issue-1"}]
+                }
+            });
+            if is_roost {
+                roost_append_raw_entry(&hub, &ws, sid, &original)
+                    .expect("append previous user turn");
+            } else {
+                let (room, doc) = load_session_doc(&hub, &ws, sid).expect("open session");
+                let before = doc.oplog_vv();
+                let entry = doc
+                    .get_list("history")
+                    .push_container(LoroMap::new())
+                    .expect("append");
+                for (key, value) in original.as_object().expect("object") {
+                    entry
+                        .insert(key.as_str(), json_to_loro_value(value))
+                        .expect("save previous user turn");
+                }
+                commit_session_doc_delta(&hub, &ws, &room, &doc, &before).expect("commit");
+            }
+            let op = LoroSessionDocMutation::AppendInterruptedContinuation {
+                interrupted_turn_id: "old".to_string(),
+                continuation_turn_id: "lody-continue-old".to_string(),
+                user_id: Some("user-1".to_string()),
+                text: "continue".to_string(),
+                timestamp: "2026-01-01T00:00:00Z".to_string(),
+            };
+            for _ in 0..2 {
+                mutate_loro_session_doc(&hub, &ws, sid, is_roost, &op, None).expect("recover");
+            }
+            let history = if is_roost {
+                roost_read_raw_entries(&hub, &ws, sid)
+            } else {
+                read_loro_session_history_entries(&hub, &ws, sid)
+            }
+            .expect("read back");
+            assert_eq!(history.len(), 2);
+            assert_eq!(history[0]["inputConfig"], original["inputConfig"]);
+            assert_eq!(history[1]["author"]["kind"], "system");
+            let turns = dispatchable_history_inputs(&history, &json!({}), &ws.0);
+            assert_eq!(turns.len(), 1);
+            assert_eq!(
+                turns[0].input_blocks,
+                vec![json!({"type":"text","text":"continue"})]
+            );
+            assert_eq!(turns[0].prompt, "continue");
+            assert_eq!(turns[0].mcp_server_ids, ["docs"]);
+            assert_eq!(turns[0].model_id.as_deref(), Some("m"));
+            let saved = &history[1]["inputConfig"];
+            assert_eq!(saved["agentConfigId"], "agent-1");
+            assert!(
+                saved.get("issuePRMentions").is_none() && saved.get("_lodyDeliveryKind").is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn importing_or_syncing_history_cannot_submit_a_command_for_a_second_time() {
+        let history = json!([
+           {"role":"user","id":"draft","status":"prepared"},
+           {"role":"user","id":"done","status":"pending"},
+           {"role":"user","id":"done","status":"handled"},
+           {"role":"user","id":"old","status":"pending"},
+           {"role":"user","id":"late","status":"pending"},
+           {"role":"user","id":"guide","status":"pending","inputConfig":{"_lodyDeliveryKind":"steer"}},
+           {"role":"user","id":"builtin:a:old-session:turn:1","status":"pending"},
+           {"role":"user","id":"send","status":"prepared"}
+        ]);
+        let mut meta = json!({
+           "latestUserMsgId":"send", "missingHistoryUserMsgIds":{"late":true},
+           "importFence":{"workspaceId":"here","turnIds":["old"]},
+           "externalHistory":{"provider":{"cliType":"builtin","agentType":"a"},"sourceAcpSessionId":"old-session"}
+        });
+        let ids = |view: &Value, ws: &str| {
+            dispatchable_history_inputs(history.as_array().expect("history"), view, ws)
+                .into_iter()
+                .map(|t| t.turn_id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&meta, "here"), ["send"]);
+        assert_eq!(ids(&meta, "other"), ["old", "send"]);
+        meta["lastHandledUserMsgId"] = json!("send");
+        assert!(ids(&meta, "here").is_empty());
+        meta["processingUserMsgId"] = json!("draft");
+        assert_eq!(ids(&meta, "here"), ["draft"]);
+        meta["settledActivationUserMsgId"] = json!("draft");
+        assert!(ids(&meta, "here").is_empty());
+    }
+
+    #[test]
+    fn late_rpc_cannot_replay_a_retired_input_or_replace_a_stored_draft() {
+        use lody_ports::RpcTurnState;
+        let hub = LoroEngineHub::in_memory(MachineId("machine".to_string()));
+        let ws = WorkspaceId("workspace".to_string());
+        let sid = "s-rpc";
+        let state = |id| rpc_turn_state(&hub, &ws, sid, id).expect("classify input");
+        assert_eq!(state("timed-out"), RpcTurnState::AwaitingHistory);
+        write_session_meta_entry(
+            &hub,
+            &ws,
+            sid,
+            true,
+            &BTreeMap::from([
+                ("historyBackend".into(), json!("roost")),
+                ("lastMissingHistoryUserMsgId".into(), json!("legacy")),
+                ("missingHistoryUserMsgIds".into(), json!({"timed-out":true})),
+                (
+                    "importFence".into(),
+                    json!({"workspaceId":ws.0,"turnIds":["imported"]}),
+                ),
+            ]),
+        )
+        .expect("sync receipts after the offer");
+        for (id, status) in [
+            ("draft", "prepared"),
+            ("done", "handled"),
+            ("late", "pending_apply"),
+        ] {
+            roost_append_raw_entry(
+                &hub,
+                &ws,
+                sid,
+                &json!({
+                    "id":id, "role":"user", "status":status,
+                    "inputConfig":{"prompt":"stored text"}
+                }),
+            )
+            .expect("sync stored row");
+        }
+        for id in ["timed-out", "legacy", "imported", "done"] {
+            assert_eq!(state(id), RpcTurnState::Retired);
+        }
+        assert_eq!(state("draft"), RpcTurnState::InHistory);
+        assert_eq!(state("fresh"), RpcTurnState::AwaitingHistory);
+        assert!(
+            read_pending_loro_session_turns(&hub, &ws, sid)
+                .expect("read")
+                .is_empty()
+        );
+        update_loro_session_meta_fields(
+            &hub,
+            &ws,
+            sid,
+            &BTreeMap::from([
+                ("latestUserMsgId".into(), json!("draft")),
+                ("steerTurnStatuses".into(), json!({"late":"pending"})),
+            ]),
+        )
+        .expect("commit draft and refuse steer");
+        let turns = read_pending_loro_session_turns(&hub, &ws, sid).expect("read");
+        assert_eq!(
+            turns.iter().map(|t| t.turn_id.as_str()).collect::<Vec<_>>(),
+            ["draft", "late"]
+        );
+        assert_eq!(turns[0].prompt, "stored text");
+    }
+
+    #[test]
+    fn a_completed_rpc_turn_cannot_replay_after_a_newer_turn_and_late_history() {
+        use lody_ports::RpcTurnState;
+        for is_roost in [false, true] {
+            let hub = LoroEngineHub::in_memory(MachineId("machine".into()));
+            let ws = WorkspaceId("workspace".into());
+            let sid = "late-rpc";
+            let backend = if is_roost { "roost" } else { "loro" };
+            write_session_meta_entry(
+                &hub,
+                &ws,
+                sid,
+                true,
+                &BTreeMap::from([("historyBackend".into(), json!(backend))]),
+            )
+            .expect("create session");
+            let apply = |op| {
+                mutate_loro_session_doc(&hub, &ws, sid, is_roost, &op, None).expect("store turn");
+            };
+            let state = || rpc_turn_state(&hub, &ws, sid, "x").expect("check RPC");
+            assert_eq!(state(), RpcTurnState::AwaitingHistory);
+            for id in ["x", "y"] {
+                let assistant_id = format!("reply-{id}");
+                apply(LoroSessionDocMutation::EnsureAssistantTurn {
+                    assistant_id: assistant_id.clone(),
+                    user_turn_id: id.into(),
+                    timestamp: "2026-01-01T00:00:00Z".into(),
+                    started_at: 10,
+                    model_info: None,
+                });
+                apply(LoroSessionDocMutation::FinishAssistantTurn {
+                    assistant_id,
+                    ended_at: 20,
+                    error_text: None,
+                });
+                // No user entry yet. The status write cannot attach to any row.
+                apply(LoroSessionDocMutation::SetUserTurnStatus {
+                    turn_id: id.into(),
+                    status: "handled".into(),
+                    mark_read: true,
+                });
+                update_loro_session_meta_fields(
+                    &hub,
+                    &ws,
+                    sid,
+                    &BTreeMap::from([("lastHandledUserMsgId".into(), json!(id))]),
+                )
+                .expect("advance receipt");
+            }
+            let before_sync = state();
+            let late = json!({"id":"x","role":"user","status":"pending","inputConfig":{"prompt":"run once"}});
+            if is_roost {
+                roost_append_raw_entry(&hub, &ws, sid, &late).expect("sync user input");
+            } else {
+                let (room, doc) = load_session_doc(&hub, &ws, sid).expect("open session");
+                let before = doc.oplog_vv();
+                doc.get_list("history")
+                    .push(json_to_loro_value(&late))
+                    .expect("sync user input");
+                commit_session_doc_delta(&hub, &ws, &room, &doc, &before).expect("commit");
+            }
+            let turns = read_pending_loro_session_turns(&hub, &ws, sid).expect("scan history");
+            assert!(turns.is_empty(), "{backend} replayed a completed RPC");
+            assert_eq!(state(), RpcTurnState::Retired);
+            assert_eq!(before_sync, RpcTurnState::Retired);
+        }
+    }
+
+    #[test]
+    fn only_a_completed_assistant_retires_its_exact_input_and_not_a_continuation() {
+        let history = [
+            json!({"role":"assistant","id":"a","userTurnId":"old","finished":true}),
+            json!({"role":"user","id":"old","status":"seen"}),
+            json!({"role":"user","id":"other","status":"pending"}),
+            json!({"role":"assistant","id":"b","userTurnId":"other","endedAt":0}),
+            json!({"role":"assistant","id":"c","userTurnId":"live","finished":false}),
+            json!({"role":"user","id":"live","status":"pending","finished":true}),
+            json!({"role":"user","id":"lody-continue-old","status":"pending","finished":true}),
+        ];
+        let turns =
+            dispatchable_history_inputs(&history, &json!({"processingUserMsgId":"live"}), "ws");
+        assert_eq!(
+            turns.iter().map(|t| t.turn_id.as_str()).collect::<Vec<_>>(),
+            ["live", "lody-continue-old"]
+        );
+    }
+
+    #[test]
+    fn pending_turns_preserve_only_their_own_mcp_selection() {
+        let turns = dispatchable_history_inputs(
+            &[
+                json!({ "role": "user", "id": "handled", "status": "handled", "inputConfig": {
+                    "mcpServerIds": ["old"],
+                }}),
+                json!({ "role": "user", "id": "selected", "status": "pending", "inputConfig": {
+                    "mcpServerIds": ["search", "docs"],
+                }}),
+                json!({ "role": "user", "id": "cleared", "status": "pending", "inputConfig": {
+                    "mcpServerIds": [],
+                }}),
+            ],
+            &json!({}),
+            "ws",
+        );
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0].mcp_server_ids, ["search", "docs"]);
+        assert!(turns[1].mcp_server_ids.is_empty());
+    }
+
+    #[test]
+    fn roost_pagination_reads_over_4100_entries_and_upserts_via_edit_turn() {
+        let hub = LoroEngineHub::in_memory(MachineId("m_roost_page".to_string()));
+        let ws = WorkspaceId("ws_roost_page".to_string());
+        let sid = "s_roost_page";
+        let total = 4_105usize;
+
+        for i in 0..total {
+            roost_append_raw_entry(
+                &hub,
+                &ws,
+                sid,
+                &json!({
+                    "id": format!("turn-{i:04}"),
+                    "role": "user",
+                    "seq": i,
+                }),
+            )
+            .expect("append roost entry");
+        }
+
+        let stored = roost_read_stored_entries(&hub, &ws, sid).expect("read all roost entries");
+        assert_eq!(
+            stored.len(),
+            total,
+            "roost_read_stored_entries must paginate beyond 4096 without truncation"
+        );
+        let target_idx = 4_100usize;
+        let target_before = stored
+            .iter()
+            .find(|s| s.entry.get("id").and_then(Value::as_str) == Some("turn-4100"))
+            .expect("4100th entry must be present");
+        let original_turn_id = target_before.roost_turn_id.clone();
+        let original_next_seq = target_before.next_seq;
+
+        let updated = roost_upsert_raw_entry_with_seal(
+            &hub,
+            &ws,
+            sid,
+            &json!({
+                "id": "turn-4100",
+                "role": "user",
+                "seq": target_idx,
+                "edited": true,
+            }),
+            false,
+        )
+        .expect("upsert 4100th entry");
+
+        assert_eq!(
+            updated.roost_turn_id, original_turn_id,
+            "upsert of entry beyond 4096 must take RoostEditTurn path, not create a duplicate turn"
+        );
+        assert!(updated.next_seq > original_next_seq);
+
+        let after = roost_read_stored_entries(&hub, &ws, sid).expect("re-read all entries");
+        assert_eq!(after.len(), total, "upsert must not create duplicate entry");
+        let matching: Vec<_> = after
+            .iter()
+            .filter(|s| s.entry.get("id").and_then(Value::as_str) == Some("turn-4100"))
+            .collect();
+        assert_eq!(matching.len(), 1);
+        assert_eq!(matching[0].entry.get("edited"), Some(&json!(true)));
+        assert_eq!(matching[0].roost_turn_id, original_turn_id);
+    }
+
+    #[test]
+    fn roost_conditional_late_repair_updates_visible_status_and_rejects_sealed_and_stale_seq() {
+        let hub = LoroEngineHub::in_memory(MachineId("m_roost_cas".to_string()));
+        let ws = WorkspaceId("ws_roost_cas".to_string());
+        let sid = "s_roost_cas";
+        write_session_meta_entry(
+            &hub,
+            &ws,
+            sid,
+            true,
+            &BTreeMap::from([
+                ("id".to_string(), json!(sid)),
+                ("machineId".to_string(), json!("m_roost_cas")),
+                ("historyBackend".to_string(), json!("roost")),
+                ("userId".to_string(), json!("u_roost")),
+                ("cliType".to_string(), json!("custom")),
+                ("agentType".to_string(), json!("ok")),
+            ]),
+        )
+        .expect("seed roost meta");
+
+        // 1. Unsealed pending turn repairs cleanly and updates visible status + read flag.
+        roost_append_raw_entry(
+            &hub,
+            &ws,
+            sid,
+            &json!({
+                "id": "t_roost_open",
+                "role": "user",
+                "status": "pending",
+                "timestamp": "2026-01-01T00:00:01Z",
+            }),
+        )
+        .expect("append open roost turn");
+        let open_outcome = repair_user_turn_status_if_matches(
+            &hub,
+            &ws,
+            sid,
+            &lody_ports::LoroUserTurnStatusRepair {
+                turn_id: "t_roost_open".to_string(),
+                target_status: "handled".to_string(),
+                mark_read: true,
+                expected_machine_id: "m_roost_cas".to_string(),
+                fallback_is_roost: true,
+                expected_row_status: Some("pending".to_string()),
+                exact_row_status: true,
+                expected_turn_stamp: Some(json!("2026-01-01T00:00:01Z")),
+                check_turn_stamp: true,
+            },
+        )
+        .expect("repair unsealed roost turn");
+        assert!(open_outcome.applied && open_outcome.is_roost);
+        let stored_open = roost_read_stored_entries(&hub, &ws, sid)
+            .expect("read open entries")
+            .into_iter()
+            .find(|s| s.entry.get("id").and_then(Value::as_str) == Some("t_roost_open"))
+            .expect("open turn present");
+        assert_eq!(stored_open.entry.get("status"), Some(&json!("handled")));
+        assert_eq!(stored_open.entry.get("read"), Some(&json!(true)));
+
+        // 2. Sealed pending turn must return `applied: false` and preserve original pending status.
+        roost_append_raw_entry_with_seal(
+            &hub,
+            &ws,
+            sid,
+            &json!({
+                "id": "t_roost_sealed",
+                "role": "user",
+                "status": "pending",
+                "timestamp": "2026-01-01T00:00:02Z",
+            }),
+            true,
+        )
+        .expect("append sealed roost turn");
+        let sealed_outcome = repair_user_turn_status_if_matches(
+            &hub,
+            &ws,
+            sid,
+            &lody_ports::LoroUserTurnStatusRepair {
+                turn_id: "t_roost_sealed".to_string(),
+                target_status: "handled".to_string(),
+                mark_read: true,
+                expected_machine_id: "m_roost_cas".to_string(),
+                fallback_is_roost: true,
+                expected_row_status: Some("pending".to_string()),
+                exact_row_status: true,
+                expected_turn_stamp: Some(json!("2026-01-01T00:00:02Z")),
+                check_turn_stamp: true,
+            },
+        )
+        .expect("sealed roost turn repair check");
+        assert!(
+            !sealed_outcome.applied && sealed_outcome.is_roost,
+            "sealed Roost turn must not report applied=true"
+        );
+        let stored_sealed = roost_read_stored_entries(&hub, &ws, sid)
+            .expect("read sealed entries")
+            .into_iter()
+            .find(|s| s.entry.get("id").and_then(Value::as_str) == Some("t_roost_sealed"))
+            .expect("sealed turn present");
+        assert!(stored_sealed.sealed);
+        assert_eq!(stored_sealed.entry.get("status"), Some(&json!("pending")));
+
+        // 3. Stale `expected_next_seq` against the physical turn_id is rejected rather than
+        // overwriting a subsequent edit, and conditional repair sees the new status.
+        roost_append_raw_entry(
+            &hub,
+            &ws,
+            sid,
+            &json!({
+                "id": "t_roost_cas",
+                "role": "user",
+                "status": "pending",
+                "timestamp": "2026-01-01T00:00:03Z",
+            }),
+        )
+        .expect("append cas roost turn");
+        let initial_cas = roost_read_stored_entries(&hub, &ws, sid)
+            .expect("read initial cas")
+            .into_iter()
+            .find(|s| s.entry.get("id").and_then(Value::as_str) == Some("t_roost_cas"))
+            .expect("cas turn present");
+        roost_upsert_raw_entry(
+            &hub,
+            &ws,
+            sid,
+            &json!({
+                "id": "t_roost_cas",
+                "role": "user",
+                "status": "canceled",
+                "read": true,
+                "timestamp": "2026-01-01T00:00:03Z",
+            }),
+        )
+        .expect("concurrent cancel on roost turn");
+        assert!(
+            roost_edit_stored_raw_entry(
+                &hub,
+                &ws,
+                sid,
+                &initial_cas.roost_turn_id,
+                initial_cas.next_seq,
+                &json!({
+                    "id": "t_roost_cas",
+                    "role": "user",
+                    "status": "handled",
+                    "read": true,
+                }),
+            )
+            .is_err(),
+            "stale next_seq must be rejected by RoostEditTurn"
+        );
+        let cas_outcome = repair_user_turn_status_if_matches(
+            &hub,
+            &ws,
+            sid,
+            &lody_ports::LoroUserTurnStatusRepair {
+                turn_id: "t_roost_cas".to_string(),
+                target_status: "handled".to_string(),
+                mark_read: true,
+                expected_machine_id: "m_roost_cas".to_string(),
+                fallback_is_roost: true,
+                expected_row_status: Some("pending".to_string()),
+                exact_row_status: true,
+                expected_turn_stamp: Some(json!("2026-01-01T00:00:03Z")),
+                check_turn_stamp: true,
+            },
+        )
+        .expect("conditional repair after cancel");
+        assert!(!cas_outcome.applied && cas_outcome.is_roost);
+        let after_cas = roost_read_stored_entries(&hub, &ws, sid)
+            .expect("read after cas")
+            .into_iter()
+            .find(|s| s.entry.get("id").and_then(Value::as_str) == Some("t_roost_cas"))
+            .expect("cas turn present");
+        assert_eq!(after_cas.entry.get("status"), Some(&json!("canceled")));
+    }
+
+    #[test]
+    fn meta_session_info_parses_local_worktree_branch_and_routing_fields() {
+        let mut fields = serde_json::Map::new();
+        fields.insert("machineId".into(), json!("m1"));
+        fields.insert("userId".into(), json!("user-1"));
+        fields.insert(
+            "project".into(),
+            json!({
+                "kind": "local",
+                "localProjectId": "local-project-abc123",
+                "path": "/tmp/proj",
+                "useWorktree": true,
+                "branch": "main",
+            }),
+        );
+        fields.insert("isWorktree".into(), json!(true));
+        fields.insert("baseBranch".into(), json!("main"));
+        fields.insert("branchName".into(), json!("session/s-wt-1"));
+        fields.insert("parentSessionId".into(), json!("s-parent"));
+        fields.insert("repoFullName".into(), json!("LodyAI/Lody"));
+        fields.insert("deleted".into(), json!(true));
+
+        let parsed = parse_meta_session_info("s-wt-1", &fields);
+        assert_eq!(parsed.project_kind.as_deref(), Some("local"));
+        assert_eq!(
+            parsed.local_project_id.as_deref(),
+            Some("local-project-abc123")
+        );
+        assert_eq!(parsed.local_project_path.as_deref(), Some("/tmp/proj"));
+        assert!(parsed.use_worktree);
+        assert!(parsed.is_worktree);
+        assert_eq!(parsed.project_branch.as_deref(), Some("main"));
+        assert_eq!(parsed.base_branch.as_deref(), Some("main"));
+        assert_eq!(parsed.branch_name.as_deref(), Some("session/s-wt-1"));
+        assert_eq!(parsed.parent_session_id.as_deref(), Some("s-parent"));
+        assert_eq!(parsed.repo_full_name.as_deref(), Some("LodyAI/Lody"));
+        assert!(parsed.is_deleted);
+
+        let mut legacy = serde_json::Map::new();
+        legacy.insert(
+            "project".into(),
+            json!({
+                "type": "local",
+                "id": "legacy-pid",
+                "rootPath": " /tmp/legacy ",
+            }),
+        );
+        let parsed_legacy = parse_meta_session_info("s-leg-1", &legacy);
+        assert_eq!(parsed_legacy.project_kind.as_deref(), Some("local"));
+        assert_eq!(
+            parsed_legacy.local_project_id.as_deref(),
+            Some("legacy-pid")
+        );
+        assert_eq!(
+            parsed_legacy.local_project_path.as_deref(),
+            Some("/tmp/legacy")
+        );
+        assert!(!parsed_legacy.use_worktree);
+        assert!(!parsed_legacy.is_worktree);
+        assert!(!parsed_legacy.is_deleted);
+    }
+}

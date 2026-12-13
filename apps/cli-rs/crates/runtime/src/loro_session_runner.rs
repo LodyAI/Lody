@@ -1072,14 +1072,16 @@ impl LoroSessionRunner {
                         &slot,
                         &workspace_id,
                         &session_id,
-                        &turn.turn_id,
-                        status,
                         is_roost,
-                        rpc_turns::LateRepairExpectation {
-                            row_status: Some(turn.status.clone()),
-                            exact_row_status: false,
-                            turn_stamp: None,
-                            check_turn_stamp: false,
+                        rpc_turns::LateRepairTarget {
+                            turn_id: turn.turn_id,
+                            status,
+                            expected: rpc_turns::LateRepairExpectation {
+                                row_status: Some(turn.status),
+                                exact_row_status: false,
+                                turn_stamp: None,
+                                check_turn_stamp: false,
+                            },
                         },
                     )
                     .await;

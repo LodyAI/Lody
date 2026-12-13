@@ -86,10 +86,10 @@ pub(super) struct LateRepairExpectation {
     pub(super) check_turn_stamp: bool,
 }
 
-struct LateRepairTarget {
-    turn_id: String,
-    status: &'static str,
-    expected: LateRepairExpectation,
+pub(super) struct LateRepairTarget {
+    pub(super) turn_id: String,
+    pub(super) status: &'static str,
+    pub(super) expected: LateRepairExpectation,
 }
 
 impl LoroSessionRunner {
@@ -368,24 +368,22 @@ impl LoroSessionRunner {
         slot: &Arc<Mutex<SessionSlot>>,
         workspace_id: &WorkspaceId,
         session_id: &str,
-        turn_id: &str,
-        status: &'static str,
         is_roost: bool,
-        expected: LateRepairExpectation,
+        target: LateRepairTarget,
     ) {
-        if self.slot_turn_blocked_for_repair(slot, turn_id) {
+        if self.slot_turn_blocked_for_repair(slot, &target.turn_id) {
             return;
         }
         let request = LoroUserTurnStatusRepair {
-            turn_id: turn_id.to_string(),
-            target_status: status.to_string(),
+            turn_id: target.turn_id.clone(),
+            target_status: target.status.to_string(),
             mark_read: true,
             expected_machine_id: self.deps.machine_id.0.clone(),
             fallback_is_roost: is_roost,
-            expected_row_status: expected.row_status,
-            exact_row_status: expected.exact_row_status,
-            expected_turn_stamp: expected.turn_stamp,
-            check_turn_stamp: expected.check_turn_stamp,
+            expected_row_status: target.expected.row_status,
+            exact_row_status: target.expected.exact_row_status,
+            expected_turn_stamp: target.expected.turn_stamp,
+            check_turn_stamp: target.expected.check_turn_stamp,
         };
         let dp = Arc::clone(&self.data_plane);
         let ws = workspace_id.clone();
@@ -414,7 +412,7 @@ impl LoroSessionRunner {
             Err(err) => {
                 lody_telemetry::tracing::warn!(
                     session_id,
-                    turn_id,
+                    turn_id = %target.turn_id,
                     error = %err,
                     "loro_runner.repair_late_settled_turn_join"
                 );
@@ -574,16 +572,8 @@ impl LoroSessionRunner {
             if self.slot_stopped_for_repair(slot) {
                 return;
             }
-            self.repair_late_settled_turn(
-                slot,
-                workspace_id,
-                session_id,
-                &target.turn_id,
-                target.status,
-                is_roost,
-                target.expected,
-            )
-            .await;
+            self.repair_late_settled_turn(slot, workspace_id, session_id, is_roost, target)
+                .await;
         }
     }
 

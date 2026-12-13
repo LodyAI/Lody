@@ -1074,7 +1074,7 @@ pub enum LoroSessionDocMutation {
 
 /// Conditional late-repair request evaluated at the storage write point against current
 /// Meta ownership/fences and the target row's uncommitted/awaiting state.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct LoroUserTurnStatusRepair {
     pub turn_id: String,
     pub target_status: String,
