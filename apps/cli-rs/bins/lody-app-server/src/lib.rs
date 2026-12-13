@@ -9,6 +9,7 @@ pub mod auth;
 pub mod cas;
 pub mod cli;
 pub mod diagnostics;
+pub mod e2ee_trust_bridge;
 pub mod lock;
 pub mod ports;
 pub mod queue;
@@ -42,6 +43,7 @@ pub use assembly::{
     METHOD_AGENT_SUBSYSTEM_ENABLE, METHOD_AGENT_SUBSYSTEM_STATUS, build_assembled_server_state,
     build_client_runtime_with_e2ee,
 };
+pub use e2ee_trust_bridge::{AppServerE2eeTrustBridge, TrustBridgeHandle, TrustProjectionStatus};
 use lody_app_protocol::{
     APP_PROTOCOL_NAME, APP_PROTOCOL_VERSION, CAS_BYPASS_THRESHOLD_BYTES, HandshakeState,
     InitializeParams, InitializeResult, ServerHandshakeInfo, generate_json_schema_bundle,
