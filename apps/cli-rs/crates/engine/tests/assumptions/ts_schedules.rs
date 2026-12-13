@@ -1408,3 +1408,191 @@ fn ts_partial_sync_separates_summary_list_show_definition_and_managed_execution(
         "test must not create or trigger schedule execution ledger"
     );
 }
+
+#[test]
+fn ts_catalog_reads_empty_12000_chinese_and_non_bmp_prompts_while_keeping_managed_empty_and_native_writes_strict()
+ {
+    use flock::{Flock, FormatConfig};
+    use lody_ports::{
+        DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, PortErrorKind, ScheduleProposalInput,
+        SessionId,
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let mid = MachineId("m_prompt_cases".to_string());
+    let ws = WorkspaceId("ws_prompt_cases".to_string());
+    let owner = UserId("u_owner".to_string());
+    let sr_room = DataPlaneRoom::FlockDoc {
+        flock_doc_id: format!("{}:sr", ws.0),
+    };
+
+    let zh_12k = "中".repeat(12_000);
+    assert_eq!(zh_12k.encode_utf16().count(), 12_000);
+    assert_eq!(zh_12k.len(), 36_000);
+
+    let non_bmp_9k = "😀".repeat(9_000);
+    assert_eq!(non_bmp_9k.encode_utf16().count(), 18_000);
+    assert_eq!(non_bmp_9k.len(), 36_000);
+
+    let non_bmp_17k = "😀".repeat(17_000);
+    assert_eq!(non_bmp_17k.encode_utf16().count(), 34_000);
+    assert_eq!(non_bmp_17k.len(), 68_000);
+
+    let cases = [
+        ("sched_ts_empty", ""),
+        ("sched_ts_whitespace", "   "),
+        ("sched_ts_zh12k", zh_12k.as_str()),
+        ("sched_ts_nonbmp_9k", non_bmp_9k.as_str()),
+        ("sched_ts_nonbmp_17k", non_bmp_17k.as_str()),
+    ];
+
+    let mut ts_flock = Flock::create(FormatConfig::v1(), "ts-peer".to_string()).unwrap();
+    let mut doc_updates = Vec::with_capacity(cases.len());
+
+    for (id, prompt) in cases {
+        let def = json!({
+            "scheduleId": id,
+            "title": format!("Title {id}"),
+            "ownerId": owner.0,
+            "machineId": mid.0,
+            "enabled": true,
+            "activationId": format!("act_{id}"),
+            "activeFrom": 1_700_000_000_000_i64,
+            "trigger": { "kind": "once", "at": "2099-01-04T09:00:00.000Z" },
+            "misfirePolicy": { "kind": "skip" },
+            "overlapPolicy": "skip",
+            "agent": { "agentConfigId": "codex" },
+            "destination": { "kind": "new_session" },
+            "retryPolicy": { "dispatchMaxAttempts": 3, "dispatchMaxAgeMs": 3_600_000 },
+            "createdAt": 1_700_000_000_000_i64,
+            "updatedAt": 1_700_000_000_000_i64,
+            "createdBy": owner.0
+        });
+        let fp = compute_test_ts_definition_fingerprint(&def, prompt, None);
+        let row = json!({
+            "scheduleId": id,
+            "title": format!("Title {id}"),
+            "ownerId": owner.0,
+            "machineId": mid.0,
+            "enabled": true,
+            "activationId": format!("act_{id}"),
+            "activeFrom": 1_700_000_000_000_i64,
+            "trigger": { "kind": "once", "at": "2099-01-04T09:00:00.000Z" },
+            "destination": { "kind": "new_session" },
+            "agentConfigId": "codex",
+            "createdAt": 1_700_000_000_000_i64,
+            "updatedAt": 1_700_000_000_000_i64,
+            "definitionFingerprint": fp
+        });
+        ts_flock
+            .put(vec![json!("schedule"), json!(id)], row, None)
+            .unwrap();
+        doc_updates.push((
+            id,
+            prompt,
+            fp,
+            build_ts_schedule_doc_update_b64(&def, prompt, None, &[]),
+        ));
+    }
+
+    let sr_bundle = serde_json::to_value(ts_flock.export_json(None, None, None)).unwrap();
+    let hub = LoroEngineHub::open_dir(temp.path(), mid.clone()).unwrap();
+    hub.import_room_delta(
+        &ws,
+        &sr_room,
+        DataPlaneDelta::FlockJson { bundle: sr_bundle },
+    )
+    .unwrap();
+    for (id, _, _, doc_b64) in &doc_updates {
+        hub.import_room_delta(
+            &ws,
+            &DataPlaneRoom::Doc {
+                doc_id: format!("schedule-{id}"),
+            },
+            DataPlaneDelta::DocUpdate {
+                data_base64: doc_b64.clone(),
+            },
+        )
+        .unwrap();
+    }
+
+    let repo = EngineScheduleRepo::new(hub);
+    for (id, prompt, fp, _) in &doc_updates {
+        let catalog = repo
+            .get_schedule(&ws, id)
+            .unwrap()
+            .unwrap_or_else(|| panic!("TS schedule {id} should remain readable in catalog"));
+        assert!(catalog.enabled);
+        assert_eq!(catalog.prompt_text, *prompt);
+        assert_eq!(catalog.definition_fingerprint, *fp);
+        assert!(
+            repo.get_managed_schedule(&ws, id).unwrap().is_none(),
+            "TS schedule {id} must stay outside Managed execution"
+        );
+    }
+
+    let listed = repo.list_schedules(&ws, None, 20, 0).unwrap();
+    assert_eq!(listed.len(), cases.len());
+    let page = repo.list_schedule_page(&ws, None, 20, 0).unwrap();
+    assert_eq!(page.schedules.len(), cases.len());
+    assert!(repo.list_managed_schedules(&ws, 20, 0).unwrap().is_empty());
+
+    // Native Rust write paths still reject empty and >32 KiB UTF-8 prompts.
+    for (idx, bad_prompt) in ["", "   ", zh_12k.as_str(), non_bmp_9k.as_str()]
+        .into_iter()
+        .enumerate()
+    {
+        let err = repo
+            .propose_schedule(&ScheduleProposalInput {
+                workspace_id: ws.clone(),
+                invoking_session_id: SessionId("sess_native_strict".to_string()),
+                author: owner.clone(),
+                request_id: format!("req_strict_{idx}"),
+                title: "Strict native".to_string(),
+                prompt_text: bad_prompt.to_string(),
+                rule: json!({ "kind": "manual" }),
+            })
+            .unwrap_err();
+        assert_eq!(err.kind, PortErrorKind::InvalidInput);
+    }
+
+    // Native write + pause/revoke behavior remains intact alongside readable TS records.
+    repo.upsert_schedule(&ScheduleRecord {
+        schedule_id: "sched_rust_keep_pause".to_string(),
+        workspace_id: ws.clone(),
+        session_id: None,
+        author_user_id: owner.clone(),
+        machine_id: mid,
+        title: "Native schedule".to_string(),
+        rule: json!({ "kind": "manual" }),
+        prompt_text: "Valid native prompt".to_string(),
+        enabled: true,
+        activation_id: "act_native_1".to_string(),
+        active_from: 1_700_000_000_000,
+        misfire_policy: ScheduleMisfirePolicy::Skip,
+        overlap_policy: ScheduleOverlapPolicy::Skip,
+        destination: ScheduleDestination::OwnSession { epoch: 0 },
+        retry_policy: ScheduleRetryPolicy::default(),
+        adapter_id: "codex".to_string(),
+        definition_fingerprint: "fp_native_1".to_string(),
+        content_revision: 1,
+    })
+    .unwrap();
+    assert!(
+        repo.pause_schedule(
+            &ws,
+            None,
+            &owner,
+            "sched_rust_keep_pause",
+            "req_native_pause"
+        )
+        .unwrap()
+    );
+    assert!(
+        !repo
+            .get_managed_schedule(&ws, "sched_rust_keep_pause")
+            .unwrap()
+            .unwrap()
+            .enabled
+    );
+}

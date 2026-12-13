@@ -312,9 +312,14 @@ fn reconcile_single_run(
                 .get_managed_schedule(workspace_id, &run.schedule_id)
                 .ok()
                 .flatten()
-                .map_or(DEFAULT_DISPATCH_MAX_AGE_MS, |s| {
-                    s.retry_policy.dispatch_max_age_ms
-                });
+                .map(|s| s.retry_policy.dispatch_max_age_ms)
+                .or_else(|| {
+                    payload
+                        .pointer("/definition/retryPolicy/dispatchMaxAgeMs")
+                        .and_then(Value::as_i64)
+                        .filter(|&v| v >= 1)
+                })
+                .unwrap_or(DEFAULT_DISPATCH_MAX_AGE_MS);
             let deadline_ms = run.planned_at.saturating_add(max_age_ms);
             if let Some((sid, tid)) = resolve_run_target_ids(runtime, workspace_id, run, &payload) {
                 if is_scheduled_turn_settled(runtime, workspace_id, &sid, &tid)? {
@@ -665,6 +670,20 @@ async fn process_single_active_run(
         .get("definitionFingerprint")
         .and_then(Value::as_str)
         .unwrap_or("");
+    if live_schedule.is_none()
+        && let Some(catalog_sched) = runtime
+            .deps
+            .schedule_repo
+            .get_schedule(workspace_id, &run.schedule_id)?
+        && catalog_sched.enabled
+        && catalog_sched.machine_id == runtime.deps.machine_id
+        && catalog_sched.activation_id == expected_act
+        && catalog_sched.definition_fingerprint == expected_fp
+    {
+        // Shared `schedules.sqlite` can hold active TS-published runs planned by the
+        // Node host while Rust leaves TS definitions outside `Managed`; keep them intact.
+        return Ok(());
+    }
     let Some(schedule) = live_schedule.filter(|s| {
         s.enabled
             && s.machine_id == runtime.deps.machine_id

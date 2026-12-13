@@ -189,6 +189,9 @@ impl EngineScheduleRepo {
             return Ok(Some(rec));
         }
 
+        // Keep TS-published definitions out of `Managed` execution until host
+        // ownership, workspace/E2EE authorization, cloud sync gating, and full
+        // execution fields (project, agent options, MCP, scheduledMessage) are wired.
         if matches!(scope, ScheduleScope::Managed) {
             return Ok(None);
         }
@@ -785,6 +788,8 @@ fn parse_ts_schedule_doc(schedule_id: &str, doc_val: &Value) -> Option<ParsedTsS
     } else if message_version == Some(1) {
         return None;
     } else {
+        // Catalog reads follow TS `ScheduleRepository.read()` / LoroText semantics;
+        // native writes and future TS execution eligibility enforce prompt bounds separately.
         match doc_obj.get("prompt") {
             Some(Value::String(s)) => s.clone(),
             None | Some(Value::Null) => String::new(),
