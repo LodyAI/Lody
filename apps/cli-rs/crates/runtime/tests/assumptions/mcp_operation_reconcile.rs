@@ -5,13 +5,14 @@ use lody_app::{
 };
 use lody_engine::{LoroEngineHub, RepoEngineClient};
 use lody_ports::{
-    AcceptOperationOutcome, AcceptOperationRequest, AuthMethodDescriptor, BackendNetworkPolicy,
-    BackendPort, BackendProfile, CapabilitySet, ControlPlanePort, DataPlanePushSink, DataPlaneRoom,
-    DataPlaneSyncPort, LocalMachineRegistration, LoroSessionDocMutation, MachineAccessCheck,
-    MachineAccessDecision, OperationItemError, OperationItemRecord, OperationItemStatus,
-    OperationKind, OperationState, ProfileId, RemoteMachinePresence, RemoteSyncHandle,
-    RoomObserverGeneration, SequentialIdGenerator, StoredOperationRecord, StreamsSyncToken,
-    VirtualClock, WellKnownDiscoveryDocument, build_operation_completion_value, format_iso_millis,
+    AcceptOperationOutcome, AcceptOperationRequest, AcpInboundEvent, AuthMethodDescriptor,
+    BackendNetworkPolicy, BackendPort, BackendProfile, CapabilitySet, ControlPlanePort,
+    DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort, LocalMachineRegistration,
+    LoroSessionDocMutation, MachineAccessCheck, MachineAccessDecision, OperationItemError,
+    OperationItemRecord, OperationItemStatus, OperationKind, OperationState, ProfileId,
+    RemoteMachinePresence, RemoteSyncHandle, RoomObserverGeneration, SequentialIdGenerator,
+    StoredOperationRecord, StreamsSyncToken, VirtualClock, WellKnownDiscoveryDocument,
+    build_operation_completion_value, format_iso_millis,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -2262,7 +2263,7 @@ async fn mcp_create_and_chat_enforce_source_turn_id_and_cross_account_reuse() {
     }
 
     struct MultiTurnAcpSession {
-        session_id: String,
+        adapter_id: String,
         prompt_tx: tokio::sync::watch::Sender<u64>,
         sink: Arc<dyn AcpEventSink>,
     }
@@ -2272,7 +2273,7 @@ async fn mcp_create_and_chat_enforce_source_turn_id_and_cross_account_reuse() {
             "acp-multi-turn"
         }
         fn send_prompt(&self, _prompt_text: &str) -> PortResult<()> {
-            if self.session_id == "seed-shared" || self.session_id == "seed-owned" {
+            if self.adapter_id == "seed-shared-adapter" || self.adapter_id == "seed-owned-adapter" {
                 self.prompt_tx.send_modify(|n| *n += 1);
             }
             Ok(())
@@ -2303,12 +2304,13 @@ async fn mcp_create_and_chat_enforce_source_turn_id_and_cross_account_reuse() {
             spec: &AcpSpawnSpec,
             sink: Arc<dyn AcpEventSink>,
         ) -> PortResult<Box<dyn AcpSessionPort>> {
+            let adapter_id = spec.adapter_id.clone();
             self.sinks
                 .lock()
                 .expect("sinks")
-                .push((spec.session_id.0.clone(), Arc::clone(&sink)));
+                .push((adapter_id.clone(), Arc::clone(&sink)));
             Ok(Box::new(MultiTurnAcpSession {
-                session_id: spec.session_id.0.clone(),
+                adapter_id,
                 prompt_tx: self.prompt_tx.clone(),
                 sink,
             }))
@@ -2412,7 +2414,7 @@ async fn mcp_create_and_chat_enforce_source_turn_id_and_cross_account_reuse() {
             .expect("seed session meta");
     }
 
-    let activate = |sid: &str, tid: &str, uid: Option<&str>| {
+    let activate = |sid: &str, tid: &str, uid: Option<&str>, adapter_id: &str| {
         let caller = VerifiedPrincipal::LocalHost {
             caller_pid: None,
             account_id: uid.map(|u| UserId(u.to_string())),
@@ -2420,6 +2422,7 @@ async fn mcp_create_and_chat_enforce_source_turn_id_and_cross_account_reuse() {
         let ws = ws.clone();
         let sid = SessionId(sid.to_string());
         let tid = TurnId(tid.to_string());
+        let adapter_id = adapter_id.to_string();
         let rt = &runtime;
         async move {
             rt.execute_async(
@@ -2431,7 +2434,7 @@ async fn mcp_create_and_chat_enforce_source_turn_id_and_cross_account_reuse() {
                     local_project_id: None,
                     base_branch: None,
                     use_worktree: false,
-                    adapter_id: "multi-turn".to_string(),
+                    adapter_id,
                     custom_acp: None,
                     mcp_server_ids: Vec::new(),
                     prompt: "Start parent".to_string(),
@@ -2442,19 +2445,31 @@ async fn mcp_create_and_chat_enforce_source_turn_id_and_cross_account_reuse() {
         }
     };
 
-    activate("seed-shared", "shared-turn-1", None).await;
-    tokio::time::timeout(Duration::from_secs(2), prompt_rx.wait_for(|&n| n >= 1))
-        .await
-        .expect("shared-turn-1 started");
+    activate("seed-shared", "shared-turn-1", None, "seed-shared-adapter").await;
+    drop(
+        tokio::time::timeout(Duration::from_secs(2), prompt_rx.wait_for(|&n| n >= 1))
+            .await
+            .expect("shared-turn-1 timeout")
+            .expect("shared-turn-1 watch closed"),
+    );
     let shared_handle = runtime
         .session_handle(&ws, &SessionId("seed-shared".to_string()))
         .expect("seed-shared handle");
     wait_for_running_or_idle(&shared_handle, true).await;
 
-    activate("seed-owned", "owned-turn-1", Some("user-1")).await;
-    tokio::time::timeout(Duration::from_secs(2), prompt_rx.wait_for(|&n| n >= 2))
-        .await
-        .expect("owned-turn-1 started");
+    activate(
+        "seed-owned",
+        "owned-turn-1",
+        Some("user-1"),
+        "seed-owned-adapter",
+    )
+    .await;
+    drop(
+        tokio::time::timeout(Duration::from_secs(2), prompt_rx.wait_for(|&n| n >= 2))
+            .await
+            .expect("owned-turn-1 timeout")
+            .expect("owned-turn-1 watch closed"),
+    );
     let owned_handle = runtime
         .session_handle(&ws, &SessionId("seed-owned".to_string()))
         .expect("seed-owned handle");
@@ -2605,7 +2620,7 @@ async fn mcp_create_and_chat_enforce_source_turn_id_and_cross_account_reuse() {
         let guard = sinks.lock().expect("sinks");
         guard
             .iter()
-            .find(|(sid, _)| sid == "seed-shared")
+            .find(|(aid, _)| aid == "seed-shared-adapter")
             .map(|(_, sink)| Arc::clone(sink))
             .expect("seed-shared sink")
     };
@@ -2630,9 +2645,12 @@ async fn mcp_create_and_chat_enforce_source_turn_id_and_cross_account_reuse() {
         )
         .await
         .expect("start shared-turn-2");
-    tokio::time::timeout(Duration::from_secs(2), prompt_rx.wait_for(|&n| n >= 3))
-        .await
-        .expect("shared-turn-2 started");
+    drop(
+        tokio::time::timeout(Duration::from_secs(2), prompt_rx.wait_for(|&n| n >= 3))
+            .await
+            .expect("shared-turn-2 timeout")
+            .expect("shared-turn-2 watch closed"),
+    );
     wait_for_running_or_idle(&shared_handle, true).await;
 
     assert_eq!(
