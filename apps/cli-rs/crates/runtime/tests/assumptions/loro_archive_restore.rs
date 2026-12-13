@@ -3055,3 +3055,232 @@ async fn loro_foreign_observer_doc_updates_emit_zero_presence_and_handoff_clears
 
     runtime_rust.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn loro_cold_mid_launch_handoff_aborts_spawn_preserves_ts_and_discards_stale_queue() {
+    let dir_rust = tempfile::tempdir().expect("rust tempdir");
+    let dir_ts = tempfile::tempdir().expect("ts tempdir");
+    let mid_rust = MachineId("m_rust_cold_handoff".to_string());
+    let mid_ts = MachineId("m_ts_cold_handoff".to_string());
+    let ws = WorkspaceId("lw_cold_handoff".to_string());
+    let caller = VerifiedPrincipal::LocalHost {
+        caller_pid: Some(1),
+        account_id: None,
+    };
+
+    let acp_state = Arc::new(RecordingAcpState::default());
+    let history = Arc::new(MemoryHistory::default());
+    let inbox = Arc::new(MemoryInbox::default());
+    let (runtime_rust, hub_rust, _repo_rust, push_sink_rust) = build_real_loro_runtime(
+        dir_rust.path(),
+        &mid_rust,
+        Arc::clone(&acp_state),
+        Arc::clone(&history),
+        inbox,
+    );
+    let hub_ts = lody_engine::LoroEngineHub::open_dir(dir_ts.path(), mid_ts.clone())
+        .expect("open TS LoroEngineHub");
+
+    let sid = SessionId("s_cold_mid_launch".to_string());
+    seed_loro_session_with_agent(&hub_rust, &ws, &mid_rust, &sid.0, false);
+
+    // 1. Start a genuine cold launch and hold it inside `RecordingAcpLauncher::launch_session`.
+    let (gate_tx, gate_rx) = std::sync::mpsc::channel();
+    *acp_state.launch_gate.lock().expect("gate lock") = Some(gate_rx);
+    let launch_entered = acp_state.launch_entered.subscribe_next();
+    assert_eq!(
+        runtime_rust
+            .dispatch_session_turn(
+                &caller,
+                &ws,
+                &sid,
+                make_loro_pending_turn("t_cold_1", "cold mid-launch prompt"),
+            )
+            .expect("dispatch cold turn"),
+        "accepted"
+    );
+    tokio::time::timeout(Duration::from_secs(2), launch_entered)
+        .await
+        .expect("cold launch entered launch gate");
+    assert_eq!(
+        acp_state.launch_cwds.lock().expect("launch_cwds").len(),
+        1,
+        "cold launch must be observed before handoff"
+    );
+    assert!(
+        acp_state.actions.lock().expect("actions").is_empty(),
+        "send_prompt must not run while launch_gate holds startup"
+    );
+
+    // 2. Queue another RPC turn during blocked cold launch, then hand ownership back to TS.
+    assert_eq!(
+        runtime_rust
+            .dispatch_session_turn(
+                &caller,
+                &ws,
+                &sid,
+                make_loro_pending_turn("t_cold_queued_stale", "queued rpc during cold launch"),
+            )
+            .expect("queue rpc turn during cold launch"),
+        "accepted"
+    );
+    sync_room_delta_between_hubs(&hub_rust, &hub_ts, &ws, &DataPlaneRoom::Meta);
+    set_loro_session_machine_and_status(
+        &hub_ts,
+        &ws,
+        &sid.0,
+        &mid_ts.0,
+        json!({ "type": "running" }),
+        Some("t_ts_active_next"),
+    );
+    sync_room_delta_between_hubs(&hub_ts, &hub_rust, &ws, &DataPlaneRoom::Meta);
+    runtime_rust.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
+    wait_until_live_state(
+        &runtime_rust,
+        &caller,
+        &ws,
+        &sid,
+        "unknown",
+        &push_sink_rust,
+    )
+    .await;
+
+    // 3. Unblock startup only after Rust completed foreign handoff release; stale launch must terminate without running.
+    let sink_registered = acp_state.sink_notify.subscribe_next();
+    let stale_terminated = acp_state.terminate_notify.subscribe_next();
+    gate_tx.send(()).expect("release launch gate");
+    tokio::time::timeout(Duration::from_secs(2), sink_registered)
+        .await
+        .expect("blocked launch_session returned after gate release");
+    assert!(
+        acp_state.sinks.lock().expect("sinks").pop_front().is_some(),
+        "drain stale launch sink"
+    );
+    tokio::time::timeout(Duration::from_secs(2), stale_terminated)
+        .await
+        .expect("superseded cold spawn must be terminated on release");
+
+    let doc_room = DataPlaneRoom::Doc {
+        doc_id: format!("session-{}", sid.0),
+    };
+    assert_eq!(
+        runtime_rust
+            .dispatch_session_turn(
+                &caller,
+                &ws,
+                &sid,
+                make_loro_pending_turn("t_foreign_rejected", "foreign offer rejected"),
+            )
+            .expect("foreign offer while TS owns"),
+        "not-owned"
+    );
+    runtime_rust.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
+    runtime_rust.notify_data_plane_room_changed(&ws, &doc_room);
+
+    let meta_under_ts = hub_rust
+        .read_session_meta_entry(&ws, &sid.0)
+        .expect("read meta while TS owns")
+        .expect("meta present");
+    assert_eq!(meta_under_ts.machine_id, mid_ts.0);
+    assert_eq!(
+        meta_under_ts.processing_user_msg_id.as_deref(),
+        Some("t_ts_active_next"),
+        "aborted cold launch release must not overwrite TS processingUserMsgId"
+    );
+    assert_eq!(
+        meta_under_ts.last_handled_user_msg_id, None,
+        "aborted cold launch release must not advance lastHandledUserMsgId"
+    );
+
+    // 4. Switch ownership back to Rust + deliver repeated notifications and a valid new turn.
+    set_loro_session_machine_and_status(
+        &hub_rust,
+        &ws,
+        &sid.0,
+        &mid_rust.0,
+        json!({ "type": "idle" }),
+        None,
+    );
+    runtime_rust.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
+    runtime_rust.notify_data_plane_room_changed(&ws, &doc_room);
+
+    let prompt_after = acp_state.prompt_notify.subscribe_next();
+    assert_eq!(
+        runtime_rust
+            .dispatch_session_turn(
+                &caller,
+                &ws,
+                &sid,
+                make_loro_pending_turn("t_after_return", "valid turn after mid-launch handoff"),
+            )
+            .expect("dispatch valid turn after return"),
+        "accepted"
+    );
+    runtime_rust.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
+    let sink_after = wait_for_acp_sink(&acp_state).await;
+    tokio::time::timeout(Duration::from_secs(2), prompt_after)
+        .await
+        .expect("valid turn prompt sent after ownership return");
+    sink_after.on_acp_event(AcpInboundEvent::PromptFinished {
+        stop_reason: "end_turn".to_string(),
+    });
+    wait_until_loro_handled(&hub_rust, &ws, &sid.0, "t_after_return", &push_sink_rust).await;
+
+    assert_eq!(
+        runtime_rust
+            .dispatch_session_turn(
+                &caller,
+                &ws,
+                &sid,
+                make_loro_pending_turn("t_after_return", "valid turn after mid-launch handoff"),
+            )
+            .expect("re-offer settled turn returns already-terminal"),
+        "already-terminal"
+    );
+    runtime_rust.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
+    runtime_rust.notify_data_plane_room_changed(&ws, &doc_room);
+
+    let probe_ctx = ProbeCtx {
+        runtime: &runtime_rust,
+        hub: &hub_rust,
+        caller: &caller,
+        ws: &ws,
+        acp_state: &acp_state,
+        push_sink: &push_sink_rust,
+    };
+    run_probe_turn_inner(
+        &probe_ctx,
+        &sid,
+        "t_after_confirm",
+        "confirm no duplicate after notifications",
+        Some(&sink_after),
+    )
+    .await;
+
+    let actions = acp_state.actions.lock().expect("actions").clone();
+    let prompts: Vec<String> = actions
+        .iter()
+        .filter(|a| a.starts_with("send_prompt:"))
+        .cloned()
+        .collect();
+    assert_eq!(
+        prompts,
+        vec![
+            "send_prompt:valid turn after mid-launch handoff",
+            "send_prompt:confirm no duplicate after notifications",
+        ],
+        "stale t_cold_1 and t_cold_queued_stale must never execute, and valid turns run once: {prompts:?}"
+    );
+    assert_eq!(
+        actions.iter().filter(|a| a.as_str() == "terminate").count(),
+        1,
+        "stale unblocked cold launch must be terminated once: {actions:?}"
+    );
+    assert_eq!(
+        acp_state.launch_cwds.lock().expect("launch_cwds").len(),
+        2,
+        "only aborted cold launch + fresh return launch should call launch_session"
+    );
+
+    runtime_rust.shutdown().await;
+}
