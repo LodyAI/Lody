@@ -8,6 +8,7 @@ pub mod control_backend;
 pub mod convex_client;
 pub mod e2ee_backend;
 pub mod loro_streams;
+pub mod machine_pairing;
 pub mod roost_transport;
 pub mod sync_fsm;
 
@@ -24,6 +25,9 @@ pub use e2ee_backend::{ConvexE2eeBackend, ConvexE2eeBackendConfig, DeviceCredent
 pub use lody_core::ServerProfile;
 pub use lody_core::profile::{
     clear_server_profile, load_server_bearer_token, load_server_profile, save_server_profile,
+};
+pub use machine_pairing::{
+    MachinePairingError, MachinePairingFatalKind, check_terminal_pairing_status,
 };
 pub use sync_fsm::{CloudSyncEffect, CloudSyncMachine, CloudSyncPhase};
 
