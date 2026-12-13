@@ -1924,6 +1924,8 @@ mod loro_archive_restore;
 mod loro_local_project_delete;
 #[path = "assumptions/loro_worktree_terminal.rs"]
 mod loro_worktree_terminal;
+#[path = "assumptions/mcp_catalog.rs"]
+mod mcp_catalog;
 #[path = "assumptions/mcp_session_read.rs"]
 mod mcp_session_read;
 #[path = "assumptions/schedulers.rs"]

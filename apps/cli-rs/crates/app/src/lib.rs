@@ -2,6 +2,7 @@
 
 pub mod error;
 pub mod history_query;
+pub mod mcp_catalog;
 pub mod mcp_session_read;
 
 pub use error::{IntoPortError, kernel_error_to_port_error};
@@ -48,6 +49,14 @@ pub use lody_ports::{
     WorkspaceBundlePlanRoom, WorkspaceBundlePort, WorkspaceCatalogBaselineStatus, WorkspaceId,
     WorkspaceSecurityMode, encode_uri_component, get_machine_monitor_observer_key,
     get_machine_monitor_snapshot_key, platform_machine_monitor_sample_ms,
+};
+pub use mcp_catalog::{
+    DEFAULT_MCP_CATALOG_LIMIT, DEFAULT_MCP_SCHEDULE_LIMIT, MAX_MCP_CATALOG_CURSOR_CHARS,
+    MAX_MCP_CATALOG_LIMIT, MAX_MCP_CATALOG_QUERY_CHARS, MAX_MCP_SCHEDULE_OFFSET,
+    McpCatalogMachineQuery, McpCatalogMachineScopedListQuery, McpCatalogMcpQuery,
+    McpCatalogOutcome, McpCatalogProjectQuery, McpCatalogQuery, McpCatalogResourceQuery,
+    McpCatalogScheduleAction, McpCatalogSource, McpMachineOnlineStatus, McpProjectKind,
+    ParsedMcpCatalogCall, parse_lody_catalog_call,
 };
 pub use mcp_session_read::{
     DEFAULT_MCP_SESSION_HISTORY_LIMIT, DEFAULT_MCP_SESSION_HISTORY_TOKENS,
@@ -459,6 +468,10 @@ pub enum AppQuery {
         workspace_id: WorkspaceId,
         params: McpSessionHistoryQuery,
     },
+    McpCatalog {
+        workspace_id: WorkspaceId,
+        params: McpCatalogQuery,
+    },
     GetTurnDiff {
         workspace_id: WorkspaceId,
         session_id: SessionId,
@@ -542,6 +555,7 @@ impl AppQuery {
             | Self::McpListSessions { workspace_id, .. }
             | Self::McpGetSessionStatuses { workspace_id, .. }
             | Self::McpGetSessionHistory { workspace_id, .. }
+            | Self::McpCatalog { workspace_id, .. }
             | Self::GetTurnDiff { workspace_id, .. }
             | Self::ListSchedules { workspace_id, .. }
             | Self::GetSchedule { workspace_id, .. }
@@ -671,6 +685,7 @@ pub enum AppResponse {
         turns: Vec<HistoryTurnRecord>,
     },
     McpSessionRead(McpSessionReadOutcome),
+    McpCatalog(McpCatalogOutcome),
     TurnDiff {
         diff: Option<TurnDiffSummary>,
     },
