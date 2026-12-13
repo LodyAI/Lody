@@ -812,7 +812,10 @@ mod moved_tests {
                                 "The parent turn is no longer active.",
                             ));
                         }
-                        Ok(AppResponse::SessionCancelled { session_id })
+                        Ok(AppResponse::SessionCancelled {
+                            session_id,
+                            applied: true,
+                        })
                     }
                     _ => Err(PortError::new(PortErrorKind::Unavailable, "unused")),
                 }

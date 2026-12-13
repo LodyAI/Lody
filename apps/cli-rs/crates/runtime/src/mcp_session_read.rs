@@ -6,9 +6,10 @@ use lody_app::{
     AppResponse, DEFAULT_MCP_SESSION_HISTORY_LIMIT, DEFAULT_MCP_SESSION_HISTORY_TOKENS,
     DEFAULT_MCP_SESSION_LIST_LIMIT, MAX_MCP_SESSION_HISTORY_BYTES, MAX_MCP_SESSION_HISTORY_CHARS,
     MAX_MCP_SESSION_HISTORY_LIMIT, MAX_MCP_SESSION_HISTORY_TOKENS, MAX_MCP_SESSION_LIST_LIMIT,
-    MAX_MCP_STATUS_BATCH_SIZE, McpSessionArchiveScope, McpSessionHistoryQuery, McpSessionListQuery,
-    McpSessionReadOutcome, McpSessionStatusItem, McpSessionStatusesPayload, McpStructuredError,
-    PortError, PortErrorKind, PortResult, SessionId, UserId, VerifiedPrincipal, WorkspaceId,
+    MAX_MCP_STATUS_BATCH_SIZE, McpSessionArchiveScope, McpSessionCancelOutcome,
+    McpSessionHistoryQuery, McpSessionListQuery, McpSessionReadOutcome, McpSessionStatusItem,
+    McpSessionStatusesPayload, McpStructuredError, PortError, PortErrorKind, PortResult, SessionId,
+    TurnId, UserId, VerifiedPrincipal, WorkspaceId,
 };
 use lody_kernel::SessionPhase;
 use serde_json::{Value, json};
@@ -233,6 +234,12 @@ impl DaemonRuntime {
                     missing_history_user_turns: BTreeSet::new(),
                 },
             );
+        }
+        for meta in by_id.values_mut() {
+            if !meta.archived && self.is_session_archived(workspace_id, &SessionId(meta.id.clone()))
+            {
+                meta.archived = true;
+            }
         }
         Ok(by_id)
     }
@@ -805,6 +812,251 @@ impl DaemonRuntime {
             "SESSION_HISTORY_DENIED",
             "Session history is not shared with this requester.",
             false,
+        ))
+    }
+
+    fn authorize_session_cancel(
+        &self,
+        workspace_id: &WorkspaceId,
+        requester_user_id: &UserId,
+        target: &NormalizedSessionMeta,
+        by_id: &BTreeMap<String, NormalizedSessionMeta>,
+    ) -> Result<(), McpStructuredError> {
+        let same_machine =
+            target.machine_id.is_empty() || target.machine_id == self.deps.machine_id.0;
+        if !same_machine {
+            return Err(McpStructuredError::new(
+                "FORBIDDEN",
+                "Session belongs to another machine and cannot be cancelled from this host.",
+                false,
+            ));
+        }
+        let parent = target
+            .parent_session_id
+            .as_deref()
+            .and_then(|pid| by_id.get(pid));
+        let root = if is_contained_session(target, parent) {
+            parent.unwrap_or(target)
+        } else {
+            target
+        };
+        let same_owner = root.owner_user_id == requester_user_id.0
+            && (!target.has_explicit_owner || target.owner_user_id == requester_user_id.0);
+        if same_owner {
+            return Ok(());
+        }
+        if let Some(backend) = &self.deps.backend {
+            let local_project_id = target
+                .execution_context
+                .get("kind")
+                .and_then(Value::as_str)
+                .filter(|k| *k == "local")
+                .and_then(|_| {
+                    target
+                        .execution_context
+                        .get("projectId")
+                        .and_then(Value::as_str)
+                })
+                .map(|s| lody_ports::LocalProjectId(s.to_string()));
+            if matches!(
+                backend
+                    .control_plane()
+                    .verify_machine_access(&lody_ports::MachineAccessCheck {
+                        workspace_id: workspace_id.clone(),
+                        requester_user_id: requester_user_id.clone(),
+                        machine_id: Some(self.deps.machine_id.clone()),
+                        local_project_id,
+                    }),
+                Ok(lody_ports::MachineAccessDecision::Allowed)
+            ) {
+                return Ok(());
+            }
+        }
+        Err(McpStructuredError::new(
+            "SESSION_MANAGEMENT_DENIED",
+            "Session belongs to another owner and cannot be cancelled by this requester.",
+            false,
+        ))
+    }
+
+    pub(crate) async fn mcp_cancel_session(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: WorkspaceId,
+        invoking_session_id: Option<SessionId>,
+        raw_session_id: String,
+        turn_id: Option<TurnId>,
+        subagent_task_id: Option<String>,
+    ) -> PortResult<AppResponse> {
+        let trimmed_raw = raw_session_id.trim();
+        if trimmed_raw.is_empty() {
+            return Ok(AppResponse::McpSessionCancel(
+                McpSessionCancelOutcome::Error {
+                    error: McpStructuredError::new(
+                        "INVALID_INPUT",
+                        "sessionId must be a non-empty string",
+                        false,
+                    ),
+                },
+            ));
+        }
+        if let Some(ref tid) = turn_id
+            && tid.0.trim().is_empty()
+        {
+            return Ok(AppResponse::McpSessionCancel(
+                McpSessionCancelOutcome::Error {
+                    error: McpStructuredError::new(
+                        "INVALID_INPUT",
+                        "turnId cannot be empty",
+                        false,
+                    ),
+                },
+            ));
+        }
+        if let Some(ref stid) = subagent_task_id
+            && stid.trim().is_empty()
+        {
+            return Ok(AppResponse::McpSessionCancel(
+                McpSessionCancelOutcome::Error {
+                    error: McpStructuredError::new(
+                        "INVALID_INPUT",
+                        "subagentTaskId cannot be empty",
+                        false,
+                    ),
+                },
+            ));
+        }
+
+        let (requester_user_id, auth_caller_sid) =
+            self.authorize_mcp_caller(caller, &workspace_id).await?;
+        let caller_sid = if auth_caller_sid.0.is_empty() {
+            invoking_session_id.unwrap_or(auth_caller_sid)
+        } else {
+            if let Some(ref inv) = invoking_session_id
+                && inv != &auth_caller_sid
+            {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "invoking_session_id does not match authenticated MCP caller session",
+                ));
+            }
+            auth_caller_sid
+        };
+
+        let all = self.load_workspace_session_metas(&workspace_id).await?;
+        if matches!(caller, VerifiedPrincipal::AgentSession { .. })
+            && !all.contains_key(&caller_sid.0)
+            && trimmed_raw != "current"
+        {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "invoking agent session is not active on this host",
+            ));
+        }
+
+        let target_sid = match self.resolve_session_selector(
+            Some(trimmed_raw),
+            &workspace_id,
+            &caller_sid,
+            &requester_user_id,
+            &all,
+        ) {
+            Ok(id) => id,
+            Err(err) => {
+                return Ok(AppResponse::McpSessionCancel(
+                    McpSessionCancelOutcome::Error { error: err },
+                ));
+            }
+        };
+        let Some(target_meta) = all.get(&target_sid) else {
+            return Ok(AppResponse::McpSessionCancel(
+                McpSessionCancelOutcome::Error {
+                    error: self.build_session_not_found_error(
+                        trimmed_raw,
+                        &caller_sid,
+                        &requester_user_id,
+                        &all,
+                    ),
+                },
+            ));
+        };
+        if let Err(err) =
+            self.authorize_session_cancel(&workspace_id, &requester_user_id, target_meta, &all)
+        {
+            return Ok(AppResponse::McpSessionCancel(
+                McpSessionCancelOutcome::Error { error: err },
+            ));
+        }
+
+        if target_meta.archived {
+            if subagent_task_id.is_some() {
+                return Err(PortError::new(
+                    PortErrorKind::Conflict,
+                    "The parent turn is no longer active.",
+                ));
+            }
+            let mut payload = serde_json::Map::new();
+            payload.insert("ok".to_string(), json!(true));
+            payload.insert("sessionId".to_string(), json!(target_sid));
+            payload.insert("applied".to_string(), json!(false));
+            payload.insert("alreadyStopped".to_string(), json!(true));
+            if let Some(ref expected) = turn_id {
+                payload.insert("expectedTurnId".to_string(), json!(expected.0));
+            }
+            return Ok(AppResponse::McpSessionCancel(
+                McpSessionCancelOutcome::Json {
+                    payload: Value::Object(payload),
+                },
+            ));
+        }
+
+        let pre_active_turn_id = if turn_id.is_some() {
+            let (live, active_tid, _, _) = self
+                .resolve_session_live_and_snapshot(&workspace_id, target_meta, true)
+                .await;
+            active_tid.or(live.active_turn_id)
+        } else {
+            None
+        };
+
+        let outcome = self
+            .execute_cancel_session_core(
+                &workspace_id,
+                &SessionId(target_sid.clone()),
+                turn_id.as_ref().map(|t| t.0.as_str()),
+                subagent_task_id.as_deref(),
+                None,
+                false,
+            )
+            .await?;
+
+        if outcome.applied {
+            return Ok(AppResponse::McpSessionCancel(
+                McpSessionCancelOutcome::Json {
+                    payload: json!({
+                        "ok": true,
+                        "sessionId": target_sid,
+                        "applied": true,
+                    }),
+                },
+            ));
+        }
+
+        let mut payload = serde_json::Map::new();
+        payload.insert("ok".to_string(), json!(true));
+        payload.insert("sessionId".to_string(), json!(target_sid));
+        payload.insert("applied".to_string(), json!(false));
+        payload.insert("alreadyStopped".to_string(), json!(true));
+        if let Some(ref expected) = turn_id {
+            payload.insert("expectedTurnId".to_string(), json!(expected.0));
+            if let Some(active) = pre_active_turn_id {
+                payload.insert("activeTurnId".to_string(), json!(active));
+            }
+        }
+        Ok(AppResponse::McpSessionCancel(
+            McpSessionCancelOutcome::Json {
+                payload: Value::Object(payload),
+            },
         ))
     }
 

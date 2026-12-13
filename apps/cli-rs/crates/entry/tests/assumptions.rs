@@ -945,9 +945,9 @@ async fn mcp_dispatcher_supports_targeted_help_preview_candidate_queue_and_opera
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mcp_dispatcher_routes_session_read_tools_and_enforces_input_contracts() {
     use lody_app::{
-        AppCommand, AppQuery, AppResponse, ApplicationService, McpSessionReadOutcome,
-        McpStructuredError, PortError, PortErrorKind, PortResult, SessionId, VerifiedPrincipal,
-        WorkspaceId,
+        AppCommand, AppQuery, AppResponse, ApplicationService, MachineId, McpSessionCancelOutcome,
+        McpSessionReadOutcome, McpStructuredError, PortError, PortErrorKind, PortResult, SessionId,
+        VerifiedPrincipal, WorkspaceId,
     };
     use lody_entry::{McpDispatcher, McpRequestContext};
     use std::sync::{Arc, Mutex};
@@ -957,12 +957,62 @@ async fn mcp_dispatcher_routes_session_read_tools_and_enforces_input_contracts()
     }
 
     impl ApplicationService for SessionReadStub {
-        fn execute(
-            &self,
-            _caller: &VerifiedPrincipal,
-            _cmd: AppCommand,
-        ) -> PortResult<AppResponse> {
-            Err(PortError::new(PortErrorKind::Unavailable, "stub"))
+        fn execute(&self, _caller: &VerifiedPrincipal, cmd: AppCommand) -> PortResult<AppResponse> {
+            match cmd {
+                AppCommand::McpCancelSession {
+                    invoking_session_id,
+                    session_id,
+                    ..
+                } => {
+                    let inv = invoking_session_id
+                        .map(|s| s.0)
+                        .unwrap_or_else(|| "none".to_string());
+                    self.captured
+                        .lock()
+                        .unwrap()
+                        .push(format!("cancel:{inv}:{session_id}"));
+                    match session_id.as_str() {
+                        "current" => Ok(AppResponse::McpSessionCancel(
+                            McpSessionCancelOutcome::Json {
+                                payload: json!({
+                                    "ok": true,
+                                    "sessionId": inv,
+                                    "applied": true,
+                                }),
+                            },
+                        )),
+                        "idle-sess" => Ok(AppResponse::McpSessionCancel(
+                            McpSessionCancelOutcome::Json {
+                                payload: json!({
+                                    "ok": true,
+                                    "sessionId": "idle-sess",
+                                    "applied": false,
+                                    "alreadyStopped": true,
+                                }),
+                            },
+                        )),
+                        "bob-sess" => Ok(AppResponse::McpSessionCancel(
+                            McpSessionCancelOutcome::Error {
+                                error: McpStructuredError::new(
+                                    "SESSION_MANAGEMENT_DENIED",
+                                    "denied",
+                                    false,
+                                ),
+                            },
+                        )),
+                        _ => Ok(AppResponse::McpSessionCancel(
+                            McpSessionCancelOutcome::Error {
+                                error: McpStructuredError::new(
+                                    "SESSION_NOT_FOUND",
+                                    format!("Session not found: {session_id}"),
+                                    false,
+                                ),
+                            },
+                        )),
+                    }
+                }
+                _ => Err(PortError::new(PortErrorKind::Unavailable, "stub")),
+            }
         }
 
         fn query(&self, _caller: &VerifiedPrincipal, query: AppQuery) -> PortResult<AppResponse> {
@@ -1141,6 +1191,156 @@ async fn mcp_dispatcher_routes_session_read_tools_and_enforces_input_contracts()
         .unwrap();
     assert_eq!(r_unknown["result"]["isError"], true);
 
+    // lody_session_cancel: schema, validation rejections, selector/error mapping, and applied vs alreadyStopped
+    let cancel_schema = tools
+        .iter()
+        .find(|t| t["name"] == "lody_session_cancel")
+        .unwrap();
+    assert_eq!(cancel_schema["inputSchema"]["additionalProperties"], false);
+    assert_eq!(
+        cancel_schema["inputSchema"]["required"],
+        json!(["sessionId"])
+    );
+
+    let r_cancel_empty = dispatcher
+        .dispatch_jsonrpc(
+            &ctx,
+            json!({
+                "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+                "params": { "name": "lody_session_cancel", "arguments": { "sessionId": "   " } }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_cancel_empty["result"]["isError"], true);
+    let cancel_empty_env: Value = serde_json::from_str(
+        r_cancel_empty["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(cancel_empty_env["ok"], false);
+    assert_eq!(cancel_empty_env["error"]["code"], "INVALID_INPUT");
+
+    let r_cancel_extra = dispatcher
+        .dispatch_jsonrpc(
+            &ctx,
+            json!({
+                "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+                "params": { "name": "lody_session_cancel", "arguments": { "sessionId": "current", "bogus": true } }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_cancel_extra["result"]["isError"], true);
+
+    let r_cancel_cur = dispatcher
+        .dispatch_jsonrpc(
+            &ctx,
+            json!({
+                "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+                "params": { "name": "lody_session_cancel", "arguments": { "sessionId": "current" } }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_cancel_cur["result"]["isError"], false);
+    let cancel_cur_env: Value = serde_json::from_str(
+        r_cancel_cur["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(cancel_cur_env["ok"], true);
+    assert_eq!(cancel_cur_env["sessionId"], "sess_cur");
+    assert_eq!(cancel_cur_env["applied"], true);
+
+    let r_cancel_idle = dispatcher
+        .dispatch_jsonrpc(
+            &ctx,
+            json!({
+                "jsonrpc": "2.0", "id": 12, "method": "tools/call",
+                "params": { "name": "lody_session_cancel", "arguments": { "sessionId": "idle-sess" } }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_cancel_idle["result"]["isError"], false);
+    let cancel_idle_env: Value = serde_json::from_str(
+        r_cancel_idle["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(cancel_idle_env["ok"], true);
+    assert_eq!(cancel_idle_env["applied"], false);
+    assert_eq!(cancel_idle_env["alreadyStopped"], true);
+
+    let r_cancel_denied = dispatcher
+        .dispatch_jsonrpc(
+            &ctx,
+            json!({
+                "jsonrpc": "2.0", "id": 13, "method": "tools/call",
+                "params": { "name": "lody_session_cancel", "arguments": { "sessionId": "bob-sess" } }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_cancel_denied["result"]["isError"], true);
+    let cancel_denied_env: Value = serde_json::from_str(
+        r_cancel_denied["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        cancel_denied_env["error"]["code"],
+        "SESSION_MANAGEMENT_DENIED"
+    );
+
+    let r_cancel_missing = dispatcher
+        .dispatch_jsonrpc(
+            &ctx,
+            json!({
+                "jsonrpc": "2.0", "id": 14, "method": "tools/call",
+                "params": { "name": "lody_session_cancel", "arguments": { "sessionId": "random-id" } }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_cancel_missing["result"]["isError"], true);
+    let cancel_missing_env: Value = serde_json::from_str(
+        r_cancel_missing["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(cancel_missing_env["error"]["code"], "SESSION_NOT_FOUND");
+
+    // Cross-session principal spoof in context vs principal is rejected before service execution.
+    let foreign_principal = VerifiedPrincipal::AgentSession {
+        workspace_id: WorkspaceId("ws_1".to_string()),
+        session_id: SessionId("sess_other".to_string()),
+        machine_id: MachineId("m_1".to_string()),
+        account_id: None,
+    };
+    let r_spoof = dispatcher
+        .dispatch_jsonrpc_with_principal(
+            &ctx,
+            &foreign_principal,
+            json!({
+                "jsonrpc": "2.0", "id": 15, "method": "tools/call",
+                "params": { "name": "lody_session_cancel", "arguments": { "sessionId": "current" } }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_spoof["result"]["isError"], true);
+    let spoof_env: Value =
+        serde_json::from_str(r_spoof["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(spoof_env["ok"], false);
+    assert_eq!(spoof_env["code"], "FORBIDDEN");
+
     assert_eq!(
         stub.captured.lock().unwrap().as_slice(),
         &[
@@ -1148,6 +1348,10 @@ async fn mcp_dispatcher_routes_session_read_tools_and_enforces_input_contracts()
             "status:sess_cur",
             "history:sess_cur:Some(\"compact\")",
             "history:other:None",
+            "cancel:sess_cur:current",
+            "cancel:sess_cur:idle-sess",
+            "cancel:sess_cur:bob-sess",
+            "cancel:sess_cur:random-id",
         ]
     );
 }

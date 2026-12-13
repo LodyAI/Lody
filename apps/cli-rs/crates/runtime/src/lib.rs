@@ -1239,60 +1239,37 @@ impl DaemonRuntime {
                 pause_inbox,
             } => {
                 drop(self.resolve_session_dispatch_requester(caller).await?);
-                let outcome = if let Some(handle) = self.session_handle(&workspace_id, &session_id)
-                {
-                    let out = handle
-                        .cancel_targeted(
-                            turn_id.as_ref().map(|t| t.0.as_str()),
-                            subagent_task_id.as_deref(),
-                            cancel_id.as_deref(),
-                            pause_inbox,
-                        )
-                        .await?;
-                    if out.paused_inbox && self.deps.engine.is_connected() {
-                        self.deps
-                            .engine
-                            .set_message_queue_paused(&workspace_id, &session_id, true)
-                            .log_warn_if_err("runtime.pause_mq_on_cancel");
-                    }
-                    out
-                } else if let Some(runner) = &self.loro_runner {
-                    runner
-                        .cancel_session_targeted(
-                            &workspace_id,
-                            &session_id.0,
-                            turn_id.as_ref().map(|t| t.0.as_str()),
-                            subagent_task_id.as_deref(),
-                            cancel_id.as_deref(),
-                            pause_inbox,
-                        )
-                        .await?
-                } else {
-                    if subagent_task_id.is_some() {
-                        return Err(PortError::new(
-                            PortErrorKind::Conflict,
-                            "The parent turn is no longer active.",
-                        ));
-                    }
-                    let paused_inbox = pause_inbox && turn_id.is_none();
-                    if paused_inbox {
-                        self.deps
-                            .inbox
-                            .set_inbox_paused(&workspace_id, &session_id, true)?;
-                        if self.deps.engine.is_connected() {
-                            self.deps
-                                .engine
-                                .set_message_queue_paused(&workspace_id, &session_id, true)
-                                .log_warn_if_err("runtime.pause_mq_on_cancel");
-                        }
-                    }
-                    loro_cancel::CancelOutcome {
-                        applied: false,
-                        paused_inbox,
-                    }
-                };
-                let _outcome = outcome;
-                Ok(AppResponse::SessionCancelled { session_id })
+                let outcome = self
+                    .execute_cancel_session_core(
+                        &workspace_id,
+                        &session_id,
+                        turn_id.as_ref().map(|t| t.0.as_str()),
+                        subagent_task_id.as_deref(),
+                        cancel_id.as_deref(),
+                        pause_inbox,
+                    )
+                    .await?;
+                Ok(AppResponse::SessionCancelled {
+                    session_id,
+                    applied: outcome.applied,
+                })
+            }
+            AppCommand::McpCancelSession {
+                workspace_id,
+                invoking_session_id,
+                session_id,
+                turn_id,
+                subagent_task_id,
+            } => {
+                self.mcp_cancel_session(
+                    caller,
+                    workspace_id,
+                    invoking_session_id,
+                    session_id,
+                    turn_id,
+                    subagent_task_id,
+                )
+                .await
             }
             AppCommand::ReplyPermission {
                 workspace_id,

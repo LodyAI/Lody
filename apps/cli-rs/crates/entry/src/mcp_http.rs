@@ -817,24 +817,14 @@ async fn execute_tool_call(
             }
         }
         "lody_session_cancel" => {
-            let Some(target_sid) = args.get("sessionId").and_then(Value::as_str) else {
-                return mcp_tool_result(&json!({ "error": "sessionId is required" }), true);
-            };
-            let cmd = AppCommand::CancelSession {
-                workspace_id: ctx.workspace_id.clone(),
-                session_id: SessionId(target_sid.to_string()),
-                turn_id: None,
-                subagent_task_id: None,
-                cancel_id: None,
-                pause_inbox: false,
-            };
-            match tokio::task::spawn_blocking(move || service.execute(&caller, cmd)).await {
-                Ok(Ok(_)) => {
-                    mcp_tool_result(&json!({ "ok": true, "sessionId": target_sid }), false)
-                }
-                Ok(Err(err)) => mcp_tool_result(&json!({ "error": err.message }), true),
-                Err(err) => mcp_tool_result(&json!({ "error": err.to_string() }), true),
-            }
+            crate::mcp_session_read::handle_session_cancel(
+                service,
+                caller,
+                ctx.workspace_id.clone(),
+                &ctx.session_id,
+                args,
+            )
+            .await
         }
         "lody_session_history" => {
             crate::mcp_session_read::handle_session_history(

@@ -188,4 +188,55 @@ fn x10_requires_local_host_authority_uses_explicit_allowlist_and_blocks_remote_s
         pause_inbox: false,
     };
     assert!(!agent_allowed.requires_local_host_authority());
+
+    let mcp_cancel_allowed = AppCommand::McpCancelSession {
+        workspace_id: WorkspaceId("ws_1".to_string()),
+        invoking_session_id: Some(SessionId("sess_caller".to_string())),
+        session_id: "current".to_string(),
+        turn_id: None,
+        subagent_task_id: None,
+    };
+    assert!(!mcp_cancel_allowed.requires_local_host_authority());
+    let mcp_caller = VerifiedPrincipal::AgentSession {
+        workspace_id: WorkspaceId("ws_1".to_string()),
+        session_id: SessionId("sess_caller".to_string()),
+        machine_id: MachineId("m_local".to_string()),
+        account_id: None,
+    };
+    let expired = EntitlementStatus::ExpiredReadOnly {
+        reason: "expired".to_string(),
+    };
+    assert!(enforce_command_policy(&mcp_caller, &mcp_cancel_allowed, Some(&expired)).is_ok());
+    assert_eq!(
+        enforce_command_policy(
+            &mcp_caller,
+            &AppCommand::McpCancelSession {
+                workspace_id: WorkspaceId("ws_other".to_string()),
+                invoking_session_id: Some(SessionId("sess_caller".to_string())),
+                session_id: "current".to_string(),
+                turn_id: None,
+                subagent_task_id: None,
+            },
+            None
+        )
+        .unwrap_err()
+        .kind,
+        PortErrorKind::Forbidden
+    );
+    assert_eq!(
+        enforce_command_policy(
+            &mcp_caller,
+            &AppCommand::McpCancelSession {
+                workspace_id: WorkspaceId("ws_1".to_string()),
+                invoking_session_id: Some(SessionId("sess_spoofed".to_string())),
+                session_id: "current".to_string(),
+                turn_id: None,
+                subagent_task_id: None,
+            },
+            None
+        )
+        .unwrap_err()
+        .kind,
+        PortErrorKind::Forbidden
+    );
 }
