@@ -67,26 +67,6 @@ pub struct LodyExternalDocBridge {
 }
 
 impl LodyExternalDocBridge {
-    pub(crate) fn new(
-        repo_client: Arc<RepoClient>,
-        e2ee_engine: Arc<dyn ClientE2eeEngine>,
-        event_bus: Arc<ClientEventBus>,
-    ) -> Self {
-        Self {
-            repo_client,
-            e2ee_engine,
-            event_bus,
-            auth_provider: None,
-            remote_coordinator: None,
-            state: Mutex::new(DocBridgeState {
-                active_workspace: None,
-                remote_id: None,
-                open_docs: BTreeMap::new(),
-                raw_pins: BTreeMap::new(),
-            }),
-        }
-    }
-
     pub(crate) fn with_remote_coordinator(
         repo_client: Arc<RepoClient>,
         e2ee_engine: Arc<dyn ClientE2eeEngine>,

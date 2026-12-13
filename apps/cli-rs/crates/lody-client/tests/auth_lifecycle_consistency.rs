@@ -393,7 +393,7 @@ fn spawn_wire_server() -> (Arc<RepoClient>, Arc<Mutex<WireState>>) {
                     ClientRequest::AuthTokenReply { .. } => {
                         g.auth_replies.push_back(env.request);
                         let next = g.auth_reply_notify.borrow().saturating_add(1);
-                        drop(g.auth_reply_notify.send(next));
+                        _ = g.auth_reply_notify.send(next);
                         None
                     }
                     ClientRequest::EngineInfo => Some(RpcResult::EngineInfo {
@@ -910,13 +910,23 @@ async fn plaintext_fetch_token_discards_late_grant_on_switch_signout_and_mode_wi
         "in-flight connected plaintext grant must be rejected after host disconnect"
     );
 
-    // 5. Standalone mode: local credential change during mint discards late token; normal standalone works.
+    // 5. Explicit standalone re-initialization (`stop() -> start(...)` with `is_host_connected == false`):
+    // registers auth provider for `ws_sa`, accepts `306`, and discards `307` on local credential switch.
+    rt.stop().await.expect("stop after host disconnect");
     let ws_sa = WorkspaceId("ws-plain-sa".to_string());
     host_bridge.set_connected(false);
     assert!(backend.auth.sync_bearer_token(Some("tok-alpha")));
     stub_e2ee
         .verify_and_pin_mode(&ws_sa, &WorkspaceSecurityMode::Plaintext)
         .expect("pin standalone plaintext");
+    rt.start(ClientStartConfig {
+        server_profile: profile_for("srv-sync-sa"),
+        base_data_dir: PathBuf::from("/tmp/lody-auth-live-sync"),
+        initial_workspace_id: Some(ws_sa.clone()),
+        read_only_offline: false,
+    })
+    .await
+    .expect("start standalone runtime");
 
     wire.lock().send_server_msg(ServerMessage::AuthTokenReq {
         auth_id: 306,
