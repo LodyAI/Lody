@@ -1283,26 +1283,86 @@ async function handleAttachWorkspace() {
   return { attached: true };
 }
 
-function formatSanitizedStageError(stage: string, err: unknown): Error {
+type ApproveStage = 'inspect' | 'approve' | 'refresh' | 'native_refresh';
+
+const KNOWN_APPROVE_STAGES: ReadonlySet<string> = new Set([
+  'inspect',
+  'approve',
+  'refresh',
+  'native_refresh',
+]);
+const KNOWN_ERROR_NAMES: ReadonlySet<string> = new Set([
+  'Error',
+  'BackendError',
+  'BackendRefusal',
+  'E2eeAccessRefusal',
+  'MemberInvitationRefusedError',
+  'LedgerFeedError',
+  'LedgerLogError',
+  'AccountPairingError',
+  'E2eeError',
+]);
+const KNOWN_ERROR_REASONS: ReadonlySet<string> = new Set([
+  'invalid-response',
+  'unavailable',
+  'unauthorized',
+  'invalid-input',
+  'corrupt',
+  'conflict',
+  'closed',
+  'scope-mismatch',
+  'unsupported',
+  'storage',
+]);
+const KNOWN_ERROR_CODES: ReadonlySet<string> = new Set([
+  'e2ee_pairing_relay_failed',
+  'e2ee_pairing-unavailable',
+  'e2ee_pairing-rate-limited',
+  'e2ee_pairing-used',
+  'e2ee_pairing-expired',
+  'e2ee_pairing-tampered',
+  'e2ee_key_not_sent',
+  'e2ee_unauthorized',
+  'e2ee_invalid_credential',
+  'pairing-unavailable',
+  'pairing-rate-limited',
+  'pairing-used',
+  'pairing-expired',
+  'pairing-tampered',
+  'native-unavailable',
+  'read-too-large',
+  'invalid-frame',
+  'conflict',
+  'storage',
+  'corrupt',
+  'invalid-input',
+  'unauthorized',
+  'unavailable',
+  'not-admitted',
+  'awaiting-delivery',
+  'inspect_null',
+  'preview_missing_workspace',
+]);
+
+function pickKnown(value: unknown, allowlist: ReadonlySet<string>): string {
+  return typeof value === 'string' && allowlist.has(value) ? value : 'Unknown';
+}
+
+function formatSanitizedStageError(stage: ApproveStage, err: unknown): Error {
   const errObj = err as { name?: unknown; reason?: unknown; code?: unknown } | null;
-  const errName = typeof errObj?.name === 'string' ? errObj.name : 'Error';
+  const safeStage = pickKnown(stage, KNOWN_APPROVE_STAGES);
+  const errName = pickKnown(errObj?.name, KNOWN_ERROR_NAMES);
   const reason =
-    typeof errObj?.reason === 'string' && /^[a-z0-9_-]{1,48}$/.test(errObj.reason)
-      ? errObj.reason
-      : null;
-  const code =
-    typeof errObj?.code === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(errObj.code)
-      ? errObj.code
-      : null;
-  const details = [reason ? `reason=${reason}` : null, code ? `code=${code}` : null]
-    .filter(Boolean)
-    .join(',');
-  return new Error(`approve_pairing stage=${stage} failed (${errName}${details ? ` ${details}` : ''})`);
+    errObj?.reason === undefined ? 'none' : pickKnown(errObj.reason, KNOWN_ERROR_REASONS);
+  const code = errObj?.code === undefined ? 'none' : pickKnown(errObj.code, KNOWN_ERROR_CODES);
+  return new Error(
+    `approve_pairing stage=${safeStage} failed (name=${errName}, reason=${reason}, code=${code})`
+  );
 }
 
 async function handleApprovePairing(params: { pairingCode: string; workspaceId: string }) {
   if (!state.accountPairing || !state.runtime) throw new Error('peer not initialized');
-  let stage = 'inspect';
+  let stage: ApproveStage = 'inspect';
   try {
     const preview = (await Effect.runPromise(
       state.accountPairing.inspectAccountPairing(params.pairingCode) as never
@@ -1310,9 +1370,13 @@ async function handleApprovePairing(params: { pairingCode: string; workspaceId: 
       requestId: string;
       workspaces: { workspaceId: string; name: string }[];
     } | null;
-    if (!preview) throw new Error('inspectAccountPairing returned null');
+    if (!preview) {
+      throw Object.assign(new Error('inspect_null'), { code: 'inspect_null' });
+    }
     if (!preview.workspaces.some((w) => w.workspaceId === params.workspaceId)) {
-      throw new Error(`pairing preview missing workspace ${params.workspaceId}`);
+      throw Object.assign(new Error('preview_missing_workspace'), {
+        code: 'preview_missing_workspace',
+      });
     }
     stage = 'approve';
     const approval = await Effect.runPromise(
