@@ -320,8 +320,62 @@ impl LoroHistorySink {
                 model_info,
             })
             .await;
+        self.sync_steer_meta_status(turn_id, "processing", "submitted")
+            .await;
         self.notify_doc_room();
         user_ok && assistant_ok
+    }
+
+    async fn sync_steer_meta_status(&self, turn_id: &str, status: &str, phase: &str) {
+        let dp = Arc::clone(&self.data_plane);
+        let ws = self.workspace_id.clone();
+        let sid = self.session_id.clone();
+        let Ok(Some(fields)) =
+            tokio::task::spawn_blocking(move || dp.read_session_meta_fields_map(&ws, &sid))
+                .await
+                .unwrap_or(Ok(None))
+        else {
+            return;
+        };
+        let op_id = format!("steer:{turn_id}");
+        let has_status = fields
+            .get("steerTurnStatuses")
+            .and_then(Value::as_object)
+            .is_some_and(|m| m.contains_key(turn_id));
+        let has_ledger = fields
+            .get("steerOperationLedger")
+            .and_then(Value::as_object)
+            .is_some_and(|m| m.contains_key(&op_id));
+        if !has_status && !has_ledger {
+            return;
+        }
+        let mut updates = BTreeMap::new();
+        if has_status {
+            let mut statuses = fields
+                .get("steerTurnStatuses")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            statuses.insert(turn_id.to_string(), json!(status));
+            updates.insert("steerTurnStatuses".to_string(), Value::Object(statuses));
+        }
+        if has_ledger {
+            let mut ledger = fields
+                .get("steerOperationLedger")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            if let Some(record) = ledger.get_mut(&op_id).and_then(Value::as_object_mut) {
+                record.insert("status".to_string(), json!(status));
+                record.insert("phase".to_string(), json!(phase));
+                record.insert(
+                    "updatedAt".to_string(),
+                    json!(self.clock.now_epoch_ms().as_u64()),
+                );
+            }
+            updates.insert("steerOperationLedger".to_string(), Value::Object(ledger));
+        }
+        self.update_meta(updates).await;
     }
 
     async fn update_meta(&self, fields: BTreeMap<String, Value>) {
@@ -574,6 +628,8 @@ impl SessionHistorySink for LoroHistorySink {
             meta.insert("lastFailedUserMsgId".to_string(), json!(turn_id));
         }
         self.update_meta(meta).await;
+        self.sync_steer_meta_status(turn_id, status, "settled")
+            .await;
         self.notify_doc_room();
         self.notify_meta_room();
     }

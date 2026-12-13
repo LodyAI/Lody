@@ -1070,19 +1070,31 @@ impl DaemonRuntime {
         })
     }
 
-    pub async fn execute_async(
+    pub(crate) fn enforce_command_policy_for_workspace(
         &self,
         caller: &VerifiedPrincipal,
-        cmd: AppCommand,
-    ) -> PortResult<AppResponse> {
-        let entitlement = match (&self.deps.backend, cmd.target_workspace()) {
-            (Some(backend), Some(ws_id)) => match backend.entitlement() {
+        cmd: &AppCommand,
+    ) -> PortResult<()> {
+        let entitlement = match (
+            cmd.is_new_remote_dispatch(caller),
+            &self.deps.backend,
+            cmd.target_workspace(),
+        ) {
+            (true, Some(backend), Some(ws_id)) => match backend.entitlement() {
                 Some(entitlement_port) => Some(entitlement_port.workspace_entitlement(ws_id)?),
                 None => None,
             },
             _ => None,
         };
-        enforce_command_policy(caller, &cmd, entitlement.as_ref())?;
+        enforce_command_policy(caller, cmd, entitlement.as_ref())
+    }
+
+    pub async fn execute_async(
+        &self,
+        caller: &VerifiedPrincipal,
+        cmd: AppCommand,
+    ) -> PortResult<AppResponse> {
+        self.enforce_command_policy_for_workspace(caller, &cmd)?;
 
         match cmd {
             AppCommand::ConfigureBackendProfile { profile } => Ok(AppResponse::ProfileConfigured {
@@ -2868,6 +2880,37 @@ impl ApplicationService for DaemonRuntime {
             return runner.offer_rpc_turn(workspace_id, &session_id.0, turn);
         }
         Ok("not-owned".to_string())
+    }
+
+    fn steer_session_rpc(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+        expected_turn_id: Option<&str>,
+        turn: lody_ports::LoroPendingUserTurn,
+    ) -> PortResult<lody_app::SessionSteerRpcOutcome> {
+        let fut =
+            self.handle_steer_session_rpc(caller, workspace_id, session_id, expected_turn_id, turn);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+                tokio::task::block_in_place(|| handle.block_on(fut))
+            } else if let Some(rt) = &self.owned_tokio {
+                rt.block_on(fut)
+            } else {
+                Err(PortError::new(
+                    PortErrorKind::Internal,
+                    "single-threaded tokio runtime cannot block_in_place",
+                ))
+            }
+        } else if let Some(rt) = &self.owned_tokio {
+            rt.block_on(fut)
+        } else {
+            Err(PortError::new(
+                PortErrorKind::Internal,
+                "tokio runtime unavailable",
+            ))
+        }
     }
 
     fn session_history_rpc(&self) -> Option<Arc<dyn SessionHistoryRpcPort>> {

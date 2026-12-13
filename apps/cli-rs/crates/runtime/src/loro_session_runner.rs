@@ -46,14 +46,13 @@ use futures_util::future::join_all;
 use lody_app::McpHttpEndpointConfig;
 use lody_kernel::{
     FinalizationContext, FrozenTurnInvocation, Generation, KernelAction, KernelEvent,
-    PresencePublishReason, SessionPhase, SteerOutcome, TurnOutcome, TurnSourceKind,
-    TurnTerminalReason, WarmAgentHandle, step,
+    PresencePublishReason, SessionPhase, TurnOutcome, TurnSourceKind, TurnTerminalReason,
+    WarmAgentHandle, step,
 };
 use lody_ports::{
     AcpSessionPort, AgentConfigRecord, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort,
-    LoroMetaSessionInfo, LoroPendingUserTurn, McpServerMount, PermissionDecision, PortError,
-    PortErrorKind, PortResult, SessionAttachmentPort, SessionId, SessionLiveStatus, SteerVerdict,
-    WorkspaceId, WorkspaceSecurityMode,
+    LoroMetaSessionInfo, LoroPendingUserTurn, McpServerMount, PermissionDecision, PortResult,
+    SessionAttachmentPort, SessionId, SessionLiveStatus, WorkspaceId, WorkspaceSecurityMode,
 };
 use lody_telemetry::{
     ParityTraceEvent, ResultObserveExt as _, emit_parity_event, session_turn_span,
@@ -71,8 +70,10 @@ use tokio_util::sync::CancellationToken;
 const STREAM_FLUSH_INTERVAL: Duration = Duration::from_millis(45);
 
 mod accessors;
+mod roost_steer;
 mod rpc_turns;
 use rpc_turns::RpcPendingTurnMap;
+type SteerLockMap = Arc<Mutex<BTreeMap<(String, String), Arc<tokio::sync::Mutex<()>>>>>;
 #[derive(Clone)]
 pub(crate) struct LoroSessionRunner {
     pub(crate) deps: Arc<DaemonDependencies>,
@@ -87,6 +88,7 @@ pub(crate) struct LoroSessionRunner {
     permission_timeout: Arc<RwLock<Duration>>,
     cancel_drain_timeout: Duration,
     pub(crate) slots: Arc<Mutex<SessionSlotMap>>,
+    steer_locks: SteerLockMap,
     known_workspaces: Arc<Mutex<BTreeSet<String>>>,
     rpc_pending_turns: Arc<Mutex<RpcPendingTurnMap>>,
     seen_cancel_markers: SeenCancelMarkerMap,
@@ -123,6 +125,7 @@ impl LoroSessionRunner {
             permission_timeout: Arc::new(RwLock::new(permission_timeout)),
             cancel_drain_timeout,
             slots: Arc::new(Mutex::new(BTreeMap::new())),
+            steer_locks: Arc::new(Mutex::new(BTreeMap::new())),
             known_workspaces: Arc::new(Mutex::new(BTreeSet::new())),
             rpc_pending_turns: Arc::new(Mutex::new(BTreeMap::new())),
             seen_cancel_markers: Arc::new(Mutex::new(BTreeMap::new())),
@@ -306,108 +309,6 @@ impl LoroSessionRunner {
                 true,
             )
             .await)
-    }
-
-    pub(crate) async fn steer_session(
-        &self,
-        workspace_id: &WorkspaceId,
-        session_id: &str,
-        invocation: FrozenTurnInvocation,
-    ) -> PortResult<SteerVerdict> {
-        let targets = self.existing_targets(workspace_id, session_id);
-        let Some((_, slot)) = targets.into_iter().next() else {
-            return Err(PortError::new(
-                PortErrorKind::NotFound,
-                "session not active",
-            ));
-        };
-        let (actions, port) = {
-            let guard = slot.lock();
-            let port = guard.warm.as_ref().map(|w| Arc::clone(&w.port));
-            drop(guard);
-            let actions = self.step_slot(
-                &slot,
-                session_id,
-                KernelEvent::RequestSteer { invocation },
-                "request_steer",
-            );
-            (actions, port)
-        };
-        let is_roost = slot.lock().is_roost;
-        let sink = self.history_sink_for(workspace_id, session_id, is_roost);
-        let mut verdict = SteerVerdict::NotApplied;
-        for action in actions {
-            match execute_or_classify_loro_action(&sink, &self.deps.clock, None, false, action)
-                .await
-            {
-                LoroActionStep::SteerRejected { reason } => {
-                    return Err(PortError::new(PortErrorKind::Conflict, reason));
-                }
-                LoroActionStep::SendAgentSteer {
-                    generation,
-                    steer_turn_id,
-                    prompt_text,
-                } => {
-                    let res = match &port {
-                        Some(p) => {
-                            let p_clone = Arc::clone(p);
-                            let prompt = prompt_text.clone();
-                            tokio::task::spawn_blocking(move || p_clone.steer(&prompt))
-                                .await
-                                .map_err(|e| {
-                                    PortError::new(PortErrorKind::Internal, e.to_string())
-                                })?
-                        }
-                        None => Ok(SteerVerdict::NotApplied),
-                    };
-                    let (v, outcome) = match res {
-                        Ok(SteerVerdict::Applied) => (SteerVerdict::Applied, SteerOutcome::Applied),
-                        Ok(SteerVerdict::NotApplied) => {
-                            (SteerVerdict::NotApplied, SteerOutcome::NotApplied)
-                        }
-                        Ok(SteerVerdict::Unknown) | Err(_) => {
-                            (SteerVerdict::Unknown, SteerOutcome::Unknown)
-                        }
-                    };
-                    verdict = v;
-                    if outcome == SteerOutcome::Applied {
-                        drop(self.step_slot(
-                            &slot,
-                            session_id,
-                            KernelEvent::UserTurnBecameDurable {
-                                turn_id: steer_turn_id,
-                            },
-                            "steer_turn_durable",
-                        ));
-                    }
-                    drop(self.step_slot(
-                        &slot,
-                        session_id,
-                        KernelEvent::SteerVerdictReceived {
-                            generation,
-                            outcome,
-                        },
-                        "steer_verdict",
-                    ));
-                }
-                LoroActionStep::Done
-                | LoroActionStep::PrepareNewAgent { .. }
-                | LoroActionStep::ReuseWarmAgent { .. }
-                | LoroActionStep::RetireAgent { .. }
-                | LoroActionStep::DetachAgentBackgroundCleanup { .. }
-                | LoroActionStep::PublishRunningPresence { .. }
-                | LoroActionStep::StartAgentPrompt { .. }
-                | LoroActionStep::AppendAssistantOutput { .. }
-                | LoroActionStep::AppendAssistantThought { .. }
-                | LoroActionStep::PublishPermissionPrompt
-                | LoroActionStep::ForwardPermissionReply { .. }
-                | LoroActionStep::CancelPendingPermission { .. }
-                | LoroActionStep::InterruptAgent
-                | LoroActionStep::BeginSettling { .. }
-                | LoroActionStep::FinalizeTurn { .. } => {}
-            }
-        }
-        Ok(verdict)
     }
 
     async fn apply_cancel_event_targeted(
@@ -1124,11 +1025,14 @@ impl LoroSessionRunner {
                         self.apply_resolved_doc_cancel(&workspace_id, &info.session_id, res)
                             .await;
                     }
-                    let needs_check = (info.latest_user_msg_id.is_some()
+                    let mut needs_check = (info.latest_user_msg_id.is_some()
                         && info.latest_user_msg_id != info.last_handled_user_msg_id)
                         || info.processing_user_msg_id.is_some()
                         || info.message_queue_updated_at.is_some()
                         || self.has_rpc_pending_turn(&workspace_id.0, &info.session_id);
+                    if !needs_check {
+                        needs_check = self.has_pending_roost_steer(&workspace_id, &info).await;
+                    }
                     if needs_check {
                         self.schedule_session_drain(workspace_id.clone(), info.session_id.clone());
                     }
@@ -1538,6 +1442,7 @@ impl LoroSessionRunner {
         let is_roost = meta.history_backend.as_deref() == Some("roost");
         let turn_id = turn.turn_id.clone();
         let assistant_id = format!("assistant-{turn_id}");
+        slot.lock().active_assistant_id = Some(assistant_id.clone());
         let sink = self.history_sink_for(workspace_id, session_id, is_roost);
         let workspace_encrypted = self.is_workspace_encrypted(workspace_id);
         let Some(prepared) = prepare_loro_turn_start(
@@ -1706,6 +1611,7 @@ impl LoroSessionRunner {
             &sink,
         )
         .await;
+        roost_steer::clear_slot_active_assistant_id(slot);
     }
 
     #[allow(clippy::too_many_arguments)]

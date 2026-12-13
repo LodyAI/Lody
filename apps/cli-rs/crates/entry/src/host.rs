@@ -631,43 +631,128 @@ pub(crate) async fn execute_session_steer(
         .filter(|s| !s.is_empty())
         .unwrap_or("turn-steer")
         .to_string();
-    let prompt = extract_steer_prompt_text(payload);
-    let cmd = AppCommand::SteerTurn {
-        workspace_id,
-        session_id: SessionId(sid_str.clone()),
-        turn_id: lody_app::TurnId(user_turn_id.clone()),
-        prompt,
+    let expected_turn_id = payload
+        .get("expectedTurnId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let prompt_fallback = extract_steer_prompt_text(payload);
+    let mut turn = build_pending_turn_from_payload(
+        user_turn_id.clone(),
+        payload,
+        payload.get("inputConfig").and_then(Value::as_object),
+    );
+    if turn.prompt.is_empty() && !prompt_fallback.is_empty() {
+        turn.prompt = prompt_fallback;
+    }
+    let session_id = SessionId(sid_str.clone());
+    let outcome = tokio::task::spawn_blocking(move || {
+        service.steer_session_rpc(
+            &caller,
+            &workspace_id,
+            &session_id,
+            expected_turn_id.as_deref(),
+            turn,
+        )
+    })
+    .await
+    .map_err(|e| {
+        PortError::from_source(PortErrorKind::Internal, "session_steer task failed", e)
+    })??;
+    Ok(crate::ipc::steer_rpc_response_value(
+        sid_str,
+        user_turn_id,
+        outcome,
+    ))
+}
+
+fn build_pending_turn_from_payload(
+    user_turn_id: String,
+    payload: &Value,
+    input_cfg: Option<&serde_json::Map<String, Value>>,
+) -> LoroPendingUserTurn {
+    let Some(input_cfg) = input_cfg else {
+        return LoroPendingUserTurn {
+            turn_id: user_turn_id,
+            user_id: payload
+                .get("userId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
+            prompt: String::new(),
+            input_blocks: Vec::new(),
+            mcp_server_ids: Vec::new(),
+            agent_config_id: None,
+            cli_type: None,
+            agent_type: None,
+            mode_id: None,
+            model_id: None,
+            config_option_values: BTreeMap::new(),
+            status: "pending".to_string(),
+        };
     };
-    let res = tokio::task::spawn_blocking(move || service.execute(&caller, cmd))
-        .await
-        .map_err(|e| {
-            PortError::from_source(PortErrorKind::Internal, "session_steer task failed", e)
-        })?;
-    match res {
-        Ok(lody_app::AppResponse::TurnSteered { verdict, .. }) => Ok(
-            crate::ipc::steer_response_value(sid_str, user_turn_id, Ok(verdict)),
-        ),
-        Ok(_) => Err(PortError::new(
-            PortErrorKind::Internal,
-            "unexpected steer response",
-        )),
-        Err(err) if err.kind == PortErrorKind::NotFound => Ok(crate::ipc::steer_response_value(
-            sid_str,
-            user_turn_id,
-            Err(("no-active-turn", None)),
-        )),
-        Err(err) if err.kind == PortErrorKind::Conflict => {
-            let (disposition, msg) = match err.message.as_str() {
-                "session_not_running" | "session_cancelling" => ("no-active-turn", None),
-                _ => ("busy", Some(err.message)),
-            };
-            Ok(crate::ipc::steer_response_value(
-                sid_str,
-                user_turn_id,
-                Err((disposition, msg)),
-            ))
+    let prompt_from_cfg = input_cfg
+        .get("prompt")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let input_blocks = input_cfg
+        .get("inputBlocks")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let prompt = if !prompt_from_cfg.is_empty() {
+        prompt_from_cfg
+    } else {
+        extract_input_blocks_text(&input_blocks)
+    };
+    let mut config_option_values = BTreeMap::new();
+    if let Some(obj) = input_cfg
+        .get("configOptionValues")
+        .and_then(Value::as_object)
+    {
+        for (k, v) in obj {
+            if !v.is_null() {
+                config_option_values.insert(k.clone(), v.clone());
+            }
         }
-        Err(err) => Err(err),
+    }
+    LoroPendingUserTurn {
+        turn_id: user_turn_id,
+        user_id: payload
+            .get("userId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+        prompt,
+        input_blocks,
+        mcp_server_ids: lody_ports::read_turn_mcp_server_ids(payload.get("inputConfig")),
+        agent_config_id: lody_ports::read_turn_agent_config_id(payload.get("inputConfig")),
+        cli_type: input_cfg
+            .get("cliType")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+        agent_type: input_cfg
+            .get("agentType")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+        mode_id: input_cfg
+            .get("modeId")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        model_id: input_cfg
+            .get("modelId")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        config_option_values,
+        status: "pending".to_string(),
     }
 }
 
@@ -704,67 +789,7 @@ pub fn parse_dispatch_turn_payload_with_hint(
             "Dispatch turn input config could not be parsed.".to_string(),
         ));
     };
-    let prompt_from_cfg = input_cfg
-        .get("prompt")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let input_blocks = input_cfg
-        .get("inputBlocks")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let prompt = if !prompt_from_cfg.is_empty() {
-        prompt_from_cfg
-    } else {
-        extract_input_blocks_text(&input_blocks)
-    };
-    let mut config_option_values = BTreeMap::new();
-    if let Some(obj) = input_cfg
-        .get("configOptionValues")
-        .and_then(Value::as_object)
-    {
-        for (k, v) in obj {
-            if !v.is_null() {
-                config_option_values.insert(k.clone(), v.clone());
-            }
-        }
-    }
-    let turn = LoroPendingUserTurn {
-        turn_id: user_turn_id,
-        user_id: payload
-            .get("userId")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned),
-        prompt,
-        input_blocks,
-        mcp_server_ids: lody_ports::read_turn_mcp_server_ids(payload.get("inputConfig")),
-        agent_config_id: lody_ports::read_turn_agent_config_id(payload.get("inputConfig")),
-        cli_type: input_cfg
-            .get("cliType")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned),
-        agent_type: input_cfg
-            .get("agentType")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned),
-        mode_id: input_cfg
-            .get("modeId")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned),
-        model_id: input_cfg
-            .get("modelId")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned),
-        config_option_values,
-        status: "pending".to_string(),
-    };
+    let turn = build_pending_turn_from_payload(user_turn_id, payload, Some(input_cfg));
     Ok((sid_str, turn))
 }
 

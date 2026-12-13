@@ -587,3 +587,525 @@ fn a2_6_doctor_tail_log_handles_multibyte_utf8_at_512kib_boundary() {
         "tail error after utf8 boundary"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn roost_idle_steer_takes_ownership_over_machine_rpc_and_prevents_replay_across_retry_and_restart()
+{
+    use lody_engine::LoroEngineHub;
+    use lody_entry::{DaemonRunMetadata, probe_live_daemon, send_unix_http};
+    use lody_ports::{DataPlaneRoom, DataPlaneSyncPort as _, MachineId, WorkspaceId};
+    use std::collections::BTreeMap;
+    use std::path::Path;
+    use std::process::Stdio;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .expect("build tokio runtime");
+
+    fn build_scripted_acp_bin() -> PathBuf {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let cli_rs_dir = manifest_dir
+            .join("../..")
+            .canonicalize()
+            .expect("apps/cli-rs dir");
+        let lody_bin = Path::new(env!("CARGO_BIN_EXE_lody"));
+        let profile_dir = lody_bin.parent().expect("bin profile dir");
+        let acp_bin = profile_dir.join("lody-scripted-acp");
+        let mut cmd = Command::new(env!("CARGO"));
+        cmd.current_dir(&cli_rs_dir)
+            .args(["build", "-j", "2", "-p", "lody-scripted-acp"]);
+        let status = cmd.status().expect("cargo build scripted-acp");
+        assert!(status.success(), "cargo build lody-scripted-acp failed");
+        assert!(acp_bin.exists(), "missing scripted acp at {:?}", acp_bin);
+        acp_bin
+    }
+
+    struct LocalDaemonChild {
+        child: std::process::Child,
+        data_dir: PathBuf,
+    }
+
+    impl Drop for LocalDaemonChild {
+        fn drop(&mut self) {
+            if let Some(meta) = DaemonRunMetadata::read(&self.data_dir) {
+                drop(send_unix_http(
+                    Path::new(&meta.control_socket_path),
+                    "POST",
+                    "/daemon-shutdown",
+                    meta.token.as_deref(),
+                    Some(&json!({})),
+                ));
+            }
+            drop(self.child.kill());
+            drop(self.child.wait());
+        }
+    }
+
+    fn spawn_local_daemon(
+        rt: &tokio::runtime::Runtime,
+        lody_bin: &Path,
+        home_dir: &Path,
+        data_dir: &Path,
+    ) -> (LocalDaemonChild, DaemonRunMetadata) {
+        let child = Command::new(lody_bin)
+            .args(["daemon", "run"])
+            .env("HOME", home_dir)
+            .env("LODY_DATA_DIR", data_dir)
+            .env("LODY_PLATFORM", "local")
+            .env_remove("LODY_APP_SERVER_SOCKET")
+            .env_remove("LODY_APP_SERVER_RUNNER_TOKEN")
+            .env_remove("LODY_APP_SERVER_HOST_SECRET")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn lody daemon");
+        let guard = LocalDaemonChild {
+            child,
+            data_dir: data_dir.to_path_buf(),
+        };
+        let meta = rt
+            .block_on(async {
+                tokio::time::timeout(Duration::from_secs(15), async {
+                    loop {
+                        if let Some(m) = probe_live_daemon(data_dir) {
+                            return m;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+            })
+            .expect("daemon did not become ready");
+        (guard, meta)
+    }
+
+    let acp_bin = build_scripted_acp_bin();
+    let lody_bin = Path::new(env!("CARGO_BIN_EXE_lody"));
+    let sandbox = TempDirGuard::new("roost-idle-steer");
+    let home_dir = sandbox.path.join("home");
+    let data_dir = sandbox.path.join("data");
+    let project_dir = sandbox.path.join("project");
+    std::fs::create_dir_all(&home_dir).expect("mkdir home");
+    std::fs::create_dir_all(&data_dir).expect("mkdir data");
+    std::fs::create_dir_all(&project_dir).expect("mkdir project");
+    let event_log = sandbox.path.join("acp-events.jsonl");
+
+    let machine_id = "m-roost-idle-steer";
+    let restore = Command::new(lody_bin)
+        .args(["machine", "restore-id", machine_id, "--json"])
+        .env("HOME", &home_dir)
+        .env("LODY_DATA_DIR", &data_dir)
+        .env("LODY_PLATFORM", "local")
+        .output()
+        .expect("restore machine id");
+    assert!(restore.status.success(), "restore-id failed");
+
+    let ws_id = "local";
+    let sid = "s-roost-idle-steer";
+    let user_id = "u-roost-e2e";
+    let cfg_id = "cfg-roost-e2e";
+    let proj_id = "proj-roost-e2e";
+
+    {
+        let hub = LoroEngineHub::open_dir(&data_dir, MachineId(machine_id.to_string()))
+            .expect("open LoroEngineHub");
+        let ws = WorkspaceId(ws_id.to_string());
+        let mf = DataPlaneRoom::FlockDoc {
+            flock_doc_id: format!("{ws_id}:mf:{machine_id}"),
+        };
+        hub.flock_put_batch(
+            &ws,
+            &mf,
+            &[(
+                &["localProject", proj_id],
+                &json!({
+                    "id": proj_id,
+                    "name": "roost-proj",
+                    "path": project_dir,
+                    "rootPath": project_dir,
+                }),
+            )],
+        )
+        .expect("seed project");
+        let save_res = hub
+            .control_machine_agents(
+                &ws,
+                json!({
+                    "action": "save",
+                    "expectedRevision": Value::Null,
+                    "operationId": "00000000-0000-4000-8000-000000000001",
+                    "config": {
+                        "id": cfg_id,
+                        "machineId": machine_id,
+                        "name": "Scripted Mock",
+                        "cliType": "custom",
+                        "agentType": "mock-parity-v2",
+                        "customAcp": {
+                            "command": acp_bin,
+                            "args": [&event_log],
+                        },
+                        "env": {},
+                    },
+                }),
+            )
+            .expect("seed agent config");
+        assert_eq!(save_res["ok"], true, "{save_res}");
+        let meta_fields = BTreeMap::from([
+            ("id".to_string(), json!(sid)),
+            ("machineId".to_string(), json!(machine_id)),
+            ("userId".to_string(), json!(user_id)),
+            ("cliType".to_string(), json!("custom")),
+            ("agentType".to_string(), json!("mock-parity-v2")),
+            ("agentConfigId".to_string(), json!(cfg_id)),
+            ("isArchived".to_string(), json!(false)),
+            ("createdAt".to_string(), json!("2026-12-13T00:00:00.000Z")),
+            ("status".to_string(), json!({ "type": "idle" })),
+            ("historyBackend".to_string(), json!("roost")),
+            (
+                "project".to_string(),
+                json!({
+                    "kind": "local",
+                    "localProjectId": proj_id,
+                    "path": project_dir,
+                }),
+            ),
+        ]);
+        let session_room_key = format!("session-{sid}");
+        hub.flock_put_batch(
+            &ws,
+            &DataPlaneRoom::Meta,
+            &[(&["e", session_room_key.as_str()], &json!(true))],
+        )
+        .expect("seed meta existence");
+        hub.update_loro_session_meta_fields(&ws, sid, &meta_fields)
+            .expect("seed roost session meta");
+    }
+
+    let (daemon_guard, meta) = spawn_local_daemon(&rt, lody_bin, &home_dir, &data_dir);
+    let control_sock = Path::new(&meta.control_socket_path);
+    let tok = meta.token.as_deref();
+
+    let mrpc = |method: &str, params: Value| -> (u16, Value) {
+        let (code, body) = send_unix_http(
+            control_sock,
+            "POST",
+            "/machine-rpc",
+            tok,
+            Some(&json!({
+                "method": method,
+                "machineId": machine_id,
+                "workspaceId": ws_id,
+                "params": params,
+            })),
+        )
+        .expect("send machine-rpc");
+        let parsed: Value = serde_json::from_str(&body).expect("parse rpc json");
+        (code, parsed)
+    };
+
+    let read_history = || -> Vec<Value> {
+        let (code, parsed) = mrpc(
+            "session/history-read",
+            json!({
+                "sessionId": sid,
+                "query": { "kind": "readAll" },
+            }),
+        );
+        assert_eq!(code, 200, "history-read: {parsed}");
+        assert_eq!(parsed["ok"], true, "history-read: {parsed}");
+        parsed["result"]["result"]
+            .as_array()
+            .cloned()
+            .expect("history array")
+    };
+
+    let wait_turn_handled = |turn_id: &str| -> Value {
+        rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(15), async {
+                loop {
+                    let entries = read_history();
+                    let user_done = entries.iter().any(|e| {
+                        e["id"] == turn_id && e["role"] == "user" && e["status"] == "handled"
+                    });
+                    let asst = entries.iter().find(|e| {
+                        e["role"] == "assistant"
+                            && e["userTurnId"] == turn_id
+                            && e["finished"] == true
+                    });
+                    if user_done && let Some(a) = asst {
+                        return a.clone();
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+        })
+        .unwrap_or_else(|_| panic!("turn {turn_id} did not settle to handled"))
+    };
+
+    // 1. Ordinary turn 1 completes.
+    let ord1_cfg = json!({
+        "prompt": "[SCRIPTED:MARKER:ord-1] ordinary one",
+        "cliType": "custom",
+        "agentType": "mock-parity-v2",
+        "agentConfigId": cfg_id,
+    });
+    let (w1_code, w1_res) = mrpc(
+        "session/history-write",
+        json!({
+            "sessionId": sid,
+            "operation": "accept_input_and_dispatch",
+            "payload": {
+                "entry": {
+                    "id": "ord-1",
+                    "role": "user",
+                    "userId": user_id,
+                    "timestamp": "2026-12-13T00:00:01.000Z",
+                    "status": "pending",
+                    "items": [{ "type": "text", "text": "[SCRIPTED:MARKER:ord-1] ordinary one" }],
+                    "inputConfig": ord1_cfg,
+                }
+            }
+        }),
+    );
+    assert_eq!(w1_code, 200, "{w1_res}");
+    assert_eq!(w1_res["ok"], true, "{w1_res}");
+    let asst1 = wait_turn_handled("ord-1");
+    let asst1_id = asst1["id"].as_str().expect("assistant 1 id").to_string();
+
+    // 2. Write Roost user entry with status = pending_apply, then send session/steer while idle.
+    let steer_turn_id = "steer-idle-2";
+    let steer_cfg = json!({
+        "prompt": "[SCRIPTED:MARKER:steer-idle-2] steer while idle two",
+        "cliType": "custom",
+        "agentType": "mock-parity-v2",
+        "agentConfigId": cfg_id,
+    });
+    let (w2_code, w2_res) = mrpc(
+        "session/history-write",
+        json!({
+            "sessionId": sid,
+            "operation": "append",
+            "payload": {
+                "entry": {
+                    "id": steer_turn_id,
+                    "role": "user",
+                    "userId": user_id,
+                    "timestamp": "2026-12-13T00:00:02.000Z",
+                    "status": "pending_apply",
+                    "read": false,
+                    "items": [{ "type": "text", "text": "[SCRIPTED:MARKER:steer-idle-2] steer while idle two" }],
+                    "inputConfig": steer_cfg,
+                }
+            }
+        }),
+    );
+    assert_eq!(w2_code, 200, "{w2_res}");
+    assert_eq!(w2_res["ok"], true, "{w2_res}");
+
+    let steer_params = json!({
+        "sessionId": sid,
+        "expectedTurnId": asst1_id,
+        "userTurnId": steer_turn_id,
+        "userId": user_id,
+        "timestamp": "2026-12-13T00:00:02.000Z",
+        "inputConfig": steer_cfg,
+    });
+    let (s1_code, s1_res) = mrpc("session/steer", steer_params.clone());
+    assert_eq!(s1_code, 200, "{s1_res}");
+    assert_eq!(s1_res["ok"], true, "{s1_res}");
+    assert_eq!(s1_res["result"]["applied"], false, "{s1_res}");
+    assert_eq!(
+        s1_res["result"]["disposition"], "no-active-turn",
+        "{s1_res}"
+    );
+    assert_eq!(
+        s1_res["result"]["recoveryOwned"], true,
+        "Roost idle steer must return recoveryOwned=true: {s1_res}"
+    );
+
+    // Retry the exact same userTurnId while recovery is in progress / after.
+    let (s2_code, s2_res) = mrpc("session/steer", steer_params.clone());
+    assert_eq!(s2_code, 200, "{s2_res}");
+    assert_eq!(s2_res["result"]["recoveryOwned"], true, "{s2_res}");
+
+    wait_turn_handled(steer_turn_id);
+
+    // 3. Ordinary turn 3 runs after the recovered idle steer.
+    let (w3_code, w3_res) = mrpc(
+        "session/history-write",
+        json!({
+            "sessionId": sid,
+            "operation": "accept_input_and_dispatch",
+            "payload": {
+                "entry": {
+                    "id": "ord-3",
+                    "role": "user",
+                    "userId": user_id,
+                    "timestamp": "2026-12-13T00:00:03.000Z",
+                    "status": "pending",
+                    "items": [{ "type": "text", "text": "[SCRIPTED:MARKER:ord-3] ordinary three" }],
+                    "inputConfig": {
+                        "prompt": "[SCRIPTED:MARKER:ord-3] ordinary three",
+                        "cliType": "custom",
+                        "agentType": "mock-parity-v2",
+                        "agentConfigId": cfg_id,
+                    },
+                }
+            }
+        }),
+    );
+    assert_eq!(w3_code, 200, "{w3_res}");
+    assert_eq!(w3_res["ok"], true, "{w3_res}");
+    wait_turn_handled("ord-3");
+
+    // 3b. Verify /session-control local route (omitting workspaceId) also owns recovery for Roost idle steer.
+    let sc_steer_id = "steer-sc-idle-4";
+    let sc_cfg = json!({
+        "prompt": "[SCRIPTED:MARKER:steer-sc-idle-4] sc idle steer",
+        "cliType": "custom",
+        "agentType": "mock-parity-v2",
+        "agentConfigId": cfg_id,
+    });
+    let (w4_code, w4_res) = mrpc(
+        "session/history-write",
+        json!({
+            "sessionId": sid,
+            "operation": "append",
+            "payload": {
+                "entry": {
+                    "id": sc_steer_id,
+                    "role": "user",
+                    "userId": user_id,
+                    "timestamp": "2026-12-13T00:00:04.000Z",
+                    "status": "pending_apply",
+                    "read": false,
+                    "items": [{ "type": "text", "text": "[SCRIPTED:MARKER:steer-sc-idle-4] sc idle steer" }],
+                    "inputConfig": sc_cfg,
+                }
+            }
+        }),
+    );
+    assert_eq!(w4_code, 200, "{w4_res}");
+    let (sc_code, sc_body) = send_unix_http(
+        control_sock,
+        "POST",
+        "/session-control",
+        tok,
+        Some(&json!({
+            "type": "session/steer",
+            "sessionId": sid,
+            "expectedTurnId": "assistant-ord-3",
+            "userTurnId": sc_steer_id,
+            "userId": user_id,
+            "timestamp": "2026-12-13T00:00:04.000Z",
+            "inputConfig": sc_cfg,
+        })),
+    )
+    .expect("send session-control steer");
+    assert_eq!(sc_code, 200, "{sc_body}");
+    let sc_res: Value = serde_json::from_str(&sc_body).expect("parse session-control steer");
+    assert_eq!(sc_res["ok"], true, "{sc_body}");
+    assert_eq!(sc_res["responses"][0]["applied"], false, "{sc_body}");
+    assert_eq!(
+        sc_res["responses"][0]["disposition"], "no-active-turn",
+        "{sc_body}"
+    );
+    assert_eq!(sc_res["responses"][0]["recoveryOwned"], true, "{sc_body}");
+    wait_turn_handled(sc_steer_id);
+
+    // 4. Restart daemon, retry the settled steer ID again, and confirm no replay or extra turns.
+    drop(daemon_guard);
+    let (_daemon_guard_2, meta2) = spawn_local_daemon(&rt, lody_bin, &home_dir, &data_dir);
+    let (s3_code, s3_body) = send_unix_http(
+        Path::new(&meta2.control_socket_path),
+        "POST",
+        "/machine-rpc",
+        meta2.token.as_deref(),
+        Some(&json!({
+            "method": "session/steer",
+            "machineId": machine_id,
+            "workspaceId": ws_id,
+            "params": steer_params,
+        })),
+    )
+    .expect("retry steer after restart");
+    assert_eq!(s3_code, 200, "{s3_body}");
+    let s3_res: Value = serde_json::from_str(&s3_body).expect("parse s3");
+    assert_eq!(s3_res["result"]["applied"], false, "{s3_res}");
+    assert_eq!(s3_res["result"]["recoveryOwned"], true, "{s3_res}");
+
+    let (_, h_after_body) = send_unix_http(
+        Path::new(&meta2.control_socket_path),
+        "POST",
+        "/machine-rpc",
+        meta2.token.as_deref(),
+        Some(&json!({
+            "method": "session/history-read",
+            "machineId": machine_id,
+            "workspaceId": ws_id,
+            "params": {
+                "sessionId": sid,
+                "query": { "kind": "readAll" },
+            },
+        })),
+    )
+    .expect("read history after restart");
+    let h_after: Value = serde_json::from_str(&h_after_body).expect("parse history after");
+    let entries = h_after["result"]["result"].as_array().expect("entries");
+    let user_ids: Vec<&str> = entries
+        .iter()
+        .filter(|e| e["role"] == "user")
+        .filter_map(|e| e["id"].as_str())
+        .collect();
+    assert_eq!(user_ids, ["ord-1", steer_turn_id, "ord-3", sc_steer_id]);
+    for (tid, expected_reply) in [
+        ("ord-1", "Handled directive: MARKER:ord-1"),
+        (steer_turn_id, "Handled directive: MARKER:steer-idle-2"),
+        ("ord-3", "Handled directive: MARKER:ord-3"),
+        (sc_steer_id, "Handled directive: MARKER:steer-sc-idle-4"),
+    ] {
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|e| e["role"] == "user" && e["id"] == tid && e["status"] == "handled")
+                .count(),
+            1,
+            "expected one handled user entry for {tid}: {entries:?}"
+        );
+        let assistants: Vec<&Value> = entries
+            .iter()
+            .filter(|e| e["role"] == "assistant" && e["userTurnId"] == tid && e["finished"] == true)
+            .collect();
+        assert_eq!(
+            assistants.len(),
+            1,
+            "expected one finished assistant reply for {tid}: {entries:?}"
+        );
+        let reply_text = assistants[0]["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|i| i["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            reply_text.contains(expected_reply),
+            "expected assistant reply for {tid} to contain {expected_reply:?}, got {reply_text:?}"
+        );
+    }
+
+    let raw_events = std::fs::read_to_string(&event_log).expect("read scripted acp event log");
+    let prompt_ends = raw_events
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|e| e["event"] == "prompt-end")
+        .count();
+    assert_eq!(
+        prompt_ends, 4,
+        "each of the 4 turns must reach ACP exactly once: {raw_events}"
+    );
+}

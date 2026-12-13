@@ -12,6 +12,8 @@ use tokio::sync::watch;
 
 #[path = "active_invocation_context.rs"]
 mod active_invocation_context;
+#[path = "roost_steer.rs"]
+mod roost_steer;
 
 struct WatchSignal {
     tx: watch::Sender<u64>,
