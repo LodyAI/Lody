@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { StatusViewCommand, StatusViewLayout } from '@lody/shared';
-import { findStatusViewRow, type StatusViewArea } from './mobile-status-view';
+import { findStatusViewEntry, findStatusViewRow, type StatusViewArea } from './mobile-status-view';
 
 /** Long press → menu or drag on the phone Status list: [README](./README.md#status-grouping). */
 export const LIFT_DELAY_MS = 450;
@@ -112,20 +112,26 @@ export function resolveStatusDropTarget(
   return { to, beforeId };
 }
 
-/** Whether dropping there would change nothing (same list, same neighbour). */
+/**
+ * Whether dropping there would change nothing (same list, same neighbour). A
+ * nested row stays under its opener in its opener's list, so only another list
+ * changes it.
+ */
 export function isNoopStatusDrop(
   layout: StatusViewLayout,
   sessionId: string,
   target: StatusDropTarget
 ): boolean {
-  const place = findStatusViewRow(layout, sessionId);
-  if (!place) return true;
+  const entry = findStatusViewEntry(layout, sessionId);
+  if (!entry) return true;
+  const { place } = entry;
   const from = place.area;
   const sameList =
     from.area === target.to.area &&
     (from.area !== 'pinned' ||
       (target.to.area === 'pinned' && from.sectionId === target.to.sectionId));
   if (!sameList) return false;
+  if (entry.nested) return true;
   const nextId = place.rows[place.index + 1]?.id ?? null;
   return target.beforeId === nextId || target.beforeId === sessionId;
 }
@@ -139,8 +145,8 @@ export function useStatusListDrag({
   extraSurfaces,
 }: {
   enabled: boolean;
-  /** Whether a top-level row may move; a row that may not still opens its menu. */
-  canDrag: (rootId: string) => boolean;
+  /** Whether a rendered row may move; a row that may not still opens its menu. */
+  canDrag: (sessionId: string) => boolean;
   /** Split-panel portal targets that also hold rows (`MobileChatList` `splitTargets`). */
   extraSurfaces?: readonly HTMLElement[];
   /** The layout as rendered; frozen by the caller while a drag is in flight. */
@@ -287,8 +293,8 @@ export function useStatusListDrag({
       const element = (event.target as Element).closest<HTMLElement>('[data-status-row-id]');
       const sessionId = element?.getAttribute('data-status-row-id');
       if (!element || !sessionId) return;
-      const rootId = element.getAttribute('data-status-root-id') ?? sessionId;
-      const dragId = rootId === sessionId && callbacks.current.canDrag(rootId) ? rootId : null;
+      // The pressed row moves alone, whether top-level or nested under its opener.
+      const dragId = callbacks.current.canDrag(sessionId) ? sessionId : null;
       if (gesture.current?.timer != null) window.clearTimeout(gesture.current.timer);
       const scroller = scrollParent(element);
       gesture.current = {

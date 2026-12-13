@@ -4571,6 +4571,7 @@
   "sidebar.status.pullRequest": "Pull requests abiertos",
   "sidebar.status.running": "En ejecución",
   "sidebar.status.idle": "Inactivo",
+  "sidebar.status.idleHint": "Sin actividad desde hace 7 días",
   "time.unitSeparator": " ",
   "time.unitShort.hour": "h",
   "time.unitShort.day": "d",

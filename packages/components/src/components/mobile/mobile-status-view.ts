@@ -194,13 +194,27 @@ type MoveCommand = Extract<StatusViewCommand, { type: 'move' }>;
 
 /** `layout` with `move` applied; a move whose row is gone changes nothing. */
 export function applyStatusViewMove(layout: StatusViewLayout, move: MoveCommand): StatusViewLayout {
-  const from = findStatusViewRow(layout, move.sessionId);
+  const from = findStatusViewEntry(layout, move.sessionId);
   if (!from) return layout;
-  const moving = from.rows[from.index]!;
   const tier = move.to.area === 'focus' ? 'focus' : 'pinned';
-  const landed: StatusViewRow = { ...moving, tier, snoozedUntil: null, woken: false };
+  // A nested row leaves its opener alone and lands as a row of its own.
+  const landed: StatusViewRow = {
+    ...from.row,
+    ...(from.nested ? { children: [] } : {}),
+    tier,
+    snoozedUntil: null,
+    woken: false,
+  };
+  const remove = (rows: readonly StatusViewRow[]) =>
+    rows
+      .filter((row) => row.id !== move.sessionId)
+      .map((row) =>
+        row.children.some((child) => child.id === move.sessionId)
+          ? { ...row, children: row.children.filter((child) => child.id !== move.sessionId) }
+          : row
+      );
   const insert = (rows: readonly StatusViewRow[]): StatusViewRow[] => {
-    const without = rows.filter((row) => row.id !== move.sessionId);
+    const without = remove(rows);
     const at =
       move.beforeId === null
         ? without.length
@@ -208,8 +222,6 @@ export function applyStatusViewMove(layout: StatusViewLayout, move: MoveCommand)
     const index = at < 0 ? without.length : at;
     return [...without.slice(0, index), landed, ...without.slice(index)];
   };
-  const remove = (rows: readonly StatusViewRow[]) =>
-    rows.filter((row) => row.id !== move.sessionId);
   const target = move.to;
   const next: StatusViewLayout = {
     ...layout,

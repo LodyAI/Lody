@@ -197,6 +197,30 @@ describe('mobile-chat-list-opened-by', () => {
       expect(titles(list)).toEqual(['Session opener', 'Session unrelated']);
     });
 
+    it('shows what a folded opener hides, highest status first, with counts', async () => {
+      store.set(sidebarCollapsedOpenedBySessionsAtom, { opener: true });
+      const items = makeOpenerItems().map((item) =>
+        item.id === 'opened-1'
+          ? { ...item, isWorking: true }
+          : item.id === 'opened-2'
+            ? { ...item, isWaitingPermission: true }
+            : item.id === 'opened-3'
+              ? { ...item, hasFailedTurn: true }
+              : item
+      );
+      const list = await render(items);
+      const toggle = toggleFor(list[0]!)!;
+      // Waiting outranks working and failed; the fold stays one tap away.
+      expect(toggle.querySelector('[aria-label="waiting permission"]')).not.toBeNull();
+      expect(toggle.getAttribute('title')).toBe('1 waiting for approval · 1 working · 1 failed');
+      expect(toggle.getAttribute('aria-label')).toContain('1 waiting for approval');
+      await act(async () => toggle.click());
+      expect(store.get(sidebarCollapsedOpenedBySessionsAtom)).toEqual({ opener: false });
+
+      // Unfolded, the opener draws only its own state again.
+      expect(toggleFor(rows()[0]!)!.getAttribute('title')).toBeNull();
+    });
+
     it('keeps a session whose opener is missing from this list at top level', async () => {
       // The orphan fallback: an opener that is archived, filtered out, or in
       // another bucket must never hide the Session it opened.
